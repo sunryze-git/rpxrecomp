@@ -1,0 +1,94 @@
+#!/bin/sh
+# desktop-entry install|remove|offer
+#
+# Cafe in the user's applications menu: an entry and icons in the user's data directory that start the
+# AppImage where it is. `offer` runs at each start. It asks once in a window, or corrects the entry after
+# the AppImage moved. CAFE_DESKTOP_PROMPT=0 keeps it from asking.
+libexec=$(dirname "$(readlink -f "$0")")
+share=$libexec/../../../share
+
+absolute() { case $1 in /*) printf %s "$1" ;; *) printf %s "$2" ;; esac; }
+data=$(absolute "${XDG_DATA_HOME-}" "$HOME/.local/share")
+config=$(absolute "${XDG_CONFIG_HOME-}" "$HOME/.config")
+entry=$data/applications/cafe.desktop
+declined=$config/cafe/no-desktop-entry
+marker='X-Cafe-Entry=AppImage'
+
+ours() { grep -qxF "$marker" "$entry" 2>/dev/null; }
+
+# In a desktop file, a quoted argument escapes these with a backslash, a string doubles each backslash,
+# and % starts a field code.
+quoted() { printf %s "$1" | sed -e 's/[\\"`$]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g'; }
+# GLib looks for the program before it turns %% back into %, so such a path has to be an argument.
+command_line() {
+    case $1 in *%*) printf 'env ' ;; esac
+    printf '"%s"' "$(quoted "$1")"
+}
+string() { printf %s "$1" | sed -e 's/\\/\\\\/g'; }
+
+contents() {
+    sed -e '/^Exec=/d' -e '/^Actions=/d' "$share/applications/cafe.desktop"
+    printf '%s\n' "Exec=$(command_line "$APPIMAGE")" "TryExec=$(string "$APPIMAGE")" "$marker" 'Actions=remove;' '' \
+        '[Desktop Action remove]' 'Name=Remove from applications menu' \
+        "Exec=$(command_line "$APPIMAGE") --remove-desktop"
+}
+
+refresh() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "$data/applications" 2>/dev/null
+    fi
+    # Desktops look for new icons when this directory changes.
+    touch "$data/icons/hicolor" 2>/dev/null
+}
+
+install_entry() {
+    case ${APPIMAGE-} in
+        /*) ;;
+        *) echo "cafe: only the AppImage can be added to the applications menu" >&2; return 1 ;;
+    esac
+    case $APPIMAGE in
+        *"
+"*) echo "cafe: the AppImage's path has a line break in it" >&2; return 1 ;;
+    esac
+    if [ -e "$entry" ] && ! ours; then
+        echo "cafe: $entry exists and is not from this AppImage" >&2
+        return 1
+    fi
+    mkdir -p "$data/applications" && contents >"$entry.$$" && mv -f "$entry.$$" "$entry" || return 1
+    (cd "$share/icons/hicolor" && find . -name 'cafe.*' -type f) | while read -r icon; do
+        mkdir -p "$data/icons/hicolor/$(dirname "$icon")" &&
+            cp "$share/icons/hicolor/$icon" "$data/icons/hicolor/$icon" &&
+            chmod u+w "$data/icons/hicolor/$icon"
+    done
+    refresh
+}
+
+remove_entry() {
+    if ours; then
+        rm -f "$entry"
+        for icon in "$data"/icons/hicolor/*/apps/cafe.svg "$data"/icons/hicolor/*/apps/cafe.png; do
+            rm -f "$icon"
+        done
+        refresh
+    fi
+    # Removed on purpose, so the next start does not ask again.
+    mkdir -p "$config/cafe" && : >"$declined"
+}
+
+case ${1-} in
+    install) install_entry && rm -f "$declined" ;;
+    remove) remove_entry ;;
+    offer)
+        [ -n "${APPIMAGE-}" ] || exit 0
+        if ours; then
+            [ "$(contents)" = "$(cat "$entry")" ] || install_entry
+        elif [ "${CAFE_DESKTOP_PROMPT-1}" != 0 ] && [ ! -e "$declined" ] && [ ! -e "$entry" ]; then
+            "$libexec/desktop-prompt"
+            case $? in
+                10) install_entry ;;
+                11) mkdir -p "$config/cafe" && : >"$declined" ;;
+            esac
+        fi
+        ;;
+    *) echo "usage: desktop-entry install|remove|offer" >&2; exit 2 ;;
+esac

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Opens a file or link in the user's own program, with the environment Cafe was started with instead
+# of the package's.
+libexec=$(dirname "$(dirname "$(readlink -f "$0")")")
+for name in PATH LD_LIBRARY_PATH $(cat "$libexec/cleared-variables"); do
+    eval "value=\${CAFE_DESKTOP_$name-} given=\${CAFE_DESKTOP_$name+1}"
+    if [ -n "$given" ]; then export "$name=$value"; else unset "$name"; fi
+    unset "CAFE_DESKTOP_$name"
+done
+unset CAFE_PACKAGE_ROOT CAFE_BUILD_ROOT RECOMP_ROOT RECOMP_IOSU RECOMP_BUNDLES \
+    APPDIR APPIMAGE ARGV0 OWD CAFE_STDERR_FD name value given libexec
+exec xdg-open "$@"

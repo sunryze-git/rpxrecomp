@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Cafe
+GenericName=Wii U Player
+Comment=Play your Wii U games
+Exec=cafe
+Icon=cafe
+Terminal=false
+Categories=Game;Emulator;
+Keywords=wii;wiiu;nintendo;games;rpxrecomp;
+StartupNotify=true
+StartupWMClass=cafe

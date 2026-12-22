@@ -1,0 +1,49 @@
+#!/bin/sh
+# Starts Cafe from its AppImage.
+#   --install-desktop   add Cafe to the user's applications menu, and exit
+#   --remove-desktop    take it out again, and exit
+here=$(dirname "$(readlink -f "$0")")
+root=$here/usr/lib/cafe
+
+fail() {
+    echo "cafe: $1" >&2
+    # Opened from a file manager, nobody sees stderr.
+    if command -v kdialog >/dev/null 2>&1; then kdialog --title Cafe --error "$1"
+    elif command -v zenity >/dev/null 2>&1; then zenity --error --title=Cafe --text="$1"
+    elif command -v notify-send >/dev/null 2>&1; then notify-send Cafe "$1"
+    fi >/dev/null 2>&1
+    exit 1
+}
+
+case ${1-} in
+    --install-desktop) exec "$root/libexec/desktop-entry" install ;;
+    --remove-desktop) exec "$root/libexec/desktop-entry" remove ;;
+esac
+
+# Prints the directories of basic libraries this system lacks, if any.
+missing=$("$root/libexec/system-libraries" "$root/fallback") ||
+    fail "This Linux is too old for Cafe. It needs glibc 2.41 or newer, as in Debian 13, Fedora 42 or Ubuntu 25.04."
+
+# What desktop programs opened from Cafe get back (libexec/desktop-bin/xdg-open).
+for name in PATH LD_LIBRARY_PATH $(cat "$root/libexec/cleared-variables"); do
+    eval "value=\${$name-} given=\${$name+1}"
+    if [ -n "$given" ]; then export "CAFE_DESKTOP_$name=$value"; else unset "CAFE_DESKTOP_$name"; fi
+done
+# Another Qt's plugins and a developer's compiler settings do not fit the ones in here.
+unset $(cat "$root/libexec/cleared-variables")
+
+case ${XDG_CACHE_HOME-} in
+    /*) cache=$XDG_CACHE_HOME ;;
+    *) cache=$HOME/.cache ;;
+esac
+export CAFE_PACKAGE_ROOT="$root"
+export CAFE_BUILD_ROOT="$cache/rpxrecomp/recomp"
+export RECOMP_ROOT="$CAFE_BUILD_ROOT/root"
+export RECOMP_IOSU="$CAFE_BUILD_ROOT/iosu"
+export RECOMP_BUNDLES="$CAFE_BUILD_ROOT/bundles"
+[ -z "$missing" ] || export LD_LIBRARY_PATH="$missing${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if command -v xdg-open >/dev/null 2>&1; then PATH=$root/libexec/desktop-bin:$PATH; fi
+export PATH="$root/toolchain/bin:$PATH"
+
+"$root/libexec/desktop-entry" offer
+exec "$root/bin/cafe" "$@"
