@@ -11,6 +11,8 @@ absolute() { case $1 in /*) printf %s "$1" ;; *) printf %s "$2" ;; esac; }
 data=$(absolute "${XDG_DATA_HOME-}" "$HOME/.local/share")
 config=$(absolute "${XDG_CONFIG_HOME-}" "$HOME/.config")
 entry=$data/applications/cafe.desktop
+icon=$data/rpxrecomp/cafe-appimage.svg
+source_icon=$share/icons/hicolor/scalable/apps/cafe.svg
 declined=$config/cafe/no-desktop-entry
 marker='X-Cafe-Entry=AppImage'
 
@@ -27,8 +29,8 @@ command_line() {
 string() { printf %s "$1" | sed -e 's/\\/\\\\/g'; }
 
 contents() {
-    sed -e '/^Exec=/d' -e '/^Actions=/d' "$share/applications/cafe.desktop"
-    printf '%s\n' "Exec=$(command_line "$APPIMAGE")" "TryExec=$(string "$APPIMAGE")" "$marker" 'Actions=remove;' '' \
+    sed -e '/^Icon=/d' -e '/^Exec=/d' -e '/^Actions=/d' "$share/applications/cafe.desktop"
+    printf '%s\n' "Icon=$(string "$icon")" "Exec=$(command_line "$APPIMAGE")" "TryExec=$(string "$APPIMAGE")" "$marker" 'Actions=remove;' '' \
         '[Desktop Action remove]' 'Name=Remove from applications menu' \
         "Exec=$(command_line "$APPIMAGE") --remove-desktop"
 }
@@ -37,8 +39,6 @@ refresh() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$data/applications" 2>/dev/null
     fi
-    # Desktops look for new icons when this directory changes.
-    touch "$data/icons/hicolor" 2>/dev/null
 }
 
 install_entry() {
@@ -54,21 +54,18 @@ install_entry() {
         echo "cafe: $entry exists and is not from this AppImage" >&2
         return 1
     fi
-    mkdir -p "$data/applications" && contents >"$entry.$$" && mv -f "$entry.$$" "$entry" || return 1
-    (cd "$share/icons/hicolor" && find . -name 'cafe.*' -type f) | while read -r icon; do
-        mkdir -p "$data/icons/hicolor/$(dirname "$icon")" &&
-            cp "$share/icons/hicolor/$icon" "$data/icons/hicolor/$icon" &&
-            chmod u+w "$data/icons/hicolor/$icon"
-    done
+    mkdir -p "$data/applications" "$data/rpxrecomp" || return 1
+    cp "$source_icon" "$icon.$$" && mv -f "$icon.$$" "$icon" || return 1
+    contents >"$entry.$$" && mv -f "$entry.$$" "$entry" || return 1
     refresh
 }
 
 remove_entry() {
     if ours; then
         rm -f "$entry"
-        for icon in "$data"/icons/hicolor/*/apps/cafe.svg "$data"/icons/hicolor/*/apps/cafe.png; do
+        if cmp -s "$source_icon" "$icon"; then
             rm -f "$icon"
-        done
+        fi
         refresh
     fi
     # Removed on purpose, so the next start does not ask again.
