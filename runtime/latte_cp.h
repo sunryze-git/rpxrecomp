@@ -91,6 +91,19 @@ struct StreamCallbacks {
     void (*host_range)(uint32_t address, uint32_t size){};
 };
 
+// What an idle processor keeps between submissions.
+struct ProcessorState {
+    struct Fixed {
+        uint64_t submitted, retired, draws, syncs, events, stream_needed, stream_written, sampled_clock;
+        uint32_t read_index, write_index, index_type, instances, load_enable, shadow_enable;
+        std::array<uint32_t, 8> shadow_base;
+        uint32_t predicate_address, predicate_active, predicate_draw_visible, predicate_wait_hint;
+        std::array<uint32_t, 0x40000 / 4> registers;
+    } fixed;
+    std::vector<uint32_t> open_queries;
+    std::vector<std::pair<uint32_t, uint64_t>> queries, query_samples;
+};
+
 class Processor {
 public:
     using DrawSink = void (*)(Processor &);
@@ -125,6 +138,12 @@ public:
     uint64_t instance_id() const { return cp_id; }
     uint32_t queued_word_count() const { return queued_words; }
     void reset();
+    // No queued submission, open indirect buffer or pending writeback.
+    bool idle() const;
+    // Valid only while idle.
+    ProcessorState save_state() const;
+    // Drops unfinished submissions. The caller has finished the GPU work and published its writes.
+    void restore_state(const ProcessorState &);
     void mark_all_dirty();
 
     struct DirtyState {
@@ -174,6 +193,9 @@ public:
     enum class Wait { Writeback, Register, Memory };
     Wait wait_reason = Wait::Writeback;
     uint64_t blocked_work = 0;
+    // Decides whether a WAIT_REG_MEM ends, given whether its condition holds. Capture records the
+    // moment and replay repeats it. blocked says whether the wait had stopped the processor.
+    bool (*wait_gate)(bool satisfied, bool &blocked) = nullptr;
     bool has_unsubmitted_writes() const { return unsubmitted_writes; }
     struct StreamSaveRange {
         uint32_t first{UINT32_MAX}, last{};
