@@ -219,7 +219,7 @@ int main(int argc, char **argv) {
     window.resize(1280, 720);
     CHECK(focused() == "Stop game");
     press(Qt::Key_Escape);
-    CHECK(!find("Resume"));
+    CHECK(!find("Resume") && !find("Press Guide or L3 + R3 for the menu"));
 
     // The dialog keeps the focus after the guest's last frame, and its button starts the title again.
     end("The runtime crashed.");
@@ -229,7 +229,9 @@ int main(int argc, char **argv) {
     guest->show(true);
     QTest::qWait(50);
     CHECK(find("Press Esc for the menu"));
+    // The hint goes with the title.
     end("The runtime crashed.");
+    CHECK(!find("Press Esc for the menu"));
     press(Qt::Key_Back, true);
     CHECK(!find("Restart title") && started.size() == 2 && find("Restart"));
 

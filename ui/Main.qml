@@ -71,13 +71,18 @@ Item {
 
     onRunningChanged: {
         menuOpen = !running
-        if (running) {
+        if (!running) toast.dropHint()
+        else {
             session.started()
             if (Preferences.values.showMenuHint)
-                toast.show((session.hasLibrary ? controllerLaunch : Preferences.controllerInput) ? "Press Guide or L3 + R3 for the menu" : "Press Esc for the menu")
+                toast.showHint((session.hasLibrary ? controllerLaunch : Preferences.controllerInput) ? "Press Guide or L3 + R3 for the menu" : "Press Esc for the menu")
         }
     }
-    onMenuOpenChanged: if (menuOpen && running) session.refresh()
+    onMenuOpenChanged: {
+        if (!menuOpen || !running) return
+        toast.dropHint()
+        session.refresh()
+    }
     // The guest can switch titles by itself, as HOME Menu does when it starts one.
     Timer {
         interval: 5000
@@ -482,7 +487,15 @@ Item {
     // A short message at the bottom of the window: the menu hint, and how NAND commands ended.
     Rectangle {
         id: toast
+        // It shows how to open the menu, which only helps while a title runs without it.
+        property bool hint: false
+        function showHint(message) {
+            show(message)
+            hint = true
+        }
+        function dropHint() { if (hint) opacity = 0 }
         function show(message) {
+            hint = false
             toastText.text = message
             opacity = 1
             hide.restart()
