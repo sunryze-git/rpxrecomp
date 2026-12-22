@@ -27,6 +27,8 @@ struct Library {
     std::function<void(uint64_t)> launch;
     // Loads the titles built since the library opened and returns the whole list.
     std::function<std::vector<Title>()> rescan;
+    // Why a bundle must be rebuilt, starting with its path, or empty.
+    std::function<std::string()> outdated;
 };
 // Whether the host will use its Qt window.
 bool has_window();

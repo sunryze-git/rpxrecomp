@@ -56,14 +56,9 @@ int main(int argc, char **argv) {
     write(nand + "/mlc/usr/save/00050010/1004d100/meta/meta.xml", "<menu/>");
 
     NandStore store;
-    const QString bundles = scratch.path() + "/bundles";
-    qputenv("RECOMP_BUNDLES", bundles.toUtf8());
-    qputenv("RECOMP_ROOT", (scratch.path() + "/root").toUtf8());
-    const QString program = bundles + "/set/set.so";
-    write(program, "synthetic");
     assert(store.staleBundle().isEmpty());
-    write(program + ".build.json", R"({"abi_version": 99999})");
-    assert(store.staleBundle().contains("set.so was built for ABI 99999"));
+    host.outdated = [](void *) { return "/bundles/set/set.so was built for ABI 1"; };
+    assert(store.staleBundle() == "/bundles/set/set.so was built for ABI 1");
     assert(NandStore::location() == nand && store.exists() && !store.hasDump());
     assert(store.backupsPath() == scratch.path() + "/backups");
     assert(store.hasSaves("0005000010101d00") && !store.hasSaves("0005000010101e00") && !store.hasSaves("10101d00"));
@@ -135,7 +130,7 @@ int main(int argc, char **argv) {
     assert(logged.open(QIODevice::ReadOnly));
     const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
     assert(lines.size() == 3 && lines[0] == "nand install " + dump + " " + nand);
-    assert(lines[1] == nand + "/mlc/usr/title/00050000/12345600 -o " + output + "/bundles/0005000012345600 --nand --coreinit all --gx2 real --clean");
+    assert(lines[1] == nand + "/mlc/usr/title/00050000/12345600 -o " + output + "/bundles/0005000012345600 --nand --coreinit all --gx2 real");
     assert(lines[2] == "HOST=" + QCoreApplication::applicationDirPath());
 
     importer.importTitle(scratch.path() + "/missing");

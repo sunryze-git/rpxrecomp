@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -1040,6 +1041,8 @@ std::vector<const RecompBundle *> g_standalone;
 // the titles' lock is held only to add one.
 std::mutex g_scan_mutex;
 std::set<std::string> g_loaded_bundles;
+// Why the last scan skipped a bundle, by path.
+std::map<std::string, std::string> g_skipped_bundles;
 
 // Root, the bundles and IOSU beside the host program (build/recomp/{host,root,bundles,iosu}), or
 // RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
@@ -1051,31 +1054,40 @@ std::string system_directory(const char *variable, const char *name) {
     return path.substr(0, path.find_last_of('/') + 1) + name;
 }
 
-// A broken or unfinished bundle must not prevent other titles from loading.
-size_t scan_titles() {
-    namespace fs = std::filesystem;
+// Loads the bundles that are not loaded yet, from the host's bundles directory and the cache that
+// rpxrecomp builds into without -o (src/cache.rs), or only from RECOMP_BUNDLES. A title in both runs
+// the newer build. A broken or unfinished bundle must not prevent other titles from loading.
+void scan_titles() {
     std::lock_guard scan(g_scan_mutex);
-    std::error_code error;
-    size_t skipped_stale = 0;
-    for (const fs::directory_entry &entry : fs::directory_iterator(system_directory("RECOMP_BUNDLES", "bundles"), error)) {
-        if (!entry.is_directory()) continue;
-        for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error)) {
-            const std::string path = file.path().string();
-            if (file.path().extension() != platform::kLibrarySuffix || g_loaded_bundles.contains(path)) continue;
-            std::string reason;
-            const RecompBundle *bundle = open_program(path, reason);
-            if (!bundle) {
-                ++skipped_stale;
-                log_line("skipping %s: %s", path.c_str(), reason.c_str());
-                continue;
-            }
-            g_loaded_bundles.insert(path);
-            std::lock_guard guard(g_titles_mutex);
-            if (bundle->title_id) g_titles[bundle->title_id] = bundle;
-            else g_standalone.push_back(bundle);
+    std::vector<std::string> directories{system_directory("RECOMP_BUNDLES", "bundles")};
+    if (const std::string cache = platform::user_directory(platform::UserDirectory::Cache);
+        !getenv("RECOMP_BUNDLES") && !cache.empty())
+        directories.push_back(cache + "/rpxrecomp/programs");
+    g_skipped_bundles.clear();
+    for (const std::string &path : bundle_files(directories, platform::kLibrarySuffix)) {
+        if (g_loaded_bundles.contains(path)) continue;
+        std::string reason;
+        const RecompBundle *bundle = open_program(path, reason);
+        if (!bundle) {
+            log_line("skipping %s", reason.c_str());
+            g_skipped_bundles.emplace(path, reason);
+            continue;
         }
+        g_loaded_bundles.insert(path);
+        std::lock_guard guard(g_titles_mutex);
+        if (bundle->title_id) g_titles[bundle->title_id] = bundle;
+        else g_standalone.push_back(bundle);
     }
-    return skipped_stale;
+}
+
+// Why one of the bundles cannot be used, or empty. Root is not in the library but starts every title.
+std::string outdated_bundle() {
+    std::lock_guard scan(g_scan_mutex);
+    const std::string root = system_directory("RECOMP_ROOT", "root") + "/app" + platform::kLibrarySuffix;
+    std::error_code missing;
+    std::string reason;
+    if (std::filesystem::exists(root, missing) && !open_program(root, reason)) return reason;
+    return g_skipped_bundles.empty() ? "" : g_skipped_bundles.begin()->second;
 }
 
 void find_titles(bool required) {
@@ -1083,13 +1095,12 @@ void find_titles(bool required) {
         std::lock_guard guard(g_titles_mutex);
         if (!g_titles.empty()) return;
     }
-    const size_t skipped_stale = scan_titles();
+    scan_titles();
     std::lock_guard guard(g_titles_mutex);
     if (required && g_titles.empty()) {
         const std::string dir = system_directory("RECOMP_BUNDLES", "bundles");
-        if (skipped_stale)
-            fatal("no compatible recompiled titles in %s (%zu skipped; rebuild bundles)",
-                  dir.c_str(), skipped_stale);
+        if (const std::string reason = outdated_bundle(); !reason.empty())
+            fatal("no usable recompiled titles in %s: %s", dir.c_str(), reason.c_str());
         fatal("no recompiled titles in %s", dir.c_str());
     }
 }
@@ -1233,6 +1244,7 @@ display::Library make_library() {
         titles.insert(titles.end(), standalone.begin(), standalone.end());
         return titles;
     };
+    library.outdated = outdated_bundle;
     library.launch = [direct = std::move(direct)](uint64_t title) {
         const auto found = direct.find(title);
         const auto *program = found == direct.end() ? nullptr : found->second;

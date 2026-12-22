@@ -255,8 +255,11 @@ Run it inside `scripts/shell.sh` (or `make shell`).
 # Build one title directory. Title directories default to --gx2 real --coreinit all
 # when the OS title is present.
 target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
-    -o build/recomp/bundles/set --nand --clean
+    -o build/recomp/bundles/set --nand
 build/recomp/bundles/set/set
+
+# Without -o it goes to the cache, and appears in Cafe's library
+target/release/rpxrecomp ~/.local/share/rpxrecomp/nand/mlc/usr/title/00050000/1010ec00
 
 # A bare RPX works too, and builds unless you pass --no-build
 target/release/rpxrecomp path/to/title.rpx -o build/recomp/title
@@ -274,10 +277,27 @@ target/release/rpxrecomp checksum path/to/title.rpx
 | `set.sources` | The SHA-256 and path of each RPX and RPL the bundle was built from |
 | `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
 | `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
-| `build` | Generated C, objects and the Makefile. Removed with `--clean` |
+| `build` | A list of the files the recompiler made, so it never replaces others. With `--keep-build`, also the generated C, objects and Makefile |
 
 The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
 (or `HOST=...`). It takes a bundle directory or a `.so`.
+
+### Where bundles go
+
+Cafe lists the bundles in `bundles` beside its own folder, then the ones in the cache:
+
+- Without `-o`, a build goes to `$XDG_CACHE_HOME/rpxrecomp/programs` (or `~/.cache/rpxrecomp/programs`).
+- Each title has one entry there, which its next build replaces, whatever the options. A bare RPX has one
+  entry per path.
+- Cached titles always run on the virtual NAND, as with `--nand`, so deleting the cache loses no saves.
+- A title in both places runs its newer build.
+- `RECOMP_BUNDLES` replaces both places.
+
+Generated code is compiled in a private directory inside the output and removed when the build ends,
+fails or is interrupted. The bundle there changes only when a build succeeds.
+
+Cafe skips a bundle that was built for another version of the runtime, and one it cannot load. The log
+says why, and the **NAND** tab offers a rebuild.
 
 ### Original files
 
@@ -398,8 +418,9 @@ Cost and gain, for the Wii U Menu:
   from `snd_core.rpl` alongside the host mixer. Rebuild existing bundles to include these libraries.
 - **`vol` without `--nand`.** An existing `vol` is kept, because the program writes its saves there.
   Delete it to copy fresh data. On btrfs and XFS the copies share data with the dump.
-- **Rebuilds.** Generated files are rewritten only when they change, so a build without `--clean`
-  recompiles only the objects that changed. `--no-build` stops before `make`.
+- **Rebuilds.** Every build compiles everything again, unless you pass `--keep-build` with `-o`. It keeps
+  the generated files in the output, and the next build with it recompiles only the objects that changed.
+  `--no-build` stops before `make`.
 
 ### Homebrew
 
@@ -454,8 +475,8 @@ rpxrecomp set.rpx erreula.rpl -o out
 | Option | Effect |
 |---|---|
 | `--nand` | Leave out `vol`. The title runs on the virtual NAND |
-| `--clean` | Remove build intermediates when done |
-| `--no-build` | Generate the sources and stop before `make` |
+| `--keep-build` | Compile in the output and keep the generated C and objects. Needs `-o` |
+| `--no-build` | Generate the sources and stop before `make`. Needs `-o` |
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |
 | `--gx2 real\|hle` | `real` runs GX2 and TCL's AddrLib as recompiled PowerPC and sends the hardware's command packets to the host. It is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. `hle` uses the HLE GX2 layer. See [Graphics](graphics.md) |

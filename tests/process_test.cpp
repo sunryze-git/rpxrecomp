@@ -65,7 +65,47 @@ static void check_mapped_ranges(Process &title) {
     assert(!mapped_memory(UINT32_MAX, 2));
 }
 
+// Bundles that cannot load are skipped with a reason, from both directories unless RECOMP_BUNDLES names one.
+static void check_bundle_scan() {
+    namespace fs = std::filesystem;
+    char pattern[] = "/tmp/recomp-bundles-XXXXXX";
+    assert(mkdtemp(pattern));
+    const fs::path root = pattern, cached = root / "cache/rpxrecomp/programs/old/old.so", listed = root / "bundles/set/set.so";
+    const auto write = [](const fs::path &path, const char *text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream(path) << text;
+    };
+    write(cached, "not a library");
+    write(listed, "not a library");
+    write(listed.string() + ".build.json", "{ \"abi_version\": 1}");
+    write(root / "bundles/set/.rpxrecomp-build-1-0/set.so", "unfinished");
+    fs::last_write_time(cached, fs::last_write_time(listed) + std::chrono::seconds(1));
+    const std::vector<std::string> both{(root / "cache/rpxrecomp/programs").string(), (root / "bundles").string()};
+    assert((bundle_files(both, ".so") == std::vector<std::string>{listed.string(), cached.string()}));
+    fs::last_write_time(listed, fs::last_write_time(cached) + std::chrono::seconds(1));
+    assert((bundle_files(both, ".so") == std::vector<std::string>{cached.string(), listed.string()}));
+
+    setenv("XDG_CACHE_HOME", (root / "cache").c_str(), 1);
+    setenv("RECOMP_ROOT", (root / "root").c_str(), 1);
+    unsetenv("RECOMP_BUNDLES");
+    scan_titles();
+    assert(g_skipped_bundles.contains(cached.string()) && !g_skipped_bundles.contains(listed.string()));
+    setenv("RECOMP_BUNDLES", (root / "bundles").c_str(), 1);
+    scan_titles();
+    assert(g_skipped_bundles.size() == 1 && g_titles.empty() && g_standalone.empty());
+    const std::string reason = outdated_bundle();
+    assert(reason.starts_with(listed.string()) && reason.find("Rebuild this bundle") != std::string::npos);
+    fs::remove_all(root / "bundles");
+    scan_titles();
+    assert(outdated_bundle().empty());
+    write(root / "root/app.so", "not a library");
+    assert(outdated_bundle().starts_with((root / "root/app.so").string()));
+    for (const char *name : {"XDG_CACHE_HOME", "RECOMP_ROOT", "RECOMP_BUNDLES"}) unsetenv(name);
+    fs::remove_all(root);
+}
+
 int main() {
+    check_bundle_scan();
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
     const RecompExport flip{1, "OSScreenFlipBuffersEx", 0x02000004, 1};

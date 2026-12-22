@@ -253,6 +253,16 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         *list = loop.rescanned_ui.data();
         *count = uint32_t(loop.rescanned_ui.size());
     };
+    if (library.outdated) host.outdated = [](void *) {
+        static std::string reason;
+        std::function<std::string()> outdated;
+        {
+            std::lock_guard guard(loop.mutex);
+            outdated = loop.library.outdated;
+        }
+        reason = outdated();
+        return reason.c_str();
+    };
     if (library.launch) host.launch = [](void *, uint64_t id) {
         std::lock_guard guard(loop.mutex);
         if (loop.library.launch) loop.library.launch(id);

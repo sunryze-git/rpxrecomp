@@ -1,6 +1,5 @@
 #include "nandstore.h"
 #include "../runtime/mods.h"
-#include "../runtime/bundle_status.h"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -155,17 +154,7 @@ QString NandStore::progressEta() const {
 }
 
 QString NandStore::staleBundle() const {
-    const QDir bundles(qEnvironmentVariable("RECOMP_BUNDLES", output_directory() + "/bundles"));
-    QStringList dirs{qEnvironmentVariable("RECOMP_ROOT", output_directory() + "/root")};
-    for (const auto &name : bundles.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-        dirs << bundles.filePath(name);
-    for (const auto &dir : dirs) {
-        for (const auto &file : QDir(dir).entryInfoList({"*.so"}, QDir::Files)) {
-            auto reason = bundle_status(file.absoluteFilePath().toStdString());
-            if (!reason.empty()) return QString::fromStdString(reason);
-        }
-    }
-    return {};
+    return host && host->outdated ? QString::fromUtf8(host->outdated(host->user)) : QString();
 }
 
 int NandStore::built() const { return int(host->title_count); }
@@ -495,7 +484,7 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     const QString bundle = output_directory() + "/bundles/" + id;
     // A bundle Cafe has loaded keeps running its old build.
     const bool loaded = isListed && isListed(id);
-    QStringList arguments{directory, "-o", bundle, "--nand", "--coreinit", "all", "--gx2", "real", "--clean"};
+    QStringList arguments{directory, "-o", bundle, "--nand", "--coreinit", "all", "--gx2", "real"};
     const QString modsDir = QString::fromStdString(mods::default_mods_dir(root.toStdString()));
     if (QFileInfo(modsDir).isDir()) arguments << "--mods-dir" << modsDir;
     // The generated build needs the compiler of the dev shell.
