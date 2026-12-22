@@ -9,15 +9,6 @@ Item {
     width: 1280
     height: 720
 
-    // The host connects to the session's launch request after this scene loads.
-    Component.onCompleted: Qt.callLater(launchRestored)
-    function launchRestored() {
-        const id = Preferences.restored.launch ?? ""
-        if (!session.hasLibrary || id.length === 0) return
-        launchedId = id
-        session.launch(id, Preferences.restored.launchName || id)
-    }
-
     Session {
         id: session
         onReturnedToLibrary: error => {

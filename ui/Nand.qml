@@ -111,19 +111,11 @@ ScrollPage {
 
     SettingGroup { text: "Games" }
     SettingRow {
-        id: importRow
-        readonly property bool restart: NandStore.lastJob === "import" && NandStore.succeeded && NandStore.staleBuild && !NandStore.busy
         title: "Add a game"
         detail: page.detail("import", NandStore.importBlocked
                 || "Choose a decrypted game, update or DLC dump (code, content and meta), or drop its folder on the window")
         Row {
             spacing: Theme.s2
-            CafeButton {
-                visible: importRow.restart
-                text: "Restart"
-                primary: true
-                onClicked: Preferences.restart()
-            }
             CafeButton {
                 visible: NandStore.job === "import" && NandStore.progressHidden
                 text: "Show progress"
@@ -225,8 +217,6 @@ ScrollPage {
         }
     }
     SettingRow {
-        id: buildRow
-        readonly property bool restart: NandStore.restartNeeded && !NandStore.busy
         title: "Build titles"
         detail: page.detail("build", NandStore.buildBlocked || "Recompile the system titles from the dump. This takes a while.")
         Row {
@@ -237,14 +227,9 @@ ScrollPage {
                 onClicked: NandStore.showProgress()
             }
             CafeButton {
-                text: NandStore.job === "build" ? "Cancel" : buildRow.restart ? "Restart" : "Build"
-                primary: buildRow.restart
-                enabled: NandStore.job === "build" || (!page.locked && (buildRow.restart || NandStore.buildBlocked.length === 0))
-                onClicked: {
-                    if (NandStore.job === "build") NandStore.cancel()
-                    else if (buildRow.restart) Preferences.restart()
-                    else NandStore.build()
-                }
+                text: NandStore.job === "build" ? "Cancel" : "Build"
+                enabled: NandStore.job === "build" || (!page.locked && NandStore.buildBlocked.length === 0)
+                onClicked: NandStore.job === "build" ? NandStore.cancel() : NandStore.build()
             }
         }
     }

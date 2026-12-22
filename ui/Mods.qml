@@ -150,7 +150,7 @@ ScrollPage {
         onAccepted: ModStore.importMod(selectedFolder.toString(), page.filterTitleId)
     }
 
-    property bool rebuildDoneSeen: NandStore.lastJob === "rebuild" && NandStore.succeeded && !NandStore.staleBuild && !NandStore.busy
+    property bool rebuildDoneSeen: NandStore.lastJob === "rebuild" && NandStore.succeeded && !NandStore.busy
     Connections {
         target: NandStore
         function onFinished() {
@@ -158,16 +158,15 @@ ScrollPage {
         }
     }
 
-    // Contextual rebuild banner: appears only while recompiling, waiting to rebuild, or needing restart.
+    // Contextual rebuild banner: appears only while recompiling or waiting to rebuild.
     Item {
         id: rebuildWrap
         readonly property bool active: NandStore.job === "rebuild"
         readonly property bool finished: NandStore.lastJob === "rebuild"
         readonly property bool failed: finished && !NandStore.succeeded && !active
-        readonly property bool restart: finished && NandStore.succeeded && NandStore.staleBuild && !NandStore.busy
-        readonly property bool completed: finished && NandStore.succeeded && !restart && !active && page.targetId.length === 0 && !page.rebuildDoneSeen
+        readonly property bool completed: finished && NandStore.succeeded && !active && page.targetId.length === 0 && !page.rebuildDoneSeen
         readonly property string targetName: page.titleName(page.targetId)
-        visible: active || failed || restart || completed || page.targetId.length > 0
+        visible: active || failed || completed || page.targetId.length > 0
         width: parent.width
         implicitHeight: visible ? rebuildCard.implicitHeight + Theme.s4 : 0
 
@@ -193,7 +192,6 @@ ScrollPage {
                 Text {
                     width: parent.width
                     text: rebuildWrap.active ? "Recompiling " + page.titleName(NandStore.rebuildingId) + "…"
-                        : rebuildWrap.restart ? "Restart to load rebuilt title"
                         : rebuildWrap.failed ? "Rebuild failed"
                         : page.targetId ? "Rebuild needed for " + rebuildWrap.targetName
                         : "Rebuild complete"
@@ -206,7 +204,7 @@ ScrollPage {
                     width: parent.width
                     text: {
                         if (rebuildWrap.active) return "Applying code hooks and patches"
-                        if (rebuildWrap.restart || !page.targetId) return NandStore.result
+                        if (!page.targetId) return NandStore.result
                         const action = "Rebuild " + rebuildWrap.targetName + " to apply changes to hooks and patches"
                         if (NandStore.importBlocked) return action + ". " + NandStore.importBlocked
                         return rebuildWrap.failed ? action + ". " + NandStore.result : action
@@ -233,14 +231,13 @@ ScrollPage {
                 anchors.right: parent.right
                 anchors.rightMargin: Theme.s4
                 anchors.verticalCenter: parent.verticalCenter
-                visible: rebuildWrap.active || rebuildWrap.restart || rebuildWrap.completed || page.targetId.length > 0
-                text: rebuildWrap.active ? "Cancel" : rebuildWrap.restart ? "Restart" : rebuildWrap.completed ? "Dismiss" : "Rebuild"
+                visible: rebuildWrap.active || rebuildWrap.completed || page.targetId.length > 0
+                text: rebuildWrap.active ? "Cancel" : rebuildWrap.completed ? "Dismiss" : "Rebuild"
                 primary: !rebuildWrap.active && !rebuildWrap.completed
                 quiet: rebuildWrap.completed
-                enabled: rebuildWrap.active || rebuildWrap.completed || (!page.locked && (rebuildWrap.restart || !NandStore.importBlocked))
+                enabled: rebuildWrap.active || rebuildWrap.completed || (!page.locked && !NandStore.importBlocked)
                 onClicked: {
                     if (rebuildWrap.active) NandStore.cancel()
-                    else if (rebuildWrap.restart) Preferences.restart()
                     else if (rebuildWrap.completed) page.rebuildDoneSeen = true
                     else NandStore.rebuildTitle(page.targetId, rebuildWrap.targetName)
                 }

@@ -51,6 +51,12 @@ int main(int argc, char **argv) {
     qputenv("CAFE_DEBUG", (scratch.path() + "/missing").toUtf8());
     CafeUiHost host{};
     NandStore::setHost(&host);
+    NandStore::program = scratch.path() + "/cafe";
+    write(NandStore::program, "old");
+    {
+        QFile old(NandStore::program);
+        assert(old.open(QIODevice::ReadWrite) && old.setFileTime(QDateTime::currentDateTime().addDays(-1), QFileDevice::FileModificationTime));
+    }
     write(nand + "/nand.json", "{}");
     write(nand + "/mlc/usr/save/00050000/10101d00/user/80000001/save.dat", "progress");
     write(nand + "/mlc/usr/save/00050010/1004d100/meta/meta.xml", "<menu/>");
@@ -125,7 +131,7 @@ int main(int argc, char **argv) {
     assert(importer.compiling() && importer.progressTitle() == "Adding to the NAND" && importer.progressIndeterminate());
     waiting.exec();
     assert(progress.contains("Compiling Gambit|Compiling code, 2 of 4") && progress.last() == "Compiling Gambit|Linking" && importer.progressPercent() == 99 && !importer.compiling());
-    assert(importer.succeeded() && message == "Added Gambit to your library." && !importer.staleBuild() && listed == 1);
+    assert(importer.succeeded() && message == "Added Gambit to your library." && listed == 1);
     QFile logged(log);
     assert(logged.open(QIODevice::ReadOnly));
     const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
@@ -146,15 +152,14 @@ int main(int argc, char **argv) {
     const QString build = lines[1] + " --mods-dir " + nand + "/mods";
     assert(QString::fromUtf8(logged.readAll()).split('\n').contains(build));
 
-    // A title that is already installed is built again, which retries a build that failed. One whose
-    // bundle is loaded needs a restart to use the new build.
+    // A title that is already installed is built again, which retries a build that failed. Titles run in
+    // processes of their own, so the next Play uses the new build without a restart.
     qputenv("FAKE_ID", "0005000012345600");
     qputenv("FAKE_WORD", "already installed");
-    NandStore::isListed = [](const QString &id) { return id == "0005000012345600"; };
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.succeeded() && importer.staleBuild() && listed == 3);
-    assert(message == "Rebuilt Gambit. Restart Cafe to use the new build.");
+    assert(importer.succeeded() && !importer.restartNeeded() && listed == 3);
+    assert(message == "Added Gambit to your library.");
 
     logged.readAll();
     importer.rebuildTitle("0005000012345600", "Gambit");
@@ -162,8 +167,8 @@ int main(int argc, char **argv) {
     importer.rebuildTitle("bad");
     assert(importer.busy() && !importer.succeeded() && message.contains("busy"));
     waiting.exec();
-    assert(importer.succeeded() && importer.staleBuild() && listed == 4 && importer.lastJob() == "rebuild");
-    assert(message.contains("Restart Cafe") && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
+    assert(importer.succeeded() && !importer.restartNeeded() && listed == 4 && importer.lastJob() == "rebuild");
+    assert(message == "Rebuilt Gambit." && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
 
     importer.rebuildTitle("00050000../badid");
     assert(!importer.busy() && !importer.succeeded() && message.contains("invalid", Qt::CaseInsensitive));
@@ -173,7 +178,7 @@ int main(int argc, char **argv) {
     importer.rebuildTitle("00050000ABCDEF12");
     assert(importer.rebuildingId() == "00050000abcdef12");
     waiting.exec();
-    assert(importer.succeeded() && !importer.staleBuild() && listed == 5);
+    assert(importer.succeeded() && listed == 5);
 
     // Importing a title with no program clears stale rebuildingId from the prior rebuild.
     qputenv("FAKE_ID", "0005000c12345600");
@@ -181,7 +186,14 @@ int main(int argc, char **argv) {
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && importer.rebuildingId().isEmpty());
-    // restartNeeded remains true after a stale rebuild even when another non-stale job finishes.
+    // Only a new Cafe program needs a restart, and later commands do not clear that.
+    assert(!importer.restartNeeded());
+    QFile::remove(NandStore::program);
+    importer.recheck();
+    assert(!importer.restartNeeded());
+    write(NandStore::program, "newer");
+    importer.importTitle(dump);
+    waiting.exec();
     assert(importer.restartNeeded());
 
     // Custom dump and firmware paths persist, accept file URLs, normalize storage_mlc01, and recheck live.

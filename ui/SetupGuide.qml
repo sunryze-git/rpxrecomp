@@ -11,7 +11,7 @@ Column {
     readonly property bool locked: running || NandStore.busy
     readonly property bool step1Done: NandStore.hasDump && NandStore.hasFirmware
     readonly property bool step2Done: NandStore.exists
-    readonly property bool step3Done: NandStore.built > 0 || NandStore.restartNeeded
+    readonly property bool step3Done: NandStore.built > 0
     readonly property int activeStep: !NandStore.hasDump ? 1
                                     : !step2Done ? 2
                                     : !step1Done ? 1
@@ -217,15 +217,13 @@ Column {
         active: guide.activeStep === 3
         detail: NandStore.built > 0
             ? NandStore.built + (NandStore.built === 1 ? " title built" : " titles built")
-            : NandStore.restartNeeded
-                ? "Restart to load the system titles"
-                : guide.jobDetail("build", !NandStore.hasDump
-                    ? "Needs console dump"
-                    : !NandStore.hasFirmware
-                        ? "Needs fw-body.bin"
-                        : NandStore.buildBlocked.length > 0
-                            ? NandStore.buildBlocked
-                            : "HOME Menu and system applets")
+            : guide.jobDetail("build", !NandStore.hasDump
+                ? "Needs console dump"
+                : !NandStore.hasFirmware
+                    ? "Needs fw-body.bin"
+                    : NandStore.buildBlocked.length > 0
+                        ? NandStore.buildBlocked
+                        : "HOME Menu and system applets")
 
         CafeButton {
             visible: NandStore.job === "build" && NandStore.progressHidden
@@ -233,13 +231,6 @@ Column {
             onClicked: NandStore.showProgress()
         }
         CafeButton {
-            visible: NandStore.restartNeeded && !NandStore.busy
-            text: "Restart Cafe"
-            primary: true
-            onClicked: Preferences.restart()
-        }
-        CafeButton {
-            visible: !NandStore.restartNeeded
             text: NandStore.job === "build" ? "Cancel" : NandStore.built > 0 ? "Rebuild system" : "Build system"
             primary: guide.activeStep === 3 && NandStore.job !== "build"
             danger: NandStore.job === "build"

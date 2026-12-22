@@ -202,7 +202,7 @@ Item {
                 width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
                 elide: Text.ElideRight
                 text: shell.running ? shell.runningTitle || "Running"
-                    : shell.restartNeeded ? NandStore.restartNeeded ? "Restart to use the new build" : "Restart to apply settings"
+                    : shell.restartNeeded ? NandStore.restartNeeded ? "Cafe was updated" : "Restart to apply settings"
                     : NandStore.exists ? "NAND ready" : "No NAND"
                 color: Theme.muted
                 font.pixelSize: Theme.tBody

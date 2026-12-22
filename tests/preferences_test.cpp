@@ -25,8 +25,7 @@ int main() {
         auto &s = *static_cast<State *>(user);
         ++s.restarts;
         QSettings saved("cafe", "cafe");
-        s.restoring = saved.value("restore/tab").toString() + "|" + saved.value("restore/title").toString() + "|" +
-                      saved.value("restore/launch").toString() + "|" + saved.value("restore/launchName").toString();
+        s.restoring = saved.value("restore/tab").toString() + "|" + saved.value("restore/title").toString();
     };
     Preferences::setHost(&host);
     {
@@ -101,32 +100,29 @@ int main() {
         assert(!prefs.restartNeeded());
     }
 
-    // A restart keeps the place and the title to launch for the next start only.
+    // A restart keeps the place for the next start only.
     {
         Preferences prefs;
         assert(prefs.restored().isEmpty());
         prefs.setPlace(2, "0005000010101234");
-        prefs.restart("0005000010105678", "Some Game");
-        assert(state.restarts == 1 && state.restoring == "2|0005000010101234|0005000010105678|Some Game");
+        prefs.restart();
+        assert(state.restarts == 1 && state.restoring == "2|0005000010101234");
         // The restart failed, so the request is gone and a later start restores nothing.
         assert(QSettings("cafe", "cafe").childGroups().indexOf("restore") < 0);
         prefs.setPlace(1, "");
         prefs.restart();
-        assert(state.restarts == 2 && state.restoring == "1|||");
+        assert(state.restarts == 2 && state.restoring == "1|");
     }
     {
         QSettings saved("cafe", "cafe");
         saved.setValue("restore/tab", 2);
         saved.setValue("restore/title", "0005000010101234");
-        saved.setValue("restore/launch", "0005000010105678");
-        saved.setValue("restore/launchName", "Some Game");
     }
     {
         Preferences prefs;
         const QVariantMap restored = prefs.restored();
         assert(restored["tab"].typeId() == QMetaType::Int && restored["tab"].toInt() == 2);
         assert(restored["title"].toString() == "0005000010101234");
-        assert(restored["launch"].toString() == "0005000010105678" && restored["launchName"].toString() == "Some Game");
         assert(QSettings("cafe", "cafe").childGroups().indexOf("restore") < 0);
     }
     {

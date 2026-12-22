@@ -3,6 +3,7 @@
 #pragma once
 #include "buildprogress.h"
 #include "cafe_ui.h"
+#include <QDateTime>
 #include <QObject>
 #include <QElapsedTimer>
 #include <QProcess>
@@ -25,6 +26,7 @@ class NandStore : public QObject {
     Q_PROPERTY(int titles READ titles NOTIFY changed)
     Q_PROPERTY(QString staleBundle READ staleBundle NOTIFY changed)
     Q_PROPERTY(int built READ built NOTIFY changed)
+    // A build replaced the Cafe program itself, so its window is older than the titles it starts.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     // The running command (verify, init, reset, backup, pull, build, rebuild or import), or empty.
@@ -44,8 +46,6 @@ class NandStore : public QObject {
     Q_PROPERTY(QString rebuildingId READ rebuildingId NOTIFY changed)
     // The name of that title, kept like its ID after the build ends.
     Q_PROPERTY(QString rebuildingName READ rebuildingName NOTIFY changed)
-    // The last build replaced a title the running Cafe had loaded, so it needs a restart to use the new build.
-    Q_PROPERTY(bool staleBuild READ staleBuild NOTIFY changed)
     // Whether the running command compiles titles (build, rebuild or import), and how far it is.
     Q_PROPERTY(bool compiling READ compiling NOTIFY changed)
     // The progress popup was hidden, so the build runs on in the background, until the command ends.
@@ -94,7 +94,6 @@ public:
     QString importBlocked() const;
     QString rebuildingId() const { return building; }
     QString rebuildingName() const { return building_name; }
-    bool staleBuild() const { return stale; }
     bool compiling() const;
     bool progressHidden() const { return hidden; }
     bool canceling() const { return canceled && process; }
@@ -106,8 +105,8 @@ public:
     QString progressEta() const;
     // Called after Cafe built a title, to list it. Set by the interface.
     static inline std::function<void()> onTitlesBuilt;
-    // Whether the library lists a title (id in hex), so that a build of it replaces one in use.
-    static inline std::function<bool(const QString &)> isListed;
+    // The running Cafe program. Tests replace it.
+    static inline QString program;
 
     Q_INVOKABLE void showInFiles();
     Q_INVOKABLE void showBackups();
@@ -157,7 +156,8 @@ private:
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;
-    bool initialized = false, dumped = false, firmware_ready = false, needs_restart = false, success = false, canceled = false, stale = false, hidden = false;
+    bool initialized = false, dumped = false, firmware_ready = false, needs_restart = false, success = false, canceled = false, hidden = false;
+    QDateTime program_time;
     int installed = 0;
     QProcess *process = nullptr;
     BuildProgress progress;

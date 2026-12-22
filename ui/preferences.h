@@ -26,8 +26,7 @@ class Preferences : public QObject {
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     // The last key or click in the main window came from a controller, so hints name its buttons.
     Q_PROPERTY(bool controllerInput READ controllerInput NOTIFY changed)
-    // Where the last run was restarted from: tab, title (the selected title ID), and launch and launchName
-    // (a title to start).
+    // Where the last run was restarted from: tab and title (the selected title ID).
     // Read once at start, so a normal start restores nothing.
     Q_PROPERTY(QVariantMap restored READ restored CONSTANT)
 
@@ -65,8 +64,7 @@ public:
     void resend();
     // Remembers the tab and selected title that a restart returns to.
     Q_INVOKABLE void setPlace(int tab, const QString &title);
-    // Restarts Cafe. A title ID in launch starts that title, shown as launchName, once Cafe is back.
-    Q_INVOKABLE void restart(const QString &launch = {}, const QString &launchName = {});
+    Q_INVOKABLE void restart();
 
 signals:
     void changed();

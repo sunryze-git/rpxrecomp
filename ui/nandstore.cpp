@@ -108,6 +108,8 @@ NandStore::NandStore(QObject *parent)
     firmware = !envFw.isEmpty()   ? QDir::cleanPath(envFw)
              : !savedFw.isEmpty() ? QDir::cleanPath(savedFw)
                                   : default_firmware;
+    if (program.isEmpty()) program = QCoreApplication::applicationFilePath();
+    program_time = QFileInfo(program).lastModified();
     clock.start();
     ticker.setInterval(1000);
     connect(&ticker, &QTimer::timeout, this, &NandStore::progressChanged);
@@ -187,6 +189,9 @@ QString NandStore::importBlocked() const {
 }
 
 void NandStore::refresh() {
+    // A build in progress can have removed the file.
+    const QDateTime now = QFileInfo(program).lastModified();
+    needs_restart = now.isValid() && now != program_time;
     initialized = QFileInfo::exists(root + "/nand.json");
     dumped = QFileInfo(dumps + "/storage_mlc01/sys/title").isDir();
     firmware_ready = QFileInfo(firmware).isFile();
@@ -249,8 +254,8 @@ void NandStore::finish(const QString &message, bool ok) {
     ticker.stop();
     outcome = message;
     success = ok;
-    if (ok && (ended == "build" || ((ended == "import" || ended == "rebuild") && stale)))
-        needs_restart = true;
+    // Also after a failed or canceled build, which keeps the titles it finished.
+    if (ended == "build" && onTitlesBuilt) onTitlesBuilt();
     if (process) {
         process->deleteLater();
         process = nullptr;
@@ -421,7 +426,7 @@ void NandStore::pull(const QString &console) {
 void NandStore::build() {
     if (process || !buildBlocked().isEmpty()) return;
     run("build", setup, {"--dumps", dumps, "--fw", firmware, "--nand", root, "--out", output_directory()},
-        "Titles built. Restart Cafe to see them.", "Could not build the titles, see Logs");
+        "System apps are ready.", "Could not build the titles, see Logs");
 }
 
 void NandStore::importTitle(const QString &location) {
@@ -429,7 +434,6 @@ void NandStore::importTitle(const QString &location) {
     const QUrl url(location);
     const QString source = url.isLocalFile() ? url.toLocalFile() : location;
     reasonPrefix = "Could not add the title";
-    stale = false;
     building.clear();
     building_name.clear();
     run("import", tool, {"nand", "install", source, root}, {}, "Could not add the title, see Logs",
@@ -467,7 +471,6 @@ void NandStore::rebuildTitle(const QString &id, const QString &name) {
         return;
     }
     running = "rebuild";
-    stale = false;
     building.clear();
     building_name.clear();
     if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked, false);
@@ -485,8 +488,6 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     subject = name;
     reasonPrefix.clear();
     const QString bundle = output_directory() + "/bundles/" + id;
-    // A bundle Cafe has loaded keeps running its old build.
-    const bool loaded = isListed && isListed(id);
     QStringList arguments{directory, "-o", bundle, "--nand", "--coreinit", "all", "--gx2", "real"};
     const QString modsDir = QString::fromStdString(mods::default_mods_dir(root.toStdString()));
     if (QFileInfo(modsDir).isDir()) arguments << "--mods-dir" << modsDir;
@@ -495,11 +496,9 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     const bool rebuild = job == "rebuild";
     run(job, shell.isEmpty() ? tool : shell, arguments, {},
         rebuild ? "Could not rebuild " + name + ". See Logs" : "Added " + name + " to the NAND, but building it failed. See Logs",
-        [this, name, loaded, rebuild] {
-            stale = loaded;
+        [this, name, rebuild] {
             if (onTitlesBuilt) onTitlesBuilt();
-            finish(loaded ? "Rebuilt " + name + ". Restart Cafe to use the new build."
-                          : rebuild ? "Built " + name + "." : "Added " + name + " to your library.", true);
+            finish(rebuild ? "Rebuilt " + name + "." : "Added " + name + " to your library.", true);
         },
         {"HOST=" + QCoreApplication::applicationDirPath()}, "Recompiling " + name);
 }

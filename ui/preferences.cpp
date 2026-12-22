@@ -144,8 +144,7 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
     if (settings.childGroups().contains("restore")) {
         // QSettings reads every value back as text.
         restored_place["tab"] = settings.value("restore/tab").toInt();
-        for (const char *key : {"title", "launch", "launchName"})
-            restored_place[key] = settings.value(QString("restore/") + key).toString();
+        restored_place["title"] = settings.value("restore/title").toString();
         settings.remove("restore");
         settings.sync();
     }
@@ -251,11 +250,9 @@ void Preferences::setPlace(int tab, const QString &title) {
     place_title = title;
 }
 
-void Preferences::restart(const QString &launch, const QString &launchName) {
+void Preferences::restart() {
     settings.setValue("restore/tab", place_tab);
     settings.setValue("restore/title", place_title);
-    settings.setValue("restore/launch", launch);
-    settings.setValue("restore/launchName", launchName);
     settings.sync();
     host->restart(host->user);
     // restart returned, so it failed. Remove the request so that a later start doesn't act on it.

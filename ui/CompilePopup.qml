@@ -21,9 +21,9 @@ Popup {
     // The game the command added or rebuilt, which can start from here.
     property string builtId
     property string builtName
-    // This command replaced a build Cafe had loaded, so the game starts only after a restart.
-    property bool builtStale: false
-    readonly property bool playable: done && outcomeOk && canPlay && builtId.length > 0
+    // A build that replaced Cafe itself waits for a restart.
+    readonly property bool needsRestart: done && NandStore.restartNeeded
+    readonly property bool playable: done && outcomeOk && canPlay && builtId.length > 0 && !needsRestart
     readonly property real fraction: NandStore.progressPercent / 100
 
     anchors.centerIn: parent
@@ -39,7 +39,6 @@ Popup {
         outcome = ""
         builtId = ""
         builtName = ""
-        builtStale = false
         if (returnFocus) returnFocus.forceActiveFocus()
     }
 
@@ -62,8 +61,7 @@ Popup {
             const game = NandStore.lastJob === "import" || NandStore.lastJob === "rebuild"
             popup.builtId = game ? NandStore.rebuildingId : ""
             popup.builtName = game ? NandStore.rebuildingName : ""
-            popup.builtStale = game && NandStore.staleBuild
-            const target = popup.playable ? playButton : closeButton
+            const target = popup.playable ? playButton : popup.needsRestart ? restartButton : closeButton
             target.forceActiveFocus()
         }
     }
@@ -167,7 +165,7 @@ Popup {
             Text {
                 id: outcomeText
                 width: parent.width - Theme.s3
-                text: popup.outcome
+                text: popup.outcome + (popup.needsRestart ? "\nCafe was updated. Restart to use the new version." : "")
                 color: popup.outcomeOk ? Theme.ink : Theme.danger
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
@@ -183,28 +181,31 @@ Popup {
             CafeButton {
                 id: playButton
                 visible: popup.playable
-                text: popup.builtStale ? "Restart and play" : "Play"
+                text: "Play"
                 primary: true
                 KeyNavigation.left: closeButton
                 onClicked: {
                     const id = popup.builtId
                     const name = popup.builtName || id
-                    if (popup.builtStale) {
-                        Preferences.setPlace(0, id)
-                        Preferences.restart(id, name)
-                        return
-                    }
                     popup.close()
                     popup.play(id, name)
                 }
             }
             CafeButton {
+                id: restartButton
+                visible: popup.needsRestart
+                text: "Restart"
+                primary: true
+                KeyNavigation.left: closeButton
+                onClicked: Preferences.restart()
+            }
+            CafeButton {
                 id: closeButton
                 visible: popup.done
                 text: "Close"
-                primary: !popup.playable
+                primary: !popup.playable && !popup.needsRestart
                 KeyNavigation.left: failedLogsButton.visible ? failedLogsButton : null
-                KeyNavigation.right: playButton.visible ? playButton : null
+                KeyNavigation.right: playButton.visible ? playButton : restartButton.visible ? restartButton : null
                 onClicked: popup.close()
             }
             CafeButton {
