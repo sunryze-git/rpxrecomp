@@ -10,6 +10,7 @@
 #include "ios.h"
 #include "iosu.h"
 #include "kernel.h"
+#include "latte_replay.h"
 #include "package.h"
 #include "platform.h"
 #include "runtime.h"
@@ -1505,6 +1506,60 @@ void isolate_title(const std::string &program, bool opens_window) {
               "RECOMP_ISOLATION=0, to run them anyway, without the network.", error.c_str());
 }
 
+// Replays a capture in a process that has the title's memory and ID, but none of its code.
+int replay_capture(const char *path, const latte::ReplayOptions &options) {
+    setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
+    // Creates the device with GPU timing. The per-frame log line reads the variable before main.
+    setenv("RECOMP_LATTE_FRAME_STATS", "1", 0);
+    // Skipped draws would make a pass depend on how fast shaders compile.
+    setenv("RECOMP_LATTE_SYNC_SHADERS", "1", 0);
+    latte::CaptureFile file;
+    try {
+        file = latte::read_capture(path);
+    } catch (const std::exception &error) {
+        fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+    static RecompBundle bundle{};
+    bundle.title_id = file.title_id;
+    bundle.mem_base = PPC_DEFAULT_MEM_BASE;
+    Process *process = new Process;
+    process->bundle = &bundle;
+    process->mem = reserve_guest_memory(bundle.mem_base);
+    display::set_owner(process, bundle.title_id);
+    std::atomic<bool> stop{false};
+    std::thread player([&] {
+        ProcessScope scope(process);
+        int status = 0;
+        try {
+            latte::replay_and_print(file, options, stop);
+        } catch (const std::exception &error) {
+            log_line("%s", error.what());
+            status = 1;
+        }
+        display::quit(status);
+    });
+    const int status = display::run();
+    stop = true;
+    player.join();
+    return !gx2::finish_renderer() && !status ? 1 : status;
+}
+
+// --latte-replay <capture> [--passes <count>] [--hash]
+bool parse_replay(int argc, char **argv, latte::ReplayOptions &options) {
+    if (argc < 3) return false;
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--hash")) options.hash = true;
+        else if (!strcmp(argv[i], "--passes") && i + 1 < argc) {
+            char *end;
+            const unsigned long passes = strtoul(argv[++i], &end, 10);
+            if (*end || !passes || passes > 1000000) return false;
+            options.passes = uint32_t(passes);
+        } else return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
@@ -1513,12 +1568,15 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
         return 0;
     }
     bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
+    const bool replay = argc > 1 && !strcmp(argv[1], "--latte-replay");
+    latte::ReplayOptions replay_options;
     const bool prepare = (argc == 3 || argc == 4) && !strcmp(argv[1], "--prepare-shaders");
     const unsigned long workers = argc == 4 ? strtoul(argv[3], nullptr, 10) : std::max(1u, std::thread::hardware_concurrency() / 2);
-    if (help || (argc > 2 && !prepare) || (prepare && (workers < 1 || workers > 64))) {
+    if (help || (replay ? !parse_replay(argc, argv, replay_options) : argc > 2 && !prepare) || (prepare && (workers < 1 || workers > 64))) {
         fprintf(help ? stdout : stderr, "usage: %s [--version | bundle directory or program .so]\n"
                 "       %s --prepare-shaders <bundle directory or program .so> [workers]\n"
-                "%s", argv[0], argv[0],
+                "       %s --latte-replay <capture> [--passes <count>] [--hash]\n"
+                "%s", argv[0], argv[0], argv[0],
                 frontend ? "Open the title library or run the specified bundle directly.\n"
                            "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n"
                          : "Boot the system or run a bundle with SDL. Set SDL_VIDEO_DRIVER=offscreen for headless use.\n");
@@ -1534,6 +1592,7 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
         return gx2::prepare_shaders(title, title_directories(title), unsigned(workers));
     }
     crash_init();
+    if (replay) return replay_capture(argv[2], replay_options);
     title_link::attach();
     // Apply saved engine settings before starting the guest.
     const bool window = display::set_frontend(frontend, cafe_version);

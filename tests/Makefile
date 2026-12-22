@@ -20,7 +20,7 @@ endif
 # draws: format reinterpretation in sample_fast, and coverage reconciliation or target replacement in
 # color_fast.
 CHECK_VULKAN_TARGETS := check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-upload check-vulkan-hle \
-    check-draw-lookups check-vulkan-resources
+    check-draw-lookups check-vulkan-resources check-vulkan-replay
 $(CHECK_VULKAN_TARGETS): export RECOMP_VK_READBACK_STRICT := 1
 .PHONY: check-vulkan-wsi
 check-vulkan-wsi: $(BUILD)/gx2_vk_display_test
@@ -295,6 +295,13 @@ $(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+check-vulkan: check-vulkan-replay
+.PHONY: check-vulkan-replay
+check-vulkan-replay: $(BUILD)/latte_replay_test
+	RECOMP_VK_VALIDATION=1 $<
+$(BUILD)/latte_replay_test: latte_replay_test.cpp process_stubs.h ../runtime/latte_tcl.cpp $(BUILD)/vk-objects/latte_capture.o $(BUILD)/vk-objects/latte_replay.o $(VK_RASTER_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $< $(filter %.o,$^) $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+-include $(BUILD)/vk-objects/latte_capture.d $(BUILD)/vk-objects/latte_replay.d
 check-vulkan: check-vulkan-zero-alloc
 .PHONY: check-vulkan-zero-alloc
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
