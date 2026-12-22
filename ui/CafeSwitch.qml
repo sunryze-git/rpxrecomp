@@ -31,7 +31,7 @@ Switch {
             width: 14
             height: 14
             radius: 7
-            color: control.checked ? Theme.accentInk : Theme.inkOn(Theme.controlEdge)
+            color: control.checked ? Theme.accentInk : Theme.bg
             Behavior on x { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         }
         FocusRing { visible: control.activeFocus }

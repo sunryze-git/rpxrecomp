@@ -89,6 +89,7 @@ CafeDialog {
                 : NandStore.lastJob === "import" ? "Could not add the game" : "Build failed"
             color: Theme.ink
             font.pixelSize: Theme.tTitle
+            font.weight: Font.DemiBold
             wrapMode: Text.Wrap
             maximumLineCount: 3
             elide: Text.ElideRight

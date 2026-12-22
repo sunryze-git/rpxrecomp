@@ -347,6 +347,7 @@ Item {
             }
             CafeButton {
                 id: detailsButton
+                x: -leftPadding
                 text: runtimeError.details ? "Hide details" : "Show details"
                 quiet: true
                 KeyNavigation.down: retry.visible ? retry : dismiss

@@ -129,7 +129,7 @@ Column {
         default property alias content: body.data
 
         width: parent.width
-        implicitHeight: open ? Math.max(48, copy.implicitHeight + 2 * Theme.s3) : 48
+        implicitHeight: open ? Math.max(48, copy.y + copy.implicitHeight + Theme.s3) : 48
         radius: Theme.rTile
         color: open ? Theme.raised : "transparent"
         border.color: open ? Theme.accentBorder : Theme.hairline
