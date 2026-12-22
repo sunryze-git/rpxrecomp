@@ -13,6 +13,12 @@ Ship one launchable Linux x86_64 AppImage. A user opens Cafe, supplies their own
 5. Verify real gameplay using isolated copies of locally provided data when available. Keep that evidence private. Physical controller and another Linux PC are manual (user).
 6. Run JOBS=4 make -j4 test and package acceptance checks after integration. Resolve blockers then one independent review of the complete scope.
 
+7. Developers can run `make test-ui` on its own. Confirm a clean run and an incremental run. Keep the same coverage in the full suite. Give the built artifact one repeatable acceptance command that fails if it needs the developer environment.
+
+## Development workflow
+
+Run independent work in parallel against the same base and explicit package layout. Each author tests the behavior they change. Integrate finished commits as they arrive. Run the packaged acceptance checks against the same file whose checksum is recorded for delivery. Save commands, timings, logs and failures by commit. Run the combined suite before the single independent review. Fix blockers, defer minor findings, and repeat review only for material implementation changes.
+
 ## Contract
 
 The AppDir contains usr/lib/cafe with bin/cafe, bin/rpxrecomp, runtime/, scripts/setup.sh, scripts/system-titles.txt and toolchain/bin/. AppRun exports CAFE_PACKAGE_ROOT pointing at this absolute read-only root and CAFE_BUILD_ROOT pointing at the absolute XDG cache directory rpxrecomp/recomp. Export RECOMP_ROOT, RECOMP_IOSU and RECOMP_BUNDLES as its root, iosu and bundles children. Preserve existing XDG data, settings and saves. Prepend toolchain/bin to PATH and use its cc, c++, make, python3 and bash. Packaged builds skip host and Cargo. Developer builds retain existing behavior.
@@ -23,6 +29,7 @@ The AppDir contains usr/lib/cafe with bin/cafe, bin/rpxrecomp, runtime/, scripts
 - [ ] Relocatable offline compiler payload. packaging/linux/toolchain.sh ROOT and supporting files. Compile and link without developer tools.
 - [ ] AppImage assembly and desktop integration. packaging/linux/build.sh and AppRun. Exercise the artifact and desktop metadata.
 - [ ] Clean environment acceptance. packaging/linux/tests/ and isolated fixtures. Run packaged checks against final image.
+- [ ] Extract reusable headless UI tests into make test-ui and document when to run them.
 - [ ] Integrate, validate real launches, document use and limitations, then independent review.
 
 ## Progress
@@ -31,7 +38,7 @@ Based on d94746b5. User approved packaging and parallel implementation.
 
 ## Friction
 
-None yet.
+The machine has no appimagetool or mksquashfs on PATH. Package creation must account for these build dependencies.
 
 ## Later
 
