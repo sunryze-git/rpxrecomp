@@ -142,7 +142,7 @@ impl<'a> Output<'a> {
     /// How the Makefile names the runtime's directory: by a link beside it when make cannot take the path,
     /// or when a package is mounted elsewhere each time, which must not change the Makefile of a kept build.
     /// A package's launcher can name it by a link, which stays as it is.
-    pub fn runtime(&self, runtime: &Path) -> io::Result<String> {
+    pub fn runtime(&mut self, runtime: &Path) -> io::Result<String> {
         let packaged = crate::package::root().is_some();
         let runtime = if packaged {
             std::path::absolute(runtime)?
@@ -158,12 +158,18 @@ impl<'a> Output<'a> {
         }
         let link = self.dir.join(RUNTIME_LINK);
         match link.symlink_metadata() {
-            Ok(meta) if meta.is_symlink() => fs::remove_file(&link)?,
+            Ok(meta)
+                if meta.is_symlink()
+                    && meta.nlink() == 1
+                    && self.owned.get(RUNTIME_LINK) == Some(&identity(&meta)) => {}
             Ok(_) => return Err(conflict(&link)),
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             Err(_) => {}
         }
-        std::os::unix::fs::symlink(&runtime, &link)?;
+        let staged = self.staging.path.join(RUNTIME_LINK);
+        std::os::unix::fs::symlink(&runtime, &staged)?;
+        self.owned.insert(RUNTIME_LINK.to_owned(), identity(&staged.symlink_metadata()?));
+        self.pending.push(RUNTIME_LINK.to_owned());
         Ok(RUNTIME_LINK.to_owned())
     }
 
@@ -248,17 +254,37 @@ mod tests {
             let rules = format!("all: $(RUNTIME)/test.mk\n\t@cp $< copy\n# {place}\n");
             fs::write(runtime.join("test.mk"), rules).unwrap();
             // The next build follows a runtime that moved, without a change to its Makefile.
-            let out = Output::new(&output, &[]).unwrap();
+            let mut out = Output::new(&output, &[]).unwrap();
             let name = out.runtime(&runtime).unwrap();
             out.makefile(&format!("RUNTIME := {name}\n"), "test").unwrap();
             crate::run_make(&output, "all").unwrap();
             assert!(fs::read_to_string(output.join("copy")).unwrap().contains(place));
         }
-        let out = Output::new(&output, &[]).unwrap();
+        let mut out = Output::new(&output, &[]).unwrap();
         assert_eq!(out.runtime(Path::new("/")).unwrap(), "/");
         fs::remove_file(output.join(RUNTIME_LINK)).unwrap();
         fs::write(output.join(RUNTIME_LINK), "handwritten").unwrap();
         assert!(out.runtime(&scratch.path.join("first place")).is_err());
+    }
+
+    #[test]
+    fn runtime_link_is_owned_and_published_with_the_makefile() {
+        let scratch = Staging::new(&std::env::temp_dir().join("runtime")).unwrap();
+        let dir = &scratch.path;
+        let link = dir.join(RUNTIME_LINK);
+        let runtime = dir.join("new runtime");
+        fs::create_dir(&runtime).unwrap();
+        std::os::unix::fs::symlink("user link", &link).unwrap();
+        let mut out = Output::new(dir, &[]).unwrap();
+        assert!(out.runtime(&runtime).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("user link"));
+
+        fs::remove_file(&link).unwrap();
+        let mut out = Output::new(dir, &[]).unwrap();
+        out.runtime(&runtime).unwrap();
+        fs::write(dir.join("test_tables.o"), "unowned").unwrap();
+        assert!(out.makefile("", "test").is_err());
+        assert!(!link.is_symlink());
     }
 
     #[test]
