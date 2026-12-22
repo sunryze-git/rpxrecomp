@@ -1226,9 +1226,12 @@ void present_osscreen(uint32_t page) {
 }
 
 bool present_scans(Processor &cp) {
-    bool changed = false;
     avm::ScanBuffer scans[2];
-    if (!avm::scan_buffers(scans)) return false;
+    return avm::scan_buffers(scans) && present_scans(cp,scans);
+}
+
+bool present_scans(Processor &cp, const avm::ScanBuffer (&scans)[2]) {
+    bool changed = false;
     for (unsigned i = 0; i < 2; ++i) {
         const auto &scan = scans[i];
         if (!scan.flips || scan.flips == surfaces->flips[i]) continue;
@@ -1315,6 +1318,17 @@ std::optional<OcclusionSample> queue_occlusion(bool begin) {
 }
 void reset_occlusion() {
     if (surfaces->rendered) gx2::renderer().reset_occlusion();
+}
+std::vector<SavedTarget> store_targets() {
+    std::vector<SavedTarget> saved;
+    if (!surfaces->rendered) return saved;
+    if (const unsigned failed = gx2::renderer().store_targets(saved))
+        log_line("Latte capture: %u render targets have no guest memory form and are missing",failed);
+    for (const auto &[address,s] : surfaces->targets)
+        if (mapped_memory(s.image,s.image_size) && (!s.mipmap_size || mapped_memory(s.mipmaps,s.mipmap_size)))
+            saved.push_back({SavedTarget::Described,address,std::bit_cast<std::array<uint32_t, 29>>(s),{}});
+    for (auto address : surfaces->multisample_depth) saved.push_back({SavedTarget::MultisampleDepth,address,{},{}});
+    return saved;
 }
 void set_work_publisher(void (*publish)()) { gx2::renderer().set_work_publisher(publish); }
 

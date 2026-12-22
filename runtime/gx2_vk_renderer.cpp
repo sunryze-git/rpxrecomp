@@ -349,6 +349,15 @@ public:
         if (c.publish_work) c.publish_work();
         bucket = Bucket{address,bytes,c.resources.store_surfaces(address,bytes)};
     }
+    unsigned store_targets(std::vector<latte::SavedTarget> &saved) override {
+        RenderGuard guard(render_lock);
+        if (!existing_context()) return 0;
+        auto &c = context();
+        c.raster.flush();
+        c.recorder.finish(true);
+        if (c.publish_work) c.publish_work();
+        return c.resources.store_targets(saved);
+    }
     uint64_t submit_work(bool wait) override {
         RenderGuard guard(render_lock);
         if (!existing_context()) return 0;

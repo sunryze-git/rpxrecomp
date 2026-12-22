@@ -2063,6 +2063,31 @@ std::vector<Resources::MultisampleBacking> Resources::store_surfaces(uint32_t ad
     return multisample;
 }
 
+unsigned Resources::store_targets(std::vector<latte::SavedTarget> &saved) {
+    std::vector<std::pair<Target *,bool>> drawn;
+    for (auto &[key,target] : colors) if (target->revision) drawn.emplace_back(target,false);
+    for (auto &[key,target] : depths) if (target->revision) drawn.emplace_back(target,true);
+    std::ranges::sort(drawn,{},[](auto item) { return item.first->revision; });
+    unsigned failed = 0;
+    // The guest can have reused the memory of an old target, so bytes the CPU wrote stay.
+    for (auto [target,depth] : drawn) {
+        const auto &s = target->layout;
+        if (!store_target(*target,s,depth,false,{},"store_targets") || (!depth && !transferable_color(s)) ||
+            target->image->extent.width != s.width || target->image->extent.height != s.height ||
+            !mapped_memory(s.image,s.image_size) || (s.mipmap_size && !mapped_memory(s.mipmaps,s.mipmap_size))) {
+            ++failed;
+            continue;
+        }
+        latte::SavedTarget to{depth ? latte::SavedTarget::Depth : latte::SavedTarget::Color,s.image,
+                              std::bit_cast<std::array<uint32_t,29>>(s),{},target->reload};
+        target->planes.for_each([&](uint32_t mip, uint32_t layer) {
+            if (layer < s.depth) to.planes.emplace_back(mip,layer);
+        });
+        if (!to.planes.empty()) saved.push_back(std::move(to));
+    }
+    return failed;
+}
+
 std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> backings) {
     std::vector<Surface> imported;
     for (auto &backing : backings) {
