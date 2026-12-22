@@ -65,6 +65,8 @@ The host build needs:
 - Rust (`cargo`)
 - A C++20 compiler
 
+Building titles from source on x86-64 Linux also needs Clang, for the default [LLVM backend](#options).
+
 The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `scripts/shell.sh`.
 
 ## Make targets
@@ -441,11 +443,11 @@ With GCC on Linux, a bundle can be rebuilt from a profile of how the title runs.
 after the RPX, and the host must already be built. Objects do not depend on `PGO`, so both builds
 take `-B`.
 
-1. Generate the bundle with `--no-build`:
+1. Generate the bundle with `--no-build` and the C backend:
 
    ```sh
    target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
-       -o build/recomp/bundles/set --nand --no-build
+       -o build/recomp/bundles/set --nand --no-build --backend c
    ```
 
 2. Build it instrumented:
@@ -575,6 +577,7 @@ rpxrecomp set.rpx erreula.rpl -o out
 | `--no-build` | Generate the sources and stop before `make`. Needs `-o` |
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |
+| `--backend c\|llvm` | `llvm` compiles most functions from LLVM IR with Clang and the rest from C. It is the default on x86-64 Linux, the only platform it builds for. `c` writes only C, and is the default elsewhere and in the AppImage, which has no Clang. Windows and profile-guided builds need `c` |
 | `--gx2 real\|hle` | `real` runs GX2 and TCL's AddrLib as recompiled PowerPC and sends the hardware's command packets to the host. It is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. `hle` uses the HLE GX2 layer. See [Graphics](graphics.md) |
 | `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
@@ -606,7 +609,7 @@ scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host JOB
 # A bundle: recompile without building, then link app.dll against the Windows host
 target/release/rpxrecomp demo.rpx --coreinit all \
     --system-libs build/dumps/console/system/title/00050010/1000400a/code \
-    -o build/windows/bundles/demo --no-build
+    -o build/windows/bundles/demo --no-build --backend c
 scripts/windows.sh make -C build/windows/bundles/demo HOST=$PWD/build/windows/host app.dll
 
 # Run it under Nix's Wine, with the MSYS2 DLLs on its path
@@ -618,7 +621,7 @@ scripts/windows.sh wine build/windows/host/cafe.exe build/windows/bundles/demo
 System titles build the same way:
 
 1. Generate IOSU, root and each title's sources with `--no-build` next to the host, as in
-   `build/recomp`.
+   `build/recomp`. Pass `--backend c` for root and the titles.
 2. Run `scripts/windows.sh make -C <directory> HOST=$PWD/build/windows/host` in each.
 
 With no argument, `cafe.exe` lists the titles in `bundles` beside its own folder.

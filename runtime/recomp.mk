@@ -72,7 +72,13 @@ endif
 
 ifdef LLVM_CODE
 ifneq ($(findstring x86_64,$(TARGET_MACHINE))$(findstring linux,$(TARGET_MACHINE)),x86_64linux)
-$(error The LLVM experiment requires x86-64 Linux)
+$(error The LLVM backend builds x86-64 Linux bundles only. Recompile with --backend c)
+endif
+ifdef PGO
+$(error PGO needs the C backend. Recompile with --backend c)
+endif
+ifeq ($(shell command -v clang 2>/dev/null),)
+$(error The LLVM backend needs clang on PATH. Install it or recompile with --backend c)
 endif
 endif
 RECOMP_BUILD_ID := $(shell sha256sum $(RUNTIME)/recomp_abi.h $(RUNTIME)/ppc.h | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)

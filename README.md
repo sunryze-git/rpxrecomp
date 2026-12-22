@@ -52,7 +52,7 @@ menu during play.
 
 ## How it works
 
-rpxrecomp translates the PowerPC code of Wii U RPX executables to C and links it against a host
+rpxrecomp translates the PowerPC code of Wii U RPX executables to LLVM IR and C, and links it against a host
 runtime that implements the Cafe OS libraries the program imports. The result is a native x86_64
 shared object that the host program `cafe` loads and runs. Rendering uses Vulkan. The game
 library, settings and game windows are Qt Quick, and SDL3 handles controllers and audio.
