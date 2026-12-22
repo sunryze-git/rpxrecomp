@@ -180,8 +180,10 @@ setting.
 
 ## Settings
 
-The Settings tab of Cafe has seven sections. Most apply at once. The engine settings in Advanced are
-read at start, and Cafe offers a restart. The settings are stored in `~/.config/cafe`.
+The Settings tab of Cafe has seven sections. Most apply at once. The engine settings in Advanced,
+the output device and the shader arithmetic apply the next time a game starts. V-Sync and a theme with
+another typeface need Cafe itself to restart, which it offers, as does every one of these when Cafe boots
+one title directly. The settings are stored in `~/.config/cafe`.
 
 | Section | Holds |
 |---|---|
@@ -248,7 +250,7 @@ choices:
 | Latency | How much mixed audio waits in the output queue. See the table below. Applies at once |
 | Resampling | How a voice played at a different rate is interpolated. Linear is the default. Cubic follows the samples' curve more closely and delays the voice by one source sample. A voice a title sets to no interpolation stays unfiltered. Applies at once |
 | Play | The TV's mix, the GamePad's mix or both summed (the default). Applies at once |
-| Output device | Part of a playback device's name, in any case. Empty uses the system default, as does a name that matches nothing. The log lists the names the host finds when it opens audio. Needs a restart |
+| Output device | Part of a playback device's name, in any case. Empty uses the system default, as does a name that matches nothing. The log lists the names the host finds when it opens audio. Applies the next time a game starts |
 
 Latency levels:
 

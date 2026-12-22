@@ -12,7 +12,8 @@ Column {
         width: parent.width
         topPadding: Theme.s2
         bottomPadding: Theme.s2
-        text: "These changes need a restart, except under Debug. Keep the rendering defaults unless you see graphics issues or crashes."
+        text: (Preferences.gamesApart ? "These changes apply the next time a game starts" : "These changes need a restart")
+            + ", except under Debug. Keep the rendering defaults unless you see graphics issues or crashes."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap

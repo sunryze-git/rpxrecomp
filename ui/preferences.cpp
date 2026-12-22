@@ -112,6 +112,12 @@ const Entry *find(const QString &name) {
     return nullptr;
 }
 
+// The variables exportEnvironment set, which leaves out those set by hand.
+QStringList &exported() {
+    static QStringList names;
+    return names;
+}
+
 QString path(const Entry &entry) { return QString("%1/%2").arg(entry.group, entry.name); }
 
 bool reservedKey(int key) {
@@ -163,9 +169,18 @@ QVariant Preferences::saved(const QString &name) {
 QString Preferences::fontFamily(int theme) { return theme == 4 ? "IBM Plex Sans" : "Fira Sans"; }
 
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
-    for (const Entry &entry : entries())
-        if (entry.env && saved(entry.name) != entry.fallback)
-            set(entry.env, entry.env_value ? entry.env_value : saved(entry.name).toString().toUtf8().constData());
+    exported().clear();
+    for (const Entry &entry : entries()) {
+        if (!entry.env || saved(entry.name) == entry.fallback) continue;
+        if (!qEnvironmentVariableIsSet(entry.env)) exported() << entry.env;
+        set(entry.env, entry.env_value ? entry.env_value : saved(entry.name).toString().toUtf8().constData());
+    }
+}
+
+QProcessEnvironment Preferences::gameEnvironment() {
+    auto env = QProcessEnvironment::systemEnvironment();
+    for (const QString &name : exported()) env.remove(name);
+    return env;
 }
 
 void Preferences::sendVolume() {
@@ -241,9 +256,11 @@ QString Preferences::keyName(int key) const {
 bool Preferences::restartNeeded() const {
     if (fontFamily(current["theme"].toInt()) != fontFamily(started["theme"].toInt())) return true;
     return std::any_of(entries().begin(), entries().end(), [this](const Entry &entry) {
-        return entry.at_start && current[entry.name] != started[entry.name];
+        return entry.at_start && !(entry.env && gamesApart()) && current[entry.name] != started[entry.name];
     });
 }
+
+bool Preferences::gamesApart() const { return host->launch != nullptr; }
 
 void Preferences::setPlace(int tab, const QString &title) {
     place_tab = tab;

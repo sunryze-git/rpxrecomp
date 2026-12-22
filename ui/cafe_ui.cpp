@@ -410,7 +410,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         report.clear();
         const QString socket = link.open();
         if (socket.isEmpty()) return restore(QStringLiteral("Cannot listen for the runtime."));
-        auto env = QProcessEnvironment::systemEnvironment();
+        auto env = Preferences::gameEnvironment();
         env.remove("CAFE_STDERR_FD");
         env.insert("CAFE_SESSION_TITLE", id);
         env.insert("CAFE_UI_WINDOW", socket);

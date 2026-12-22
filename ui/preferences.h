@@ -2,6 +2,7 @@
 #pragma once
 #include "cafe_ui.h"
 #include <QObject>
+#include <QProcessEnvironment>
 #include <QQmlEngine>
 #include <QSettings>
 #include <QVariantMap>
@@ -22,8 +23,11 @@ class Preferences : public QObject {
     Q_PROPERTY(bool appActive READ appActive WRITE setAppActive NOTIFY changed)
     // A key is being captured for a binding, so Escape belongs to that.
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY changed)
-    // A setting read only at start differs from the one this run started with, so it waits for a restart.
+    // A setting read only at start differs from the one this run started with, so it waits for a restart. With
+    // gamesApart, those that only a game reads do not.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
+    // Each game runs in a process of its own, which reads the settings when it starts.
+    Q_PROPERTY(bool gamesApart READ gamesApart CONSTANT)
     // The last key or click in the main window came from a controller, so hints name its buttons.
     Q_PROPERTY(bool controllerInput READ controllerInput NOTIFY changed)
     // The mouse was used last, so the focus needs no marker.
@@ -39,6 +43,9 @@ public:
     static void setHost(const CafeUiHost *host);
     // The environment variables the saved engine settings stand for, read before anything else starts.
     static void exportEnvironment(void (*set)(const char *name, const char *value));
+    // This process's environment for a game's, without what exportEnvironment added: the settings may have
+    // changed since, and the game adds its own. Variables set by hand stay.
+    static QProcessEnvironment gameEnvironment();
     // A setting as saved, for what is read before the interface loads.
     static QVariant saved(const QString &name);
     // The typeface a theme uses. Qt Quick keeps the font it started with, so it is set at start.
@@ -49,6 +56,7 @@ public:
     bool appActive() const { return app_active; }
     bool capturing() const { return capture; }
     bool restartNeeded() const;
+    bool gamesApart() const;
     bool controllerInput() const { return controller_input; }
     bool pointerInput() const { return pointer_input; }
     QVariantMap restored() const { return restored_place; }

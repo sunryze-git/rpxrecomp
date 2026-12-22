@@ -291,6 +291,35 @@ int main() {
         assert(std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD"));
     });
 
+    // With each game in its own process, only what Cafe itself reads at start needs a restart.
+    assert(!prefs.gamesApart());
+    host.launch = [](void *, uint64_t) {};
+    assert(prefs.gamesApart());
+    for (const char *name : {"asyncTrace", "fastShaderMath", "exactMultiplyAdd"}) prefs.set(name, true);
+    prefs.set("outputDevice", "Headphones");
+    assert(!prefs.restartNeeded());
+    prefs.set("vsync", true);
+    assert(prefs.restartNeeded());
+    prefs.set("vsync", false);
+
+    // A game's environment lacks what Cafe exported for itself, so the game exports the settings as they are
+    // then, and keeps what was set by hand.
+    const auto set = [](const char *name, const char *value) {
+        if (!qEnvironmentVariableIsSet(name)) qputenv(name, value);
+    };
+    for (const char *name : {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD"})
+        qunsetenv(name);
+    qputenv("RECOMP_AUDIO_OUTPUT", "By hand");
+    Preferences::exportEnvironment(set);
+    assert(qgetenv("RECOMP_LATTE_FAST_MATH") == "1" && qgetenv("RECOMP_AUDIO_OUTPUT") == "By hand");
+    const auto game = Preferences::gameEnvironment();
+    for (const char *name : {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD"})
+        assert(!game.contains(name));
+    assert(game.value("RECOMP_AUDIO_OUTPUT") == "By hand");
+    for (const char *group : {"engine", "graphics", "audio"}) prefs.reset(group);
+    assert(!prefs.restartNeeded());
+    host.launch = nullptr;
+
     assert(prefs.values()["dumpPath"].toString().isEmpty() && prefs.values()["firmwarePath"].toString().isEmpty());
     prefs.set("dumpPath", "/tmp/wiiu-dump");
     prefs.set("firmwarePath", "/tmp/fw-body.bin");
