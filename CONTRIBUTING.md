@@ -134,6 +134,10 @@ below run from the repository root. Use `make shell` for host and graphics tests
 | Vulkan renderer or shader translation | `make -C tests check-vulkan` and the [graphics tests](docs/graphics.md#tests) |
 | Runtime or UI | `make test` and a manual check of the affected behavior |
 
+For faster UI iteration, run `make test-ui`. It builds and runs the Qt unit and interaction
+tests, including label scale cases and modstore, through `scripts/shell.sh`; it needs no
+display, GPU or console data. Use `make test` for the full Rust, runtime and Vulkan suite.
+
 `make test-core` runs the first four rows.
 
 - **Before submitting code:** run `make test` if you have a Vulkan driver. This includes the host
