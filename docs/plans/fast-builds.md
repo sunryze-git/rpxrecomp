@@ -1,6 +1,6 @@
 # Fast builds, wave 1 (#76, #77, #78)
 
-Status: #78 is implemented and checked. Timing waits for a quiet slot. Base: `bb11c9a2`.
+Status: #78 is implemented, checked and timed. #76 is measured and needs no change. Base: `bb11c9a2`.
 
 ## Goal
 
@@ -182,9 +182,9 @@ the same input would then produce different files on different machines.
 1. **#78 tests and fix (done).** `src/analysis.rs`, and the description in `docs/internals.md`. Write the comparison and visit-count tests first.
    Load `test-driven-development` and `rust-testing`. One Sonnet worker at medium effort, or inline.
    Verify with `cargo test --locked`, then the full checks in criterion 9.
-2. **Measurements M1 to M3.** One Sonnet worker at medium effort, once the machine is quiet. Build
+2. **Measurements M1 to M3 (done).** One Sonnet worker at medium effort, once the machine is quiet. Build
    variants use a temporary patch kept outside the repository. No commits.
-3. **#76 change, only if the rule passes.** `src/emit.rs`: separate constants and a test that a
+3. **#76 change: dropped, the rule failed.** It would have been `src/emit.rs`: separate constants and a test that a
    function is never split and each backend uses its own limit.
 4. **Review.** One `gpt-6-luna` reviewer at medium effort, in its own worktree, grading the criteria.
 
@@ -202,8 +202,9 @@ Expected result: one commit for #78 and at most one for #76, in one PR.
 ## Decisions
 
 - Chunk 1 and routine choices are approved. The coordinating thread handles #77 and the reviews.
-- Open: the quiet slot for chunk 2, and permission to use 8 build jobs in it (the limit is 2 now).
-- Open, after M3: whether the leftover C becomes the next scope.
+- M1 to M3 ran in a quiet slot with 8 build jobs, as approved.
+- #76: keep both limits, under the rule above.
+- Open: whether the leftover C becomes the next scope.
 
 ## Progress
 
@@ -217,9 +218,61 @@ Expected result: one commit for #78 and at most one for #76, in one PR.
 | 4 Named cases | Pass |
 | 5 Same output | Pass: 45 inputs with both backends, 757 files and 2,486 jump tables, all identical except the manifest of timestamps, which is not compared. The comparison fails on a mutated binary |
 | 6 Real titles | Not done: manual (user) |
-| 7 Worst case time | Waiting for M1 |
-| 8 #76 decision | Waiting for M2 |
+| 7 Worst case time | Pass: 9.54 ms against 9.27 ms for the control, which is 0.8% slower than baseline |
+| 8 #76 decision | Done: no change for either backend |
 | 9 No regressions | Pass: the Rust tests, every other `make test-core` check and `check-ppc-diff-llvm`, run as separate halves |
+
+### Results, 22 December
+
+Medians on GCC 16.2.1 and the installed Clang, CPUs 2-7 and 10-15. Raw samples are outside the
+repository.
+
+**M1.** 5 runs on one CPU:
+
+| Input | Before | After |
+|---|---:|---:|
+| 1,024 functions into 1,024 shared instructions | 131.93 ms | 9.54 ms |
+| The same with the extra symbol (control) | 9.20 ms | 9.27 ms |
+| 4,096 ordinary functions | 285.77 ms | 292.35 ms |
+
+The ordinary case is 2.3% slower at the median, with overlapping ranges, 1.6% fewer instructions and
+2.2% more cycles.
+
+**M2a and M2b.** 5 rebuilds with 8 jobs, change against today's limit:
+
+| Program | C 512 KiB: time, CPU | LLVM 2 MiB: time, CPU | LLVM 1 MiB: time, CPU |
+|---|---:|---:|---:|
+| Loop, 65,536 | -37.7%, +9.9% | -28.6%, +22.3% | -30.4%, +23.6% |
+| Straight, 65,536 | -38.7%, +13.4% | -29.1%, +19.3% | -29.2%, +24.8% |
+| Loop, 262,144 | -15.1%, +4.3% | -0.1%, +0.7% | -1.7%, +3.0% |
+| Straight, 262,144 | -0.3%, +6.5% | -0.6%, +0.8% | -1.8%, +2.8% |
+
+The largest compiler process shrank in every case: 307 to 178 MiB for C, 116 to 91 MiB for LLVM.
+
+**M2c.** 9 samples per layout. All checksums match.
+
+- C at 512 KiB: callers separated from their leaves went from 16.93 to 71.70 ns per call, 4.2 times
+  slower. The other two programs stayed within 1%.
+- LLVM: every program stayed within 1%. The backend copies small leaf functions into each file that
+  calls them, so this input cannot lose their inlining. Larger direct calls were not tested.
+
+**Decision for #76.**
+
+- C fails on CPU time and badly on guest speed.
+- LLVM fails only on CPU time. Its instruction count rose by at most 1.6%, so most of the rise
+  probably comes from busier cores, not extra work. The gain is about 0.4 s on small programs and
+  nothing at 262,144 instructions, so it does not justify an exception to the rule.
+
+**M3.** One file at a time, one run:
+
+| Kind | Files | CPU | Largest process |
+|---|---:|---:|---:|
+| `.ll` with Clang | 25 | 28.00 s | 116 MiB |
+| Leftover `.c` with GCC | 5 | 25.29 s | 329 MiB |
+| Tables, bridge and link | 3 | 0.18 s | 54 MiB |
+
+Rejecting 10% of the functions put 47% of the compile CPU time into GCC. The share on a real title
+is still unknown.
 
 - Inputs, the runner and the measurement script are ready outside the repository. Each phase ran once
   with one job and no timings shown. Guest checksums match across both backends and all file limits.
