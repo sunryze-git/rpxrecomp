@@ -13,6 +13,7 @@
 #   --out <dir>          Output tree (default: build/recomp)
 #   --nand <dir>         Virtual NAND path (default: $RECOMP_NAND or ~/.local/share/rpxrecomp/nand)
 #   --title <name>       Build the named bundle(s) and the Menu; may be repeated
+#   --skip <name>        Leave this part as it is: iosu, root, menu or a bundle; may be repeated
 #   --only <name>        Rebuild just this bundle on an existing setup, retaining intermediates
 #   --keep-build         Keep intermediate generated C/object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
@@ -38,6 +39,7 @@ keep_flag=()
 jobs=${JOBS:-}
 only=0
 selected_titles=()
+skipped=()
 
 while (($#)); do
     case $1 in
@@ -48,6 +50,7 @@ while (($#)); do
         --out) out=$2; shift 2 ;;
         --nand) nand=$2; shift 2 ;;
         --only) only=1; keep_flag=(--keep-build); selected_titles+=("$2"); shift 2 ;;
+        --skip) skipped+=("$2"); shift 2 ;;
         --title) selected_titles+=("$2"); shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
         --keep-build) keep_flag=(--keep-build); shift ;;
@@ -56,11 +59,17 @@ while (($#)); do
             sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--only <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
 die() { echo "setup: $*" >&2; exit 1; }
+
+skips() {
+    local name
+    for name in "${skipped[@]}"; do [[ $name != "$1" ]] || return 0; done
+    return 1
+}
 
 # Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
 default_jobs() {
@@ -136,7 +145,7 @@ else
 fi
 
 ((build)) || exit 0
-((only)) || [[ -f $fw_body ]] || die "$fw_body: decrypted fw.img body not found (set --fw or FW_BODY, or use --no-build)"
+((only)) || skips iosu || [[ -f $fw_body ]] || die "$fw_body: decrypted fw.img body not found (set --fw or FW_BODY, or use --no-build)"
 
 titles=$dumps/storage_mlc01/sys/title
 # Close Software returns to the NAND's Menu, even with a different coldboot title.
@@ -158,29 +167,16 @@ else
     fi
 fi
 
-# name:title directory:extra rpxrecomp options. HOME Menu uses slot hbm; overlay applets share slot overlay.
-bundles+=(
-    "set:00050010/10047100:"
-    "mii:00050010/1004a100:"
-    "notif:00050010/1004d100:"
-    "pcl:00050010/10048100:"
-    "activitylog:00050010/1004c100:"
-    "chat:00050010/1005a100:"
-    "safe:00050010/1004e100:"
-    "usersettings:00050010/10049100:"
-    "frd:00050030/1001510a:--slot overlay"
-    "miiverse:00050030/1001610a:--slot overlay"
-    "hbm:00050030/1001010a:--slot hbm"
-    "browser:00050030/1001210a:--slot overlay"
-    "dlmgr:00050030/1001810a:--slot overlay"
-)
-# Some dumps have eShop metadata but no program.
-if [[ -f $titles/00050030/1001410a/code/wave.rpx ]]; then
-    bundles+=("eshop:00050030/1001410a:--slot overlay")
-fi
+while IFS=: read -r name title options _; do
+    [[ -z $name || $name == \#* || $name == menu ]] || bundles+=("$name:$title:$options")
+done <"$repo/scripts/system-titles.txt"
+
+# Some dumps have a title's metadata but no program.
+available() { compgen -G "$titles/$1/code/*.rpx" >/dev/null; }
 
 want_title() {
     local target=$1 t
+    ! skips "$target" || return 1
     ((only)) || [[ $target != menu ]] || return 0
     ((${#selected_titles[@]} == 0)) && return 0
     for t in "${selected_titles[@]}"; do
@@ -191,12 +187,14 @@ want_title() {
 
 # With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime unless
 # RPX_SKIP_HOST is set, IOSU, root and the bundles.
-stages=3
-if [[ -n ${RPX_SKIP_HOST-} ]]; then stages=2; fi
-if ((only)); then stages=0; fi
+stages=0
+if ((!only)); then
+    if [[ -z ${RPX_SKIP_HOST-} ]]; then stages=1; fi
+    for part in iosu root; do skips "$part" || stages=$((stages + 1)); done
+fi
 for bundle in "${bundles[@]}"; do
     IFS=: read -r name title _ <<<"$bundle"
-    if want_title "$name" && [[ -d $titles/$title/code ]]; then stages=$((stages + 1)); fi
+    if want_title "$name" && available "$title"; then stages=$((stages + 1)); fi
 done
 if ((only)); then
     ((stages == ${#selected_titles[@]})) || die "unknown, repeated or unavailable title: ${selected_titles[*]}"
@@ -219,20 +217,24 @@ if ((!only)); then
         make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
     fi
 
-    announce iosu
-    echo "== iosu"
-    "$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${keep_flag[@]}"
+    if ! skips iosu; then
+        announce iosu
+        echo "== iosu"
+        "$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${keep_flag[@]}"
+    fi
 
-    announce root
-    echo "== root"
-    "$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${keep_flag[@]}"
+    if ! skips root; then
+        announce root
+        echo "== root"
+        "$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${keep_flag[@]}"
+    fi
 fi
 
 for bundle in "${bundles[@]}"; do
     IFS=: read -r name title options <<<"$bundle"
     want_title "$name" || continue
-    if [[ ! -d $titles/$title/code ]]; then
-        echo "== $name (skipped: $titles/$title/code not in dump)"
+    if ! available "$title"; then
+        echo "== $name (skipped: no program in $titles/$title/code)"
         continue
     fi
     announce "$name"
