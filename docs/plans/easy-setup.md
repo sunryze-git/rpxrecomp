@@ -554,6 +554,19 @@ Each has a test that failed before its fix. All storage in them is made up.
 After the review: the header, the NAND page's Status row and the guide use one check, `NandStore.complete`.
 Storage from an incomplete dump no longer reads as ready. System apps do not count.
 
+Second review, of bb1bd702. The new tests fail on that commit:
+
+1. Canceling a copy removes only what `is_staging_name` in `src/title.rs` accepts for the canceled process:
+   a counter that fits 64 bits, without leading zeros. It follows no link below the NAND. Before, a linked
+   group folder let it delete outside the NAND (`nandstore_test`).
+2. An app counts as ready when it is installed and compiled, and as missing only when the dump can build it.
+   Cafe and `setup.sh` agree on the Wii U Menu: the one in the NAND's `system.xml`, or else the first in the
+   dump with a program. Installed apps that the dump lacks are named, not built. A build is well only when all
+   it was asked for can run, and `setup.sh --title` stops for an app it cannot build. `nandstore_test` runs
+   Cafe with the real `setup.sh` and stand-ins for cargo and rpxrecomp.
+3. A failed Verify stays in the Status row until files of the storage change or its lock is released. Then the
+   row asks for another Verify, because only that can tell whether the problem is gone (`window_test`).
+
 ## Questions
 
 1. Where should the docs send someone for the decrypted firmware body? The repository has no answer:
@@ -572,6 +585,7 @@ Until 1 is answered, the texts say what the file must be and nothing about where
 
 - `build/dumps` is gone from the main checkout, so every setup test has to assemble a dump first.
 - The guard hook blocks shell variables in `cp`, `mv` and `rm` paths, so test scripts move files in Python.
+- `window_test` finds texts anywhere in the window, so a toast can pass for a row. Read the row itself.
 - `make test` prints nothing until it ends, about 5 minutes with `cargo test` beside it.
 - The dev shell's Bash lacks `compgen`, which made `setup.sh` skip every system app and still succeed.
   `setup_test.py` passed in a plain shell and failed in `make test`: run script tests through `scripts/shell.sh`.
