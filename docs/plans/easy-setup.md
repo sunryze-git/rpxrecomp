@@ -567,6 +567,20 @@ Second review, of bb1bd702. The new tests fail on that commit:
 3. A failed Verify stays in the Status row until files of the storage change or its lock is released. Then the
    row asks for another Verify, because only that can tell whether the problem is gone (`window_test`).
 
+Third review, of 0dee9bdb. The new tests fail on that commit:
+
+1. System apps are matched by the title ID that the host reports for a bundle, not by the bundle's folder. A
+   build of another region's Menu no longer counts, for readiness, for what to build, or after a build. A
+   region is one hexadecimal digit, as in `setup.sh` (`nandstore_test`).
+2. `setup.sh` checks each part after building it: the library (`.so`, or `.dll` with a MinGW compiler) has this
+   runtime's build ID and is not cut short, and `.sources` names the requested program with hashes that still
+   match. An earlier build that passes is kept. This holds for `--title` and `--only` too, and asking for an app
+   that is also skipped is an error. `tests/fake_rpxrecomp.sh` writes such builds, or broken ones. The check
+   also passed on a real build of IOSU and root and on two real games.
+3. A failed Verify watches exactly what `verify` in `src/nand.rs` checks: its 32 folders, the files recorded in
+   the titles, the system titles and the lock. `nandstore_test` reads the folder list from the Rust source, so the
+   two cannot drift. Saves and settings are not scanned. One problem is now "1 problem".
+
 ## Questions
 
 1. Where should the docs send someone for the decrypted firmware body? The repository has no answer:
@@ -586,6 +600,8 @@ Until 1 is answered, the texts say what the file must be and nothing about where
 - `build/dumps` is gone from the main checkout, so every setup test has to assemble a dump first.
 - The guard hook blocks shell variables in `cp`, `mv` and `rm` paths, so test scripts move files in Python.
 - `window_test` finds texts anywhere in the window, so a toast can pass for a row. Read the row itself.
+- `make -j4 test` does not limit the jobs: `scripts/check.sh` reads `JOBS`. Use `JOBS=4 make -j4 test`.
+- Stand-ins that only logged their arguments hid that `setup.sh` never looked at its results.
 - `make test` prints nothing until it ends, about 5 minutes with `cargo test` beside it.
 - The dev shell's Bash lacks `compgen`, which made `setup.sh` skip every system app and still succeed.
   `setup_test.py` passed in a plain shell and failed in `make test`: run script tests through `scripts/shell.sh`.

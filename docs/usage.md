@@ -179,6 +179,8 @@ setting.
 | Build only some titles, or keep the C and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
 | Leave a part as it is (`iosu`, `root`, `menu` or another title) | `--skip <name>` |
 
+After each part it checks that a usable build is there, new or kept from before, and stops if not.
+
 ## Settings
 
 The Settings tab of Cafe has seven sections. Most apply at once. The engine settings in Advanced,
