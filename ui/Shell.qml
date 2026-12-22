@@ -19,7 +19,8 @@ Item {
     property bool starting: false
     property string runningTitle
     property string runningId
-    readonly property bool restartNeeded: Preferences.restartNeeded || (NandStore.restartNeeded && !NandStore.busy)
+    // A restart would replace the process under a running command.
+    readonly property bool restartNeeded: (Preferences.restartNeeded || NandStore.restartNeeded) && !NandStore.busy
     readonly property bool backgroundBuild: NandStore.compiling && NandStore.progressHidden
     signal launch(string titleId, string name)
     signal switchTitle(string titleId, string name)
