@@ -36,8 +36,15 @@ The AppDir contains usr/lib/cafe with bin/cafe, bin/rpxrecomp, runtime/, scripts
 
 Based on d94746b5. User approved packaging and parallel implementation.
 
-- c837bfce adds offline acceptance checks. A separate Debian 13 root filesystem launched Xvfb with no host development tools visible. End-to-end testing awaits the integrated image.
-- cef219ff adds `JOBS=2 make test-ui`. Clean and incremental runs passed in 149 and 34 seconds on the development machine. A full-suite dry run confirmed each UI test runs once. The full integrated run remains pending.
+- c837bfce adds offline acceptance checks. A separate Debian 13 root filesystem launched Xvfb with no host development tools visible. The integrated image passed those checks.
+- cef219ff adds `JOBS=2 make test-ui`. Clean and incremental runs passed in 149 and 34 seconds on the development machine. A full-suite dry run confirmed each UI test runs once. The integrated results follow below.
+
+### Integrated results
+
+- At 792b4c3c with the focused log change committed as 0e99cc54, `make -j3 test-ui` passed in 103 seconds and `make -j3 test` passed in 163 seconds. The latter logged one Preferences and one Modstore invocation. Four checks lacked a Wii U toolchain, D24 depth format, shader corpus or real UCDB files. The subsequent packaging changes affect the builder, launcher and documentation.
+- At 6217873c, `make -j6 package` produced a 105925112 byte Linux x86_64 AppImage. SHA-256 was `d436c216f6dacfbbadd95ee0504909b76d6e4aa7b0c8f2a69bfcf5821352e691`. The build reused the builder and compiler cache. The host needs glibc 2.41 and fusermount3 for ordinary desktop launch.
+- The offline acceptance command in packaging/linux/tests/README.md passed. Both launches used the actual image. The separate compilation probe used its extracted tools. It checked missing firmware, retry, synthetic builds and persistence across relocation. Desktop installation and removal kept an unrelated cafe.png intact.
+- A private profile compiled IOSU, root and Splatoon offline from copies using the packaged toolchain before final assembly. The final AppImage launched this bundle on RADV to character selection. The Library also launched the game with Return and opened the running strip with Escape using a software-rendered Qt window. This does not establish a full retail import through the GUI, an upgrade between versions, physical controller behavior or another GPU.
 
 ## Friction
 
@@ -45,6 +52,10 @@ The first extraction missed the modstore build prerequisite and duplicated tests
 
 The machine has no appimagetool or mksquashfs on PATH. Package creation must account for these build dependencies.
 
+The first game build was interrupted and resumed separately. Editing the running test script broke its final reporting step, so the full suite was rerun after edits stopped. Virtual X input failed on the private Wayland display. Xvfb lacked DRI3, so the Library control check used software Qt rendering. A concurrent launch correctly refused locked storage. Capture helpers that waited for a closed window were stopped after the game exited.
+
 ## Later
+
+Before publishing, arrange corresponding source distribution for the bundled toolchain. Check a physical controller, a second PC and a real upgrade.
 
 Flatpak and native Windows packaging follow Linux acceptance.
