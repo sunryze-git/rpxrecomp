@@ -487,7 +487,9 @@ Every commit builds and passes the UI and Rust tests.
 - `README.md`: only the Quick start. That branch changes the introduction.
 - `docs/usage.md`: the Inputs table, NAND page, Add a game, Build progress and `setup.sh` sections. That
   branch adds a line after the host requirements and edits PGO, Options and Windows.
-- `docs/architecture.md`, `runtime/recomp.mk`, `shell.nix` and `src/main.rs`: no edits planned.
+- `src/main.rs`: the `program` command, a usage line and 7 lines beside `checksum`.
+- `runtime/recomp.mk`: 6 lines, so that Windows builds keep the host with `RPX_SKIP_HOST` too.
+- `docs/architecture.md` and `shell.nix`: no edits.
 
 If LLVM becomes the default, `make`'s error lines and the compile times change. The reason in #164 must
 be checked again with a missing `clang`, whose message is a make `$(error)` line (`*** ... Stop.`). The
@@ -581,6 +583,27 @@ Third review, of 0dee9bdb. The new tests fail on that commit:
    the titles, the system titles and the lock. `nandstore_test` reads the folder list from the Rust source, so the
    two cannot drift. Saves and settings are not scanned. One problem is now "1 problem".
 
+Older NANDs without the Mii folder:
+
+- `mlc/usr/save/00050010/1004a100/user/common/db` is missing from a NAND made before `nand init` created it.
+  Splatoon then stops at `seadAssertCafe.cpp:26`. The runtime now adds the folder when it opens the NAND under
+  its lock, before the title starts, so Play repairs it also when nothing has to be compiled. It only adds
+  folders. A file, a dangling link or a folder it cannot write to is logged and left alone, and the title still
+  starts, as not every title needs the folder.
+- `nand verify` stays read-only. It reports the folder and says to start any game, or to move what is in the way.
+- Tests: `nand_test` (13 checks fail on a75e096e), `nand::tests` and `nandstore_test`. One start of Splatoon each
+  on two copies of an affected NAND: the host of a75e096e stopped at the assertion, and the new one ran until it
+  was stopped after 50 seconds and wrote the three `FFL_*.dat` files. Every earlier save and SLC file was unchanged.
+
+Fourth review, of a75e096e. The new tests fail on that commit:
+
+1. `setup.sh` checks the build of exactly the program that a title's build is made from. `rpxrecomp program <title>`
+   prints it, from the same `Title::open` that builds use, so `cos.xml` and letter case are read in one place. A
+   title with several programs and no choice fails with that reason before it is compiled. `setup.sh` and Cafe
+   both find an `.rpx` in any letter case (`setup_test.py` with the real tool's answer, `nandstore_test`).
+2. The host has to be the one that `CXX` makes, `cafe.exe` with MinGW and else `cafe`, and the last line names it.
+   MinGW was tested with a stand-in that only names its target.
+
 ## Questions
 
 1. Where should the docs send someone for the decrypted firmware body? The repository has no answer:
@@ -608,3 +631,4 @@ Until 1 is answered, the texts say what the file must be and nothing about where
 - Tests that press a key a fixed number of times can pass by luck: eight repeats toggled the reset question
   back to where it should be. Seven showed the bug.
 - The private desktop once died unnoticed, which looked like Cafe not starting.
+- It died a second time, and both game starts ended without a window. Check that it runs before using it.
