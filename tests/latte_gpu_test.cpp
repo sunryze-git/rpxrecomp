@@ -11379,9 +11379,18 @@ void whole_quad_gradient(latte::Processor &cp) {
     draw(cp,false);
 }
 
-// Split the first guest pixel in half so a normalized read can distinguish it from a native texel.
+// Leave only the first subpixel of the first guest pixel red, so that a normalized read can distinguish it
+// from a native texel. The colors are multiples of four, so the average at 2x is exact on any driver.
 void scaled_crop(latte::Processor &cp) {
     submit(cp,{0x286CC/4,0},false);
+    auto triangle = [&](bool green) {
+        constexpr uint32_t color = std::bit_cast<uint32_t>(252/255.f);
+        auto commands = triangle_commands(green);
+        // Multiply the source by the blend constant.
+        commands.insert(commands.end()-3,{0x28808/4,0x00CC0100,0x28780/4,0x0D,0x28414/4,color,0x28418/4,color,
+                                          0x28420/4,std::bit_cast<uint32_t>(1.f)});
+        submit(cp,commands,false);
+    };
     auto sample = [&](uint32_t height) {
         // Nearest normalized SAMPLE at (0,0) sees the first subpixel.
         gpu_word(ps,2); gpu_word(ps+4,1u<<23);
@@ -11390,20 +11399,22 @@ void scaled_crop(latte::Processor &cp) {
         gpu_word(ps+24,0x924u<<20); gpu_word(ps+28,0);
         submit(cp,{0x28040/4,0x18000>>8,0x28844/4,4,0x38000/4,1 | (3<<8) | (31<<19),
                    0x38004/4,(0x1au<<26) | (height-1),0x38008/4,target>>8,0x38010/4,0x688u<<16,
-                   0x38018/4,2u<<30,0xC0012D00,3,2},false);
-        expect_scan(fixture_surface(0x18000),{255,0,0,255});
+                   0x28808/4,0x00CC0000,0x38018/4,2u<<30,0xC0012D00,3,2},false);
+        expect_scan(fixture_surface(0x18000),{252,0,0,255});
     };
     for (bool flush : {false,true}) {
-        submit_triangle(cp,false,0,target,false);
-        for (auto offset : {0,16}) st32(positions+offset,std::bit_cast<uint32_t>(-0.96875f));
-        submit_triangle(cp,true,0,target,false);
-        for (auto offset : {0,16}) st32(positions+offset,std::bit_cast<uint32_t>(-1.f));
+        triangle(false);
+        for (auto edge : {std::array{0,16},std::array{4,12}}) { // The left edge, then the top one.
+            for (auto offset : edge) st32(positions+offset,std::bit_cast<uint32_t>(-0.96875f));
+            triangle(true);
+            for (auto offset : edge) st32(positions+offset,std::bit_cast<uint32_t>(-1.f));
+        }
         if (flush) gx2::renderer().submit_work(true);
         sample(24);
         sample(32);
         if (gx2::vk::render_scale() == 2) {
             sample_texel(cp,target,0x18000,32,0x1a,false,24);
-            expect_scan(fixture_surface(0x18000),{128,128,0,255});
+            expect_scan(fixture_surface(0x18000),{63,189,0,255});
         }
     }
 }
