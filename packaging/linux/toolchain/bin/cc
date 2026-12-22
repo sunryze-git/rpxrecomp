@@ -1,0 +1,6 @@
+#!/bin/sh
+# The payload's compiler, whatever compiler settings the user's environment has. As c++ it only names its
+# target: the payload has no C++ compiler.
+unset GCC_EXEC_PREFIX COMPILER_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH OBJC_INCLUDE_PATH LD_RUN_PATH \
+    LD_LIBRARY_PATH DEPENDENCIES_OUTPUT SUNPRO_DEPENDENCIES
+exec "${0%/*}/x86_64-conda-linux-gnu-gcc" "$@"

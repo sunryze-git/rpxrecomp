@@ -1,0 +1,25 @@
+# SHA-256 and URL of each conda-forge package in the payload. See README.md to update.
+1bb9447c6767a2b958f1eeff2e4ad7127fcb0f8c3e9d0d36e8220a0d3bdd4c6a https://conda.anaconda.org/conda-forge/linux-64/gcc_impl_linux-64-15.3.0-h56f04ad_10.conda
+4ca62d20af5af673db57c8c5a1802557dbd04215d50c09b23d555139cceff6a2 https://conda.anaconda.org/conda-forge/noarch/libgcc-devel_linux-64-15.3.0-h2b852eb_110.conda
+33ebbb8512f7df4586553b20f8b3639cb7c317eff04f77157a24d5c5d9b7f108 https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_10.conda
+98f9ddc6dc5d56a824b7eaea5bab6ad4bb47642288fc70d6b1b4024ac39d5595 https://conda.anaconda.org/conda-forge/linux-64/binutils_impl_linux-64-2.46.1-default_hfdba357_103.conda
+901649b1edbe841fd4ee7e2d491a05184ed540eb01cdae506872f344babc1d28 https://conda.anaconda.org/conda-forge/linux-64/ld_impl_linux-64-2.46.1-default_hbd61a6d_103.conda
+c47299fe37aebb0fcf674b3be588e67e4afb86225be4b0d452c7eb75c086b851 https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
+41557eeadf641de6aeae49486cef30d02a6912d8da98585d687894afd65b356a https://conda.anaconda.org/conda-forge/noarch/kernel-headers_linux-64-4.18.0-he073ed8_9.conda
+47d682b9f6d6ec9eb1a6e6c3e75ea6273e899e78fb7fc59f81d39745009fbc60 https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
+d6a81e5c142d7be6a992f618097351e7996f81a6295045df3f9b4f498e1066a8 https://conda.anaconda.org/conda-forge/linux-64/make-4.4.1-h1114479_4.conda
+b47d73162d8b008c9984e8fbe207dfe96e9986f943cd158ed29adcec5493eed5 https://conda.anaconda.org/conda-forge/linux-64/bash-5.3-hc8f965d_0.conda
+ccbf9d768e84148486f7145aafb4c2ded28c8ce507530b48df17a52a9167a9fb https://conda.anaconda.org/conda-forge/linux-64/readline-8.3-h45f7bd0_2.conda
+5d46557214ed184381dafe835b7c94a474a1c3b307a08a250b1ea4779b44ffb3 https://conda.anaconda.org/conda-forge/linux-64/ncurses-6.6-hdb14827_1.conda
+f310293cb912a17c9c806402729500fc5a6b69a38b90ffed77d9c5999ea625c4 https://conda.anaconda.org/conda-forge/linux-64/coreutils-9.12-hebe6cf0_0.conda
+337a7c66a482be047a4eb4378086f54b152cc1623b1e6f3b8c6e458833b96db2 https://conda.anaconda.org/conda-forge/linux-64/findutils-4.10.0-h86094a7_1.conda
+b7ca24b2f34259a80805b1978d8dfb87f93545add231f9a6abbb6e3159c2c8df https://conda.anaconda.org/conda-forge/linux-64/grep-3.12-hde8df6c_3.conda
+63784a2dd0231cf8944b31a781b4ebab48954a94cd455d13585874370e46b658 https://conda.anaconda.org/conda-forge/linux-64/pcre2-10.49-h8b3dc9c_0.conda
+802e1e1f65de064db9a075407b8e11660dbb3c791fd36631905473200260881d https://conda.anaconda.org/conda-forge/linux-64/sed-4.10-h529d415_1.conda
+7b77898f2fd22af9fa3e6aa58f5e2b29d742519f1794f3f53a418b62d1e8a13f https://conda.anaconda.org/conda-forge/linux-64/gawk-5.4.2-h3da4d68_0.conda
+0be79ef2ee536e0c5d3ddb4a52bbae9f26d08560623299f33db2f4c4a17c525a https://conda.anaconda.org/conda-forge/linux-64/mpfr-4.2.2-ha2cb11d_1.conda
+f36c336efc874f346a53a9011f67e997f9faac505562cc18c13b6d399cfe61c7 https://conda.anaconda.org/conda-forge/linux-64/gmp-6.3.0-hfd2156b_3.conda
+476704d22ff735761f426b342a746f006b227393e3540a384140282f8b7298a4 https://conda.anaconda.org/conda-forge/linux-64/python-3.13.18-hf47f18c_101_cp313.conda
+0b0ff174da9faea7d76cbb844cc6bc566a1bb2ab7a03d1d4d2959ea984d247c3 https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-hc0fcb76_4.conda
+fcf78dd9656c10eb8cf9fbd5f59a0b6b01386205fe1934b3b287a0a1898145c0 https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.24.tar.bz2
+17503d2c395dfcf106b622dc142683c1199431d095367c6aacba6eec30340459 https://gcc.gnu.org/pub/gcc/infrastructure/mpc-1.2.1.tar.gz
