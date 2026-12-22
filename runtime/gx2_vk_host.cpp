@@ -129,6 +129,8 @@ struct EventLoop {
     // The list the interface got from its last rescan.
     std::vector<Title> rescanned;
     std::vector<CafeUiTitle> rescanned_ui;
+    std::vector<Bundle> bundles;
+    std::vector<CafeUiBundle> bundles_ui;
     Diagnostics diagnostics;
     std::unique_ptr<Session> session;
     std::function<void(Device &)> on_device;
@@ -253,15 +255,20 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         *list = loop.rescanned_ui.data();
         *count = uint32_t(loop.rescanned_ui.size());
     };
-    if (library.outdated) host.outdated = [](void *) {
-        static std::string reason;
-        std::function<std::string()> outdated;
+    if (library.bundles) host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+        std::function<std::vector<Bundle>()> read;
         {
             std::lock_guard guard(loop.mutex);
-            outdated = loop.library.outdated;
+            read = loop.library.bundles;
         }
-        reason = outdated();
-        return reason.c_str();
+        auto bundles = read();
+        std::lock_guard guard(loop.mutex);
+        loop.bundles = std::move(bundles);
+        loop.bundles_ui.clear();
+        for (const auto &bundle : loop.bundles)
+            loop.bundles_ui.push_back({CafeUiBundleKind(bundle.kind), bundle.id, bundle.path.c_str(), bundle.problem.c_str()});
+        *list = loop.bundles_ui.data();
+        *count = uint32_t(loop.bundles_ui.size());
     };
     host.build_id = library.build_id;
     host.iosu_build_id = library.iosu_build_id;

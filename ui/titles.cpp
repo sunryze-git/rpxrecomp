@@ -1,5 +1,6 @@
 #include "titles.h"
 #include "nandstore.h"
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QXmlStreamReader>
@@ -118,22 +119,62 @@ void TitleLibrary::reload() {
     const CafeUiTitle *titles = nullptr;
     uint32_t count = 0;
     host->rescan(host->user, &titles, &count);
-    setTitles(titles, count);
+    std::vector<Entry> list;
+    for (uint32_t i = 0; i < count; ++i) list.push_back(offered(titles[i]));
+
+    // Bundles that cannot be used, by their directory: a game's title ID or setup.sh's name.
+    QStringList outdated;
+    const CafeUiBundle *bundles = nullptr;
+    count = 0;
+    if (host->bundles) host->bundles(host->user, &bundles, &count);
+    for (uint32_t i = 0; i < count; ++i)
+        if (*bundles[i].problem) outdated << QFileInfo(QString::fromUtf8(bundles[i].path)).dir().dirName();
+    const auto add = [&](const QString &id, const QString &directory, State state) {
+        const uint64_t title = id.toULongLong(nullptr, 16);
+        if (std::ranges::any_of(list, [title](const Entry &entry) { return entry.id == title; })) return;
+        Entry entry = offered({title, (directory + "/meta").toUtf8().constData(), ""});
+        entry.state = state;
+        list.push_back(std::move(entry));
+    };
+    const QString mlc = NandStore::location() + "/mlc";
+    const QDir games(mlc + "/usr/title/00050000");
+    for (const QString &low : games.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        // An unfinished copy has no title ID for a name.
+        if (low.size() != 8 || QDir(games.filePath(low + "/code")).entryList({"*.rpx"}, QDir::Files).isEmpty()) continue;
+        const QString id = "00050000" + low;
+        add(id, games.filePath(low), outdated.contains(id) ? State::Outdated : State::NotCompiled);
+    }
+    // HOME Menu is not started from the library.
+    for (const auto &title : NandStore::systemTitles())
+        if (outdated.contains(title.name) && title.name != "hbm")
+            add(title.id, mlc + "/sys/title/" + title.id.left(8) + "/" + title.id.mid(8), State::Outdated);
+    replace(std::move(list));
+}
+
+TitleLibrary::Entry TitleLibrary::offered(const CafeUiTitle &title) {
+    Entry entry = read(title.id, QString::fromUtf8(title.meta));
+    entry.standalone = title.name && *title.name;
+    entry.detail = title_detail(entry.id, entry.code, entry.standalone);
+    if (entry.name.isEmpty()) entry.name = QString::fromUtf8(title.name);
+    if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
+    return entry;
 }
 
 void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
+    std::vector<Entry> list;
+    for (uint32_t i = 0; i < count; ++i) list.push_back(offered(titles[i]));
+    replace(std::move(list));
+}
+
+void TitleLibrary::replace(std::vector<Entry> list) {
+    std::ranges::sort(list, [](const Entry &a, const Entry &b) {
+        const int order = a.name.localeAwareCompare(b.name);
+        return order ? order < 0 : a.id < b.id;
+    });
+    // Reading again happens often, and a reset would move the page.
+    if (list == entries()) return;
     for (TitleLibrary *model : instances()) model->beginResetModel();
-    auto &list = entries();
-    list.clear();
-    for (uint32_t i = 0; i < count; ++i) {
-        Entry entry = read(titles[i].id, QString::fromUtf8(titles[i].meta));
-        entry.standalone = titles[i].name && *titles[i].name;
-        entry.detail = title_detail(entry.id, entry.code, entry.standalone);
-        if (entry.name.isEmpty()) entry.name = QString::fromUtf8(titles[i].name);
-        if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
-        list.push_back(std::move(entry));
-    }
-    std::ranges::sort(list, [](const Entry &a, const Entry &b) { return a.name.localeAwareCompare(b.name) < 0; });
+    entries() = std::move(list);
     for (TitleLibrary *model : instances()) {
         model->rebuildFiltered();
         model->endResetModel();
@@ -141,7 +182,9 @@ void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
     }
 }
 
-int TitleLibrary::count() { return int(entries().size()); }
+bool TitleLibrary::ready(uint64_t id) {
+    return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id && entry.state == State::Ready; });
+}
 
 bool TitleLibrary::contains(uint64_t id) {
     return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id; });
@@ -221,13 +264,14 @@ QVariant TitleLibrary::data(const QModelIndex &index, int role) const {
     case IconRole: return entry.meta.isEmpty() ? QString() : QStringLiteral("image://title/") + id;
     case StandaloneRole: return entry.standalone;
     case DetailRole: return entry.detail;
+    case StateRole: return int(entry.state);
     }
     return {};
 }
 
 QHash<int, QByteArray> TitleLibrary::roleNames() const {
     return {{NameRole, "name"}, {CodeRole, "code"}, {IdRole, "titleId"}, {IconRole, "icon"},
-            {StandaloneRole, "standalone"}, {DetailRole, "detail"}};
+            {StandaloneRole, "standalone"}, {DetailRole, "detail"}, {StateRole, "state"}};
 }
 
 QImage TitleIcons::requestImage(const QString &id, QSize *size, const QSize &) {

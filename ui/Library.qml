@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Effects
+import QtQuick.Dialogs
 import Cafe.Ui
 
 // A grid of title icons with a dock below it for the selected title.
@@ -26,9 +27,9 @@ Item {
     readonly property int inset: height < 540 ? Theme.s4 : Theme.s5
     readonly property real span: width - 2 * gutter
     readonly property int labelHeight: 28
+    readonly property int shownDockHeight: dock.visible ? dockHeight : 0
     readonly property int dockHeight: height < 540 ? 72 : 88
-    readonly property bool showFilter: titles.totalCount > 1 || titles.filter.length > 0
-    readonly property int filterBarHeight: showFilter ? Theme.controlHeight + Theme.s4 : 0
+    readonly property int filterBarHeight: Theme.controlHeight + Theme.s4 + (setupBanner.visible ? setupBanner.height + Theme.s4 : 0)
     readonly property real availableHeight: height - dockHeight - 2 * inset - filterBarHeight
 
     // Fit two rows at minimum size and keep icons at or below their native resolution.
@@ -83,8 +84,10 @@ Item {
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
         detail: titles.data(titles.index(current, 0), TitleLibrary.DetailRole) ?? "",
         standalone: titles.data(titles.index(current, 0), TitleLibrary.StandaloneRole) ?? false,
-        titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? ""
+        titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? "",
+        state: titles.data(titles.index(current, 0), TitleLibrary.StateRole) ?? TitleLibrary.Ready
     })
+    readonly property bool needsCompile: currentTitle.titleId.length > 0 && currentTitle.state !== TitleLibrary.Ready
 
     property int modRevision: 0
     Connections {
@@ -98,7 +101,17 @@ Item {
         if (!currentTitle.detail) return []
         return currentTitle.detail.split(" · ").filter(part => part.length > 0)
     }
-    readonly property string dockStatusMessage: NandStore.busy ? "NAND job running" : ""
+    readonly property string dockStatusMessage: {
+        if (page.starting) return "Starting " + (page.runningTitle || page.currentTitle.name) + "…"
+        if (NandStore.compiling)
+            return NandStore.progressTitle + (NandStore.progressIndeterminate ? "" : ", " + NandStore.progressPercent + "%")
+        if (NandStore.busy) return (NandStore.step || "Working") + "…"
+        if (needsCompile && page.running) return "Stop the running title to compile this one"
+        // How compiling it failed or was canceled, until the next command.
+        if (["import", "play"].includes(NandStore.lastJob) && !NandStore.succeeded && NandStore.rebuildingId === page.currentTitle.titleId)
+            return NandStore.result
+        return ""
+    }
 
     Column {
         anchors.centerIn: parent
@@ -106,7 +119,8 @@ Item {
         spacing: Theme.s2
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: page.running ? page.runningTitle || "A title is running" : "Starting title…"
+            text: page.running ? page.runningTitle || "A title is running"
+                : page.runningTitle ? "Starting " + page.runningTitle + "…" : "Starting…"
             color: Theme.ink
             font.pixelSize: Theme.tTitle
             font.weight: Font.DemiBold
@@ -135,15 +149,15 @@ Item {
 
     Item {
         id: filterBar
-        visible: page.showFilter
+        visible: page.hasTitles
         x: page.gutter
-        y: page.inset
+        y: page.inset + (setupBanner.visible ? setupBanner.height + Theme.s4 : 0)
         width: page.span
         height: Theme.controlHeight
 
         CafeTextField {
             id: filterField
-            width: Math.min(320, parent.width - countLabel.implicitWidth - (clearFilterButton.visible ? clearFilterButton.width + Theme.s2 : 0) - Theme.s4)
+            width: Math.min(320, parent.width - countLabel.implicitWidth - addButton.width - Theme.s4 - (clearFilterButton.visible ? clearFilterButton.width + Theme.s2 : 0) - Theme.s4)
             placeholderText: "Filter titles…"
             Accessible.name: "Filter titles"
             text: titles.filter
@@ -179,14 +193,74 @@ Item {
         }
         Text {
             id: countLabel
-            anchors.right: parent.right
+            anchors.right: addButton.left
+            anchors.rightMargin: Theme.s4
             anchors.verticalCenter: parent.verticalCenter
             text: page.visibleCount === titles.totalCount
-                ? titles.totalCount + " titles"
+                ? titles.totalCount + (titles.totalCount === 1 ? " title" : " titles")
                 : page.visibleCount + " of " + titles.totalCount
             color: Theme.muted
             font.pixelSize: Theme.tBody
             font.features: { "tnum": 1 }
+        }
+        CafeButton {
+            id: addButton
+            anchors.right: parent.right
+            text: "Add game…"
+            enabled: !page.running && !page.starting && !NandStore.busy && NandStore.importBlocked.length === 0
+            onClicked: gameChooser.open()
+        }
+    }
+    FolderDialog {
+        id: gameChooser
+        title: "Choose a decrypted game, update or DLC folder"
+        onAccepted: NandStore.importTitle(selectedFolder.toString())
+    }
+
+    // A system build that was stopped, failed or was made for an older Cafe. Games do not wait for it.
+    Rectangle {
+        id: setupBanner
+        readonly property int unbuilt: NandStore.systemTotal - NandStore.systemBuilt - NandStore.systemOutdated
+        visible: page.hasTitles && !page.running && !page.starting && !NandStore.busy && !Preferences.setupDismissed
+                 && NandStore.systemBuilt < NandStore.systemTotal && NandStore.systemBuilt + NandStore.systemOutdated > 0
+        x: page.gutter
+        y: page.inset
+        width: page.span
+        height: Math.max(56, bannerText.implicitHeight + 2 * Theme.s3)
+        radius: Theme.rControl
+        color: Theme.surfaceSubtle
+        border.color: Theme.hairline
+        Text {
+            id: bannerText
+            x: Theme.s4
+            width: bannerActions.x - 2 * Theme.s4
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Optional system apps: " + NandStore.systemBuilt + " of " + NandStore.systemTotal + " ready"
+                + (NandStore.systemOutdated > 0 ? ", " + NandStore.systemOutdated + " to rebuild" : "")
+                + (setupBanner.unbuilt > 0 ? ", " + setupBanner.unbuilt + " not built yet" : "") + ". Games run without them."
+            color: Theme.ink
+            font.pixelSize: Theme.tBody
+            wrapMode: Text.WordWrap
+        }
+        Row {
+            id: bannerActions
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.s3
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s2
+            CafeButton {
+                text: "Not now"
+                quiet: true
+                onClicked: {
+                    Preferences.setupDismissed = true
+                    scroller.forceActiveFocus()
+                }
+            }
+            CafeButton {
+                readonly property bool blocked: NandStore.buildBlocked.length > 0
+                text: blocked ? "Open NAND" : setupBanner.unbuilt > 0 ? "Resume building apps" : "Rebuild apps"
+                onClicked: blocked ? page.openNand() : NandStore.build()
+            }
         }
     }
 
@@ -331,8 +405,14 @@ Item {
 
     function play() {
         if (canResume) resume()
-        else if (running && !starting && !NandStore.busy && currentTitle.titleId) switchTitle(currentTitle.titleId, currentTitle.name)
+        else if (running && !starting && !NandStore.busy && !needsCompile && currentTitle.titleId) switchTitle(currentTitle.titleId, currentTitle.name)
         else if (!running && !starting && !NandStore.busy && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
+    }
+
+    function focusPlay() {
+        if (!dock.visible || !playButton.enabled) return false
+        playButton.forceActiveFocus(Qt.TabFocusReason)
+        return true
     }
 
     function move(step) {
@@ -380,7 +460,7 @@ Item {
                 font.pixelSize: Theme.tBody
             }
             Row {
-                visible: page.dockStatusMessage.length === 0 && (page.detailParts.length > 0 || page.currentNeedsRebuild)
+                visible: page.dockStatusMessage.length === 0 && (page.detailParts.length > 0 || page.currentNeedsRebuild || page.needsCompile)
                 width: parent.maxCopyWidth
                 spacing: Theme.s2
                 clip: true
@@ -413,7 +493,7 @@ Item {
                     }
                 }
                 Rectangle {
-                    visible: page.currentNeedsRebuild
+                    visible: page.currentNeedsRebuild || page.needsCompile
                     anchors.verticalCenter: parent.verticalCenter
                     height: 20
                     width: rebuildTag.implicitWidth + Theme.s2 * 2
@@ -423,7 +503,8 @@ Item {
                     Text {
                         id: rebuildTag
                         anchors.centerIn: parent
-                        text: "Rebuild required"
+                        text: page.currentTitle.state === TitleLibrary.NotCompiled ? "Not compiled yet"
+                            : page.currentTitle.state === TitleLibrary.Outdated ? "Outdated build" : "Rebuild required"
                         color: Theme.accent
                         font.pixelSize: 12
                     }
@@ -474,7 +555,7 @@ Item {
                 id: playButton
                 text: page.canResume ? "Resume" : page.starting ? "Starting…" : page.running ? "Switch" : "Play"
                 primary: true
-                enabled: page.canResume || (!page.starting && !NandStore.busy && page.currentTitle.titleId.length > 0)
+                enabled: page.canResume || (!page.starting && !NandStore.busy && page.currentTitle.titleId.length > 0 && !(page.running && page.needsCompile))
                 leftPadding: Theme.s6
                 rightPadding: Theme.s6
                 onClicked: page.play()

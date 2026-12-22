@@ -32,6 +32,12 @@ int main(int argc, char **argv) {
     session.started();
     session.returned("The runtime crashed.");
     assert(session.failedTitleId() == "0005000010000003" && session.failedTitle() == "Three");
+    assert(!session.failedToStart());
+
+    // One that stops before its first frame did not start.
+    session.launch("0005000010000003", "Three");
+    session.returned("fatal [CPU]: no firmware");
+    assert(session.failedToStart());
 
     // A crash report names the title that crashed, which wins over what was shown.
     session.launch("0005000010000004", "Four");
@@ -53,6 +59,7 @@ int main(int argc, char **argv) {
     // One the console software refused is explained without the code, which the report keeps.
     session.returned("fatal [host]: MCP refuses to launch 0005000010000005: -5", {}, "0005000010000005");
     assert(!session.canRestartFailed() && !session.failureCause().contains("-5"));
+    assert(session.failedToStart());
     assert(session.failureReport({}).contains("0005000010000005: -5"));
     assert(session.failureCause().contains("start this title"));
     // A running title asked for another that was refused. The running one stopped, and can start again.
@@ -62,6 +69,7 @@ int main(int argc, char **argv) {
         session.returned(QStringLiteral("fatal [host]: MCP refuses to launch %1: -5").arg(target), {}, "0005000010000005");
         assert(session.failedTitleId() == "0005000010000005" && session.failedTitle() == "Five");
         assert(session.canRestartFailed() && session.failureCause().contains(QStringLiteral("start %1.").arg(name)));
+        assert(!session.failedToStart());
         assert(session.failureReport({}).contains(QStringLiteral("launch %1: -5").arg(target)));
     }
     session.returned("crash [GX2]: SIGSEGV", "/out/recomp-crash-1.txt", "0005000010000005");

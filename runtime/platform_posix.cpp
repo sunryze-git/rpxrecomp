@@ -59,6 +59,8 @@ void *library_open(const std::string &path) { return dlopen(path.c_str(), RTLD_N
 
 void *library_symbol(void *library, const char *name) { return dlsym(library, name); }
 
+void library_close(void *library) { dlclose(library); }
+
 std::string library_error() {
     const char *text = dlerror();
     return text ? text : "";

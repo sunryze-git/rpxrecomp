@@ -21,16 +21,23 @@ struct Title {
     std::string meta;
     std::string name;
 };
+// A recompiled program on disk. id is its title, or 0 when it has none or cannot be used, and problem
+// says why it cannot.
+struct Bundle {
+    enum class Kind { Title, Root, Iosu } kind;
+    uint64_t id;
+    std::string path, problem;
+};
 // What the application window shows before a title runs.
 struct Library {
     std::vector<Title> titles;
     std::function<void(uint64_t)> launch;
     // Loads the titles built since the library opened and returns the whole list.
     std::function<std::vector<Title>()> rescan;
-    // Why a bundle must be rebuilt, starting with its path, or empty.
-    std::function<std::string()> outdated;
     // What a title's and IOSU's build ID must be for this host to load them.
     const char *build_id = "", *iosu_build_id = "";
+    // The bundles the last scan found, usable or not.
+    std::function<std::vector<Bundle>()> bundles;
 };
 // Whether the host will use its Qt window.
 bool has_window();

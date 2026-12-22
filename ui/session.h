@@ -18,6 +18,8 @@ class Session : public QObject {
     Q_PROPERTY(QString failedTitle READ failedTitle NOTIFY titleChanged)
     Q_PROPERTY(QString failedTitleId READ failedTitleId NOTIFY titleChanged)
     Q_PROPERTY(QString failureCause READ failureCause NOTIFY titleChanged)
+    // Whether it stopped before its first frame, or the console software refused it.
+    Q_PROPERTY(bool failedToStart READ failedToStart NOTIFY titleChanged)
     // Whether to offer that title's start again. Not HOME Menu, which has no entry in the library,
     // nor one that the console software just refused.
     Q_PROPERTY(bool canRestartFailed READ canRestartFailed NOTIFY titleChanged)
@@ -33,6 +35,7 @@ public:
     QString failedTitle() const { return failed_title; }
     QString failedTitleId() const { return failed_id; }
     QString failureCause() const;
+    bool failedToStart() const { return failed_start; }
     bool canRestartFailed() const;
     // The failure as text for a bug report, with the settings it ran under (the Preferences values).
     Q_INVOKABLE QString failureReport(const QVariantMap &settings) const;
@@ -55,7 +58,7 @@ signals:
     void titleChanged();
 
 private:
-    bool waiting = false;
+    bool waiting = false, failed_start = false;
     QString launched, shown_name, failed_title, failed_id, failure, failure_file;
     uint64_t shown = 0, launched_id = 0;
     DiscordPresence discord;

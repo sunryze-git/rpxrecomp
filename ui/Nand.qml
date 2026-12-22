@@ -9,7 +9,7 @@ ScrollPage {
     property bool running: false
     property bool confirming: false
     readonly property bool locked: running || NandStore.busy
-    readonly property bool setupIncomplete: !NandStore.exists || NandStore.built === 0
+    readonly property bool setupIncomplete: !NandStore.exists || NandStore.nandProblem.length > 0
     maxWidth: 760
 
     Keys.onPressed: event => {
@@ -39,7 +39,7 @@ ScrollPage {
         showHeading: false
     }
 
-    SettingGroup { text: "Virtual NAND"; topPadding: page.setupIncomplete ? Theme.s5 : Theme.s4 }
+    SettingGroup { text: "Console storage (virtual NAND)"; topPadding: page.setupIncomplete ? Theme.s5 : Theme.s4 }
     SettingRow {
         title: "Location"
         detail: NandStore.path
@@ -73,12 +73,12 @@ ScrollPage {
     }
     SettingRow {
         title: "Titles"
-        detail: NandStore.titles + " installed in the NAND, " + NandStore.built + " built to run"
+        detail: NandStore.titles + " system titles installed in the NAND"
     }
     SettingRow {
         visible: NandStore.exists || NandStore.lastJob === "reset"
         title: "Reset"
-        detail: page.confirming ? "Keep the current NAND as a dated backup and create a fresh one?"
+        detail: page.confirming ? "Start with empty storage? Your games, saves and settings move to a dated backup folder."
               : page.detail("reset", "Keep the current NAND as a backup and start again from your dump")
         Row {
             spacing: Theme.s2
@@ -153,7 +153,7 @@ ScrollPage {
     SettingGroup { text: "Console dump" }
     SettingRow {
         title: "Dump folder"
-        detail: NandStore.hasDump ? NandStore.dumps : "Not found at " + NandStore.dumps
+        detail: [NandStore.dumpStatus, NandStore.hasDump || NandStore.dumpWrong ? NandStore.dumps : ""].filter(text => text).join("\n")
         Row {
             spacing: Theme.s2
             CafeButton {
@@ -176,8 +176,8 @@ ScrollPage {
         }
     }
     SettingRow {
-        title: "Firmware body"
-        detail: NandStore.hasFirmware ? NandStore.firmware : "Not found at " + NandStore.firmware
+        title: "Firmware"
+        detail: [NandStore.firmwareStatus, NandStore.hasFirmware || NandStore.firmwareWrong ? NandStore.firmware : ""].filter(text => text).join("\n")
         CafeButton {
             text: "Choose…"
             enabled: !page.locked
@@ -191,7 +191,7 @@ ScrollPage {
     }
     FileDialog {
         id: fwChooser
-        title: "Choose decrypted fw-body.bin"
+        title: "Choose the decrypted firmware body"
         nameFilters: ["Firmware body (fw-body.bin *.bin)", "All files (*)"]
         onAccepted: NandStore.setFirmwarePath(selectedFile.toString())
     }
@@ -217,8 +217,9 @@ ScrollPage {
         }
     }
     SettingRow {
-        title: "Build titles"
-        detail: page.detail("build", NandStore.buildBlocked || "Recompile the system titles from the dump. This takes a while.")
+        title: "HOME Menu and system apps"
+        detail: page.detail("build", (NandStore.systemTotal > 0 ? NandStore.systemBuilt + " of " + NandStore.systemTotal + " built. " : "")
+                + (NandStore.buildBlocked ? NandStore.buildBlocked + "." : "Games run without them. This takes a while."))
         Row {
             spacing: Theme.s2
             CafeButton {
@@ -227,7 +228,8 @@ ScrollPage {
                 onClicked: NandStore.showProgress()
             }
             CafeButton {
-                text: NandStore.job === "build" ? "Cancel" : "Build"
+                text: NandStore.job === "build" ? "Cancel" : NandStore.systemBuilt === 0 ? "Build"
+                    : NandStore.systemBuilt < NandStore.systemTotal ? "Resume" : "Rebuild"
                 enabled: NandStore.job === "build" || (!page.locked && NandStore.buildBlocked.length === 0)
                 onClicked: NandStore.job === "build" ? NandStore.cancel() : NandStore.build()
             }

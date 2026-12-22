@@ -92,6 +92,7 @@ extern const char kLibrarySuffix[];
 // The library loaded with all its symbols bound, or null with library_error() saying why.
 void *library_open(const std::string &path);
 void *library_symbol(void *library, const char *name);
+void library_close(void *library);
 std::string library_error();
 // The loaded library that holds an address: its file and base, and the nearest exported symbol
 // below the address when one is known.

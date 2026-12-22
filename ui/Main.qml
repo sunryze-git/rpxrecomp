@@ -18,7 +18,7 @@ Item {
                 const name = root.pendingLaunchName
                 root.pendingLaunchId = ""
                 root.pendingLaunchName = ""
-                root.launch(id, name)
+                root.start(id, name)
                 return
             }
             root.pendingLaunchId = ""
@@ -31,8 +31,14 @@ Item {
         discordEnabled: Preferences.values.discordEnabled
     }
 
-    // Every start ends here. A title runs in a new process of the Cafe on disk, which has to be the one
-    // this window came from, so a Cafe built since then needs a restart first.
+    // Every start goes through NandStore, which first compiles what the title lacks, and ends in launch(). A
+    // title runs in a new process of the Cafe on disk, which has to be the one this window came from, so a
+    // Cafe built since then needs a restart first.
+    function start(id, name) { if (mayLaunch(name)) NandStore.play(id, name) }
+    Connections {
+        target: NandStore
+        function onLaunchReady(id, name) { root.launch(id, name) }
+    }
     function launch(id, name) {
         if (!mayLaunch(name)) return
         launchedId = id
@@ -49,7 +55,7 @@ Item {
     function noteInput() { controllerLaunch = Preferences.controllerInput }
 
     // A dialog keeps the focus when the guest's last frame goes after it opened.
-    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible
+    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible || quitQuestion.visible
     function focusShell() { if (!dialogOpen) shell.forceActiveFocus() }
 
     property bool menuOpen: false
@@ -84,9 +90,83 @@ Item {
         else guest.forceActiveFocus()
     }
 
+    // Quitting ends a running compile, which starts over next time.
+    function quit() {
+        if (NandStore.compiling && !quitQuestion.visible) quitQuestion.open()
+        else Qt.quit()
+    }
     Shortcut {
         sequences: [StandardKey.Quit]
-        onActivated: Qt.quit()
+        context: Qt.ApplicationShortcut
+        onActivated: root.quit()
+    }
+    Connections {
+        target: root.Window.window
+        // Closing again while the question is open means it.
+        function onClosing(close) {
+            if (!NandStore.compiling || quitQuestion.visible) return
+            close.accepted = false
+            quitQuestion.open()
+        }
+    }
+    Popup {
+        id: quitQuestion
+        property Item returnFocus
+        anchors.centerIn: parent
+        width: Math.min(480, root.width - 64)
+        padding: Theme.s5
+        z: 10
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        onAboutToShow: returnFocus = root.Window.window.activeFocusItem
+        onOpened: keepButton.forceActiveFocus()
+        onClosed: if (returnFocus) returnFocus.forceActiveFocus()
+        background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
+        contentItem: Column {
+            spacing: Theme.s4
+            Keys.onBackPressed: quitQuestion.close()
+            // The compile can end while this asks.
+            Connections {
+                target: NandStore
+                function onFinished() { quitQuestion.close() }
+            }
+            Text {
+                width: parent.width
+                text: "Stop compiling and quit?"
+                color: Theme.ink
+                font.pixelSize: Theme.tTitle
+                wrapMode: Text.Wrap
+            }
+            Text {
+                width: parent.width
+                text: (NandStore.job !== "build" && NandStore.rebuildingName || "A system app")
+                    + " is still compiling. If you quit, it starts over next time. Finished builds are kept."
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            Row {
+                width: parent.width
+                spacing: Theme.s2
+                layoutDirection: Qt.RightToLeft
+                CafeButton {
+                    id: keepButton
+                    text: "Keep compiling"
+                    primary: true
+                    KeyNavigation.left: stopButton
+                    onClicked: quitQuestion.close()
+                }
+                CafeButton {
+                    id: stopButton
+                    text: "Quit"
+                    danger: true
+                    KeyNavigation.right: keepButton
+                    onClicked: Qt.quit()
+                }
+            }
+        }
     }
 
     Shortcut {
@@ -192,7 +272,7 @@ Item {
             runningId: session.titleId || root.launchedId
             onLaunch: (id, name) => {
                 root.noteInput()
-                root.launch(id, name)
+                root.start(id, name)
             }
             onSwitchTitle: (id, name) => {
                 root.noteInput()
@@ -201,6 +281,7 @@ Item {
                 session.stop()
             }
             onResume: root.menuOpen = false
+            onQuit: root.quit()
             onStop: {
                 root.pendingLaunchId = ""
                 root.pendingLaunchName = ""
@@ -231,7 +312,7 @@ Item {
             Keys.onBackPressed: runtimeError.close()
             Text {
                 width: parent.width
-                text: (session.failedTitle || "The title") + " stopped"
+                text: (session.failedTitle || "The title") + (session.failedToStart ? " could not start" : " stopped")
                 color: Theme.ink
                 font.pixelSize: 20
                 elide: Text.ElideRight
@@ -281,7 +362,7 @@ Item {
                 CafeButton {
                     id: retry
                     visible: runtimeError.canRetry
-                    text: "Restart title"
+                    text: session.failedToStart ? "Try again" : "Restart title"
                     primary: true
                     KeyNavigation.left: dismiss
                     KeyNavigation.up: detailsButton
@@ -290,7 +371,7 @@ Item {
                         const name = session.failedTitle || id
                         runtimeError.close()
                         root.noteInput()
-                        root.launch(id, name)
+                        root.start(id, name)
                     }
                 }
                 CafeButton {
@@ -384,13 +465,14 @@ Item {
 
     CompilePopup {
         id: compile
-        returnFocus: shell
+        onReturned: shell.focusResult()
         canPlay: !root.running && !session.starting && session.hasLibrary
         onPlay: (id, name) => {
             shell.showTitle(id)
             root.noteInput()
-            root.launch(id, name)
+            root.start(id, name)
         }
+        onOpenNand: shell.openNand()
         onOpenLogs: shell.openLogs()
         onCopied: toast.show("Copied")
     }
@@ -405,7 +487,8 @@ Item {
         }
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: Theme.s5
+        // Above the Library's dock.
+        anchors.bottomMargin: Theme.s5 + shell.dockHeight
         width: Math.min(toastText.implicitWidth, root.width - 4 * Theme.s5) + 2 * Theme.s4
         height: 36
         radius: Math.min(height / 2, Theme.rControl)
@@ -417,7 +500,7 @@ Item {
         Timer { id: hide; interval: 4000; onTriggered: toast.opacity = 0 }
         Connections {
             target: NandStore
-            function onFinished(message) { toast.show(message) }
+            function onFinished(message) { if (!shell.showsResult()) toast.show(message) }
         }
         Text {
             id: toastText

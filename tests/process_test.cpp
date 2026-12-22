@@ -29,6 +29,7 @@ ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) {
     assert(flip == screen_flip);
     return wrapped_flip;
 }
+std::string iosu::problem(const std::string &) { return {}; }
 bool kernel::runs_coreinit() { return false; }
 void kernel::map_coreinit_memory(uint32_t) { abort(); }
 bool wait_threads_stopped(Process &process) {
@@ -89,17 +90,45 @@ static void check_bundle_scan() {
     setenv("RECOMP_ROOT", (root / "root").c_str(), 1);
     unsetenv("RECOMP_BUNDLES");
     scan_titles();
-    assert(g_skipped_bundles.contains(cached.string()) && !g_skipped_bundles.contains(listed.string()));
+    assert(!g_scanned.at(cached.string()).problem.empty() && !g_scanned.contains(listed.string()));
     setenv("RECOMP_BUNDLES", (root / "bundles").c_str(), 1);
     scan_titles();
-    assert(g_skipped_bundles.size() == 1 && g_titles.empty() && g_standalone.empty());
-    const std::string reason = outdated_bundle();
+    assert(g_scanned.size() == 1 && g_titles.empty() && g_standalone.empty());
+    const std::string reason = skipped_bundle();
     assert(reason.starts_with(listed.string()) && reason.find("Rebuild this bundle") != std::string::npos);
     fs::remove_all(root / "bundles");
     scan_titles();
-    assert(outdated_bundle().empty());
+    assert(skipped_bundle().empty() && bundle_states().empty());
     write(root / "root/app.so", "not a library");
-    assert(outdated_bundle().starts_with((root / "root/app.so").string()));
+    const auto states = bundle_states();
+    assert(states.size() == 1 && states[0].kind == display::Bundle::Kind::Root);
+    assert(states[0].problem.starts_with((root / "root/app.so").string()));
+
+    // A rebuilt bundle at the same path is loaded again, whether the old one ran or not, and a deleted
+    // one is no longer offered.
+    const fs::path game = root / "bundles/0005000010101d00/game.so";
+    const auto compile = [&](unsigned abi, unsigned title) {
+        fs::create_directories(game.parent_path());
+        const fs::path source = root / "game.cpp", built = root / "game.new";
+        std::ofstream(source) << "#include \"" << fs::absolute("../runtime/recomp_abi.h").string() << "\"\n"
+                              << "extern \"C\" { extern const RecompBundle recomp_bundle; const RecompBundle recomp_bundle = [] {"
+                              << "RecompBundle b{}; b.abi_version = " << abi << "; b.title_id = " << title << "; return b; }(); }\n";
+        assert(system(("c++ -std=c++20 -shared -fPIC -I../runtime -o " + built.string() + " " + source.string()).c_str()) == 0);
+        fs::rename(built, game);
+    };
+    setenv("RECOMP_BUNDLES", (root / "bundles").c_str(), 1);
+    compile(RECOMP_ABI_VERSION + 1, 1);
+    scan_titles();
+    assert(g_titles.empty() && g_scanned.at(game.string()).problem.find("Rebuild") != std::string::npos);
+    compile(RECOMP_ABI_VERSION, 2);
+    scan_titles();
+    assert(g_titles.size() == 1 && g_titles.contains(2) && g_titles.at(2)->title_id == 2);
+    compile(RECOMP_ABI_VERSION, 3);
+    scan_titles();
+    assert(g_titles.size() == 1 && g_titles.contains(3) && g_titles.at(3)->title_id == 3);
+    fs::remove(game);
+    scan_titles();
+    assert(g_titles.empty() && g_scanned.empty());
     for (const char *name : {"XDG_CACHE_HOME", "RECOMP_ROOT", "RECOMP_BUNDLES"}) unsetenv(name);
     fs::remove_all(root);
 }

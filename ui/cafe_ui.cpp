@@ -259,8 +259,10 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     NandStore::setHost(host);
     TitleLibrary::setHost(host);
     TitleLibrary::setTitles(host->titles, host->title_count);
+    TitleLibrary::reload();
     NandStore::onTitlesBuilt = [] { TitleLibrary::reload(); };
-    NandStore::listed = [] { return TitleLibrary::count(); };
+    NandStore::isReady = [](const QString &id) { return TitleLibrary::ready(id.toULongLong(nullptr, 16)); };
+    NandStore::nameOf = [](const QString &id) { return TitleLibrary::name(id.toULongLong(nullptr, 16)); };
 
     TeardownHold teardown;
     QQuickView view;
@@ -308,6 +310,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     // Follow the main view's first frame, since the hidden GamePad cannot render its own.
     auto *guest = view.rootObject()->findChild<GuestView *>();
     auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
+    auto *nand = view.engine()->singletonInstance<NandStore *>("Cafe.Ui", "NandStore");
     InputWatcher input;
     input.preferences = preferences;
     view.installEventFilter(&input);
@@ -397,6 +400,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         env.remove("CAFE_STDERR_FD");
         env.insert("CAFE_SESSION_TITLE", id);
         env.insert("CAFE_UI_WINDOW", socket);
+        // The firmware may have moved since IOSU was built from it.
+        if (!env.contains("RECOMP_FW_IMG") && nand->hasFirmware()) env.insert("RECOMP_FW_IMG", nand->firmwarePath());
         for (uint32_t i = 0; i < host->title_count; ++i)
             if (host->titles[i].id == id.toULongLong(nullptr, 16))
                 env.insert("CAFE_SESSION_BUNDLE", QString::fromUtf8(host->titles[i].name));

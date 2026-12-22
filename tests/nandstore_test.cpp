@@ -26,6 +26,29 @@ QString listing(const QString &archive) {
     assert(tar.waitForFinished() && tar.exitCode() == 0);
     return QString::fromUtf8(tar.readAll());
 }
+
+// The bundles the host reports.
+struct Bundle {
+    CafeUiBundleKind kind;
+    QByteArray path, problem;
+};
+std::vector<Bundle> bundles;
+void list_bundles(void *, const CafeUiBundle **list, uint32_t *count) {
+    static std::vector<CafeUiBundle> found;
+    found.clear();
+    for (const Bundle &bundle : bundles) found.push_back({bundle.kind, 0, bundle.path.constData(), bundle.problem.constData()});
+    *list = found.data();
+    *count = uint32_t(found.size());
+}
+
+// The start of a firmware file: these bytes, then the ARM program at `offset`.
+QByteArray firmware(const QByteArray &magic, int offset) {
+    QByteArray data(0x900, '\0');
+    data.replace(0, magic.size(), magic);
+    data.replace(offset, 6, QByteArray("\x7f" "ELF\x01\x02", 6));
+    data[offset + 0x13] = 40;
+    return data;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -36,9 +59,17 @@ int main(int argc, char **argv) {
     assert(NandStore::describeStep("== nand: checking /a/nand") == "Updating the NAND");
     assert(NandStore::describeStep("== nand init (/a/nand)") == "Updating the NAND");
     assert(NandStore::describeStep("== host (/a/host/cafe)") == "Building the runtime");
-    assert(NandStore::describeStep("== menu") == "Building menu");
+    assert(NandStore::describeStep("== menu") == "Building Wii U Menu");
     assert(NandStore::describeStep("== chat (skipped: /a/code not in dump)").isEmpty());
     assert(NandStore::describeStep("   Compiling rpxrecomp v0.1.0").isEmpty());
+    assert(NandStore::describeError("/a/b.c:12:3: error: unknown type name 'x'") == "unknown type name 'x'");
+    assert(NandStore::describeError("error: could not compile `rpxrecomp`") == "could not compile `rpxrecomp`");
+    // As CMake prints them before "-- Configuring incomplete, errors occurred!".
+    assert(NandStore::describeError("CMake Error: The current CMakeCache.txt directory /a is different than the directory /b") ==
+           "The current CMakeCache.txt directory /a is different than the directory /b");
+    assert(NandStore::describeError("CMake Error at CMakeLists.txt:7 (find_package):") == "CMake stopped at CMakeLists.txt:7");
+    assert(NandStore::describeError("-- Configuring incomplete, errors occurred!").isEmpty());
+    assert(NandStore::describeError("make: *** [host.mk:41: host] Error 1").isEmpty());
 
     QTemporaryDir scratch;
     assert(scratch.isValid());
@@ -63,7 +94,9 @@ int main(int argc, char **argv) {
 
     NandStore store;
     assert(store.staleBundle().isEmpty());
-    host.outdated = [](void *) { return "/bundles/set/set.so was built for ABI 1"; };
+    host.bundles = list_bundles;
+    bundles = {{CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "/bundles/set/set.so was built for ABI 1"}};
+    store.recheck();
     assert(store.staleBundle() == "/bundles/set/set.so was built for ABI 1");
     assert(NandStore::location() == nand && store.exists() && !store.hasDump());
     assert(store.backupsPath() == scratch.path() + "/backups");
@@ -104,6 +137,7 @@ int main(int argc, char **argv) {
                 "echo \"$@\" >> " + log.toUtf8() + "\n"
                 "if [ \"$1 $2\" = \"nand install\" ]; then\n"
                 "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\"; exit 1; }\n"
+                "  [ -z \"$FAKE_STALL\" ] || { mkdir \"$FAKE_STALL/.rpxrecomp-$$-0.partial\"; sleep 30; }\n"
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
                 "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
@@ -111,6 +145,9 @@ int main(int argc, char **argv) {
                 "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
                 "fi\n");
     QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
+    // What every title needs is compiled.
+    const std::vector<Bundle> core{{CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/root/app.so", ""}};
+    bundles = core;
     NandStore importer;
     assert(importer.importBlocked().isEmpty());
     const QString dump = scratch.path() + "/dump";
@@ -128,11 +165,11 @@ int main(int argc, char **argv) {
     QStringList progress;
     QObject::connect(&importer, &NandStore::progressChanged, [&] { progress << importer.progressTitle() + "|" + importer.progressDetail(); });
     importer.importTitle(QUrl::fromLocalFile(dump).toString());
-    assert(importer.busy() && importer.job() == "import" && importer.step() == "Adding to the NAND");
-    assert(importer.compiling() && importer.progressTitle() == "Adding to the NAND" && importer.progressIndeterminate());
+    assert(importer.busy() && importer.job() == "import" && importer.step() == "Copying the game to the console storage");
+    assert(importer.compiling() && importer.progressTitle() == "Adding your game" && importer.progressIndeterminate());
     waiting.exec();
-    assert(progress.contains("Compiling Gambit|Compiling code, 2 of 4") && progress.last() == "Compiling Gambit|Linking" && importer.progressPercent() == 99 && !importer.compiling());
-    assert(importer.succeeded() && message == "Added Gambit to your library." && listed == 1);
+    assert(progress.contains("Getting Gambit ready|Compiling code, 2 of 4") && progress.last() == "Getting Gambit ready|Linking" && importer.progressPercent() == 99 && !importer.compiling());
+    assert(importer.succeeded() && message == "Gambit is ready to play." && listed == 1);
     QFile logged(log);
     assert(logged.open(QIODevice::ReadOnly));
     const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
@@ -142,14 +179,14 @@ int main(int argc, char **argv) {
 
     importer.importTitle(scratch.path() + "/missing");
     waiting.exec();
-    assert(!importer.succeeded() && message == "Could not add the title: no app.xml and no title ID in the path");
+    assert(!importer.succeeded() && message == "Could not add the title: no app.xml and no title ID in the path" && listed == 2);
 
     // An update rebuilds the installed base game, including its code mods.
     assert(QDir().mkpath(nand + "/mods"));
     qputenv("FAKE_ID", "0005000e12345600");
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.succeeded() && listed == 2);
+    assert(importer.succeeded() && listed == 3);
     const QString build = lines[1] + " --mods-dir " + nand + "/mods";
     assert(QString::fromUtf8(logged.readAll()).split('\n').contains(build));
 
@@ -159,8 +196,8 @@ int main(int argc, char **argv) {
     qputenv("FAKE_WORD", "already installed");
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.succeeded() && !importer.restartNeeded() && listed == 3);
-    assert(message == "Added Gambit to your library.");
+    assert(importer.succeeded() && !importer.restartNeeded() && listed == 4);
+    assert(message == "Gambit is ready to play.");
 
     logged.readAll();
     importer.rebuildTitle("0005000012345600", "Gambit");
@@ -168,7 +205,7 @@ int main(int argc, char **argv) {
     importer.rebuildTitle("bad");
     assert(importer.busy() && !importer.succeeded() && message.contains("busy"));
     waiting.exec();
-    assert(importer.succeeded() && !importer.restartNeeded() && listed == 4 && importer.lastJob() == "rebuild");
+    assert(importer.succeeded() && !importer.restartNeeded() && listed == 5 && importer.lastJob() == "rebuild");
     assert(message == "Rebuilt Gambit." && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
 
     importer.rebuildTitle("00050000../badid");
@@ -179,7 +216,7 @@ int main(int argc, char **argv) {
     importer.rebuildTitle("00050000ABCDEF12");
     assert(importer.rebuildingId() == "00050000abcdef12");
     waiting.exec();
-    assert(importer.succeeded() && listed == 5);
+    assert(importer.succeeded() && listed == 8);
 
     // Importing a title with no program clears stale rebuildingId from the prior rebuild.
     qputenv("FAKE_ID", "0005000c12345600");
@@ -233,20 +270,186 @@ int main(int argc, char **argv) {
     assert(!importer.busy() && !importer.succeeded() && message.contains("Run make"));
     host.build_id = nullptr;
 
+    // Canceling the copy removes what it had copied, and no other command's.
+    const QString titles = nand + "/mlc/usr/title/00050000/";
+    write(titles + ".rpxrecomp-1-0.partial/x", "x");
+    qputenv("FAKE_STALL", titles.toUtf8());
+    importer.importTitle(dump);
+    while (QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden).size() < 2) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    importer.cancel();
+    waiting.exec();
+    assert(!importer.succeeded() && message == "Canceled. Nothing was added.");
+    assert(QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden) == QStringList{".rpxrecomp-1-0.partial"});
+    qunsetenv("FAKE_STALL");
+
+    // The game's name comes from the library when it knows one.
+    qputenv("FAKE_ID", "0005000012345600");
+    NandStore::nameOf = [](const QString &id) { return id == "0005000012345600" ? QString("Gambit: The Game") : QString(); };
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(message == "Gambit: The Game is ready to play." && importer.rebuildingName() == "Gambit: The Game");
+    NandStore::nameOf = {};
+
+    // Play starts a title that can run, without running anything.
+    QStringList launched;
+    QObject::connect(&importer, &NandStore::launchReady, [&](const QString &id, const QString &) { launched << id; });
+    bool compiled = true;
+    NandStore::isReady = [&](const QString &) { return compiled; };
+    logged.readAll();
+    importer.play("0005000012345600", "Gambit");
+    assert(!importer.busy() && launched.size() == 1 && logged.readAll().isEmpty());
+    // Otherwise it compiles the title, then starts it.
+    compiled = false;
+    NandStore::onTitlesBuilt = [&] { compiled = compiled || !importer.succeeded(); };
+    importer.play("0005000012345600", "Gambit");
+    assert(importer.busy() && importer.job() == "play" && importer.progressTitle() == "Getting Gambit ready" && launched.size() == 1);
+    compiled = false;
+    NandStore::onTitlesBuilt = [&] { compiled = true; };
+    waiting.exec();
+    assert(importer.succeeded() && launched.size() == 2);
+    // Hidden, it only says that the title is ready.
+    compiled = false;
+    NandStore::onTitlesBuilt = {};
+    importer.play("0005000012345600", "Gambit");
+    NandStore::onTitlesBuilt = [&] { compiled = true; };
+    importer.hideProgress();
+    waiting.exec();
+    assert(importer.succeeded() && message == "Gambit is ready to play." && launched.size() == 2);
+    // A build that ends well and still cannot start does not try to.
+    compiled = false;
+    NandStore::onTitlesBuilt = {};
+    importer.play("0005000012345600", "Gambit");
+    waiting.exec();
+    assert(!importer.succeeded() && message.startsWith("Could not start Gambit") && launched.size() == 2);
+    // Without what every title needs, it says what to choose.
+    bundles.clear();
+    importer.play("0005000012345600", "Gambit");
+    assert(!importer.busy() && !importer.succeeded() && message.startsWith("Cafe's system files need compiling first."));
+
+    // The parts that cannot run are the only ones setup.sh builds, before the title.
+    write(scratch.path() + "/repo/scripts/system-titles.txt", "# comment\nmenu:00050010/10040?00::Wii U Menu\nset:00050010/10047100::System Settings\n"
+                                                              "hbm:00050030/1001010a:--slot hbm:HOME Menu\n");
+    const QString setup = scratch.path() + "/repo/scripts/setup.sh";
+    write(setup, "#!/bin/sh\necho \"setup $@\" >> " + log.toUtf8() + "\n[ -z \"$FAKE_FAIL\" ] || { echo 'x.c:1: error: broken'; echo 'make: *** [all] Error 1'; exit 1; }\n");
+    QFile::setPermissions(setup, QFile::permissions(setup) | QFile::ExeUser);
+    const QString console = scratch.path() + "/dumps";
+    write(console + "/system/title/00050010/1000400a/code/root.rpx", "rpx");
+    for (const char *title : {"00050010/10040100", "00050010/10047100"}) write(console + "/storage_mlc01/sys/title/" + title + "/code/app.rpx", "rpx");
+    write(scratch.path() + "/repo/build/dumps/fw/fw-body.bin", firmware("", 0x604));
+    qunsetenv("FW_BODY");
+    NandStore builder;
+    QObject::connect(&builder, &NandStore::finished, [&](const QString &text) {
+        message = text;
+        waiting.quit();
+    });
+    QObject::connect(&builder, &NandStore::launchReady, [&](const QString &id, const QString &) { launched << id; });
+    // HOME Menu has no program in this dump, so it does not count.
+    assert(builder.systemTotal() == 2 && builder.systemBuilt() == 0 && builder.systemMissing() == "Wii U Menu, System Settings");
+    logged.readAll();
+    bundles = {core[1]};
+    NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
+    builder.play("0005000012345600", "Gambit");
+    // The recheck before play found everything, so nothing ran.
+    assert(launched.size() == 3 && logged.readAll().isEmpty());
+    bundles = {core[1]};
+    compiled = false;
+    NandStore::onTitlesBuilt = {};
+    builder.play("0005000012345600", "Gambit");
+    assert(builder.busy() && builder.progressStep() == "Part 1 of 2: system files");
+    NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
+    waiting.exec();
+    const QStringList steps = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
+    assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") && steps[0].endsWith(" --skip root --skip menu --skip set"));
+    assert(steps[1].contains("0005000012345600"));
+
+    // The system apps: the missing ones, and all of them when none is.
+    bundles = core;
+    bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/bundles/menu/men.so", ""});
+    bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "old"});
+    NandStore::onTitlesBuilt = {};
+    builder.recheck();
+    assert(builder.systemBuilt() == 1 && builder.systemOutdated() == 1 && builder.systemMissing() == "System Settings");
+    builder.build();
+    waiting.exec();
+    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --skip iosu --skip root --skip menu\n"));
+    bundles.back().problem.clear();
+    builder.recheck();
+    builder.build();
+    waiting.exec();
+    assert(builder.succeeded() && !QString::fromUtf8(logged.readAll()).contains("--skip"));
+    // The first error is the reason, not make's last line.
+    qputenv("FAKE_FAIL", "1");
+    builder.build();
+    waiting.exec();
+    assert(!builder.succeeded() && message == "Could not build the system apps: broken");
+    qunsetenv("FAKE_FAIL");
+    bundles.clear();
+
+    // Reset creates the new storage before it moves the current one, which stays when that fails.
+    write(nand + "/marker", "mine");
+    write(nand + "/slc/title/00050010/1000400a/code/coreinit.rpl", "rpl");
+    write(nand + "/slc/config/system.xml", "xml");
+    write(nand + "/slc/rights/ticket/apps/1.tik", "tik");
+    const auto backups = [&] { return QDir(scratch.path()).entryList({"nand.*"}, QDir::Dirs); };
+    // A complete NAND lets an incomplete dump build titles, but not replace that NAND.
+    builder.recheck();
+    assert(builder.hasDump() && !builder.missingTools().isEmpty());
+    builder.reset();
+    assert(!builder.busy() && QFile::exists(nand + "/marker") && backups().isEmpty());
+    for (const char *file : {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
+        write(console + "/system/" + file, "x");
+    write(tool, "#!/bin/sh\n[ -z \"$FAKE_FAIL\" ] || { echo 'no space left'; exit 1; }\n"
+                "[ -n \"$FAKE_EMPTY\" ] && exit 0\n"
+                "mkdir -p \"$5\" && cp -r '" + nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() + "/nand.json' \"$5\"\n");
+    qputenv("FAKE_FAIL", "1");
+    builder.reset();
+    waiting.exec();
+    assert(!builder.succeeded() && message == "Nothing was changed. Could not create new storage: no space left");
+    assert(QFile::exists(nand + "/marker") && backups().isEmpty());
+    qunsetenv("FAKE_FAIL");
+    // A command that ends well without making one is no success.
+    qputenv("FAKE_EMPTY", "1");
+    builder.reset();
+    waiting.exec();
+    assert(!builder.succeeded() && QFile::exists(nand + "/marker") && backups().isEmpty());
+    qunsetenv("FAKE_EMPTY");
+    builder.reset();
+    waiting.exec();
+    assert(builder.succeeded() && builder.exists() && !QFile::exists(nand + "/marker") && backups().size() == 1);
+    assert(QFile::exists(scratch.path() + "/" + backups()[0] + "/marker") && message.contains(backups()[0]));
+
     // Custom dump and firmware paths persist, accept file URLs, normalize storage_mlc01, and recheck live.
     qunsetenv("CAFE_DUMPS");
     qunsetenv("FW_BODY");
+    QFile::remove(scratch.path() + "/repo/build/dumps/fw/fw-body.bin");
     NandStore setupStore;
     assert(!setupStore.hasDump() && !setupStore.hasFirmware() && !setupStore.restartNeeded());
     const QString customDump = scratch.path() + "/my-dump";
     const QString customFw = scratch.path() + "/my-fw/fw-body.bin";
+    write(customDump + "/readme.txt", "x");
+    setupStore.setDumpPath(customDump);
+    assert(!setupStore.hasDump() && setupStore.dumpStatus().contains("is not a console dump"));
     write(customDump + "/storage_mlc01/sys/title/00050010/10040100/meta/meta.xml", "<meta/>");
+    setupStore.recheck();
+    assert(!setupStore.hasDump() && setupStore.dumpStatus().contains("incomplete"));
+    for (const char *file : {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
+        write(customDump + "/system/" + file, "x");
     // Picking storage_mlc01 directly steps up to the parent dump root.
     setupStore.setDumpPath(QUrl::fromLocalFile(customDump + "/storage_mlc01").toString());
     assert(setupStore.dumpsPath() == customDump && setupStore.hasDump());
     setupStore.setFirmwarePath(QUrl::fromLocalFile(customFw).toString());
     assert(setupStore.firmwarePath() == customFw && !setupStore.hasFirmware());
+    // Files that are not the decrypted body are named.
     write(customFw, "fw");
+    setupStore.recheck();
+    assert(!setupStore.hasFirmware() && setupStore.firmwareStatus().contains("not a decrypted fw.img body"));
+    write(customFw, firmware("\xEF\xA2\x82\xD9", 0x700));
+    setupStore.recheck();
+    assert(!setupStore.hasFirmware() && setupStore.firmwareStatus().contains("still encrypted"));
+    write(customFw, firmware("\xEF\xA2\x82\xD9", 0x804));
+    setupStore.recheck();
+    assert(!setupStore.hasFirmware() && setupStore.firmwareStatus().contains("0x200-byte header"));
+    write(customFw, firmware("", 0x604));
     setupStore.recheck();
     assert(setupStore.hasFirmware());
     // Saved paths reload on a new NandStore instance when env vars are unset.

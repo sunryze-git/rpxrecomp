@@ -2,28 +2,35 @@ import QtQuick
 import QtQuick.Controls.Basic
 import Cafe.Ui
 
-// Follows a command that compiles titles (build, rebuild or import). Hide leaves it running in the
+// Follows a command that compiles titles (build, rebuild, import or play). Hide leaves it running in the
 // background, and the NAND page reopens this. When the command ends it shows the outcome until closed.
 Popup {
     id: popup
     signal openLogs
     signal copied
     signal play(string titleId, string name)
+    signal openNand
+    // Closed without starting anything, so the focus can go back.
+    signal returned
     // True when no title is running and Cafe has a library, so a title may start now.
     property bool canPlay: false
     // The outcome of the command that ended while this was open, or empty while one runs.
     property string outcome
     property bool outcomeOk: false
     property bool canceling: false
-    // Where the focus goes when this closes.
-    property Item returnFocus
+    // The running command was hidden, so it does not come back by itself.
+    property bool wasHidden: false
+    // Why nothing was compiled: something has to be chosen on the NAND page.
+    readonly property bool blocked: done && NandStore.lastJob !== "build" && outcome.includes("on the NAND page")
+    // The command that failed left the game installed, so Play tries again.
+    readonly property bool retryable: done && !outcomeOk && !blocked && builtId.length > 0 && NandStore.lastJob !== "rebuild"
     readonly property bool done: outcome.length > 0
     // The game the command added or rebuilt, which can start from here.
     property string builtId
     property string builtName
     // A build that replaced Cafe itself waits for a restart.
     readonly property bool needsRestart: done && NandStore.restartNeeded
-    readonly property bool playable: done && outcomeOk && canPlay && builtId.length > 0 && !needsRestart
+    readonly property bool playable: done && outcomeOk && canPlay && builtId.length > 0 && !needsRestart && !blocked
     readonly property real fraction: NandStore.progressPercent / 100
 
     anchors.centerIn: parent
@@ -35,17 +42,22 @@ Popup {
     closePolicy: Popup.CloseOnEscape
     onOpened: (done ? closeButton : hideButton).forceActiveFocus()
     onClosed: {
-        if (NandStore.compiling) NandStore.hideProgress()
+        if (NandStore.compiling) {
+            wasHidden = true
+            NandStore.hideProgress()
+        }
+        canceling = false
         outcome = ""
         builtId = ""
         builtName = ""
-        if (returnFocus) returnFocus.forceActiveFocus()
+        returned()
     }
 
     function sync() {
         if (NandStore.compiling && !NandStore.progressHidden && !visible) {
             outcome = ""
             canceling = false
+            wasHidden = false
             open()
         }
     }
@@ -54,14 +66,18 @@ Popup {
         target: NandStore
         function onChanged() { popup.sync() }
         function onFinished(message) {
+            // Play that ended well starts the title, and one that never ran has something to say.
+            if (NandStore.lastJob === "play" && !NandStore.succeeded && !popup.visible && !popup.canceling && !popup.wasHidden) popup.open()
+            popup.wasHidden = false
             if (!popup.visible) return
-            if (popup.canceling) return popup.close()
+            if (popup.canceling || (NandStore.lastJob === "play" && NandStore.succeeded)) return popup.close()
             popup.outcome = message
             popup.outcomeOk = NandStore.succeeded
-            const game = NandStore.lastJob === "import" || NandStore.lastJob === "rebuild"
+            const game = ["import", "rebuild", "play"].includes(NandStore.lastJob)
             popup.builtId = game ? NandStore.rebuildingId : ""
             popup.builtName = game ? NandStore.rebuildingName : ""
-            const target = popup.playable ? playButton : popup.needsRestart ? restartButton : closeButton
+            popup.canceling = false
+            const target = popup.playable ? playButton : popup.needsRestart ? restartButton : popup.blocked ? nandButton : closeButton
             target.forceActiveFocus()
         }
     }
@@ -73,9 +89,15 @@ Popup {
 
         Text {
             width: parent.width
-            text: popup.done ? (popup.outcomeOk ? "Build finished" : "Build failed") : NandStore.progressTitle
+            text: !popup.done ? NandStore.progressTitle
+                : popup.playable ? popup.builtName + " is ready to play"
+                : popup.outcomeOk ? "Finished"
+                : popup.builtName ? "Could not get " + popup.builtName + " ready"
+                : NandStore.lastJob === "import" ? "Could not add the game" : "Build failed"
             color: Theme.ink
             font.pixelSize: Theme.tTitle
+            wrapMode: Text.Wrap
+            maximumLineCount: 3
             elide: Text.ElideRight
             textFormat: Text.PlainText
         }
@@ -151,6 +173,16 @@ Popup {
                 color: Theme.ink
                 font.pixelSize: Theme.tBody
             }
+            Text {
+                width: parent.width
+                topPadding: Theme.s2
+                text: NandStore.job === "play" ? "The game starts when this is done. If you hide this, press Play when it is ready."
+                    : NandStore.job === "import" ? "You can hide this and keep using Cafe. The game will be in your library."
+                    : "You can hide this and keep using Cafe."
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.WordWrap
+            }
         }
 
         // After it ends.
@@ -166,12 +198,21 @@ Popup {
             Text {
                 id: outcomeText
                 width: parent.width - Theme.s3
-                text: popup.outcome + (popup.needsRestart ? "\nCafe was updated. Restart to use the new version." : "")
+                text: (popup.playable ? "It is in your library." : popup.outcome) + (popup.needsRestart ? "\nCafe was updated. Restart to use the new version." : "")
                 color: popup.outcomeOk ? Theme.ink : Theme.danger
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 font.pixelSize: Theme.tBody
             }
+        }
+
+        Text {
+            visible: popup.retryable
+            width: parent.width
+            text: "The game is in your library. Press Play there to try again."
+            color: Theme.ink
+            font.pixelSize: Theme.tBody
+            wrapMode: Text.WordWrap
         }
 
         Row {
@@ -201,12 +242,23 @@ Popup {
                 onClicked: Preferences.restart()
             }
             CafeButton {
+                id: nandButton
+                visible: popup.blocked
+                text: "Open NAND"
+                primary: true
+                KeyNavigation.left: closeButton
+                onClicked: {
+                    popup.close()
+                    popup.openNand()
+                }
+            }
+            CafeButton {
                 id: closeButton
                 visible: popup.done
                 text: "Close"
-                primary: !popup.playable && !popup.needsRestart
+                primary: !popup.playable && !popup.needsRestart && !popup.blocked
                 KeyNavigation.left: failedLogsButton.visible ? failedLogsButton : null
-                KeyNavigation.right: playButton.visible ? playButton : restartButton.visible ? restartButton : null
+                KeyNavigation.right: playButton.visible ? playButton : restartButton.visible ? restartButton : nandButton.visible ? nandButton : null
                 onClicked: popup.close()
             }
             CafeButton {

@@ -11,6 +11,7 @@
 #include <QTimer>
 #include <functional>
 #include <memory>
+#include <vector>
 
 class NandStore : public QObject {
     Q_OBJECT
@@ -26,12 +27,26 @@ class NandStore : public QObject {
     Q_PROPERTY(bool hasFirmware READ hasFirmware NOTIFY changed)
     Q_PROPERTY(int titles READ titles NOTIFY changed)
     Q_PROPERTY(QString staleBundle READ staleBundle NOTIFY changed)
-    Q_PROPERTY(int built READ built NOTIFY changed)
+    // What to choose, or what is wrong with the chosen dump and firmware and what to do. Empty when there is
+    // nothing to say.
+    Q_PROPERTY(QString dumpStatus READ dumpStatus NOTIFY changed)
+    Q_PROPERTY(QString firmwareStatus READ firmwareStatus NOTIFY changed)
+    // Something was chosen, and it cannot be used.
+    Q_PROPERTY(bool dumpWrong READ dumpWrong NOTIFY changed)
+    Q_PROPERTY(bool firmwareWrong READ firmwareWrong NOTIFY changed)
+    // What the NAND lacks because its dump was incomplete, or empty.
+    Q_PROPERTY(QString nandProblem READ nandProblem NOTIFY changed)
+    // The system apps (HOME Menu, the Wii U Menu and others) the console has, how many of them can run, how
+    // many only need rebuilding, and the names of the first that cannot run.
+    Q_PROPERTY(int systemTotal READ systemTotal NOTIFY changed)
+    Q_PROPERTY(int systemBuilt READ systemBuilt NOTIFY changed)
+    Q_PROPERTY(int systemOutdated READ systemOutdated NOTIFY changed)
+    Q_PROPERTY(QString systemMissing READ systemMissing NOTIFY changed)
     // The Cafe program on disk is another build than the running one, so titles would start with a runtime
     // this window does not match. Cafe's own builds leave it alone.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
-    // The running command (verify, init, reset, backup, pull, build, rebuild or import), or empty.
+    // The running command (verify, init, reset, backup, pull, build, rebuild, import or play), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
     // What a running setup.sh is doing, from its step lines.
     Q_PROPERTY(QString step READ step NOTIFY changed)
@@ -48,7 +63,7 @@ class NandStore : public QObject {
     Q_PROPERTY(QString rebuildingId READ rebuildingId NOTIFY changed)
     // The name of that title, kept like its ID after the build ends.
     Q_PROPERTY(QString rebuildingName READ rebuildingName NOTIFY changed)
-    // Whether the running command compiles titles (build, rebuild or import), and how far it is.
+    // Whether the running command compiles titles (build, rebuild, import or play), and how far it is.
     Q_PROPERTY(bool compiling READ compiling NOTIFY changed)
     // The progress popup was hidden, so the build runs on in the background, until the command ends.
     Q_PROPERTY(bool progressHidden READ progressHidden NOTIFY changed)
@@ -56,7 +71,8 @@ class NandStore : public QObject {
     Q_PROPERTY(bool canceling READ canceling NOTIFY changed)
     Q_PROPERTY(QString progressTitle READ progressTitle NOTIFY progressChanged)
     Q_PROPERTY(QString progressDetail READ progressDetail NOTIFY progressChanged)
-    // "Step 3 of 17" for a build of several titles, or empty.
+    // "Step 3 of 17" for a build of several titles, "Part 1 of 2: system files" for a game that needs them,
+    // or empty.
     Q_PROPERTY(QString progressStep READ progressStep NOTIFY progressChanged)
     Q_PROPERTY(int progressPercent READ progressPercent NOTIFY progressChanged)
     Q_PROPERTY(bool progressIndeterminate READ progressIndeterminate NOTIFY progressChanged)
@@ -71,6 +87,13 @@ public:
     static QString location();
     // The status line for a line setup.sh prints, or empty for one that is not a step.
     static QString describeStep(const QString &line);
+    // Why a command failed, from a line of its output, or empty for one that does not say.
+    static QString describeError(const QString &line);
+    // A system app from scripts/system-titles.txt that the NAND or the dump holds.
+    struct SystemTitle {
+        QString name, id, label; // setup.sh's name, the title ID in hex, and what the console calls it
+    };
+    static std::vector<SystemTitle> systemTitles(const QString &dump = {});
 
     QString path() const { return root; }
     QString dumpsPath() const { return dumps; }
@@ -79,10 +102,18 @@ public:
     bool canVerify() const { return !tool.isEmpty(); }
     bool exists() const { return initialized; }
     bool hasDump() const { return dumped; }
+    QString dumpStatus() const { return dump_status; }
+    QString firmwareStatus() const { return firmware_status; }
+    bool dumpWrong() const { return dump_wrong; }
+    bool firmwareWrong() const { return firmware_wrong; }
+    QString nandProblem() const { return nand_problem; }
+    int systemTotal() const { return system_total; }
+    int systemBuilt() const { return system_built; }
+    int systemOutdated() const { return system_outdated; }
+    QString systemMissing() const { return system_missing; }
     bool hasFirmware() const { return firmware_ready; }
     int titles() const { return installed; }
-    QString staleBundle() const;
-    int built() const;
+    QString staleBundle() const { return stale_bundle; }
     bool restartNeeded() const { return needs_restart; }
     bool busy() const { return process != nullptr; }
     QString job() const { return running; }
@@ -105,10 +136,12 @@ public:
     int progressPercent() const { return progress.percent(); }
     bool progressIndeterminate() const { return progress.indeterminate(); }
     QString progressEta() const;
-    // Called after Cafe built a title, to list it. Set by the interface.
+    // Reads the bundles on disk again and lists their titles. Set by the interface.
     static inline std::function<void()> onTitlesBuilt;
-    // How many titles the library lists. Set by the interface.
-    static inline std::function<int()> listed;
+    // Whether the library can start a title (id in hex) as it is. Set by the interface.
+    static inline std::function<bool(const QString &)> isReady;
+    // A title's name from the library or its meta.xml, or empty. Set by the interface.
+    static inline std::function<QString(const QString &)> nameOf;
     // The running Cafe program. Tests replace it.
     static inline QString program;
 
@@ -122,7 +155,7 @@ public:
     Q_INVOKABLE bool programReplaced();
     Q_INVOKABLE void verify();
     Q_INVOKABLE void initialize();
-    // Moves the NAND aside under a dated name before creating a new one from the dump.
+    // Creates a new NAND from the dump, then swaps it with the current one, which is kept under a dated name.
     Q_INVOKABLE void reset();
     // Archives the saves of one title (id in hex), or of every title, into the backups folder.
     Q_INVOKABLE void backupSaves(const QString &id = {}, const QString &name = {});
@@ -132,8 +165,11 @@ public:
     // Pulls a fresh dump from the console agent (console: its address, or empty to find it), then
     // brings the NAND up to date with it.
     Q_INVOKABLE void pull(const QString &console);
-    // Builds the runtime and every system title from the dump next to the running Cafe.
+    // Builds the runtime and the system apps from the dump next to the running Cafe: those that cannot
+    // run yet, or all of them when all can.
     Q_INVOKABLE void build();
+    // Starts a title (id in hex) with launchReady, after compiling what it lacks.
+    Q_INVOKABLE void play(const QString &id, const QString &name);
     // Installs a decrypted game dump (a folder path or file URL) into the NAND, then builds it.
     Q_INVOKABLE void importTitle(const QString &location);
     Q_INVOKABLE void rebuildTitle(const QString &id, const QString &name = {});
@@ -147,29 +183,61 @@ signals:
     void progressChanged();
     // A command ended, with its outcome.
     void finished(const QString &message);
+    // Everything play() needs is there. Not sent when its progress was hidden.
+    void launchReady(const QString &id, const QString &name);
 
 private:
     void refresh();
     bool sameProgram();
     bool sourceChanged() const;
+    void readDump();
+    void readFirmware();
+    void readNand();
+    void readBundles();
     void finish(const QString &message, bool ok);
-    // `then` runs after a command that succeeded, in place of ending the job. `environment` holds
-    // NAME=value entries added to the command's environment, and `step` is what the job shows meanwhile.
+    QString canceledMessage() const;
+    // `then` runs after a command that succeeded, in place of ending the job. `failed` says what did not
+    // work, and the reason is added to it. `environment` holds NAME=value entries added to the command's
+    // environment, and `step` is what the job shows meanwhile.
     void run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
              const QString &failed, std::function<void()> then = {}, const QStringList &environment = {},
              const QString &step = {});
     void buildInstalled(const QString &id, const QString &name);
-    void buildTitleBundle(const QString &job, const QString &id, const QString &name, const QString &directory);
-    QString building, building_name;
+    // Builds IOSU and root first if they cannot run, then the title. `then` follows both.
+    void buildGame(const QString &job, const QString &id, const QString &name, std::function<void()> then);
+    void buildTitleBundle(const QString &job, const QString &id, const QString &name, std::function<void()> then);
+    // Runs setup.sh for the parts named in `parts` (iosu, root or a system title's name).
+    void buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,
+                    std::function<void()> then);
+    // The parts every title needs that cannot run yet, and why setup.sh cannot build parts, or empty.
+    QStringList missingCore() const;
+    QString partsBlocked(const QStringList &parts) const;
+    void removePartialCopy();
+    void forgetTarget();
+    // Ends creating or resetting the NAND: well only when a complete one is there.
+    void finishStorage(const QString &message);
+    // Whether the NAND is one, and no other process holds it.
+    bool resettable() const;
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
-    QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;
-    bool initialized = false, dumped = false, firmware_ready = false, needs_restart = false, success = false, canceled = false, hidden = false;
+    QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome;
+    // The title a command builds.
+    QString building, building_name;
+    // The first error a command printed, and the last line that says anything.
+    QString firstError, lastLine;
+    QString dump_status, firmware_status, nand_problem, stale_bundle, system_missing;
+    // What can run, by setup.sh's name for it or the title ID.
+    QStringList ready_parts;
+    bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,
+         firmware_ready = false, firmware_wrong = false, needs_restart = false,
+         success = false, canceled = false, hidden = false,
+         subject = false; // the title itself is compiling, not what it needs
     QByteArray program_identity;
     QFile started_program;
     std::unique_ptr<QFile> checked_program;
-    int installed = 0;
+    int installed = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
     QProcess *process = nullptr;
+    qint64 process_id = 0; // of the canceled command
     BuildProgress progress;
     QElapsedTimer clock;
     QTimer ticker;

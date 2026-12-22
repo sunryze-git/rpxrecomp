@@ -29,6 +29,8 @@ class Preferences : public QObject {
     // Where the last run was restarted from: tab and title (the selected title ID).
     // Read once at start, so a normal start restores nothing.
     Q_PROPERTY(QVariantMap restored READ restored CONSTANT)
+    // The library's note about an unfinished system build was put off until the next start.
+    Q_PROPERTY(bool setupDismissed MEMBER setup_dismissed NOTIFY changed)
 
 public:
     explicit Preferences(QObject *parent = nullptr);
@@ -77,5 +79,5 @@ private:
     QVariantMap current, started, restored_place;
     int place_tab = 0;
     QString place_title;
-    bool menu_open = false, app_active = true, capture = false, controller_input = false;
+    bool menu_open = false, app_active = true, capture = false, controller_input = false, setup_dismissed = false;
 };

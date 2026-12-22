@@ -1009,24 +1009,46 @@ const char *build_id() {
 #endif
 }
 
+namespace {
+// The bundle in an iosu.so and its library, or null with the reason this host cannot use it.
+const IosuBundle *open_bundle(const std::string &path, void *&library, std::string &error) {
+    library = platform::library_open(path);
+    if (!library) {
+        error = "cannot load " + path + ": " + platform::library_error() + ". Rebuild this bundle.";
+        return nullptr;
+    }
+    auto *bundle = (const IosuBundle *)platform::library_symbol(library, "iosu_bundle");
+    if (!bundle || bundle->abi_version != IOSU_ABI_VERSION)
+        error = path + " needs IOSU ABI " + std::to_string(IOSU_ABI_VERSION) + ". Rebuild this bundle.";
+#ifdef IOSU_BUILD_ID
+    auto id = (const char *)platform::library_symbol(library, "iosu_build_id");
+    if (error.empty() && (!id || strcmp(id, IOSU_BUILD_ID)))
+        error = path + " has a missing or incompatible IOSU build ID. Rebuild this bundle.";
+#endif
+    if (error.empty()) return bundle;
+    platform::library_close(library);
+    return nullptr;
+}
+} // namespace
+
+std::string problem(const std::string &path) {
+    std::string error;
+    void *library = nullptr;
+    if (open_bundle(path, library, error)) platform::library_close(library);
+    return error;
+}
+
 void start(const std::string &path, const std::function<void(uint32_t)> &before_processes) {
     if (access(path.c_str(), F_OK) != 0) {
         log_line("iosu: no IOSU bundle at %s; its processes' devices (/dev/im, /dev/usr_cfg) are missing", path.c_str());
         return;
     }
-    void *library = platform::library_open(path);
-    if (!library) fatal("cannot load %s: %s. Rebuild this bundle.", path.c_str(), platform::library_error().c_str());
-    auto *bundle = (const IosuBundle *)platform::library_symbol(library, "iosu_bundle");
-    if (!bundle || bundle->abi_version != IOSU_ABI_VERSION)
-        fatal("%s needs IOSU ABI %u. Rebuild this bundle.", path.c_str(), IOSU_ABI_VERSION);
-#ifdef IOSU_BUILD_ID
-    auto id = (const char *)platform::library_symbol(library, "iosu_build_id");
-    if (!id || strcmp(id, IOSU_BUILD_ID))
-        fatal("%s has a missing or incompatible IOSU build ID. Rebuild this bundle.", path.c_str());
-#endif
+    void *library = nullptr;
+    std::string error;
+    auto *bundle = open_bundle(path, library, error);
+    if (!bundle) fatal("%s", error.c_str());
     if (!platform::map_fixed(IOS_MEM_BASE, 1ull << 32)) fatal("cannot reserve IOSU's address space at %#llx", IOS_MEM_BASE);
     if (bundle->fw_sha256 && *bundle->fw_sha256) {
-        std::string error;
         std::vector<uint8_t> fw;
         if (!load_firmware_source(path, bundle->fw_sha256, fw, error)) fatal("%s", error.c_str());
         for (uint32_t i = 0; i < bundle->segment_count; i++) {

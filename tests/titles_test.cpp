@@ -72,16 +72,32 @@ int main() {
     assert(model.totalCount() == 3 && model.rowCount() == 3 && totalChanges == 1);
     assert(model.data(model.index(0, 0), TitleLibrary::NameRole).toString() == "Amber Peak");
 
-    // The first title Cafe builds counts at once, without a restart.
-    static const CafeUiTitle *built = nullptr;
-    static uint32_t builtCount = 0;
+    // Reading again merges what the host can start with the installed games it cannot start yet.
+    const QString nand = scratch.path() + "/nand", games = nand + "/mlc/usr/title/00050000/";
+    for (const char *low : {"10101d00", "20202020", "30303030"}) write(games + low + "/code/game.rpx", "rpx");
+    write(games + "20202020/meta/meta.xml", "<menu><longname_en>Dune Relay</longname_en></menu>");
+    write(games + ".rpxrecomp-1-0.partial/code/game.rpx", "rpx");
+    write(games + "40404040/content/data.bin", "no program");
+    static const CafeUiTitle running[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""}};
+    static const CafeUiBundle found[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/bundles/0005000030303030/game.so", "built for ABI 1"}};
     CafeUiHost host{};
-    host.rescan = [](void *, const CafeUiTitle **list, uint32_t *count) { *list = built, *count = builtCount; };
+    host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = running, *count = 1; };
+    host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found, *count = 1; };
     TitleLibrary::setHost(&host);
     TitleLibrary::reload();
-    assert(TitleLibrary::count() == 0 && model.totalCount() == 0);
-    built = updated;
-    builtCount = 1;
+    assert(model.totalCount() == 3);
+    const auto state = [&](const QString &name) {
+        for (int row = 0; row < model.rowCount(); ++row)
+            if (model.data(model.index(row, 0), TitleLibrary::NameRole).toString() == name)
+                return model.data(model.index(row, 0), TitleLibrary::StateRole).toInt();
+        return -1;
+    };
+    assert(state("Starlight Drift") == int(TitleLibrary::State::Ready));
+    assert(state("Dune Relay") == int(TitleLibrary::State::NotCompiled));
+    assert(state("0005000030303030") == int(TitleLibrary::State::Outdated));
+    assert(TitleLibrary::ready(0x0005000010101d00ULL) && !TitleLibrary::ready(0x0005000020202020ULL));
+    // The same titles leave the page where it is.
+    resets = 0;
     TitleLibrary::reload();
-    assert(TitleLibrary::count() == 1 && model.totalCount() == 1);
+    assert(!resets);
 }

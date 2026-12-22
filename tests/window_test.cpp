@@ -118,6 +118,12 @@ int main(int argc, char **argv) {
     host.setting = [](void *, const char *, double) {};
     host.stop = [](void *) {};
     host.restart = [](void *) { ++restarts; };
+    // What every title needs is built.
+    host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+        static const CafeUiBundle core[] = {{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""}};
+        *list = core;
+        *count = 2;
+    };
     const CafeUiTitle titles[] = {{0x0005000010000001, "", "First"}, {0x0005000010000002, "", "Second"}};
     host.titles = titles;
     host.title_count = 2;

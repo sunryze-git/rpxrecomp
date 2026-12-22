@@ -2,24 +2,50 @@ import QtQuick
 import QtQuick.Dialogs
 import Cafe.Ui
 
-// Step-by-step first-time setup for Cafe: console dump & firmware, virtual NAND, system build, and
-// adding games. Used on the empty Library and at the top of the NAND page while setup is incomplete.
+// First-time setup for Cafe: three steps to a first game, one open at a time. Used on the empty Library
+// and at the top of the NAND page while the NAND is missing or incomplete. A step is done only while its
+// files pass their checks.
 Column {
     id: guide
     property bool running: false
     property bool showHeading: true
     readonly property bool locked: running || NandStore.busy
     readonly property bool step1Done: NandStore.hasDump && NandStore.hasFirmware
-    readonly property bool step2Done: NandStore.exists
-    readonly property bool step3Done: NandStore.built > 0
-    readonly property int activeStep: !NandStore.hasDump ? 1
-                                    : !step2Done ? 2
-                                    : !step1Done ? 1
-                                    : !step3Done ? 3
-                                    : 4
+    readonly property bool step2Done: NandStore.exists && NandStore.nandProblem.length === 0
+    readonly property int activeStep: !step1Done ? 1 : !step2Done ? 2 : 3
+    // Step 1 was opened again after it was done.
+    property bool revisiting: false
+    readonly property int openStep: revisiting ? 1 : activeStep
+    // Resetting was asked for, and waits for a second press.
+    property bool confirmingReset: false
+    // A control here was used, so the focus follows the steps.
+    property bool engaged: false
 
     width: parent ? parent.width : 0
     spacing: Theme.s2
+
+    onActiveStepChanged: {
+        revisiting = false
+        confirmingReset = false
+    }
+    // With the dump chosen, the firmware is next.
+    readonly property bool dumpChosen: NandStore.hasDump
+    onDumpChosenChanged: if (engaged && dumpChosen) Qt.callLater(focusStep)
+    onOpenStepChanged: if (engaged) Qt.callLater(focusStep)
+    function focusStep() {
+        const buttons = openStep === 1 ? [dumpButton, firmwareButton] : openStep === 2 ? [createButton, resetButton] : [gameButton]
+        const next = buttons.find(button => button.visible && button.enabled && button.primary)
+                  ?? buttons.find(button => button.visible && button.enabled)
+        if (visible) next?.forceActiveFocus(Qt.TabFocusReason)
+    }
+    Keys.onPressed: event => {
+        if (event.key !== Qt.Key_Escape && event.key !== Qt.Key_Back) return
+        if (!guide.confirmingReset && !guide.revisiting) return
+        guide.confirmingReset = false
+        guide.revisiting = false
+        Qt.callLater(guide.focusStep)
+        event.accepted = true
+    }
 
     property bool wasActive: Preferences.appActive
     Component.onCompleted: if (!NandStore.busy) NandStore.recheck()
@@ -32,237 +58,308 @@ Column {
         }
     }
 
-    function jobDetail(job, idle) {
-        if (NandStore.job === job) return (NandStore.step || "Working") + "…"
-        if (NandStore.lastJob === job && NandStore.result.length > 0) return NandStore.result
-        return idle
+    // What a running job does, or why the last one failed.
+    function working(job) { return NandStore.job === job ? (NandStore.step || "Working") + "…" : "" }
+    function failure(job) {
+        return NandStore.lastJob === job && !NandStore.succeeded && NandStore.job !== job ? NandStore.result : ""
     }
 
-    Text {
-        visible: guide.showHeading
+    Row {
         width: parent.width
         bottomPadding: Theme.s1
-        text: "Set up Cafe"
-        color: Theme.ink
-        font.pixelSize: Theme.tTitle
-        font.weight: Font.DemiBold
+        spacing: Theme.s3
+        Text {
+            id: heading
+            visible: guide.showHeading
+            text: "Set up Cafe"
+            color: Theme.ink
+            font.pixelSize: Theme.tTitle
+            font.weight: Font.DemiBold
+        }
+        Text {
+            y: guide.showHeading ? heading.baselineOffset - baselineOffset : 0
+            text: "Step " + guide.activeStep + " of 3"
+            color: Theme.muted
+            font.pixelSize: Theme.tLabel
+        }
     }
 
-    component StepCard: Rectangle {
+    // A problem with its remedy first, then the path it is about.
+    component Status: Column {
+        id: status
+        property string message
+        property bool wrong: false
+        property string path
+        width: parent.width
+        visible: message.length > 0 || path.length > 0
+        spacing: 2
+        Text {
+            visible: status.message.length > 0
+            width: parent.width
+            text: status.message
+            color: status.wrong ? Theme.danger : Theme.muted
+            font.pixelSize: Theme.tBody
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+        }
+        Text {
+            visible: status.path.length > 0
+            width: parent.width
+            text: status.path
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+            elide: Text.ElideMiddle
+            textFormat: Text.PlainText
+        }
+    }
+
+    component Step: Rectangle {
         id: card
         required property int number
         required property string title
-        required property string detail
-        property bool done: false
-        property bool active: false
-        default property alias actions: actionRow.data
+        required property string purpose
+        readonly property bool open: guide.openStep === number
+        readonly property bool done: number === 1 ? guide.step1Done : number === 2 && guide.step2Done
+        // Opens a finished step again.
+        property bool canRevisit: false
+        default property alias content: body.data
 
         width: parent.width
-        implicitHeight: body.implicitHeight + 2 * Theme.s3
+        implicitHeight: open ? Math.max(48, copy.implicitHeight + 2 * Theme.s3) : 48
         radius: Theme.rTile
-        color: active ? Theme.surfaceSubtle : "transparent"
-        border.color: active ? Theme.accentBorder : Theme.hairline
-        clip: false
+        color: open ? Theme.surfaceSubtle : "transparent"
+        border.color: open ? Theme.accentBorder : Theme.hairline
 
-        // Left rail marks the current next step.
         Rectangle {
-            visible: card.active
-            x: 1
-            y: Theme.s2
-            width: 3
-            height: parent.height - 2 * Theme.s2
-            radius: 1.5
-            color: Theme.accent
-            Accessible.ignored: true
-        }
-
-        Row {
-            id: body
+            id: badge
             x: Theme.s4
-            y: Theme.s3
-            width: parent.width - 2 * Theme.s4
+            y: card.open ? Theme.s3 : (card.height - height) / 2
+            width: 28
+            height: 28
+            radius: Math.min(14, Theme.rControl)
+            color: card.done ? Qt.alpha(Theme.good, 0.16) : card.open ? Theme.accentSoft : Theme.raised2
+            border.color: card.done ? Qt.alpha(Theme.good, 0.45) : card.open ? Theme.accentBorder : Theme.hairline
+            Accessible.ignored: true
+            Text {
+                anchors.centerIn: parent
+                text: card.done ? "✓" : String(card.number)
+                color: card.done ? Theme.good : card.open ? Theme.accent : Theme.muted
+                font.pixelSize: Theme.tBody
+                font.weight: Font.DemiBold
+                font.features: { "tnum": 1 }
+            }
+        }
+        Column {
+            id: copy
+            x: badge.x + badge.width + Theme.s3
+            y: card.open ? Theme.s3 + (badge.height - title.implicitHeight) / 2 : (card.height - title.implicitHeight) / 2
+            width: card.width - x - Theme.s4
             spacing: Theme.s3
-
-            Rectangle {
-                width: 28
-                height: 28
-                radius: Math.min(14, Theme.rControl)
-                color: card.done ? Qt.alpha(Theme.good, 0.16)
-                     : card.active ? Theme.accentSoft : Theme.raised2
-                border.color: card.done ? Qt.alpha(Theme.good, 0.45)
-                            : card.active ? Theme.accentBorder : Theme.hairline
-                Accessible.ignored: true
-
-                Text {
-                    anchors.centerIn: parent
-                    text: card.done ? "✓" : String(card.number)
-                    color: card.done ? Theme.good : card.active ? Theme.accent : Theme.muted
-                    font.pixelSize: Theme.tBody
-                    font.weight: Font.DemiBold
-                    font.features: { "tnum": 1 }
-                }
+            Text {
+                id: title
+                width: parent.width - (changeButton.visible ? changeButton.width : 0)
+                text: card.title
+                color: card.done || card.open ? Theme.ink : Theme.muted
+                font.pixelSize: Theme.tLabel
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
             }
-
+            Text {
+                visible: card.open
+                width: parent.width
+                text: card.purpose
+                color: Theme.ink
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.WordWrap
+            }
             Column {
-                width: parent.width - 28 - Theme.s3
-                spacing: Theme.s2
+                id: body
+                visible: card.open
+                width: parent.width
+                spacing: Theme.s3
+            }
+        }
+        CafeButton {
+            id: changeButton
+            visible: card.canRevisit && card.done && !card.open
+            anchors.right: parent.right
+            anchors.rightMargin: 2
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Change"
+            quiet: true
+            enabled: !guide.locked
+            Accessible.name: "Change " + card.title.toLowerCase()
+            onClicked: {
+                guide.engaged = true
+                guide.revisiting = true
+            }
+        }
+    }
 
-                Text {
-                    width: parent.width
-                    text: card.title
-                    color: card.done || card.active ? Theme.ink : Theme.muted
-                    font.pixelSize: Theme.tLabel
-                    font.weight: Font.DemiBold
-                    wrapMode: Text.WordWrap
+    Step {
+        number: 1
+        title: "Console files"
+        purpose: "Cafe runs your own console's software. Choose your Wii U dump and its decrypted firmware."
+        canRevisit: true
+
+        Status {
+            message: guide.working("pull") || guide.failure("pull")
+            wrong: NandStore.job !== "pull"
+        }
+        Status {
+            message: NandStore.dumpStatus
+            wrong: NandStore.dumpWrong
+            path: NandStore.hasDump ? "Dump: " + NandStore.dumps : NandStore.dumpWrong ? NandStore.dumps : ""
+        }
+        Status {
+            message: NandStore.firmwareStatus
+            wrong: NandStore.firmwareWrong
+            path: NandStore.hasFirmware ? "Firmware: " + NandStore.firmware : NandStore.firmwareWrong ? NandStore.firmware : ""
+        }
+        Flow {
+            width: parent.width
+            spacing: Theme.s2
+            CafeButton {
+                id: dumpButton
+                text: NandStore.hasDump ? "Change dump…" : "Choose dump…"
+                primary: !NandStore.hasDump
+                enabled: !guide.locked
+                onClicked: {
+                    guide.engaged = true
+                    dumpChooser.open()
                 }
-                Text {
-                    visible: card.detail.length > 0
-                    width: parent.width
-                    text: card.detail
-                    color: Theme.muted
-                    font.pixelSize: Theme.tBody
-                    wrapMode: Text.WordWrap
+            }
+            CafeButton {
+                id: firmwareButton
+                text: NandStore.hasFirmware ? "Change firmware…" : "Choose firmware…"
+                primary: NandStore.hasDump && !NandStore.hasFirmware
+                enabled: !guide.locked
+                onClicked: {
+                    guide.engaged = true
+                    fwChooser.open()
                 }
-                Flow {
-                    id: actionRow
-                    width: parent.width
-                    spacing: Theme.s2
+            }
+            CafeButton {
+                visible: NandStore.pullBlocked.length === 0
+                text: NandStore.job === "pull" ? "Cancel pull" : "Pull from console"
+                quiet: true
+                enabled: NandStore.job === "pull" || !guide.locked
+                onClicked: NandStore.job === "pull" ? NandStore.cancel() : NandStore.pull(Preferences.values.consoleAddress)
+            }
+            CafeButton {
+                visible: NandStore.dumpWrong || NandStore.firmwareWrong
+                text: "Recheck"
+                quiet: true
+                enabled: !guide.locked
+                onClicked: NandStore.recheck()
+            }
+            CafeButton {
+                visible: guide.revisiting
+                text: "Done"
+                quiet: true
+                onClicked: guide.revisiting = false
+            }
+        }
+    }
+
+    Step {
+        number: 2
+        title: "Console storage"
+        purpose: "Cafe keeps your games, saves and settings in a folder on this PC, called the virtual NAND. Your dump is not changed."
+
+        Status {
+            readonly property string failed: guide.failure(NandStore.exists ? "reset" : "init")
+            message: guide.working("init") || guide.working("reset")
+                || (guide.confirmingReset ? "Start with empty storage? Your games, saves and settings move to a dated backup folder."
+                : failed ? failed
+                : NandStore.exists ? "This storage was made from an incomplete dump. Missing: " + NandStore.nandProblem + ". "
+                    + (NandStore.missingTools ? NandStore.missingTools + ", then reset the storage."
+                                              : "Reset it to start again from your dump. A backup is kept.")
+                : NandStore.missingTools ? NandStore.missingTools + "." : "")
+            wrong: !NandStore.busy && (NandStore.exists || failed.length > 0)
+            path: NandStore.path
+        }
+        Flow {
+            width: parent.width
+            spacing: Theme.s2
+            CafeButton {
+                id: createButton
+                visible: !NandStore.exists
+                text: NandStore.job === "init" ? "Creating…" : "Create storage"
+                primary: true
+                enabled: !guide.locked && NandStore.missingTools.length === 0
+                onClicked: {
+                    guide.engaged = true
+                    NandStore.initialize()
+                }
+            }
+            CafeButton {
+                id: resetButton
+                visible: NandStore.exists
+                text: NandStore.job === "reset" ? "Resetting…" : guide.confirmingReset ? "Back up and reset" : "Reset storage…"
+                primary: !guide.confirmingReset
+                danger: guide.confirmingReset
+                enabled: !guide.locked && NandStore.missingTools.length === 0
+                onClicked: {
+                    guide.engaged = true
+                    guide.confirmingReset = !guide.confirmingReset
+                    if (!guide.confirmingReset) NandStore.reset()
+                }
+            }
+            CafeButton {
+                visible: guide.confirmingReset
+                text: "Cancel"
+                onClicked: {
+                    guide.confirmingReset = false
+                    resetButton.forceActiveFocus()
                 }
             }
         }
     }
 
-    // Step 1: Console dump and firmware body.
-    StepCard {
-        number: 1
-        title: "Console dump and firmware"
-        done: guide.step1Done
-        active: guide.activeStep === 1
-        detail: {
-            if (NandStore.job === "pull") return guide.jobDetail("pull", "")
-            const dumpState = "Dump: " + (NandStore.hasDump ? NandStore.dumps : "Not found")
-            const fwState = "fw-body.bin: " + (NandStore.hasFirmware ? NandStore.firmware : "Not found")
-            return dumpState + "\n" + fwState
-        }
-
-        CafeButton {
-            text: NandStore.hasDump ? "Change dump…" : "Choose dump…"
-            primary: !NandStore.hasDump
-            quiet: guide.step1Done
-            enabled: !guide.locked
-            onClicked: dumpChooser.open()
-        }
-        CafeButton {
-            text: NandStore.hasFirmware ? "Change fw-body.bin…" : "Choose fw-body.bin…"
-            primary: NandStore.hasDump && !NandStore.hasFirmware
-            quiet: guide.step1Done
-            enabled: !guide.locked
-            onClicked: fwChooser.open()
-        }
-        CafeButton {
-            text: "Open dump folder"
-            quiet: true
-            enabled: !guide.locked
-            onClicked: NandStore.showDumps()
-        }
-        CafeButton {
-            visible: NandStore.pullBlocked.length === 0
-            text: NandStore.job === "pull" ? "Cancel pull" : "Pull from console"
-            quiet: true
-            enabled: NandStore.job === "pull" || !guide.locked
-            onClicked: NandStore.job === "pull" ? NandStore.cancel() : NandStore.pull(Preferences.values.consoleAddress)
-        }
-        CafeButton {
-            text: "Recheck"
-            quiet: true
-            enabled: !guide.locked
-            onClicked: NandStore.recheck()
-        }
-    }
-
-    // Step 2: Virtual NAND.
-    StepCard {
-        number: 2
-        title: "Virtual NAND"
-        done: guide.step2Done
-        active: guide.activeStep === 2
-        detail: NandStore.exists
-            ? NandStore.path
-            : guide.jobDetail("init", !NandStore.hasDump
-                ? "Needs console dump"
-                : NandStore.missingTools.length > 0
-                    ? NandStore.missingTools
-                    : NandStore.path)
-
-        CafeButton {
-            visible: !NandStore.exists
-            text: NandStore.job === "init" ? "Creating…" : "Create NAND"
-            primary: guide.activeStep === 2
-            enabled: !guide.locked && NandStore.missingTools.length === 0
-            onClicked: NandStore.initialize()
-        }
-        CafeButton {
-            visible: NandStore.exists
-            text: "Show in files"
-            quiet: true
-            onClicked: NandStore.showInFiles()
-        }
-    }
-
-    // Step 3: Build initial system titles.
-    StepCard {
+    Step {
         number: 3
-        title: "System titles"
-        done: guide.step3Done
-        active: guide.activeStep === 3
-        detail: NandStore.built > 0
-            ? NandStore.built + (NandStore.built === 1 ? " title built" : " titles built")
-            : guide.jobDetail("build", !NandStore.hasDump
-                ? "Needs console dump"
-                : !NandStore.hasFirmware
-                    ? "Needs fw-body.bin"
-                    : NandStore.buildBlocked.length > 0
-                        ? NandStore.buildBlocked
-                        : "HOME Menu and system applets")
+        title: "Your first game"
+        purpose: "Choose a game folder. Cafe will copy the game and prepare it for this PC."
 
-        CafeButton {
-            visible: NandStore.job === "build" && NandStore.progressHidden
-            text: "Show progress"
-            onClicked: NandStore.showProgress()
+        Status {
+            message: guide.working("import") || guide.failure("import")
+                || (NandStore.importBlocked ? NandStore.importBlocked + "."
+                                            : "It is the decrypted folder with code, content and meta inside. You can also drop it here.")
+            wrong: guide.failure("import").length > 0
         }
-        CafeButton {
-            text: NandStore.job === "build" ? "Cancel" : NandStore.built > 0 ? "Rebuild system" : "Build system"
-            primary: guide.activeStep === 3 && NandStore.job !== "build"
-            danger: NandStore.job === "build"
-            enabled: NandStore.job === "build" || (!guide.locked && NandStore.buildBlocked.length === 0)
-            onClicked: NandStore.job === "build" ? NandStore.cancel() : NandStore.build()
+        Flow {
+            width: parent.width
+            spacing: Theme.s2
+            CafeButton {
+                id: gameButton
+                text: NandStore.job === "import" ? "Cancel" : "Add game…"
+                primary: NandStore.job !== "import"
+                danger: NandStore.job === "import"
+                enabled: NandStore.job === "import" || (!guide.locked && NandStore.importBlocked.length === 0)
+                onClicked: {
+                    guide.engaged = true
+                    if (NandStore.job === "import") NandStore.cancel()
+                    else gameChooser.open()
+                }
+            }
+            CafeButton {
+                visible: NandStore.job === "import" && NandStore.progressHidden
+                text: "Show progress"
+                onClicked: NandStore.showProgress()
+            }
         }
     }
 
-    // Step 4: Add games or apps.
-    StepCard {
-        number: 4
-        title: "Games and apps"
-        done: false
-        active: guide.activeStep === 4
-        detail: guide.jobDetail("import", !NandStore.exists
-            ? "Needs virtual NAND"
-            : NandStore.importBlocked.length > 0
-                ? NandStore.importBlocked
-                : "Decrypted folders (code, content, meta) or drag and drop")
-
-        CafeButton {
-            visible: NandStore.job === "import" && NandStore.progressHidden
-            text: "Show progress"
-            onClicked: NandStore.showProgress()
-        }
-        CafeButton {
-            text: NandStore.job === "import" ? "Cancel" : "Add game…"
-            primary: guide.activeStep === 4 && NandStore.job !== "import"
-            danger: NandStore.job === "import"
-            enabled: NandStore.job === "import" || (!guide.locked && NandStore.importBlocked.length === 0)
-            onClicked: NandStore.job === "import" ? NandStore.cancel() : gameChooser.open()
-        }
+    // The system apps wait on the NAND page, out of the way of the first game.
+    Text {
+        visible: guide.activeStep === 3
+        width: parent.width
+        topPadding: Theme.s1
+        text: "The HOME Menu and other system apps are optional. You can build them later on the NAND page."
+        color: Theme.muted
+        font.pixelSize: Theme.tBody
+        wrapMode: Text.WordWrap
     }
 
     FolderDialog {
@@ -272,13 +369,13 @@ Column {
     }
     FileDialog {
         id: fwChooser
-        title: "Choose decrypted fw-body.bin"
-        nameFilters: ["Firmware body (fw-body.bin *.bin)", "All files (*)"]
+        title: "Choose the decrypted firmware body"
+        nameFilters: ["Firmware body (*.bin *.img)", "All files (*)"]
         onAccepted: NandStore.setFirmwarePath(selectedFile.toString())
     }
     FolderDialog {
         id: gameChooser
-        title: "Choose a decrypted game, update or DLC folder"
+        title: "Choose a decrypted game folder"
         onAccepted: NandStore.importTitle(selectedFolder.toString())
     }
 }

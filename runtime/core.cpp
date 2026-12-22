@@ -902,14 +902,9 @@ bool cpu_runs_arm64_level(unsigned level) {
 }
 #endif
 
-// Loads a recompiled program, or returns null with the reason in `error`. It stays loaded until the
-// host exits.
-const RecompBundle *open_program(const std::string &path, std::string &error) {
+// The program in a loaded library, or null with the reason this host cannot run it in `error`.
+const RecompBundle *check_program(void *handle, const std::string &path, std::string &error) {
     char text[1024];
-    error = bundle_status(path);
-    if (!error.empty()) return nullptr;
-    void *handle = platform::library_open(path);
-    if (!handle) return error = platform::library_error() + ". Rebuild this bundle.", nullptr;
     auto bundle = (const RecompBundle *)platform::library_symbol(handle, "recomp_bundle");
     if (!bundle) {
         snprintf(text, sizeof text, "%s is not a recompiled program: %s", path.c_str(), platform::library_error().c_str());
@@ -947,6 +942,20 @@ const RecompBundle *open_program(const std::string &path, std::string &error) {
         return error = text, nullptr;
     }
 #endif
+    return bundle;
+}
+
+// Loads a recompiled program, or returns null with the reason in `error`. It stays loaded until the
+// host exits or closes `library`. One that cannot run is closed at once: the loader finds libraries by
+// path, so it would hand out the old file again after a rebuild.
+const RecompBundle *open_program(const std::string &path, std::string &error, void **library = nullptr) {
+    error = bundle_status(path);
+    if (!error.empty()) return nullptr;
+    void *handle = platform::library_open(path);
+    if (!handle) return error = platform::library_error() + ". Rebuild this bundle.", nullptr;
+    const RecompBundle *bundle = check_program(handle, path, error);
+    if (!bundle) platform::library_close(handle);
+    else if (library) *library = handle;
     return bundle;
 }
 
@@ -1037,12 +1046,28 @@ constexpr uint64_t kOsTitle = 0x000500101000400Aull;
 std::mutex g_titles_mutex;
 std::unordered_map<uint64_t, const RecompBundle *> g_titles;
 std::vector<const RecompBundle *> g_standalone;
-// One scan at a time, and only a scan reads the paths it has loaded. Loading a bundle takes long, so
-// the titles' lock is held only to add one.
+// Which file a path held, so that a rebuilt one is noticed.
+struct FileIdentity {
+    uint64_t inode = 0, size = 0;
+    int64_t time = 0;
+    bool operator==(const FileIdentity &) const = default;
+};
+FileIdentity identify(const std::string &path) {
+    struct stat info;
+    if (stat(path.c_str(), &info) != 0) return {};
+    return {(uint64_t)info.st_ino, (uint64_t)info.st_size, (int64_t)info.st_mtime};
+}
+
+// A bundle of the last scan: loaded, or with the reason it cannot be used.
+struct ScannedBundle {
+    FileIdentity file;
+    void *library = nullptr;
+    const RecompBundle *bundle = nullptr;
+    std::string problem;
+};
+// One scan at a time. Loading a bundle takes long, so the titles' lock is held only to list them.
 std::mutex g_scan_mutex;
-std::set<std::string> g_loaded_bundles;
-// Why the last scan skipped a bundle, by path.
-std::map<std::string, std::string> g_skipped_bundles;
+std::map<std::string, ScannedBundle> g_scanned;
 
 // Root, the bundles and IOSU beside the host program (build/recomp/{host,root,bundles,iosu}), or
 // RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
@@ -1056,38 +1081,86 @@ std::string system_directory(const char *variable, const char *name) {
 
 // Loads the bundles that are not loaded yet, from the host's bundles directory and the cache that
 // rpxrecomp builds into without -o (src/cache.rs), or only from RECOMP_BUNDLES. A title in both runs
-// the newer build. A broken or unfinished bundle must not prevent other titles from loading.
+// the newer build. A broken or unfinished bundle must not prevent other titles from loading. Titles
+// whose file is gone or replaced are closed, so only a host that runs no title may scan again.
 void scan_titles() {
     std::lock_guard scan(g_scan_mutex);
     std::vector<std::string> directories{system_directory("RECOMP_BUNDLES", "bundles")};
     if (const std::string cache = platform::user_directory(platform::UserDirectory::Cache);
         !getenv("RECOMP_BUNDLES") && !cache.empty())
         directories.push_back(cache + "/rpxrecomp/programs");
-    g_skipped_bundles.clear();
+    std::map<std::string, ScannedBundle> previous = std::move(g_scanned);
+    g_scanned.clear();
+    std::unordered_map<uint64_t, const RecompBundle *> titles;
+    std::vector<const RecompBundle *> standalone;
     for (const std::string &path : bundle_files(directories, platform::kLibrarySuffix)) {
-        if (g_loaded_bundles.contains(path)) continue;
-        std::string reason;
-        const RecompBundle *bundle = open_program(path, reason);
-        if (!bundle) {
-            log_line("skipping %s", reason.c_str());
-            g_skipped_bundles.emplace(path, reason);
-            continue;
+        ScannedBundle &now = g_scanned[path];
+        now.file = identify(path);
+        const auto old = previous.find(path);
+        // The library offers programs without a title ID by their address, so they stay.
+        if (old != previous.end() && old->second.bundle &&
+            (old->second.file == now.file || !old->second.bundle->title_id)) {
+            now = old->second;
+            previous.erase(old);
+        } else {
+            if (old != previous.end() && old->second.bundle) {
+                std::lock_guard guard(g_titles_mutex);
+                g_titles.erase(old->second.bundle->title_id);
+                platform::library_close(old->second.library);
+                old->second.bundle = nullptr;
+            }
+            now.bundle = open_program(path, now.problem, &now.library);
+            if (!now.bundle) {
+                log_line("skipping %s", now.problem.c_str());
+                continue;
+            }
         }
-        g_loaded_bundles.insert(path);
-        std::lock_guard guard(g_titles_mutex);
-        if (bundle->title_id) g_titles[bundle->title_id] = bundle;
-        else g_standalone.push_back(bundle);
+        if (now.bundle->title_id) titles[now.bundle->title_id] = now.bundle;
+        else standalone.push_back(now.bundle);
     }
+    std::lock_guard guard(g_titles_mutex);
+    g_titles = std::move(titles);
+    g_standalone = std::move(standalone);
+    for (const auto &[path, gone] : previous)
+        if (gone.bundle && gone.bundle->title_id) platform::library_close(gone.library);
 }
 
-// Why one of the bundles cannot be used, or empty. Root is not in the library but starts every title.
-std::string outdated_bundle() {
+// Why root cannot be used, or empty. Root is not in the library but starts every title.
+std::string root_problem(const std::string &path) {
+    std::string problem;
+    void *library = nullptr;
+    if (open_program(path, problem, &library)) platform::library_close(library);
+    return problem;
+}
+
+// Every bundle the last scan found, with root and IOSU where they exist, for the interface.
+std::vector<display::Bundle> bundle_states() {
+    using Kind = display::Bundle::Kind;
     std::lock_guard scan(g_scan_mutex);
-    const std::string root = system_directory("RECOMP_ROOT", "root") + "/app" + platform::kLibrarySuffix;
-    std::error_code missing;
-    std::string reason;
-    if (std::filesystem::exists(root, missing) && !open_program(root, reason)) return reason;
-    return g_skipped_bundles.empty() ? "" : g_skipped_bundles.begin()->second;
+    std::vector<display::Bundle> list;
+    for (const auto &[path, found] : g_scanned)
+        list.push_back({Kind::Title, found.bundle ? found.bundle->title_id : 0, path, found.problem});
+    // Checking these loads them, so an unchanged file keeps its answer.
+    static std::map<std::string, std::pair<FileIdentity, std::string>> checked;
+    const auto add = [&](Kind kind, const std::string &path, auto &&check) {
+        const FileIdentity file = identify(path);
+        if (file == FileIdentity{}) return;
+        const auto known = checked.find(path);
+        if (known == checked.end() || !(known->second.first == file)) checked[path] = {file, check(path)};
+        list.push_back({kind, 0, path, checked[path].second});
+    };
+    add(Kind::Root, system_directory("RECOMP_ROOT", "root") + "/app" + platform::kLibrarySuffix, root_problem);
+    add(Kind::Iosu, system_directory("RECOMP_IOSU", (std::string("iosu/iosu") + platform::kLibrarySuffix).c_str()),
+        iosu::problem);
+    return list;
+}
+
+// Why the first unusable bundle of the last scan cannot be used, or empty.
+std::string skipped_bundle() {
+    std::lock_guard scan(g_scan_mutex);
+    for (const auto &[path, found] : g_scanned)
+        if (!found.problem.empty()) return found.problem;
+    return {};
 }
 
 void find_titles(bool required) {
@@ -1099,7 +1172,7 @@ void find_titles(bool required) {
     std::lock_guard guard(g_titles_mutex);
     if (required && g_titles.empty()) {
         const std::string dir = system_directory("RECOMP_BUNDLES", "bundles");
-        if (const std::string reason = outdated_bundle(); !reason.empty())
+        if (const std::string reason = skipped_bundle(); !reason.empty())
             fatal("no usable recompiled titles in %s: %s", dir.c_str(), reason.c_str());
         fatal("no recompiled titles in %s", dir.c_str());
     }
@@ -1244,11 +1317,11 @@ display::Library make_library() {
         titles.insert(titles.end(), standalone.begin(), standalone.end());
         return titles;
     };
-    library.outdated = outdated_bundle;
 #ifdef RECOMP_BUILD_ID
     library.build_id = RECOMP_BUILD_ID;
 #endif
     library.iosu_build_id = iosu::build_id();
+    library.bundles = bundle_states;
     library.launch = [direct = std::move(direct)](uint64_t title) {
         const auto found = direct.find(title);
         const auto *program = found == direct.end() ? nullptr : found->second;

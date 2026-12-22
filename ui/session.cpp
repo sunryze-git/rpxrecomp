@@ -43,6 +43,7 @@ void Session::returned(const QString &error, const QString &report, const QStrin
             failed_title = TitleLibrary::name(id);
             if (failed_title.isEmpty()) failed_title = failed_id;
         }
+        failed_start = waiting || refused_title(error) == failed_id;
         failure = error;
         failure_file = report;
     }

@@ -26,6 +26,7 @@ Item {
     signal switchTitle(string titleId, string name)
     signal resume
     signal stop
+    signal quit
     signal notice(string message)
 
     QtObject {
@@ -52,8 +53,19 @@ Item {
         return false
     }
     function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
+    // After a compile: on Play when the Library can start the title, else on the tab.
+    function focusResult() {
+        if (nav.current !== 0 || !pages.item?.focusPlay()) focusTab()
+    }
+    readonly property int dockHeight: visible && nav.current === 0 ? pages.item?.shownDockHeight ?? 0 : 0
+    // Whether the Library already says how the last command ended.
+    function showsResult() { return visible && nav.current === 0 && pages.item?.dockStatusMessage === NandStore.result }
     function openLogs() {
         nav.current = 4
+        focusTab()
+    }
+    function openNand() {
+        nav.current = 2
         focusTab()
     }
     function step(forward) {
@@ -203,7 +215,7 @@ Item {
                 elide: Text.ElideRight
                 text: shell.running ? shell.runningTitle || "Running"
                     : shell.restartNeeded ? NandStore.restartNeeded ? "Cafe was updated" : "Restart to apply settings"
-                    : NandStore.exists ? "NAND ready" : "No NAND"
+                    : NandStore.exists ? "Storage ready" : "Not set up"
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
             }
@@ -264,7 +276,7 @@ Item {
                 text: "Quit"
                 quiet: true
                 subtle: true
-                onClicked: Qt.quit()
+                onClicked: shell.quit()
             }
         }
 
@@ -288,7 +300,7 @@ Item {
     Connections {
         target: NandStore
         function onFinished() {
-            if (NandStore.succeeded && (NandStore.lastJob === "rebuild" || NandStore.lastJob === "import")
+            if (NandStore.succeeded && ["rebuild", "import", "play"].includes(NandStore.lastJob)
                     && NandStore.rebuildingId.length > 0)
                 ModStore.clearRebuildNeeded(NandStore.rebuildingId)
         }
@@ -355,7 +367,7 @@ Item {
             onLaunch: (id, name) => shell.launch(id, name)
             onSwitchTitle: (id, name) => shell.switchTitle(id, name)
             onResume: shell.resume()
-            onOpenNand: { nav.current = 2; shell.focusTab() }
+            onOpenNand: shell.openNand()
             onOpenMods: id => {
                 shell.modFilterTitleId = id
                 nav.current = 1

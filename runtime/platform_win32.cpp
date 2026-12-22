@@ -133,6 +133,8 @@ void *library_open(const std::string &path) {
 
 void *library_symbol(void *library, const char *name) { return (void *)GetProcAddress((HMODULE)library, name); }
 
+void library_close(void *library) { FreeLibrary((HMODULE)library); }
+
 std::string library_error() {
     DWORD error = GetLastError();
     char text[512];

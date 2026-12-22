@@ -18,6 +18,9 @@ void start(const std::string &path, const std::function<void(uint32_t)> &before_
 // The build ID start() needs an iosu.so to have, or empty when it takes any.
 const char *build_id();
 
+// Why start() cannot use the iosu.so, or empty.
+std::string problem(const std::string &path);
+
 // BSP's PPC Exe attribute as MCP writes it: 1 takes the PowerPC out of reset.
 void set_ppc_execute(uint8_t value);
 

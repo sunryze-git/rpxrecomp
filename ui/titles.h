@@ -1,4 +1,5 @@
-// The titles the host offers: names and icons from their NAND meta directories.
+// The titles the host offers, and the installed ones it could offer once they are compiled: names and
+// icons from their NAND meta directories.
 #pragma once
 #include "cafe_ui.h"
 #include <QAbstractListModel>
@@ -13,8 +14,11 @@ class TitleLibrary : public QAbstractListModel {
     Q_PROPERTY(int totalCount READ totalCount NOTIFY totalCountChanged)
 
 public:
-    enum Role { NameRole = Qt::UserRole + 1, CodeRole, IdRole, IconRole, StandaloneRole, DetailRole };
+    enum Role { NameRole = Qt::UserRole + 1, CodeRole, IdRole, IconRole, StandaloneRole, DetailRole, StateRole };
     Q_ENUM(Role)
+    // Whether a title can start as it is. An outdated one was compiled for another version of Cafe.
+    enum class State { Ready, NotCompiled, Outdated };
+    Q_ENUM(State)
     explicit TitleLibrary(QObject *parent = nullptr);
     ~TitleLibrary() override;
     int rowCount(const QModelIndex &parent = {}) const override;
@@ -28,11 +32,12 @@ public:
     static void setHost(const CafeUiHost *host);
     // Reads the titles' meta.xml files. Call before the interface loads.
     static void setTitles(const CafeUiTitle *titles, uint32_t count);
-    // Has the host load the titles built since, and offers them. The next library page lists them.
+    // Has the host read the bundles again, and offers their titles with the installed games that have none.
     static void reload();
     // Whether the library lists the title.
     static bool contains(uint64_t id);
-    static int count();
+    // Whether the host can start the title now.
+    static bool ready(uint64_t id);
     // The title's iconTex.tga as an image, or a null image.
     static QImage icon(uint64_t id);
     // The title's name: the library's, else its meta.xml in the NAND, else empty.
@@ -47,9 +52,13 @@ private:
         uint64_t id;
         QString name, code, detail, meta;
         bool standalone = false;
+        State state = State::Ready;
+        bool operator==(const Entry &) const = default;
     };
     void rebuildFiltered();
     static Entry read(uint64_t id, const QString &meta);
+    static Entry offered(const CafeUiTitle &title);
+    static void replace(std::vector<Entry> list);
     static std::vector<Entry> &entries();
     static std::vector<TitleLibrary *> &instances();
     QString query;

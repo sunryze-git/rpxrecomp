@@ -19,6 +19,15 @@ struct CafeUiTitle {
     const char *name; // standalone RPX name, or empty
 };
 
+enum CafeUiBundleKind { CAFE_UI_BUNDLE_TITLE, CAFE_UI_BUNDLE_ROOT, CAFE_UI_BUNDLE_IOSU };
+
+struct CafeUiBundle {
+    CafeUiBundleKind kind;
+    uint64_t id; // the title, 0 for one without a title ID or that cannot be used
+    const char *path;
+    const char *problem; // why it cannot be used, or empty
+};
+
 struct CafeUiHost {
     void (*performance)(bool show, CafeUiPerformance *out);
     void *user;
@@ -31,15 +40,15 @@ struct CafeUiHost {
     // The titles to offer while none runs. With none, the window shows only the running guest.
     const CafeUiTitle *titles;
     uint32_t title_count;
-    // Loads the titles built since the library opened and returns the whole list, which stays valid until
-    // the next call. Null when booting directly.
+    // Reads the bundles on disk again and returns the whole list of titles, which stays valid until the
+    // next call. Null when booting directly.
     void (*rescan)(void *user, const CafeUiTitle **titles, uint32_t *count);
-    // Why a bundle must be rebuilt, starting with its path, or empty. Valid until the next call. Null
-    // when booting directly. Main thread.
-    const char *(*outdated)(void *user);
     // What a title's and IOSU's build ID must be for this host to load them: the hash of the sha256sum lines
     // of recomp_abi.h and ppc.h, and of iosu_abi.h and arm.h (recomp.mk, iosu.mk). Empty when it takes any.
     const char *build_id, *iosu_build_id;
+    // The bundles found by the last rescan, with root and IOSU where they exist. Valid until the next call.
+    // Null when booting directly. Main thread.
+    void (*bundles)(void *user, const CafeUiBundle **list, uint32_t *count);
     // Starts the system on a title. Null when booting directly.
     void (*launch)(void *user, uint64_t id);
     // Applies a preference. Keys:
