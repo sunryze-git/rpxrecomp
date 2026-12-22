@@ -803,14 +803,14 @@ int main(int argc, char **argv) {
     assert(!builder.busy() && QFile::exists(nand + "/marker") && backups().isEmpty());
     for (const char *file : {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
         write(console + "/system/" + file, "x");
-    write(tool, "#!/bin/sh\n[ -z \"$FAKE_FAIL\" ] || { echo 'no space left'; exit 1; }\n"
+    write(tool, "#!/bin/sh\n[ -z \"$FAKE_FAIL\" ] || { echo 'simulated storage failure'; exit 1; }\n"
                 "[ -n \"$FAKE_EMPTY\" ] && exit 0\n"
                 "mkdir -p \"$5\" && cp -r '" + nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() + "/nand.json' \"$5\"\n"
                 "[ -z \"$FAKE_DROP\" ] || rm -r \"$5/$FAKE_DROP\"\n");
     qputenv("FAKE_FAIL", "1");
     builder.reset();
     waiting.exec();
-    assert(!builder.succeeded() && message == "Nothing was changed. Could not create new storage: no space left");
+    assert(!builder.succeeded() && message == "Nothing was changed. Could not create new storage: simulated storage failure");
     assert(QFile::exists(nand + "/marker") && backups().isEmpty());
     qunsetenv("FAKE_FAIL");
     // A command that ends well without making one is no success.

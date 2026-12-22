@@ -5,7 +5,10 @@ SHELL_WRAP := $(REPO)/scripts/shell.sh
 OUT ?= $(REPO)/build/recomp
 HOST := $(OUT)/host
 RPXRECOMP := $(REPO)/target/release/rpxrecomp
-JOBS ?= $(shell nproc)
+# GNU Make adds -jN to MAKEFLAGS after reading the makefile.
+parallelism = $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS)))
+JOBS ?= $(or $(parallelism),$(shell nproc))
+requested_jobs = $(if $(filter file,$(origin JOBS)),$(parallelism),$(JOBS))
 
 .PHONY: all host recompiler system run test test-ui test-core shell clean-intermediates help
 
@@ -45,7 +48,7 @@ test-ui:
 	@$(SHELL_WRAP) $(MAKE) -C $(REPO)/tests -j$(JOBS) check-ui
 
 test:
-	@$(REPO)/scripts/check.sh
+	@$(if $(requested_jobs),JOBS="$(requested_jobs)") "$(REPO)/scripts/check.sh"
 
 shell:
 	@exec $(SHELL_WRAP)

@@ -33,7 +33,7 @@ jobs=${JOBS:-$default_jobs}
 status=$?
 
 skips=$(grep -E '(: SKIP\b|\bskipping\b|\bskipped\b|\bskip virtual controller:)' "$log" \
-    | grep -vE '(^test .* \.\.\. ok$|echo ")' || true)
+    | grep -vE '(^test .* \.\.\. ok$|echo "|mods: skipping |\[test\] skipping /)' || true)
 skip_count=0
 if [[ -n $skips ]]; then
     skip_count=$(printf '%s\n' "$skips" | wc -l)

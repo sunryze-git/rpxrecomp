@@ -523,7 +523,7 @@ int main(int argc, char **argv) {
     for (const char *file : {"storage_mlc01/sys/title/00050010/10040100/code/men.rpx", "system/title/00050010/1000400a/code/coreinit.rpl",
                              "system/title/00050010/1000400a/code/root.rpx", "system/config/system.xml", "system/rights/ticket/apps/1.tik"})
         write(base + "/repo/build/dumps/console/" + file, "x");
-    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\necho \"$1 $2\" >> " + base + "/resets\necho 'error: no space left'\nexit 1\n").toUtf8(), true);
+    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\necho \"$1 $2\" >> " + base + "/resets\necho 'error: simulated storage failure'\nexit 1\n").toUtf8(), true);
     QByteArray firmware(0x900, '\0');
     firmware.replace(0x604, 6, QByteArray("\x7f" "ELF\x01\x02", 6));
     firmware[0x604 + 0x13] = 40;
@@ -587,7 +587,7 @@ int main(int argc, char **argv) {
     CHECK(nand->complete() && nand->systemTotal() == 1 && nand->systemBuilt() == 0);
     CHECK(status() == "Ready" && !find("First-time setup") && !find("Reset storage…"));
     // A failed verify stays while nothing changed, and goes once the files did, without another command.
-    const QString failed = "Problems found: no space left", unsure = "Changed since the last check. Verify it again.";
+    const QString failed = "Problems found: simulated storage failure", unsure = "Changed since the last check. Verify it again.";
     write(sys + "10040000/code/app.xml", "broken");
     nand->verify();
     CHECK(!nand->busy() && !nand->succeeded() && status() == failed);

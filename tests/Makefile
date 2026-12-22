@@ -449,7 +449,6 @@ $(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h
 NANDSTORE_SOURCES := ../ui/nandstore.cpp $(BUILD)/moc_nandstore.cpp $(MOD_SOURCES)
 
 .PHONY: check-modstore
-check: check-modstore
 check-modstore: $(BUILD)/modstore_test
 	$<
 
