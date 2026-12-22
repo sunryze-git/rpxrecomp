@@ -33,7 +33,9 @@ Approved by the user. Based on feat/easy-setup at 403ec9ae. Reconcile subsequent
   (devkitPPC), texel-pipe-parity (D24_UNORM_S8_UINT), the shader ABI corpus and real UCDB files.
 - The production host was captured by Vulkan with an isolated profile. Pages with a running game were captured
   in a harness with the real QML and a stand-in game.
-- Left: the reviewed setup fixes, a real running game, a physical controller, and the user's final look.
+- Rebased on the reviewed setup fixes at 0422a014. The header with "Storage ready" is gone, so the setup regressions
+  check the Status row and the guide on the Storage page.
+- Left: a physical controller and the user's final look.
 
 ## Friction
 
