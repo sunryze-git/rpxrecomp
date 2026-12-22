@@ -71,4 +71,17 @@ int main() {
     TitleLibrary::setTitles(updated, 3);
     assert(model.totalCount() == 3 && model.rowCount() == 3 && totalChanges == 1);
     assert(model.data(model.index(0, 0), TitleLibrary::NameRole).toString() == "Amber Peak");
+
+    // The first title Cafe builds counts at once, without a restart.
+    static const CafeUiTitle *built = nullptr;
+    static uint32_t builtCount = 0;
+    CafeUiHost host{};
+    host.rescan = [](void *, const CafeUiTitle **list, uint32_t *count) { *list = built, *count = builtCount; };
+    TitleLibrary::setHost(&host);
+    TitleLibrary::reload();
+    assert(TitleLibrary::count() == 0 && model.totalCount() == 0);
+    built = updated;
+    builtCount = 1;
+    TitleLibrary::reload();
+    assert(TitleLibrary::count() == 1 && model.totalCount() == 1);
 }

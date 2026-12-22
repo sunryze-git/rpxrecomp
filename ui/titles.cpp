@@ -141,6 +141,8 @@ void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
     }
 }
 
+int TitleLibrary::count() { return int(entries().size()); }
+
 bool TitleLibrary::contains(uint64_t id) {
     return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id; });
 }

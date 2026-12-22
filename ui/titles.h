@@ -32,6 +32,7 @@ public:
     static void reload();
     // Whether the library lists the title.
     static bool contains(uint64_t id);
+    static int count();
     // The title's iconTex.tga as an image, or a null image.
     static QImage icon(uint64_t id);
     // The title's name: the library's, else its meta.xml in the NAND, else empty.

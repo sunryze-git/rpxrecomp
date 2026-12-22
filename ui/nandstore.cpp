@@ -12,16 +12,43 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <cstdio>
+#include <utility>
 #ifdef Q_OS_WIN
 #include <io.h>
 #include <windows.h>
 #else
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace {
+// Tells one file at a path from another without reading it, or empty when there is none. Two files can be
+// written within one tick of the file system's clock, so the times alone do not. Windows does not let a
+// program's file be replaced while it runs.
+QByteArray file_identity(const QString &path) {
+#ifdef Q_OS_WIN
+    const QFileInfo info(path);
+    if (!info.exists()) return {};
+    return QByteArray::number(info.size()) + ' ' + QByteArray::number(info.lastModified().toMSecsSinceEpoch());
+#else
+    struct stat file{};
+    if (stat(QFile::encodeName(path).constData(), &file) != 0) return {};
+    QByteArray identity;
+#ifdef __APPLE__
+    const timespec times[] = {file.st_mtimespec, file.st_ctimespec};
+#else
+    const timespec times[] = {file.st_mtim, file.st_ctim};
+#endif
+    for (const long long part : {(long long)file.st_dev, (long long)file.st_ino, (long long)file.st_size,
+                                 (long long)times[0].tv_sec, (long long)times[0].tv_nsec, (long long)times[1].tv_sec,
+                                 (long long)times[1].tv_nsec})
+        identity += QByteArray::number(part) + ' ';
+    return identity;
+#endif
+}
+
 const CafeUiHost *host;
 
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
@@ -110,7 +137,7 @@ NandStore::NandStore(QObject *parent)
              : !savedFw.isEmpty() ? QDir::cleanPath(savedFw)
                                   : default_firmware;
     if (program.isEmpty()) program = QCoreApplication::applicationFilePath();
-    program_time = QFileInfo(program).lastModified();
+    program_identity = file_identity(program);
     // Kept open, so that the running program can still be read after a build replaced it.
     started_program.setFileName(program);
     (void)started_program.open(QIODevice::ReadOnly);
@@ -163,7 +190,7 @@ QString NandStore::staleBundle() const {
     return host && host->outdated ? QString::fromUtf8(host->outdated(host->user)) : QString();
 }
 
-int NandStore::built() const { return int(host->title_count); }
+int NandStore::built() const { return listed ? listed() : 0; }
 
 QString NandStore::backupsPath() const { return QFileInfo(root).absolutePath() + "/backups"; }
 
@@ -192,15 +219,28 @@ QString NandStore::importBlocked() const {
     return {};
 }
 
-// Whether the Cafe on disk is the running one, for example after a build that had nothing to do.
+// Whether the checked program has the contents of the running one, as after a build with nothing to do.
 bool NandStore::sameProgram() {
-    QFile now(program);
-    if (!started_program.seek(0) || !now.open(QIODevice::ReadOnly) || now.size() != started_program.size()) return false;
-    while (!now.atEnd()) {
-        const QByteArray part = now.read(1 << 20);
+    if (!started_program.seek(0) || !checked_program->isOpen() || checked_program->size() != started_program.size()) return false;
+    while (!checked_program->atEnd()) {
+        const QByteArray part = checked_program->read(1 << 20);
         if (part.isEmpty() || part != started_program.read(part.size())) return false;
     }
     return true;
+}
+
+bool NandStore::programReplaced() {
+    const QByteArray identity = file_identity(program);
+    // A build in progress can have removed the file.
+    if (identity.isEmpty() || identity == program_identity) return needs_restart;
+    program_identity = identity;
+    // It stays open until the next one, so that no later file gets its inode number.
+    auto file = std::make_unique<QFile>(program);
+    (void)file->open(QIODevice::ReadOnly);
+    checked_program = std::move(file);
+    const bool replaced = !sameProgram();
+    if (std::exchange(needs_restart, replaced) != replaced) emit changed();
+    return needs_restart;
 }
 
 // Whether the source tree makes titles that this Cafe cannot load.
@@ -220,12 +260,7 @@ bool NandStore::sourceChanged() const {
 }
 
 void NandStore::refresh() {
-    // A build in progress can have removed the file.
-    const QDateTime now = QFileInfo(program).lastModified();
-    if (now.isValid() && now != program_time) {
-        program_time = now;
-        needs_restart = !sameProgram();
-    }
+    programReplaced();
     initialized = QFileInfo::exists(root + "/nand.json");
     dumped = QFileInfo(dumps + "/storage_mlc01/sys/title").isDir();
     firmware_ready = QFileInfo(firmware).isFile();

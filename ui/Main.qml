@@ -39,8 +39,7 @@ Item {
         session.launch(id, name)
     }
     function mayLaunch(name) {
-        NandStore.recheck()
-        if (!NandStore.restartNeeded) return true
+        if (!NandStore.programReplaced()) return true
         updateNotice.title = name
         updateNotice.open()
         return false

@@ -3,7 +3,6 @@
 #pragma once
 #include "buildprogress.h"
 #include "cafe_ui.h"
-#include <QDateTime>
 #include <QFile>
 #include <QObject>
 #include <QElapsedTimer>
@@ -11,6 +10,7 @@
 #include <QQmlEngine>
 #include <QTimer>
 #include <functional>
+#include <memory>
 
 class NandStore : public QObject {
     Q_OBJECT
@@ -107,6 +107,8 @@ public:
     QString progressEta() const;
     // Called after Cafe built a title, to list it. Set by the interface.
     static inline std::function<void()> onTitlesBuilt;
+    // How many titles the library lists. Set by the interface.
+    static inline std::function<int()> listed;
     // The running Cafe program. Tests replace it.
     static inline QString program;
 
@@ -116,6 +118,8 @@ public:
     Q_INVOKABLE void setDumpPath(const QString &location);
     Q_INVOKABLE void setFirmwarePath(const QString &location);
     Q_INVOKABLE void recheck();
+    // Looks for another Cafe on disk, and returns restartNeeded. Reads the program only when its file changed.
+    Q_INVOKABLE bool programReplaced();
     Q_INVOKABLE void verify();
     Q_INVOKABLE void initialize();
     // Moves the NAND aside under a dated name before creating a new one from the dump.
@@ -161,8 +165,9 @@ private:
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;
     bool initialized = false, dumped = false, firmware_ready = false, needs_restart = false, success = false, canceled = false, hidden = false;
-    QDateTime program_time;
+    QByteArray program_identity;
     QFile started_program;
+    std::unique_ptr<QFile> checked_program;
     int installed = 0;
     QProcess *process = nullptr;
     BuildProgress progress;

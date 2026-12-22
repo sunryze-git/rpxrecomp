@@ -82,10 +82,15 @@ void write(const QString &path, const QByteArray &data, bool executable = false)
     if (executable) file.setPermissions(file.permissions() | QFileDevice::ExeOwner);
 }
 
-// Puts another file in the place of the Cafe program, as a linker does.
+// Puts another file in the place of the Cafe program, as a linker does. Its time says nothing: it is always
+// the same.
 void link(const QByteArray &data) {
     QFile::remove(NandStore::program);
     write(NandStore::program, data);
+    QFile file(NandStore::program);
+    if (!file.open(QIODevice::ReadWrite)
+        || !file.setFileTime(QDateTime::fromSecsSinceEpoch(1'700'000'000), QFileDevice::FileModificationTime))
+        std::exit(1);
 }
 } // namespace
 
@@ -101,7 +106,7 @@ int main(int argc, char **argv) {
     write(base + "/nand/nand.json", "{}");
     write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
     // The build of a title. With a file called update, someone also builds another Cafe meanwhile.
-    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nsleep 0.2\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; echo new > " + base + "/cafe; }\n").toUtf8(), true);
+    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nsleep 0.2\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; printf CAFE > " + base + "/cafe; touch -d @1700000000 " + base + "/cafe; }\n").toUtf8(), true);
     NandStore::program = base + "/cafe";
     link("cafe");
 
@@ -219,7 +224,7 @@ int main(int argc, char **argv) {
 
     // Cafe is replaced while the title runs, and the title crashes. It does not start with the new Cafe
     // under the old window, and the dialog that says so has the focus.
-    link("newer");
+    link("CAFE");
     end("The runtime crashed.");
     CHECK(focused() == "Restart title");
     press(Qt::Key_Return);

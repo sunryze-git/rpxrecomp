@@ -187,19 +187,33 @@ int main(int argc, char **argv) {
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && importer.rebuildingId().isEmpty());
-    // Only a new Cafe program needs a restart, and later commands do not clear that.
-    assert(!importer.restartNeeded());
+    // Only another Cafe program needs a restart, whatever its file's time says, and later commands do not
+    // clear that. All of these files have the same size and time.
+    const QDateTime built = QFileInfo(NandStore::program).lastModified();
+    const auto link = [&](const QByteArray &data) {
+        QFile::remove(NandStore::program);
+        write(NandStore::program, data);
+        QFile file(NandStore::program);
+        assert(file.open(QIODevice::ReadWrite) && file.setFileTime(built, QFileDevice::FileModificationTime));
+        file.close();
+        assert(QFileInfo(NandStore::program).lastModified() == built);
+    };
+    assert(!importer.programReplaced());
     QFile::remove(NandStore::program);
-    importer.recheck();
-    assert(!importer.restartNeeded());
-    write(NandStore::program, "old");
-    importer.recheck();
-    assert(!importer.restartNeeded());
-    QFile::remove(NandStore::program);
-    write(NandStore::program, "new");
+    assert(!importer.programReplaced());
+    for (int i = 0; i < 20; ++i) {
+        link("old");
+        assert(!importer.programReplaced() && !importer.restartNeeded());
+        link("new");
+        assert(importer.programReplaced() && importer.restartNeeded());
+        // Another build can also bring the running one back.
+        link("old");
+        assert(!importer.programReplaced());
+    }
+    link("new");
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.restartNeeded());
+    assert(importer.succeeded() && importer.restartNeeded());
 
     // A source tree whose titles this Cafe cannot load builds none. The ID is the one recomp.mk gives them.
     const QString runtime = scratch.path() + "/repo/runtime";
