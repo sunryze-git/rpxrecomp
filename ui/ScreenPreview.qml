@@ -49,10 +49,10 @@ Item {
                 visible: preview.shared || preview.separate
                 spacing: Theme.s2
                 Rectangle { width: 10; height: 10; anchors.verticalCenter: parent.verticalCenter; radius: 2; color: Theme.accent }
-                Text { text: "TV"; color: Theme.muted; font.pixelSize: Theme.tSmall }
+                ControlLabel { anchors.verticalCenter: parent.verticalCenter; text: "TV"; color: Theme.muted; font.pixelSize: Theme.tSmall }
                 Item { width: Theme.s1; height: 1 }
                 Rectangle { width: 10; height: 10; anchors.verticalCenter: parent.verticalCenter; radius: 2; color: Theme.muted }
-                Text { text: "GamePad"; color: Theme.muted; font.pixelSize: Theme.tSmall }
+                ControlLabel { anchors.verticalCenter: parent.verticalCenter; text: "GamePad"; color: Theme.muted; font.pixelSize: Theme.tSmall }
             }
         }
 

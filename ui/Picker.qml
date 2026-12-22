@@ -23,14 +23,13 @@ CafeButton {
     onClicked: list.open()
 
     // Ensure long selected names elide cleanly before the right chevron.
-    contentItem: Text {
+    contentItem: ControlLabel {
         text: control.text
         color: !control.enabled ? Theme.muted : Theme.ink
         opacity: control.enabled ? 1 : 0.7
         font.pixelSize: Theme.tLabel
         font.weight: Font.Medium
         horizontalAlignment: Text.AlignLeft
-        verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
     }
 
@@ -115,7 +114,7 @@ CafeButton {
                     radius: 1.5
                     color: Theme.accent
                 }
-                Text {
+                ControlLabel {
                     anchors.verticalCenter: parent.verticalCenter
                     x: Theme.s3 + 2
                     width: parent.width - 2 * Theme.s3 - 2

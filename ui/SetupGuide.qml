@@ -140,7 +140,7 @@ Column {
             color: card.done ? Qt.alpha(Theme.good, 0.16) : card.open ? Theme.accentSoft : Theme.raised2
             border.color: card.done ? Qt.alpha(Theme.good, 0.45) : card.open ? Theme.accentBorder : Theme.hairline
             Accessible.ignored: true
-            Text {
+            ControlLabel {
                 anchors.centerIn: parent
                 text: card.done ? "✓" : String(card.number)
                 color: card.done ? Theme.good : card.open ? Theme.accent : Theme.muted

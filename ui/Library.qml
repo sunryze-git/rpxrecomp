@@ -191,7 +191,7 @@ Item {
                 filterField.forceActiveFocus()
             }
         }
-        Text {
+        ControlLabel {
             id: countLabel
             anchors.right: addButton.left
             anchors.rightMargin: Theme.s4
@@ -464,7 +464,7 @@ Item {
                 width: parent.maxCopyWidth
                 spacing: Theme.s2
                 clip: true
-                Text {
+                ControlLabel {
                     visible: page.currentTitle.code.length > 0
                     anchors.verticalCenter: parent.verticalCenter
                     text: page.currentTitle.code
@@ -482,7 +482,7 @@ Item {
                         radius: Math.min(Theme.rSmall, 5)
                         color: Theme.raised2
                         border.color: Theme.hairline
-                        Text {
+                        ControlLabel {
                             id: metaTag
                             anchors.centerIn: parent
                             text: parent.modelData
@@ -500,7 +500,7 @@ Item {
                     radius: Math.min(Theme.rSmall, 5)
                     color: Theme.accentSoft
                     border.color: Theme.accentBorder
-                    Text {
+                    ControlLabel {
                         id: rebuildTag
                         anchors.centerIn: parent
                         text: page.currentTitle.state === TitleLibrary.NotCompiled ? "Not compiled yet"
@@ -534,7 +534,7 @@ Item {
                         color: Theme.accent
                         Accessible.ignored: true
                     }
-                    Text {
+                    ControlLabel {
                         anchors.verticalCenter: parent.verticalCenter
                         text: modsButton.text
                         color: !modsButton.enabled ? Theme.muted : Theme.ink

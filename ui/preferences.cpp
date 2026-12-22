@@ -1,4 +1,5 @@
 #include "preferences.h"
+#include <QFontMetricsF>
 #include <QKeySequence>
 #include <algorithm>
 #include <vector>
@@ -167,6 +168,8 @@ QVariant Preferences::saved(const QString &name) {
 }
 
 QString Preferences::fontFamily(int theme) { return theme == 4 ? "IBM Plex Sans" : "Fira Sans"; }
+
+double Preferences::capHeight(const QFont &font) { return QFontMetricsF(font).capHeight(); }
 
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     exported().clear();

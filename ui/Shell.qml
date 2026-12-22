@@ -106,7 +106,7 @@ Item {
         width: parent.width
         height: shell.height < 600 ? 60 : 68
 
-        Text {
+        ControlLabel {
             id: brand
             x: shell.gutter
             anchors.verticalCenter: parent.verticalCenter
@@ -156,7 +156,7 @@ Item {
                     Accessible.selected: selected
                     Accessible.onPressAction: nav.current = index
 
-                    Text {
+                    ControlLabel {
                         id: label
                         anchors.centerIn: parent
                         text: tab.modelData
@@ -167,7 +167,6 @@ Item {
                     Rectangle {
                         anchors.horizontalCenter: parent.horizontalCenter
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.verticalCenterOffset: -1
                         width: parent.width - Theme.s2
                         height: 34
                         radius: Theme.rControl
@@ -199,7 +198,7 @@ Item {
         Row {
             anchors.right: actions.left
             anchors.rightMargin: Theme.s4
-            anchors.verticalCenter: parent.verticalCenter
+            height: parent.height
             spacing: Theme.s2
             visible: !shell.backgroundBuild && statusText.width >= Math.min(64, statusText.implicitWidth)
             Rectangle {
@@ -212,8 +211,9 @@ Item {
                 color: shell.restartNeeded ? Theme.accent
                      : NandStore.exists ? Theme.good : Theme.danger
             }
-            Text {
+            ControlLabel {
                 id: statusText
+                anchors.verticalCenter: parent.verticalCenter
                 width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
                 elide: Text.ElideRight
                 text: shell.running ? shell.runningTitle || "Running"

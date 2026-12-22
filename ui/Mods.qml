@@ -105,7 +105,7 @@ ScrollPage {
                 currentIndex: page.filters.ids.indexOf(page.filterTitleId)
                 onActivated: index => page.filterTitleId = page.filters.ids[index]
             }
-            Text {
+            ControlLabel {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: page.items.length > 0 && toolbar.width - titlePicker.width - toolbarActions.width >= 120
                 text: page.enabledCount + " of " + page.items.length + " active"
@@ -386,7 +386,7 @@ ScrollPage {
                             color: modelData.accent ? Theme.accentSoft : Theme.raised2
                             border.color: modelData.accent ? Theme.accentBorder : Theme.hairline
 
-                            Text {
+                            ControlLabel {
                                 id: tagLabel
                                 anchors.centerIn: parent
                                 text: parent.modelData.label

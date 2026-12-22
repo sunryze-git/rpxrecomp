@@ -52,7 +52,7 @@ Item {
                 Accessible.name: modelData
                 Accessible.checked: control.currentIndex === index
                 Accessible.onPressAction: control.activated(index)
-                Text {
+                ControlLabel {
                     id: label
                     anchors.centerIn: parent
                     text: parent.modelData

@@ -20,7 +20,7 @@ Button {
     readonly property bool accented: primary && enabled
     readonly property bool activeVisual: hovered || down || activeFocus
 
-    contentItem: Text {
+    contentItem: ControlLabel {
         text: control.text
         color: !control.enabled ? Theme.muted
              : control.accented ? Theme.accentInk
@@ -31,7 +31,6 @@ Button {
         font.pixelSize: Theme.tLabel
         font.weight: Font.Medium
         horizontalAlignment: control.alignment
-        verticalAlignment: Text.AlignVCenter
     }
     background: Rectangle {
         radius: Theme.rControl

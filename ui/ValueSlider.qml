@@ -19,7 +19,7 @@ Row {
         value: control.value
         onMoved: control.moved(value)
     }
-    Text {
+    ControlLabel {
         anchors.verticalCenter: parent.verticalCenter
         width: 48
         horizontalAlignment: Text.AlignRight
