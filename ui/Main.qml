@@ -176,35 +176,72 @@ Item {
             name = title
             open()
         }
-        onAboutToShow: returnFocus = root.Window.window.activeFocusItem
+        onAboutToShow: {
+            returnFocus = root.Window.window.activeFocusItem
+            switchNames.contentY = 0
+        }
         onOpened: switchCancel.forceActiveFocus()
         onClosed: if (root.shellShown) returnFocus?.forceActiveFocus()
         contentItem: Column {
             spacing: Theme.s4
             Keys.onBackPressed: switchQuestion.close()
+            Keys.onUpPressed: switchNames.scroll(-60)
+            Keys.onDownPressed: switchNames.scroll(60)
             // The running title can end while this asks.
             Connections {
                 target: root
                 function onRunningChanged() { switchQuestion.close() }
             }
-            Text {
+            Column {
                 width: parent.width
-                text: "Play " + switchQuestion.name + "?"
-                textFormat: Text.PlainText
-                color: Theme.ink
-                font.pixelSize: Theme.tTitle
-                font.weight: Font.DemiBold
-                wrapMode: Text.Wrap
-            }
-            Text {
-                width: parent.width
-                text: "This stops " + (session.title || "the running game") + ". Progress that is not saved is lost."
-                textFormat: Text.PlainText
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.Wrap
+                spacing: Theme.s1
+                // Only the names scroll, so that the warning and the buttons always show.
+                Flickable {
+                    id: switchNames
+                    readonly property real room: root.height - 64 - 2 * switchQuestion.padding
+                                                 - switchWarning.height - Theme.s1 - Theme.s4 - switchActions.height
+                    function scroll(by) { contentY = Math.max(0, Math.min(contentHeight - height, contentY + by)) }
+                    width: parent.width
+                    height: Math.max(0, Math.min(room, contentHeight))
+                    contentWidth: width
+                    contentHeight: switchText.height
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: CafeScrollBar {}
+                    Column {
+                        id: switchText
+                        width: parent.width - Theme.s3
+                        spacing: Theme.s4
+                        Text {
+                            width: parent.width
+                            text: "Play " + switchQuestion.name + "?"
+                            textFormat: Text.PlainText
+                            color: Theme.ink
+                            font.pixelSize: Theme.tTitle
+                            font.weight: Font.DemiBold
+                            wrapMode: Text.Wrap
+                        }
+                        Text {
+                            width: parent.width
+                            text: "This stops " + (session.title || "the running game") + "."
+                            textFormat: Text.PlainText
+                            color: Theme.muted
+                            font.pixelSize: Theme.tBody
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+                Text {
+                    id: switchWarning
+                    width: parent.width
+                    text: "Progress that is not saved is lost."
+                    color: Theme.muted
+                    font.pixelSize: Theme.tBody
+                    wrapMode: Text.Wrap
+                }
             }
             Row {
+                id: switchActions
                 width: parent.width
                 spacing: Theme.s2
                 layoutDirection: Qt.RightToLeft

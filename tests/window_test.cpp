@@ -8,6 +8,7 @@
 #include "session.h"
 #include "shadercache.h"
 #include "titles.h"
+#include "typeface.h"
 #include <QDir>
 #include <QDropEvent>
 #include <QMimeData>
@@ -144,6 +145,7 @@ int main(int argc, char **argv) {
 
     QGuiApplication app(argc, argv);
     QQuickStyle::setStyle("Basic");
+    useTypeface("../ui/fonts");
     CafeUiHost host{};
     host.launch = [](void *, uint64_t) {};
     host.title_id = [](void *) -> uint64_t { return 0; };
@@ -286,6 +288,74 @@ int main(int argc, char **argv) {
     CHECK(focused() == "Stop game");
     press(Qt::Key_Return);
     CHECK(stops == 1 && started.size() == 1 && shell->property("selectedId") == kSecond);
+
+    // However long the two names are, the question keeps its warning and both buttons in a small window, and
+    // the names scroll. A dump can hold such names, with spaces or without.
+    const auto rename = [&](const QString &name) {
+        write(meta[1] + "/meta.xml", "<menu><longname_en>" + name.toUtf8() + "</longname_en></menu>");
+        TitleLibrary::setTitles(titles, 2);
+        QTest::qWait(30);
+    };
+    const auto runAs = [&](const QString &name) {
+        end({});
+        session->launch(kFirst, name);
+        started.removeLast();
+        guest->show(true);
+        QTest::qWait(50);
+        press(Qt::Key_Escape);
+        CHECK(focused() == "Resume" && session->title() == name);
+    };
+    const QString words = QString("Wide Words ").repeated(50), solid(500, 'W');
+    const struct { QString running, chosen; } names[] = {{"First", solid}, {"First", words.left(499) + "W"}, {solid.left(255), solid.left(255)}, {words.left(254) + "W", words.left(254) + "W"}, {solid, solid}};
+    for (const auto &[running, chosen] : names) {
+        runAs(running);
+        rename(chosen);
+        const auto ask = [&] {
+            QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
+            QTest::qWait(50);
+            for (int i = 0; i < 8 && focused() != "Play"; ++i) press(Qt::Key_Down);
+            CHECK(focused() == "Play");
+            press(Qt::Key_Return);
+            CHECK(focused() == "Cancel");
+            QTest::qWait(50);
+        };
+        const auto rect = [](QQuickItem *item) { return item->mapRectToScene(QRectF(0, 0, item->width(), item->height())); };
+        const QString question = "Play " + chosen + "?", stopping = "This stops " + running + ".", warning = "Progress that is not saved is lost.";
+        const int stopped = stops;
+        ask();
+        CHECK(find(question) && find(stopping) && find(warning));
+        QQuickItem *scroller = find(question);
+        while (scroller && !scroller->property("contentY").isValid()) scroller = scroller->parentItem();
+        CHECK(scroller);
+        // All of the names, unshortened, is in what scrolls.
+        for (const QString &text : {question, stopping})
+            CHECK(!find(text)->property("truncated").toBool() && find(text)->property("contentWidth").toDouble() <= find(text)->width());
+        const QRectF view_box = rect(scroller), dialog = rect(scroller->parentItem()->parentItem()).adjusted(-24, -24, 24, 24);
+        CHECK(QRectF(0, 0, 760, 480).contains(dialog) && view_box.height() > 60);
+        CHECK(rect(find(warning)).top() >= view_box.bottom());
+        for (const char *button : {"Cancel", "Switch game"})
+            CHECK(rect(find(button)).top() >= rect(find(warning)).bottom() && dialog.contains(rect(find(button))));
+        // The keys reach the end of the names without leaving the button.
+        for (int i = 0; i < 20; ++i) press(Qt::Key_Down, i % 2);
+        CHECK(focused() == "Cancel" && rect(find(stopping)).bottom() <= view_box.bottom() + 0.5);
+        for (int i = 0; i < 20; ++i) press(Qt::Key_Up);
+        CHECK(focused() == "Cancel" && rect(find(question)).top() >= view_box.top() - 0.5);
+        // Cancel, by its key and by the button.
+        press(Qt::Key_Escape);
+        CHECK(!find(question) && focused() == "Play" && stops == stopped);
+        ask();
+        press(Qt::Key_Return);
+        CHECK(!find(question) && focused() == "Play" && stops == stopped);
+        // Confirm.
+        ask();
+        press(Qt::Key_Right);
+        CHECK(focused() == "Switch game");
+        press(Qt::Key_Return);
+        CHECK(!find(question) && stops == stopped + 1 && window.rootObject()->property("pendingLaunchId") == kSecond);
+        window.rootObject()->setProperty("pendingLaunchId", "");
+    }
+    rename("Second");
+    runAs("First");
 
     // While it runs, mods wait and say why, for a drop too.
     const auto settings = [&](const char *id) {

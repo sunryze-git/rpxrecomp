@@ -505,7 +505,7 @@ $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
 	{ echo "module Cafe.Ui"; for file in $(basename $(notdir $^)); do \
 	    [ $$file = Theme ] && printf 'singleton '; echo "$$file 1.0 $$file.qml"; done; } > $@
 
-$(BUILD)/window_test: window_test.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences logs modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
+$(BUILD)/window_test: window_test.cpp ../ui/typeface.h $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences logs modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6Test vulkan) -lpthread -ldl
 
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir
