@@ -96,6 +96,19 @@ static void check_bundle_scan() {
     assert(g_scanned.size() == 1 && g_titles.empty() && g_standalone.empty());
     const std::string reason = skipped_bundle();
     assert(reason.starts_with(listed.string()) && reason.find("Rebuild this bundle") != std::string::npos);
+    // A package's own choice of the usual place leaves the cache in.
+    setenv("CAFE_PACKAGE_ROOT", "/package", 1);
+    setenv("CAFE_BUILD_ROOT", root.c_str(), 1);
+    scan_titles();
+    assert(g_scanned.size() == 2 && g_scanned.contains(cached.string()));
+    unsetenv("CAFE_PACKAGE_ROOT");
+    unsetenv("CAFE_BUILD_ROOT");
+    // IOSU is named by its library or by the directory of it.
+    setenv("RECOMP_IOSU", (root / "iosu").c_str(), 1);
+    assert(iosu_library() == (root / "iosu/iosu.so").string());
+    setenv("RECOMP_IOSU", (root / "iosu/iosu.so").c_str(), 1);
+    assert(iosu_library() == (root / "iosu/iosu.so").string());
+    unsetenv("RECOMP_IOSU");
     fs::remove_all(root / "bundles");
     scan_titles();
     assert(skipped_bundle().empty() && bundle_states().empty());

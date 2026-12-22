@@ -431,7 +431,7 @@ $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/ker
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 
-$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/kernel.h ../runtime/package.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
@@ -606,6 +606,14 @@ $(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/uc
                       ../runtime/clock.h ../runtime/fs.h ../runtime/nand.h ../runtime/nand.cpp ../runtime/platform_posix.cpp
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) -lpthread
+
+.PHONY: check-package
+check: check-package
+check-package: $(BUILD)/package_test
+	$<
+$(BUILD)/package_test: package_test.cpp ../runtime/package.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ package_test.cpp
 
 $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h ../runtime/platform.h
 	mkdir -p $(BUILD)

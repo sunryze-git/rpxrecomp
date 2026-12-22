@@ -40,6 +40,12 @@ int main() {
     assert(shot_output_path("shot_tv.png") == "build/run-output/shot_tv.png");
     assert(fs::is_directory(tmp / "repo" / "build" / "run-output"));
 
+    // A packaged Cafe leaves nothing in the current directory.
+    setenv("CAFE_PACKAGE_ROOT", "/package", 1);
+    setenv("XDG_STATE_HOME", (tmp / "a state").c_str(), 1);
+    assert(default_output_dir() == (tmp / "a state/rpxrecomp/logs").string());
+    unsetenv("CAFE_PACKAGE_ROOT");
+
     // 4. Outside a checkout, uses XDG_STATE_HOME/rpxrecomp/logs.
     fs::current_path(tmp / "plain");
     fs::path state_dir = tmp / "xdg-state";

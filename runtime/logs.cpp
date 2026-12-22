@@ -17,7 +17,8 @@ std::string default_output_dir() {
         if (std::string ok = ensure(dir); !ok.empty()) return ok;
         return dir;
     }
-    if (fs::is_directory("build", ec)) {
+    // A packaged Cafe is not run from a checkout, whatever the current directory holds.
+    if (!getenv("CAFE_PACKAGE_ROOT") && fs::is_directory("build", ec)) {
         if (std::string ok = ensure(fs::path("build") / "run-output"); !ok.empty()) return ok;
     }
     if (std::string state = platform::user_directory(platform::UserDirectory::State); !state.empty()) {

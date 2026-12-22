@@ -8,6 +8,7 @@
 #include "ios.h"
 #include "iosu.h"
 #include "kernel.h"
+#include "package.h"
 #include "platform.h"
 #include "runtime.h"
 #include "rpx_source.h"
@@ -1080,6 +1081,12 @@ std::string system_directory(const char *variable, const char *name) {
     return path.substr(0, path.find_last_of('/') + 1) + name;
 }
 
+// RECOMP_IOSU names the library or its directory.
+std::string iosu_library() {
+    const std::string name = std::string("iosu") + platform::kLibrarySuffix, path = system_directory("RECOMP_IOSU", ("iosu/" + name).c_str());
+    return path.ends_with(platform::kLibrarySuffix) ? path : path + "/" + name;
+}
+
 // Loads the bundles that are not loaded yet, from the host's bundles directory and the cache that
 // rpxrecomp builds into without -o (src/cache.rs), or only from RECOMP_BUNDLES. A title in both runs
 // the newer build. A broken or unfinished bundle must not prevent other titles from loading. Titles
@@ -1088,7 +1095,7 @@ void scan_titles() {
     std::lock_guard scan(g_scan_mutex);
     std::vector<std::string> directories{system_directory("RECOMP_BUNDLES", "bundles")};
     if (const std::string cache = platform::user_directory(platform::UserDirectory::Cache);
-        !getenv("RECOMP_BUNDLES") && !cache.empty())
+        package::default_bundles() && !cache.empty())
         directories.push_back(cache + "/rpxrecomp/programs");
     std::map<std::string, ScannedBundle> previous = std::move(g_scanned);
     g_scanned.clear();
@@ -1151,8 +1158,7 @@ std::vector<display::Bundle> bundle_states() {
         list.push_back({kind, 0, path, checked[path].second});
     };
     add(Kind::Root, system_directory("RECOMP_ROOT", "root") + "/app" + platform::kLibrarySuffix, root_problem);
-    add(Kind::Iosu, system_directory("RECOMP_IOSU", (std::string("iosu/iosu") + platform::kLibrarySuffix).c_str()),
-        iosu::problem);
+    add(Kind::Iosu, iosu_library(), iosu::problem);
     return list;
 }
 
@@ -1245,8 +1251,7 @@ void start_import_trace() {
 void start_console(const RecompBundle *bundle) {
     static std::once_flag trace_started;
     std::call_once(trace_started, start_import_trace);
-    iosu::start(system_directory("RECOMP_IOSU", (std::string("iosu/iosu") + platform::kLibrarySuffix).c_str()),
-                ios::start_offline_processes);
+    iosu::start(iosu_library(), ios::start_offline_processes);
     bool system = bundle == nullptr;
     if (system) {
         bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
@@ -1350,6 +1355,7 @@ int main(int argc, char **argv) {
     }
     clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
 
+    package::export_environment(platform::executable_path(), platform::user_directory(platform::UserDirectory::Cache));
     crash_init();
     // Apply saved engine settings before starting the guest.
     const bool window = display::has_window();
