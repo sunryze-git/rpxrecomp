@@ -14,9 +14,11 @@ ifneq ($(findstring mingw,$(shell $(CC) -dumpmachine)),)
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 all: iosu.dll
 
-# host.mk writes it with cafe.exe, as recomp.mk does.
+# host.mk writes it with cafe.exe, as recomp.mk does. RPX_SKIP_HOST links against the one that is there.
+ifeq ($(RPX_SKIP_HOST),)
 $(HOST)/libcafe.dll.a: FORCE
 	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+endif
 .PHONY: FORCE
 else
 all: iosu.so
