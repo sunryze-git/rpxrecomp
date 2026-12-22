@@ -57,6 +57,10 @@ const MLC_DIRECTORIES: [&str; 21] = [
     "usr/save/system/no_delete/group",
     "usr/save/system/no_delete/pairing",
 ];
+/// Where games create the Mii database. Mii Maker makes it on a console, and without it games that use
+/// Miis stop as they start. The runtime gives every program the title IDs of the USA region
+/// (`runtime/hle_misc.cpp`), so this is that region's Mii Maker for a dump of any region.
+const MII_DATABASE: &str = "mlc/usr/save/00050010/1004a100/user/common/db";
 const SLC_DIRECTORIES: [&str; 11] = [
     "logs",
     "rights/ticket",
@@ -411,6 +415,7 @@ fn seed(from: &Path, storage: &Path, root: &Path) -> io::Result<()> {
         }
     }
     title::copy_tree(storage, &root.join("mlc"))?;
+    create_dir(&root.join(MII_DATABASE))?;
     // The OS title sits beside the storage in a dump of the console's system volume, the SLC.
     let system = from.join("system");
     if system.join("title").is_dir() {
@@ -644,6 +649,7 @@ fn verify(root: &Path) -> Result<(), String> {
 fn upgrade(root: &Path, from: Option<&Path>) -> Result<(), String> {
     let _lock = lock(root)?;
     if let Ok(manifest) = Manifest::load(root) {
+        create_dir(&root.join(MII_DATABASE)).map_err(|e| format!("{MII_DATABASE}: {e}"))?;
         sync_system_titles(root, manifest, from)?;
         println!("{}: layout {LAYOUT}", root.display());
         return Ok(());
@@ -1634,6 +1640,20 @@ mod tests {
         assert!(!old.contains(EULA_APP) && text.contains(EULA_APP));
         scratch.write("nand/nand.json", &old);
         text
+    }
+
+    #[test]
+    fn games_can_create_the_mii_database() {
+        let scratch = Scratch::new("miis");
+        dumps(&scratch, false);
+        let nand = scratch.path("nand");
+        fs::remove_dir_all(scratch.path("dumps/storage_mlc01/usr/save/00050010")).unwrap();
+        init(&scratch.path("dumps"), &nand).unwrap();
+        assert!(nand.join(MII_DATABASE).is_dir());
+        // An older NAND gets it when it is brought up to date.
+        fs::remove_dir_all(nand.join("mlc/usr/save/00050010")).unwrap();
+        upgrade(&nand, None).unwrap();
+        assert!(nand.join(MII_DATABASE).is_dir());
     }
 
     #[test]
