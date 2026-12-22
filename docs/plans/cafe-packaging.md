@@ -28,15 +28,20 @@ The AppDir contains usr/lib/cafe with bin/cafe, bin/rpxrecomp, runtime/, scripts
 - [ ] Installed paths and prebuilt setup. UI, runtime, Rust, scripts/setup.sh and related tests. Run setup and Qt tests.
 - [ ] Relocatable offline compiler payload. packaging/linux/toolchain.sh ROOT and supporting files. Compile and link without developer tools.
 - [ ] AppImage assembly and desktop integration. packaging/linux/build.sh and AppRun. Exercise the artifact and desktop metadata.
-- [ ] Clean environment acceptance. packaging/linux/tests/ and isolated fixtures. Run packaged checks against final image.
-- [ ] Extract reusable headless UI tests into make test-ui and document when to run them.
+- [x] Clean environment acceptance harness. packaging/linux/tests/ and isolated fixtures. Run packaged checks against final image.
+- [x] Extract reusable headless UI tests into make test-ui and document when to run them.
 - [ ] Integrate, validate real launches, document use and limitations, then independent review.
 
 ## Progress
 
 Based on d94746b5. User approved packaging and parallel implementation.
 
+- c837bfce adds offline acceptance checks. A separate Debian 13 root filesystem launched Xvfb with no host development tools visible. End-to-end testing awaits the integrated image.
+- cef219ff adds `JOBS=2 make test-ui`. Clean and incremental runs passed in 149 and 34 seconds on the development machine. A full-suite dry run confirmed each UI test runs once. The full integrated run remains pending.
+
 ## Friction
+
+The first extraction missed the modstore build prerequisite and duplicated tests. Reusing check-modstore and running from a clean build directory caught and resolved this. The no-space messages were deliberate test fixtures.
 
 The machine has no appimagetool or mksquashfs on PATH. Package creation must account for these build dependencies.
 
