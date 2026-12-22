@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
     QTest::qWait(50);
     CHECK(focused() == "Close" && !find("Restart title") && find("Play"));
     press(Qt::Key_Return);
-    CHECK(!find("Close") && started.size() == 2);
+    CHECK(!find("Close") && started.size() == 2 && focused() == "Play");
 
     // A build of a game alone needs no restart. The popup offers Play.
     rebuild(false);

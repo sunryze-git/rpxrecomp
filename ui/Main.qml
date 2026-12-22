@@ -310,7 +310,7 @@ Item {
         closePolicy: Popup.CloseOnEscape
         onAboutToShow: details = false
         onOpened: (canRetry ? retry : dismiss).forceActiveFocus()
-        onClosed: root.focusShell()
+        onClosed: if (!root.dialogOpen) shell.focusResult()
         background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
         contentItem: Column {
             spacing: Theme.s4
