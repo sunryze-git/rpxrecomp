@@ -69,8 +69,9 @@ The Qt Quick interface is built into `cafe`.
 | Select a title and press Return or controller A | Boots the system with that title |
 | Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop | Returns to the library |
-| A title stops by itself | A dialog says why, with **Restart title**, **Open Logs** and **Copy** |
-| **Restart** in the top bar | Opens Cafe again on the same tab and title. It appears when a setting or a new build of Cafe needs it, and waits for running builds |
+| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** is there when the library can start that title, which leaves out the HOME Menu |
+| **Restart** in the top bar | Opens Cafe again on the same tab and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
+| `make` built another Cafe while one is open | No title starts until you restart Cafe, since titles run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
 | Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop exits |
 | `CAFE_UI=sdl` | A bare SDL window |
 | `SDL_VIDEO_DRIVER=offscreen` | A headless run |
@@ -126,7 +127,10 @@ and an estimate of the time left.
 | **Hide** | Keeps the build running |
 | **Show progress** (NAND or Mods page) | Brings the popup back |
 | **Cancel** | Stops the build |
+| **Play** | Starts the added or rebuilt game when the build has ended. |
+| Cafe itself | Stays open and is not rebuilt. After you update the source tree, builds stop with a message until you run `make` and restart Cafe, if titles built from the new sources would not run in the open one |
 | `RPX_PROGRESS` | Cafe sets it for the commands it runs. It makes `scripts/setup.sh` and `runtime/recomp.mk` print `rpx-progress:` lines for Cafe. They print nothing without it |
+| `RPX_SKIP_HOST=1` | Cafe sets it for the commands it runs. `scripts/setup.sh` and the bundle builds then use the `cafe` that is there instead of building it |
 
 ### Console settings
 

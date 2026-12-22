@@ -1,0 +1,260 @@
+// Drives the window's scene with key presses: what starts a title, what stops it from starting, and where
+// the focus goes. The host and the guest's picture are stand-ins.
+#include "consolestore.h"
+#include "logs.h"
+#include "modstore.h"
+#include "nandstore.h"
+#include "preferences.h"
+#include "session.h"
+#include "shadercache.h"
+#include "titles.h"
+#include <QDir>
+#include <QFile>
+#include <QGuiApplication>
+#include <QQmlEngine>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickView>
+#include <QTemporaryDir>
+#include <QTest>
+#include <cstdio>
+
+#define CHECK(...) \
+    do { \
+        if (!(__VA_ARGS__)) { \
+            std::fprintf(stderr, "window_test:%d: %s, focus on \"%s\"\n", __LINE__, #__VA_ARGS__, qPrintable(focused())); \
+            std::exit(1); \
+        } \
+    } while (false)
+
+// The guest's picture. Its first and last frames show up on a later turn of the event loop, as in GuestView.
+class FakeGuest : public QQuickItem {
+    Q_OBJECT
+    Q_PROPERTY(bool live READ live NOTIFY liveChanged)
+    Q_PROPERTY(int screens MEMBER screens)
+
+public:
+    enum Screens { Tv = 1, Gamepad = 2 };
+    Q_ENUM(Screens)
+    bool live() const { return shown; }
+    Q_INVOKABLE QVariantMap performance(bool) { return {}; }
+    void show(bool value) {
+        shown = value;
+        QMetaObject::invokeMethod(this, &FakeGuest::liveChanged, Qt::QueuedConnection);
+    }
+
+signals:
+    void liveChanged();
+
+private:
+    bool shown = false;
+    int screens = 3;
+};
+
+namespace {
+constexpr const char *kFirst = "0005000010000001", *kSecond = "0005000010000002";
+QQuickView *view;
+int restarts;
+
+QString focused() {
+    const QQuickItem *item = view->activeFocusItem();
+    return item ? item->property("text").toString() : QString();
+}
+
+// The visible item with this text, in the scene or in a dialog over it.
+QQuickItem *find(const QString &text, QQuickItem *from = view->contentItem()) {
+    if (from->isVisible() && from->property("text").toString() == text) return from;
+    for (QQuickItem *child : from->childItems())
+        if (QQuickItem *found = find(text, child)) return found;
+    return nullptr;
+}
+
+void press(Qt::Key key, bool controller = false) {
+    view->engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences")->noteInput(controller);
+    QTest::keyClick(view, key);
+    QTest::qWait(30);
+}
+
+void write(const QString &path, const QByteArray &data, bool executable = false) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size()) std::exit(1);
+    if (executable) file.setPermissions(file.permissions() | QFileDevice::ExeOwner);
+}
+
+// Puts another file in the place of the Cafe program, as a linker does.
+void link(const QByteArray &data) {
+    QFile::remove(NandStore::program);
+    write(NandStore::program, data);
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    QTemporaryDir scratch;
+    const QString base = scratch.path();
+    for (const char *name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"})
+        qputenv(name, (base + "/" + name).toUtf8());
+    qputenv("RECOMP_NAND", (base + "/nand").toUtf8());
+    qputenv("CAFE_REPO", (base + "/repo").toUtf8());
+    qputenv("CAFE_DEBUG", (base + "/missing").toUtf8());
+    for (const char *name : {"CAFE_DUMPS", "FW_BODY", "RECOMP_MODS_DIR"}) qunsetenv(name);
+    write(base + "/nand/nand.json", "{}");
+    write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
+    // The build of a title. With a file called update, someone also builds another Cafe meanwhile.
+    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nsleep 0.2\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; echo new > " + base + "/cafe; }\n").toUtf8(), true);
+    NandStore::program = base + "/cafe";
+    link("cafe");
+
+    QGuiApplication app(argc, argv);
+    QQuickStyle::setStyle("Basic");
+    CafeUiHost host{};
+    host.launch = [](void *, uint64_t) {};
+    host.title_id = [](void *) -> uint64_t { return 0; };
+    host.setting = [](void *, const char *, double) {};
+    host.stop = [](void *) {};
+    host.restart = [](void *) { ++restarts; };
+    const CafeUiTitle titles[] = {{0x0005000010000001, "", "First"}, {0x0005000010000002, "", "Second"}};
+    host.titles = titles;
+    host.title_count = 2;
+    Session::setHost(&host);
+    Preferences::setHost(&host);
+    NandStore::setHost(&host);
+    TitleLibrary::setHost(&host);
+    TitleLibrary::setTitles(titles, 2);
+
+    qmlRegisterType<FakeGuest>("Cafe.Ui", 1, 0, "GuestView");
+    qmlRegisterType<Session>("Cafe.Ui", 1, 0, "Session");
+    qmlRegisterType<TitleLibrary>("Cafe.Ui", 1, 0, "TitleLibrary");
+    qmlRegisterSingletonType<Preferences>("Cafe.Ui", 1, 0, "Preferences", [](QQmlEngine *, QJSEngine *) -> QObject * { return new Preferences; });
+    qmlRegisterSingletonType<NandStore>("Cafe.Ui", 1, 0, "NandStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new NandStore; });
+    qmlRegisterSingletonType<ModStore>("Cafe.Ui", 1, 0, "ModStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ModStore; });
+    qmlRegisterSingletonType<ConsoleStore>("Cafe.Ui", 1, 0, "ConsoleStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ConsoleStore; });
+    qmlRegisterSingletonType<ShaderCache>("Cafe.Ui", 1, 0, "ShaderCache", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ShaderCache; });
+    qmlRegisterSingletonType<LogModel>("Cafe.Ui", 1, 0, "LogModel", [](QQmlEngine *, QJSEngine *) -> QObject * { return new LogModel; });
+
+    QQuickView window;
+    view = &window;
+    if (const QString qt = qEnvironmentVariable("CAFE_QML_DIR"); !qt.isEmpty()) window.engine()->addImportPath(qt);
+    window.engine()->addImportPath(argv[1]);
+    window.setResizeMode(QQuickView::SizeRootObjectToView);
+    window.resize(1280, 720);
+    window.engine()->addImageProvider("title", new TitleIcons);
+    window.setSource(QUrl::fromLocalFile(QString(argv[1]) + "/Cafe/Ui/Main.qml"));
+    if (window.status() != QQuickView::Ready) {
+        for (const QQmlError &error : window.errors()) std::fprintf(stderr, "%s\n", qPrintable(error.toString()));
+        return 1;
+    }
+    window.show();
+    window.requestActivate();
+    if (!QTest::qWaitForWindowActive(&window)) return 1;
+    auto *session = window.rootObject()->findChild<Session *>();
+    auto *guest = window.rootObject()->findChild<FakeGuest *>();
+    auto *preferences = window.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
+    auto *nand = window.engine()->singletonInstance<NandStore *>("Cafe.Ui", "NandStore");
+    QStringList started;
+    QObject::connect(session, &Session::launchRequested, [&](const QString &id) { started << id; });
+    const auto play = [&](bool controller = false) {
+        press(Qt::Key_Down, controller);
+        for (int i = 0; i < 12 && focused() != "Play"; ++i) press(Qt::Key_Down, controller);
+        CHECK(focused() == "Play");
+        press(Qt::Key_Return, controller);
+    };
+    // The title ends: the library hears of it before the last frame goes.
+    const auto end = [&](const QString &error) {
+        session->returned(error);
+        guest->show(false);
+        QTest::qWait(50);
+    };
+    const auto rebuild = [&](bool hide) {
+        const int before = started.size();
+        nand->rebuildTitle(kFirst, "First");
+        QTest::qWait(50);
+        CHECK(nand->busy() && focused() == "Hide");
+        if (hide) press(Qt::Key_Return);
+        while (nand->busy()) QTest::qWait(20);
+        QTest::qWait(50);
+        CHECK(started.size() == before);
+    };
+
+    // A setting that waits for a restart does not stop a start, and its Restart goes while a title starts.
+    CHECK(!find("Restart"));
+    preferences->set("vsync", !preferences->values().value("vsync").toBool());
+    QTest::qWait(30);
+    CHECK(preferences->restartNeeded() && find("Restart"));
+    play(true);
+    CHECK(started == QStringList{kFirst} && session->starting() && !find("Restart"));
+    // The menu hint names the input that started the title, not one used while it loads.
+    preferences->noteInput(false);
+    guest->show(true);
+    QTest::qWait(50);
+    CHECK(!session->starting() && find("Press Guide or L3 + R3 for the menu"));
+
+    // The dialog keeps the focus after the guest's last frame, and its button starts the title again.
+    end("The runtime crashed.");
+    CHECK(focused() == "Restart title" && !find("Resume"));
+    press(Qt::Key_Return);
+    CHECK(started == QStringList({kFirst, kFirst}) && session->starting());
+    guest->show(true);
+    QTest::qWait(50);
+    CHECK(find("Press Esc for the menu"));
+    end("The runtime crashed.");
+    press(Qt::Key_Back, true);
+    CHECK(!find("Restart title") && started.size() == 2 && find("Restart"));
+
+    // A build of a game alone needs no restart. The popup offers Play.
+    rebuild(false);
+    CHECK(nand->succeeded() && !nand->restartNeeded() && focused() == "Play");
+    press(Qt::Key_Return);
+    CHECK(started.size() == 3);
+    guest->show(true);
+    QTest::qWait(50);
+
+    // The same Cafe written again is no update.
+    link("cafe");
+    end("The runtime crashed.");
+    press(Qt::Key_Return);
+    CHECK(started.size() == 4 && !nand->restartNeeded());
+    guest->show(true);
+    QTest::qWait(50);
+
+    // Cafe is replaced while the title runs, and the title crashes. It does not start with the new Cafe
+    // under the old window, and the dialog that says so has the focus.
+    link("newer");
+    end("The runtime crashed.");
+    CHECK(focused() == "Restart title");
+    press(Qt::Key_Return);
+    CHECK(started.size() == 4 && !session->starting() && find("Restart Cafe to play") && focused() == "Restart Cafe");
+    press(Qt::Key_Return);
+    CHECK(restarts == 1);
+    press(Qt::Key_Back, true); // B on a controller
+    CHECK(!find("Restart Cafe to play"));
+
+    // The library says the same.
+    play();
+    CHECK(started.size() == 4 && focused() == "Restart Cafe");
+    press(Qt::Key_Left);
+    CHECK(focused() == "Not now");
+    press(Qt::Key_Return);
+    CHECK(!find("Restart Cafe to play"));
+
+    // So it does after a build that replaced Cafe, whether its popup was closed or hidden.
+    for (const bool hide : {false, true}) {
+        link("cafe");
+        nand->recheck();
+        CHECK(!nand->restartNeeded());
+        write(base + "/update", "");
+        rebuild(hide);
+        CHECK(nand->restartNeeded());
+        if (!hide) {
+            CHECK(focused() == "Restart");
+            press(Qt::Key_Escape);
+        }
+        play();
+        CHECK(started.size() == 4 && focused() == "Restart Cafe");
+        press(Qt::Key_Escape);
+    }
+    std::printf("window: ok\n");
+    return 0;
+}
+
+#include "window_test.moc"

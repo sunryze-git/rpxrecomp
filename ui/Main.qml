@@ -18,8 +18,7 @@ Item {
                 const name = root.pendingLaunchName
                 root.pendingLaunchId = ""
                 root.pendingLaunchName = ""
-                root.launchedId = id
-                session.launch(id, name)
+                root.launch(id, name)
                 return
             }
             root.pendingLaunchId = ""
@@ -27,10 +26,32 @@ Item {
             if (error) {
                 runtimeError.report = session.failureReport(Preferences.values)
                 runtimeError.open()
-            } else shell.forceActiveFocus()
+            } else root.focusShell()
         }
         discordEnabled: Preferences.values.discordEnabled
     }
+
+    // Every start ends here. A title runs in a new process of the Cafe on disk, which has to be the one
+    // this window came from, so a Cafe built since then needs a restart first.
+    function launch(id, name) {
+        if (!mayLaunch(name)) return
+        launchedId = id
+        session.launch(id, name)
+    }
+    function mayLaunch(name) {
+        NandStore.recheck()
+        if (!NandStore.restartNeeded) return true
+        updateNotice.title = name
+        updateNotice.open()
+        return false
+    }
+    // Whether the input that asked for the title came from a controller, for the menu hint.
+    property bool controllerLaunch: false
+    function noteInput() { controllerLaunch = Preferences.controllerInput }
+
+    // A dialog keeps the focus when the guest's last frame goes after it opened.
+    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible
+    function focusShell() { if (!dialogOpen) shell.forceActiveFocus() }
 
     property bool menuOpen: false
     property string launchedId
@@ -48,7 +69,7 @@ Item {
         if (running) {
             session.started()
             if (Preferences.values.showMenuHint)
-                toast.show(Preferences.controllerInput ? "Press Guide or L3 + R3 for the menu" : "Press Esc for the menu")
+                toast.show((session.hasLibrary ? controllerLaunch : Preferences.controllerInput) ? "Press Guide or L3 + R3 for the menu" : "Press Esc for the menu")
         }
     }
     onMenuOpenChanged: if (menuOpen && running) session.refresh()
@@ -60,7 +81,7 @@ Item {
         onTriggered: session.refresh()
     }
     onShellShownChanged: {
-        if (shellShown) shell.forceActiveFocus()
+        if (shellShown) focusShell()
         else guest.forceActiveFocus()
     }
 
@@ -170,8 +191,12 @@ Item {
             starting: session.starting || (!session.hasLibrary && !root.running)
             runningTitle: session.title
             runningId: session.titleId || root.launchedId
-            onLaunch: (id, name) => { root.launchedId = id; session.launch(id, name) }
+            onLaunch: (id, name) => {
+                root.noteInput()
+                root.launch(id, name)
+            }
             onSwitchTitle: (id, name) => {
+                root.noteInput()
                 root.pendingLaunchId = id
                 root.pendingLaunchName = name
                 session.stop()
@@ -200,10 +225,11 @@ Item {
         closePolicy: Popup.CloseOnEscape
         onAboutToShow: details = false
         onOpened: (canRetry ? retry : dismiss).forceActiveFocus()
-        onClosed: shell.forceActiveFocus()
+        onClosed: root.focusShell()
         background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
         contentItem: Column {
             spacing: Theme.s4
+            Keys.onBackPressed: runtimeError.close()
             Text {
                 width: parent.width
                 text: (session.failedTitle || "The title") + " stopped"
@@ -264,8 +290,8 @@ Item {
                         const id = session.failedTitleId
                         const name = session.failedTitle || id
                         runtimeError.close()
-                        root.launchedId = id
-                        session.launch(id, name)
+                        root.noteInput()
+                        root.launch(id, name)
                     }
                 }
                 CafeButton {
@@ -303,14 +329,68 @@ Item {
         }
     }
 
+    // Shown instead of a start when this window is older than the Cafe on disk.
+    Popup {
+        id: updateNotice
+        property string title
+        anchors.centerIn: parent
+        width: Math.min(480, root.width - 64)
+        padding: Theme.s5
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        onOpened: (updateRestart.enabled ? updateRestart : updateClose).forceActiveFocus()
+        onClosed: root.focusShell()
+        background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
+        contentItem: Column {
+            spacing: Theme.s4
+            Keys.onBackPressed: updateNotice.close()
+            Text {
+                width: parent.width
+                text: "Restart Cafe to play"
+                color: Theme.ink
+                font.pixelSize: Theme.tTitle
+            }
+            Text {
+                width: parent.width
+                text: "Cafe was updated while it was open. "
+                    + (NandStore.busy ? "When the running task ends, restart Cafe, then start " : "Restart it, then start ")
+                    + updateNotice.title + " again."
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            Row {
+                width: parent.width
+                spacing: Theme.s2
+                layoutDirection: Qt.RightToLeft
+                CafeButton {
+                    id: updateRestart
+                    text: "Restart Cafe"
+                    primary: true
+                    enabled: !NandStore.busy
+                    KeyNavigation.left: updateClose
+                    onClicked: Preferences.restart()
+                }
+                CafeButton {
+                    id: updateClose
+                    text: "Not now"
+                    KeyNavigation.right: updateRestart
+                    onClicked: updateNotice.close()
+                }
+            }
+        }
+    }
+
     CompilePopup {
         id: compile
         returnFocus: shell
         canPlay: !root.running && !session.starting && session.hasLibrary
         onPlay: (id, name) => {
             shell.showTitle(id)
-            root.launchedId = id
-            session.launch(id, name)
+            root.noteInput()
+            root.launch(id, name)
         }
         onOpenLogs: shell.openLogs()
         onCopied: toast.show("Copied")

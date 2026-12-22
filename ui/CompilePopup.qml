@@ -69,6 +69,7 @@ Popup {
     background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
     contentItem: Column {
         spacing: Theme.s4
+        Keys.onBackPressed: popup.close()
 
         Text {
             width: parent.width

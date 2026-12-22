@@ -24,8 +24,15 @@ where you were, and the crash dialog names the title and the cause and offers a 
 
 - Controller detection: `cafe_ui_key` marks the last menu input as a controller, and real keyboard or
   mouse input clears it. The hint uses the source of the input that launched the title.
-- "Restart and play" auto-launches that title after the restart. The user pressed it to play, so the
-  launch is expected. Plain "Restart" only restores the tab and selection.
+- A rebuilt game needs no restart: each start is a new process that reads the bundles from disk. This
+  replaced "Restart and play" (2026-12-22).
+- Cafe's own builds never replace it (`RPX_SKIP_HOST=1`), so adding, playing and rebuilding titles need
+  no restart (user, 2026-12-22: "the UI should be able to stay open"). Sources whose titles the open
+  Cafe cannot load stop a build before it starts.
+- A Cafe that `make` built again meanwhile does need one, since a start runs the program on disk under the old
+  window. `launch()` in `ui/Main.qml` is the last step of every start and checks for it, so closing or
+  hiding a build popup does not get around it. The same program written again does not count. Settings
+  that wait for a restart do not stop a start.
 - Restore state is a one-shot entry in QSettings, written just before `host->restart` and removed
   when read. A normal start finds no entry and restores nothing.
 - The crash report copies the title name and ID, the error line, renderer mode, internal resolution
@@ -40,20 +47,21 @@ where you were, and the crash dialog names the title and the cause and offers a 
    primary button; Play closes it and launches the title, with the title selected in the Library.
    Proof: `CAFE_UI_KEYS` + `CAFE_UI_SHOT` capture of the popup with a synthetic title, and
    **manual (user)**: import a real game and press Play.
-3. When the import or rebuild needs a restart, the popup shows "Restart and play"; after the restart
-   that title launches by itself. Proof: unit test of the one-shot restore entry (written, read once,
-   gone), and **manual (user)**.
+3. A build from Cafe leaves the window open and the program alone, and offers Play. When another build
+   replaced Cafe itself, the popup shows Restart instead of Play, and no start from the
+   library, the popup or the crash dialog goes through before that restart; a dialog says why. A rebuilt
+   game alone, or a setting that waits for a restart, does not stop a start. Proof: `window_test`.
 4. A plain restart from the top bar or the setup guide returns to the same tab with the same title
-   selected. Proof: unit test as in 3, and **manual (user)**.
-5. The top bar's restart state says why (for example "Restart to use the new build" or "Restart to
-   apply settings") in the status text or the button's tooltip, using the reason Cafe already knows.
+   selected. Proof: unit test of the one-shot restore entry (written, read once, gone), and **manual (user)**.
+5. The top bar's restart state says why ("Cafe was updated" or "Restart to apply settings") in the status text or the button's tooltip, using the reason Cafe already knows.
    Proof: screenshot at 1280x720 and 1024x600 with Square and Round corners.
 6. The crash dialog shows a one-line summary ("<title> stopped" plus a short cause), with the raw
    error under a Details toggle that starts closed, and buttons Restart title, Open Logs, Copy and
    Close. Copy puts the report from Decisions on the clipboard. Proof: unit test of the report text,
    screenshot of both Details states, and **manual (user)**: crash a title and press Restart title.
 7. Keyboard and controller focus still work in every changed popup: the primary button takes focus
-   on open, left and right move between buttons, Escape or B closes. Proof: `CAFE_UI_KEYS` runs with
+   on open and keeps it when the guest's last frame goes, left and right move between buttons, Escape or
+   B closes. Proof: `window_test`, `CAFE_UI_KEYS` runs with
    screenshots, and **manual (user)** with a controller.
 8. `make test` passes, and `git diff --check origin/main...HEAD` is clean.
 
@@ -66,8 +74,7 @@ where you were, and the crash dialog names the title and the cause and offers a 
   `Main.qml`/`Shell.qml`/`Library.qml`; restart reason text in `Shell.qml` from `Preferences` and
   `NandStore`. Files: `ui/preferences.*`, `ui/nandstore.*`, `ui/Shell.qml`, `ui/Library.qml`,
   `ui/Main.qml`, tests. Skills: `test-driven-development`. Verify: `make test`, screenshots.
-- [x] **3. Play after import** (criteria 2, 3, 7). `CompilePopup.qml` gains Play / Restart and play,
-  wired through `Main.qml` to `session.launch` or the restore entry from chunk 2. Files:
+- [x] **3. Play after import** (criteria 2, 3, 7). `CompilePopup.qml` gains Play, wired through `Main.qml` to `session.launch` or the restore entry from chunk 2. Files:
   `ui/CompilePopup.qml`, `ui/Main.qml`, `ui/nandstore.*` (expose the built title ID and name if
   needed). Verify: `make test`, `CAFE_UI_KEYS` screenshots.
 - [x] **4. Crash dialog** (criteria 6, 7). Summary, Details toggle, Restart title, report text.
@@ -111,6 +118,12 @@ Sonnet (medium) worker.
 - Not verified: any screen or interaction. Criteria 1 to 7 need a running Cafe with system titles, a real
   import, a restart and a crash; all are **manual (user)**. The screenshot checks in criteria 2, 5, 6 and
   7 were not done.
+
+- 2026-12-22: "Restart and play" and `staleBuild` from chunks 2 and 3 are gone (see Decisions).
+- Review of d11f5aed (coordinator): a late last frame took the focus from the crash dialog; Restart was
+  offered while a title started; closing or hiding a build popup got around the restart after an update.
+  Fixed. `window_test` drives the real scene with key presses, with a stand-in host and guest picture,
+  and fails without each of the fixes. The menu hint now uses the input that asked for the title.
 
 ## Friction
 

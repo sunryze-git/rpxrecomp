@@ -297,7 +297,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
+check: $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/window_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
 check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/buildprogress_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
@@ -325,6 +325,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/preferences_test
 	$(BUILD)/crashreport_test
 	QT_QPA_PLATFORM=offscreen $(BUILD)/session_test
+	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/window_test $(BUILD)/qml
 	$(BUILD)/nandstore_test
 	$(BUILD)/consolestore_test
 	$(BUILD)/titles_test
@@ -482,6 +483,25 @@ $(BUILD)/moc_session.cpp: ../ui/session.h ../ui/cafe_ui.h
 
 $(BUILD)/session_test: session_test.cpp ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan) -lpthread -ldl
+
+$(BUILD)/moc_shadercache.cpp: ../ui/shadercache.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
+
+$(BUILD)/window_test.moc: window_test.cpp
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick) $< -o $@
+
+# The window's scene as a module that loads from its source files.
+$(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
+	rm -rf $(BUILD)/qml
+	mkdir -p $(@D)
+	ln -s $(abspath $^) $(@D)
+	{ echo "module Cafe.Ui"; for file in $(basename $(notdir $^)); do \
+	    [ $$file = Theme ] && printf 'singleton '; echo "$$file 1.0 $$file.qml"; done; } > $@
+
+$(BUILD)/window_test: window_test.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences logs modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
+	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6Test vulkan) -lpthread -ldl
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h
 	mkdir -p $(BUILD)

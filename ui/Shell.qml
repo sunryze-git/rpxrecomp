@@ -19,7 +19,7 @@ Item {
     property bool starting: false
     property string runningTitle
     property string runningId
-    // A restart would replace the process under a running command.
+    // A restart would replace the process under a running command or a starting title.
     readonly property bool restartNeeded: (Preferences.restartNeeded || NandStore.restartNeeded) && !NandStore.busy
     readonly property bool backgroundBuild: NandStore.compiling && NandStore.progressHidden
     signal launch(string titleId, string name)
@@ -243,7 +243,7 @@ Item {
             }
             CafeButton {
                 id: restartButton
-                visible: shell.restartNeeded && !shell.running
+                visible: shell.restartNeeded && !shell.running && !shell.starting
                 Keys.onLeftPressed: {
                     if (progressButton.visible) progressButton.forceActiveFocus(Qt.BacktabFocusReason)
                     else shell.focusTab()
