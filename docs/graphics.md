@@ -533,6 +533,53 @@ Frame statistics fields:
   tracks `submits`.
 - Both GPU counters stay zero when timestamps are unavailable.
 
+### Capture and replay
+
+A capture records a window of a title's GPU command work. Replaying it runs the same commands through
+the command processor and renderer without the title, so two builds can be timed on identical work.
+
+```sh
+RECOMP_LATTE_CAPTURE=$HOME/captures/menu RECOMP_LATTE_CAPTURE_START=1200 \
+  build/recomp/host/cafe build/recomp/bundles/menu
+build/recomp/host/cafe --latte-replay ~/captures/menu --passes 5
+```
+
+- The title runs slowly while it is recorded, because every scan compares all of guest memory. Set
+  `RECOMP_FRAME_CLOCK=1` to keep guest time in step with frames. A capture of 300 frames takes about
+  a gigabyte.
+- The file appears under its name once the last frame is recorded. Until then it ends in `.partial`.
+- **Captures contain title data. Keep them out of the repository and do not share them.**
+- A build reads only its own capture format version.
+
+Replay runs offscreen. It does three passes to warm up and then the measured ones, 3 by default. It
+prints each frame and pass, then the mean and the spread (highest pass minus lowest).
+
+| Field | Meaning |
+|---|---|
+| `cp` | CPU time of the command processor and renderer thread, in milliseconds |
+| `minstr` | Instructions that thread ran in user mode for the same work, in millions, or 0 without access to a hardware counter |
+| `gpu` | GPU time that completed since the previous frame. It depends on the GPU's clock speed |
+| `draws` | Draws the command processor ran |
+| `flushes`, `submits` | Renderer batches and queue submissions |
+
+- Replay stops with an error when a frame's draws or retired submissions differ from the recording.
+- `--hash` adds a hash of each shown image. Compare hashes between builds to check that a change draws
+  the same. Leave it off when timing, because it reads every image back.
+- The settings of the running build apply, so set `RECOMP_LATTE_RENDERER_MODE` and similar variables
+  the same way for both builds.
+- Other programs slow `cp` down, mostly in bursts, but hardly change `minstr`. Compare small changes by
+  `minstr`, and check `cp` on an idle machine as well: `minstr` does not show cache misses or time in the
+  kernel.
+- Replay has no guest threads competing for the CPU, and it submits work without the live batching and
+  deferral. Confirm a kept change in the title itself.
+- Matching hashes do not show that the image is right, only that both builds draw the same one. Compare
+  a new capture with screenshots of the title once.
+- Every pass starts from the render targets that existed when the capture started, loaded from guest
+  memory. A multisampled target keeps one sample per pixel, and multisampled depth is only kept when it
+  is uniform. Targets that share memory start with the same bytes.
+- The HOME overlay taking the GPU during a capture is not supported. An occlusion query that is open
+  when the capture starts may not replay.
+
 ## Tests
 
 Run these in the dev shell.

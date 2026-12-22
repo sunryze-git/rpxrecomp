@@ -294,7 +294,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_LATTE_RENDERER_MODE` | `accurate` / `0`, `performance` / `1` | Overrides the Renderer mode setting (default `performance`). Performance mode enables tighter feedback snapshots and bounded frame-ahead sync |
 | `RECOMP_LATTE_FRAME_AHEAD` | `0`, `1` | `1` enables bounded frame-ahead GPU submission retirement, `0` disables it, overriding Renderer mode |
 | `RECOMP_LATTE_FRAME_STATS` | set | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), guest execution CPU (`guest`), swapchain acquire/present time (`present`), vsync sleep time (`vsync`), wakes (`wakes`), context handovers (`handovers`), whole-process CPU (`process`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation |
-| `RECOMP_LATTE_CAPTURE` | file | Record GPU command work to this file, which contains title data. Keep it out of the repository and do not share it |
+| `RECOMP_LATTE_CAPTURE` | file | Record GPU command work for [replay](graphics.md#capture-and-replay). The file contains title data |
 | `RECOMP_LATTE_CAPTURE_START` | frame | First frame to record, counted in shown frames. Default 0 |
 | `RECOMP_LATTE_CAPTURE_FRAMES` | count | Number of frames to record. Default 300 |
 | `RECOMP_LATTE_SHADER_TIMES` | set | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module |

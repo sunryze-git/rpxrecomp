@@ -51,6 +51,13 @@ Use disposable save data for experiments.
 - Use `RECOMP_FRAME_CLOCK=1` to investigate frame-clock wakes. Keep the same clock,
   workload and device when comparing changes. These short runs guide experiments.
 
+## Comparing renderer builds on the same work
+
+Live runs of a title differ between launches. To compare two renderer builds, record a window once and
+replay it with both, as described in [capture and replay](graphics.md#capture-and-replay). Alternate the
+builds over several launches: the mean of one launch can differ from the next by more than the spread
+inside it.
+
 ## Reuse and ABI changes
 
 Generated PowerPC modules have their own chunks, declarations and import names.
