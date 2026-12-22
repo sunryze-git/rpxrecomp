@@ -148,17 +148,25 @@ fi
 ((only)) || skips iosu || [[ -f $fw_body ]] || die "$fw_body: decrypted fw.img body not found (set --fw or FW_BODY, or use --no-build)"
 
 titles=$dumps/storage_mlc01/sys/title
+
+# Some dumps have a title's metadata but no program. The dev shell's Bash has no compgen.
+available() {
+    local program
+    for program in "$titles/$1"/code/*.rpx; do [[ ! -f $program ]] || return 0; done
+    return 1
+}
+
 # Close Software returns to the NAND's Menu, even with a different coldboot title.
 system=$nand/slc/config/system.xml
 menu_pattern='<default_title_id[^>]*>[[:space:]]*00050010(10040[[:xdigit:]]00)[[:space:]]*</default_title_id>'
 bundles=()
 if [[ -f $system && $(<"$system") =~ $menu_pattern ]]; then
     menu=${BASH_REMATCH[1],,}
-    ((only)) || skips menu || [[ -d $titles/00050010/$menu/code ]] || die "configured Menu $menu is missing from $titles/00050010"
+    ((only)) || skips menu || available "00050010/$menu" || die "configured Menu $menu is missing from $titles/00050010"
     bundles+=("menu:00050010/$menu:")
 else
     for menu in "$titles"/00050010/10040[[:xdigit:]]00; do
-        [[ -d $menu/code ]] || continue
+        available "00050010/${menu##*/}" || continue
         bundles+=("menu:00050010/${menu##*/}:")
         break
     done
@@ -171,13 +179,6 @@ while IFS=: read -r name title options _; do
     [[ -z $name || $name == \#* || $name == menu ]] || bundles+=("$name:$title:$options")
 done <"$repo/scripts/system-titles.txt"
 
-# Some dumps have a title's metadata but no program. The dev shell's Bash has no compgen.
-available() {
-    local program
-    for program in "$titles/$1"/code/*.rpx; do [[ ! -f $program ]] || return 0; done
-    return 1
-}
-
 want_title() {
     local target=$1 t
     ! skips "$target" || return 1
@@ -188,6 +189,19 @@ want_title() {
     done
     return 1
 }
+
+# An app asked for by name is not left out.
+is_available() {
+    local bundle name title
+    for bundle in "${bundles[@]}"; do
+        IFS=: read -r name title _ <<<"$bundle"
+        [[ $name != "$1" ]] || { available "$title"; return; }
+    done
+    return 1
+}
+for name in "${selected_titles[@]}"; do
+    ((only)) || skips "$name" || is_available "$name" || die "unknown or unavailable title: $name"
+done
 
 # With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime unless
 # RPX_SKIP_HOST is set, IOSU, root and the bundles.

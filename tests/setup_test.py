@@ -55,4 +55,18 @@ with tempfile.TemporaryDirectory() as scratch:
     menu.write_text("x")
     status, output, calls = setup("--title", "menu")
     assert status == 0 and f"-o {out}/bundles/menu" in calls and "bundles/set" not in calls, output
+    # An app asked for by name is not left out, and nothing is built without it.
+    for name in ("mii", "nonsense"):
+        status, output, calls = setup("--title", "set", "--title", name)
+        assert status and f"unavailable title: {name}" in output and "iosu" not in calls, output
+    # A folder without a program is no Menu, also when none is configured.
+    menu.rename(menu.with_name("men.txt"))
+    status, output, calls = setup()
+    assert status and "configured Menu 10040100 is missing" in output and "iosu" not in calls, output
+    config.write_text("<system/>")
+    other = dump / "storage_mlc01/sys/title/00050010/10040200/code/men.rpx"
+    other.parent.mkdir(parents=True)
+    other.write_text("x")
+    status, output, calls = setup("--title", "menu")
+    assert status == 0 and f"10040200 -o {out}/bundles/menu" in calls, output
 print("setup: ok")

@@ -39,12 +39,14 @@ class NandStore : public QObject {
     Q_PROPERTY(bool complete READ complete NOTIFY changed)
     // What the NAND lacks because its dump was incomplete, or empty.
     Q_PROPERTY(QString nandProblem READ nandProblem NOTIFY changed)
-    // The system apps (HOME Menu, the Wii U Menu and others) the console has, how many of them can run, how
-    // many only need rebuilding, and the names of the first that cannot run.
+    // The system apps (HOME Menu, the Wii U Menu and others) that can run or be built, how many of them can
+    // run, how many only need rebuilding, and the names of the first that cannot run.
     Q_PROPERTY(int systemTotal READ systemTotal NOTIFY changed)
     Q_PROPERTY(int systemBuilt READ systemBuilt NOTIFY changed)
     Q_PROPERTY(int systemOutdated READ systemOutdated NOTIFY changed)
     Q_PROPERTY(QString systemMissing READ systemMissing NOTIFY changed)
+    // The names of the first apps that are in the NAND but cannot run or be built, because the dump lacks them.
+    Q_PROPERTY(QString systemUnavailable READ systemUnavailable NOTIFY changed)
     // The Cafe program on disk is another build than the running one, so titles would start with a runtime
     // this window does not match. Cafe's own builds leave it alone.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
@@ -92,9 +94,11 @@ public:
     static QString describeStep(const QString &line);
     // Why a command failed, from a line of its output, or empty for one that does not say.
     static QString describeError(const QString &line);
-    // A system app from scripts/system-titles.txt that the NAND or the dump holds.
+    // A system app from scripts/system-titles.txt that the NAND or the dump holds. Titles run from the NAND,
+    // and setup.sh builds them from the dump.
     struct SystemTitle {
         QString name, id, label; // setup.sh's name, the title ID in hex, and what the console calls it
+        bool installed, buildable;
     };
     static std::vector<SystemTitle> systemTitles(const QString &dump = {});
 
@@ -115,6 +119,7 @@ public:
     int systemBuilt() const { return system_built; }
     int systemOutdated() const { return system_outdated; }
     QString systemMissing() const { return system_missing; }
+    QString systemUnavailable() const { return system_unavailable; }
     bool hasFirmware() const { return firmware_ready; }
     int titles() const { return installed; }
     QString staleBundle() const { return stale_bundle; }
@@ -218,6 +223,8 @@ private:
     // The parts every title needs that cannot run yet, and why setup.sh cannot build parts, or empty.
     QStringList missingCore() const;
     QString partsBlocked(const QStringList &parts) const;
+    // Ends building system apps: well only when all of `parts` can run.
+    void finishApps(const QStringList &parts);
     void removePartialCopy();
     void forgetTarget();
     // Ends creating or resetting the NAND: well only when a complete one is there.
@@ -231,7 +238,7 @@ private:
     QString building, building_name;
     // The first error a command printed, and the last line that says anything.
     QString firstError, lastLine;
-    QString dump_status, firmware_status, nand_problem, stale_bundle, system_missing;
+    QString dump_status, firmware_status, nand_problem, stale_bundle, system_missing, system_unavailable;
     // What can run, by setup.sh's name for it or the title ID.
     QStringList ready_parts;
     bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,

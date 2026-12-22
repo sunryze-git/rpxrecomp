@@ -49,6 +49,169 @@ QByteArray firmware(const QByteArray &magic, int offset) {
     data[offset + 0x13] = 40;
     return data;
 }
+
+// Cafe with the real setup.sh, on a made-up dump and NAND in different states. Stand-ins for cargo and
+// rpxrecomp copy the dump's titles to the NAND, as the real one does, and note what they build.
+void system_apps() {
+    QTemporaryDir scratch;
+    const QString base = scratch.path(), nand = base + "/nand", dump = base + "/dump", log = base + "/built", repo = base + "/repo";
+    const auto script = [](const QString &path, const QByteArray &text) {
+        write(path, text);
+        QFile::setPermissions(path, QFile::permissions(path) | QFile::ExeUser);
+    };
+    const auto real = [](const QString &path) {
+        QFile file("../" + path);
+        assert(file.open(QIODevice::ReadOnly));
+        return file.readAll();
+    };
+    script(repo + "/scripts/setup.sh", real("scripts/setup.sh"));
+    write(repo + "/scripts/system-titles.txt", real("scripts/system-titles.txt"));
+    script(repo + "/target/release/rpxrecomp",
+           "#!/bin/sh\n"
+           "if [ \"$1\" = nand ]; then mkdir -p \"$5/mlc/sys/title\"; cp -r \"$4/storage_mlc01/sys/title/.\" \"$5/mlc/sys/title\"; exit; fi\n"
+           "[ -z \"$FAKE_LOSE\" ] || case $* in *$FAKE_LOSE*) exit 0;; esac\n"
+           "from=$1; while [ \"$1\" != -o ]; do shift; done; echo \"${2##*/} $from\" >> '" + log.toUtf8() + "'\n");
+    script(base + "/bin/cargo", "#!/bin/sh\n");
+    script(base + "/bin/du", "#!/bin/sh\necho 1K\n");
+    const QByteArray path = qgetenv("PATH");
+    qputenv("PATH", (base + "/bin:").toUtf8() + path);
+    qputenv("RECOMP_IN_SHELL", "1");
+    qunsetenv("CARGO_TARGET_DIR");
+    qputenv("CAFE_DUMPS", dump.toUtf8());
+    qputenv("RECOMP_NAND", nand.toUtf8());
+    qputenv("CAFE_REPO", repo.toUtf8());
+    qputenv("FW_BODY", (base + "/fw.bin").toUtf8());
+    write(base + "/fw.bin", firmware("", 0x604));
+
+    const QString menu = "00050010/10040100", other = "00050010/10040200", settings = "00050010/10047100", game = "0005000012345600";
+    const auto built = [&] {
+        QStringList names;
+        QFile file(log);
+        if (file.open(QIODevice::ReadOnly))
+            for (const QString &line : QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts)) names << line;
+        return names;
+    };
+    QString message;
+    QStringList launched;
+    // The state of a console: the Menu it starts, the titles in its NAND and those in its dump.
+    struct Console {
+        NandStore store;
+        QEventLoop waiting;
+        void build() {
+            store.build();
+            if (store.busy()) waiting.exec();
+        }
+        QString unavailable() const { return store.property("systemUnavailable").toString(); }
+    };
+    const auto console = [&](const QString &configured, const QStringList &installed, const QStringList &dumped) {
+        for (const QString &old : {nand, dump}) QDir(old).removeRecursively();
+        QFile::remove(log);
+        write(nand + "/nand.json", "{}");
+        write(nand + "/slc/config/system.xml", configured.isEmpty() ? QByteArray("<system/>")
+              : "<system><default_title_id type=\"hexBinary\" length=\"8\">" + QString(configured).remove('/').toUtf8() + "</default_title_id></system>");
+        write(nand + "/mlc/usr/title/00050000/12345600/code/game.rpx", "rpx");
+        write(dump + "/system/title/00050010/1000400a/code/root.rpx", "rpx");
+        QDir().mkpath(dump + "/storage_mlc01/sys/title");
+        for (const QString &title : installed) write(nand + "/mlc/sys/title/" + title + "/code/app.rpx", "rpx");
+        for (const QString &title : dumped) write(dump + "/storage_mlc01/sys/title/" + title + "/code/app.rpx", "rpx");
+        bundles.clear();
+        launched.clear();
+        auto made = std::make_unique<Console>();
+        QObject::connect(&made->store, &NandStore::finished, [&message, console = made.get()](const QString &text) {
+            message = text;
+            console->waiting.quit();
+        });
+        QObject::connect(&made->store, &NandStore::launchReady, [&](const QString &id, const QString &) { launched << id; });
+        return made;
+    };
+    NandStore::onTitlesBuilt = [&] {
+        bundles.clear();
+        for (const QString &line : built()) {
+            const QByteArray name = line.section(' ', 0, 0).toUtf8();
+            bundles.push_back({name == "iosu" ? CAFE_UI_BUNDLE_IOSU : name == "root" ? CAFE_UI_BUNDLE_ROOT : CAFE_UI_BUNDLE_TITLE, "/b/" + name + "/x.so", ""});
+        }
+    };
+    NandStore::isReady = [&](const QString &id) { return !built().filter(id + " ").isEmpty(); };
+    const auto source = [&](const QString &name, const QString &title) { return name + " " + dump + "/storage_mlc01/sys/title/" + title; };
+
+    { // Only in the dump: they are built, and setup.sh installs them.
+        const auto it = console(menu, {}, {menu, settings});
+        assert(it->store.systemTotal() == 2 && it->store.systemBuilt() == 0 && it->unavailable().isEmpty());
+        it->build();
+        assert(it->store.succeeded() && message == "System apps are ready." && it->store.systemBuilt() == 2);
+        assert(built().size() == 4 && built().contains(source("menu", menu)) && built().contains(source("set", settings)));
+    }
+    { // Only in the NAND: nothing can build them, and nothing says that they are ready.
+        const auto it = console(menu, {menu, settings}, {});
+        assert(it->store.systemTotal() == 0 && it->unavailable() == "Wii U Menu, System Settings");
+        it->build();
+        assert(it->store.succeeded() && built().size() == 2 && !message.contains("apps are ready") && message.contains("no system apps"));
+        it->build();
+        assert(!it->store.succeeded() && built().size() == 2 && message.contains("no system apps to build"));
+    }
+    { // The Menu only in the NAND, Settings in the dump.
+        const auto it = console(menu, {menu}, {settings});
+        assert(it->store.systemTotal() == 1 && it->unavailable() == "Wii U Menu");
+        it->build();
+        assert(it->store.succeeded() && built().size() == 3 && built().contains(source("set", settings)));
+        assert(message.contains("Not in it: Wii U Menu") && it->store.systemBuilt() == 1);
+        // What was built from another dump still counts while it is installed.
+        assert(QDir(dump + "/storage_mlc01/sys/title/00050010").removeRecursively());
+        it->store.recheck();
+        assert(it->store.systemBuilt() == 1 && it->store.systemTotal() == 1);
+    }
+    { // The other way around.
+        const auto it = console(menu, {settings}, {menu});
+        assert(it->store.systemTotal() == 1 && it->unavailable() == "System Settings");
+        it->build();
+        assert(it->store.succeeded() && built().size() == 3 && built().contains(source("menu", menu)) && message.contains("Not in it: System Settings"));
+        // An app that only the NAND has cannot be compiled for the library either.
+        it->store.play("0005001010047100", "System Settings");
+        assert(!it->store.busy() && !it->store.succeeded() && message.contains("dump does not have it") && launched.isEmpty());
+    }
+    { // The Menu the NAND starts is the one that counts, not another region's.
+        const auto it = console(other, {other}, {menu});
+        assert(it->store.systemTotal() == 0 && it->unavailable() == "Wii U Menu");
+        it->build();
+        assert(it->store.succeeded() && built().size() == 2);
+        const auto both = console(other, {menu, other}, {menu, other});
+        assert(both->store.systemTotal() == 1);
+        both->build();
+        assert(both->store.succeeded() && built().size() == 3 && built().contains(source("menu", other)));
+    }
+    { // With none configured, it is the first one with a program.
+        const auto it = console({}, {}, {other});
+        write(dump + "/storage_mlc01/sys/title/" + menu + "/code/app.xml", "<app/>");
+        it->store.recheck();
+        assert(it->store.systemTotal() == 1);
+        it->build();
+        assert(it->store.succeeded() && built().contains(source("menu", other)));
+    }
+    { // No apps anywhere: the system files that games need still build.
+        const auto it = console(menu, {}, {});
+        assert(it->store.systemTotal() == 0 && it->unavailable().isEmpty());
+        it->build();
+        assert(it->store.succeeded() && built().size() == 2 && !message.contains("apps are ready"));
+    }
+    { // A build that leaves one out is not well.
+        const auto it = console(menu, {menu, settings}, {menu, settings});
+        qputenv("FAKE_LOSE", "10047100");
+        it->build();
+        qunsetenv("FAKE_LOSE");
+        assert(!it->store.succeeded() && message.contains("not built: System Settings") && it->store.systemBuilt() == 1);
+        it->build();
+        assert(it->store.succeeded() && built().filter("menu ").size() == 1 && it->store.systemBuilt() == 2);
+    }
+    for (const QStringList &dumped : {QStringList(), QStringList{settings}}) { // Games need none of them.
+        const auto it = console(menu, {menu}, dumped);
+        it->store.play(game, "Gambit");
+        if (it->store.busy()) it->waiting.exec();
+        assert(it->store.succeeded() && launched == QStringList{game} && built().size() == 3 && built().filter("set ").isEmpty());
+    }
+    NandStore::onTitlesBuilt = {};
+    NandStore::isReady = {};
+    qputenv("PATH", path);
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -365,7 +528,10 @@ int main(int argc, char **argv) {
     QFile::setPermissions(setup, QFile::permissions(setup) | QFile::ExeUser);
     const QString console = scratch.path() + "/dumps";
     write(console + "/system/title/00050010/1000400a/code/root.rpx", "rpx");
-    for (const char *title : {"00050010/10040100", "00050010/10047100"}) write(console + "/storage_mlc01/sys/title/" + title + "/code/app.rpx", "rpx");
+    for (const char *title : {"00050010/10040100", "00050010/10047100"}) {
+        write(console + "/storage_mlc01/sys/title/" + title + "/code/app.rpx", "rpx");
+        write(nand + "/mlc/sys/title/" + title + "/code/app.rpx", "rpx");
+    }
     write(scratch.path() + "/repo/build/dumps/fw/fw-body.bin", firmware("", 0x604));
     qunsetenv("FW_BODY");
     NandStore builder;
@@ -400,10 +566,11 @@ int main(int argc, char **argv) {
     NandStore::onTitlesBuilt = {};
     builder.recheck();
     assert(builder.systemBuilt() == 1 && builder.systemOutdated() == 1 && builder.systemMissing() == "System Settings");
+    NandStore::onTitlesBuilt = [&] { bundles.back().problem.clear(); };
     builder.build();
     waiting.exec();
     assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --skip iosu --skip root --skip menu --skip hbm\n"));
-    bundles.back().problem.clear();
+    NandStore::onTitlesBuilt = {};
     builder.recheck();
     builder.build();
     waiting.exec();
@@ -562,4 +729,6 @@ int main(int argc, char **argv) {
     reloaded.setFirmwarePath({});
     assert(reloaded.dumpsPath() == scratch.path() + "/repo/build/dumps/console");
     assert(reloaded.firmwarePath() == scratch.path() + "/repo/build/dumps/fw/fw-body.bin");
+
+    system_apps();
 }

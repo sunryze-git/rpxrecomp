@@ -87,7 +87,8 @@ An empty library shows three steps:
    title needs (IOSU and root).
 
 The HOME Menu and the other system apps are optional. Build them on the NAND page, where a build that was
-stopped continues with the ones that are missing.
+stopped continues with the ones that are missing. They are built from the dump, so Cafe names the installed
+ones that the dump lacks. Of the Wii U Menus, only the one that the NAND starts is built.
 
 A complete dump holds:
 
