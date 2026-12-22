@@ -22,19 +22,39 @@
 #
 # Environment: CAFE_DEBUG (default: cafe-debug), RECOMP_NAND, FW_BODY, JOBS. RPX_SKIP_HOST=1 keeps the
 # host runtime that is there, as Cafe does while it is open.
+#
+# In a packaged Cafe the recompiler and the runtime are ready and the compiler is included. There, --dumps
+# and --fw default to dumps/console and dumps/fw/fw-body.bin in ~/.local/share/rpxrecomp, and --out to
+# $CAFE_BUILD_ROOT or ~/.cache/rpxrecomp/recomp.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ -z ${RECOMP_IN_SHELL-} ]]; then
+# A package holds the finished recompiler (runtime/package.h).
+packaged=0
+if [[ -f $repo/bin/rpxrecomp && ! -e $repo/Cargo.toml ]]; then
+    packaged=1
+    export CAFE_PACKAGE_ROOT=$repo PATH=$repo/toolchain/bin:$PATH CC=cc CXX=c++ RPX_SKIP_HOST=1
+elif [[ -z ${RECOMP_IN_SHELL-} ]]; then
     exec "$repo/scripts/shell.sh" "$0" "$@"
 fi
 
 pull=0
 cli=("${CAFE_DEBUG:-cafe-debug}")
 dumps=
-fw_body=${FW_BODY:-$repo/build/dumps/fw/fw-body.bin}
+# As the XDG specification has it, a relative path does not count.
+data=${XDG_DATA_HOME-}
+[[ $data == /* ]] || data=$HOME/.local/share
+data+=/rpxrecomp
+local_dumps=$repo/build/dumps
 out=$repo/build/recomp
-nand=${RECOMP_NAND:-${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand}
+if ((packaged)); then
+    local_dumps=$data/dumps
+    cache=${XDG_CACHE_HOME-}
+    [[ $cache == /* ]] || cache=$HOME/.cache
+    out=${CAFE_BUILD_ROOT:-$cache/rpxrecomp/recomp}
+fi
+fw_body=${FW_BODY:-$local_dumps/fw/fw-body.bin}
+nand=${RECOMP_NAND:-$data/nand}
 build=1
 keep_flag=()
 jobs=${JOBS:-}
@@ -57,7 +77,7 @@ while (($#)); do
         --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
-            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
@@ -99,10 +119,10 @@ fi
 export JOBS=$jobs
 
 if [[ -z $dumps ]]; then
-    if ((pull)) || [[ -d $repo/build/dumps/console/storage_mlc01 ]]; then
-        dumps=$repo/build/dumps/console
+    if ((pull)) || [[ -d $local_dumps/console/storage_mlc01 ]]; then
+        dumps=$local_dumps/console
     else
-        die "no local dumps found in build/dumps/console (pass --dumps <dir>, or --pull to read from a live console)"
+        die "no local dumps found in $local_dumps/console (pass --dumps <dir>, or --pull to read from a live console)"
     fi
 fi
 
@@ -128,10 +148,14 @@ fi
 
 [[ -d $dumps/storage_mlc01/sys/title ]] || die "$dumps/storage_mlc01/sys/title not found"
 
-echo "== rpxrecomp (jobs: $jobs)"
-target_dir=${CARGO_TARGET_DIR:-$repo/target}
-cargo build --release -j "$jobs" --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
-rpxrecomp=$target_dir/release/rpxrecomp
+if ((packaged)); then
+    rpxrecomp=$repo/bin/rpxrecomp
+else
+    echo "== rpxrecomp (jobs: $jobs)"
+    target_dir=${CARGO_TARGET_DIR:-$repo/target}
+    cargo build --release -j "$jobs" --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
+    rpxrecomp=$target_dir/release/rpxrecomp
+fi
 
 if ((only)); then
     [[ -f $nand/nand.json ]] || die "--only needs an initialized NAND"
@@ -254,6 +278,7 @@ unusable() { die "the build of $1 ended, but left no usable program in $2"; }
 
 out=$(realpath -m "$out")
 export HOST=$out/host
+((!packaged)) || HOST=$repo/bin
 # As host.mk names it.
 cafe=$HOST/cafe
 [[ $(${CXX:-c++} -dumpmachine 2>/dev/null || true) != *mingw* ]] || cafe+=.exe
@@ -301,8 +326,8 @@ done
 
 echo
 echo "Built in $out ($(du -sh "$out" | cut -f1)); NAND at $nand."
-default_nand=${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand
-if [[ $nand == "$default_nand" ]]; then
+((!packaged)) || cafe=${APPIMAGE:-$cafe}
+if [[ $nand == "$data/nand" ]]; then
     echo "Run: $cafe"
 else
     echo "Run: RECOMP_NAND=$nand $cafe"

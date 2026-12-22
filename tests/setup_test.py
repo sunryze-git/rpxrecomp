@@ -169,4 +169,63 @@ with tempfile.TemporaryDirectory() as scratch:
     # A NAND that was not made is noticed as well.
     status, output, calls = setup("--nand", scratch / "none", "--no-build", FAKE_BREAK="nand")
     assert status and "made no NAND" in output, output
+
+    # A packaged Cafe builds with what is in the package, which stays as it is, and into the user's directories.
+    package, home = scratch / "a package", scratch / "a home"
+    for name in ("setup.sh", "system-titles.txt"):
+        (package / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / "scripts" / name, package / "scripts" / name)
+    shutil.copytree(REPO / "runtime", package / "runtime")
+    (package / "bin").mkdir()
+    shutil.copy(REPO / "tests/fake_rpxrecomp.sh", package / "bin/rpxrecomp")
+    tools = package / "toolchain/bin"
+    tools.mkdir(parents=True)
+    real_cc = shutil.which("cc")
+    (tools / "cc").write_text(f'#!/bin/sh\necho cc >>"$FAKE_LOG"\nPATH="{os.environ["PATH"]}" exec "{real_cc}" "$@"\n')
+    # None of these may run. The first cc in PATH can be ccache, which looks for the next one itself.
+    forbidden = scratch / "forbidden"
+    forbidden.mkdir()
+    for name in ("cargo", "nix", "make", "cc", "mycc"):
+        (forbidden / name).write_text('#!/bin/sh\necho "forbidden $0" >>"$FAKE_LOG"\nexit 1\n')
+    for tool in [tools / "cc", *forbidden.iterdir()]:
+        tool.chmod(0o755)
+    shutil.copytree(dump, home / "data/rpxrecomp/dumps/console")
+    (home / "data/rpxrecomp/dumps/fw").mkdir()
+    shutil.copy(firmware, home / "data/rpxrecomp/dumps/fw/fw-body.bin")
+    packaged = {key: value for key, value in environment.items() if key not in ("RECOMP_IN_SHELL", "RPX_SKIP_HOST", "CARGO_TARGET_DIR")}
+    packaged |= {"HOME": str(home), "XDG_DATA_HOME": str(home / "data"), "XDG_CACHE_HOME": str(home / "cache"), "CC": "mycc",
+                 "FAKE_RUNTIME": str(package / "runtime"), "PATH": f"{forbidden}:{os.environ['PATH']}"}
+    before = sorted(package.rglob("*"))
+    for path in [package, *before]:
+        path.chmod(path.stat().st_mode & ~0o222)
+    built = home / "cache/rpxrecomp/recomp"
+
+    def run_packaged(root, *arguments, **extra):
+        log.write_text("")
+        run = subprocess.run([root / "scripts/setup.sh", "--jobs", "1", "--skip", "menu", *arguments], cwd=scratch,
+                             env=packaged | extra, text=True, capture_output=True, timeout=60)
+        return run.returncode, run.stdout + run.stderr, log.read_text()
+
+    try:
+        status, output, calls = run_packaged(package, FAKE_BREAK="old", FAKE_MATCH="root.rpx")
+        assert status and "the build of root ended" in output, output
+        status, output, calls = run_packaged(package)
+        assert status == 0 and "forbidden" not in calls and "cc" in calls.splitlines(), output + calls
+        assert (built / "iosu/iosu.so").exists() and (built / "root/app.so").exists() and list((built / "bundles/set").glob("*.so")), output
+        assert (home / "data/rpxrecomp/nand/nand.json").exists() and output.endswith(f"Run: {package}/bin/cafe\n"), output
+        assert sorted(package.rglob("*")) == before
+        # From another place, the builds still fit.
+        moved = scratch / "moved"
+        package.rename(moved)
+        package = moved
+        status, output, calls = run_packaged(moved, FAKE_BREAK="nothing", APPIMAGE="/apps/Cafe.AppImage")
+        assert status == 0 and output.endswith("Run: /apps/Cafe.AppImage\n"), output
+        # The launcher names the output, and a relative XDG path does not count.
+        shutil.copytree(home / "data/rpxrecomp", home / ".local/share/rpxrecomp")
+        status, output, calls = run_packaged(moved, XDG_DATA_HOME="data", CAFE_BUILD_ROOT=str(scratch / "a build"),
+                                             FAKE_RUNTIME=str(moved / "runtime"))
+        assert status == 0 and (scratch / "a build/root/app.so").exists() and str(home / ".local/share") in calls, output
+    finally:
+        for path in [package, *package.rglob("*")]:
+            path.chmod(path.stat().st_mode | 0o200)
 print("setup: ok")
