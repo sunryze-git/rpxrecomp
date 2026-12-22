@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -116,6 +117,84 @@ static void test_open(const fs::path &base) {
     CHECK(error.find("nand upgrade") != std::string::npos);
     touch(root / "nand.json", "{\n  \"layout\": 2\n}\n");
     CHECK(Nand::open(root.string(), error));
+}
+
+static std::set<std::string> listing(const fs::path &root) {
+    std::set<std::string> found;
+    for (const auto &entry : fs::recursive_directory_iterator(root))
+        if (const std::string path = entry.path().lexically_relative(root).generic_string(); path.rfind("ram", 0) != 0 && path != ".lock")
+            found.insert(path + (entry.is_regular_file() ? "=" + slurp(entry.path().string()) : ""));
+    return found;
+}
+
+// A tree from before `nand init` made the Mii database's directory gets it, and nothing else changes.
+static void test_mii_directory(const fs::path &base) {
+    const std::string guest = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_HDB.dat", db = "mlc/usr/save/00050010/1004a100/user/common/db";
+    const auto legacy = [&](const char *name) {
+        const fs::path root = make_tree(base / name);
+        fs::remove_all(root / "mlc/usr/save");
+        touch(root / "mlc/usr/save/00050000/10145000/user/80000001/save.dat", "progress");
+        touch(root / "nand.json", "{\n  \"layout\": 2\n}\n");
+        return root;
+    };
+    const auto writes = [&](Nand &nand) {
+        const NandPath path = nand.resolve(NandView{}, guest, NandIntent::Write);
+        FILE *file = path.status == NandStatus::Ok ? nand.open_file(path.host, "wb") : nullptr;
+        return file && fclose(file) == 0;
+    };
+    fs::path root = legacy("legacy");
+    auto before = listing(root);
+    std::string error;
+    {
+        auto nand = Nand::open(root.string(), error);
+        CHECK(nand && error.empty() && fs::is_directory(root / db));
+        auto now = listing(root);
+        for (fs::path path = db; path != "mlc/usr/save"; path = path.parent_path()) CHECK(now.erase(path.generic_string()) == 1);
+        CHECK(now == before);
+        CHECK(writes(*nand));
+        // A tree in use is left alone.
+        fs::remove_all(root / "mlc/usr/save/00050010");
+        std::string other;
+        CHECK(!Nand::open(root.string(), other) && listing(root) == before);
+    }
+    // A database that is there stays, and so do its files and times.
+    touch(root / db / "FFL_ODB.dat", "miis");
+    before = listing(root);
+    const auto time = fs::last_write_time(root / db);
+    CHECK(Nand::open(root.string(), error) && error.empty() && listing(root) == before && fs::last_write_time(root / db) == time);
+
+    // Names in another letter case are the same directories, and only what they lack is added.
+    root = legacy("case");
+    touch(root / "mlc/usr/save/00050010/1004A100/user/Common/mine.dat", "mine");
+    before = listing(root);
+    {
+        auto nand = Nand::open(root.string(), error);
+        auto now = listing(root);
+        CHECK(nand && error.empty() && now.erase("mlc/usr/save/00050010/1004A100/user/Common/db") == 1 && now == before);
+        CHECK(nand && writes(*nand));
+    }
+    // A link to a directory is one. The saves can be on another disk.
+    root = legacy("linked");
+    fs::rename(root / "mlc/usr/save", base / "elsewhere");
+    fs::create_directory_symlink(base / "elsewhere", root / "mlc/usr/save");
+    CHECK(Nand::open(root.string(), error) && error.empty() && fs::is_directory(root / db) && fs::is_symlink(root / "mlc/usr/save"));
+
+    // What is in the way stays, and the tree opens for the titles that need no Miis.
+    for (const char *way : {"file", "nowhere", "sealed"}) {
+        if (way == std::string("sealed") && geteuid() == 0) continue; // nothing is sealed for root
+        root = legacy(way);
+        const fs::path parent = root / "mlc/usr/save/00050010/1004a100";
+        if (way == std::string("file")) touch(parent, "mine");
+        else if (way == std::string("nowhere")) fs::create_directories(parent.parent_path()), fs::create_symlink("nowhere", parent);
+        else fs::create_directories(parent), fs::permissions(parent, fs::perms::owner_read | fs::perms::owner_exec);
+        before = listing(root);
+        error.clear();
+        auto nand = Nand::open(root.string(), error);
+        CHECK(nand && error.find("1004a100") != std::string::npos && error.find("Miis") != std::string::npos);
+        CHECK(listing(root) == before);
+        CHECK(nand && read(*nand, NandView{}, "/vol/storage_mlc01/usr/save/00050000/10145000/user/80000001/save.dat").status == NandStatus::Ok);
+        if (way == std::string("sealed")) fs::permissions(parent, fs::perms::owner_all);
+    }
 }
 
 static void test_update_content(const fs::path &base) {
@@ -578,6 +657,7 @@ int main() {
     }
     fs::path base = pattern;
     test_open(base);
+    test_mii_directory(base);
     test_device_id(base);
     test_update_content(base);
     test_content_overlays(base);

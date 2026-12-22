@@ -274,7 +274,8 @@ void system_apps() {
             const QString names = rust.section(list, 1).section("= [", 1).section("];", 0, 0);
             for (const QString &name : names.split('"').filter(QRegularExpression("^[a-z]"))) folders << volume + name;
         }
-        assert(folders.size() == 32 && folders.contains("mlc/usr/save/system/no_delete/group") && folders.contains("slc/config"));
+        folders << rust.section("const MII_DATABASE: &str = \"", 1).section('"', 0, 0);
+        assert(folders.size() == 33 && folders.back() == "mlc/usr/save/00050010/1004a100/user/common/db" && folders.contains("mlc/usr/save/system/no_delete/group") && folders.contains("slc/config"));
         for (const QString &folder : folders) QDir().mkpath(nand + "/" + folder);
         write(nand + "/nand.json", R"({"seed": {"files": {"mlc/usr/title/00050000/12345600/code/game.rpx": "0", "slc/proc/prefs/a.xml": "0"}}})");
         write(nand + "/slc/proc/prefs/a.xml", "a");
@@ -298,6 +299,12 @@ void system_apps() {
             assert(QDir().rename(base + "/gone", nand + "/" + folder));
             if (!changed()) std::fprintf(stderr, "%s came back unnoticed\n", qPrintable(folder)), assert(false);
         }
+        // Something in the way of the Mii folder went.
+        const QString miis = nand + "/mlc/usr/save/00050010/1004a100";
+        assert(QDir().rename(miis, base + "/gone"));
+        write(miis, "a file");
+        verify();
+        assert(QFile::remove(miis) && changed() && QDir().rename(base + "/gone", miis));
         verify();
         write(nand + "/mlc/usr/title/00050000/12345600/code/game.rpx", "repaired");
         assert(changed());

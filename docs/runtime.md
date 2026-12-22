@@ -131,6 +131,12 @@ Running it again copies nothing.
 changed or went. Seeded saves and settings may change, as programs write them. It needs the tree
 free of running programs.
 
+It also reports a NAND without the folder for the Mii database,
+`mlc/usr/save/00050010/1004a100/user/common/db`. Games that use Miis stop as they start without it. `init`
+makes it, and the runtime adds it to an older NAND each time a title starts. Nothing else changes, and it
+needs neither a dump nor a reset. If something else has the name of one of its folders, the runtime logs that
+and leaves it alone.
+
 ### `nand upgrade`
 
 The other commands refuse an older layout. `upgrade` brings a layout 1 NAND to layout 2:

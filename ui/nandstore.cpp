@@ -766,6 +766,11 @@ QByteArray NandStore::storageState() const {
     QCryptographicHash state(QCryptographicHash::Sha256);
     const auto add = [&](const QString &path, const QByteArray &what) { state.addData(path.toUtf8() + '\n' + what + '\n'); };
     for (const char *folder : verified_folders) add(folder, QFileInfo(root + "/" + folder).isDir() ? "folder" : "");
+    // MII_DATABASE in src/nand.rs, with the parents that something else can be in place of.
+    for (QString folder = "mlc/usr/save/00050010/1004a100/user/common/db"; folder != "mlc/usr/save"; folder = folder.section('/', 0, -2)) {
+        const QFileInfo info(root + "/" + folder);
+        add(folder, info.isDir() ? "folder" : info.exists() || info.isSymLink() ? "in the way" : "");
+    }
     add("missing", missing_system_parts(root + "/slc", "").join(',').toUtf8());
     add("nand.json", file_identity(root + "/nand.json"));
     // Verifying looks for files that nobody recorded only among the system titles.

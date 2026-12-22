@@ -128,6 +128,9 @@ bool match_add_on_link(const PartList &parts, std::string &low, size_t &first) {
 // The directories the console creates on its RAM volume when it starts.
 constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "proc/cache", "proc/fpd", "proc/prefs", "proc/usb"};
 
+// Where titles create the Mii database, as MII_DATABASE in src/nand.rs. Titles that use Miis stop without it.
+constexpr const char *kMiiDirectories[] = {"mlc", "usr", "save", "00050010", "1004a100", "user", "common", "db"};
+
 } // namespace
 
 bool nand_writes(const char *mode) { return strpbrk(mode, "wa+") != nullptr; }
@@ -187,7 +190,25 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
             return nullptr;
         }
     }
+    nand->make_mii_directory(error);
     return nand;
+}
+
+// Only adds directories: what is there stays, also under names in another letter case, which guests find too.
+bool Nand::make_mii_directory(std::string &error) {
+    std::string path = root_;
+    for (const char *name : kMiiDirectories) {
+        path += "/" + find_name(path, name);
+        if (is_directory(path)) continue;
+        if (mkdir(path.c_str(), 0755) != 0) {
+            const int reason = errno;
+            error = "cannot create " + path + ", which games that use Miis need: " + (reason == EEXIST ? "something else has its name" : strerror(reason));
+            return false;
+        }
+        changed(path);
+        sync_parent(path);
+    }
+    return true;
 }
 
 std::unique_ptr<Nand> Nand::vol(const std::string &dir) {

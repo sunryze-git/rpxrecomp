@@ -41,7 +41,9 @@ struct NandPath {
 class Nand {
 public:
     // Opens the tree at root: takes its lock, empties the RAM volume (system_ram) and recreates
-    // that volume's directories. Nothing else is created. On failure returns null with the reason.
+    // that volume's directories, and adds the Mii database's directory to a tree made before
+    // `rpxrecomp nand init` did. Nothing else is created. On failure returns null with the reason. Without
+    // the Mii directory the tree still opens, with the reason in error, as not every title needs it.
     static std::unique_ptr<Nand> open(const std::string &root, std::string &error);
     // /vol is one host directory (RECOMP_VOL or a bundle's vol) and every mount lies under it.
     static std::unique_ptr<Nand> vol(const std::string &dir);
@@ -97,6 +99,7 @@ private:
     };
 
     Nand() = default;
+    bool make_mii_directory(std::string &error);
     std::string content_directory(uint64_t title_id) const;
     // The content of the add-on title that a mount named aoc<title ID> stands for.
     std::string add_on_directory(std::string_view mount) const;

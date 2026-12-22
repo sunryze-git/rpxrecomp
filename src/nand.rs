@@ -59,7 +59,8 @@ const MLC_DIRECTORIES: [&str; 21] = [
 ];
 /// Where games create the Mii database. Mii Maker makes it on a console, and without it games that use
 /// Miis stop as they start. The runtime gives every program the title IDs of the USA region
-/// (`runtime/hle_misc.cpp`), so this is that region's Mii Maker for a dump of any region.
+/// (`runtime/hle_misc.cpp`), so this is that region's Mii Maker for a dump of any region. The runtime adds
+/// it to an older NAND when a program starts (`runtime/nand.cpp`).
 const MII_DATABASE: &str = "mlc/usr/save/00050010/1004a100/user/common/db";
 const SLC_DIRECTORIES: [&str; 11] = [
     "logs",
@@ -276,6 +277,33 @@ fn create_dir(path: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)
+}
+
+/// Why programs cannot create the Mii database, with what to do about it. Names match in any letter case, as
+/// for programs.
+fn mii_database_problem(root: &Path) -> Option<&'static str> {
+    let mut path = root.to_owned();
+    for name in Path::new(MII_DATABASE) {
+        let next = path.join(name);
+        path = if next.symlink_metadata().is_ok() {
+            next
+        } else {
+            let entries = title::list(&path).unwrap_or_default();
+            let same = |entry: &PathBuf| {
+                entry
+                    .file_name()
+                    .is_some_and(|file| file.eq_ignore_ascii_case(name))
+            };
+            match entries.into_iter().find(same) {
+                Some(entry) => entry,
+                None => return Some("the folder for Miis is missing. Start any game to add it"),
+            }
+        };
+        if !path.is_dir() {
+            return Some("a file is in the way of the folder for Miis. Move it, then start any game");
+        }
+    }
+    None
 }
 
 /// Creates the directory and its missing parents, with their entries on disk.
@@ -602,7 +630,14 @@ fn verify(root: &Path) -> Result<(), String> {
     for (path, hash) in &manifest.files {
         let current = match sha256::file(&root.join(path)) {
             Ok(current) => Some(current),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
             Err(e) => return Err(format!("{path}: {e}")),
         };
         match current {
@@ -615,6 +650,10 @@ fn verify(root: &Path) -> Result<(), String> {
     }
     for (part, without) in missing_parts(&root.join("slc")) {
         problems.push(format!("slc/{part}: not in the dump, so {without}"));
+    }
+    let miis = mii_database_problem(root);
+    if let Some(problem) = miis {
+        problems.push(format!("{MII_DATABASE}: {problem}"));
     }
     let titles = root.join("mlc/sys/title");
     if titles.is_dir() {
@@ -638,6 +677,10 @@ fn verify(root: &Path) -> Result<(), String> {
     }
     for problem in &problems {
         println!("{problem}");
+    }
+    // Alone, it needs no new NAND, so the summary says what helps.
+    if let (Some(problem), 1) = (miis, problems.len()) {
+        return Err(problem.into());
     }
     let s = if problems.len() == 1 { "" } else { "s" };
     Err(format!("{} problem{s}", problems.len()))
@@ -1668,6 +1711,33 @@ mod tests {
         fs::remove_dir_all(nand.join("mlc/usr/save/00050010")).unwrap();
         upgrade(&nand, None).unwrap();
         assert!(nand.join(MII_DATABASE).is_dir());
+    }
+
+    #[test]
+    fn verify_says_how_to_get_the_mii_folder_and_leaves_it_to_the_runtime() {
+        let scratch = Scratch::new("miis-verify");
+        let nand = init_in(&scratch, true);
+        verify(&nand).unwrap();
+        let (database, common) = (nand.join(MII_DATABASE), nand.join(MII_DATABASE).join(".."));
+        let common = fs::canonicalize(common).unwrap();
+        fs::remove_dir_all(&database).unwrap();
+        let problem = verify(&nand).unwrap_err();
+        assert!(problem.contains("missing") && problem.contains("Start any game"));
+        assert!(!database.exists());
+        // Programs find it in any letter case.
+        fs::create_dir(common.join("DB")).unwrap();
+        verify(&nand).unwrap();
+        fs::remove_dir(common.join("DB")).unwrap();
+        // Neither a file nor a link that leads nowhere is one.
+        fs::write(&database, "mine").unwrap();
+        assert!(verify(&nand).unwrap_err().contains("in the way"));
+        assert_eq!(fs::read_to_string(&database).unwrap(), "mine");
+        fs::remove_file(&database).unwrap();
+        std::os::unix::fs::symlink("nowhere", &database).unwrap();
+        assert!(verify(&nand).unwrap_err().contains("in the way"));
+        // With other problems it is one of several.
+        fs::remove_dir_all(nand.join("slc/tmp")).unwrap();
+        assert_eq!(verify(&nand).unwrap_err(), "2 problems");
     }
 
     #[test]
