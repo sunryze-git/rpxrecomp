@@ -1,0 +1,86 @@
+# The environment build.sh compiles Cafe in. Debian 13 sets the oldest system the AppImage runs on:
+# glibc 2.41. Raising the base raises that requirement for every user.
+FROM docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates cmake desktop-file-utils file g++ libarchive-tools librsvg2-bin make nasm ninja-build \
+        patchelf pkg-config python3 squashfs-tools xz-utils zlib1g-dev \
+        libshaderc-dev libssl-dev libvulkan-memory-allocator-dev \
+        libasound2-dev libdbus-1-dev libdecor-0-dev libdrm-dev libegl-dev libgbm-dev libgl-dev \
+        libpipewire-0.3-dev libpulse-dev libudev-dev libwayland-dev libxkbcommon-dev \
+        libx11-xcb-dev libxcb1-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev \
+        libicu76 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+        libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Qt's own build of the version Cafe is developed with. Debian 13's 6.8.2 crashes in the graphics driver
+# when a Wayland window closes. This one needs only glibc 2.34.
+ADD --checksum=sha256:4d788ab11c38af56f0d6fead23cf6e133e5fb9c8c31ffe41bfc1df2a21c1dc39 \
+    https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427qtbase-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z /opt/src/qtbase.7z
+ADD --checksum=sha256:f1099a9debf5c610ea4d59504dda85b62536febc62e68f47e47cb65c870f08d5 \
+    https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427qtdeclarative-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z /opt/src/qtdeclarative.7z
+ADD --checksum=sha256:df935afbc94287e2f916ce24d27758cbc63c3368eb194ba815c434ee8fc56565 \
+    https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427qtwayland-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z /opt/src/qtwayland.7z
+ADD --checksum=sha256:7f1be015cf4adb403e671410931605da3ec4d446cd18407fdac16199dab2e75e \
+    https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427qtsvg-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z /opt/src/qtsvg.7z
+ADD --checksum=sha256:2bedd95167d4af3ae0fde66bcf018cc464ebad151d4c9cbd6a085c1b807f43fb \
+    https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.addons.qtshadertools.linux_gcc_64/6.12.1-0-202611180427qtshadertools-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z /opt/src/qtshadertools.7z
+ADD --checksum=sha256:5e2f2e0016e4c3264a2eb38073e65f4a39b7aea8d48424e205551b3ac44c5937 \
+    https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427icu-linux-Rhel8.6-x86_64.7z /opt/src/icu.7z
+RUN mkdir -p /opt/qt/lib && for part in qtbase qtdeclarative qtwayland qtsvg qtshadertools; do \
+        bsdtar xf "/opt/src/$part.7z" -C /opt/qt || exit 1; \
+    done && bsdtar xf /opt/src/icu.7z -C /opt/qt/lib && chmod -R a+rX /opt/qt && rm /opt/src/*.7z \
+    && /opt/qt/bin/qmake -query QT_VERSION
+ENV CMAKE_PREFIX_PATH=/opt/qt
+
+# Cafe only decodes H.264. Debian's libavcodec would bring every other codec library with it.
+ADD --checksum=sha256:4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a \
+    https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz /opt/src/
+RUN mkdir /tmp/ffmpeg && cd /tmp/ffmpeg && tar xf /opt/src/ffmpeg-8.0.4.tar.xz --strip-components=1 \
+    && ./configure --prefix=/usr/local --disable-static --enable-shared --disable-everything \
+        --disable-autodetect --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
+        --disable-avformat --disable-swscale --disable-swresample --disable-network \
+        --enable-decoder=h264 --enable-parser=h264 \
+    && make -j4 && make install && ldconfig \
+    && install -Dm644 -t /usr/share/doc/ffmpeg LICENSE.md COPYING.LGPLv2.1 \
+    && rm -rf /tmp/ffmpeg
+
+# The part of an AppImage that mounts it: static, so the target needs no libfuse.
+ADD --checksum=sha256:2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d \
+    https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 /opt/src/
+RUN chmod 644 /opt/src/runtime-x86_64
+
+# Newer than Debian's: Cafe uses Vulkan, SDL and Rust features that Debian 13 predates.
+ADD --checksum=sha256:4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e \
+    https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz /opt/src/vulkan-headers.tar.gz
+ADD --checksum=sha256:941eff558fc74f248745fb7df367640cf89a8457f216dae498a74ae14b6ba6f7 \
+    https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz /opt/src/vulkan-loader.tar.gz
+RUN cd /tmp && for part in headers loader; do \
+        mkdir "$part" && tar xf "/opt/src/vulkan-$part.tar.gz" -C "$part" --strip-components=1 \
+        && cmake -S "$part" -B "$part/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_SYSCONFDIR=/etc \
+        && cmake --build "$part/build" --parallel 4 && cmake --install "$part/build" || exit 1; \
+    done && ldconfig \
+    && install -Dm644 loader/LICENSE.txt /usr/share/doc/vulkan-loader/LICENSE.txt && rm -rf headers loader
+
+ADD --checksum=sha256:60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427 \
+    https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz /opt/src/
+RUN mkdir /tmp/sdl && cd /tmp/sdl && tar xf /opt/src/SDL3-3.4.22.tar.gz --strip-components=1 \
+    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_INSTALL_LIBDIR=lib -DSDL_TESTS=OFF -DSDL_STATIC=OFF \
+    && cmake --build build --parallel 4 && cmake --install build && ldconfig \
+    && install -Dm644 LICENSE.txt /usr/share/doc/sdl3/LICENSE.txt && rm -rf /tmp/sdl
+
+ADD --checksum=sha256:e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e \
+    https://static.rust-lang.org/dist/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz /opt/src/
+ADD --checksum=sha256:f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638 \
+    https://static.rust-lang.org/dist/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz /opt/src/
+ADD --checksum=sha256:27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1 \
+    https://static.rust-lang.org/dist/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz /opt/src/
+RUN cd /tmp && for part in rustc cargo rust-std; do \
+        mkdir "$part" && tar xf "/opt/src/$part-1.100.1-x86_64-unknown-linux-gnu.tar.xz" -C "$part" --strip-components=1 \
+        && "$part/install.sh" --prefix=/usr/local --disable-ldconfig && rm -rf "$part" || exit 1; \
+    done && rm /opt/src/rust* /opt/src/cargo*
+
+# Qt's tools warn in any other kind of locale.
+ENV LANG=C.UTF-8
