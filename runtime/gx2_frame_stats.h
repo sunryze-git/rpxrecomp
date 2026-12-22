@@ -23,7 +23,7 @@ struct FrameStats {
     bool primed{};
 
     void record(uint64_t interval, uint32_t draws, uint64_t cpu, uint64_t draw,
-                uint64_t waits, uint64_t readback, uint64_t submits,
+                uint64_t waits, uint64_t readback, uint64_t submits, uint64_t flushes,
                 uint64_t stages, uint64_t pipelines, uint64_t deferred,
                 uint64_t uploaded, uint64_t downloaded, uint64_t cached,
                 uint64_t gpu_time) {
@@ -43,6 +43,7 @@ struct FrameStats {
         sample.waits += waits;
         sample.readback += readback;
         sample.submits += submits;
+        sample.flushes += flushes;
         sample.stages += stages;
         sample.pipelines += pipelines;
         sample.deferred += deferred;

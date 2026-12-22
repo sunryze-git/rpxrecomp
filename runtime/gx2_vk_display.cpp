@@ -485,6 +485,12 @@ Display::Frame Display::front(Process *process) const {
     return it == fronts.end() ? Frame{} : it->second;
 }
 
+void Display::reset_front(Process *process) {
+    std::lock_guard guard(scan_lock);
+    auto it = fronts.find(process ? process->instance : 0);
+    if (it != fronts.end()) it->second = {};
+}
+
 bool Display::save_frame(Process *process, display::Output output, unsigned set, uint32_t max_width, uint32_t max_height) {
     auto frame = front(process);
     auto image = frame.images.at(output);

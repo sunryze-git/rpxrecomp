@@ -136,6 +136,7 @@ public:
     std::optional<HdrOutput> hdr_output() const;
     Frame snapshot() const;
     Frame front(Process *process) const;
+    void reset_front(Process *process);
     bool save_frame(Process *, display::Output, unsigned set, uint32_t max_width, uint32_t max_height);
     void reset_saved_frame(display::Output, unsigned set);
     ImagePtr saved_frame(display::Output, unsigned set) const;

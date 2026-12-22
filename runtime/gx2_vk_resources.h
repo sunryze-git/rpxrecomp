@@ -477,6 +477,7 @@ private:
     void claim(Target &, TextureSpan);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
     std::shared_ptr<TargetWatch> watch_target(const Surface &);
+    bool load_target(const latte::SavedTarget &);
     std::vector<std::pair<uint64_t,uint64_t>> target_scan_ranges;
     bool scan_target_writes(TextureSpan range, uint32_t keep_color, uint32_t keep_depth);
     void finish_recording(bool submitted);
@@ -724,6 +725,8 @@ public:
     };
     std::vector<MultisampleBacking> store_surfaces(uint32_t address, uint32_t bytes);
     unsigned store_targets(std::vector<latte::SavedTarget> &);
+    // The recorder is empty.
+    unsigned load_targets(std::span<const latte::SavedTarget>);
     std::vector<Surface> import_surfaces(std::vector<MultisampleBacking>);
     void materialize_stream(std::span<const TextureSpan>);
     void reload_stream(std::span<const TextureSpan>);

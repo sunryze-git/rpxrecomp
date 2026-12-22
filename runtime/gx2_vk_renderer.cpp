@@ -359,6 +359,15 @@ public:
         if (c.publish_work) c.publish_work();
         return c.resources.store_targets(saved);
     }
+    unsigned load_targets(std::span<const latte::SavedTarget> saved) override {
+        RenderGuard guard(render_lock);
+        auto &c = context();
+        c.raster.flush();
+        c.recorder.finish(true);
+        const unsigned failed = c.resources.load_targets(saved);
+        c.recorder.finish(true);
+        return failed;
+    }
     uint64_t submit_work(bool wait) override {
         RenderGuard guard(render_lock);
         if (!existing_context()) return 0;
@@ -531,7 +540,7 @@ public:
                                    invalidates.scans, invalidates.watch_bytes, invalidates.baseline_bytes});
         if (frame_stats.enabled.load(std::memory_order_relaxed) && !after_pause)
             frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
-                               activity.wait_ns, activity.readback_wait_ns, activity.submissions,
+                               activity.wait_ns, activity.readback_wait_ns, activity.submissions, counts.flushes,
                                counts.stages, counts.pipelines, counts.deferred,
                                activity.upload_bytes, activity.readback_bytes, counts.cached,
                                uint64_t(activity.gpu_ms * 1e6));
