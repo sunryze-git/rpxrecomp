@@ -45,7 +45,7 @@ test-core:
 	$(MAKE) -C tests check-ppc-helpers check-ppc-diff check-ppc-diff-pgo check-recomp-flags check-hash check-shot-diff check-render-gate check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup
 
 test-ui:
-	@$(SHELL_WRAP) $(MAKE) -C $(REPO)/tests -j$(JOBS) check-ui
+	@$(if $(requested_jobs),JOBS="$(requested_jobs)") "$(REPO)/scripts/check.sh" --ui
 
 test:
 	@$(if $(requested_jobs),JOBS="$(requested_jobs)") "$(REPO)/scripts/check.sh"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the recomp fast check in the recomp dev shell and print a short result.
 #
-#   check.sh [MAKE_ARG...]     for example: check.sh BUILD=../build/recomp-test/check
+#   check.sh [--ui] [MAKE_ARG...]     for example: check.sh BUILD=../build/recomp-test/check
 #   JOBS=8 check.sh            limit parallel compile jobs (default: half of nproc when >8, else nproc)
 #
 # The full output (about 500 lines, mostly Vulkan driver warnings) goes to
@@ -12,7 +12,12 @@ set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 mkdir -p "$repo/build/run-output"
-log=$repo/build/run-output/check-$(date +%Y%m%d-%H%M%S).log
+target=check
+if [[ ${1-} == --ui ]]; then
+    target=check-ui
+    shift
+fi
+log=$repo/build/run-output/$target-$(date +%Y%m%d-%H%M%S).log
 start=$SECONDS
 
 nproc_val=$(nproc 2>/dev/null || echo 4)
@@ -25,11 +30,14 @@ jobs=${JOBS:-$default_jobs}
 "$repo/scripts/shell.sh" bash -euo pipefail -c '
     jobs=$1
     repo=$2
-    shift 2
+    target=$3
+    shift 3
     export CARGO_BUILD_JOBS="$jobs"
-    cargo test --locked --manifest-path "$repo/Cargo.toml"
-    make -k -C "$repo/tests" -j"$jobs" check "$@"
-' _ "$jobs" "$repo" "$@" >"$log" 2>&1
+    if [[ $target == check ]]; then
+        cargo test --locked --manifest-path "$repo/Cargo.toml"
+    fi
+    make -k -C "$repo/tests" -j"$jobs" "$target" "$@"
+' _ "$jobs" "$repo" "$target" "$@" >"$log" 2>&1
 status=$?
 
 skips=$(grep -E '(: SKIP\b|\bskipping\b|\bskipped\b|\bskip virtual controller:)' "$log" \
@@ -40,10 +48,10 @@ if [[ -n $skips ]]; then
 fi
 
 if ((status)); then
-    grep -E '^make: \*\*\*|Assertion|^[^ ]+:[0-9]+:[0-9]+: (fatal )?error:|FAILED|Aborted|Segmentation' "$log" | head -20
-    echo "check: FAILED (exit $status, $((SECONDS - start)) s, jobs=$jobs, skipped=$skip_count), full log: ${log#"$repo/"}"
+    grep -E '^make(\[[0-9]+\])?: \*\*\*|Assertion|^[^ ]+:[0-9]+:[0-9]+: (fatal )?error:|FAILED|Aborted|Segmentation' "$log" | head -20
+    echo "$target: FAILED (exit $status, $((SECONDS - start)) s, jobs=$jobs, skipped=$skip_count), full log: ${log#"$repo/"}"
 else
-    echo "check: ok ($((SECONDS - start)) s, jobs=$jobs, skipped=$skip_count), full log: ${log#"$repo/"}"
+    echo "$target: ok ($((SECONDS - start)) s, jobs=$jobs, skipped=$skip_count), full log: ${log#"$repo/"}"
     if ((skip_count)); then
         printf '%s\n' "$skips" | head -10 | sed 's/^/  /'
     fi
