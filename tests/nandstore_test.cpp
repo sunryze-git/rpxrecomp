@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
                 "echo \"$@\" >> " + log.toUtf8() + "\n"
                 "if [ \"$1 $2\" = \"nand install\" ]; then\n"
                 "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\"; exit 1; }\n"
-                "  [ -z \"$FAKE_STALL\" ] || { mkdir \"$FAKE_STALL/.rpxrecomp-$$-0.partial\"; sleep 30; }\n"
+                "  [ -z \"$FAKE_STALL\" ] || { mkdir \"$FAKE_STALL/.rpxrecomp-$$-notes.partial\" \"$FAKE_STALL/.rpxrecomp-$$-0.partial\"; sleep 30; }\n"
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
                 "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
@@ -270,16 +270,17 @@ int main(int argc, char **argv) {
     assert(!importer.busy() && !importer.succeeded() && message.contains("Run make"));
     host.build_id = nullptr;
 
-    // Canceling the copy removes what it had copied, and no other command's.
+    // Canceling the copy removes what it had copied, and nothing else.
     const QString titles = nand + "/mlc/usr/title/00050000/";
     write(titles + ".rpxrecomp-1-0.partial/x", "x");
     qputenv("FAKE_STALL", titles.toUtf8());
     importer.importTitle(dump);
-    while (QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden).size() < 2) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    while (QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden).size() < 3) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     importer.cancel();
     waiting.exec();
     assert(!importer.succeeded() && message == "Canceled. Nothing was added.");
-    assert(QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden) == QStringList{".rpxrecomp-1-0.partial"});
+    const QStringList others = QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden);
+    assert(others.size() == 2 && others.contains(".rpxrecomp-1-0.partial") && others.filter("-notes.partial").size() == 1);
     qunsetenv("FAKE_STALL");
 
     // The game's name comes from the library when it knows one.

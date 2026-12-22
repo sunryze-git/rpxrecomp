@@ -613,8 +613,9 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
 void NandStore::removePartialCopy() {
     if (running != "import" || !building.isEmpty()) return;
     const QString titles = root + "/mlc/usr/title";
+    const QRegularExpression own(QString(R"(^\.rpxrecomp-%1-\d+\.partial\z)").arg(process_id));
     for (const QString &group : QDir(titles).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-        for (const QString &copy : QDir(titles + "/" + group).entryList({QString(".rpxrecomp-%1-*.partial").arg(process_id)}, QDir::Dirs | QDir::Hidden))
+        for (const QString &copy : QDir(titles + "/" + group).entryList(QDir::Dirs | QDir::Hidden | QDir::NoSymLinks).filter(own))
             QDir(titles + "/" + group + "/" + copy).removeRecursively();
 }
 

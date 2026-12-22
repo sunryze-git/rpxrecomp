@@ -54,6 +54,18 @@ impl Drop for Staging {
     }
 }
 
+/// Whether `Staging::new` makes this name: a process ID and a counter, written as it writes them.
+fn is_staging_name(name: &str) -> bool {
+    let numbers = name
+        .strip_prefix(".rpxrecomp-")
+        .and_then(|rest| rest.strip_suffix(".partial"))
+        .and_then(|rest| rest.split_once('-'));
+    numbers.is_some_and(|(process, count)| {
+        process.parse::<u32>().is_ok_and(|n| n.to_string() == process)
+            && count.parse::<u64>().is_ok_and(|n| n.to_string() == count)
+    })
+}
+
 /// Removes the directories that commands stopped in the middle left in `parent`. The caller makes sure
 /// that no other command is using it.
 pub(crate) fn remove_abandoned(parent: &Path) -> io::Result<()> {
@@ -62,12 +74,7 @@ pub(crate) fn remove_abandoned(parent: &Path) -> io::Result<()> {
     }
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(".rpxrecomp-")
-            && name.ends_with(".partial")
-            && entry.file_type()?.is_dir()
-        {
+        if entry.file_name().to_str().is_some_and(is_staging_name) && entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         }
     }
@@ -458,6 +465,54 @@ fn id_from_path(dir: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_directories_named_like_staging_are_abandoned() {
+        let scratch = Staging::new(&std::env::temp_dir().join("abandoned")).unwrap();
+        let parent = scratch.path.join("titles");
+        let outside = scratch.path.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("file"), "keep").unwrap();
+        let staging = Staging::new(&parent.join("title")).unwrap();
+        let abandoned = staging.path.clone();
+        std::mem::forget(staging);
+        fs::create_dir(parent.join(".rpxrecomp-4294967295-18446744073709551615.partial")).unwrap();
+        let mut kept = vec![
+            ".rpxrecomp-.partial",
+            ".rpxrecomp-1.partial",
+            ".rpxrecomp--.partial",
+            ".rpxrecomp-1-.partial",
+            ".rpxrecomp--1.partial",
+            ".rpxrecomp-1-2-3.partial",
+            ".rpxrecomp-1-2.partial.partial",
+            ".rpxrecomp-+1-2.partial",
+            ".rpxrecomp-01-2.partial",
+            ".rpxrecomp-1-02.partial",
+            ".rpxrecomp-4294967296-0.partial",
+            ".rpxrecomp-1-2.partial-old",
+            ".rpxrecomp-my-notes.partial",
+            ".rpxrecomp-\u{661}-2.partial",
+            "x.rpxrecomp-1-2.partial",
+        ];
+        for name in &kept {
+            fs::create_dir(parent.join(name)).unwrap();
+            fs::write(parent.join(name).join("file"), "keep").unwrap();
+        }
+        fs::write(parent.join(".rpxrecomp-5-5.partial"), "a file").unwrap();
+        std::os::unix::fs::symlink(&outside, parent.join(".rpxrecomp-6-6.partial")).unwrap();
+        kept.extend([".rpxrecomp-5-5.partial", ".rpxrecomp-6-6.partial"]);
+        kept.sort_unstable();
+
+        remove_abandoned(&parent).unwrap();
+        assert!(!abandoned.exists());
+        let mut left: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, kept);
+        assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "keep");
+    }
 
     #[test]
     fn matches_imports_with_rpl_suffix() {
