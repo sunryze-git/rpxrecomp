@@ -17,7 +17,14 @@ fi
 
 expr="import $repo/shell.nix { pkgs = import (builtins.getFlake \"nixpkgs\") { system = builtins.currentSystem; }; }"
 
+command -v nix >/dev/null || {
+    echo "error: Nix is not installed. Get it from https://nixos.org/download/, then run this again." >&2
+    exit 127
+}
+# A fresh Nix has these off.
+nix=(nix --extra-experimental-features 'nix-command flakes')
+
 if (($#)); then
-    exec nix develop --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "$@"
+    exec "${nix[@]}" develop --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "$@"
 fi
-exec nix develop --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "${SHELL:-bash}"
+exec "${nix[@]}" develop --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "${SHELL:-bash}"
