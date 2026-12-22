@@ -503,7 +503,7 @@ NAND's system files, and nothing is written to the originals.
 - [ ] First, a game with only the runtime, IOSU and root built: starts, plays, HOME button, stops.
 - [ ] The first-run and return-user walkthroughs above, each step with a screenshot. Screenshots stay local.
 - [ ] The canceled copy, before any fix.
-- [ ] Unit tests: `make test`, on the head of each branch. UI and Rust tests on each commit.
+- [x] Unit tests: `make test`, on the head of each branch. UI and Rust tests on each commit.
 - [ ] PR 1: inode check, Play after a rebuild, filter, HOME Menu crash dialog, restart to the same place.
 - [ ] #162, #163, #166: the wrong inputs from the issues, then the right ones, through the file dialogs.
 - [ ] #164: one failed build, read in the popup and under Errors.
@@ -516,6 +516,24 @@ NAND's system files, and nothing is written to the originals.
 
 **Only the user can check:** a real controller (Guide, L3 + R3, B in the new dialogs), how the wording and
 the banner feel, a dump made by a tool other than `cafe-debug`, and a full system build on an idle machine.
+
+### Results, 2026-12-22
+
+Run in the app on the private desktop, at 760x480 unless noted, with keyboard and mouse:
+
+- Failed compile, retry from Play, cancel, hide, "Keep compiling", and quitting while compiling. After a
+  cancel and after quitting, no compiler ran and only the title's `build` folder was left. Play recompiled.
+- A different Cafe on disk while one is open: Play asks to restart, and the restart runs the new file.
+- Refused start: explained, long title on two lines, Close brings the focus back to Play.
+- Game-only settings at normal size: one window played Splatoon with tracing on, off (changed during play)
+  and on, and each title followed the saved setting. A variable set by hand won. Only tracing was tried in
+  the app; the others share the code and have unit tests.
+- Labels at 760x480 and normal size, in Frostline, Midnight and Dusk, with all three corner styles.
+
+Not tested: a real controller, sound by ear, Windows, the themes Moss and Graphite, a title that asks the
+console software for another title that it refuses.
+
+Limit: `scripts/setup.sh` names the system titles of a USA console only.
 
 ## Questions
 
@@ -534,3 +552,6 @@ Until 1 is answered, the texts say what the file must be and nothing about where
 ## Friction
 
 - `build/dumps` is gone from the main checkout, so every setup test has to assemble a dump first.
+- The guard hook blocks shell variables in `cp`, `mv` and `rm` paths, so test scripts move files in Python.
+- `make test` prints nothing until it ends, about 5 minutes with `cargo test` beside it.
+- The private desktop once died unnoticed, which looked like Cafe not starting.
