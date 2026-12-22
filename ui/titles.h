@@ -27,6 +27,8 @@ public:
 
     QString filter() const { return query; }
     void setFilter(const QString &value);
+    // What the model has on a title, by role name, or nothing if the library does not list it. Not filtered.
+    Q_INVOKABLE QVariantMap find(const QString &titleId) const;
     int totalCount() const { return int(entries().size()); }
 
     static void setHost(const CafeUiHost *host);
@@ -56,6 +58,7 @@ private:
         bool operator==(const Entry &) const = default;
     };
     void rebuildFiltered();
+    static QVariant value(const Entry &entry, int role);
     static Entry read(uint64_t id, const QString &meta);
     static Entry offered(const CafeUiTitle &title);
     static void replace(std::vector<Entry> list);

@@ -266,7 +266,22 @@ int TitleLibrary::rowCount(const QModelIndex &parent) const {
 
 QVariant TitleLibrary::data(const QModelIndex &index, int role) const {
     if (index.row() < 0 || index.row() >= rowCount()) return {};
-    const Entry &entry = entries()[visible[index.row()]];
+    return value(entries()[visible[index.row()]], role);
+}
+
+QVariantMap TitleLibrary::find(const QString &titleId) const {
+    QVariantMap result;
+    const uint64_t id = titleId.toULongLong(nullptr, 16);
+    for (const Entry &entry : entries()) {
+        if (entry.id != id) continue;
+        const auto roles = roleNames();
+        for (auto role = roles.begin(); role != roles.end(); ++role)
+            result[QString::fromLatin1(role.value())] = value(entry, role.key());
+    }
+    return result;
+}
+
+QVariant TitleLibrary::value(const Entry &entry, int role) {
     const QString id = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
     switch (role) {
     case NameRole: return entry.name;
