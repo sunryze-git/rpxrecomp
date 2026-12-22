@@ -10,6 +10,35 @@ A static recompiler and host runtime that runs Wii U software on a PC.
 
 </div>
 
+rpxrecomp turns a game you dumped from your own Wii U into a native program for your PC. Its app, Cafe, sets
+up the console's files, compiles your games and starts them. It is experimental, and not every title runs
+yet ([compatibility](docs/titles.md)).
+
+## Quick start
+
+You need:
+
+- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer
+- [Nix](https://nixos.org/download/), whose dev shell supplies every dependency
+- a system dump from your own Wii U ([what it holds](docs/usage.md#first-time-setup))
+- the decrypted `fw.img` body from the same console
+- a decrypted dump of a game you own
+
+In this folder, run:
+
+```sh
+make run
+```
+
+It builds Cafe and opens it. Cafe then asks for your files in three steps and compiles the game, which takes
+a while the first time. The [usage guide](docs/usage.md) covers the rest, such as the HOME Menu and the other
+system apps.
+
+Select a title and press Return or controller A. Escape or the controller's Guide button opens the
+menu during play.
+
+## How it works
+
 rpxrecomp translates the PowerPC code of Wii U RPX executables to C and links it against a host
 runtime that implements the Cafe OS libraries the program imports. The result is a native x86_64
 shared object that the host program `cafe` loads and runs. Rendering uses Vulkan. The title
@@ -56,30 +85,6 @@ Experimental.
 - The [contributor guide](CONTRIBUTING.md) maps changes to tests and explains how to report a
   problem.
 - The [source layout](docs/internals.md#layout) is a good place to start reading the code.
-
-## Quick start
-
-You need:
-
-- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer
-- [Nix](https://nixos.org/download/), whose dev shell supplies every dependency
-- a system dump from your own Wii U ([what it holds](docs/usage.md#first-time-setup))
-- the decrypted `fw.img` body from the same console
-- a decrypted dump of a game you own
-
-```sh
-make        # build Cafe
-make run    # open it
-```
-
-Cafe asks for the files in three steps, and compiles the game. This takes a while the first time.
-`make system` builds the HOME Menu and the other system apps as well, from a dump in `build/dumps/console`
-and the firmware body in `build/dumps/fw/fw-body.bin`.
-
-Select a title and press Return or controller A. Escape or the controller's Guide button opens the
-menu during play.
-
-To run a single title or drive the recompiler by hand, see [Building and running](docs/usage.md).
 
 ## Documentation
 
