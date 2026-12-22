@@ -365,7 +365,8 @@ check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/ios_test
 	$(BUILD)/process_test
 
 .PHONY: check-latte
-check-latte: $(BUILD)/latte_tcl_test $(BUILD)/latte_test
+check-latte: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/latte_capture_test
+	$(BUILD)/latte_capture_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -693,6 +694,10 @@ $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.
 $(BUILD)/latte_tcl_test: $(MOD_SOURCES) $(MOD_HEADERS) latte_tcl_test.cpp process_stubs.h ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h ../runtime/kernel.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -DLATTE_TCL_MAX_DEFERRAL_US=100000 -o $@ latte_tcl_test.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp $(MOD_SOURCES) -lpthread -ldl
+
+$(BUILD)/latte_capture_test: latte_capture_test.cpp ../runtime/latte_capture.cpp ../runtime/latte_capture.h ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/avm.h ../runtime/runtime.h ../runtime/platform_posix.cpp
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ latte_capture_test.cpp ../runtime/latte_capture.cpp ../runtime/latte_cp.cpp ../runtime/platform_posix.cpp -lpthread
 
 RUNTIME := ../runtime
 
