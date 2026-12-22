@@ -8,6 +8,7 @@
 #include "session.h"
 #include "shadercache.h"
 #include "titles.h"
+#include <QColor>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
@@ -330,7 +331,55 @@ int main(int argc, char **argv) {
     const auto at = [&](QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); };
     const QString confirm = "Back up and reset";
     QTest::mouseClick(view, Qt::LeftButton, {}, at(find("NAND")));
-    int expected = 0;
+
+    // The header, the status row and the guide agree on whether the storage is complete.
+    preferences->set("vsync", !preferences->values().value("vsync").toBool());
+    CHECK(!preferences->restartNeeded() && !nand->restartNeeded());
+    const auto dot = [&](const QString &status) {
+        return find(status)->parentItem()->childItems().first()->property("color").value<QColor>();
+    };
+    // As when the user comes back to the window.
+    const auto comeBack = [&] {
+        preferences->setAppActive(false);
+        preferences->setAppActive(true);
+    };
+    const QString lacks = "Incomplete. Missing: system libraries, console settings, game tickets.", sys = base + "/nand/mlc/sys/title/00050010/";
+    CHECK(nand->exists() && !nand->complete() && find("Storage incomplete") && find(lacks) && find("Reset storage…"));
+    CHECK(!find("Storage ready") && !find("Ready") && find("0 system titles installed in the NAND"));
+    const QColor wrong = dot("Storage incomplete");
+    // Verifying looks at the files that are there, so its outcome does not hide what is missing.
+    nand->verify();
+    CHECK(!nand->busy() && nand->lastJob() == "verify" && find(lacks));
+    // No storage, also after creating it failed.
+    CHECK(QDir().rename(base + "/nand", base + "/aside"));
+    comeBack();
+    CHECK(find("Not set up") && find("Not created yet") && find("Create storage") && dot("Not set up") == wrong);
+    nand->initialize();
+    CHECK(!nand->busy() && nand->lastJob() == "init" && !nand->succeeded() && find("Not set up") && !find("Not created yet"));
+    CHECK(QDir().rename(base + "/aside", base + "/nand"));
+    comeBack();
+    CHECK(find("Storage incomplete") && find(lacks));
+    // Repaired, it is ready, while a system app of the dump is still not built. The old failure is gone.
+    write(base + "/repo/scripts/system-titles.txt", "menu:00050010/10040?00::Wii U Menu\n");
+    const char *const needed[] = {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"};
+    for (const char *file : needed) {
+        CHECK(!nand->complete());
+        write(base + "/nand/slc/" + file, "x");
+        comeBack();
+    }
+    CHECK(nand->complete() && nand->systemTotal() == 1 && nand->systemBuilt() == 0);
+    CHECK(find("Storage ready") && find("Ready") && !find("Storage incomplete") && !find(lacks) && !find("Reset storage…") && dot("Storage ready") != wrong);
+    CHECK(QDir().mkpath(sys + "10040100"));
+    nand->recheck();
+    CHECK(find("1 system title installed in the NAND") && find("Storage ready"));
+    CHECK(QDir().mkpath(sys + "10047100"));
+    nand->recheck();
+    CHECK(find("2 system titles installed in the NAND"));
+    for (const char *file : needed) QFile::remove(base + "/nand/slc/" + file);
+    nand->recheck();
+    CHECK(find("Storage incomplete") && find(lacks) && find("Reset storage…"));
+
+    int expected = resets();
     for (const QString ask : {"Reset storage…", "Reset…"}) {
         CHECK(find(ask));
         const auto focus = [&] {

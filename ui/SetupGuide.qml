@@ -11,7 +11,7 @@ Column {
     property bool showHeading: true
     readonly property bool locked: running || NandStore.busy
     readonly property bool step1Done: NandStore.hasDump && NandStore.hasFirmware
-    readonly property bool step2Done: NandStore.exists && NandStore.nandProblem.length === 0
+    readonly property bool step2Done: NandStore.complete
     readonly property int activeStep: !step1Done ? 1 : !step2Done ? 2 : 3
     // Step 1 was opened again after it was done.
     property bool revisiting: false

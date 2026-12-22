@@ -35,6 +35,8 @@ class NandStore : public QObject {
     // Something was chosen, and it cannot be used.
     Q_PROPERTY(bool dumpWrong READ dumpWrong NOTIFY changed)
     Q_PROPERTY(bool firmwareWrong READ firmwareWrong NOTIFY changed)
+    // The NAND is there and lacks nothing that games need. The system apps are optional and do not count.
+    Q_PROPERTY(bool complete READ complete NOTIFY changed)
     // What the NAND lacks because its dump was incomplete, or empty.
     Q_PROPERTY(QString nandProblem READ nandProblem NOTIFY changed)
     // The system apps (HOME Menu, the Wii U Menu and others) the console has, how many of them can run, how
@@ -102,6 +104,7 @@ public:
     QString backupsPath() const;
     bool canVerify() const { return !tool.isEmpty(); }
     bool exists() const { return initialized; }
+    bool complete() const { return initialized && nand_problem.isEmpty(); }
     bool hasDump() const { return dumped; }
     QString dumpStatus() const { return dump_status; }
     QString firmwareStatus() const { return firmware_status; }

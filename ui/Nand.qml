@@ -13,7 +13,7 @@ ScrollPage {
         resetButton.forceActiveFocus(Qt.TabFocusReason)
     }
     readonly property bool locked: running || NandStore.busy
-    readonly property bool setupIncomplete: !NandStore.exists || NandStore.nandProblem.length > 0
+    readonly property bool setupIncomplete: !NandStore.complete
     maxWidth: 760
 
     Keys.onPressed: event => {
@@ -50,11 +50,16 @@ ScrollPage {
         CafeButton { text: "Show in files"; onClicked: NandStore.showInFiles() }
     }
     SettingRow {
-        // The status shows creating and verifying.
-        readonly property string job: ["verify", "init"].includes(NandStore.job) ? NandStore.job
-                                    : ["verify", "init"].includes(NandStore.lastJob) ? NandStore.lastJob : ""
+        // The status shows creating and verifying, and how that went until the storage is repaired.
+        readonly property bool working: ["verify", "init"].includes(NandStore.job)
+        readonly property string job: working ? NandStore.job
+                                    : NandStore.lastJob === "verify" && NandStore.exists
+                                      || NandStore.lastJob === "init" && NandStore.succeeded === NandStore.exists
+                                    ? NandStore.lastJob : ""
         title: "Status"
-        detail: page.running ? "In use by the running title" : job ? page.detail(job, "")
+        detail: page.running ? "In use by the running title"
+              : NandStore.exists && !NandStore.complete && !working ? "Incomplete. Missing: " + NandStore.nandProblem + "."
+              : job ? page.detail(job, "")
               : NandStore.exists ? "Ready" : "Not created yet"
         // One button for both, so that the focus stays when creating ends.
         CafeButton {
@@ -77,7 +82,7 @@ ScrollPage {
     }
     SettingRow {
         title: "Titles"
-        detail: NandStore.titles + " system titles installed in the NAND"
+        detail: NandStore.titles + (NandStore.titles === 1 ? " system title" : " system titles") + " installed in the NAND"
     }
     SettingRow {
         visible: NandStore.exists || NandStore.lastJob === "reset"

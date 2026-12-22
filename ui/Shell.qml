@@ -209,7 +209,7 @@ Item {
                 radius: 4
                 Accessible.ignored: true
                 color: shell.restartNeeded ? Theme.accent
-                     : NandStore.exists ? Theme.good : Theme.danger
+                     : NandStore.complete ? Theme.good : Theme.danger
             }
             ControlLabel {
                 id: statusText
@@ -218,7 +218,7 @@ Item {
                 elide: Text.ElideRight
                 text: shell.running ? shell.runningTitle || "Running"
                     : shell.restartNeeded ? NandStore.restartNeeded ? "Cafe was updated" : "Restart to apply settings"
-                    : NandStore.exists ? "Storage ready" : "Not set up"
+                    : NandStore.complete ? "Storage ready" : NandStore.exists ? "Storage incomplete" : "Not set up"
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
             }

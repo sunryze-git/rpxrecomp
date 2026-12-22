@@ -551,6 +551,9 @@ Each has a test that failed before its fix. All storage in them is made up.
    and on the NAND page. `window_test` sends held, repeated and double presses; the same was done in the
    app at 760x480 with a real reset of made-up storage.
 
+After the review: the header, the NAND page's Status row and the guide use one check, `NandStore.complete`.
+Storage from an incomplete dump no longer reads as ready. System apps do not count.
+
 ## Questions
 
 1. Where should the docs send someone for the decrypted firmware body? The repository has no answer:
