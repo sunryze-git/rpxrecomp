@@ -101,15 +101,29 @@ struct QuitWatcher : QObject {
     }
 };
 
-// Tells Preferences whether the main window's last key or click came from a controller.
+// Tells Preferences whether the main window's last key or click came from a controller, and whether the
+// mouse was used last.
 struct InputWatcher : QObject {
     Preferences *preferences = nullptr;
+    QPointF pointer;
     bool eventFilter(QObject *, QEvent *event) override {
         switch (event->type()) {
-        case QEvent::KeyPress: preferences->noteInput(controller_key); break;
+        case QEvent::ShortcutOverride: // a key that opens the menu comes only as this
+        case QEvent::KeyPress:
+            preferences->noteInput(controller_key);
+            preferences->notePointer(false);
+            break;
+        case QEvent::MouseMove:
+            // Qt also sends one when the scene changes under a resting mouse.
+            if (const QPointF at = static_cast<QMouseEvent *>(event)->globalPosition(); at != std::exchange(pointer, at))
+                preferences->notePointer(true);
+            break;
         case QEvent::MouseButtonPress:
         case QEvent::TouchBegin:
-        case QEvent::Wheel: preferences->noteInput(false); break;
+        case QEvent::Wheel:
+            preferences->noteInput(false);
+            preferences->notePointer(true);
+            break;
         default: break;
         }
         return false;

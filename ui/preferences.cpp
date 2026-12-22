@@ -286,3 +286,9 @@ void Preferences::noteInput(bool controller) {
     controller_input = controller;
     emit changed();
 }
+
+void Preferences::notePointer(bool used) {
+    if (used == pointer_input) return;
+    pointer_input = used;
+    emit pointerInputChanged();
+}

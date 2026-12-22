@@ -8,9 +8,12 @@ Item {
     readonly property int gutter: narrow ? Theme.s5 : Theme.s6
     // The panel becomes visible on the first frame of its fade-in.
     onVisibleChanged: if (visible && running) resumeButton.forceActiveFocus(Qt.TabFocusReason)
-    onActiveFocusChanged: if (activeFocus && !running) Qt.callLater(focusIfEmpty)
+    // It stays visible when the menu opens again while it fades out.
+    onActiveFocusChanged: if (activeFocus) Qt.callLater(focusIfEmpty)
     function focusIfEmpty() {
-        if (activeFocus && visible) focusTab()
+        if (!activeFocus || !visible) return
+        if (running) resumeButton.forceActiveFocus(Qt.TabFocusReason)
+        else focusTab()
     }
 
     property alias page: nav.current
@@ -185,7 +188,7 @@ Item {
             radius: 1
             color: Theme.accent
             // Keep the underline quiet while the concentric FocusRing marks the same tab.
-            opacity: target && target.activeFocus ? 0.35 : 1
+            opacity: target && target.activeFocus && !Preferences.pointerInput ? 0.35 : 1
             x: target ? tabs.x + target.x + tabs.tabPad : 0
             width: target ? target.width - 2 * tabs.tabPad : 0
             Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -200,13 +203,13 @@ Item {
             spacing: Theme.s2
             visible: !shell.backgroundBuild && statusText.width >= Math.min(64, statusText.implicitWidth)
             Rectangle {
+                visible: !shell.running
                 anchors.verticalCenter: parent.verticalCenter
                 width: 8
                 height: 8
                 radius: 4
                 Accessible.ignored: true
-                color: shell.running ? Theme.good
-                     : shell.restartNeeded ? Theme.accent
+                color: shell.restartNeeded ? Theme.accent
                      : NandStore.exists ? Theme.good : Theme.danger
             }
             Text {
@@ -240,7 +243,8 @@ Item {
                 id: stopButton
                 visible: shell.running
                 KeyNavigation.right: quitButton
-                text: "Stop"
+                text: shell.narrow ? "Stop" : "Stop game"
+                Accessible.name: "Stop game"
                 danger: true
                 quiet: true
                 onClicked: shell.stop()
@@ -265,6 +269,17 @@ Item {
                 primary: true
                 onClicked: Preferences.restart()
             }
+            Item {
+                visible: shell.running
+                width: 2 * Theme.s2 + 1
+                height: parent.height
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 1
+                    height: 20
+                    color: Theme.hairlineStrong
+                }
+            }
             CafeButton {
                 id: quitButton
                 Keys.onLeftPressed: {
@@ -273,7 +288,8 @@ Item {
                     else if (progressButton.visible) progressButton.forceActiveFocus(Qt.BacktabFocusReason)
                     else shell.focusTab()
                 }
-                text: "Quit"
+                text: shell.narrow ? "Quit" : "Quit Cafe"
+                Accessible.name: "Quit Cafe"
                 quiet: true
                 subtle: true
                 onClicked: shell.quit()

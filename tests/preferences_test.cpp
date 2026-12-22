@@ -82,6 +82,10 @@ int main() {
         int notified = 0;
         QObject::connect(&prefs, &Preferences::changed, [&notified] { ++notified; });
         assert(!prefs.controllerInput());
+        prefs.notePointer(true);
+        assert(prefs.pointerInput());
+        prefs.notePointer(false);
+        assert(!prefs.pointerInput());
         prefs.noteInput(true);
         prefs.noteInput(true);
         assert(prefs.controllerInput() && notified == 1);

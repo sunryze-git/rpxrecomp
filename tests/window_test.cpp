@@ -200,6 +200,27 @@ int main(int argc, char **argv) {
     QTest::qWait(50);
     CHECK(!session->starting() && find("Press Guide or L3 + R3 for the menu"));
 
+    // The menu opens on Resume. Stopping the title and quitting Cafe are apart and say what they end.
+    press(Qt::Key_Escape);
+    CHECK(focused() == "Resume");
+    press(Qt::Key_Right);
+    CHECK(focused() == "Stop game");
+    press(Qt::Key_Right);
+    CHECK(focused() == "Quit Cafe");
+    press(Qt::Key_Left);
+    CHECK(focused() == "Stop game");
+    // In a small window the bar's buttons leave the tabs alone.
+    window.resize(760, 480);
+    CHECK(window.rootObject()->width() == 760);
+    QTest::qWait(50);
+    CHECK(find("Stop") && find("Quit"));
+    const auto left = [](const QString &text) { return find(text)->mapToScene({}).x(); };
+    CHECK(left("Logs") + find("Logs")->width() <= left("Resume"));
+    window.resize(1280, 720);
+    CHECK(focused() == "Stop game");
+    press(Qt::Key_Escape);
+    CHECK(!find("Resume"));
+
     // The dialog keeps the focus after the guest's last frame, and its button starts the title again.
     end("The runtime crashed.");
     CHECK(focused() == "Restart title" && !find("Resume"));

@@ -26,6 +26,8 @@ class Preferences : public QObject {
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     // The last key or click in the main window came from a controller, so hints name its buttons.
     Q_PROPERTY(bool controllerInput READ controllerInput NOTIFY changed)
+    // The mouse was used last, so the focus needs no marker.
+    Q_PROPERTY(bool pointerInput READ pointerInput NOTIFY pointerInputChanged)
     // Where the last run was restarted from: tab and title (the selected title ID).
     // Read once at start, so a normal start restores nothing.
     Q_PROPERTY(QVariantMap restored READ restored CONSTANT)
@@ -48,12 +50,14 @@ public:
     bool capturing() const { return capture; }
     bool restartNeeded() const;
     bool controllerInput() const { return controller_input; }
+    bool pointerInput() const { return pointer_input; }
     QVariantMap restored() const { return restored_place; }
     void reload();
     void setMenuOpen(bool value);
     void setAppActive(bool value);
     void setCapturing(bool value);
     void noteInput(bool controller);
+    void notePointer(bool used);
 
     int integer(const QString &key) const { return current.value(key).toInt(); }
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
@@ -70,6 +74,7 @@ public:
 
 signals:
     void changed();
+    void pointerInputChanged();
 
 private:
     void send(const QString &name);
@@ -79,5 +84,5 @@ private:
     QVariantMap current, started, restored_place;
     int place_tab = 0;
     QString place_title;
-    bool menu_open = false, app_active = true, capture = false, controller_input = false, setup_dismissed = false;
+    bool menu_open = false, app_active = true, capture = false, controller_input = false, pointer_input = false, setup_dismissed = false;
 };

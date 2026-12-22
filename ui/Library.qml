@@ -554,7 +554,8 @@ Item {
             CafeButton {
                 id: playButton
                 text: page.canResume ? "Resume" : page.starting ? "Starting…" : page.running ? "Switch" : "Play"
-                primary: true
+                // The bar has the main Resume.
+                primary: !page.canResume
                 enabled: page.canResume || (!page.starting && !NandStore.busy && page.currentTitle.titleId.length > 0 && !(page.running && page.needsCompile))
                 leftPadding: Theme.s6
                 rightPadding: Theme.s6
