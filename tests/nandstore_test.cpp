@@ -5,6 +5,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <cassert>
@@ -263,6 +264,51 @@ void system_apps() {
         it->store.play(game, "Gambit");
         if (it->store.busy()) it->waiting.exec();
         assert(it->store.succeeded() && launched == QStringList{game} && built().size() == 3 && built().filter("set ").isEmpty());
+    }
+    { // A failed verify stands until something that verifying checks is different. The folders are those that
+      // src/nand.rs requires.
+        const auto it = console(menu, {menu}, {menu});
+        QStringList folders;
+        const QString rust = QString::fromUtf8(real("src/nand.rs"));
+        for (const auto &[list, volume] : {std::pair("const MLC_DIRECTORIES: ", "mlc/"), std::pair("const SLC_DIRECTORIES: ", "slc/")}) {
+            const QString names = rust.section(list, 1).section("= [", 1).section("];", 0, 0);
+            for (const QString &name : names.split('"').filter(QRegularExpression("^[a-z]"))) folders << volume + name;
+        }
+        assert(folders.size() == 32 && folders.contains("mlc/usr/save/system/no_delete/group") && folders.contains("slc/config"));
+        for (const QString &folder : folders) QDir().mkpath(nand + "/" + folder);
+        write(nand + "/nand.json", R"({"seed": {"files": {"mlc/usr/title/00050000/12345600/code/game.rpx": "0", "slc/proc/prefs/a.xml": "0"}}})");
+        write(nand + "/slc/proc/prefs/a.xml", "a");
+        script(repo + "/target/release/rpxrecomp", "#!/bin/sh\necho x >> '" + log.toUtf8() + "'\necho '1 problem'\nexit 1\n");
+        NandStore verifier;
+        QObject::connect(&verifier, &NandStore::finished, [&](const QString &) { it->waiting.quit(); });
+        const QString failed = "Problems found: 1 problem";
+        const auto verify = [&] {
+            verifier.verify();
+            it->waiting.exec();
+            verifier.recheck();
+            assert(verifier.result() == failed && !verifier.succeeded());
+        };
+        const auto changed = [&] {
+            verifier.recheck();
+            return verifier.result() != failed && verifier.result().contains("Verify it again") && !verifier.busy();
+        };
+        for (const QString &folder : folders) {
+            assert(QDir().rename(nand + "/" + folder, base + "/gone"));
+            verify();
+            assert(QDir().rename(base + "/gone", nand + "/" + folder));
+            if (!changed()) std::fprintf(stderr, "%s came back unnoticed\n", qPrintable(folder)), assert(false);
+        }
+        verify();
+        write(nand + "/mlc/usr/title/00050000/12345600/code/game.rpx", "repaired");
+        assert(changed());
+        // What consoles write in normal use says nothing about the problem.
+        verify();
+        write(nand + "/mlc/usr/save/00050000/12345600/user/common/save.dat", "saved");
+        write(nand + "/slc/proc/prefs/a.xml", "b");
+        assert(!changed());
+        QFile::remove(log);
+        verifier.recheck();
+        assert(!QFile::exists(log));
     }
     NandStore::onTitlesBuilt = {};
     NandStore::isReady = {};

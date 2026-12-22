@@ -226,7 +226,8 @@ private:
     // Ends building system apps: well only when all of `parts` can run.
     void finishApps(const QStringList &parts);
     void removePartialCopy();
-    // What the files that verifying reads look like, without reading them, and whether the NAND is in use.
+    // What the files and folders that verifying checks look like, without reading them, and whether the NAND
+    // is in use.
     QByteArray storageState() const;
     // Whether the NAND has this app and one of the bundles is that very title, wherever it is.
     bool usable(const SystemTitle &title) const;

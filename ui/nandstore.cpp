@@ -8,6 +8,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
@@ -109,6 +111,16 @@ QStringList missing_storage_parts(const QString &storage) {
     if (!QFileInfo(storage + "/slc/" + root_program).isFile()) missing << QString("slc/") + root_program;
     return missing;
 }
+
+// The folders that verifying requires: MLC_DIRECTORIES and SLC_DIRECTORIES in src/nand.rs.
+const char *const verified_folders[] = {
+    "mlc/sys", "mlc/usr", "mlc/sys/title", "mlc/sys/config", "mlc/sys/import", "mlc/sys/update", "mlc/usr/title", "mlc/usr/import",
+    "mlc/usr/save", "mlc/usr/boss", "mlc/usr/nsec", "mlc/usr/packages", "mlc/usr/save/system", "mlc/usr/save/system/acp",
+    "mlc/usr/save/system/act", "mlc/usr/save/system/boss", "mlc/usr/save/system/fpd", "mlc/usr/save/system/nim",
+    "mlc/usr/save/system/pdm", "mlc/usr/save/system/no_delete/group", "mlc/usr/save/system/no_delete/pairing",
+    "slc/logs", "slc/rights/ticket", "slc/title", "slc/import", "slc/security", "slc/proc", "slc/proc/acp", "slc/proc/prefs",
+    "slc/proc/usb", "slc/tmp", "slc/config",
+};
 
 // The entries of scripts/system-titles.txt, whether the console has those titles or not.
 std::vector<QStringList> system_title_fields() {
@@ -752,16 +764,28 @@ void NandStore::reset() {
 
 QByteArray NandStore::storageState() const {
     QCryptographicHash state(QCryptographicHash::Sha256);
-    const auto all = QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot;
-    QStringList paths{root + "/nand.json"};
-    for (const char *files : {"/mlc/sys", "/mlc/usr/title", "/slc"})
-        for (QDirIterator each(root + files, all, QDirIterator::Subdirectories); each.hasNext();) paths << each.next();
-    for (const char *folders : {"/mlc", "/mlc/usr", "/mlc/usr/save", "/mlc/usr/save/system"})
-        for (const QFileInfo &folder : QDir(root + folders).entryInfoList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) paths << folder.filePath();
-    paths.sort();
-    for (const QString &path : paths) state.addData(path.toUtf8() + '\n' + (QFileInfo(path).isDir() ? "folder" : file_identity(path)) + '\n');
+    const auto add = [&](const QString &path, const QByteArray &what) { state.addData(path.toUtf8() + '\n' + what + '\n'); };
+    for (const char *folder : verified_folders) add(folder, QFileInfo(root + "/" + folder).isDir() ? "folder" : "");
+    add("missing", missing_system_parts(root + "/slc", "").join(',').toUtf8());
+    add("nand.json", file_identity(root + "/nand.json"));
+    // Verifying looks for files that nobody recorded only among the system titles.
+    QStringList files;
+    for (QDirIterator each(root + "/mlc/sys/title", QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories); each.hasNext();)
+        files << each.next();
+    files.sort();
+    for (const QString &file : files) add(file, file_identity(file));
+    QFile manifest(root + "/nand.json");
+    const bool readable = manifest.open(QIODevice::ReadOnly);
+    const QJsonObject recorded = readable ? QJsonDocument::fromJson(manifest.readAll())["seed"]["files"].toObject() : QJsonObject();
+    for (const QString &file : recorded.keys()) {
+        if (file.startsWith("mlc/sys/title/")) continue;
+        const QString path = root + "/" + file;
+        // Consoles change the files outside the titles. Those only have to be readable.
+        if (file.startsWith("mlc/usr/title/") || file.startsWith("slc/title/")) add(file, file_identity(path));
+        else if (const QFileInfo info(path); info.exists() && !info.isReadable()) add(file, "unreadable");
+    }
     QFile lock(root + "/.lock");
-    state.addData(lock.open(QIODevice::ReadOnly) && !lock_exclusive(lock) ? "in use" : "free");
+    add(".lock", lock.open(QIODevice::ReadOnly) && !lock_exclusive(lock) ? "in use" : "free");
     return state.result();
 }
 

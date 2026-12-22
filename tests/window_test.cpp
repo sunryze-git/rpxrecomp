@@ -386,6 +386,19 @@ int main(int argc, char **argv) {
     CHECK(QDir(sys + "10040000").removeRecursively());
     comeBack();
     CHECK(status() == unsure);
+    // Folders that verifying requires are noticed too, inside one that is there.
+    const QString kept = base + "/nand/mlc/usr/save/system/no_delete/";
+    for (const char *folder : {"group", "pairing"}) CHECK(QDir().mkpath(kept + folder));
+    for (const char *folder : {"group", "pairing"}) {
+        CHECK(QDir(kept).rmdir(folder));
+        nand->verify();
+        CHECK(!nand->busy() && status() == failed);
+        comeBack();
+        CHECK(status() == failed);
+        CHECK(QDir(kept).mkdir(folder));
+        comeBack();
+        CHECK(!nand->busy() && status() == unsure);
+    }
     // The same after another program had the storage in use.
     {
         QFile lock(base + "/nand/.lock");

@@ -639,7 +639,8 @@ fn verify(root: &Path) -> Result<(), String> {
     for problem in &problems {
         println!("{problem}");
     }
-    Err(format!("{} problems", problems.len()))
+    let s = if problems.len() == 1 { "" } else { "s" };
+    Err(format!("{} problem{s}", problems.len()))
 }
 
 /// Brings a layout 1 NAND up to date: the titles its seed took from the dump's system volume move
@@ -1630,7 +1631,7 @@ mod tests {
             "nand/mlc/sys/title/00050010/10040100/content/a.arc",
             "patched",
         );
-        assert_eq!(verify(&nand).unwrap_err(), "1 problems");
+        assert_eq!(verify(&nand).unwrap_err(), "1 problem");
         fs::remove_dir(nand.join("slc/tmp")).unwrap();
         assert_eq!(verify(&nand).unwrap_err(), "2 problems");
     }
