@@ -331,6 +331,93 @@ void system_apps() {
     for (const char *name : {"FAKE_LOG", "FAKE_RUNTIME", "FAKE_FROM", "FAKE_TO", "FAKE_MATCH"}) qunsetenv(name);
     qputenv("PATH", path);
 }
+
+// A packaged Cafe takes its tools from the package, whatever a checkout offers, and writes only below the
+// user's directories. A build that fails or is canceled can be tried again, also after the package moved.
+void packaged() {
+    QTemporaryDir scratch;
+    const QString base = scratch.path() + "/a home", data = base + "/data/rpxrecomp", build = base + "/cache/rpxrecomp/recomp";
+    QString package = base + "/a package";
+    const auto copy = [&](const QString &from, const QString &to) {
+        QFile file("../" + from);
+        assert(file.open(QIODevice::ReadOnly));
+        write(package + "/" + to, file.readAll());
+        QFile::setPermissions(package + "/" + to, QFile::permissions(package + "/" + to) | QFile::ExeUser);
+    };
+    copy("scripts/setup.sh", "scripts/setup.sh");
+    copy("scripts/system-titles.txt", "scripts/system-titles.txt");
+    copy("tests/fake_rpxrecomp.sh", "bin/rpxrecomp");
+    for (const char *header : {"recomp_abi.h", "ppc.h", "iosu_abi.h", "arm.h"}) copy(QString("runtime/") + header, QString("runtime/") + header);
+    write(data + "/dumps/fw/fw-body.bin", firmware("", 0x604));
+    write(data + "/dumps/console/system/title/00050010/1000400a/code/root.rpx", "rpx");
+    write(data + "/dumps/console/system/title/00050010/1000400a/code/coreinit.rpl", "rpl");
+    write(data + "/dumps/console/system/config/system.xml", "<system/>");
+    write(data + "/dumps/console/system/rights/ticket/apps/0000/00000000.tik", "ticket");
+    write(data + "/dumps/console/storage_mlc01/sys/title/00050010/10047100/code/set.rpx", "rpx");
+    const std::vector<std::pair<const char *, QString>> values{
+        {"CAFE_PACKAGE_ROOT", package}, {"CAFE_BUILD_ROOT", build}, {"CAFE_REPO", "/checkout"}, {"XDG_DATA_HOME", base + "/data"},
+        {"XDG_CONFIG_HOME", base + "/config"}, {"FAKE_LOG", base + "/log"}, {"FAKE_RUNTIME", package + "/runtime"}};
+    for (const auto &[name, value] : values) qputenv(name, value.toUtf8());
+    for (const char *name : {"RECOMP_NAND", "CAFE_DUMPS", "FW_BODY", "RECOMP_IN_SHELL"}) qunsetenv(name);
+    NandStore::onTitlesBuilt = [&] {
+        bundles.clear();
+        for (const auto &[kind, file] : {std::pair(CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so"), std::pair(CAFE_UI_BUNDLE_ROOT, "/root/app.so"),
+                                         std::pair(CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so")})
+            if (QFile::exists(build + file)) bundles.push_back({kind, (build + file).toUtf8(), "", kind == CAFE_UI_BUNDLE_TITLE ? 0x0005001010047100u : 0});
+    };
+    QString message;
+    QEventLoop waiting;
+    const auto listen = [&](NandStore &store) {
+        QObject::connect(&store, &NandStore::finished, [&](const QString &text) {
+            message = text;
+            waiting.quit();
+        });
+    };
+    {
+        NandStore store;
+        listen(store);
+        assert(NandStore::location() == data + "/nand" && store.missingTools().isEmpty() && store.buildBlocked().isEmpty());
+        store.initialize();
+        waiting.exec();
+        assert(store.exists());
+        qputenv("FAKE_BREAK", "nothing");
+        qputenv("FAKE_MATCH", "root.rpx");
+        store.build();
+        waiting.exec();
+        qunsetenv("FAKE_BREAK");
+        assert(!store.succeeded() && message.contains("the build of root ended") && !QFile::exists(build + "/root/app.so"));
+        store.build();
+        store.cancel();
+        waiting.exec();
+        assert(!store.succeeded() && message.startsWith("Canceled"));
+        store.build();
+        waiting.exec();
+        assert(store.succeeded() && store.systemBuilt() == 1 && QFile::exists(build + "/bundles/set/set.so"));
+        assert(QDir(package).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot) == QStringList({"bin", "runtime", "scripts"}));
+    }
+    // The next start is from another place, and has nothing to build again.
+    const QString moved = base + "/another place";
+    assert(QDir().rename(package, moved));
+    package = moved;
+    qputenv("CAFE_PACKAGE_ROOT", package.toUtf8());
+    qputenv("FAKE_RUNTIME", (package + "/runtime").toUtf8());
+    {
+        NandStore store;
+        store.recheck();
+        assert(store.exists() && store.missingTools().isEmpty() && store.systemBuilt() == 1);
+        bool launched = false;
+        QObject::connect(&store, &NandStore::launchReady, [&] { launched = true; });
+        store.play("0005001010047100", "System Settings");
+        assert(launched && !store.busy());
+    }
+    // Without its recompiler it does not send the user to a source tree.
+    assert(QFile::remove(package + "/bin/rpxrecomp"));
+    assert(NandStore().missingTools().contains("Download Cafe again"));
+    NandStore::onTitlesBuilt = {};
+    bundles.clear();
+    for (const auto &[name, value] : values) qunsetenv(name);
+    qunsetenv("FAKE_MATCH");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -850,4 +937,5 @@ int main(int argc, char **argv) {
     assert(reloaded.firmwarePath() == scratch.path() + "/repo/build/dumps/fw/fw-body.bin");
 
     system_apps();
+    packaged();
 }

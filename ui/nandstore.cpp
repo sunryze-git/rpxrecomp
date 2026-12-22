@@ -59,8 +59,25 @@ void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable
 
 QString stamp() { return QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss"); }
 
-// The folder Cafe runs from, whose parent holds the bundles setup.sh builds.
-QString output_directory() { return QDir::cleanPath(QCoreApplication::applicationDirPath() + "/.."); }
+// The read-only folder of a packaged Cafe (runtime/package.h), or empty for one built from source.
+QString package_root() {
+    const QString root = qEnvironmentVariable("CAFE_PACKAGE_ROOT");
+    return root.isEmpty() ? QString() : QDir::cleanPath(root);
+}
+
+// Where setup.sh puts what it builds: beside the folder Cafe runs from, or in the cache of a packaged Cafe.
+QString output_directory() {
+    if (const QString build = qEnvironmentVariable("CAFE_BUILD_ROOT"); !package_root().isEmpty() && !build.isEmpty())
+        return QDir::cleanPath(build);
+    return QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..");
+}
+
+#ifndef Q_OS_WIN
+QString data_directory() {
+    const QString data = qEnvironmentVariable("XDG_DATA_HOME");
+    return (QDir::isAbsolutePath(data) ? data : QDir::homePath() + "/.local/share") + "/rpxrecomp";
+}
+#endif
 
 QString executable(const QString &name) {
     return QFileInfo(name).isAbsolute() ? (QFileInfo(name).isExecutable() ? name : QString())
@@ -70,6 +87,7 @@ QString executable(const QString &name) {
 void open_folder(const QString &path) { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); }
 
 QString repository() {
+    if (const QString package = package_root(); !package.isEmpty()) return package;
     return qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../../.."));
 }
 
@@ -189,10 +207,10 @@ QString NandStore::location() {
 #ifdef Q_OS_WIN
     const QString data = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA"));
     if (!QDir::isAbsolutePath(data)) return {};
-#else
-    const QString data = qEnvironmentVariable("XDG_DATA_HOME", QDir::homePath() + "/.local/share");
-#endif
     return QDir::cleanPath(data + "/rpxrecomp/nand");
+#else
+    return QDir::cleanPath(data_directory() + "/nand");
+#endif
 }
 
 QString NandStore::describeStep(const QString &line) {
@@ -244,18 +262,25 @@ std::vector<NandStore::SystemTitle> NandStore::systemTitles(const QString &dump)
     return titles;
 }
 
-// The tools sit in the source tree that built the host: build/recomp/host/cafe is three levels down.
+// The tools sit in the package, or in the source tree that built the host: build/recomp/host/cafe is three
+// levels down.
 NandStore::NandStore(QObject *parent)
     : QObject(parent), root(location()), repo(repository()) {
-    for (const char *kind : {"release", "debug"}) {
-        const QString candidate = repo + "/target/" + kind + "/rpxrecomp";
+    const bool packaged = !package_root().isEmpty();
+    for (const char *place : {"target/release", "target/debug", "bin"}) {
+        if (packaged != (QString(place) == "bin")) continue;
+        const QString candidate = repo + "/" + place + "/rpxrecomp";
         if (tool.isEmpty() && QFileInfo(candidate).isExecutable()) tool = candidate;
     }
     if (QFileInfo(repo + "/scripts/setup.sh").isExecutable()) setup = repo + "/scripts/setup.sh";
-    if (QFileInfo(repo + "/scripts/shell.sh").isExecutable()) shell = repo + "/scripts/shell.sh";
+    if (!packaged && QFileInfo(repo + "/scripts/shell.sh").isExecutable()) shell = repo + "/scripts/shell.sh";
     agent = executable(qEnvironmentVariable("CAFE_DEBUG", "cafe-debug"));
-    default_dumps = QDir::cleanPath(repo + "/build/dumps/console");
-    default_firmware = QDir::cleanPath(repo + "/build/dumps/fw/fw-body.bin");
+    QString kept = repo + "/build/dumps";
+#ifndef Q_OS_WIN
+    if (packaged) kept = data_directory() + "/dumps";
+#endif
+    default_dumps = QDir::cleanPath(kept + "/console");
+    default_firmware = QDir::cleanPath(kept + "/fw/fw-body.bin");
     QSettings saved("cafe", "cafe");
     const QString savedDump = saved.value("console/dumpPath").toString().trimmed();
     const QString savedFw = saved.value("console/firmwarePath").toString().trimmed();
@@ -323,11 +348,15 @@ QString NandStore::progressEta() const {
 QString NandStore::backupsPath() const { return QFileInfo(root).absolutePath() + "/backups"; }
 
 namespace {
-const char *const no_recompiler = "The recompiler is missing. Run make in the rpxrecomp folder, then restart Cafe";
+// What to do about a program or source file that does not fit this Cafe.
+QString repair() {
+    return package_root().isEmpty() ? "Run make in the rpxrecomp folder, then restart Cafe" : "Download Cafe again";
+}
+QString no_recompiler() { return "The recompiler is missing. " + repair(); }
 }
 
 QString NandStore::missingTools() const {
-    if (tool.isEmpty()) return no_recompiler;
+    if (tool.isEmpty()) return no_recompiler();
     // Not `dumped`: a complete NAND does not make an incomplete dump good for a new one.
     if (!dump_complete) return "Choose a complete console dump first";
     return {};
@@ -359,7 +388,7 @@ QString NandStore::partsBlocked(const QStringList &parts) const {
 QString NandStore::buildBlocked() const { return partsBlocked(missingCore()); }
 
 QString NandStore::importBlocked() const {
-    if (tool.isEmpty()) return no_recompiler;
+    if (tool.isEmpty()) return no_recompiler();
     if (!initialized) return "Create the console storage first";
     return {};
 }
@@ -607,7 +636,8 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     if (process) return;
     running = name;
     if (compiling() && sourceChanged())
-        return finish("The source tree is newer than this Cafe. Run make, then restart Cafe.", false);
+        return finish(package_root().isEmpty() ? QString("The source tree is newer than this Cafe. Run make, then restart Cafe.")
+                                               : "Cafe's own files do not fit together. " + repair() + ".", false);
     process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
     // Makes the builds print the lines that progress follows.
@@ -1008,7 +1038,7 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     building_name = name;
     subject = true;
     const QString failed = job == "import" ? "Added " + name + ", but could not compile it" : "Could not compile " + name;
-    if (tool.isEmpty()) return finish(failed + ". " + no_recompiler + ".", false);
+    if (tool.isEmpty()) return finish(failed + ". " + no_recompiler() + ".", false);
     const QString directory = titleDirectory(id);
     if (directory.isEmpty()) return finish(failed + ": it is not in the NAND", false);
     QStringList arguments{directory, "-o", output_directory() + "/bundles/" + id, "--nand", "--coreinit", "all", "--gx2", "real"};
