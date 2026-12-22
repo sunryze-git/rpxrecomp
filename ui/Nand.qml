@@ -178,7 +178,7 @@ Item {
         SettingGroup { text: "Saves" }
         SettingRow {
             title: "Back up saves"
-            detail: page.detail("backup", "Copy every title's saves into a dated archive")
+            detail: page.detail(NandStore.backupId ? "none" : "backup", "Copy every title's saves into a dated archive")
             CafeButton {
                 text: "Back up"
                 enabled: !page.locked

@@ -53,6 +53,8 @@ class NandStore : public QObject {
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     // The running command (verify, init, reset, backup, pull, build, rebuild, import or play), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
+    // The title whose saves the running or last backup copies, or empty for every title's.
+    Q_PROPERTY(QString backupId READ backupId NOTIFY changed)
     // What a running setup.sh is doing, from its step lines.
     Q_PROPERTY(QString step READ step NOTIFY changed)
     // The last command that ended, how it went, and whether it succeeded.
@@ -106,6 +108,7 @@ public:
     QString dumpsPath() const { return dumps; }
     QString firmwarePath() const { return firmware; }
     QString backupsPath() const;
+    QString backupId() const { return backup_id; }
     bool canVerify() const { return !tool.isEmpty(); }
     bool exists() const { return initialized; }
     bool complete() const { return initialized && nand_problem.isEmpty(); }
@@ -240,7 +243,7 @@ private:
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome;
     // The title a command builds.
-    QString building, building_name;
+    QString building, building_name, backup_id;
     // The first error a command printed, and the last line that says anything.
     QString firstError, lastLine;
     QString dump_status, firmware_status, nand_problem, stale_bundle, system_missing, system_unavailable;

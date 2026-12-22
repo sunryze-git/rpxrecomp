@@ -386,6 +386,37 @@ int main(int argc, char **argv) {
     CHECK(!find("Resume") && focused() == "Play" && find("Add mod")->isEnabled() && !find("Stop First to add or change mods."));
     drop();
     CHECK(find("Dropped") && find("Slower") && !find("Faster"));
+    // A backup of one title's saves says how it went for that title only, also while it runs.
+    const auto detail = [&](const QString &row) { return find(row)->parentItem()->childItems()[1]->property("text").toString(); };
+    const QString none = "This game has no saves yet", copies = "Copy this game's saves into a dated archive";
+    const auto saves = [&](const char *id) {
+        settings(id);
+        for (QQuickItem *item = find("Game settings"); item; item = item->parentItem())
+            if (item->property("section").isValid()) { item->setProperty("section", 1); break; }
+        QTest::qWait(50);
+    };
+    write(base + "/nand/mlc/usr/save/00050000/10000001/user/save.dat", "x");
+    saves(kFirst);
+    CHECK(detail("Back up saves") == copies);
+    nand->backupSaves(kFirst, "First");
+    CHECK(nand->busy() && detail("Back up saves") == "Working…");
+    saves(kSecond);
+    CHECK(detail("Back up saves") == none);
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && nand->succeeded() && nand->backupId() == kFirst);
+    CHECK(detail("Back up saves") == none);
+    write(base + "/nand/mlc/usr/save/00050000/10000002/user/save.dat", "x");
+    saves(kFirst);
+    CHECK(detail("Back up saves") == nand->result() && nand->result().startsWith("Saved to First "));
+    saves(kSecond);
+    CHECK(detail("Back up saves") == copies);
+    // Nor is it the outcome of backing up every title's saves.
+    open(2);
+    CHECK(detail("Back up saves") == "Copy every title's saves into a dated archive");
+    nand->backupSaves();
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && detail("Back up saves") == nand->result());
+    saves(kFirst);
+    CHECK(detail("Back up saves") == copies);
+    settings(kSecond);
     // Back goes to the same title in the Library.
     press(Qt::Key_Back, true);
     CHECK(focused() == "Game settings" && shell->property("page") == 0 && shell->property("selectedId") == kSecond);

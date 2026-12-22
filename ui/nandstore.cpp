@@ -826,6 +826,7 @@ void NandStore::backupSaves(const QString &id, const QString &name) {
     if (process) return;
     const QString source = id.isEmpty() ? root + "/mlc/usr/save" : saveDirectory(id);
     running = "backup";
+    backup_id = id;
     if ((!id.isEmpty() && id.size() != 16) || !QFileInfo(source).isDir())
         return finish(id.isEmpty() ? "There are no saves yet" : "This title has no saves yet", false);
     QString label = id.isEmpty() ? QString("All saves") : name.isEmpty() ? id : name;

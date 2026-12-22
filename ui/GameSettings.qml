@@ -181,9 +181,11 @@ Item {
             readonly property bool present: page.titleId.length > 0 && !NandStore.busy && !page.running && NandStore.hasSaves(page.titleId)
                                             || page.running && NandStore.hasSaves(page.titleId)
             SettingRow {
+                // The store keeps one outcome, which may be another game's.
+                readonly property bool own: NandStore.backupId === page.titleId
                 title: "Back up saves"
-                detail: NandStore.job === "backup" ? (NandStore.step || "Working") + "…"
-                      : NandStore.lastJob === "backup" && NandStore.result.length > 0 ? NandStore.result
+                detail: own && NandStore.job === "backup" ? (NandStore.step || "Working") + "…"
+                      : own && NandStore.lastJob === "backup" && NandStore.result.length > 0 ? NandStore.result
                       : !savePage.present ? "This game has no saves yet"
                       : page.running ? "Stop " + page.runningName + " to back up saves" : "Copy this game's saves into a dated archive"
                 CafeButton {
