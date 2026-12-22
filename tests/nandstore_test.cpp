@@ -418,6 +418,27 @@ int main(int argc, char **argv) {
     assert(builder.succeeded() && builder.exists() && !QFile::exists(nand + "/marker") && backups().size() == 1);
     assert(QFile::exists(scratch.path() + "/" + backups()[0] + "/marker") && message.contains(backups()[0]));
 
+    // The console's root program is compiled from the dump, so a dump without it is good for nothing new.
+    const QString rootProgram = console + "/system/title/00050010/1000400a/code/root.rpx";
+    assert(QFile::remove(rootProgram));
+    builder.recheck();
+    assert(builder.exists() && builder.nandProblem().isEmpty() && !builder.hasDump() && !builder.missingTools().isEmpty());
+    assert(builder.dumpStatus().contains("system/title/00050010/1000400a/code/root.rpx") && builder.dumpStatus().contains("from your console"));
+    logged.readAll();
+    builder.reset();
+    assert(!builder.busy() && backups().size() == 1);
+    compiled = false;
+    builder.play("0005000012345600", "Gambit");
+    assert(!builder.busy() && !builder.succeeded() && message.contains("Copy system/title/00050010/1000400a/code/root.rpx from your console"));
+    // What is compiled still plays, and the system apps are still known.
+    bundles = core;
+    compiled = true;
+    const auto before = launched.size();
+    builder.play("0005000012345600", "Gambit");
+    assert(launched.size() == before + 1 && builder.systemTotal() == 2 && logged.readAll().isEmpty());
+    bundles.clear();
+    write(rootProgram, "rpx");
+
     // Custom dump and firmware paths persist, accept file URLs, normalize storage_mlc01, and recheck live.
     qunsetenv("CAFE_DUMPS");
     qunsetenv("FW_BODY");
@@ -432,6 +453,7 @@ int main(int argc, char **argv) {
     write(customDump + "/storage_mlc01/sys/title/00050010/10040100/meta/meta.xml", "<meta/>");
     setupStore.recheck();
     assert(!setupStore.hasDump() && setupStore.dumpStatus().contains("incomplete"));
+    write(customDump + "/system/title/00050010/1000400a/code/root.rpx", "x");
     for (const char *file : {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
         write(customDump + "/system/" + file, "x");
     // Picking storage_mlc01 directly steps up to the parent dump root.

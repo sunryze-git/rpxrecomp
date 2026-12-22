@@ -96,6 +96,9 @@ QStringList missing_system_parts(const QString &system, const QString &prefix) {
     return missing;
 }
 
+// The console's root program, which every title runs under and which is compiled from the dump.
+const char *const root_program = "title/00050010/1000400a/code/root.rpx";
+
 // The entries of scripts/system-titles.txt, whether the console has those titles or not.
 std::vector<QStringList> system_title_fields() {
     std::vector<QStringList> entries;
@@ -291,7 +294,10 @@ QStringList NandStore::missingCore() const {
 
 QString NandStore::partsBlocked(const QStringList &parts) const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
-    if (!dump_builds) return "Choose your console dump on the NAND page";
+    if (!dump_builds)
+        return QFileInfo(dumps + "/storage_mlc01/sys/title").isDir()
+            ? QString("Copy system/") + root_program + " from your console into the dump, then recheck it on the NAND page"
+            : QString("Choose your console dump on the NAND page");
     if (parts.contains("iosu") && !firmware_ready) return "Choose your console's decrypted firmware on the NAND page";
     return {};
 }
@@ -362,8 +368,9 @@ void NandStore::readDump() {
         dump_status = "This folder is not a console dump. Choose the one that holds storage_mlc01 and system.";
         return;
     }
-    const QStringList missing = missing_system_parts(system, "system/");
-    dump_builds = QFileInfo(system + "/title/00050010/1000400a/code/root.rpx").isFile();
+    QStringList missing = missing_system_parts(system, "system/");
+    dump_builds = QFileInfo(system + "/" + root_program).isFile();
+    if (!dump_builds) missing << QString("system/") + root_program + " (the console's root program)";
     dump_complete = missing.isEmpty();
     // A complete NAND holds what an incomplete dump lacks, so it only has to be good for building.
     dumped = dump_complete || (dump_builds && initialized && nand_problem.isEmpty());
