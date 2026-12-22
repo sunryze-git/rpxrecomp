@@ -69,6 +69,8 @@ The Qt Quick interface is built into `cafe`.
 | Select a title and press Return or controller A | Boots the system with that title |
 | Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop | Returns to the library |
+| A title stops by itself | A dialog says why, with **Restart title**, **Open Logs** and **Copy** |
+| **Restart** in the top bar | Opens Cafe again on the same tab and title. It appears when a setting or a new build of Cafe needs it, and waits for running builds |
 | Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop exits |
 | `CAFE_UI=sdl` | A bare SDL window |
 | `SDL_VIDEO_DRIVER=offscreen` | A headless run |
@@ -111,7 +113,7 @@ own console.
 | An update whose game is not installed yet | Applies once the game is added |
 | DLC | Has no program, so it is installed without a build |
 | A title that is already installed | Left as it is and built again. This is how to retry after a failed or canceled build |
-| A rebuilt game that Cafe has already loaded | Runs its old build until you restart Cafe |
+| A rebuilt game | The next Play uses the new build. A running game keeps the old one until it stops |
 
 ### Build progress
 
