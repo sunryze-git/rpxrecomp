@@ -113,7 +113,7 @@ The NAND page does these:
 
 | Item | Behavior |
 |---|---|
-| Reset | Needs a complete dump. Creates the new NAND first, then keeps the old one next to it as a dated backup |
+| Reset | Needs a complete dump, including `system/title/00050010/1000400a/code/root.rpx`. Asks first, and another button confirms. Creates and checks the new NAND, then keeps the old one next to it as a dated backup |
 | Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the NAND |
 | Backing up one title's saves | The library's Options menu |
 | Tool and dump | The release build of `rpxrecomp` and the dump in `build/dumps/console` |

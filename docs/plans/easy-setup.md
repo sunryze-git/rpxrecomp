@@ -535,6 +535,22 @@ console software for another title that it refuses.
 
 Limit: `scripts/setup.sh` names the system titles of a USA console only.
 
+### Review corrections, 2026-12-22
+
+Each has a test that failed before its fix. All storage in them is made up.
+
+1. `setup.sh --skip menu` no longer needs the configured Wii U Menu in the dump, and Cafe passes it for a
+   Menu the console lacks (`tests/setup_test.py`, `nandstore_test`). Asking for the Menu still reports it.
+2. A reset checks the new storage before it moves the current one, and removes an incomplete new one. When
+   the swap fails and the old storage cannot be put back, the message names its folder and how to restore it.
+3. A dump without `root.rpx` is not complete, and Cafe names the file. Compiled games still play.
+4. Digits beside letters of a script without capitals no longer move a label (`label_test`, at 1, 1.25, 1.5
+   and 2).
+5. Only directories with the exact names of staging copies are removed, never links.
+6. A held key presses a button once. Resetting takes another button than the one that asks, in the guide
+   and on the NAND page. `window_test` sends held, repeated and double presses; the same was done in the
+   app at 760x480 with a real reset of made-up storage.
+
 ## Questions
 
 1. Where should the docs send someone for the decrypted firmware body? The repository has no answer:
@@ -554,4 +570,6 @@ Until 1 is answered, the texts say what the file must be and nothing about where
 - `build/dumps` is gone from the main checkout, so every setup test has to assemble a dump first.
 - The guard hook blocks shell variables in `cp`, `mv` and `rm` paths, so test scripts move files in Python.
 - `make test` prints nothing until it ends, about 5 minutes with `cargo test` beside it.
+- Tests that press a key a fixed number of times can pass by luck: eight repeats toggled the reset question
+  back to where it should be. Seven showed the bug.
 - The private desktop once died unnoticed, which looked like Cafe not starting.
