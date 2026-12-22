@@ -171,8 +171,12 @@ while IFS=: read -r name title options _; do
     [[ -z $name || $name == \#* || $name == menu ]] || bundles+=("$name:$title:$options")
 done <"$repo/scripts/system-titles.txt"
 
-# Some dumps have a title's metadata but no program.
-available() { compgen -G "$titles/$1/code/*.rpx" >/dev/null; }
+# Some dumps have a title's metadata but no program. The dev shell's Bash has no compgen.
+available() {
+    local program
+    for program in "$titles/$1"/code/*.rpx; do [[ ! -f $program ]] || return 0; done
+    return 1
+}
 
 want_title() {
     local target=$1 t
