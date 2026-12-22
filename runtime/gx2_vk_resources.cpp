@@ -2257,6 +2257,71 @@ void Resources::reloaded(Target &target, uint64_t planes) {
     target.saved_hash.reset();
 }
 
+unsigned Resources::load_targets(std::span<const latte::SavedTarget> saved) {
+    colors.clear();
+    depths.clear();
+    color_index.clear();
+    depth_index.clear();
+    previous_colors.clear();
+    previous_depths.clear();
+    depth_clears.clear();
+    uniform_clears = {};
+    cpu_claims.clear();
+    clear_target_mru();
+    bump_target_coverage();
+    unsigned failed = 0;
+    for (const auto &from : saved) failed += !load_target(from);
+    clear_target_mru();
+    return failed;
+}
+
+bool Resources::load_target(const latte::SavedTarget &from) {
+    const bool depth = from.kind == latte::SavedTarget::Depth;
+    const auto s = std::bit_cast<Surface>(from.surface);
+    if (depth) this->depth(s,0,{},false);
+    else color(s,0,0,{},false);
+    auto &target = (depth ? depths : colors).at(s.image);
+    const auto &image = target.image;
+    for (auto [mip,layer] : from.planes)
+        if (mip < image->info.mips && layer < image->info.layers) target.planes.insert({mip,layer});
+    if (target.planes.empty()) return false;
+    if (image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
+        reload_target(target,depth,~0ull);
+        // Textures over a stale target take another path than over one that still holds its pixels.
+        target.reload = from.reload;
+    }
+    else if (depth) {
+        // Guest memory holds one sample, and only a uniform one can be cleared into all of them.
+        const auto *bytes = mapped_memory(s.image,s.image_size);
+        uint32_t word, stencil;
+        float z;
+        VkImageAspectFlags aspect;
+        if (!bytes || s.dim != 1 || image->info.layers != 1 || !bytes_uniform_word(bytes,s.image_size,word) ||
+            !decode_uniform_depth_word(s.format & 63,word,z,stencil,aspect)) {
+            target.planes = {};
+            return false;
+        }
+        reload_target(target,true,~0ull);
+    } else {
+        auto info = image->info;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        Target flat;
+        flat.layout = s;
+        flat.image = std::make_shared<Image>(device,info);
+        flat.planes = target.planes;
+        reload_target(flat,false,~0ull);
+        bool copied = true;
+        flat.planes.for_each([&](uint32_t mip, uint32_t layer) {
+            copied = copied && copy_color(flat.image,image,mip,layer,mip,layer,image->extent);
+        });
+        if (!copied) return false;
+        target.revision = ++revision;
+        if (target.guest) target.guest->refresh();
+    }
+    target.drawn = target.revision;
+    return true;
+}
+
 // A full clear of one layer of a thin array, or of one level of a single-layer target, replaces that
 // plane, so a pending reload skips it until the CPU claims more of its bytes. Returns whether this view
 // needs no reload now: the clear itself or a view of a plane that has none pending. The clear's own

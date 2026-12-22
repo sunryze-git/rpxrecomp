@@ -673,6 +673,8 @@ void set_owner(Process *process, uint64_t title) {
     loop.wake();
 }
 
+void reset_front(Process *process) { open_vulkan().display.reset_front(process); }
+
 Frame flip(Process *process) {
     auto frame = open_vulkan().display.front(process);
     Frame result{};

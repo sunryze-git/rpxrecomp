@@ -271,6 +271,8 @@ struct Backend {
     virtual void store_surfaces(uint32_t, uint32_t) {}
     // Stores every render target in guest memory and keeps the images. Returns how many it could not store.
     virtual unsigned store_targets(std::vector<latte::SavedTarget> &) { return 0; }
+    // Replaces every render target. Returns how many of these it could not load.
+    virtual unsigned load_targets(std::span<const latte::SavedTarget>) { return 0; }
     virtual uint64_t submit_work(bool) { return 0; }
     virtual uint64_t completed_work() { return 0; }
     virtual uint64_t submitted_work() { return 0; }

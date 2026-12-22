@@ -8,6 +8,7 @@
 #include "ios.h"
 #include "iosu.h"
 #include "kernel.h"
+#include "latte_replay.h"
 #include "package.h"
 #include "platform.h"
 #include "runtime.h"
@@ -1440,6 +1441,60 @@ display::Library make_library() {
     return library;
 }
 
+// Replays a capture in a process that has the title's memory and ID, but none of its code.
+int replay_capture(const char *path, const latte::ReplayOptions &options) {
+    setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
+    // Creates the device with GPU timing. The per-frame log line reads the variable before main.
+    setenv("RECOMP_LATTE_FRAME_STATS", "1", 0);
+    // Skipped draws would make a pass depend on how fast shaders compile.
+    setenv("RECOMP_LATTE_SYNC_SHADERS", "1", 0);
+    latte::CaptureFile file;
+    try {
+        file = latte::read_capture(path);
+    } catch (const std::exception &error) {
+        fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+    static RecompBundle bundle{};
+    bundle.title_id = file.title_id;
+    bundle.mem_base = PPC_DEFAULT_MEM_BASE;
+    Process *process = new Process;
+    process->bundle = &bundle;
+    process->mem = reserve_guest_memory(bundle.mem_base);
+    display::set_owner(process, file.title_id);
+    std::atomic<bool> stop{false};
+    std::thread player([&] {
+        ProcessScope scope(process);
+        int status = 0;
+        try {
+            latte::replay_and_print(file, options, stop);
+        } catch (const std::exception &error) {
+            log_line("%s", error.what());
+            status = 1;
+        }
+        display::quit(status);
+    });
+    const int status = display::run();
+    stop = true;
+    player.join();
+    return !gx2::finish_renderer() && !status ? 1 : status;
+}
+
+// --latte-replay <capture> [--passes <count>] [--hash]
+bool parse_replay(int argc, char **argv, latte::ReplayOptions &options) {
+    if (argc < 3) return false;
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--hash")) options.hash = true;
+        else if (!strcmp(argv[i], "--passes") && i + 1 < argc) {
+            char *end;
+            const unsigned long passes = strtoul(argv[++i], &end, 10);
+            if (*end || !passes || passes > 1000000) return false;
+            options.passes = uint32_t(passes);
+        } else return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1447,17 +1502,23 @@ int main(int argc, char **argv) {
         printf("Cafe %s\n", cafe_version);
         return 0;
     }
+    const bool replay = argc > 1 && !strcmp(argv[1], "--latte-replay");
+    latte::ReplayOptions replay_options;
+    const bool replay_valid = replay && parse_replay(argc, argv, replay_options);
     bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
-    if (help || argc > 2) {
+    if (help || (replay ? !replay_valid : argc > 2)) {
         fprintf(help ? stdout : stderr, "usage: %s [--version | bundle directory or program .so]\n"
+                "       %s --latte-replay <capture> [--passes <count>] [--hash]\n"
                 "Open the title library or run the specified bundle directly.\n"
-                "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n", argv[0]);
+                "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n"
+                "--latte-replay measures GPU command work recorded with RECOMP_LATTE_CAPTURE.\n", argv[0], argv[0]);
         return help ? 0 : 2;
     }
     clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
 
     package::export_environment(platform::executable_path(), platform::user_directory(platform::UserDirectory::Cache));
     crash_init();
+    if (replay) return replay_capture(argv[2], replay_options);
     // Apply saved engine settings before starting the guest.
     const bool window = display::has_window();
     // With the application window and nothing chosen on the command line, the library comes first.
