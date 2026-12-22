@@ -5,7 +5,7 @@ import Cafe.Ui
 QtObject {
     // Corner style: 0 square, 1 soft, 2 round. Every radius below is a role times this scale.
     readonly property int corners: Preferences.values.corners
-    readonly property real cornerScale: [0, 1, 1.6][corners]
+    readonly property real cornerScale: [0, 0.5, 1.6][corners]
     readonly property real rPanel: 24 * cornerScale
     readonly property real rTile: 14 * cornerScale
     readonly property real rControl: 10 * cornerScale
