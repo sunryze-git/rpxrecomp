@@ -13,7 +13,8 @@
 #   --out <dir>          Output tree (default: build/recomp)
 #   --nand <dir>         Virtual NAND path (default: $RECOMP_NAND or ~/.local/share/rpxrecomp/nand)
 #   --title <name>       Build the named bundle(s) and the Menu; may be repeated
-#   --skip <name>        Leave this part as it is: iosu, root, menu or a bundle; may be repeated
+#   --skip <name>        Leave this part as it is: iosu, root, menu or a bundle; may be repeated. Not
+#                        together with --title or --only for the same one
 #   --only <name>        Rebuild just this bundle on an existing setup, retaining intermediates
 #   --keep-build         Keep intermediate generated C/object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
@@ -56,7 +57,7 @@ while (($#)); do
         --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
-            sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
@@ -70,6 +71,10 @@ skips() {
     for name in "${skipped[@]}"; do [[ $name != "$1" ]] || return 0; done
     return 1
 }
+
+for name in "${selected_titles[@]}"; do
+    ! skips "$name" || die "$name is both asked for and skipped"
+done
 
 # Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
 default_jobs() {
@@ -142,6 +147,7 @@ elif [[ -f $nand/nand.json ]]; then
 else
     echo "== nand init ($nand)"
     "$rpxrecomp" nand init --from "$dumps" "$nand"
+    [[ -f $nand/nand.json ]] || die "nand init made no NAND in $nand"
 fi
 
 ((build)) || exit 0
@@ -200,7 +206,7 @@ is_available() {
     return 1
 }
 for name in "${selected_titles[@]}"; do
-    ((only)) || skips "$name" || is_available "$name" || die "unknown or unavailable title: $name"
+    ((only)) || is_available "$name" || die "unknown or unavailable title: $name"
 done
 
 # With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime unless
@@ -225,6 +231,27 @@ announce() {
     echo "rpx-progress: stage $stage $stages $1"
 }
 
+# What the runtime asks of a build: the library, for this runtime (the build ID that recomp.mk and iosu.mk
+# give it), and the record of the original files, with this one among them and all unchanged. An earlier
+# build that still fits is as good as a new one.
+suffix=so
+[[ $(${CC:-cc} -dumpmachine 2>/dev/null || true) != *mingw* ]] || suffix=dll
+build_id() { (cd "$repo/runtime" && sha256sum "$@") | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1; }
+usable() {
+    local library=$1.$suffix sources=$1.sources program=$2 id=$3 table entry count
+    [[ -f $library && -f $sources ]] || return 1
+    LC_ALL=C grep -qaF -- "$id" "$library" || return 1
+    # An ELF file that was cut short lacks the end of its section table.
+    if [[ $(head -c 4 "$library" | od -An -c | tr -d ' ') == 177ELF ]]; then
+        read -r table < <(od -An -t u8 -j 40 -N 8 "$library")
+        read -r entry count < <(od -An -t u2 -j 58 -N 4 "$library")
+        (($(wc -c <"$library") >= table + entry * count)) || return 1
+    fi
+    LC_ALL=C grep -qxF -- "$(realpath -- "$program")" < <(LC_ALL=C cut -b 67- "$sources") || return 1
+    sha256sum --check --status -- "$sources"
+}
+unusable() { die "the build of $1 ended, but left no usable program in $2"; }
+
 out=$(realpath -m "$out")
 export HOST=$out/host
 
@@ -233,18 +260,22 @@ if ((!only)); then
         announce host
         echo "== host ($HOST/cafe)"
         make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
+        [[ -s $HOST/cafe || -s $HOST/cafe.exe ]] || unusable host "$HOST"
     fi
 
     if ! skips iosu; then
         announce iosu
         echo "== iosu"
         "$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${keep_flag[@]}"
+        usable "$out/iosu/iosu" "$fw_body" "$(build_id iosu_abi.h arm.h)" || unusable iosu "$out/iosu"
     fi
 
     if ! skips root; then
         announce root
         echo "== root"
-        "$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${keep_flag[@]}"
+        root=$dumps/system/title/00050010/1000400a/code/root.rpx
+        "$rpxrecomp" "$root" -o "$out/root" --coreinit all "${keep_flag[@]}"
+        usable "$out/root/app" "$root" "$(build_id recomp_abi.h ppc.h)" || unusable root "$out/root"
     fi
 fi
 
@@ -259,6 +290,13 @@ for bundle in "${bundles[@]}"; do
     echo "== $name"
     # shellcheck disable=SC2086
     "$rpxrecomp" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${keep_flag[@]}" $options
+    # The library is named after the title's program, one of these.
+    built=0
+    for program in "$titles/$title"/code/*.rpx; do
+        file=${program##*/}
+        ! usable "$out/bundles/$name/${file%.rpx}" "$program" "$(build_id recomp_abi.h ppc.h)" || built=1
+    done
+    ((built)) || unusable "$name" "$out/bundles/$name"
 done
 
 echo

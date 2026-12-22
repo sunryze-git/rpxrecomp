@@ -1,19 +1,22 @@
 """scripts/setup.sh builds only what it is asked for, whatever else the dump lacks. The dump and the NAND are
-made up, and stand-ins for cargo and rpxrecomp log their arguments."""
+made up, and stand-ins for cargo and rpxrecomp log their arguments and leave small builds."""
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 
-SETUP = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "setup.sh"
+REPO = pathlib.Path(__file__).resolve().parent.parent
+SETUP = REPO / "scripts" / "setup.sh"
 
 with tempfile.TemporaryDirectory() as scratch:
     scratch = pathlib.Path(scratch)
     log = scratch / "log"
-    tools = {"bin/cargo": "exit 0", "target/release/rpxrecomp": f'echo "$@" >> "{log}"'}
+    tools = {"bin/cargo": "exit 0", "bin/mingw-cc": "echo x86_64-w64-mingw32",
+             "target/release/rpxrecomp": f'exec "{REPO}/tests/fake_rpxrecomp.sh" "$@"'}
     for name, body in tools.items():
         path = scratch / name
-        path.parent.mkdir(parents=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"#!/bin/sh\n{body}\n")
         path.chmod(0o755)
     dump, nand, out, firmware = (scratch / name for name in ("dump", "nand", "out", "fw-body.bin"))
@@ -26,14 +29,15 @@ with tempfile.TemporaryDirectory() as scratch:
         file.write_text("x")
     # The NAND starts a Menu that the dump does not have.
     config.write_text('<system><default_title_id type="hexBinary" length="8">0005001010040100</default_title_id></system>')
-    environment = {key: value for key, value in os.environ.items() if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS")}
+    environment = {key: value for key, value in os.environ.items() if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS", "CC")}
     environment |= {"RECOMP_IN_SHELL": "1", "RPX_SKIP_HOST": "1", "CARGO_TARGET_DIR": str(scratch / "target"),
+                    "FAKE_LOG": str(log), "FAKE_RUNTIME": str(REPO / "runtime"),
                     "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}
 
-    def setup(*arguments):
+    def setup(*arguments, **extra):
         log.write_text("")
         run = subprocess.run([SETUP, "--dumps", dump, "--nand", nand, "--out", out, "--fw", firmware, "--jobs", "1", *arguments],
-                             env=environment, text=True, capture_output=True)
+                             env=environment | extra, text=True, capture_output=True)
         return run.returncode, run.stdout + run.stderr, log.read_text()
 
     out.mkdir()
@@ -69,4 +73,50 @@ with tempfile.TemporaryDirectory() as scratch:
     other.write_text("x")
     status, output, calls = setup("--title", "menu")
     assert status == 0 and f"10040200 -o {out}/bundles/menu" in calls, output
+
+    # A tool that ends well without a usable build is no success, whichever part it is and however it is
+    # asked for. Neither does the setup go on to the next part.
+    everything = ("--skip", "nothing")
+    ways = ("nothing", "no-library", "empty", "truncated", "old", "no-sources", "other", "changed")
+    for arguments, match, part in ((everything, "iosu ", "iosu"), (everything, "root.rpx", "root"), (("--title", "set"), "10047100", "set"),
+                                   (("--only", "set"), "10047100", "set"), (("--title", "set"), "10040200", "menu"),
+                                   (("--skip", "menu", "--skip", "set"), "root.rpx", "root")):
+        for way in ways:
+            shutil.rmtree(out, ignore_errors=True)
+            status, output, calls = setup(*arguments, FAKE_BREAK=way, FAKE_MATCH=match)
+            assert status and f"the build of {part} ended" in output and "Built in" not in output, (way, output)
+            assert match in calls.splitlines()[-1], calls
+    shutil.rmtree(out, ignore_errors=True)
+    status, output, calls = setup("--only", "set")
+    assert status == 0 and "Built in" in output and [path.name for path in out.iterdir()] == ["bundles"], output
+    status, output, calls = setup(*everything)
+    assert status == 0 and "Built in" in output, output
+    # A tool that has nothing to do leaves the earlier build, which still fits.
+    for arguments in (everything, ("--only", "set")):
+        status, output, calls = setup(*arguments, FAKE_BREAK="nothing")
+        assert status == 0 and "Built in" in output, output
+    # Once the program is another one, it does not. The same for the Menu of another region in its place.
+    settings.write_text("changed")
+    status, output, calls = setup("--only", "set", FAKE_BREAK="nothing")
+    assert status and "the build of set ended" in output, output
+    other.rename(other.with_name("men.txt"))
+    menu.with_name("men.txt").rename(menu)
+    status, output, calls = setup("--only", "menu", FAKE_BREAK="nothing")
+    assert status and "10040100 -o" in calls and "the build of menu ended" in output, output
+    # With a MinGW compiler the builds are DLLs, and a library for Linux does not stand in for one.
+    windows = {"CC": "mingw-cc"}
+    status, output, calls = setup(*everything, **windows)
+    assert status and "the build of iosu ended" in output, output
+    status, output, calls = setup(*everything, FAKE_SUFFIX="dll", **windows)
+    assert status == 0 and (out / "bundles/set/settings.dll").exists(), output
+
+    # Asking for an app and skipping it is a mistake. Skipping another one is not.
+    for option in ("--title", "--only"):
+        status, output, calls = setup(option, "set", "--skip", "set")
+        assert status and "set is both asked for and skipped" in output and not calls, output
+    status, output, calls = setup("--title", "set", "--skip", "menu")
+    assert status == 0 and "bundles/set" in calls and "bundles/menu" not in calls, output
+    # A NAND that was not made is noticed as well.
+    status, output, calls = setup("--nand", scratch / "none", "--no-build", FAKE_BREAK="nand")
+    assert status and "made no NAND" in output, output
 print("setup: ok")

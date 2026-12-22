@@ -1,6 +1,7 @@
 #include "nandstore.h"
 #include <QCoreApplication>
 #include <QDir>
+#include <QDirIterator>
 #include <QEventLoop>
 #include <QFile>
 #include <QProcess>
@@ -31,12 +32,13 @@ QString listing(const QString &archive) {
 struct Bundle {
     CafeUiBundleKind kind;
     QByteArray path, problem;
+    uint64_t id = 0;
 };
 std::vector<Bundle> bundles;
 void list_bundles(void *, const CafeUiBundle **list, uint32_t *count) {
     static std::vector<CafeUiBundle> found;
     found.clear();
-    for (const Bundle &bundle : bundles) found.push_back({bundle.kind, 0, bundle.path.constData(), bundle.problem.constData()});
+    for (const Bundle &bundle : bundles) found.push_back({bundle.kind, bundle.id, bundle.path.constData(), bundle.problem.constData()});
     *list = found.data();
     *count = uint32_t(found.size());
 }
@@ -50,11 +52,11 @@ QByteArray firmware(const QByteArray &magic, int offset) {
     return data;
 }
 
-// Cafe with the real setup.sh, on a made-up dump and NAND in different states. Stand-ins for cargo and
-// rpxrecomp copy the dump's titles to the NAND, as the real one does, and note what they build.
+// Cafe with the real setup.sh, on a made-up dump and NAND in different states, with stand-ins for cargo and
+// rpxrecomp (fake_rpxrecomp.sh). The host lists what they leave, as the real one does.
 void system_apps() {
     QTemporaryDir scratch;
-    const QString base = scratch.path(), nand = base + "/nand", dump = base + "/dump", log = base + "/built", repo = base + "/repo";
+    const QString base = scratch.path(), nand = base + "/nand", dump = base + "/dump", log = base + "/log", repo = base + "/repo", out = base + "/out";
     const auto script = [](const QString &path, const QByteArray &text) {
         write(path, text);
         QFile::setPermissions(path, QFile::permissions(path) | QFile::ExeUser);
@@ -64,15 +66,19 @@ void system_apps() {
         assert(file.open(QIODevice::ReadOnly));
         return file.readAll();
     };
-    script(repo + "/scripts/setup.sh", real("scripts/setup.sh"));
+    // Cafe builds beside its own program, here the test's. That stays as it is.
+    const QByteArray beside = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..").toUtf8();
+    script(repo + "/scripts/real.sh", real("scripts/setup.sh"));
+    script(repo + "/scripts/setup.sh", "#!/bin/sh\ncase \" $* \" in *\" --out " + beside + " \"*) ;; *) echo 'setup: another output'; exit 1;; esac\n"
+                                       "exec '" + repo.toUtf8() + "/scripts/real.sh' \"$@\" --out '" + out.toUtf8() + "'\n");
+    for (const char *header : {"recomp_abi.h", "ppc.h", "iosu_abi.h", "arm.h"}) write(repo + "/runtime/" + header, real(QString("runtime/") + header));
     write(repo + "/scripts/system-titles.txt", real("scripts/system-titles.txt"));
-    script(repo + "/target/release/rpxrecomp",
-           "#!/bin/sh\n"
-           "if [ \"$1\" = nand ]; then mkdir -p \"$5/mlc/sys/title\"; cp -r \"$4/storage_mlc01/sys/title/.\" \"$5/mlc/sys/title\"; exit; fi\n"
-           "[ -z \"$FAKE_LOSE\" ] || case $* in *$FAKE_LOSE*) exit 0;; esac\n"
-           "from=$1; while [ \"$1\" != -o ]; do shift; done; echo \"${2##*/} $from\" >> '" + log.toUtf8() + "'\n");
+    script(repo + "/target/release/rpxrecomp", real("tests/fake_rpxrecomp.sh"));
+    qputenv("FAKE_LOG", log.toUtf8());
+    qputenv("FAKE_RUNTIME", (repo + "/runtime").toUtf8());
+    qputenv("FAKE_FROM", beside);
+    qputenv("FAKE_TO", out.toUtf8());
     script(base + "/bin/cargo", "#!/bin/sh\n");
-    script(base + "/bin/du", "#!/bin/sh\necho 1K\n");
     const QByteArray path = qgetenv("PATH");
     qputenv("PATH", (base + "/bin:").toUtf8() + path);
     qputenv("RECOMP_IN_SHELL", "1");
@@ -84,11 +90,17 @@ void system_apps() {
     write(base + "/fw.bin", firmware("", 0x604));
 
     const QString menu = "00050010/10040100", other = "00050010/10040200", settings = "00050010/10047100", game = "0005000012345600";
+    const auto lines = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts) : QStringList();
+    };
+    // Each build's folder and the title, or else the file, that it is made of.
     const auto built = [&] {
         QStringList names;
-        QFile file(log);
-        if (file.open(QIODevice::ReadOnly))
-            for (const QString &line : QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts)) names << line;
+        for (QDirIterator each(out, {"*.sources"}, QDir::Files, QDirIterator::Subdirectories); each.hasNext();) {
+            const QString file = each.next();
+            names << QFileInfo(file).dir().dirName() + " " + lines(file)[0].mid(66).section("/code/", 0, 0);
+        }
         return names;
     };
     QString message;
@@ -104,7 +116,7 @@ void system_apps() {
         QString unavailable() const { return store.property("systemUnavailable").toString(); }
     };
     const auto console = [&](const QString &configured, const QStringList &installed, const QStringList &dumped) {
-        for (const QString &old : {nand, dump}) QDir(old).removeRecursively();
+        for (const QString &old : {nand, dump, out}) QDir(old).removeRecursively();
         QFile::remove(log);
         write(nand + "/nand.json", "{}");
         write(nand + "/slc/config/system.xml", configured.isEmpty() ? QByteArray("<system/>")
@@ -128,7 +140,10 @@ void system_apps() {
         bundles.clear();
         for (const QString &line : built()) {
             const QByteArray name = line.section(' ', 0, 0).toUtf8();
-            bundles.push_back({name == "iosu" ? CAFE_UI_BUNDLE_IOSU : name == "root" ? CAFE_UI_BUNDLE_ROOT : CAFE_UI_BUNDLE_TITLE, "/b/" + name + "/x.so", ""});
+            const quint64 id = (line.section('/', -2, -2) + line.section('/', -1)).toULongLong(nullptr, 16);
+            bundles.push_back({name == "iosu" ? CAFE_UI_BUNDLE_IOSU : name == "root" ? CAFE_UI_BUNDLE_ROOT : CAFE_UI_BUNDLE_TITLE, "/b/" + name + "/x.so", "",
+                               name == "iosu" || name == "root" ? 0 : id});
+            assert(name == "iosu" || name == "root" || id);
         }
     };
     NandStore::isReady = [&](const QString &id) { return !built().filter(id + " ").isEmpty(); };
@@ -195,12 +210,13 @@ void system_apps() {
     }
     { // A build that leaves one out is not well.
         const auto it = console(menu, {menu, settings}, {menu, settings});
-        qputenv("FAKE_LOSE", "10047100");
+        qputenv("FAKE_BREAK", "nothing");
+        qputenv("FAKE_MATCH", "10047100");
         it->build();
-        qunsetenv("FAKE_LOSE");
-        assert(!it->store.succeeded() && message.contains("not built: System Settings") && it->store.systemBuilt() == 1);
+        qunsetenv("FAKE_BREAK");
+        assert(!it->store.succeeded() && message.contains("the build of set ended") && it->store.systemBuilt() == 1);
         it->build();
-        assert(it->store.succeeded() && built().filter("menu ").size() == 1 && it->store.systemBuilt() == 2);
+        assert(it->store.succeeded() && lines(log).filter("/bundles/menu").size() == 1 && it->store.systemBuilt() == 2);
     }
     for (const QStringList &dumped : {QStringList(), QStringList{settings}}) { // Games need none of them.
         const auto it = console(menu, {menu}, dumped);
@@ -210,6 +226,7 @@ void system_apps() {
     }
     NandStore::onTitlesBuilt = {};
     NandStore::isReady = {};
+    for (const char *name : {"FAKE_LOG", "FAKE_RUNTIME", "FAKE_FROM", "FAKE_TO", "FAKE_MATCH"}) qunsetenv(name);
     qputenv("PATH", path);
 }
 } // namespace
@@ -561,12 +578,12 @@ int main(int argc, char **argv) {
 
     // The system apps: the missing ones, and all of them when none is.
     bundles = core;
-    bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/bundles/menu/men.so", ""});
+    bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/bundles/menu/men.so", "", 0x0005001010040100});
     bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "old"});
     NandStore::onTitlesBuilt = {};
     builder.recheck();
     assert(builder.systemBuilt() == 1 && builder.systemOutdated() == 1 && builder.systemMissing() == "System Settings");
-    NandStore::onTitlesBuilt = [&] { bundles.back().problem.clear(); };
+    NandStore::onTitlesBuilt = [&] { bundles.back().problem.clear(), bundles.back().id = 0x0005001010047100; };
     builder.build();
     waiting.exec();
     assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --skip iosu --skip root --skip menu --skip hbm\n"));
