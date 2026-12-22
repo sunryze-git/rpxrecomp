@@ -315,6 +315,8 @@ Item {
                 text: (session.failedTitle || "The title") + (session.failedToStart ? " could not start" : " stopped")
                 color: Theme.ink
                 font.pixelSize: 20
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
             }
