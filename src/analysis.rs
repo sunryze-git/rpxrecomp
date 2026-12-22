@@ -65,15 +65,38 @@ impl<'a> Program<'a> {
         };
         let inline_tables = program.find_switches();
         program.seed_entries(host_entries, &inline_tables);
-        loop {
-            program.functions = program.entries.iter().map(|&e| program.trace(e)).collect();
-            let shared = program.shared_labels();
-            if shared.is_empty() {
-                break;
-            }
-            program.entries.extend(shared);
-        }
+        program.split_functions();
         program
+    }
+
+    /// Makes functions of the entries and of the labels that functions share, so that each
+    /// instruction ends up in one function.
+    fn split_functions(&mut self) {
+        let reach = loop {
+            let reach = self.reach();
+            let shared = reach.shared_labels();
+            if shared.is_empty() {
+                break reach;
+            }
+            self.entries.extend(shared);
+        };
+        // Without shared labels no code is shared: falling into a function's code from above
+        // means a branch reaches it too, at a label.
+        let mut functions: BTreeMap<u32, (BTreeSet<u32>, BTreeSet<u32>)> =
+            self.entries.iter().map(|&entry| (entry, Default::default())).collect();
+        for (&addr, owner) in &reach.owners {
+            functions.get_mut(&owner.unwrap()).unwrap().0.insert(addr);
+        }
+        for (from, to) in reach.branches {
+            let owner = reach.owners[&from];
+            if reach.owners.get(&to) == Some(&owner) {
+                functions.get_mut(&owner.unwrap()).unwrap().1.insert(to);
+            }
+        }
+        self.functions = functions
+            .into_iter()
+            .map(|(entry, (body, labels))| Function { entry, body, labels })
+            .collect();
     }
 
     /// GHS switches jump into a table of `b` instructions placed right after the `bctr`; GCC
@@ -558,93 +581,93 @@ impl<'a> Program<'a> {
         self.entries = entries;
     }
 
-    fn trace(&self, entry: u32) -> Function {
-        let mut body = BTreeSet::new();
-        let mut labels = BTreeSet::new();
-        let mut pending = vec![entry];
-        while let Some(start) = pending.pop() {
-            let mut addr = start;
-            loop {
-                if addr != entry && self.entries.contains(&addr) {
-                    break;
+    /// Passes `jump` each address the instruction `word` at `addr` branches to inside its function
+    /// and returns whether the next instruction can run after it.
+    fn step(&self, addr: u32, word: u32, mut jump: impl FnMut(u32)) -> bool {
+        #[cfg(test)]
+        tests::STEPS.set(tests::STEPS.get() + 1);
+        let imported = self.rpx.import_branches.contains_key(&addr);
+        match ppc::flow(word, addr) {
+            Flow::Jump(target) => {
+                if !imported {
+                    jump(target);
                 }
-                let Some(word) = self.word(addr) else { break };
-                if !body.insert(addr) {
-                    break;
-                }
-                let mut jump = |target: u32| {
-                    if target == entry || !self.entries.contains(&target) {
-                        labels.insert(target);
-                        pending.push(target);
-                    }
-                };
-                let imported = self.rpx.import_branches.contains_key(&addr);
-                match ppc::flow(word, addr) {
-                    Flow::Jump(target) => {
-                        if !imported {
-                            jump(target);
-                        }
-                        break;
-                    }
-                    Flow::CondJump(target) => {
-                        if !imported {
-                            jump(target);
-                        }
-                    }
-                    Flow::IndirectJump => {
-                        for &case in self.switches.get(&addr).into_iter().flatten() {
-                            jump(case);
-                        }
-                        break;
-                    }
-                    Flow::Return => break,
-                    Flow::Next if ppc::translate(word, addr).is_none() => break,
-                    _ => {}
-                }
-                addr += 4;
+                false
             }
-        }
-        labels.retain(|label| body.contains(label));
-        Function {
-            entry,
-            body,
-            labels,
+            Flow::CondJump(target) => {
+                if !imported {
+                    jump(target);
+                }
+                true
+            }
+            Flow::IndirectJump => {
+                self.switches.get(&addr).into_iter().flatten().copied().for_each(jump);
+                false
+            }
+            Flow::Return => false,
+            Flow::Next => ppc::translate(word, addr).is_some(),
+            _ => true,
         }
     }
 
+    /// Follows every entry's code up to the other entries. What follows an address does not depend
+    /// on the function, except that one can pass its own entry, which it has already visited. So
+    /// all that follows shared code is shared too, and a walk can stop there: no address is
+    /// followed more than twice.
+    fn reach(&self) -> Reach {
+        let mut reach = Reach::default();
+        for &entry in &self.entries {
+            let mut pending = vec![entry];
+            while let Some(start) = pending.pop() {
+                let mut addr = start;
+                while addr == entry || !self.entries.contains(&addr) {
+                    let Some(word) = self.word(addr) else { break };
+                    match reach.owners.get(&addr) {
+                        None => reach.owners.insert(addr, Some(entry)),
+                        Some(&Some(owner)) if owner != entry => reach.owners.insert(addr, None),
+                        _ => break,
+                    };
+                    let falls_through = self.step(addr, word, |target| {
+                        reach.branches.push((addr, target));
+                        pending.push(target);
+                    });
+                    if !falls_through {
+                        break;
+                    }
+                    addr += 4;
+                }
+            }
+        }
+        reach
+    }
+}
+
+/// The code a program's entries reach.
+#[derive(Default)]
+struct Reach {
+    /// The only entry that reaches an address, or None when several do.
+    owners: HashMap<u32, Option<u32>>,
+    /// Branches inside functions: the address of each and its target.
+    branches: Vec<(u32, u32)>,
+}
+
+impl Reach {
     /// Labels whose code is also part of another function. Promoting them to
     /// functions keeps each instruction in one function. A label branched to only from
     /// shared code waits for a later round, since promoting the shared code's own entry
     /// may leave it with one owner.
-    fn shared_labels(&self) -> Vec<u32> {
-        let mut owners: BTreeMap<u32, u32> = BTreeMap::new();
-        for function in &self.functions {
-            for &addr in &function.body {
-                *owners.entry(addr).or_default() += 1;
-            }
-        }
+    fn shared_labels(&self) -> BTreeSet<u32> {
         let mut shared = BTreeSet::new();
         let mut entered = BTreeSet::new();
-        for function in &self.functions {
-            let is_shared = |label: &u32| function.labels.contains(label) && owners[label] > 1;
-            shared.extend(function.labels.iter().copied().filter(is_shared));
-            for &addr in function.body.iter().filter(|addr| owners[addr] == 1) {
-                entered.extend(self.branch_targets(addr).into_iter().filter(is_shared));
+        for (from, to) in &self.branches {
+            if self.owners.get(to) == Some(&None) {
+                shared.insert(*to);
+                if self.owners[from].is_some() {
+                    entered.insert(*to);
+                }
             }
         }
-        if entered.is_empty() { shared } else { entered }.into_iter().collect()
-    }
-
-    /// The addresses `trace` follows a branch at `addr` to.
-    fn branch_targets(&self, addr: u32) -> Vec<u32> {
-        if self.rpx.import_branches.contains_key(&addr) {
-            return Vec::new();
-        }
-        match ppc::flow(self.word(addr).unwrap(), addr) {
-            Flow::Jump(target) | Flow::CondJump(target) => vec![target],
-            Flow::IndirectJump => self.switches.get(&addr).cloned().unwrap_or_default(),
-            _ => Vec::new(),
-        }
+        if entered.is_empty() { shared } else { entered }
     }
 }
 
@@ -1360,5 +1383,206 @@ mod tests {
         rpx.add_data(base, &[0xF000_1028, 0xF000_102C, 0xF000_1030]);
         let program = Program::analyze(&rpx, &BTreeSet::new());
         assert_eq!(program.switches[&0x1024], [0x1028, 0x102C, 0x1030]);
+    }
+
+    thread_local! {
+        /// Instructions `Program::step` has followed on this thread.
+        pub static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    type Traced = (u32, BTreeSet<u32>, BTreeSet<u32>);
+
+    /// What `split_functions` must produce, from complete traces of every function each round.
+    fn split_by_tracing(program: &mut Program) -> (Vec<Traced>, usize) {
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            let functions: Vec<Traced> = program
+                .entries
+                .iter()
+                .map(|&entry| trace_alone(program, entry))
+                .collect();
+            let mut owners = BTreeMap::<u32, u32>::new();
+            for addr in functions.iter().flat_map(|(_, body, _)| body) {
+                *owners.entry(*addr).or_default() += 1;
+            }
+            let (mut shared, mut entered) = (BTreeSet::new(), BTreeSet::new());
+            for (_, body, labels) in &functions {
+                let is_shared = |label: &u32| labels.contains(label) && owners[label] > 1;
+                shared.extend(labels.iter().copied().filter(is_shared));
+                for &addr in body.iter().filter(|addr| owners[addr] == 1) {
+                    entered.extend(targets(program, addr).into_iter().filter(is_shared));
+                }
+            }
+            if shared.is_empty() {
+                return (functions, rounds);
+            }
+            program.entries.extend(if entered.is_empty() { shared } else { entered });
+        }
+    }
+
+    fn trace_alone(program: &Program, entry: u32) -> Traced {
+        let (mut body, mut labels) = (BTreeSet::new(), BTreeSet::new());
+        let mut pending = vec![entry];
+        while let Some(addr) = pending.pop() {
+            let Some(word) = program.word(addr) else { continue };
+            if addr != entry && program.entries.contains(&addr) || !body.insert(addr) {
+                continue;
+            }
+            for target in targets(program, addr) {
+                if target == entry || !program.entries.contains(&target) {
+                    labels.insert(target);
+                    pending.push(target);
+                }
+            }
+            let ends = match ppc::flow(word, addr) {
+                Flow::Jump(_) | Flow::IndirectJump | Flow::Return => true,
+                Flow::Next => ppc::translate(word, addr).is_none(),
+                _ => false,
+            };
+            if !ends {
+                pending.push(addr + 4);
+            }
+        }
+        labels.retain(|label| body.contains(label));
+        (entry, body, labels)
+    }
+
+    fn targets(program: &Program, addr: u32) -> Vec<u32> {
+        if program.rpx.import_branches.contains_key(&addr) {
+            return Vec::new();
+        }
+        match ppc::flow(program.word(addr).unwrap(), addr) {
+            Flow::Jump(target) | Flow::CondJump(target) => vec![target],
+            Flow::IndirectJump => program.switches.get(&addr).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn unsplit<'a>(rpx: &'a Rpx, entries: &BTreeSet<u32>, switches: &HashMap<u32, Vec<u32>>) -> Program<'a> {
+        Program {
+            rpx,
+            entries: entries.clone(),
+            switches: switches.clone(),
+            functions: Vec::new(),
+        }
+    }
+
+    fn branch(from: u32, to: u32) -> u32 {
+        0x4800_0000 | to.wrapping_sub(from) & 0x03FF_FFFC
+    }
+
+    /// Dense random branches cover shared tails, loops to an entry, nested shared labels and code
+    /// that falls into another function's.
+    #[test]
+    fn functions_match_complete_traces_on_generated_programs() {
+        const BASE: u32 = 0x1000;
+        let mut split = 0;
+        let mut repeated = 0;
+        let mut kept = 0;
+        for seed in 0..4000u64 {
+            let mut state = seed;
+            // splitmix64
+            let mut random = |limit: u32| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ z >> 31) % u64::from(limit)) as u32
+            };
+            let len = 4 + random(60);
+            let mut words = Vec::new();
+            let mut switches = HashMap::new();
+            let mut imported = Vec::new();
+            for n in 0..len {
+                let addr = BASE + 4 * n;
+                // Up to two words outside the section on either side.
+                let mut target = || (BASE + 4 * random(len + 4)).wrapping_sub(8);
+                let (to, case) = (target(), target());
+                words.push(match random(16) {
+                    0..=2 => branch(addr, to),
+                    3..=6 => 0x4182_0000 | to.wrapping_sub(addr) & 0xFFFC, // beq
+                    7 => 0x4E80_0020,                                     // blr
+                    8 => 0x4D82_0020,                                     // beqlr
+                    9 => {
+                        if random(4) != 0 {
+                            switches.insert(addr, vec![to, case, to]);
+                        }
+                        ppc::BCTR
+                    }
+                    10 => 0,                       // not an instruction
+                    11 => branch(addr, to) | 1,    // bl
+                    _ => 0x3863_0001,              // addi r3,r3,1
+                });
+                // Only direct branches carry the relocations that import a function.
+                if matches!(words[n as usize] >> 26, 16 | 18) && random(12) == 0 {
+                    imported.push(addr);
+                }
+            }
+            let entries: BTreeSet<u32> = (0..1 + random(8)).map(|_| BASE + 4 * random(len)).collect();
+            let mut rpx = Rpx::from_code(BASE, BASE, &words);
+            rpx.import_branches.extend(imported.into_iter().map(|addr| (addr, 0)));
+
+            let mut expected = unsplit(&rpx, &entries, &switches);
+            let (functions, rounds) = split_by_tracing(&mut expected);
+            let mut program = unsplit(&rpx, &entries, &switches);
+            program.split_functions();
+            assert_eq!(program.entries, expected.entries, "seed {seed}");
+            let actual: Vec<Traced> = program
+                .functions
+                .into_iter()
+                .map(|f| (f.entry, f.body, f.labels))
+                .collect();
+            assert_eq!(actual, functions, "seed {seed}");
+            split += usize::from(rounds > 1);
+            repeated += usize::from(rounds > 2);
+            kept += usize::from(functions.iter().any(|(entry, _, labels)| labels.contains(entry)));
+        }
+        // The generator reaches the interesting cases.
+        assert!(split > 1000 && repeated > 100 && kept > 100, "{split} {repeated} {kept}");
+    }
+
+    /// 1,024 functions of one branch each to the same 1,024 instructions.
+    #[test]
+    fn shared_code_is_not_followed_once_per_function() {
+        let (count, common) = (1024, 0x1000 + 4 * 1024);
+        let mut words: Vec<u32> = (0..count).map(|n| branch(0x1000 + 4 * n, common)).collect();
+        words.extend((1..count).map(|_| 0x3863_0001));
+        words.push(0x4E80_0020);
+        let rpx = Rpx::from_code(0x1000, 0x1000, &words);
+        let entries = (0..count).map(|n| 0x1000 + 4 * n).collect();
+        let mut program = unsplit(&rpx, &entries, &HashMap::new());
+        STEPS.set(0);
+        program.split_functions();
+        // At most two functions follow an address in each of the two rounds.
+        assert!(STEPS.get() <= 2 * 2 * words.len(), "{} steps", STEPS.get());
+        assert_eq!(program.functions.len(), 1025);
+    }
+
+    /// An epilogue two functions branch to becomes a function, with what follows it.
+    #[test]
+    fn a_shared_epilogue_that_restores_the_stack_is_one_function() {
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x4800_0010, // 0x1000: b 0x1010
+                0x6000_0000,
+                0x4182_0008, // 0x1008: beq 0x1010
+                0x3860_0001, // li r3,1, and into 0x1010
+                0x8001_0014, // 0x1010: lwz r0,20(r1)
+                0x7C08_03A6, // mtlr r0
+                0x3821_0010, // addi r1,r1,16
+                0x4E80_0020, // blr
+            ],
+        );
+        rpx.functions.push(0x1008);
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1008, 0x1010]));
+        let bodies: Vec<Vec<u32>> =
+            program.functions.iter().map(|f| f.body.iter().copied().collect()).collect();
+        assert_eq!(bodies[0], [0x1000]);
+        assert_eq!(bodies[1], [0x1008, 0x100C]);
+        assert_eq!(bodies[2], [0x1010, 0x1014, 0x1018, 0x101C]);
     }
 }

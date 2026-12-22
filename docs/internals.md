@@ -22,9 +22,9 @@ System titles have no function symbols. After the loader applies relocations,
 - call targets
 - pointers to code
 
-For each entry, `trace` follows the instructions it can reach:
+For each entry, the analysis follows the instructions it can reach:
 
-| Instruction | What `trace` does |
+| Instruction | What the analysis does |
 |---|---|
 | Conditional branch | Saves the target for later and continues with the next instruction |
 | Indirect jump | Follows any cases it found in a jump table |
@@ -34,6 +34,9 @@ A path ends at any of these:
 - a return
 - an instruction already visited
 - the start of another known function
+
+A branch target that several functions reach becomes a function of its own, so each instruction
+ends up in one function.
 
 After analysis:
 
