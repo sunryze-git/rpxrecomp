@@ -59,3 +59,9 @@ The first game build was interrupted and resumed separately. Editing the running
 Before publishing, arrange corresponding source distribution for the bundled toolchain. Check a physical controller, a second PC and a real upgrade.
 
 Flatpak and native Windows packaging follow Linux acceptance.
+
+## Final verification
+
+The single independent review of 6217873c passed offline acceptance and found no packaged launch blocker. It identified one CLI ownership problem. The regression reproduced an unowned runtime link being overwritten. Commit 67830f18 records generated links in the existing ownership manifest and stages them until output validation passes. All six output tests passed. Existing unrecorded links require a fresh build directory.
+
+On 67830f18, `make -j4 test` passed in 121 seconds with the same four skips. The rebuilt AppImage passed checksum and offline acceptance again. Its SHA-256 is `4fc5b24910d4dfd97b8e27ea7ab237f3287c00abf3d49449a2da7c8c047930fc`. Three private Vulkan runs launched Splatoon from the Library, opened the running strip and exited without a crash report. One forced software Qt run under Xvfb logged a heap abort in QGuiApplication teardown despite returning zero. A repeat exited cleanly. The software-only failure remains unexplained.
