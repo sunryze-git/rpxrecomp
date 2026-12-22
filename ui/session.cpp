@@ -73,6 +73,10 @@ void Session::refresh() {
     if (changed) discord.play(title());
 }
 
+bool Session::canRestartFailed() const {
+    return hasLibrary() && TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
+}
+
 QString Session::failureCause() const { return crash_cause(failure); }
 
 QString Session::failureReport(const QVariantMap &settings) const {

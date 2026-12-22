@@ -200,7 +200,7 @@ Item {
         id: runtimeError
         property string report
         property bool details: false
-        readonly property bool canRetry: session.hasLibrary && session.failedTitleId.length > 0
+        readonly property bool canRetry: session.canRestartFailed
         anchors.centerIn: parent
         width: Math.min(540, root.width - 64)
         padding: Theme.s5

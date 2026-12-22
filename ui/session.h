@@ -18,6 +18,8 @@ class Session : public QObject {
     Q_PROPERTY(QString failedTitle READ failedTitle NOTIFY titleChanged)
     Q_PROPERTY(QString failedTitleId READ failedTitleId NOTIFY titleChanged)
     Q_PROPERTY(QString failureCause READ failureCause NOTIFY titleChanged)
+    // Whether that title can start again from the library. HOME Menu, which has no entry there, cannot.
+    Q_PROPERTY(bool canRestartFailed READ canRestartFailed NOTIFY titleChanged)
 
 public:
     static void setHost(const CafeUiHost *host);
@@ -30,6 +32,7 @@ public:
     QString failedTitle() const { return failed_title; }
     QString failedTitleId() const { return failed_id; }
     QString failureCause() const;
+    bool canRestartFailed() const;
     // The failure as text for a bug report, with the settings it ran under (the Preferences values).
     Q_INVOKABLE QString failureReport(const QVariantMap &settings) const;
 

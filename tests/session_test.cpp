@@ -42,6 +42,14 @@ int main(int argc, char **argv) {
     assert(session.failedTitleId() == "0005000010000005" && session.failedTitle() == "0005000010000005");
     assert(session.failureCause() == "SIGSEGV");
 
+    // Only a title the library lists can start again. HOME Menu can crash, but is not listed.
+    const CafeUiTitle listed{0x0005000010000005, "", "Five"};
+    TitleLibrary::setTitles(&listed, 1);
+    assert(session.canRestartFailed());
+    session.returned("crash [CPU]: SIGSEGV", "/out/recomp-crash-2.txt", "000500301001010a");
+    assert(session.failedTitleId() == "000500301001010a" && !session.canRestartFailed());
+    session.returned("crash [GX2]: SIGSEGV", "/out/recomp-crash-1.txt", "0005000010000005");
+
     // A title that ends normally leaves the last failure in place, since the dialog may still show it.
     session.launch("0005000010000006", "Six");
     session.returned({});
