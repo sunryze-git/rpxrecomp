@@ -4,6 +4,8 @@ CC ?= cc
 OPT ?= -O1
 CFLAGS := $(OPT) -std=gnu2x -fno-strict-aliasing -fwrapv -w -fPIC -fvisibility=hidden -I$(RUNTIME) -I.
 
+iosu_tables.o: CFLAGS += -DIOSU_BUILD_ID='"$(shell sha256sum $(RUNTIME)/iosu_abi.h $(RUNTIME)/arm.h | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
+
 OBJECTS := $(CODE:.c=.o) iosu_tables.o
 
 .SECONDARY:

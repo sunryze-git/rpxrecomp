@@ -54,6 +54,10 @@ RECOMP_ABI_SOURCES := $(RUNTIME)/recomp_abi.h $(RUNTIME)/ppc.h
 $(HOST)/core.o: $(RECOMP_ABI_SOURCES)
 $(HOST)/core.o: CPPFLAGS += -DRECOMP_BUILD_ID='"$(shell sha256sum $(RECOMP_ABI_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
 
+IOSU_ABI_SOURCES := $(RUNTIME)/iosu_abi.h $(RUNTIME)/arm.h
+$(HOST)/iosu.o: $(IOSU_ABI_SOURCES)
+$(HOST)/iosu.o: CPPFLAGS += -DIOSU_BUILD_ID='"$(shell sha256sum $(IOSU_ABI_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
+
 TEXEL_OBJDIR := $(HOST)
 include $(RUNTIME)/texel-shaders.mk
 

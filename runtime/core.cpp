@@ -908,23 +908,23 @@ const RecompBundle *open_program(const std::string &path, std::string &error) {
     error = bundle_status(path);
     if (!error.empty()) return nullptr;
     void *handle = platform::library_open(path);
-    if (!handle) return error = platform::library_error(), nullptr;
+    if (!handle) return error = platform::library_error() + ". Rebuild this bundle.", nullptr;
     auto bundle = (const RecompBundle *)platform::library_symbol(handle, "recomp_bundle");
     if (!bundle) {
         snprintf(text, sizeof text, "%s is not a recompiled program: %s", path.c_str(), platform::library_error().c_str());
         return error = text, nullptr;
     }
     if (bundle->abi_version != RECOMP_ABI_VERSION) {
-        snprintf(text, sizeof text, "%s was recompiled for runtime ABI %u, this runtime is ABI %u", path.c_str(),
+        snprintf(text, sizeof text, "%s was recompiled for runtime ABI %u, this runtime is ABI %u. Rebuild this bundle.", path.c_str(),
                  bundle->abi_version, RECOMP_ABI_VERSION);
         return error = text, nullptr;
     }
 #ifdef RECOMP_BUILD_ID
     if (auto build_id = (const char *)platform::library_symbol(handle, "recomp_build_id");
-        build_id && strcmp(build_id, RECOMP_BUILD_ID) != 0) {
+        !build_id || strcmp(build_id, RECOMP_BUILD_ID) != 0) {
         snprintf(text, sizeof text,
-                 "%s was compiled for a different cafe build (%s vs %s); recompile locally",
-                 path.c_str(), build_id, RECOMP_BUILD_ID);
+                 "%s was compiled for a different cafe build (%s vs %s); rebuild this bundle",
+                 path.c_str(), build_id ? build_id : "missing", RECOMP_BUILD_ID);
         return error = text, nullptr;
     }
 #endif
@@ -1051,10 +1051,8 @@ std::string system_directory(const char *variable, const char *name) {
     return path.substr(0, path.find_last_of('/') + 1) + name;
 }
 
-// Loads the bundles that are not loaded yet. At the start any bundle that fails stops the host,
-// except manifested bundles built for another ABI, which are skipped so the library can offer a
-// rebuild. Later any bundle that cannot load, such as an unfinished build, is skipped and retried.
-size_t scan_titles(bool start) {
+// A broken or unfinished bundle must not prevent other titles from loading.
+size_t scan_titles() {
     namespace fs = std::filesystem;
     std::lock_guard scan(g_scan_mutex);
     std::error_code error;
@@ -1067,9 +1065,7 @@ size_t scan_titles(bool start) {
             std::string reason;
             const RecompBundle *bundle = open_program(path, reason);
             if (!bundle) {
-                const bool stale = !bundle_status(path).empty();
-                if (start && !stale) fatal("%s", reason.c_str());
-                if (stale) ++skipped_stale;
+                ++skipped_stale;
                 log_line("skipping %s: %s", path.c_str(), reason.c_str());
                 continue;
             }
@@ -1087,12 +1083,12 @@ void find_titles(bool required) {
         std::lock_guard guard(g_titles_mutex);
         if (!g_titles.empty()) return;
     }
-    const size_t skipped_stale = scan_titles(true);
+    const size_t skipped_stale = scan_titles();
     std::lock_guard guard(g_titles_mutex);
     if (required && g_titles.empty()) {
         const std::string dir = system_directory("RECOMP_BUNDLES", "bundles");
         if (skipped_stale)
-            fatal("no compatible recompiled titles in %s (%zu skipped for ABI mismatch; rebuild bundles)",
+            fatal("no compatible recompiled titles in %s (%zu skipped; rebuild bundles)",
                   dir.c_str(), skipped_stale);
         fatal("no recompiled titles in %s", dir.c_str());
     }
@@ -1232,7 +1228,7 @@ display::Library make_library() {
     library.titles.insert(library.titles.end(), standalone.begin(), standalone.end());
     // Titles built while the library is open join it. Programs built meanwhile are not offered.
     library.rescan = [standalone = std::move(standalone)] {
-        scan_titles(false);
+        scan_titles();
         auto titles = installed_titles();
         titles.insert(titles.end(), standalone.begin(), standalone.end());
         return titles;

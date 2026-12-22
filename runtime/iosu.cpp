@@ -1007,9 +1007,15 @@ void start(const std::string &path, const std::function<void(uint32_t)> &before_
         return;
     }
     void *library = platform::library_open(path);
-    if (!library) fatal("cannot load %s: %s", path.c_str(), platform::library_error().c_str());
+    if (!library) fatal("cannot load %s: %s. Rebuild this bundle.", path.c_str(), platform::library_error().c_str());
     auto *bundle = (const IosuBundle *)platform::library_symbol(library, "iosu_bundle");
-    if (!bundle || bundle->abi_version != IOSU_ABI_VERSION) fatal("%s is not an IOSU bundle of this runtime", path.c_str());
+    if (!bundle || bundle->abi_version != IOSU_ABI_VERSION)
+        fatal("%s needs IOSU ABI %u. Rebuild this bundle.", path.c_str(), IOSU_ABI_VERSION);
+#ifdef IOSU_BUILD_ID
+    auto id = (const char *)platform::library_symbol(library, "iosu_build_id");
+    if (!id || strcmp(id, IOSU_BUILD_ID))
+        fatal("%s has a missing or incompatible IOSU build ID. Rebuild this bundle.", path.c_str());
+#endif
     if (!platform::map_fixed(IOS_MEM_BASE, 1ull << 32)) fatal("cannot reserve IOSU's address space at %#llx", IOS_MEM_BASE);
     if (bundle->fw_sha256 && *bundle->fw_sha256) {
         std::string error;

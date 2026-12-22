@@ -753,7 +753,8 @@ pub fn write(
     }
     writeln!(
         tables,
-        "}};\n\nIOSU_EXPORT const IosuBundle iosu_bundle = {{\n    IOSU_ABI_VERSION, \"{}\", processes, {}, segments, {}, funcs, {},\n}};",
+        "}};\n\n#ifdef IOSU_BUILD_ID\nIOSU_EXPORT const char iosu_build_id[] = IOSU_BUILD_ID;\n#endif\n\
+         IOSU_EXPORT const IosuBundle iosu_bundle = {{\n    IOSU_ABI_VERSION, \"{}\", processes, {}, segments, {}, funcs, {},\n}};",
         image.fw_sha256,
         launches.len(),
         segments.len(),
