@@ -96,6 +96,16 @@ QStringList missing_system_parts(const QString &system, const QString &prefix) {
     return missing;
 }
 
+// The entries of scripts/system-titles.txt, whether the console has those titles or not.
+std::vector<QStringList> system_title_fields() {
+    std::vector<QStringList> entries;
+    QFile list(repository() + "/scripts/system-titles.txt");
+    if (!list.open(QIODevice::ReadOnly)) return entries;
+    for (const QString &line : QString::fromUtf8(list.readAll()).split('\n'))
+        if (const QStringList fields = line.trimmed().split(':'); !line.startsWith('#') && fields.size() >= 4) entries.push_back(fields);
+    return entries;
+}
+
 // The lock a running host holds on its NAND.
 bool lock_exclusive(QFile &file) {
 #ifdef Q_OS_WIN
@@ -158,13 +168,9 @@ QString NandStore::describeError(const QString &line) {
 
 std::vector<NandStore::SystemTitle> NandStore::systemTitles(const QString &dump) {
     std::vector<SystemTitle> titles;
-    QFile list(repository() + "/scripts/system-titles.txt");
-    if (!list.open(QIODevice::ReadOnly)) return titles;
     QStringList places{location() + "/mlc/sys/title"};
     if (!dump.isEmpty()) places << dump + "/storage_mlc01/sys/title";
-    for (const QString &line : QString::fromUtf8(list.readAll()).split('\n')) {
-        const QStringList fields = line.trimmed().split(':');
-        if (line.startsWith('#') || fields.size() < 4) continue;
+    for (const QStringList &fields : system_title_fields()) {
         const QString group = fields[1].section('/', 0, 0), pattern = fields[1].section('/', 1);
         for (const QString &place : places) {
             QString found;
@@ -739,8 +745,9 @@ void NandStore::build() {
 void NandStore::buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,
                            std::function<void()> then) {
     QStringList arguments{"--dumps", dumps, "--fw", firmware, "--nand", root, "--out", output_directory()};
+    // Also those that the console lacks: setup.sh stops for a missing Wii U Menu unless told to skip it.
     QStringList all{"iosu", "root"};
-    for (const SystemTitle &title : systemTitles(dumps)) all << title.name;
+    for (const QStringList &fields : system_title_fields()) all << fields[0];
     for (const QString &name : all)
         if (!parts.contains(name)) arguments << "--skip" << name;
     run(job, setup, arguments, done, failed, std::move(then));

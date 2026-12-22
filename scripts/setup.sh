@@ -154,7 +154,7 @@ menu_pattern='<default_title_id[^>]*>[[:space:]]*00050010(10040[[:xdigit:]]00)[[
 bundles=()
 if [[ -f $system && $(<"$system") =~ $menu_pattern ]]; then
     menu=${BASH_REMATCH[1],,}
-    ((only)) || [[ -d $titles/00050010/$menu/code ]] || die "configured Menu $menu is missing from $titles/00050010"
+    ((only)) || skips menu || [[ -d $titles/00050010/$menu/code ]] || die "configured Menu $menu is missing from $titles/00050010"
     bundles+=("menu:00050010/$menu:")
 else
     for menu in "$titles"/00050010/10040[[:xdigit:]]00; do

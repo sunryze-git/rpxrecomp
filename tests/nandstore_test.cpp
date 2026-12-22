@@ -359,7 +359,7 @@ int main(int argc, char **argv) {
     NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
     waiting.exec();
     const QStringList steps = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
-    assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") && steps[0].endsWith(" --skip root --skip menu --skip set"));
+    assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") && steps[0].endsWith(" --skip root --skip menu --skip set --skip hbm"));
     assert(steps[1].contains("0005000012345600"));
 
     // The system apps: the missing ones, and all of them when none is.
@@ -371,12 +371,12 @@ int main(int argc, char **argv) {
     assert(builder.systemBuilt() == 1 && builder.systemOutdated() == 1 && builder.systemMissing() == "System Settings");
     builder.build();
     waiting.exec();
-    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --skip iosu --skip root --skip menu\n"));
+    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --skip iosu --skip root --skip menu --skip hbm\n"));
     bundles.back().problem.clear();
     builder.recheck();
     builder.build();
     waiting.exec();
-    assert(builder.succeeded() && !QString::fromUtf8(logged.readAll()).contains("--skip"));
+    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(output.toUtf8() + " --skip hbm\n"));
     // The first error is the reason, not make's last line.
     qputenv("FAKE_FAIL", "1");
     builder.build();
