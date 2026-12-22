@@ -8,11 +8,15 @@
 #include "latte_render.h"
 #include <bit>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -151,6 +155,7 @@ constexpr uint32_t textured_vs = 0x1500, textured_ps = 0x1600, blocks = 0x1700;
 constexpr uint32_t vertices = 0x20000, indices = 0x22000, stream = 0x24000;
 constexpr uint32_t large_vb = 0x30000, large_ib = 0x38000, small_vb = 0x40000, small_ib = 0x42000;
 constexpr uint32_t attrib = 0x38000 + 320*28;
+constexpr uint32_t filled_size = 0x26000;
 constexpr uint32_t setup_list = 0x60000, scene_list = 0x61000, stream_list = 0x64000;
 
 void word(uint32_t address, uint32_t value) { std::memcpy(ram+address,&value,4); }
@@ -306,6 +311,58 @@ std::vector<uint32_t> commands() {
     return words;
 }
 
+// Keeps the GPU from finishing work submitted after hold() until release(). Aborts the test if that takes
+// too long, because a wait on held work would never return.
+class GpuHold {
+    gx2::vk::Device &device = display::open_vulkan().device;
+    VkSemaphore gate{};
+    uint64_t value = 0;
+    std::mutex lock;
+    std::condition_variable changed;
+    uint64_t held = 0, released = 0; // Each hold has its own number, so a missed release cannot extend it.
+    bool done = false;
+    std::thread watchdog{[this] {
+        std::unique_lock guard(lock);
+        while (!done) {
+            changed.wait(guard,[&] { return held != released || done; });
+            const auto current = held;
+            if (!changed.wait_for(guard,std::chrono::seconds(20),[&] { return released >= current; })) {
+                std::fputs("The renderer waited for work that the test holds on the GPU\n",stderr);
+                std::abort();
+            }
+        }
+    }};
+    template<class T> void set(T &field, T state) {
+        { std::lock_guard guard(lock); field = state; }
+        changed.notify_one();
+    }
+public:
+    GpuHold() {
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        const VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,&type};
+        gx2::vk::check(vkCreateSemaphore(device.logical(),&info,nullptr,&gate),"create GPU hold");
+    }
+    ~GpuHold() {
+        set(done,true);
+        watchdog.join();
+        vkDestroySemaphore(device.logical(),gate,nullptr);
+    }
+    // Returns the timeline value that nothing can pass before release().
+    uint64_t hold() {
+        set(held,++value);
+        return device.submit({},gate,{},value,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    }
+    void release() {
+        VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+        info.semaphore = gate;
+        info.value = value;
+        gx2::vk::check(vkSignalSemaphore(device.logical(),&info),"release GPU hold");
+        device.wait(device.last_submitted());
+        set(released,value);
+    }
+};
+
 void exercise() {
     using namespace gx2::vk;
     setup();
@@ -344,19 +401,48 @@ void exercise() {
         const auto work = save ? latte::submit_work(false) : 0;
         if (save) cp.assign_unsubmitted(work);
         latte::swap_frame();
-        // Hold two copies in flight, then publish both in timeline order.
-        if (save && !(frame&1)) {
-            display::open_vulkan().device.wait(work);
-            cp.publish_completed_writes(work);
-            assert(ld32(0x26000) == 48 && !cp.has_pending_writes());
-            const auto first = ld32(vertices);
-            assert(!std::memcmp(ram+stream,&first,4));
+        return work;
+    };
+    // Scan images, receipts and staging chunks grow with the number of frames the GPU is behind. Submit frames
+    // in pairs that it cannot start until both are queued, so that its speed does not decide how far they grow.
+    const auto &device = display::open_vulkan().device;
+    GpuHold gpu_hold;
+    auto draw_pairs = [&](int pairs, bool save = false) {
+        for (int i = 0; i < pairs; ++i) {
+            const bool tracked = std::exchange(g_track_allocs,false);
+            const auto held = gpu_hold.hold();
+            g_track_allocs = tracked;
+            if (save) st32(filled_size,0);
+            uint64_t work[2];
+            uint32_t position[2];
+            for (int j = 0; j < 2; ++j) {
+                work[j] = draw(save);
+                position[j] = ld32(vertices);
+            }
+            // Neither frame's work has finished, so neither copy can be published.
+            assert(device.last_submitted() > held && device.completed() < held);
+            if (save) {
+                assert(held < work[0] && work[0] < work[1] && position[0] != position[1]);
+                cp.publish_completed_writes(device.completed());
+                assert(cp.has_pending_writes() && !ld32(filled_size));
+            }
+            g_track_allocs = false;
+            gpu_hold.release();
+            g_track_allocs = tracked;
+            if (!save) continue;
+            // Both copies go to the same address. Publish them one at a time to see that each one survived.
+            for (int j = 0; j < 2; ++j) {
+                st32(filled_size,0);
+                cp.publish_completed_writes(work[j]);
+                assert(ld32(filled_size) == 48 && !std::memcmp(ram+stream,&position[j],4));
+                assert(cp.has_pending_writes() == (j == 0));
+            }
         }
     };
     // Per-frame uploads are small and submission is fast, so the first 1 MiB staging-chunk rollover can land
     // inside the measured frames unless warm-up has already filled the steady-state pool. The count keeps the
     // triangle position of the last frame the pixel check expects.
-    for (int i = 0; i < 20; ++i) draw();
+    draw_pairs(10);
     frame_stats.poll(true,activity);
 #ifdef GX2_WRAP_MALLOC
     assert(image_writes >= 4 && sampler_writes >= 2);
@@ -367,7 +453,7 @@ void exercise() {
     {
         NoReadbackScope scope;
         g_track_allocs = true;
-        for (int i = 0; i < 10; ++i) draw();
+        draw_pairs(5);
         g_track_allocs = false;
     }
     frame_stats.poll(true,activity);
@@ -411,14 +497,14 @@ void exercise() {
     }
     assert(!activity.downloaded && !g_alloc_count && !g_free_count);
 
-    for (uint32_t word : {0xC0043400u,7u,0x26002u,0u,0u,0u}) words.push_back(__builtin_bswap32(word));
-    for (int i = 0; i < 5; ++i) draw(true);
+    for (uint32_t word : {0xC0043400u,7u,filled_size | 2,0u,0u,0u}) words.push_back(__builtin_bswap32(word));
+    draw_pairs(3,true);
     frame_stats.poll(true,activity);
     g_alloc_count = g_alloc_bytes = g_free_count = 0;
     {
         NoReadbackScope scope;
         g_track_allocs = true;
-        for (int i = 0; i < 10; ++i) draw(true);
+        draw_pairs(5,true);
         g_track_allocs = false;
     }
     frame_stats.poll(true,activity);
