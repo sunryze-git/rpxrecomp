@@ -141,12 +141,36 @@ Column {
             border.color: card.done ? Qt.alpha(Theme.good, 0.45) : card.open ? Theme.accentBorder : Theme.hairline
             Accessible.ignored: true
             ControlLabel {
+                visible: !card.done
                 anchors.centerIn: parent
-                text: card.done ? "✓" : String(card.number)
-                color: card.done ? Theme.good : card.open ? Theme.accent : Theme.muted
+                text: card.number
+                color: card.open ? Theme.accent : Theme.muted
                 font.pixelSize: Theme.tBody
                 font.weight: Font.DemiBold
                 font.features: { "tnum": 1 }
+            }
+            // Drawn, since not every typeface has a check mark. As heavy as the title beside it.
+            Canvas {
+                visible: card.done
+                anchors.centerIn: parent
+                width: 14
+                height: 12
+                readonly property color strokeColor: Theme.good
+                onStrokeColorChanged: requestPaint()
+                onVisibleChanged: if (visible) requestPaint()
+                onPaint: {
+                    const ctx = getContext("2d")
+                    ctx.reset()
+                    ctx.strokeStyle = strokeColor
+                    ctx.lineWidth = 2
+                    ctx.lineCap = "round"
+                    ctx.lineJoin = "round"
+                    ctx.beginPath()
+                    ctx.moveTo(2.5, 6.5)
+                    ctx.lineTo(5.5, 9.5)
+                    ctx.lineTo(11.5, 2.5)
+                    ctx.stroke()
+                }
             }
         }
         Column {
