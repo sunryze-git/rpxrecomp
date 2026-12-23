@@ -26,24 +26,47 @@ Landed, with a case in window_test unless noted:
 - 2: ZL is E and ZR is R. A saved binding on E or R stays, and ZL or ZR then starts unset (preferences_test).
   Letters of other alphabets count as the Latin letter on their key, in games and when binding (guestview_test,
   preferences_test). In the app, E + R passes Splatoon's title screen with a Russian layout.
-- 3, the log only: Right from the filter reaches its buttons, Down reaches the list, and Up and Down scroll it. Also
-  run in the app with a keyboard.
+- 3: Y opens the settings of the selected game, and the button shows a Y while a controller is in use. In the log,
+  Right from the filter reaches its buttons, Down reaches the list, and Up and Down scroll it. A file or color picker
+  opened with a controller is Qt's own: B closes it, L and R step through it, A presses its buttons. The pickers were
+  run in the app with a virtual controller, not in a test.
+- 4: the menu asks for the focus of the GamePad's window and gives it back. KWin grants that after a key but refuses it
+  after a controller's button, so the GamePad's window then hides until play goes on. The hiding was run in the app under
+  a private KWin only, since the offscreen platform never refuses.
+- 5: Plus, Minus, L3 and R3 reach the game 50 ms late, and not at all as part of a pair (gamepad_test). Also run in the
+  app with Splatoon.
+- 6: controller settings changed during a game reach the menu (guestview_test). The console's rumble setting turns
+  vibration off (input_test).
 - 7: all of it. The question before removing a mod or clearing the shader cache starts on Cancel. Arrow keys
   move sliders by 5%, and the dead zone by 1%. Enter in the library search goes to Play, and closing the search
   keeps the found game.
+- 8: the screen stays on while a game plays and the menu is closed. In the app, a stand-in screen saver service got the
+  request and its end. The mouse pointer hides after resting for 2 seconds over the game or the GamePad
+  (guestview_test, and the cursor requests of the app under KWin).
 
-Open: the rest of 3, and 4, 5, 6 and 8. The full `make test` has not run on this branch yet.
+Not run: vibration on a physical controller, a real idle timeout, the Windows build, the desktop portal's pickers,
+and compositors other than KWin.
+
+The full `make test` passes on the final code of this branch. The commits before the last code change were not built one
+by one after their final rebase.
 
 ## Friction
 
 - window_test exits at its first failed check and takes about a minute to build, so seeing every failure needed a
   copy that keeps going.
 - `make test-ui` does not exist. Run the binaries from `make -C tests ../build/recomp/tests/window_test`.
-- A game cannot be started from the library of a private setup with only prebuilt bundles. Pass the bundle to
-  the host instead.
+- A game starts from the library of a private setup only when RECOMP_ROOT is the directory of the system files. With a
+  file there, Cafe asks to compile the system files first.
+- The QML files in build/recomp/tests/qml are links to ui/. Writing an old version there changes the source.
+- Qt gives no item the active focus in a window without the focus, so keys cannot be passed on to the menu while the
+  GamePad's window keeps it.
+- KWin leaves the pointer out of screenshots. The cursor requests in WAYLAND_DEBUG show it.
 
 ## Later
 
 - A message when a controller disconnects during play.
 - Escape in an open Picker list would close the menu while a game runs. Every Picker is disabled then today.
 - Keys that a non-Latin layout puts signs on are only known for Q and W in Greek and Hebrew.
+- A picker that was opened with the mouse stays the desktop's own for a controller until the page is opened again.
+- Switching the library between grid and list leaves the captions in the wrong place.
+- On Wayland the GamePad's window can come back in another place after it hid for the menu.
