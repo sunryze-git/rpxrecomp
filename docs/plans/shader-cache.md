@@ -50,6 +50,9 @@ started from Cafe's window and stream-out captures. Compiling before the first r
   two runs shared the machine with other work.
 - Not tested: other GPUs and drivers, Mario Kart 8 with the fix, and real caches over 128 MiB. The tests
   use synthetic ones.
+- An independent review of ca319c5b found two save bugs, both fixed: a second save could be queued during
+  a running one and skip the wait, and a failed save forgot its changes. `prewarm-capture` now covers the
+  failed save. No test covers the first one. All checks passed again after the fixes.
 
 ## Friction
 
@@ -58,9 +61,12 @@ started from Cafe's window and stream-out captures. Compiling before the first r
 - `harness_scorecard_test.py` fails when `TMPDIR` is inside a git checkout.
 - A runner that calls the `check-vulkan` commands directly misses `RECOMP_VK_READBACK_STRICT`, which
   the Makefile exports for those targets only.
+- `staged-guest-read` fails when `/tmp` is out of quota, because `tmpfile()` ignores `TMPDIR`. A private
+  `/tmp` through `bwrap` avoids it.
 
 ## Later
 
+- Two processes that both add to the driver cache keep only the last one's save.
 - Remove archives of old emitters. A development machine held 158 of them, 2.6 GB.
 - Compress archives. zstd level 3 shrank the largest one 4.5 times.
 - Build stream-out kernels from the installed files before the first run.
