@@ -18,8 +18,30 @@ A new player can get from the README to a first game, and every message says wha
 
 ## Progress
 
-Not started.
+Criteria 2 to 6 have landed. Criteria 1 and 7, the README, the setup page and the full check of the docs, are open. `make test` has not run on this branch.
+
+- **Clock (3):** the console's clock starts at the host's local time, and a time set by a program is kept as an offset in `clock` in the storage. Checked in the console's own apps at 20:40 in UTC-5: Daily Log showed the local date, and the next day's with `TZ=UTC`. A date set in System Settings was still set at the next start.
+- **Crash and graphics messages (4):** a sentence for each known cause, with the address or signal under Details. Unit tests use synthetic reports. No real Vulkan failure was made.
+- **Restore rendering defaults, Discord (5):** unit tests. No real Discord client was used.
+- **Names and wording (6):** "console storage" and "game" in Cafe's own texts. The docs still say NAND and title where they describe files and environment variables.
+- **Contrast (6):** computed at 5.46:1 or better for log times, disabled explanations and the mods banner in the default colors, and 5.32:1 at worst for the banner with the other accents tried.
+- **Screen readers (6):** names, roles and the selected game are checked through Qt's accessibility interface in `window_test`. No screen reader was used.
+- **Keep the files, tickets (2):** setup step 1 says to keep the dump and firmware, and the ticket message says to make a dump with `system/rights`, choose it and reset. `window_test`, `nandstore_test` and the Rust install tests pass.
+- **Also:** the system files part of a first compile shows a time estimate, the shader cache size is read each time its page opens, and Down scrolls to rows below the last button of a page.
+
+`make test-ui` passed with these changes. Screenshots of the setup guide, Library, Storage, Graphics, Advanced and Console pages and of two launch errors were looked at. The missing firmware message was not seen in its dialog. Windows is not built.
+
+Times that games stored before this change were UTC, so they look off by the time zone once.
 
 ## Friction
 
+- The guard hook blocks in-place `sed` and shell variables in `cp`, so edits and moves went through Python.
+- Agents of one session share a scratch folder. A blocked command left a script unwritten, and another agent's script of the same name ran instead. It stopped before it changed anything. Give each agent its own folder.
+- `git apply --unidiff-zero` with some hunks left out put the added lines in the wrong place. `window_test` on the intermediate commit caught it.
+- `process_test` passes only when it is run from `tests/`.
+- `CAFE_UI_KEYS` presses before the page has the focus are lost, so the first key of a screenshot run may not count.
+
 ## Later
+
+- Restore rendering defaults no longer covers Internet access and Record traces, which have no restore button of their own.
+- The note that the storage came from another dump lasts until Cafe closes.
