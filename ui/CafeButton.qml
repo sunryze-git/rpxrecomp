@@ -15,6 +15,8 @@ Button {
     property bool link: false
     // An Icon's name, before the text or alone.
     property string symbol
+    // The controller button that does the same, shown after the text while a controller is used.
+    property string padButton
     property int alignment: Text.AlignHCenter
 
     readonly property bool bare: text.length === 0
@@ -45,6 +47,7 @@ Button {
         id: content
         readonly property real gap: icon.visible && !control.bare ? 7 : 0
         implicitWidth: (icon.visible ? icon.width : 0) + gap + (control.bare ? 0 : label.implicitWidth)
+                       + (badge.visible ? badge.width + 7 : 0)
         implicitHeight: label.implicitHeight
         opacity: control.enabled ? 1 : 0.6
         Icon {
@@ -68,6 +71,24 @@ Button {
             font.weight: control.primary ? Font.DemiBold : Font.Medium
             horizontalAlignment: control.alignment
             elide: Text.ElideRight
+        }
+        Rectangle {
+            id: badge
+            visible: control.padButton.length > 0 && Preferences.controllerInput
+            x: label.x + label.width + 7
+            anchors.verticalCenter: parent.verticalCenter
+            width: 18
+            height: 18
+            radius: 9
+            color: "transparent"
+            border.color: Theme.controlEdge
+            ControlLabel {
+                anchors.centerIn: parent
+                text: control.padButton
+                color: control.tone
+                font.pixelSize: Theme.tSmall
+                font.weight: Font.DemiBold
+            }
         }
     }
     background: Rectangle {

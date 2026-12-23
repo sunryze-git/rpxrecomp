@@ -66,6 +66,7 @@ Rectangle {
             visible: bar.withSettings
             symbol: "settings"
             text: "Game settings"
+            padButton: "Y"
             quiet: true
             KeyNavigation.right: stopButton
             onClicked: bar.shell.openGame(bar.shell.runningId)

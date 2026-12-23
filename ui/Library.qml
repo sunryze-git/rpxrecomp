@@ -56,6 +56,9 @@ Item {
         revealCurrent()
     }
 
+    // Y on a controller. Down from most covers goes to other games, not to the button.
+    Keys.onMenuPressed: if (hasSettings) openGame(currentTitle.titleId)
+
     Component.onCompleted: {
         select(initialId)
         selectionReady = true
@@ -557,6 +560,7 @@ Item {
                 id: settingsButton
                 symbol: "settings"
                 text: "Game settings"
+                padButton: "Y"
                 quiet: true
                 enabled: page.hasSettings
                 KeyNavigation.right: cancelButton.visible ? cancelButton : playButton

@@ -510,6 +510,7 @@ focus like a keyboard key:
 | D-pad, left stick | Arrow keys (repeat while held) |
 | A | Return |
 | B | Back |
+| Y | Menu (the selected title's settings in the Library) |
 | L / R | Page Up / Page Down (previous and next tab) |
 | Guide, or both stick clicks where the platform reserves Guide | Escape: opens and closes the menu over a running title |
 

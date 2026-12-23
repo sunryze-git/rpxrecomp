@@ -222,7 +222,7 @@ struct MenuKey {
 };
 inline constexpr int kKeyEscape = 0x01000000, kKeyReturn = 0x01000004, kKeyLeft = 0x01000012, kKeyUp = 0x01000013,
                      kKeyRight = 0x01000014, kKeyDown = 0x01000015, kKeyPageUp = 0x01000016,
-                     kKeyPageDown = 0x01000017, kKeyBack = 0x01000061;
+                     kKeyPageDown = 0x01000017, kKeyMenu = 0x01000055, kKeyBack = 0x01000061;
 
 // Turns the controller's state into what the target gets. While the menu is up its keys come from
 // the D-pad, the left stick and the buttons and the guest sees nothing; a button held when the
@@ -237,14 +237,14 @@ class Router {
         uint64_t next_repeat = 0;
     };
     static constexpr uint64_t kRepeatDelay = 400, kRepeatInterval = 100;
-    std::array<Key, 9> keys{{{kKeyUp, true}, {kKeyDown, true}, {kKeyLeft, true}, {kKeyRight, true},
+    std::array<Key, 10> keys{{{kKeyUp, true}, {kKeyDown, true}, {kKeyLeft, true}, {kKeyRight, true},
                               {kKeyPageUp, true}, {kKeyPageDown, true}, {kKeyReturn, false}, {kKeyBack, false},
-                              {kKeyEscape, false}}};
+                              {kKeyEscape, false}, {kKeyMenu, false}}};
     Target target = Target::None;
     uint32_t suppressed = 0;
     bool stick_suppressed = false;
 
-    std::array<bool, 9> wanted(const PadState &state) const {
+    std::array<bool, 10> wanted(const PadState &state) const {
         auto direction = [&](size_t index, uint32_t button, float axis) {
             const bool was = keys[index].down;
             return (state.buttons & button) || (was ? axis >= kStickRelease : axis >= kStickPress);
@@ -252,7 +252,7 @@ class Router {
         return {direction(0, kUp, state.left_y), direction(1, kDown, -state.left_y),
                 direction(2, kLeft, -state.left_x), direction(3, kRight, state.left_x),
                 bool(state.buttons & kL), bool(state.buttons & kR), bool(state.buttons & kA),
-                bool(state.buttons & kB), state.guide};
+                bool(state.buttons & kB), state.guide, bool(state.buttons & kY)};
     }
 
 public:

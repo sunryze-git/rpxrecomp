@@ -487,6 +487,18 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < folders.size(); ++i) many.push_back({0x0005000010000010 + i, folders[i].constData(), ""});
     TitleLibrary::setTitles(many.data(), uint32_t(many.size()));
     open(0);
+    // Y on a controller opens the settings of any selected game, and says so.
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
+    scrollerOf(window.contentItem())->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Right, true);
+    const QVariant next = shell->property("selectedId");
+    CHECK(next != kFirst && with("text", "Y"));
+    press(Qt::Key_Menu, true);
+    CHECK(shell->property("page") == 1 && shell->property("selectedId") == next);
+    press(Qt::Key_Back, true);
+    CHECK(shell->property("page") == 0 && shell->property("selectedId") == next && focused() == "Game settings");
+    press(Qt::Key_Up);
+    CHECK(!with("text", "Y"));
     const auto search = [&](const char *text) {
         click(with("symbol", "search"));
         type(text);

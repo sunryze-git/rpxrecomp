@@ -201,9 +201,10 @@ void test_menu() {
     CHECK(has(step(router, state, Target::Menu, 1020), kKeyRight, false));
     state.left_x = 0;
 
-    // A activates and does not repeat, B goes back, L and R change tabs.
-    state.buttons = kA | kB | kL | kR;
+    // A activates and does not repeat, B goes back, Y is the Menu key, L and R change tabs.
+    state.buttons = kA | kB | kY | kL | kR;
     keys = step(router, state, Target::Menu, 2000);
+    CHECK(has(keys, kKeyMenu, true));
     CHECK(has(keys, kKeyReturn, true) && has(keys, kKeyBack, true) && has(keys, kKeyPageUp, true) && has(keys, kKeyPageDown, true));
     keys = step(router, state, Target::Menu, 3000);
     CHECK(!has(keys, kKeyReturn, true, true) && !has(keys, kKeyBack, true, true));
