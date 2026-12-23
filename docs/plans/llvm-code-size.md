@@ -1,0 +1,39 @@
+# Smaller LLVM code
+
+## Goal
+
+Make the LLVM backend's output about 10% smaller by giving LLVM facts the generator knows and by
+shrinking the calls on paths that rarely run. No change in behavior, and no speedup expected.
+
+## Done criteria
+
+1. Every commit passes `make -C tests check-ppc-diff-llvm`.
+2. The edge test covers cold stores of 8, 16, 32 and 64 bits on ordinary memory, each core's page and the
+   gather pipe, and fails when the remap, the overflow fact or a helper's address kind is wrong.
+3. The Wii U Menu's `.text` is at least 8% smaller than with `main`'s generator.
+4. The Menu, Splatoon and Mario Kart 8 reach their menu or title screen with bundles from this branch.
+5. `make test-core` and `make test` pass.
+6. **Manual (user):** play a title for a while with a rebuilt bundle.
+
+## Chunks
+
+- [x] Edge tests for cold stores and compare flags
+- [x] A cold store helper per width
+- [x] The core page remap as one add
+- [x] Ranges for the condition, overflow and carry bytes
+- [ ] Whole titles, full checks and review
+
+## Progress
+
+- Every writer of the condition, overflow and carry bytes was read: the generated C and LLVM code, `ppc.h`
+  and the context restore in `contexts.cpp` all keep them in range.
+
+## Friction
+
+- `cargo fmt` rewrites files this change does not touch, because the repository does not follow `rustfmt`.
+
+## Later
+
+- Keep a precomputed remap value in the context in place of the core number. Another 4% of `.text`, but it
+  changes the bundle ABI, so it belongs with the next change that does.
+- Stop storing registers nobody reads after a call or return, about 3%. Needs a check of the whole program.
