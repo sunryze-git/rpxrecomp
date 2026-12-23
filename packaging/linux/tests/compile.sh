@@ -6,7 +6,7 @@ out="$XDG_CACHE_HOME/rpxrecomp/recomp"
 [[ ${CAFE_PACKAGE_ROOT-} == "$root" && ${CAFE_BUILD_ROOT-} == "$out" &&
    ${RECOMP_ROOT-} == "$out/root" && ${RECOMP_IOSU-} == "$out/iosu" &&
    ${RECOMP_BUNDLES-} == "$out/bundles" ]] || fail "incorrect AppRun package or build paths"
-for tool in cc c++ make bash python3; do
+for tool in cc c++ clang make bash python3; do
     path=$(command -v "$tool") || fail "missing packaged $tool"
     [[ $path == "$root/toolchain/bin/$tool" ]] || fail "$tool resolved outside toolchain: $path"
     "$tool" --version >/dev/null

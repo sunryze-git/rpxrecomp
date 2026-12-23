@@ -4,7 +4,7 @@ set -euo pipefail
 toolchain=$1
 export PATH=$toolchain/bin HOME=/work RPX_SKIP_HOST=1 JOBS=2 LC_ALL=C
 # What a developer's session may have.
-export CPATH=/nonexistent LIBRARY_PATH=/nonexistent GCC_EXEC_PREFIX=/nonexistent/ PYTHONHOME=/nonexistent PYTHONPATH=/nonexistent
+export CPATH=/nonexistent LIBRARY_PATH=/nonexistent GCC_EXEC_PREFIX=/nonexistent/ PYTHONHOME=/nonexistent PYTHONPATH=/nonexistent CCC_OVERRIDE_OPTIONS='+--nonexistent'
 cd /work
 
 for tool in $(</cafe/tests/tools.txt); do
@@ -23,6 +23,9 @@ before=$(stat -c %y "my program/app.so")
 rpxrecomp /cafe/tests/program.rpx -o "/work/my program" --runtime /cafe/runtime --keep-build
 [[ $(stat -c %y "my program/app.so") == "$before" ]] || { echo "an unchanged program was linked again"; exit 1; }
 grep -q text_bytes "my program/app.so.build.json"
+# Clang compiled the program's LLVM IR.
+grep -q '"llvm_compiler": "clang version' "my program/app.so.build.json"
+compgen -G "my program/*.ll" >/dev/null
 
 cc -w -std=gnu2x -I/cafe/runtime -DPPC_MEM_BASE=0x100000000ull -rdynamic -o run /cafe/tests/run.c -ldl -lm
 ./run "my program/app.so" "my iosu/iosu.so"

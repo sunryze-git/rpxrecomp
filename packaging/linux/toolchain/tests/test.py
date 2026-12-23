@@ -18,7 +18,7 @@ GLIBC = (2, 28)
 GLIBC_LIBRARIES = ("libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libutil.so.1")
 LOADER = "ld-linux-x86-64.so.2"
 # What scripts/setup.sh, the generated Makefiles and runtime/*.mk run.
-TOOLS = """awk bash basename c++ cat cc chmod cp cut dirname du env find grep head make mkdir mktemp mv nproc od printf python3 readlink realpath
+TOOLS = """awk bash basename c++ cat cc chmod clang cp cut dirname du env find grep head make mkdir mktemp mv nproc od printf python3 readlink realpath
 rm sed sha256sum size sort stat tail test touch tr uname wc xargs"""
 
 

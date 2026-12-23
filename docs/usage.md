@@ -577,7 +577,7 @@ rpxrecomp set.rpx erreula.rpl -o out
 | `--no-build` | Generate the sources and stop before `make`. Needs `-o` |
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |
-| `--backend c\|llvm` | `llvm` compiles most functions from LLVM IR with Clang and the rest from C. It is the default on x86-64 Linux, the only platform it builds for. `c` writes only C, and is the default elsewhere and in the AppImage, which has no Clang. Windows and profile-guided builds need `c` |
+| `--backend c\|llvm` | `llvm` compiles most functions from LLVM IR with Clang and the rest from C. It is the default on x86-64 Linux, the only platform it builds for. `c` writes only C, and is the default elsewhere. Windows and profile-guided builds need `c` |
 | `--gx2 real\|hle` | `real` runs GX2 and TCL's AddrLib as recompiled PowerPC and sends the hardware's command packets to the host. It is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. `hle` uses the HLE GX2 layer. See [Graphics](graphics.md) |
 | `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |

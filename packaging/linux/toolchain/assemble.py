@@ -31,6 +31,8 @@ FILES = {
     ],
     "libgcc-devel_linux-64": [f"lib/gcc/{TARGET}/{GCC}/{name}" for name in ("crt*.o", "libgcc.a", "libgcc_eh.a", "include*")],
     "libgcc": ["lib/libgcc_s.so*"],
+    # It compiles LLVM IR alone, which takes no headers and no other program.
+    "clang-23": ["bin/clang-23"],
     "binutils_impl_linux-64": [f"bin/{TARGET}-as", f"bin/{TARGET}-size", f"{TARGET}/bin/as"],
     "ld_impl_linux-64": [f"bin/{TARGET}-ld", f"{TARGET}/bin/ld"],
     "sysroot_linux-64": [f"{TARGET}/sysroot/{name}" for name in ("lib", "lib64*", "usr/lib", "usr/include/*", "usr/lib64/*.o", "usr/lib64/*.so*", "usr/lib64/*_nonshared.a")]

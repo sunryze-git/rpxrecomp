@@ -241,7 +241,7 @@ check() {
         [[ -f $root/$path ]] || die "$path is missing"
     done
     if ((TOOLCHAIN)); then
-        for tool in cc c++ make python3 bash; do
+        for tool in cc c++ clang make python3 bash; do
             [[ -x $root/toolchain/bin/$tool ]] || die "the toolchain has no $tool"
         done
     elif [[ -e $root/toolchain ]]; then

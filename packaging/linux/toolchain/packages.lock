@@ -21,5 +21,11 @@ b7ca24b2f34259a80805b1978d8dfb87f93545add231f9a6abbb6e3159c2c8df https://conda.a
 f36c336efc874f346a53a9011f67e997f9faac505562cc18c13b6d399cfe61c7 https://conda.anaconda.org/conda-forge/linux-64/gmp-6.3.0-hfd2156b_3.conda
 476704d22ff735761f426b342a746f006b227393e3540a384140282f8b7298a4 https://conda.anaconda.org/conda-forge/linux-64/python-3.13.18-hf47f18c_101_cp313.conda
 0b0ff174da9faea7d76cbb844cc6bc566a1bb2ab7a03d1d4d2959ea984d247c3 https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-hc0fcb76_4.conda
+61bb4056f71c17852fbc83ab0dfbe0e5456e29aa25bacd8bf8f89c17f67ad02f https://conda.anaconda.org/conda-forge/linux-64/clang-23-23.1.6-default_hfbdf21f_0.conda
+9b491598ac6e59afc0dabd8fb6f3d6f837a7b3b654e13d765778f60d189cc00e https://conda.anaconda.org/conda-forge/linux-64/libclang-cpp23.1-23.1.6-default_h0acdd01_0.conda
+a8b29a0c7f3f98b9cdc180a0bf1c183cb6c3579cdb72833cc89ca29914aeac24 https://conda.anaconda.org/conda-forge/linux-64/libllvm23-23.1.6-h474f4eb_0.conda
+e1f2d7ab4cbb175629a609b0386d20db4ef0b7da3dcf2775c130fd0a994ddb44 https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.2.0-h934c35e_10.conda
+0dbba1ec4b3fb306f20fd976dbefa2112ba5b36bbcebe720abecb03c1c9d1701 https://conda.anaconda.org/conda-forge/linux-64/libxml2-16-2.15.4-hbdfff7e_2.conda
+f943117edb9cd4d9c61cc972eee5a34291dc55ea7a6e9e38da104995841cbcb6 https://conda.anaconda.org/conda-forge/linux-64/libiconv-1.18-h0cb94f2_3.conda
 fcf78dd9656c10eb8cf9fbd5f59a0b6b01386205fe1934b3b287a0a1898145c0 https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.24.tar.bz2
 17503d2c395dfcf106b622dc142683c1199431d095367c6aacba6eec30340459 https://gcc.gnu.org/pub/gcc/infrastructure/mpc-1.2.1.tar.gz
