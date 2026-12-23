@@ -59,8 +59,9 @@ Based on d94746b5. User approved packaging and parallel implementation.
 - Criterion 9: the files need glibc 2.39, not the builder's 2.41. Ubuntu 24.04 and Debian 13 root filesystems both passed the acceptance command, which opens the window on lavapipe under Xvfb and compiles synthetic programs. No game ran there and no real graphics driver was tried. The launcher's two messages were checked with a raised limit and a helper that cannot start, not on NixOS or musl.
 - Criterion 10: the KDE and GTK portal dialogs opened in the home folder in a private KWin session, and a folder chosen in the KDE one was saved. Without a file chooser portal, Qt's own dialogs opened there instead, and opening a dump whose first folder is slccmpt01 was accepted. A test covers the same for games. No full KDE or GNOME login session was tried. Source builds keep the picker their Qt chooses.
 - Criterion 11: a changed version alone added about two seconds to an incremental build, for one small file and linking.
-- `make -j3 JOBS=3 test` passed at 665d3f7d in 272 seconds. Four checks were skipped, for a Wii U toolchain, D24 depth format, shader corpus and real UCDB files.
-- `make -j3 package` at 665d3f7d produced a 106023416 byte AppImage. SHA-256 is `1316f22b13cbcda74c42d274dc9a3b42cca02ca48b99ca586e55015cbb85d31b`. It passed the acceptance command on both root filesystems.
+- An independent review of these fixes found no blocker and two small problems, both fixed: a tag with quotes broke the version line, and a folder inside a game without an app.xml was not recognized.
+- `make -j3 JOBS=3 test` passed on the final code in 191 seconds. Four checks were skipped, for a Wii U toolchain, D24 depth format, shader corpus and real UCDB files.
+- `make -j3 package` at b3fd0f97 produced a 106015224 byte AppImage. SHA-256 is `515e7e698f83881560e8f7664afcf96d9eadd1d1a4635f5a97e49be11741eeb9`. It passed the acceptance command on both root filesystems. An image of the same code before the two small fixes opened a real library on RADV and ran two games from it.
 
 ## Friction
 
