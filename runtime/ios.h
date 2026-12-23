@@ -164,6 +164,8 @@ void answer_open(const Request &request, int32_t fd);
 
 // Closes the calling process's handles as it ends, as the IOSU kernel does. Needs the runtime lock.
 void close_process();
+// Ends the volumes the exiting process mounted through /dev/fsa.
+void end_mounts();
 
 // The asynchronous forms return whether the request was accepted. The device's answer, at once or
 // when it answers a kept request, reaches callback(result, context) on a thread of its own.

@@ -359,8 +359,9 @@ int32_t get_attach(Client &client, uint32_t response) {
     return kOk;
 }
 
-// Mount(source, volume): a device's temporary mount, or a mount at a volume the NAND tree already
-// has. A mount anywhere else has no stand-in.
+// Mount(source, volume): a device's temporary mount, a mount at a volume the NAND tree already has, or
+// a directory at a volume of its own, as the electronic manual mounts a title's meta directory
+// (coreinit's FSBindMount).
 int32_t mount(Client &client, uint32_t request) {
     std::string source = guest_path(request + 4), volume = guest_path(request + 4 + kPathSize);
     const Device *device = find_device(source);
@@ -368,7 +369,8 @@ int32_t mount(Client &client, uint32_t request) {
         g_device_mounts[volume] = device;
         return kOk;
     }
-    if (resolve(client, volume, NandIntent::Read).status == NandStatus::Ok) return kOk;
+    const NandView view{title_id(), client.cwd, current_process().iosu};
+    if (nand().bind_volume(view, volume, mounted_path(source)) == NandStatus::Ok) return kOk;
     log_line("fsa: mounting %s at %s is not implemented", source.c_str(), volume.c_str());
     return kNotFound;
 }
@@ -415,7 +417,10 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     case kMount: return mount(client, request);
     case kMountWithProcess: return mount_with_process(request);
     case kUnmountWithProcess: return unmount_with_process(request);
-    case kUnmount: g_device_mounts.erase(guest_path(request + 4)); return kOk;
+    case kUnmount:
+        g_device_mounts.erase(guest_path(request + 4));
+        nand().unbind_volume(title_id(), guest_path(request + 4));
+        return kOk;
     case kGetAttach: return get_attach(client, response);
     case kChangeDir: return change_dir(client, request);
     case kGetCwd: return get_cwd(client, response);
@@ -520,3 +525,5 @@ const ios::Registration g_fsa("/dev/fsa", std::make_unique<Fsa>());
 const ios::Registration g_ramdisk("/dev/ramdisk_svc", std::make_unique<RamdiskService>());
 
 } // namespace
+
+void ios::end_mounts() { nand().unbind_volumes(title_id()); }

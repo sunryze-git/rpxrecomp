@@ -321,6 +321,45 @@ static void test_add_on_mount(const fs::path &base) {
     CHECK(read(*nand, game, "/vol/aoc0005000c10145000/0010/pack.bin").status == NandStatus::NotFound);
 }
 
+static void test_bound_volume(const fs::path &base) {
+    fs::path root = make_tree(base / "bound");
+    touch(root / "mlc/usr/title/00050000/10145000/meta/Manual.bfma", "manual");
+    const std::string meta = "/vol/storage_mlc01/usr/title/00050000/10145000/meta";
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand);
+    const NandView viewer{0x000500301001710Aull}, other{0x0005000010145000ull};
+    CHECK(read(*nand, viewer, "/vol/meta_priv/Manual.bfma").status == NandStatus::NotFound);
+
+    // The title that mounts it sees the directory, which stays read-only.
+    CHECK(nand->bind_volume(viewer, "/vol/meta_priv", meta) == NandStatus::Ok);
+    const std::string host = (root / "mlc/usr/title/00050000/10145000/meta/Manual.bfma").string();
+    CHECK(read(*nand, viewer, "/vol/META_priv/manual.bfma").host == host);
+    CHECK(nand->resolve(viewer, "/vol/meta_priv/Manual.bfma", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(read(*nand, other, "/vol/meta_priv/Manual.bfma").status == NandStatus::NotFound);
+
+    // A source that is missing or a file mounts nothing, and leaves no earlier mount.
+    CHECK(nand->bind_volume(viewer, "/vol/meta_priv", meta + "/none") == NandStatus::NotFound);
+    CHECK(read(*nand, viewer, "/vol/meta_priv/Manual.bfma").status == NandStatus::NotFound);
+    CHECK(nand->bind_volume(viewer, "/vol/meta_priv", meta + "/Manual.bfma") == NandStatus::NotFound);
+    CHECK(nand->bind_volume(viewer, "/vol/meta_priv", "/dev/slc01") == NandStatus::NotFound);
+
+    // A volume of the tree keeps its place.
+    CHECK(nand->bind_volume(other, "/vol/content", meta) == NandStatus::Ok);
+    CHECK(read(*nand, other, "/vol/content/data.bin").host == (root / "mlc/usr/title/00050000/10145000/content/Data.bin").string());
+
+    CHECK(nand->bind_volume(viewer, "/vol/meta_priv", meta) == NandStatus::Ok);
+    nand->unbind_volume(viewer.title_id, "/vol/meta_priv");
+    CHECK(read(*nand, viewer, "/vol/meta_priv/Manual.bfma").status == NandStatus::NotFound);
+
+    // A title that exits loses its mounts, and the others keep theirs.
+    CHECK(nand->bind_volume(viewer, "/vol/meta_priv", meta) == NandStatus::Ok);
+    CHECK(nand->bind_volume(other, "/vol/meta_priv", meta) == NandStatus::Ok);
+    nand->unbind_volumes(viewer.title_id);
+    CHECK(read(*nand, viewer, "/vol/meta_priv/Manual.bfma").status == NandStatus::NotFound);
+    CHECK(read(*nand, other, "/vol/meta_priv/Manual.bfma").host == host);
+}
+
 static void test_device_id(const fs::path &base) {
     fs::path root = make_tree(base / "tickets");
     std::string error;
@@ -662,6 +701,7 @@ int main() {
     test_update_content(base);
     test_content_overlays(base);
     test_add_on_mount(base);
+    test_bound_volume(base);
     test_mounts(base);
     test_dot_dot(base);
     test_read_only(base);

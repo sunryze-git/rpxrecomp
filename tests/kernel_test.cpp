@@ -165,6 +165,8 @@ void audio_close_stream() {
     if (!current_process().exiting) throw std::runtime_error("closed a running title's stream");
 }
 void ios::close_process() {}
+std::vector<Process *> g_ended_mounts;
+void ios::end_mounts() { g_ended_mounts.push_back(tls_process); }
 int32_t iosu::launch_title(uint32_t, uint64_t, TitleMemory &area) {
     area = g_prepared_memory;
     return 0;
@@ -498,12 +500,14 @@ void apart(void (*test)()) {
 }
 
 void exit_title(Process &process) {
+    g_ended_mounts.clear();
     sched_enter();
     {
         ProcessScope scope(&process);
         CHECK(kernel::exit_process());
     }
     sched_leave();
+    CHECK(g_ended_mounts == std::vector<Process *>{&process});
 }
 
 // The Menu starts a game that has no program.

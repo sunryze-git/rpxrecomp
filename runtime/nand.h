@@ -69,6 +69,12 @@ public:
     // Records or clears an add-on content mount (/vol/aoc<title ID>) created by MCP.
     void set_add_on_mount(const std::string &volume, const std::string &source);
     void unmount_add_on(const std::string &volume);
+    // Mounts a directory at a volume the tree does not have, /vol/<name>, for the view's title. A volume
+    // it has is Ok as it is.
+    NandStatus bind_volume(const NandView &view, const std::string &volume, const std::string &source);
+    void unbind_volume(uint64_t title_id, const std::string &volume);
+    // Ends the mounts that an exiting title leaves behind.
+    void unbind_volumes(uint64_t title_id);
     void set_content_overlays(uint64_t title_id, std::vector<std::string> dirs);
     void clear_content_overlays(uint64_t title_id);
     // Links an entry in an add-on's ephemeral link directory to its matching content entry.
@@ -103,6 +109,7 @@ private:
     std::string content_directory(uint64_t title_id) const;
     // The content of the add-on title that a mount named aoc<title ID> stands for.
     std::string add_on_directory(std::string_view mount) const;
+    std::string bound_directory(uint64_t title_id, std::string_view mount) const;
     // The content of the game's installed update, which replaces the same files of the game's.
     std::string update_content_directory(uint64_t title_id) const;
     // A directory listing the entries of both directories, the second's winning, made of links.
@@ -126,6 +133,8 @@ private:
     mutable std::unordered_map<uint64_t, std::string> update_directories_;
     mutable std::unordered_map<uint64_t, std::vector<std::string>> content_overlays_;
     mutable std::unordered_map<std::string, std::string> add_on_mounts_;
+    // Lower case volume name to host directory, by title.
+    std::unordered_map<uint64_t, std::unordered_map<std::string, std::string>> bound_volumes_;
     std::mutex merge_lock_;
     std::unordered_map<std::string, std::string> merged_;
     std::mutex save_lock_;

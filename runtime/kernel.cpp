@@ -1061,6 +1061,7 @@ bool exit_process() {
     }
     audio_close_stream();
     ios::close_process();
+    ios::end_mounts();
     iosu::close_title(p.upid);
     bool owned = g_state.foreground == &p;
     if (owned) take_copy_data(p);

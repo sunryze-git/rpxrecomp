@@ -351,6 +351,40 @@ void Nand::unmount_add_on(const std::string &volume) {
     add_on_mounts_[std::move(key)].clear();
 }
 
+NandStatus Nand::bind_volume(const NandView &view, const std::string &volume, const std::string &source) {
+    unbind_volume(view.title_id, volume);
+    if (NandPath own = resolve(view, volume, NandIntent::Read); own.status != NandStatus::NotFound) return own.status;
+    std::vector<std::string> parts;
+    if (root_.empty() || !split_path(volume, parts) || parts.size() != 2 || !same_name(parts[0], "vol") || same_name(parts[1], "save"))
+        return NandStatus::NotFound;
+    NandPath target = resolve(view, source, NandIntent::Read);
+    if (target.status != NandStatus::Ok) return target.status;
+    if (!is_directory(target.host)) return NandStatus::NotFound;
+    std::lock_guard lock(content_lock_);
+    bound_volumes_[view.title_id][lower(parts[1])] = std::move(target.host);
+    return NandStatus::Ok;
+}
+
+void Nand::unbind_volume(uint64_t title_id, const std::string &volume) {
+    std::vector<std::string> parts;
+    if (!split_path(volume, parts) || parts.size() != 2 || !same_name(parts[0], "vol")) return;
+    std::lock_guard lock(content_lock_);
+    if (auto found = bound_volumes_.find(title_id); found != bound_volumes_.end()) found->second.erase(lower(parts[1]));
+}
+
+void Nand::unbind_volumes(uint64_t title_id) {
+    std::lock_guard lock(content_lock_);
+    bound_volumes_.erase(title_id);
+}
+
+std::string Nand::bound_directory(uint64_t title_id, std::string_view mount) const {
+    std::lock_guard lock(content_lock_);
+    const auto title = bound_volumes_.find(title_id);
+    if (title == bound_volumes_.end()) return {};
+    const auto found = title->second.find(lower(mount));
+    return found == title->second.end() ? std::string() : found->second;
+}
+
 void Nand::set_content_overlays(uint64_t title_id, std::vector<std::string> dirs) {
     std::lock_guard lock(content_lock_);
     content_overlays_[title_id] = std::move(dirs);
@@ -491,6 +525,8 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
         host = root_ + "/mlc";
     } else if (same_name(mount, "storage_slc01")) {
         host = root_ + "/slc";
+    } else if (std::string bound = bound_directory(view.title_id, mount); !bound.empty()) {
+        host = std::move(bound);
     } else if (view.iosu) {
         host = system_directory(parts.data(), parts.count, first);
     }
