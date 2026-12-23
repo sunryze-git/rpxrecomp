@@ -764,8 +764,11 @@ void system_thread_sleep_host(PPCContext *c, std::chrono::nanoseconds duration) 
     if (!kernel::runs_coreinit() || guest_clock::enabled()) return system_thread_sleep(c, duration);
     if (duration.count() <= 0) return;
     static int host_sleep_key;
+    const uint64_t until = guest_clock::host_ticks() + (uint64_t)duration.count() * kTicksPerSecond / 1000000000u;
     sched_enter();
-    kernel::wait_event(c, &host_sleep_key, (uint64_t)duration.count() * kTicksPerSecond / 1000000000u);
+    // The first wait on a core only prepares its event.
+    for (uint64_t now; !current_process().exiting && (now = guest_clock::host_ticks()) < until;)
+        kernel::wait_event(c, &host_sleep_key, until - now);
     sched_leave();
 }
 
