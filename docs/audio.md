@@ -16,15 +16,18 @@ For a 32 kHz mix, the host upsamples each channel to 144 samples before playback
 
 ## Inside a frame
 
-1. `mix_voices` decodes, resamples and filters each active sound, or *voice*. It sends
+1. The program's app-frame callbacks run. The mix of the same frame uses what they start, change
+   or remove, including a final-mix callback. A program that renders sound in software when a
+   callback wakes it has until the next frame to finish.
+2. `mix_voices` decodes, resamples and filters each active sound, or *voice*. It sends
    the voice to the TV and GamePad according to its mix settings. Each device has a
    main bus for the device mix and auxiliary buses for effects.
-2. `run_effects` calls functions the title registered to process the auxiliary buses
+3. `run_effects` calls functions the title registered to process the auxiliary buses
    and adjust the final mix for each device. For a 32 kHz mix, the device's upsample setting
    determines whether the final-mix callback sees 96 or 144 samples per channel.
-3. `publish_dma` makes the two device mixes available separately. The program's frame
-   callbacks run next.
-4. `fold_down` combines the foreground output into signed 16-bit stereo.
+4. `publish_dma` makes the two device mixes available separately. If the frame has taken 3 ms
+   or more by now, the exceed callback runs.
+5. `fold_down` combines the foreground output into signed 16-bit stereo.
    The mixer applies master volume and queues the samples with `SDL_PutAudioStreamData`.
    A background process queues silence instead.
 

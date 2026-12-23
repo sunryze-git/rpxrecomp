@@ -52,5 +52,5 @@
   <text x="620" y="131" class="note" style="fill: #c9d1d9">32 kHz · 96 samples</text>
   <text x="620" y="154" class="note" style="fill: #c9d1d9">48 kHz · 144 samples</text>
   <text x="28" y="352" class="label">BEFORE FOLD-DOWN</text>
-  <text x="28" y="378" class="note" style="fill: #c9d1d9">Publish DMA, run frame callbacks</text>
+  <text x="28" y="378" class="note" style="fill: #c9d1d9">Publish DMA</text>
 </svg>

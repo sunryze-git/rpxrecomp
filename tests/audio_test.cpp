@@ -2,11 +2,22 @@
 #include "runtime.h"
 #include "kernel.h"
 #include <cassert>
+#include <chrono>
+#include <ctime>
 #include <functional>
+
+// The audio thread's clock, which only the callbacks and the wait between frames move.
+int64_t g_now = 0;
+int test_clock(clockid_t, timespec *now) {
+    *now = {g_now / 1000000000, g_now % 1000000000};
+    return 0;
+}
+#define clock_gettime test_clock
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 inline kernel::HostDriverRegistration::HostDriverRegistration(const HostDriver &) {}
 #include "../runtime/audio.cpp"
+#undef clock_gettime
 
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
@@ -42,6 +53,17 @@ void sched_leave() {}
 bool guest_is_paused() { return false; }
 uint64_t guest_pause_generation() { return 0; }
 void guest_on_pause(void (*)(bool), bool) {}
+void interrupts_block() {}
+void interrupts_unblock() {}
+
+// The audio thread's callbacks, and what runs while it waits for the next frame.
+std::function<void(PPCContext *, uint32_t)> g_frame_hook;
+std::function<void()> g_idle_hook;
+struct StopAudioThread {};
+void system_thread_sleep_host(PPCContext *, std::chrono::nanoseconds duration) {
+    g_idle_hook();
+    g_now += duration.count();
+}
 uint32_t hle_address(const char *name) {
     return strcmp(name, "OSDisableInterrupts") == 0 ? kDisableInterrupts : kRestoreInterrupts;
 }
@@ -66,6 +88,10 @@ uint32_t drop_call(PPCContext *c, uint32_t address, uint32_t voice_addr, uint32_
 
 uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t pointers, uint32_t context,
                     uint32_t info, uint32_t) {
+    if (g_frame_hook) {
+        g_frame_hook(c, address);
+        return 0;
+    }
     if (address == 0x1200) {
         assert(ld16(pointers + 4) == 6 && ld16(pointers + 6) == 96);
         st32(ld32(ld32(pointers)), 300);
@@ -459,6 +485,133 @@ void test_device_output() {
     assert(ld16(13000) == 2000 && ld32(100) == 2 && ld32(116) == kDmaBytes);
 }
 
+constexpr uint32_t kAppCallback = 0x2100, kAuxCallback = 0x2200, kFinalMix = 0x2300, kPostMix = 0x2400, kExceed = 0x2500;
+
+// Runs `frames` frames of the audio thread. The callbacks go to `hook`, and `idle` runs after each frame.
+void run_frames(int frames, std::function<void(PPCContext *, uint32_t)> hook, std::function<void()> idle = [] {}) {
+    g_now = 0;
+    g_frame_hook = std::move(hook);
+    g_idle_hook = [&, idle] {
+        idle();
+        if (--frames == 0) throw StopAudioThread{};
+    };
+    PPCContext c{};
+    try {
+        audio_thread(&c);
+    } catch (StopAudioThread) {
+    }
+    g_frame_hook = nullptr;
+}
+
+void test_frame_order() {
+    std::vector<uint8_t> memory(32768);
+    Process process;
+    process.mem = memory.data();
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    ax.initialized = ax.started = true;
+    ax.callback_data = 16;
+    ax.post_pointers = 128;
+    ax.silent_channels = 8192;
+    for (int d = 0; d < kDevices; ++d) {
+        ax.dma[d] = 11000 + d * kDmaBytes;
+        ax.bus_pointers[d] = 32 + 32 * d;
+        for (int ch = 0; ch < kChannels[d]; ++ch) ax.bus_samples[d][ch] = 256 + (d * 6 + ch) * 576;
+    }
+    constexpr uint32_t kData = 20000, kSourceSamples = 2000;
+    for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, 1000);
+    Voice &voice = ax.voices[0];
+    voice.addr = 15000;
+    voice.acquired = true;
+    voice.data = kData;
+    voice.end_offset = kSourceSamples - 1;
+    voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
+    const uint32_t sample = ax.bus_samples[kTv][0] + 4 * 100, dma = ax.dma[kTv] + 4 * 100;
+    ax.frame_callbacks.push_back(kAppCallback);
+    call(impl_AXRegisterAuxCallback, {kTv, 0, 0, kAuxCallback, 0});
+    call(impl_AXRegisterDeviceFinalMixCallback, {kTv, kFinalMix});
+    call(impl_AXRegisterPostFinalMixCallback, {kPostMix});
+    call(impl_AXRegisterExceedCallback, {kExceed});
+
+    // The app callbacks come before the final mix, as on the console. The app callback sees the output of
+    // the frame before it, and the final mix hears a voice that the app callback of its own frame started,
+    // changed or stopped.
+    std::vector<uint32_t> calls;
+    int frame = 0;
+    run_frames(4, [&](PPCContext *, uint32_t address) {
+        calls.push_back(address);
+        if (address == kAppCallback) {
+            const int previous[] = {0, 1000, 500, 0};
+            assert(int16_t(ld16(dma)) == previous[frame]);
+            if (frame == 0) call(impl_AXSetVoiceState, {voice.addr, 1});
+            if (frame == 1) voice.volume.value = 0.5f;
+            if (frame == 2) call(impl_AXSetVoiceState, {voice.addr, 0});
+            frame++;
+        }
+        if (address == kFinalMix) {
+            const int heard[] = {1000, 500, 0, 0};
+            assert(int32_t(ld32(sample)) == heard[frame - 1]);
+        }
+    });
+    const std::vector<uint32_t> order = {kAppCallback, kAuxCallback, kFinalMix, kPostMix};
+    assert(calls.size() == 4 * order.size());
+    for (size_t n = 0; n < calls.size(); n++) assert(calls[n] == order[n % order.size()]);
+
+    // The exceed callback counts the time of the whole frame, wherever it is spent.
+    for (uint32_t slow : {kAppCallback, kFinalMix}) {
+        int64_t cost = 2999999;
+        calls.clear();
+        auto spend = [&](PPCContext *, uint32_t address) {
+            calls.push_back(address);
+            if (address == slow) g_now += cost;
+        };
+        run_frames(1, spend);
+        assert(calls == order);
+        cost++;
+        calls.clear();
+        // This frame is late, so the next one follows without a wait.
+        run_frames(1, [&](PPCContext *c, uint32_t address) {
+            spend(c, address);
+            if (address == kExceed) cost = 0;
+        });
+        assert(calls.size() == 2 * order.size() + 1 && calls[order.size()] == kExceed);
+    }
+
+    // The app callback wakes a producer that renders one buffer while the audio thread waits. Each final
+    // mix after the first gets a new buffer.
+    int requested = 0, ready = 0, taken = 0, underruns = 0;
+    run_frames(
+        50,
+        [&](PPCContext *, uint32_t address) {
+            if (address == kAppCallback) requested++;
+            if (address != kFinalMix) return;
+            if (ready == taken) {
+                underruns++;
+            } else {
+                taken++;
+            }
+            st32(sample, taken);
+        },
+        [&] {
+            assert(int16_t(ld16(dma)) == taken);
+            while (ready < requested) ready++;
+        });
+    assert(underruns == 1 && taken == 49);
+
+    // A final mix callback that an app callback removes does not run again.
+    frame = 0;
+    int mixed = 0;
+    run_frames(5, [&](PPCContext *, uint32_t address) {
+        if (address == kAppCallback && ++frame == 3) call(impl_AXRegisterDeviceFinalMixCallback, {kTv, 0});
+        if (address == kFinalMix) {
+            mixed++;
+            assert(frame < 3);
+        }
+    });
+    assert(frame == 5 && mixed == 2);
+}
+
 void test_decode() {
     constexpr uint32_t hdr = 128, data = 256, out = 320;
     st32(hdr, 2);
@@ -602,6 +755,7 @@ int main() {
     ppc_mem = memory;
     test_decode();
     test_device_output();
+    test_frame_order();
     memset(memory, 0, sizeof memory);
     ppc_mem = memory;
     test_48k_renderer(memory);

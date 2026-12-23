@@ -1,11 +1,10 @@
 // snd_core (AX): voices are decoded, resampled, filtered and mixed here, and played through SDL.
 //
-// Every 3 ms audio frame: each running voice produces a frame at the renderer's rate, 96 samples at
-// 32 kHz or 144 at 48 kHz, that is added to the main and auxiliary buses of the TV and the GamePad,
-// and the program's auxiliary (effect) callbacks process those buses. The 32 kHz renderer's main
-// buses are then upsampled to the 48 kHz output rate, as the console does, for the final-mix
-// callbacks, the two devices are folded down to one stereo stream, and the program's frame
-// callbacks run.
+// Every 3 ms audio frame: the program's frame callbacks run, then each running voice produces a frame
+// at the renderer's rate, 96 samples at 32 kHz or 144 at 48 kHz, that is added to the main and
+// auxiliary buses of the TV and the GamePad, and the program's auxiliary (effect) callbacks process
+// those buses. The 32 kHz renderer's main buses are then upsampled to the 48 kHz output rate, as the
+// console does, for the final-mix callbacks, and the two devices are folded down to one stereo stream.
 #include "kernel.h"
 #include "runtime.h"
 #include <SDL3/SDL.h>
@@ -691,10 +690,11 @@ int queue_reserve_ms(int period_ms) {
     return std::max(reserve.floor, reserve.margin + period_ms);
 }
 
-// Produces one frame every 3 ms, as the console does. The frame callbacks run after the frame is
-// mixed: programs that render in software use the time until the next frame to prepare it for
-// their final-mix callback. As in snd_core, whose AX thread is created at 0x02008EE0 with priority
-// 14 on the core that called AXInit, the callbacks never run alongside that core's threads, which
+// Produces one frame every 3 ms, as the console does. As in snd_core, the frame callbacks (0x02005BA4)
+// run before the final-mix callbacks (0x02007DBC): Pikmin 3 removes its final-mix callback in one, after
+// it cleared the pointer that callback reads. A program that renders in software when a frame callback
+// wakes it has until the next frame to do so. The AX thread, which snd_core creates at 0x02008EE0 with
+// priority 14 on the core that called AXInit, never runs callbacks alongside that core's threads, which
 // edit what they read. On the recompiled coreinit this thread is such a coreinit thread.
 void audio_thread(PPCContext *c) {
     Ax &ax = *g_ax;
@@ -741,20 +741,24 @@ void audio_thread(PPCContext *c) {
                     if (dirty_buses & (1u << (d * kBuses + b))) memset(buses[d][b], 0, sizeof(Bus));
             dirty_buses = 0;
         }
+        if (ax.callback_mask.load(std::memory_order_acquire) & kFrameCallbackBit) {
+            {
+                std::lock_guard lock(g_audio_lock);
+                callbacks.assign(ax.frame_callbacks.begin(), ax.frame_callbacks.end());
+                if (ax.frame_callback) callbacks.push_back(ax.frame_callback);
+            }
+            for (uint32_t callback : callbacks) guest_call(c, callback);
+        }
         mix_voices(ax, buses, frame_samples, &dirty_buses);
         bool measure_aux = report_aux && !ax.background;
         run_effects(ax, c, buses, output, measure_aux ? &aux_rms : nullptr, frame_samples, &dirty_buses);
         publish_dma(ax, output);
         if (ax.callback_mask.load(std::memory_order_acquire) & kFrameCallbackBit) {
-            callbacks.clear();
             uint32_t exceed;
             {
                 std::lock_guard lock(g_audio_lock);
                 exceed = ax.exceed;
-                callbacks.assign(ax.frame_callbacks.begin(), ax.frame_callbacks.end());
-                if (ax.frame_callback) callbacks.push_back(ax.frame_callback);
             }
-            for (uint32_t callback : callbacks) guest_call(c, callback);
             if (const uint64_t gen = guest_pause_generation(); gen != pause_gen) {
                 pause_gen = gen;
                 clock_gettime(CLOCK_MONOTONIC, &next);
