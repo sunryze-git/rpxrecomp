@@ -549,6 +549,21 @@ int main(int argc, char **argv) {
     importer.importTitle(scratch.path() + "/missing");
     waiting.exec();
     assert(!importer.succeeded() && message == "Could not add the title: no app.xml and no title ID in the path" && listed == 2);
+    logged.readAll();
+
+    // A folder picker returns one of the game's folders when the player opens the game itself.
+    for (const char *child : {"/code", "/content/", "/meta"}) {
+        QDir().mkpath(dump + child);
+        importer.importTitle(QUrl::fromLocalFile(dump + child).toString());
+        waiting.exec();
+        assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + dump + " " + nand + "\n"));
+    }
+    const QString unnamed = scratch.path() + "/0005000E/1234560A";
+    QDir().mkpath(unnamed + "/code");
+    importer.importTitle(unnamed + "/code");
+    waiting.exec();
+    assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + unnamed + " " + nand + "\n"));
+    listed = 2;
 
     // An update rebuilds the installed base game, including its code mods.
     assert(QDir().mkpath(nand + "/mods"));
@@ -903,6 +918,20 @@ int main(int argc, char **argv) {
     // Picking storage_mlc01 directly steps up to the parent dump root.
     setupStore.setDumpPath(QUrl::fromLocalFile(customDump + "/storage_mlc01").toString());
     assert(setupStore.dumpsPath() == customDump && setupStore.hasDump());
+    // So does any other folder in it, which a folder picker returns when the player opens the dump itself.
+    write(customDump + "/slccmpt01/title/x", "x");
+    for (const char *child : {"slccmpt01", "system"}) {
+        setupStore.setDumpPath({});
+        setupStore.setDumpPath(customDump + "/" + child);
+        assert(setupStore.dumpsPath() == customDump && setupStore.hasDump());
+    }
+    // A dump beside another one is used as it is, and only the dump's own folders step up.
+    write(customDump + "/older/storage_mlc01/sys/title/x", "x");
+    setupStore.setDumpPath(customDump + "/older");
+    assert(setupStore.dumpsPath() == customDump + "/older");
+    setupStore.setDumpPath(customDump + "/system/config");
+    assert(setupStore.dumpsPath() == customDump + "/system/config" && !setupStore.hasDump());
+    setupStore.setDumpPath(customDump);
     setupStore.setFirmwarePath(QUrl::fromLocalFile(customFw).toString());
     assert(setupStore.firmwarePath() == customFw && !setupStore.hasFirmware());
     // Files that are not the decrypted body are named.

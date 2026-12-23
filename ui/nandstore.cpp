@@ -562,9 +562,10 @@ void NandStore::setDumpPath(const QString &location) {
     QString chosen = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
     if (!chosen.isEmpty()) {
         chosen = QDir::cleanPath(chosen);
-        // If the user picked storage_mlc01 directly, step up to the dump root containing it.
-        if (QFileInfo(chosen).fileName() == "storage_mlc01" && QFileInfo(chosen + "/sys/title").isDir())
-            chosen = QFileInfo(chosen).absolutePath();
+        // Qt's own folder picker returns the first folder in the dump when the player opens the dump itself.
+        const QString parent = QFileInfo(chosen).absolutePath();
+        if (!QFileInfo(chosen + "/storage_mlc01").isDir() && QFileInfo(parent + "/storage_mlc01/sys/title").isDir())
+            chosen = parent;
     }
     QSettings saved("cafe", "cafe");
     if (chosen.isEmpty()) saved.remove("console/dumpPath");
@@ -989,7 +990,15 @@ void NandStore::buildGame(const QString &job, const QString &id, const QString &
 void NandStore::importTitle(const QString &location) {
     if (process || !importBlocked().isEmpty()) return;
     const QUrl url(location);
-    const QString source = url.isLocalFile() ? url.toLocalFile() : location;
+    QString source = QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : location);
+    // As in setDumpPath: one of the folders in the game stands for the game.
+    // A game without an app.xml has its title ID in its path instead.
+    const QFileInfo chosen(source);
+    const QString game = chosen.absolutePath();
+    static const QRegularExpression titleFolder("/[0-9a-f]{8}/[0-9a-f]{8}$", QRegularExpression::CaseInsensitiveOption);
+    if (QStringList{"code", "content", "meta"}.contains(chosen.fileName()) &&
+        (QFileInfo(game + "/code/app.xml").isFile() || titleFolder.match(game).hasMatch()))
+        source = game;
     forgetTarget();
     run("import", tool, {"nand", "install", source, root}, {}, "Could not add the title",
         [this] {
