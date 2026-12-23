@@ -14,8 +14,8 @@ Mario Kart 8 starts on the first launch, when no shader cache exists yet.
 
 ## Progress
 
-The cause is known and reproduced. No fix has landed: the approaches that work change how guest time
-runs for every title, so they need a decision (see Options).
+The cause is known and the fix is on this branch: option B plus the first gap of option C (see Fix).
+All 10 launches with empty caches passed. Nobody has listened to the sound yet.
 
 ### Cause
 
@@ -57,9 +57,53 @@ GPU (RADV) with the dummy audio driver. A pass is a run still alive at the 20 s 
 | Prototype B: freeze only the guest clock during a compile wait | 10 of 10 |
 | Prototype C: also watch pages from a target's first GPU write in the submission | 0 of 10, the crash moves to other data |
 
-Prototype B also ran Mario Kart 8 warm (2 of 2) and Splatoon cold and warm (1 of 1 each). Its clock stood
-still for 0.5 s in total in a cold Mario Kart 8 run (longest 58 ms) and for 2.1 s in a cold Splatoon run
-(longest 171 ms). Nobody listened to the sound or looked at the picture in these runs.
+The branch, on the same recipe with two launches at a time:
+
+| Title | Caches | Runs that passed |
+|---|---|---|
+| Mario Kart 8 | Empty | 10 of 10 |
+| Mario Kart 8 | Warm | 2 of 2 |
+| Splatoon | Empty, then warm | 1 of 1 each |
+
+Another cold Mario Kart 8 run took screenshots at frames 340 and 900. They show the title screen and
+the main menu, drawn correctly.
+
+### Fix
+
+- Guest time stands still while the command processor waits for a pipeline or compiles a shader itself:
+  deferred draws, `RECOMP_LATTE_SYNC_SHADERS=1`, stream capture, and the fixed shaders for texture
+  conversion, BC decoding and depth resampling. The output filters are left out, since they run when the
+  window is drawn.
+- Holds are counted, so they overlap with each other and with the menu pause in any order. A scope guard
+  releases them, also on an error. Nothing is held when every pipeline is ready.
+- The first GPU write to a target now marks its pages, so later CPU writes in that submission survive.
+- The prototype also stopped the sound, because the audio thread slept on guest time when a title runs
+  the recompiled coreinit. The audio thread now sleeps on host time.
+
+Tests: `clock_test` covers overlapping holds and fails when any release resumes the clock, as the menu
+pause did. `depth-clear-submission-order` covers the first gap and fails without that change, with both
+write trackers.
+
+### What drifts
+
+Time the command processor waited in one 20 s run, from `shader_wait` in the frame log:
+
+| Run | Total | Longest frame |
+|---|---|---|
+| Mario Kart 8, empty caches | 0.55 s | 113 ms |
+| Splatoon, empty caches | 2.0 s | 732 ms |
+| Splatoon, warm caches | 0.24 s | 55 ms |
+
+- On the recompiled coreinit, guest clocks, sleeps, alarms, timeouts and vsync callbacks stop together
+  and fall behind host time by that total. They never catch up while the title runs.
+- Sound, IOSU timers and socket timeouts follow host time, so they run ahead of guest time by the same
+  total.
+- Sound itself has no gaps from this. In a cold Splatoon run the longest pause between output writes was
+  27 ms, against 236 ms and about 1.1 s of missing sound with the prototype. Writes to the dump arrive in
+  steps of about 21 ms.
+- A title that times video or animation by guest time stays behind its sound after a wait, until it
+  syncs again or starts the next clip. A title that follows its sound position or counts drawn frames
+  should see no new drift from this change. No title was checked for either.
 
 ### Options
 
@@ -73,9 +117,10 @@ still for 0.5 s in total in a cold Mario Kart 8 run (longest 58 ms) and for 2.1 
   that fails without it. The second needs a way to see CPU writes that do not change the bytes, so C does
   not start the title on its own.
 
-Recommendation: B plus the fix for the first gap in C, after checking sound in a title that streams music.
+Decision: B plus the fix for the first gap in C.
 
-`make test` was not run, since only this plan changed.
+`make test` passes on the final code. It skipped the homebrew test, which needs devkitPPC, and a few checks
+that need local dumps or a D24S8 depth format.
 
 ## Friction
 
@@ -88,4 +133,6 @@ Recommendation: B plus the fix for the first gap in C, after checking sound in a
 
 ## Later
 
-- Decide between the options, then finish done criteria 2 and 3.
+- Listen to music and watch a video with sound on a first launch, in a title that streams both.
+- Shader translation and waits for readbacks also delay the command processor and do not stop guest time.
+- A running guest thread can still reuse memory early during a wait.
