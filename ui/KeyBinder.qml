@@ -15,10 +15,12 @@ CafeButton {
     onClicked: {
         if (listening) return
         reserved = false
-        listening = true
+        // First, as it ends another button's listening.
         catcher.forceActiveFocus()
+        listening = true
     }
-    Binding { target: Preferences; property: "capturing"; value: true; when: control.listening }
+    onListeningChanged: Preferences.capturing = listening
+    Component.onDestruction: if (listening) Preferences.capturing = false
 
     // The button itself turns Return and Enter into clicks, so while listening the focus sits on this item.
     Item {

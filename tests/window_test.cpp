@@ -104,10 +104,42 @@ QQuickItem *scrollerOf(QQuickItem *from) {
     return nullptr;
 }
 
+// The visible item whose property has this value.
+QQuickItem *with(const char *property, const QVariant &value, QQuickItem *from = view->contentItem()) {
+    if (from->isVisible() && from->property(property) == value) return from;
+    for (QQuickItem *child : from->childItems())
+        if (QQuickItem *found = with(property, value, child)) return found;
+    return nullptr;
+}
+
+QPoint centerOf(QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); }
+
+void click(QQuickItem *item) {
+    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(item));
+    QTest::qWait(30);
+}
+
 void press(Qt::Key key, bool controller = false) {
     view->engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences")->noteInput(controller);
     QTest::keyClick(view, key);
     QTest::qWait(30);
+}
+
+void send(Qt::Key key, bool down, bool repeat) {
+    QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, Qt::NoModifier, key == Qt::Key_Space ? " " : "\r", repeat);
+    QCoreApplication::sendEvent(view, &event);
+    QTest::qWait(5);
+}
+
+// As X11 and Wayland repeat a held key, and as the controller does.
+void hold(Qt::Key key, bool releases) {
+    send(key, true, false);
+    for (int i = 0; i < 7; ++i) {
+        if (releases) send(key, false, true);
+        send(key, true, true);
+    }
+    send(key, false, false);
+    QTest::qWait(50);
 }
 
 void write(const QString &path, const QByteArray &data, bool executable = false) {
@@ -236,6 +268,64 @@ int main(int argc, char **argv) {
         CHECK(started.size() == before);
     };
 
+    const auto open = [&](int page) {
+        shell->setProperty("page", page);
+        QTest::qWait(50);
+    };
+    const auto section = [&](int index) {
+        open(3);
+        with("label", "Settings section")->parentItem()->setProperty("section", index);
+        QTest::qWait(50);
+    };
+
+    // A key is bound with the mouse and with the keyboard, and Escape or B leaves it as it was.
+    const auto bound = [&](const char *button) { return preferences->integer(QString("bind.") + button); };
+    const auto binder = [&](const char *button) {
+        QQuickItem *item = with("target", button);
+        CHECK(item);
+        item->forceActiveFocus(Qt::TabFocusReason);
+        QTest::qWait(30);
+        return item;
+    };
+    section(3);
+    click(binder("a"));
+    CHECK(preferences->capturing() && with("target", "a")->property("text") == "Press a key");
+    press(Qt::Key_K);
+    CHECK(!preferences->capturing() && bound("a") == Qt::Key_K && focused() == "K");
+    press(Qt::Key_Return);
+    CHECK(preferences->capturing());
+    press(Qt::Key_F11);
+    CHECK(preferences->capturing() && with("target", "a")->property("text") == "Reserved key");
+    press(Qt::Key_Escape);
+    CHECK(!preferences->capturing() && bound("a") == Qt::Key_K && focused() == "K");
+    press(Qt::Key_Return, true);
+    press(Qt::Key_Back, true);
+    CHECK(!preferences->capturing() && bound("a") == Qt::Key_K && focused() == "K");
+    // Selecting another button while one listens listens for that one.
+    binder("b");
+    click(with("target", "a"));
+    click(with("target", "b"));
+    CHECK(preferences->capturing() && with("target", "a")->property("text") == "K");
+    press(Qt::Key_J);
+    CHECK(!preferences->capturing() && bound("a") == Qt::Key_K && bound("b") == Qt::Key_J);
+    // Leaving the page or the section stops listening, also for the next time.
+    for (const int way : {0, 1}) {
+        click(binder("a"));
+        CHECK(preferences->capturing());
+        if (way) open(0);
+        else section(0);
+        CHECK(!preferences->capturing());
+        section(3);
+        binder("a");
+        press(Qt::Key_Return);
+        press(Qt::Key_K);
+        CHECK(!preferences->capturing() && bound("a") == Qt::Key_K);
+    }
+    preferences->reset("keyboard");
+
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
+    QTest::qWait(50);
+
     // A setting that waits for a restart does not stop a start, and its Restart goes while a title starts.
     CHECK(!find("Restart"));
     preferences->set("vsync", !preferences->values().value("vsync").toBool());
@@ -287,10 +377,6 @@ int main(int argc, char **argv) {
     CHECK(window.rootObject()->width() == 760);
     const auto left = [](const QString &text) { return find(text)->mapToScene({}).x(); };
     const auto right = [&](const QString &text) { return left(text) + find(text)->width(); };
-    const auto open = [&](int page) {
-        shell->setProperty("page", page);
-        QTest::qWait(50);
-    };
     for (const int page : {2, 3, 4, 0}) {
         open(page);
         CHECK(find("Resume") && find("Stop game"));
@@ -628,22 +714,6 @@ int main(int argc, char **argv) {
         QFile log(base + "/resets");
         return log.open(QIODevice::ReadOnly) ? int(log.readAll().count('\n')) : 0;
     };
-    const auto send = [&](Qt::Key key, bool down, bool repeat) {
-        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, Qt::NoModifier, key == Qt::Key_Space ? " " : "\r", repeat);
-        QCoreApplication::sendEvent(view, &event);
-        QTest::qWait(5);
-    };
-    // As X11 and Wayland repeat a held key, and as the controller does.
-    const auto hold = [&](Qt::Key key, bool releases) {
-        send(key, true, false);
-        for (int i = 0; i < 7; ++i) {
-            if (releases) send(key, false, true);
-            send(key, true, true);
-        }
-        send(key, false, false);
-        QTest::qWait(50);
-    };
-    const auto centerOf = [&](QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); };
     const QString confirm = "Back up and reset";
     QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Storage")));
 

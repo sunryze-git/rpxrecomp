@@ -20,7 +20,8 @@ Item {
     onRestartNeededChanged: Qt.callLater(recoverFocus)
     function recoverFocus() {
         const window = shell.Window.window
-        if (!visible || !window?.active) return
+        // A key binding that listens holds the focus itself.
+        if (!visible || !window?.active || Preferences.capturing) return
         const item = window.activeFocusItem
         // A page's loader takes the focus of what it held.
         if (!item || item === window.contentItem || !item.visible || (inPage(item) && !item.activeFocusOnTab)) focusHome()
