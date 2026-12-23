@@ -2216,6 +2216,26 @@ mod tests {
                     0xbfe30010, 0x3be00000, 0xbbe30010, 0x393f0001, blr,
                 ],
             ),
+            // stb, sth, stw and stfd through r3, then the matching loads.
+            (
+                0x13000,
+                vec![
+                    0x98830000, 0xb0830002, 0x90830004, 0xd8430008, 0x88a30000, 0xa0c30002,
+                    0x80e30004, 0xc8630008, blr,
+                ],
+            ),
+            // The same stores through r1.
+            (0x14000, vec![0x98810000, 0xb0810002, 0x90810004, 0xd8410008, blr]),
+            // stbu r4, sthu r4 and stfdu f2, each to -16(r1).
+            (0x16000, vec![0x9c81fff0, 0xb481fff0, 0xdc41fff0, blr]),
+            // cmpwi r3, 0; r4 = 1, 2 or 3 for less, equal or greater; r5 = 1 if bso.
+            (
+                0x15000,
+                vec![
+                    0x2c030000, 0x38800001, 0x41800010, 0x38800002, 0x41820008, 0x38800003,
+                    0x38a00001, 0x41830008, 0x38a00000, blr,
+                ],
+            ),
         ] {
             let mut rpx = Rpx::from_code(entry, entry, &words);
             if entry == 0x6000 {

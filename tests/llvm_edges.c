@@ -10,7 +10,16 @@ ppc_func_t **ppc_code_table;
 uint32_t ppc_code_base, ppc_code_size;
 static unsigned gathers, interrupts;
 static uint32_t expected_pipe;
+static unsigned mixed; // stores gathered from the functions that store every width
 void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
+    if (ea >= 0xfc2b0000 && ea < 0xfc2b0100) {
+        static const unsigned offsets[] = {0, 2, 4, 8};
+        const uint64_t values[] = {0x78, 0x5678, 0x12345678, f64_bits(-2.5)};
+        assert(mixed < 4 && size == 1u << mixed);
+        assert(ea == 0xfc2b0000 + offsets[mixed] && value == values[mixed]);
+        mixed++;
+        return;
+    }
     assert(size == 4);
     if (expected_pipe) {
         assert(ea == expected_pipe && value == (gathers % 2 ? 0x11223344 : 0x55667788));
@@ -47,6 +56,10 @@ void fn_0000F000(PPCContext *);
 void fn_00010000(PPCContext *);
 void fn_00011000(PPCContext *);
 void fn_00012000(PPCContext *);
+void fn_00013000(PPCContext *);
+void fn_00014000(PPCContext *);
+void fn_00015000(PPCContext *);
+void fn_00016000(PPCContext *);
 uint32_t check_preserve_all_ymm(PPCContext *, uint8_t *, const double *, double *, uint32_t);
 void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
@@ -76,6 +89,52 @@ int main(void) {
         fn_00001000(&c);
         assert(ld32(ppc_ea(&c, ea)) == c.r[4] && c.r[5] == c.r[4]);
     }
+    // Every width takes the ordinary, per-core and gather pipe paths, on each core.
+    c.f[2] = -2.5;
+    for (c.core = 0; c.core < 4; c.core++) {
+        const uint32_t bases[] = {0x4000, 0xfc300000, 0xfffffe80, 0xffffff40};
+        for (unsigned i = 0; i < sizeof(bases) / sizeof(*bases); i++) {
+            const uint32_t ea = ppc_ea(&c, bases[i]);
+            memset(mem + ea, 0, 32);
+            c.r[3] = bases[i];
+            fn_00013000(&c);
+            assert(ld8(ea) == 0x78 && ld16(ea + 2) == 0x5678 && ld32(ea + 4) == 0x12345678);
+            assert(ld64(ea + 8) == f64_bits(-2.5));
+            assert(c.r[5] == 0x78 && c.r[6] == 0x5678 && c.r[7] == 0x12345678 && c.f[3] == -2.5);
+        }
+        // Stack addresses are never remapped.
+        c.r[1] = 0xffffff40;
+        memset(mem + c.r[1], 0, 32);
+        fn_00014000(&c);
+        assert(ld8(c.r[1]) == 0x78 && ld16(c.r[1] + 2) == 0x5678 && ld32(c.r[1] + 4) == 0x12345678);
+        assert(ld64(c.r[1] + 8) == f64_bits(-2.5));
+        c.r[1] = 0xffffff80;
+        fn_0000C000(&c); // stwu
+        assert(c.r[1] == 0xffffff70 && ld32(0xffffff70) == 0xffffff80);
+        c.r[1] = 0xffffffc0;
+        memset(mem + 0xffffff90, 0, 48);
+        fn_00016000(&c); // stbu, sthu and stfdu
+        assert(c.r[1] == 0xffffff90 && ld8(0xffffffb0) == 0x78 && ld16(0xffffffa0) == 0x5678);
+        assert(ld64(0xffffff90) == f64_bits(-2.5));
+    }
+    c.core = 1;
+    c.r[3] = c.r[1] = 0xfc2b0000;
+    fn_00013000(&c);
+    assert(mixed == 4 && !ld64(0xfc2b0000) && !ld64(0xfc2b0008));
+    mixed = 0;
+    fn_00014000(&c);
+    assert(mixed == 4 && !ld64(0xfc2b0000) && !ld64(0xfc2b0008));
+    // A compare keeps the summary overflow bit in the field, and only there.
+    for (unsigned i = 0; i < 6; i++) {
+        const int32_t left[] = {-1, 0, 1};
+        c.r[3] = left[i % 3];
+        c.so = i / 3;
+        fn_00015000(&c);
+        assert(c.cr[0] == ((8 >> (i % 3 == 0 ? 0 : i % 3 == 1 ? 2 : 1)) | c.so));
+        assert(c.r[4] == i % 3 + 1 && c.r[5] == c.so);
+    }
+    c.so = 0;
+    c.r[4] = 0x12345678;
     assert(!gathers);
     c.r[3] = 0xfc2a0000 - 4;
     uint32_t before = ld32(0xfc2a0000);
