@@ -7,6 +7,7 @@
 #include <bitset>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -153,6 +154,52 @@ inline PadState orient(PadState state, const Tuning &tuning) {
     return state;
 }
 
+// Who the controller drives: the interface's menu, the guest, or nobody while no window is active.
+enum class Target { None, Menu, Guest };
+
+// A pair of buttons that together mean something else, HOME or the menu. The two never go down at once, so what
+// they do reaches the target kWait later, one change per update. If both are held by then, the first one's press
+// is dropped, and neither counts again until it is released.
+class Chord {
+    static constexpr uint64_t kWait = 50; // ms
+    static constexpr unsigned kBoth = 3;
+    struct Change {
+        unsigned buttons;
+        uint64_t due;
+    };
+    SDL_GamepadButton ids[2];
+    std::deque<Change> pending;
+    unsigned shown = 0, last = 0; // what the target has, and will have after the pending changes
+    unsigned ignored = 0;         // held, but not for the target
+    Target target = Target::None;
+
+public:
+    Chord(SDL_GamepadButton first, SDL_GamepadButton second) : ids{first, second} {}
+    // Leaves both buttons pressed while the pair is held, for translate to find.
+    void update(RawPad &raw, Target now, uint64_t time_ms) {
+        const unsigned held = raw.down[ids[0]] | raw.down[ids[1]] << 1;
+        if (now != target) {
+            // Nothing pressed for one target reaches the next.
+            target = now;
+            pending.clear();
+            ignored = held;
+            shown = last = held == kBoth ? kBoth : 0;
+        }
+        ignored = held == kBoth ? kBoth : ignored & held;
+        const unsigned next = held == kBoth ? kBoth : held & ~ignored;
+        if (next != last) {
+            if (next == kBoth && !pending.empty() && pending.back().buttons && time_ms < pending.back().due) pending.pop_back();
+            pending.push_back({next, next == kBoth || last == kBoth ? time_ms : time_ms + kWait});
+            last = next;
+        }
+        if (!pending.empty() && time_ms >= pending.front().due) {
+            shown = pending.front().buttons;
+            pending.pop_front();
+        }
+        for (int i = 0; i < 2; i++) raw.down[ids[i]] = shown >> i & 1;
+    }
+};
+
 // Several controllers act as one: buttons add up and the stick pushed furthest wins.
 inline PadState merge(const PadState &a, const PadState &b) {
     auto far = [](float ax, float ay, float bx, float by, float &x, float &y) {
@@ -167,9 +214,6 @@ inline PadState merge(const PadState &a, const PadState &b) {
     far(a.right_x, a.right_y, b.right_x, b.right_y, result.right_x, result.right_y);
     return result;
 }
-
-// Who the controller drives: the interface's menu, the guest, or nobody while no window is active.
-enum class Target { None, Menu, Guest };
 
 // A key for the interface, as a Qt::Key value.
 struct MenuKey {
@@ -322,7 +366,12 @@ public:
 
 // The controllers SDL has opened. Use it from one thread that also pumps SDL's events.
 class Gamepads {
-    std::unordered_map<SDL_JoystickID, SDL_Gamepad *> open;
+    struct Pad {
+        SDL_Gamepad *gamepad;
+        Chord home{SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START};
+        Chord menu{SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK};
+    };
+    std::unordered_map<SDL_JoystickID, Pad> open;
     bool started = false;
     SDL_JoystickID sensor_pad = 0;
     Aim aim;
@@ -335,7 +384,8 @@ class Gamepads {
     }
 
     void select_sensor() {
-        for (const auto &[id, pad] : open) {
+        for (const auto &[id, entry] : open) {
+            SDL_Gamepad *pad = entry.gamepad;
             if (!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) ||
                 !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true)) continue;
             if (SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL))
@@ -348,7 +398,7 @@ class Gamepads {
     void add(SDL_JoystickID id) {
         if (open.contains(id)) return;
         if (SDL_Gamepad *gamepad = SDL_OpenGamepad(id)) {
-            open[id] = gamepad;
+            open.emplace(id, Pad{gamepad});
             if (rumbling) rumble_pad(gamepad, true);
         } else SDL_Log("Cannot open the controller: %s", SDL_GetError());
         if (!sensor_pad) select_sensor();
@@ -367,7 +417,7 @@ public:
         SDL_free(ids);
     }
     ~Gamepads() {
-        for (auto &[id, gamepad] : open) SDL_CloseGamepad(gamepad);
+        for (auto &[id, pad] : open) SDL_CloseGamepad(pad.gamepad);
         if (started) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
     Gamepads(const Gamepads &) = delete;
@@ -380,7 +430,7 @@ public:
     void rumble(bool on) {
         if (on == rumbling) return;
         rumbling = on;
-        for (const auto &[id, gamepad] : open) rumble_pad(gamepad, on);
+        for (const auto &[id, pad] : open) rumble_pad(pad.gamepad, on);
     }
     Motion motion(PadState &pad, MotionMode source, bool guest, uint64_t now) {
         if (source == MotionMode::Auto && !sensor_pad) source = MotionMode::Mouse;
@@ -392,7 +442,7 @@ public:
             add(event.gdevice.which);
         } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
             if (auto it = open.find(event.gdevice.which); it != open.end()) {
-                SDL_CloseGamepad(it->second);
+                SDL_CloseGamepad(it->second.gamepad);
                 open.erase(it);
                 if (event.gdevice.which == sensor_pad) {
                     sensor_pad = 0;
@@ -405,9 +455,10 @@ public:
         }
     }
 
-    PadState state(const Tuning &tuning = {}) const {
+    PadState state(Target target, const Tuning &tuning = {}) {
         PadState result;
-        for (const auto &[id, gamepad] : open) {
+        for (auto &[id, pad] : open) {
+            SDL_Gamepad *gamepad = pad.gamepad;
             RawPad raw;
             for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; button++)
                 raw.down[button] = SDL_GetGamepadButton(gamepad, SDL_GamepadButton(button));
@@ -415,6 +466,8 @@ public:
                 raw.axes[axis] = SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis(axis));
             for (int i = 0; i < 4; i++)
                 raw.face_labels[i] = SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(SDL_GAMEPAD_BUTTON_SOUTH + i));
+            pad.home.update(raw, target, SDL_GetTicks());
+            pad.menu.update(raw, target, SDL_GetTicks());
             result = merge(result, translate(raw, tuning));
         }
         return result;

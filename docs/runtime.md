@@ -432,6 +432,11 @@ SDL3 gamepads are opened as they connect and closed as they leave
   is Y)
 - swapping or inverting the sticks, for the guest only, so the menu keeps its own stick
 
+Back and Start, or both stick clicks, are a pair while both are held, and do not reach the guest as
+themselves. Both must go down within 50 ms for that: after a slower start, the guest has already seen the first
+one. So each press and release of these four buttons alone arrives 50 ms late. One that was pressed while the
+menu had the controller, or no window had the focus, does not reach the guest.
+
 Controller and keyboard buttons are tracked separately, so either can hold a button. Only the
 GamePad exists, so `KPADReadEx` still reports no controller.
 

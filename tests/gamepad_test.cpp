@@ -278,6 +278,124 @@ void test_guest() {
     CHECK(guest.left_x == 0.5f);
 }
 
+// The pairs that mean HOME and the menu, pressed and let go one button after the other as fingers do.
+void test_chords() {
+    constexpr auto kL3 = SDL_GAMEPAD_BUTTON_LEFT_STICK, kR3 = SDL_GAMEPAD_BUTTON_RIGHT_STICK;
+    constexpr auto kBack = SDL_GAMEPAD_BUTTON_BACK, kStart = SDL_GAMEPAD_BUTTON_START;
+    Chord menu(kL3, kR3), home(kBack, kStart);
+    const auto at = [&](uint64_t time, std::initializer_list<SDL_GamepadButton> buttons, Target target = Target::Guest) {
+        RawPad raw = pressed(buttons);
+        home.update(raw, target, time);
+        menu.update(raw, target, time);
+        return translate(raw);
+    };
+    // Opening the menu: the guest never gets the first stick click.
+    Router router;
+    PadState guest;
+    step(router, at(0, {}), Target::Guest, 0);
+    for (uint64_t time : {10, 26}) {
+        CHECK(step(router, at(time, {kL3}), Target::Guest, time, &guest).empty());
+        CHECK(guest.buttons == 0);
+    }
+    CHECK(has(step(router, at(42, {kL3, kR3}), Target::Guest, 42, &guest), kKeyEscape, true));
+    CHECK(guest.buttons == 0);
+    CHECK(has(step(router, at(58, {kR3}, Target::Menu), Target::Menu, 58), kKeyEscape, false));
+    step(router, at(74, {}, Target::Menu), Target::Menu, 74);
+    // Closing it: nor the one that is let go last.
+    step(router, at(500, {kR3}, Target::Menu), Target::Menu, 500);
+    CHECK(has(step(router, at(516, {kL3, kR3}, Target::Menu), Target::Menu, 516), kKeyEscape, true));
+    for (uint64_t time : {532, 548, 700}) {
+        step(router, at(time, {kR3}), Target::Guest, time, &guest);
+        CHECK(guest.buttons == 0);
+    }
+    step(router, at(716, {}), Target::Guest, 716, &guest);
+    CHECK(guest.buttons == 0);
+
+    // HOME alone, without Minus before it or Plus after it.
+    CHECK(at(1000, {kBack}).buttons == 0);
+    CHECK(at(1030, {kBack, kStart}).buttons == kHome);
+    CHECK(at(1060, {kStart}).buttons == 0);
+    CHECK(at(1200, {kStart}).buttons == 0);
+    CHECK(at(1216, {}).buttons == 0);
+
+    // Each button alone still works, a moment later, and as long as it was held.
+    CHECK(at(2000, {kStart, SDL_GAMEPAD_BUTTON_SOUTH}).buttons == kA);
+    CHECK(at(2049, {kStart}).buttons == 0);
+    CHECK(at(2050, {kStart}).buttons == kPlus);
+    CHECK(at(2100, {}).buttons == kPlus);
+    CHECK(at(2149, {}).buttons == kPlus);
+    CHECK(at(2150, {}).buttons == 0);
+    // Also one let go before that, however late the next look at the controller is.
+    CHECK(at(3000, {kL3}).buttons == 0);
+    CHECK(at(3016, {}).buttons == 0);
+    CHECK(at(3080, {}).buttons == kStickL);
+    CHECK(at(3096, {}).buttons == 0);
+
+    // Every press and release arrives in order: a double tap, and also when the looks at the controller are late.
+    const auto becomes = [&](uint64_t time, std::initializer_list<uint32_t> expected) {
+        for (uint32_t buttons : expected) {
+            const PadState state = at(time += 16, {});
+            CHECK(state.buttons == buttons && !state.guide);
+        }
+    };
+    at(4000, {kL3});
+    at(4016, {});
+    at(4032, {kL3});
+    CHECK(at(4048, {}).buttons == 0);
+    becomes(4048, {kStickL, 0, kStickL, 0, 0});
+    at(5000, {kStart});
+    at(5016, {});
+    at(5032, {kStart});
+    CHECK(at(5200, {}).buttons == kPlus);
+    becomes(5200, {0, kPlus, kPlus, 0, 0}); // the last release was seen at 5200
+    // Buttons that follow each other are no pair, however close.
+    at(6000, {kL3});
+    at(6016, {kR3});
+    CHECK(at(6080, {}).buttons == kStickL);
+    becomes(6080, {kStickR, kStickR, kStickR, 0, 0});
+    // A tap right before the pair still counts, and comes before it.
+    at(7000, {kBack});
+    at(7016, {});
+    at(7032, {kStart});
+    at(7048, {kBack, kStart});
+    CHECK(at(7064, {kBack, kStart}).buttons == kMinus);
+    CHECK(at(7080, {kBack, kStart}).buttons == 0);
+    CHECK(at(7096, {kBack, kStart}).buttons == kHome);
+    CHECK(at(7112, {kStart}).buttons == 0);
+    CHECK(at(7300, {}).buttons == 0);
+
+    // So does a press that the target should have had before the second button was seen.
+    at(7400, {kL3});
+    CHECK(at(7480, {kL3, kR3}).buttons == kStickL);
+    CHECK(at(7496, {kL3, kR3}).guide);
+    CHECK(at(7512, {}).buttons == 0);
+
+    // What was pressed for another target does not reach the guest, neither late nor while it is still held.
+    for (const Target other : {Target::Menu, Target::None}) {
+        at(8000, {}, other);
+        at(8016, {kStart}, other);
+        CHECK(at(8032, {}).buttons == 0);
+        becomes(8032, {0, 0, 0, 0, 0});
+        at(8200, {}, other);
+        at(8216, {kStart}, other);
+        for (uint64_t time : {8232, 8248, 8264, 8280, 8400}) CHECK(at(time, {kStart}).buttons == 0);
+        at(8416, {});
+        at(8432, {kStart});
+        CHECK(at(8482, {kStart}).buttons == kPlus);
+        at(8498, {});
+        CHECK(at(8600, {}).buttons == 0);
+        // Nor does one that the guest had before.
+        at(8616, {kL3});
+        at(8632, {}, other);
+        for (uint64_t time : {8648, 8664, 8680, 8696}) CHECK(at(time, {}).buttons == 0);
+    }
+    // A button held since then still makes a pair with the other.
+    at(9000, {kL3}, Target::Menu);
+    CHECK(at(9016, {kL3, kR3}).guide);
+    CHECK(at(9032, {kL3, kR3}, Target::Menu).guide); // still held for the menu
+    CHECK(!at(9048, {}, Target::Menu).guide);
+}
+
 void test_motion() {
     Aim aim;
     PadState pad;
@@ -386,7 +504,7 @@ void test_virtual_controller() {
             SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, true);
             SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, 32767);
             SDL_UpdateJoysticks();
-            PadState state = pads.state();
+            PadState state = pads.state(Target::Guest);
             CHECK(state.buttons & kA);
             CHECK(state.left_x == 1);
             pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS());
@@ -418,7 +536,7 @@ void test_virtual_controller() {
             SDL_DetachVirtualJoystick(id);
             SDL_PumpEvents();
             poll();
-            CHECK(!pads.connected() && pads.state() == PadState{});
+            CHECK(!pads.connected() && pads.state(Target::Guest) == PadState{});
             CHECK(pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS()).gyro.length() == 0);
         }
     }
@@ -435,6 +553,7 @@ int main() {
     test_merge();
     test_menu();
     test_guest();
+    test_chords();
     test_motion();
     test_script();
     test_virtual_controller();

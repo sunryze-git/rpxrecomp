@@ -106,7 +106,7 @@ struct Session {
     template<class Send> void route_pads(pad::Target target, Send send) {
         std::vector<pad::MenuKey> keys;
         const pad::Tuning tuned = tuning.load();
-        auto state = pad::orient(router.update(pads.state(tuned), target, SDL_GetTicks(), keys), tuned);
+        auto state = pad::orient(router.update(pads.state(target, tuned), target, SDL_GetTicks(), keys), tuned);
         auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
         on_pad(state, motion);
         pads.rumble(target == pad::Target::Guest && g_input.rumble.on());

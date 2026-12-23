@@ -108,7 +108,7 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 | Action | Result |
 |---|---|
 | Select a game and press Return or controller A | Starts that game. One that is not compiled yet, has an outdated build or needs a rebuild for its mods is compiled first. A build is outdated when it was made for another version of Cafe or before the game's files changed |
-| Escape, Guide or L3 + R3 during play | Opens the menu |
+| Escape, Guide or L3 + R3 during play | Opens the menu. The game does not see L3 or R3 if both go down within 50 ms |
 | Stop game, or the window's close button while a game runs | Asks first, then returns to the library |
 | Quit Cafe while a game runs | Asks first, then stops the game and quits |
 | A game stops because of an error | A dialog says why, with **Open Logs** and **Copy**. **Restart game** (**Try again** if it never started) is there when the library can start that game, which leaves out the HOME Menu, and the console software did not just refuse it |
