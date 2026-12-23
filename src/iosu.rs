@@ -301,7 +301,11 @@ impl<'a> Program<'a> {
         for s in self.image.segments.iter().filter(|s| !s.is_code() && self.pids.contains(&s.pid())) {
             for at in (0..s.data.len().saturating_sub(3)).step_by(4) {
                 let value = be32(&s.data, at).unwrap();
-                if self.in_code(value & !1) && (value & 1 != 0 || value & 3 == 0) && self.plausible(value) {
+                if self.in_code(value & !1)
+                    && (value & 1 != 0 || value & 3 == 0)
+                    && !out.contains(&value)
+                    && self.plausible(value)
+                {
                     out.insert(value);
                 }
             }
