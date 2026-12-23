@@ -1,5 +1,6 @@
 #include "nandstore.h"
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QDirIterator>
 #include <QEventLoop>
@@ -464,9 +465,18 @@ int main(int argc, char **argv) {
     NandStore store;
     assert(store.staleBundle().isEmpty());
     host.bundles = list_bundles;
-    bundles = {{CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "/bundles/set/set.so was built for ABI 1"}};
+    // What Cafe cannot build again does not count: a game or an app that is not in the storage or the dump.
+    bundles = {{CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "old"}, {CAFE_UI_BUNDLE_TITLE, "/bundles/0005000010101d00/kart.so", "kart.so was built for ABI 1"}};
     store.recheck();
-    assert(store.staleBundle() == "/bundles/set/set.so was built for ABI 1");
+    assert(store.staleBundle().isEmpty() && store.staleName().isEmpty());
+    assert(QDir().mkpath(nand + "/mlc/usr/title/00050000/10101d00"));
+    NandStore::nameOf = [](const QString &) { return QString("Kart"); };
+    store.recheck();
+    assert(store.staleBundle() == "kart.so was built for ABI 1" && store.staleName() == "Kart" && store.staleId() == "0005000010101d00");
+    NandStore::nameOf = {};
+    bundles = {{CAFE_UI_BUNDLE_ROOT, "/root/app.so", "old"}};
+    store.recheck();
+    assert(store.staleBundle() == "old" && store.staleName() == "Cafe's system files" && store.staleId().isEmpty());
     assert(NandStore::location() == nand && store.exists() && !store.hasDump());
     assert(store.backupsPath() == scratch.path() + "/backups");
     assert(store.hasSaves("0005000010101d00") && !store.hasSaves("0005000010101e00") && !store.hasSaves("10101d00"));
@@ -498,6 +508,57 @@ int main(int argc, char **argv) {
     assert(store.succeeded() && all.size() == 1);
     const QString both = listing(store.backupsPath() + "/" + all[0]);
     assert(both.contains("usr/save/00050000/10101d00/user/80000001/save.dat") && both.contains("usr/save/00050010/1004d100/meta/meta.xml"));
+
+    // Until it is complete an archive has another name, and one that was stopped or failed is not kept.
+    const QByteArray path = qgetenv("PATH");
+    const auto left = [&] { return QDir(store.backupsPath()).entryList(QDir::Files); };
+    const QStringList finished = left();
+    write(scratch.path() + "/bin/tar", "#!/bin/sh\necho half > \"$2\"\n[ -z \"$FAKE_FAIL\" ] || exit 1\nsleep 30\n");
+    QFile::setPermissions(scratch.path() + "/bin/tar", QFile::permissions(scratch.path() + "/bin/tar") | QFile::ExeUser);
+    qputenv("PATH", (scratch.path() + "/bin:").toUtf8() + path);
+    {
+        NandStore stopped;
+        for (const bool cancel : {true, false}) {
+            stopped.backupSaves();
+            while (left().size() == finished.size()) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            assert(left().filter(QRegularExpression("tar\\.gz$")) == finished);
+            if (!cancel) break; // Closing Cafe ends it.
+            QEventLoop ended;
+            QObject::connect(&stopped, &NandStore::finished, &ended, &QEventLoop::quit);
+            stopped.cancel();
+            ended.exec();
+            assert(left() == finished);
+        }
+    }
+    assert(left() == finished);
+    // Two open Cafes write different files, and stopping one leaves the other's.
+    {
+        NandStore one, two;
+        one.backupSaves();
+        two.backupSaves();
+        for (QDeadlineTimer limit(10000); left().size() < finished.size() + 2 && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        assert(left().size() == finished.size() + 2);
+        QEventLoop ended;
+        QObject::connect(&one, &NandStore::finished, &ended, &QEventLoop::quit);
+        one.cancel();
+        ended.exec();
+        assert(left().size() == finished.size() + 1);
+    }
+    // Two that end in the same second are both kept.
+    write(scratch.path() + "/bin/tar", "#!/bin/sh\necho whole > \"$2\"\n");
+    for (int i = 0; i < 3; i++) {
+        store.backupSaves("0005000010101d00", "Twice");
+        waiting.exec();
+        assert(store.succeeded() && archives(store, "Twice").size() == i + 1);
+    }
+    for (const QString &archive : archives(store, "Twice")) assert(QFile::remove(store.backupsPath() + "/" + archive));
+    write(scratch.path() + "/bin/tar", "#!/bin/sh\necho half > \"$2\"\nexit 1\n");
+    qputenv("FAKE_FAIL", "1");
+    store.backupSaves();
+    waiting.exec();
+    assert(!store.succeeded() && message.startsWith("Could not back up the saves") && left() == finished);
+    qunsetenv("FAKE_FAIL");
+    qputenv("PATH", path);
 
     // Importing a game installs it, then builds the installed copy. The tool is a script that logs
     // its arguments and environment.
@@ -581,7 +642,17 @@ int main(int argc, char **argv) {
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && !importer.restartNeeded() && listed == 4);
-    assert(message == "Gambit is ready to play.");
+    assert(message == "Gambit was already installed, so nothing was copied. Gambit is ready to play.");
+    // Another version replaces it.
+    qputenv("FAKE_WORD", "replaced");
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && message == "Replaced Gambit with this version. Gambit is ready to play.");
+    qputenv("FAKE_ID", "0005000c12345600");
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && message == "Replaced Gambit with this version. It has no program to compile.");
+    listed = 4;
 
     logged.readAll();
     importer.rebuildTitle("0005000012345600", "Gambit");
@@ -695,6 +766,15 @@ int main(int argc, char **argv) {
     write(stall, ("mkdir '" + titles + "00050000/'.rpxrecomp-$$-0.partial; echo $$ > '" + stall + ".pid.new'; mv '" + stall + ".pid.new' '" + stall + ".pid'\n").toUtf8());
     assert(QDir(outside + "titles/00050000/.rpxrecomp-" + cancelCopy() + "-0.partial").exists());
     assert(QFile::remove(nand + "/mlc/usr/title") && QDir().rename(outside + "titles", nand + "/mlc/usr/title"));
+    // Closing Cafe during the copy removes it as well.
+    write(stall, "mkdir '" + titles.toUtf8() + "00050000/'.rpxrecomp-$$-3.partial; touch '" + stall.toUtf8() + ".pid'\n");
+    QFile::remove(stall + ".pid");
+    {
+        NandStore closed;
+        closed.importTitle(dump);
+        while (!QFile::exists(stall + ".pid")) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    assert(QDir(titles + "00050000").entryList({".rpxrecomp-*-3.partial"}, QDir::Dirs | QDir::Hidden).isEmpty());
     qunsetenv("FAKE_STALL");
 
     // The game's name comes from the library when it knows one.
@@ -722,6 +802,16 @@ int main(int argc, char **argv) {
     NandStore::onTitlesBuilt = [&] { compiled = true; };
     waiting.exec();
     assert(importer.succeeded() && launched.size() == 2);
+    // A build that is canceled starts over, unless the title can run as it is.
+    for (const bool ready : {false, true}) {
+        compiled = false;
+        NandStore::onTitlesBuilt = {};
+        importer.play("0005000012345600", "Gambit");
+        compiled = ready;
+        importer.cancel();
+        waiting.exec();
+        assert(message == (ready ? "Canceled. Press Play to try again." : "Canceled. Gambit starts compiling from the beginning when you press Play."));
+    }
     // Hidden, it only says that the title is ready.
     compiled = false;
     NandStore::onTitlesBuilt = {};
@@ -818,6 +908,39 @@ int main(int argc, char **argv) {
     assert(!builder.busy() && QFile::exists(nand + "/marker") && backups().isEmpty());
     for (const char *file : {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
         write(console + "/system/" + file, "x");
+    // Stopping it removes the copy and leaves other processes' alone.
+    write(tool, "#!/bin/sh\ncd '" + scratch.path().toUtf8() + "'; mkdir .rpxrecomp-$$-0.partial .rpxrecomp-1-0.partial; touch copying; sleep 30\n");
+    {
+        NandStore closed;
+        for (const bool cancel : {true, false}) {
+            closed.reset();
+            while (!QFile::exists(scratch.path() + "/copying")) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            assert(QFile::remove(scratch.path() + "/copying"));
+            if (!cancel) break;
+            QEventLoop ended;
+            QObject::connect(&closed, &NandStore::finished, &ended, &QEventLoop::quit);
+            closed.cancel();
+            ended.exec();
+            assert(QDir(scratch.path() + "/.rpxrecomp-1-0.partial").removeRecursively());
+        }
+    }
+    assert(QDir(scratch.path()).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden) == QStringList{".rpxrecomp-1-0.partial"});
+    assert(QFile::exists(nand + "/marker") && backups().isEmpty());
+    // So does stopping one of two resets that started together.
+    write(tool, "#!/bin/sh\nmkdir -p \"$5\"; sleep 30\n");
+    {
+        NandStore one, two;
+        one.reset();
+        two.reset();
+        for (QDeadlineTimer limit(10000); backups().size() < 2 && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        assert(backups().size() == 2);
+        QEventLoop ended;
+        QObject::connect(&one, &NandStore::finished, &ended, &QEventLoop::quit);
+        one.cancel();
+        ended.exec();
+        assert(backups().size() == 1);
+    }
+    assert(backups().isEmpty());
     write(tool, "#!/bin/sh\n[ -z \"$FAKE_FAIL\" ] || { echo 'simulated storage failure'; exit 1; }\n"
                 "[ -n \"$FAKE_EMPTY\" ] && exit 0\n"
                 "mkdir -p \"$5\" && cp -r '" + nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() + "/nand.json' \"$5\"\n"

@@ -364,9 +364,9 @@ int main(int argc, char **argv) {
         QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
         QTest::qWait(50);
     };
-    const auto drop = [&] {
+    const auto drop = [&](const QString &folder = "/new") {
         QMimeData data;
-        data.setUrls({QUrl::fromLocalFile(base + "/new")});
+        data.setUrls({QUrl::fromLocalFile(base + folder)});
         QDragEnterEvent enter(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
         QCoreApplication::sendEvent(&window, &enter);
         QDropEvent event(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
@@ -705,6 +705,36 @@ int main(int argc, char **argv) {
     nand->reset();
     CHECK(!nand->busy() && !nand->exists() && moves == 3 && nand->result().contains("Rename "));
     CHECK(find(nand->result()) && find("Create storage"));
+
+    // Without the storage, a dropped game says what comes first, and a dropped dump is chosen.
+    open(0);
+    write(base + "/game/code/app.xml", "<app/>");
+    drop("/game");
+    CHECK(find("Create the console storage first") && shell->property("page").toInt() == 0 && !nand->busy());
+    const QString dumped = nand->dumpsPath();
+    write(base + "/other dump/storage_mlc01/sys/title/x", "x");
+    drop("/other dump");
+    CHECK(nand->dumpsPath() == base + "/other dump" && shell->property("page").toInt() == 2);
+    nand->setDumpPath(dumped);
+
+    // Quitting asks during every task that it would leave undone, and says what is lost.
+    write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nsleep 30\n", true);
+    const auto asked = [&](const char *question, const char *text, const char *keep) {
+        CHECK(nand->busy());
+        window.close();
+        CHECK(window.isVisible() && find(question) && find(text) && focused() == keep);
+        press(Qt::Key_Return);
+        CHECK(!find(question) && nand->busy());
+        nand->cancel();
+        CHECK(!nand->busy());
+    };
+    nand->initialize();
+    asked("Stop and quit?", "The console storage is still being created. If you quit, you have to create it again.", "Keep going");
+    write(base + "/nand/nand.json", "{}");
+    nand->recheck();
+    nand->importTitle(base + "/game");
+    CHECK(find("Hide"));
+    asked("Stop and quit?", "Your game is still being copied. If you quit, it is not added.", "Keep going");
     std::printf("window: ok\n");
     return 0;
 }

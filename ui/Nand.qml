@@ -91,12 +91,12 @@ Item {
         SettingRow {
             visible: NandStore.staleBundle.length > 0
             title: "Outdated bundle"
-            detail: NandStore.staleBundle
+            detail: "Needs compiling again: " + NandStore.staleName
             CafeButton {
-                readonly property string game: (NandStore.staleBundle.match(/\/(00050000[0-9a-fA-F]{8})\//) || [])[1] || ""
+                readonly property string game: NandStore.staleId
                 text: game ? "Rebuild game" : "Rebuild system"
                 enabled: !page.locked && (game ? !NandStore.importBlocked : !NandStore.buildBlocked)
-                onClicked: game ? NandStore.rebuildTitle(game, "") : NandStore.build()
+                onClicked: game ? NandStore.rebuildTitle(game, NandStore.staleName) : NandStore.build()
             }
         }
         SettingRow {

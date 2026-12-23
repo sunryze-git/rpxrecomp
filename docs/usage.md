@@ -170,7 +170,10 @@ own console.
 | Installing an update | Builds its game again |
 | An update whose game is not installed yet | Applies once the game is added |
 | DLC | Has no program, so it is installed without a build |
-| A title that is already installed | Left as it is and built again |
+| Another version of an installed game, update or DLC | Replaces it completely, and its game is built again. Saves stay. If it fails, the installed one stays |
+| The same files as the installed ones | Copies nothing and says so. A game is built again, which retries a build that failed |
+| An update that is added but not compiled yet | Play compiles the game with it first |
+| A folder that is no decrypted game | Cafe says what to choose instead |
 | A rebuilt game | The next Play uses the new build. A running game keeps the old one until it stops |
 
 ### Build progress
@@ -183,8 +186,8 @@ and an estimate of the time left.
 | Estimate | Appears after a few of the generated C files have compiled |
 | **Hide** | Keeps the build running. After Play, the title then waits for you to press Play again |
 | **Show progress**, or **Compiling** in the top bar | Brings the popup back |
-| **Cancel** | Stops the build. What is finished stays |
-| Quit | Asks first, because it stops the build |
+| **Cancel** | Stops the build. Finished system files and system apps stay. An unfinished game starts over next time |
+| Quit | Asks first, because it stops the build. It also asks while Cafe copies a game, creates or resets the storage, backs up saves or pulls a dump |
 | **Play** | Starts the added or rebuilt game when the build has ended |
 | Cafe itself | Stays open and is not rebuilt. After you update the source tree, builds stop with a message until you run `make` and restart Cafe, if titles built from the new sources would not run in the open one |
 | `RPX_PROGRESS` | Cafe sets it for the commands it runs. It makes `scripts/setup.sh` and `runtime/recomp.mk` print `rpx-progress:` lines for Cafe. They print nothing without it |

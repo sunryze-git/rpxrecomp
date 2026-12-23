@@ -92,9 +92,10 @@ Item {
         else guest.forceActiveFocus()
     }
 
-    // Quitting ends a running compile, which starts over next time.
+    // Quitting ends the running task. Verifying changes nothing, so it may just end.
+    readonly property bool working: NandStore.busy && NandStore.job !== "verify"
     function quit() {
-        if (NandStore.compiling && !quitQuestion.visible) quitQuestion.open()
+        if (working && !quitQuestion.visible) quitQuestion.open()
         else Qt.quit()
     }
     Shortcut {
@@ -106,7 +107,7 @@ Item {
         target: root.Window.window
         // Closing again while the question is open means it.
         function onClosing(close) {
-            if (!NandStore.compiling || quitQuestion.visible) return
+            if (!root.working || quitQuestion.visible) return
             close.accepted = false
             quitQuestion.open()
         }
@@ -114,6 +115,15 @@ Item {
     CafeDialog {
         id: quitQuestion
         property Item returnFocus
+        readonly property bool copying: NandStore.job === "import" && !NandStore.rebuildingName
+        readonly property bool compiling: NandStore.compiling && !copying
+        readonly property string loss: compiling ? (NandStore.job !== "build" && NandStore.rebuildingName || "A system app")
+                                                   + " is still compiling. If you quit, it starts over next time. Finished builds are kept."
+            : copying ? "Your game is still being copied. If you quit, it is not added."
+            : NandStore.job === "init" ? "The console storage is still being created. If you quit, you have to create it again."
+            : NandStore.job === "reset" ? "The new storage is still being created. If you quit, you keep the storage you have."
+            : NandStore.job === "backup" ? "Your saves are still being backed up. If you quit, this backup is not kept."
+            : "Cafe is still copying from your console. If you quit, the dump can be incomplete until you pull it again."
         z: 10
         onAboutToShow: returnFocus = root.Window.window.activeFocusItem
         onOpened: keepButton.forceActiveFocus()
@@ -128,7 +138,7 @@ Item {
             }
             Text {
                 width: parent.width
-                text: "Stop compiling and quit?"
+                text: quitQuestion.compiling ? "Stop compiling and quit?" : "Stop and quit?"
                 color: Theme.ink
                 font.pixelSize: Theme.tTitle
                 font.weight: Font.DemiBold
@@ -136,8 +146,7 @@ Item {
             }
             Text {
                 width: parent.width
-                text: (NandStore.job !== "build" && NandStore.rebuildingName || "A system app")
-                    + " is still compiling. If you quit, it starts over next time. Finished builds are kept."
+                text: quitQuestion.loss
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
                 wrapMode: Text.Wrap
@@ -149,7 +158,7 @@ Item {
                 layoutDirection: Qt.RightToLeft
                 CafeButton {
                     id: keepButton
-                    text: "Keep compiling"
+                    text: quitQuestion.compiling ? "Keep compiling" : "Keep going"
                     primary: true
                     KeyNavigation.left: stopButton
                     onClicked: quitQuestion.close()

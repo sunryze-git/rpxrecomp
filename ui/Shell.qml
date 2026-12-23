@@ -215,6 +215,15 @@ Item {
                 shell.addMods(urls)
                 return
             }
+            if (!NandStore.exists && NandStore.isDump(urls[0])) {
+                shell.openStorage()
+                NandStore.setDumpPath(urls[0])
+                return
+            }
+            if (NandStore.importBlocked) {
+                shell.notice(NandStore.importBlocked)
+                return
+            }
             shell.openStorage()
             NandStore.importTitle(urls[0])
             if (urls.length > 1) shell.notice("Importing first folder (1 game at a time)")

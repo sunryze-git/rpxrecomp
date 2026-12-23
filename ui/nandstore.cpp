@@ -14,6 +14,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QUuid>
 #include <algorithm>
 #include <cstdio>
 #include <utility>
@@ -58,6 +59,9 @@ const CafeUiHost *host;
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
 
 QString stamp() { return QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss"); }
+
+// Part of a name that no other open Cafe uses.
+QString unique() { return QUuid::createUuid().toString(QUuid::Id128).left(12); }
 
 // The read-only folder of a packaged Cafe (runtime/package.h), or empty for one built from source.
 QString package_root() {
@@ -309,6 +313,7 @@ NandStore::~NandStore() {
     process->disconnect(this);
     stop(process);
     process->waitForFinished(3000);
+    removeUnfinished();
 }
 
 bool NandStore::compiling() const { return running == "build" || running == "rebuild" || running == "import" || running == "play"; }
@@ -498,6 +503,9 @@ void NandStore::readBundles() {
     ready_parts.clear();
     ready_titles.clear();
     stale_bundle.clear();
+    stale_id.clear();
+    stale_name.clear();
+    const std::vector<SystemTitle> apps = systemTitles(dumps);
     QStringList outdated;
     for (uint32_t i = 0; i < count; ++i) {
         const QString path = QString::fromUtf8(list[i].path), problem = QString::fromUtf8(list[i].problem);
@@ -506,11 +514,22 @@ void NandStore::readBundles() {
         if (title && !problem.isEmpty()) outdated << QFileInfo(path).dir().dirName();
         else if (title && list[i].id) ready_titles << list[i].id;
         else if (!title && problem.isEmpty()) ready_parts << (list[i].kind == CAFE_UI_BUNDLE_ROOT ? "root" : "iosu");
-        if (stale_bundle.isEmpty()) stale_bundle = problem;
+        if (problem.isEmpty() || !stale_bundle.isEmpty()) continue;
+        // Only what can be built again counts: not a game that is no longer in the storage.
+        const QString folder = title ? QFileInfo(path).dir().dirName() : QString();
+        const auto app = std::ranges::find_if(apps, [&](const SystemTitle &each) { return each.name == folder && each.buildable; });
+        if (!title) stale_name = "Cafe's system files";
+        else if (app != apps.end()) stale_name = app->label;
+        else if (folder.startsWith("00050000") && folder.size() == 16 && !titleDirectory(folder).isEmpty()) {
+            stale_id = folder;
+            stale_name = nameOf ? nameOf(folder) : QString();
+            if (stale_name.isEmpty()) stale_name = folder;
+        } else continue;
+        stale_bundle = problem;
     }
     system_total = system_built = system_outdated = 0;
     QStringList missing, unavailable;
-    for (const SystemTitle &title : systemTitles(dumps)) {
+    for (const SystemTitle &title : apps) {
         const bool runs = usable(title);
         if (!runs && !title.buildable) {
             unavailable << title.label;
@@ -574,6 +593,13 @@ void NandStore::setDumpPath(const QString &location) {
     refresh();
 }
 
+bool NandStore::isDump(const QString &location) const {
+    const QUrl url(location);
+    const QString chosen = QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : location);
+    return QFileInfo(chosen + "/storage_mlc01/sys/title").isDir()
+        || (QFileInfo(chosen).fileName() == "storage_mlc01" && QFileInfo(chosen + "/sys/title").isDir());
+}
+
 void NandStore::setFirmwarePath(const QString &location) {
     if (busy()) return;
     const QUrl url(location);
@@ -595,6 +621,7 @@ void NandStore::finish(const QString &message, bool ok) {
     const bool compiled = compiling();
     ended = running;
     running.clear();
+    unfinished.clear();
     status.clear();
     hidden = false;
     part = parts = 0;
@@ -619,8 +646,11 @@ QString NandStore::canceledMessage() const {
                             : QString("Canceled. No system apps are built yet. Games run without them.");
     if (ended == "import")
         return building.isEmpty() ? QString("Canceled. Nothing was added.")
-                                  : "Canceled. " + building_name + " is in your library. Press Play to compile it.";
-    if (ended == "play") return "Canceled. Press Play to try again.";
+             : isReady && isReady(building) ? "Canceled. The previous build of " + building_name + " is kept."
+                                            : "Canceled. " + building_name + " is in your library. Press Play to compile it from the beginning.";
+    if (ended == "play")
+        return isReady && isReady(building) ? QString("Canceled. Press Play to try again.")
+                                            : "Canceled. " + building_name + " starts compiling from the beginning when you press Play.";
     if (ended == "init" || ended == "reset") return "Canceled. Nothing was changed.";
     if (ended == "rebuild") return "Canceled. The previous build of " + building_name + " is kept.";
     return "Canceled";
@@ -679,15 +709,14 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
             lastLine = rest.section('\n', -1).trimmed();
         }
         const bool ok = code == 0 && exit == QProcess::NormalExit;
+        if (!ok || canceled) removeUnfinished();
+        unfinished.clear();
         if (ok && !canceled && then) {
             process->deleteLater();
             process = nullptr;
             return then();
         }
-        if (canceled) {
-            removePartialCopy();
-            return finish({}, false);
-        }
+        if (canceled) return finish({}, false);
         if (ok) return finish(done, true);
         // The tools' other errors end with the reason, after the path they name.
         const QString reason = !firstError.isEmpty() ? firstError : lastLine.section(": ", -1);
@@ -703,25 +732,31 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     progress.reset(clock.elapsed());
     ticker.start();
     process->start(program, arguments);
+    if (process) process_id = process->processId();
     emit changed();
     emit progressChanged();
 }
 
-// Stopping `nand install` leaves what it had copied, under a name with its process ID.
-void NandStore::removePartialCopy() {
+// A stopped command leaves what it had written. rpxrecomp's copies have names with its process ID.
+void NandStore::removeUnfinished() {
+    if (QFileInfo(unfinished).isDir()) QDir(unfinished).removeRecursively();
+    else if (!unfinished.isEmpty()) QFile::remove(unfinished);
+    const auto clear = [this](const QString &folder) {
+        for (const QString &copy : QDir(folder).entryList(QDir::Dirs | QDir::Hidden | QDir::NoSymLinks))
+            if (is_own_copy(copy, process_id)) QDir(folder + "/" + copy).removeRecursively();
+    };
+    if (running == "init" || running == "reset") return clear(QFileInfo(root).absolutePath());
     if (running != "import" || !building.isEmpty()) return;
     const QString titles = root + "/mlc/usr/title";
     // Links below the NAND lead to places that are not Cafe's to clean.
-    if (process_id <= 0 || QFileInfo(titles).canonicalFilePath() != QFileInfo(root).canonicalFilePath() + "/mlc/usr/title") return;
+    if (QFileInfo(titles).canonicalFilePath() != QFileInfo(root).canonicalFilePath() + "/mlc/usr/title") return;
     for (const QString &group : QDir(titles).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks))
-        for (const QString &copy : QDir(titles + "/" + group).entryList(QDir::Dirs | QDir::Hidden | QDir::NoSymLinks))
-            if (is_own_copy(copy, process_id)) QDir(titles + "/" + group + "/" + copy).removeRecursively();
+        clear(titles + "/" + group);
 }
 
 void NandStore::cancel() {
     if (!process || canceled) return;
     canceled = true;
-    process_id = process->processId();
     stop(process);
     emit changed();
 }
@@ -769,7 +804,8 @@ void NandStore::reset() {
         return finish("Cannot reset this storage. Check its path and close other sessions.", false);
     }
     // The current one stays in place until the new one is complete.
-    const QString now = stamp(), fresh = root + ".new " + now, backup = root + ".backup " + now;
+    const QString now = stamp(), fresh = root + ".new " + now + " " + unique(), backup = root + ".backup " + now;
+    unfinished = fresh;
     run("reset", tool, {"nand", "init", "--from", dumps, fresh}, {}, "Nothing was changed. Could not create new storage", [this, fresh, backup] {
         // rpxrecomp ends well with warnings when the dump lost files meanwhile.
         if (const QStringList missing = missing_storage_parts(fresh); !missing.isEmpty()) {
@@ -864,10 +900,22 @@ void NandStore::backupSaves(const QString &id, const QString &name) {
     for (const QChar bad : QStringLiteral("/\\:*?\"<>|")) label.remove(bad);
     label = label.simplified();
     if (!QDir().mkpath(backupsPath())) return finish("Could not create " + backupsPath(), false);
-    const QString file = backupsPath() + "/" + label + " " + stamp() + ".tar.gz";
+    const QString file = backupsPath() + "/" + label + " " + stamp();
+    // An archive has its own name only once it is complete.
+    const QString partial = file + " " + unique() + ".partial";
+    unfinished = partial;
     running.clear();
-    run("backup", "tar", {"-czf", file, "-C", root + "/mlc", QDir(root + "/mlc").relativeFilePath(source)},
-        "Saved to " + QFileInfo(file).fileName(), "Could not back up the saves");
+    run("backup", "tar", {"-czf", partial, "-C", root + "/mlc", QDir(root + "/mlc").relativeFilePath(source)}, {},
+        "Could not back up the saves", [this, partial, file] {
+            // Renaming replaces nothing, so an archive of the same second is kept.
+            for (int n = 1; n < 100; ++n) {
+                const QString archive = file + (n == 1 ? QString() : QString(" (%1)").arg(n)) + ".tar.gz";
+                if (QFile::rename(partial, archive)) return finish("Saved to " + QFileInfo(archive).fileName(), true);
+                if (!QFile::exists(archive)) break;
+            }
+            QFile::remove(partial);
+            finish("Could not back up the saves. Check the backups folder.", false);
+        });
 }
 
 void NandStore::pull(const QString &console) {
@@ -1002,24 +1050,28 @@ void NandStore::importTitle(const QString &location) {
     forgetTarget();
     run("import", tool, {"nand", "install", source, root}, {}, "Could not add the title",
         [this] {
-            const auto installed = QRegularExpression(R"(: ((?:already )?installed) ([0-9a-f]{16}) \((.+)\)$)").match(lastLine);
+            const auto installed = QRegularExpression(R"(: (already installed|installed|replaced) ([0-9a-f]{16}) \((.+)\)$)").match(lastLine);
             if (!installed.hasMatch()) return finish("Could not add the title. Open Logs for details.", false);
             // The recompiler knows the program's name, and the library the game's.
             const QString id = installed.captured(2), name = nameOf ? nameOf(id) : QString();
-            buildInstalled(id, name.isEmpty() ? installed.captured(3) : name);
+            buildInstalled(id, name.isEmpty() ? installed.captured(3) : name, installed.captured(1));
         },
         {}, "Copying the game to the console storage");
 }
 
 // Only games have a program to recompile. An update changes its game's program, so the game is
 // built again; an update with no game installed waits for it.
-void NandStore::buildInstalled(const QString &installedId, const QString &name) {
+void NandStore::buildInstalled(const QString &installedId, const QString &name, const QString &how) {
     const bool update = installedId.startsWith("0005000e");
     const QString id = update ? "00050000" + installedId.mid(8) : installedId;
-    if (!id.startsWith("00050000")) return finish("Added " + name + ". It has no program to compile.", true);
-    if (update && titleDirectory(id).isEmpty())
-        return finish("Added the update for " + name + ". It applies when you add the game.", true);
-    buildGame("import", id, name, [this, name] { finish(name + " is ready to play.", true); });
+    const QString title = update ? "the update for " + name : name;
+    const QString outcome = how == "already installed" ? (update ? "The update for " : "") + name + " was already installed, so nothing was copied."
+                          : how == "replaced" ? "Replaced " + title + " with this version." : "Added " + title + ".";
+    if (!id.startsWith("00050000")) return finish(outcome + " It has no program to compile.", true);
+    if (update && titleDirectory(id).isEmpty()) return finish(outcome + " It applies when you add the game.", true);
+    buildGame("import", id, name, [this, name, how, outcome] {
+        finish((how == "installed" ? QString() : outcome + " ") + name + " is ready to play.", true);
+    });
 }
 
 void NandStore::rebuildTitle(const QString &id, const QString &name) {

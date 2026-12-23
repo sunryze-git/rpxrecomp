@@ -192,7 +192,7 @@ CafeDialog {
             Text {
                 id: outcomeText
                 width: parent.width - Theme.s3
-                text: (popup.playable ? "It is in your library." : popup.outcome) + (popup.needsRestart ? "\nCafe was updated. Restart to use the new version." : "")
+                text: (popup.playable && popup.outcome === popup.builtName + " is ready to play." ? "It is in your library." : popup.outcome) + (popup.needsRestart ? "\nCafe was updated. Restart to use the new version." : "")
                 color: popup.outcomeOk ? Theme.ink : Theme.danger
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap

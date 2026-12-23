@@ -27,7 +27,11 @@ class NandStore : public QObject {
     Q_PROPERTY(bool hasDump READ hasDump NOTIFY changed)
     Q_PROPERTY(bool hasFirmware READ hasFirmware NOTIFY changed)
     Q_PROPERTY(int titles READ titles NOTIFY changed)
+    // Why the first bundle that has to be built again cannot be used, or empty, with the name of what it holds
+    // and the ID of a game.
     Q_PROPERTY(QString staleBundle READ staleBundle NOTIFY changed)
+    Q_PROPERTY(QString staleName READ staleName NOTIFY changed)
+    Q_PROPERTY(QString staleId READ staleId NOTIFY changed)
     // What to choose, or what is wrong with the chosen dump and firmware and what to do. Empty when there is
     // nothing to say.
     Q_PROPERTY(QString dumpStatus READ dumpStatus NOTIFY changed)
@@ -126,6 +130,8 @@ public:
     bool hasFirmware() const { return firmware_ready; }
     int titles() const { return installed; }
     QString staleBundle() const { return stale_bundle; }
+    QString staleName() const { return stale_name; }
+    QString staleId() const { return stale_id; }
     bool restartNeeded() const { return needs_restart; }
     bool busy() const { return process != nullptr; }
     QString job() const { return running; }
@@ -163,6 +169,8 @@ public:
     Q_INVOKABLE void showBackups();
     Q_INVOKABLE void showDumps();
     Q_INVOKABLE void setDumpPath(const QString &location);
+    // Whether this folder (a path or file URL) holds a console dump, complete or not.
+    Q_INVOKABLE bool isDump(const QString &location) const;
     Q_INVOKABLE void setFirmwarePath(const QString &location);
     Q_INVOKABLE void recheck();
     // Looks for another Cafe on disk, and returns restartNeeded. Reads the program only when its file changed.
@@ -216,7 +224,8 @@ private:
     void run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
              const QString &failed, std::function<void()> then = {}, const QStringList &environment = {},
              const QString &step = {});
-    void buildInstalled(const QString &id, const QString &name);
+    // `how` is what rpxrecomp did: installed, replaced or already installed.
+    void buildInstalled(const QString &id, const QString &name, const QString &how);
     // Builds IOSU and root first if they cannot run, then the title. `then` follows both.
     void buildGame(const QString &job, const QString &id, const QString &name, std::function<void()> then);
     void buildTitleBundle(const QString &job, const QString &id, const QString &name, std::function<void()> then);
@@ -228,7 +237,8 @@ private:
     QString partsBlocked(const QStringList &parts) const;
     // Ends building system apps: well only when all of `parts` can run.
     void finishApps(const QStringList &parts);
-    void removePartialCopy();
+    // Removes what a command that did not end well left.
+    void removeUnfinished();
     // What the files and folders that verifying checks look like, without reading them, and whether the NAND
     // is in use.
     QByteArray storageState() const;
@@ -246,7 +256,7 @@ private:
     QString building, building_name, backup_id;
     // The first error a command printed, and the last line that says anything.
     QString firstError, lastLine;
-    QString dump_status, firmware_status, nand_problem, stale_bundle, system_missing, system_unavailable;
+    QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_missing, system_unavailable;
     // Which of iosu and root can run, and the IDs of the titles that can.
     QStringList ready_parts;
     QList<quint64> ready_titles;
@@ -259,7 +269,8 @@ private:
     std::unique_ptr<QFile> checked_program;
     int installed = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
     QProcess *process = nullptr;
-    qint64 process_id = 0; // of the canceled command
+    qint64 process_id = 0; // of the last command
+    QString unfinished; // a file or folder that is complete only when the running command ends well
     BuildProgress progress;
     QElapsedTimer clock;
     QTimer ticker;
