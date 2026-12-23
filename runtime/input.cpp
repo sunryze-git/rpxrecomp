@@ -4,8 +4,10 @@
 #include "iosu.h"
 #include "kernel.h"
 #include "runtime.h"
+#include "input_recording.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 
@@ -115,6 +117,21 @@ ProcessLocal<uint32_t> g_previous_buttons;
 // HOME as the last VPADRead of any process saw it.
 bool g_home_held = false;
 
+input_recording::Recording &recording() {
+    static input_recording::Recording files(getenv("RECOMP_INPUT_RECORD"), getenv("RECOMP_INPUT_REPLAY"));
+    return files;
+}
+
+// Everything that looks at the controller goes through here, so a replay sees the recorded order.
+input_recording::Sample read_controller() {
+    const auto live = g_input.controller.read();
+    input_recording::Sample sample{g_input.buttons | live.pad.buttons, live.pad.left_x, live.pad.left_y,
+                                   live.pad.right_x, live.pad.right_y, g_input.touched ? 1u : 0u,
+                                   uint32_t(g_input.touch_x), uint32_t(g_input.touch_y), live.motion};
+    recording().apply(sample);
+    return sample;
+}
+
 } // namespace
 
 HLE(VPADRead) {
@@ -126,8 +143,8 @@ HLE(VPADRead) {
     if (error) st32(error, 0);
     if (!ARG(2)) RETURN(0);
     memset(MEM(status), 0, kStatusSize);
-    const auto [pad, motion] = g_input.controller.read();
-    uint32_t buttons = g_input.buttons | pad.buttons;
+    const auto pad = read_controller();
+    const uint32_t buttons = pad.buttons;
     uint32_t &previous = *g_previous_buttons;
     // One press reaches one process: the HOME Menu it opens must not see it again.
     bool home = buttons & kButtonHome;
@@ -149,16 +166,16 @@ HLE(VPADRead) {
     stf32(status + 0x10, std::clamp(pad.left_y - origin.ly, -1.f, 1.f));
     stf32(status + 0x14, std::clamp(pad.right_x - origin.rx, -1.f, 1.f));
     stf32(status + 0x18, std::clamp(pad.right_y - origin.ry, -1.f, 1.f));
-    write_motion(status, motion);
+    write_motion(status, pad.motion);
     previous = buttons;
     // The same sample goes into the raw and both filtered touch entries.
     TouchData touch{};
-    touch.touched = g_input.touched ? 1 : 0;
+    touch.touched = (uint16_t)pad.touched;
     // vpad.rpl 0x02006AE8 reports invalid coordinates while nothing touches the screen. Programs can take
     // a valid sample for stylus input and ignore the buttons.
     touch.validity = touch.touched ? 0 : kTouchInvalid;
-    touch.x = (uint16_t)g_input.touch_x.load();
-    touch.y = (uint16_t)g_input.touch_y.load();
+    touch.x = (uint16_t)pad.touch_x;
+    touch.y = (uint16_t)pad.touch_y;
     for (uint32_t n = 0; n < 3; n++) memcpy(MEM(status + kTouchOffset + 8 * n), &touch, sizeof touch);
     if (uint32_t callback = calibration_sample()) {
         sched_leave();
@@ -249,12 +266,12 @@ HLE_UNLOCKED(WPADProbe) {
 HLE_UNLOCKED(VPADInit) {}
 HLE_UNLOCKED(VPADShutdown) {}
 HLE(VPADSetStickOrigin) {
-    auto pad = g_input.controller.read().pad;
+    auto pad = read_controller();
     if (!ARG(0)) *g_origin = {pad.left_x, pad.left_y, pad.right_x, pad.right_y};
 }
 HLE(VPADSetGyroAngle) {
     Vec3 angle{float(c->f[1]), float(c->f[2]), float(c->f[3])};
-    g_motion->angle_offset = angle - g_input.controller.read().motion.angle;
+    g_motion->angle_offset = angle - read_controller().motion.angle;
 }
 HLE(VPADSetGyroDirection) {
     auto vector = [](uint32_t addr) {
@@ -262,7 +279,7 @@ HLE(VPADSetGyroDirection) {
     };
     uint32_t addr = ARG(1);
     Direction dir{vector(addr), vector(addr + 12), vector(addr + 24)};
-    g_motion->base = dir * g_input.controller.read().motion.dir.transpose();
+    g_motion->base = dir * read_controller().motion.dir.transpose();
 }
 HLE(VPADEnableGyroAccRevise) { g_motion->revise = true; }
 HLE(VPADDisableGyroAccRevise) { g_motion->revise = false; }

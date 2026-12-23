@@ -336,6 +336,8 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 | `RECOMP_PRESS` | `buttons,frame` | Hold the GamePad buttons (hexadecimal `VPAD` mask, `8000` is A) for a few frames from that frame. Separate several with `;` |
 | `RECOMP_STICKS` | `frame,leftX,leftY,rightX,rightY` | Set both sticks. Each axis ranges from -1 to 1, positive right and up. The values hold until the next entry |
 | `RECOMP_MOTION` | `frame,pitch,yaw,roll` | Set GamePad motion in degrees. The first entry sets the starting pose. Later entries interpolate rotation at 60 frames per second |
+| `RECOMP_INPUT_RECORD` | file | Save every GamePad sample the program reads or calibrates with (buttons, sticks, touch and motion) to a new file |
+| `RECOMP_INPUT_REPLAY` | file | Feed a recording back, one sample per read, then return to live input. Start from the same saved data as the recording. A program that seeds its random numbers from the time can still play out differently |
 
 ### Audio
 

@@ -1,5 +1,7 @@
 #include "runtime.h"
 #include <cassert>
+#include <filesystem>
+#include <unistd.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/input.cpp"
@@ -48,7 +50,69 @@ uint32_t call(ppc_func_t *fn, std::initializer_list<uint32_t> args = {}) {
     return cpu.r[3];
 }
 
+// A replay gives back each recorded sample in order, then the live one, and never overwrites a recording.
+void check_recording() {
+    using input_recording::Recording;
+    const auto path = (std::filesystem::temp_directory_path() / ("input_test." + std::to_string(getpid()))).string();
+    std::filesystem::remove(path);
+    auto sample = [](uint32_t n) {
+        input_recording::Sample s{n, n * 0.25f, -1, 0, 1, n & 1, n * 10, n * 20, {}};
+        s.motion.move({n * 0.01f, 0, 0}, 0.5f);
+        return s;
+    };
+    auto same = [](const input_recording::Sample &a, const input_recording::Sample &b) { return !memcmp(&a, &b, sizeof a); };
+    {
+        Recording record(path.c_str(), nullptr);
+        for (uint32_t n = 0; n < 3; ++n) {
+            auto s = sample(n);
+            record.apply(s);
+            assert(same(s, sample(n)));
+        }
+    }
+    const auto size = std::filesystem::file_size(path);
+    Recording replay(path.c_str(), path.c_str());
+    for (uint32_t n = 0; n < 5; ++n) {
+        auto s = sample(9);
+        replay.apply(s);
+        assert(same(s, sample(n < 3 ? n : 9)));
+    }
+    assert(std::filesystem::file_size(path) == size);
+    std::filesystem::remove(path);
+}
+
+// Calibration reads the controller too, so a replay must feed it the recorded samples.
+void check_calibration_replay(uint8_t *memory) {
+    using input_recording::Recording;
+    const auto path = (std::filesystem::temp_directory_path() / ("input_test_cal." + std::to_string(getpid()))).string();
+    std::filesystem::remove(path);
+    constexpr uint32_t out = 512, kStatus = 0xAC;
+    auto run = [&](const display::pad::Sample &live) {
+        Process process;
+        process.mem = memory;
+        ProcessScope scope(&process);
+        g_input.controller.update(live);
+        call(impl_VPADRead, {0, out, 1, 0});
+        for (int i = 0; i < 9; ++i) stf32(320 + i * 4, i % 4 == 0);
+        call(impl_VPADSetStickOrigin, {0});
+        call(impl_VPADSetGyroAngle, {0});
+        call(impl_VPADSetGyroDirection, {0, 320});
+        call(impl_VPADRead, {0, out, 1, 0});
+        return std::vector<uint8_t>(memory + out, memory + out + kStatus);
+    };
+    display::pad::Sample held;
+    held.pad.left_y = 0.75f;
+    held.motion.move({-0.125f, 0, 0}, 0.25f);
+    recording() = Recording(path.c_str(), nullptr);
+    const auto recorded = run(held);
+    recording() = Recording(nullptr, path.c_str());
+    assert(run({}) == recorded);
+    recording() = Recording(nullptr, nullptr);
+    g_input.controller.update({});
+    std::filesystem::remove(path);
+}
+
 int main() {
+    check_recording();
     Process process;
     tls_process = &process;
     uint8_t memory[1024]{};
@@ -81,6 +145,7 @@ int main() {
         call(impl_VPADGetTPCalibrationParam, {0, 108});
         assert(!memcmp(memory + 96, memory + 108, 12));
     }
+    check_calibration_replay(memory);
     call(impl_VPADResetTPToDefault, {0});
     call(impl_VPADStartAccCalibration, {0, 0x1200});
     for (int n = 0; n < 29; ++n) assert(!calibration_sample());
