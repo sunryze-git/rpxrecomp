@@ -14,6 +14,10 @@ Item {
         filterField.forceActiveFocus(Qt.TabFocusReason)
         return true
     }
+    function focusLog(event) {
+        event.accepted = log.count > 0
+        if (event.accepted) log.forceActiveFocus(Qt.TabFocusReason)
+    }
 
     PageHeader {
         id: toolbar
@@ -27,12 +31,13 @@ Item {
             Accessible.name: "Filter logs"
             text: LogModel.filter
             onTextEdited: LogModel.filter = text
-            Keys.onDownPressed: event => {
-                if (log.count > 0) {
-                    log.forceActiveFocus(Qt.TabFocusReason)
-                    event.accepted = true
-                }
+            Keys.onDownPressed: event => root.focusLog(event)
+            Keys.onRightPressed: event => {
+                event.accepted = cursorPosition === length
+                if (event.accepted) errorsButton.forceActiveFocus(Qt.TabFocusReason)
             }
+            // Before the menu's shortcut takes it.
+            Keys.onShortcutOverride: event => event.accepted = event.key === Qt.Key_Escape && text.length > 0
             Keys.onEscapePressed: event => {
                 if (text.length > 0) {
                     LogModel.filter = ""
@@ -44,14 +49,20 @@ Item {
         Row {
             id: tools
             spacing: Theme.s2
+            Keys.onDownPressed: event => root.focusLog(event)
 
             CafeButton {
+                id: errorsButton
+                KeyNavigation.left: filterField
+                KeyNavigation.right: copyButton
                 text: LogModel.errorCount > 0 ? "Errors (" + LogModel.errorCount + ")" : "Errors"
                 chosen: LogModel.errorsOnly
                 Accessible.checked: LogModel.errorsOnly
                 onClicked: LogModel.errorsOnly = !LogModel.errorsOnly
             }
             CafeButton {
+                id: copyButton
+                KeyNavigation.right: clearButton
                 text: "Copy"
                 quiet: true
                 enabled: log.count > 0
@@ -61,6 +72,7 @@ Item {
                 }
             }
             CafeButton {
+                id: clearButton
                 text: "Clear"
                 quiet: true
                 enabled: LogModel.totalCount > 0
@@ -87,25 +99,39 @@ Item {
         bottomMargin: Theme.s4
         clip: true
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: CafeScrollBar { focused: log.activeFocus }
+        ScrollBar.vertical: CafeScrollBar {
+            id: bar
+            focused: log.activeFocus
+            onPressedChanged: if (!pressed) log.following = log.atYEnd
+        }
         model: LogModel
+        // Without a current line, which would take the focus from the list.
+        currentIndex: -1
         // Follows the newest line until the reader scrolls up.
         property bool following: true
         onMovementEnded: following = atYEnd
 
-        // Up and down scroll a few lines; up at the top goes back to the toolbar/tabs.
+        // Up and down scroll a few lines; up at the top goes back to the toolbar/tabs, but a held key stops there.
         activeFocusOnTab: count > 0
         function scrollLines(lines) {
             contentY = Math.max(originY - topMargin, Math.min(contentY + lines * 28, originY + contentHeight - height + bottomMargin))
             following = atYEnd
         }
+        // positionViewAtEnd stops short of the margin, which is not atYEnd.
+        function showEnd() {
+            positionViewAtEnd()
+            contentY = Math.max(originY - topMargin, originY + contentHeight - height + bottomMargin)
+        }
         Keys.onUpPressed: event => {
-            event.accepted = !atYBeginning
-            if (event.accepted) scrollLines(-3)
+            event.accepted = !atYBeginning || event.isAutoRepeat
+            if (!atYBeginning) scrollLines(-3)
         }
         Keys.onDownPressed: scrollLines(3)
-        onCountChanged: if (following) Qt.callLater(positionViewAtEnd)
-        Component.onCompleted: positionViewAtEnd()
+        onCountChanged: {
+            if (count === 0) following = true
+            if (following && !bar.pressed) Qt.callLater(showEnd)
+        }
+        Component.onCompleted: showEnd()
 
         Text {
             anchors.centerIn: parent

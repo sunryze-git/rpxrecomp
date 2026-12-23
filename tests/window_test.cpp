@@ -401,6 +401,76 @@ int main(int argc, char **argv) {
     press(Qt::Key_Return);
     CHECK(mods() == QStringList({"Faster", "Slower"}) && !find("Extra") && find("Faster"));
 
+    // The log and its buttons are reached and scrolled with the arrow keys alone.
+    auto *logs = window.engine()->singletonInstance<LogModel *>("Cafe.Ui", "LogModel");
+    const auto print = [](int lines) {
+        LogCapture capture;
+        for (int i = 0; i < lines; ++i) std::fprintf(stderr, "line %d\n", i);
+    };
+    open(4);
+    print(100);
+    QQuickItem *log = with("following", true);
+    CHECK(log && logs->totalCount() >= 100 && log->property("atYEnd").toBool());
+    const auto top = [&] { return log->property("contentY").toDouble(); };
+    press(Qt::Key_Right, true);
+    QQuickItem *filter = window.activeFocusItem();
+    CHECK(filter->property("placeholderText") == "Filter logs…");
+    press(Qt::Key_Right, true);
+    CHECK(focused().startsWith("Errors"));
+    press(Qt::Key_Right, true);
+    CHECK(focused() == "Copy");
+    press(Qt::Key_Right, true);
+    CHECK(focused() == "Clear");
+    press(Qt::Key_Down, true);
+    CHECK(log->hasActiveFocus());
+    double before = top();
+    press(Qt::Key_Up, true);
+    CHECK(log->hasActiveFocus() && top() < before && !log->property("following").toBool());
+    press(Qt::Key_Down, true);
+    CHECK(log->hasActiveFocus() && log->property("following").toBool());
+    filter->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Down, true);
+    CHECK(log->hasActiveFocus());
+    // Holding Up stops at the top.
+    for (int i = 0; i < 40; ++i) send(Qt::Key_Up, true, i > 0);
+    CHECK(log->hasActiveFocus() && log->property("atYBeginning").toBool());
+    press(Qt::Key_Up);
+    CHECK(focused() == "Clear");
+    for (int i = 0; i < 40; ++i) QMetaObject::invokeMethod(log, "scrollLines", QVariant(3));
+    CHECK(log->property("following").toBool());
+    // Right moves the cursor while there is text after it.
+    filter->forceActiveFocus(Qt::TabFocusReason);
+    logs->setFilter("line 1");
+    filter->setProperty("cursorPosition", 5);
+    press(Qt::Key_Right);
+    CHECK(filter->hasActiveFocus() && filter->property("cursorPosition") == 6);
+    press(Qt::Key_Right);
+    CHECK(focused().startsWith("Errors"));
+    press(Qt::Key_Left);
+    CHECK(filter->hasActiveFocus());
+    logs->setFilter("");
+    QTest::qWait(50);
+    // Dragging the scroll bar up stops following the newest line, and Clear follows it again.
+    QQuickItem *bar = with("minimumSize", 0.08, log);
+    CHECK(bar && log->property("atYEnd").toBool());
+    const auto along = [&](double part) { return bar->mapToScene(QPointF(bar->width() / 2, bar->height() * part)).toPoint(); };
+    QTest::mousePress(view, Qt::LeftButton, {}, along(0.95));
+    for (const double part : {0.8, 0.6, 0.5}) QTest::mouseMove(view, along(part), 20);
+    before = top();
+    print(1);
+    QTest::qWait(50);
+    CHECK(!log->property("atYEnd").toBool() && qAbs(top() - before) < 1);
+    QTest::mouseRelease(view, Qt::LeftButton, {}, along(0.5));
+    before = top();
+    print(1);
+    QTest::qWait(50);
+    CHECK(!log->property("atYEnd").toBool() && qAbs(top() - before) < 1);
+    click(find("Clear"));
+    CHECK(logs->totalCount() == 0);
+    print(100);
+    QTest::qWait(50);
+    CHECK(log->property("atYEnd").toBool());
+
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
     QTest::qWait(50);
 
