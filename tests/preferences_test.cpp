@@ -298,8 +298,14 @@ int main() {
         if (!std::strcmp(name, "RECOMP_TRACE_ASYNC")) trace = !std::strcmp(value, "1");
     });
     assert(trace);
+    // Restoring the rendering defaults changes nothing else that is saved with them.
+    prefs.set("network", false);
+    prefs.set("safeMode", true);
     prefs.reset("engine");
-    assert(!prefs.restartNeeded() && !Preferences::saved("asyncTrace").toBool());
+    assert(!Preferences::saved("safeMode").toBool() && !Preferences::saved("network").toBool() && Preferences::saved("asyncTrace").toBool());
+    prefs.set("network", true);
+    prefs.set("asyncTrace", false);
+    assert(!prefs.restartNeeded());
 
     assert(!prefs.integer("fastShaderMath"));
     prefs.set("fastShaderMath", true);
@@ -354,7 +360,8 @@ int main() {
     for (const char *name : {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD"})
         assert(!game.contains(name));
     assert(game.value("RECOMP_AUDIO_OUTPUT") == "By hand");
-    for (const char *group : {"engine", "graphics", "audio"}) prefs.reset(group);
+    for (const char *group : {"graphics", "audio"}) prefs.reset(group);
+    prefs.set("asyncTrace", false);
     assert(!prefs.restartNeeded());
     host.launch = nullptr;
 

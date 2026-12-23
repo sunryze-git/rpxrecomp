@@ -256,8 +256,10 @@ void Preferences::reload() {
 }
 
 void Preferences::reset(const QString &group) {
+    // Saved with the rendering options, but not one of them.
+    static const QStringList apart{"network", "asyncTrace"};
     for (const Entry &entry : entries())
-        if (group == entry.group) set(entry.name, entry.fallback);
+        if (group == entry.group && !apart.contains(entry.name)) set(entry.name, entry.fallback);
 }
 
 bool Preferences::bind(const QString &button, int key) {

@@ -50,6 +50,7 @@ Column {
             onToggled: Preferences.set("gpuDetile", checked)
         }
     }
+    ResetRow { group: "engine" }
 
     SettingGroup { text: "Network" }
     SettingRow {
@@ -73,7 +74,6 @@ Column {
         }
     }
     RestartRow { running: page.running }
-    ResetRow { group: "engine" }
 
     SettingGroup { text: "Debug" }
     SettingRow {
