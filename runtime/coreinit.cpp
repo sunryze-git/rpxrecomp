@@ -21,15 +21,15 @@ void report(std::string text) {
     ppc_log_write(text.data(), text.size());
 }
 
-// The host clock stands in for the console's real-time clock. A time a program sets moves
-// OSGetTime in every process until the runtime exits.
-std::atomic<int64_t> g_clock_adjustment;
-
+// The host's local time stands in for the console's clock. A time a program sets moves OSGetTime in
+// every process, and in later runs.
 uint64_t boot_time_ticks() {
+    const int64_t adjustment = guest_clock::state().adjustment;
     if (guest_clock::enabled())
-        return (uint64_t)(guest_clock::fixed_epoch() - kEpochOffset) * kTicksPerSecond + g_clock_adjustment;
-    static const uint64_t value = (uint64_t)(time(nullptr) - kEpochOffset) * kTicksPerSecond - os_ticks();
-    return value + g_clock_adjustment;
+        return (uint64_t)(guest_clock::fixed_epoch() - kEpochOffset) * kTicksPerSecond + adjustment;
+    static const uint64_t value =
+        (uint64_t)(time(nullptr) + guest_clock::utc_offset() - kEpochOffset) * kTicksPerSecond - os_ticks();
+    return value + adjustment;
 }
 
 struct SystemInfo {
@@ -49,11 +49,7 @@ ProcessLocal<uint32_t> g_system_info;
 } // namespace
 
 uint64_t os_time() { return boot_time_ticks() + os_ticks(); }
-void set_os_time(uint64_t time) {
-    int64_t delta = (int64_t)(time - os_time());
-    g_clock_adjustment += delta;
-    guest_clock::state().adjustment.fetch_add(delta, std::memory_order_acq_rel);
-}
+void set_os_time(uint64_t time) { guest_clock::adjust((int64_t)(time - os_time())); }
 
 HLE(OSReport) { report(guest_format(c, ARG(0), 4)); }
 HLE(OSReportVerbose) { report(guest_format(c, ARG(0), 4)); }

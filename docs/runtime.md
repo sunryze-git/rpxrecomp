@@ -964,7 +964,18 @@ How ACP stores and returns the time:
    (`nn_acp` 0x0200c944).
 
 The virtual RTC counts from 2000, so the epoch difference is 946684800000000 microseconds. Both
-clocks follow host time, or the same simulated time with `RECOMP_FRAME_CLOCK`.
+clocks follow host time in UTC, or the same simulated time with `RECOMP_FRAME_CLOCK`.
+
+#### Console clock
+
+The console has no time zone. Its clock holds the time its owner set, and MCP keeps that as an offset
+from the RTC count in `rtc.xml`. The virtual console starts from the host's local time instead,
+because an offset from a dump belongs to that console's own RTC. `OSGetTime` and the IOSU calendar
+show local time, and the RTC count stays in UTC.
+
+A clock set by a program is saved in the NAND's `clock` file, as seconds from the host's local time,
+and applies in later runs. Delete the file to follow the host again. `RECOMP_FRAME_CLOCK` ignores both
+the time zone and the file.
 
 #### `nn_ac`
 

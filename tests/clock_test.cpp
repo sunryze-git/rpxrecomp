@@ -1,7 +1,10 @@
 #include "clock.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <thread>
+#include <unistd.h>
 
 int main() {
     auto &st = guest_clock::state();
@@ -131,6 +134,41 @@ int main() {
     st.configure_refresh_hz("-30");
     assert(guest_clock::refresh_hz() == 60);
     assert(!guest_clock::refresh_hz_from_env());
+
+    // The calendar has the host's offset, and a clock that a program set is there in the next run.
+    setenv("TZ", "TEST+6", 1);
+    assert(guest_clock::utc_offset() == -6 * 3600);
+    char file[] = "/tmp/clock-test-XXXXXX";
+    int fd = mkstemp(file);
+    assert(fd >= 0 && close(fd) == 0);
+    constexpr int64_t second = guest_clock::kTicksPerSecond;
+    st.configure(nullptr);
+    guest_clock::keep_adjustment(file);
+    assert(st.adjustment == 0);
+    guest_clock::adjust(-7200 * second);
+    guest_clock::adjust(3600 * second + second / 2);
+    assert(guest_clock::adjustment_us() == -3599'500'000);
+    st.configure(nullptr);
+    guest_clock::keep_adjustment(file);
+    assert(st.adjustment == -3599 * second);
+    // The fixed clock neither reads nor changes it.
+    st.adjustment_file.clear();
+    st.configure("1");
+    guest_clock::keep_adjustment(file);
+    guest_clock::adjust(second);
+    assert(st.adjustment == second);
+    st.configure(nullptr);
+    guest_clock::keep_adjustment(file);
+    assert(st.adjustment == -3599 * second);
+    // A damaged file counts for nothing.
+    for (const char *text : {"9223372036854775807", "-9223372036854775808", "99999999999999999999", "3600junk", ""}) {
+        FILE *out = fopen(file, "w");
+        assert(out && fputs(text, out) >= 0 && fclose(out) == 0);
+        st.configure(nullptr);
+        guest_clock::keep_adjustment(file);
+        assert(st.adjustment == 0);
+    }
+    assert(remove(file) == 0);
 
     puts("clock_test: ok");
     return 0;

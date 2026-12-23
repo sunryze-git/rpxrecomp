@@ -288,8 +288,19 @@ void test_dependencies() {
     g_bundle.section_count = 0;
 }
 
+// OSGetTime is the host's local time until a program sets the clock.
+static void test_local_time() {
+    setenv("TZ", "TEST+6", 1);
+    const auto seconds = [] { return (int64_t)(os_time() / kTicksPerSecond) + kEpochOffset; };
+    const int64_t local = time(nullptr) - 6 * 3600;
+    assert(seconds() >= local - 1 && seconds() <= local + 1);
+    set_os_time(os_time() + 3600ull * kTicksPerSecond);
+    assert(seconds() >= local + 3599 && seconds() <= local + 3601);
+}
+
 int main() {
     alarm(30);
+    test_local_time();
     static uint8_t memory[4096];
     memcpy(memory + kNameX, "X", 2);
     Process process;

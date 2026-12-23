@@ -369,6 +369,7 @@ Nand &nand() {
         std::unique_ptr<Nand> opened = Nand::open(root, error);
         if (!opened) fatal("NAND %s: %s", root.c_str(), error.c_str());
         if (!error.empty()) log_line("NAND: %s", error.c_str());
+        guest_clock::keep_adjustment(root + "/clock");
         return opened.release();
     }();
     return *instance;

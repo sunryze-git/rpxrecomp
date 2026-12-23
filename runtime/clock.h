@@ -4,11 +4,14 @@
 // reach each capture frame at the same guest timestamp.
 #pragma once
 
+#include "platform.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <ctime>
+#include <string>
 
 namespace guest_clock {
 
@@ -32,7 +35,9 @@ struct State {
     std::atomic<uint32_t> paused{0};
     std::atomic<uint64_t> last_frame_host_ns{0};
     std::atomic<uint64_t> last_idle_ns{0};
+    // The clock a program set, as ticks from the clock it had. It is kept in the file, when there is one.
     std::atomic<int64_t> adjustment{0};
+    std::string adjustment_file;
     timespec boot_mono{};
 
     State() {
@@ -92,6 +97,50 @@ inline uint64_t host_ticks() {
 }
 
 inline bool enabled() { return state().enabled; }
+
+// The console has no time zone: its clock and saves hold the wall time its owner set, so the guest's
+// calendar runs on the host's local time. RTC_COUNTER stays in UTC, since setting the clock does not
+// change the console's counter either, and ACP's saved network time counts from it.
+inline int64_t utc_offset() {
+    static const int64_t offset = [] {
+        time_t now = time(nullptr);
+        tm local;
+        localtime_r(&now, &local);
+        return (int64_t)timegm(&local) - now;
+    }();
+    return offset;
+}
+
+// Reads the clock that a program set in an earlier run, in seconds from the host's, and keeps later changes.
+inline void keep_adjustment(const std::string &file) {
+    if (enabled()) return;
+    auto &s = state();
+    s.adjustment_file = file;
+    constexpr long long kLimit = 200ll * 366 * 86400; // further than any date the console can show
+    long long seconds;
+    char rest;
+    if (FILE *in = fopen(file.c_str(), "r")) {
+        if (fscanf(in, "%lld %c", &seconds, &rest) == 1 && seconds >= -kLimit && seconds <= kLimit)
+            s.adjustment = seconds * (int64_t)kTicksPerSecond;
+        fclose(in);
+    }
+}
+
+inline void adjust(int64_t delta) {
+    auto &s = state();
+    int64_t ticks = s.adjustment.fetch_add(delta, std::memory_order_acq_rel) + delta;
+    if (s.adjustment_file.empty()) return;
+    FILE *out = fopen(s.adjustment_file.c_str(), "w");
+    bool written = out && fprintf(out, "%lld\n", (long long)(ticks / (int64_t)kTicksPerSecond)) > 0;
+    if (out && fclose(out)) written = false;
+    if (!written) fprintf(stderr, "cannot save the console's clock in %s\n", s.adjustment_file.c_str());
+}
+
+// The adjustment in microseconds.
+inline int64_t adjustment_us() {
+    int64_t ticks = state().adjustment.load(std::memory_order_acquire);
+    return ticks / (int64_t)kTicksPerSecond * 1000000 + ticks % (int64_t)kTicksPerSecond * 1000000 / (int64_t)kTicksPerSecond;
+}
 inline int64_t fixed_epoch() { return state().start_epoch; }
 
 inline uint32_t refresh_hz() { return state().refresh_hz.load(std::memory_order_acquire); }

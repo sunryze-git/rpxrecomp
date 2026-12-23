@@ -680,13 +680,14 @@ int32_t write_seconds(uint32_t out, uint64_t microseconds) {
 }
 
 // The calendar in microseconds since 1970-01-01. The RTC counts from 2000, but the kernel's calendar
-// is Unix time: ACP (0xe0022554) and FPD (0xe31186ac) subtract 946684800 seconds from it.
+// counts from 1970: ACP (0xe0022554) and FPD (0xe31186ac) subtract 946684800 seconds from it. It is
+// the clock that OSGetTime reads.
 uint64_t calendar_us() {
     constexpr uint64_t kEpoch2000 = (uint64_t)guest_clock::kEpochOffset * 1000000;
     if (guest_clock::enabled()) return guest_clock::ticks_to_us(guest_clock::fixed_os_time()) + kEpoch2000;
     timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    return (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+    return (now.tv_sec + guest_clock::utc_offset()) * 1000000 + now.tv_nsec / 1000 + guest_clock::adjustment_us();
 }
 
 void trace(const ARMContext *c, uint32_t number, int32_t result) {
@@ -828,7 +829,7 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     case 0x1A:
         return write_time(a(0), uptime_us());
     case 0x1B: // SetBspData(time), MCP's only: the calendar's base, which 0x1D and 0x1E add to the uptime
-               // (0x0812a400). The calendar here is the host's clock.
+               // (0x0812a400). The calendar here follows guest_clock.
         return pid == 1 ? kOk : kAccess;
     case 0x1C: { // (out): {year, month, day, hour, minute, second, microsecond} of the calendar (0x08131528)
         if (!a(0)) return kInvalid;

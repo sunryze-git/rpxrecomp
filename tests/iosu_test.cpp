@@ -99,8 +99,10 @@ void test_vector_limit(uint32_t queue) {
     CHECK((int32_t)ild32(kMessage + 4) == iosu::kInvalidArgument);
 }
 
-// The calendar calls count from 1970, and the date agrees with them.
+// The calendar calls count local time from 1970, and the date agrees with them.
 void test_calendar() {
+    setenv("TZ", "TEST+6", 1);
+    constexpr int64_t kOffset = -6 * 3600;
     constexpr uint32_t kTime = kMemory + 0x700;
     time_t before = time(nullptr);
     CHECK(call(0x1D, {kTime}) == 0);
@@ -108,12 +110,13 @@ void test_calendar() {
     CHECK(call(0x1E, {kTime}) == 0);
     int64_t whole_seconds = ild32(kTime + 4);
     time_t after = time(nullptr);
-    CHECK(seconds >= before && seconds <= after);
-    CHECK(whole_seconds >= before && whole_seconds <= after);
+    CHECK(seconds >= before + kOffset && seconds <= after + kOffset);
+    CHECK(whole_seconds >= before + kOffset && whole_seconds <= after + kOffset);
     CHECK(call(0x1C, {kTime}) == 0);
     tm date;
+    after += kOffset;
     gmtime_r(&after, &date);
-    CHECK(ild32(kTime) == (uint32_t)date.tm_year + 1900);
+    CHECK(ild32(kTime) == (uint32_t)date.tm_year + 1900 && ild32(kTime + 8) == (uint32_t)date.tm_mday);
 }
 
 // An alignment that rounds up past 32 bits finds no block and leaves the heap as it was.

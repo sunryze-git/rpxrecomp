@@ -100,7 +100,7 @@ std::vector<Attribute> &attributes() {
             {"RAM", "PPCBaseAddress", 2, kHasDefault, word(0x28000000)},
             {"RAM", "PPCSize", 2, kHasDefault, doubleword(0x68000000)},
             {"RAM", "disable_2ndrank", 2, kWrites, {}},
-            // Seconds since 2000-01-01. The kernel's calendar (iosu.cpp) is the same time since 1970.
+            // Seconds since 2000-01-01 in UTC. The kernel's calendar (iosu.cpp) is local time since 1970.
             {"RTC", "RTC_COUNTER", 0, kReads, zeros(4), [](uint32_t out) {
                 uint32_t secs = guest_clock::enabled()
                     ? (uint32_t)(guest_clock::fixed_os_time() / guest_clock::kTicksPerSecond)
