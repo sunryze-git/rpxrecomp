@@ -1764,37 +1764,50 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
     return true;
 }
 
-bool Resources::store_target(Target &target, const Surface &s, bool depth, bool exported,
-                             std::span<const TextureSpan> limits, const char *reason) {
-    // An export keeps this target's bytes but must not hide the CPU's writes to other targets.
-    auto claim_spans = [&] {
-        for (auto span : surface_spans(s))
-            if (span.size) for (auto part : claim_written(span,exported ? &target : nullptr)) target.owned.remove(part);
-    };
-    claim_spans();
-    Intervals mask;
-    std::set<std::pair<uint32_t,uint32_t>> planes;
+Resources::StoredPart Resources::stored_part(const Target &target, const Surface &s,
+                                             std::span<const TextureSpan> limits) {
+    StoredPart stored;
     target.planes.for_each([&](uint32_t mip, uint32_t layer) {
         if (layer >= s.depth) return;
         const auto level = target_span(s,mip,layer);
         auto add = [&](TextureSpan within) {
             if (!within.size) return;
             for (auto part : target.owned.parts(within)) {
-                mask.add(part);
-                planes.emplace(mip,layer);
+                stored.bytes.add(part);
+                stored.planes.emplace(mip,layer);
             }
         };
         if (limits.empty()) add(level);
         for (auto limit : limits)
             if (limit.size) add(intersect(level,limit));
     });
-    if (planes.empty()) return true;
+    return stored;
+}
+
+bool Resources::storable(const Target &target, const Surface &s, bool depth) {
     const auto &source = target.image;
-    const bool guest_mapped = s.image_size && mapped_memory(s.image,s.image_size) &&
-        (!s.mipmap_size || mapped_memory(s.mipmaps,s.mipmap_size));
-    if (!source || !guest_mapped || source->info.type == VK_IMAGE_VIEW_TYPE_3D ||
+    if (!source || !s.image_size || !mapped_memory(s.image,s.image_size) ||
+        (s.mipmap_size && !mapped_memory(s.mipmaps,s.mipmap_size)) || source->info.type == VK_IMAGE_VIEW_TYPE_3D ||
         source->extent.width != s.width || source->extent.height != s.height)
         return false;
+    const auto format = guest_format(s.format);
+    return depth || ((source->format == format || source->info.alternate == format) && transferable_color(s));
+}
+
+bool Resources::store_target(Target &target, const Surface &s, bool depth, bool exported,
+                             std::span<const TextureSpan> limits, const char *reason, PlanePixels *pixels) {
+    // An export keeps this target's bytes but must not hide the CPU's writes to other targets.
+    auto claim_spans = [&] {
+        for (auto span : surface_spans(s))
+            if (span.size) for (auto part : claim_written(span,exported ? &target : nullptr)) target.owned.remove(part);
+    };
+    claim_spans();
+    const auto stored = stored_part(target,s,limits);
+    const auto &mask = stored.bytes;
+    const auto &planes = stored.planes;
+    if (planes.empty()) return true;
+    if (!storable(target,s,depth)) return false;
+    const auto &source = target.image;
     if (!shadow) shadow = map_shadow();
     uint8_t *const shadow_base = shadow.get();
     std::vector<std::vector<uint8_t>> preload;
@@ -1817,9 +1830,6 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         }
         target.reload = reload;
     } else {
-        const auto format = guest_format(s.format);
-        if ((source->format != format && source->info.alternate != format) || !transferable_color(s))
-            return false;
         for (auto [mip,layer] : planes) {
             if (mip >= s.mip_levels || (mip && !s.mipmaps) || layer >= s.depth) continue;
             ImagePtr plane = source;
@@ -1829,7 +1839,10 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
                 if (!copy_color(source,plane,mip,layer,0,0,source->extent)) return false;
                 src_layer = 0;
             }
-            auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8,reason);
+            std::vector<uint8_t> rows;
+            if (pixels) rows = std::move((*pixels)[{mip,layer}]);
+            if (rows.empty())
+                rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8,reason);
             if (base == 0x1b) rotate_a2(rows, -2);
             MemoryScope scope(shadow_base);
             write_level(s,mip,layer,rows);
@@ -4128,8 +4141,29 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         // Store only the producers' bytes this texture reads. A producer that cannot export its bytes
         // leaves the guest's.
         std::ranges::sort(producers,{},order);
-        for (auto [target,depth] : producers)
-            if (!store_target(*target,target->layout,depth,false,spans,"reinterpret") &&
+        // One submission reads all single-sample color planes, as a cube can be drawn as dozens of targets.
+        std::vector<PlanePixels> pixels(producers.size());
+        std::vector<Recorder::PlaneRead> reads;
+        std::vector<std::vector<uint8_t> *> results;
+        for (size_t n = 0; n < producers.size(); ++n) {
+            const auto &[target,depth] = producers[n];
+            const auto &layout = target->layout;
+            if (depth || !storable(*target,layout,depth) || target->image->info.samples != VK_SAMPLE_COUNT_1_BIT) continue;
+            // Bytes that the CPU wrote since the last check need no readback. The check covers the whole
+            // target, as in the store, because it also resets what is known of the target's other layers.
+            for (auto span : surface_spans(layout)) if (span.size) claim_written(span,nullptr);
+            for (auto plane : stored_part(*target,layout,spans).planes) {
+                reads.push_back({target->image,color_aspect,plane.first,plane.second,format_bits(layout.format)/8});
+                results.push_back(&pixels[n][plane]);
+            }
+        }
+        if (!reads.empty()) {
+            auto planes = recorder.readback_planes(reads,ReadbackReason::Reinterpret,"reinterpret");
+            for (size_t n = 0; n < planes.size(); ++n) *results[n] = std::move(planes[n]);
+        }
+        for (size_t n = 0; n < producers.size(); ++n)
+            if (const auto [target,depth] = producers[n];
+                !store_target(*target,target->layout,depth,false,spans,"reinterpret",&pixels[n]) &&
                 latte::count_feature("unexported render target reinterpretation",s.format & 63) == 1)
                 log_line("Vulkan samples guest memory for a render target it cannot export as format %#x",
                          uint32_t(s.format & 63));

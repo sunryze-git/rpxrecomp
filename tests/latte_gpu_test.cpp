@@ -8706,6 +8706,44 @@ void store_races_cpu_writes() {
     assert(during_copy || std::thread::hardware_concurrency() == 1);
 }
 
+// A texture over several drawn targets reads all of them back in one submission, except one that the CPU
+// has overwritten without an invalidate.
+void reinterpret_reads_together() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    auto s = fixture_surface(0x40000);
+    s.width = 64;
+    s.height = 128;
+    gx2::calc_surface(s);
+    std::fill_n(MEM(s.image),uint32_t(s.image_size),uint8_t(0x5a));
+    std::vector<uint8_t> expected(size_t(s.image_size),uint8_t(0xa5));
+    for (uint32_t n : {0u,1u,2u,3u}) {
+        auto part = fixture_surface(s.image+n*0x2000,n == 1 ? 0x1e : 0x1a);
+        part.width = 64;
+        part.height = n == 1 ? 16 : 32;
+        gx2::calc_surface(part);
+        assert(part.image_size == 0x2000);
+        const std::vector<uint8_t> pixels(0x2000,uint8_t(0x11*(n+1)));
+        recorder.upload_plane(resources.color(part).image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,pixels);
+        resources.written(part);
+        if (n != 2) std::ranges::copy(pixels,expected.begin()+n*0x2000);
+    }
+    std::fill_n(MEM(s.image+2*0x2000),0x2000,uint8_t(0xa5));
+    recorder.finish(true);
+    recorder.take_activity();
+    gx2::Texture tex{};
+    tex.surface = s;
+    tex.view_num_mips = tex.view_num_slices = 1;
+    const auto view = resources.sample(tex);
+    const auto activity = recorder.take_activity();
+    assert(activity.readback_bytes == 3*0x2000 && activity.submissions == 1);
+    assert(recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,ReadbackReason::Internal) == expected);
+    assert(!std::memcmp(MEM(s.image),expected.data(),expected.size()));
+    recorder.finish(true);
+}
+
 // Tiled depth targets sampled as raw color formats of the same texel size pack their texels on the
 // GPU in color microtile order. The CPU's depth store of the same target gives the expected bytes.
 void depth_sampled_as_color() {
@@ -18351,6 +18389,7 @@ int main(int argc, char **argv) {
                 mem1_reshape();
                 per_layer_reload();
                 color_discard_reloads();
+                reinterpret_reads_together();
             }
             else if (name == "store-races-cpu-writes") store_races_cpu_writes();
             else if (name == "depth-clear-replaced-target") depth_clear_replaced_target(cp);

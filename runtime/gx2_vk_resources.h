@@ -673,9 +673,16 @@ private:
                      uint32_t layers, VkOffset2D offset, VkExtent2D size);
     // An export writes the owned bytes the guest asked for. Other stores first give up pages the CPU wrote
     // since the last check, as heap reuse can skip the invalidate. Limits restrict the store to the owned
-    // bytes inside them.
+    // bytes inside them. Pixels holds planes that were read back ahead of the store.
+    using PlaneKey = std::pair<uint32_t,uint32_t>; // Mip level and layer.
+    using PlanePixels = std::map<PlaneKey,std::vector<uint8_t>>;
     bool store_target(Target &, const Surface &, bool depth, bool exported,
-                      std::span<const TextureSpan> limits = {}, const char *reason = "store_target");
+                      std::span<const TextureSpan> limits = {}, const char *reason = "store_target",
+                      PlanePixels *pixels = nullptr);
+    // The owned bytes of the drawn planes inside the limits, and those planes.
+    struct StoredPart { Intervals bytes; std::set<PlaneKey> planes; };
+    static StoredPart stored_part(const Target &, const Surface &, std::span<const TextureSpan> limits);
+    static bool storable(const Target &, const Surface &, bool depth);
     // Planes holds the Target::reload bits of the planes to load. The others keep their pixels.
     void reload_target(Target &, bool depth, uint64_t planes = ~0ull);
     void mark_reload(Target &, TextureSpan claimed);

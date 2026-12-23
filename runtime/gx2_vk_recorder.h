@@ -257,6 +257,9 @@ public:
                                         uint32_t layer, uint32_t texel_bytes, const char *label = nullptr) {
         return readback_plane(image,aspect,mip,layer,texel_bytes,readback_reason_from(label),label);
     }
+    // Reads planes of single-sample images back in one submission.
+    struct PlaneRead { ImagePtr image; VkImageAspectFlagBits aspect; uint32_t mip, layer, texel_bytes; };
+    std::vector<std::vector<uint8_t>> readback_planes(std::span<const PlaneRead>, ReadbackReason reason, const char *label);
     VkSemaphore acquire_semaphore();
     // Transfer ownership of an acquired signal to the failed swapchain generation.
     VkSemaphore abandon_acquire() noexcept;

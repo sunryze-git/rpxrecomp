@@ -1075,30 +1075,48 @@ static void warn_readback(size_t bytes, const char *reason, uint32_t width, uint
 
 std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
                                                uint32_t mip, uint32_t layer_index, uint32_t texel_bytes,
-                                               ReadbackReason reason, const char *label) try {
-    validate(image);
+                                               ReadbackReason reason, const char *label) {
+    const PlaneRead read{image,aspect,mip,layer_index,texel_bytes};
+    return std::move(readback_planes(std::span(&read,1),reason,label).front());
+}
+
+std::vector<std::vector<uint8_t>> Recorder::readback_planes(std::span<const PlaneRead> reads, ReadbackReason reason,
+                                                            const char *label) try {
     NoReadbackScope::check(reason);
-    if (!(image->info.aspects & aspect) || mip >= image->info.mips || layer_index >= image->info.layers ||
-        image->info.samples != VK_SAMPLE_COUNT_1_BIT || image->info.type == VK_IMAGE_VIEW_TYPE_3D)
-        throw std::invalid_argument("invalid image plane readback");
+    for (const auto &[image,aspect,mip,layer_index,texel_bytes] : reads) {
+        validate(image);
+        if (!(image->info.aspects & aspect) || mip >= image->info.mips || layer_index >= image->info.layers ||
+            image->info.samples != VK_SAMPLE_COUNT_1_BIT || image->info.type == VK_IMAGE_VIEW_TYPE_3D)
+            throw std::invalid_argument("invalid image plane readback");
+    }
     if (drain_draws) drain_draws();
-    const uint32_t width = std::max(1u,image->extent.width >> mip), height = std::max(1u,image->extent.height >> mip);
-    const size_t bytes = size_t(width) * height * texel_bytes;
-    warn_readback(bytes,label ? label : readback_reason_name(reason),width,height,image->format,mip,layer_index);
-    auto [chunk, offset] = begin().allocate(bytes,true);
-    image_access(image,{image->info.aspects,mip,1,layer_index,1},src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
-    VkBufferImageCopy region{};
-    region.bufferOffset = offset;
-    region.imageSubresource = {aspect,mip,layer_index,1};
-    region.imageExtent = {width,height,1};
-    vkCmdCopyImageToBuffer(begin().commands, image->handle, src, chunk.buffer, 1, &region);
-    make_host_visible(device, begin().commands, chunk.buffer, offset, bytes);
+    std::vector<std::pair<Slice,size_t>> copies;
+    copies.reserve(reads.size());
+    for (const auto &[image,aspect,mip,layer_index,texel_bytes] : reads) {
+        const uint32_t width = std::max(1u,image->extent.width >> mip), height = std::max(1u,image->extent.height >> mip);
+        const size_t bytes = size_t(width) * height * texel_bytes;
+        warn_readback(bytes,label ? label : readback_reason_name(reason),width,height,image->format,mip,layer_index);
+        const auto &[chunk, offset] = copies.emplace_back(begin().allocate(bytes,true),bytes).first;
+        image_access(image,{image->info.aspects,mip,1,layer_index,1},src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy region{};
+        region.bufferOffset = offset;
+        region.imageSubresource = {aspect,mip,layer_index,1};
+        region.imageExtent = {width,height,1};
+        vkCmdCopyImageToBuffer(begin().commands, image->handle, src, chunk.buffer, 1, &region);
+        make_host_visible(device, begin().commands, chunk.buffer, offset, bytes);
+        activity.readback_bytes += bytes;
+        activity.readback_reason_bytes[size_t(reason)] += bytes;
+    }
     if (reason != ReadbackReason::ReadImage || !before_wait || !before_wait())
         wait_for(submit(),activity.readback_wait_ns);
-    activity.readback_bytes += bytes;
-    activity.readback_reason_bytes[size_t(reason)] += bytes;
-    check(vmaInvalidateAllocation(device.vma(), chunk.memory, offset, bytes), "invalidate readback");
-    return {chunk.mapped + offset, chunk.mapped + offset + bytes};
+    std::vector<std::vector<uint8_t>> planes;
+    planes.reserve(copies.size());
+    for (const auto &[slice,bytes] : copies) {
+        const auto &[chunk, offset] = slice;
+        check(vmaInvalidateAllocation(device.vma(), chunk.memory, offset, bytes), "invalidate readback");
+        planes.emplace_back(chunk.mapped + offset, chunk.mapped + offset + bytes);
+    }
+    return planes;
 } catch (const Error &) {
     discard();
     throw;
