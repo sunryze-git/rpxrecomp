@@ -439,9 +439,9 @@ Item {
                     }
                     Text {
                         id: caption
-                        anchors.top: page.list ? undefined : cover.bottom
+                        // Not an anchor for each layout: a switch between the two leaves a wrong height.
+                        y: page.list ? cover.y + (cover.height - height) / 2 : cover.y + cover.height + anchors.topMargin
                         anchors.topMargin: page.tight ? Theme.s2 : 10
-                        anchors.verticalCenter: page.list ? cover.verticalCenter : undefined
                         x: page.list ? cover.x + cover.width + Theme.s3 : 0
                         width: parent.width - x - (page.list ? Theme.s3 : 0)
                         text: cell.name

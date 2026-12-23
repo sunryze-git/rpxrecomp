@@ -527,6 +527,18 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
     QTest::qWait(50);
 
+    // The names sit under the covers in the grid and beside them in the list, also after a switch.
+    const auto named = [&](bool list) {
+        preferences->set("libraryList", list);
+        QTest::qWait(50);
+        QQuickItem *cell = with("titleId", kFirst, scrollerOf(window.contentItem())), *name = with("text", "First", cell);
+        const QQuickItem *cover = with("name", "First", cell->childItems()[1]);
+        CHECK(name && cover && name->height() == name->implicitHeight());
+        if (list) CHECK(qAbs(name->y() + name->height() / 2 - cover->y() - cover->height() / 2) < 1);
+        else CHECK(name->y() > cover->y() + cover->height() && name->y() + name->height() <= cell->height());
+    };
+    for (const bool list : {false, true, false, true, false}) named(list);
+
     // A setting that waits for a restart does not stop a start, and its Restart goes while a title starts.
     CHECK(!find("Restart"));
     preferences->set("vsync", !preferences->values().value("vsync").toBool());
