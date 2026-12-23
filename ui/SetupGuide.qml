@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Dialogs
+import QtCore
 import Cafe.Ui
 
 // First-time setup for Cafe: three steps to a first game, one open at a time. Used on the empty Library
@@ -402,17 +403,20 @@ Column {
     FolderDialog {
         id: dumpChooser
         title: "Choose your Wii U console dump folder"
+        currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation)
         onAccepted: NandStore.setDumpPath(selectedFolder.toString())
     }
     FileDialog {
         id: fwChooser
         title: "Choose the decrypted firmware body"
+        currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation)
         nameFilters: ["Firmware body (*.bin *.img)", "All files (*)"]
         onAccepted: NandStore.setFirmwarePath(selectedFile.toString())
     }
     FolderDialog {
         id: gameChooser
         title: "Choose a decrypted game folder"
+        currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation)
         onAccepted: NandStore.importTitle(selectedFolder.toString())
     }
 }

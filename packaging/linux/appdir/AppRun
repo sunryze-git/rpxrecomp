@@ -36,6 +36,8 @@ for name in PATH LD_LIBRARY_PATH $(cat "$root/libexec/cleared-variables"); do
 done
 # Another Qt's plugins and a developer's compiler settings do not fit the ones in here.
 unset $(cat "$root/libexec/cleared-variables")
+# The desktop's own file dialogs.
+export QT_QPA_PLATFORMTHEME=xdgdesktopportal
 
 case ${XDG_CACHE_HOME-} in
     /*) cache=$XDG_CACHE_HOME ;;

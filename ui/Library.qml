@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Dialogs
+import QtCore
 import Cafe.Ui
 
 // The titles as a grid of covers or a list, over a strip with the selected one and what can be done with it.
@@ -247,6 +248,7 @@ Item {
     FolderDialog {
         id: gameChooser
         title: "Choose a decrypted game, update or DLC folder"
+        currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation)
         onAccepted: NandStore.importTitle(selectedFolder.toString())
     }
 

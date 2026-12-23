@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Dialogs
+import QtCore
 import Cafe.Ui
 
 // One title's mods: how many are on, a rebuild when they need one, and a row for each.
@@ -92,6 +93,7 @@ Column {
     FolderDialog {
         id: chooser
         title: "Choose a mod folder or Cemu graphic pack"
+        currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation)
         onAccepted: ModStore.importMod(selectedFolder.toString(), page.titleId)
     }
 

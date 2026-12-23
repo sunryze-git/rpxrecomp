@@ -60,8 +60,9 @@ compile() {
 copy_qt() {
     local plugins=$qt/plugins qml=$qt/qml import
     mkdir -p "$root/plugins" "$root/qml"
-    # What a window, its input and its pictures need on Wayland and X11. The offscreen platform is for tests.
+    # What a window, its input, its pictures and the desktop's file dialogs need on Wayland and X11. The offscreen platform is for tests.
     for import in platforms/libqwayland.so platforms/libqxcb.so platforms/libqoffscreen.so \
+        platformthemes/libqxdgdesktopportal.so \
         platforminputcontexts tls networkinformation imageformats/libqjpeg.so wayland-shell-integration wayland-decoration-client \
         wayland-graphics-integration-client xcbglintegrations; do
         [[ -e $plugins/$import ]] || die "Qt's $import is missing"
