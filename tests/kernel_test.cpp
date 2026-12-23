@@ -114,6 +114,19 @@ HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] =
 uint32_t hle_address(const char *name) { return g_addresses.emplace(name, 0xC8000000 + 4 * g_addresses.size()).first->second; }
 const char *guest_string(uint32_t addr) { return (const char *)MEM(addr); }
 bool message_queue_empty(uint32_t queue) { return g_queue_messages[queue] == 0; }
+bool sched_wait_host_ticks(uint64_t ticks, const void *key) { return sched_wait_until(os_ticks() + ticks, key); }
+std::atomic<bool> g_paused;
+std::atomic<uint64_t> g_pauses;
+bool guest_is_paused() { return g_paused; }
+uint64_t guest_pause_generation() { return g_pauses; }
+std::vector<std::thread> g_workers;
+bool start_host_worker(const char *, void (*body)(Process *), void (*)(Process *)) {
+    g_workers.emplace_back([body, process = tls_process] {
+        ProcessScope scope(process);
+        body(process);
+    });
+    return true;
+}
 void message_queue_wait(uint32_t) { g_wake.wait(g_lock); }
 uint32_t Arena::alloc(uint32_t bytes, int32_t) {
     uint32_t addr = base + size;
@@ -818,6 +831,64 @@ void test_switch_target_exit() {
     CHECK(result(g_root, 0x6A) == 0);
 }
 
+// A stand-in keeps the foreground of a game or the Menu for a moment, as any program does.
+void test_stand_in_delay() {
+    Process game;
+    game.mem = (uint8_t *)(PPC_DEFAULT_MEM_BASE * 2);
+    sched_enter();
+    kernel::create_process(&game, kernel::kUpidGame, kSettingsTitle, true);
+    sched_leave();
+    CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    release_on_three_cores(g_root);
+    CHECK(started(game));
+    auto release = [&] {
+        CHECK(result(game, 0x2A, {kernel::kTargetErrorDisplay, 0, 0}) == 0);
+        CHECK(message(game) == kernel::kRelease);
+        release_on_three_cores(game);
+        CHECK(message(game) == kernel::kNoMessage);
+    };
+    const auto start = std::chrono::steady_clock::now();
+    release();
+    // It holds the switch meanwhile.
+    CHECK(result(game, 0x2A, {kernel::kTargetRoot, 0, 0}) == kError);
+    g_workers.back().join();
+    CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(90));
+    CHECK(message(game) == kernel::kAcquire && message(game) == kernel::kNoMessage);
+    CHECK(result(game, 0x6A) == 0);
+    CHECK(result64(game, 0x61) == 0x000500301001110Aull);
+
+    // Neither other wakeups nor time in which the guest is paused shorten that moment.
+    using namespace std::chrono_literals;
+    release();
+    for (int i = 0; i < 5; i++) {
+        std::this_thread::sleep_for(5ms);
+        sched_notify();
+    }
+    g_pauses++;
+    g_paused = true;
+    std::this_thread::sleep_for(150ms);
+    CHECK(message(game) == kernel::kNoMessage);
+    g_paused = false;
+    const auto resumed = std::chrono::steady_clock::now();
+    g_workers.back().join();
+    CHECK(std::chrono::steady_clock::now() - resumed >= 50ms);
+    CHECK(message(game) == kernel::kAcquire && message(game) == kernel::kNoMessage);
+    CHECK(result(game, 0x6A) == 0);
+
+    // A game that exits meanwhile leaves the foreground to root.
+    release();
+    sched_enter();
+    {
+        ProcessScope scope(&game);
+        CHECK(kernel::exit_process());
+    }
+    sched_leave();
+    g_workers.back().join();
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result(g_root, 0x6A) == 0);
+}
+
 void test_shutdown_release_message() {
     ProcessScope scope(&g_root);
     kernel::proc_deliver_message(kernel::kReleaseShutdown);
@@ -978,6 +1049,7 @@ int main() {
     test_applet();
     test_applet_eviction();
     test_switch_target_exit();
+    test_stand_in_delay();
     test_shutdown_release_message();
     test_driver_auto_init();
     test_power_off();

@@ -46,6 +46,11 @@ constexpr uint32_t kInfoShutdown = 0x11;
 constexpr uint32_t kRecycle = 0xAAFECAAA;
 // OSLaunchTitlel(-1, -3): the configured default title, also used by HOME's Close Software.
 constexpr uint64_t kDefaultTitleRequest = 0xFFFFFFFFFFFFFFFDull;
+// How long a stand-in keeps the foreground of a game or the Menu. On its release, coreinit's memory
+// driver starts a thread (0x0202CC40) that starts a periodic alarm, and its acquire cancels the alarm
+// only once that thread has run (0x0202CB7C). Acquired sooner, the alarm stays queued, the next release
+// creates it again in the queue, and the alarm interrupt then loops forever. No program is that fast.
+constexpr uint64_t kStandInTicks = kTicksPerSecond / 10;
 
 const bool g_log = getenv("RECOMP_KERNEL_LOG") != nullptr;
 // RECOMP_LOAD_DELAY: milliseconds each master title takes to load, 2000 when unset. The outgoing
@@ -336,6 +341,26 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
     return 0;
 }
 
+// Gives a stand-in's foreground back to the calling process.
+void return_foreground(Process *process) {
+    static const char key = 0;
+    sched_enter();
+    // In host time, since no frame moves a frame clock meanwhile. Any wakeup can end one wait early, and
+    // time in which the guest was paused does not count.
+    for (uint64_t left = kStandInTicks; left && !process->exiting;) {
+        const uint64_t pause = guest_pause_generation(), from = guest_clock::host_ticks();
+        const bool paused = guest_is_paused();
+        sched_wait_host_ticks(left, &key);
+        if (!paused && guest_pause_generation() == pause)
+            left -= std::min(left, guest_clock::host_ticks() - from);
+    }
+    Switch &request = g_state.pending;
+    if (!process->exiting && g_state.switching && request.released_cores == kAllCores &&
+        request.acquirer() == g_state.foreground && g_state.foreground->process == process)
+        give_foreground(*g_state.foreground);
+    sched_leave();
+}
+
 // The cores of the foreground process have all released it.
 void complete_release() {
     Switch &request = g_state.pending;
@@ -350,6 +375,11 @@ void complete_release() {
     if (!request.to && g_log)
         log("stand-in for %016llX (target %d, %zu bytes of error display arguments) returns the foreground",
             (unsigned long long)request.title, request.target, g_state.error_args.size());
+    const uint32_t upid = g_state.foreground->upid;
+    if (request.acquirer() == g_state.foreground && (upid == kUpidGame || upid == kUpidMenu)) {
+        start_host_worker("Stand-in", return_foreground, [](Process *) {});
+        return;
+    }
     give_foreground(*request.acquirer());
 }
 
