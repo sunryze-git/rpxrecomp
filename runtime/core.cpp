@@ -1087,6 +1087,16 @@ std::string iosu_library() {
     return path.ends_with(platform::kLibrarySuffix) ? path : path + "/" + name;
 }
 
+// Why a game's bundle does not fit the files in the NAND, or empty.
+std::string installed_problem(const std::string &path, const RecompBundle &bundle) {
+    std::set<std::string> hashes;
+    for (uint32_t i = 0; i < bundle.module_count; i++)
+        if (const char *hash = bundle.modules[i].sha256; hash && *hash) hashes.insert(hash);
+    const char *nand = getenv("RECOMP_NAND");
+    if (!installed_program_changed(path, hashes, nand ? nand : nand_default_root(), bundle.title_id)) return {};
+    return path + " was compiled before the game or its update changed. Rebuild this bundle.";
+}
+
 // Loads the bundles that are not loaded yet, from the host's bundles directory and the cache that
 // rpxrecomp builds into without -o (src/cache.rs), or only from RECOMP_BUNDLES. A title in both runs
 // the newer build. A broken or unfinished bundle must not prevent other titles from loading. Titles
@@ -1122,6 +1132,18 @@ void scan_titles() {
                 log_line("skipping %s", now.problem.c_str());
                 continue;
             }
+        }
+        now.problem = installed_problem(path, *now.bundle);
+        if (!now.problem.empty()) {
+            log_line("skipping %s", now.problem.c_str());
+            {
+                std::lock_guard guard(g_titles_mutex);
+                g_titles.erase(now.bundle->title_id);
+            }
+            platform::library_close(now.library);
+            now.bundle = nullptr;
+            now.library = nullptr;
+            continue;
         }
         if (now.bundle->title_id) titles[now.bundle->title_id] = now.bundle;
         else standalone.push_back(now.bundle);

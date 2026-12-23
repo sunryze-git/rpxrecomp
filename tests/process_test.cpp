@@ -120,12 +120,14 @@ static void check_bundle_scan() {
     // A rebuilt bundle at the same path is loaded again, whether the old one ran or not, and a deleted
     // one is no longer offered.
     const fs::path game = root / "bundles/0005000010101d00/game.so";
-    const auto compile = [&](unsigned abi, unsigned title) {
+    const auto compile = [&](unsigned abi, uint64_t title, const char *hash = "") {
         fs::create_directories(game.parent_path());
         const fs::path source = root / "game.cpp", built = root / "game.new";
         std::ofstream(source) << "#include \"" << fs::absolute("../runtime/recomp_abi.h").string() << "\"\n"
+                              << "static const RecompModule module = [] { RecompModule m{}; m.sha256 = \"" << hash << "\"; return m; }();\n"
                               << "extern \"C\" { extern const RecompBundle recomp_bundle; const RecompBundle recomp_bundle = [] {"
-                              << "RecompBundle b{}; b.abi_version = " << abi << "; b.title_id = " << title << "; return b; }(); }\n";
+                              << "RecompBundle b{}; b.modules = &module; b.module_count = 1; "
+                              << "b.abi_version = " << abi << "; b.title_id = " << title << "ull; return b; }(); }\n";
         assert(system(("c++ -std=c++20 -shared -fPIC -I../runtime -o " + built.string() + " " + source.string()).c_str()) == 0);
         fs::rename(built, game);
     };
@@ -139,6 +141,21 @@ static void check_bundle_scan() {
     compile(RECOMP_ABI_VERSION, 3);
     scan_titles();
     assert(g_titles.size() == 1 && g_titles.contains(3) && g_titles.at(3)->title_id == 3);
+    // An update added after the build makes it outdated until it is built with it, also when it was loaded.
+    const fs::path nand = root / "nand/mlc/usr/title";
+    const char *hash = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"; // "foo"
+    setenv("RECOMP_NAND", (root / "nand").c_str(), 1);
+    write(nand / "00050000/10101d00/code/game.rpx", "foo");
+    compile(RECOMP_ABI_VERSION, 0x0005000010101d00, hash);
+    scan_titles();
+    assert(g_titles.size() == 1 && g_titles.contains(0x0005000010101d00));
+    write(nand / "0005000e/10101d00/code/game.rpx", "bar");
+    scan_titles();
+    assert(g_titles.empty() && g_scanned.at(game.string()).problem.find("its update changed") != std::string::npos);
+    write(nand / "0005000e/10101d00/code/game.rpx", "foo");
+    scan_titles();
+    assert(g_titles.size() == 1 && g_scanned.at(game.string()).problem.empty());
+    unsetenv("RECOMP_NAND");
     fs::remove(game);
     scan_titles();
     assert(g_titles.empty() && g_scanned.empty());

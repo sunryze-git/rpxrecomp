@@ -8,7 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <openssl/evp.h>
-#include <set>
+#include <map>
+#include <sys/stat.h>
 #include <zlib.h>
 
 namespace fs = std::filesystem;
@@ -148,7 +149,86 @@ bool read_verified(const std::vector<std::string> &files, const char *sha256, st
     return false;
 }
 
+// Whether the recompiler recorded this path beside the bundle, and the file is older than that record. The
+// record can belong to a newer build that was stopped before its bundle was in place, so its hash has to be
+// one of the bundle's.
+bool recorded_before(const std::string &bundle_path, const std::set<std::string> &hashes, const fs::path &file) {
+    const fs::path record = fs::path(bundle_path).replace_extension(".sources");
+    struct stat recorded, now;
+    if (stat(record.string().c_str(), &recorded) != 0 || stat(file.string().c_str(), &now) != 0 ||
+        std::max(now.st_mtime, now.st_ctime) >= recorded.st_mtime)
+        return false;
+    std::error_code error;
+    const std::string path = fs::canonical(file, error).string();
+    std::ifstream in(record, std::ios::binary);
+    for (std::string line; std::getline(in, line);)
+        if (line.size() > 66 && line.compare(66, std::string::npos, path) == 0 && hashes.contains(line.substr(0, 64)))
+            return true;
+    return false;
+}
+
+std::string lowercase(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return text;
+}
+
+// The file that Title::open (src/title.rs) takes as the program: the only .rpx, or the one cos.xml names.
+// Null when neither tells. The files are by lowercase name.
+const fs::path *program_of(const std::map<std::string, fs::path> &files) {
+    const fs::path *only = nullptr;
+    int programs = 0;
+    for (const auto &[name, file] : files)
+        if (name.ends_with(".rpx")) only = &file, programs++;
+    if (programs == 1) return only;
+    const auto cos = files.find("cos.xml");
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (cos == files.end() || !read_file_bytes(cos->second.string(), bytes, error)) return nullptr;
+    const std::string xml(bytes.begin(), bytes.end());
+    size_t from = xml.find("<argstr");
+    if (from != std::string::npos) from = xml.find('>', from);
+    const size_t to = from == std::string::npos ? from : xml.find('<', from);
+    if (to == std::string::npos) return nullptr;
+    std::string name = xml.substr(from + 1, to - from - 1);
+    name.erase(0, name.find_first_not_of(" \t\r\n"));
+    name.erase(name.find_last_not_of(" \t\r\n") + 1);
+    const auto named = files.find(lowercase(name));
+    return named == files.end() ? nullptr : &named->second;
+}
+
 } // namespace
+
+bool installed_program_changed(const std::string &bundle_path, const std::set<std::string> &hashes,
+                               const std::string &nand, uint64_t title_id) {
+    if (nand.empty() || hashes.empty() || (title_id >> 32) != 0x00050000) return false;
+    char low[9];
+    snprintf(low, sizeof low, "%08x", (unsigned)title_id);
+    std::map<std::string, fs::path> files;
+    for (const char *group : {"0005000e", "00050000"}) {
+        std::error_code error;
+        for (const auto &entry : fs::directory_iterator(fs::path(nand) / "mlc/usr/title" / group / low / "code", error)) {
+            files.emplace(lowercase(entry.path().filename().string()), entry.path());
+        }
+        // The game can be compiled from a dump and not be installed.
+        if (error && !strcmp(group, "00050000")) return false;
+    }
+    const auto same = [&](const fs::path &file) {
+        if (recorded_before(bundle_path, hashes, file)) return true;
+        std::vector<uint8_t> bytes;
+        std::string error;
+        return read_file_bytes(file.string(), bytes, error) && hashes.contains(sha256_bytes_hex(bytes.data(), bytes.size(), error));
+    };
+    const fs::path *const selected = program_of(files);
+    if (selected && !same(*selected)) return true;
+    bool programs = false, built = false;
+    for (const auto &[name, file] : files) {
+        if (name.ends_with(".rpl") && !same(file)) return true;
+        if (selected || !name.ends_with(".rpx")) continue;
+        programs = true;
+        built = built || same(file);
+    }
+    return programs && !built;
+}
 
 bool load_module_source(const std::string &bundle_path, const char *module_name, const char *sha256,
                         const std::string &nand, uint64_t title_id, VerifiedRpx &out, std::string &error) {

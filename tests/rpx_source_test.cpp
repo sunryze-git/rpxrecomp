@@ -108,6 +108,63 @@ int main() {
     write(update_file, good);
     assert(load(game) && loaded(update_file));
 
+    // A bundle built from other files than the installed ones is outdated. The update's come first, and its
+    // other libraries count.
+    const std::set<std::string> built{sha256(good)};
+    const auto changed = [&] { return installed_program_changed(bundle.string(), built, nand.string(), game); };
+    assert(!changed());
+    write(update_file, old);
+    assert(changed());
+    assert(!installed_program_changed(bundle.string(), {sha256(old)}, nand.string(), game));
+    const fs::path extra = update_file.parent_path() / "extra.rpl", spare = update_file.parent_path() / "spare.rpx";
+    write(update_file, good);
+    write(extra, old);
+    assert(changed());
+    fs::remove(extra);
+    // Of several programs, one is built.
+    write(spare, old);
+    assert(!changed());
+    fs::remove(spare);
+    // A file that the record names and that is older needs no reading.
+    const std::string update_line = sha256(good) + "  " + fs::canonical(update_file).string() + "\n";
+    const fs::path sources = root / "bundles/set/set.sources";
+    write(sources, Bytes(update_line.begin(), update_line.end()));
+    write(update_file, old);
+    assert(changed());
+    fs::last_write_time(sources, fs::last_write_time(update_file) + std::chrono::seconds(5));
+    assert(!changed());
+    // A build that was stopped leaves its record beside the older bundle. The record is right about the file.
+    const std::string next_line = sha256(old) + "  " + fs::canonical(update_file).string() + "\n";
+    write(sources, Bytes(next_line.begin(), next_line.end()));
+    fs::last_write_time(sources, fs::last_write_time(update_file) + std::chrono::seconds(5));
+    assert(changed());
+    fs::remove(sources);
+    write(update_file, good);
+    // With several programs, cos.xml names the one to build, the update's before the game's.
+    const auto select = [&](const fs::path &code, const std::string &name) {
+        const std::string xml = "<app><argstr type=\"string\"> " + name + " </argstr></app>";
+        write(code / "cos.xml", Bytes(xml.begin(), xml.end()));
+    };
+    const fs::path game_code = game_file.parent_path(), update_code = update_file.parent_path();
+    fs::remove(update_file);
+    assert(!changed());
+    write(update_code / "next.rpx", old);
+    select(game_code, "set.rpx");
+    assert(!changed());
+    select(update_code, "NEXT.rpx");
+    assert(changed());
+    write(update_code / "next.rpx", good);
+    write(game_file, old);
+    assert(!changed());
+    fs::remove(game_code / "cos.xml");
+    fs::remove(update_code / "cos.xml");
+    fs::remove(update_code / "next.rpx");
+    write(game_file, good);
+    write(update_file, good);
+    // Neither a system title nor a game that is not installed can be told.
+    assert(!installed_program_changed(bundle.string(), {"x"}, nand.string(), system_title));
+    assert(!installed_program_changed(bundle.string(), {"x"}, nand.string(), game + 1));
+
     // The recorded path needs no NAND. Once that file changes, the NAND's copy still serves.
     const fs::path recorded = root / "my dump/program.elf";
     write(recorded, good);

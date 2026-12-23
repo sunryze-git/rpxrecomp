@@ -2,6 +2,7 @@
 // used only if its SHA-256 is the one the recompiler read.
 #pragma once
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,11 @@ struct VerifiedRpx {
 // is not empty), then beside the bundle.
 bool load_module_source(const std::string &bundle_path, const char *module_name, const char *sha256,
                         const std::string &nand, uint64_t title_id, VerifiedRpx &out, std::string &error);
+
+// Whether the NAND holds other program files for a game than the ones with these SHA-256 its bundle was
+// built from, as after adding or replacing an update. The update's files count in place of the game's.
+bool installed_program_changed(const std::string &bundle_path, const std::set<std::string> &hashes,
+                               const std::string &nand, uint64_t title_id);
 
 // Reads the decrypted fw.img body an IOSU bundle came from: RECOMP_FW_IMG, RECOMP_DUMP_DIR, the
 // recorded path, or beside the bundle.
