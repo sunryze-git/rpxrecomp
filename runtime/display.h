@@ -39,6 +39,8 @@ struct Library {
     const char *build_id = "", *iosu_build_id = "";
     // The bundles the last scan found, usable or not.
     std::function<std::vector<Bundle>()> bundles;
+    // Runs on the new device, which the window needs before a title asks for it.
+    std::function<void(gx2::vk::Device &)> on_device;
 };
 // Whether the host will use its Qt window.
 bool has_window();

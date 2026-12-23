@@ -39,7 +39,7 @@ void check_pipeline_archive(gx2::vk::Device &device) {
     assert(!archive.take_prefetched(device));
     PipelineArchive::prefetch(device,1);
     assert(!another_title.take_prefetched(device));
-    assert(!archive.take_prefetched(device));
+    assert(archive.take_prefetched(device));
     PipelineArchive::prefetch(device,2);
     auto miss = another_title.take_prefetched(device);
     assert(miss && miss->recipes.empty());

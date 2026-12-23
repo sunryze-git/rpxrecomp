@@ -137,8 +137,9 @@ void PipelineArchive::prefetch(Device &device, uint64_t title) {
 }
 
 std::optional<ArchiveContents> PipelineArchive::take_prefetched(Device &device) const {
-    auto job = device.prefetch.exchange(nullptr);
-    if (job && job->path == path) {
+    // The system's root process starts its renderer before the title does, and leaves the title's archive.
+    auto job = device.prefetch.load();
+    if (job && job->path == path && device.prefetch.compare_exchange_strong(job,nullptr)) {
         try {
             return job->contents.get();
         } catch (const std::exception &) {
@@ -268,4 +269,8 @@ bool PipelineArchive::store(std::span<const WarmPipelineRecipe> recipes, std::sp
     std::remove(tmp.c_str());
     return false;
 }
+}
+
+std::function<void(gx2::vk::Device &)> gx2::prefetch_shaders(uint64_t title) {
+    return [title](vk::Device &device) { vk::PipelineArchive::prefetch(device,title); };
 }

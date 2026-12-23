@@ -445,6 +445,7 @@ int run(bool *user_quit) {
                 const Ui *ui = loop.ui ? &*loop.ui : nullptr;
                 auto options = Session::options(ui);
                 options.on_device = std::move(loop.on_device);
+                if (!options.on_device) options.on_device = std::move(loop.library.on_device);
                 loop.session = std::make_unique<Session>(loop.diagnostics, ui, std::move(options));
                 loop.session->display.set_owner(loop.owner);
                 if (!loop.ui) {

@@ -1403,7 +1403,10 @@ int main(int argc, char **argv) {
     // With the application window and nothing chosen on the command line, the library comes first.
     if (argc == 1 && window && !getenv("RECOMP_COLDBOOT_TITLE")) {
         find_titles(false);
-        display::set_library(make_library());
+        auto library = make_library();
+        // The library started this process for one title, which it already chose.
+        if (const char *id = getenv("CAFE_SESSION_TITLE")) library.on_device = gx2::prefetch_shaders(strtoull(id, nullptr, 16));
+        display::set_library(std::move(library));
         threads_run_display();
     }
     start_console(argc == 1 ? nullptr : load_program(program_path(argv[1])));
