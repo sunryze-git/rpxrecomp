@@ -7,6 +7,7 @@
 #include <QQuickWindow>
 #include <QSGSimpleTextureNode>
 #include <QTest>
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <vector>
@@ -16,6 +17,9 @@ constexpr int kTv = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, kGamepad = CAFE_
 constexpr int kWidth = 64, kHeight = 48;
 QColor shown[4]; // what the title draws in each view, invalid for nothing
 QStringList settings, received; // what the window's host and the title's are set to
+QList<uint32_t> positions; // of the keys pressed
+std::vector<CafeUiMouse> mice; // what the title's mods hear of the mouse
+bool wants_mouse = false;
 QList<int> keys; // what the guest hears, each key and its Latin meaning, a release as the negative keys
 int failures;
 std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the title heard about the games it waits for
@@ -61,9 +65,12 @@ int main(int argc, char **argv) {
     host.frame = [](void *, uint32_t, uint32_t, uint32_t, CafeUiFrame *) { return false; };
     host.capture = capture;
     host.pointer = [](void *, uint32_t, float, float, float, float, bool) {};
-    host.key = [](void *, int key, int latin, bool down) {
+    host.key = [](void *, int key, int latin, uint32_t position, bool down) {
+        if (down) positions << position;
         for (const int code : {key, latin}) keys << (down ? code : -code);
     };
+    host.mouse = [](void *, const CafeUiMouse *mouse) { mice.push_back(*mouse); };
+    host.wants_mouse = [](void *) { return wants_mouse; };
     host.setting = [](void *, const char *key, double value) { received << QString("%1=%2").arg(key).arg(value); };
     host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     GuestView::setHost(&host);
@@ -191,6 +198,7 @@ int main(int argc, char **argv) {
     key(QEvent::KeyRelease, Qt::Key_Z, 21);
     require(keys == QList<int>({0x42f, Qt::Key_Z, Qt::Key_Left, Qt::Key_Left, -0x42f, -Qt::Key_Z, -Qt::Key_Left, -Qt::Key_Left,
                                 Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}), "the wrong keys reach the guest");
+    require(positions == QList<uint32_t>({44, 105, 21}), "a key has the wrong place");
 
     // How the controller is read changes for the title and for the menu, the rest for the title alone.
     CafeUiHost here = host;
@@ -227,6 +235,57 @@ int main(int argc, char **argv) {
     require(!hidden(), "the menu has no pointer");
     QTest::qWait(2500);
     require(!hidden(), "the pointer hides over the menu");
+
+    // The title takes the mouse while it has the keyboard, and hears its moves instead of its place.
+    title.reset();
+    link.close();
+    const auto heard = [&](CafeUiMouseKind kind, auto matches) {
+        return std::ranges::any_of(mice, [&](const CafeUiMouse &m) { return m.kind == uint32_t(kind) && matches(m); });
+    };
+    const auto any = [](const CafeUiMouse &) { return true; };
+    CafeUiHost near = host;
+    near.frame = [](void *, uint32_t, uint32_t, uint32_t, CafeUiFrame *) { return false; };
+    const CafeUiHost linked = remote::through(near, link);
+    GuestView::setHost(&linked);
+    window.resize(400, 400);
+    view.setSize(QSizeF(400, 400));
+    start(Qt::red);
+    arrived(kTv);
+    view.forceActiveFocus();
+    require(QTest::qWaitFor([&] { return GuestView::hasInput(); }), "the view has no focus again");
+    mice.clear();
+    QTest::mouseMove(&window, {100, 300});
+    require(QTest::qWaitFor([&] { return heard(CAFE_UI_MOUSE_POSITION, [](auto &m) { return m.x == 100 && m.y == 300 && m.width == 400; }); }),
+            "the title does not hear where the pointer is");
+    wants_mouse = true;
+    title->frameReady();
+    require(QTest::qWaitFor([&] { return heard(CAFE_UI_MOUSE_CAPTURED, [](auto &m) { return m.down; }); }), "the mouse is not captured");
+    require(hidden(), "a captured mouse has a pointer");
+    QTest::mouseMove(&window, {200, 200});
+    mice.clear();
+    QTest::mouseMove(&window, {207, 195});
+    require(QTest::qWaitFor([&] { return heard(CAFE_UI_MOUSE_MOVE, [](auto &m) { return m.x == 7 && m.y == -5; }); }), "a move is wrong");
+    require(!heard(CAFE_UI_MOUSE_POSITION, any), "a captured mouse has a place");
+    QTest::mousePress(&window, Qt::RightButton, {}, {207, 195});
+    require(QTest::qWaitFor([&] { return heard(CAFE_UI_MOUSE_BUTTON, [](auto &m) { return m.button == 2 && m.down; }); }), "a click is lost");
+    // The menu takes the focus: the button goes up and the pointer is back.
+    view.setFocus(false);
+    require(!hidden(), "the menu has no pointer after a capture");
+    require(QTest::qWaitFor([&] { return heard(CAFE_UI_MOUSE_CAPTURED, [](auto &m) { return !m.down; }); }), "the mouse stays captured");
+    require(heard(CAFE_UI_MOUSE_BUTTON, [](auto &m) { return m.button == 2 && !m.down; }), "a button stays held");
+    // Without the focus, the mouse is the menu's.
+    mice.clear();
+    QTest::mouseMove(&window, {120, 280});
+    QTest::mousePress(&window, Qt::MiddleButton, {}, {120, 280});
+    QTest::mouseRelease(&window, Qt::MiddleButton, {}, {120, 280});
+    QTest::wheelEvent(&window, {120, 280}, {0, 120});
+    QTest::qWait(100);
+    require(mice.empty(), "the title hears the mouse without the focus");
+    view.forceActiveFocus();
+    require(QTest::qWaitFor([&] { return heard(CAFE_UI_MOUSE_CAPTURED, [](auto &m) { return m.down; }); }), "the capture does not come back");
+    // A title that ends has nobody to let the mouse go.
+    end();
+    require(QTest::qWaitFor([&] { return !hidden(); }), "the pointer stays hidden without a title");
 
     end();
     remote::Link::setCurrent(nullptr);

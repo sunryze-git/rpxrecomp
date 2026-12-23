@@ -16,9 +16,9 @@ namespace remote {
 
 enum class Message : quint8 {
     // Window to title.
-    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Compiled,
+    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Compiled, Mouse,
     // Title to window.
-    Frame, Title, Performance, Missing, Compile,
+    Frame, Title, Performance, Missing, Compile, WantsMouse,
 };
 
 // What cafe_ui_input_target reports in a title's process, where the window says who has the keyboard.
@@ -65,10 +65,12 @@ public:
     void start();
 
     void setting(const char *key, double value);
-    void key(int qt_key, int latin, bool down);
+    void key(int qt_key, int latin, uint32_t position, bool down);
     void aim(float dx, float dy);
     void pointer(uint32_t screens, float x, float y, float width, float height, bool pressed);
     void input(bool guest);
+    void mouse(const CafeUiMouse &mouse);
+    bool wantsMouse() const { return wants_mouse; }
     // Asks for the picture of that view at that size, or a newer one.
     void want(uint32_t screens, uint32_t width, uint32_t height);
     const QImage &frame(uint32_t screens) const { return pictures[screens & 3].image; }
@@ -84,6 +86,8 @@ public:
 signals:
     void ready();
     void pictureArrived();
+    // The title asks for the mouse, or no longer does.
+    void mouseWanted();
     // The runtime reported the title it now shows, as when HOME Menu starts a game.
     void titleArrived();
     // cafe_ui_missing_title in the title's process.
@@ -107,7 +111,7 @@ private:
     std::array<Picture, 4> pictures;
     quint64 arrivals = 0;
     uint64_t title_id = 0;
-    bool statistics = false, stop_requested = false;
+    bool statistics = false, stop_requested = false, wants_mouse = false;
     CafeUiPerformance latest{};
     static inline Link *window = nullptr;
 };
@@ -138,12 +142,13 @@ private:
     };
     void pump();
     void poll();
+    void askForMouse();
     const CafeUiHost *host;
     uint64_t title = 0;
     std::array<View, 4> views;
     std::atomic<bool> queued{false};
     uint64_t sent_title = 0;
-    bool statistics = false;
+    bool statistics = false, wants_mouse = false;
     QLocalSocket connection;
 };
 

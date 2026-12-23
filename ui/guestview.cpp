@@ -57,6 +57,10 @@ void GuestView::syncInput() {
     if (auto *link = remote::Link::current(); link && link->connected()) link->input(hasInput());
 }
 
+void GuestView::syncMouse() {
+    for (GuestView *view : views) view->updateCapture();
+}
+
 bool GuestView::hasInput() {
     std::lock_guard guard(active_lock);
     return std::ranges::any_of(views, [](GuestView *view) { return view->focused && view->has_frame; });
@@ -64,7 +68,13 @@ bool GuestView::hasInput() {
 
 GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
-    setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
+    setAcceptedMouseButtons(Qt::AllButtons);
+    capture.moved = [this](float dx, float dy) { mouse({.kind = CAFE_UI_MOUSE_MOVE, .x = dx, .y = dy}); };
+    capture.changed = [this](bool captured) {
+        if (captured) cancelPointer();
+        mouse({.kind = CAFE_UI_MOUSE_CAPTURED, .down = captured});
+        showPointer();
+    };
     setAcceptHoverEvents(true);
     // The pointer hides when the mouse is left alone during play.
     pointer_rest.setSingleShot(true);
@@ -114,7 +124,29 @@ void GuestView::itemChange(ItemChange change, const ItemChangeData &value) {
     QQuickItem::itemChange(change, value);
 }
 
+void GuestView::mouse(CafeUiMouse event) {
+    // Without the focus the guest hears only what ends: a button's release and the capture.
+    if (!focused && event.kind != CAFE_UI_MOUSE_CAPTURED && (event.kind != CAFE_UI_MOUSE_BUTTON || event.down)) return;
+    event.screens = uint32_t(screens_);
+    event.width = float(width());
+    event.height = float(height());
+    if (host->mouse) host->mouse(host->user, &event);
+}
+
+void GuestView::updateCapture() {
+    const bool wanted = focused && has_frame && (screens_ & Tv) && window() && host->wants_mouse && host->wants_mouse(host->user);
+    const QPointF middle = mapRectToScene(boundingRect()).center();
+    if (!wanted) capture.stop();
+    else if (capture.wanted()) capture.setHome(middle);
+    else capture.start(window(), middle);
+}
+
 void GuestView::showPointer() {
+    if (capture.active()) {
+        pointer_rest.stop();
+        setCursor(Qt::BlankCursor);
+        return;
+    }
     unsetCursor();
     pointer_rest.start();
 }
@@ -132,13 +164,16 @@ void GuestView::hoverEnterEvent(QHoverEvent *event) {
 
 void GuestView::hoverMoveEvent(QHoverEvent *event) {
     // Qt also sends one for a frame under a resting mouse.
-    if (event->scenePosition() != std::exchange(hovered, event->scenePosition())) showPointer();
+    if (event->scenePosition() == std::exchange(hovered, event->scenePosition())) return;
+    moved(event->position());
+    if (!capture.active()) showPointer();
 }
 
 void GuestView::focusInEvent(QFocusEvent *event) {
     focused = true;
     showPointers();
     syncInput();
+    updateCapture();
     QQuickItem::focusInEvent(event);
 }
 
@@ -147,11 +182,12 @@ void GuestView::focusOutEvent(QFocusEvent *event) {
     showPointers();
     releaseInput();
     syncInput();
+    updateCapture();
     QQuickItem::focusOutEvent(event);
 }
 
 void GuestView::releaseInput() {
-    for (const HeldKey &held : std::as_const(held_keys)) host->key(host->user, held.key, held.latin, false);
+    for (const HeldKey &held : std::as_const(held_keys)) host->key(host->user, held.key, held.latin, held.position, false);
     held_keys.clear();
     cancelPointer();
 }
@@ -159,6 +195,7 @@ void GuestView::releaseInput() {
 void GuestView::setScreens(int value) {
     if (value == screens_) return;
     screens_ = value;
+    updateCapture();
     update();
     emit screensChanged();
 }
@@ -200,6 +237,7 @@ void GuestView::compose() {
         syncInput();
         QMetaObject::invokeMethod(this, &GuestView::liveChanged, Qt::QueuedConnection);
     }
+    updateCapture();
 }
 
 QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
@@ -229,20 +267,23 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
 
 void GuestView::keyPressEvent(QKeyEvent *event) {
     if (event->isAutoRepeat()) return;
-    const HeldKey held{event->key(), latinKey(event->key(), event->nativeScanCode())};
+    const HeldKey held{event->key(), latinKey(event->key(), event->nativeScanCode()),
+                       keyPosition(event->nativeScanCode())};
     held_keys.insert(heldId(event), held);
-    host->key(host->user, held.key, held.latin, true);
+    host->key(host->user, held.key, held.latin, held.position, true);
 }
 
 void GuestView::keyReleaseEvent(QKeyEvent *event) {
     if (event->isAutoRepeat()) return;
     if (const auto held = held_keys.find(heldId(event)); held != held_keys.end()) {
-        host->key(host->user, held->key, held->latin, false);
+        host->key(host->user, held->key, held->latin, held->position, false);
         held_keys.erase(held);
     }
 }
 
 void GuestView::cancelPointer() {
+    for (const auto held : {Qt::LeftButton, Qt::RightButton, Qt::MiddleButton, Qt::BackButton, Qt::ForwardButton})
+        if (held_buttons & held) button(held, false);
     aim_start.reset();
     if (std::exchange(dragging, false)) host->pointer(host->user, uint32_t(screens_), 0, 0, 0, 0, false);
 }
@@ -250,6 +291,28 @@ void GuestView::cancelPointer() {
 void GuestView::mouseUngrabEvent() {
     cancelPointer();
     QQuickItem::mouseUngrabEvent();
+}
+
+void GuestView::button(Qt::MouseButton button, bool down) {
+    const uint32_t number = button == Qt::LeftButton      ? 1
+                            : button == Qt::RightButton   ? 2
+                            : button == Qt::MiddleButton  ? 3
+                            : button == Qt::BackButton    ? 4
+                            : button == Qt::ForwardButton ? 5
+                                                          : 0;
+    if (!number || (down && !focused)) return;
+    held_buttons.setFlag(button, down);
+    mouse({.kind = CAFE_UI_MOUSE_BUTTON, .button = number, .down = down});
+}
+
+void GuestView::moved(QPointF position) {
+    if (capture.active()) capture.pointerAt(mapToScene(position));
+    else mouse({.kind = CAFE_UI_MOUSE_POSITION, .x = float(position.x()), .y = float(position.y())});
+}
+
+void GuestView::wheelEvent(QWheelEvent *event) {
+    const QPointF notches = QPointF(event->angleDelta()) / QWheelEvent::DefaultDeltasPerStep;
+    mouse({.kind = CAFE_UI_MOUSE_WHEEL, .x = float(-notches.x()), .y = float(notches.y())});
 }
 
 void GuestView::pointer(QMouseEvent *event, bool pressed) {
@@ -260,10 +323,14 @@ void GuestView::pointer(QMouseEvent *event, bool pressed) {
 
 void GuestView::mousePressEvent(QMouseEvent *event) {
     showPointer();
+    if (!capture.active()) moved(event->position());
+    button(event->button(), true);
+    if (capture.active()) return;
     if (event->button() == Qt::RightButton) aim_start = event->position();
-    else pointer(event, true);
+    else if (event->button() == Qt::LeftButton) pointer(event, true);
 }
 void GuestView::mouseMoveEvent(QMouseEvent *event) {
+    moved(event->position());
     if (aim_start && (event->buttons() & Qt::RightButton)) {
         QPointF delta = event->position() - *aim_start;
         aim_start = event->position();
@@ -273,6 +340,7 @@ void GuestView::mouseMoveEvent(QMouseEvent *event) {
 }
 void GuestView::mouseReleaseEvent(QMouseEvent *event) {
     showPointer();
+    if (held_buttons & event->button()) button(event->button(), false);
     if (event->button() == Qt::RightButton) aim_start.reset();
-    else if (dragging) pointer(event, false);
+    else if (event->button() == Qt::LeftButton && dragging) pointer(event, false);
 }

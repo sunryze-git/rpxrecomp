@@ -421,6 +421,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         GuestView::frameReady(); // the views ask the title for their pictures
     });
     QObject::connect(&link, &remote::Link::pictureArrived, &view, &GuestView::frameReady);
+    QObject::connect(&link, &remote::Link::mouseWanted, &view, &GuestView::syncMouse);
     // A title that crashes right after switching is reported under the title it switched to.
     QObject::connect(&link, &remote::Link::titleArrived, session, &Session::refresh);
     QObject::connect(&link, &remote::Link::titleMissing, session, &Session::missing);

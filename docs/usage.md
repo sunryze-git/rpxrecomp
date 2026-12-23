@@ -57,6 +57,7 @@ The host build needs:
 - CMake and Ninja
 - SDL3
 - Qt 6 (Quick, Quick Controls, Network, D-Bus, Wayland)
+- The Wayland client library and `wayland-scanner`, on Linux
 - The Vulkan headers and loader, and Vulkan Memory Allocator
 - shaderc
 - zlib

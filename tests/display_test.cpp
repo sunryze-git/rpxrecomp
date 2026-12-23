@@ -231,6 +231,20 @@ void test_pointer() {
     CHECK(!g_input.touched);
 }
 
+// The mouse as mods get it: a place in the TV picture, from 0 to 1, and nothing beside it.
+void test_tv_position() {
+    const auto both = display::screen_layout({1280, 720}, {854, 480}, 1000, 500, 1.0f);
+    const auto &tv = both.tv;
+    float x = (tv.x + tv.w / 2.0f) / 2, y = (tv.y + tv.h / 4.0f) / 2; // a window with two pixels to a unit
+    CHECK(display::tv_position(both, x, y, 500, 250) && std::abs(x - 0.5f) < 0.01f && std::abs(y - 0.25f) < 0.01f);
+    x = both.drc.x + both.drc.w / 2.0f, y = both.drc.y + both.drc.h / 2.0f;
+    CHECK(!display::tv_position(both, x, y, 1000, 500));
+    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500, 1.0f);
+    x = 500, y = 250;
+    CHECK(!display::tv_position(gamepad, x, y, 1000, 500));
+    CHECK(!display::tv_position(both, x, y, 0, 0));
+}
+
 // The Qt keys of the application window: the defaults, a rebinding, and the stylus switched off.
 void test_bindings() {
     g_input.buttons = 0;
@@ -351,6 +365,7 @@ int main(int argc, char **argv) {
     bool stop = argc > 1 && !strcmp(argv[1], "stop");
     test_selection();
     test_pointer();
+    test_tv_position();
     test_bindings();
     if (!stop) test_reexec();
     std::thread worker([stop] {

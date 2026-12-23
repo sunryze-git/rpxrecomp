@@ -13,6 +13,30 @@ extern "C" {
 
 typedef void (*RecompModVblankCallback)(uint64_t frame, void *user);
 
+enum RecompModInputType {
+    // code is the key's position as a Linux input event code (KEY_W is 17 whatever the layout).
+    RECOMP_MOD_KEY = 1,
+    // code is 1 left, 2 right, 3 middle, 4 back, 5 forward.
+    RECOMP_MOD_MOUSE_BUTTON,
+    // x and y are how far the mouse moved, right and down. Only while it is captured.
+    RECOMP_MOD_MOUSE_MOVE,
+    // x and y are the pointer's place in the TV's picture, 0 to 1. Only while it is not captured.
+    RECOMP_MOD_MOUSE_POSITION,
+    // x and y are notches, right and away from the user.
+    RECOMP_MOD_MOUSE_WHEEL,
+    // down says whether the mouse is captured now.
+    RECOMP_MOD_MOUSE_CAPTURED,
+};
+
+typedef struct RecompModInput {
+    uint32_t type, code;
+    bool down;
+    float x, y;
+} RecompModInput;
+
+// Returns whether the mod takes a key, which then presses no GamePad button. Ignored for other input.
+typedef bool (*RecompModInputCallback)(const RecompModInput *input, void *user);
+
 typedef struct RecompModHost {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -39,6 +63,16 @@ typedef struct RecompModHost {
     // init rolls back its installs, and session shutdown restores the bundle originals.
     bool (*install_hook)(void *host_ctx, uint32_t addr, ppc_func_t *replacement,
                          ppc_func_t **out_orig);
+    // The fields below were added later: check that struct_size covers them.
+    //
+    // Keyboard and mouse input while the title is shown and has the keyboard. A key or button held when it
+    // loses either is released first. Callbacks run on the window's thread and must return at once, without
+    // calling the guest. Only Cafe's application window sends input. Registrations persist until shutdown.
+    bool (*register_input_callback)(void *host_ctx, RecompModInputCallback fn, void *user);
+    // Asks Cafe to hold and hide the mouse pointer and report its moves, or to let it go. Off at first. The
+    // request stands until it changes, but takes effect only while the title is shown and has the keyboard:
+    // RECOMP_MOD_MOUSE_CAPTURED says when. Any thread.
+    void (*capture_mouse)(void *host_ctx, bool capture);
 } RecompModHost;
 
 #if defined(RECOMP_MOD_HOST)

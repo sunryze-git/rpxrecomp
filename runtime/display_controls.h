@@ -121,4 +121,12 @@ inline void on_mouse(SDL_Window *window, const ScreenLayout &layout, float x, fl
         on_pointer(layout, x, y, window_width, window_height, pressed);
 }
 
+// The mouse, as mods get it. False for a place outside the TV's picture.
+inline bool tv_position(const ScreenLayout &layout, float &x, float &y, float window_width, float window_height) {
+    if (window_width <= 0 || window_height <= 0 || layout.tv.w <= 0 || layout.tv.h <= 0) return false;
+    x = (x * layout.pixel_width / window_width - layout.tv.x) / layout.tv.w;
+    y = (y * layout.pixel_height / window_height - layout.tv.y) / layout.tv.h;
+    return x >= 0 && x < 1 && y >= 0 && y < 1;
+}
+
 } // namespace display

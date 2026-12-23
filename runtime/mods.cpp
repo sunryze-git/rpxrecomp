@@ -9,12 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <utility>
 
 namespace fs = std::filesystem;
 namespace mods {
@@ -392,13 +394,111 @@ void refresh(const Session *session, bool active, uint32_t hz = 0) {
     requests.emplace_back(session, hz);
   guest_clock::set_refresh_hz(requests.empty() ? original_hz : requests.back().second);
 }
+
+// What a plugin's host_ctx points to.
+struct Plugin {
+  Session *session;
+  RecompModHost host;
+};
+
+struct InputListener {
+  const Plugin *plugin;
+  uint64_t title;
+  RecompModInputCallback fn;
+  void *user;
+  // What it was told, for whoever holds dispatch_lock.
+  std::vector<std::pair<uint32_t, uint32_t>> held;
+  bool captured = false;
+};
+// Held while callbacks run, so that shutdown waits for them. Taken before a session's lock, and that before
+// input_lock, under which no callback runs: a callback may use the host table.
+std::recursive_mutex dispatch_lock;
+bool mouse_captured; // under dispatch_lock
+std::mutex input_lock;
+std::vector<std::shared_ptr<InputListener>> listeners;
+std::vector<std::pair<const Plugin *, uint64_t>> captures;
+
+void set_capture(const Plugin *plugin, uint64_t title, bool on) {
+  std::lock_guard lock(input_lock);
+  std::erase_if(captures, [plugin](auto &c) { return c.first == plugin; });
+  if (on)
+    captures.emplace_back(plugin, title);
+}
+
+// Forgets the input requests of the plugins that match. The caller holds dispatch_lock.
+template <typename Match> void drop_input(Match match) {
+  std::lock_guard lock(input_lock);
+  std::erase_if(listeners, [&](auto &l) { return match(l->plugin); });
+  std::erase_if(captures, [&](auto &c) { return match(c.first); });
+}
+
+// Lets go of what the plugins of other titles hold, and tells those of the shown one of a capture that
+// began before it was shown. The caller holds dispatch_lock.
+std::vector<std::shared_ptr<InputListener>> settle_input(uint64_t shown_title) {
+  std::vector<std::shared_ptr<InputListener>> current;
+  {
+    std::lock_guard lock(input_lock);
+    current = listeners;
+  }
+  const bool wanted = wants_mouse(shown_title);
+  for (const auto &l : current) {
+    const bool shown = l->title == shown_title;
+    if (!shown)
+      for (const auto &[type, code] : std::exchange(l->held, {})) {
+        const RecompModInput release{type, code, false, 0, 0};
+        l->fn(&release, l->user);
+      }
+    if (shown ? mouse_captured && wanted && !l->captured : l->captured) {
+      l->captured = shown;
+      const RecompModInput input{RECOMP_MOD_MOUSE_CAPTURED, 0, shown, 0, 0};
+      l->fn(&input, l->user);
+    }
+  }
+  return current;
+}
 } // namespace
+
+void show_title(uint64_t shown_title) {
+  std::lock_guard lock(dispatch_lock);
+  settle_input(shown_title);
+}
+
+bool dispatch_input(uint64_t shown_title, const RecompModInput &input) {
+  std::lock_guard lock(dispatch_lock);
+  const auto current = settle_input(shown_title);
+  if (input.type == RECOMP_MOD_MOUSE_CAPTURED)
+    mouse_captured = input.down;
+  bool taken = false;
+  for (const auto &l : current) {
+    if (l->title != shown_title)
+      continue;
+    if (input.type == RECOMP_MOD_KEY || input.type == RECOMP_MOD_MOUSE_BUTTON) {
+      const bool was_held = std::erase(l->held, std::pair{input.type, input.code});
+      if (input.down)
+        l->held.emplace_back(input.type, input.code);
+      else if (!was_held)
+        continue;
+    } else if (input.type == RECOMP_MOD_MOUSE_CAPTURED) {
+      if (std::exchange(l->captured, input.down) == input.down)
+        continue;
+    } else if (input.type == RECOMP_MOD_MOUSE_MOVE && !l->captured) {
+      continue;
+    }
+    taken |= l->fn(&input, l->user);
+  }
+  return taken;
+}
+
+bool wants_mouse(uint64_t shown_title) {
+  std::lock_guard lock(input_lock);
+  return std::ranges::any_of(captures, [&](auto &c) { return c.second == shown_title; });
+}
 
 struct Session::State {
   const RecompBundle &bundle;
   uint8_t *mem;
   std::vector<Mod> mods;
-  RecompModHost host{};
+  std::deque<Plugin> plugins; // which keep their addresses
   std::vector<decltype(&recomp_mod_shutdown)> shutdowns;
   std::mutex lock;
   std::vector<std::pair<RecompModVblankCallback, void *>> callbacks;
@@ -440,25 +540,25 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
   s.table = table;
   s.base = base;
   s.size = size;
-  s.host = {
+  const RecompModHost host = {
       RECOMP_MOD_ABI_VERSION, sizeof(RecompModHost), bundle.title_id,
-      bundle.mem_base, this,
+      bundle.mem_base, nullptr,
       [](void *ctx, uint32_t addr, void *dst, uint32_t len) {
-        auto src = static_cast<Session *>(ctx)->state->checked(addr, len);
+        auto src = static_cast<Plugin *>(ctx)->session->state->checked(addr, len);
         if (!src || !dst)
           return false;
         std::memcpy(dst, src, len);
         return true;
       },
       [](void *ctx, uint32_t addr, const void *src, uint32_t len) {
-        auto dst = static_cast<Session *>(ctx)->state->checked(addr, len);
+        auto dst = static_cast<Plugin *>(ctx)->session->state->checked(addr, len);
         if (!src || !dst)
           return false;
         std::memcpy(dst, src, len);
         return true;
       },
       [](void *ctx, PPCContext *c, uint32_t addr) {
-        auto &s = *static_cast<Session *>(ctx)->state;
+        auto &s = *static_cast<Plugin *>(ctx)->session->state;
         if (!c || !s.table || addr < s.base || (addr & 3) ||
             (addr - s.base) / 4 >= s.size / 4)
           return false;
@@ -469,14 +569,14 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
         return true;
       },
       [](void *ctx, const char *name) -> uint32_t {
-        auto &b = static_cast<Session *>(ctx)->state->bundle;
+        auto &b = static_cast<Plugin *>(ctx)->session->state->bundle;
         for (uint32_t i = 0; name && i < b.link_count; ++i)
           if (!std::strcmp(b.links[i].name, name))
             return b.links[i].addr;
         return 0;
       },
       [](void *ctx, uint32_t hz) {
-        auto session = static_cast<Session *>(ctx);
+        auto session = static_cast<Plugin *>(ctx)->session;
         auto &s = *session->state;
         std::lock_guard lock(s.lock);
         if (s.initializing)
@@ -485,7 +585,7 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
           refresh(session, true, hz);
       },
       [](void *ctx, RecompModVblankCallback fn, void *user) {
-        auto &s = *static_cast<Session *>(ctx)->state;
+        auto &s = *static_cast<Plugin *>(ctx)->session->state;
         std::lock_guard lock(s.lock);
         if (!fn || s.stopped)
           return false;
@@ -497,10 +597,10 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
           std::fprintf(stderr, "mods: %s\n", message);
       },
       [](void *ctx, uint32_t addr, ppc_func_t *replacement, ppc_func_t **out_orig) {
-        auto session = static_cast<Session *>(ctx);
-        if (!session || !session->state)
+        auto plugin = static_cast<Plugin *>(ctx);
+        if (!plugin || !plugin->session->state)
           return false;
-        auto &s = *session->state;
+        auto &s = *plugin->session->state;
         std::lock_guard lock(s.lock);
         const auto &b = s.bundle;
         if (!s.initializing || s.stopped || !replacement || !b.hooks || !b.hook_count)
@@ -515,6 +615,23 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
           *out_orig = *entry->slot;
         *entry->slot = replacement;
         return true;
+      },
+      [](void *ctx, RecompModInputCallback fn, void *user) {
+        auto plugin = static_cast<Plugin *>(ctx);
+        auto &s = *plugin->session->state;
+        std::lock_guard lock(s.lock);
+        if (!fn || s.stopped)
+          return false;
+        std::lock_guard input(input_lock);
+        listeners.push_back(std::make_shared<InputListener>(plugin, s.bundle.title_id, fn, user));
+        return true;
+      },
+      [](void *ctx, bool capture) {
+        auto plugin = static_cast<Plugin *>(ctx);
+        auto &s = *plugin->session->state;
+        std::lock_guard lock(s.lock);
+        if (!s.stopped)
+          set_capture(plugin, s.bundle.title_id, capture);
       }};
 
   if (!guest_clock::refresh_hz_from_env()) {
@@ -541,10 +658,16 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
     std::unique_lock lock(s.lock);
     const auto before = s.callbacks.size();
     const auto hooks_before = s.installed.size();
+    auto &plugin = s.plugins.emplace_back(Plugin{this, host});
+    plugin.host.host_ctx = &plugin;
     s.initializing = true;
     s.pending_hz.reset();
     lock.unlock();
-    bool accepted = init(&s.host);
+    bool accepted = init(&plugin.host);
+    if (!accepted) {
+      std::lock_guard dispatch(dispatch_lock);
+      drop_input([&](const Plugin *p) { return p == &plugin; });
+    }
     lock.lock();
     s.initializing = false;
     if (!accepted) {
@@ -593,10 +716,11 @@ void Session::shutdown() {
   if (!state)
     return;
   {
-    std::lock_guard lock(state->lock);
+    std::scoped_lock lock(dispatch_lock, state->lock);
     if (state->stopped)
       return;
     state->stopped = true;
+    drop_input([this](const Plugin *p) { return p->session == this; });
     state->callbacks.clear();
     for (const auto &hook : state->installed)
       *hook.entry->slot = hook.entry->orig;

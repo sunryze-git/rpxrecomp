@@ -410,6 +410,24 @@ letter on it, unless it is bound as it is, as older versions did. The bare SDL w
 In the application window, the mouse pointer hides after two seconds without a move over the game. It
 comes back with the next move or touch, and with the menu.
 
+#### Mods
+
+A mod can read the keyboard and mouse with `register_input_callback` (`runtime/recomp_mod_abi.h`).
+It gets them only while its title is on the screen and has the keyboard focus:
+
+- Keys come as Linux input event codes, which name a place on the keyboard and not a letter. A key the
+  mod takes does not press the button bound to it.
+- The pointer's place comes as a fraction of the TV picture. Over the GamePad picture the mouse stays the stylus.
+
+The pointer is free unless a mod asks for it with `capture_mouse`, for example while the player looks
+around. Cafe then hides it, holds it in the window and reports how far the mouse moves. The request
+stays until the mod withdraws it, but Cafe lets go whenever the guest loses the focus: Escape or the
+Guide button opens the menu, and switching windows works too. `RECOMP_MOD_MOUSE_CAPTURED` tells the mod.
+
+`ui/mousecapture.cpp` holds the pointer with the pointer constraints and relative pointer protocols on
+Wayland. Elsewhere it moves the pointer back to the middle. A Wayland compositor without these
+protocols never captures it. The bare SDL window has none of this.
+
 ### Controllers
 
 SDL3 gamepads are opened as they connect and closed as they leave

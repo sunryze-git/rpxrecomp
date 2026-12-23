@@ -5,6 +5,7 @@
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
 #include "kernel.h"
+#include "mods.h"
 #include "platform.h"
 #include "runtime.h"
 #include "../ui/cafe_ui.h"
@@ -364,13 +365,34 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
             return false;
         }
     };
-    host.key = [](void *, int key, int latin, bool down) { on_qt_key(key, down, latin); };
+    host.key = [](void *, int key, int latin, uint32_t position, bool down) {
+        const bool taken = position && mods::dispatch_input(loop.shown_title, {RECOMP_MOD_KEY, position, down, 0, 0});
+        if (!taken || !down) on_qt_key(key, down, latin);
+    };
+    host.mouse = [](void *user, const CafeUiMouse *mouse) {
+        RecompModInput input{0, mouse->button, mouse->down, mouse->x, mouse->y};
+        switch (mouse->kind) {
+        case CAFE_UI_MOUSE_BUTTON: input.type = RECOMP_MOD_MOUSE_BUTTON; break;
+        case CAFE_UI_MOUSE_MOVE: input.type = RECOMP_MOD_MOUSE_MOVE; break;
+        case CAFE_UI_MOUSE_POSITION:
+            input.type = RECOMP_MOD_MOUSE_POSITION;
+            if (!tv_position(static_cast<Session *>(user)->display.layout_for(mouse->screens), input.x, input.y,
+                             mouse->width, mouse->height)) return;
+            break;
+        case CAFE_UI_MOUSE_WHEEL: input.type = RECOMP_MOD_MOUSE_WHEEL; break;
+        case CAFE_UI_MOUSE_CAPTURED: input.type = RECOMP_MOD_MOUSE_CAPTURED; break;
+        default: return;
+        }
+        mods::dispatch_input(loop.shown_title, input);
+    };
+    host.wants_mouse = [](void *) { return mods::wants_mouse(loop.shown_title); };
     host.aim = [](void *user, float dx, float dy) { static_cast<Session *>(user)->pads.drag(dx, dy); };
     host.pointer = [](void *user, uint32_t screens, float x, float y, float width, float height, bool pressed) {
         on_pointer(static_cast<Session *>(user)->display.layout_for(screens), x, y, width, height, pressed);
     };
     host.poll_events = [](void *user) {
         auto &session = *static_cast<Session *>(user);
+        mods::show_title(loop.shown_title);
         SDL_Event event;
         for (unsigned i = 0; i < 256 && SDL_PollEvent(&event); ++i) {
             if (event.type == SDL_EVENT_QUIT) {

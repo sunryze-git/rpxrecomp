@@ -16,7 +16,7 @@ find_package(PkgConfig REQUIRED)
 separate_arguments(CAFE_PACKAGES UNIX_COMMAND "${CAFE_PACKAGES}")
 pkg_check_modules(Runtime REQUIRED IMPORTED_TARGET ${CAFE_PACKAGES})
 separate_arguments(CAFE_OBJECTS UNIX_COMMAND "${CAFE_OBJECTS}")
-qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp session.cpp crashreport.cpp discord.cpp titles.cpp preferences.cpp remote.cpp logs.cpp nandstore.cpp modstore.cpp consolestore.cpp shadercache.cpp)
+qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp mousecapture.cpp session.cpp crashreport.cpp discord.cpp titles.cpp preferences.cpp remote.cpp logs.cpp nandstore.cpp modstore.cpp consolestore.cpp shadercache.cpp)
 qt_add_qml_module(cafe
     URI Cafe.Ui
     VERSION 1.0
@@ -29,7 +29,7 @@ qt_add_qml_module(cafe
         ControlsSettings.qml PerformanceOverlay.qml CompilePopup.qml SetupGuide.qml
         AppearanceSettings.qml AccentPicker.qml ConsoleSettings.qml AdvancedSettings.qml Picker.qml
         ScreenPreview.qml StickPreview.qml
-    SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h latinkey.h screenawake.h)
+    SOURCES guestview.h mousecapture.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h latinkey.h screenawake.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
     fonts/Inter-Regular.ttf fonts/Inter-Medium.ttf fonts/Inter-SemiBold.ttf)
 target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)
@@ -37,6 +37,22 @@ target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Ne
 if(NOT WIN32)
     find_package(Qt6 REQUIRED COMPONENTS DBus)
     target_link_libraries(cafe PRIVATE Qt6::DBus)
+
+    # Holding the pointer on Wayland takes two protocols that Qt does not offer.
+    enable_language(C)
+    pkg_check_modules(Wayland REQUIRED IMPORTED_TARGET wayland-client)
+    find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+    foreach(protocol pointer-constraints relative-pointer)
+        set(xml ${CMAKE_CURRENT_SOURCE_DIR}/wayland/${protocol}-unstable-v1.xml)
+        set(output ${CMAKE_CURRENT_BINARY_DIR}/${protocol})
+        add_custom_command(OUTPUT ${output}.h ${output}.c DEPENDS ${xml}
+            COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${output}.h
+            COMMAND ${WAYLAND_SCANNER} private-code ${xml} ${output}.c)
+        target_sources(cafe PRIVATE ${output}.h ${output}.c)
+    endforeach()
+    target_include_directories(cafe PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    set_source_files_properties(mousecapture.cpp PROPERTIES COMPILE_DEFINITIONS CAFE_WAYLAND)
+    target_link_libraries(cafe PRIVATE PkgConfig::Wayland)
 endif()
 
 # Guest bundles resolve runtime calls against the executable.

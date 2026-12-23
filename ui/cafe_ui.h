@@ -32,6 +32,20 @@ struct CafeUiBundle {
 // cannot compile that title.
 enum CafeUiCompiled { CAFE_UI_COMPILED, CAFE_UI_NOT_COMPILED, CAFE_UI_NOT_OFFERED };
 
+// The mouse over a view of the guest, for mods.
+enum CafeUiMouseKind {
+    CAFE_UI_MOUSE_BUTTON,   // button 1 left, 2 right, 3 middle, 4 back, 5 forward
+    CAFE_UI_MOUSE_MOVE,     // captured: x and y are how far it moved
+    CAFE_UI_MOUSE_POSITION, // not captured: x and y within a view of width by height
+    CAFE_UI_MOUSE_WHEEL,    // x and y in notches
+    CAFE_UI_MOUSE_CAPTURED, // down says whether it is
+};
+struct CafeUiMouse {
+    uint32_t kind, screens, button;
+    bool down;
+    float x, y, width, height;
+};
+
 struct CafeUiHost {
     void (*performance)(bool show, CafeUiPerformance *out);
     void *user;
@@ -109,10 +123,15 @@ struct CafeUiHost {
     bool (*capture)(void *user, uint32_t screens, uint32_t width, uint32_t height, const uint8_t **pixels);
     // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
     // has the window. latin is the Latin letter on the key of another alphabet's, else the key again.
-    void (*key)(void *user, int qt_key, int latin, bool down);
+    // position is the key's Linux input event code, 0 if unknown.
+    void (*key)(void *user, int qt_key, int latin, uint32_t position, bool down);
     void (*aim)(void *user, float dx, float dy);
     // The same screens as the last frame of this view.
     void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);
+    // Main thread. What the mouse does, besides aim and pointer.
+    void (*mouse)(void *user, const CafeUiMouse *mouse);
+    // Main thread. Whether the shown title wants the mouse captured.
+    bool (*wants_mouse)(void *user);
     // Pump SDL on the main thread. Returns milliseconds until the next poll, or zero on quit.
     int (*poll_events)(void *user);
 };

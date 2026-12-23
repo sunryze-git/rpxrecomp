@@ -80,7 +80,7 @@ void Link::close() {
 void Link::reset() {
     pictures = {};
     title_id = 0;
-    statistics = false;
+    statistics = wants_mouse = false;
     latest = {};
 }
 
@@ -108,8 +108,8 @@ void Link::setting(const char *key, double value) {
     send(Message::Setting, [&](QDataStream &out) { out << QString::fromUtf8(key) << value; });
 }
 
-void Link::key(int qt_key, int latin, bool down) {
-    send(Message::Key, [&](QDataStream &out) { out << qint32(qt_key) << qint32(latin) << down; });
+void Link::key(int qt_key, int latin, uint32_t position, bool down) {
+    send(Message::Key, [&](QDataStream &out) { out << qint32(qt_key) << qint32(latin) << quint32(position) << down; });
 }
 
 void Link::aim(float dx, float dy) {
@@ -122,6 +122,10 @@ void Link::pointer(uint32_t screens, float x, float y, float width, float height
 
 void Link::input(bool guest) {
     send(Message::Input, [&](QDataStream &out) { out << guest; });
+}
+
+void Link::mouse(const CafeUiMouse &mouse) {
+    send(Message::Mouse, [&](QDataStream &out) { out.writeRawData(reinterpret_cast<const char *>(&mouse), sizeof mouse); });
 }
 
 void Link::want(uint32_t screens, uint32_t width, uint32_t height) {
@@ -184,6 +188,10 @@ void Link::handle(Message type, QDataStream &in) {
         emit titleWanted(id);
         break;
     }
+    case Message::WantsMouse:
+        in >> wants_mouse;
+        emit mouseWanted();
+        break;
     default: break;
     }
 }
@@ -216,10 +224,15 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
         window->terminate();
         base->restart(user);
     };
-    host.key = [](void *user, int key, int latin, bool down) {
-        if (window->connected()) window->key(key, latin, down);
-        else base->key(user, key, latin, down);
+    host.key = [](void *user, int key, int latin, uint32_t position, bool down) {
+        if (window->connected()) window->key(key, latin, position, down);
+        else base->key(user, key, latin, position, down);
     };
+    host.mouse = [](void *user, const CafeUiMouse *mouse) {
+        if (window->connected()) window->mouse(*mouse);
+        else base->mouse(user, mouse);
+    };
+    host.wants_mouse = [](void *user) { return window->connected() ? window->wantsMouse() : base->wants_mouse(user); };
     host.aim = [](void *user, float dx, float dy) {
         if (window->connected()) window->aim(dx, dy);
         else base->aim(user, dx, dy);
@@ -252,6 +265,7 @@ void Client::frameReady() {
     QMetaObject::invokeMethod(this, [this] {
         queued = false;
         for (auto &view : views) view.stale = true;
+        askForMouse();
         pump();
     }, Qt::QueuedConnection);
 }
@@ -279,9 +293,15 @@ void Client::handle(Message type, QDataStream &in) {
     }
     case Message::Key: {
         qint32 key = 0, latin = 0;
+        quint32 position = 0;
         bool down = false;
-        in >> key >> latin >> down;
-        host->key(host->user, key, latin, down);
+        in >> key >> latin >> position >> down;
+        host->key(host->user, key, latin, position, down);
+        break;
+    }
+    case Message::Mouse: {
+        CafeUiMouse mouse{};
+        if (in.readRawData(reinterpret_cast<char *>(&mouse), sizeof mouse) == sizeof mouse) host->mouse(host->user, &mouse);
         break;
     }
     case Message::Aim: {
@@ -345,7 +365,15 @@ void Client::pump() {
     }
 }
 
+void Client::askForMouse() {
+    const bool wanted = host->wants_mouse(host->user);
+    if (wanted == wants_mouse) return;
+    wants_mouse = wanted;
+    send(Message::WantsMouse, [wanted](QDataStream &out) { out << wanted; });
+}
+
 void Client::poll() {
+    askForMouse();
     if (const uint64_t id = host->title_id(host->user); id != sent_title) {
         sent_title = id;
         send(Message::Title, [&](QDataStream &out) { out << quint64(id); });

@@ -1,5 +1,6 @@
 #pragma once
 #include "recomp_abi.h"
+#include "recomp_mod_abi.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -31,6 +32,13 @@ bool range_in_sections(const RecompSection *sections, uint32_t count,
                        uint32_t addr, uint32_t len);
 size_t apply_data_patches(const std::vector<Mod> &mods, const RecompBundle &bundle,
                           uint8_t *mem, std::vector<std::string> *warnings = nullptr);
+
+// Sends input to the plugins of the shown title. Returns whether one of them takes it.
+bool dispatch_input(uint64_t shown_title, const RecompModInput &input);
+// Moves the input to another title: releases what the plugins of the last one hold. Same thread as above.
+void show_title(uint64_t shown_title);
+// Whether a plugin of the shown title asks for the mouse.
+bool wants_mouse(uint64_t shown_title);
 
 class Session {
 public:

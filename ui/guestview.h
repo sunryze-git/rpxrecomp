@@ -2,6 +2,7 @@
 // window and the GamePad's window each have one.
 #pragma once
 #include "cafe_ui.h"
+#include "mousecapture.h"
 #include <QHash>
 #include <QImage>
 #include <QQuickItem>
@@ -38,6 +39,8 @@ public:
     static bool hasInput();
     // Tells a title in another process whether the guest has the keyboard. Main thread.
     static void syncInput();
+    // Captures the mouse or lets it go, as the title now wants. Main thread.
+    static void syncMouse();
 
 signals:
     void liveChanged();
@@ -56,19 +59,27 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseUngrabEvent() override;
+    void wheelEvent(QWheelEvent *event) override;
 
 private:
     void compose();
     void releaseInput();
     void cancelPointer();
+    void updateCapture();
+    void mouse(CafeUiMouse event);
+    void button(Qt::MouseButton button, bool down);
+    void moved(QPointF position);
     void showPointer();
     static void showPointers();
     void pointer(QMouseEvent *event, bool pressed);
     struct HeldKey {
         int key, latin;
+        quint32 position;
     };
     // By scan code, as the layout can change before the release: what the press sent.
     QHash<quint64, HeldKey> held_keys;
+    Qt::MouseButtons held_buttons;
+    MouseCapture capture;
     bool dragging = false;
     std::optional<QPointF> aim_start;
     QTimer pointer_rest;

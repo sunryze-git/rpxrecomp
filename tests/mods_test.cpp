@@ -19,6 +19,22 @@ static void post_init_hook_tick(uint64_t frame, void *user) {
     *(uint8_t *)(uintptr_t)api->mem_base = 254;
 }
 
+static bool taking(const RecompModInput *input, void *user) {
+  // Releases of keys, the capture and moves are recorded, W is taken, and the right button lets the mouse go.
+  uint8_t *seen = (uint8_t *)(uintptr_t)((const RecompModHost *)user)->mem_base;
+  if (input->type == RECOMP_MOD_KEY && !input->down)
+    ++seen[0];
+  if (input->type == RECOMP_MOD_MOUSE_CAPTURED)
+    seen[1] = input->down;
+  if (input->type == RECOMP_MOD_MOUSE_MOVE)
+    ++seen[2];
+  if (input->type == RECOMP_MOD_MOUSE_BUTTON && input->code == 2)
+    api->capture_mouse(((const RecompModHost *)user)->host_ctx, !input->down);
+  if (input->type == RECOMP_MOD_KEY && input->code == 99 && input->down)
+    api->register_input_callback(((const RecompModHost *)user)->host_ctx, taking, user);
+  return input->type == RECOMP_MOD_KEY && input->code == 17;
+}
+
 static void tick(uint64_t frame, void *user) {
   uint8_t byte = (uint8_t)frame;
   api->write_mem(user, 18, &byte, 1);
@@ -56,6 +72,20 @@ bool recomp_mod_init(const RecompModHost *host) {
     ++*step;
     return true;
   }
+  if (host->title_id == 654 || host->title_id == 655 || host->title_id == 657) {
+    if (host->register_input_callback(ctx, NULL, NULL) || !host->register_input_callback(ctx, taking, (void *)host))
+      return false;
+    host->capture_mouse(ctx, true);
+    return host->title_id != 655;
+  }
+  if (host->title_id == 656) {
+    // The first only asks for the mouse, the second also lets it go, the third fails.
+    uint8_t *count = (uint8_t *)(uintptr_t)host->mem_base + 3;
+    host->capture_mouse(ctx, *count != 2);
+    if (*count == 1)
+      host->register_input_callback(ctx, taking, (void *)host);
+    return ++*count != 3;
+  }
   if (host->title_id == 456) {
     host->register_vblank_callback(ctx, tick, ctx);
     host->set_refresh_hz(ctx, 240);
@@ -87,10 +117,12 @@ void recomp_mod_shutdown(void) {
 #else
 #include "mods.h"
 #include "clock.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 namespace fs = std::filesystem;
 static int failures;
@@ -150,6 +182,94 @@ static void test_hooks(const fs::path &plugin) {
     wrapper(&c);
     CHECK(c.r[3] == 1);
   }
+}
+
+static void test_input(const fs::path &plugin) {
+  uint8_t seen[4]{}, other[4]{}; // releases, captured, moves, mods
+  RecompBundle bundle{};
+  bundle.title_id = 654;
+  bundle.mem_base = (uintptr_t)seen;
+  mods::Mod mod;
+  mod.plugin_path = plugin.string();
+  const auto key = [](uint64_t title, uint32_t code, bool down) {
+    return mods::dispatch_input(title, {RECOMP_MOD_KEY, code, down, 0, 0});
+  };
+  const auto right = [](uint64_t title, bool down) {
+    mods::dispatch_input(title, {RECOMP_MOD_MOUSE_BUTTON, 2, down, 0, 0});
+  };
+  const auto captured = [](uint64_t title, bool down) {
+    mods::dispatch_input(title, {RECOMP_MOD_MOUSE_CAPTURED, 0, down, 0, 0});
+  };
+  const auto move = [](uint64_t title) { mods::dispatch_input(title, {RECOMP_MOD_MOUSE_MOVE, 0, false, 1, 1}); };
+  mods::Session session;
+  CHECK(!key(654, 17, true) && !mods::wants_mouse(654));
+  session.activate_for_bundle(bundle, seen, nullptr, 0, 0, {mod});
+  CHECK(key(654, 17, true) && !key(654, 18, true) && !key(654, 18, false));
+  CHECK(seen[0] == 1);
+  CHECK(mods::wants_mouse(654) && !mods::wants_mouse(1));
+  right(654, true);
+  CHECK(!mods::wants_mouse(654));
+  right(654, false);
+  CHECK(mods::wants_mouse(654));
+  move(654);
+  captured(654, true);
+  move(654);
+  CHECK(seen[1] && seen[2] == 1);
+
+  // Another title that also asks for the mouse is shown: what the first holds goes up, and the capture moves over.
+  RecompBundle next = bundle;
+  next.title_id = 657;
+  next.mem_base = (uintptr_t)other;
+  mods::Session second;
+  second.activate_for_bundle(next, other, nullptr, 0, 0, {mod});
+  CHECK(!other[1]);
+  mods::show_title(657);
+  CHECK(seen[0] == 2 && !seen[1] && other[1]);
+  // The key goes up for real: neither title hears of it again.
+  key(657, 17, false);
+  move(657);
+  CHECK(seen[0] == 2 && !other[0] && seen[2] == 1 && other[2] == 1);
+  second.shutdown();
+  mods::show_title(654);
+  CHECK(seen[1]);
+  captured(654, false);
+  CHECK(!seen[1]);
+
+  // A callback may register another, and ask for the mouse while a session comes and goes on another thread.
+  key(654, 99, true);
+  key(654, 99, false);
+  CHECK(seen[0] == 3);
+  key(654, 18, true);
+  key(654, 18, false);
+  CHECK(seen[0] == 5);
+  std::atomic<bool> done{false};
+  std::thread window([&] {
+    while (!done) {
+      right(657, true);
+      right(657, false);
+    }
+  });
+  for (int i = 0; i < 200; ++i) {
+    second.activate_for_bundle(next, other, nullptr, 0, 0, {mod});
+    second.shutdown();
+  }
+  done = true;
+  window.join();
+  session.shutdown();
+  CHECK(!key(654, 17, true) && !mods::wants_mouse(654));
+
+  // A mod that rejects init leaves nothing behind.
+  bundle.title_id = 655;
+  session.activate_for_bundle(bundle, seen, nullptr, 0, 0, {mod});
+  CHECK(!key(655, 17, true) && !mods::wants_mouse(655));
+  // Mods ask for the mouse each for itself.
+  bundle.title_id = 656;
+  session.activate_for_bundle(bundle, seen, nullptr, 0, 0, {mod, mod, mod});
+  CHECK(seen[3] == 3 && mods::wants_mouse(656));
+  right(656, true);
+  CHECK(mods::wants_mouse(656));
+  session.shutdown();
+  CHECK(!mods::wants_mouse(656));
 }
 
 static void test_session(const fs::path &plugin) {
@@ -214,6 +334,7 @@ static void test_session(const fs::path &plugin) {
 }
 
 int main(int, char **argv) {
+  test_input(fs::absolute(argv[0]).parent_path() / "test_mod_plugin.so");
   test_hooks(fs::absolute(argv[0]).parent_path() / "test_mod_plugin.so");
   test_session(fs::absolute(argv[0]).parent_path() / "test_mod_plugin.so");
   auto root = fs::temp_directory_path() / "rpxrecomp-mods-test";
