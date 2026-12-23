@@ -4,7 +4,8 @@
 #include <QString>
 #include <QVariantMap>
 
-// The reason in a "crash [thread]: reason" or "fatal [thread]: reason" line, else the whole error.
+// What to tell the player about an error: a plain sentence for a crash or a graphics failure, the reason in a
+// "fatal [thread]: reason" line, else the whole error. The report keeps the error itself.
 QString crash_cause(const QString &error);
 // The title the console software refused to start, as fatal names it in runtime/kernel.cpp, in lower case, or
 // empty. A running title can ask for another, so it need not be the one that stopped.

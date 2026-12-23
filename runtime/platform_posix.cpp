@@ -160,10 +160,10 @@ void describe(Fault &fault, int signal, const siginfo_t *info, const ucontext_t 
 #endif
     char *text = fault.reason;
     size_t size = sizeof fault.reason;
-    if (info->si_code <= 0) snprintf(text, size, "%s sent by process %d", sigabbrev_np(signal), (int)info->si_pid);
+    if (signal == SIGABRT && info->si_pid == getpid()) snprintf(text, size, "aborted");
+    else if (info->si_code <= 0) snprintf(text, size, "%s sent by process %d", sigabbrev_np(signal), (int)info->si_pid);
     else if (signal == SIGILL) snprintf(text, size, "illegal instruction at host address %p", info->si_addr);
     else if (signal == SIGFPE) snprintf(text, size, "arithmetic exception at host address %p", info->si_addr);
-    else if (signal == SIGABRT) snprintf(text, size, "aborted");
     else {
 #if defined(__x86_64__)
         uint64_t error = gregs[REG_ERR];

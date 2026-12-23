@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -362,6 +364,20 @@ void on_fault(const platform::Fault &fault) {
     platform::exit_now(fault.status);
 }
 
+// abort() alone would leave only its signal of an exception that nothing caught.
+[[noreturn]] void on_terminate() {
+    try {
+        if (std::current_exception()) throw;
+    } catch (const std::exception &error) {
+        begin_report();
+        platform::exit_after(10);
+        write_report("crash", error.what(), nullptr);
+        platform::exit_now(128 + SIGABRT);
+    } catch (...) {
+    }
+    std::abort();
+}
+
 void on_dump() {
     begin_report();
     write_report("dump", "requested with SIGQUIT", nullptr);
@@ -377,6 +393,7 @@ void crash_init() {
     std::string dir = default_output_dir();
     if (!dir.empty() && dir.size() < sizeof g_crash_dir) memcpy(g_crash_dir, dir.c_str(), dir.size() + 1);
     platform::install_crash_handlers(on_fault, on_dump);
+    std::set_terminate(on_terminate);
 }
 
 void crash_report(const char *reason) {

@@ -3,10 +3,16 @@
 #include <cassert>
 
 int main() {
-    // The cause is the reason after the kind and thread, or the whole message when it has no kind and thread.
-    assert(crash_cause("crash [GX2]: SIGSEGV reading 0x10") == "SIGSEGV reading 0x10");
+    // A crash is explained in words, whatever the signal and address, and so is a graphics failure.
+    const QString crashed = crash_cause("crash [GX2]: read from guest address 00000000, which is not mapped");
+    assert(crashed.startsWith("The game crashed.") && crash_cause("The runtime exited with code 3.") == crashed);
+    assert(crash_cause("crash [GX2]: allocate guest image returned VkResult -2").startsWith("The graphics card ran out of memory."));
+    assert(crash_cause("fatal [host]: cannot start the console: create device returned VkResult -4")
+               .startsWith("The graphics driver stopped responding."));
+    assert(crash_cause("crash [GX2]: create image returned VkResult -13") == crashed);
+    // A fatal error's cause is the reason after the thread. Any other message stands as it is.
     assert(crash_cause("fatal [host]: cannot open root.so") == "cannot open root.so");
-    assert(crash_cause("The runtime exited with code 3.") == "The runtime exited with code 3.");
+    assert(crash_cause("Failed to start") == "Failed to start");
     assert(crash_cause("") == "");
     assert(refused_title("fatal [host]: MCP refuses to launch 000500001000ABCD: -5") == "000500001000abcd");
     assert(refused_title("fatal [host]: cannot open root.so").isEmpty());

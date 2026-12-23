@@ -300,7 +300,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: check-ui $(BUILD)/process_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -320,6 +320,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/bsp_test
 	$(BUILD)/logs_test
 	$(BUILD)/clock_test
+	$(BUILD)/crash_test
 	$(BUILD)/geometry_test
 	$(BUILD)/gamepad_test
 	$(BUILD)/coreinit_test
@@ -618,7 +619,11 @@ $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h ../ru
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp ../runtime/platform_posix.cpp
 
-$(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h
+$(BUILD)/crash_test: crash_test.cpp ../runtime/crash.cpp ../runtime/runtime.h ../runtime/kernel.h ../runtime/platform.h ../runtime/platform_posix.cpp
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ crash_test.cpp ../runtime/crash.cpp ../runtime/platform_posix.cpp -lpthread -ldl
+
+$(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h ../runtime/platform.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ clock_test.cpp
 

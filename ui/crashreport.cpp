@@ -3,7 +3,20 @@
 #include <QRegularExpression>
 
 QString crash_cause(const QString &error) {
-    static const QRegularExpression line(R"(^(?:crash|fatal) \[[^\]]*\]: (.*)$)");
+    // gx2::vk::Error ends its message with one of Vulkan's codes.
+    static const QRegularExpression graphics(R"( returned VkResult -(\d+)$)");
+    switch (graphics.match(error).captured(1).toInt()) {
+    case 1: return QStringLiteral("This PC ran out of memory. Close other programs, then start the game again.");
+    case 2:
+        return QStringLiteral("The graphics card ran out of memory. Close other programs or lower Internal resolution in the "
+                              "Graphics settings, then start the game again.");
+    case 4:
+        return QStringLiteral("The graphics driver stopped responding. Start the game again. If it keeps happening, update the "
+                              "driver or lower Internal resolution in the Graphics settings.");
+    }
+    if (error.startsWith("crash [") || error.startsWith("The runtime "))
+        return QStringLiteral("The game crashed. Starting it again often helps. If it keeps happening, copy the details into a bug report.");
+    static const QRegularExpression line(R"(^fatal \[[^\]]*\]: (.*)$)");
     const auto match = line.match(error);
     return match.hasMatch() ? match.captured(1) : error;
 }

@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     session.started();
     session.returned("crash [GX2]: SIGSEGV", "/out/recomp-crash-1.txt", "0005000010000005");
     assert(session.failedTitleId() == "0005000010000005" && session.failedTitle() == "0005000010000005");
-    assert(session.failureCause() == "SIGSEGV");
+    assert(session.failureCause().startsWith("The game crashed.") && session.failureReport({}).contains("SIGSEGV"));
 
     // Only a title the library lists can start again. HOME Menu can crash, but is not listed.
     const CafeUiTitle listed{0x0005000010000005, "", "Five"};

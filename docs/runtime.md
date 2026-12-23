@@ -159,7 +159,8 @@ On any layout, it also repairs system titles:
 
 ## Crash reports
 
-The runtime reports when the program faults, aborts, or stops on a fatal error such as `OSPanic`.
+The runtime reports when the program faults, aborts, leaves an exception uncaught, or stops on a fatal
+error such as `OSPanic`.
 
 | Output | Contents |
 |---|---|
