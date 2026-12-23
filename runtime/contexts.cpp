@@ -696,7 +696,8 @@ void *timer_main(void *) {
         else if (guest_clock::enabled() || g_event_next_deadline != UINT64_MAX) {
             uint64_t delay = g_event_next_deadline - host_now;
             if (next != UINT64_MAX)
-                delay = std::min(delay, guest_clock::enabled() ? guest_clock::timer_wait_ticks(next, now) : next - now);
+                delay = std::min(delay, guest_clock::enabled() ? guest_clock::timer_wait_ticks(next, now)
+                                                                 : guest_clock::host_wait_ticks(next - now));
             sched_wait_host_ticks(delay, &g_timer_key);
             if (guest_clock::enabled() && next != UINT64_MAX) guest_clock::maybe_advance_idle(next);
         } else {

@@ -2,6 +2,7 @@
 // When enabled, guest timebase and calendar time start from a fixed RTC epoch and advance from
 // the rendered frame count (60 Hz) instead of host wall time, so slower boots and shader compiles
 // reach each capture frame at the same guest timestamp.
+// Without it, guest time is host time less the spans in which it was held.
 #pragma once
 
 #include "platform.h"
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 #include <string>
 
 namespace guest_clock {
@@ -94,6 +96,72 @@ inline uint64_t host_ticks() {
     int64_t seconds = now.tv_sec - boot.tv_sec;
     int64_t nanos = now.tv_nsec - boot.tv_nsec;
     return (uint64_t)(seconds * (int64_t)kTicksPerSecond + nanos * (int64_t)kTicksPerSecond / 1000000000);
+}
+
+// Nanoseconds since the host booted the guest.
+inline int64_t host_elapsed_ns() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const timespec &boot = state().boot_mono;
+    return (int64_t)(now.tv_sec - boot.tv_sec) * 1000000000ll + (now.tv_nsec - boot.tv_nsec);
+}
+
+// A clock that stands still while anyone holds it and then continues from the same time. Holds can
+// overlap in any order. Readers take no lock.
+template <int64_t (*Raw)()>
+class HeldClock {
+    std::mutex lock;
+    uint32_t holds = 0;
+    // Even while the values below are stable, odd while a holder changes them.
+    std::atomic<uint32_t> seq{0};
+    std::atomic<int64_t> offset{0}, held_at{-1};
+
+    // Reads Raw() once readers can no longer accept a later time under the old values.
+    template <class Change>
+    void update(Change change) {
+        const uint32_t s = seq.load(std::memory_order_relaxed);
+        seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        change(Raw());
+        seq.store(s + 2, std::memory_order_release);
+    }
+
+public:
+    void hold() {
+        std::lock_guard guard(lock);
+        if (holds++) return;
+        update([&](int64_t raw) {
+            held_at.store(std::max<int64_t>(0, raw - offset.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+        });
+    }
+    void release() {
+        std::lock_guard guard(lock);
+        if (--holds) return;
+        update([&](int64_t raw) {
+            offset.store(raw - held_at.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            held_at.store(-1, std::memory_order_relaxed);
+        });
+    }
+    bool held() const { return held_at.load(std::memory_order_acquire) >= 0; }
+    int64_t now() const {
+        for (;;) {
+            const uint32_t s = seq.load(std::memory_order_acquire);
+            if (s & 1) continue;
+            const int64_t at = held_at.load(std::memory_order_relaxed);
+            const int64_t skipped = offset.load(std::memory_order_relaxed);
+            const int64_t raw = at >= 0 ? 0 : Raw();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_relaxed) == s) return at >= 0 ? at : std::max<int64_t>(0, raw - skipped);
+        }
+    }
+};
+
+inline HeldClock<host_elapsed_ns> held_clock;
+
+// Host ticks to wait for a guest deadline this far ahead. The deadline comes no closer while guest
+// time is held, so poll instead of spinning on a short remainder.
+inline uint64_t host_wait_ticks(uint64_t ticks) {
+    return held_clock.held() ? std::max(ticks, kTicksPerSecond / 2000) : ticks;
 }
 
 inline bool enabled() { return state().enabled; }
@@ -218,6 +286,21 @@ struct PauseGuard {
     ~PauseGuard() { release(); }
     PauseGuard(const PauseGuard &) = delete;
     PauseGuard &operator=(const PauseGuard &) = delete;
+};
+
+// Holds guest time while the command processor waits for a shader or pipeline compile. The console
+// has no such wait, and guest threads that sleep instead of waiting for the GPU rely on that. The
+// frame-locked clock does not follow host time, so it needs no hold.
+struct CompileHold {
+    const bool active;
+    CompileHold() : active(!enabled()) {
+        if (active) held_clock.hold();
+    }
+    ~CompileHold() {
+        if (active) held_clock.release();
+    }
+    CompileHold(const CompileHold &) = delete;
+    CompileHold &operator=(const CompileHold &) = delete;
 };
 
 inline bool is_paused() { return state().paused.load(std::memory_order_acquire) != 0; }

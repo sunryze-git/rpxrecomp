@@ -1,12 +1,94 @@
 #include "clock.h"
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
 #include <unistd.h>
 
+namespace {
+
+std::atomic<int64_t> raw_ns;
+int64_t raw() { return raw_ns; }
+
+// The menu pause and compile waits hold the same clock and can end in any order.
+void overlapping_holds() {
+    guest_clock::HeldClock<raw> clock;
+    raw_ns = 100;
+    assert(!clock.held() && clock.now() == 100);
+
+    clock.hold(); // a compile wait
+    raw_ns = 150;
+    assert(clock.held() && clock.now() == 100);
+    clock.hold(); // the menu opens during it
+    raw_ns = 200;
+    clock.release(); // the compile ends
+    raw_ns = 250;
+    assert(clock.held() && clock.now() == 100);
+    clock.hold(); // another compile begins and ends inside the pause
+    clock.release();
+    raw_ns = 300;
+    assert(clock.held() && clock.now() == 100);
+    clock.release();
+    assert(!clock.held() && clock.now() == 100);
+    raw_ns = 340;
+    assert(clock.now() == 140);
+
+    clock.hold();
+    raw_ns = 400;
+    clock.release();
+    raw_ns = 410;
+    assert(clock.now() == 150);
+}
+
+void held_clock_never_goes_back() {
+    guest_clock::HeldClock<guest_clock::host_elapsed_ns> clock;
+    std::atomic<int> running{2};
+    auto hold = [&] {
+        for (int n = 0; n < 20000; n++) {
+            clock.hold();
+            clock.release();
+        }
+        running--;
+    };
+    std::thread first(hold), second(hold);
+    int64_t last = 0;
+    while (running) {
+        const int64_t now = clock.now();
+        assert(now >= last);
+        last = now;
+    }
+    first.join();
+    second.join();
+    assert(!clock.held());
+}
+
+void compile_hold() {
+    auto &clock = guest_clock::held_clock;
+    try {
+        guest_clock::CompileHold hold;
+        const int64_t at = clock.now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        assert(clock.held() && clock.now() == at);
+        // Waiting for a deadline that cannot arrive yet must not spin.
+        assert(guest_clock::host_wait_ticks(1) == guest_clock::kTicksPerSecond / 2000);
+        throw 0;
+    } catch (int) {}
+    assert(!clock.held() && guest_clock::host_wait_ticks(1) == 1);
+    guest_clock::state().configure("1");
+    guest_clock::CompileHold frame_locked;
+    assert(!clock.held());
+}
+
+} // namespace
+
 int main() {
+    overlapping_holds();
+    held_clock_never_goes_back();
+    compile_hold();
+
     auto &st = guest_clock::state();
 
     // Disabled by default (nullptr, empty, "0").

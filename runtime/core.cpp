@@ -74,19 +74,7 @@ uint32_t g_trace_frame;
 std::atomic<uint32_t> g_display_frame;
 const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
 
-// Monotonic guest clock, frozen while paused so timers and frame deltas see no jump on resume.
-// Guarded by g_clock_seq (even = stable, odd = writer updating under the runtime lock).
-std::atomic<uint32_t> g_clock_seq{0};
-std::atomic<int64_t> g_paused_offset_ns{0};
-std::atomic<int64_t> g_pause_frozen_ns{-1};
-
-int64_t raw_monotonic_ns() {
-    timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    const timespec &boot = guest_clock::state().boot_mono;
-    return (int64_t)(now.tv_sec - boot.tv_sec) * 1000000000ll + (now.tv_nsec - boot.tv_nsec);
-}
-
+// Holds guest time while paused so timers and frame deltas see no jump on resume.
 void clock_on_pause(bool paused) {
     if (guest_clock::enabled()) {
         auto &s = guest_clock::state();
@@ -96,21 +84,8 @@ void clock_on_pause(bool paused) {
             s.last_idle_ns.store(guest_clock::host_ns(), std::memory_order_release);
         }
     }
-    const int64_t now = raw_monotonic_ns();
-    const uint32_t seq = g_clock_seq.load(std::memory_order_relaxed);
-    g_clock_seq.store(seq + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    const int64_t frozen = g_pause_frozen_ns.load(std::memory_order_relaxed);
-    if (paused) {
-        if (frozen < 0) {
-            const int64_t offset = g_paused_offset_ns.load(std::memory_order_relaxed);
-            g_pause_frozen_ns.store(std::max<int64_t>(0, now - offset), std::memory_order_relaxed);
-        }
-    } else if (frozen >= 0) {
-        g_paused_offset_ns.store(now - frozen, std::memory_order_relaxed);
-        g_pause_frozen_ns.store(-1, std::memory_order_relaxed);
-    }
-    g_clock_seq.store(seq + 2, std::memory_order_release);
+    if (paused) guest_clock::held_clock.hold();
+    else guest_clock::held_clock.release();
 }
 
 const int g_clock_pause_hook = (guest_on_pause(clock_on_pause, true), 0);
@@ -615,19 +590,7 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
 
 uint64_t os_ticks() {
     if (guest_clock::enabled()) return guest_clock::ticks();
-    int64_t guest_ns;
-    for (;;) {
-        const uint32_t seq = g_clock_seq.load(std::memory_order_acquire);
-        if (seq & 1) continue;
-        const int64_t frozen = g_pause_frozen_ns.load(std::memory_order_relaxed);
-        const int64_t offset = g_paused_offset_ns.load(std::memory_order_relaxed);
-        const int64_t raw = frozen >= 0 ? 0 : raw_monotonic_ns();
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (g_clock_seq.load(std::memory_order_relaxed) != seq) continue;
-        guest_ns = frozen >= 0 ? frozen : raw - offset;
-        break;
-    }
-    if (guest_ns < 0) guest_ns = 0;
+    const int64_t guest_ns = guest_clock::held_clock.now();
     return (uint64_t)(guest_ns / 1000000000ll * (int64_t)kTicksPerSecond +
                       (guest_ns % 1000000000ll) * (int64_t)kTicksPerSecond / 1000000000ll);
 }

@@ -989,7 +989,7 @@ void wake_threads_for_exit() {
 bool sched_wait_until(uint64_t deadline, const void *key) {
     uint64_t now = os_ticks();
     if (now >= deadline) return false;
-    timespec at = deadline_time(deadline, now);
+    timespec at = deadline_time(guest_clock::host_wait_ticks(deadline - now), 0);
     wait_on(key, &at);
     return true;
 }
