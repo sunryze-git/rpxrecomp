@@ -915,8 +915,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     if (!compatible || layer >= t.image->info.layers) {
         const VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
             (host_format == VK_FORMAT_D16_UNORM ? 0u : VK_IMAGE_ASPECT_STENCIL_BIT);
-        const VkImageUsageFlags depth_usage = sampled | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-            (device.attachment_feedback_loop_dynamic ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0u);
+        const VkImageUsageFlags depth_usage = sampled | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         auto info = info_for(s, host_format, depth_usage, aspect);
         std::shared_ptr<Image> next;
         try {

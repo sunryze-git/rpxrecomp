@@ -212,7 +212,6 @@ Bindings::Handle &Image::ViewSlots::for_layout(VkImageLayout layout) {
     switch (layout) {
     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: return read;
     case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: return depth;
-    case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT: return feedback;
     case VK_IMAGE_LAYOUT_GENERAL: return general;
     default: throw std::invalid_argument("unsupported sampled image layout");
     }
@@ -269,7 +268,7 @@ void Image::initialize_clear(const VkClearValue &value, size_t discard) {
 
 Image::~Image() {
     for (auto &v : views) {
-        for (auto *slot : {&v.slots.read, &v.slots.depth, &v.slots.feedback, &v.slots.general})
+        for (auto *slot : {&v.slots.read, &v.slots.depth, &v.slots.general})
             if (slot->index() != Bindings::kInvalidSlot) device.descriptors().release_image_slot(*slot);
         vkDestroyImageView(device.logical(), v.handle, nullptr);
     }
@@ -837,7 +836,7 @@ void Recorder::queue_attachment(const ImagePtr &image, VkImageSubresourceRange r
             a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             a.clearValue = state.clear;
             if (a.storeOp == VK_ATTACHMENT_STORE_OP_NONE) a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        } else if (state.layout == VK_IMAGE_LAYOUT_UNDEFINED && !(state.clear_aspects & aspect)) {
+        } else if (!feedback && state.layout == VK_IMAGE_LAYOUT_UNDEFINED && !(state.clear_aspects & aspect)) {
             a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         } else {
             a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -859,8 +858,7 @@ void Recorder::queue_attachment(const ImagePtr &image, VkImageSubresourceRange r
     };
     const bool depth_write = !read_only(attachment), stencil_write = stencil && !read_only(*stencil);
     const bool writes = depth_write || stencil_write;
-    if (feedback) attachment.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-    else if (!writes) attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    if (!writes) attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     else if (!depth_write) attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
     else if (stencil && !stencil_write) attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
     else attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

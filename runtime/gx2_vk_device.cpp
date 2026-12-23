@@ -152,10 +152,6 @@ struct Candidate {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5FeaturesKHR maint5{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT feedback_layout{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
-    VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dyn{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
     std::vector<VkExtensionProperties> extensions;
@@ -193,9 +189,7 @@ struct Candidate {
         border_swizzle.pNext = &depth_clip_ctl;
         depth_clip_ctl.pNext = &formats_4444;
         formats_4444.pNext = &maint5;
-        maint5.pNext = &feedback_layout;
-        feedback_layout.pNext = &feedback_dyn;
-        feedback_dyn.pNext = &bias;
+        maint5.pNext = &bias;
         bias.pNext = &clip_enable;
         clip_enable.pNext = &float_controls2;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
@@ -606,10 +600,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5FeaturesKHR maint5{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT feedback_layout{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
-    VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dyn{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls{
@@ -835,21 +825,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             sync2.pNext = &maint5;
             maintenance5 = true;
         }
-        if (selected.feedback_layout.attachmentFeedbackLoopLayout &&
-            selected.feedback_dyn.attachmentFeedbackLoopDynamicState &&
-            extension(selected.extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
-            extension(selected.extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
-            extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
-            extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
-            feedback_layout.attachmentFeedbackLoopLayout = VK_TRUE;
-            feedback_layout.pNext = sync2.pNext;
-            sync2.pNext = &feedback_layout;
-            feedback_dyn.attachmentFeedbackLoopDynamicState = VK_TRUE;
-            feedback_dyn.pNext = sync2.pNext;
-            sync2.pNext = &feedback_dyn;
-            attachment_feedback_loop = true;
-            attachment_feedback_loop_dynamic = true;
-        }
     }
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.pEnabledFeatures = &enabled;
@@ -920,11 +895,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             host_copy_dst_shader_read = false;
         }
     }
-    if (attachment_feedback_loop_dynamic) {
-        cmd_set_attachment_feedback_loop_enable = reinterpret_cast<PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT>(
-            vkGetDeviceProcAddr(handle, "vkCmdSetAttachmentFeedbackLoopEnableEXT"));
-        if (!cmd_set_attachment_feedback_loop_enable) attachment_feedback_loop_dynamic = false;
-    }
     VkPhysicalDeviceMemoryProperties memory{};
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
     hardware.is_uma = HardwareProfile::classify_uma(properties.deviceType, memory);
@@ -938,9 +908,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         std::string alignment;
         if (hardware.has_external_memory_host)
             alignment = " minImportedHostPointerAlignment=" + std::to_string(hardware.min_imported_host_pointer_alignment);
-        std::fprintf(stderr, "Vulkan memory=%s%s push_descriptors=%d feedback_loop=%d host_image_copy=%d\n",
-                     model, alignment.c_str(), cmd_push_descriptor_set != nullptr, attachment_feedback_loop,
-                     host_image_copy);
+        std::fprintf(stderr, "Vulkan memory=%s%s push_descriptors=%d host_image_copy=%d\n",
+                     model, alignment.c_str(), cmd_push_descriptor_set != nullptr, host_image_copy);
     }
     vkGetDeviceQueue(handle, family, 0, &graphics);
     vkGetDeviceQueue(handle, present_family, 0, &present_queue);
@@ -981,10 +950,9 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
                  bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
     std::fprintf(stderr, "Vulkan active extensions: depth_clip_ctl=%u(dyn=%u) depth_clip_enable=%u demote=%u host_copy=%u 4444=%u "
-                 "mirror_clamp=%u maint5=%u feedback_loop=%u custom_border=%u\n",
+                 "mirror_clamp=%u maint5=%u custom_border=%u\n",
                  depth_clip_control, eds3_depth_clip_neg1_to_1, depth_clip_enable, shader_demote, host_image_copy,
-                 format_a4b4g4r4, sampler_mirror_clamp, maintenance5, attachment_feedback_loop_dynamic,
-                 custom_border_color);
+                 format_a4b4g4r4, sampler_mirror_clamp, maintenance5, custom_border_color);
 }
 
 void Device::load_promoted_commands() {

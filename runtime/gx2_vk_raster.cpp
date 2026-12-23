@@ -142,7 +142,7 @@ inline bool same_draw_state(const DrawState &a, const DrawState &b) noexcept {
         a.stencil_test != b.stencil_test || a.depth_bias != b.depth_bias ||
         (a.depth_test && a.depth_compare != b.depth_compare) || a.alpha_to_coverage != b.alpha_to_coverage ||
         a.depth_clamp != b.depth_clamp || a.depth_clip_neg1_to_1 != b.depth_clip_neg1_to_1 ||
-        a.provoking_last != b.provoking_last || a.feedback_aspects != b.feedback_aspects ||
+        a.provoking_last != b.provoking_last ||
         a.mask_samples != b.mask_samples || a.sample_mask != b.sample_mask ||
         a.logic_op_enable != b.logic_op_enable || (a.logic_op_enable && a.logic_op != b.logic_op) ||
         a.scissor.offset.x != b.scissor.offset.x || a.scissor.offset.y != b.scissor.offset.y ||
@@ -1666,8 +1666,7 @@ struct Raster::Impl {
         uint64_t program_gen{}, targets_gen{}, draw_state_gen{}, vbs_gen{};
         struct Stage {
             uint64_t textures{}, samplers{};
-            VkImageAspectFlags feedback{};
-            bool reusable{}, soft{};
+            bool feedback{}, reusable{}, soft{};
         } stages[2];
         uint32_t mode{}, aniso{};
         float scale{};
@@ -2689,7 +2688,7 @@ struct Raster::Impl {
         for (uint32_t ti : issue_tex_indices) {
             const auto &t = all_textures[ti];
             const auto stages = t.image_slot == Bindings::kInvalidSlot ? t.stages : image_stages[t.image_slot];
-            if (t.layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+            if (t.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                 depth_feedback_stages |= stages;
                 continue;
             }
@@ -3236,7 +3235,7 @@ struct Raster::Impl {
                          std::vector<Packet::TextureUse> &tex_out,
                          bool push_descriptors = false,
                          std::vector<ImagePtr> *extra_images = nullptr,
-                         bool depth_writes = false, VkImageAspectFlags *depth_feedback_aspects = nullptr,
+                         bool depth_writes = false, bool *depth_feedback = nullptr,
                          bool *reusable = nullptr) {
         if (uses.empty()) { records.clear(); return false; }
         records.resize(uses.size());
@@ -3305,11 +3304,11 @@ struct Raster::Impl {
                     !(v_range.aspectMask & ~depth.aspectMask) &&
                     v_range.baseMipLevel == depth.baseMipLevel && v_range.levelCount == depth.levelCount &&
                     v_range.baseArrayLayer == depth.baseArrayLayer && v_range.layerCount == depth.layerCount &&
-                    depth_feedback_aspects && device.attachment_feedback_loop_dynamic &&
-                    att.depth.image && (att.depth.image->info.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
+                    depth_feedback;
                 if (use_depth_feedback) {
-                    *depth_feedback_aspects |= (v_range.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
-                    tex_layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+                    // The pass only tests depth and stencil, so it can bind and sample them at once.
+                    *depth_feedback = true;
+                    tex_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                 } else if (overlaps_depth || overlaps_color) {
                     if (samples_pending(texture.surface)) flush_queued_draws();
                     std::optional<VkRect2D> region;
@@ -4714,7 +4713,7 @@ struct Raster::Impl {
                 }
             } else {
                 const size_t crops = pending_crops.size();
-                cached.feedback = 0;
+                cached.feedback = false;
                 cached.reusable = true;
                 cached.soft = texture_records(s, st == 0, uses, att, records, pending_textures,
                     descriptors, nullptr, depth_writes, &cached.feedback, &cached.reusable);
@@ -4726,7 +4725,7 @@ struct Raster::Impl {
         };
         const bool vs_soft = textures(0, prog.vs.reflection.textures, vs_tex_records);
         const bool ps_soft = textures(1, prog.ps.reflection.textures, ps_tex_records);
-        const auto depth_feedback_aspects = previous.stages[0].feedback | previous.stages[1].feedback;
+        const bool depth_feedback = previous.stages[0].feedback || previous.stages[1].feedback;
         abi::GraphicsPushConstants graphics_push{};
         auto &push = graphics_push.base;
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
@@ -4756,8 +4755,8 @@ struct Raster::Impl {
                           });
         }
         if (index_batch != batch_retain_epoch || index_epoch != r.upload_epoch()) index = bind_indices();
-        const bool same_feedback = att.depth_feedback == (depth_feedback_aspects != 0);
-        att.depth_feedback = depth_feedback_aspects != 0;
+        const bool same_feedback = att.depth_feedback == depth_feedback;
+        att.depth_feedback = depth_feedback;
         att.depth_writes = depth_writes;
         if (!reuse_targets || !same_feedback)
             att.scale = scale != 1 && scales_attachments(att, scale) ? scale : 1;
@@ -4782,11 +4781,10 @@ struct Raster::Impl {
         batch_attachments[att_idx].depth_feedback |= att.depth_feedback;
         batch_attachments[att_idx].depth_writes |= depth_writes;
         uint16_t dyn_idx, back_dyn_idx = UINT16_MAX;
-        if (reuse_draw && same_att && dyn.feedback_aspects == depth_feedback_aspects) {
+        if (reuse_draw && same_att) {
             dyn_idx = pending.back().dynamic_idx;
             back_dyn_idx = pending.back().back_dynamic_idx;
         } else {
-            dyn.feedback_aspects = depth_feedback_aspects;
             auto applied = dyn;
             if (att.scale != 1) scale_draw_state(device, applied, att.scale, att.extent);
             if (!applied.cull && topology_class(applied.primitive) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&

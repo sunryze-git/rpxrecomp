@@ -72,7 +72,7 @@ std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
 std::atomic<unsigned> color_load_clears{};
 std::atomic<unsigned> depth_load_clears{}, depth_dropped_stores{}, color_dropped_stores{}, inline_resolves{};
 std::atomic<unsigned> transfer_depth_clears{}, transfer_color_clears{}, transfer_resolves{}, color_discard_loads{};
-std::atomic<unsigned> stencil_load_clears{}, depth_none{}, stencil_none{}, read_only_scopes{}, feedback_scopes{};
+std::atomic<unsigned> stencil_load_clears{}, depth_none{}, stencil_none{}, read_only_scopes{};
 thread_local VkImageAspectFlags last_clear_aspects{};
 thread_local VkImageLayout last_depth_layout{};
 struct DynamicCalls {
@@ -137,7 +137,6 @@ void count_render_scope(const VkRenderingInfo *info) {
         if (depth->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) ++depth_dropped_stores;
         if (depth->storeOp == VK_ATTACHMENT_STORE_OP_NONE) ++depth_none;
         if (depth->imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ++read_only_scopes;
-        if (depth->imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) ++feedback_scopes;
     }
     if (const auto *stencil = info->pStencilAttachment; stencil && stencil->imageView) {
         if (stencil->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ++stencil_load_clears;
@@ -1353,15 +1352,14 @@ void tbdr_extended() {
         regs.ps_size = 8;
     };
 #ifdef GX2_TEST_WRAP_PIPELINE
-    const auto feedback = feedback_scopes.load(), start = render_scopes.load();
+    const auto read_only = read_only_scopes.load(), start = render_scopes.load();
 #endif
     draw();
     sample();
     draw();
     raster.flush();
 #ifdef GX2_TEST_WRAP_PIPELINE
-    if (device.attachment_feedback_loop_dynamic)
-        assert(render_scopes == start+1 && feedback_scopes == feedback+1);
+    assert(render_scopes == start+1 && read_only_scopes == read_only+1);
 #endif
     const auto result = rec.readback(fresh);
     for (size_t i = 0; i < result.size(); ++i) assert(result[i] == (i/4%32 < 16 ? green[i%4] : 255));
@@ -1376,6 +1374,30 @@ void tbdr_extended() {
 #ifdef GX2_TEST_WRAP_PIPELINE
     assert(render_scopes == written+2);
 #endif
+    // A pending clear must reach the texture as well as the depth test.
+    for (float clear : {0.f,1.f}) {
+        raster.clear_depth(depth,0,clear,0,3);
+#ifdef GX2_TEST_WRAP_PIPELINE
+        const auto clears = depth_load_clears.load(), scopes = read_only_scopes.load();
+#endif
+        sample();
+        raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+        assert(depth_load_clears == clears && read_only_scopes == scopes+1);
+#endif
+        const auto pixels = rec.readback(fresh);
+        for (size_t i = 0; i < pixels.size(); ++i)
+            if (i/4%32 >= 16) assert(pixels[i] == (clear != 0.f ? 255 : 0));
+        // The write that follows gets its own pass, and the next sample reads it.
+        state.depth_write = true;
+        draw();
+        state.depth_write = false;
+        sample();
+        raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+        assert(read_only_scopes == scopes+2);
+#endif
+    }
     std::puts("tbdr-extended: aspect and layered loads, read-only stores, discarded loads, feedback and sRGB passed");
 }
 

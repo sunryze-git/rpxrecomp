@@ -114,7 +114,6 @@ struct DrawState {
     bool provoking_last{};
     bool logic_op_enable{}, alpha_to_coverage{};
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
-    VkImageAspectFlags feedback_aspects{};
     VkSampleCountFlagBits mask_samples{};
     VkSampleMask sample_mask = ~0u;
     bool uses_blend_constants() const;

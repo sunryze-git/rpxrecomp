@@ -195,7 +195,6 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     const bool dynamic_provoking = device.eds3_provoking_vertex;
     const bool dynamic_blend = device.eds3_blend && s.color_count > 0;
     const bool dynamic_logic = device.eds3_logic_op;
-    const bool dynamic_feedback_loop = device.attachment_feedback_loop_dynamic;
     std::array<uint32_t, 3> vs_spec{
         device.depth_clip_control ? 0u : uint32_t(s.remap_z),
         s.clamp_z && !device.enabled.depthClamp,
@@ -306,9 +305,6 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     if (dynamic_logic) {
         output_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
         output_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
-    }
-    if (dynamic_feedback_loop) {
-        output_states.push_back(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT);
     }
     auto make = [&](VkGraphicsPipelineCreateInfo ci, std::span<const VkDynamicState> states) {
         VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -452,7 +448,6 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         else output_attachments[i] = {uint32_t(color.format),color.mask,color.blend_enable,color.blend};
     }
     const uint32_t out_dynamic_mask = 1u | (dynamic_blend ? (7u << 1) : 0u) | (dynamic_logic ? (3u << 4) : 0u) |
-                                      (dynamic_feedback_loop ? (1u << 6) : 0u) |
                                       (s.dynamic_sample_mask(device) ? (1u << 7) : 0u) |
                                       (device.eds3_alpha_to_coverage ? (1u << 8) : 0u);
     auto output_key = make_fragment_output_gpl_key(ps.reflection,s.color_count,output_attachments,s.depth,s.stencil,
@@ -566,8 +561,6 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
     }
     if (mask_samples && (!previous || mask_samples != previous->mask_samples || sample_mask != previous->sample_mask))
         device.cmd_set_sample_mask(cmd, mask_samples, &sample_mask);
-    if (device.attachment_feedback_loop_dynamic && (!previous || feedback_aspects != previous->feedback_aspects))
-        device.cmd_set_attachment_feedback_loop_enable(cmd, feedback_aspects);
     if (device.eds3_blend && color_count > 0) {
         const bool count_grew = !previous || color_count > previous->color_count;
         if (count_grew || std::memcmp(color_blend_enable.data(), previous->color_blend_enable.data(),

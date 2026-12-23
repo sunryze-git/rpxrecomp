@@ -89,7 +89,7 @@ struct TransferBuffer {
 class Image {
 public:
     struct ViewSlots {
-        Bindings::Handle read, depth, feedback, general;
+        Bindings::Handle read, depth, general;
         Bindings::Handle &for_layout(VkImageLayout layout);
     };
 private:

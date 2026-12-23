@@ -217,8 +217,6 @@ public:
     bool fragment_quad_ops = false;
     // Shaders may ask for IEEE NaN rules on single 32-bit instructions.
     bool float_controls2 = false;
-    bool attachment_feedback_loop = false;
-    bool attachment_feedback_loop_dynamic = false;
     PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable{};
     PFN_vkCmdSetSampleMaskEXT cmd_set_sample_mask{};
     PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation{};
@@ -232,7 +230,6 @@ public:
     PFN_vkCmdSetDepthClipNegativeOneToOneEXT cmd_set_depth_clip_neg1_to_1{};
     PFN_vkCopyMemoryToImageEXT cmd_copy_memory_to_image{};
     PFN_vkTransitionImageLayoutEXT cmd_transition_image_layout{};
-    PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT cmd_set_attachment_feedback_loop_enable{};
     PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set{};
     PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties{};
     PFN_vkCmdBeginRendering cmd_begin_rendering{};
@@ -254,7 +251,7 @@ public:
         return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) |
                (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u) |
                (eds3_depth_clip_neg1_to_1 ? 16u : 0u) |
-               (attachment_feedback_loop_dynamic ? 32u : 0u) | (cmd_set_sample_mask ? 64u : 0u) |
+               (cmd_set_sample_mask ? 64u : 0u) |
                (eds3_alpha_to_coverage ? 128u : 0u);
     }
     uint32_t timestamp_bits = 0;
