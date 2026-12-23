@@ -85,8 +85,9 @@ struct Frame {
 // the front buffers. Submit the commands that fill the back buffers first.
 Frame flip(Process *process);
 
-// For the kernel layer: the foreground process owns the display.
-void set_owner(Process *process);
+// For the kernel layer: the foreground process owns the display. title is what the interface shows as
+// running, the game's own while a HOME Menu or applet is over it.
+void set_owner(Process *process, uint64_t title);
 
 // The saved frames, which GX2 keeps for the next process to draw (GX2GetLastFrame): two sets, as
 // coreinit keeps them in the foreground bucket (__OSGetSavedFrameA and B, 0x02015BC4), each with a

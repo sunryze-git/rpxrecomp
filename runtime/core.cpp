@@ -1233,6 +1233,12 @@ void start_import_trace() {
     }
 }
 
+// The foreground process gets the display. The interface keeps showing the game under an overlay.
+void show_process(Process *process) {
+    const uint64_t master = kernel::master_title();
+    display::set_owner(process, master ? master : process->bundle->title_id);
+}
+
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
 void start_console(const RecompBundle *bundle) {
     static std::once_flag trace_started;
@@ -1242,12 +1248,12 @@ void start_console(const RecompBundle *bundle) {
     if (system) {
         bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
         find_titles(true);
-        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title, default_title});
+        kernel::boot_system({load_title, start_program, coldboot_title, show_process, has_title, default_title});
     }
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);
     // A program run alone is the foreground process.
-    if (!system) display::set_owner(process);
+    if (!system) display::set_owner(process, bundle->title_id);
     ProcessScope scope(process);
     if (system) {
         uint64_t menu = default_title();

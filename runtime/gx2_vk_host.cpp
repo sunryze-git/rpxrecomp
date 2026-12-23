@@ -122,7 +122,7 @@ struct EventLoop {
     int status{};
     Uint32 wake_event{};
     Process *owner{};
-    // The owner's title, read by the interface from its own thread.
+    // The running title, read by the interface from its own thread.
     std::atomic<uint64_t> shown_title{0};
     std::optional<Ui> ui;
     Library library;
@@ -540,10 +540,10 @@ void frame_ready() {
     loop.wake();
 }
 
-void set_owner(Process *process) {
+void set_owner(Process *process, uint64_t title) {
     std::lock_guard guard(loop.mutex);
     loop.owner = process;
-    if (process && process->bundle) loop.shown_title = process->bundle->title_id;
+    loop.shown_title = title;
     if (loop.session) loop.session->display.set_owner(process);
     loop.redraw = true;
     loop.wake();

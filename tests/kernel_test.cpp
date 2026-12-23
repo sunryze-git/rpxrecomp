@@ -451,10 +451,13 @@ std::vector<Process *> g_started;
 void start(Process *process) { g_started.push_back(process); }
 bool started(Process &process) { return std::find(g_started.begin(), g_started.end(), &process) != g_started.end(); }
 
+// The title the interface shows as running.
+uint64_t g_shown_title;
+
 void test_launch() {
     sched_enter();
-    kernel::boot_system({load, start, [] { return kSettingsTitle; }, [](Process *) {}, has_title,
-                         [] { return kMenuTitle; }});
+    kernel::boot_system({load, start, [] { return kSettingsTitle; }, [](Process *) { g_shown_title = kernel::master_title(); },
+                         has_title, [] { return kMenuTitle; }});
     sched_leave();
     // test_waits left the master's switch to root pending.
     release_on_three_cores(g_master);
@@ -578,6 +581,8 @@ void test_home_menu() {
     CHECK(message(g_settings) == kernel::kRelease);
     release_on_three_cores(g_settings);
     CHECK(started(g_home_menu));
+    // The game is still what runs while the HOME Menu is over it.
+    CHECK(g_shown_title == kSettingsTitle);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
     PPCContext args = sc(g_home_menu, 0x2F, {kBuffer, 4});
     CHECK(args.r[3] == kernel::kUpidGame);

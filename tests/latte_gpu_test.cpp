@@ -6593,7 +6593,7 @@ void release_exited_process(latte::Processor &cp) {
         std::weak_ptr<gx2::DisplayListTracker> tracker;
         {
             ProcessScope scope(&doomed);
-            display::set_owner(&doomed);
+            display::set_owner(&doomed, 0);
             tracker = backend.display_list_tracker();
             submit_triangle(cp,false,0,target,false);
             backend.scan_surface(fixture_surface(target),display::kTv,32,32);
@@ -6602,7 +6602,7 @@ void release_exited_process(latte::Processor &cp) {
         }
         ram = saved_ram;
         if (hand_over_before_release) {
-            display::set_owner(survivor);
+            display::set_owner(survivor, 0);
             submit_triangle(cp,true,0,target,false);
             backend.scan_surface(fixture_surface(target),display::kTv,32,32);
             backend.swap();
@@ -6615,7 +6615,7 @@ void release_exited_process(latte::Processor &cp) {
         } else {
             // Still shown until survivor flips its first frame as owner.
             assert(display::flip(&doomed).images[display::kTv].texture != nullptr);
-            display::set_owner(survivor);
+            display::set_owner(survivor, 0);
             submit_triangle(cp,true,0,target,false);
             backend.scan_surface(fixture_surface(target),display::kTv,32,32);
             backend.swap();
