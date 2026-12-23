@@ -15,6 +15,13 @@ Ship one launchable Linux x86_64 AppImage. A user opens Cafe, supplies their own
 
 7. Developers can run `make test-ui` on its own. Confirm a clean run and an incremental run. Keep the same coverage in the full suite. Give the built artifact one repeatable acceptance command that fails if it needs the developer environment.
 
+Added after the review of the finished package:
+
+8. Without a usable Vulkan driver, Cafe logs the cause and shows it in a message that needs no Vulkan. This covers source builds.
+9. The required glibc is measured from the packaged files. The launcher tells an old glibc from a system that cannot run the package at all. The docs say what to do when nothing opens.
+10. Dumps, firmware, games and mods are chosen in the desktop's own dialog where there is one, starting in the home folder. Opening the right dump or game folder is accepted when the picker returns one of the folders in it.
+11. The commit or tag shows in Settings, Logs and `--version`. A new commit neither invalidates compiled games nor recompiles anything but the version.
+
 ## Development workflow
 
 Run independent work in parallel against the same base and explicit package layout. Each author tests the behavior they change. Integrate finished commits as they arrive. Run the packaged acceptance checks against the same file whose checksum is recorded for delivery. Save commands, timings, logs and failures by commit. Run the combined suite before the single independent review. Fix blockers, defer minor findings, and repeat review only for material implementation changes.
@@ -46,7 +53,18 @@ Based on d94746b5. User approved packaging and parallel implementation.
 - The offline acceptance command in packaging/linux/tests/README.md passed. Both launches used the actual image. The separate compilation probe used its extracted tools. It checked missing firmware, retry, synthetic builds and persistence across relocation. Desktop installation and removal kept an unrelated cafe.png intact.
 - A private profile compiled IOSU, root and Splatoon offline from copies using the packaged toolchain before final assembly. The final AppImage launched this bundle on RADV to character selection. The Library also launched the game with Return and opened the running strip with Escape using a software-rendered Qt window. This does not establish a full retail import through the GUI, an upgrade between versions, physical controller behavior or another GPU.
 
+### Review fixes
+
+- Criterion 8: with no driver, and with required features hidden, a private KWin session showed the message through zenity. Under Xvfb without zenity, SDL drew it itself. A source build logged the same line and started zenity, but had no working display to show it on. On Wayland with neither zenity nor X11 there is only the log line.
+- Criterion 9: the files need glibc 2.39, not the builder's 2.41. Ubuntu 24.04 and Debian 13 root filesystems both passed the acceptance command, which opens the window on lavapipe under Xvfb and compiles synthetic programs. No game ran there and no real graphics driver was tried. The launcher's two messages were checked with a raised limit and a helper that cannot start, not on NixOS or musl.
+- Criterion 10: the KDE and GTK portal dialogs opened in the home folder in a private KWin session, and a folder chosen in the KDE one was saved. Without a file chooser portal, Qt's own dialogs opened there instead, and opening a dump whose first folder is slccmpt01 was accepted. A test covers the same for games. No full KDE or GNOME login session was tried. Source builds keep the picker their Qt chooses.
+- Criterion 11: a changed version alone added about two seconds to an incremental build, for one small file and linking.
+- `make -j3 JOBS=3 test` passed at 665d3f7d in 272 seconds. Four checks were skipped, for a Wii U toolchain, D24 depth format, shader corpus and real UCDB files.
+- `make -j3 package` at 665d3f7d produced a 106023416 byte AppImage. SHA-256 is `1316f22b13cbcda74c42d274dc9a3b42cca02ca48b99ca586e55015cbb85d31b`. It passed the acceptance command on both root filesystems.
+
 ## Friction
+
+The focused UI tests do not link the Vulkan host, so two mistakes there showed only in the full suite: an unresolved version symbol, and an exception type outside std::exception.
 
 The first extraction missed the modstore build prerequisite and duplicated tests. Reusing check-modstore and running from a clean build directory caught and resolved this. The no-space messages were deliberate test fixtures.
 
