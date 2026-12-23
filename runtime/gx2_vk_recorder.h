@@ -1,7 +1,6 @@
 #pragma once
 
 #include "gx2_vk_bindings.h"
-#include "gx2_vk_uma.h"
 #include "gx2_frame_stats.h"
 #include <algorithm>
 #include <array>
@@ -174,7 +173,6 @@ private:
                              uint32_t dst_layer, VkExtent2D src, VkExtent2D dst, uint32_t mode);
     std::shared_ptr<ImmutablePage> immutable_page;
     Device &device;
-    HostMemoryImporter importer{device};
     std::thread::id owner;
     using Slots = std::array<std::unique_ptr<Slot>, 24>;
     Slots frames;
@@ -274,13 +272,8 @@ public:
     struct StageUpload { VkDeviceAddress address; std::byte *bytes; };
     StageUpload reserve_stage(size_t bytes);
     BufferSlice upload_copy_data(std::span<const std::byte> bytes);
-    // The owner must cover the full aligned, guest-invisible host allocation and keep the bytes
-    // unchanged until Vulkan command-buffer retirement (never import live guest RAM directly while
-    // speculative frame-ahead retirement can let the guest recycle memory early).
-    std::optional<BufferSlice> try_import_host_bytes(std::span<const std::byte>, VkBufferUsageFlags,
-                                                     std::shared_ptr<const void> host_owner);
     void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
-                      std::span<const uint8_t>, std::shared_ptr<const void> host_owner = {});
+                      std::span<const uint8_t>);
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes, ReadbackReason reason);
     struct BufferRead { VkBuffer buffer; VkDeviceSize offset, size; };
     void copy_buffers_async(std::span<const BufferRead>, std::shared_ptr<ReadbackBuffer> &);

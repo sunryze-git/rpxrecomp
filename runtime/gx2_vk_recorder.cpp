@@ -1125,32 +1125,13 @@ std::vector<std::vector<uint8_t>> Recorder::readback_planes(std::span<const Plan
     throw;
 }
 
-std::optional<Recorder::BufferSlice> Recorder::try_import_host_bytes(
-    std::span<const std::byte> bytes, VkBufferUsageFlags usage, std::shared_ptr<const void> host_owner) {
-    if (!host_owner || bytes.empty()) return std::nullopt;
-    auto imported = importer.import_slice(bytes.data(), bytes.size(), usage);
-    if (!imported) return std::nullopt;
-    // Release the Vulkan allocation before its backing storage, regardless of slot destruction order.
-    struct ImportLifetime {
-        std::shared_ptr<const void> host;
-        std::shared_ptr<void> slab;
-    };
-    auto lifetime = std::make_shared<ImportLifetime>(std::move(host_owner), std::move(imported->owner));
-    retain(lifetime);
-    return BufferSlice{imported->buffer, imported->offset, imported->address};
-}
-
 void Recorder::upload_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
-                            uint32_t mip, uint32_t layer_index, std::span<const uint8_t> data,
-                            std::shared_ptr<const void> host_owner) {
+                            uint32_t mip, uint32_t layer_index, std::span<const uint8_t> data) {
     validate(image);
     if (!(image->info.aspects & aspect) || mip >= image->info.mips || layer_index >= image->info.layers ||
         image->info.samples != VK_SAMPLE_COUNT_1_BIT || image->info.type == VK_IMAGE_VIEW_TYPE_3D)
         throw std::invalid_argument("invalid image plane upload");
-    std::optional<BufferSlice> imported;
-    if (host_owner && !(reinterpret_cast<uintptr_t>(data.data()) & 15u))
-        imported = try_import_host_bytes(std::as_bytes(data), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_owner);
-    auto upload = imported ? *imported : upload_copy_data(std::as_bytes(data));
+    auto upload = upload_copy_data(std::as_bytes(data));
     image_access(image,{image->info.aspects,mip,1,layer_index,1},dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkBufferImageCopy region{};
     region.bufferOffset = upload.offset;

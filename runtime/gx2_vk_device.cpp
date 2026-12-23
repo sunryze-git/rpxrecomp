@@ -622,15 +622,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         sync2.pNext = &eds1_features;
     }
     if (!options.disable_optional) {
-        if (extension(selected.extensions, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
-            extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-            VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
-            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &host};
-            vkGetPhysicalDeviceProperties2(physical, &p2);
-            hardware.min_imported_host_pointer_alignment = host.minImportedHostPointerAlignment;
-            hardware.has_external_memory_host = true;
-        }
         if (selected.absolute_depth_bias()) {
             extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
             bias.depthBiasControl = VK_TRUE;
@@ -847,12 +838,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     di.ppEnabledExtensionNames = extensions.data();
     check(vkCreateDevice(physical, &di, nullptr, &handle), "create logical device");
     load_promoted_commands();
-    if (hardware.has_external_memory_host) {
-        get_memory_host_pointer_properties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
-            vkGetDeviceProcAddr(handle, "vkGetMemoryHostPointerPropertiesEXT"));
-        hardware.has_external_memory_host = get_memory_host_pointer_properties != nullptr;
-        if (!hardware.has_external_memory_host) hardware.min_imported_host_pointer_alignment = 0;
-    }
     if (push_textures)
         cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(handle, "vkCmdPushDescriptorSetKHR"));
     if (hdr_metadata)
@@ -910,19 +895,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     VkPhysicalDeviceMemoryProperties memory{};
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
     hardware.is_uma = HardwareProfile::classify_uma(properties.deviceType, memory);
-    using Model = HardwareProfile::MemoryModel;
-    if (hardware.is_uma)
-        hardware.memory_model = hardware.has_external_memory_host && hardware.min_imported_host_pointer_alignment
-            ? Model::UmaExternalHost : Model::UmaCoherent;
-    {
-        const char *model = hardware.memory_model == Model::Discrete ? "Discrete" :
-                            hardware.memory_model == Model::UmaExternalHost ? "UmaExternalHost" : "UmaCoherent";
-        std::string alignment;
-        if (hardware.has_external_memory_host)
-            alignment = " minImportedHostPointerAlignment=" + std::to_string(hardware.min_imported_host_pointer_alignment);
-        std::fprintf(stderr, "Vulkan memory=%s%s push_descriptors=%d host_image_copy=%d\n",
-                     model, alignment.c_str(), cmd_push_descriptor_set != nullptr, host_image_copy);
-    }
+    std::fprintf(stderr, "Vulkan memory=%s push_descriptors=%d host_image_copy=%d\n",
+                 hardware.is_uma ? "Uma" : "Discrete", cmd_push_descriptor_set != nullptr, host_image_copy);
     vkGetDeviceQueue(handle, family, 0, &graphics);
     vkGetDeviceQueue(handle, present_family, 0, &present_queue);
     VmaAllocatorCreateInfo ai{};

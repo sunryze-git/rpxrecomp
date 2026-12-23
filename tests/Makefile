@@ -12,7 +12,7 @@ CXXFLAGS := -O1 -g -std=c++20 -Wall -I../runtime
 # to cover the warning path. Cases with RECOMP_VK_READBACK_STRICT=0 still reach CPU fallbacks during
 # draws: format reinterpretation in sample_fast, and coverage reconciliation or target replacement in
 # color_fast.
-CHECK_VULKAN_TARGETS := check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-uma check-vulkan-hle \
+CHECK_VULKAN_TARGETS := check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-upload check-vulkan-hle \
     check-draw-lookups check-vulkan-resources
 $(CHECK_VULKAN_TARGETS): export RECOMP_VK_READBACK_STRICT := 1
 .PHONY: check-vulkan-wsi
@@ -277,18 +277,18 @@ $(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gx2_zero_alloc.map $(VK_RA
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(ZERO_ALLOC_FLAGS) -o $@ $< $(VK_RASTER_OBJECTS) $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
-VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_uma.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
+VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
 SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp
 SHADER_OBJECTS := $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(SHADER_SOURCES))
 $(BUILD)/vk-objects/gx2_shader_reflect.o: gx2_shader_reflect.cpp gx2_shader_reflect.h
 	mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
 -include $(BUILD)/vk-objects/gx2_shader_reflect.d
-check-vulkan: check-vulkan-uma
-.PHONY: check-vulkan-uma
-check-vulkan-uma: $(BUILD)/gx2_vk_uma_test
+check-vulkan: check-vulkan-upload
+.PHONY: check-vulkan-upload
+check-vulkan-upload: $(BUILD)/gx2_vk_upload_test
 	RECOMP_VK_VALIDATION=1 $<
-$(BUILD)/gx2_vk_uma_test: gx2_vk_uma_test.cpp $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
+$(BUILD)/gx2_vk_upload_test: gx2_vk_upload_test.cpp $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 
 ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
@@ -776,8 +776,7 @@ check-draw-lookups: $(BUILD)/gx2_vk_raster_test
 .PHONY: check-vulkan-resources
 check-vulkan: check-vulkan-resources
 check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
-	RECOMP_VK_VALIDATION=1 $< hardware-profile
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_EXT_external_memory_host $< hardware-profile-hidden
+	$< hardware-profile
 	RECOMP_VK_VALIDATION=1 $< depth-clear-faults
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline-overlap

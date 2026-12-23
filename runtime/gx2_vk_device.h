@@ -108,11 +108,7 @@ class Device {
     void load_promoted_commands();
 public:
     struct HardwareProfile {
-        enum class MemoryModel : uint8_t { Discrete, UmaCoherent, UmaExternalHost };
-        MemoryModel memory_model = MemoryModel::Discrete;
         bool is_uma = false;
-        bool has_external_memory_host = false;
-        VkDeviceSize min_imported_host_pointer_alignment = 0;
 
         static bool classify_uma(VkPhysicalDeviceType device_type,
                                  const VkPhysicalDeviceMemoryProperties &memory) noexcept;
@@ -233,7 +229,6 @@ public:
     PFN_vkCopyMemoryToImageEXT cmd_copy_memory_to_image{};
     PFN_vkTransitionImageLayoutEXT cmd_transition_image_layout{};
     PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set{};
-    PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties{};
     PFN_vkCmdBeginRendering cmd_begin_rendering{};
     PFN_vkCmdEndRendering cmd_end_rendering{};
     PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2{};

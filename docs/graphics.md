@@ -87,7 +87,6 @@ Everything else is optional and has a fallback:
 - Depth clip control
 - Provoking vertex
 - Depth bias control
-- Attachment feedback loops
 - `VK_EXT_4444_formats`
 
 > [!NOTE]
@@ -108,10 +107,8 @@ From the feature list, we also expect these to work, though nobody has tried the
 - NVIDIA Maxwell (GTX 750, 900 series) and newer on a 2022 or later proprietary driver
 - Intel Gen9 (Skylake) and newer on ANV
 
-These are untested:
-
-- Intel's Gen7 and Gen8 parts (Ivy Bridge to Broadwell, `intel_hasvk`)
-- NVIDIA Kepler
+NVIDIA Kepler is untested. Intel's Gen7 and Gen8 parts (Ivy Bridge to Broadwell, `intel_hasvk`) are not
+supported: the driver lacks the descriptor indexing the renderer requires, so they are rejected.
 
 On any device, the startup log lists the missing features: `Vulkan rejecting <device>: <features>`.
 
