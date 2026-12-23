@@ -8709,6 +8709,51 @@ void depth_clear_submission_order() {
     assert(MEM(marker-1)[0] == 0x3d && MEM(marker+8)[0] == 0x3d);
     assert(std::all_of(MEM(marker),MEM(marker+8),[](uint8_t v) { return v == 0x54; }));
     latte::set_current_submission(0);
+
+    // A submission can also be the first to use a target, so nothing watched its pages as it began.
+    // Its first clear or draw takes earlier CPU writes, and later ones survive the rest of it.
+    if (trackable) {
+        const auto fresh = fixture_surface(0x38000,0x0e);
+        const auto fresh_span = gx2::vk::Resources::depth_word_span(fresh,0);
+        const uint32_t before = fresh.image+0x80, after = fresh.image+0x100;
+        auto clear_fresh = [&] {
+            resources.depth(fresh);
+            resources.written(fresh,0,0,true);
+            resources.depth_words_written(fresh,word,0,resources.fill_depth_words(fresh,fresh_span,word));
+        };
+        latte::set_current_submission(6);
+        resources.submission_draw();
+        std::fill_n(MEM(before),8,uint8_t(0x55));
+        clear_fresh();
+        assert(MEM(before)[0] == 0x3d);
+        std::fill_n(MEM(after),8,uint8_t(0x77));
+        clear_fresh();
+        clear_fresh();
+        for (uint32_t a = fresh.image; a < fresh.image+fresh_span.size; ++a)
+            assert(MEM(a)[0] == (a >= after && a < after+8 ? 0x77 : 0x3d));
+        latte::set_current_submission(7);
+        clear_fresh();
+        assert(MEM(after)[0] == 0x3d);
+
+        const auto drawn = fixture_surface(0x3c000);
+        const uint32_t kept = drawn.image+0x200;
+        std::memset(MEM(drawn.image),0,drawn.image_size);
+        latte::set_current_submission(8);
+        resources.submission_draw();
+        for (int i = 0; i < 2; ++i) {
+            auto view = resources.color(drawn);
+            recorder.clear(view.image,{1,0,0,1});
+            resources.written(drawn);
+            if (i) break;
+            std::fill_n(MEM(kept),8,uint8_t(0x77));
+            // The announced write on the second page makes the next draw claim the span again.
+            resources.guest_changed(drawn.image+gx2::kBlockBytes,8,0,0,true);
+        }
+        resources.store_surface(drawn);
+        assert(MEM(drawn.image)[0] == 255 && !MEM(drawn.image)[1]);
+        assert(std::all_of(MEM(kept),MEM(kept+8),[](uint8_t v) { return v == 0x77; }));
+        latte::set_current_submission(0);
+    }
     recorder.finish(true);
 }
 

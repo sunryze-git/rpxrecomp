@@ -1082,6 +1082,18 @@ void Resources::record_baseline(TextureSpan span, bool scanned) {
         }
     }
     if (!scanned || span.size < kBlockBytes) return copy(0,span.size);
+    // A target the submission created had no watch when it began drawing. Its first GPU write is the
+    // boundary for the pages the baseline now fully covers.
+    auto &w = submission_writes;
+    const uint64_t first = (uint64_t(span.addr)+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+    const uint64_t last = (uint64_t(span.addr)+span.size) & ~uint64_t(kBlockBytes-1);
+    if (w.submission && w.submission == latte::current_submission() && first < last) {
+        const TextureSpan pages{uint32_t(first),uint32_t(last-first)};
+        if (!w.scanned.contains(pages)) {
+            w.scanned.add(pages);
+            w.colors = w.depths = 0; // Rebuild the ranges for the next submission.
+        }
+    }
     // GPU aliases share the same guest baseline. Only a successful page scan can reuse it.
     auto valid = writes.baseline_pages();
     uint32_t begin = 0;
