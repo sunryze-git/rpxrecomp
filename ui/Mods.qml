@@ -157,7 +157,7 @@ Column {
                         if (NandStore.importBlocked) return action + ". " + NandStore.importBlocked
                         return rebuildWrap.failed ? action + ". " + NandStore.result : action
                     }
-                    color: Theme.muted
+                    color: Theme.label
                     font.pixelSize: Theme.tBody
                     wrapMode: Text.WordWrap
                     maximumLineCount: 3

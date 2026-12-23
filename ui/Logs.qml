@@ -137,7 +137,6 @@ Item {
                     width: 72
                     topPadding: 3
                     color: Theme.muted
-                    opacity: 0.75
                     font.family: "monospace"
                     font.pixelSize: Theme.tBody
                 }

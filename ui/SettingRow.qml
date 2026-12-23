@@ -1,7 +1,8 @@
 import QtQuick
 
 // A label with its explanation on the left and its control on the right, over a hairline.
-// With a progress value the hairline fills with the accent from the left.
+// With a progress value the hairline fills with the accent from the left. A disabled row keeps its explanation
+// readable, since that can say why.
 Item {
     id: row
     property string title
@@ -13,7 +14,6 @@ Item {
     readonly property bool stacked: !compact && slot.width > 0 && (width - slot.width - Theme.s5) < 220
 
     width: parent ? parent.width : 0
-    opacity: enabled ? 1 : 0.5
     implicitHeight: stacked
         ? copy.implicitHeight + slot.height + Theme.s3 * 2 + Theme.s2
         : Math.max(compact ? 48 : 58, copy.implicitHeight + Theme.s5, slot.height + Theme.s3)
@@ -24,7 +24,7 @@ Item {
         y: row.stacked ? Theme.s3 : Math.round((row.height - implicitHeight) / 2)
         width: row.stacked ? row.width : Math.max(0, row.width - slot.width - Theme.s5)
         spacing: 3
-        Text { text: row.title; color: Theme.ink; font.pixelSize: Theme.tLabel; width: parent.width; elide: Text.ElideRight }
+        Text { text: row.title; color: row.enabled ? Theme.ink : Theme.muted; font.pixelSize: Theme.tLabel; width: parent.width; elide: Text.ElideRight }
         Text {
             width: parent.width
             visible: text.length > 0
@@ -38,6 +38,7 @@ Item {
     }
     Item {
         id: slot
+        opacity: row.enabled ? 1 : 0.5
         x: row.stacked ? 0 : row.width - width
         y: row.stacked ? copy.y + copy.implicitHeight + Theme.s2 : Math.round((row.height - height) / 2)
         width: childrenRect.width
