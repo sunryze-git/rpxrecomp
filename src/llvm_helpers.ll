@@ -81,6 +81,7 @@ define internal preserve_allcc i32 @cold_cut(double %v) cold noinline strictfp m
   %bits = call i32 @ir_cut(double %v) strictfp
   ret i32 %bits
 }
+; ppc_core_ea in ppc.h. The core is 0 to 3, so the remap is a single add.
 define internal i32 @ir_core(ptr noalias %c, i32 %ea) alwaysinline memory(argmem: read) {
   %high = icmp uge i32 %ea, -256
   br i1 %high, label %map, label %normal, !prof !0
@@ -88,9 +89,8 @@ map:
   %p = getelementptr i8, ptr %c, i64 688
   %n = load i32, ptr %p
   %shift = shl i32 %n, 8
-  %page = or i32 %shift, -1024
-  %off = and i32 %ea, 255
-  %result = or i32 %page, %off
+  %delta = add i32 %shift, -768
+  %result = add i32 %ea, %delta
   ret i32 %result
 normal:
   ret i32 %ea
