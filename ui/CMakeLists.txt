@@ -29,10 +29,15 @@ qt_add_qml_module(cafe
         ControlsSettings.qml PerformanceOverlay.qml CompilePopup.qml SetupGuide.qml
         AppearanceSettings.qml AccentPicker.qml ConsoleSettings.qml AdvancedSettings.qml Picker.qml
         ScreenPreview.qml StickPreview.qml
-    SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h latinkey.h)
+    SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h latinkey.h screenawake.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
     fonts/Inter-Regular.ttf fonts/Inter-Medium.ttf fonts/Inter-SemiBold.ttf)
 target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)
+
+if(NOT WIN32)
+    find_package(Qt6 REQUIRED COMPONENTS DBus)
+    target_link_libraries(cafe PRIVATE Qt6::DBus)
+endif()
 
 # Guest bundles resolve runtime calls against the executable.
 set_target_properties(cafe PROPERTIES ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/..")

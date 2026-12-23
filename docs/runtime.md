@@ -613,6 +613,7 @@ Other actions:
 | Reset | Creates a fresh NAND in a sibling named `nand.new <date> <time>` and checks that it is complete. Only then moves the existing tree to `nand.backup <date> <time>` and the new one into its place |
 | Pull, Build | Run `scripts/setup.sh` in their own process group, which Cancel stops |
 | Logs page | Shows stderr |
+| Playing a title | Asks the desktop to keep the screen on (`org.freedesktop.ScreenSaver`) until the menu opens or the title ends |
 
 #### GamePad placement
 

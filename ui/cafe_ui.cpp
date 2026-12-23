@@ -5,6 +5,7 @@
 #include "nandstore.h"
 #include "preferences.h"
 #include "remote.h"
+#include "screenawake.h"
 #include "session.h"
 #include "titles.h"
 #include "typeface.h"
@@ -274,6 +275,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     NandStore::isReady = [](const QString &id) { return TitleLibrary::ready(id.toULongLong(nullptr, 16)); };
     NandStore::nameOf = [](const QString &id) { return TitleLibrary::name(id.toULongLong(nullptr, 16)); };
 
+    ScreenAwake awake;
     TeardownHold teardown;
     QQuickView view;
     AnimationClock clock(view);
@@ -346,6 +348,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     });
     QObject::connect(guest, &GuestView::liveChanged, &gamepad_view, show_gamepad);
     QObject::connect(preferences, &Preferences::changed, &gamepad_view, show_gamepad);
+    const auto keep_awake = [guest, preferences, &awake] { awake.set(guest->live() && !preferences->menuOpen()); };
+    QObject::connect(guest, &GuestView::liveChanged, &gamepad_view, keep_awake);
+    QObject::connect(preferences, &Preferences::changed, &gamepad_view, keep_awake);
     QObject::connect(&gamepad_view, &QQuickWindow::closing, preferences, [preferences, &watcher] {
         if (!watcher.quitting) preferences->set("gamepad", 1);
     });
