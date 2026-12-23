@@ -44,4 +44,7 @@ stays in charge of when the pointer is held.
 
 - Bind keys for a mod in Cafe's settings.
 - Send the mouse to the title's process only while a mod there listens.
+- Keep a mod's input requests back until its init succeeds. Now a mod that fails can hear input for a moment.
+- Decide whether the stylus and right-drag aiming should need the focus. They never did, and a check could
+  lose the first tap on the GamePad window.
 - Text input for a guest's text fields.
