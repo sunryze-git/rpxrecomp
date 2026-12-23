@@ -5,6 +5,10 @@ Column {
     id: page
     property bool running: false
     property bool confirming: false
+    function endClear() {
+        confirming = false
+        clearButton.forceActiveFocus(Qt.TabFocusReason)
+    }
     readonly property var values: Preferences.values
     width: parent ? parent.width : 0
     // Games fill the cache in their own process.
@@ -134,18 +138,35 @@ Column {
         Row {
             spacing: Theme.s2
             CafeButton {
+                id: confirmButton
                 visible: page.confirming
+                text: "Clear cache"
+                danger: true
+                enabled: clearButton.enabled
+                KeyNavigation.right: keepButton
+                onClicked: {
+                    page.endClear()
+                    ShaderCache.clear()
+                }
+            }
+            // It takes the place and the focus of the button that asked, so that pressing twice changes nothing.
+            CafeButton {
+                id: keepButton
+                visible: page.confirming
+                width: Math.max(implicitWidth, clearButton.implicitWidth)
                 text: "Cancel"
-                onClicked: page.confirming = false
+                KeyNavigation.left: confirmButton
+                onClicked: page.endClear()
             }
             CafeButton {
-                text: page.confirming ? "Clear cache" : "Clear…"
+                id: clearButton
+                visible: !page.confirming
+                text: "Clear…"
                 danger: true
                 enabled: !page.running && !ShaderCache.custom
                 onClicked: {
-                    if (!page.confirming) { page.confirming = true; return }
-                    page.confirming = false
-                    ShaderCache.clear()
+                    page.confirming = true
+                    keepButton.forceActiveFocus(Qt.TabFocusReason)
                 }
             }
         }

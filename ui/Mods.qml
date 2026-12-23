@@ -248,6 +248,14 @@ Column {
                 codeHookCount: 0, hasPlugin: false, requiresRebuild: false
             })
             readonly property bool confirming: page.confirmingId === mod.id
+            function endRemove() {
+                page.confirmingId = ""
+                removeButton.forceActiveFocus(Qt.TabFocusReason)
+            }
+            Keys.onPressed: event => {
+                event.accepted = confirming && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)
+                if (event.accepted) endRemove()
+            }
             width: parent ? parent.width : 0
             implicitHeight: Math.max(70, copy.implicitHeight + 2 * Theme.s4)
 
@@ -291,7 +299,7 @@ Column {
                 id: rowControls
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: Theme.s1
+                spacing: Theme.s2
 
                 CafeButton {
                     visible: !entry.confirming
@@ -302,36 +310,46 @@ Column {
                     onClicked: ModStore.openModFolder(entry.mod.id)
                 }
                 CafeButton {
+                    id: confirmButton
                     visible: entry.confirming
-                    enabled: !page.locked
-                    text: "Cancel"
-                    onClicked: {
-                        page.confirmingId = ""
-                        removeButton.forceActiveFocus(Qt.TabFocusReason)
-                    }
-                }
-                CafeButton {
-                    id: removeButton
-                    text: entry.confirming ? "Remove" : "Remove…"
+                    text: "Remove"
                     Accessible.name: "Remove " + entry.mod.name
-                    quiet: !entry.confirming
-                    subtle: !entry.confirming
-                    danger: entry.confirming
+                    danger: true
                     enabled: !page.locked
+                    KeyNavigation.right: keepButton
                     onClicked: {
-                        if (!entry.confirming) { page.confirmingId = entry.mod.id; return }
                         page.confirmingId = ""
                         ModStore.removeMod(entry.mod.id)
                     }
                 }
-                Item {
+                // It takes the place and the focus of the button that asked, so that pressing twice changes nothing.
+                CafeButton {
+                    id: keepButton
+                    visible: entry.confirming
+                    width: Math.max(implicitWidth, removeButton.implicitWidth)
+                    text: "Cancel"
+                    KeyNavigation.left: confirmButton
+                    onClicked: entry.endRemove()
+                }
+                CafeButton {
+                    id: removeButton
                     visible: !entry.confirming
-                    width: Theme.s2
+                    text: "Remove…"
+                    Accessible.name: "Remove " + entry.mod.name
+                    quiet: true
+                    subtle: true
+                    enabled: !page.locked
+                    onClicked: {
+                        page.confirmingId = entry.mod.id
+                        keepButton.forceActiveFocus(Qt.TabFocusReason)
+                    }
+                }
+                Item {
+                    width: Theme.s1
                     height: 1
                 }
                 CafeSwitch {
                     id: modToggle
-                    visible: !entry.confirming
                     anchors.verticalCenter: parent.verticalCenter
                     enabled: !page.locked
                     label: entry.mod.name

@@ -177,6 +177,7 @@ int main(int argc, char **argv) {
         write(base + "/nand/mods/" + name + "/mod.toml", QByteArray("[mod]\nname = \"") + name + "\"\ntitle_ids = [\"" + title + "\"]\n");
     };
     mod("Faster", kFirst);
+    mod("Extra", kFirst);
     mod("Slower", kSecond);
     // Two installed titles, whose names come from their files.
     const QByteArray meta[] = {(base + "/meta/1").toUtf8(), (base + "/meta/2").toUtf8()};
@@ -362,6 +363,43 @@ int main(int argc, char **argv) {
         press(Qt::Key_Left);
         CHECK(inSidebar());
     }
+
+    // Clearing the shader cache and removing a mod ask first, with the focus on Cancel.
+    const auto confirms = [&](const QString &ask, const QString &yes) {
+        find(ask)->forceActiveFocus(Qt::TabFocusReason);
+        for (const bool controller : {false, true}) {
+            press(Qt::Key_Return, controller);
+            CHECK(find(yes) && focused() == "Cancel");
+            press(Qt::Key_Return, controller);
+            CHECK(!find(yes) && focused() == ask);
+        }
+        for (const double part : {0.03, 0.5, 0.97}) {
+            const QPoint point = find(ask)->mapToScene(QPointF(find(ask)->width() * part, find(ask)->height() / 2)).toPoint();
+            QTest::mouseClick(view, Qt::LeftButton, {}, point);
+            QTest::qWait(30);
+            CHECK(find(yes) && focused() == "Cancel");
+            QTest::mouseDClick(view, Qt::LeftButton, {}, point);
+            QTest::qWait(30);
+            CHECK(!find(yes) && focused() == ask);
+        }
+        press(Qt::Key_Return);
+        press(Qt::Key_Left);
+        CHECK(focused() == yes);
+        press(Qt::Key_Right);
+        CHECK(focused() == "Cancel");
+    };
+    section(6);
+    confirms("Clear…", "Clear cache");
+    QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(kFirst)));
+    QTest::qWait(50);
+    const auto mods = [&] { return QDir(base + "/nand/mods").entryList(QDir::Dirs | QDir::NoDotAndDotDot); };
+    confirms("Remove…", "Remove");
+    press(Qt::Key_Escape);
+    CHECK(!find("Remove") && focused() == "Remove…" && mods() == QStringList({"Extra", "Faster", "Slower"}));
+    press(Qt::Key_Return);
+    press(Qt::Key_Left);
+    press(Qt::Key_Return);
+    CHECK(mods() == QStringList({"Faster", "Slower"}) && !find("Extra") && find("Faster"));
 
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
     QTest::qWait(50);
