@@ -131,6 +131,7 @@ original arguments.
   | Title | Process |
   |---|---|
   | Wii U Menu | 2 |
+  | Wii U Electronic Manual | 4 |
   | HOME Menu | 5 |
   | Internet Browser, Miiverse, Nintendo eShop, Friend List, Download Management | 8, 9, 10, 11, 12 |
   | Games and the other system titles, such as System Settings | 15 |

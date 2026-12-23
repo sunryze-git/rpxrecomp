@@ -17,4 +17,5 @@ miiverse:00050030/1001610a:--slot overlay:Miiverse
 hbm:00050030/1001010a:--slot hbm:HOME Menu
 browser:00050030/1001210a:--slot overlay:Internet Browser
 dlmgr:00050030/1001810a:--slot overlay:Download Management
+manual:00050030/1001710a:--slot overlay:Wii U Electronic Manual
 eshop:00050030/1001410a:--slot overlay:Nintendo eShop
