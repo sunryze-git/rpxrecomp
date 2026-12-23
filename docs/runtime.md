@@ -463,10 +463,11 @@ The left mouse button remains available for the stylus.
 
 `VPADControlMotor` plays the program's pattern on every connected controller with rumble, but only
 while the guest has the input. The pattern is one bit per 1/60 s, high bit first, played once.
-`VPADStopMotor` ends it.
+`VPADStopMotor` ends it. Nothing vibrates while the console's rumble setting is off
+(**Settings → Console → Rumble**, or the GamePad's settings in System Settings).
 
 > [!NOTE]
-> The pattern's bit rate is assumed, and the console's vibration setting is not consulted.
+> The pattern's bit rate is assumed.
 
 ### Scripted runs
 

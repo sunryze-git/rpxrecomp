@@ -190,6 +190,8 @@ int main() {
     assert(call(impl_CCRSysSetRumbleMode, {0}) == 0);
     call(impl_CCRSysInit);
     assert(call(impl_CCRSysGetRumbleMode, {0x80}) == 0 && !ld32(0x80));
+    call(impl_VPADControlMotor, {0, 0x90, 2});
+    assert(!g_input.rumble.on());
 
     assert(call(impl_CCRSysWlGetWorkSize) == 496);
     assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-100));

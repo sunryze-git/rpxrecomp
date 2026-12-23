@@ -114,7 +114,6 @@ Column {
     SettingGroup { text: "GamePad" }
     SettingRow {
         title: "Rumble"
-        detail: "The setting games read. Cafe does not rumble your controller."
         enabled: page.editable
         CafeSwitch {
             label: "Rumble"

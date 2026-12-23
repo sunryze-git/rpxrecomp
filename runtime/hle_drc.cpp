@@ -60,9 +60,9 @@ HLE_UNLOCKED(VPADGetGyroZeroDriftMode) {
     if (ARG(1)) st32(ARG(1), g_drc.gyro_zero_drift.load(std::memory_order_relaxed));
 }
 
-// The host vibrates the controllers that can. The system's vibration setting is not consulted.
+// The host vibrates the controllers that can, unless the console's rumble setting is off.
 HLE_UNLOCKED(VPADControlMotor) {
-    if (ARG(0) == 0 && ARG(1)) {
+    if (ARG(0) == 0 && ARG(1) && ucdb().get_u32(kDrcRumble)) {
         const uint8_t *bits = MEM(ARG(1));
         g_input.rumble.play({bits, bits + (ARG(2) & 0xFF)});
     }
