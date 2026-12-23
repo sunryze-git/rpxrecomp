@@ -2,7 +2,7 @@
 
 ## Goal
 
-Make the LLVM backend's output about 10% smaller by giving LLVM facts the generator knows and by
+Make the LLVM backend's output about 7% smaller by giving LLVM facts the generator knows and by
 shrinking the calls on paths that rarely run. No change in behavior, and no speedup expected.
 
 ## Done criteria
@@ -27,6 +27,11 @@ shrinking the calls on paths that rarely run. No change in behavior, and no spee
 
 - Every writer of the condition, overflow and carry bytes was read: the generated C and LLVM code, `ppc.h`
   and the context restore in `contexts.cpp` all keep them in range.
+- Generated `.text`: Menu 101,471,284 to 94,292,404 (-7.1%), Splatoon 150,287,332 to 139,971,940 (-6.9%).
+  **Criterion 3 is missed.** Its 8% came from a sample of 18 files that overstated the saving. The research
+  prototype with the same three changes gives the same Menu size to 0.02%, so nothing was lost here.
+- Headless with `main`'s host: Menu reached the plaza (frame 900), Mario Kart 8 its main menu and Splatoon
+  its title screen (frame 1500). All three looked normal. No races or matches were played.
 
 ## Friction
 
