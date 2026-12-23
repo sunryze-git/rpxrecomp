@@ -834,7 +834,8 @@ void audio_thread(PPCContext *c) {
             next.tv_nsec -= 1000000000;
             next.tv_sec++;
         }
-        system_thread_sleep(c, std::chrono::nanoseconds(step - lateness));
+        // The device keeps playing while guest time is held for a compile.
+        system_thread_sleep_host(c, std::chrono::nanoseconds(step - lateness));
     }
 }
 

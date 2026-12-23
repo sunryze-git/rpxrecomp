@@ -760,6 +760,15 @@ void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration) {
     guest_call(c, sleep_ticks_link(), (uint32_t)(ticks >> 32), (uint32_t)ticks);
 }
 
+void system_thread_sleep_host(PPCContext *c, std::chrono::nanoseconds duration) {
+    if (!kernel::runs_coreinit() || guest_clock::enabled()) return system_thread_sleep(c, duration);
+    if (duration.count() <= 0) return;
+    static int host_sleep_key;
+    sched_enter();
+    kernel::wait_event(c, &host_sleep_key, (uint64_t)duration.count() * kTicksPerSecond / 1000000000u);
+    sched_leave();
+}
+
 const char *thread_label() {
     static thread_local char label[64];
     if (!tls_thread) return "host";

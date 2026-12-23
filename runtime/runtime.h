@@ -407,6 +407,8 @@ bool start_host_worker(const char *name, void (*body)(Process *), void (*wake)(P
 // Puts a system thread to sleep. On the recompiled coreinit it sleeps through OSSleepTicks, so its
 // core runs other threads meanwhile.
 void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration);
+// As system_thread_sleep, but the sleep also ends while guest time is held for a shader compile.
+void system_thread_sleep_host(PPCContext *c, std::chrono::nanoseconds duration);
 // Enter and leave interrupt context: nothing that has interrupts disabled runs meanwhile, nor any
 // other thread of the calling thread's core. Threads of that core with a lower priority hand it
 // over at their next runtime call. Both need the runtime lock held.
