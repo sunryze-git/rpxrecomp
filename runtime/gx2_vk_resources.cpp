@@ -193,32 +193,25 @@ std::shared_ptr<uint8_t> map_shadow() {
 // Copies src over dst where dst still holds before, so a concurrent CPU write wins.
 void copy_unchanged(uint8_t *dst, const uint8_t *src, const uint8_t *before, uint32_t size,
                     uint8_t *baseline_dst = nullptr) {
-    auto bytes = [&](uint32_t from, uint32_t to) {
-        for (; from < to; ++from) {
-            uint8_t expected = before[from];
-            if (__atomic_compare_exchange_n(dst+from,&expected,src[from],false,__ATOMIC_RELAXED,__ATOMIC_RELAXED) &&
-                baseline_dst)
-                baseline_dst[from] = src[from];
-        }
+    // Copies one element, or returns false if dst no longer holds before.
+    auto copy = [&]<typename T>(uint32_t at, T expected) {
+        T desired;
+        std::memcpy(&expected,before+at,sizeof(T));
+        std::memcpy(&desired,src+at,sizeof(T));
+        auto *to = reinterpret_cast<T *>(dst+at);
+        if (expected == desired ? __atomic_load_n(to,__ATOMIC_RELAXED) != expected
+                                : !__atomic_compare_exchange_n(to,&expected,desired,false,
+                                                               __ATOMIC_RELAXED,__ATOMIC_RELAXED)) return false;
+        if (baseline_dst) std::memcpy(baseline_dst+at,&desired,sizeof(T));
+        return true;
     };
-    uint32_t n = std::min<uint32_t>(size,(4-uintptr_t(dst)%4)%4);
+    auto bytes = [&](uint32_t from, uint32_t to) {
+        for (; from < to; ++from) copy(from,uint8_t{});
+    };
+    uint32_t n = std::min<uint32_t>(size,(8-uintptr_t(dst)%8)%8);
     bytes(0,n);
-    for (; n + 4 <= size; n += 4) {
-        uint32_t expected, desired;
-        std::memcpy(&expected,before+n,4);
-        std::memcpy(&desired,src+n,4);
-        if (expected == desired) {
-            if (baseline_dst && __atomic_load_n(reinterpret_cast<uint32_t *>(dst+n),__ATOMIC_RELAXED) == expected)
-                std::memcpy(baseline_dst+n,&desired,4);
-            continue;
-        }
-        if (__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(dst+n),&expected,desired,false,
-                                         __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {
-            if (baseline_dst) std::memcpy(baseline_dst+n,&desired,4);
-        } else {
-            bytes(n,n+4);
-        }
-    }
+    for (; n + 8 <= size; n += 8)
+        if (!copy(n,uint64_t{})) bytes(n,n+8);
     bytes(n,size);
 }
 
@@ -1955,6 +1948,8 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         snapshot_clean(color_index,colors);
         snapshot_clean(depth_index,depths);
 
+        // The copy would fault once per page. The scan below reports these pages, copied to or not.
+        for (auto span : tracked_spans) writes.unprotect(span);
         for (const auto &[owned,before] : write_slices)
             copy_unchanged(MEM(owned.addr),shadow_base+owned.addr,before,owned.size,
                            baseline ? baseline.get()+owned.addr : nullptr);
