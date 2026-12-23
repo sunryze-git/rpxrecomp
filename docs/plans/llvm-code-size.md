@@ -21,7 +21,7 @@ shrinking the calls on paths that rarely run. No change in behavior, and no spee
 - [x] A cold store helper per width
 - [x] The core page remap as one add
 - [x] Ranges for the condition, overflow and carry bytes
-- [ ] Whole titles, full checks and review
+- [x] Whole titles, full checks and review
 
 ## Progress
 
@@ -32,6 +32,11 @@ shrinking the calls on paths that rarely run. No change in behavior, and no spee
   prototype with the same three changes gives the same Menu size to 0.02%, so nothing was lost here.
 - Headless with `main`'s host: Menu reached the plaza (frame 900), Mario Kart 8 its main menu and Splatoon
   its title screen (frame 1500). All three looked normal. No races or matches were played.
+- Review by GPT 6.3 Astra found no fault in the generator. It found that the edge test missed a wrong
+  address kind in three stack helpers and a gather write sent twice. Both are covered now, and 11 deliberate
+  mistakes all fail the test. Third-party mods can write any value to the context, so the ranges rely on
+  mods keeping it valid.
+- `make test` and the `test-core` checks pass on the final code. Four optional checks were skipped.
 
 ## Friction
 
