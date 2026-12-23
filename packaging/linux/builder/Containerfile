@@ -1,5 +1,5 @@
-# The environment build.sh compiles Cafe in. Debian 13 sets the oldest system the AppImage runs on:
-# glibc 2.41. Raising the base raises that requirement for every user.
+# The environment build.sh compiles Cafe in. The AppImage runs on systems whose glibc has every symbol that
+# its files use, which assemble.sh measures. A newer base can raise that requirement for every user.
 FROM docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

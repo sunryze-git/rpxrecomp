@@ -10,8 +10,6 @@ here=$src/packaging/linux
 app=/out/AppDir
 qt=/opt/qt
 root=$app/usr/lib/cafe
-# Debian 13's. The Containerfile's base decides it.
-glibc_minor=41
 
 die() { echo "assemble.sh: $*" >&2; exit 1; }
 
@@ -33,6 +31,13 @@ prefers_system() {
     esac
 }
 
+# The oldest glibc that has everything the package's files use.
+glibc_needed() {
+    local needed
+    needed=$(elf_files "$root" | xargs -d '\n' objdump -T 2>/dev/null | grep -o 'GLIBC_2\.[0-9]*' | sort -Vu | tail -1)
+    echo "${needed#GLIBC_}"
+}
+
 part_of_glibc() {
     case $1 in
         ld-linux-x86-64.so.*|linux-vdso.so.*|libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*) ;;
@@ -49,7 +54,7 @@ compile() {
     rsvg-convert -w 128 -h 128 -o /work/cafe.png $here/appdir/cafe.svg
     cmake -S $here/desktop -B /work/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release -DICON=/work/cafe.png
     cmake --build /work/desktop --parallel "$JOBS"
-    cc -O2 -Wall -Wextra -Werror -DCAFE_GLIBC_MINOR=$glibc_minor -o /work/system-libraries $here/appdir/system-libraries.c
+    cc -O2 -Wall -Wextra -Werror -o /work/system-libraries $here/appdir/system-libraries.c
 }
 
 copy_qt() {
@@ -209,6 +214,7 @@ stage() {
     copy_qt
     copy_libraries
     relocate
+    glibc_needed >"$root/libexec/glibc"
     copy_licenses
 
     install -m755 $here/appdir/AppRun "$app/AppRun"
@@ -248,10 +254,10 @@ check() {
         ! grep -rlF -- "$path" "$app" || die "files name a directory of the build computer: $path"
     done
 
-    needed=$(elf_files "$root/bin" "$root/lib" "$root/libexec" "$root/plugins" "$root/qml" "$root/fallback" |
-        xargs -d '\n' objdump -T 2>/dev/null | grep -o 'GLIBC_2\.[0-9]*' | sort -Vu | tail -1)
-    ((${needed#GLIBC_2.} <= glibc_minor)) || die "needs $needed"
-    echo "needs $needed"
+    # The toolchain came after AppRun's limit was measured.
+    needed=$(glibc_needed)
+    [[ $needed == "$(<"$root/libexec/glibc")" ]] || die "needs glibc $needed, not $(<"$root/libexec/glibc")"
+    echo "needs glibc $needed"
 }
 
 pack() {

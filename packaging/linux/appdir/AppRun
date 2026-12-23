@@ -21,8 +21,13 @@ case ${1-} in
 esac
 
 # Prints the directories of basic libraries this system lacks, if any.
-missing=$("$root/libexec/system-libraries" "$root/fallback") ||
-    fail "This Linux is too old for Cafe. It needs glibc 2.41 or newer, as in Debian 13, Fedora 42 or Ubuntu 25.04."
+glibc=$(cat "$root/libexec/glibc")
+missing=$("$root/libexec/system-libraries" "$root/fallback" "$glibc")
+case $? in
+    0) ;;
+    3) fail "This Linux is too old for Cafe. It needs glibc $glibc or newer, which a newer release of your distribution has." ;;
+    *) fail "Cafe cannot run on this system. It needs a Linux with the standard glibc library. On NixOS, start it with appimage-run." ;;
+esac
 
 # What desktop programs opened from Cafe get back (libexec/desktop-bin/xdg-open).
 for name in PATH LD_LIBRARY_PATH $(cat "$root/libexec/cleared-variables"); do

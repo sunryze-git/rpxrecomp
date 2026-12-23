@@ -20,6 +20,13 @@ Keep the AppImage in a permanent folder. Allow execution in its file properties 
 Cafe offers to add itself to the applications menu. To update, close Cafe and replace the file.
 If you move it, open it once from its new location so the shortcut follows it.
 
+If nothing opens, install your distribution's `fuse3` package, or run the file in a terminal with
+`--appimage-extract-and-run`. The AppImage needs glibc 2.39 or newer. A windowed start was checked on
+Ubuntu 24.04 and Debian 13 with a software Vulkan driver, without playing a game.
+
+The version is at the bottom of each Settings section, on the first line of Logs, and printed by `--version`.
+Give it when you report a problem.
+
 Your console storage and saves live in `$XDG_DATA_HOME/rpxrecomp/nand` by default
 (`~/.local/share/rpxrecomp/nand`). Compiled programs go in
 `$XDG_CACHE_HOME/rpxrecomp/recomp` (`~/.cache/rpxrecomp/recomp`). The app uses its own

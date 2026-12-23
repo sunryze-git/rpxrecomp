@@ -19,10 +19,13 @@ yet ([compatibility](docs/titles.md)).
 If you have `Cafe-x86_64.AppImage`, save it where you want to keep it. In your file manager,
 allow it to run as a program and open it. Accept the shortcut prompt to launch Cafe from the
 applications menu. The AppImage includes the tools to compile games offline.
+If nothing opens, install your distribution's `fuse3` package, or run the file in a terminal with
+`--appimage-extract-and-run`.
 
 You need:
 
-- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer (the AppImage requires glibc 2.41 or newer and `fusermount3`)
+- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer (the AppImage requires glibc 2.39 or newer,
+  as in Ubuntu 24.04 or Debian 13, and `fusermount3`)
 - a system dump from your own Wii U ([what it holds](docs/usage.md#first-time-setup))
 - the decrypted `fw.img` body from the same console
 - a decrypted dump of a game you own
