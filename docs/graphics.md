@@ -478,13 +478,22 @@ The bars show the order of events. Their lengths are illustrative.
 
 - When a title first opens Vulkan, a worker loads its recipe archive while the main thread
   creates the driver pipeline cache. If the device is already open or the archive key changes,
-  the renderer loads the matching archive during GX2 initialization.
+  the renderer loads the matching archive during GX2 initialization. When Cafe's window starts a
+  title, the archive starts loading as the window's device is created.
 - The renderer starts precompiling cached pipeline recipes during GX2 initialization.
 - Workers take shaders and pipelines requested by draws before starting another cached recipe.
   If a draw needs a queued recipe, the worker builds it once and the draw uses that result.
   Work already running in the driver can still delay the draw.
 - For larger archives it queues more recipes as the title requests pipelines, so early results stay
   available.
+- The archive holds up to 4,096 pipeline recipes and 256 stream-out kernels, and at most 512 MiB.
+  Stream-out kernels are compute pipelines. Workers build the archived ones at startup, and a new
+  one compiles on the renderer thread during its first draw.
+- Every save rewrites the whole archive, so the next one waits at least 20 times as long as the last
+  one took. A failed save is tried again after at least 10 seconds and at exit. The first failure is
+  logged.
+- A driver pipeline cache over 128 MiB is left out at the next start, and the first save with new
+  pipelines replaces it. The recipes rebuild the pipelines that the title uses.
 - The cache is keyed by title, Vulkan device and emitter version.
 - It lives in `$XDG_CACHE_HOME/rpxrecomp/latte` (or `~/.cache/rpxrecomp/latte`).
 - `RECOMP_LATTE_CACHE_DIR` changes the directory. Setting it to an empty value turns the disk cache
@@ -507,7 +516,7 @@ Frame statistics fields:
 | `gpu` | Sum of command buffer durations in milliseconds as the recorder collects completed timestamps |
 | `gpu_batches` | Should track `submits` |
 | `cached_pipelines` | Pipeline requests found in the recipe cache |
-| `shader_wait` | Time blocked on compilation, in milliseconds |
+| `shader_wait` | Time blocked on compilation, including stream-out kernels, in milliseconds |
 | `guest` | Guest execution thread CPU time (including HLE) on Linux, in milliseconds |
 | `present` | Swapchain acquire and present call time, in milliseconds |
 | `vsync` | Time spent sleeping in the vsync thread, in milliseconds |
