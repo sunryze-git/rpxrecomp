@@ -8621,6 +8621,91 @@ void per_layer_reload() {
     recorder.finish(true);
 }
 
+// The CPU writes bytes while sampling part of a target copies the target into guest memory, after the
+// store last looked for CPU writes. Those bytes always win, the bytes next to them get the drawn pixels,
+// and the target, a neighbor on its last page and the texture all see these writes in their next check.
+void store_races_cpu_writes() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    auto s = fixture_surface(0x10800);
+    s.width = 256;
+    s.height = 192;
+    gx2::calc_surface(s);
+    auto neighbor = fixture_surface(s.image+s.image_size);
+    neighbor.width = 64;
+    neighbor.height = 16;
+    gx2::calc_surface(neighbor);
+    const uint32_t bytes = s.image_size+neighbor.image_size;
+    gx2::Texture tex{};
+    tex.surface = s;
+    tex.surface.image = s.image+0x800;
+    tex.surface.height = 190;
+    gx2::calc_surface(tex.surface);
+    tex.view_num_mips = tex.view_num_slices = 1;
+    const uint32_t first = tex.surface.image-s.image, last = first+tex.surface.image_size;
+    // The CPU writes from the second stored page to the end of the page that both targets share. Each
+    // target keeps a page without CPU writes, as a target with none left is dropped.
+    const uint32_t cpu_first = first+0x1000, cpu_last = last+0x800;
+    uint8_t *const memory = MEM(s.image);
+    uint64_t during_copy = 0;
+    for (uint32_t round = 0; round < 200; ++round) {
+        std::memset(memory,0,bytes);
+        resources.guest_changed(s.image,bytes,0,0,true);
+        // Drawn bytes are below 0x80. The CPU's are not.
+        std::vector<uint8_t> expected(bytes), written(bytes);
+        for (uint32_t n = 0; n < bytes; ++n) expected[n] = uint8_t((n*7+round) % 127 + 1);
+        for (const auto &target : {s,neighbor}) {
+            const auto *pixels = expected.data()+(target.image-s.image);
+            recorder.upload_plane(resources.color(target).image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,
+                                  {pixels,pixels+uint32_t(target.image_size)});
+            resources.written(target);
+        }
+        std::atomic<bool> ready{}, stop{};
+        std::thread cpu([&] {
+            ready = true;
+            // A copied byte shows that the store has made its last claim. Starting at different pages also
+            // writes to pages that are already copied.
+            const uint32_t start = first+round*7 % (tex.surface.image_size/0x1000)*0x1000;
+            while (!__atomic_load_n(memory+start,__ATOMIC_RELAXED) && !stop) {}
+            uint32_t random = round+1;
+            // Bursts of different lengths also end between the copy and the scan that follows it.
+            for (uint32_t count = 0; count >> round % 17 == 0 && !stop.load(std::memory_order_relaxed); ++count) {
+                random = random*1664525+1013904223;
+                const uint32_t n = cpu_first+uint32_t((uint64_t(random)*(cpu_last-cpu_first)) >> 32);
+                if ((n*0x9E3779B1u) >> 29) continue;
+                during_copy += !__atomic_load_n(memory+n,__ATOMIC_RELAXED) && n < last;
+                written[n] = uint8_t(0x80 | count);
+                __atomic_store_n(memory+n,written[n],__ATOMIC_RELAXED);
+            }
+        });
+        while (!ready) std::this_thread::yield();
+        resources.sample(tex);
+        stop = true;
+        cpu.join();
+        for (uint32_t n = 0; n < bytes; ++n) {
+            if (written[n]) expected[n] = written[n];
+            assert(memory[n] == (written[n] || (n >= first && n < last) ? expected[n] : 0));
+        }
+        // The neighbor was not stored, so the CPU's page comes from guest memory as a whole.
+        if (std::any_of(&written[last],&written[cpu_last],[](uint8_t value) { return value; }))
+            std::copy(memory+last,memory+cpu_last,&expected[last]);
+        // This invalidate claims only the pages that the write tracker reports.
+        resources.guest_changed(s.image,bytes);
+        for (const auto &target : {s,neighbor}) {
+            const auto pixels = recorder.readback(resources.color(target).image);
+            assert(!std::memcmp(pixels.data(),expected.data()+(target.image-s.image),pixels.size()));
+        }
+        const auto texels = recorder.readback(resources.sample(tex).image);
+        assert(!std::memcmp(texels.data(),expected.data()+first,texels.size()));
+        recorder.finish(true);
+        resources.next_frame();
+    }
+    // One CPU may never run both threads during a copy.
+    assert(during_copy || std::thread::hardware_concurrency() == 1);
+}
+
 // Tiled depth targets sampled as raw color formats of the same texel size pack their texels on the
 // GPU in color microtile order. The CPU's depth store of the same target gives the expected bytes.
 void depth_sampled_as_color() {
@@ -18267,6 +18352,7 @@ int main(int argc, char **argv) {
                 per_layer_reload();
                 color_discard_reloads();
             }
+            else if (name == "store-races-cpu-writes") store_races_cpu_writes();
             else if (name == "depth-clear-replaced-target") depth_clear_replaced_target(cp);
             else if (name == "foreground-surfaces") foreground_surfaces();
             else if (name == "foreground-msaa-raw-depth") foreground_msaa_raw_depth();

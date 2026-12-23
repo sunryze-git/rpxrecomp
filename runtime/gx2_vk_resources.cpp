@@ -191,18 +191,14 @@ std::shared_ptr<uint8_t> map_shadow() {
 }
 
 // Copies src over dst where dst still holds before, so a concurrent CPU write wins.
-// Returns true if any byte in dst already differed from before.
-bool copy_unchanged(uint8_t *dst, const uint8_t *src, const uint8_t *before, uint32_t size,
+void copy_unchanged(uint8_t *dst, const uint8_t *src, const uint8_t *before, uint32_t size,
                     uint8_t *baseline_dst = nullptr) {
-    bool conflicted = false;
     auto bytes = [&](uint32_t from, uint32_t to) {
         for (; from < to; ++from) {
             uint8_t expected = before[from];
-            if (__atomic_compare_exchange_n(dst+from,&expected,src[from],false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {
-                if (baseline_dst) baseline_dst[from] = src[from];
-            } else {
-                conflicted = true;
-            }
+            if (__atomic_compare_exchange_n(dst+from,&expected,src[from],false,__ATOMIC_RELAXED,__ATOMIC_RELAXED) &&
+                baseline_dst)
+                baseline_dst[from] = src[from];
         }
     };
     uint32_t n = std::min<uint32_t>(size,(4-uintptr_t(dst)%4)%4);
@@ -212,9 +208,7 @@ bool copy_unchanged(uint8_t *dst, const uint8_t *src, const uint8_t *before, uin
         std::memcpy(&expected,before+n,4);
         std::memcpy(&desired,src+n,4);
         if (expected == desired) {
-            if (__atomic_load_n(reinterpret_cast<uint32_t *>(dst+n),__ATOMIC_RELAXED) != expected)
-                conflicted = true;
-            else if (baseline_dst)
+            if (baseline_dst && __atomic_load_n(reinterpret_cast<uint32_t *>(dst+n),__ATOMIC_RELAXED) == expected)
                 std::memcpy(baseline_dst+n,&desired,4);
             continue;
         }
@@ -222,12 +216,10 @@ bool copy_unchanged(uint8_t *dst, const uint8_t *src, const uint8_t *before, uin
                                          __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {
             if (baseline_dst) std::memcpy(baseline_dst+n,&desired,4);
         } else {
-            conflicted = true;
             bytes(n,n+4);
         }
     }
     bytes(n,size);
-    return conflicted;
 }
 
 bool outside_differs_from_baseline(TextureSpan part, TextureSpan clipped, const uint8_t *part_bytes,
@@ -1963,35 +1955,30 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         snapshot_clean(color_index,colors);
         snapshot_clean(depth_index,depths);
 
-        std::vector<uint32_t> conflicted_pages;
-        for (const auto &slice : write_slices) {
-            uint32_t cur = slice.owned.addr, rem = slice.owned.size;
-            while (rem) {
-                const uint32_t page = cur & ~(kBlockBytes-1u);
-                const uint32_t chunk = std::min(rem,kBlockBytes-(cur-page));
-                if (copy_unchanged(MEM(cur),shadow_base+cur,slice.before+(cur-slice.owned.addr),chunk,
-                                   baseline ? baseline.get()+cur : nullptr))
-                    conflicted_pages.push_back(page);
-                cur += chunk;
-                rem -= chunk;
-            }
-        }
-        // Re-arm write-protection BEFORE re-hashing untouched bytes so any concurrent CPU write is caught
-        // either by the hash mismatch (if before scan) or by a subsequent WP fault (if after scan).
+        for (const auto &[owned,before] : write_slices)
+            copy_unchanged(MEM(owned.addr),shadow_base+owned.addr,before,owned.size,
+                           baseline ? baseline.get()+owned.addr : nullptr);
+        // Re-arm write-protection BEFORE checking the page's bytes so any concurrent CPU write is caught
+        // either by the check (if before scan) or by a subsequent WP fault (if after scan).
         for (auto span : tracked_spans) writes.written(span);
         for (const auto &entry : clean_pages) {
-            if (std::ranges::find(conflicted_pages,entry.page) != conflicted_pages.end()) continue;
-            bool ok = true;
-            if (hash_spans(entry.untouched,ok) != entry.untouched_hash || !ok) continue;
+            // The page's new state comes first, so that a CPU write after the check still differs from it.
+            auto state = entry.plane->pages[entry.index];
             if (entry.plane->tracked) {
-                entry.plane->pages[entry.index].epoch = writes.page_epoch(entry.page);
+                state.epoch = writes.page_epoch(entry.page);
             } else {
                 const auto part = entry.plane->page(entry.index);
                 if (const auto *part_bytes = mapped_memory(part.addr,part.size)) {
                     uint64_t ignored{};
-                    entry.plane->pages[entry.index].hash = writes.hash_page(part,part_bytes,false,ignored);
+                    state.hash = writes.hash_page(part,part_bytes,false,ignored);
                 }
             }
+            if (std::ranges::any_of(written_intervals.parts({entry.page,kBlockBytes}),[&](TextureSpan stored) {
+                    return std::memcmp(MEM(stored.addr),shadow_base+stored.addr,stored.size) != 0;
+                })) continue;
+            bool ok = true;
+            if (hash_spans(entry.untouched,ok) != entry.untouched_hash || !ok) continue;
+            entry.plane->pages[entry.index] = state;
         }
     }
     if (const uint32_t bytes = face_bytes(target.layout); bytes && !depth && matches(target.layout,s) &&

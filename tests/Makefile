@@ -119,6 +119,8 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< subpage-cpu-write
 	RECOMP_VK_VALIDATION=1 $< shared-page-cpu-write
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< adjacent-target-store
+	RECOMP_VK_VALIDATION=1 $< store-races-cpu-writes
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< store-races-cpu-writes
 	RECOMP_VK_VALIDATION=1 $< shrunk-target-coverage
 	RECOMP_VK_VALIDATION=1 $< foreground-free-area-discard
 	RECOMP_VK_VALIDATION=1 $< release-exited-process
