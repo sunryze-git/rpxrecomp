@@ -371,4 +371,28 @@ int main() {
     assert(Preferences::saved("dumpPath").toString() == "/tmp/wiiu-dump");
     assert(Preferences::saved("firmwarePath").toString() == "/tmp/fw-body.bin");
     assert(!prefs.restartNeeded());
+
+    // ZL and ZR have keys, but not one that a binding saved before they had holds.
+    for (const bool taken : {false, true}) {
+        QSettings("cafe", "cafe").clear();
+        if (taken) QSettings("cafe", "cafe").setValue("keyboard/bind.a", int(Qt::Key_E));
+        for (int start = 0; start < 2; ++start) {
+            Preferences prefs;
+            assert(prefs.integer("bind.a") == (taken ? Qt::Key_E : Qt::Key_Z));
+            assert(prefs.integer("bind.zl") == (taken ? 0 : Qt::Key_E) && prefs.integer("bind.zr") == Qt::Key_R);
+        }
+    }
+    {
+        // No two buttons start with the same key.
+        Preferences prefs;
+        prefs.reset("keyboard");
+        QList<int> keys;
+        const QVariantMap values = prefs.values();
+        for (auto it = values.begin(); it != values.end(); ++it)
+            if (it.key().startsWith("bind.")) {
+                assert(it->toInt() && !keys.contains(it->toInt()));
+                keys << it->toInt();
+            }
+        assert(keys.size() == 15);
+    }
 }

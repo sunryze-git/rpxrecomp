@@ -98,8 +98,8 @@ const std::vector<Entry> &entries() {
         const struct { const char *name; int key; } keys[] = {
             {"bind.a", Qt::Key_Z}, {"bind.b", Qt::Key_X}, {"bind.x", Qt::Key_A}, {"bind.y", Qt::Key_S},
             {"bind.up", Qt::Key_Up}, {"bind.down", Qt::Key_Down}, {"bind.left", Qt::Key_Left},
-            {"bind.right", Qt::Key_Right}, {"bind.l", Qt::Key_Q}, {"bind.r", Qt::Key_W}, {"bind.zl", 0},
-            {"bind.zr", 0}, {"bind.plus", Qt::Key_Return}, {"bind.minus", Qt::Key_Backspace},
+            {"bind.right", Qt::Key_Right}, {"bind.l", Qt::Key_Q}, {"bind.r", Qt::Key_W}, {"bind.zl", Qt::Key_E},
+            {"bind.zr", Qt::Key_R}, {"bind.plus", Qt::Key_Return}, {"bind.minus", Qt::Key_Backspace},
             {"bind.home", Qt::Key_H},
         };
         for (const auto &key : keys) result.push_back({key.name, "keyboard", key.key, 0, Qt::Key_unknown, key.name});
@@ -167,6 +167,14 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
         const int theme = std::clamp(settings.value("appearance/theme", 4).toInt(), 0, 4);
         if (existing && !settings.contains("appearance/accent")) settings.setValue("appearance/accent", accents[theme]);
         settings.setValue("appearance/mode", existing ? 1 : 0);
+    }
+    // ZL and ZR once had no keys. One that a saved binding holds stays there.
+    for (const char *late : {"bind.zl", "bind.zr"}) {
+        const Entry &entry = *find(late);
+        if (settings.contains(path(entry))) continue;
+        for (const Entry &other : entries())
+            if (QString(other.group) == entry.group && settings.value(path(other)).toInt() == entry.fallback.toInt())
+                settings.setValue(path(entry), 0);
     }
     for (const char *gone : {"theme", "transparentMenu", "blur"}) settings.remove(QString("appearance/") + gone);
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));

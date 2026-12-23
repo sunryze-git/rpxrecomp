@@ -401,11 +401,11 @@ gives them more room.
 | Arrow keys | +Control Pad |
 | Z / X / A / S | A / B / X / Y |
 | Q / W | L / R |
+| E / R | ZL / ZR |
 | Enter / Backspace | + / - |
-| (unbound) | ZL, ZR |
 
-In the application window, **Settings → Controls → Keyboard** rebinds each button, ZL and ZR
-included. The bare SDL window keeps these keys.
+In the application window, **Settings → Controls → Keyboard** rebinds each button. The
+sticks need a controller. The bare SDL window keeps these keys.
 
 ### Controllers
 

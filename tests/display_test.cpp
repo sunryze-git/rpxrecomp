@@ -248,7 +248,6 @@ void test_bindings() {
     display::on_qt_key(0x4d, true);
     CHECK(g_input.buttons == 0x8000);
     display::on_qt_key(0x4d, false);
-    CHECK(display::g_keys.set("zl", 0x45) == display::KeyBindings::Result::Changed); // E, which starts unbound
     display::on_qt_key(0x45, true);
     CHECK(g_input.buttons == 0x0080);
     display::on_qt_key(0x45, false);

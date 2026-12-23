@@ -9,7 +9,7 @@
 namespace display {
 
 // Keyboard to GamePad buttons: arrows are the +Control Pad, Z/X/A/S are A/B/X/Y,
-// Q/W are L/R, Enter is +, Backspace is -, H is HOME.
+// Q/W are L/R, E/R are ZL/ZR, Enter is +, Backspace is -, H is HOME.
 inline void on_button(uint32_t button, bool down) {
     if (down) g_input.buttons |= button;
     else g_input.buttons &= ~button;
@@ -28,6 +28,8 @@ inline void on_key(SDL_Keycode key, bool down) {
     case SDLK_DOWN: button = 0x0100; break;
     case SDLK_Q: button = 0x0020; break;
     case SDLK_W: button = 0x0010; break;
+    case SDLK_E: button = 0x0080; break;
+    case SDLK_R: button = 0x0040; break;
     case SDLK_RETURN: button = 0x0008; break;
     case SDLK_BACKSPACE: button = 0x0004; break;
     case SDLK_H: button = 0x0002; break;
@@ -41,8 +43,8 @@ inline void on_pad(const pad::PadState &state, const pad::Motion &motion = {}) {
 }
 
 // The keyboard's buttons as the interface lists them, with their Qt::Key values: the arrows are the
-// +Control Pad, Z/X/A/S are A/B/X/Y, Q/W are L/R, Return is +, Backspace is - and H is HOME. ZL and ZR
-// start unbound.
+// +Control Pad, Z/X/A/S are A/B/X/Y, Q/W are L/R, E/R are ZL/ZR, Return is +, Backspace is -
+// and H is HOME.
 struct KeyBinding {
     const char *id;
     uint32_t button;
@@ -53,7 +55,7 @@ inline constexpr KeyBinding kKeyBindings[] = {
     {"a", pad::kA, 0x5a},        {"b", pad::kB, 0x58},          {"x", pad::kX, 0x41},
     {"y", pad::kY, 0x53},        {"up", pad::kUp, 0x01000013},  {"down", pad::kDown, 0x01000015},
     {"left", pad::kLeft, 0x01000012}, {"right", pad::kRight, 0x01000014}, {"l", pad::kL, 0x51},
-    {"r", pad::kR, 0x57},        {"zl", pad::kZL, 0},           {"zr", pad::kZR, 0},
+    {"r", pad::kR, 0x57},        {"zl", pad::kZL, 0x45},        {"zr", pad::kZR, 0x52},
     {"plus", pad::kPlus, pad::kKeyReturn}, {"minus", pad::kMinus, 0x01000003}, {"home", pad::kHome, 0x48},
 };
 
