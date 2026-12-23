@@ -130,7 +130,8 @@ Sonnet (medium) worker.
   restarts kept the window, and each loaded the library built just before.
 - A title the console software refuses is explained, with the code in the details, and the dialog does not
   offer it again. When a running title asked for it, that one is what stopped, so the dialog names both and
-  offers the one that ran. What each code means is not known, so the dialog gives no cause.
+  offers the one that ran. The dialog names the cause for the code of a missing or unverified ticket. What the
+  other codes mean is not known.
 
 ## Friction
 

@@ -81,6 +81,10 @@ int main(int argc, char **argv) {
     assert(session.failedToStart());
     assert(session.failureReport({}).contains("0005000010000005: -5"));
     assert(session.failureCause().contains("start this game"));
+    assert(!session.failureCause().contains("ticket"));
+    // MCP's code for a missing or invalid ticket is known.
+    session.returned("fatal [host]: MCP refuses to launch 0005000010000005: -262152", {}, "0005000010000005");
+    assert(session.failureCause().contains("start this game. Its ticket") && !session.failureCause().contains("-262152"));
     // A running title asked for another that was refused. The running one stopped, and can start again.
     for (const auto &[target, name] : {std::pair{"0005003010010109", "0005003010010109"}, std::pair{"0005000010000007", "Seven"}}) {
         const CafeUiTitle both[] = {listed, {0x0005000010000007, "", "Seven"}};
