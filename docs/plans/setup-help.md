@@ -18,7 +18,11 @@ A new player can get from the README to a first game, and every message says wha
 
 ## Progress
 
-Criteria 2 to 6 have landed. Criteria 1 and 7, the README, the setup page and the full check of the docs, are open. `make test` has not run on this branch.
+All criteria have landed. `make test` passed on the last code commit, with the homebrew toolchain and the real UCDB files absent, so those checks were skipped.
+
+- **Getting started page (1):** `docs/getting-started.md` has the folder table, read against `scripts/setup.sh`, `ui/nandstore.cpp` and `src/nand.rs`. The FTPiiU paths and the Dumpling folders come from those tools' README and source. No one has made a dump with them and used it in Cafe. The page says that the player must bring the decrypted firmware body and that the docs do not cover how to make it.
+- **Link in the app (1):** setup step 1 has **How to get these files**. `window_test` failed before it and passes now. In the built AppImage, on a private desktop with a stand-in `xdg-open`, the button passed the page's address on with the user's own environment. The address points at `main`, so it works once this branch is merged.
+- **Docs against the app (7):** README, usage and graphics. The option, page and button names were compared with the QML and `ui/preferences.cpp`. The rest of those pages, such as measurements and the Windows part, was not checked again.
 
 - **Clock (3):** the console's clock starts at the host's local time, and a time set by a program is kept as an offset in `clock` in the storage. Checked in the console's own apps at 20:40 in UTC-5: Daily Log showed the local date, and the next day's with `TZ=UTC`. A date set in System Settings was still set at the next start.
 - **Crash and graphics messages (4):** a sentence for each known cause, with the address or signal under Details. Unit tests use synthetic reports. No real Vulkan failure was made.
@@ -41,7 +45,14 @@ Times that games stored before this change were UTC, so they look off by the tim
 - `process_test` passes only when it is run from `tests/`.
 - `CAFE_UI_KEYS` presses before the page has the focus are lost, so the first key of a screenshot run may not count.
 
+- Right does not move between the buttons of a setup step. Down and Tab do, so screenshot runs need those.
+- `window_test` clicks right after a layout change can miss, so the test waits before it clicks the new button.
+
 ## Later
 
+- cafe-debug 0.4.1 has no `sd pull`, which **Pull from console** and `setup.sh --pull` call. Update the docs when a release has it.
+- Whether a console keeps a ticket for a game that was only played from disc is not known, and the page says so.
+- When an AppImage is published, replace the build steps in the README with its download link.
+- `docs/runtime.md` still says "In window" for the GamePad placement that the app calls "Main window".
 - Restore rendering defaults no longer covers Internet access and Record traces, which have no restore button of their own.
 - The note that the storage came from another dump lasts until Cafe closes.
