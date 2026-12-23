@@ -6,6 +6,7 @@
 #include <mswsock.h>
 #include <ws2tcpip.h>
 #include <cerrno>
+#include <cstdint>
 #define ESHUTDOWN WSAESHUTDOWN
 #define EHOSTDOWN WSAEHOSTDOWN
 // Windows raises no SIGPIPE, and host sockets are always non-blocking.
@@ -14,6 +15,7 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstdint>
 #include <linux/sockios.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -95,7 +97,14 @@ inline int accept_socket(int fd, sockaddr *address, socklen_t *length) {
     return (int)handle;
 }
 
-inline void close_socket(int fd) { closesocket((SOCKET)fd); }
+// Winsock refuses to close a non-blocking socket that would linger, and keeps it open. Without the
+// option the close succeeds, and Windows still sends the queued data in the background.
+inline void close_socket(int fd) {
+    if (closesocket((SOCKET)fd) == 0 || WSAGetLastError() != WSAEWOULDBLOCK) return;
+    const linger off{};
+    setsockopt((SOCKET)fd, SOL_SOCKET, SO_LINGER, (const char *)&off, sizeof off);
+    closesocket((SOCKET)fd);
+}
 
 // The bytes waiting to be read, or to be sent, which Windows does not count.
 inline int queued_bytes(int fd, bool received) {
@@ -104,14 +113,37 @@ inline int queued_bytes(int fd, bool received) {
     return (int)bytes;
 }
 
-// WSAPoll takes no POLLPRI (out-of-band data stays unreported) and no empty set.
+// recvfrom. Winsock fails with WSAEMSGSIZE where POSIX cuts a datagram to the buffer, which it filled.
+inline ssize_t receive_from(int fd, void *data, size_t size, int flags, sockaddr *address, socklen_t *length) {
+    int result = ::recvfrom((SOCKET)fd, (char *)data, (int)size, flags, address, length);
+    return result < 0 && WSAGetLastError() == WSAEMSGSIZE ? (ssize_t)size : result;
+}
+
+// Winsock's fields have 16 bits: any other value but 0 turns lingering on, and a longer time is the longest.
+inline linger linger_option(uint32_t on, uint32_t seconds) {
+    return {(u_short)(on != 0), (u_short)(seconds < 0xFFFF ? seconds : 0xFFFF)};
+}
+
+// WSAPoll takes no POLLPRI: out-of-band data is POLLRDBAND, which its POLLIN includes and POSIX's does
+// not. It takes no empty set either.
 inline int poll(pollfd *fds, size_t count, int timeout_ms) {
     if (!count) {
         Sleep(timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
         return 0;
     }
-    for (size_t i = 0; i < count; i++) fds[i].events &= ~POLLPRI;
-    return WSAPoll(fds, (ULONG)count, timeout_ms);
+    for (size_t i = 0; i < count; i++) {
+        const short asked = fds[i].events;
+        fds[i].events = (asked & ~(POLLIN | POLLPRI)) | (asked & POLLIN ? POLLRDNORM : 0) | (asked & POLLPRI ? POLLRDBAND : 0);
+    }
+    const int ready = WSAPoll(fds, (ULONG)count, timeout_ms);
+    const auto posix = [](short events) {
+        return (short)((events & ~POLLIN) | (events & POLLRDNORM ? POLLIN : 0) | (events & POLLRDBAND ? POLLPRI : 0));
+    };
+    for (size_t i = 0; i < count; i++) {
+        fds[i].events = posix(fds[i].events);
+        fds[i].revents = posix(fds[i].revents);
+    }
+    return ready;
 }
 #else
 inline int errno_of(int error) { return error; }
@@ -127,6 +159,12 @@ inline int accept_socket(int fd, sockaddr *address, socklen_t *length) {
 inline void close_socket(int fd) { ::close(fd); }
 
 using ::connect;
+
+inline ssize_t receive_from(int fd, void *data, size_t size, int flags, sockaddr *address, socklen_t *length) {
+    return ::recvfrom(fd, data, size, flags, address, length);
+}
+
+inline linger linger_option(uint32_t on, uint32_t seconds) { return {(int)on, (int)seconds}; }
 
 inline int queued_bytes(int fd, bool received) {
     int bytes = 0;

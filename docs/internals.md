@@ -350,7 +350,10 @@ A bad guest access is a host fault that ends the program. The handlers only writ
 - **Bundles and IOSU images.** They are COFF. Only `recomp_bundle`, the CPU level (`recomp_x86_level` or `recomp_arm64_level`) and `iosu_bundle` are exported.
 - **`-march`.** It defaults to `x86-64`, since the level probe cannot run a Windows program on the build host.
 - **Texture invalidation.** It asks the write watch of guest memory (`MEM_WRITE_WATCH`) which pages were written. Without `userfaultfd` or the write watch, every texture range counts as written each time it is checked, which is correct but slower.
-- **Sockets.** `runtime/net_host.h` maps the socket calls to Winsock. `WSAPoll` takes no `POLLPRI`, so out-of-band data goes unreported. Windows has no count of unsent bytes, which reads as 0.
+- **Sockets.** `runtime/net_host.h` maps the socket calls to Winsock. What it cannot match:
+  - `SO_RCVLOWAT` and `SO_SNDLOWAT` do not exist. Setting `SO_RCVLOWAT` or reading either fails with "no such option".
+  - Bytes waiting to be sent are counted only in the extended TCP statistics, which take administrator rights to turn on, so `SO_TXDATA` reads as 0.
+  - `SO_LINGER` holds at most 65535 seconds. A longer time becomes that, and reads back as that. Closing never waits: when Winsock would have to linger, unsent data goes out in the background with no time limit.
 
 ### Not ported yet
 

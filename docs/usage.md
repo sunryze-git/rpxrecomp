@@ -617,6 +617,14 @@ scripts/windows.sh make -C build/windows/bundles/demo HOST=$PWD/build/windows/ho
 scripts/windows.sh wine build/windows/host/cafe.exe build/windows/bundles/demo
 ```
 
+To test the socket and memory layers on their own, run `platform_test`, which `make -C tests check`
+runs on Linux:
+
+```sh
+scripts/windows.sh make -C tests BUILD=../build/windows/tests ../build/windows/tests/platform_test.exe
+scripts/windows.sh wine build/windows/tests/platform_test.exe
+```
+
 ### System titles
 
 System titles build the same way:

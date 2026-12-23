@@ -607,6 +607,18 @@ $(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/uc
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) -lpthread
 
+# platform_test.exe builds with a MinGW CXX (scripts/windows.sh) and runs under Wine.
+.PHONY: check-platform
+check: check-platform
+check-platform: $(BUILD)/platform_test
+	$<
+$(BUILD)/platform_test: platform_test.cpp ../runtime/platform_posix.cpp ../runtime/platform.h ../runtime/net_host.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ platform_test.cpp ../runtime/platform_posix.cpp -lpthread -ldl
+$(BUILD)/platform_test.exe: platform_test.cpp ../runtime/platform_win32.cpp ../runtime/platform.h ../runtime/net_host.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ platform_test.cpp ../runtime/platform_win32.cpp -lws2_32 -lpthread
+
 .PHONY: check-package
 check: check-package
 check-package: $(BUILD)/package_test

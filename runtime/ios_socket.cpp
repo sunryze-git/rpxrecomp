@@ -463,8 +463,8 @@ class Socket : public ios::Device {
         int extra = host_flags(flags);
         auto attempt = [socket, data, sender, extra] {
             sender->second = sizeof sender->first;
-            return host_result(recvfrom(socket->fd, (char *)data->data(), data->size(), extra | MSG_DONTWAIT,
-                                        (sockaddr *)&sender->first, &sender->second));
+            return host_result(net::receive_from(socket->fd, data->data(), data->size(), extra | MSG_DONTWAIT,
+                                                 (sockaddr *)&sender->first, &sender->second));
         };
         ios::BufferList out = request.out;
         auto finish = [data, sender, out](int32_t result) {
@@ -651,9 +651,7 @@ class Socket : public ios::Device {
             case kSoRcvLowat: return set_int(SOL_SOCKET, SO_RCVLOWAT);
             case kSoLinger: {
                 if (length < 8) return failure(kInval);
-                linger option{};
-                option.l_onoff = ld32(value_address);
-                option.l_linger = ld32(value_address + 4);
+                const linger option = net::linger_option(ld32(value_address), ld32(value_address + 4));
                 return guest_result(
                     host_result(::setsockopt(socket->fd, SOL_SOCKET, SO_LINGER, (const char *)&option, sizeof option)));
             }
