@@ -20,7 +20,9 @@ Item {
     signal back
     readonly property string name: entry.name ?? ""
     readonly property bool isRunning: running && runningId === titleId
-    readonly property bool compiled: entry.state === TitleLibrary.Ready
+    // count's signal follows every change of the mods.
+    readonly property bool needsRebuild: ModStore.count >= 0 && ModStore.titleNeedsRebuild(titleId)
+    readonly property bool compiled: entry.state === TitleLibrary.Ready && !needsRebuild
     readonly property bool canPlay: !host.stopping && (isRunning || !starting && !NandStore.busy && titleId.length > 0 && !(running && !compiled))
     readonly property int gutter: Theme.gutter(width)
     property int section: 0
@@ -120,7 +122,8 @@ Item {
                         : page.starting ? "Starting " + page.runningName + "…"
                         : page.running ? (page.runningTitle || "Another game") + " is running"
                         : page.entry.state === TitleLibrary.NotCompiled ? "Not compiled yet"
-                        : page.entry.state === TitleLibrary.Outdated ? "Outdated build" : "Ready to play"
+                        : page.entry.state === TitleLibrary.Outdated ? "Outdated build"
+                        : page.needsRebuild ? "Rebuild needed for its mods" : "Ready to play"
                     textFormat: Text.PlainText
                     color: Theme.muted
                     font.pixelSize: Theme.tBody

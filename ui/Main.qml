@@ -34,7 +34,11 @@ Item {
     // Every start goes through NandStore, which first compiles what the title lacks, and ends in launch(). A
     // title runs in a new process of the Cafe on disk, which has to be the one this window came from, so a
     // Cafe built since then needs a restart first.
-    function start(id, name) { if (mayLaunch(name)) NandStore.play(id, name) }
+    function start(id, name) {
+        if (!mayLaunch(name)) return
+        ModStore.refresh() // Another open Cafe can have changed the mods.
+        NandStore.play(id, name, ModStore.titleNeedsRebuild(id))
+    }
     Connections {
         target: NandStore
         function onLaunchReady(id, name) { root.launch(id, name) }

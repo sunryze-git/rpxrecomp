@@ -2,13 +2,17 @@
 #include "nandstore.h"
 #include "../runtime/mods.h"
 #include "../runtime/platform.h"
+#include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDirIterator>
 #include <QFile>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QUrl>
+#include <algorithm>
 
 namespace {
 QString localPath(const QString &location) {
@@ -25,6 +29,18 @@ QStringList titleIds(const mods::Mod &mod) {
     QStringList ids;
     for (auto id : mod.title_ids) ids << QString::number(id, 16).rightJustified(16, '0');
     return ids;
+}
+
+const QString built_key = "mods/built";
+
+QString codeHash(const mods::Mod &mod) {
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const auto &path : mod.patches) {
+        QFile file(QString::fromStdString(path));
+        if (file.open(QIODevice::ReadOnly)) hash.addData(QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256));
+    }
+    for (const uint32_t hook : mod.code_hooks) hash.addData(QByteArray::number(hook) + ' ');
+    return hash.result().toHex();
 }
 
 QVariantMap inspect(const mods::Mod &mod) {
@@ -50,6 +66,7 @@ QVariantMap inspect(const mods::Mod &mod) {
             {"refreshHz", int(mod.refresh_hz)}, {"titleIds", titleIds(mod)}, {"contentFiles", files},
             {"dataPatchCount", data}, {"codePatchCount", patches}, {"codeHookCount", hooks},
             {"hasPlugin", !mod.plugin_path.empty()}, {"requiresRebuild", patches > 0 || hooks > 0},
+            {"codeHash", patches > 0 || hooks > 0 ? codeHash(mod) : QString()},
             {"summary", changes.isEmpty() ? QString("No runtime or code changes") : changes.join(", ")}};
 }
 } // namespace
@@ -57,12 +74,29 @@ QVariantMap inspect(const mods::Mod &mod) {
 ModStore::ModStore(QObject *parent) : QObject(parent) { refresh(); }
 
 void ModStore::refresh() {
+    read();
+    emit changed();
+}
+
+void ModStore::read() {
+    built.clear();
+    QSettings saved("cafe", "cafe");
+    saved.beginGroup(built_key);
+    for (const auto &id : saved.childKeys()) built[id] = saved.value(id).toString();
     root = QString::fromStdString(mods::default_mods_dir(NandStore::location().toStdString()));
     entries.clear();
     problems.clear();
     std::vector<std::string> warnings;
-    for (const auto &mod : mods::discover_all_mods(root.toStdString(), &warnings)) entries << inspect(mod);
+    for (const auto &mod : mods::discover_all_mods(root.toStdString(), &warnings)) {
+        entries << inspect(mod);
+        if (mod.title_ids.empty()) warnings.push_back(mod.dir + "/mod.toml: no title_ids, so it applies to no game");
+    }
     for (const auto &warning : warnings) problems << QString::fromStdString(warning);
+}
+
+void ModStore::clearStatus() {
+    if (outcome.isEmpty()) return;
+    outcome.clear();
     emit changed();
 }
 
@@ -83,23 +117,41 @@ int ModStore::titleEnabledModCount(const QString &titleId) const {
     return count;
 }
 
-bool ModStore::titleNeedsRebuild(const QString &titleId) const { return pending.contains(titleId.toLower()); }
+bool ModStore::titleNeedsRebuild(const QString &titleId) const {
+    const auto last = built.constFind(titleId.toLower());
+    return last != built.cend() && *last != codeMods(titleId);
+}
 
 QStringList ModStore::titlesNeedingRebuild() const {
-    QStringList ids = pending.values();
-    ids.sort();
+    QStringList ids = built.keys();
+    ids.removeIf([this](const QString &id) { return !titleNeedsRebuild(id); });
     return ids;
 }
 
 void ModStore::clearRebuildNeeded(const QString &titleId) {
-    if (titleId.isEmpty()) pending.clear();
-    else pending.remove(titleId.toLower());
+    const QString id = titleId.toLower();
+    if (id.isEmpty()) built.clear();
+    else built.remove(id);
+    QSettings("cafe", "cafe").remove(id.isEmpty() ? built_key : built_key + "/" + id);
     emit changed();
 }
 
-void ModStore::markRebuild(const QVariantMap &entry) {
-    if (entry["requiresRebuild"].toBool())
-        for (const auto &id : entry["titleIds"].toStringList()) pending.insert(id);
+QString ModStore::codeMods(const QString &titleId) const {
+    QStringList hashes;
+    for (const auto &item : modsForTitle(titleId))
+        if (const auto entry = item.toMap(); entry["enabled"].toBool() && entry["requiresRebuild"].toBool())
+            hashes << entry["codeHash"].toString();
+    return hashes.join(' ');
+}
+
+void ModStore::keepBuilt(const QStringList &titleIds) {
+    read(); // Another open Cafe can have changed mods or built the title.
+    QSettings saved("cafe", "cafe");
+    for (const auto &id : titleIds) {
+        if (built.contains(id)) continue;
+        built[id] = codeMods(id);
+        saved.setValue(built_key + "/" + id, built[id]);
+    }
 }
 
 QVariantMap ModStore::installed(const QString &id) const {
@@ -120,9 +172,16 @@ bool ModStore::finish(const QString &message, bool ok) {
     return ok;
 }
 
+bool ModStore::finishMissing(const QString &id) {
+    for (const auto &entry : entries)
+        if (entry["id"] == id && QFileInfo(entry["dir"].toString()).isSymLink())
+            return finish(entry["name"].toString() + " is a link to a folder outside the mods folder. Change it there.");
+    return finish("Could not find an installed mod named " + id);
+}
+
 bool ModStore::setEnabled(const QString &modId, bool enabled) {
     const auto entry = installed(modId);
-    if (entry.isEmpty()) return finish("Could not find an installed mod named " + modId);
+    if (entry.isEmpty()) return finishMissing(modId);
     const QString path = entry["dir"].toString() + "/mod.toml";
     QFile input(path);
     if (!regular(path) || !input.open(QIODevice::ReadOnly)) return finish("Could not read " + path);
@@ -150,11 +209,11 @@ bool ModStore::setEnabled(const QString &modId, bool enabled) {
     }
     if (header < 0) return finish("Missing [mod] section in " + path);
     if (!found) lines.insert(header + 1, "enabled = " + value + (lines[header].endsWith('\r') ? "\r" : ""));
+    if (entry["requiresRebuild"].toBool()) keepBuilt(entry["titleIds"].toStringList());
     QSaveFile output(path);
     const QByteArray updated = lines.join('\n');
     if (!output.open(QIODevice::WriteOnly) || output.write(updated) != updated.size() || !output.commit())
         return finish("Could not save " + path + ": " + output.errorString());
-    if (entry["enabled"].toBool() != enabled) markRebuild(entry);
     return finish((enabled ? "Enabled " : "Disabled ") + entry["name"].toString(), true);
 }
 
@@ -176,12 +235,29 @@ bool copyTree(const QString &source, const QString &destination) {
     return true;
 }
 
+// Whether a patch file uses one of these variables without giving it a value itself.
+bool needsPreset(const QString &path, const QStringList &presets) {
+    static const QRegularExpression variable(R"(\$[A-Za-z_]\w*)"), definition(R"(^\s*(\$[A-Za-z_]\w*)\s*=)"), comment("[#;].*");
+    QFile file(path);
+    if (presets.isEmpty() || !file.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+    QSet<QString> used, defined;
+    for (QString line : QString::fromUtf8(file.readAll()).split('\n')) {
+        line.remove(comment);
+        if (const auto match = definition.match(line); match.hasMatch()) {
+            defined << match.captured(1);
+            line.remove(0, match.capturedEnd());
+        }
+        for (const auto &match : variable.globalMatch(line)) used << match.captured();
+    }
+    return std::ranges::any_of(presets, [&](const QString &name) { return used.contains(name) && !defined.contains(name); });
+}
+
 QString importPack(const QString &source, const QString &destination, const QString &fallback, bool &hasPresetVars) {
     QFile rules(source + "/rules.txt");
     if (!rules.open(QIODevice::ReadOnly | QIODevice::Text)) return rules.errorString();
     QString name, titles;
+    QStringList presets;
     bool definition = false, firstLine = true;
-    hasPresetVars = false;
     QTextStream stream(&rules);
     while (!stream.atEnd()) {
         QString raw = stream.readLine();
@@ -196,7 +272,7 @@ QString importPack(const QString &source, const QString &destination, const QStr
         }
         if (!line.contains('=')) continue;
         const QString key = line.section('=', 0, 0).trimmed(), value = line.section('=', 1).trimmed();
-        if (key.startsWith('$')) hasPresetVars = true;
+        if (key.startsWith('$')) presets << key.section(':', 0, 0).trimmed();
         if (!definition) continue;
         if (key == "name") name = value;
         if (key == "titleIds") titles = value;
@@ -223,9 +299,12 @@ QString importPack(const QString &source, const QString &destination, const QStr
     } else if (patches.isEmpty()) return "Shader-only Cemu graphic packs are not supported yet";
     for (const auto &patch : patches) {
         if (patch.contains(QRegularExpression(R"([,"\\\r\n])"))) return "Unsupported patch filename";
+        if (needsPreset(source + "/" + patch, presets))
+            return "This pack's code patches need the presets in its rules.txt, which Cafe does not support yet";
         if (!QFile::copy(source + "/" + patch, destination + "/" + patch)) return "Could not copy " + patch;
     }
 
+    hasPresetVars = !presets.isEmpty();
     // The runtime's manifest reader does not decode TOML string escapes.
     name.replace('"', '\'').replace('\\', '/').replace(QRegularExpression("[[:cntrl:]]"), " ");
     QString manifest = "[mod]\nname = \"" + name + "\"\ntitle_ids = [\"" + ids.join("\", \"") + "\"]\nenabled = true\n";
@@ -247,6 +326,7 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
     std::string error;
     if (native && !mods::parse_manifest((source + "/mod.toml").toStdString(), source.toStdString(), mod, error))
         return finish("Invalid mod.toml: " + QString::fromStdString(error));
+    if (native && mod.title_ids.empty()) return finish("This mod's mod.toml does not say which game it is for (title_ids)");
 
     if (root.isEmpty() || !QDir().mkpath(root)) return finish("Could not create the mods folder");
     const QString parent = QFileInfo(root).canonicalFilePath();
@@ -283,20 +363,20 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
     }
     if (!mods::parse_manifest((staged + "/mod.toml").toStdString(), destination.toStdString(), mod, error))
         return finish("Invalid mod.toml: " + QString::fromStdString(error));
+    if (mod.enabled && !(mod.patches.empty() && mod.code_hooks.empty())) keepBuilt(titleIds(mod));
     if (!QDir().rename(staged, destination)) return finish("Could not install the mod in " + destination);
-    if (mod.enabled) markRebuild(inspect(mod));
     const QString imported = "Imported " + QString::fromStdString(mod.name);
     return finish(hasPresetVars ? imported + " (rules.txt preset variables are not imported yet)" : imported, true);
 }
 
 bool ModStore::removeMod(const QString &modId) {
     const auto entry = installed(modId);
-    if (entry.isEmpty()) return finish("Could not find an installed mod named " + modId);
+    if (entry.isEmpty()) return finishMissing(modId);
+    if (entry["enabled"].toBool() && entry["requiresRebuild"].toBool()) keepBuilt(entry["titleIds"].toStringList());
     if (!QDir(entry["dir"].toString()).removeRecursively()) {
         refresh();
         return finish("Could not remove " + modId);
     }
-    if (entry["enabled"].toBool()) markRebuild(entry);
     return finish("Removed " + entry["name"].toString(), true);
 }
 
@@ -307,6 +387,7 @@ void ModStore::openModsFolder() {
 
 void ModStore::openModFolder(const QString &modId) {
     const auto entry = installed(modId);
-    if (entry.isEmpty() || !QDesktopServices::openUrl(QUrl::fromLocalFile(entry["dir"].toString())))
+    if (entry.isEmpty()) finishMissing(modId);
+    else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(entry["dir"].toString())))
         finish("Could not open the folder for " + modId);
 }

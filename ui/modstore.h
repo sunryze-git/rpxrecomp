@@ -1,7 +1,7 @@
 #pragma once
+#include <QMap>
 #include <QObject>
 #include <QQmlEngine>
-#include <QSet>
 #include <QVariant>
 
 class ModStore : public QObject {
@@ -23,9 +23,11 @@ public:
     QStringList warnings() const { return problems; }
 
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void clearStatus();
     Q_INVOKABLE QVariantList modsForTitle(const QString &titleId) const;
     Q_INVOKABLE int titleModCount(const QString &titleId) const;
     Q_INVOKABLE int titleEnabledModCount(const QString &titleId) const;
+    // Whether the title was built with other code mods than the enabled ones. Kept across restarts.
     Q_INVOKABLE bool titleNeedsRebuild(const QString &titleId) const;
     Q_INVOKABLE QStringList titlesNeedingRebuild() const;
     Q_INVOKABLE void clearRebuildNeeded(const QString &titleId = {});
@@ -40,13 +42,19 @@ signals:
     void changed();
 
 private:
+    // Reads the mods and the saved record of the builds, which another open Cafe can change.
+    void read();
     QVariantMap installed(const QString &id) const;
-    void markRebuild(const QVariantMap &entry);
+    bool finishMissing(const QString &id);
+    // What the enabled mods would compile into the title now, as hashes.
+    QString codeMods(const QString &titleId) const;
+    // Call before a change to a code mod of these titles.
+    void keepBuilt(const QStringList &titleIds);
     bool finish(const QString &message, bool ok = false);
 
     QString root, outcome;
     QStringList problems;
     QList<QVariantMap> entries;
-    QSet<QString> pending;
+    QMap<QString, QString> built; // by title ID, its code mods at the last build, once they changed since
     bool success = false;
 };

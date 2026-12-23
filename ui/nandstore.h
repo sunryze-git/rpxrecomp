@@ -190,8 +190,9 @@ public:
     // Builds the runtime and the system apps from the dump next to the running Cafe: those that cannot
     // run yet, or all of them when all can.
     Q_INVOKABLE void build();
-    // Starts a title (id in hex) with launchReady, after compiling what it lacks.
-    Q_INVOKABLE void play(const QString &id, const QString &name);
+    // Starts a title (id in hex) with launchReady, after compiling what it lacks, or also a game whose build
+    // is outdated for its mods.
+    Q_INVOKABLE void play(const QString &id, const QString &name, bool outdated = false);
     // Installs a decrypted game dump (a folder path or file URL) into the NAND, then builds it.
     Q_INVOKABLE void importTitle(const QString &location);
     Q_INVOKABLE void rebuildTitle(const QString &id, const QString &name = {});
@@ -227,7 +228,8 @@ private:
     // `how` is what rpxrecomp did: installed, replaced or already installed.
     void buildInstalled(const QString &id, const QString &name, const QString &how);
     // Builds IOSU and root first if they cannot run, then the title. `then` follows both.
-    void buildGame(const QString &job, const QString &id, const QString &name, std::function<void()> then);
+    // `compiled` says that the title itself can stay as it is.
+    void buildGame(const QString &job, const QString &id, const QString &name, bool compiled, std::function<void()> then);
     void buildTitleBundle(const QString &job, const QString &id, const QString &name, std::function<void()> then);
     // Runs setup.sh for the parts named in `parts` (iosu, root or a system title's name).
     void buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,

@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
     QTemporaryDir scratch;
     assert(scratch.isValid());
     qputenv("RECOMP_NAND", scratch.path().toUtf8());
+    qputenv("XDG_CONFIG_HOME", (scratch.path() + "/config").toUtf8());
     qunsetenv("RECOMP_MODS_DIR");
     ModStore store;
     assert(store.modsDir() == scratch.path() + "/mods");
@@ -79,14 +80,38 @@ int main(int argc, char **argv) {
     assert(store.titleNeedsRebuild(game.toUpper()) && store.titleNeedsRebuild(other));
     store.clearRebuildNeeded(game.toUpper());
     assert(store.titlesNeedingRebuild() == QStringList{other});
+    // Undoing the change undoes the need.
+    assert(store.setEnabled("Native", false) && store.titleNeedsRebuild(game) && !store.titleNeedsRebuild(other));
+    assert(store.setEnabled("Native", true) && !store.titleNeedsRebuild(game) && store.titleNeedsRebuild(other));
     store.clearRebuildNeeded("");
     assert(store.setEnabled("Native", false) && store.titleNeedsRebuild(game));
+    // A restart of Cafe remembers it, and that a build ended it.
+    assert(ModStore().titleNeedsRebuild(game) && ModStore().titlesNeedingRebuild() == (QStringList{other, game}));
+    // Another open Cafe sees it when it looks again, before a game starts, and keeps what this one recorded.
+    {
+        ModStore second;
+        store.clearRebuildNeeded("");
+        assert(store.setEnabled("Native", true) && second.titleNeedsRebuild(game));
+        second.refresh();
+        assert(second.titleNeedsRebuild(game) && second.titleEnabledModCount(game) == 1);
+        store.clearRebuildNeeded("");
+        assert(second.setEnabled("Native", false) && second.titleNeedsRebuild(game) && ModStore().titleNeedsRebuild(game));
+        store.refresh();
+        assert(store.titleNeedsRebuild(game) && !store.titleEnabledModCount(game));
+    }
+    store.clearRebuildNeeded(game);
+    assert(!ModStore().titleNeedsRebuild(game) && ModStore().titleNeedsRebuild(other));
+    store.clearRebuildNeeded("");
+    assert(ModStore().titlesNeedingRebuild().isEmpty());
     assert(read(root + "/Native/mod.toml") == manifest);
     assert(!store.importMod(root + "/bad") && !store.succeeded());
     assert(!store.removeMod("../Native") && !store.setEnabled("unknown", true));
     assert(QFile::link(native, root + "/outside"));
     store.refresh();
-    assert(!store.removeMod("outside") && !store.setEnabled("outside", true));
+    assert(!store.removeMod("outside") && store.status().startsWith("Example is a link"));
+    assert(!store.setEnabled("outside", true) && store.status().startsWith("Example is a link"));
+    store.clearStatus();
+    assert(store.status().isEmpty());
     assert(read(native + "/mod.toml") == manifest);
     write(scratch.path() + "/mod.toml", manifest);
     assert(!store.importMod(scratch.path()));
@@ -101,6 +126,13 @@ int main(int argc, char **argv) {
     write(pack + "/patch_extra.asm", "other patch");
     write(pack + "/content/data", "payload");
     assert(store.importMod(pack) && store.titleNeedsRebuild(game) && store.titleNeedsRebuild(other));
+    // The same name with other code is another mod.
+    store.clearRebuildNeeded("");
+    assert(store.removeMod("Pack") && store.titleNeedsRebuild(game));
+    write(pack + "/patches.txt", "changed");
+    assert(store.importMod(pack) && store.titleNeedsRebuild(game) && store.removeMod("Pack"));
+    write(pack + "/patches.txt", "patch");
+    assert(store.importMod(pack) && !store.titleNeedsRebuild(game));
     const auto imported = findMod(store, other, "Pack");
     assert(imported["name"] == "Frame rate" && imported["codePatchCount"] == 2 && imported["contentFiles"] == 1);
     assert(read(root + "/Pack/patch_extra.asm") == "other patch" && read(root + "/Pack/patches.txt") == "patch");
@@ -126,6 +158,14 @@ int main(int argc, char **argv) {
     store.clearRebuildNeeded("");
     assert(store.removeMod("Hooks") && store.titleNeedsRebuild(game));
 
+    // A mod that names no game would never apply.
+    const QString lost = scratch.path() + "/Lost";
+    write(lost + "/mod.toml", "[mod]\nname = \"Lost\"\n");
+    assert(!store.importMod(lost, game) && store.status().contains("title_ids") && !QFileInfo::exists(root + "/Lost"));
+    write(root + "/Lost/mod.toml", "[mod]\nname = \"Lost\"\n");
+    store.refresh();
+    assert(store.warnings().filter("Lost/mod.toml: no title_ids").size() == 1);
+
     // Native mod referencing a symlinked patch file is rejected at import time.
     const QString symMod = scratch.path() + "/SymPatch";
     write(symMod + "/mod.toml", "[mod]\ntitle_ids = [\"000500001234abcd\"]\npatches = [\"p.txt\"]\n");
@@ -139,4 +179,14 @@ int main(int argc, char **argv) {
     write(bomPack + "/patches.txt", "[p]\nmoduleMatches=0\n");
     assert(store.importMod(bomPack) && store.succeeded() && store.status().contains("preset"));
     assert(findMod(store, game, "BomPack")["name"] == "BomMod");
+
+    // Patches that need the values of presets could not be compiled.
+    const QString presets = scratch.path() + "/Presets";
+    write(presets + "/rules.txt", "[Definition]\nname = Rate\ntitleIds = 000500001234abcd\n[Preset]\n$fps:int = 60\n");
+    write(presets + "/patches.txt", "[p]\nmoduleMatches=0\n0x1000 = .float $fps ; rate\n");
+    assert(!store.importMod(presets) && store.status().contains("presets") && !QFileInfo::exists(root + "/Presets"));
+    write(presets + "/patches.txt", "$fps = 60\n[p]\nmoduleMatches=0\n0x1000 = .float $fps\n");
+    assert(store.importMod(presets) && store.removeMod("Presets"));
+    write(presets + "/patches.txt", "[p]\nmoduleMatches=0\n0x1000 = nop ; not $fps\n");
+    assert(store.importMod(presets));
 }

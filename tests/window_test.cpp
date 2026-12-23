@@ -461,6 +461,11 @@ int main(int argc, char **argv) {
     CHECK(!find("Resume") && focused() == "Play" && find("Add mod")->isEnabled() && !find("Stop First to add or change mods."));
     drop();
     CHECK(find("Dropped") && find("Slower") && !find("Faster"));
+    // How that went is only for this visit to the page.
+    CHECK(find("Imported Dropped"));
+    open(0);
+    settings(kFirst);
+    CHECK(find("Faster") && !find("Imported Dropped"));
     // A backup of one title's saves says how it went for that title only, also while it runs.
     const auto detail = [&](const QString &row) { return find(row)->parentItem()->childItems()[1]->property("text").toString(); };
     const QString none = "This game has no saves yet", copies = "Copy this game's saves into a dated archive";
@@ -813,6 +818,28 @@ int main(int argc, char **argv) {
     write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
     nand->rebuildTitle(kFirst, "First");
     asked("Stop compiling and quit?", "First is still compiling. If you quit, it starts over next time. Finished builds are kept.", "Keep compiling");
+    // Play compiles a game again when its code mods changed since its build, and that ends the need.
+    write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\n", true);
+    write(base + "/code/mod.toml", QByteArray("[mod]\nname = \"Code\"\ntitle_ids = [\"") + kFirst + "\", \"0005000010000009\"]\ncode_hooks = [\"02000000\"]\n");
+    auto *mods = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
+    CHECK(mods->importMod(base + "/code"));
+    settings(kFirst);
+    CHECK(find("1 code hook. Changing it needs a rebuild") && find("Rebuild needed for its mods"));
+    QMetaObject::invokeMethod(shell, "closeGame");
+    CHECK(find("Rebuild needed for its mods"));
+    started.clear();
+    QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
+    CHECK(started == QStringList{kFirst} && nand->lastJob() == "play" && nand->succeeded() && !mods->titleNeedsRebuild(kFirst));
+    end({});
+    // It also sees what another open Cafe changed.
+    ModStore other;
+    CHECK(other.setEnabled("code", false) && !mods->titleNeedsRebuild(kFirst));
+    started.clear();
+    const QString built = base + "/built";
+    write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\ntouch '" + built.toUtf8() + "'\n", true);
+    QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
+    CHECK(started == QStringList{kFirst} && QFile::exists(built));
+    end({});
     // With nothing to lose the window closes and Cafe quits.
     CHECK(quits == 1);
     window.close();

@@ -175,6 +175,7 @@ own console.
 | Another version of an installed game, update or DLC | Replaces it completely, and its game is built again. Saves stay. If it fails, the installed one stays |
 | The same files as the installed ones | Copies nothing and says so. A game is built again, which retries a build that failed |
 | An update that is added but not compiled yet | Play compiles the game with it first |
+| A mod with code patches or hooks that was added, removed, or turned on or off | The game needs a rebuild. **Rebuild** on its Mods page or the next Play compiles it. Undoing the change ends the need |
 | A folder that is no decrypted game | Cafe says what to choose instead |
 | A rebuilt game | The next Play uses the new build. A running game keeps the old one until it stops |
 

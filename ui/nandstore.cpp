@@ -976,11 +976,11 @@ void NandStore::buildParts(const QString &job, const QStringList &parts, const Q
     run(job, setup, arguments, done, failed, std::move(then));
 }
 
-void NandStore::play(const QString &id, const QString &name) {
+void NandStore::play(const QString &id, const QString &name, bool outdated) {
     if (process) return;
     // Bundles can change while Cafe is open.
     recheck();
-    const bool ready = !isReady || isReady(id);
+    const bool ready = !outdated && (!isReady || isReady(id));
     if (ready && missingCore().isEmpty()) {
         emit launchReady(id, name);
         return;
@@ -998,7 +998,7 @@ void NandStore::play(const QString &id, const QString &name) {
         finish(name + " is ready to play.", true);
         if (!wait) emit launchReady(id, name);
     };
-    if (id.startsWith("00050000")) return buildGame("play", id, name, launch);
+    if (id.startsWith("00050000")) return buildGame("play", id, name, ready && isReady, launch);
     QStringList needed = missingCore();
     const QString failed = "Could not get " + name + " ready";
     if (const QString blocked = partsBlocked(needed); !blocked.isEmpty()) return finish(failed + ". " + blocked + ".", false);
@@ -1011,10 +1011,9 @@ void NandStore::play(const QString &id, const QString &name) {
     buildParts("play", needed, {}, failed, launch);
 }
 
-void NandStore::buildGame(const QString &job, const QString &id, const QString &name, std::function<void()> then) {
+void NandStore::buildGame(const QString &job, const QString &id, const QString &name, bool compiled, std::function<void()> then) {
     building = id;
     building_name = name;
-    const bool compiled = job == "play" && isReady && isReady(id);
     const QStringList core = missingCore();
     const QString blocked = core.isEmpty() ? QString() : partsBlocked(core);
     if (job == "play" && !blocked.isEmpty())
@@ -1069,7 +1068,7 @@ void NandStore::buildInstalled(const QString &installedId, const QString &name, 
                           : how == "replaced" ? "Replaced " + title + " with this version." : "Added " + title + ".";
     if (!id.startsWith("00050000")) return finish(outcome + " It has no program to compile.", true);
     if (update && titleDirectory(id).isEmpty()) return finish(outcome + " It applies when you add the game.", true);
-    buildGame("import", id, name, [this, name, how, outcome] {
+    buildGame("import", id, name, false, [this, name, how, outcome] {
         finish((how == "installed" ? QString() : outcome + " ") + name + " is ready to play.", true);
     });
 }

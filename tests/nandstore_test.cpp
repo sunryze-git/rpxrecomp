@@ -793,6 +793,12 @@ int main(int argc, char **argv) {
     logged.readAll();
     importer.play("0005000012345600", "Gambit");
     assert(!importer.busy() && launched.size() == 1 && logged.readAll().isEmpty());
+    // One that is outdated for its mods is compiled first, though it can run.
+    importer.play("0005000012345600", "Gambit", true);
+    assert(importer.busy() && importer.job() == "play" && launched.size() == 1);
+    waiting.exec();
+    assert(importer.succeeded() && launched.size() == 2 && QString::fromUtf8(logged.readAll()).contains("0005000012345600"));
+    launched.removeLast();
     // Otherwise it compiles the title, then starts it.
     compiled = false;
     NandStore::onTitlesBuilt = [&] { compiled = compiled || !importer.succeeded(); };

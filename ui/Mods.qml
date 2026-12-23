@@ -29,9 +29,9 @@ Column {
         const parts = [].concat(mod.refreshHz > 0 ? [mod.refreshHz + " Hz"] : [], count(mod.codePatchCount, "code patch"),
                                 count(mod.codeHookCount, "code hook"), count(mod.contentFiles, "content file"),
                                 count(mod.dataPatchCount, "data patch"), mod.hasPlugin ? ["Plugin"] : [])
-        const others = mod.titleIds.filter(id => id.toLowerCase() !== page.titleId.toLowerCase()).map(id => titles.find(id).name || id)
+        const others = mod.titleIds.filter(id => id.toLowerCase() !== page.titleId.toLowerCase()).map(id => titles.find(id).name).filter(name => name)
         return (parts.length > 0 ? parts.join(", ") : "No runtime or code changes")
-            + (mod.requiresRebuild ? ". Needs a rebuild" : "") + (others.length > 0 ? ". Also for " + others.join(", ") : "")
+            + (mod.requiresRebuild ? ". Changing it needs a rebuild" : "") + (others.length > 0 ? ". Also for " + others.join(", ") : "")
     }
 
     property int revision: 0
@@ -43,6 +43,8 @@ Column {
     readonly property int enabledCount: items.filter(item => item.enabled).length
     readonly property bool needsRebuild: revision >= 0 && titleId.length > 0 && ModStore.titleNeedsRebuild(titleId)
     onTitleIdChanged: confirmingId = ""
+    // How adding or removing a mod went is for this visit.
+    Component.onDestruction: ModStore.clearStatus()
     Keys.onPressed: event => {
         if (page.confirmingId.length > 0 && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
             page.confirmingId = ""

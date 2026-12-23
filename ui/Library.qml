@@ -102,7 +102,7 @@ Item {
         titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? "",
         state: titles.data(titles.index(current, 0), TitleLibrary.StateRole) ?? TitleLibrary.Ready
     })
-    readonly property bool needsCompile: currentTitle.titleId.length > 0 && currentTitle.state !== TitleLibrary.Ready
+    readonly property bool needsCompile: currentTitle.titleId.length > 0 && (currentTitle.state !== TitleLibrary.Ready || currentNeedsRebuild)
 
     property int modRevision: 0
     Connections {
