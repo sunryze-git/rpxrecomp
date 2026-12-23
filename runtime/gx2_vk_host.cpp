@@ -348,7 +348,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
             return false;
         }
     };
-    host.key = [](void *, int key, bool down) { on_qt_key(key, down); };
+    host.key = [](void *, int key, int latin, bool down) { on_qt_key(key, down, latin); };
     host.aim = [](void *user, float dx, float dy) { static_cast<Session *>(user)->pads.drag(dx, dy); };
     host.pointer = [](void *user, uint32_t screens, float x, float y, float width, float height, bool pressed) {
         on_pointer(static_cast<Session *>(user)->display.layout_for(screens), x, y, width, height, pressed);

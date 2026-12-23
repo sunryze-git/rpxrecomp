@@ -82,11 +82,17 @@ public:
             if (keys[i] == key) result |= kKeyBindings[i].button;
         return result;
     }
+    // A key that is bound as it is wins over its Latin meaning: older versions saved a letter of another
+    // alphabet as it is.
+    uint32_t buttons(int key, int latin) const {
+        const uint32_t own = buttons(key);
+        return own ? own : buttons(latin);
+    }
 };
 inline KeyBindings g_keys;
 
-// The keys as Qt::Key values.
-inline void on_qt_key(int key, bool down) { on_button(g_keys.buttons(key), down); }
+// The keys as Qt::Key values, with the Latin meaning of a letter of another alphabet.
+inline void on_qt_key(int key, bool down, int latin = 0) { on_button(g_keys.buttons(key, latin), down); }
 
 // Whether the mouse over the GamePad picture works as the stylus.
 inline std::atomic<bool> g_stylus{true};

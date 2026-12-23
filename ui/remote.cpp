@@ -108,8 +108,8 @@ void Link::setting(const char *key, double value) {
     send(Message::Setting, [&](QDataStream &out) { out << QString::fromUtf8(key) << value; });
 }
 
-void Link::key(int qt_key, bool down) {
-    send(Message::Key, [&](QDataStream &out) { out << qint32(qt_key) << down; });
+void Link::key(int qt_key, int latin, bool down) {
+    send(Message::Key, [&](QDataStream &out) { out << qint32(qt_key) << qint32(latin) << down; });
 }
 
 void Link::aim(float dx, float dy) {
@@ -195,9 +195,9 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
         window->terminate();
         base->restart(user);
     };
-    host.key = [](void *user, int key, bool down) {
-        if (window->connected()) window->key(key, down);
-        else base->key(user, key, down);
+    host.key = [](void *user, int key, int latin, bool down) {
+        if (window->connected()) window->key(key, latin, down);
+        else base->key(user, key, latin, down);
     };
     host.aim = [](void *user, float dx, float dy) {
         if (window->connected()) window->aim(dx, dy);
@@ -245,10 +245,10 @@ void Client::handle(Message type, QDataStream &in) {
         break;
     }
     case Message::Key: {
-        qint32 key = 0;
+        qint32 key = 0, latin = 0;
         bool down = false;
-        in >> key >> down;
-        host->key(host->user, key, down);
+        in >> key >> latin >> down;
+        host->key(host->user, key, latin, down);
         break;
     }
     case Message::Aim: {

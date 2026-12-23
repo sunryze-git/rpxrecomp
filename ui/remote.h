@@ -65,7 +65,7 @@ public:
     void start();
 
     void setting(const char *key, double value);
-    void key(int qt_key, bool down);
+    void key(int qt_key, int latin, bool down);
     void aim(float dx, float dy);
     void pointer(uint32_t screens, float x, float y, float width, float height, bool pressed);
     void input(bool guest);

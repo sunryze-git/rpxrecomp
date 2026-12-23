@@ -1,3 +1,5 @@
+#include "display_controls.h"
+#include "latinkey.h"
 #include "preferences.h"
 #include <QTemporaryDir>
 #include <algorithm>
@@ -394,5 +396,36 @@ int main() {
                 keys << it->toInt();
             }
         assert(keys.size() == 15);
+        // Letters of other alphabets bind as the key they are on. A Latin one stays, wherever it is.
+        const auto binds = [&](int key, quint32 scan, int expected) {
+            return prefs.bind("a", key, scan + kScanOffset) && prefs.integer("bind.a") == expected;
+        };
+        assert(binds(0x0424, 30, Qt::Key_A)); // Russian
+        assert(binds(';', 16, Qt::Key_Q));    // Greek
+        assert(binds(';', 39, Qt::Key_Semicolon));
+        assert(binds(Qt::Key_Y, 44, Qt::Key_Y)); // German
+        assert(binds(Qt::Key_Udiaeresis, 26, Qt::Key_Udiaeresis));
+        assert(binds(Qt::Key_Left, 105, Qt::Key_Left));
+        prefs.reset("keyboard");
+    }
+    {
+        // Older versions saved a letter of another alphabet as it is, here the Russian one on E. It keeps its
+        // button, also now that ZL has E.
+        constexpr int kRussian = 0x0423;
+        constexpr quint32 kScanE = 18 + kScanOffset;
+        QSettings("cafe", "cafe").clear();
+        QSettings("cafe", "cafe").setValue("keyboard/bind.a", kRussian);
+        static display::KeyBindings bindings;
+        host.setting = [](void *, const char *name, double value) {
+            if (QByteArrayView(name).startsWith("bind.")) bindings.set(name + 5, int(value));
+        };
+        Preferences prefs;
+        const int latin = latinKey(kRussian, kScanE);
+        assert(latin == Qt::Key_E && bindings.buttons(kRussian, latin) == display::pad::kA);
+        assert(bindings.buttons(Qt::Key_E, Qt::Key_E) == display::pad::kZL); // with a Latin layout
+        // Another button can take it over, and no key is left on two buttons.
+        assert(prefs.bind("b", kRussian, kScanE));
+        assert(bindings.buttons(kRussian, latin) == display::pad::kB && prefs.integer("bind.a") == Qt::Key_X);
+        assert(prefs.integer("bind.zl") == Qt::Key_E);
     }
 }

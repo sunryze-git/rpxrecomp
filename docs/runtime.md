@@ -405,7 +405,8 @@ gives them more room.
 | Enter / Backspace | + / - |
 
 In the application window, **Settings → Controls → Keyboard** rebinds each button. The
-sticks need a controller. The bare SDL window keeps these keys.
+sticks need a controller. With a layout for another alphabet, a letter key counts as the Latin
+letter on it, unless it is bound as it is, as older versions did. The bare SDL window keeps these keys.
 
 ### Controllers
 

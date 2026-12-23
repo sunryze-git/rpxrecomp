@@ -33,7 +33,7 @@ CafeButton {
             if (modifiers.includes(event.key)) return
             // The controller's B arrives as Back, which cancels like Escape.
             const cancel = event.key === Qt.Key_Escape || event.key === Qt.Key_Back
-            if (!cancel && !Preferences.bind(control.target, event.key)) {
+            if (!cancel && !Preferences.bind(control.target, event.key, event.nativeScanCode)) {
                 control.reserved = true
                 return
             }

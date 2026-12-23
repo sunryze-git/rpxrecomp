@@ -102,8 +102,8 @@ struct CafeUiHost {
     // until the next call. For a window in another process.
     bool (*capture)(void *user, uint32_t screens, uint32_t width, uint32_t height, const uint8_t **pixels);
     // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
-    // has the window.
-    void (*key)(void *user, int qt_key, bool down);
+    // has the window. latin is the Latin letter on the key of another alphabet's, else the key again.
+    void (*key)(void *user, int qt_key, int latin, bool down);
     void (*aim)(void *user, float dx, float dy);
     // The same screens as the last frame of this view.
     void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);

@@ -1,6 +1,7 @@
 // Drives the window's scene with key presses: what starts a title, what stops it from starting, and where
 // the focus goes. The host and the guest's picture are stand-ins.
 #include "consolestore.h"
+#include "latinkey.h"
 #include "logs.h"
 #include "modstore.h"
 #include "nandstore.h"
@@ -321,6 +322,12 @@ int main(int argc, char **argv) {
         press(Qt::Key_K);
         CHECK(!preferences->capturing() && bound("a") == Qt::Key_K);
     }
+    // A letter of another alphabet is the key it is on.
+    binder("a");
+    press(Qt::Key_Return);
+    QKeyEvent cyrillic(QEvent::KeyPress, 0x42f, Qt::NoModifier, 44 + kScanOffset, 0, 0, QString(QChar(0x44f)));
+    QCoreApplication::sendEvent(view, &cyrillic);
+    CHECK(!preferences->capturing() && bound("a") == Qt::Key_Z && focused() == "Z");
     preferences->reset("keyboard");
 
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));

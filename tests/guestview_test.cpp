@@ -1,6 +1,7 @@
 // Drives the view of a title in another process: every picture of a title reaches the screen, also when the
 // title before it, or the other view, showed as many. The window, the connection and both its ends are real.
 #include "guestview.h"
+#include "latinkey.h"
 #include "remote.h"
 #include <QGuiApplication>
 #include <QQuickWindow>
@@ -13,6 +14,7 @@ namespace {
 constexpr int kTv = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, kGamepad = CAFE_UI_SCREEN_GAMEPAD;
 constexpr int kWidth = 64, kHeight = 48;
 QColor shown[4]; // what the title draws in each view, invalid for nothing
+QList<int> keys; // what the guest hears, each key and its Latin meaning, a release as the negative keys
 int failures;
 
 // Drops a node without a texture, which the scene graph must never get.
@@ -55,6 +57,9 @@ int main(int argc, char **argv) {
     host.lock_queue = host.unlock_queue = [](void *) {};
     host.frame = [](void *, uint32_t, uint32_t, uint32_t, CafeUiFrame *) { return false; };
     host.capture = capture;
+    host.key = [](void *, int key, int latin, bool down) {
+        for (const int code : {key, latin}) keys << (down ? code : -code);
+    };
     GuestView::setHost(&host);
 
     remote::Link link;
@@ -144,6 +149,21 @@ int main(int argc, char **argv) {
     view.update();
     expect(Qt::red, "a new node for the same picture");
     require(view.created > created, "the node outlives its place in the scene");
+
+    // A letter of another alphabet comes with the Latin one on its key. Its release is the same in another layout.
+    const auto key = [&](QEvent::Type type, int code, quint32 scan) {
+        QKeyEvent event(type, code, Qt::NoModifier, scan + kScanOffset, 0, 0);
+        QCoreApplication::sendEvent(&view, &event);
+    };
+    key(QEvent::KeyPress, 0x42f, 44); // Russian, on Z
+    key(QEvent::KeyPress, Qt::Key_Left, 105);
+    key(QEvent::KeyRelease, Qt::Key_Z, 44);
+    key(QEvent::KeyRelease, Qt::Key_Left, 105);
+    key(QEvent::KeyRelease, Qt::Key_Left, 105);
+    key(QEvent::KeyPress, Qt::Key_Z, 21); // German, on Y
+    key(QEvent::KeyRelease, Qt::Key_Z, 21);
+    require(keys == QList<int>({0x42f, Qt::Key_Z, Qt::Key_Left, Qt::Key_Left, -0x42f, -Qt::Key_Z, -Qt::Key_Left, -Qt::Key_Left,
+                                Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}), "the wrong keys reach the guest");
 
     end();
     remote::Link::setCurrent(nullptr);

@@ -1,4 +1,5 @@
 #include "preferences.h"
+#include "latinkey.h"
 #include <QFontMetricsF>
 #include <QKeySequence>
 #include <QRegularExpression>
@@ -270,7 +271,12 @@ void Preferences::reset(const QString &group) {
         if (group == entry.group && !apart.contains(entry.name)) set(entry.name, entry.fallback);
 }
 
-bool Preferences::bind(const QString &button, int key) {
+bool Preferences::bind(const QString &button, int key, quint32 scan) {
+    // A key that a button holds as it is stays that key, as in a game.
+    const bool held = std::ranges::any_of(entries(), [&](const Entry &entry) {
+        return QString(entry.group) == "keyboard" && current[entry.name].toInt() == key;
+    });
+    if (!held) key = latinKey(key, scan);
     const QString name = "bind." + button;
     if (!find(name) || reservedKey(key)) return false;
     if (key == Qt::Key_Enter) key = Qt::Key_Return;

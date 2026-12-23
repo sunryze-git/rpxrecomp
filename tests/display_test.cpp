@@ -251,6 +251,15 @@ void test_bindings() {
     display::on_qt_key(0x45, true);
     CHECK(g_input.buttons == 0x0080);
     display::on_qt_key(0x45, false);
+    // A key that is bound as it is wins over its Latin meaning, here the Russian letter on E.
+    display::on_qt_key(0x423, true, 0x45);
+    CHECK(g_input.buttons == 0x0080);
+    display::on_qt_key(0x423, false, 0x45);
+    display::g_keys.set("b", 0x423);
+    display::on_qt_key(0x423, true, 0x45);
+    CHECK(g_input.buttons == 0x4000);
+    display::on_qt_key(0x423, false, 0x45);
+    CHECK(g_input.buttons == 0);
     CHECK(display::g_keys.set("nothing", 1) == display::KeyBindings::Result::Unknown);
     CHECK(display::g_keys.set("zl", 0) == display::KeyBindings::Result::Changed); // unbinding leaves key 0 pressing nothing
     display::on_qt_key(0, true);

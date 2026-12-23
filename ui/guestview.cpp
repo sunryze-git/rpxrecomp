@@ -1,4 +1,5 @@
 #include "guestview.h"
+#include "latinkey.h"
 #include "remote.h"
 #include <QCoreApplication>
 #include <QFocusEvent>
@@ -19,6 +20,11 @@ std::mutex active_lock;
 std::vector<GuestView *> views;
 std::atomic<bool> frame_pending{false};
 bool holding = false; // main thread
+
+// A made up event has no scan code.
+quint64 heldId(const QKeyEvent *event) {
+    return event->nativeScanCode() ? event->nativeScanCode() : quint64(event->key()) << 32;
+}
 } // namespace
 
 void GuestView::setHost(const CafeUiHost *value) { host = value; }
@@ -114,7 +120,7 @@ void GuestView::focusOutEvent(QFocusEvent *event) {
 }
 
 void GuestView::releaseInput() {
-    for (int key : std::as_const(held_keys)) host->key(host->user, key, false);
+    for (const HeldKey &held : std::as_const(held_keys)) host->key(host->user, held.key, held.latin, false);
     held_keys.clear();
     cancelPointer();
 }
@@ -192,13 +198,17 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
 
 void GuestView::keyPressEvent(QKeyEvent *event) {
     if (event->isAutoRepeat()) return;
-    held_keys.insert(event->key());
-    host->key(host->user, event->key(), true);
+    const HeldKey held{event->key(), latinKey(event->key(), event->nativeScanCode())};
+    held_keys.insert(heldId(event), held);
+    host->key(host->user, held.key, held.latin, true);
 }
 
 void GuestView::keyReleaseEvent(QKeyEvent *event) {
-    if (event->isAutoRepeat() || !held_keys.remove(event->key())) return;
-    host->key(host->user, event->key(), false);
+    if (event->isAutoRepeat()) return;
+    if (const auto held = held_keys.find(heldId(event)); held != held_keys.end()) {
+        host->key(host->user, held->key, held->latin, false);
+        held_keys.erase(held);
+    }
 }
 
 void GuestView::cancelPointer() {

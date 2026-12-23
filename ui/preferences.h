@@ -73,7 +73,9 @@ public:
     // Puts every setting of a group (display, graphics, audio, controls, keyboard, appearance, engine) back.
     Q_INVOKABLE void reset(const QString &group);
     // Binds a key to a keyboard button. A key another button holds goes to this one's old key.
-    Q_INVOKABLE bool bind(const QString &button, int key);
+    // With the key's scan code, a letter of another alphabet becomes the Latin one on that key, unless a button
+    // holds it as it is.
+    Q_INVOKABLE bool bind(const QString &button, int key, quint32 scan = 0);
     Q_INVOKABLE QString keyName(int key) const;
     // Tells the host every setting again, as when a new runtime starts.
     void resend();

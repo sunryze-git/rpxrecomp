@@ -2,9 +2,9 @@
 // window and the GamePad's window each have one.
 #pragma once
 #include "cafe_ui.h"
+#include <QHash>
 #include <QImage>
 #include <QQuickItem>
-#include <QSet>
 #include <atomic>
 #include <optional>
 
@@ -59,7 +59,11 @@ private:
     void releaseInput();
     void cancelPointer();
     void pointer(QMouseEvent *event, bool pressed);
-    QSet<int> held_keys;
+    struct HeldKey {
+        int key, latin;
+    };
+    // By scan code, as the layout can change before the release: what the press sent.
+    QHash<quint64, HeldKey> held_keys;
     bool dragging = false;
     std::optional<QPointF> aim_start;
     CafeUiFrame frame{};
