@@ -291,7 +291,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_GX2_LOG` | set | Log every GX2 command and surface size query |
 | `RECOMP_GX2_LISTS` | set | Log display lists as they are recorded and replayed |
 | `RECOMP_LATTE_RENDER` | `0` | Enabled by default for `--gx2 real` bundles. `0` records Latte CP packets without rendering |
-| `RECOMP_LATTE_RENDERER_MODE` | `accurate` / `0`, `performance` / `1` | Overrides the Renderer mode setting (default `performance`). Performance mode enables tighter feedback snapshots, fast cube maps and bounded frame-ahead sync |
+| `RECOMP_LATTE_RENDERER_MODE` | `accurate` / `0`, `performance` / `1` | Overrides the Renderer mode setting (default `performance`). Performance mode enables tighter feedback snapshots and bounded frame-ahead sync |
 | `RECOMP_LATTE_FRAME_AHEAD` | `0`, `1` | `1` enables bounded frame-ahead GPU submission retirement, `0` disables it, overriding Renderer mode |
 | `RECOMP_LATTE_FRAME_STATS` | set | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), guest execution CPU (`guest`), swapchain acquire/present time (`present`), vsync sleep time (`vsync`), wakes (`wakes`), context handovers (`handovers`), whole-process CPU (`process`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation |
 | `RECOMP_LATTE_SHADER_TIMES` | set | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module |
@@ -300,7 +300,6 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_LATTE_EXACT_MULADD` | `1` | Round MULADD and DOT4 in shaders like the console, instead of with the driver's multiply-add and dot product, as the Exact multiply-add setting does. Costs 3 to 4 times the GPU time ([multiply-add rounding](graphics.md#multiply-add-rounding)) |
 | `RECOMP_LATTE_ANISOTROPY` | `1`, `2`, `4`, `8`, `16` | Anisotropic samples for mipmapped textures, overriding the Anisotropic filtering setting ([anisotropic filtering](graphics.md#anisotropic-filtering)) |
 | `RECOMP_LATTE_WIREFRAME` | `0`, `1` | `1` draws guest triangles as lines, `0` keeps them filled, overriding the Wireframe debug setting ([debug views](graphics.md#debug-views)) |
-| `RECOMP_LATTE_FAST_CUBE_MAPS` | `0`, `1` | Turns fast cube maps off or on, overriding Renderer mode ([fast cube maps](graphics.md#fast-cube-maps)) |
 | `RECOMP_LATTE_MASK_DRAWS` | `<first>[-<last>]` | Draw those draws of each frame, counted from 0, without color, overriding the Draw without color debug setting ([debug views](graphics.md#debug-views)) |
 | `RECOMP_LATTE_RENDER_SCALE` | `0.5` to `4`, in steps of `0.5` | Draw guest render targets at that multiple of their size, overriding the Internal resolution setting ([internal resolution](graphics.md#internal-resolution)) |
 | `RECOMP_HOST_WORKERS` | `0` to `16` | Host threads that help the drawing thread detile large texture levels, convert depth copies and hash large ranges of guest memory. Default: a quarter of the logical CPUs, from 1 to 4. `0` does all of it on the drawing thread. The output is the same either way |

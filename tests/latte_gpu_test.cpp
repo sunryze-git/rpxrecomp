@@ -6570,6 +6570,60 @@ void shrunk_target_coverage() {
     recorder.finish(true);
 }
 
+// Layers of an array can share a page. A CPU write to one, without an invalidate, must not discard what
+// the GPU drew to the others. An invalidate names the bytes the CPU wrote, and a written page whose bytes
+// did not change was rewritten as a whole, so both give the CPU layers that kept their old bytes.
+void shared_page_layers() {
+    auto &device = display::open_vulkan().device;
+    constexpr uint8_t old = 0x11;
+    struct Case { bool tracked, invalidate; std::array<uint8_t,4> cpu, expected; };
+    // Zero in cpu leaves the layer alone. Every layer is drawn with 30 plus its index first. Layer 0 has the
+    // address of the array, so its sample reads the target and finds no CPU write without an invalidate.
+    for (const auto &c : {Case{true,false,{0,77,0,0},{30,77,32,33}}, Case{false,false,{0,77,0,0},{30,77,32,33}},
+                          Case{true,true,{old,old,old,old},{old,old,old,old}},
+                          Case{true,true,{0x42,old,old,old},{0x42,old,old,old}},
+                          Case{false,true,{0x42,old,old,old},{0x42,old,old,old}},
+                          Case{true,false,{old,old,old,old},{30,old,old,old}}}) {
+        gx2::vk::Recorder recorder(device);
+        gx2::vk::Resources resources(device,recorder);
+        if (!c.tracked) resources.detach_watches();
+        auto s = fixture_surface(0x18000);
+        s.dim = 5;
+        s.width = s.height = 16;
+        s.depth = 4;
+        s.tile_mode = 2;
+        gx2::calc_surface(s);
+        const uint32_t layer_bytes = s.image_size/4;
+        assert(s.image_size == 0x1000);
+        std::fill_n(MEM(s.image),uint32_t(s.image_size),old);
+        for (uint32_t layer = 0; layer < 4; ++layer) {
+            auto view = resources.color(s,0,layer);
+            recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,std::vector<uint8_t>(16*16*4,uint8_t(30+layer)));
+            resources.written(s,0,layer);
+        }
+        for (uint32_t layer = 0; layer < 4; ++layer)
+            if (c.cpu[layer]) std::fill_n(MEM(s.image)+layer*layer_bytes,layer_bytes,c.cpu[layer]);
+        if (c.invalidate) resources.guest_changed(s.image,s.image_size);
+        for (uint32_t layer = 0; layer < 4; ++layer) {
+            gx2::Texture tex{};
+            tex.surface = s;
+            tex.surface.image = s.image + layer*layer_bytes;
+            tex.surface.dim = tex.surface.depth = 1;
+            tex.view_num_mips = tex.view_num_slices = 1;
+            gx2::calc_surface(tex.surface);
+            auto view = resources.sample(tex);
+            const auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+            if (std::ranges::count(pixels,c.expected[layer]) != ptrdiff_t(pixels.size())) {
+                std::fprintf(stderr,"shared page tracked %d invalidate %d cpu %u layer %u: got %u, expected %u\n",
+                             c.tracked,c.invalidate,c.cpu[0],layer,pixels[0],c.expected[layer]);
+                assert(false);
+            }
+            if (c.expected[layer] == c.cpu[layer]) assert(MEM(s.image)[layer*layer_bytes] == c.cpu[layer]);
+        }
+        recorder.finish(true);
+    }
+}
+
 // Acquiring the foreground bucket must discard cached targets and textures in the 40 MiB free area
 // [0xE0000000, 0xE2800000), which the kernel overwrites on foreground handoff.
 void foreground_free_area_discard(latte::Processor &cp) {
@@ -6826,73 +6880,321 @@ void cube_mips(bool reverse) {
         }
 }
 
-// A cube drawn one face at a time and sampled in between, as Splatoon and Mario Kart 8 build their
-// reflection maps. The first sample writes face 0 back to guest memory. With the fast cube map hack,
-// later samples copy every face on the GPU anyway; without it, they read the target back.
-void fast_cube_map_hack() {
+void renderer_mode_defaults() {
     const auto previous = gx2::vk::renderer_mode();
     if (!std::getenv("RECOMP_LATTE_RENDERER_MODE")) {
         assert(previous == gx2::vk::RendererMode::Performance && gx2::vk::performance_mode());
-        if (!std::getenv("RECOMP_LATTE_FAST_CUBE_MAPS")) assert(gx2::vk::fast_cube_maps());
         if (!std::getenv("RECOMP_LATTE_TIGHT_SNAPSHOTS")) assert(gx2::vk::tight_feedback_snapshots());
         if (!std::getenv("RECOMP_LATTE_FRAME_AHEAD")) assert(gx2::vk::speculative_retirement());
     }
     gx2::vk::set_renderer_mode(gx2::vk::RendererMode::Accurate);
     if (!std::getenv("RECOMP_LATTE_RENDERER_MODE")) {
         assert(!gx2::vk::performance_mode());
-        if (!std::getenv("RECOMP_LATTE_FAST_CUBE_MAPS")) assert(!gx2::vk::fast_cube_maps());
         if (!std::getenv("RECOMP_LATTE_TIGHT_SNAPSHOTS")) assert(!gx2::vk::tight_feedback_snapshots());
         if (!std::getenv("RECOMP_LATTE_FRAME_AHEAD")) assert(!gx2::vk::speculative_retirement());
     }
-    auto &device = display::open_vulkan().device;
-    for (const bool on : {false,true}) {
-        gx2::vk::set_renderer_mode(on ? gx2::vk::RendererMode::Performance : gx2::vk::RendererMode::Accurate);
-        const bool fast = gx2::vk::fast_cube_maps();
-        if (!std::getenv("RECOMP_LATTE_RENDERER_MODE") && !std::getenv("RECOMP_LATTE_FAST_CUBE_MAPS"))
-            assert(fast == on);
-        gx2::vk::Recorder recorder(device);
-        gx2::vk::Resources resources(device,recorder);
-        gx2::Texture tex{};
+    gx2::vk::set_renderer_mode(previous);
+}
+
+// A cube drawn one face at a time and sampled in between, as Splatoon and Mario Kart 8 build their
+// reflection maps. The first samples write faces back to guest memory. Later samples copy every face
+// on the GPU while the guest still holds those bytes, and read the guest once it does not.
+struct FaceCube {
+    gx2::vk::Recorder recorder;
+    gx2::vk::Resources resources;
+    gx2::Texture tex{};
+    std::array<std::array<uint8_t,6>,2> want{};
+    // Runs every draw and sample in a command buffer submission of its own.
+    bool submissions = false;
+    uint64_t submission = 0;
+
+    explicit FaceCube(gx2::vk::Device &device, bool tracked = true, uint32_t size = 32)
+        : recorder(device), resources(device,recorder) {
+        if (!tracked) resources.detach_watches();
         auto &s = tex.surface;
         s = fixture_surface(0x20000);
         s.dim = 3;
+        s.width = s.height = size;
         s.depth = tex.view_num_slices = 6;
         s.mip_levels = tex.view_num_mips = 2;
-        s.tile_mode = 4;
+        s.tile_mode = size < 32 ? 2 : 4;
         gx2::calc_surface(s);
         s.mipmaps = s.image + 0x6800;
-        auto render = [&](uint32_t level, uint32_t first_face, uint32_t last_face, uint8_t extra) {
-            auto t = fixture_surface(level ? s.mipmaps : s.image);
-            t.dim = 5;
-            t.depth = 6;
-            t.width = t.height = 32 >> level;
-            t.tile_mode = gx2::surface_level_info(s,level).tile_mode;
-            gx2::calc_surface(t);
-            for (uint32_t face = first_face; face <= last_face; ++face) {
-                auto view = resources.color(t,0,face);
-                std::vector<uint8_t> pixels((32 >> level)*(32 >> level)*4,1+level*6+face+extra);
-                recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,face,pixels);
-                resources.written(t,0,face);
-            }
-        };
-        render(1,0,5,0);
-        render(0,0,0,0);
-        resources.sample(tex);
-        for (uint8_t extra : {0,20}) {
-            render(0,1,5,extra);
-            recorder.take_activity();
-            auto view = resources.sample(tex);
-            assert((recorder.take_activity().readback_bytes == 0) == fast);
-            for (uint32_t level = 0; level < 2; ++level)
-                for (uint32_t face = 0; face < 6; ++face) {
-                    auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,level,face,4);
-                    const auto expected = 1+level*6+face+(!level && face ? extra : 0);
-                    assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == expected; }));
-                }
+        for (uint32_t face = 0; face < 6; ++face) draw(1,face,uint8_t(100+face));
+        // Every face is in guest memory after this round.
+        for (uint32_t face = 0; face < 6; ++face) {
+            draw(0,face,uint8_t(1+face));
+            resources.sample(tex);
         }
-        recorder.finish(true);
+        recorder.take_activity();
+    }
+    ~FaceCube() { recorder.finish(true); }
+    gx2::Surface target(uint32_t level) const {
+        const auto &s = tex.surface;
+        auto t = fixture_surface(level ? s.mipmaps : s.image);
+        t.dim = 5;
+        t.depth = 6;
+        t.width = t.height = uint32_t(s.width) >> level;
+        t.tile_mode = gx2::surface_level_info(s,level).tile_mode;
+        gx2::calc_surface(t);
+        return t;
+    }
+    std::vector<uint8_t> pixels(uint32_t level, uint8_t value) const {
+        const uint32_t edge = uint32_t(tex.surface.width) >> level;
+        return std::vector<uint8_t>(edge*edge*4,value);
+    }
+    struct Submission {
+        explicit Submission(FaceCube &cube) {
+            if (!cube.submissions) return;
+            latte::set_current_submission(++cube.submission);
+            cube.resources.submission_draw();
+        }
+        ~Submission() { latte::set_current_submission(0); }
+    };
+    void draw(uint32_t level, uint32_t face, uint8_t value) {
+        const Submission scope(*this);
+        const auto t = target(level);
+        auto view = resources.color(t,0,face);
+        recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,face,pixels(level,value));
+        resources.written(t,0,face);
+        want[level][face] = value;
+    }
+    void cpu_write(uint32_t face, uint8_t value) {
+        gx2::write_level(tex.surface,0,face,pixels(0,value));
+        want[0][face] = value;
+    }
+    gx2::TextureSpan face_span(uint32_t face) const {
+        const auto t = target(0);
+        return {t.image+face*(t.image_size/6),t.image_size/6};
+    }
+    // Samples the cube, checks every face and returns the bytes read back for it.
+    uint64_t sample() {
+        const Submission scope(*this);
+        recorder.take_activity();
+        auto view = resources.sample(tex);
+        const auto bytes = recorder.take_activity().readback_bytes;
+        for (uint32_t level = 0; level < 2; ++level)
+            for (uint32_t face = 0; face < 6; ++face) {
+                const auto got = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,level,face,4);
+                const auto expected = want[level][face];
+                if (!std::ranges::all_of(got,[&](uint8_t v) { return v == expected; })) {
+                    std::fprintf(stderr,"cube level %u face %u: got %u, expected %u\n",level,face,got[0],expected);
+                    assert(false);
+                }
+            }
+        return bytes;
+    }
+};
+
+void cube_map_reuse() {
+    renderer_mode_defaults();
+    const auto previous = gx2::vk::renderer_mode();
+    auto &device = display::open_vulkan().device;
+    for (const auto mode : {gx2::vk::RendererMode::Accurate,gx2::vk::RendererMode::Performance}) {
+        gx2::vk::set_renderer_mode(mode);
+        for (const uint32_t size : {32u,16u}) {
+            // Faces of the smaller cube share pages, so storing or drawing one touches its neighbors' pages.
+            {
+                FaceCube cube(device,true,size);
+                for (uint8_t round = 1; round < 3; ++round)
+                    for (uint32_t face = 0; face < 6; ++face) {
+                        cube.draw(0,face,uint8_t(20*round+face));
+                        assert(!cube.sample());
+                    }
+            }
+            // The CPU changes a stored face, with and without a cache flush. Redrawing it ends the slow path.
+            for (const bool announced : {false,true}) {
+                FaceCube cube(device,true,size);
+                cube.draw(0,4,30);
+                assert(!cube.sample());
+                cube.cpu_write(1,77);
+                const auto span = cube.face_span(1);
+                if (announced) cube.resources.guest_changed(span.addr,span.size);
+                cube.draw(0,5,31);
+                cube.sample();
+                cube.draw(0,0,32);
+                cube.sample();
+                for (uint32_t face = 0; face < 6; ++face) {
+                    cube.draw(0,face,uint8_t(40+face));
+                    cube.sample();
+                }
+                cube.draw(0,2,50);
+                assert(!cube.sample());
+            }
+            // A repeated sample reuses the copy of the cube. A draw or a cache flush after a CPU write ends that.
+            for (const bool announced : {false,true}) {
+                FaceCube cube(device,true,size);
+                cube.draw(0,4,30);
+                for (unsigned n = 0; n < 3; ++n) assert(!cube.sample());
+                cube.cpu_write(1,77);
+                const auto span = cube.face_span(1);
+                if (announced) cube.resources.guest_changed(span.addr,span.size);
+                else cube.draw(0,5,31);
+                cube.sample();
+            }
+            // The CPU changes a face and leaves the pixels drawn to its neighbor, which can share its page.
+            {
+                FaceCube cube(device,true,size);
+                cube.draw(0,0,30);
+                assert(!cube.sample());
+                cube.cpu_write(1,77);
+                cube.draw(0,5,31);
+                cube.sample();
+            }
+            // The CPU changes a face of a cube that no store covers yet.
+            for (const bool tracked : {true,false}) {
+                FaceCube cube(device,tracked,size);
+                for (uint32_t face = 0; face < 6; ++face) cube.draw(0,face,uint8_t(10+face));
+                assert(!cube.sample());
+                cube.draw(0,0,30);
+                cube.cpu_write(1,77);
+                cube.sample();
+            }
+            // A draw replaces what the CPU wrote to the face before it, also when the target already owned the
+            // face. A write after the draw still shows.
+            for (const bool tracked : {true,false})
+                for (const bool submissions : {false,true})
+                    for (const uint32_t owned : {1u,6u})
+                        for (const uint32_t written : {1u,6u})
+                            for (const bool sampled : {false,true}) {
+                                if (written > owned) continue;
+                                FaceCube cube(device,tracked,size);
+                                cube.submissions = submissions;
+                                for (uint32_t face = 0; face < owned; ++face) cube.draw(0,face,uint8_t(10+face));
+                                if (sampled && owned == 6) cube.sample();
+                                for (uint32_t face = 0; face < written; ++face) cube.cpu_write(face,uint8_t(80+face));
+                                for (uint32_t face = 0; face < written; ++face) cube.draw(0,face,uint8_t(50+face));
+                                cube.sample();
+                                cube.draw(0,0,60);
+                                cube.cpu_write(0,99);
+                                cube.sample();
+                            }
+            // One byte of a face is enough, and a flush alone shows it, also when no face was stored before.
+            for (const bool stored : {true,false}) {
+                FaceCube cube(device,true,size);
+                if (!stored)
+                    for (uint32_t face = 0; face < 6; ++face) cube.draw(0,face,uint8_t(1+face));
+                cube.draw(0,4,30);
+                assert(!cube.sample());
+                const auto span = cube.face_span(1);
+                MEM(span.addr)[0] = 99;
+                cube.resources.guest_changed(span.addr,span.size);
+                auto view = cube.resources.sample(cube.tex);
+                auto got = cube.recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,1,4);
+                assert(std::ranges::count(got,99) == 1 && std::ranges::count(got,2) == ptrdiff_t(got.size())-1);
+                got = cube.recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,4,4);
+                assert(std::ranges::all_of(got,[](uint8_t v) { return v == 30; }));
+            }
+            // A write that keeps the bytes keeps the faces.
+            {
+                FaceCube cube(device,true,size);
+                cube.draw(0,5,31);
+                cube.cpu_write(1,2);
+                assert(!cube.sample());
+            }
+            // The CPU changes the face drawn last, which no store covers yet.
+            {
+                FaceCube cube(device,true,size);
+                cube.draw(0,5,31);
+                cube.cpu_write(5,78);
+                cube.sample();
+            }
+            // A face reloaded from the guest no longer has the stored pixels, even if the CPU restores the bytes.
+            {
+                FaceCube cube(device,true,size);
+                const auto span = cube.face_span(1);
+                cube.cpu_write(1,77);
+                cube.resources.guest_changed(span.addr,span.size);
+                cube.resources.color(cube.target(0),0,1);
+                cube.cpu_write(1,2);
+                cube.draw(0,4,30);
+                cube.sample();
+            }
+        }
+        // Another surface draws the stored pixels of a face over the cube's newer ones.
+        {
+            FaceCube cube(device);
+            cube.draw(0,3,60);
+            auto alias = cube.target(0);
+            alias.image = cube.face_span(3).addr;
+            alias.dim = 1;
+            alias.depth = 1;
+            gx2::calc_surface(alias);
+            auto view = cube.resources.color(alias);
+            cube.recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,cube.pixels(0,4));
+            cube.resources.written(alias);
+            cube.want[0][3] = 4;
+            for (uint32_t face : {5u,4u}) {
+                cube.draw(0,face,uint8_t(60+face));
+                cube.sample();
+            }
+        }
+        // The CPU writes a stored face while draws and samples store and check the cube. Nothing announces
+        // the writes. The last one can land at any point of them, and a sample after the next draw shows it.
+        {
+            FaceCube cube(device);
+            const auto span = cube.face_span(1);
+            for (uint32_t round = 0; round < 64; ++round) {
+                cube.draw(0,1,uint8_t(100+round));
+                cube.cpu_write(5,uint8_t(round));
+                cube.resources.sample(cube.tex);
+                cube.draw(0,5,uint8_t(1+round));
+                std::atomic<bool> done{};
+                std::thread cpu([&done,round,bytes = MEM(span.addr),size = span.size] {
+                    for (uint32_t n = 0; n <= round; ++n) std::memset(bytes,int(180+n),size);
+                    done = true;
+                });
+                for (uint32_t n = 0; !done; ++n) {
+                    cube.draw(0,2+n%4,uint8_t(n));
+                    cube.resources.sample(cube.tex);
+                }
+                cpu.join();
+                cube.want[0][1] = uint8_t(180+round);
+                cube.draw(0,0,uint8_t(round));
+                cube.sample();
+            }
+        }
+        // Nothing reports CPU writes without tracking, so the faces go through guest memory.
+        {
+            FaceCube cube(device,false);
+            cube.draw(0,4,30);
+            assert(cube.sample());
+            cube.cpu_write(1,77);
+            cube.draw(0,5,31);
+            assert(cube.sample());
+        }
     }
     gx2::vk::set_renderer_mode(previous);
+}
+
+// Command buffers redraw every face of a cube that its target owns after the CPU reused the memory. A
+// sample of the mipmapped cube then reads the new pixels.
+void cube_redraw(latte::Processor &cp) {
+    constexpr uint32_t cube = 0x20000, mips = 0x28000, face_bytes = 0x1000;
+    auto draw_faces = [&](uint32_t level, bool green) {
+        for (uint32_t face = 0; face < 6; ++face) {
+            auto commands = triangle_commands(green,0,level ? mips : cube);
+            commands.insert(commands.end()-3,{0x28060/4,level ? (3u << 10) | 1 : (15u << 10) | 3,
+                                              0x280A0/4,(0x1Au << 2) | (2u << 8), 0x28080/4,face | (face << 13)});
+            submit(cp,commands,false);
+        }
+    };
+    std::fill_n(MEM(cube),uint32_t(mips+0x2000-cube),uint8_t(0));
+    draw_faces(1,true);
+    draw_faces(0,false);
+    gx2::renderer().submit_work(true);
+    std::fill_n(MEM(cube),6*face_bytes,uint8_t(0x55));
+    draw_faces(0,true);
+    gpu_word(ps,2); gpu_word(ps+4,1u<<23);
+    gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+    gpu_word(ps+16,0x10); gpu_word(ps+20,(0x688u<<9) | (0xFu<<28));
+    gpu_word(ps+24,0x924u<<20); gpu_word(ps+28,0);
+    submit(cp,{0x28040/4,target >> 8, 0x28060/4,(15u << 10) | 3, 0x280A0/4,0x1Au << 2, 0x28080/4,0, 0x28844/4,4,
+               0x38000/4,3 | (2u << 3) | (3u << 8) | (31u << 19), 0x38004/4,(0x1Au << 26) | 31,
+               0x38008/4,cube >> 8, 0x3800C/4,mips >> 8, 0x38010/4,0x688u << 16, 0x38014/4,1 | (5u << 17),
+               0x38018/4,2u << 30, 0x3C000/4,1u << 17, 0x3C004/4,64u << 10,
+               0xC0012D00,3,2},false);
+    expect_scan(fixture_surface(target),{0,255,0,255});
 }
 
 void array_slice_2d_view() {
@@ -10442,6 +10744,28 @@ void discarded_ownership() {
     assert(std::all_of(MEM(newer.image),MEM(end),[](uint8_t v) { return v == 0x5c; }));
     cache.store_surface(newer);
     assert(MEM(newer.image)[0] == 0 && MEM(newer.image)[1] == 255);
+}
+
+// A discarded redraw of a cube face gives the face back to the CPU, which wrote it before the draw.
+void discarded_face_redraw() {
+    auto &device = display::open_vulkan().device;
+    for (const uint32_t size : {32u,16u})
+        for (const bool tracked : {true,false})
+            for (const bool submissions : {false,true}) {
+                FaceCube cube(device,tracked,size);
+                for (uint32_t face = 0; face < 6; ++face) cube.draw(0,face,uint8_t(10+face));
+                cube.recorder.finish(true);
+                cube.submissions = submissions;
+                cube.cpu_write(1,77);
+                cube.draw(0,1,50);
+                fail_staging = true;
+                try { cube.recorder.reserve_stage(2u<<20); assert(false); }
+                catch (const gx2::vk::Error &err) { assert(err.result == VK_ERROR_OUT_OF_DEVICE_MEMORY); }
+                cube.want[0][1] = 77;
+                cube.sample();
+                const auto guest = MEM(cube.face_span(1).addr);
+                assert(std::all_of(guest,guest+cube.face_span(1).size,[](uint8_t v) { return v == 77; }));
+            }
 }
 #endif
 
@@ -17834,6 +18158,7 @@ int main(int argc, char **argv) {
             else if (name == "cpu-target-rebind") cpu_target_rebind(cp);
             else if (name == "unannounced-cpu-write") unannounced_cpu_write(cp);
             else if (name == "subpage-cpu-write") subpage_cpu_write(cp);
+            else if (name == "shared-page-layers") shared_page_layers();
             else if (name == "shared-page-cpu-write") shared_page_cpu_write(cp);
             else if (name == "adjacent-target-store") adjacent_target_store(cp);
             else if (name == "shrunk-target-coverage") shrunk_target_coverage();
@@ -17848,7 +18173,8 @@ int main(int argc, char **argv) {
             else if (name == "retained-target-pages") retained_target_pages();
             else if (name == "render-to-mip") render_to_mip();
             else if (name == "cube-mips") { cube_mips(false); cube_mips(true); }
-            else if (name == "fast-cube-maps") fast_cube_map_hack();
+            else if (name == "cube-map-reuse") cube_map_reuse();
+            else if (name == "cube-redraw") cube_redraw(cp);
             else if (name == "cube-array") cube_array();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
@@ -17980,6 +18306,7 @@ int main(int argc, char **argv) {
                 scaled_recording();
             }
             else if (name == "discarded-ownership") discarded_ownership();
+            else if (name == "discarded-face-redraw") discarded_face_redraw();
             else if (name == "interrupted-flush") interrupted_flush(cp);
             else if (name == "ordered-crops") ordered_crops(cp);
             else if (name == "completion-event") completion_event();

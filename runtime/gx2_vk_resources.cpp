@@ -145,6 +145,9 @@ TextureSpan target_span(const Surface &s, uint32_t mip, uint32_t layer) {
     return level_span(s,mip);
 }
 
+// The size of one face of a color target that draws a cube, or zero.
+uint32_t face_bytes(const Surface &s) { return s.depth == 6 ? thin_layer_bytes(s) : 0; }
+
 // The index of a plane in Target::reload: the level of a mipmapped target, else the layer.
 uint32_t discard_bit(const Image &image, uint32_t mip, uint32_t layer) {
     return image.info.mips > 1 ? mip : layer;
@@ -709,6 +712,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         }
         t.layout = s;
         t.saved_hash.reset();
+        t.stored_faces = {};
     }
     if (remapped) {
         if (consume) consume();
@@ -1033,19 +1037,25 @@ void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool dep
     if (!target_ptr) return;
     auto &target = *target_ptr;
     const auto plane = std::pair{mip,layer};
-    if (target.revision && !target.saved_hash && target.planes.contains(plane) && depth_clears.empty() && !mip) {
+    const auto span = target_span(target.layout,mip,layer);
+    // A sample of a cube checks its faces for CPU writes, so a draw has to take the older ones over. The first
+    // draw of a face in each submission does.
+    const bool cube = !depth && !mip && layer < 6 && face_bytes(target.layout);
+    const uint64_t submission = latte::current_submission();
+    const bool rewritten = cube && (!submission || std::exchange(target.face_submissions[layer],submission) != submission) &&
+                           target.owned.contains(span) && cpu_wrote_owned(target,span);
+    if (target.revision && !target.saved_hash && target.planes.contains(plane) && depth_clears.empty() && !mip && !rewritten) {
         const auto &ranges = target.owned.ranges;
         if (ranges.size() == 1 && ranges[0].first <= target.layout.image &&
             ranges[0].second >= uint64_t(target.layout.image) + target.layout.image_size) {
-            target.fast_written_epoch = target_version_epoch;
+            if (!cube) target.fast_written_epoch = target_version_epoch;
             target.revision = target.drawn = ++revision;
             return;
         }
     }
     auto &previous = depth ? previous_depths : previous_colors;
     const bool missing = !target.planes.contains(plane);
-    const auto span = target_span(target.layout,mip,layer);
-    const bool claims = span.size && !target.owned.contains(span);
+    const bool claims = span.size && (rewritten || !target.owned.contains(span));
     if (target.saved_hash || missing || claims || (!depth_clears.empty() && depth_clears.contains(s.image)))
         previous.try_emplace(s.image,target);
     if (missing) target.planes.insert(plane);
@@ -1053,7 +1063,7 @@ void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool dep
     target.revision = target.drawn = ++revision;
     target.saved_hash.reset();
     if (claims) claim(target,span);
-    if (!mip && depth_clears.empty() && !target.saved_hash) {
+    if (!mip && !cube && depth_clears.empty() && !target.saved_hash) {
         const auto &ranges = target.owned.ranges;
         if (ranges.size() == 1 && ranges[0].first <= target.layout.image &&
             ranges[0].second >= uint64_t(target.layout.image) + target.layout.image_size)
@@ -1231,7 +1241,7 @@ void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, Cons
     if (t.guest && !t.owned.ranges.empty()) {
         std::vector<TextureSpan> written;
         for (auto span : surface_spans(t.layout))
-            if (span.size) t.guest->changed_in_range(span,invalidation_counts.target_bytes,false,&written,baseline.get());
+            if (span.size) t.guest->changed_in_range(span,invalidation_counts.target_bytes,false,&written,baseline.get(),&t.layout);
         if (!written.empty()) {
             for (auto part : written) t.owned.remove(part);
             cpu_claims.insert(cpu_claims.end(),written.begin(),written.end());
@@ -1293,7 +1303,8 @@ void Resources::claim(Target &owner, TextureSpan span) {
         std::vector<TextureSpan> stale;
         uint64_t bytes{};
         const bool had_owned = !owner.owned.ranges.empty();
-        owner.guest->changed_in_range(span,bytes,cpu_scanned,&stale,had_owned ? baseline.get() : nullptr,&scanned);
+        owner.guest->changed_in_range(span,bytes,cpu_scanned,&stale,had_owned ? baseline.get() : nullptr,
+                                      &owner.layout,&scanned);
         if (had_owned && !stale.empty()) {
             std::vector<TextureSpan> outside;
             const uint64_t s_end = uint64_t(span.addr)+span.size;
@@ -1307,6 +1318,10 @@ void Resources::claim(Target &owner, TextureSpan span) {
             };
             for (auto part : stale) {
                 const uint64_t p_end = uint64_t(part.addr)+part.size;
+                // Discarding the recording brings back the pixels from before the CPU's write.
+                const uint32_t first = std::max<uint32_t>(part.addr,span.addr);
+                if (const uint64_t end = std::min(p_end,s_end); end > first)
+                    for (auto lost : owner.owned.parts({first,uint32_t(end-first)})) cpu_claims.push_back(lost);
                 if (part.addr < span.addr) drop(part.addr,std::min(p_end,uint64_t(span.addr)));
                 if (p_end > s_end) drop(uint32_t(std::max<uint64_t>(part.addr,s_end)),p_end);
             }
@@ -1316,9 +1331,25 @@ void Resources::claim(Target &owner, TextureSpan span) {
             }
         }
     }
+    if (const uint32_t bytes = face_bytes(owner.layout))
+        for (uint32_t face = 0; face < 6; ++face)
+            if (overlaps({owner.layout.image + face*bytes,bytes},span)) owner.stored_faces[face] = {};
     owner.owned.add(span);
     for (auto part : cpu.parts(span)) owner.owned.remove(part);
     record_baseline(span,scanned);
+}
+
+bool Resources::cpu_wrote_owned(const Target &target, TextureSpan face) {
+    if (!target.guest) return false;
+    const auto &plane = target.guest->planes[0];
+    if (!plane.tracked) return true;
+    // The first draw of a submission already scanned every tracked page.
+    if (!submission_writes.submission || submission_writes.submission != latte::current_submission())
+        writes.written(face);
+    const size_t base = plane.guest.addr/kBlockBytes, last = (uint64_t(face.addr)+face.size+kBlockBytes-1)/kBlockBytes;
+    for (size_t page = face.addr/kBlockBytes; (page = writes.next_written_page(page,last,plane.checked_epoch)) < last; ++page)
+        if (writes.page_epoch(uint32_t(page*kBlockBytes)) > plane.pages[page-base].epoch) return true;
+    return false;
 }
 
 // Heap reuse can skip the invalidate, so the CPU also claims the pages it wrote since a target's last check.
@@ -1331,7 +1362,8 @@ std::vector<TextureSpan> Resources::claim_written(TextureSpan span, const Target
             auto &target = targets.at(key);
             if (&target == skip || !target.guest || !target.image || target.owned.ranges.empty()) continue;
             std::vector<TextureSpan> written;
-            target.guest->changed_in_range(span,invalidation_counts.target_bytes,false,&written,baseline.get());
+            target.guest->changed_in_range(span,invalidation_counts.target_bytes,false,&written,baseline.get(),
+                                           &target.layout);
             if (written.empty()) continue;
             for (auto part : written) target.owned.remove(part);
             claims.insert(claims.end(),written.begin(),written.end());
@@ -1346,6 +1378,35 @@ std::vector<TextureSpan> Resources::claim_written(TextureSpan span, const Target
     check(depths,depth_index,true);
     cpu_claims.insert(cpu_claims.end(),claims.begin(),claims.end());
     return claims;
+}
+
+bool Resources::faces_current(Target &target, TextureSpan faces) {
+    const bool tracked = target.guest && target.guest->planes[0].tracked;
+    // Pages written after this scan get a later epoch, so a write during the hash below shows in the next check.
+    bool scanned = false;
+    if (tracked) {
+        writes.written(faces,nullptr,&scanned);
+        if (!scanned) return target.owned.contains(faces);
+    }
+    for (auto part : target.owned.parts(faces))
+        if (!claim_written(part).empty()) return false;
+    if (target.owned.contains(faces)) return true;
+    const uint32_t bytes = face_bytes(target.layout);
+    if (!bytes || !tracked) return false;
+    const uint64_t epoch = writes.current_epoch();
+    for (uint32_t face = 0; face < 6; ++face) {
+        const TextureSpan span{faces.addr + face*bytes,bytes};
+        if (target.owned.contains(span)) continue;
+        auto &stored = target.stored_faces[face];
+        if (!stored.hash) return false;
+        const size_t first = span.addr/kBlockBytes, last = (uint64_t(span.addr)+bytes+kBlockBytes-1)/kBlockBytes;
+        if (stored.epoch && writes.next_written_page(first,last,stored.epoch) == last) continue;
+        // A neighbor on the same page or the store itself also dirties pages. Only changed bytes count.
+        const auto *guest = mapped_memory(span.addr,bytes);
+        if (!guest || hash_bytes(guest,bytes) != *stored.hash) return false;
+        stored.epoch = epoch;
+    }
+    return true;
 }
 
 ImagePtr Resources::drawn_color(const Surface &s) {
@@ -1933,6 +1994,14 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
             }
         }
     }
+    if (const uint32_t bytes = face_bytes(target.layout); bytes && !depth && matches(target.layout,s) &&
+        source->info.layers == 6 && source->info.mips == 1) {
+        for (uint32_t face = 0; face < 6; ++face) {
+            const TextureSpan span{s.image + face*bytes,bytes};
+            if (mask.contains(span) && target.owned.contains(span))
+                target.stored_faces[face] = {hash_bytes(shadow_base+span.addr,bytes),0};
+        }
+    }
     // The readbacks submitted the recording, so a later discard keeps this release.
     for (auto part : mask.parts()) target.owned.remove(part);
     ++target_version_epoch;
@@ -2193,6 +2262,8 @@ void Resources::mark_reload(Target &t, TextureSpan claimed) {
             if (overlaps(plane_span(t.layout,*t.image,n),claimed)) planes |= plane_bit(n);
     }
     t.reload |= planes ? planes : count >= 64 ? ~0ull : plane_bit(count)-1;
+    for (uint32_t face = 0; face < 6; ++face)
+        if (t.reload >> face & 1) t.stored_faces[face] = {};
 }
 
 bool Resources::merge_reconciled(Target &target, bool depth) {
@@ -3077,12 +3148,12 @@ void Resources::TargetWatch::detach() {
 
 void Resources::TargetWatch::refresh(TextureSpan range, const uint8_t *baseline, bool *scanned_range) {
     uint64_t bytes{};
-    changed_in_range(range,bytes,false,nullptr,baseline,scanned_range);
+    changed_in_range(range,bytes,false,nullptr,baseline,nullptr,scanned_range);
 }
 
 bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned,
                                              std::vector<TextureSpan> *patches, const uint8_t *baseline,
-                                             bool *scanned_range) {
+                                             const Surface *layout, bool *scanned_range, bool announced) {
     bool changed = false;
     for (auto &plane : planes) {
         const auto part_of_plane = intersect(plane.guest,range);
@@ -3097,6 +3168,29 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
         if (scanned_range && scan_ok && part_of_plane.size == range.size) *scanned_range = true;
         const auto base_page = plane.guest.addr/kBlockBytes;
         bool left_dirty = false;
+        // Each layer is an image of its own. On a page that several share, a layer with unchanged bytes keeps
+        // its pixels if another one changed, unless an invalidate names it. If none changed, the CPU wrote
+        // old values again and the page rule below applies.
+        auto patch_layers = [&](TextureSpan part, const uint8_t *bytes) {
+            if (!patches || !baseline || !layout || layout->depth <= 1 || &plane != &planes[0]) return false;
+            const uint32_t size = thin_layer_bytes(*layout);
+            if (!size) return false;
+            const uint32_t begin = part.addr-plane.guest.addr;
+            const uint32_t from = begin/size, to = (begin+part.size-1)/size;
+            if (from == to) return false;
+            bool patched = false;
+            for (uint32_t layer = from; layer <= to; ++layer) {
+                const auto piece = intersect({plane.guest.addr+layer*size,size},part);
+                const auto *now = bytes+(piece.addr-part.addr);
+                const auto inside = intersect(piece,range);
+                if (!(announced && inside.size) && !std::memcmp(now,baseline+piece.addr,piece.size)) continue;
+                const bool outside = !inside.size || outside_differs_from_baseline(piece,inside,now,baseline);
+                patches->push_back(outside ? piece : inside);
+                patched = true;
+            }
+            changed |= patched;
+            return patched;
+        };
         for (size_t i = first; i < last; ++i) {
             if (scan_ok) {
                 i = tracker.next_written_page(base_page+i,base_page+last,plane.checked_epoch)-base_page;
@@ -3112,10 +3206,14 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
                     old.epoch = epoch;
                     continue;
                 }
+                if (patch_layers(part,bytes)) {
+                    old.epoch = epoch;
+                    continue;
+                }
                 const auto clipped = intersect(part,range);
                 const bool partial = clipped.addr != part.addr || clipped.size != part.size;
                 const bool outside = partial && outside_differs_from_baseline(part,clipped,bytes,baseline);
-                // A tracked page the plane fully covers counts as written even when the CPU restored its old bytes.
+                // A tracked page that one layer fully covers counts as written even when the CPU restored its old bytes.
                 if (patches) {
                     patches->push_back(outside ? part : clipped);
                     old.epoch = epoch;
@@ -3139,6 +3237,10 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
             auto &old = plane.pages[i];
             const auto hash = tracker.hash_page(part,bytes,false,hashed_bytes);
             if (hash != old.hash) {
+                if (patch_layers(part,bytes)) {
+                    old.hash = hash;
+                    continue;
+                }
                 const auto clipped = intersect(part,range);
                 const bool partial = clipped.addr != part.addr || clipped.size != part.size;
                 const bool outside = partial && outside_differs_from_baseline(part,clipped,bytes,baseline);
@@ -3911,6 +4013,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         const auto drawn_format = guest_format(target.layout.format);
         return target.image->format == drawn_format || target.image->info.alternate == drawn_format;
     };
+    const bool global_invalidated = cached.tex_inval_ack != global_tex_inval_epoch;
+    const bool cached_invalidated = cached.invalidated || global_invalidated;
     uint32_t alias_levels = 0;
     for (uint32_t level = 0; per_level && level < mips; ++level) {
         if (!(view_levels >> level & 1)) continue;
@@ -3955,8 +4059,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         const auto &image = *target->image;
         const auto drawn_addr = level_addressing(target->layout,0);
         if (cube) {
-            if (image.info.layers != 6 || drawn_addr.height != want.height ||
-                (!fast_cube_maps() && !target->owned.contains(span))) continue;
+            if (image.info.layers != 6 || drawn_addr.height != want.height) continue;
             bool complete = true;
             for (uint32_t face = 0; face < 6; ++face) complete &= target->planes.contains({0,face});
             if (!complete) continue;
@@ -3972,18 +4075,21 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             (macro && ((target->layout.swizzle ^ s.swizzle) & 0x700)) ||
             image.extent.width < std::max(1u,uint32_t(s.width) >> level) ||
             image.extent.height < std::max(1u,uint32_t(s.height) >> level)) continue;
+        // A current copy of a cube the target owns needs no check until a draw or an invalidate.
+        const bool copied = !cached_invalidated && cached.level_revisions[level] == target->revision;
+        if (cube && !(copied && target->owned.contains(span)) && !faces_current(*target,span)) continue;
         level_targets[level] = target;
         gpu_levels |= 1u << level;
         if (alias) alias_levels |= 1u << level;
     }
-    const bool global_invalidated = cached.tex_inval_ack != global_tex_inval_epoch;
-    const bool cached_invalidated = cached.invalidated || global_invalidated;
     bool changed = !cached.image || (reinterpret && cached.revision != alias_revision) || (view_levels & ~cached.levels);
     // CPU writes the aliased bytes have not claimed yet keep the guest path.
     for (uint32_t level = 0; (changed || cached_invalidated) && level < mips; ++level)
         if ((alias_levels >> level & 1) && !claim_written(level_span(s,level),nullptr).empty())
             gpu_levels &= ~(1u << level);
     const bool by_level = per_level && !(view_levels & ~gpu_levels);
+    // Guest memory may lack what this image copied from targets, so leaving them needs their stores.
+    changed |= reinterpret && !by_level && std::ranges::any_of(cached.level_revisions,[](uint64_t r) { return r != 0; });
     // The one producer of every byte this texture reads converts its texels on the GPU: it tiles them
     // into the guest bytes it would store, which load as this texture reads them, with no readback.
     // A cached result stays while its source, revision, conversion and aspect match.
@@ -5052,10 +5158,11 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
                 // Claim any unannounced CPU writes on dirty pages partially covered by range before advancing watches.
                 if (target.guest) {
                     uint64_t ignored{};
-                    target.guest->changed_in_range(range,ignored,scanned,&claims,baseline.get());
+                    target.guest->changed_in_range(range,ignored,scanned,&claims,baseline.get(),&target.layout,nullptr,true);
                 }
             } else if (target.guest) {
-                target.guest->changed_in_range(range,invalidation_counts.target_bytes,scanned,&claims,baseline.get());
+                target.guest->changed_in_range(range,invalidation_counts.target_bytes,scanned,&claims,baseline.get(),
+                                               &target.layout,nullptr,true);
             }
         }
     };

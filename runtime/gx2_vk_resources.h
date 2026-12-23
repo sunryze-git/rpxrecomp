@@ -168,10 +168,13 @@ class Resources {
         TargetWatch(const TargetWatch &) = delete;
         TargetWatch &operator=(const TargetWatch &) = delete;
         // Patches get the part of each written page inside the range, or the whole page when
-        // unannounced CPU writes modified bytes outside the range on that same dirty page.
+        // unannounced CPU writes modified bytes outside the range on that same dirty page. With the
+        // target's layout, a page that several layers share gives patches only for the changed layers, if any
+        // changed, and for the layers inside a range that the title announced.
         bool changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned = false,
                               std::vector<TextureSpan> *patches = nullptr, const uint8_t *baseline = nullptr,
-                              bool *scanned_range = nullptr);
+                              const Surface *layout = nullptr, bool *scanned_range = nullptr,
+                              bool announced = false);
         void refresh(TextureSpan range = {}, const uint8_t *baseline = nullptr, bool *scanned_range = nullptr);
         void detach();
     };
@@ -265,6 +268,13 @@ class Resources {
         bool reloads(uint32_t plane) const { return reload >> std::min(plane,63u) & 1; }
         // Bytes this target drew last and has not stored. A store writes only these and releases them.
         Intervals owned;
+        // Cube faces this target stored whole and still holds: the hash of the stored bytes and the write
+        // tracker's epoch when guest memory last matched it, zero before the first check. Drawing or
+        // reloading a face forgets it.
+        struct StoredFace { std::optional<uint64_t> hash; uint64_t epoch{}; };
+        std::array<StoredFace,6> stored_faces{};
+        // The last submission that drew each cube face.
+        std::array<uint64_t,6> face_submissions{};
         // Last GPU draw/clear revision (unlike revision, not bumped by guest-memory reloads).
         uint64_t drawn{};
         std::array<ViewMemo, 2> view_memos{};
@@ -478,7 +488,13 @@ private:
                             bool replaced);
     void store_replaced(Target &, TextureSpan cleared, bool depth);
     void claim(Target &, TextureSpan);
+    // Whether the CPU wrote pages of a face that the target owns since the last check, or may have.
+    bool cpu_wrote_owned(const Target &, TextureSpan face);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
+    // Whether the target's image holds the current pixels of all six faces: the CPU wrote no face the target
+    // owns, and guest memory still holds what it stored of the others. When a write scan fails, only a target
+    // that owns all six counts as current.
+    bool faces_current(Target &, TextureSpan faces);
     std::shared_ptr<TargetWatch> watch_target(const Surface &);
     std::vector<std::pair<uint64_t,uint64_t>> target_scan_ranges;
     bool scan_target_writes(TextureSpan range, uint32_t keep_color, uint32_t keep_depth);

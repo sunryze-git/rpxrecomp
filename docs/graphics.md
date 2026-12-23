@@ -14,7 +14,8 @@ A scan buffer holds the image to display on the TV or GamePad (DRC).
 | [Fast shader math](#fast-shader-math) | Dropping the zero rule of Latte's multiplies |
 | [Multiply-add rounding](#multiply-add-rounding) | Rebuilding the console's MULADD and DOT4 rounding |
 | [Debug views](#debug-views) | Wireframe and drawing without color |
-| [Hacks](#hacks) | Options that trade accuracy for speed |
+| [Hacks](#hacks) | An option that trades accuracy for speed |
+| [Cube map reuse](#cube-map-reuse) | Copying drawn cube faces on the GPU while guest memory still matches |
 | [GX2 modes](#gx2-modes) | Real and HLE GX2 |
 | [Renderer](#renderer) | Pipeline flow, compile stalls and the pipeline cache |
 | [Diagnostics](#diagnostics) | Frame statistics and the unsupported feature report |
@@ -386,44 +387,50 @@ A valid override sets the view and overrides the setting.
 
 ## Hacks
 
-Two options on Settings → Graphics trade accuracy for speed and can break games:
-
-- **Fast shader math**, under Hacks, is off by default and applies the next time a game starts. See
-  [Fast shader math](#fast-shader-math).
-- **Renderer mode**, under Rendering, turns on [fast cube maps](#fast-cube-maps) with Performance, the
-  default. A change takes effect the next time a texture is rebuilt.
+**Fast shader math**, under Hacks on Settings → Graphics, trades accuracy for speed and can break
+games. It is off by default and applies the next time a game starts. See
+[Fast shader math](#fast-shader-math).
 
 **Restore graphics defaults** sets Renderer mode to Performance and turns Fast shader math off.
 
-### Fast cube maps
-
-Performance renderer mode enables fast cube maps, and Accurate mode disables them. `RECOMP_LATTE_FAST_CUBE_MAPS` (`1` or `0`) overrides Renderer mode.
+## Cube map reuse
 
 Splatoon and Mario Kart 8 draw their reflection cube maps one face at a time and sample the cube
-between faces:
+between faces. The first samples write the drawn faces back to guest memory. Later samples copy all
+six faces from the render target on the GPU, in both renderer modes, instead of reading the target
+back and uploading the whole cube with all its mips again.
 
-1. The first sample writes the drawn faces back to guest memory. From then on the renderer no longer
-   treats the target as the only copy of those faces.
-2. Each later sample reads the target back and uploads the whole cube with all its mips again.
+A face that was written back is reused only while guest memory still holds the bytes the renderer
+stored:
 
-With the hack, a cube map level whose six faces a target drew is copied from the target on the GPU, as
-if no face had been written back.
+1. The store keeps a hash of the face's bytes. Drawing the face or reloading it from guest memory
+   discards the hash.
+2. Before reuse, write tracking reports whether any page of the face was written since the last check.
+   If one was, the bytes are hashed again and compared.
+3. If a face changed, or write tracking is unavailable, the target is read back and the cube is
+   uploaded from guest memory.
 
-> [!WARNING]
-> A face that changed in guest memory without the renderer noticing then shows the target's older
-> pixels.
+A face that was drawn and not written back yet is checked as well, and guest memory wins if the CPU
+wrote it after the draw. The first draw of each submission to a face replaces earlier CPU writes to it.
 
-Measured on RADV with `RECOMP_FRAME_CLOCK=1`, three runs each, the hack off and on:
+Small faces share 4 KiB pages. A CPU write to one face keeps the pixels drawn to its neighbors, which
+the renderer tells apart by their unchanged bytes. A neighbor that the
+CPU rewrote with its old bytes can therefore keep its drawn pixels, unless one `GX2Invalidate` covers the
+whole page or no face on the page changed.
 
-| Loading frames | Hack | Readbacks | Readback wait | Uploads | Submits | Frame interval |
-|---|---|---|---|---|---|---|
-| Splatoon boot, two frames | Off | 220, 39 MB | 31-36 ms | 452 MB | 224-225 | 181-200 ms each |
-| Splatoon boot, two frames | On | 16, 29 MB | 3.7-5.5 ms | 8 MB | 20-21 | 45-48 ms, then 80-155 ms |
-| Mario Kart 8 title, one frame | Off | 98, 3.3 MB | 10.8-14.3 ms | 50 MB | 100 | 68-72 ms |
-| Mario Kart 8 title, one frame | On | 8, 2.0 MB | 0.8-1.0 ms | 1 MB | 11 | 39-52 ms |
+These checks need a draw to the cube or a `GX2Invalidate` after the CPU write. Until then, repeated
+samples can keep using the copy already made. The renderer treats every tiled texture this way: a CPU
+write that the title does not announce does not replace a sampled copy on its own.
 
-The captures at Splatoon frame 1500 and Mario Kart 8 frame 400 matched with the hack on and off, pixel
-for pixel, in the runs that reached the same screen.
+Measured on RADV with `RECOMP_FRAME_CLOCK=1`, three runs each. The Before columns come from the
+version whose Performance mode reused faces without a check:
+
+| Sequence | Mode | Readbacks before | Readbacks after | Uploads before | Uploads after |
+|---|---|---|---|---|---|
+| Mario Kart 8 title, 401 frames | Accurate | 106 | 16 | 88 MB | 37-38 MB |
+| Mario Kart 8 title, 401 frames | Performance | 16 | 16 | 37-38 MB | 37-38 MB |
+| Splatoon title, 1501 frames | Accurate | 689 | 283 | 3895-3987 MB | 2993-3050 MB |
+| Splatoon title, 1501 frames | Performance | 283-285 | 283-285 | 3047-3082 MB | 2975-3087 MB |
 
 ## GX2 modes
 

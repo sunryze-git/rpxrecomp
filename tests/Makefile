@@ -113,6 +113,8 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-latest
 	RECOMP_VK_VALIDATION=1 $< offset-target-reverse
 	RECOMP_VK_VALIDATION=1 $< target-format-alias
+	RECOMP_VK_VALIDATION=1 $< shared-page-layers
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< shared-page-layers
 	RECOMP_VK_VALIDATION=1 $< unannounced-cpu-write
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< subpage-cpu-write
 	RECOMP_VK_VALIDATION=1 $< shared-page-cpu-write
@@ -130,7 +132,10 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< retained-target-pages
 	RECOMP_VK_VALIDATION=1 $< render-to-mip
 	RECOMP_VK_VALIDATION=1 $< cube-mips
-	RECOMP_VK_VALIDATION=1 $< fast-cube-maps
+	RECOMP_VK_VALIDATION=1 $< cube-map-reuse
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< cube-map-reuse
+	RECOMP_VK_VALIDATION=1 $< cube-redraw
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< cube-redraw
 	RECOMP_VK_VALIDATION=1 $< cube-array
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< cube-array
 	RECOMP_VK_VALIDATION=1 $< array-slice-2d-view
@@ -205,6 +210,8 @@ ifeq ($(shell uname -s),Linux)
 	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< async-shader-failure
 	RECOMP_VK_VALIDATION=1 $< discarded-recording
 	RECOMP_VK_VALIDATION=1 $< discarded-ownership
+	RECOMP_VK_VALIDATION=1 $< discarded-face-redraw
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< discarded-face-redraw
 	RECOMP_VK_VALIDATION=1 $< interrupted-flush
 	RECOMP_VK_VALIDATION=1 $< ordered-crops
 	RECOMP_VK_VALIDATION=1 $< completion-event

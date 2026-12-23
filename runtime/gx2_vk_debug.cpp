@@ -24,11 +24,6 @@ const std::optional<bool> &forced_wireframe() {
     return forced;
 }
 
-const std::optional<bool> &forced_fast_cube_maps() {
-    static const auto forced = forced_flag("RECOMP_LATTE_FAST_CUBE_MAPS");
-    return forced;
-}
-
 const std::optional<bool> &forced_tight_snapshots() {
     static const auto forced = forced_flag("RECOMP_LATTE_TIGHT_SNAPSHOTS");
     return forced;
@@ -124,11 +119,6 @@ bool wireframe() { return current_wireframe().load(std::memory_order_relaxed); }
 void set_wireframe(double on) {
     if (forced_wireframe()) return;
     current_wireframe().store(on == 1, std::memory_order_relaxed);
-}
-
-bool fast_cube_maps() {
-    if (const auto &forced = forced_fast_cube_maps()) return *forced;
-    return performance_mode();
 }
 
 RendererMode renderer_mode() { return current_renderer_mode().load(std::memory_order_relaxed); }
