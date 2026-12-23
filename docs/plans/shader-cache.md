@@ -13,7 +13,11 @@ started from Cafe's window and stream-out captures. Compiling before the first r
 - **Driver cache:** always save it. When the file on disk is over 128 MiB, start an empty one. That drops
   entries of old emitters, and the recipes rebuild what the title uses.
 - **Early load:** Cafe's window starts a title's process with its title ID, so that process can start
-  loading the archive when it creates the device.
+  loading the archive when it creates the device. The system's own first renderer has another key and
+  leaves that archive for the title.
+- **One writer:** the window and the title share a driver cache file. A process saves it only after adding
+  to it, compared with what the driver returned at startup, so the window no longer writes its older
+  copy over the title's.
 - **Stream-out:** store the SPIR-V of each capture kernel in the archive and build its compute pipeline
   on the workers at startup. Count the remaining waits in `shader_wait`.
 
@@ -30,16 +34,30 @@ started from Cafe's window and stream-out captures. Compiling before the first r
 
 ## Chunks
 
-- [ ] Archive and driver cache limits
-- [ ] Capture kernels in the archive
-- [ ] Early load from Cafe's window
-- [ ] Docs, measurements, review
+- [x] Archive and driver cache limits
+- [x] Capture kernels in the archive
+- [x] Early load from Cafe's window
+- [x] Docs, measurements, review
 
 ## Progress
+
+- Rebased onto main at 6e36e83a. The guest clock now stands still while a new capture kernel compiles.
+- Criteria 1 to 3 and 6: `check-vulkan`, `cargo test --locked` and the other `test-core` checks pass on
+  the rebased code (AMD RADV).
+- Criterion 4: started from the library, the title's archive is opened once, on the prefetch thread.
+- Criterion 5: Splatoon, 600 frames, recipes only. The worst renderer frame used 848 to 1,078 ms of CPU
+  time on the old base and 117 to 210 ms with the fix. No frame waited over 8 ms for shaders. The last
+  two runs shared the machine with other work.
+- Not tested: other GPUs and drivers, Mario Kart 8 with the fix, and real caches over 128 MiB. The tests
+  use synthetic ones.
 
 ## Friction
 
 - The guard blocks a whole command for one in-place `sed` on a scratch file.
+- `/tmp` ran out of quota several times and lost command output. Builds and logs moved to other folders.
+- `harness_scorecard_test.py` fails when `TMPDIR` is inside a git checkout.
+- A runner that calls the `check-vulkan` commands directly misses `RECOMP_VK_READBACK_STRICT`, which
+  the Makefile exports for those targets only.
 
 ## Later
 
