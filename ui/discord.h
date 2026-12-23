@@ -10,6 +10,7 @@ public:
     static constexpr const char *applicationId = "1581158702587580500";
     bool enabled() const { return on; }
     void setEnabled(bool value);
+    void browse();
     void play(const QString &title);
 
 private:
@@ -22,7 +23,7 @@ private:
     QLocalSocket socket;
     QTimer timer;
     QByteArray input;
-    QString details = "Browsing the library";
+    QString details;
     qint64 started = 0;
     int endpoint = 0;
     bool on = false, ready = false;

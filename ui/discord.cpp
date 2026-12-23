@@ -16,6 +16,7 @@ QByteArray json(const QJsonObject &object) {
 } // namespace
 
 DiscordPresence::DiscordPresence() {
+    browse();
     timer.setSingleShot(true);
     socket.setReadBufferSize(65544);
     connect(&timer, &QTimer::timeout, this, [this] {
@@ -73,6 +74,12 @@ void DiscordPresence::retry() {
     const QSignalBlocker blocker(socket);
     socket.abort();
     if (on) timer.start(0);
+}
+
+void DiscordPresence::browse() {
+    started = 0;
+    details = "Browsing the library";
+    if (ready) publish();
 }
 
 void DiscordPresence::play(const QString &title) {

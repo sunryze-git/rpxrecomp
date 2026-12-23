@@ -58,6 +58,10 @@ int main(int argc, char **argv) {
     assert(activity() == playing);
     presence.play({});
     assert(activity()["details"] == "Playing a Wii U title");
+    // Back in the library, the title and its time go.
+    presence.browse();
+    const auto browsing = activity();
+    assert(browsing["details"] == "Browsing the library" && !browsing.contains("timestamps"));
     presence.setEnabled(false);
     assert(QTest::qWaitFor([&] { return peer->state() == QLocalSocket::UnconnectedState; }, 2000));
 }

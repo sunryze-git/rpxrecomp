@@ -50,6 +50,7 @@ void Session::returned(const QString &error, const QString &report, const QStrin
     waiting = ending = false;
     launched.clear();
     launched_id = 0;
+    discord.browse();
     emit startingChanged();
     emit stoppingChanged();
     emit titleChanged();

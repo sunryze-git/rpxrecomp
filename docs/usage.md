@@ -320,6 +320,7 @@ Cafe connects to the local Discord desktop client and retries if it is closed.
 | Until the first frame | "Browsing the library" |
 | After the first frame | The running title's name and elapsed play time |
 | The guest switches titles, for example from HOME Menu | The name follows within a few seconds |
+| The game ends | "Browsing the library" |
 | **Share activity** turned off | Disconnects immediately |
 
 ## Using `rpxrecomp` by hand
