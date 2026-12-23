@@ -12,6 +12,25 @@ pub fn header(gather: bool) -> String {
     } else {
         "define internal i1 @try_gather(i32, i64, i32) alwaysinline { ret i1 false }\n"
     });
+    // Stores that miss the fast path. One helper per width and address kind keeps the call
+    // sites small. Stack addresses are never remapped, but can target the gather pipe.
+    for width in [8, 16, 32, 64] {
+        let wide = if width == 64 { "bitcast" } else { "zext" };
+        for (kind, mapped) in [("cold", false), ("stack", true)] {
+            write!(
+                ir,
+                r#"
+define internal preserve_allcc void @{kind}_store{width}(ptr noalias %c, i32 %ea, i{width} %v) cold noinline "target-features"="-vzeroupper" {{
+  %mem = load ptr, ptr @ir_mem_base
+  %w = {wide} i{width} %v to i64
+  call void @ir_store(ptr %c, ptr %mem, i32 %ea, i64 %w, i32 {width}, i1 {mapped})
+  ret void
+}}
+"#
+            )
+            .unwrap();
+        }
+    }
     ir
 }
 
@@ -1482,17 +1501,25 @@ impl Builder {
                 "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:"
             )
             .unwrap();
-            let wide = if width == 64 {
-                bits.clone()
+            if self.cold_stores || (stack && update.is_none()) {
+                let kind = if stack { "stack" } else { "cold" };
+                writeln!(
+                    self.code,
+                    "  call preserve_allcc void @{kind}_store{width}(ptr %c, i32 {ea}, i{width} {bits}) strictfp"
+                )
             } else {
-                self.value(format!("zext i{width} {bits} to i64"))
-            };
-            let path = if self.cold_stores || (stack && update.is_none()) {
-                "preserve_allcc void @stack_store"
-            } else {
-                "void @ir_store"
-            };
-            writeln!(self.code,"  call {path}(ptr %c, ptr %mem, i32 {ea}, i64 {wide}, i32 {width}, i1 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
+                let wide = if width == 64 {
+                    bits.clone()
+                } else {
+                    self.value(format!("zext i{width} {bits} to i64"))
+                };
+                writeln!(
+                    self.code,
+                    "  call void @ir_store(ptr %c, ptr %mem, i32 {ea}, i64 {wide}, i32 {width}, i1 {stack}) strictfp"
+                )
+            }
+            .unwrap();
+            writeln!(self.code, "  br label %done{pc}\nfast{pc}:").unwrap();
             ea.clone()
         } else if matches!(addr, Address::StackR1(_) | Address::AbsNormal(_)) {
             ea.clone()
@@ -2300,7 +2327,7 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
   %v2 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v1)
   %b = call preserve_allcc i32 @cold_cut(double 0x3FF0000000000001) strictfp
   %v3 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v2)
-  call preserve_allcc void @stack_store(ptr %c, ptr %mem, i32 %ea, i64 3735928559, i32 32, i1 false)
+  call preserve_allcc void @cold_store32(ptr %c, i32 %ea, i32 3735928559)
   %v4 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v3)
   store <4 x double> %v4, ptr %out, align 32
   %ab = bitcast double %a to i64
@@ -2353,7 +2380,7 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
             .unwrap();
         assert!(asm.status.success(), "{}", String::from_utf8_lossy(&asm.stderr));
         let asm_text = String::from_utf8(asm.stdout).unwrap();
-        for helper in ["cold_nan:", "cold_cut:", "stack_store:"] {
+        for helper in ["cold_nan:", "cold_cut:", "cold_store32:", "stack_store32:"] {
             let body = asm_text
                 .split_once(helper)
                 .unwrap_or_else(|| panic!("missing {helper} in x86-64-v3 assembly"))

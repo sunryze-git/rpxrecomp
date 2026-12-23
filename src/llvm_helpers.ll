@@ -314,9 +314,3 @@ pair:
 done:
   ret void
 }
-
-; An unusual stack can still target the gather pipe. Keep this outside the hot frame.
-define internal preserve_allcc void @stack_store(ptr noalias %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped) cold noinline "target-features"="-vzeroupper" {
-  call void @ir_store(ptr %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped)
-  ret void
-}
