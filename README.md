@@ -11,41 +11,50 @@ A static recompiler and host runtime that runs Wii U software on a PC.
 </div>
 
 rpxrecomp turns a game you dumped from your own Wii U into a native program for your PC. Its app, Cafe, sets
-up the console's files, compiles your games and starts them. It is experimental, and not every title runs
+up the console's files, compiles your games and starts them. It is experimental, and not every game runs
 yet ([compatibility](docs/titles.md)).
 
 ## Quick start
-
-If you have `Cafe-x86_64.AppImage`, save it where you want to keep it. In your file manager,
-allow it to run as a program and open it. Accept the shortcut prompt to launch Cafe from the
-applications menu. The AppImage includes the tools to compile games offline.
-If nothing opens, install your distribution's `fuse3` package, or run the file in a terminal with
-`--appimage-extract-and-run`.
 
 You need:
 
 - a Linux x86_64 PC with a Vulkan 1.2 GPU or newer (the AppImage requires glibc 2.39 or newer,
   as in Ubuntu 24.04 or Debian 13, and `fusermount3`)
-- a system dump from your own Wii U ([what it holds](docs/usage.md#first-time-setup))
+- a dump of the system files of your own Wii U
 - the decrypted `fw.img` body from the same console
-- a decrypted dump of a game you own
+- a decrypted dump of a game you own, whose ticket is in the system dump
 
-To build the AppImage from this checkout, run `make package` with Podman or Docker, Python 3.12+, curl, zstd and binutils installed.
-The result is `build/appimage/Cafe-x86_64.AppImage`. For development, install
-[Nix](https://nixos.org/download/) and run `make run` to build and open Cafe from source.
+[Getting started](docs/getting-started.md) says which folders to copy from the console and what the firmware
+file is.
+
+There is no download yet, so build the AppImage yourself. Install Git, Make, Podman or Docker, Python 3.12+,
+curl, zstd and binutils, then run:
+
+```sh
+git clone https://github.com/sunryze-git/rpxrecomp.git
+cd rpxrecomp
+make package
+```
+
+The result is `build/appimage/Cafe-x86_64.AppImage`. Save it where you want to keep it. In your file manager,
+allow it to run as a program and open it. Accept the shortcut prompt to launch Cafe from the
+applications menu. The AppImage includes the tools to compile games offline. If nothing opens, install your
+distribution's `fuse3` package, or run the file in a terminal with `--appimage-extract-and-run`.
+
+For development, install [Nix](https://nixos.org/download/) and run `make run` to build and open Cafe from source.
 
 Cafe asks for your files in three steps and compiles the game, which takes
 a while the first time. The [usage guide](docs/usage.md) covers the rest, such as the HOME Menu and the other
 system apps.
 
-Select a title and press Return or controller A. Escape or the controller's Guide button opens the
+Select a game and press Return or controller A. Escape or the controller's Guide button opens the
 menu during play.
 
 ## How it works
 
 rpxrecomp translates the PowerPC code of Wii U RPX executables to C and links it against a host
 runtime that implements the Cafe OS libraries the program imports. The result is a native x86_64
-shared object that the host program `cafe` loads and runs. Rendering uses Vulkan. The title
+shared object that the host program `cafe` loads and runs. Rendering uses Vulkan. The game
 library, settings and game windows are Qt Quick, and SDL3 handles controllers and audio.
 
 The console's own software is recompiled too: `root`, the HOME Menu, the system applets and the ARM
@@ -56,8 +65,9 @@ IOSU kernels, so a title boots and launches other titles the way it does on the 
 
 Experimental.
 
-- **Running:** the HOME Menu and several system applets. Other titles may not.
-- **Not supported:** Nintendo Network services, though titles can reach the internet through the host.
+- **Running:** some games, the Wii U Menu, the HOME Menu and several system apps. Others have faults or do not start
+  ([compatibility](docs/titles.md)).
+- **Not supported:** Nintendo Network services, though games can reach the internet through the host.
 - **Known gaps:** the [limits](docs/internals.md#limits) list what is known to be missing.
 - **Host:** Linux x86_64 is the supported host. Cafe and the bundles also cross-compile for Windows and run
   under Wine, but that port is less complete ([host platforms](docs/internals.md#host-platforms)).
@@ -71,11 +81,10 @@ Experimental.
   command packets go to a Latte command processor and a Vulkan renderer.
 - A shader translator from Latte to SPIR-V, through GLSL and shaderc or by direct emission, with a
   pipeline cache on disk.
-- A virtual NAND that holds the storage of every title, built from your dump with `rpxrecomp nand`.
-- Cafe, the Qt Quick front end: a title library, mods and saves for each game, a storage page, a log viewer and settings for the
+- Console storage that holds your games, saves and settings, built from your dump with `rpxrecomp nand`.
+- Cafe, the Qt Quick front end: a game library, mods and saves for each game, a storage page, a log viewer and settings for the
   display, graphics, audio, controls, console and engine. Graphics settings include internal
-  resolution up to 4x, anisotropic filtering, scaling filters, FXAA, sharpening, color correction and
-  an optional HDR output.
+  resolution up to 4x, anisotropic filtering, scaling filters, FXAA, sharpening and color correction.
 - Controller support through SDL3, with GamePad motion from a controller's gyro, the mouse or a stick.
 - Crash reports with guest and host call stacks, registers and thread states.
 
@@ -94,11 +103,12 @@ Experimental.
 
 | | |
 |---|---|
+| [Getting started](docs/getting-started.md) | What to copy from your console, the firmware file, game tickets and the first setup |
 | [Architecture](docs/architecture.md) | Which parts of the Wii U software run as recompiled code and which the host implements |
 | [Building and running](docs/usage.md) | Inputs, make targets, bundles, the `rpxrecomp` options and Windows builds |
 | [System boot](docs/system.md) | Recompiled coreinit, root, the HOME Menu and how titles launch |
 | [Graphics](docs/graphics.md) | GX2 modes, the Vulkan renderer, picture settings, the pipeline cache and graphics tests |
-| [Runtime reference](docs/runtime.md) | Virtual NAND, crash reports, tracing, environment variables, window and input, IOSU processes |
+| [Runtime reference](docs/runtime.md) | Console storage (virtual NAND), crash reports, tracing, environment variables, window and input, IOSU processes |
 | [Title compatibility](docs/titles.md) | Which titles run, their status and known faults |
 | [Internals and limits](docs/internals.md) | Source layout, instruction semantics, known limits and host platforms |
 | [Fast title experiments](docs/spikes.md) | Single-title rebuilds, short timed runs, build telemetry and ABI checks |

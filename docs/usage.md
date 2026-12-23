@@ -1,15 +1,17 @@
 # Building and running
 
-Inputs, build targets, the Cafe interface, settings, and the `rpxrecomp` command line.
+Inputs, build targets, the Cafe interface, settings, and the `rpxrecomp` command line. To set up Cafe for the
+first time, start with [Getting started](getting-started.md).
 
 | Section | Covers |
 |---|---|
-| [Inputs](#inputs) | The dumps and the virtual NAND a build needs, and the host's build requirements |
+| [Linux AppImage](#linux-appimage) | Installing and updating the packaged Cafe, and where it keeps files |
+| [Inputs](#inputs) | The dumps and the console storage a build needs, and the host's build requirements |
 | [Make targets](#make-targets) | Building and running from `make`, the Cafe interface, the Storage page and adding a game |
 | [Settings](#settings) | The seven sections of the Settings page |
-| [Performance overlay](#performance-overlay) | FPS, frame time and GPU time while a title runs |
+| [Performance overlay](#performance-overlay) | FPS, frame time and GPU time while a game runs |
 | [Audio](#audio) | Latency, resampling, play mix and output device |
-| [Discord Rich Presence](#discord-rich-presence) | Sharing the running title |
+| [Discord Rich Presence](#discord-rich-presence) | Sharing the running game |
 | [Using `rpxrecomp` by hand](#using-rpxrecomp-by-hand) | Bundles, CPU levels, PGO, title directories, homebrew and run-time libraries |
 | [Options](#options) | The `rpxrecomp` flags |
 | [Windows](#windows) | Cross-compiling Cafe and bundles from Linux |
@@ -20,9 +22,10 @@ Keep the AppImage in a permanent folder. Allow execution in its file properties 
 Cafe offers to add itself to the applications menu. To update, close Cafe and replace the file.
 If you move it, open it once from its new location so the shortcut follows it.
 
-If nothing opens, install your distribution's `fuse3` package, or run the file in a terminal with
-`--appimage-extract-and-run`. The AppImage needs glibc 2.39 or newer. A windowed start was checked on
-Ubuntu 24.04 and Debian 13 with a software Vulkan driver, without playing a game.
+There is no download yet. [Build it](../README.md#quick-start) from a checkout. If nothing opens, install your
+distribution's `fuse3` package, or run the file in a terminal with `--appimage-extract-and-run`. The AppImage
+needs glibc 2.39 or newer. A windowed start was checked on Ubuntu 24.04 and Debian 13 with a software Vulkan
+driver, without playing a game.
 
 The version is at the bottom of each Settings section, on the first line of Logs, and printed by `--version`.
 Give it when you report a problem.
@@ -32,6 +35,10 @@ Your console storage and saves live in `$XDG_DATA_HOME/rpxrecomp/nand` by defaul
 `$XDG_CACHE_HOME/rpxrecomp/recomp` (`~/.cache/rpxrecomp/recomp`). The app uses its own
 compiler, so the source build requirements below apply only to developers.
 
+You choose the dump folder and the firmware file in Cafe, and they can be anywhere. Until you do, Cafe looks
+for them in `dumps/console` and `dumps/fw/fw-body.bin` in `$XDG_DATA_HOME/rpxrecomp`
+(`~/.local/share/rpxrecomp`).
+
 The launcher sets `CAFE_PACKAGE_ROOT` to the bundled resources and `CAFE_BUILD_ROOT` to the
 writable build cache. The package takes precedence over `CAFE_REPO`. Leave these unset when
 running from source. For a scripted install or removal of the menu entry, use
@@ -39,9 +46,9 @@ running from source. For a scripted install or removal of the menu entry, use
 
 ## Inputs
 
-| Input | Default path | Needed for |
+| Input | Default path in a checkout | Needed for |
 |---|---|---|
-| System dump from your own console (`storage_mlc01/` + `system/`) | `build/dumps/console` | Virtual NAND, `root`, system title bundles |
+| System dump from your own console (`storage_mlc01/` + `system/`) | `build/dumps/console` | Console storage, `root`, system title bundles |
 | Decrypted `fw.img` body from the same console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
 | Console storage (virtual NAND) | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
 
@@ -64,10 +71,10 @@ The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `script
 
 ```sh
 # Build rpxrecomp, host/cafe, IOSU, root and every system title into build/recomp.
-# Uses the local dumps, creates the virtual NAND if it is missing, strips build intermediates.
+# Uses the local dumps, creates the console storage if it is missing, strips build intermediates.
 make system
 
-# Open the title library
+# Open the library
 make run                     # or build/recomp/host/cafe
 
 # Run one title
@@ -93,18 +100,21 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
   its folder on the window.
 - While a game runs, a strip under the page's name shows it with **Resume** and **Stop game**. Play on another
   game asks before it stops the running one. Mods and storage can change only after it stops.
-- While a game starts, **Cancel** beside Play stops it.
+- While a game starts, **Cancel** beside Play stops it without a question.
+- Choosing a dump, firmware, a game or a mod opens a file dialog in your home folder. The AppImage uses your
+  desktop's own dialog where there is one. If it returns a folder inside the dump, or `code`, `content` or
+  `meta` inside the game, Cafe takes the folder around it.
 
 | Action | Result |
 |---|---|
-| Select a title and press Return or controller A | Boots the system with that title. A title that is not compiled, or was compiled for another version of Cafe, is compiled first |
+| Select a game and press Return or controller A | Starts that game. One that is not compiled yet, has an outdated build or needs a rebuild for its mods is compiled first. A build is outdated when it was made for another version of Cafe or before the game's files changed |
 | Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop game, or the window's close button while a game runs | Asks first, then returns to the library |
 | Quit Cafe while a game runs | Asks first, then stops the game and quits |
-| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart game** (**Try again** if it never started) is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
-| **Restart** in the sidebar | Opens Cafe again on the same page and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
-| `make` built another Cafe while one is open | No title starts until you restart Cafe, since titles run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
-| Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop game exits |
+| A game stops because of an error | A dialog says why, with **Open Logs** and **Copy**. **Restart game** (**Try again** if it never started) is there when the library can start that game, which leaves out the HOME Menu, and the console software did not just refuse it |
+| **Restart** in the sidebar | Opens Cafe again on the same page and game. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting game |
+| `make` built another Cafe while one is open | No game starts until you restart Cafe, since games run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
+| Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly. Stop game asks, then exits |
 | `CAFE_UI=sdl` | A bare SDL window |
 | `SDL_VIDEO_DRIVER=offscreen` | A headless run |
 
@@ -116,24 +126,14 @@ An empty library shows three steps:
    missing or wrong.
 2. **Console storage:** creates the folder that holds your games, saves and settings from the dump.
 3. **Your first game:** copies a game into the console storage and compiles it, with the system files that every
-   title needs (IOSU and root).
+   game needs (IOSU and root).
 
 The HOME Menu and the other system apps are optional. Build them on the Storage page, where a build that was
 stopped continues with the ones that are missing. They are built from the dump, so Cafe names the installed
-ones that the dump lacks. Of the Wii U Menus, only the one that the NAND starts is built.
+ones that the dump lacks. Of the Wii U Menus, only the one that the console storage starts is built.
 
-A complete dump holds:
-
-| Path | Without it |
-|---|---|
-| `storage_mlc01/sys/title` | It is not a console dump |
-| `system/title/00050010/1000400a` | No title can be compiled |
-| `system/config` | The console has no settings |
-| `system/rights` | No game can be added, because their tickets are here |
-| `system/proc/prefs` | Settings start at their defaults |
-
-The firmware body is the decrypted contents of `fw.img` without its 0x200-byte header. The `fw.img` in a
-dump is encrypted and does not work. Keep the file: games read it when they start.
+[Getting started](getting-started.md) lists what a complete dump holds, what the firmware body is and which
+games can be added.
 
 ### Storage page
 
@@ -141,28 +141,37 @@ The Storage page does these:
 
 - Verifies, creates and resets the console storage.
 - Backs up saves.
-- Pulls a fresh dump from the console.
+- Pulls a fresh dump from the console. See [Pull from console](#pull-from-console).
 - Builds the HOME Menu and the other system apps.
 
 | Item | Behavior |
 |---|---|
-| Reset | Needs a complete dump, including `system/title/00050010/1000400a/code/root.rpx`. Asks first, and another button confirms. Creates and checks the new NAND, then keeps the old one next to it as a dated backup |
-| Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the NAND |
-| Backing up one title's saves | Game settings, under Save data |
-| Tool and dump | The release build of `rpxrecomp` and the dump in `build/dumps/console` |
+| Reset | Needs a complete dump, including `system/title/00050010/1000400a/code/root.rpx`. Asks first, and another button confirms. Creates and checks the new storage, then keeps the old one next to it as a dated backup |
+| Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the console storage |
+| Backing up one game's saves | Game settings, under Save data |
+| Tool and dump | The release build of `rpxrecomp`, and the dump folder chosen here ([default](#inputs)) |
 | `CAFE_DUMPS` | Use a different dump directory |
 | `CAFE_REPO` | Set to the repository root if you built outside the default output tree, so Cafe can find the tool and dump |
+
+#### Pull from console
+
+**Pull** copies the system files over the network, without the firmware body. It needs
+[cafe-debug](https://github.com/sunryze-git/cafe-debug) on your PATH, or its path in `CAFE_DEBUG`, and
+cafe-debug's agent running on a console with Aroma. It uses the `cafe-debug sd pull` command, which cafe-debug
+0.4.1 does not have. Without it, [copy the folders yourself](getting-started.md#system-files).
 
 ### Add a game
 
 **Add game…** in the library or on the Storage page installs a decrypted dump of a game, its update or its DLC from your
 own console.
 
-1. Choose the title's folder, or drop the folder on the Cafe window. The folder holds `code`,
-   `content` and `meta`. It needs `code/app.xml` and, for a game or an update, the RPX.
+1. Choose the game's folder, or drop the folder on the Cafe window. The folder holds `code`,
+   `content` and `meta`. A game needs its RPX in `code`. `code/app.xml` holds the title ID.
+   Without it, the folder has to be named as on the console, such as `00050000/10101234`.
    `code/title.tmd` is optional.
-2. Cafe runs `rpxrecomp nand install`, which copies the title into the NAND when its signed ES
-   ticket is present in `slc/rights` ([runtime](runtime.md#virtual-nand)).
+2. Cafe runs `rpxrecomp nand install`, which copies it into the console storage when its signed ES
+   ticket is present in `slc/rights` ([runtime](runtime.md#virtual-nand)). The ticket comes from the console
+   dump ([which games qualify](getting-started.md#games)).
 3. Cafe recompiles the installed copy into `bundles/<title ID>`, inside the dev shell when Cafe runs
    from the source tree.
 4. The game is in the library from step 2 on. If the build fails or is canceled, Play tries again.
@@ -172,7 +181,7 @@ own console.
 | Installing an update | Builds its game again |
 | An update whose game is not installed yet | Applies once the game is added |
 | DLC | Has no program, so it is installed without a build |
-| Another version of an installed game, update or DLC | Replaces it completely, and its game is built again. Saves stay. If it fails, the installed one stays |
+| Another version of an installed game, update or DLC | Replaces it completely. Saves stay. Except for DLC, the game is built again. If it fails, the installed one stays |
 | The same files as the installed ones | Copies nothing and says so. A game is built again, which retries a build that failed |
 | An update that is added but not compiled yet | Play compiles the game with it first |
 | A mod with code patches or hooks that was added, removed, or turned on or off | The game needs a rebuild. **Rebuild** on its Mods page or the next Play compiles it. Undoing the change ends the need |
@@ -181,28 +190,28 @@ own console.
 
 ### Build progress
 
-While Cafe builds titles (add, rebuild, Play or the system apps), a popup shows the title, a progress bar
+While Cafe compiles (add, rebuild, Play or the system apps), a popup shows the game or app, a progress bar
 and an estimate of the time left.
 
 | Item | Behavior |
 |---|---|
 | Estimate | Appears after a few of the generated C files have compiled |
-| **Hide** | Keeps the build running. After Play, the title then waits for you to press Play again |
-| **Show progress**, or **Compiling** in the top bar | Brings the popup back |
+| **Hide** | Keeps the build running. After Play, the game then waits for you to press Play again |
+| **Show progress**, or **Compiling** in the sidebar | Brings the popup back |
 | **Cancel** | Stops the build. Finished system files and system apps stay. An unfinished game starts over next time |
-| Quit | Asks first, because it stops the build. It also asks while Cafe copies a game, creates or resets the storage, backs up saves or pulls a dump |
+| Quit, or the window's close button | Asks first, because it stops the build. It also asks while Cafe copies a game, creates or resets the storage, backs up saves or pulls a dump |
 | **Play** | Starts the added or rebuilt game when the build has ended |
-| Cafe itself | Stays open and is not rebuilt. After you update the source tree, builds stop with a message until you run `make` and restart Cafe, if titles built from the new sources would not run in the open one |
+| Cafe itself | Stays open and is not rebuilt. After you update the source tree, builds stop with a message until you run `make` and restart Cafe, if games built from the new sources would not run in the open one |
 | `RPX_PROGRESS` | Cafe sets it for the commands it runs. It makes `scripts/setup.sh` and `runtime/recomp.mk` print `rpx-progress:` lines for Cafe. They print nothing without it |
 | `RPX_SKIP_HOST=1` | Cafe sets it for the commands it runs. `scripts/setup.sh` and the bundle builds then use the `cafe` that is there instead of building it |
 
 ### Console settings
 
-**Settings → Console** changes what the system software reads from the NAND's settings files
+**Settings → Console** changes what the system software reads from the settings files in the console storage
 (`slc/proc/prefs`): language, country, initial setup, parental controls and the GamePad's rumble
 setting.
 
-- It writes nothing while a title runs.
+- It writes nothing while a game runs.
 - It copies each file to `backups/console/` before it changes.
 - A reset starts again from the dump's files.
 
@@ -210,7 +219,7 @@ setting.
 
 | Use | Command or setting |
 |---|---|
-| Pull fresh dumps from a live console. It never runs unless you ask for it | `scripts/setup.sh --pull` |
+| Pull fresh dumps from a live console, with [cafe-debug](#pull-from-console). It never runs unless you ask for it | `scripts/setup.sh --pull` |
 | Name the console, if it needs an address | `--console <address>` |
 | Build only some titles, or keep the C and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
 | Leave a part as it is (`iosu`, `root`, `menu` or another title) | `--skip <name>` |
@@ -220,25 +229,25 @@ After each part it checks that a usable build is there, new or kept from before,
 ## Settings
 
 The Settings page of Cafe has seven sections. Most apply at once. The engine settings in Advanced,
-the output device and the shader arithmetic apply the next time a game starts. V-Sync
-needs Cafe itself to restart, which it offers, as does every one of these when Cafe boots one title
+the output device and the shader arithmetic apply the next time a game starts. Vsync
+needs Cafe itself to restart, which it offers, as does every one of these when Cafe boots one game
 directly. The settings are stored in `~/.config/cafe`.
 
 | Section | Holds |
 |---|---|
 | Display | Fullscreen, where the GamePad screen goes (beside the TV, hidden or in its own window), and the picture's scaling filter, anti-aliasing, sharpening, brightness, contrast and saturation ([graphics](graphics.md#output-scaling)) |
-| Graphics | Renderer mode, internal resolution, anisotropic filtering, vsync, the [performance overlay](#performance-overlay), and shader hacks ([graphics](graphics.md#hacks)) |
+| Graphics | Renderer mode, internal resolution, anisotropic filtering, Vsync, the [performance overlay](#performance-overlay), exact multiply-add ([graphics](graphics.md#multiply-add-rounding)) and Fast shader math ([graphics](graphics.md#hacks)) |
 | Audio | Volumes, muting and the [output choices](#audio) |
-| Controls | Controller dead zones, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
-| Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, and whether the guest pauses while the menu is open |
-| Console | The NAND's language, country, initial setup, parental controls and GamePad rumble |
+| Controls | Stick dead zone, trigger threshold, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
+| Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, whether the game pauses while the menu is open, and the menu hint at launch |
+| Console | The console's language, country, initial setup, parental controls and GamePad rumble |
 | Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
 
 ## Performance overlay
 
 Show the overlay in either of two ways:
 
-- Press **F3** while a title runs in the Cafe window.
+- Press **F3** while a game runs in the Cafe window.
 - Turn on **Settings → Graphics → Performance overlay**.
 
 It samples guest GX2 swaps every half second. FPS, frame time and the percentiles describe guest
@@ -288,7 +297,7 @@ choices:
 |---|---|
 | Latency | How much mixed audio waits in the output queue. See the table below. Applies at once |
 | Resampling | How a voice played at a different rate is interpolated. Linear is the default. Cubic follows the samples' curve more closely and delays the voice by one source sample. A voice a title sets to no interpolation stays unfiltered. Applies at once |
-| Play | The TV's mix, the GamePad's mix or both summed (the default). Applies at once |
+| Play audio on | The TV's mix, the GamePad's mix or both summed (the default). Applies at once |
 | Output device | Part of a playback device's name, in any case. Empty uses the system default, as does a name that matches nothing. The log lists the names the host finds when it opens audio. Applies the next time a game starts |
 
 Latency levels:
@@ -318,7 +327,7 @@ Cafe connects to the local Discord desktop client and retries if it is closed.
 | State | Shown |
 |---|---|
 | Until the first frame | "Browsing the library" |
-| After the first frame | The running title's name and elapsed play time |
+| After the first frame | The running game's name and elapsed play time |
 | The guest switches titles, for example from HOME Menu | The name follows within a few seconds |
 | The game ends | "Browsing the library" |
 | **Share activity** turned off | Disconnects immediately |

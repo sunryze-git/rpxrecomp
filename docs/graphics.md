@@ -141,8 +141,8 @@ VK_EXT_host_image_copy" make -C tests check-vulkan
 
 ## Internal resolution
 
-Settings → Graphics → Internal resolution draws guest render targets at 0.5x to 4x their size, in
-steps of 0.5. A valid `RECOMP_LATTE_RENDER_SCALE` sets the same scale and overrides the setting.
+Settings → Graphics → Internal resolution draws guest render targets at 0.5x, 1x, 1.5x, 2x, 3x or 4x
+their size. A valid `RECOMP_LATTE_RENDER_SCALE` (0.5 to 4, in steps of 0.5) overrides the setting.
 
 How the scaled copy is used:
 
@@ -386,13 +386,14 @@ A valid override sets the view and overrides the setting.
 
 ## Hacks
 
-Settings → Graphics → Hacks holds options that trade accuracy for speed.
+Two options on Settings → Graphics trade accuracy for speed and can break games:
 
-- Standalone toggles under Hacks are off by default; Performance renderer mode (the default) already enables fast cube maps.
-- They take effect the next time a texture is rebuilt (Fast shader math at the next start).
-- They can break games.
-- Restore in Graphics resets Renderer mode to Performance and turns the standalone toggles off again.
-- [Fast shader math](#fast-shader-math) is the other hack.
+- **Fast shader math**, under Hacks, is off by default and applies the next time a game starts. See
+  [Fast shader math](#fast-shader-math).
+- **Renderer mode**, under Rendering, turns on [fast cube maps](#fast-cube-maps) with Performance, the
+  default. A change takes effect the next time a texture is rebuilt.
+
+**Restore graphics defaults** sets Renderer mode to Performance and turns Fast shader math off.
 
 ### Fast cube maps
 
