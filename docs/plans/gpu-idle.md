@@ -1,7 +1,7 @@
 # Keep the GPU busy
 
-**Goal:** stop the GPU from idling while the render thread records, and stop occlusion queries from splitting
-render passes. Both are general; no title or vendor checks.
+**Goal:** use the hardware we have. Stop the GPU from idling while the render thread records, stop occlusion queries
+from splitting render passes, and run the render thread on a fast core. No title or vendor checks.
 
 ## Done criteria
 1. Queries that share targets share a render pass and still return exact counts: `gx2_vk_raster_test async-occlusion`
@@ -10,13 +10,18 @@ render passes. Both are general; no title or vendor checks.
 3. A GPU-bound and a CPU-bound device both get shorter frames, at least 3 alternating runs per setup.
 4. A fast desktop GPU shows no slowdown in Mario Kart 8 and Splatoon: CPU and GPU time per frame, alternating runs.
 5. Screenshots of both titles match the base build apart from animation.
-6. **manual (user):** a title with lens flares or other occlusion effects looks right on a real display.
+6. Every speed result also reports use: busy time and clock of each core group, of the busiest threads and of the GPU.
+   A title below its frame cap needs a named limit.
+7. On a machine with mixed cores only the render thread is narrowed, and its helpers may use every core.
+8. **manual (user):** a title with lens flares or other occlusion effects looks right on a real display.
 
 ## Chunks
 - [x] Let a render pass span occlusion counter events (`gx2_vk_raster.cpp`, `latte_gpu_test.cpp`).
 - [x] Submit every 128 draws instead of 512 (`gx2_vk_raster.cpp`).
 - [x] Measurements for criteria 3 to 5.
-- [ ] One independent review.
+- [x] One independent review of the first two changes: no blocking defect, criterion 4 not met as written.
+- [x] Keep the render thread on the fastest cores (`host_cores.h`, `latte_tcl.cpp` and the worker pools).
+- [ ] A short review of the core change.
 
 ## Progress
 - With both changes, all 186 raster test commands pass on RADV with validation and no messages, `async-occlusion`
@@ -34,6 +39,21 @@ render passes. Both are general; no title or vendor checks.
   time per frame. Both titles stay at their 60 FPS cap with most of the frame free.
 - Screenshots of both titles on the desktop, and of Mario Kart 8 on the Frame, match main apart from animation.
 - A sweep of 32 to 512 draws on a slower GPU was also fastest at 128.
+- The limit on the Steam Frame was sequence, not hardware. The title sends a frame, waits for the GPU to finish it,
+  sends a little more, waits again, then runs its logic. The render thread's recording was the longest step, and the
+  scheduler moved it between fast and slow cores.
+- Steam Frame, Mario Kart 8 race, frames 2200-4240, 3 alternating runs, all changes against the 512 draw limit:
+  | | before | after |
+  |---|---|---|
+  | FPS (cap 60) | 48.4, 48.3, 47.0 | 59.4, 60.0, 60.0 |
+  | Frames over 20 ms | 30% | 1.8% |
+  | Render thread CPU per frame | 11.0 ms | 7.7 ms |
+  | Render thread busy | 53% | 46% |
+  | GPU busy | 37% | 43% |
+
+  Only the render thread is narrowed to core 7. All 186 raster test commands and `make test-core` pass.
+- Refuted, one run each: retiring frames before pending occlusion results land gave 57.5 FPS with a lead of 2
+  submissions and 54.1 with 16, against 57.3 without it. Raising the thread's minimum utilization clamp gave 58.6.
 
 ## Friction
 - The raster suite needs `RECOMP_VK_READBACK_STRICT=1`, which only the Makefile sets; a hand-written runner fails
