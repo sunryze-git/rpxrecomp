@@ -105,6 +105,19 @@ int main() {
     all.feed("rpx-progress: link", now);
     assert(all.percent() == 99 && all.remaining(now) == 0);
 
+    // Cafe's own builds leave out the runtime, so the first stage counts, and the last has its own rate.
+    BuildProgress core;
+    core.reset(now = 0);
+    core.feed("rpx-progress: stage 1 2 iosu", now);
+    core.feed("rpx-progress: stage 2 2 root", now += 60000);
+    assert(core.remaining(now) == 60000);
+    BuildProgress last;
+    last.reset(now = 0);
+    last.feed("rpx-progress: stage 1 1 root", now);
+    last.feed("rpx-progress: build 40", now);
+    for (int i = 0; i < 3; ++i) last.feed("rpx-progress: object", now += 1000);
+    assert(near(last.remaining(now), 37000));
+
     // Names hold spaces and are optional.
     BuildProgress named;
     named.reset(0);

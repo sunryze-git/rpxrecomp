@@ -41,8 +41,8 @@ public:
             const size_t first = rest.find(' '), second = first == rest.npos ? first : rest.find(' ', first + 1);
             const int index = number(rest.substr(0, first)), count = first == rest.npos ? 0 : number(rest.substr(first + 1, second - first - 1));
             if (index < 1 || count < index) return false;
-            // The runtime build, the first stage, is not like a title's, so it says nothing of the others.
-            if (stage > 1) {
+            // The runtime build is not like a title's, so it says nothing of the others.
+            if (stage > 0 && name != "host") {
                 finishedStages++;
                 finishedTime += now - stageStarted;
             }
@@ -144,7 +144,7 @@ private:
     double estimateFinish(int64_t now) const {
         const double current = stageFinish(now);
         if (stages == 0) return current;
-        if (finishedStages == 0) return -1;
+        if (finishedStages == 0) return stage == stages ? current : -1;
         const double average = double(finishedTime) / finishedStages;
         const double left = std::max(0.0, double(stages - stage) * average);
         return (current >= 0 ? current : double(std::max<int64_t>(stageStarted + int64_t(average), now))) + left;
