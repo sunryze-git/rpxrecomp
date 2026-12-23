@@ -134,7 +134,7 @@ Item {
         spacing: Theme.s2
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: page.running ? page.runningTitle || "A title is running"
+            text: page.running ? page.runningTitle || "A game is running"
                 : page.runningTitle ? "Starting " + page.runningTitle + "…" : "Starting…"
             color: Theme.ink
             font.pixelSize: Theme.tTitle
@@ -143,7 +143,7 @@ Item {
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
             visible: !page.starting
-            text: "Open Cafe without a title to choose from your library."
+            text: "Open Cafe on its own to choose from your library."
             color: Theme.muted
             font.pixelSize: Theme.tBody
         }

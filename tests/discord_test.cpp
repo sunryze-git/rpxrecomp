@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     peer = accept();
     assert(activity() == playing);
     presence.play({});
-    assert(activity()["details"] == "Playing a Wii U title");
+    assert(activity()["details"] == "Playing a Wii U game");
     // Back in the library, the title and its time go.
     presence.browse();
     const auto browsing = activity();

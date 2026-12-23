@@ -7,8 +7,8 @@ SettingRow {
     property bool running: false
     visible: Preferences.restartNeeded
     title: "Restart to apply"
-    detail: running ? "Stop the current title before restarting"
-          : NandStore.busy ? "Wait for the NAND task to finish"
+    detail: running ? "Stop the running game before restarting"
+          : NandStore.busy ? "Wait for the running task to finish"
           : "Cafe will reopen here"
     CafeButton {
         text: "Restart now"

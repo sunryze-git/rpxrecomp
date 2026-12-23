@@ -224,10 +224,9 @@ QString NandStore::describeStep(const QString &line) {
     if (step.contains("(skipped")) return {};
     const QString word = step.section(' ', 0, 0);
     if (word == "rpxrecomp") return "Building the recompiler";
-    if (word.startsWith("nand")) return "Updating the NAND";
+    if (word.startsWith("nand")) return "Updating the console storage";
     if (word == "host") return "Building the runtime";
-    if (word == "iosu") return "Building IOSU";
-    if (word == "root") return "Building root";
+    if (word == "iosu" || word == "root") return "Building the console's system files";
     for (const QStringList &fields : system_title_fields())
         if (fields[0] == word) return "Building " + fields[3];
     return "Building " + word;
@@ -369,7 +368,7 @@ QString NandStore::missingTools() const {
 
 QString NandStore::pullBlocked() const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
-    if (agent.isEmpty()) return "Install cafe-debug, the console agent's client, to pull from a console";
+    if (agent.isEmpty()) return "Copying straight from a Wii U needs the cafe-debug tool. Without it, choose a dump folder above";
     return {};
 }
 
@@ -380,17 +379,17 @@ QStringList NandStore::missingCore() const {
     return missing;
 }
 
-QString NandStore::partsBlocked(const QStringList &parts) const {
+QString NandStore::partsBlocked(const QStringList &parts, const QString &place) const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
     if (!dump_builds)
         return QFileInfo(dumps + "/storage_mlc01/sys/title").isDir()
-            ? QString("Copy system/") + root_program + " from your console into the dump, then recheck it on the Storage page"
-            : QString("Choose your console dump on the Storage page");
-    if (parts.contains("iosu") && !firmware_ready) return "Choose your console's decrypted firmware on the Storage page";
+            ? QString("Copy system/") + root_program + " from your console into the dump, then recheck it " + place
+            : "Choose your console dump " + place;
+    if (parts.contains("iosu") && !firmware_ready) return "Choose your console's decrypted firmware " + place;
     return {};
 }
 
-QString NandStore::buildBlocked() const { return partsBlocked(missingCore()); }
+QString NandStore::buildBlocked() const { return partsBlocked(missingCore(), "above"); }
 
 QString NandStore::importBlocked() const {
     if (tool.isEmpty()) return no_recompiler();
@@ -586,6 +585,7 @@ void NandStore::setDumpPath(const QString &location) {
         if (!QFileInfo(chosen + "/storage_mlc01").isDir() && QFileInfo(parent + "/storage_mlc01/sys/title").isDir())
             chosen = parent;
     }
+    if (initialized && storage_dump.isEmpty()) storage_dump = dumps;
     QSettings saved("cafe", "cafe");
     if (chosen.isEmpty()) saved.remove("console/dumpPath");
     else saved.setValue("console/dumpPath", chosen);
@@ -791,6 +791,7 @@ void NandStore::initialize() {
 void NandStore::finishStorage(const QString &message) {
     refresh();
     if (!initialized) return finish("Could not create the console storage. Open Logs for details.", false);
+    storage_dump.clear();
     if (!nand_problem.isEmpty()) return finish("The console storage is incomplete. Missing: " + nand_problem + ".", false);
     finish(message, true);
 }
@@ -824,7 +825,7 @@ void NandStore::reset() {
             }
             return finish("Could not replace the storage. Yours is unchanged, and the new one is in " + QFileInfo(fresh).fileName() + ".", false);
         }
-        report("saved the previous NAND at " + backup);
+        report("saved the previous console storage at " + backup);
         finishStorage("New storage created. The old one is kept as " + QFileInfo(backup).fileName() + ".");
     });
 }
@@ -895,7 +896,7 @@ void NandStore::backupSaves(const QString &id, const QString &name) {
     running = "backup";
     backup_id = id;
     if ((!id.isEmpty() && id.size() != 16) || !QFileInfo(source).isDir())
-        return finish(id.isEmpty() ? "There are no saves yet" : "This title has no saves yet", false);
+        return finish(id.isEmpty() ? "There are no saves yet" : "This game has no saves yet", false);
     QString label = id.isEmpty() ? QString("All saves") : name.isEmpty() ? id : name;
     for (const QChar bad : QStringLiteral("/\\:*?\"<>|")) label.remove(bad);
     label = label.simplified();
@@ -922,7 +923,7 @@ void NandStore::pull(const QString &console) {
     if (process || !pullBlocked().isEmpty()) return;
     QStringList arguments{"--pull", "--no-build", "--dumps", dumps, "--nand", root};
     if (!console.trimmed().isEmpty()) arguments << "--console" << console.trimmed();
-    run("pull", setup, arguments, "Pulled a fresh dump and updated the NAND", "Could not pull from the console");
+    run("pull", setup, arguments, "Pulled a fresh dump and updated the console storage", "Could not pull from the console");
 }
 
 void NandStore::build() {
@@ -994,7 +995,7 @@ void NandStore::play(const QString &id, const QString &name, bool outdated) {
         refresh();
         // A build can end well and still not suit this Cafe, for example when the runtime changed under it.
         if ((isReady && !isReady(id)) || !missingCore().isEmpty())
-            return finish("Could not start " + name + ": " + (stale_bundle.isEmpty() ? "its build is missing" : stale_bundle), false);
+            return finish("Could not start " + name + ": " + (stale_bundle.isEmpty() ? "its build is missing" : "its build is outdated"), false);
         finish(name + " is ready to play.", true);
         if (!wait) emit launchReady(id, name);
     };
@@ -1047,10 +1048,10 @@ void NandStore::importTitle(const QString &location) {
         (QFileInfo(game + "/code/app.xml").isFile() || titleFolder.match(game).hasMatch()))
         source = game;
     forgetTarget();
-    run("import", tool, {"nand", "install", source, root}, {}, "Could not add the title",
+    run("import", tool, {"nand", "install", source, root}, {}, "Could not add the game",
         [this] {
             const auto installed = QRegularExpression(R"(: (already installed|installed|replaced) ([0-9a-f]{16}) \((.+)\)$)").match(lastLine);
-            if (!installed.hasMatch()) return finish("Could not add the title. Open Logs for details.", false);
+            if (!installed.hasMatch()) return finish("Could not add the game. Open Logs for details.", false);
             // The recompiler knows the program's name, and the library the game's.
             const QString id = installed.captured(2), name = nameOf ? nameOf(id) : QString();
             buildInstalled(id, name.isEmpty() ? installed.captured(3) : name, installed.captured(1));
@@ -1086,9 +1087,9 @@ void NandStore::rebuildTitle(const QString &id, const QString &name) {
     forgetTarget();
     if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked + ".", false);
     if (!QRegularExpression(R"(^00050000[0-9a-fA-F]{8}\z)").match(id).hasMatch())
-        return finish("Invalid game title ID", false);
+        return finish("Invalid game ID", false);
     const QString game = id.toLower();
-    if (titleDirectory(game).isEmpty()) return finish("Could not find " + game + " in the NAND", false);
+    if (titleDirectory(game).isEmpty()) return finish("Could not find " + game + " in the console storage", false);
     const QString title = name.isEmpty() ? game : name;
     buildTitleBundle("rebuild", game, title, [this, title] { finish("Rebuilt " + title + ".", true); });
 }
@@ -1100,7 +1101,7 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     const QString failed = job == "import" ? "Added " + name + ", but could not compile it" : "Could not compile " + name;
     if (tool.isEmpty()) return finish(failed + ". " + no_recompiler() + ".", false);
     const QString directory = titleDirectory(id);
-    if (directory.isEmpty()) return finish(failed + ": it is not in the NAND", false);
+    if (directory.isEmpty()) return finish(failed + ": it is not in the console storage", false);
     QStringList arguments{directory, "-o", output_directory() + "/bundles/" + id, "--nand", "--coreinit", "all", "--gx2", "real"};
     const QString modsDir = QString::fromStdString(mods::default_mods_dir(root.toStdString()));
     if (QFileInfo(modsDir).isDir()) arguments << "--mods-dir" << modsDir;

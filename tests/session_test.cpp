@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
     assert(!session.canRestartFailed() && !session.failureCause().contains("-5"));
     assert(session.failedToStart());
     assert(session.failureReport({}).contains("0005000010000005: -5"));
-    assert(session.failureCause().contains("start this title"));
+    assert(session.failureCause().contains("start this game"));
     // A running title asked for another that was refused. The running one stopped, and can start again.
     for (const auto &[target, name] : {std::pair{"0005003010010109", "0005003010010109"}, std::pair{"0005000010000007", "Seven"}}) {
         const CafeUiTitle both[] = {listed, {0x0005000010000007, "", "Seven"}};

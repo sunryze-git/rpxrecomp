@@ -85,7 +85,7 @@ QString Session::failureCause() const {
     if (refused.isEmpty()) return crash_cause(failure);
     const QString name = refused == failed_id ? QString() : TitleLibrary::name(refused.toULongLong(nullptr, 16));
     return QStringLiteral("The console software refused to start %1. Its error code is in the details.")
-        .arg(refused == failed_id ? QStringLiteral("this title") : name.isEmpty() ? refused : name);
+        .arg(refused == failed_id ? QStringLiteral("this game") : name.isEmpty() ? refused : name);
 }
 
 QString Session::failureReport(const QVariantMap &settings) const {

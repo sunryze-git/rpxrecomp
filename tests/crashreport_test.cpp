@@ -10,6 +10,16 @@ int main() {
     assert(crash_cause("fatal [host]: cannot start the console: create device returned VkResult -4")
                .startsWith("The graphics driver stopped responding."));
     assert(crash_cause("crash [GX2]: create image returned VkResult -13") == crashed);
+    assert(crash_cause("fatal [host]: cannot start the console: create device returned VkResult -13")
+               .startsWith("The graphics driver reported an error."));
+    // So is a fatal error of the program, but not one that names a file, a title or the game's own reason.
+    for (const char *text : {"trap at 1234ABCD (r3=12345678 r4=\"?\" r5=\"?\")", "system call 0x1C00 at 01000000 is not implemented",
+                             "IOSU MCP at 0x05001234 jumps to 0x00000000, which the recompiler did not find"})
+        assert(crash_cause(QString("fatal [GX2]: ") + text) == crashed);
+    for (const char *text : {"cannot open /games/0005000E/deadbeef.so", "OSFatal: error 12345678", "cannot load deadbeef.so"})
+        assert(crash_cause(QString("fatal [host]: ") + text) == text);
+    assert(crash_cause("fatal [host]: /iosu/iosu.so needs the decrypted fw.img body: no original file with SHA-256 00. Choose it")
+               .contains("Choose it again on the Storage page."));
     // A fatal error's cause is the reason after the thread. Any other message stands as it is.
     assert(crash_cause("fatal [host]: cannot open root.so") == "cannot open root.so");
     assert(crash_cause("Failed to start") == "Failed to start");
@@ -28,7 +38,7 @@ int main() {
 
     // The report leaves out the name, report file and ID when it has none of them.
     const QString bare = crash_report("", "", "The runtime crashed.", "", {{"rendererMode", 0}, {"resolutionScale", 1.0}}, when, "/home/alice");
-    assert(bare == "The title stopped\n"
+    assert(bare == "The game stopped\n"
                    "Error: The runtime crashed.\n"
                    "Renderer: Accurate, 1x internal resolution\n"
                    "Time: 2026-12-21T12:30:05Z\n");

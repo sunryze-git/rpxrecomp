@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
     {
         QFile lock(nand + "/.lock");
         assert(lock.open(QIODevice::ReadWrite) && platform::try_lock_file(lock.handle()));
-        assert(!store.set("language", 5) && store.problem().contains("running title"));
+        assert(!store.set("language", 5) && store.problem().contains("running game"));
         assert(read(prefs + "/cafe.xml") == cafe);
     }
     assert(store.set("language", 5));

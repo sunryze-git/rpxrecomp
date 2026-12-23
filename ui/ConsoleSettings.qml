@@ -1,7 +1,7 @@
 import QtQuick
 import Cafe.Ui
 
-// What the console's system software and titles read from the NAND's settings files.
+// What the console's system software and games read from the settings files in the console storage.
 Column {
     id: page
     property bool running: false
@@ -49,9 +49,9 @@ Column {
         width: parent.width
         topPadding: Theme.s2
         bottomPadding: Theme.s2
-        text: !ConsoleStore.exists ? "Create the NAND on the Storage page to change these settings."
-            : page.running ? "Stop the running title to change these settings."
-            : "Titles read these settings when they start. Each file is copied to the backups folder next to the NAND before it changes."
+        text: !ConsoleStore.exists ? "Create the console storage on the Storage page to change these settings."
+            : page.running ? "Stop the running game to change these settings."
+            : "Games read these settings when they start. Each file is copied to the backups folder before it changes."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
@@ -60,7 +60,7 @@ Column {
     SettingGroup { text: "System"; topPadding: Theme.s3 }
     SettingRow {
         title: "Language"
-        detail: "The language of the Wii U Menu and of titles that support it"
+        detail: "The language of the Wii U Menu and of games that support it"
         enabled: page.editable
         Picker {
             label: "Language"
@@ -114,7 +114,7 @@ Column {
     SettingGroup { text: "GamePad" }
     SettingRow {
         title: "Rumble"
-        detail: "The setting titles read. Cafe does not rumble your controller."
+        detail: "The setting games read. Cafe does not rumble your controller."
         enabled: page.editable
         CafeSwitch {
             label: "Rumble"

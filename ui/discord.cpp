@@ -84,7 +84,7 @@ void DiscordPresence::browse() {
 
 void DiscordPresence::play(const QString &title) {
     started = QDateTime::currentSecsSinceEpoch();
-    details = title.isEmpty() ? "Playing a Wii U title" : title;
+    details = title.isEmpty() ? "Playing a Wii U game" : title;
     if (details.size() < 2) details.prepend("Playing ");
     details.truncate(128);
     if (details.back().isHighSurrogate()) details.chop(1);

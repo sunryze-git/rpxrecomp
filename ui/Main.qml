@@ -409,7 +409,7 @@ Item {
             Keys.onBackPressed: runtimeError.close()
             Text {
                 width: parent.width
-                text: (session.failedTitle || "The title") + (session.failedToStart ? " could not start" : " stopped")
+                text: (session.failedTitle || "The game") + (session.failedToStart ? " could not start" : " stopped")
                 color: Theme.ink
                 font.pixelSize: Theme.tTitle
                 font.weight: Font.DemiBold
@@ -463,7 +463,7 @@ Item {
                 CafeButton {
                     id: retry
                     visible: runtimeError.canRetry
-                    text: session.failedToStart ? "Try again" : "Restart title"
+                    text: session.failedToStart ? "Try again" : "Restart game"
                     primary: true
                     KeyNavigation.left: dismiss
                     KeyNavigation.up: detailsButton

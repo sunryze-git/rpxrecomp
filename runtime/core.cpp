@@ -367,7 +367,7 @@ Nand &nand() {
         if (root.empty()) return Nand::vol(vol_root()).release();
         std::string error;
         std::unique_ptr<Nand> opened = Nand::open(root, error);
-        if (!opened) fatal("NAND %s: %s", root.c_str(), error.c_str());
+        if (!opened) fatal("cannot open the console storage %s: %s", root.c_str(), error.c_str());
         if (!error.empty()) log_line("NAND: %s", error.c_str());
         guest_clock::keep_adjustment(root + "/clock");
         return opened.release();

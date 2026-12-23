@@ -188,7 +188,7 @@ The report file adds:
 
 ### Recording a trace
 
-1. In **Settings → Advanced → Diagnostics**, enable **Async import tracing** and restart Cafe.
+1. In **Settings → Advanced → Diagnostics**, enable **Record traces** and restart Cafe.
 2. Launch a title and quit soon after the bug appears.
 3. Find the new `trace-<time>-<pid>` folder beside the crash reports, usually in
    `build/run-output`. Each run keeps its own files.

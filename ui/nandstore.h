@@ -38,6 +38,8 @@ class NandStore : public QObject {
     Q_PROPERTY(QString firmwareStatus READ firmwareStatus NOTIFY changed)
     // Something was chosen, and it cannot be used.
     Q_PROPERTY(bool dumpWrong READ dumpWrong NOTIFY changed)
+    // Another dump was chosen since the storage was created.
+    Q_PROPERTY(bool dumpChanged READ dumpChanged NOTIFY changed)
     Q_PROPERTY(bool firmwareWrong READ firmwareWrong NOTIFY changed)
     // The NAND is there and lacks nothing that games need. The system apps are optional and do not count.
     Q_PROPERTY(bool complete READ complete NOTIFY changed)
@@ -120,6 +122,7 @@ public:
     QString dumpStatus() const { return dump_status; }
     QString firmwareStatus() const { return firmware_status; }
     bool dumpWrong() const { return dump_wrong; }
+    bool dumpChanged() const { return !storage_dump.isEmpty() && storage_dump != dumps; }
     bool firmwareWrong() const { return firmware_wrong; }
     QString nandProblem() const { return nand_problem; }
     int systemTotal() const { return system_total; }
@@ -236,7 +239,8 @@ private:
                     std::function<void()> then);
     // The parts every title needs that cannot run yet, and why setup.sh cannot build parts, or empty.
     QStringList missingCore() const;
-    QString partsBlocked(const QStringList &parts) const;
+    // place: where the page that shows this has the dump and the firmware.
+    QString partsBlocked(const QStringList &parts, const QString &place = "on the Storage page") const;
     // Ends building system apps: well only when all of `parts` can run.
     void finishApps(const QStringList &parts);
     // Removes what a command that did not end well left.
@@ -258,6 +262,8 @@ private:
     QString building, building_name, backup_id;
     // The first error a command printed, and the last line that says anything.
     QString firstError, lastLine;
+    // The dump that was chosen when the storage was there first, once another one is.
+    QString storage_dump;
     QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_missing, system_unavailable;
     // Which of iosu and root can run, and the IDs of the titles that can.
     QStringList ready_parts;

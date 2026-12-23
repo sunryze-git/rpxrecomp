@@ -30,7 +30,7 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     let (high, low) = ((id >> 32) as u32, id as u32);
     if !INSTALLABLE.contains(&high) {
         return Err(format!(
-            "{}: title {id:016x} is not a game, an update or add-on content",
+            "{}: this is not a game, an update or DLC ({id:016x})",
             source.display()
         ));
     }
@@ -56,7 +56,7 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     let from = fs::canonicalize(source).map_err(io_error(source))?;
     if from != destination && (from.starts_with(titles) || destination.starts_with(&from)) {
         return Err(format!(
-            "{}: this folder overlaps the installed titles. Choose a copy outside the storage",
+            "{}: this folder overlaps the installed games. Choose a copy outside the console storage",
             source.display()
         ));
     }
@@ -265,8 +265,8 @@ fn no_ticket(source: &Path, rights: &Path, id: u64) -> String {
              that includes system/rights, choose it on the Storage page, then use Reset there"
         )
     } else {
-        "your console storage has no game tickets, because its dump had no system/rights. Choose a complete \
-         dump on the Storage page, then use Reset there"
+        "your console storage has no game tickets. They come from system/rights in the dump. Choose a dump that \
+         has it on the Storage page, then use Reset there"
             .into()
     };
     format!("{}: {reason}", source.display())

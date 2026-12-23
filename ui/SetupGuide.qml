@@ -228,7 +228,8 @@ Column {
     Step {
         number: 1
         title: "Console files"
-        purpose: "Cafe runs your own console's software. Choose your Wii U dump and its decrypted firmware."
+        purpose: "Cafe runs your own console's software. Choose your Wii U dump and its decrypted firmware, and keep both where they are: "
+            + "games read the firmware when they start, and an update of Cafe can need the dump again."
         canRevisit: true
 
         Status {
@@ -294,7 +295,7 @@ Column {
     Step {
         number: 2
         title: "Console storage"
-        purpose: "Cafe keeps your games, saves and settings in a folder on this PC, called the virtual NAND. Your dump is not changed."
+        purpose: "Cafe keeps your games, saves and settings in a folder on this PC. Your dump is not changed."
 
         Status {
             readonly property string failed: guide.failure("reset") || (NandStore.exists ? "" : guide.failure("init"))
@@ -363,6 +364,7 @@ Column {
         Status {
             message: guide.working("import") || guide.failure("import")
                 || (NandStore.importBlocked ? NandStore.importBlocked + "."
+                    : NandStore.dumpChanged ? "Your console storage was made from the dump you had before. To use the new one, choose Reset on the Storage page."
                                             : "It is the decrypted folder with code, content and meta inside. You can also drop it here.")
             wrong: guide.failure("import").length > 0
         }

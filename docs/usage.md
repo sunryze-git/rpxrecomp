@@ -43,7 +43,7 @@ running from source. For a scripted install or removal of the menu entry, use
 |---|---|---|
 | System dump from your own console (`storage_mlc01/` + `system/`) | `build/dumps/console` | Virtual NAND, `root`, system title bundles |
 | Decrypted `fw.img` body from the same console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
-| Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
+| Console storage (virtual NAND) | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
 
 The host build needs:
 
@@ -101,7 +101,7 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 | Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop game, or the window's close button while a game runs | Asks first, then returns to the library |
 | Quit Cafe while a game runs | Asks first, then stops the game and quits |
-| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** (**Try again** if it never started) is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
+| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart game** (**Try again** if it never started) is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
 | **Restart** in the sidebar | Opens Cafe again on the same page and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
 | `make` built another Cafe while one is open | No title starts until you restart Cafe, since titles run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
 | Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop game exits |
@@ -114,8 +114,8 @@ An empty library shows three steps:
 
 1. **Console files:** the dump and the decrypted firmware body. Cafe checks both, and says what is
    missing or wrong.
-2. **Console storage:** creates the virtual NAND from the dump.
-3. **Your first game:** copies a game into the NAND and compiles it, with the system files that every
+2. **Console storage:** creates the folder that holds your games, saves and settings from the dump.
+3. **Your first game:** copies a game into the console storage and compiles it, with the system files that every
    title needs (IOSU and root).
 
 The HOME Menu and the other system apps are optional. Build them on the Storage page, where a build that was
@@ -133,13 +133,13 @@ A complete dump holds:
 | `system/proc/prefs` | Settings start at their defaults |
 
 The firmware body is the decrypted contents of `fw.img` without its 0x200-byte header. The `fw.img` in a
-dump is encrypted and does not work. Keep the file: titles read it when they start.
+dump is encrypted and does not work. Keep the file: games read it when they start.
 
 ### Storage page
 
 The Storage page does these:
 
-- Verifies, creates and resets the virtual NAND.
+- Verifies, creates and resets the console storage.
 - Backs up saves.
 - Pulls a fresh dump from the console.
 - Builds the HOME Menu and the other system apps.
@@ -232,7 +232,7 @@ directly. The settings are stored in `~/.config/cafe`.
 | Controls | Controller dead zones, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
 | Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, and whether the guest pauses while the menu is open |
 | Console | The NAND's language, country, initial setup, parental controls and GamePad rumble |
-| Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+| Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
 
 ## Performance overlay
 
@@ -389,7 +389,8 @@ It looks in this order:
 3. the NAND: the title's update, the title, then the OS title
 4. `vol/code` and `code` in the bundle or its parent directory, then the bundle itself
 
-So you can delete the dump once its titles are in the NAND. If no file matches, the program stops and
+So installed titles run without the dump. Keep it anyway: Cafe compiles `root` and the system apps
+from it, and an update of Cafe can need that again. If no file matches, the program stops and
 names the module. The library still opens.
 
 `iosu.so` needs the decrypted `fw.img` body in the same way, from `RECOMP_FW_IMG`, `RECOMP_DUMP_DIR`,

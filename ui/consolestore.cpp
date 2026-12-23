@@ -172,14 +172,14 @@ bool ConsoleStore::set(const QString &key, int value) {
     const Item *item = find_item(key);
     const int64_t number = stored_value(key, value);
     if (!item || number < 0) return refuse("That value is not one the console offers");
-    if (!exists()) return refuse("Create the NAND first");
+    if (!exists()) return refuse("Create the console storage first");
     const QString file_key = QString(item->name).section('.', 0, 0);
     const QString path = root + "/slc/proc/prefs/" + file_key + ".xml";
 
     // A running title holds this lock and reads the files whenever it likes.
     QFile lock(root + "/.lock");
     if (!lock.open(QIODevice::ReadWrite) || !platform::try_lock_file(lock.handle()))
-        return refuse("Stop the running title to change console settings");
+        return refuse("Stop the running game to change console settings");
 
     QFile file(path);
     if (file.exists()) {

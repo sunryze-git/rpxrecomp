@@ -87,7 +87,7 @@ pub fn default_root() -> Result<PathBuf, String> {
     };
     let data = absolute("XDG_DATA_HOME")
         .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
-        .ok_or("neither XDG_DATA_HOME nor HOME is an absolute path; name the NAND directory")?;
+        .ok_or("neither XDG_DATA_HOME nor HOME is an absolute path; name the console storage directory")?;
     Ok(data.join("rpxrecomp/nand"))
 }
 
@@ -415,12 +415,13 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
         return Err(format!("{}: no sys/title", storage.display()));
     }
     if root.join(MANIFEST).exists() {
-        return Err(format!("{}: already a NAND", root.display()));
+        return Err(format!("{}: already console storage", root.display()));
     }
     if root.exists() && !is_empty_dir(root) {
         return Err(format!("{}: not an empty directory", root.display()));
     }
-    root.file_name().ok_or("the NAND needs a directory name")?;
+    root.file_name()
+        .ok_or("the console storage needs a directory name")?;
     let error = |path: &Path| {
         let path = path.to_path_buf();
         move |e: io::Error| format!("{}: {e}", path.display())
@@ -470,7 +471,7 @@ fn missing_parts(slc: &Path) -> Vec<(&'static str, &'static str)> {
         .join("title/00050010/1000400a/code/coreinit.rpl")
         .is_file()
     {
-        missing.push(("title/00050010/1000400a", "no title can be compiled"));
+        missing.push(("title/00050010/1000400a", "no game can be compiled"));
     }
     if !slc.join("config/system.xml").is_file() {
         missing.push(("config", "the console has no settings"));
@@ -1675,7 +1676,10 @@ mod tests {
         assert_eq!(missing, ["title/00050010/1000400a", "config", "rights"]);
         assert_eq!(verify(&nand).unwrap_err(), "3 problems");
         let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
-        assert!(error.contains("your console storage has no game tickets"), "{error}");
+        assert!(
+            error.contains("your console storage has no game tickets"),
+            "{error}"
+        );
         let complete = Scratch::new("complete");
         assert!(missing_parts(&init_in(&complete, true).join("slc")).is_empty());
     }
@@ -1862,7 +1866,7 @@ mod tests {
             scratch.path("dumps").to_str().unwrap(),
             nand.to_str().unwrap(),
         ]));
-        assert!(again.unwrap_err().contains("already a NAND"));
+        assert!(again.unwrap_err().contains("already console storage"));
     }
 
     #[test]

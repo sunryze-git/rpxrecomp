@@ -12,7 +12,7 @@ Column {
     SettingGroup { text: "Rendering"; topPadding: Theme.s2 }
     SettingRow {
         title: "Renderer mode"
-        detail: "Performance is the default and enables tighter feedback copies, fast cube maps and frame-ahead sync. Accurate matches the console."
+        detail: "Performance is faster and suits most games. Try Accurate if a game's graphics look wrong."
         Segmented {
             label: "Renderer mode"
             model: ["Accurate", "Performance"]

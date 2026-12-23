@@ -426,8 +426,8 @@ int main(int argc, char **argv) {
 
     assert(NandStore::describeStep("== pull /vol/system/config") == "Pulling /vol/system/config");
     assert(NandStore::describeStep("== rpxrecomp") == "Building the recompiler");
-    assert(NandStore::describeStep("== nand: checking /a/nand") == "Updating the NAND");
-    assert(NandStore::describeStep("== nand init (/a/nand)") == "Updating the NAND");
+    assert(NandStore::describeStep("== nand: checking /a/nand") == "Updating the console storage");
+    assert(NandStore::describeStep("== nand init (/a/nand)") == "Updating the console storage");
     assert(NandStore::describeStep("== host (/a/host/cafe)") == "Building the runtime");
     assert(NandStore::describeStep("== menu") == "Building Wii U Menu");
     assert(NandStore::describeStep("== chat (skipped: /a/code not in dump)").isEmpty());
@@ -490,7 +490,7 @@ int main(int argc, char **argv) {
         waiting.quit();
     });
     store.backupSaves("0005000010101e00", "Other");
-    assert(message == "This title has no saves yet" && !store.succeeded() && store.lastJob() == "backup");
+    assert(message == "This game has no saves yet" && !store.succeeded() && store.lastJob() == "backup");
 
     // One title's saves, under a name a file can hold.
     store.backupSaves("0005000010101d00", "Kart: Deluxe/8");
@@ -609,7 +609,7 @@ int main(int argc, char **argv) {
 
     importer.importTitle(scratch.path() + "/missing");
     waiting.exec();
-    assert(!importer.succeeded() && message == "Could not add the title: no app.xml and no title ID in the path" && listed == 2);
+    assert(!importer.succeeded() && message == "Could not add the game: no app.xml and no title ID in the path" && listed == 2);
     logged.readAll();
 
     // A folder picker returns one of the game's folders when the player opens the game itself.
@@ -666,7 +666,7 @@ int main(int argc, char **argv) {
     importer.rebuildTitle("00050000../badid");
     assert(!importer.busy() && !importer.succeeded() && message.contains("invalid", Qt::CaseInsensitive));
     importer.rebuildTitle("0005000011111111");
-    assert(!importer.busy() && !importer.succeeded() && message.contains("NAND"));
+    assert(!importer.busy() && !importer.succeeded() && message.contains("console storage"));
     assert(QDir().mkpath(nand + "/mlc/usr/title/00050000/abcdef12"));
     importer.rebuildTitle("00050000ABCDEF12");
     assert(importer.rebuildingId() == "00050000abcdef12");
@@ -1036,7 +1036,20 @@ int main(int argc, char **argv) {
     const QString customDump = scratch.path() + "/my-dump";
     const QString customFw = scratch.path() + "/my-fw/fw-body.bin";
     write(customDump + "/readme.txt", "x");
+    // The Storage page has the dump above what needs it. Other pages name the page.
     setupStore.setDumpPath(customDump);
+    assert(setupStore.buildBlocked() == "Choose your console dump above");
+    QString refused;
+    QObject::connect(&setupStore, &NandStore::finished, [&](const QString &text) { refused = text; });
+    setupStore.play("0005000012345600", "Gambit");
+    assert(refused.endsWith("Choose your console dump on the Storage page."));
+    // The storage still has what came from the earlier dump, until that one is chosen again.
+    const QString earlier = scratch.path() + "/repo/build/dumps/console";
+    assert(setupStore.exists() && setupStore.dumpChanged());
+    setupStore.setDumpPath(earlier);
+    assert(!setupStore.dumpChanged());
+    setupStore.setDumpPath(customDump);
+    assert(setupStore.dumpChanged());
     assert(!setupStore.hasDump() && setupStore.dumpStatus().contains("is not a console dump"));
     write(customDump + "/storage_mlc01/sys/title/00050010/10040100/meta/meta.xml", "<meta/>");
     setupStore.recheck();

@@ -62,7 +62,7 @@ Item {
             showHeading: false
         }
 
-        SettingGroup { text: "Virtual NAND"; topPadding: page.setupIncomplete && !page.running ? Theme.s5 : 0 }
+        SettingGroup { text: "Console storage"; topPadding: page.setupIncomplete && !page.running ? Theme.s5 : 0 }
         SettingRow {
             title: "Location"
             detail: NandStore.path
@@ -90,7 +90,7 @@ Item {
         }
         SettingRow {
             visible: NandStore.staleBundle.length > 0
-            title: "Outdated bundle"
+            title: "Outdated build"
             detail: "Needs compiling again: " + NandStore.staleName
             CafeButton {
                 readonly property string game: NandStore.staleId
@@ -100,14 +100,14 @@ Item {
             }
         }
         SettingRow {
-            title: "Titles"
-            detail: NandStore.titles + (NandStore.titles === 1 ? " system title" : " system titles") + " installed in the NAND"
+            title: "System software"
+            detail: NandStore.titles + (NandStore.titles === 1 ? " system app" : " system apps") + " copied from your dump"
         }
         SettingRow {
             visible: NandStore.exists || NandStore.lastJob === "reset"
             title: "Reset"
             detail: page.confirming ? "Start with empty storage? Your games, saves and settings move to a dated backup folder."
-                  : page.detail("reset", "Keep the current NAND as a backup and start again from your dump")
+                  : page.detail("reset", "Keep the current storage as a backup and start again from your dump")
             Row {
                 spacing: Theme.s2
                 CafeButton {
@@ -180,7 +180,7 @@ Item {
         SettingGroup { text: "Saves" }
         SettingRow {
             title: "Back up saves"
-            detail: page.detail(NandStore.backupId ? "none" : "backup", "Copy every title's saves into a dated archive")
+            detail: page.detail(NandStore.backupId ? "none" : "backup", "Copy every game's saves into a dated archive")
             CafeButton {
                 text: "Back up"
                 enabled: !page.locked

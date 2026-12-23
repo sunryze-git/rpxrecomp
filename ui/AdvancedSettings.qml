@@ -25,7 +25,7 @@ Column {
     SettingGroup { text: "Rendering"; topPadding: Theme.s3 }
     SettingRow {
         title: "Compatibility mode"
-        detail: "Disable optional Vulkan features"
+        detail: "Turn on if games crash or show broken graphics"
         CafeSwitch {
             label: "Compatibility mode"
             checked: values.safeMode
@@ -55,7 +55,7 @@ Column {
     SettingGroup { text: "Network" }
     SettingRow {
         title: "Internet access"
-        detail: "Let titles connect through this computer's network"
+        detail: "Let games connect through this computer's network"
         CafeSwitch {
             label: "Internet access"
             checked: values.network
@@ -65,10 +65,10 @@ Column {
 
     SettingGroup { text: "Diagnostics" }
     SettingRow {
-        title: "Async import tracing"
-        detail: "Save frame timings and GPU activity for the whole run, plus about 256 MiB of compressed calls and returns."
+        title: "Record traces"
+        detail: "For bug reports. Every run saves its frame timings, GPU activity and about 256 MiB of calls in a trace folder beside the crash reports."
         CafeSwitch {
-            label: "Async import tracing"
+            label: "Record traces"
             checked: values.asyncTrace
             onToggled: Preferences.set("asyncTrace", checked)
         }
@@ -117,7 +117,7 @@ Column {
     SettingGroup { text: "Discord Rich Presence" }
     SettingRow {
         title: "Share activity"
-        detail: "Show library browsing, the launched title and elapsed play time on Discord."
+        detail: "Show library browsing, the game you play and elapsed play time on Discord."
         CafeSwitch {
             label: "Share activity"
             checked: values.discordEnabled

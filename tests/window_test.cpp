@@ -360,7 +360,7 @@ int main(int argc, char **argv) {
     window.close();
     CHECK(find("Stop First?"));
     end("The runtime crashed.");
-    CHECK(!find("Stop First?") && focused() == "Restart title");
+    CHECK(!find("Stop First?") && focused() == "Restart game");
     press(Qt::Key_Escape);
 
     // However long the two names are, the question keeps its warning and both buttons in a small window, and
@@ -491,7 +491,7 @@ int main(int argc, char **argv) {
     CHECK(detail("Back up saves") == copies);
     // Nor is it the outcome of backing up every title's saves.
     open(2);
-    CHECK(detail("Back up saves") == "Copy every title's saves into a dated archive");
+    CHECK(detail("Back up saves") == "Copy every game's saves into a dated archive");
     nand->backupSaves();
     CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && detail("Back up saves") == nand->result());
     saves(kFirst);
@@ -517,7 +517,7 @@ int main(int argc, char **argv) {
 
     // The dialog keeps the focus after the guest's last frame, and its button starts the title again.
     end("The runtime crashed.");
-    CHECK(focused() == "Restart title" && !find("Resume"));
+    CHECK(focused() == "Restart game" && !find("Resume"));
     press(Qt::Key_Return);
     CHECK(started == QStringList({kFirst, kFirst}) && session->starting());
     guest->show(true);
@@ -527,12 +527,12 @@ int main(int argc, char **argv) {
     end("The runtime crashed.");
     CHECK(!find("Press Esc for the menu"));
     press(Qt::Key_Back, true);
-    CHECK(!find("Restart title") && started.size() == 2 && find("Restart"));
+    CHECK(!find("Restart game") && started.size() == 2 && find("Restart"));
 
     // A title the console software refused is not offered again there. Play still starts it.
     session->returned("fatal [host]: MCP refuses to launch 0005000010000001: -5", {}, kFirst);
     QTest::qWait(50);
-    CHECK(focused() == "Close" && !find("Restart title") && find("Play"));
+    CHECK(focused() == "Close" && !find("Restart game") && find("Play"));
     press(Qt::Key_Return);
     CHECK(!find("Close") && started.size() == 2 && focused() == "Play");
     window.resize(760, 480);
@@ -563,7 +563,7 @@ int main(int argc, char **argv) {
     // under the old window, and the dialog that says so has the focus.
     link("CAFE");
     end("The runtime crashed.");
-    CHECK(focused() == "Restart title");
+    CHECK(focused() == "Restart game");
     press(Qt::Key_Return);
     CHECK(started.size() == 4 && !session->starting() && find("Restart Cafe to play") && focused() == "Restart Cafe");
     press(Qt::Key_Return);
@@ -643,7 +643,7 @@ int main(int argc, char **argv) {
     };
     const QString lacks = "Incomplete. Missing: system libraries, console settings, game tickets.", sys = base + "/nand/mlc/sys/title/00050010/";
     CHECK(nand->exists() && !nand->complete() && status() == lacks && find("First-time setup") && find("Reset storage…"));
-    CHECK(find("0 system titles installed in the NAND"));
+    CHECK(find("0 system apps copied from your dump"));
     // Verifying looks at the files that are there, so its outcome does not hide what is missing.
     nand->verify();
     CHECK(!nand->busy() && nand->lastJob() == "verify" && status() == lacks);
@@ -707,10 +707,10 @@ int main(int argc, char **argv) {
     CHECK(status() == unsure);
     CHECK(QDir().mkpath(sys + "10040100"));
     nand->recheck();
-    CHECK(find("1 system title installed in the NAND") && nand->complete());
+    CHECK(find("1 system app copied from your dump") && nand->complete());
     CHECK(QDir().mkpath(sys + "10047100"));
     nand->recheck();
-    CHECK(find("2 system titles installed in the NAND"));
+    CHECK(find("2 system apps copied from your dump"));
     for (const char *file : needed) QFile::remove(base + "/nand/slc/" + file);
     nand->recheck();
     CHECK(status() == lacks && find("First-time setup") && find("Reset storage…"));
