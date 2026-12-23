@@ -25,6 +25,7 @@
 #include <QTest>
 #include <cstdio>
 #include <sys/file.h>
+#include <vector>
 
 #define CHECK(...) \
     do { \
@@ -123,6 +124,11 @@ void click(QQuickItem *item) {
 void press(Qt::Key key, bool controller = false) {
     view->engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences")->noteInput(controller);
     QTest::keyClick(view, key);
+    QTest::qWait(30);
+}
+
+void type(const char *text) {
+    while (*text) QTest::keyClick(view, *text++);
     QTest::qWait(30);
 }
 
@@ -471,6 +477,41 @@ int main(int argc, char **argv) {
     QTest::qWait(50);
     CHECK(log->property("atYEnd").toBool());
 
+    // Enter in the search goes to the found game's Play. Closing the search keeps that game selected and in view.
+    std::vector<QByteArray> folders;
+    std::vector<CafeUiTitle> many(titles, titles + 2);
+    for (int i = 10; i < 90; ++i) {
+        folders.push_back((base + "/meta/" + QString::number(i)).toUtf8());
+        write(folders.back() + "/meta.xml", "<menu><longname_en>Game " + QByteArray::number(i) + "</longname_en></menu>");
+    }
+    for (size_t i = 0; i < folders.size(); ++i) many.push_back({0x0005000010000010 + i, folders[i].constData(), ""});
+    TitleLibrary::setTitles(many.data(), uint32_t(many.size()));
+    open(0);
+    const auto search = [&](const char *text) {
+        click(with("symbol", "search"));
+        type(text);
+    };
+    const auto inView = [&] {
+        QQuickItem *covers = scrollerOf(window.contentItem()), *cell = with("titleId", kSecond, covers);
+        const QRectF rect = cell->mapRectToItem(covers, QRectF(0, 0, cell->width(), cell->height()));
+        return rect.top() >= 0 && rect.bottom() <= covers->height();
+    };
+    search("sec");
+    CHECK(shell->property("selectedId") == kSecond);
+    press(Qt::Key_Return);
+    CHECK(focused() == "Play" && started.isEmpty());
+    with("placeholderText", "Search")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Escape);
+    CHECK(!with("placeholderText", "Search") && with("symbol", "search")->hasActiveFocus());
+    CHECK(shell->property("selectedId") == kSecond && inView());
+    // Also when the search ended on nothing.
+    search("secx");
+    CHECK(find("No games found"));
+    press(Qt::Key_Return);
+    CHECK(with("placeholderText", "Search")->hasActiveFocus());
+    click(with("symbol", "search"));
+    CHECK(!with("placeholderText", "Search") && shell->property("selectedId") == kSecond && inView());
+    TitleLibrary::setTitles(titles, 2);
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
     QTest::qWait(50);
 
@@ -519,6 +560,21 @@ int main(int argc, char **argv) {
     press(Qt::Key_Left);
     CHECK(focused() == "Stop game" && find("Quit Cafe"));
     press(Qt::Key_Right);
+    CHECK(focused() == "Resume");
+    // Escape in a search clears it. Another closes the menu.
+    search("sec");
+    press(Qt::Key_Escape);
+    CHECK(find("Resume") && !with("placeholderText", "Search") && with("symbol", "search")->hasActiveFocus());
+    open(4);
+    with("placeholderText", "Filter logs…")->forceActiveFocus(Qt::TabFocusReason);
+    type("line");
+    press(Qt::Key_Escape);
+    CHECK(find("Resume") && logs->filter().isEmpty());
+    press(Qt::Key_Escape);
+    CHECK(!find("Resume"));
+    open(0);
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
+    press(Qt::Key_Escape);
     CHECK(focused() == "Resume");
     // The game stays under the name of every page, and nothing overlaps in a small window.
     window.resize(760, 480);

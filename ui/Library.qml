@@ -69,10 +69,14 @@ Item {
     }
 
     property bool searching: false
+    // Keeps the game that was found, or the one before a search that found none.
     function clearSearch() {
+        const id = host.selectedId
         titles.filter = ""
         searching = false
         current = 0
+        grid.forceLayout()
+        select(id)
     }
 
     TitleLibrary { id: titles }
@@ -172,6 +176,13 @@ Item {
                     event.accepted = true
                 }
             }
+            function enter() {
+                if (!page.focusPlay() && page.visibleCount > 0) scroller.forceActiveFocus(Qt.TabFocusReason)
+            }
+            Keys.onReturnPressed: enter()
+            Keys.onEnterPressed: enter()
+            // Before the menu's shortcut takes it.
+            Keys.onShortcutOverride: event => event.accepted = event.key === Qt.Key_Escape
             Keys.onPressed: event => {
                 if (event.key !== Qt.Key_Escape && event.key !== Qt.Key_Back) return
                 page.clearSearch()
