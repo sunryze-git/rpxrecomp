@@ -4,9 +4,11 @@
 
 use crate::rpx::Rpx;
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
-use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{self, BufRead, BufReader};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,6 +45,28 @@ impl Staging {
         fs::rename(&self.path, to)?;
         self.published = true;
         Ok(())
+    }
+
+    /// Puts the directory in the place of `to` in one step, so that a complete one is there at any
+    /// time. Dropping this removes the replaced one.
+    pub fn exchange(&self, to: &Path) -> io::Result<()> {
+        let new = CString::new(self.path.as_os_str().as_bytes())?;
+        let old = CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: both paths are strings that end in a null byte and outlive the call.
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                new.as_ptr(),
+                libc::AT_FDCWD,
+                old.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 }
 
@@ -178,16 +202,47 @@ pub fn id_of(dir: &Path) -> Result<u64, String> {
         .ok_or_else(|| format!("{}: no app.xml and no title ID in the path", dir.display()))
 }
 
-/// The installed update of the game in `dir`, `0005000e/<low>` beside the game's `00050000/<low>`.
-fn update_of(dir: &Path) -> Option<PathBuf> {
-    let dir = fs::canonicalize(dir).ok()?;
-    let low = dir.file_name()?;
-    let titles = dir.parent()?;
-    if !titles.file_name()?.eq_ignore_ascii_case("00050000") {
+/// Why `dir` is no title directory, with what to choose instead, or none when it can be one.
+pub(crate) fn not_a_title(dir: &Path) -> Option<&'static str> {
+    if dir.is_file() {
+        return Some(
+            "this is a file. Packed games do not work. Choose a decrypted game folder, with code, \
+             content and meta inside",
+        );
+    }
+    let part = |name: &str| dir.join(name).is_dir();
+    if (part("code") || part("content")) && id_of(dir).is_ok() {
         return None;
     }
-    let update = titles.parent()?.join("0005000e").join(low);
-    update.join("code").is_dir().then_some(update)
+    let encrypted = list(dir).unwrap_or_default().iter().any(|path| {
+        file_name_is(path, "title.tik")
+            || path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    });
+    Some(if encrypted {
+        "this game is still encrypted. Choose a decrypted one, with code, content and meta inside"
+    } else {
+        "this is not a decrypted game folder. Choose the one with code, content and meta inside"
+    })
+}
+
+/// The installed update of the game in `dir`, `0005000e/<low>` beside the game's `00050000/<low>`.
+/// The folder of the games can be a link to another drive, where no updates are.
+fn update_of(dir: &Path) -> Option<PathBuf> {
+    let beside = |dir: PathBuf| {
+        let low = dir.file_name()?;
+        let titles = dir.parent()?;
+        if !titles.file_name()?.eq_ignore_ascii_case("00050000") {
+            return None;
+        }
+        let update = titles.parent()?.join("0005000e").join(low);
+        update.join("code").is_dir().then_some(update)
+    };
+    std::path::absolute(dir)
+        .ok()
+        .and_then(beside)
+        .or_else(|| beside(fs::canonicalize(dir).ok()?))
 }
 
 fn file_name_is(path: &Path, name: &str) -> bool {
@@ -388,10 +443,62 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         if path.is_dir() {
             copy_tree(&path, &target)?;
         } else {
-            fs::copy(&path, &target)?;
+            copy_writable(&path, &target)?;
         }
     }
     Ok(())
+}
+
+/// A copy keeps the permissions of its original, and a dump can be read-only.
+fn copy_writable(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    let mut permissions = fs::metadata(to)?.permissions();
+    if permissions.mode() & 0o200 == 0 {
+        permissions.set_mode(permissions.mode() | 0o200);
+        fs::set_permissions(to, permissions)?;
+    }
+    Ok(())
+}
+
+/// Whether both directories hold the same files with the same contents.
+pub(crate) fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
+    let (ours, theirs) = (list(a)?, list(b)?);
+    if ours.len() != theirs.len() {
+        return Ok(false);
+    }
+    for (ours, theirs) in ours.iter().zip(&theirs) {
+        let same = ours.file_name() == theirs.file_name()
+            && match (ours.is_dir(), theirs.is_dir()) {
+                (true, true) => same_tree(ours, theirs)?,
+                (false, false) => same_file(ours, theirs)?,
+                _ => false,
+            };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = BufReader::with_capacity(1 << 20, a);
+    let mut b = BufReader::with_capacity(1 << 20, b);
+    loop {
+        let (ours, theirs) = (a.fill_buf()?, b.fill_buf()?);
+        let size = ours.len().min(theirs.len());
+        if size == 0 {
+            return Ok(ours.len() == theirs.len());
+        }
+        if ours[..size] != theirs[..size] {
+            return Ok(false);
+        }
+        a.consume(size);
+        b.consume(size);
+    }
 }
 
 /// Copies `from` over `to`, replacing a file or merging a directory that has the same name in any
@@ -417,7 +524,7 @@ fn overlay_tree(from: &Path, to: &Path) -> io::Result<()> {
             } else if target.exists() {
                 fs::remove_file(&target)?;
             }
-            fs::copy(&path, &target)?;
+            copy_writable(&path, &target)?;
         }
     }
     Ok(())
@@ -577,6 +684,17 @@ mod tests {
         assert_eq!(fs::read_to_string(&title.program).unwrap(), "new");
         assert_eq!(title.libraries.len(), 1);
         assert_eq!(title.id, 0x0005000010176900);
+
+        // Also with the games on another drive.
+        write(
+            &game.join("code/app.xml"),
+            "<app><title_id>0005000010176900</title_id></app>",
+        );
+        let games = scratch.join("usr/title/00050000");
+        fs::rename(&games, scratch.join("games")).unwrap();
+        std::os::unix::fs::symlink(scratch.join("games"), &games).unwrap();
+        let moved = Title::open(&game).unwrap();
+        assert_eq!(fs::read_to_string(&moved.program).unwrap(), "new");
 
         let vol = scratch.join("vol");
         make_vol(&title, None, &vol).unwrap();

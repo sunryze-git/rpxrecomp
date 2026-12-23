@@ -1,14 +1,18 @@
 //! `rpxrecomp nand install`: adds a decrypted title dump (`code`, `content`, `meta`) to the NAND
 //! when the NAND already holds a ticket for that title in `slc/rights`, and records it in MCP's
-//! title list. A game's add-on content (DLC) has no program, only `content`.
+//! title list. Another version of an installed title replaces it. A game's add-on content (DLC) has
+//! no program, only `content`.
 
-use super::{Manifest, files_under, lock, relative, sha256, stage_file, sync_dir};
+use super::{Manifest, StagedManifest, files_under, lock, relative, sha256, stage_file, sync_dir};
 use crate::title;
+use std::collections::BTreeMap;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Games, their updates and their add-on content.
-const INSTALLABLE: [u32; 3] = [0x0005_0000, 0x0005_000e, 0x0005_000c];
+const INSTALLABLE: [u32; 3] = [GAME, 0x0005_000e, 0x0005_000c];
+const GAME: u32 = 0x0005_0000;
 const ADD_ON: u32 = 0x0005_000c;
 
 /// A version 1 ticket is this long before its extension header, whose size is at `EXTENSION_SIZE`.
@@ -17,6 +21,9 @@ const EXTENSION_SIZE: usize = 0x2A8;
 const TICKET_TITLE_ID: usize = 0x1DC;
 
 pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
+    if let Some(reason) = title::not_a_title(source) {
+        return Err(format!("{}: {reason}", source.display()));
+    }
     let _lock = lock(root)?;
     let mut manifest = Manifest::load(root)?;
     let id = title::id_of(source)?;
@@ -30,12 +37,35 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     let name = if high == ADD_ON {
         format!("add-on {low:08x}")
     } else {
-        title::Title::open(source)?.name
+        let title = title::Title::open(source)?;
+        if high == GAME && !title.program.is_file() {
+            return Err(format!(
+                "{}: its program {}.rpx is missing",
+                source.display(),
+                title.name
+            ));
+        }
+        title.name
     };
-    let titles = root.join(format!("mlc/usr/title/{high:08x}"));
-    title::remove_abandoned(&titles).map_err(|e| format!("{}: {e}", titles.display()))?;
-    let destination = titles.join(format!("{low:08x}"));
-    if destination.exists() {
+    let destination = title_directory(root, high, low)?;
+    let titles = destination.parent().unwrap_or(root);
+    let io_error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |e: std::io::Error| format!("{}: {e}", path.display())
+    };
+    let from = fs::canonicalize(source).map_err(io_error(source))?;
+    if from != destination && (from.starts_with(titles) || destination.starts_with(&from)) {
+        return Err(format!(
+            "{}: this folder overlaps the installed titles. Choose a copy outside the storage",
+            source.display()
+        ));
+    }
+    title::remove_abandoned(titles).map_err(io_error(titles))?;
+    let prefix = format!("mlc/usr/title/{high:08x}/{low:08x}/");
+    let replaces = destination.exists();
+    // An installed copy that cannot be read is replaced too.
+    if replaces && title::same_tree(source, &destination).unwrap_or(false) {
+        record_missing(&mut manifest, root, &destination, &prefix)?;
         println!(
             "{}: already installed {:016x} ({})",
             root.display(),
@@ -48,28 +78,130 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     let rights = root.join("slc/rights");
     require_ticket(source, &rights, id)?;
 
-    let io_error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |e: std::io::Error| format!("{}: {e}", path.display())
-    };
     let staging = title::Staging::new(&destination).map_err(io_error(&destination))?;
     title::copy_tree(source, &staging.path).map_err(io_error(&staging.path))?;
+    let mut files = BTreeMap::new();
     for path in files_under(&staging.path).map_err(io_error(&staging.path))? {
         let hash = sha256::file(&path).map_err(io_error(&path))?;
         let inside = relative(&staging.path, &path)?;
-        manifest
-            .files
-            .insert(format!("mlc/usr/title/{high:08x}/{low:08x}/{inside}"), hash);
+        files.insert(format!("{prefix}{inside}"), hash);
     }
+    let before = manifest.stage(root)?;
+    manifest.files.retain(|path, _| !path.starts_with(&prefix));
+    let without = manifest.stage(root)?;
+    manifest.files.extend(files);
+    let complete = manifest.stage(root)?;
 
     add_to_title_list(&rights, id)?;
-    staging
-        .publish(&destination)
-        .map_err(io_error(&destination))?;
-    sync_dir(destination.parent().unwrap_or(root)).map_err(io_error(&destination))?;
-    manifest.save(root)?;
-    println!("{}: installed {:016x} ({})", root.display(), id, name);
+    if replaces {
+        if !title::same_tree(source, &staging.path).map_err(io_error(source))? {
+            return Err(format!("{}: changed while it was copied", source.display()));
+        }
+        sync_file_system(&staging.path).map_err(io_error(&staging.path))?;
+        replace(&staging, &destination, [&before, &without, &complete])?;
+    } else {
+        staging
+            .publish(&destination)
+            .map_err(io_error(&destination))?;
+        sync_dir(titles).map_err(io_error(titles))?;
+        complete.publish()?;
+    }
+    let done = if replaces { "replaced" } else { "installed" };
+    println!("{}: {done} {:016x} ({})", root.display(), id, name);
     Ok(())
+}
+
+/// Where a title belongs. One folder on the way can be a link to another drive. A link to elsewhere in the
+/// storage, such as the saves, would let the installation change what is there, and so could a second one.
+fn title_directory(root: &Path, high: u32, low: u32) -> Result<PathBuf, String> {
+    let resolve =
+        |path: &Path| fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()));
+    let root = resolve(root)?;
+    let mut path = root.clone();
+    let (high, low) = (format!("{high:08x}"), format!("{low:08x}"));
+    for part in ["mlc", "usr", "title", &high, &low] {
+        path.push(part);
+        if path.is_symlink() {
+            let target = resolve(&path)?;
+            let moved = !path.starts_with(&root);
+            if part != low && !moved && !target.starts_with(&root) && !root.starts_with(&target) {
+                path = target;
+                continue;
+            }
+            return Err(format!(
+                "{}: this is a link. Put a real folder in its place before adding games",
+                path.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// Records the files of an installed title that a stopped installation left without a record.
+fn record_missing(
+    manifest: &mut Manifest,
+    root: &Path,
+    title: &Path,
+    prefix: &str,
+) -> Result<(), String> {
+    let recorded = manifest.files.len();
+    for path in files_under(title).map_err(|e| format!("{}: {e}", title.display()))? {
+        let name = format!("{prefix}{}", relative(title, &path)?);
+        if !manifest.files.contains_key(&name) {
+            let hash = sha256::file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            manifest.files.insert(name, hash);
+        }
+    }
+    if manifest.files.len() == recorded {
+        return Ok(());
+    }
+    manifest.save(root)
+}
+
+/// Exchanges the installed title with the staged one, and the record with it. A failure puts both
+/// back. Stopping between the steps leaves files without a record, but never with a wrong one.
+fn replace(
+    staging: &title::Staging,
+    destination: &Path,
+    [before, without, complete]: [&StagedManifest; 3],
+) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", destination.display());
+    let parent = destination.parent().unwrap_or(destination);
+    let mut error = match without.publish() {
+        Ok(()) => match staging.exchange(destination) {
+            Ok(()) => {
+                let recorded = sync_dir(parent)
+                    .map_err(failed)
+                    .and_then(|()| complete.rename());
+                // With its record in place the new title stays, even if that is not on the disk yet.
+                let Err(error) = recorded else {
+                    return complete.sync();
+                };
+                // The old record is wrong for the new files, which stay if this fails.
+                if let Err(e) = staging.exchange(destination) {
+                    return Err(format!("{error}. {}", failed(e)));
+                }
+                error
+            }
+            Err(e) => failed(e),
+        },
+        Err(e) => e,
+    };
+    if let Err(e) = before.publish() {
+        error = format!("{error}. {e}");
+    }
+    Err(error)
+}
+
+/// Writes out everything that was copied, before the title it replaces goes.
+fn sync_file_system(path: &Path) -> std::io::Result<()> {
+    let directory = fs::File::open(path)?;
+    // SAFETY: the descriptor stays open during the call.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Where ES keeps the tickets of a title: a shard and file chosen from the title ID's SHA-1.
@@ -222,6 +354,31 @@ mod tests {
         );
         let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
         assert_eq!(hex(&sha1(long)), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_published_puts_the_old_title_back() {
+        let scratch = title::Staging::new(&std::env::temp_dir().join("replace")).unwrap();
+        let root = &scratch.path;
+        let title = root.join("titles/title");
+        fs::create_dir_all(&title).unwrap();
+        fs::write(title.join("file"), "old").unwrap();
+        let staging = title::Staging::new(&title).unwrap();
+        fs::write(staging.path.join("file"), "new").unwrap();
+        let record = |name: &str| {
+            let files = BTreeMap::from([(name.to_string(), String::new())]);
+            let manifest = Manifest {
+                files,
+                ..Default::default()
+            };
+            manifest.stage(root).unwrap()
+        };
+        let (before, without, complete) = (record("before"), record("without"), record("complete"));
+        fs::remove_dir_all(&complete.staging.path).unwrap();
+        replace(&staging, &title, [&before, &without, &complete]).unwrap_err();
+        assert_eq!(fs::read_to_string(title.join("file")).unwrap(), "old");
+        let files = Manifest::load(root).unwrap().files;
+        assert!(files.contains_key("before"));
     }
 
     #[test]

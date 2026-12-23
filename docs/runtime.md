@@ -82,8 +82,11 @@ What `init` adds beyond the dump:
 
 ### `nand install`
 
-`install` adds a decrypted dump to `mlc/usr/title`. A title that is already installed is left as
-it is.
+`install` adds a decrypted dump to `mlc/usr/title`. If another
+version of the title is installed, the new one replaces it completely once it is copied and checked.
+Saves stay, and a failure keeps the installed one. The same files again copy nothing, and only add
+what `nand.json` lacks. The dump cannot overlap the installed title. The title's folder and those
+above it, up to the NAND's own, cannot be links. The NAND itself can be one.
 
 **Input.** A game, update or DLC dump with `code`, `content` and `meta`. It needs `code/app.xml`
 and, except for DLC, an RPX. `code/title.tmd` is optional.

@@ -31,6 +31,8 @@ pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
 const LAYOUT: u64 = 2;
 const MANIFEST: &str = "nand.json";
 const LOCK: &str = ".lock";
+/// The name of a single file in its staging directory.
+const STAGED: &str = "file";
 const CONFLICTS: &str = "migrated-conflicts";
 
 /// What the console creates when it formats its volumes (MCP), then the system data under `usr/save`.
@@ -215,14 +217,48 @@ impl Manifest {
 
     /// Replaces the file in one step.
     fn save(&self, root: &Path) -> Result<(), String> {
+        self.stage(root)?.publish()
+    }
+
+    /// Writes the file out beside its place, so that publishing it needs no more space.
+    fn stage(&self, root: &Path) -> Result<StagedManifest, String> {
         let mut text = String::new();
         self.to_json().write(&mut text, 0);
         text.push('\n');
         let path = root.join(MANIFEST);
-        stage_file(&path, |file| {
-            std::io::Write::write_all(file, text.as_bytes())
-        })
-        .map_err(|e| format!("{}: {e}", path.display()))
+        let write = |file: &mut File| std::io::Write::write_all(file, text.as_bytes());
+        title::Staging::new(&path)
+            .and_then(|staging| {
+                write_staged(&staging, write)?;
+                Ok(staging)
+            })
+            .map(|staging| StagedManifest {
+                staging,
+                path: path.clone(),
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+struct StagedManifest {
+    staging: title::Staging,
+    path: PathBuf,
+}
+
+impl StagedManifest {
+    fn publish(&self) -> Result<(), String> {
+        self.rename()?;
+        self.sync()
+    }
+
+    fn rename(&self) -> Result<(), String> {
+        fs::rename(self.staging.path.join(STAGED), &self.path)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
+    fn sync(&self) -> Result<(), String> {
+        sync_dir(self.path.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }
 
@@ -300,7 +336,9 @@ fn mii_database_problem(root: &Path) -> Option<&'static str> {
             }
         };
         if !path.is_dir() {
-            return Some("a file is in the way of the folder for Miis. Move it, then start any game");
+            return Some(
+                "a file is in the way of the folder for Miis. Move it, then start any game",
+            );
         }
     }
     None
@@ -336,12 +374,18 @@ fn publish_file(
 ) -> io::Result<()> {
     let parent = to.parent().unwrap_or(Path::new("."));
     create_dir_durably(parent)?;
-    let path = staging.path.join("file");
-    let mut file = File::create_new(&path)?;
-    write(&mut file)?;
-    file.sync_all()?;
-    fs::rename(path, to)?;
+    write_staged(staging, write)?;
+    fs::rename(staging.path.join(STAGED), to)?;
     sync_dir(parent)
+}
+
+fn write_staged(
+    staging: &title::Staging,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = File::create_new(staging.path.join(STAGED))?;
+    write(&mut file)?;
+    file.sync_all()
 }
 
 fn copy_file(staging: &title::Staging, from: &Path, to: &Path) -> io::Result<()> {
@@ -422,7 +466,10 @@ fn has_tickets(rights: &Path) -> bool {
 /// What a system volume (`slc`) lacks that an incomplete dump leaves out, and what fails without it.
 fn missing_parts(slc: &Path) -> Vec<(&'static str, &'static str)> {
     let mut missing = Vec::new();
-    if !slc.join("title/00050010/1000400a/code/coreinit.rpl").is_file() {
+    if !slc
+        .join("title/00050010/1000400a/code/coreinit.rpl")
+        .is_file()
+    {
         missing.push(("title/00050010/1000400a", "no title can be compiled"));
     }
     if !slc.join("config/system.xml").is_file() {
@@ -1209,7 +1256,7 @@ mod json {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     /// A scratch directory removed when dropped.
     struct Scratch(PathBuf);
@@ -1396,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn install_keeps_a_ticket_the_nand_has_and_a_second_copy_alone() {
+    fn install_replaces_another_version_and_leaves_the_same_one() {
         let scratch = Scratch::new("install-twice");
         let nand = init_in(&scratch, true);
         let ticket = nand.join("slc/rights/ticket/apps/0008/00000002.tik");
@@ -1408,16 +1455,213 @@ mod tests {
         let game = game_dump(&scratch, "0005000010176900");
         install_game(&game, &nand).unwrap();
         assert_eq!(fs::read(&ticket).unwrap(), real);
-        // A second install leaves the title as it is.
-        fs::write(
-            nand.join("mlc/usr/title/00050000/10176900/content/data.bin"),
-            "kept",
-        )
-        .unwrap();
+        let title = nand.join("mlc/usr/title/00050000/10176900");
+        let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+        let first = inode(&title);
+        scratch.write(
+            "nand/mlc/usr/save/00050000/10176900/user/save.dat",
+            "progress",
+        );
         install_game(&game, &nand).unwrap();
-        let kept =
-            fs::read_to_string(nand.join("mlc/usr/title/00050000/10176900/content/data.bin"));
-        assert_eq!(kept.unwrap(), "kept");
+        assert_eq!(inode(&title), first);
+
+        // Other files make another version, whatever the version number says.
+        scratch.write("game/0005000010176900/content/data.bin", "tada");
+        scratch.write("game/0005000010176900/content/new.bin", "new");
+        fs::remove_file(game.join("code/title.tmd")).unwrap();
+        install_game(&game, &nand).unwrap();
+        assert!(title::same_tree(&game, &title).unwrap());
+        verify(&nand).unwrap();
+        let prefix = "mlc/usr/title/00050000/10176900/";
+        let recorded = |nand: &Path| -> Vec<String> {
+            let files = Manifest::load(nand).unwrap().files;
+            let ours = files.keys().filter_map(|path| path.strip_prefix(prefix));
+            ours.map(str::to_string).collect()
+        };
+        let files = [
+            "code/app.xml",
+            "code/game.rpx",
+            "content/data.bin",
+            "content/new.bin",
+        ];
+        assert_eq!(recorded(&nand), files);
+        // A damaged copy is repaired from a good one.
+        fs::write(title.join("content/data.bin"), "bad!").unwrap();
+        install_game(&game, &nand).unwrap();
+        verify(&nand).unwrap();
+
+        // A version that cannot be added keeps the installed one and its record.
+        fs::remove_file(game.join("code/game.rpx")).unwrap();
+        scratch.write(
+            "game/0005000010176900/code/cos.xml",
+            "<app><argstr>game.rpx</argstr></app>",
+        );
+        let error = install_game(&game, &nand).unwrap_err();
+        assert!(error.contains("its program game.rpx is missing"), "{error}");
+        scratch.write("game/0005000010176900/code/game.rpx", "newer");
+        std::os::unix::fs::symlink("nowhere", game.join("content/z.bin")).unwrap();
+        install_game(&game, &nand).unwrap_err();
+        assert_eq!(recorded(&nand), files);
+        verify(&nand).unwrap();
+        assert_eq!(title::list(title.parent().unwrap()).unwrap(), [title]);
+        assert_eq!(
+            scratch.read("nand/mlc/usr/save/00050000/10176900/user/save.dat"),
+            "progress"
+        );
+    }
+
+    /// A NAND with an installed game and the dump it came from.
+    fn installed(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf) {
+        let nand = init_in(scratch, true);
+        let ticket = "slc/rights/ticket/apps/0008/00000002.tik";
+        seed_ticket(&nand, ticket, 0x0005_0000_1017_6900);
+        let game = game_dump(scratch, "0005000010176900");
+        install_game(&game, &nand).unwrap();
+        let title = nand.join("mlc/usr/title/00050000/10176900");
+        (nand, game, title)
+    }
+
+    #[test]
+    fn install_records_files_that_a_stopped_one_left_unrecorded() {
+        let scratch = Scratch::new("install-repair");
+        let (nand, game, title) = installed(&scratch);
+        let complete = Manifest::load(&nand).unwrap().files;
+        let mut manifest = Manifest::load(&nand).unwrap();
+        manifest
+            .files
+            .retain(|path, _| !path.starts_with("mlc/usr/title/"));
+        manifest.save(&nand).unwrap();
+        install_game(&game, &nand).unwrap();
+        assert_eq!(Manifest::load(&nand).unwrap().files, complete);
+        // A record of a damaged file is not replaced by the damage.
+        fs::write(title.join("content/data.bin"), "bad!").unwrap();
+        install_game(&title, &nand).unwrap();
+        assert_eq!(Manifest::load(&nand).unwrap().files, complete);
+    }
+
+    #[test]
+    fn install_refuses_a_source_that_overlaps_the_installed_title() {
+        let scratch = Scratch::new("install-overlap");
+        let (nand, game, title) = installed(&scratch);
+        // Neither a game inside the installed one nor one around the storage, also through a link.
+        let inside = title.join("content/other");
+        title::copy_tree(&game, &inside).unwrap();
+        fs::write(inside.join("content/data.bin"), "tada").unwrap();
+        std::os::unix::fs::symlink(&inside, scratch.path("link")).unwrap();
+        let around = scratch.path("");
+        title::copy_tree(&game.join("code"), &around.join("code")).unwrap();
+        for source in [&inside, &scratch.path("link"), &around] {
+            let error = install_game(source, &nand).unwrap_err();
+            assert!(error.contains("overlaps"), "{error}");
+            assert_eq!(
+                fs::read_to_string(inside.join("content/data.bin")).unwrap(),
+                "tada"
+            );
+        }
+        // The installed copy itself is already there.
+        install_game(&title, &nand).unwrap();
+        assert!(inside.exists());
+        // What a stopped installation left is no source, and choosing it does not remove it.
+        let stopped = title.with_file_name(".rpxrecomp-1-0.partial");
+        title::copy_tree(&game, &stopped).unwrap();
+        assert!(install_game(&stopped, &nand).unwrap_err().contains("overlaps"));
+        assert!(stopped.exists());
+    }
+
+    #[test]
+    fn install_stays_inside_the_storage() {
+        let scratch = Scratch::new("install-link");
+        let (nand, game, title) = installed(&scratch);
+        // The storage itself can be a link.
+        std::os::unix::fs::symlink(&nand, scratch.path("linked")).unwrap();
+        fs::write(game.join("content/data.bin"), "tada").unwrap();
+        install_game(&game, &scratch.path("linked")).unwrap();
+        assert!(title::same_tree(&game, &title).unwrap());
+
+        fs::write(game.join("content/data.bin"), "third").unwrap();
+        for folder in ["mlc/usr/title", "mlc/usr/title/00050000"] {
+            let folder = nand.join(folder);
+            let save = scratch.path("nand/mlc/usr/save/00050000");
+            let below = title.strip_prefix(&folder).unwrap();
+            fs::create_dir_all(save.join(below).join("user")).unwrap();
+            fs::write(save.join(below).join("user/save.dat"), "progress").unwrap();
+            fs::create_dir_all(save.join(".rpxrecomp-1-0.partial")).unwrap();
+            fs::rename(&folder, scratch.path("aside")).unwrap();
+            std::os::unix::fs::symlink(&save, &folder).unwrap();
+            let error = install_game(&game, &nand).unwrap_err();
+            assert!(error.contains("link"), "{error}");
+            assert_eq!(
+                fs::read_to_string(save.join(below).join("user/save.dat")).unwrap(),
+                "progress"
+            );
+            assert!(save.join(".rpxrecomp-1-0.partial").exists());
+            fs::remove_file(&folder).unwrap();
+            fs::rename(scratch.path("aside"), &folder).unwrap();
+        }
+
+        // The games can be on another drive.
+        let titles = nand.join("mlc/usr/title");
+        fs::rename(&titles, scratch.path("drive")).unwrap();
+        std::os::unix::fs::symlink(scratch.path("drive"), &titles).unwrap();
+        install_game(&game, &nand).unwrap();
+        assert!(title::same_tree(&game, &title).unwrap());
+
+        // But not lead back from there.
+        let save = scratch.path("save");
+        fs::create_dir_all(save.join("10176900/user")).unwrap();
+        fs::remove_dir_all(scratch.path("drive/00050000")).unwrap();
+        std::os::unix::fs::symlink(&save, scratch.path("drive/00050000")).unwrap();
+        assert!(install_game(&game, &nand).unwrap_err().contains("link"));
+        assert!(save.join("10176900/user").exists());
+    }
+
+    #[test]
+    fn install_says_what_to_choose_instead_of_a_wrong_folder() {
+        let scratch = Scratch::new("install-wrong");
+        let nand = init_in(&scratch, true);
+        let game = game_dump(&scratch, "0005000010176900");
+        scratch.write("encrypted/title.tmd", "tmd");
+        scratch.write("encrypted/00000000.app", "app");
+        scratch.write("game.wua", "packed");
+        scratch.write("other/readme.txt", "text");
+        for (chosen, reason) in [
+            (
+                game.parent().unwrap().to_owned(),
+                "not a decrypted game folder",
+            ),
+            (game.join("code"), "not a decrypted game folder"),
+            (scratch.path("other"), "not a decrypted game folder"),
+            (scratch.path("missing"), "not a decrypted game folder"),
+            (scratch.path("encrypted"), "still encrypted"),
+            (scratch.path("game.wua"), "Packed games do not work"),
+        ] {
+            let error = install_game(&chosen, &nand).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(
+                error.contains("with code, content and meta inside"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn copies_of_a_read_only_dump_are_writable() {
+        let scratch = Scratch::new("read-only");
+        dumps(&scratch, true);
+        let save = "storage_mlc01/usr/save/00050010/1004a100/user/common/stadio.sav";
+        let settings = "system/proc/prefs/cafe.xml";
+        for file in [save, settings] {
+            let path = scratch.path("dumps").join(file);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let nand = scratch.path("nand");
+        init(&scratch.path("dumps"), &nand).unwrap();
+        for file in [
+            save.replace("storage_mlc01", "mlc"),
+            settings.replace("system", "slc"),
+        ] {
+            File::options().append(true).open(nand.join(file)).unwrap();
+        }
     }
 
     #[test]
@@ -1441,7 +1685,10 @@ mod tests {
         let scratch = Scratch::new("stopped");
         let nand = init_in(&scratch, true);
         let titles = nand.join("mlc/usr/title/00050000");
-        scratch.write("nand/mlc/usr/title/00050000/.rpxrecomp-1-0.partial/code/a.rpx", "half");
+        scratch.write(
+            "nand/mlc/usr/title/00050000/.rpxrecomp-1-0.partial/code/a.rpx",
+            "half",
+        );
         scratch.write("nand/mlc/usr/title/00050000/10101d00/code/a.rpx", "game");
         // It is cleared before anything else can fail.
         install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
@@ -1459,7 +1706,11 @@ mod tests {
             "{error}"
         );
         assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
-        assert!(!nand.join("slc/rights/ticket/apps/0008/00000002.tik").exists());
+        assert!(
+            !nand
+                .join("slc/rights/ticket/apps/0008/00000002.tik")
+                .exists()
+        );
 
         // A shared ticket file without this title ID is also refused.
         let ticket = nand.join("slc/rights/ticket/apps/0008/00000002.tik");
