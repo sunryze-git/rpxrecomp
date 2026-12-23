@@ -231,7 +231,7 @@ ifeq ($(shell uname -s),Linux)
 ZERO_ALLOC_FLAGS = -DGX2_WRAP_MALLOC -Wl,--wrap=malloc,--wrap=free,--version-script=gx2_zero_alloc.map -rdynamic
 ZERO_ALLOC_FLAGS += -Wl,--wrap=vkCmdDrawIndexed,--wrap=vkCmdDispatch,--wrap=vkUpdateDescriptorSets
 VK_PIPELINE_TEST_CPPFLAGS = -DGX2_TEST_WRAP_PIPELINE $(TEXEL_TEST_FLAGS)
-VK_PIPELINE_TEST_LDFLAGS = -Wl,--wrap=vkCreateGraphicsPipelines,--wrap=vkCmdBeginRendering,--wrap=vkCmdSetViewport,--wrap=vkGetPhysicalDeviceFormatProperties
+VK_PIPELINE_TEST_LDFLAGS = -Wl,--wrap=vkCreateGraphicsPipelines,--wrap=vkCreateComputePipelines,--wrap=vkCmdBeginRendering,--wrap=vkCmdSetViewport,--wrap=vkGetPhysicalDeviceFormatProperties
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=shaderc_compile_into_spv,--wrap=vmaCreateBufferWithAlignment
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetPhysicalDeviceImageFormatProperties2,--wrap=vmaCreateImage
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPool

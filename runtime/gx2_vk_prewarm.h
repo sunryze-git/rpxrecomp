@@ -18,15 +18,22 @@ struct WarmPipelineRecipe {
     TranslatedPs fragment;
 };
 
+struct ArchiveContents {
+    std::vector<WarmPipelineRecipe> recipes;
+    // SPIR-V of the stream-out capture kernels. Their compute pipelines need nothing else.
+    std::vector<std::vector<uint32_t>> captures;
+};
+
 class PipelineArchive {
     std::filesystem::path path;
 public:
-    static constexpr size_t limit = 4096;
+    static constexpr size_t limit = 4096, capture_limit = 256;
     PipelineArchive(const Device &, uint64_t title);
     static void prefetch(Device &, uint64_t title);
-    std::optional<std::vector<WarmPipelineRecipe>> take_prefetched(Device &) const;
+    std::optional<ArchiveContents> take_prefetched(Device &) const;
     bool enabled() const { return !path.empty(); }
-    std::vector<WarmPipelineRecipe> load() const;
-    void store(std::span<const WarmPipelineRecipe>) const;
+    ArchiveContents load() const;
+    // False when the contents could not be saved.
+    bool store(std::span<const WarmPipelineRecipe>, std::span<const std::vector<uint32_t>> captures = {}) const;
 };
 }

@@ -31,6 +31,7 @@
 #include <sys/eventfd.h>
 #endif
 void check_pipeline_archive(gx2::vk::Device &);
+void check_archive_size(gx2::vk::Device &);
 namespace {
 using ProfileClock = std::chrono::steady_clock;
 const bool profile_conformance = std::getenv("RECOMP_CONFORMANCE_PROFILE") != nullptr;
@@ -63,7 +64,7 @@ bool hold_optimization{}, entered_optimization{};
 VkShaderStageFlags compiling_stages{};
 const void *first_stage_rendering{};
 std::atomic<unsigned> libraries_created{}, fast_links{}, optimized_binds{};
-std::atomic<unsigned> base_pipelines_created{};
+std::atomic<unsigned> base_pipelines_created{}, compute_pipelines_created{};
 std::atomic<unsigned> fixture_stage_compiles{}, fixture_compute_compiles{};
 std::atomic<unsigned> compute_dispatches{};
 std::atomic<VkPipeline> optimized_pipeline{};
@@ -287,6 +288,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkCmdBeginRendering(VkCommandBuffer
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRendering(VkCommandBuffer cmd,const VkRenderingInfo *info) {
     count_render_scope(info);
     __real_vkCmdBeginRendering(cmd,info);
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateComputePipelines(VkDevice, VkPipelineCache,
+    uint32_t, const VkComputePipelineCreateInfo *, const VkAllocationCallbacks *, VkPipeline *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateComputePipelines(VkDevice device, VkPipelineCache cache,
+    uint32_t count, const VkComputePipelineCreateInfo *info, const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    const auto result = __real_vkCreateComputePipelines(device,cache,count,info,alloc,out);
+    ++compute_pipelines_created;
+    return result;
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateGraphicsPipelines(VkDevice, VkPipelineCache,
     uint32_t, const VkGraphicsPipelineCreateInfo *, const VkAllocationCallbacks *, VkPipeline *);
@@ -10016,7 +10025,7 @@ void prewarm_priority() {
         raster.flush();
         rec.finish(true);
     }
-    const auto seed = file.load();
+    const auto seed = file.load().recipes;
     assert(seed.size() == 1 && seed.front().key.state.sample_mask == ~0u);
     // Only the last recipe and the new shader use the default sample mask.
     std::vector<WarmPipelineRecipe> recipes(12,seed.front());
@@ -10053,6 +10062,78 @@ void prewarm_priority() {
     }
 }
 
+// Fails one background save of the title's archive. The driver cache is saved after it, which marks its end.
+void fail_archive_save(gx2::vk::Device &device, gx2::vk::Raster &raster, uint64_t title) {
+    namespace fs = std::filesystem;
+    const fs::path directory = fs::path(std::getenv("RECOMP_LATTE_CACHE_DIR"))/"vulkan";
+    const auto find = [&](const char *extension) {
+        for (const auto &entry : fs::directory_iterator(directory))
+            if (entry.path().extension() == extension) return entry.path();
+        return fs::path{};
+    };
+    const std::vector<std::vector<uint32_t>> kernel{{0x07230203,0x00010500,0,1,0}};
+    assert(gx2::vk::PipelineArchive(device,title).store({},kernel));
+    const auto archive = find(".recipes");
+    assert(!archive.empty() && find(".vkcache").empty());
+    fs::remove(archive);
+    fs::create_directories(archive/"blocked");
+    raster.maybe_save_caches();
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while (find(".vkcache").empty() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(!find(".vkcache").empty());
+    fs::remove(archive/"blocked");
+    fs::remove(archive);
+}
+
+// A capture kernel seen in one run is built at the next start, before any draw asks for it. A failed save
+// in between does not lose it.
+void prewarm_capture() {
+    using namespace gx2::vk;
+    constexpr uint32_t output = 0x8000, capture_vs = 0x1900, title = 8;
+    auto &device = display::open_vulkan().device;
+    gx2::ShaderRegisters regs{};
+    auto capture = triangle_state(regs);
+    gx2::StreamOut stream{};
+    regs.stream_out = &stream;
+    stream.rasterize = false;
+    capture.vertex_shader = capture_vs;
+    regs.vs_size = 24;
+    std::memcpy(ram+capture_vs,ram+vs,8);
+    gpu_word(capture_vs+8,1u<<15);
+    gpu_word(capture_vs+12,(0x20u<<23) | (3<<12) | 1);
+    std::memcpy(ram+capture_vs+16,ram+vs+8,8);
+    stream.buffers[0] = {output,112,4};
+    std::array<uint8_t,112> expected;
+    for (bool warm : {false,true}) {
+        stream.written[0] = 1;
+        std::memset(ram+output,0x55,expected.size());
+        const auto before = compute_pipelines_created.load();
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources,title);
+        if (warm) {
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+            while (compute_pipelines_created == before && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(compute_pipelines_created == before + warm);
+        resources.begin_batch();
+        resources.guest_changed(output,expected.size(),0,0,true);
+        raster.draw(capture,4,3,0,0,0,1);
+        raster.flush();
+        rec.finish(true);
+        assert(compute_pipelines_created == before + 1);
+        if (!warm) {
+            std::memcpy(expected.data(),ram+output,expected.size());
+            fail_archive_save(device,raster,title);
+        }
+        assert(std::ranges::any_of(expected,[](uint8_t byte) { return byte != 0x55; }));
+        assert(!std::memcmp(expected.data(),ram+output,expected.size()));
+    }
+    assert(PipelineArchive(device,title).load().captures.size() == 1);
+}
+
 void startup_precompile(latte::Processor &cp, bool warm) {
     static const RecompBundle bundle{};
     current_process().bundle = &bundle;
@@ -10061,7 +10142,7 @@ void startup_precompile(latte::Processor &cp, bool warm) {
     // Check the production request launched a load even on a cold or corrupt
     // cache, then exercise raster consumption with a second copy.
     auto hit = gx2::vk::PipelineArchive(device,0).take_prefetched(device);
-    assert(hit && hit->empty() == !warm);
+    assert(hit && hit->recipes.empty() == !warm);
     gx2::vk::PipelineArchive::prefetch(device,0);
     const bool gpl = device.fast_pipeline_link;
     renderer.prepare_startup();
@@ -17666,7 +17747,7 @@ int main(int argc, char **argv) {
     }
     bool async = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "async-full") ||
                              !strcmp(argv[1],"prewarm-seed") || !strcmp(argv[1],"prewarm-hit") ||
-                             !strcmp(argv[1],"prewarm-priority") ||
+                             !strcmp(argv[1],"prewarm-priority") || !strcmp(argv[1],"prewarm-capture") ||
                              !strcmp(argv[1],"async-shader-failure") || !strcmp(argv[1],"offset-target-readback"));
     bool icon_test = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "sync-icon"));
     if (async) unsetenv("RECOMP_LATTE_SYNC_SHADERS");
@@ -17921,6 +18002,8 @@ int main(int argc, char **argv) {
             }
             else if (name == "prewarm-seed" || name == "prewarm-hit") startup_precompile(cp,name == "prewarm-hit");
             else if (name == "prewarm-priority") prewarm_priority();
+            else if (name == "prewarm-capture") prewarm_capture();
+            else if (name == "archive-size") check_archive_size(display::open_vulkan().device);
             else if (name == "occlusion-reset") occlusion_reset(cp);
             else if (name == "occlusion-unavailable") occlusion_unavailable(cp);
             else if (name == "pending-shutdown-write" || name == "shutdown-owner") pending_shutdown_write();

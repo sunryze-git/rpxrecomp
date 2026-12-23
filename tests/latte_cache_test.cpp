@@ -5,7 +5,7 @@ void check_pipeline_archive(gx2::vk::Device &device) {
     using namespace gx2::vk;
     PipelineArchive archive(device,1);
     PipelineArchive another_title(device,2);
-    assert(archive.enabled() && another_title.load().empty());
+    assert(archive.enabled() && another_title.load().recipes.empty());
 
     WarmPipelineRecipe recipe{};
     recipe.key.vertex[0] = 7;
@@ -15,25 +15,34 @@ void check_pipeline_archive(gx2::vk::Device &device) {
     recipe.key.state.samples = VK_SAMPLE_COUNT_4_BIT;
     recipe.key.state.sample_mask = ~5u;
     recipe.vertex.spirv = recipe.fragment.spirv = {0x07230203,0x00010500,0,1,0};
-    archive.store(std::span(&recipe,1));
+    const std::vector<std::vector<uint32_t>> captures{{0x07230203,0x00010500,0,2,0},{0x07230203,0x00010500,0,3,0}};
+    assert(archive.store(std::span(&recipe,1),captures));
     std::vector<WarmPipelineRecipe> overflow(PipelineArchive::limit+1);
-    archive.store(overflow);
-    const auto loaded = archive.load();
+    assert(!archive.store(overflow));
+    const std::vector<std::vector<uint32_t>> many_captures(PipelineArchive::capture_limit+1,captures[0]);
+    assert(!archive.store(std::span(&recipe,1),many_captures));
+    const auto contents = archive.load();
+    const auto &loaded = contents.recipes;
+    assert(contents.captures == captures);
     assert(loaded.size() == 1 && loaded[0].key == recipe.key);
     assert(loaded[0].vertex.spirv == recipe.vertex.spirv && loaded[0].fragment.spirv == recipe.fragment.spirv);
     assert(loaded[0].vertex.has_spirv_hash && loaded[0].fragment.has_spirv_hash);
-    assert(another_title.load().empty());
+    // A title can reach stream-out before its first graphics pipeline.
+    PipelineArchive captures_only(device,9);
+    assert(captures_only.store({},captures));
+    assert(captures_only.load().captures == captures && captures_only.load().recipes.empty());
+    assert(another_title.load().recipes.empty());
 
     PipelineArchive::prefetch(device,1);
     auto hit = archive.take_prefetched(device);
-    assert(hit && hit->size() == 1 && hit->front().key == recipe.key);
+    assert(hit && hit->recipes.size() == 1 && hit->recipes.front().key == recipe.key);
     assert(!archive.take_prefetched(device));
     PipelineArchive::prefetch(device,1);
     assert(!another_title.take_prefetched(device));
     assert(!archive.take_prefetched(device));
     PipelineArchive::prefetch(device,2);
     auto miss = another_title.take_prefetched(device);
-    assert(miss && miss->empty());
+    assert(miss && miss->recipes.empty());
 
     // Deduplicated GXP2 archive supports well over 96 recipes sharing stages.
     PipelineArchive dedup_archive(device,3);
@@ -56,7 +65,7 @@ void check_pipeline_archive(gx2::vk::Device &device) {
         many.push_back(std::move(r));
     }
     dedup_archive.store(many);
-    const auto reloaded = dedup_archive.load();
+    const auto reloaded = dedup_archive.load().recipes;
     assert(reloaded.size() == many.size());
     for (size_t i = 0; i < many.size(); ++i) {
         assert(reloaded[i].key == many[i].key);
@@ -64,4 +73,22 @@ void check_pipeline_archive(gx2::vk::Device &device) {
         assert(reloaded[i].fragment.spirv == many[i].fragment.spirv);
         assert(reloaded[i].vertex.has_spirv_hash && reloaded[i].fragment.has_spirv_hash);
     }
+}
+
+void check_archive_size(gx2::vk::Device &device) {
+    using namespace gx2::vk;
+    PipelineArchive archive(device,1);
+    // Stages of just under 4 MiB pass 128 MiB with few recipes.
+    std::vector<WarmPipelineRecipe> recipes(18);
+    for (uint32_t i = 0; i < recipes.size(); ++i) {
+        auto &recipe = recipes[i];
+        recipe.key.vertex[0] = recipe.key.fragment[0] = i;
+        recipe.vertex.spirv.assign((4u << 20) / 4 - 1,i);
+        recipe.vertex.spirv[0] = 0x07230203;
+        recipe.fragment.spirv = recipe.vertex.spirv;
+    }
+    assert(archive.store(recipes));
+    const auto loaded = archive.load().recipes;
+    assert(loaded.size() == recipes.size() && loaded.back().key == recipes.back().key);
+    assert(loaded.back().fragment.spirv == recipes.back().fragment.spirv);
 }

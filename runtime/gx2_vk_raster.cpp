@@ -442,12 +442,29 @@ struct WarmArchive {
     std::map<StageDigest,const TranslatedPs *> prewarmed_ps;
     std::set<WarmPipelineKey> recipe_keys;
     std::vector<WarmPipelineRecipe> recipes;
+    std::set<StageDigest> capture_keys;
+    std::vector<std::vector<uint32_t>> captures;
     bool dirty{};
     size_t dirty_since_save{};
-    bool save_pending{};
+    bool save_pending{}, save_failed{};
+    std::chrono::steady_clock::time_point next_save{};
     WarmArchive(Device &device, uint64_t title) : file(device,title) {
         // Workers and disk snapshots borrow immutable recipes while new ones are appended.
-        if (file.enabled()) recipes.reserve(PipelineArchive::limit);
+        if (!file.enabled()) return;
+        recipes.reserve(PipelineArchive::limit);
+        captures.reserve(PipelineArchive::capture_limit);
+    }
+    // The caller holds the lock and starts save_snapshot() when this is true.
+    bool claim_save() {
+        if (!dirty || save_pending || std::chrono::steady_clock::now() < next_save) return false;
+        return save_pending = true;
+    }
+    void remember_capture(const StageDigest &digest, const std::vector<uint32_t> &spirv) {
+        if (!file.enabled()) return;
+        std::lock_guard guard(lock);
+        if (captures.size() >= PipelineArchive::capture_limit || !capture_keys.insert(digest).second) return;
+        captures.push_back(spirv);
+        dirty = true;
     }
     bool remember(const WarmPipelineKey &key, const TranslatedVs &vs, const TranslatedPs &ps) {
         // The archive does not hold the debug view, so a recipe would come back as a normal pipeline.
@@ -469,9 +486,7 @@ struct WarmArchive {
         std::lock_guard guard(lock);
         recipes.push_back(std::move(recipe));
         dirty = true;
-        if (++dirty_since_save < 16 || save_pending) return false;
-        save_pending = true;
-        return true;
+        return ++dirty_since_save >= 16 && claim_save();
     }
     void complete(const WarmPipelineKey &key, PipelinePromise &promise, std::shared_ptr<PipelineChoice> choice) {
         std::lock_guard guard(lock);
@@ -511,25 +526,46 @@ struct WarmArchive {
     }
     void save_snapshot(Device &device) {
         std::lock_guard io_guard(save_lock);
+        const auto start = std::chrono::steady_clock::now();
         std::span<const WarmPipelineRecipe> snapshot;
+        std::span<const std::vector<uint32_t>> kernels;
         {
             std::lock_guard guard(lock);
-            save_pending = false;
-            if (!dirty) return;
+            if (!dirty) {
+                save_pending = false;
+                return;
+            }
             snapshot = recipes;
+            kernels = captures;
             dirty = false;
             dirty_since_save = 0;
         }
+        bool saved = false;
         try {
-            file.store(snapshot);
+            saved = store(snapshot,kernels);
             device.save_pipeline_cache();
         } catch (const std::exception &e) {
             log_line("Vulkan recipe cache save failed: %s",e.what());
         }
+        // Every save rewrites the whole file, so a large archive waits longer for its next one.
+        const auto end = std::chrono::steady_clock::now();
+        std::lock_guard guard(lock);
+        next_save = end + 20 * (end - start);
+        if (!saved) {
+            dirty = true;
+            next_save = std::max(next_save,end + std::chrono::seconds(10));
+        }
+        save_pending = false;
+    }
+    bool store(std::span<const WarmPipelineRecipe> pipelines, std::span<const std::vector<uint32_t>> kernels) {
+        const bool saved = file.store(pipelines,kernels);
+        if (!saved && !std::exchange(save_failed,true))
+            log_line("Vulkan recipe cache could not be saved (%zu pipelines)",pipelines.size());
+        return saved;
     }
     ~WarmArchive() {
         if (!dirty) return;
-        try { file.store(recipes); }
+        try { store(recipes,captures); }
         catch (const std::exception &e) { log_line("Vulkan recipe cache save failed: %s",e.what()); }
     }
 };
@@ -550,16 +586,11 @@ abi::StageCompileOptions compile_options(bool has_snapshot, bool use_demote = fa
     return options;
 }
 
-struct CaptureProgram {
+class CapturePipeline {
     Device &device;
-    StreamCaptureKernel kernel;
-    VkPipeline pipeline{};
-    CaptureProgram(Device &device, const VsTranslateInput &input)
-        : device(device), kernel(translate_stream_capture_glsl(input, !use_direct_emitter())) {
-        if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
-        if (!kernel.recipe.active_stream_mask) return;
-        compile_stage(kernel,compile_options(bool(kernel.source_snapshot)));
-        if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
+public:
+    VkPipeline handle{};
+    CapturePipeline(Device &device, const std::vector<uint32_t> &spirv) : device(device) {
         std::optional<Module> module;
         VkShaderModuleCreateInfo mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -568,16 +599,31 @@ struct CaptureProgram {
         info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         info.stage.pName = "main";
         if (device.maintenance5) {
-            mod_ci.codeSize = kernel.recipe.spirv.size() * sizeof(uint32_t);
-            mod_ci.pCode = kernel.recipe.spirv.data();
+            mod_ci.codeSize = spirv.size() * sizeof(uint32_t);
+            mod_ci.pCode = spirv.data();
             info.stage.pNext = &mod_ci;
         } else {
-            module.emplace(device.logical(),kernel.recipe.spirv);
+            module.emplace(device.logical(),spirv);
             info.stage.module = module->handle;
         }
-        check(vkCreateComputePipelines(device.logical(),device.pipeline_cache(),1,&info,nullptr,&pipeline),"create stream capture pipeline");
+        check(vkCreateComputePipelines(device.logical(),device.pipeline_cache(),1,&info,nullptr,&handle),"create stream capture pipeline");
     }
-    ~CaptureProgram() { if (pipeline) vkDestroyPipeline(device.logical(),pipeline,nullptr); }
+    ~CapturePipeline() { vkDestroyPipeline(device.logical(),handle,nullptr); }
+    CapturePipeline(const CapturePipeline &) = delete;
+    CapturePipeline &operator=(const CapturePipeline &) = delete;
+};
+
+struct CaptureProgram {
+    StreamCaptureKernel kernel;
+    // Empty when the kernel writes no stream.
+    std::shared_ptr<CapturePipeline> pipeline;
+    explicit CaptureProgram(const VsTranslateInput &input)
+        : kernel(translate_stream_capture_glsl(input, !use_direct_emitter())) {
+        if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
+        if (!kernel.recipe.active_stream_mask) return;
+        compile_stage(kernel,compile_options(bool(kernel.source_snapshot)));
+        if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
+    }
 };
 
 template<class T> abi::DeviceAddressWords upload(Recorder &r, std::span<T> data) {
@@ -1449,6 +1495,11 @@ struct Raster::Impl {
     };
     std::map<std::string, Program> programs;
     std::map<std::string, CaptureEntry> capture_programs;
+    struct WarmCapture {
+        std::future<std::shared_ptr<CapturePipeline>> pipeline;
+        size_t prewarm_id{};
+    };
+    std::map<StageDigest, WarmCapture> warm_captures;
     std::array<FastCaptureProg, 16> fast_capture_programs{};
     std::unique_ptr<State> gs_stage_scratch;
     std::vector<uint32_t> capture_inputs_scratch, gs_markers_scratch, gs_prim_ids_scratch;
@@ -1898,7 +1949,7 @@ struct Raster::Impl {
         if (archive.file.enabled()) {
             auto prefetched = archive.file.take_prefetched(dev);
             auto loaded = prefetched ? std::move(*prefetched) : archive.file.load();
-            for (auto &saved : loaded) {
+            for (auto &saved : loaded.recipes) {
                 if (archive.recipes.size() >= PipelineArchive::limit) break;
                 if (!archive.recipe_keys.insert(saved.key).second) continue;
                 const auto &recipe = archive.recipes.emplace_back(std::move(saved));
@@ -1909,7 +1960,30 @@ struct Raster::Impl {
             pending_prewarm = archive.recipes;
             const auto count = archive.completed_limit - archive.completed_limit/8;
             for (size_t i = 0; i < count && !pending_prewarm.empty(); ++i) prewarm_next();
+            for (auto &saved : loaded.captures) prewarm_capture(std::move(saved));
         }
+    }
+    void prewarm_capture(std::vector<uint32_t> saved) {
+        const auto digest = hash_spirv_words(saved);
+        if (!archive.capture_keys.insert(digest).second) return;
+        const auto &spirv = archive.captures.emplace_back(std::move(saved));
+        auto task = std::make_shared<std::packaged_task<std::shared_ptr<CapturePipeline>()>>([this,&spirv] {
+            return std::make_shared<CapturePipeline>(device,spirv);
+        });
+        auto &warm = warm_captures[digest];
+        warm.pipeline = task->get_future();
+        warm.prewarm_id = compiler.prewarm([task] { (*task)(); });
+    }
+    std::shared_ptr<CapturePipeline> capture_pipeline(const std::vector<uint32_t> &spirv) {
+        const auto digest = hash_spirv_words(spirv);
+        if (auto warm = warm_captures.extract(digest)) {
+            compiler.promote(warm.mapped().prewarm_id);
+            try { return warm.mapped().pipeline.get(); }
+            catch (const std::exception &) {} // Build it again here, where the draw can report an error.
+        }
+        auto pipeline = std::make_shared<CapturePipeline>(device,spirv);
+        archive.remember_capture(digest,spirv);
+        return pipeline;
     }
     void prewarm_next() {
         while (!pending_prewarm.empty()) {
@@ -1947,10 +2021,7 @@ struct Raster::Impl {
         bool trigger = false;
         {
             std::lock_guard lock(archive.lock);
-            if (archive.dirty && !archive.save_pending) {
-                archive.save_pending = true;
-                trigger = true;
-            }
+            trigger = archive.claim_save();
         }
         if (trigger) compiler.post([this] { archive.save_snapshot(device); }, true);
     }
@@ -2511,7 +2582,10 @@ struct Raster::Impl {
         {
             SchedUnlockGuard unlock;
             guest_clock::CompileHold hold;
-            program = std::make_shared<CaptureProgram>(device,input);
+            const auto start = profile ? SDL_GetTicksNS() : 0;
+            program = std::make_shared<CaptureProgram>(input);
+            if (program->kernel.recipe.active_stream_mask) program->pipeline = capture_pipeline(program->kernel.recipe.spirv);
+            if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
         }
         for (const auto &name : program->kernel.unsupported) latte::count_feature(name);
         auto &entry = capture_programs.emplace(std::move(key),CaptureEntry{std::move(program),++capture_epoch,uint16_t(masks.tex_mask)}).first->second;
@@ -3984,7 +4058,7 @@ struct Raster::Impl {
             r.retain(program);
             auto cmd = r.bind_compute({});
             if (!capture_textures.empty()) resources.retain_samplers();
-            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,program->pipeline);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,program->pipeline->handle);
             vkCmdPushConstants(cmd,device.descriptors().compute,Bindings::stages,0,sizeof(push),&push);
             vkCmdDispatch(cmd,dispatch.recipe.group_count[0],dispatch.recipe.group_count[1],dispatch.recipe.group_count[2]);
             texture_scope.finish();

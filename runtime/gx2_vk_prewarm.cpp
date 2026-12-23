@@ -8,8 +8,8 @@
 
 namespace gx2::vk {
 namespace {
-constexpr uint32_t magic = 0x47585036; // GXP6 adds the sample mask
-constexpr size_t max_words = (128u << 20) / sizeof(uint32_t);
+constexpr uint32_t magic = 0x47585037; // GXP7 adds the capture kernels
+constexpr size_t max_words = (512u << 20) / sizeof(uint32_t);
 constexpr size_t max_stage_words = (4u << 20) / sizeof(uint32_t);
 
 template<typename S, typename F>
@@ -118,7 +118,7 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
 class PipelinePrefetch {
 public:
     std::filesystem::path path;
-    std::future<std::vector<WarmPipelineRecipe>> recipes;
+    std::future<ArchiveContents> contents;
 };
 
 void PipelineArchive::prefetch(Device &device, uint64_t title) {
@@ -129,18 +129,18 @@ void PipelineArchive::prefetch(Device &device, uint64_t title) {
         job->path = archive.path;
         // The worker owns only the resolved path. Destroying an unused future
         // joins it even when device construction fails or no raster is created.
-        job->recipes = std::async(std::launch::async, [archive = std::move(archive)] { return archive.load(); });
+        job->contents = std::async(std::launch::async, [archive = std::move(archive)] { return archive.load(); });
         device.prefetch.store(std::move(job));
     } catch (const std::exception &) {
         // Prefetch is optional. The raster can still load synchronously.
     }
 }
 
-std::optional<std::vector<WarmPipelineRecipe>> PipelineArchive::take_prefetched(Device &device) const {
+std::optional<ArchiveContents> PipelineArchive::take_prefetched(Device &device) const {
     auto job = device.prefetch.exchange(nullptr);
     if (job && job->path == path) {
         try {
-            return job->recipes.get();
+            return job->contents.get();
         } catch (const std::exception &) {
             // Retry on the caller with the normal loader's error handling.
         }
@@ -148,12 +148,12 @@ std::optional<std::vector<WarmPipelineRecipe>> PipelineArchive::take_prefetched(
     return std::nullopt;
 }
 
-std::vector<WarmPipelineRecipe> PipelineArchive::load() const {
+ArchiveContents PipelineArchive::load() const {
     if (!enabled()) return {};
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if (!file) return {};
     const auto bytes = file.tellg();
-    if (bytes < 52 || bytes > std::streamoff(max_words*sizeof(uint32_t)) || bytes%4) return {};
+    if (bytes < 56 || bytes > std::streamoff(max_words*sizeof(uint32_t)) || bytes%4) return {};
     std::vector<uint32_t> words(bytes/4);
     file.seekg(0);
     if (!file.read(reinterpret_cast<char *>(words.data()),bytes)) return {};
@@ -161,10 +161,10 @@ std::vector<WarmPipelineRecipe> PipelineArchive::load() const {
     const auto digest = hash_spirv_words(payload);
     if (!std::equal(digest.begin(),digest.end(),words.begin())) return {};
     Decoder reader{payload};
-    uint32_t version, abi_version, vs_count, ps_count, recipe_count;
-    reader(version,abi_version,vs_count,ps_count,recipe_count);
+    uint32_t version, abi_version, vs_count, ps_count, recipe_count, capture_count;
+    reader(version,abi_version,vs_count,ps_count,recipe_count,capture_count);
     if (!reader.good() || version != magic || abi_version != abi::kShaderAbiVersion ||
-        vs_count > limit || ps_count > limit || recipe_count > limit) return {};
+        vs_count > limit || ps_count > limit || recipe_count > limit || capture_count > capture_limit) return {};
     std::vector<std::pair<StageDigest, TranslatedVs>> vs_table(vs_count);
     for (auto &[stage_digest, vs] : vs_table) {
         if (!transfer_vs_stage(stage_digest,vs,reader) || !valid_spirv(vs.spirv)) return {};
@@ -177,8 +177,9 @@ std::vector<WarmPipelineRecipe> PipelineArchive::load() const {
         ps.spirv_hash = hash_spirv_words(ps.spirv);
         ps.has_spirv_hash = true;
     }
-    std::vector<WarmPipelineRecipe> result(recipe_count);
-    for (auto &recipe : result) {
+    ArchiveContents result;
+    result.recipes.resize(recipe_count);
+    for (auto &recipe : result.recipes) {
         uint32_t vs_idx = 0, ps_idx = 0;
         reader(vs_idx,ps_idx);
         if (!reader.good() || vs_idx >= vs_count || ps_idx >= ps_count) return {};
@@ -189,12 +190,18 @@ std::vector<WarmPipelineRecipe> PipelineArchive::load() const {
         recipe.fragment = ps_table[ps_idx].second;
         if (!valid_recipe(recipe)) return {};
     }
+    result.captures.resize(capture_count);
+    for (auto &spirv : result.captures) {
+        reader.vector(spirv,max_stage_words,[&](auto &item) { reader(item); });
+        if (!reader.good() || !valid_spirv(spirv)) return {};
+    }
     if (!reader.words.empty()) return {};
     return result;
 }
 
-void PipelineArchive::store(std::span<const WarmPipelineRecipe> recipes) const {
-    if (!enabled() || recipes.empty() || recipes.size() > limit) return;
+bool PipelineArchive::store(std::span<const WarmPipelineRecipe> recipes, std::span<const std::vector<uint32_t>> captures) const {
+    if (!enabled() || (recipes.empty() && captures.empty())) return true;
+    if (recipes.size() > limit || captures.size() > capture_limit) return false;
     std::vector<const WarmPipelineRecipe *> vs_table, ps_table;
     std::map<StageDigest, std::vector<uint32_t>> vs_map, ps_map;
     std::vector<std::pair<uint32_t, uint32_t>> indices;
@@ -231,29 +238,34 @@ void PipelineArchive::store(std::span<const WarmPipelineRecipe> recipes) const {
         indices.emplace_back(vi, pi);
     }
     Encoder writer;
-    writer(magic,abi::kShaderAbiVersion,vs_table.size(),ps_table.size(),recipes.size());
+    writer(magic,abi::kShaderAbiVersion,vs_table.size(),ps_table.size(),recipes.size(),captures.size());
     for (const auto *recipe : vs_table) {
-        if (!transfer_vs_stage(recipe->key.vertex,recipe->vertex,writer) || writer.words.size() > max_words-8) return;
+        if (!transfer_vs_stage(recipe->key.vertex,recipe->vertex,writer) || writer.words.size() > max_words-8) return false;
     }
     for (const auto *recipe : ps_table) {
-        if (!transfer_ps_stage(recipe->key.fragment,recipe->fragment,writer) || writer.words.size() > max_words-8) return;
+        if (!transfer_ps_stage(recipe->key.fragment,recipe->fragment,writer) || writer.words.size() > max_words-8) return false;
     }
     for (size_t i = 0; i < recipes.size(); ++i) {
         writer(indices[i].first,indices[i].second);
-        if (!transfer_state(recipes[i].key.state,writer) || writer.words.size() > max_words-8) return;
+        if (!transfer_state(recipes[i].key.state,writer) || writer.words.size() > max_words-8) return false;
+    }
+    for (const auto &spirv : captures) {
+        writer.vector(spirv,max_stage_words,[&](auto &item) { writer(item); });
+        if (!writer.good() || writer.words.size() > max_words-8) return false;
     }
     const auto digest = hash_spirv_words(writer.words);
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);
-    if (ec) return;
+    if (ec) return false;
     std::string tmp = path.string()+".XXXXXX";
     int fd = mkstemp(tmp.data());
-    if (fd < 0) return;
+    if (fd < 0) return false;
     if (auto *file = fdopen(fd,"wb")) {
         const bool wrote = fwrite(digest.data(),sizeof(uint32_t),digest.size(),file) == digest.size() &&
             fwrite(writer.words.data(),sizeof(uint32_t),writer.words.size(),file) == writer.words.size();
-        if (fclose(file) == 0 && wrote && platform::replace_file(tmp.c_str(),path.string().c_str())) return;
+        if (fclose(file) == 0 && wrote && platform::replace_file(tmp.c_str(),path.string().c_str())) return true;
     } else close(fd);
     std::remove(tmp.c_str());
+    return false;
 }
 }
