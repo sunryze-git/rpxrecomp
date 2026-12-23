@@ -59,6 +59,11 @@ Not run: a compile of a real game to its end, a full disk, a real drag and drop,
 exchange folders, where replacing fails and keeps the installed title. Switching between two real games, the question
 with a real controller, and a real Cemu pack with presets were not run either.
 
+An independent review and a recheck reproduced eight blocking problems with replacing titles and spotting old
+builds: links and overlapping folders, a record that could not be published, updates that select another program.
+All are fixed. `make test` passed on the final code. The last three fixes, for a second link on the way, a disk
+error while publishing and games on another drive, were not reviewed again.
+
 ## Friction
 
 - The Qt tests do not link outside the dev shell, so they need `scripts/shell.sh`.
