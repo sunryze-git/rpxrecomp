@@ -1,4 +1,5 @@
 #include "gx2_vk_bc.h"
+#include "clock.h"
 
 namespace gx2::vk {
 struct BcDecoder::Kernel {
@@ -51,7 +52,10 @@ void BcDecoder::decode(uint32_t format, VkDeviceAddress blocks, uint32_t pitch, 
         pitch,extent.width,0,0,extent.height,0,bytes,0,blocks,0,{},storage_format);
     if (!dispatch.recipe.error.empty()) throw std::invalid_argument(dispatch.recipe.error);
     auto &kernel = kernels[storage_format];
-    if (!kernel) kernel = std::make_shared<Kernel>(device,storage_format);
+    if (!kernel) {
+        guest_clock::CompileHold hold;
+        kernel = std::make_shared<Kernel>(device,storage_format);
+    }
     if (!sets || sets->used == Sets::capacity) sets = std::make_shared<Sets>(device.logical());
     auto &bindings = device.descriptors();
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};

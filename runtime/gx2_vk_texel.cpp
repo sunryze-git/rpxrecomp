@@ -1,4 +1,5 @@
 #include "gx2_vk_texel.h"
+#include "clock.h"
 #include "latte_formats.h"
 #include <algorithm>
 #include <bit>
@@ -192,6 +193,7 @@ TexelPipe::Scratch TexelPipe::scratch(VkDeviceSize bytes) {
 const TexelPipe::Kernel &TexelPipe::kernel(size_t index) {
     auto &entry = kernels[index];
     if (!entry) {
+        guest_clock::CompileHold hold;
 #ifdef GX2_PRECOMPILED_TEXELS
         entry = std::make_shared<Kernel>(device,texel_shaders[index]);
 #else

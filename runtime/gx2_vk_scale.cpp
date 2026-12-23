@@ -1,4 +1,5 @@
 #include "gx2_vk_scale.h"
+#include "clock.h"
 #include <shaderc/shaderc.hpp>
 #include <algorithm>
 #include <atomic>
@@ -109,7 +110,10 @@ void Recorder::depth_to_r16(const ImagePtr &from, uint32_t src_layer, const Imag
 
 void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t src_layer,
                                    uint32_t dst_layer, VkExtent2D src, VkExtent2D dst, uint32_t mode) try {
-    if (!depth_resampler) depth_resampler = std::make_shared<DepthResampler>(device);
+    if (!depth_resampler) {
+        guest_clock::CompileHold hold;
+        depth_resampler = std::make_shared<DepthResampler>(device);
+    }
     if (!mode && from->format == VK_FORMAT_D16_UNORM) mode = 2;
     VkDeviceSize bytes = 0;
     const auto regions = [&](VkExtent2D size, bool color, uint32_t layer, uint32_t count) {

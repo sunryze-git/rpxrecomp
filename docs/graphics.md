@@ -462,6 +462,10 @@ draw to finish. A later draw that samples the same pixels would also have to wai
 The bars show the order of events. Their lengths are illustrative.
 
 - `RECOMP_LATTE_SYNC_SHADERS=1` waits for the compile at each draw instead.
+- Guest time stands still while the command processor waits for a compile. The console has no such
+  wait, and a guest thread that sleeps instead of waiting for the GPU could otherwise reuse memory
+  that late GPU writes still target. Running guest threads and sound continue, so guest time falls
+  behind the sound by the length of each wait.
 - With or without that flag, stage and program caches in memory are bounded.
 - On devices with fast graphics pipeline linking, workers can build the vertex and fragment libraries
   in parallel. The first draw uses the fast link while an optimized link runs in the background.

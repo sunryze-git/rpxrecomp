@@ -3,6 +3,7 @@
 #include "gx2_vk_prewarm.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
+#include "clock.h"
 #include "gx2_fetch.h"
 #include "gx2_flat_map.h"
 #include "latte_cp.h"
@@ -2509,6 +2510,7 @@ struct Raster::Impl {
         std::shared_ptr<CaptureProgram> program;
         {
             SchedUnlockGuard unlock;
+            guest_clock::CompileHold hold;
             program = std::make_shared<CaptureProgram>(device,input);
         }
         for (const auto &name : program->kernel.unsupported) latte::count_feature(name);
@@ -2576,6 +2578,7 @@ struct Raster::Impl {
             if (any_unready) {
                 const auto start = profile ? SDL_GetTicksNS() : 0;
                 SchedUnlockGuard unlock;
+                guest_clock::CompileHold hold;
                 for (const auto &draw : group) {
                     if (draw.deferred_idx != UINT32_MAX)
                         futures[draw.deferred_idx].wait();
@@ -4765,6 +4768,7 @@ struct Raster::Impl {
                 if (slot.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
                     const auto start = profile ? SDL_GetTicksNS() : 0;
                     SchedUnlockGuard unlock;
+                    guest_clock::CompileHold hold;
                     slot.future.wait();
                     if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
                 }
