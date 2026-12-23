@@ -254,7 +254,7 @@ It samples guest GX2 swaps every half second. FPS, frame time and the percentile
 rendering, independent of the window's refresh rate. The overlay does not measure when a frame
 reaches the display.
 
-The same page chooses what the overlay shows and which corner it sits in. By default it shows
+While it is on, the same page chooses what the overlay shows and which corner it sits in. By default it shows
 FPS, average and longest frame time, the frame time graph and the details.
 
 | Item | Shows |

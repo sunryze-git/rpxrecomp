@@ -814,6 +814,25 @@ int main(int argc, char **argv) {
     const auto name = [](QQuickItem *item) { return QAccessible::queryAccessibleInterface(item)->text(QAccessible::Name); };
     CHECK(name(find("Show in files")) == "Show in files, console storage" && name(find("Choose…")) == "Choose dump folder");
 
+    // What the overlay shows can be chosen only while it is on. The rows open and close in steps.
+    open(3);
+    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Graphics")));
+    CHECK(find("Performance overlay") && !find("Overlay position"));
+    const auto accuracy = [&] { return find("Accuracy")->mapToScene(QPointF()).y(); };
+    const qreal closed = accuracy();
+    preferences->set("performanceOverlay", true);
+    CHECK(accuracy() > closed);
+    const qreal opening = accuracy();
+    CHECK(find("Overlay position") && accuracy() > opening + 100);
+    // F3 can hide a row that has the focus. The switch above takes it.
+    const auto row = [] { return view->activeFocusItem() ? view->activeFocusItem()->property("label").toString() : QString(); };
+    QMetaObject::invokeMethod(shell, "focusTab");
+    for (int i = 0; i < 40 && row() != "FPS"; ++i) press(i ? Qt::Key_Down : Qt::Key_Right);
+    CHECK(row() == "FPS");
+    preferences->set("performanceOverlay", false);
+    CHECK(!find("Overlay position") && accuracy() == closed);
+    CHECK(row() == "Performance overlay");
+
     // An empty library starts on the open step's button, and comes back to it after a job that failed.
     CHECK(QDir(base + "/nand/mlc/usr/title").removeRecursively());
     TitleLibrary::setTitles(titles, 0);
