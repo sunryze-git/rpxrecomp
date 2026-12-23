@@ -122,6 +122,10 @@ Decision: B plus the fix for the first gap in C.
 `make test` passes on the final code. It skipped the homebrew test, which needs devkitPPC, and a few checks
 that need local dumps or a D24S8 depth format.
 
+An independent review found no blocker. Two small findings are fixed: the audio thread's first wait returned
+at once, and `clock_test` failed when `RECOMP_FRAME_CLOCK=1` was set. `make test` passed again, and two cold
+launches of Mario Kart 8 and one of Splatoon ran for 20 s on that build.
+
 ## Friction
 
 - The null pointer's own code says nothing about who cleared it. A hardware watchpoint on the null word
