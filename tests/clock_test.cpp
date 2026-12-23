@@ -66,6 +66,7 @@ void held_clock_never_goes_back() {
 }
 
 void compile_hold() {
+    guest_clock::state().configure(nullptr);
     auto &clock = guest_clock::held_clock;
     try {
         guest_clock::CompileHold hold;
