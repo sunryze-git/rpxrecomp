@@ -248,7 +248,7 @@ directly. The settings are stored in `~/.config/cafe`.
 | Display | Fullscreen, where the GamePad screen goes (beside the TV, hidden or in its own window), and the picture's scaling filter, anti-aliasing, sharpening, brightness, contrast and saturation ([graphics](graphics.md#output-scaling)) |
 | Graphics | Renderer mode, internal resolution, anisotropic filtering, Vsync, the [performance overlay](#performance-overlay), exact multiply-add ([graphics](graphics.md#multiply-add-rounding)) and Fast shader math ([graphics](graphics.md#hacks)) |
 | Audio | Volumes, muting and the [output choices](#audio) |
-| Controls | Stick dead zone, trigger threshold, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
+| Controls | The connected controllers with a live view, button bindings, stick and trigger tuning and vibration strength for each model, setup of unknown controllers, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
 | Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, whether the game pauses while the menu is open, and the menu hint at launch |
 | Console | The console's language, country, initial setup, parental controls and GamePad rumble |
 | Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |

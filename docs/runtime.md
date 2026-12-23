@@ -403,7 +403,7 @@ gives them more room.
 | E / R | ZL / ZR |
 | Enter / Backspace | + / - |
 
-In the application window, **Settings → Controls → Keyboard** rebinds each button. The
+In the application window, **Settings → Controls** rebinds each button. The
 sticks need a controller. With a layout for another alphabet, a letter key counts as the Latin
 letter on it, unless it is bound as it is, as older versions did. The bare SDL window keeps these keys.
 
@@ -444,13 +444,32 @@ SDL3 gamepads are opened as they connect and closed as they leave
 | Sticks | Sticks, after a radial dead zone (10% by default), together with the console's stick direction buttons |
 | Misc1 (Share, Capture), or Back and Start together | HOME |
 
-**Settings → Controls** changes:
+**Settings → Controls** shows the connected controllers and, for the chosen one, what its sticks, triggers
+and buttons do now. It sets, for each model of controller (its USB vendor and product ID):
 
-- the dead zone
-- the trigger press point
+- the dead zone and the trigger press point
+- one or two of the controller's buttons for each GamePad button, paddles and the touchpad's click included.
+  Guide stays with the menu
 - whether the face buttons follow letters or positions (east is A, south is B, north is X, west
   is Y)
-- swapping or inverting the sticks, for the guest only, so the menu keeps its own stick
+- swapping or inverting the sticks
+- the vibration strength
+
+The menu keeps the standard buttons and sticks, so no binding can lock the user out of it. The dead zone, the
+trigger press point and the face button layout apply to it too. A model without settings of its own uses the values that older versions
+kept for all controllers.
+
+A device that SDL has no layout for is listed as not set up and does nothing, since some keyboards and other
+devices also report a joystick. **Set up** asks for each button and stick and gives SDL the layout
+(`runtime/pad_setup.h`). Pressing a button again that already has its place skips a step, and the setup ends after
+30 seconds without an answer.
+
+Some controllers lack buttons that the GamePad has. They can be bound to others:
+
+| Controller | Has no |
+|---|---|
+| GameCube, on its USB adapter | L, -, HOME, stick clicks. Z is R, and its triggers are ZL and ZR |
+| One Joy-Con, held sideways | -, ZL, ZR, HOME, +Control Pad, right stick and its click. SL and SR are L and R; its own L and ZL, or R and ZR, can be bound |
 
 Back and Start, or both stick clicks, are a pair while both are held, and do not reach the guest as
 themselves. Both must go down within 50 ms for that: after a slower start, the guest has already seen the first
@@ -469,7 +488,7 @@ rumble.
 
 | Mode | Motion comes from |
 |---|---|
-| Auto (default) | The first SDL gamepad with a working gyro, including its accelerometer when available. Without a gyro, hold the right mouse button and drag over a guest view to aim |
+| Auto (default) | The gyro controller used last, including its accelerometer when available. Without a gyro, hold the right mouse button and drag over a guest view to aim |
 | Mouse | The right-mouse drag, even with a gyro connected |
 | Stick | The right stick. Its guest axes stay centered |
 | Off | Nothing: the virtual GamePad holds still |
@@ -481,7 +500,7 @@ The left mouse button remains available for the stylus.
 
 ### Vibration
 
-`VPADControlMotor` plays the program's pattern on every connected controller with rumble, but only
+`VPADControlMotor` plays the program's pattern on every connected controller with rumble, at the strength set for it, but only
 while the guest has the input. The pattern is one bit per 1/60 s, high bit first, played once.
 `VPADStopMotor` ends it. Nothing vibrates while the console's rumble setting is off
 (**Settings → Console → Rumble**, or the GamePad's settings in System Settings).
@@ -606,7 +625,7 @@ changes. The child has no window. Over a local socket (`ui/remote.cpp`), it:
 #### Settings
 
 The UI reaches the host through the `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`,
-`restart`, `setting`, `compiled`).
+`restart`, `setting`, `text`, `controllers`, `controller_setup`, `compiled`).
 
 **Live settings** take effect immediately. The `setting` keys, all listed in the header, cover
 volume per device, GamePad placement, layout, order and size, scaling filter, internal resolution,
