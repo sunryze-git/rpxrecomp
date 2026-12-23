@@ -135,6 +135,15 @@ int main() {
         assert(std::abs(axes[a].length() - 1) < 1e-5);
         assert(std::abs(axes[a].dot(axes[(a + 1) % 3])) < 1e-5);
     }
+    // Touch coordinates are valid only while something touches the screen, in all three entries.
+    for (const bool touched : {false, true, false}) {
+        g_input.touched = touched;
+        read();
+        for (uint32_t entry = out + 0x52; entry < out + 0x6A; entry += 8) {
+            assert(ld16(entry + 4) == touched);
+            assert(ld16(entry + 6) == (touched ? 0 : 3));
+        }
+    }
     // HOME reaches the console software only when it has a HOME Menu to open, once for each press.
     for (auto [menu, system] : {std::pair{true, true}, {false, true}, {false, false}}) {
         g_home_menu = menu;

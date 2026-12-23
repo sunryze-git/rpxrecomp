@@ -16,6 +16,8 @@ namespace {
 struct TouchData {
     be16 x, y, touched, validity;
 };
+// Both coordinates are invalid.
+constexpr uint16_t kTouchInvalid = 3;
 
 // Host samples are already in screen coordinates. Cancel the raw Y inversion by default.
 struct Calibration {
@@ -152,6 +154,9 @@ HLE(VPADRead) {
     // The same sample goes into the raw and both filtered touch entries.
     TouchData touch{};
     touch.touched = g_input.touched ? 1 : 0;
+    // vpad.rpl 0x02006AE8 reports invalid coordinates while nothing touches the screen. Programs can take
+    // a valid sample for stylus input and ignore the buttons.
+    touch.validity = touch.touched ? 0 : kTouchInvalid;
     touch.x = (uint16_t)g_input.touch_x.load();
     touch.y = (uint16_t)g_input.touch_y.load();
     for (uint32_t n = 0; n < 3; n++) memcpy(MEM(status + kTouchOffset + 8 * n), &touch, sizeof touch);
