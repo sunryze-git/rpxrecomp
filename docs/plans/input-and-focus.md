@@ -19,10 +19,31 @@ Every page and the running game can be used with a keyboard or a controller alon
 
 ## Progress
 
-Not started.
+Landed, with a case in window_test unless noted:
+
+- 1: a key binding keeps the focus while it listens, and stops listening when its page goes. Also run in the
+  app under a private KWin with real clicks and keys.
+- 2: ZL is E and ZR is R. A saved binding on E or R stays, and ZL or ZR then starts unset (preferences_test).
+  Letters of other alphabets count as the Latin letter on their key, in games and when binding (guestview_test,
+  preferences_test). In the app, E + R passes Splatoon's title screen with a Russian layout.
+- 3, the log only: Right from the filter reaches its buttons, Down reaches the list, and Up and Down scroll it. Also
+  run in the app with a keyboard.
+- 7: all of it. The question before removing a mod or clearing the shader cache starts on Cancel. Arrow keys
+  move sliders by 5%, and the dead zone by 1%. Enter in the library search goes to Play, and closing the search
+  keeps the found game.
+
+Open: the rest of 3, and 4, 5, 6 and 8. The full `make test` has not run on this branch yet.
 
 ## Friction
+
+- window_test exits at its first failed check and takes about a minute to build, so seeing every failure needed a
+  copy that keeps going.
+- `make test-ui` does not exist. Run the binaries from `make -C tests ../build/recomp/tests/window_test`.
+- A game cannot be started from the library of a private setup with only prebuilt bundles. Pass the bundle to
+  the host instead.
 
 ## Later
 
 - A message when a controller disconnects during play.
+- Escape in an open Picker list would close the menu while a game runs. Every Picker is disabled then today.
+- Keys that a non-Latin layout puts signs on are only known for Q and W in Greek and Hebrew.
