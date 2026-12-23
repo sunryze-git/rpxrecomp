@@ -377,6 +377,15 @@ struct Builder {
     tail: bool,
     fp: bool,
 }
+// A read of a context slot, with what every writer guarantees about the byte.
+fn load(off: u32, ptr: char) -> String {
+    let range = match off {
+        700..=707 => ", !range !2",
+        708..=710 => ", !range !1",
+        _ => "",
+    };
+    format!("load {}, ptr %{ptr}{off}{range}", ty(off))
+}
 fn ty(off: u32) -> &'static str {
     match off {
         128..640 => "double",
@@ -563,7 +572,8 @@ impl Builder {
                             let n = self.next;
                             writeln!(
                                 out,
-                                "  %v{n} = load {t}, ptr %p{off}\n  store {t} %v{n}, ptr %r{off}"
+                                "  %v{n} = {}\n  store {t} %v{n}, ptr %r{off}",
+                                load(off, 'p')
                             )
                             .unwrap();
                         }
@@ -688,7 +698,8 @@ impl Builder {
                             let t = ty(off);
                             writeln!(
                                 out,
-                                "  %v{n} = load {t}, ptr %p{off}\n  store {t} %v{n}, ptr %r{off}"
+                                "  %v{n} = {}\n  store {t} %v{n}, ptr %r{off}",
+                                load(off, 'p')
                             )
                             .unwrap();
                         }
@@ -722,7 +733,8 @@ impl Builder {
                             let t = ty(off);
                             writeln!(
                                 out,
-                                "  %v{n} = load {t}, ptr %p{off}\n  store {t} %v{n}, ptr %r{off}"
+                                "  %v{n} = {}\n  store {t} %v{n}, ptr %r{off}",
+                                load(off, 'p')
                             )
                             .unwrap();
                         }
@@ -749,7 +761,8 @@ impl Builder {
                         let t = ty(off);
                         writeln!(
                             out,
-                            "  %v{n} = load {t}, ptr %{src}{off}\n  store {t} %v{n}, ptr %{dst}{off}"
+                            "  %v{n} = {}\n  store {t} %v{n}, ptr %{dst}{off}",
+                            load(off, src)
                         )
                         .unwrap();
                     }
@@ -778,7 +791,12 @@ impl Builder {
         self.effects.inputs |= slot(offset) & !self.defined;
         *self.reads.entry(offset).or_default() += 1;
         self.regs.entry(offset).or_default();
-        self.value(format!("load {t}, ptr %r{offset}"))
+        let v = self.value(load(offset, 'r'));
+        // Repeat the fact for a value that arrives in a register instead.
+        if matches!(offset, 708..=710) {
+            return self.value(format!("and i8 {v}, 1"));
+        }
+        v
     }
     fn write(&mut self, offset: u32, t: &str, v: &str) {
         if t == "double" {

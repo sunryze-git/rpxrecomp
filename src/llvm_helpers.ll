@@ -12,6 +12,9 @@ declare double @llvm.experimental.constrained.fmul.f64(double,double,metadata,me
 declare float @llvm.experimental.constrained.fptrunc.f32.f64(double,metadata,metadata)
 declare double @llvm.experimental.constrained.fpext.f64.f32(float,metadata)
 !0 = !{!"branch_weights", i32 1, i32 2000}
+; What the summary overflow, overflow and carry bytes can hold, and a condition field.
+!1 = !{i8 0, i8 2}
+!2 = !{i8 0, i8 16}
 
 define internal double @widen(i32 %bits) alwaysinline strictfp memory(none) {
   %mag = and i32 %bits, 2147483647
