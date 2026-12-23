@@ -7,6 +7,9 @@ Column {
     property bool confirming: false
     readonly property var values: Preferences.values
     width: parent ? parent.width : 0
+    // Games fill the cache in their own process.
+    Component.onCompleted: ShaderCache.refresh()
+    onRunningChanged: ShaderCache.refresh()
 
     Text {
         width: parent.width

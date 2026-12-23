@@ -18,9 +18,7 @@ QString cache_directory() {
 } // namespace
 
 ShaderCache::ShaderCache(QObject *parent)
-    : QObject(parent), directory(cache_directory()), relocated(qEnvironmentVariableIsSet("RECOMP_LATTE_CACHE_DIR")) {
-    refresh();
-}
+    : QObject(parent), directory(cache_directory()), relocated(qEnvironmentVariableIsSet("RECOMP_LATTE_CACHE_DIR")) {}
 
 void ShaderCache::refresh() {
     qint64 bytes = 0;

@@ -15,13 +15,13 @@ public:
     explicit ShaderCache(QObject *parent = nullptr);
     bool custom() const { return relocated; }
     QString size() const { return text; }
+    Q_INVOKABLE void refresh();
     Q_INVOKABLE void clear();
 
 signals:
     void changed();
 
 private:
-    void refresh();
     QString directory;
     QString text;
     bool relocated;
