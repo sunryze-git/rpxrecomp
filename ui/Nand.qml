@@ -277,7 +277,7 @@ Item {
             title: "HOME Menu and system apps"
             detail: page.detail("build", (NandStore.systemTotal > 0 ? NandStore.systemBuilt + " of " + NandStore.systemTotal + " built. " : "")
                     + (NandStore.systemUnavailable ? "Not in your dump: " + NandStore.systemUnavailable + ". " : "")
-                    + (NandStore.buildBlocked ? NandStore.buildBlocked + "." : "Games run without them. This takes a while."))
+                    + (NandStore.buildBlocked ? NandStore.buildBlocked + "." : "Games run without them, and HOME opens Cafe's menu. This takes a while."))
             Row {
                 spacing: Theme.s2
                 CafeButton {

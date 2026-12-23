@@ -404,7 +404,7 @@ Column {
         visible: guide.activeStep === 3
         width: parent.width
         topPadding: Theme.s1
-        text: "The HOME Menu and other system apps are optional. You can build them later on the Storage page."
+        text: "The HOME Menu and other system apps are optional. Without them, HOME opens Cafe's menu. You can build them later on the Storage page."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap

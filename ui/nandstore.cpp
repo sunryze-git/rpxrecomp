@@ -265,6 +265,15 @@ std::vector<NandStore::SystemTitle> NandStore::systemTitles(const QString &dump)
     return titles;
 }
 
+QString NandStore::systemName(uint64_t id) {
+    const QString title = QString("%1").arg(id, 16, 16, QLatin1Char('0'));
+    for (const QStringList &fields : system_title_fields()) {
+        const QString pattern = QString(fields[1]).remove('/').replace('?', "[0-9a-f]");
+        if (QRegularExpression(QRegularExpression::anchoredPattern(pattern)).match(title).hasMatch()) return fields[3];
+    }
+    return {};
+}
+
 // The tools sit in the package, or in the source tree that built the host: build/recomp/host/cafe is three
 // levels down.
 NandStore::NandStore(QObject *parent)

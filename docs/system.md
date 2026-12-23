@@ -115,6 +115,8 @@ original arguments.
 
 - System Settings switches to HOME, which launches the default title.
 - If the master exits on its own, root also starts the default title.
+- A launch of a title without a recompiled program is refused. The titles that ask wait forever after that
+  error, so the kernel ends the run as Stop game does.
 
 #### Processes and applets
 
@@ -131,6 +133,9 @@ original arguments.
 - **Overlay applets.** Applets the HOME Menu opens, such as Download Management (`000500301001810A`),
   share the overlay's address space and RAM partition (4). Build them with `--slot overlay`. The kernel
   starts one the first time the HOME Menu switches to it.
+- **Missing programs.** A stand-in takes the foreground for the HOME Menu or an applet without a recompiled
+  program and returns it to the title that asked. It keeps the foreground of a game or the Wii U Menu for 100 ms,
+  since coreinit's memory driver does not survive an acquire that follows its release at once.
 
 #### Menu and titles
 

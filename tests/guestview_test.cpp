@@ -114,6 +114,12 @@ int main(int argc, char **argv) {
     arrived(kTv);
     expect(Qt::red, "the first title");
 
+    // What the title opened without a compiled program reaches the window.
+    quint64 missing = 0;
+    QObject::connect(&link, &remote::Link::titleMissing, [&](quint64 id) { missing = id; });
+    title->missingTitle(0x000500301001010A);
+    require(QTest::qWaitFor([&] { return missing == 0x000500301001010A; }), "a missing title is not reported");
+
     // The window draws nothing between two titles, so the node still holds the first one's picture.
     updates = false;
     end();

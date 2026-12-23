@@ -122,6 +122,9 @@ int cafe_ui_run(const CafeUiHost *host);
 void cafe_ui_quit();
 // Any thread. A guest frame is ready to show.
 void cafe_ui_frame_ready();
+// Any thread. The running title opened one that has no recompiled program. The HOME Menu's ID also opens
+// the menu, and 0 does only that.
+void cafe_ui_missing_title(uint64_t id);
 
 // Where controller input goes, as cafe_ui_input_target reports it.
 enum CafeUiInput { CAFE_UI_INPUT_NONE, CAFE_UI_INPUT_MENU, CAFE_UI_INPUT_GUEST };

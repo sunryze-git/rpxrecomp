@@ -28,6 +28,8 @@ Item {
                 runtimeError.open()
             } else root.focusShell()
         }
+        onMenuRequested: if (root.running) root.menuOpen = true
+        onNotice: message => toast.show(message)
         discordEnabled: Preferences.values.discordEnabled
     }
 
@@ -433,6 +435,7 @@ Item {
             }
             CafeButton {
                 id: detailsButton
+                visible: !session.failedUncompiled
                 x: -leftPadding
                 text: runtimeError.details ? "Hide details" : "Show details"
                 quiet: true
@@ -466,7 +469,7 @@ Item {
                 CafeButton {
                     id: retry
                     visible: runtimeError.canRetry
-                    text: session.failedToStart ? "Try again" : "Restart game"
+                    text: session.failedUncompiled ? "Compile and play" : session.failedToStart ? "Try again" : "Restart game"
                     primary: true
                     KeyNavigation.left: dismiss
                     KeyNavigation.up: detailsButton
@@ -489,6 +492,7 @@ Item {
                 }
                 CafeButton {
                     id: logsButton
+                    visible: detailsButton.visible
                     text: "Open Logs"
                     KeyNavigation.left: copyButton
                     KeyNavigation.up: detailsButton
@@ -500,6 +504,7 @@ Item {
                 }
                 CafeButton {
                     id: copyButton
+                    visible: detailsButton.visible
                     text: "Copy"
                     quiet: true
                     KeyNavigation.right: logsButton

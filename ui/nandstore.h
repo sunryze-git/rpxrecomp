@@ -109,6 +109,8 @@ public:
         bool installed, buildable;
     };
     static std::vector<SystemTitle> systemTitles(const QString &dump = {});
+    // What the console calls a system app, whether anything holds it or not, or empty for another title.
+    static QString systemName(uint64_t id);
 
     QString path() const { return root; }
     QString dumpsPath() const { return dumps; }

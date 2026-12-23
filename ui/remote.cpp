@@ -168,6 +168,12 @@ void Link::handle(Message type, QDataStream &in) {
         break;
     }
     case Message::Performance: in.readRawData(reinterpret_cast<char *>(&latest), sizeof latest); break;
+    case Message::Missing: {
+        quint64 id = 0;
+        in >> id;
+        emit titleMissing(id);
+        break;
+    }
     default: break;
     }
 }
@@ -233,6 +239,12 @@ void Client::frameReady() {
         queued = false;
         for (auto &view : views) view.stale = true;
         pump();
+    }, Qt::QueuedConnection);
+}
+
+void Client::missingTitle(uint64_t id) {
+    QMetaObject::invokeMethod(this, [this, id] {
+        send(Message::Missing, [id](QDataStream &out) { out << quint64(id); });
     }, Qt::QueuedConnection);
 }
 

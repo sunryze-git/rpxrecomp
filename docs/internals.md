@@ -232,6 +232,7 @@ Device features:
 ### HOME Menu and overlay applets
 
 - The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running. Otherwise only sysapp requests reach it.
+- Without a HOME Menu bundle, or in a program run without the whole system, the HOME button opens Cafe's menu instead. The bare SDL window only logs it.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
 - Miiverse does not start.
 - With `wave.rpx` in the dump, setup builds the Nintendo eShop overlay:

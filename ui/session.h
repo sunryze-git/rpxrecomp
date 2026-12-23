@@ -22,6 +22,8 @@ class Session : public QObject {
     Q_PROPERTY(QString failureCause READ failureCause NOTIFY titleChanged)
     // Whether it stopped before its first frame, or the console software refused it.
     Q_PROPERTY(bool failedToStart READ failedToStart NOTIFY titleChanged)
+    // Whether failedTitle is one that the title which ran asked for, and that is not compiled.
+    Q_PROPERTY(bool failedUncompiled READ failedUncompiled NOTIFY titleChanged)
     // Whether to offer that title's start again. Not HOME Menu, which has no entry in the library,
     // nor one that the console software just refused.
     Q_PROPERTY(bool canRestartFailed READ canRestartFailed NOTIFY titleChanged)
@@ -39,6 +41,7 @@ public:
     QString failedTitleId() const { return failed_id; }
     QString failureCause() const;
     bool failedToStart() const { return failed_start; }
+    bool failedUncompiled() const;
     bool canRestartFailed() const;
     // The failure as text for a bug report, with the settings it ran under (the Preferences values).
     Q_INVOKABLE QString failureReport(const QVariantMap &settings) const;
@@ -53,10 +56,14 @@ public:
     // crashed is the title the report file names, which is exact where the shown title can lag a switch.
     void returned(const QString &error, const QString &report = {}, const QString &crashed = {});
     Q_INVOKABLE void stop();
+    // The running title opened one that is not compiled (cafe_ui_missing_title), and goes on without it.
+    void missing(uint64_t id);
 
 signals:
     void launchRequested(const QString &id, const QString &name);
     void returnedToLibrary(const QString &error);
+    void menuRequested();
+    void notice(const QString &message);
     void startingChanged();
     void stoppingChanged();
     void titleChanged();

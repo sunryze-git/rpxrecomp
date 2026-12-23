@@ -110,6 +110,10 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 | Select a game and press Return or controller A | Starts that game. One that is not compiled yet, has an outdated build or needs a rebuild for its mods is compiled first. A build is outdated when it was made for another version of Cafe or before the game's files changed |
 | Press Y on a controller, or the Menu key | Opens the selected game's **Game settings** |
 | Escape, Guide or L3 + R3 during play | Opens the menu. The game does not see L3 or R3 if both go down within 50 ms |
+| HOME during play | Opens the console's HOME Menu. When it is not compiled, opens Cafe's menu and says so |
+| A game opens an app that is not compiled, such as the Internet Browser from the HOME Menu | Cafe names the app, and the game goes on |
+| A game starts another that is not compiled, such as a game from the Wii U Menu | The run ends, and a dialog names it. **Compile and play** is there when it is in the library |
+| Close Software in the HOME Menu, when the Wii U Menu is not compiled | Returns to the library |
 | Stop game, or the window's close button while a game runs | Asks first, then returns to the library |
 | Quit Cafe while a game runs | Asks first, then stops the game and quits |
 | A game stops because of an error | A dialog says why, with **Open Logs** and **Copy**. **Restart game** (**Try again** if it never started) is there when the library can start that game, which leaves out the HOME Menu, and the console software did not just refuse it |
@@ -129,7 +133,7 @@ An empty library shows three steps:
 3. **Your first game:** copies a game into the console storage and compiles it, with the system files that every
    game needs (IOSU and root).
 
-The HOME Menu and the other system apps are optional. Build them on the Storage page, where a build that was
+The HOME Menu and the other system apps are optional, but HOME opens Cafe's menu without them. Build them on the Storage page, where a build that was
 stopped continues with the ones that are missing. They are built from the dump, so Cafe names the installed
 ones that the dump lacks. Of the Wii U Menus, only the one that the console storage starts is built.
 

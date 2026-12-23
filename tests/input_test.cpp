@@ -10,7 +10,14 @@ __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 void ppc_no_process(const char *) { abort(); }
 bool kernel::in_foreground() { return true; }
-void iosu::press_home_button(const Process &) { abort(); }
+bool g_home_menu, g_system;
+int g_home_presses;
+std::vector<uint64_t> g_missing;
+bool kernel::has_home_menu() { return g_home_menu; }
+bool kernel::system_mode() { return g_system; }
+void iosu::press_home_button(const Process &) { g_home_presses++; }
+void display::missing_title(uint64_t title) { g_missing.push_back(title); }
+void log_line(const char *, ...) {}
 void sched_enter() {}
 void sched_leave() {}
 uint32_t guest_call(PPCContext *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { abort(); }
@@ -128,6 +135,18 @@ int main() {
         assert(std::abs(axes[a].length() - 1) < 1e-5);
         assert(std::abs(axes[a].dot(axes[(a + 1) % 3])) < 1e-5);
     }
+    // HOME reaches the console software only when it has a HOME Menu to open, once for each press.
+    for (auto [menu, system] : {std::pair{true, true}, {false, true}, {false, false}}) {
+        g_home_menu = menu;
+        g_system = system;
+        g_input.buttons = kButtonHome;
+        read();
+        read();
+        g_input.buttons = 0;
+        read();
+    }
+    assert(g_home_presses == 1);
+    assert((g_missing == std::vector<uint64_t>{kernel::kHomeMenuTitle, 0}));
     assert(!call(impl_WPADSetExtensionCallback, {0, 0x2000}));
     assert(call(impl_WPADSetExtensionCallback, {0, 0}) == 0x2000);
     assert(!call(impl_WPADGetStatus));

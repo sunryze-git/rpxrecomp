@@ -86,7 +86,9 @@ struct HostDriverRegistration {
 // The host side of the system, called with the runtime lock held. load creates a title's process
 // without starting it (null when the title has no program) and start runs its main thread. The
 // coldboot title is the one root starts first. show gives a process the screen from its next frame.
-// default_title is the configured title HOME returns to when it closes the application.
+// default_title is the configured title HOME returns to when it closes the application. missing says
+// that the running program opened a title without a program and got the foreground back. leave ends the
+// run as when the user stops the title, after a launch that the program asking cannot go on without.
 struct TitleLoader {
     Process *(*load)(uint64_t title_id);
     void (*start)(Process *process);
@@ -94,9 +96,14 @@ struct TitleLoader {
     void (*show)(Process *owner);
     bool (*has_title)(uint64_t title_id) = nullptr;
     uint64_t (*default_title)() = nullptr;
+    void (*missing)(uint64_t title_id) = nullptr;
+    void (*leave)() = nullptr;
 };
+constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull;
 void boot_system(const TitleLoader &loader);
 bool system_mode();
+// Whether the HOME button has a HOME Menu to open.
+bool has_home_menu();
 
 // With the runtime lock held, request EXIT and wait on the returned process until it is exiting.
 // Returns null if a switch is in progress or no foreground title can be asked to exit.

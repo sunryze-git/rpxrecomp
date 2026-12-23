@@ -1248,7 +1248,8 @@ void start_console(const RecompBundle *bundle) {
     if (system) {
         bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
         find_titles(true);
-        kernel::boot_system({load_title, start_program, coldboot_title, show_process, has_title, default_title});
+        kernel::boot_system({load_title, start_program, coldboot_title, show_process, has_title, default_title,
+                             display::missing_title, display::leave});
     }
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);

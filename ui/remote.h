@@ -18,7 +18,7 @@ enum class Message : quint8 {
     // Window to title.
     Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start,
     // Title to window.
-    Frame, Title, Performance,
+    Frame, Title, Performance, Missing,
 };
 
 // What cafe_ui_input_target reports in a title's process, where the window says who has the keyboard.
@@ -85,6 +85,8 @@ signals:
     void pictureArrived();
     // The runtime reported the title it now shows, as when HOME Menu starts a game.
     void titleArrived();
+    // cafe_ui_missing_title in the title's process.
+    void titleMissing(quint64 id);
 
 protected:
     void handle(Message type, QDataStream &in) override;
@@ -120,6 +122,7 @@ public:
     void connectTo(const QString &name, uint64_t title);
     // Any thread.
     void frameReady();
+    void missingTitle(uint64_t id);
 
 protected:
     void handle(Message type, QDataStream &in) override;

@@ -27,6 +27,9 @@ int main() {
     assert(refused_title("fatal [host]: MCP refuses to launch 000500001000ABCD: -5") == "000500001000abcd");
     assert(refused_title("fatal [host]: cannot open root.so").isEmpty());
 
+    assert(uncompiled_title("[main] kernel: cannot launch 000500001000ABCD: no recompiled program\n") == "000500001000abcd");
+    assert(uncompiled_title("[main] kernel: cannot open 000500301001010A: no recompiled program").isEmpty());
+
     const QDateTime when(QDate(2026, 12, 21), QTime(12, 30, 5), QTimeZone::UTC);
     const QString report = crash_report("Some Game", "0005000010101234", "crash [GX2]: SIGSEGV reading 0x10",
                                         "/out/recomp-crash-1.txt", {{"rendererMode", 1}, {"resolutionScale", 1.5}}, when, "/home/alice");

@@ -40,6 +40,8 @@ public:
     static bool contains(uint64_t id);
     // Whether the host can start the title now.
     static bool ready(uint64_t id);
+    // Whether the NAND holds the title.
+    static bool installed(uint64_t id);
     // The title's iconTex.tga as an image, or a null image.
     static QImage icon(uint64_t id);
     // The title's name: the library's, else its meta.xml in the NAND, else empty.

@@ -1,5 +1,6 @@
 // vpad and padscore: the GamePad, fed by the window. No other controllers are connected. Only the
 // process that holds the foreground gets samples.
+#include "display.h"
 #include "iosu.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -128,7 +129,15 @@ HLE(VPADRead) {
     uint32_t &previous = *g_previous_buttons;
     // One press reaches one process: the HOME Menu it opens must not see it again.
     bool home = buttons & kButtonHome;
-    if (home && !g_home_held) iosu::press_home_button(current_process());
+    if (home && !g_home_held) {
+        if (kernel::has_home_menu()) {
+            iosu::press_home_button(current_process());
+        } else {
+            log_line("HOME does nothing in the title: %s", kernel::system_mode() ? "the HOME Menu has no recompiled program"
+                                                                                 : "it runs without the console's system");
+            display::missing_title(kernel::system_mode() ? kernel::kHomeMenuTitle : 0);
+        }
+    }
     g_home_held = home;
     st32(status + 0, buttons);
     st32(status + 4, buttons & ~previous);

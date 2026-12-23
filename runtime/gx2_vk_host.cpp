@@ -41,6 +41,7 @@ struct Ui {
     void (*frame_ready)();
     int (*input_target)();
     void (*key)(int, bool, bool);
+    void (*missing_title)(uint64_t);
 };
 
 // The variables set from the user's saved engine settings, which a restart takes back out so that a
@@ -64,7 +65,7 @@ std::optional<Ui> find_ui() {
         return {};
     cafe_ui_environment(export_variable);
     return Ui{cafe_ui_instance_extensions, cafe_ui_run, cafe_ui_quit, cafe_ui_frame_ready,
-              cafe_ui_input_target, cafe_ui_key};
+              cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title};
 #else
     return {};
 #endif
@@ -519,6 +520,12 @@ void close() {
 }
 
 void quit(int status) { request_quit(status, false); }
+void leave() { request_quit(0, true); }
+
+void missing_title(uint64_t title) {
+    std::lock_guard guard(loop.mutex);
+    if (loop.ui) loop.ui->missing_title(title);
+}
 
 void stop() {
     std::unique_lock guard(loop.mutex);

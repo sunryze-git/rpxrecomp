@@ -191,8 +191,9 @@ int g_failures = 0;
     } while (0)
 
 constexpr uint64_t kMenuTitle = 0x0005001010040100ull, kSettingsTitle = 0x0005001010047100ull;
-constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull, kDownloadManagementTitle = 0x000500301001810Aull;
-constexpr uint64_t kBrowserTitle = 0x000500301001210Aull;
+using kernel::kHomeMenuTitle;
+constexpr uint64_t kDownloadManagementTitle = 0x000500301001810Aull;
+constexpr uint64_t kBrowserTitle = 0x000500301001210Aull, kMiiverseTitle = 0x000500301001610Aull;
 constexpr uint32_t kBrowserUpid = 8, kMiiverseUpid = 9, kDownloadManagementUpid = 12;
 
 Process g_root, g_master, g_settings, g_home_menu, g_applet, g_browser, g_dlmgr2, g_returned_menu;
@@ -464,13 +465,19 @@ std::vector<Process *> g_started;
 void start(Process *process) { g_started.push_back(process); }
 bool started(Process &process) { return std::find(g_started.begin(), g_started.end(), &process) != g_started.end(); }
 
-// The title the interface shows as running.
+// What the loader heard: the title the interface shows as running, the titles without a program that were
+// opened, and how often the run was asked to end.
 uint64_t g_shown_title;
+std::vector<uint64_t> g_missing;
+int g_leaves = 0;
 
 void test_launch() {
+    CHECK(!kernel::has_home_menu());
     sched_enter();
     kernel::boot_system({load, start, [] { return kSettingsTitle; }, [](Process *) { g_shown_title = kernel::master_title(); },
-                         has_title, [] { return kMenuTitle; }});
+                         has_title, [] { return kMenuTitle; }, [](uint64_t title) { g_missing.push_back(title); },
+                         [] { g_leaves++; }});
+    CHECK(kernel::has_home_menu());
     sched_leave();
     // test_waits left the master's switch to root pending.
     release_on_three_cores(g_master);
@@ -515,7 +522,9 @@ void test_launch() {
     }
     CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, sizeof args}) == kError);
     CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, 4097}) == kError);
+    CHECK(g_leaves == 0);
     CHECK(result(g_master, 0x2B, {0x00050010, 0x1004FFFF}) == kError);
+    CHECK(g_leaves == 1);
     CHECK(message(g_master) == kernel::kNoMessage);
     // Root's own request (OSLaunchTitlel(-1, -3)) keeps that title; RECYCLE waits for the master.
     CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
@@ -618,6 +627,7 @@ void test_home_menu() {
 
     // Close Software needs the configured Menu even when boot chose another title.
     g_menu_available = false;
+    g_leaves = 0;
     CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == kError);
     CHECK(result(g_home_menu, 0x2B, {0, 0}) == kError);
     {
@@ -628,6 +638,7 @@ void test_home_menu() {
         CHECK(c.r[3] == kError);
     }
     CHECK(result(g_home_menu, 0x62, {kBuffer, 48}) == kError);
+    CHECK(g_leaves == 4);
     CHECK(message(g_settings) == kernel::kNoMessage);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
     g_menu_available = true;
@@ -750,8 +761,16 @@ void test_applet_eviction() {
     CHECK(result(g_home_menu, 0x6A) == 0);
 
     // Requesting an applet with no bundle must not evict the resident Browser.
-    CHECK(result(g_home_menu, 0x2A, {kMiiverseUpid, 0, 0}) == 2);
+    // Its stand-in returns the foreground, and the interface can say what is missing.
+    CHECK(g_missing.empty());
+    CHECK(result(g_home_menu, 0x2A, {kMiiverseUpid, 0, 0}) == 0);
+    CHECK((g_missing == std::vector<uint64_t>{kMiiverseTitle}));
     CHECK(message(g_browser) == kernel::kNoMessage);
+    CHECK(message(g_home_menu) == kernel::kRelease);
+    release_on_three_cores(g_home_menu);
+    CHECK(message(g_home_menu) == kernel::kAcquire);
+    CHECK(result(g_home_menu, 0x6A) == 0);
+    CHECK(result64(g_home_menu, 0x61) == kMiiverseTitle);
 
     // Requesting Download Management while Browser is parked posts EXIT once and waits.
     const int loads_before = g_dlmgr_loads;

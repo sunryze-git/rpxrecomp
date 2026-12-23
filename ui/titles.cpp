@@ -99,8 +99,11 @@ std::vector<TitleLibrary *> &TitleLibrary::instances() {
 // The console software starts a title from the NAND, so one compiled for another NAND, or since removed from
 // this one, cannot start. Standalone programs need none.
 static bool startable(const CafeUiTitle &title) {
-    if ((title.name && *title.name) || (title.meta && *title.meta)) return true;
-    const QString id = QStringLiteral("%1").arg(title.id, 16, 16, QLatin1Char('0')), folder = "/title/" + id.left(8) + "/" + id.mid(8);
+    return (title.name && *title.name) || (title.meta && *title.meta) || TitleLibrary::installed(title.id);
+}
+
+bool TitleLibrary::installed(uint64_t title) {
+    const QString id = QStringLiteral("%1").arg(title, 16, 16, QLatin1Char('0')), folder = "/title/" + id.left(8) + "/" + id.mid(8);
     const QString mlc = NandStore::location() + "/mlc";
     return QFileInfo(mlc + "/usr" + folder).isDir() || QFileInfo(mlc + "/sys" + folder).isDir();
 }

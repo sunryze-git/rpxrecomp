@@ -35,6 +35,11 @@ QString refused_title(const QString &error) {
     return line.match(crash_cause(error)).captured(1).toLower();
 }
 
+QString uncompiled_title(const QString &line) {
+    static const QRegularExpression launch(R"(kernel: cannot launch ([0-9A-Fa-f]{16}): no recompiled program)");
+    return launch.match(line).captured(1).toLower();
+}
+
 QString crash_report_file(const QString &line) {
     if (!line.startsWith("report: ")) return {};
     const QString path = line.mid(8).trimmed();

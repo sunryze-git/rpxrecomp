@@ -844,6 +844,13 @@ int main(int argc, char **argv) {
     press(Qt::Key_Escape);
     CHECK(!find("Resume") && !find("Press Guide or L3 + R3 for the menu"));
 
+    // HOME without a HOME Menu opens Cafe's menu and says why. An app that is missing leaves the title alone.
+    session->missing(0x000500301001010A);
+    CHECK(focused() == "Resume" && find("000500301001010a is not in the console storage."));
+    press(Qt::Key_Escape);
+    session->missing(0x000500301001710A);
+    CHECK(!find("Resume") && find("000500301001710a is not in the console storage."));
+
     // The dialog keeps the focus after the guest's last frame, and its button starts the title again.
     end("The runtime crashed.");
     CHECK(focused() == "Restart game" && !find("Resume"));
@@ -871,6 +878,15 @@ int main(int argc, char **argv) {
     press(Qt::Key_Return);
     CHECK(!find("Close") && focused() == "Play" && !inSidebar() && shell->property("selectedId") == kFirst);
     window.resize(1280, 720);
+
+    // One that is not compiled is offered with its compile. No log says more.
+    session->returned(QStringLiteral("kernel: cannot launch %1: no recompiled program").arg(kSecond));
+    QTest::qWait(50);
+    CHECK(find("Second could not start") && focused() == "Compile and play" && !find("Open Logs") && !find("Copy"));
+    press(Qt::Key_Left);
+    CHECK(focused() == "Close");
+    press(Qt::Key_Return);
+    CHECK(!find("Close") && started.size() == 2);
 
     // A build of a game alone needs no restart. The popup offers Play.
     rebuild(false);

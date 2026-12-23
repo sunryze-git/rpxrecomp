@@ -25,8 +25,9 @@ constexpr int32_t kSwitchAccepted = 0, kSwitchNotFound = 2, kError = -1;
 // The resident titles root starts at boot: the HOME Menu (hbm.rpx) and the error display
 // (error.rpx). The HOME Menu runs when its bundle is there; otherwise, and for the error display,
 // a stand-in takes the foreground and hands it straight back.
-constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull, kErrorDisplayTitle = 0x000500301001110Aull;
-// The applets the HOME Menu switches to, which the kernel starts the first time they are asked for:
+constexpr uint64_t kErrorDisplayTitle = 0x000500301001110Aull;
+// The applets the HOME Menu switches to, which the kernel starts the first time they are asked for
+// (a stand-in returns the foreground for one without a program):
 // title 00050030-1001N10A by the UPID sysapp gives it (SYSGetUPIDFromTitleID, table of UPIDs by N at
 // sysapp.rpl 0x1000052B). Among them are the Internet Browser (8), Miiverse (9), Nintendo eShop
 // (10), Friend List (11) and Download Management (12).
@@ -213,7 +214,7 @@ KProcess *create_master() {
 // The process an OSSendAppSwitchRequest target names, or for a resident title without a program
 // its stand-in (a null process with the title). In the whole system the kernel creates the master,
 // the HOME Menu and the applets the first time they are asked for. False when the target does not
-// exist, which includes an applet without a program.
+// exist.
 struct Target {
     KProcess *process = nullptr;
     uint64_t title = 0;
@@ -241,7 +242,11 @@ Target resolve(int32_t target) {
             if ((int32_t)applet.upid != target) continue;
             to = find_by_upid(applet.upid);
             if (to || !g_state.system) break;
-            if (g_state.loader.has_title && !g_state.loader.has_title(applet.title)) break;
+            // coreinit would ask for a missing process again until its launch timeout.
+            if (g_state.loader.has_title && !g_state.loader.has_title(applet.title)) {
+                found.title = applet.title;
+                break;
+            }
             // Overlay applets share one guest address space (Slot::Overlay). Evict a resident
             // background applet with EXIT and let OSSendAppSwitchRequest retry until it is gone.
             if (KProcess *other = find_applet()) {
@@ -327,7 +332,9 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
         else if (!title && loader.coldboot_title) title = loader.coldboot_title();
     }
     if (!title || (loader.has_title && !loader.has_title(title))) {
+        // Neither the Menu nor the HOME Menu goes on after this error.
         log("cannot launch %016llX: no recompiled program", (unsigned long long)title);
+        if (loader.leave) loader.leave();
         return kError;
     }
     if (!keep) g_state.prepared = {title, std::string(args)};
@@ -594,6 +601,11 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
     if (to) {
         to->caller_upid = p.upid;
         to->call_args.assign(args, args + size);
+    }
+    // Root itself starts the HOME Menu at boot, which nobody asked to see.
+    if (!to && title && title != kErrorDisplayTitle && p.upid != kUpidRoot && g_state.loader.missing) {
+        log("cannot open %016llX: no recompiled program", (unsigned long long)title);
+        g_state.loader.missing(title);
     }
     post(*g_state.foreground, shutdown || g_state.power_off ? kReleaseShutdown : kRelease);
     return kSwitchAccepted;
@@ -975,6 +987,10 @@ void boot_system(const TitleLoader &loader) {
 }
 
 bool system_mode() { return g_state.system; }
+
+bool has_home_menu() {
+    return g_state.system && (!g_state.loader.has_title || g_state.loader.has_title(kHomeMenuTitle));
+}
 
 Process *request_power_off() {
     KProcess *p = g_state.foreground;

@@ -89,6 +89,12 @@ Frame flip(Process *process);
 // running, the game's own while a HOME Menu or applet is over it.
 void set_owner(Process *process, uint64_t title);
 
+// Tells the interface that the running title opened one without a recompiled program. The HOME Menu's ID
+// also opens the interface's own menu, and 0 does only that. Any thread.
+void missing_title(uint64_t title);
+// Ends the run as the interface's stop does, so that the title can save first. Any thread.
+void leave();
+
 // The saved frames, which GX2 keeps for the next process to draw (GX2GetLastFrame): two sets, as
 // coreinit keeps them in the foreground bucket (__OSGetSavedFrameA and B, 0x02015BC4), each with a
 // frame per output. The textures belong to the display.

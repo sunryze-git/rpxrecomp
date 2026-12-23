@@ -375,7 +375,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
             preferences->set("fullscreen", fullscreen = visibility == QWindow::FullScreen);
     });
     auto *session = view.rootObject()->findChild<Session *>();
-    QString failure, report;
+    QString failure, report, uncompiled;
     QProcess runtime;
     link.follow(&runtime);
     runtime.setProcessChannelMode(QProcess::ForwardedOutputChannel);
@@ -387,6 +387,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
                 failure = QString::fromUtf8(line.left(512)).trimmed();
             else if (const QString file = crash_report_file(QString::fromUtf8(line)); !file.isEmpty())
                 report = QFileInfo(file).absoluteFilePath();
+            else if (!uncompiled_title(QString::fromUtf8(line)).isEmpty())
+                uncompiled = QString::fromUtf8(line).trimmed();
         }
     };
     runtime.setReadChannel(QProcess::StandardError);
@@ -406,7 +408,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         if (failure.isEmpty() && (code || how == QProcess::CrashExit))
             failure = how == QProcess::CrashExit ? QStringLiteral("The runtime crashed.")
                                                  : QStringLiteral("The runtime exited with code %1.").arg(code);
-        restore(link.stopped() ? QString() : failure);
+        restore(link.stopped() ? QString() : failure.isEmpty() ? uncompiled : failure);
     });
     QObject::connect(&runtime, &QProcess::errorOccurred, &view, [&, restore](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) restore(runtime.errorString());
@@ -421,10 +423,12 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     QObject::connect(&link, &remote::Link::pictureArrived, &view, &GuestView::frameReady);
     // A title that crashes right after switching is reported under the title it switched to.
     QObject::connect(&link, &remote::Link::titleArrived, session, &Session::refresh);
+    QObject::connect(&link, &remote::Link::titleMissing, session, &Session::missing);
     QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &) {
         QSettings("cafe", "cafe").sync();
         failure.clear();
         report.clear();
+        uncompiled.clear();
         const QString socket = link.open();
         if (socket.isEmpty()) return restore(QStringLiteral("Cannot listen for the runtime."));
         auto env = Preferences::gameEnvironment();
@@ -470,6 +474,15 @@ extern "C" void cafe_ui_frame_ready() {
     std::lock_guard guard(app_lock);
     if (title_client) title_client->frameReady();
     else GuestView::frameReady();
+}
+
+extern "C" void cafe_ui_missing_title(uint64_t id) {
+    std::lock_guard guard(app_lock);
+    if (title_client) return title_client->missingTitle(id);
+    if (!running_app) return;
+    QMetaObject::invokeMethod(running_app, [id] {
+        if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id);
+    }, Qt::QueuedConnection);
 }
 
 extern "C" int cafe_ui_input_target() {

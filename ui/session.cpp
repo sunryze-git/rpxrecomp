@@ -1,5 +1,6 @@
 #include "session.h"
 #include "crashreport.h"
+#include "nandstore.h"
 #include "titles.h"
 #include <QDir>
 #include <utility>
@@ -8,6 +9,28 @@ namespace {
 const CafeUiHost *host;
 
 QString hex(uint64_t id) { return QStringLiteral("%1").arg(id, 16, 16, QLatin1Char('0')); }
+
+constexpr uint64_t kHomeMenu = 0x000500301001010A;
+
+// Every region's Wii U Menu, or 0 when the storage names none.
+bool is_wii_u_menu(uint64_t id) { return !id || ((id >> 32) == 0x00050010 && (id >> 12 & 0xFFFFF) == 0x10040); }
+
+QString name_of(uint64_t id) {
+    if (is_wii_u_menu(id)) return QStringLiteral("Wii U Menu");
+    QString name = TitleLibrary::name(id);
+    if (name.isEmpty()) name = NandStore::systemName(id);
+    return name.isEmpty() ? hex(id) : name;
+}
+
+// Why a title without a program did not open, and how to get it.
+QString uncompiled_cause(uint64_t id) {
+    const QString name = name_of(id);
+    if (!TitleLibrary::installed(id)) return name + QStringLiteral(" is not in the console storage.");
+    if ((id >> 32) == 0x00050000 && TitleLibrary::contains(id)) return name + QStringLiteral(" is not compiled. Compile it to play it.");
+    for (const auto &title : NandStore::systemTitles())
+        if (title.id.toULongLong(nullptr, 16) == id) return name + QStringLiteral(" is not compiled. Build it on the Storage page.");
+    return QStringLiteral("Cafe cannot run %1.").arg(name);
+}
 } // namespace
 
 void Session::setHost(const CafeUiHost *value) { host = value; }
@@ -35,7 +58,21 @@ void Session::launch(const QString &id, const QString &name) {
 }
 
 void Session::returned(const QString &error, const QString &report, const QString &crashed) {
-    if (!error.isEmpty()) {
+    const QString uncompiled = uncompiled_title(error);
+    const uint64_t wanted = uncompiled.toULongLong(nullptr, 16);
+    if (!uncompiled.isEmpty() && is_wii_u_menu(wanted)) {
+        // Leaving a game for the Wii U Menu ends in the library instead, so nothing failed.
+        returned({});
+        emit notice(uncompiled_cause(wanted));
+        return;
+    }
+    if (!uncompiled.isEmpty()) {
+        failed_id = uncompiled;
+        failed_title = name_of(wanted);
+        failed_start = true;
+        failure = error;
+        failure_file.clear();
+    } else if (!error.isEmpty()) {
         failed_title = title();
         failed_id = shown ? titleId() : hex(launched_id);
         if (const uint64_t id = crashed.toULongLong(nullptr, 16); id && crashed != failed_id) {
@@ -57,6 +94,11 @@ void Session::returned(const QString &error, const QString &report, const QStrin
     emit returnedToLibrary(error);
 }
 
+void Session::missing(uint64_t id) {
+    if (!id || id == kHomeMenu) emit menuRequested();
+    if (id) emit notice(uncompiled_cause(id));
+}
+
 void Session::started() {
     refresh();
     discord.play(title());
@@ -76,11 +118,14 @@ void Session::refresh() {
     if (changed) discord.play(title());
 }
 
+bool Session::failedUncompiled() const { return !uncompiled_title(failure).isEmpty(); }
+
 bool Session::canRestartFailed() const {
     return hasLibrary() && refused_title(failure) != failed_id && TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
 }
 
 QString Session::failureCause() const {
+    if (failedUncompiled()) return uncompiled_cause(failed_id.toULongLong(nullptr, 16));
     const QString refused = refused_title(failure);
     if (refused.isEmpty()) return crash_cause(failure);
     const QString name = refused == failed_id ? QString() : TitleLibrary::name(refused.toULongLong(nullptr, 16));
