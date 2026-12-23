@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QImage>
 #include <QQuickItem>
+#include <QTimer>
 #include <atomic>
 #include <optional>
 
@@ -47,6 +48,8 @@ protected:
     void itemChange(ItemChange change, const ItemChangeData &value) override;
     void focusInEvent(QFocusEvent *event) override;
     void focusOutEvent(QFocusEvent *event) override;
+    void hoverEnterEvent(QHoverEvent *event) override;
+    void hoverMoveEvent(QHoverEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -58,6 +61,8 @@ private:
     void compose();
     void releaseInput();
     void cancelPointer();
+    void showPointer();
+    static void showPointers();
     void pointer(QMouseEvent *event, bool pressed);
     struct HeldKey {
         int key, latin;
@@ -66,6 +71,8 @@ private:
     QHash<quint64, HeldKey> held_keys;
     bool dragging = false;
     std::optional<QPointF> aim_start;
+    QTimer pointer_rest;
+    QPointF hovered;
     CafeUiFrame frame{};
     QImage picture; // the title's picture when it runs in another process
     quint64 picture_serial = 0, texture_serial = 0;

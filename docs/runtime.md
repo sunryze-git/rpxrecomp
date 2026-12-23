@@ -408,6 +408,9 @@ In the application window, **Settings → Controls → Keyboard** rebinds each b
 sticks need a controller. With a layout for another alphabet, a letter key counts as the Latin
 letter on it, unless it is bound as it is, as older versions did. The bare SDL window keeps these keys.
 
+In the application window, the mouse pointer hides after two seconds without a move over the game. It
+comes back with the next move or touch, and with the menu.
+
 ### Controllers
 
 SDL3 gamepads are opened as they connect and closed as they leave

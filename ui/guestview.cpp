@@ -65,6 +65,14 @@ bool GuestView::hasInput() {
 GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
+    setAcceptHoverEvents(true);
+    // The pointer hides when the mouse is left alone during play.
+    pointer_rest.setSingleShot(true);
+    pointer_rest.setInterval(2000);
+    connect(&pointer_rest, &QTimer::timeout, this, [this] {
+        if (dragging || aim_start) pointer_rest.start();
+        else if (hasInput()) setCursor(Qt::BlankCursor);
+    });
     std::lock_guard guard(active_lock);
     views.push_back(this);
 }
@@ -106,14 +114,37 @@ void GuestView::itemChange(ItemChange change, const ItemChangeData &value) {
     QQuickItem::itemChange(change, value);
 }
 
+void GuestView::showPointer() {
+    unsetCursor();
+    pointer_rest.start();
+}
+
+// The menu over one view can open while the other has the focus.
+void GuestView::showPointers() {
+    std::lock_guard guard(active_lock);
+    for (GuestView *view : views) view->showPointer();
+}
+
+void GuestView::hoverEnterEvent(QHoverEvent *event) {
+    hovered = event->scenePosition();
+    showPointer();
+}
+
+void GuestView::hoverMoveEvent(QHoverEvent *event) {
+    // Qt also sends one for a frame under a resting mouse.
+    if (event->scenePosition() != std::exchange(hovered, event->scenePosition())) showPointer();
+}
+
 void GuestView::focusInEvent(QFocusEvent *event) {
     focused = true;
+    showPointers();
     syncInput();
     QQuickItem::focusInEvent(event);
 }
 
 void GuestView::focusOutEvent(QFocusEvent *event) {
     focused = false;
+    showPointers();
     releaseInput();
     syncInput();
     QQuickItem::focusOutEvent(event);
@@ -228,6 +259,7 @@ void GuestView::pointer(QMouseEvent *event, bool pressed) {
 }
 
 void GuestView::mousePressEvent(QMouseEvent *event) {
+    showPointer();
     if (event->button() == Qt::RightButton) aim_start = event->position();
     else pointer(event, true);
 }
@@ -240,6 +272,7 @@ void GuestView::mouseMoveEvent(QMouseEvent *event) {
     if (dragging) pointer(event, event->buttons() & Qt::LeftButton);
 }
 void GuestView::mouseReleaseEvent(QMouseEvent *event) {
+    showPointer();
     if (event->button() == Qt::RightButton) aim_start.reset();
     else if (dragging) pointer(event, false);
 }

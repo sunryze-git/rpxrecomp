@@ -58,6 +58,7 @@ int main(int argc, char **argv) {
     host.lock_queue = host.unlock_queue = [](void *) {};
     host.frame = [](void *, uint32_t, uint32_t, uint32_t, CafeUiFrame *) { return false; };
     host.capture = capture;
+    host.pointer = [](void *, uint32_t, float, float, float, float, bool) {};
     host.key = [](void *, int key, int latin, bool down) {
         for (const int code : {key, latin}) keys << (down ? code : -code);
     };
@@ -176,6 +177,32 @@ int main(int argc, char **argv) {
     require(settings == QStringList{"pad.faces=1"}, "the menu misses a controller setting");
     require(QTest::qWaitFor([] { return received.size() == 2; }), "the title misses a setting");
     require(received == QStringList({"pad.faces=1", "volume=0.5"}), "the title gets the wrong settings");
+
+    // The pointer hides while it rests over a game that has the focus, and is there again when it is of use.
+    const auto hidden = [&] { return window.cursor().shape() == Qt::BlankCursor; };
+    window.requestActivate();
+    view.forceActiveFocus();
+    require(QTest::qWaitFor([&] { return GuestView::hasInput(); }), "the view has no focus");
+    QTest::mouseMove(&window, {10, 10});
+    QTest::qWait(1000);
+    require(!hidden(), "the pointer hides at once");
+    require(QTest::qWaitFor(hidden, 3000), "the pointer stays over the game");
+    GuestView::frameReady();
+    QTest::qWait(100);
+    require(hidden(), "a frame brings the pointer back");
+    QTest::mouseMove(&window, {12, 10});
+    require(QTest::qWaitFor([&] { return !hidden(); }), "a move does not bring the pointer back");
+    require(QTest::qWaitFor(hidden, 3000), "the pointer stays after a move");
+    QTest::mousePress(&window, Qt::LeftButton, {}, {12, 10});
+    require(!hidden(), "a touch does not bring the pointer back");
+    QTest::qWait(2500);
+    require(!hidden(), "the pointer hides during a touch");
+    QTest::mouseRelease(&window, Qt::LeftButton, {}, {12, 10});
+    require(QTest::qWaitFor(hidden, 3000), "the pointer stays after a touch");
+    view.setFocus(false);
+    require(!hidden(), "the menu has no pointer");
+    QTest::qWait(2500);
+    require(!hidden(), "the pointer hides over the menu");
 
     end();
     remote::Link::setCurrent(nullptr);
