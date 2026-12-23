@@ -298,6 +298,36 @@ static void test_local_time() {
     assert(seconds() >= local + 3599 && seconds() <= local + 3601);
 }
 
+// Copies may overlap either way, as in coreinit, where memcpy and memmove share OSBlockMove.
+void test_block_copies(uint8_t *memory) {
+    constexpr uint32_t base = 0x800, size = 600;
+    for (ppc_func_t *copy : {impl_memcpy, impl_memmove, impl_OSBlockMove})
+        for (uint32_t length : {0u, 1u, 31u, 500u})
+            for (uint32_t to : {0u, 7u, 64u}) {
+                const uint32_t from = 64 - to;
+                std::vector<uint8_t> expected(size);
+                for (uint32_t n = 0; n < size; n++) memory[base + n] = expected[n] = (uint8_t)(n * 7 + n / 256);
+                const std::vector<uint8_t> source(expected.begin() + from, expected.begin() + from + length);
+                std::copy(source.begin(), source.end(), expected.begin() + to);
+                PPCContext cpu{};
+                cpu.r[3] = base + to;
+                cpu.r[4] = base + from;
+                cpu.r[5] = length;
+                copy(&cpu);
+                assert(cpu.r[3] == base + to && !memcmp(memory + base, expected.data(), size));
+            }
+    for (ppc_func_t *fill : {impl_memset, impl_OSBlockSet}) {
+        memset(memory + base, 0, size);
+        PPCContext cpu{};
+        cpu.r[3] = base + 1;
+        cpu.r[4] = 0x1234;
+        cpu.r[5] = 100;
+        fill(&cpu);
+        assert(cpu.r[3] == base + 1 && !memory[base] && !memory[base + 101]);
+        for (uint32_t n = 1; n <= 100; n++) assert(memory[base + n] == 0x34);
+    }
+}
+
 int main() {
     alarm(30);
     test_local_time();
@@ -327,6 +357,7 @@ int main() {
     };
     assert(lookup("AXGetRendererFreq") == 0x5200);
     assert(lookup("DRCVS_Process") == 0x5400);
+    test_block_copies(memory);
     test_second_acquire_waits(process);
     test_release_waits_for_load(process);
     test_nested_acquire(process);

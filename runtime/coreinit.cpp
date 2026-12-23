@@ -73,7 +73,8 @@ HLE(_Exit) {
     request_host_exit((int)ARG(0));
 }
 
-HLE_UNLOCKED(memcpy) { memcpy(MEM(ARG(0)), MEM(ARG(1)), ARG(2)); }
+// coreinit's memcpy is OSBlockMove, so its ranges may overlap.
+HLE_UNLOCKED(memcpy) { memmove(MEM(ARG(0)), MEM(ARG(1)), ARG(2)); }
 HLE_UNLOCKED(memmove) { memmove(MEM(ARG(0)), MEM(ARG(1)), ARG(2)); }
 HLE_UNLOCKED(memset) { memset(MEM(ARG(0)), (int)ARG(1), ARG(2)); }
 HLE_UNLOCKED(OSBlockMove) { memmove(MEM(ARG(0)), MEM(ARG(1)), ARG(2)); }
