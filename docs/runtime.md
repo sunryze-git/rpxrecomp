@@ -499,11 +499,11 @@ Qt does not see SDL's events. In Qt mode, a host thread reads the controllers an
 | State | Controller input goes to |
 |---|---|
 | A view of the guest has the keyboard focus | The guest, written straight into `g_input` |
-| The window is active and the menu has the focus | The menu |
+| A window of Cafe is active and the guest does not have the focus | The menu, or the file or color picker that is open |
 | No window is active | Nowhere |
 
-For the menu, the host calls `cafe_ui_key`, which delivers a `Qt::Key` event to the window like a
-keyboard key:
+For the menu, the host calls `cafe_ui_key`, which delivers a `Qt::Key` event to the window with the
+focus like a keyboard key:
 
 | Controller | Menu key |
 |---|---|
@@ -628,6 +628,8 @@ Each `GuestView` tells the host which screens it shows (`CafeUiScreens`):
 The host keeps one ring of images and one `ScreenLayout` per set of screens. `pointer` maps a touch
 with the layout of the view's own screens, so the stylus works in either window.
 
+- Opening the menu gives the main window the focus. Closing the menu gives it back. If the compositor
+  refuses, as KWin does after a controller's button, the GamePad's window hides while the menu is open.
 - Closing the GamePad's window sets the placement to Hidden. Quitting does not change it.
 - The layout setting (Automatic, Side by side, Stacked) applies only to the in-window placement.
 - The SDL fallback window has no settings and keeps the GamePad beside the TV.

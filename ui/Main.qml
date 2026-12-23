@@ -92,8 +92,11 @@ Item {
         onTriggered: session.refresh()
     }
     onShellShownChanged: {
-        if (shellShown) focusShell()
-        else guest.forceActiveFocus()
+        if (shellShown) {
+            // The GamePad's own window can have the keyboard.
+            if (Qt.application.state === Qt.ApplicationActive && !root.Window.active) root.Window.window.requestActivate()
+            focusShell()
+        } else guest.forceActiveFocus()
     }
 
     // Quitting ends the running task. Verifying changes nothing, so it may just end.

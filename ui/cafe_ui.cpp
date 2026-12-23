@@ -313,7 +313,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         return 1;
     }
     main_view = &view;
-    QObject::connect(&view, &QWindow::activeChanged, &view, [&view] { window_active = view.isActive(); });
+    QObject::connect(&app, &QGuiApplication::focusWindowChanged, &view, [](QWindow *focus) { window_active = focus != nullptr; });
     // Follow the main view's first frame, since the hidden GamePad cannot render its own.
     auto *guest = view.rootObject()->findChild<GuestView *>();
     auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
@@ -321,9 +321,26 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     InputWatcher input;
     input.preferences = preferences;
     view.installEventFilter(&input);
-    const auto show_gamepad = [guest, preferences, &gamepad_view] {
-        gamepad_view.setVisible(guest->live() && preferences->integer("gamepad") == 2);
+    // The menu asks for the focus of the GamePad's window. A compositor can refuse, as Wayland's do after a
+    // controller's button. The main window gets the focus when the GamePad's window goes until play goes on.
+    bool menu_open = false, gamepad_away = false;
+    const auto show_gamepad = [guest, preferences, &gamepad_view, &gamepad_away] {
+        gamepad_view.setVisible(guest->live() && preferences->integer("gamepad") == 2 && !gamepad_away);
     };
+    QTimer refused;
+    refused.setSingleShot(true);
+    refused.setInterval(300);
+    QObject::connect(&refused, &QTimer::timeout, &gamepad_view, [&gamepad_view, &gamepad_away, show_gamepad] {
+        gamepad_away = gamepad_view.isActive();
+        show_gamepad();
+    });
+    QObject::connect(preferences, &Preferences::changed, &gamepad_view, [preferences, &menu_open, &gamepad_away, &refused] {
+        if (preferences->menuOpen() == menu_open) return;
+        menu_open = !menu_open;
+        gamepad_away = false;
+        if (menu_open) refused.start();
+        else refused.stop();
+    });
     QObject::connect(guest, &GuestView::liveChanged, &gamepad_view, show_gamepad);
     QObject::connect(preferences, &Preferences::changed, &gamepad_view, show_gamepad);
     QObject::connect(&gamepad_view, &QQuickWindow::closing, preferences, [preferences, &watcher] {
@@ -458,9 +475,13 @@ extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
     if (!running_app) return;
     QMetaObject::invokeMethod(running_app, [key, down, repeat] {
         if (!main_view) return;
-        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, Qt::NoModifier, QString(), repeat);
+        // The GamePad's window, or a file or color picker, which closes on Escape alone.
+        QWindow *focus = QGuiApplication::focusWindow();
+        const bool other = focus && focus != main_view;
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, other && key == Qt::Key_Back ? int(Qt::Key_Escape) : key,
+                        Qt::NoModifier, QString(), repeat);
         controller_key = true;
-        QCoreApplication::sendEvent(main_view, &event);
+        QCoreApplication::sendEvent(other ? focus : main_view.data(), &event);
         controller_key = false;
     }, Qt::QueuedConnection);
 }

@@ -125,7 +125,7 @@ void cafe_ui_frame_ready();
 
 // Where controller input goes, as cafe_ui_input_target reports it.
 enum CafeUiInput { CAFE_UI_INPUT_NONE, CAFE_UI_INPUT_MENU, CAFE_UI_INPUT_GUEST };
-// Any thread. The guest when it has the keyboard focus, else the menu while the window is active,
+// Any thread. The guest when it has the keyboard focus, else the menu while a window of Cafe is active,
 // else nobody. The host sends the controller's buttons to the guest itself.
 int cafe_ui_input_target();
 // Any thread. A controller key for the menu as a Qt::Key value, delivered like a keyboard key.

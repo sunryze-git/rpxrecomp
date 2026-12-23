@@ -856,6 +856,31 @@ int main(int argc, char **argv) {
     guest->show(true);
     QTest::qWait(50);
 
+    // The menu takes the keys from the GamePad's own window, and gives the focus back when it closes.
+    {
+        QQuickView pad(window.engine(), nullptr);
+        pad.setSource(QUrl::fromLocalFile(QString(argv[1]) + "/Cafe/Ui/GamePad.qml"));
+        CHECK(pad.status() == QQuickView::Ready);
+        auto *picture = pad.rootObject()->findChild<FakeGuest *>();
+        pad.show();
+        for (int i = 0; i < 2; ++i) {
+            pad.requestActivate();
+            CHECK(pad.isActive() && picture->hasActiveFocus());
+            QTest::keyClick(&pad, Qt::Key_Escape);
+            CHECK(preferences->menuOpen() && !picture->hasFocus() && window.isActive() && focused() == "Resume");
+            press(Qt::Key_Return, true);
+            CHECK(!preferences->menuOpen() && pad.isActive() && picture->hasActiveFocus());
+        }
+        // Opened from the main window, it stays there.
+        window.requestActivate();
+        CHECK(window.isActive());
+        press(Qt::Key_Escape);
+        CHECK(preferences->menuOpen() && focused() == "Resume");
+        press(Qt::Key_Return);
+        QTest::qWait(50);
+        CHECK(!preferences->menuOpen() && window.isActive() && guest->hasActiveFocus());
+    }
+
     // The same Cafe written again is no update.
     link("cafe");
     end("The runtime crashed.");
