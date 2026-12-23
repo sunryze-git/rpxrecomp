@@ -31,6 +31,20 @@ if [[ -f "$app/Cafe Release.AppImage" ]]; then
     export APPIMAGE_EXTRACT_AND_RUN=1
     launcher="$app/Cafe Release.AppImage"
 fi
+if [[ $phase == first ]]; then
+    # Without a driver Cafe says why, in the log and in a message that needs none.
+    VK_DRIVER_FILES=/nonexistent "$launcher" >"$log" 2>&1 &
+    pid=$!
+    for ((i=0; i<300; i++)); do
+        kill -0 "$pid" || fail "no message about the missing Vulkan driver"
+        if grep -q 'Map State: IsViewable' < <(xwininfo -name Cafe 2>/dev/null); then break; fi
+        sleep .1
+    done
+    ((i < 300)) || fail "no message about the missing Vulkan driver"
+    grep -q 'Cafe could not start Vulkan' "$log" || fail "no reason for the missing window"
+    kill "$pid"
+    wait "$pid" || [[ $? == 143 ]]
+fi
 "$launcher" >"$log" 2>&1 &
 pid=$!
 trap 'if (( $? )); then tail -100 "$log" >&2; fi' EXIT

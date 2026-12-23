@@ -157,6 +157,25 @@ struct EventLoop {
 
 EventLoop loop;
 
+// The library's start has nobody waiting in open_vulkan() to report this. Its window needs Vulkan, and
+// opened from a file manager nobody sees stderr, so SDL shows the message.
+void report_start_failure() {
+    std::string reason = "unknown error";
+    try {
+        std::rethrow_exception(loop.failure);
+    } catch (const std::exception &e) {
+        reason = e.what();
+    } catch (...) {
+    }
+    fprintf(stderr, "fatal [host]: Cafe could not start Vulkan: %s\n", reason.c_str());
+    // The library shows the line above for a title that it started.
+    if (!loop.library.launch || std::getenv("CAFE_UI_WINDOW")) return;
+    const std::string message = "Cafe needs a graphics card with Vulkan 1.2 and a driver for it. Install or update "
+                                "your graphics driver, then open Cafe again.\n\nVulkan did not start: " + reason;
+    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cafe", message.c_str(), nullptr))
+        fprintf(stderr, "cafe: cannot show the message: %s\n", SDL_GetError());
+}
+
 // Captured before main so a later rebuild replacing the binary does not leave us with " (deleted)".
 const std::string g_startup_exe = platform::executable_path();
 
@@ -416,6 +435,7 @@ int run(bool *user_quit) {
             } catch (...) {
                 loop.failure = std::current_exception();
                 loop.status = 1;
+                if (loop.ui) report_start_failure();
                 break;
             }
             loop.changed.notify_all();

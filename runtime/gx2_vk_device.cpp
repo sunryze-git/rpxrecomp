@@ -458,6 +458,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         return vkEnumeratePhysicalDevices(instance, n, p);
     }, "enumerate physical devices");
     int best = -1;
+    std::string rejected;
     std::unique_ptr<Candidate> winner; // Feature query chains point into their Candidate.
     for (auto gpu : devices) {
         auto storage = std::make_unique<Candidate>(gpu, surface());
@@ -466,13 +467,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         auto &p = candidate.props.properties;
         if (!reasons.empty()) {
             std::fprintf(stderr, "Vulkan rejecting %s: %s\n", p.deviceName, reasons.c_str());
+            rejected += std::string(rejected.empty() ? "" : "; ") + p.deviceName + " lacks " + reasons;
             continue;
         }
         int score = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4 :
                      p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 0) + (candidate.present == candidate.graphics);
         if (score > best) { best = score; winner = std::move(storage); }
     }
-    if (!winner) throw std::runtime_error("no Vulkan device meets the GX2 device profile");
+    if (!winner) throw std::runtime_error(rejected.empty() ? "no Vulkan device found" : rejected);
     const auto &selected = *winner;
     physical = selected.physical;
     api_version = core13(selected.api) ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;

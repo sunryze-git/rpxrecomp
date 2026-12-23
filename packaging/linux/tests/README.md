@@ -20,7 +20,8 @@ Bubblewrap mounts it read-only, creates private network and PID namespaces,
 and exposes only the test scripts, generated inputs, package and disposable
 profile. Each phase has a five-minute timeout. Run with two build jobs.
 
-The two GUI launches use the real executable, with the desktop shortcut
+The first phase starts Cafe without a Vulkan driver and expects a window with the
+reason. The two GUI launches after it use the real executable, with the desktop shortcut
 prompt disabled. For an image they exercise its extract-and-run mode from
 two read-only directories. The test checks the mapped Cafe window, Vulkan
 and setup guide traces, then verifies a preference migration, NAND manifest,
