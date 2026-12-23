@@ -747,8 +747,9 @@ bool test_display_exit() {
         wake.notify_one();
     });
     test.leave();
-    // A paused guest that never answers EXIT must not keep the window open indefinitely.
+    // A paused guest that never answers EXIT must not keep the window open indefinitely, whoever paused it.
     guest_set_paused(true);
+    guest_set_held(true);
     g_power_off_title = &test.process;
     static const uint64_t start = now_ns();
     std::atexit([] {
@@ -860,6 +861,21 @@ bool test_pause_resume_and_exit() {
     }
     if (locked_calls != 11 || unlocked_calls != 11) {
         fprintf(stderr, "pause hooks: locked=%d unlocked=%d\n", locked_calls.load(), unlocked_calls.load());
+        return false;
+    }
+    // The menu opens and closes while the kernel holds the guest, or stays open after. Nothing resumes
+    // before both have let go.
+    const uint64_t gen1 = guest_pause_generation();
+    guest_set_held(true);
+    guest_set_paused(true);
+    guest_set_paused(false);
+    if (!guest_is_paused()) return false;
+    guest_set_paused(true);
+    guest_set_held(false);
+    if (!guest_is_paused()) return false;
+    guest_set_paused(false);
+    if (guest_is_paused() || guest_pause_generation() != gen1 + 1 || locked_calls != 22 || unlocked_calls != 22) {
+        fprintf(stderr, "nested pause: locked=%d unlocked=%d\n", locked_calls.load(), unlocked_calls.load());
         return false;
     }
     // Exiting while paused must wake the paused thread cleanly.

@@ -36,6 +36,9 @@ pthread_cond_t g_interrupt_available = PTHREAD_COND_INITIALIZER;
 uint32_t g_interrupt_waiters = 0;
 pthread_cond_t g_pause_cond = PTHREAD_COND_INITIALIZER;
 std::atomic<bool> g_guest_paused{false};
+// Who pauses the guest, under the runtime lock: the menu (guest_set_paused) and the kernel (guest_set_held).
+constexpr uint32_t kPausedByMenu = 1, kPausedByKernel = 2;
+uint32_t g_pausers = 0;
 std::atomic<uint64_t> g_pause_generation{0};
 thread_local bool tls_pausable = false;
 
@@ -830,9 +833,14 @@ void guest_on_pause(void (*callback)(bool paused), bool locked) {
     pthread_mutex_unlock(&g_lock);
 }
 
-void guest_set_paused(bool paused) {
+static void set_pausers(uint32_t clear, uint32_t set) {
+    // One change at a time, so that the unlocked hooks of two threads run in the order of the changes.
+    static std::mutex changing;
+    std::lock_guard change(changing);
     std::vector<void (*)(bool)> unlocked;
     pthread_mutex_lock(&g_lock);
+    g_pausers = (g_pausers & ~clear) | set;
+    const bool paused = g_pausers != 0;
     if (shutting_down || g_guest_paused.load(std::memory_order_relaxed) == paused) {
         pthread_mutex_unlock(&g_lock);
         return;
@@ -845,6 +853,9 @@ void guest_set_paused(bool paused) {
     pthread_mutex_unlock(&g_lock);
     for (auto fn : unlocked) fn(paused);
 }
+
+void guest_set_paused(bool paused) { set_pausers(kPausedByMenu, paused ? kPausedByMenu : 0); }
+void guest_set_held(bool held) { set_pausers(kPausedByKernel, held ? kPausedByKernel : 0); }
 
 void sched_enter() {
     if (pthread_mutex_trylock(&g_lock) != 0) {
@@ -1121,7 +1132,7 @@ void threads_run_display() {
     bool user_quit = false;
     int status = display::run(&user_quit);
     // Resume before taking the lock so the unlocked hooks (audio, IOSU clock) also run.
-    guest_set_paused(false);
+    set_pausers(kPausedByMenu | kPausedByKernel, 0);
     sched_enter();
     if (user_quit) {
         if (Process *title = kernel::request_power_off()) {

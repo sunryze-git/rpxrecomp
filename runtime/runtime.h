@@ -433,6 +433,9 @@ void wake_threads_for_exit();
 void sched_sleep(uint64_t ticks);
 // Pauses or resumes guest execution, guest time and audio playback. Called from the display thread.
 void guest_set_paused(bool paused);
+// The same for the kernel while it waits for the window. The guest runs when neither pauses it. Without
+// the runtime lock.
+void guest_set_held(bool held);
 bool guest_is_paused();
 // Incremented each time the guest enters a pause, so host timing loops reset their deadlines.
 uint64_t guest_pause_generation();
