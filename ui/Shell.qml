@@ -40,6 +40,12 @@ Item {
     property alias page: nav.current
     property bool running: false
     property bool starting: false
+    // The running or starting title was told to stop. Another may start after it.
+    property bool stopping: false
+    property string nextTitle
+    readonly property string stopStatus: !stopping ? "" : nextTitle ? "Switching to " + nextTitle + "…" : "Stopping…"
+    // Whether a starting title can still be stopped. One that Cafe was opened with cannot.
+    property bool canCancel: false
     property string runningTitle
     property string runningId
     // A restart would replace the process under a running command or a starting title.
@@ -273,6 +279,7 @@ Item {
             onLaunch: (id, name) => shell.launch(id, name)
             onSwitchTitle: (id, name) => shell.switchTitle(id, name)
             onResume: shell.resume()
+            onStop: shell.stop()
             onOpenStorage: shell.openStorage()
             onOpenGame: id => shell.openGame(id)
         }

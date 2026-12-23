@@ -47,7 +47,8 @@ Rectangle {
         }
         Text {
             width: parent.width
-            text: "Running"
+            text: bar.shell.stopStatus || "Running"
+            textFormat: Text.PlainText
             color: Theme.muted
             font.pixelSize: Theme.tSmall
             elide: Text.ElideRight
@@ -75,6 +76,7 @@ Rectangle {
             text: "Stop game"
             quiet: true
             danger: true
+            enabled: !bar.shell.stopping
             KeyNavigation.left: settingsButton.visible ? settingsButton : null
             KeyNavigation.right: resumeButton
             onClicked: bar.shell.stop()
@@ -84,6 +86,7 @@ Rectangle {
             symbol: "play"
             text: "Resume"
             primary: true
+            enabled: !bar.shell.stopping
             KeyNavigation.left: stopButton
             onClicked: bar.shell.resume()
         }

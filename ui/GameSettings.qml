@@ -21,7 +21,7 @@ Item {
     readonly property string name: entry.name ?? ""
     readonly property bool isRunning: running && runningId === titleId
     readonly property bool compiled: entry.state === TitleLibrary.Ready
-    readonly property bool canPlay: isRunning || (!starting && !NandStore.busy && titleId.length > 0 && !(running && !compiled))
+    readonly property bool canPlay: !host.stopping && (isRunning || !starting && !NandStore.busy && titleId.length > 0 && !(running && !compiled))
     readonly property int gutter: Theme.gutter(width)
     property int section: 0
 
@@ -115,7 +115,9 @@ Item {
                 }
                 Text {
                     width: parent.width
-                    text: page.isRunning ? "Running"
+                    text: page.host.stopStatus ? page.host.stopStatus
+                        : page.isRunning ? "Running"
+                        : page.starting ? "Starting " + page.runningName + "…"
                         : page.running ? (page.runningTitle || "Another game") + " is running"
                         : page.entry.state === TitleLibrary.NotCompiled ? "Not compiled yet"
                         : page.entry.state === TitleLibrary.Outdated ? "Outdated build" : "Ready to play"
@@ -132,11 +134,12 @@ Item {
                 spacing: Theme.s2
                 CafeButton {
                     id: stopButton
-                    visible: page.isRunning
-                    symbol: "stop"
-                    text: "Stop game"
-                    quiet: true
-                    danger: true
+                    visible: page.isRunning || (page.starting && (page.host.canCancel || page.host.stopping))
+                    symbol: page.isRunning ? "stop" : ""
+                    text: page.isRunning ? "Stop game" : "Cancel"
+                    quiet: page.isRunning
+                    danger: page.isRunning
+                    enabled: !page.host.stopping
                     KeyNavigation.right: playButton
                     onClicked: page.stop()
                 }

@@ -47,10 +47,11 @@ void Session::returned(const QString &error, const QString &report, const QStrin
         failure = error;
         failure_file = report;
     }
-    waiting = false;
+    waiting = ending = false;
     launched.clear();
     launched_id = 0;
     emit startingChanged();
+    emit stoppingChanged();
     emit titleChanged();
     emit returnedToLibrary(error);
 }
@@ -91,4 +92,9 @@ QString Session::failureReport(const QVariantMap &settings) const {
                         QDir::homePath());
 }
 
-void Session::stop() { host->stop(host->user); }
+void Session::stop() {
+    if (std::exchange(ending, true)) return;
+    emit stoppingChanged();
+    // This can end the title at once.
+    host->stop(host->user);
+}

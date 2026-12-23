@@ -13,6 +13,7 @@ Item {
     signal launch(string titleId, string name)
     signal switchTitle(string titleId, string name)
     signal resume
+    signal stop
     signal openStorage
     signal openGame(string titleId)
     property bool running: false
@@ -112,6 +113,7 @@ Item {
     readonly property bool currentNeedsRebuild: modRevision >= 0 && hasSettings && ModStore.titleNeedsRebuild(currentTitle.titleId)
     // What the strip says under the title: what Cafe is doing, else how the title stands.
     readonly property string dockStatusMessage: {
+        if (host.stopping && !page.running) return host.stopStatus
         if (page.starting) return "Starting " + (page.runningTitle || page.currentTitle.name) + "…"
         if (NandStore.compiling)
             return NandStore.progressTitle + (NandStore.progressIndeterminate ? "" : ", " + NandStore.progressPercent + "%")
@@ -442,13 +444,14 @@ Item {
 
     function play() {
         if (canResume) resume()
-        else if (running && !starting && !NandStore.busy && !needsCompile && currentTitle.titleId) switchTitle(currentTitle.titleId, currentTitle.name)
+        else if (running && !starting && !host.stopping && !NandStore.busy && !needsCompile && currentTitle.titleId) switchTitle(currentTitle.titleId, currentTitle.name)
         else if (!running && !starting && !NandStore.busy && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
     }
 
     function focusPlay() {
-        if (!dock.visible || !playButton.enabled) return false
-        playButton.forceActiveFocus(Qt.TabFocusReason)
+        const button = cancelButton.visible ? cancelButton : playButton
+        if (!dock.visible || !button.enabled) return false
+        button.forceActiveFocus(Qt.TabFocusReason)
         return true
     }
 
@@ -537,18 +540,27 @@ Item {
                 text: "Game settings"
                 quiet: true
                 enabled: page.hasSettings
-                KeyNavigation.right: playButton
+                KeyNavigation.right: cancelButton.visible ? cancelButton : playButton
                 onClicked: page.openGame(page.currentTitle.titleId)
             }
             Item { width: Theme.s1; height: 1 }
+            CafeButton {
+                id: cancelButton
+                visible: page.starting && (page.host.canCancel || page.host.stopping)
+                text: "Cancel"
+                enabled: page.host.canCancel
+                KeyNavigation.left: settingsButton
+                onClicked: page.stop()
+            }
+            // It stays where it was, so that pressing it twice does not cancel.
             CafeButton {
                 id: playButton
                 symbol: page.starting ? "" : "play"
                 text: page.starting ? "Starting…" : "Play"
                 // Starting this one ends the running one, so Resume comes first.
                 primary: !page.running
-                enabled: !page.starting && !NandStore.busy && page.currentTitle.titleId.length > 0 && !(page.running && page.needsCompile)
-                KeyNavigation.left: settingsButton
+                enabled: !page.starting && !page.host.stopping && !NandStore.busy && page.currentTitle.titleId.length > 0 && !(page.running && page.needsCompile)
+                KeyNavigation.left: cancelButton.visible ? cancelButton : settingsButton
                 onClicked: page.play()
             }
         }

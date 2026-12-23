@@ -6,6 +6,7 @@
 
 namespace {
 uint64_t reported; // the title the runtime last reported
+int stops;
 }
 
 int main(int argc, char **argv) {
@@ -15,6 +16,7 @@ int main(int argc, char **argv) {
     CafeUiHost host{};
     host.launch = [](void *, uint64_t) {};
     host.title_id = [](void *) { return reported; };
+    host.stop = [](void *) { ++stops; };
     Session::setHost(&host);
     TitleLibrary::setHost(&host);
 
@@ -74,6 +76,14 @@ int main(int argc, char **argv) {
     }
     session.returned("crash [GX2]: SIGSEGV", "/out/recomp-crash-1.txt", "0005000010000005");
     assert(session.canRestartFailed());
+
+    // Stopping lasts until the title is gone, and asking again changes nothing.
+    session.launch("0005000010000005", "Five");
+    session.stop();
+    session.stop();
+    assert(session.stopping() && session.starting() && stops == 1);
+    session.returned({});
+    assert(!session.stopping() && !session.starting());
 
     // A title that ends normally leaves the last failure in place, since the dialog may still show it.
     session.launch("0005000010000006", "Six");

@@ -84,14 +84,11 @@ public:
 // see the event before the render loop's own filter on the window does.
 struct QuitWatcher : QObject {
     bool quitting = false;
-    remote::Link *link = nullptr;
     bool eventFilter(QObject *object, QEvent *event) override {
-        if (event->type() == QEvent::Quit) quitting = true;
-        // While a title runs, the window's close button stops the title and keeps the window.
-        if (event->type() == QEvent::Close && object == main_view.data() && !quitting && link && link->running()) {
-            event->ignore();
-            link->stop();
-            return true;
+        if (event->type() == QEvent::Quit) {
+            quitting = true;
+            // Else the window would refuse to close and ask first.
+            if (main_view) main_view->rootObject()->setProperty("quitting", true);
         }
         if (event->type() == QEvent::PlatformSurface && object->isWindowType() &&
             static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
@@ -248,7 +245,6 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     remote::Link link;
     remote::Link::setCurrent(&link);
     QuitWatcher watcher;
-    watcher.link = &link;
     app.installEventFilter(&watcher);
     bool fullscreen = false; // whether the window was last asked to fill the screen
     QQuickStyle::setStyle("Basic");
@@ -343,9 +339,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     QObject::connect(preferences, &Preferences::changed, &view, apply_fullscreen);
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, preferences,
                      [preferences](Qt::ApplicationState state) { preferences->setAppActive(state == Qt::ApplicationActive); });
-    // Closing the main window ends the run even while the GamePad's window is open.
+    // Closing the main window ends the run, also while the GamePad's window is open. Main.qml does it.
     app.setQuitOnLastWindowClosed(false);
-    QObject::connect(&view, &QQuickWindow::closing, &app, &QCoreApplication::quit);
     show_gamepad();
     apply_fullscreen();
     if (!view.isVisible()) view.show();

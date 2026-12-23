@@ -13,6 +13,8 @@ class Session : public QObject {
     Q_PROPERTY(QString titleId READ titleId NOTIFY titleChanged)
     Q_PROPERTY(bool hasLibrary READ hasLibrary CONSTANT)
     Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
+    // stop() was called and the title has not ended yet.
+    Q_PROPERTY(bool stopping READ stopping NOTIFY stoppingChanged)
     Q_PROPERTY(bool discordEnabled READ discordEnabled WRITE setDiscordEnabled)
     // The title that last stopped with an error, with its ID and the reason. Set before returnedToLibrary.
     Q_PROPERTY(QString failedTitle READ failedTitle NOTIFY titleChanged)
@@ -30,6 +32,7 @@ public:
     QString titleId() const;
     bool hasLibrary() const;
     bool starting() const { return waiting; }
+    bool stopping() const { return ending; }
     bool discordEnabled() const { return discord.enabled(); }
     void setDiscordEnabled(bool value) { discord.setEnabled(value); }
     QString failedTitle() const { return failed_title; }
@@ -55,10 +58,11 @@ signals:
     void launchRequested(const QString &id, const QString &name);
     void returnedToLibrary(const QString &error);
     void startingChanged();
+    void stoppingChanged();
     void titleChanged();
 
 private:
-    bool waiting = false, failed_start = false;
+    bool waiting = false, ending = false, failed_start = false;
     QString launched, shown_name, failed_title, failed_id, failure, failure_file;
     uint64_t shown = 0, launched_id = 0;
     DiscordPresence discord;

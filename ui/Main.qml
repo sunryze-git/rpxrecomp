@@ -55,7 +55,7 @@ Item {
     function noteInput() { controllerLaunch = Preferences.controllerInput }
 
     // A dialog keeps the focus when the guest's last frame goes after it opened.
-    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible || quitQuestion.visible || switchQuestion.visible
+    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible || quitQuestion.visible || gameQuestion.visible
     function focusShell() { if (!dialogOpen) shell.forceActiveFocus() }
 
     property bool menuOpen: false
@@ -67,7 +67,7 @@ Item {
     Binding { target: Preferences; property: "menuOpen"; value: root.running && root.shellShown }
 
     onRunningChanged: {
-        menuOpen = !running
+        menuOpen = !running || session.stopping
         if (!running) toast.dropHint()
         else {
             session.started()
@@ -94,8 +94,11 @@ Item {
 
     // Quitting ends the running task. Verifying changes nothing, so it may just end.
     readonly property bool working: NandStore.busy && NandStore.job !== "verify"
+    // The application is ending, so the window closes without a question.
+    property bool quitting: false
     function quit() {
-        if (working && !quitQuestion.visible) quitQuestion.open()
+        if (running && !session.stopping && !(gameQuestion.visible && gameQuestion.action === "quit")) gameQuestion.ask("quit")
+        else if (!running && working && !quitQuestion.visible) quitQuestion.open()
         else Qt.quit()
     }
     Shortcut {
@@ -105,11 +108,16 @@ Item {
     }
     Connections {
         target: root.Window.window
-        // Closing again while the question is open means it.
+        // While a title runs or starts, this stops the title and keeps the window. Closing again while a
+        // question is open means it.
         function onClosing(close) {
-            if (!root.working || quitQuestion.visible) return
-            close.accepted = false
-            quitQuestion.open()
+            if (root.quitting) return
+            const title = session.hasLibrary && (root.running || session.starting || session.stopping)
+            const ask = !title && !root.running && root.working && !quitQuestion.visible
+            close.accepted = !title && !root.running && !ask
+            if (title && !(gameQuestion.visible && gameQuestion.action === "quit")) root.stop()
+            else if (ask) quitQuestion.open()
+            else root.quit()
         }
     }
     CafeDialog {
@@ -174,32 +182,56 @@ Item {
         }
     }
 
-    // Starting another title ends the running one, which the button's name does not say.
+    // A title that has not drawn yet has nothing to lose.
+    function stop() {
+        if (session.stopping) return
+        if (running && !(gameQuestion.visible && gameQuestion.action === "stop")) gameQuestion.ask("stop")
+        else endTitle("", "")
+    }
+    // Ends the running title, then starts this one, if any.
+    function endTitle(nextId, nextName) {
+        pendingLaunchId = nextId
+        pendingLaunchName = nextName
+        gameQuestion.close()
+        // Shows that it is stopping.
+        menuOpen = true
+        session.stop()
+    }
+
+    // Asks before the running title ends: to start another ("switch"), to stop it or to quit Cafe.
     CafeDialog {
-        id: switchQuestion
+        id: gameQuestion
+        property string action
         property string titleId
         property string name
         property Item returnFocus
-        function ask(id, title) {
-            titleId = id
-            name = title
-            open()
+        readonly property bool switching: action === "switch"
+        function ask(what, id, title) {
+            action = what
+            titleId = id ?? ""
+            name = title ?? ""
+            if (visible) switchCancel.forceActiveFocus()
+            else open()
         }
         onAboutToShow: {
             returnFocus = root.Window.window.activeFocusItem
             switchNames.contentY = 0
         }
         onOpened: switchCancel.forceActiveFocus()
-        onClosed: if (root.shellShown) returnFocus?.forceActiveFocus()
+        onClosed: {
+            if (root.dialogOpen) return
+            if (root.shellShown && returnFocus === guest) root.focusShell()
+            else returnFocus?.forceActiveFocus()
+        }
         contentItem: Column {
             spacing: Theme.s4
-            Keys.onBackPressed: switchQuestion.close()
+            Keys.onBackPressed: gameQuestion.close()
             Keys.onUpPressed: switchNames.scroll(-60)
             Keys.onDownPressed: switchNames.scroll(60)
             // The running title can end while this asks.
             Connections {
                 target: root
-                function onRunningChanged() { switchQuestion.close() }
+                function onRunningChanged() { gameQuestion.close() }
             }
             Column {
                 width: parent.width
@@ -207,7 +239,7 @@ Item {
                 // Only the names scroll, so that the warning and the buttons always show.
                 Flickable {
                     id: switchNames
-                    readonly property real room: root.height - 64 - 2 * switchQuestion.padding
+                    readonly property real room: root.height - 64 - 2 * gameQuestion.padding
                                                  - switchWarning.height - Theme.s1 - Theme.s4 - switchActions.height
                     function scroll(by) { contentY = Math.max(0, Math.min(contentHeight - height, contentY + by)) }
                     width: parent.width
@@ -223,7 +255,8 @@ Item {
                         spacing: Theme.s4
                         Text {
                             width: parent.width
-                            text: "Play " + switchQuestion.name + "?"
+                            text: gameQuestion.switching ? "Play " + gameQuestion.name + "?"
+                                : gameQuestion.action === "quit" ? "Quit Cafe?" : "Stop " + shell.runningName + "?"
                             textFormat: Text.PlainText
                             color: Theme.ink
                             font.pixelSize: Theme.tTitle
@@ -231,6 +264,7 @@ Item {
                             wrapMode: Text.Wrap
                         }
                         Text {
+                            visible: gameQuestion.action !== "stop"
                             width: parent.width
                             text: "This stops " + (session.title || "the running game") + "."
                             textFormat: Text.PlainText
@@ -256,22 +290,22 @@ Item {
                 layoutDirection: Qt.RightToLeft
                 CafeButton {
                     id: switchConfirm
-                    text: "Switch game"
-                    primary: true
+                    text: gameQuestion.switching ? "Switch game" : gameQuestion.action === "quit" ? "Quit" : "Stop game"
+                    primary: gameQuestion.switching
+                    danger: !gameQuestion.switching
                     KeyNavigation.left: switchCancel
                     onClicked: {
-                        root.noteInput()
-                        root.pendingLaunchId = switchQuestion.titleId
-                        root.pendingLaunchName = switchQuestion.name
-                        switchQuestion.close()
-                        session.stop()
+                        if (gameQuestion.action === "quit") return Qt.quit()
+                        if (gameQuestion.switching) root.noteInput()
+                        root.endTitle(gameQuestion.titleId, gameQuestion.name)
                     }
                 }
                 CafeButton {
                     id: switchCancel
-                    text: "Cancel"
+                    text: gameQuestion.switching ? "Cancel" : "Keep playing"
+                    primary: !gameQuestion.switching
                     KeyNavigation.right: switchConfirm
-                    onClicked: switchQuestion.close()
+                    onClicked: gameQuestion.close()
                 }
             }
         }
@@ -287,7 +321,7 @@ Item {
     Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
-        enabled: root.running && !Preferences.capturing && !root.dialogOpen
+        enabled: root.running && !session.stopping && !Preferences.capturing && !root.dialogOpen
         onActivated: root.menuOpen = !root.menuOpen
     }
 
@@ -339,20 +373,19 @@ Item {
             focus: true
             running: root.running
             starting: session.starting || (!session.hasLibrary && !root.running)
+            canCancel: session.starting && !session.stopping
+            stopping: session.stopping
+            nextTitle: root.pendingLaunchName
             runningTitle: session.title
             runningId: session.titleId || root.launchedId
             onLaunch: (id, name) => {
                 root.noteInput()
                 root.start(id, name)
             }
-            onSwitchTitle: (id, name) => switchQuestion.ask(id, name)
-            onResume: root.menuOpen = false
+            onSwitchTitle: (id, name) => gameQuestion.ask("switch", id, name)
+            onResume: if (!session.stopping) root.menuOpen = false
             onQuit: root.quit()
-            onStop: {
-                root.pendingLaunchId = ""
-                root.pendingLaunchName = ""
-                session.stop()
-            }
+            onStop: root.stop()
             onNotice: message => toast.show(message)
         }
     }

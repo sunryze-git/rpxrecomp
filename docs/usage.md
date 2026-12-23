@@ -93,12 +93,14 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
   its folder on the window.
 - While a game runs, a strip under the page's name shows it with **Resume** and **Stop game**. Play on another
   game asks before it stops the running one. Mods and storage can change only after it stops.
+- While a game starts, **Cancel** beside Play stops it.
 
 | Action | Result |
 |---|---|
 | Select a title and press Return or controller A | Boots the system with that title. A title that is not compiled, or was compiled for another version of Cafe, is compiled first |
 | Escape, Guide or L3 + R3 during play | Opens the menu |
-| Stop game | Returns to the library |
+| Stop game, or the window's close button while a game runs | Asks first, then returns to the library |
+| Quit Cafe while a game runs | Asks first, then stops the game and quits |
 | A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** (**Try again** if it never started) is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
 | **Restart** in the sidebar | Opens Cafe again on the same page and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
 | `make` built another Cafe while one is open | No title starts until you restart Cafe, since titles run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |

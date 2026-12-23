@@ -563,7 +563,7 @@ changes. The child has no window. Over a local socket (`ui/remote.cpp`), it:
 
 | Event | From the library | Direct boot |
 |---|---|---|
-| Stop, or the window's close button while a title runs | Ends the child and returns to the library | Exits |
+| Stop, or the window's close button while a title runs | Asks if the title has drawn, then ends the child and returns to the library | Asks if the title has drawn, then exits |
 | The child crashes | Returns to the library with an error dialog and the runtime log | |
 
 #### Settings

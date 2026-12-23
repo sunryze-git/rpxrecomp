@@ -200,6 +200,8 @@ int main(int argc, char **argv) {
     QQuickItem *shell = shellOf(window.contentItem());
     QStringList started;
     QObject::connect(session, &Session::launchRequested, [&](const QString &id) { started << id; });
+    int quits = 0;
+    QObject::connect(window.engine(), &QQmlEngine::quit, [&] { ++quits; });
     const auto play = [&](bool controller = false) {
         if (inSidebar()) press(Qt::Key_Right, controller);
         for (int i = 0; i < 12 && focused() != "Play"; ++i) press(Qt::Key_Down, controller);
@@ -230,6 +232,32 @@ int main(int argc, char **argv) {
     CHECK(preferences->restartNeeded() && find("Restart"));
     play(true);
     CHECK(started == QStringList{kFirst} && session->starting() && !find("Restart"));
+    // A title that has not drawn yet can be canceled, without a question. Pressing Play again does not.
+    press(Qt::Key_Return);
+    CHECK(session->starting() && !session->stopping() && find("Starting…") && focused() != "Cancel");
+    press(Qt::Key_Down);
+    CHECK(focused() == "Cancel");
+    press(Qt::Key_Return);
+    CHECK(stops == 1 && session->stopping() && find("Stopping…") && !find("Cancel")->isEnabled());
+    end({});
+    CHECK(!session->starting() && !session->stopping() && !find("Cancel") && find("Play")->isEnabled());
+    // So can it on the game's own page, and the window's close button does the same.
+    QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(kFirst)));
+    for (const bool close : {false, true}) {
+        find("Play")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return, true);
+        CHECK(session->starting() && find("Starting First…") && find("Cancel")->isEnabled() && focused() != "Cancel");
+        if (close) window.close();
+        else QTest::mouseClick(view, Qt::LeftButton, {}, find("Cancel")->mapToScene(QPointF(5, 5)).toPoint());
+        CHECK(session->stopping() && window.isVisible() && !quits);
+        end({});
+        CHECK(!find("Cancel"));
+    }
+    QMetaObject::invokeMethod(shell, "closeGame");
+    stops = 0;
+    started.clear();
+    play(true);
+    CHECK(started == QStringList{kFirst} && session->starting());
     // The menu hint names the input that started the title, not one used while it loads.
     preferences->noteInput(false);
     guest->show(true);
@@ -288,8 +316,52 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
     press(Qt::Key_Left);
     CHECK(focused() == "Stop game");
+    // It asks first, and staying is the default.
+    const QString lost = "Progress that is not saved is lost.";
     press(Qt::Key_Return);
-    CHECK(stops == 1 && started.size() == 1 && shell->property("selectedId") == kSecond);
+    CHECK(find("Stop First?") && find(lost) && focused() == "Keep playing");
+    press(Qt::Key_Return);
+    CHECK(!find("Stop First?") && stops == 0 && focused() == "Stop game" && shell->property("selectedId") == kSecond);
+    // So does quitting, from the menu or over the game. The keys go back to the game.
+    QMetaObject::invokeMethod(window.rootObject(), "quit");
+    CHECK(find("Quit Cafe?") && find("This stops First.") && find(lost) && focused() == "Keep playing");
+    press(Qt::Key_Escape);
+    CHECK(!find("Quit Cafe?") && !quits && focused() == "Stop game");
+    press(Qt::Key_Escape);
+    CHECK(guest->hasActiveFocus());
+    QMetaObject::invokeMethod(window.rootObject(), "quit");
+    CHECK(find("Quit Cafe?") && focused() == "Keep playing");
+    press(Qt::Key_Return);
+    CHECK(guest->hasActiveFocus() && !quits);
+    QMetaObject::invokeMethod(window.rootObject(), "quit");
+    press(Qt::Key_Right);
+    CHECK(focused() == "Quit");
+    press(Qt::Key_Return);
+    CHECK(quits == 1 && stops == 0);
+    press(Qt::Key_Escape);
+    CHECK(guest->hasActiveFocus());
+    // The window's close button stops the game and keeps the window. Until the game is gone, the menu says so
+    // and nothing else can be done with it.
+    window.close();
+    CHECK(window.isVisible() && find("Stop First?") && focused() == "Keep playing" && stops == 0);
+    window.close();
+    CHECK(window.isVisible() && !find("Stop First?") && stops == 1 && quits == 1 && find("Stopping…"));
+    CHECK(!find("Stop game")->isEnabled() && !find("Resume")->isEnabled());
+    press(Qt::Key_Escape);
+    window.close();
+    CHECK(find("Stopping…") && stops == 1 && quits == 1 && !find("Stop First?"));
+    CHECK(started.size() == 1);
+    // A question goes when the game ends by itself, and the dialog about that has the focus.
+    end({});
+    session->launch(kFirst, "First");
+    started.removeLast();
+    guest->show(true);
+    QTest::qWait(50);
+    window.close();
+    CHECK(find("Stop First?"));
+    end("The runtime crashed.");
+    CHECK(!find("Stop First?") && focused() == "Restart title");
+    press(Qt::Key_Escape);
 
     // However long the two names are, the question keeps its warning and both buttons in a small window, and
     // the names scroll. A dump can hold such names, with spaces or without.
@@ -354,6 +426,7 @@ int main(int argc, char **argv) {
         CHECK(focused() == "Switch game");
         press(Qt::Key_Return);
         CHECK(!find(question) && stops == stopped + 1 && window.rootObject()->property("pendingLaunchId") == kSecond);
+        CHECK(find("Switching to " + chosen + "…") && !find("Resume")->isEnabled() && !find("Play")->isEnabled());
         window.rootObject()->setProperty("pendingLaunchId", "");
     }
     rename("Second");
@@ -721,10 +794,11 @@ int main(int argc, char **argv) {
     write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nsleep 30\n", true);
     const auto asked = [&](const char *question, const char *text, const char *keep) {
         CHECK(nand->busy());
+        const int before = quits;
         window.close();
         CHECK(window.isVisible() && find(question) && find(text) && focused() == keep);
         press(Qt::Key_Return);
-        CHECK(!find(question) && nand->busy());
+        CHECK(!find(question) && nand->busy() && quits == before);
         nand->cancel();
         CHECK(!nand->busy());
     };
@@ -735,6 +809,23 @@ int main(int argc, char **argv) {
     nand->importTitle(base + "/game");
     CHECK(find("Hide"));
     asked("Stop and quit?", "Your game is still being copied. If you quit, it is not added.", "Keep going");
+    // The same for a compile.
+    write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
+    nand->rebuildTitle(kFirst, "First");
+    asked("Stop compiling and quit?", "First is still compiling. If you quit, it starts over next time. Finished builds are kept.", "Keep compiling");
+    // With nothing to lose the window closes and Cafe quits.
+    CHECK(quits == 1);
+    window.close();
+    CHECK(!window.isVisible() && quits == 2);
+    // So does it when the application is already ending, whatever runs.
+    write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nsleep 30\n", true);
+    window.show();
+    nand->rebuildTitle(kFirst, "First");
+    CHECK(nand->busy());
+    window.rootObject()->setProperty("quitting", true);
+    window.close();
+    CHECK(!window.isVisible() && quits == 2);
+    nand->cancel();
     std::printf("window: ok\n");
     return 0;
 }
