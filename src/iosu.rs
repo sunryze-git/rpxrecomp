@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::rc::Rc;
 
 const ELF_OFFSET: usize = 0x604;
 const CHUNK_BYTES: usize = 1 << 20;
@@ -159,7 +160,7 @@ fn launch_records(note: &[u8]) -> Vec<Launch> {
 pub struct Function {
     /// The entry address, with bit 0 set for Thumb.
     pub entry: u32,
-    pub lines: BTreeMap<u32, Insn>,
+    pub lines: BTreeMap<u32, Rc<Insn>>,
     pub labels: BTreeSet<u32>,
     /// Indirect jumps through a table: their case addresses, with mode bits.
     pub switches: HashMap<u32, Vec<u32>>,
@@ -170,7 +171,8 @@ pub struct Function {
 pub struct Program<'a> {
     pub image: &'a Image,
     pids: BTreeSet<u32>,
-    cache: RefCell<HashMap<u32, Option<Insn>>>,
+    /// Decoded instructions, shared with the functions that hold them.
+    cache: RefCell<HashMap<u32, Option<Rc<Insn>>>>,
     pub entries: BTreeSet<u32>,
     pub functions: Vec<Function>,
 }
@@ -259,7 +261,7 @@ impl<'a> Program<'a> {
             .is_some_and(|s| s.is_code() && self.pids.contains(&s.pid()))
     }
 
-    pub fn decode(&self, key: u32) -> Option<Insn> {
+    pub fn decode(&self, key: u32) -> Option<Rc<Insn>> {
         if let Some(insn) = self.cache.borrow().get(&key) {
             return insn.clone();
         }
@@ -272,7 +274,8 @@ impl<'a> Program<'a> {
             self.image.code_word(addr).map(|word| arm::arm(word, addr, self.image))
         } else {
             None
-        };
+        }
+        .map(Rc::new);
         self.cache.borrow_mut().insert(key, insn.clone());
         insn
     }
@@ -560,7 +563,7 @@ impl<'a> Program<'a> {
                     if f.linked.contains(&addr) {
                         break;
                     }
-                    let branch = f.lines.get_mut(&addr).unwrap();
+                    let branch = Rc::make_mut(f.lines.get_mut(&addr).unwrap());
                     branch.flow = match branch.flow {
                         Flow::Indirect { .. } => Flow::Return,
                         Flow::CondIndirect { .. } => Flow::CondReturn,
@@ -571,7 +574,7 @@ impl<'a> Program<'a> {
                 if prev.literal_reg == Some(r) {
                     if let Some(target) = prev.literal {
                         found.insert(target);
-                        f.lines.get_mut(&addr).unwrap().literal = Some(target);
+                        Rc::make_mut(f.lines.get_mut(&addr).unwrap()).literal = Some(target);
                     }
                     break;
                 }
@@ -1146,6 +1149,26 @@ int main(void) {{
             "{out}"
         );
         assert_eq!(emitter.bad_branches, 0);
+    }
+
+    #[test]
+    fn functions_share_decoded_instructions_and_a_split_starts_from_the_original() {
+        // mov r4, lr; bx r4 folds into a return until the call after it makes bx r4 an entry.
+        let mut img = image(&[0xE1A0_400E, 0xE12F_FF14, 0xEBFF_FFFD, 0xE12F_FF1E], &[]);
+        img.launches.push(Launch {
+            pid: 10,
+            entry: 0x1008,
+            ..Launch::default()
+        });
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1004, 0x1008]));
+        for f in &program.functions {
+            for (&addr, insn) in &f.lines {
+                assert!(Rc::ptr_eq(insn, &program.decode(addr).unwrap()), "{addr:#x}");
+            }
+        }
+        let split = &program.functions[1].lines[&0x1004];
+        assert_eq!(split.flow, Flow::Indirect { interworks: true });
     }
 
     #[test]
