@@ -4949,7 +4949,7 @@ struct Raster::Impl {
         texture_scope.finish();
         // Start GPU work while the command processor is still recording the rest of
         // a long submission. Don't force a wait on a pipeline that's still compiling.
-        constexpr unsigned draws_per_submission = 512;
+        constexpr unsigned draws_per_submission = 128;
         if (++recorded_draws >= draws_per_submission) {
             if (std::ranges::all_of(batch_futures,[](const Future &future) {
                     return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
