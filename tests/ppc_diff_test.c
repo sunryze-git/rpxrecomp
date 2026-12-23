@@ -1274,12 +1274,36 @@ static void init_context(PPCContext *c, uint32_t iter, uint32_t flags) {
     }
 }
 
+#ifdef DIFF_INTERPRET
+// Past the window the cases read and write. The interpreter fetches from guest memory.
+#define INTERPRET_BASE 0x8000u
+void diff_interpret(PPCContext *c, uint32_t area, uint32_t size);
+
+// What the interpreter for generated code leaves out: paired singles, reservations and the GQRs.
+static int interpreted(const DiffCase *dc) {
+    for (uint32_t i = 0; i < dc->word_count; i++) {
+        uint32_t word = dc->words[i], op = word >> 26, xo = (word >> 1) & 0x3FFu;
+        uint32_t spr = ((word >> 16) & 31u) | ((word >> 6) & 0x3E0u);
+        if (op == 4 || op == 56 || op == 57 || op == 60 || op == 61) return 0;
+        if (op == 31 && (xo == 20 || xo == 150)) return 0;
+        if (op == 31 && (xo == 339 || xo == 467) && spr != 1 && spr != 8 && spr != 9) return 0;
+    }
+    return 1;
+}
+#endif
+
 static unsigned long llvm_checks;
 static unsigned long run_standard_cases(void) {
     unsigned long checks = 0;
     for (uint32_t i = 0; i < g_diff_case_count; i++) {
         const DiffCase *dc = &g_diff_cases[i];
         if (dc->flags & DIFF_FLAG_SETJMP) continue;
+        uint32_t base = dc->base, entry = dc->entry;
+#ifdef DIFF_INTERPRET
+        if (!interpreted(dc)) continue;
+        base = entry = INTERPRET_BASE;
+        for (uint32_t n = 0; n < dc->word_count; n++) ref_w32(g_recomp_mem, base + 4u * n, dc->words[n]);
+#endif
 
         uint32_t iters = 64u;
         if (dc->flags & DIFF_FLAG_PSQ) iters = 90u;
@@ -1296,7 +1320,11 @@ static unsigned long run_standard_cases(void) {
             RefCpu *self_list[1] = {&ref};
 
             ppc_apply_rounding(recomp.fpscr);
+#ifdef DIFF_INTERPRET
+            diff_interpret(&recomp, base, 4u * dc->word_count);
+#else
             dc->fn(&recomp);
+#endif
             int host_rm = fegetround();
             fesetround(FE_TONEAREST);
 
@@ -1306,7 +1334,7 @@ static unsigned long run_standard_cases(void) {
                 exit(1);
             }
 
-            ref_run_program(&ref, self_list, 1, g_ref_mem, dc->base, dc->entry, dc->words,
+            ref_run_program(&ref, self_list, 1, g_ref_mem, base, entry, dc->words,
                             dc->word_count);
 
             if (!compare_states(dc->name, iter, &recomp, &ref.ctx, g_recomp_mem, g_ref_mem,
@@ -1481,6 +1509,10 @@ static unsigned long run_reservation_interleaving(void) {
 
 int main(void) {
     unsigned long std_checks = run_standard_cases();
+#ifdef DIFF_INTERPRET
+    printf("ppc_interpreter_test: PASS (%lu checks)\n", std_checks);
+    return 0;
+#endif
     unsigned long jmp_checks = run_setjmp_cases();
     unsigned long res_checks = run_reservation_interleaving();
     if (g_diff_llvm_reserve) llvm_checks += res_checks;

@@ -452,6 +452,9 @@ uint32_t map_codegen_area(uint32_t size) {
     }
     if (addr + size > limit) return 0;
     mem_commit(uint32_t(addr), size);
+    Process &process = current_process();
+    process.codegen_base = uint32_t(addr);
+    process.codegen_size = size;
     return uint32_t(addr);
 }
 
@@ -494,6 +497,13 @@ void call_stub(PPCContext *c) {
     c->r[3] = 0;
 }
 
+thread_local uint32_t tls_generated;
+
+void call_generated(PPCContext *c) {
+    const Process &process = current_process();
+    ppc_interpret(c, tls_generated, process.codegen_base, process.codegen_size);
+}
+
 } // namespace
 
 uint32_t hle_stub_address(const char *name) {
@@ -527,6 +537,10 @@ ppc_func_t *ppc_lookup_slow(uint32_t addr) {
         }
     }
     const Process &process = current_process();
+    if (addr - process.codegen_base < process.codegen_size) {
+        tls_generated = addr & ~3u;
+        return call_generated;
+    }
     if (auto found = process.host_functions.find(addr); found != process.host_functions.end()) return found->second;
     std::shared_lock lock(g_hle_lock);
     if (auto stub = g_stubs.find(addr); stub != g_stubs.end()) {

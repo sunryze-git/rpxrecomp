@@ -64,6 +64,9 @@ $(HOST)/version.cpp: version
 $(HOST)/version.o: $(HOST)/version.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
+# Guest arithmetic, with the rules recomp.mk gives recompiled code.
+$(HOST)/ppc_interpreter.o: CXXFLAGS += -ffp-contract=off -fno-math-errno -frounding-math
+
 RECOMP_ABI_SOURCES := $(RUNTIME)/recomp_abi.h $(RUNTIME)/ppc.h
 $(HOST)/core.o: $(RECOMP_ABI_SOURCES)
 $(HOST)/core.o: CPPFLAGS += -DRECOMP_BUILD_ID='"$(shell sha256sum $(RECOMP_ABI_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'

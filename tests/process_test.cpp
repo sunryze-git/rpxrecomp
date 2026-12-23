@@ -32,6 +32,8 @@ ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) {
 std::string iosu::problem(const std::string &) { return {}; }
 bool kernel::runs_coreinit() { return false; }
 void kernel::map_coreinit_memory(uint32_t) { abort(); }
+void kernel::syscall(PPCContext *, uint32_t) { abort(); }
+extern "C" void ppc_interrupt(PPCContext *, uint32_t) { abort(); }
 bool wait_threads_stopped(Process &process) {
     assert(process.exiting && process.mem);
     if (interrupt_wait) _longjmp(cancelled, 1);
@@ -64,6 +66,78 @@ static void check_mapped_ranges(Process &title) {
     assert(mapped_memory(base + size - 4, 5) == title.mem + base + size - 4);
     assert(mapped_memory(UINT32_MAX, 1) == title.mem + UINT32_MAX);
     assert(!mapped_memory(UINT32_MAX, 2));
+}
+
+// Code the guest writes to its code generation area runs when recompiled code calls it, and calls
+// recompiled code in turn.
+static void check_generated_code(Process &title) {
+    ProcessScope scope(&title);
+    constexpr uint32_t text = 0x0A000000, caller = text, copy = text + 0x100, twice = text + 0x200, raise = text + 0x204;
+    const auto write = [](uint32_t addr, std::initializer_list<uint32_t> words) {
+        for (uint32_t word : words) st32(addr, word), addr += 4;
+    };
+    const uint32_t area = map_codegen_area(0x1000), handler = area + 0x100;
+    assert(area && area != text);
+    mem_commit(text, 0x1000);
+    title.host_functions[twice] = [](PPCContext *c) { c->r[3] *= 2; };
+    // As a JIT's runtime call that threw does: it returns to the address in r4 instead.
+    title.host_functions[raise] = [](PPCContext *c) { c->lr = c->r[4]; };
+    const auto call = [&](uint32_t function, uint32_t resume) {
+        PPCContext c{};
+        c.r[1] = text + 0x800;
+        c.r[4] = resume;
+        c.ctr = function;
+        c.lr = caller;
+        ppc_lookup(area)(&c);
+        assert(c.r[1] == text + 0x800);
+        return c.r[3];
+    };
+
+    // Adds 5 four times in a loop, calls ctr and adds 1.
+    write(area, {0x7C0802A6,   // mflr r0
+                 0x7D6902A6,   // mfctr r11
+                 0x39200004,   // li r9,4
+                 0x38630005,   // addi r3,r3,5
+                 0x3529FFFF,   // addic. r9,r9,-1
+                 0x4082FFF8,   // bne back to the addi
+                 0x7D6903A6,   // mtctr r11
+                 0x4E800421,   // bctrl
+                 0x38630001,   // addi r3,r3,1
+                 0x7C0803A6,   // mtlr r0
+                 0x4E800020}); // blr
+    write(handler, {0x38600007, 0x7C0803A6, 0x4E800020}); // li r3,7; mtlr r0; blr
+    assert(call(twice, 0) == 41);
+    assert(call(raise, handler) == 7);
+
+    // The caller's epilogue and a copy of it, which the generated code leaves through.
+    for (uint32_t epilogue : {caller, copy})
+        write(epilogue, {0x80010008, 0x7C0803A6, 0x38210010, 0x4E800020}); // lwz r0,8(r1); mtlr r0; addi r1,r1,16; blr
+    assert(call(raise, copy) == 20);
+
+    // A function called within the area leaves through the same epilogue, for its own frame.
+    write(area, {0x7D8802A6,         // mflr r12
+                 0x9421FFF0,         // stwu r1,-16(r1)
+                 0x48000011,         // bl to the mflr r0
+                 0x3860002A,         // li r3,42
+                 0x7D8803A6,         // mtlr r12
+                 0x4E800020,         // blr
+                 0x7C0802A6,         // mflr r0
+                 0x90010008,         // stw r0,8(r1)
+                 0x4E800420});       // bctr
+    assert(call(copy, 0) == 42);
+
+    // Recompiled code called from the area calls back into it, with the LR it was called with.
+    constexpr uint32_t back = text + 0x208;
+    static uint32_t callback;
+    callback = area + 0x200;
+    title.host_functions[back] = [](PPCContext *c) { ppc_lookup(callback)(c); };
+    write(callback, {0x38630005, 0x4E800020}); // addi r3,r3,5; blr
+    write(area, {0x7D8802A6,         // mflr r12
+                 0x4E800421,         // bctrl
+                 0x38630001,         // addi r3,r3,1
+                 0x7D8803A6,         // mtlr r12
+                 0x4E800020});       // blr
+    assert(call(back, 0) == 6);
 }
 
 // Bundles that cannot load are skipped with a reason, from both directories unless RECOMP_BUNDLES names one.
@@ -230,7 +304,10 @@ int main() {
             module_load_image(0);
             assert(*MEM(data.addr) == (n % 2 ? 0 : 42));
         }
-        if (n < 2) check_mapped_ranges(*title);
+        if (n < 2) {
+            check_mapped_ranges(*title);
+            check_generated_code(*title);
+        }
         assert(tls_process == &home && processes().size() == 2 && live_locals == 2);
         assert(processes().front() == &home && processes().back() == title && releases == n);
         assert(tables[n % 2][0] == entry && !tables[1 - n % 2] && !sizes[1 - n % 2]);

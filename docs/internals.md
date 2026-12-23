@@ -82,6 +82,7 @@ Parts of `runtime/*.cpp`:
 | `gx2_vk_host.cpp` | Window |
 | `audio.cpp` | Audio |
 | `input.cpp` | Input |
+| `ppc_interpreter.cpp` | Runs the code a title generates ([generated code](#generated-code)) |
 
 The rest of `runtime/*.cpp` covers guest memory, threads, heaps, the filesystem and the implemented library functions. An import with no implementation logs once and returns 0.
 
@@ -118,6 +119,22 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 
 - The manual leaves `divw` by zero or `0x80000000 / -1` and `divwu` by zero undefined. Both give 0.
 - A conditional `bcl`, `bclrl` or `bcctrl` sets LR whether or not it branches.
+
+### Generated code
+
+A title whose `cos.xml` asks for a code generation area can write PowerPC code there and call it. The
+runtime reserves the area from MCP's prepare reply, and `ppc_lookup` sends a call into it to the
+interpreter in [ppc_interpreter.cpp](../runtime/ppc_interpreter.cpp).
+
+- Generated code calls the recompiled functions outside the area as usual. It goes on at the LR the
+  function returned with, which WebKit's runtime calls change to reach an exception handler.
+- A jump out of the area is interpreted until it reaches the caller's return address, or a copy of the
+  caller's code from there to its `blr` in the caller's own stack frame. WebKit leaves through such a copy when no handler catches an
+  exception. Any other return past the caller stops the program.
+- Paired singles, `lwarx`, `stwcx.` and the GQRs are not covered, and stop the program with the
+  instruction's address.
+- The interpreter reads the instructions each time, so a title that rewrites them needs no cache flush.
+- The area is always writable and executable. The mode `OSSwitchSecCodeGenMode` sets is only recorded.
 
 ### Guest setjmp and longjmp
 
@@ -186,7 +203,8 @@ Guest code that saves a stack pointer and return address and later restores them
 
 ### Control flow
 
-- Indirect jumps outside recognized tables require a known function entry at the target.
+- Indirect jumps outside recognized tables require a known function entry at the target, or code in the
+  [code generation area](#generated-code).
 
 ### Threads
 
@@ -244,9 +262,9 @@ Device features:
 
 - The Internet Browser reaches its start page from HOME on HLE and real GX2.
 - The GamePad opens Settings and returns to the Wii U Menu when Close is tapped.
-- The runtime reserves the code generation area requested in the title's `cos.xml` using MCP's prepare reply. The static recompiler can store generated PowerPC code there but cannot execute it.
+- Its page engine compiles all JavaScript to PowerPC code, which the runtime [interprets](#generated-code). It has no other way to run a script, and stops at start without the area.
 - Started from the Wii U Menu, it loads `https://example.com` after its own certificate prompt (112-1820).
-- Google's start page stops the Browser in `libwkc` on a call through a pointer past coreinit's code.
+- Google's start page loads.
 
 ### Network
 

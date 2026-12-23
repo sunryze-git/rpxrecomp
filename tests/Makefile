@@ -432,9 +432,9 @@ $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/ker
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 
-$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/kernel.h ../runtime/package.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/ppc_interpreter.cpp ../runtime/kernel.h ../runtime/package.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp ../runtime/ppc_interpreter.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
 $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
@@ -655,6 +655,17 @@ $(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Make
 
 $(BUILD)/ppc_diff_test: $(BUILD)/ppc_diff_test.o $(BUILD)/ppc_diff_cases.o
 	$(CC) -o $@ $^ -lm
+
+# The same cases through the interpreter for generated code, compiled as host.mk compiles it.
+.PHONY: check-ppc-interpreter
+check: check-ppc-interpreter
+check-ppc-interpreter: $(BUILD)/ppc_interpreter_test
+	$<
+$(BUILD)/ppc_interpreter_diff.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Makefile
+	mkdir -p $(BUILD)
+	$(CC) -O1 -g -std=gnu2x -ffp-contract=off -frounding-math -w -DDIFF_INTERPRET -I../runtime -I. -c -o $@ $<
+$(BUILD)/ppc_interpreter_test: ppc_interpreter_test.cpp ../runtime/ppc_interpreter.cpp ../runtime/runtime.h $(BUILD)/ppc_interpreter_diff.o $(BUILD)/ppc_diff_cases.o
+	$(CXX) $(CXXFLAGS) -O2 -ffp-contract=off -fno-math-errno -frounding-math -I. -o $@ $< $(filter %.o,$^) -lm
 
 # The differential cases compiled with $(2), linked as recomp.mk links a PGO=$(1) bundle, then run.
 define PPC_DIFF_PGO

@@ -80,6 +80,8 @@ void iosu_log_write(const std::string &text);
 
 void mem_commit(uint32_t addr, uint32_t size);
 uint32_t map_codegen_area(uint32_t size);
+// Calls generated code at `pc` in the area for its recompiled caller (ppc_interpreter.cpp).
+void ppc_interpret(PPCContext *c, uint32_t pc, uint32_t area, uint32_t area_size);
 // Returns the host pointer only if the entire guest range is committed.
 uint8_t *mapped_memory(uint32_t addr, uint32_t size);
 // The largest contiguous committed range as [begin, end), or {0, 0} before any commit. Mappings only grow,
@@ -143,6 +145,8 @@ struct Process {
     // Guest address to recompiled function, one entry per instruction of the code range.
     ppc_func_t **code_table = nullptr;
     uint32_t code_base = 0, code_size = 0;
+    // The code generation area. Calls into it are interpreted.
+    uint32_t codegen_base = 0, codegen_size = 0;
     std::vector<ImportState> imports;
     // Import stub addresses to the thunks that dispatch them.
     std::unordered_map<uint32_t, ppc_func_t *> host_functions;

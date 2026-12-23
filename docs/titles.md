@@ -36,7 +36,7 @@ surveys and fixes recorded in the project's task list and GitHub issues, last up
 | Notifications | `000500101004D100` | Works | |
 | Daily Log | `000500101004C100` | Works | Play records written before the timestamp fix keep bad dates |
 | Download Management | `000500301001810A` | Works | Overlay applet |
-| Internet Browser | `000500301001210A` | Partial | Loads `https://example.com`. Google's start page crashes in the page engine (SNRYZ-191) |
+| Internet Browser | `000500301001210A` | Partial | Loads pages, with JavaScript interpreted ([generated code](internals.md#generated-code)) |
 | Friend List | `000500301001510A` | Partial | Shows its error screen, since the local accounts have no Nintendo Network ID |
 | Miiverse | `000500301001610A` | Partial | Starts, but its online features need Nintendo Network, which is gone |
 | Nintendo eShop | `000500301001410A` | Partial | Starts with a valid network time, then stops at error 111-1809 when it connects |
