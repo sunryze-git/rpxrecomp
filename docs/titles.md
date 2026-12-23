@@ -21,7 +21,7 @@ surveys and fixes recorded in the project's task list and GitHub issues, last up
 | Pikmin 3 | `000500001012BD00` | Works | Tested with Update and DLC installed: creates save data and renders the intro cutscene cleanly at ~30 FPS. Gameplay past the intro not yet tested |
 | The Legend of Zelda: The Wind Waker HD | `0005000010143500` | Partial | Creates save data and renders Controller Selection cleanly at ~30 FPS. Scripted A presses did not advance past it, and the renderer logs repeated ~8 MB `reload_incompatible` CPU readbacks (#124) |
 | Minecraft: Wii U Edition | `00050000101D9D00` | Works | Tested with Update and DLC installed: reaches the main menu, creates a new world and renders it at 60 FPS. Longer play, saving and online play not yet tested |
-| BIT.TRIP Presents... Runner2 | `000500001011AF00` | Unchecked | Requires a valid signed ticket in `slc/rights` |
+| BIT.TRIP Presents... Runner2 | `000500001011AF00` | Unchecked | Did not start on 2026-12-23 at `139371bf`: the signature on the only ticket at hand does not verify, so MCP refuses the title with -262152 (#29). The Wii U Menu shows the same refusal as a deleted Nintendo Network ID. Needs a valid ticket in `slc/rights` |
 
 ## System titles
 
@@ -41,10 +41,11 @@ surveys and fixes recorded in the project's task list and GitHub issues, last up
 | Miiverse | `000500301001610A` | Partial | Starts, but its online features need Nintendo Network, which is gone |
 | Nintendo eShop | `000500301001410A` | Partial | Starts with a valid network time, then stops at error 111-1809 when it connects |
 | Wii U Chat | `000500101005A100` | Needs the Menu | Reads the frame the Menu saved, and the Menu asks for an NNID first |
-| Health and Safety Information | `000500101004E100` | Unchecked | The screen stayed black on one NAND, where the title was the homebrew payload loader |
-
-Not built by `make system`: System Updater, Account Settings, System Transfer and the Wii U Electronic
-Manual.
+| Health and Safety Information | `000500101004E100` | Works | Contents, a chapter, the language page and closing to the Menu, checked 2026-12-23 at `139371bf` (#29). A dump in which homebrew replaced `safe.rpx` with a payload loader stays black |
+| Wii U Electronic Manual | `000500301001710A` | Works | Overlay applet, opened with Manual in the HOME Menu. Checked 2026-12-23 with the manuals of Mii Maker and Splatoon (#28). At `139371bf` it showed a disc error |
+| Account Settings | `000500101004B100` | Partial | Not built by `make system`. Its pages came from Nintendo's account server. Checked offline only, on 2026-12-23: it starts, shows error 120-6406, and draws nothing more after OK (#28) |
+| System Transfer | `0005001010062100` | Broken | Not built by `make system`. Reads an unmapped address at start, right after calls to `nlibnss2`, which is not implemented. Checked 2026-12-23 (#28) |
+| System Updater | `0005001010045100` | Broken | Not built by `make system`. MCP refuses it with -6, since it runs on a second OS title, `00050010100040FF`, which `nand init` does not install. Checked 2026-12-23 at `139371bf` (#28) |
 
 ## Keeping this current
 
