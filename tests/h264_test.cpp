@@ -78,18 +78,29 @@ constexpr uint8_t reordered[] = {
 };
 // SEI units: a recovery point at the next picture, and an empty user data message.
 constexpr uint8_t recovery[] = {0x00, 0x00, 0x01, 0x06, 0x06, 0x01, 0x84, 0x80};
+// The same with recovery_frame_cnt 4, and with a payload size of zero.
+constexpr uint8_t later_recovery[] = {0x00, 0x00, 0x01, 0x06, 0x06, 0x02, 0x2c, 0x40, 0x80};
+constexpr uint8_t empty_recovery[] = {0x00, 0x00, 0x01, 0x06, 0x06, 0x00, 0x80};
 constexpr uint8_t user_data[] = {0x00, 0x00, 0x01, 0x06, 0x05, 0x00, 0x80};
+// Hand-written gray 16x32 pictures, each as a top and a bottom field of one macroblock. The parameter sets come first.
+constexpr uint8_t fields[] = {
+    0x00, 0x00, 0x01, 0x67, 0x4d, 0x00, 0x0a, 0xf4, 0xc9, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80,
+    0x00, 0x00, 0x01, 0x65, 0x88, 0x85, 0x02, 0x4f, 0x00, 0x00, 0x01, 0x41, 0x88, 0x86, 0x29, 0x3c,
+    0x00, 0x00, 0x01, 0x41, 0x88, 0x8c, 0x49, 0x3c, 0x00, 0x00, 0x01, 0x41, 0x88, 0x8e, 0x69, 0x3c,
+};
 constexpr uint32_t stream = 0x1000, image = 0x2000, work = 0x10000, callback = 0x1234;
 constexpr uint32_t buffers[] = {image, 0x9000, 0x7000};
 static int frames;
-static bool buffered, without_reference;
+static bool buffered, record_images;
+static std::vector<uint32_t> images;
 
 uint32_t guest_call(PPCContext *, uint32_t addr, uint32_t info, uint32_t, uint32_t, uint32_t) {
     assert(!locked);
     assert(addr == callback && ld32(info) == 1 && ld32(info + 8) == 0x5678);
     uint32_t frame = ld32(ld32(info + 4));
-    if (without_reference) {
-        assert(ld32(frame + 0x44) == image);
+    if (record_images) {
+        assert(ld32(frame + 0x10) * ld32(frame + 0x14) == 32 * 16);
+        images.push_back(ld32(frame + 0x44));
         frames++;
         return 0;
     }
@@ -177,11 +188,17 @@ int main() {
     assert(call("H264DECEnd", {work}) == 0 && frames == 3);
     // After Begin, the P-frame decodes nothing and keeps no image until an IDR picture or a recovery point.
     buffered = false;
-    without_reference = true;
+    record_images = true;
     frames = 0;
-    auto execute = [&](uint32_t start, uint32_t end) {
+    auto execute = [&](uint32_t start, uint32_t end, uint32_t destination = image) {
         assert(call("H264DECSetBitstream", {work, stream + start, end - start}) == 0);
-        return call("H264DECExecute", {work, image});
+        return call("H264DECExecute", {work, destination});
+    };
+    // Executes an SEI unit followed by the P-frame.
+    auto execute_sei = [&](const uint8_t *sei, uint32_t size) {
+        memcpy(ppc_mem + stream, sei, size);
+        memcpy(ppc_mem + stream + size, reordered + 67, 84 - 67);
+        return execute(0, size + 84 - 67);
     };
     assert(call("H264DECBegin", {work}) == 0);
     assert(execute(67, 84) == 0x01100000);
@@ -191,21 +208,58 @@ int main() {
     assert(call("H264DECEnd", {work}) == 0 && frames == 2);
     frames = 0;
     assert(call("H264DECBegin", {work}) == 0);
-    memcpy(ppc_mem + stream, user_data, sizeof(user_data));
-    memcpy(ppc_mem + stream + sizeof(user_data), reordered + 67, 84 - 67);
-    assert(execute(0, sizeof(user_data) + 84 - 67) == 0x01100000);
-    memcpy(ppc_mem + stream, recovery, sizeof(recovery));
-    memcpy(ppc_mem + stream + sizeof(recovery), reordered + 67, 84 - 67);
-    assert(execute(0, sizeof(recovery) + 84 - 67) == 0xe4);
+    assert(execute_sei(user_data, sizeof(user_data)) == 0x01100000);
+    // h264.rpl never starts at a recovery point that needs more frames, so these keep no image either.
+    for (int i = 0; i < 6; i++) assert(execute_sei(later_recovery, sizeof(later_recovery)) == 0x01100000);
+    assert(execute_sei(recovery, sizeof(recovery)) == 0xe4);
     assert(call("H264DECEnd", {work}) == 0 && frames == 1);
     st32(0x110, 1);
     assert(call("H264DECSetParam", {work, 0x20000030, 0x110}) == 0);
     assert(call("H264DECBegin", {work}) == 0);
     assert(execute(sizeof(recovery), sizeof(recovery) + 84 - 67) == 0xe4);
     assert(call("H264DECEnd", {work}) == 0 && frames == 2);
-    // Parameter sets alone are read, but give no picture.
+    st32(0x110, 0);
+    assert(call("H264DECSetParam", {work, 0x20000030, 0x110}) == 0);
+    // h264.rpl reads the recovery count without looking at the payload size.
+    assert(call("H264DECBegin", {work}) == 0);
+    assert(execute_sei(empty_recovery, sizeof(empty_recovery)) == 0xe4);
+    assert(call("H264DECEnd", {work}) == 0 && frames == 3);
+    // A picture that fails to decode starts nothing, and after one the P-frame has to wait again.
     memcpy(ppc_mem + stream, reordered, sizeof(reordered));
-    assert(execute(0, 43) == 0x01100000);
+    constexpr uint8_t broken[] = {0x00, 0x00, 0x01, 0x65};
+    memcpy(ppc_mem + stream + sizeof(reordered), broken, sizeof(broken));
+    assert(call("H264DECBegin", {work}) == 0);
+    assert(execute(sizeof(reordered), sizeof(reordered) + sizeof(broken)) == 0x01000000);
+    assert(execute(67, 84) == 0x01100000);
+    assert(execute(0, 67) == 0xe4 && execute(67, 84) == 0xe4);
+    assert(execute(sizeof(reordered), sizeof(reordered) + sizeof(broken)) == 0x01000000);
+    assert(execute(67, 84) == 0x01100000);
+    assert(call("H264DECEnd", {work}) == 0 && frames == 5);
+    // A new decoder reads the parameter sets and the picture from separate units.
+    assert(call("H264DECClose", {work}) == 0);
+    assert(call("H264DECOpen", {work}) == 0 && call("H264DECBegin", {work}) == 0);
+    assert(execute(6, 33) == 0x01100000 && execute(33, 43) == 0x01100000 && execute(43, 67) == 0xe4);
+    assert(call("H264DECEnd", {work}) == 0 && frames == 6);
+    // Of two fields in separate units, only the first keeps its image, with or without its second field.
+    memcpy(ppc_mem + stream, fields, sizeof(fields));
+    constexpr uint32_t second = 0x1000000, third = 0x1010000;
+    for (uint32_t per_frame : {1u, 0u}) {
+        assert(call("H264DECSetParam_OUTPUT_PER_FRAME", {work, per_frame}) == 0);
+        images.clear();
+        assert(call("H264DECBegin", {work}) == 0);
+        assert(execute(0, 24, image) == 0xe4 && execute(24, 32, third) == 0x01100000);
+        assert(execute(32, 40, second) == 0xe4 && execute(40, 48, third) == 0x01100000);
+        assert(call("H264DECEnd", {work}) == 0 && images == (std::vector<uint32_t>{image, second}));
+        images.clear();
+        assert(call("H264DECBegin", {work}) == 0);
+        assert(execute(0, 24, image) == 0xe4 && execute(32, 40, second) == 0xe4);
+        assert(call("H264DECEnd", {work}) == 0 && images == (std::vector<uint32_t>{image, second}));
+        // Both fields in one unit.
+        images.clear();
+        assert(call("H264DECBegin", {work}) == 0);
+        assert(execute(0, 32, image) == 0xe4 && execute(32, 48, second) == 0xe4);
+        assert(call("H264DECEnd", {work}) == 0 && images == (std::vector<uint32_t>{image, second}));
+    }
     assert(call("H264DECClose", {work}) == 0);
     assert(!allocations);
 }

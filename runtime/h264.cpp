@@ -10,6 +10,7 @@ extern "C" {
 #include <climits>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -31,13 +32,17 @@ struct FrameInfo {
     uint32_t image;
 };
 
+using Frame = std::shared_ptr<AVFrame>;
+
 struct Decoder {
     AVCodecContext *codec = nullptr;
     AVFrame *frame = nullptr;
     uint32_t memory = 0;
-    std::deque<std::shared_ptr<AVFrame>> ready;
+    // Accepted pictures that FFmpeg has not returned yet, and the ones to output.
+    std::vector<Frame> decoding;
+    std::deque<Frame> ready;
     unsigned submitted = 0;
-    // Whether a picture that decoding can start at arrived since H264DECBegin.
+    // Whether a picture that decoding can start at arrived since H264DECBegin or the last error.
     bool started = false;
     ~Decoder() {
         av_frame_free(&frame);
@@ -52,6 +57,23 @@ ProcessLocal<State> g_state;
 std::shared_ptr<Decoder> decoder(uint32_t memory) {
     auto it = g_state->decoders.find(memory);
     return it == g_state->decoders.end() ? nullptr : it->second;
+}
+
+bool same_packet(const AVFrame &a, const AVFrame &b) {
+    return a.opaque_ref->data == b.opaque_ref->data;
+}
+
+// FFmpeg asks for a buffer for each new picture, and for each one missing before it, but not for the
+// second field of a picture.
+int get_buffer(AVCodecContext *codec, AVFrame *frame, int flags) {
+    int result = avcodec_default_get_buffer2(codec, frame, flags);
+    if (result < 0) return result;
+    Frame picture(av_frame_clone(frame), [](AVFrame *f) { av_frame_free(&f); });
+    if (!picture) return AVERROR(ENOMEM);
+    auto &decoding = static_cast<Decoder *>(codec->opaque)->decoding;
+    if (!decoding.empty() && same_packet(*decoding.back(), *picture)) decoding.pop_back();
+    decoding.push_back(std::move(picture));
+    return result;
 }
 
 int32_t output_frame(PPCContext *c, Decoder &d, const AVFrame &frame) {
@@ -112,10 +134,20 @@ int32_t receive_frames(PPCContext *c, Decoder &d, bool drain) {
         int result = avcodec_receive_frame(d.codec, d.frame);
         if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) break;
         if (result < 0) return kBadStream;
-        AVFrame *frame = av_frame_clone(d.frame);
+        auto picture = std::find_if(d.decoding.begin(), d.decoding.end(),
+                                    [&](const Frame &f) { return same_packet(*f, *d.frame); });
+        if (picture != d.decoding.end()) {
+            av_frame_unref(picture->get());
+            av_frame_move_ref(picture->get(), d.frame);
+            d.ready.push_back(std::move(*picture));
+            d.decoding.erase(picture);
+        }
         av_frame_unref(d.frame);
-        if (!frame) return kOutOfMemory;
-        d.ready.emplace_back(frame, [](AVFrame *f) { av_frame_free(&f); });
+    }
+    if (drain) {
+        // FFmpeg does not return a field without its other field, but the program needs its image back.
+        std::move(d.decoding.begin(), d.decoding.end(), std::back_inserter(d.ready));
+        d.decoding.clear();
     }
     // Buffered playback holds five submissions before returning the first picture.
     while (!d.ready.empty() && (drain || ld8(d.memory + 0x14) || d.submitted > 5)) {
@@ -134,6 +166,7 @@ int32_t drain_decoder(PPCContext *c, Decoder &d) {
     if (result < 0 && result != AVERROR_EOF) return kBadStream;
     int32_t status = receive_frames(c, d, true);
     avcodec_flush_buffers(d.codec);
+    d.decoding.clear();
     d.submitted = 0;
     return status;
 }
@@ -197,7 +230,8 @@ struct BitReader {
     }
 };
 
-// Whether an SEI unit has a recovery point (payload type 6) at the picture that follows it.
+// Whether an SEI unit has a recovery point (payload type 6) at the picture that follows it. Like
+// h264.rpl (0x0200B410), this ignores one that needs more frames and does not check the payload size.
 bool recovery_point(const uint8_t *data, size_t size) {
     try {
         BitReader bits(data, size);
@@ -380,6 +414,8 @@ HLE(H264DECOpen) {
     d->codec->apply_cropping = 0;
     // Each picture that H264DECExecute accepts returns its image, even when its references are missing.
     d->codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE | AV_CODEC_FLAG_OUTPUT_CORRUPT;
+    d->codec->opaque = d.get();
+    d->codec->get_buffer2 = get_buffer;
     if (avcodec_open2(d->codec, codec, nullptr) < 0) RETURN(kOutOfMemory);
     g_state->decoders[memory] = std::move(d);
     RETURN(kOk);
@@ -388,6 +424,7 @@ HLE(H264DECBegin) {
     auto d = decoder(ARG(0));
     if (!d) RETURN(kInvalidParameter);
     avcodec_flush_buffers(d->codec);
+    d->decoding.clear();
     d->ready.clear();
     d->submitted = 0;
     d->started = false;
@@ -421,14 +458,24 @@ HLE(H264DECExecute) {
     // Guest timestamps can repeat or arrive out of order. Keep the destination with the picture.
     FrameInfo info{ldf64(ARG(0) + 8), ARG(1)};
     memcpy(packet->opaque_ref->data, &info, sizeof(info));
+    const size_t pictures = d->decoding.size();
     int ret = avcodec_send_packet(d->codec, packet);
     av_packet_free(&packet);
     // FFmpeg reports parameter sets without a picture as an error, but keeps them.
     if (!picture) RETURN(kNoPicture);
-    if (ret < 0) RETURN(kBadStream);
-    ++d->submitted;
+    if (ret < 0) {
+        // h264.rpl waits for the next such picture after an error too (0x020031CC).
+        d->started = false;
+        d->decoding.resize(pictures);
+        RETURN(kBadStream);
+    }
+    // As in h264.rpl, the picture uses the image passed with its first field. That the program keeps
+    // the one passed with the second is an assumption: what the console returns for it is not known.
+    const bool new_image = d->decoding.size() > pictures;
+    d->submitted += new_image;
     int32_t result = receive_frames(c, *d, false);
-    RETURN(result == kOk ? 0xe4 : result);
+    if (result != kOk) RETURN(result);
+    RETURN(new_image ? 0xe4 : kNoPicture);
 }
 HLE(H264DECFlush) {
     auto d = decoder(ARG(0));
