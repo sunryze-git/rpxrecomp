@@ -30,6 +30,18 @@ for mode in ("prewarm-capture", "archive-size"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         run(mode, dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1"))
 
+# A driver cache over its size limit is still saved. The next start leaves it out and replaces it.
+with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+    env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_TEST_SMALL_DRIVER_CACHE="1")
+    full = "Vulkan driver cache is full"
+    assert full not in run("prewarm-seed", env)
+    vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
+    assert vkcache.stat().st_size > 16
+    with vkcache.open("ab") as file:
+        file.write(bytes(1 << 20))
+    assert full in run("prewarm-hit", env)
+    assert 16 < vkcache.stat().st_size < 1 << 20
+
 for emitter in (None, "shaderc", "direct"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",

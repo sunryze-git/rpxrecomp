@@ -332,8 +332,14 @@ std::vector<uint8_t> load_pipeline_cache_file(const std::filesystem::path &path)
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return {};
     const auto bytes = file.tellg();
-    constexpr std::streamoff max_bytes = 128ll << 20;
-    if (bytes < 16 || bytes > max_bytes) return {};
+    // The file only grows, across titles and shader emitters. Past this size start an empty cache, which
+    // the next save writes over it.
+    static const std::streamoff max_bytes = std::getenv("RECOMP_VK_TEST_SMALL_DRIVER_CACHE") ? 16 : 128ll << 20;
+    if (bytes > max_bytes) {
+        std::fprintf(stderr, "Vulkan driver cache is full, starting a new one\n");
+        return {};
+    }
+    if (bytes < 16) return {};
     std::vector<uint8_t> data(static_cast<size_t>(bytes));
     file.seekg(0);
     if (!file.read(reinterpret_cast<char *>(data.data()), bytes)) return {};
@@ -948,6 +954,13 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         initial_cache.clear();
         check(vkCreatePipelineCache(handle, &pci, nullptr, &pipelines_cache), "create pipeline cache");
     }
+    // Drivers can write the same entries in another order than the file has them, so compare later saves
+    // with this. Cafe's window outlives its titles and must not put its older copy over theirs.
+    size_t size = 0;
+    if (vkGetPipelineCacheData(handle, pipelines_cache, &size, nullptr) != VK_SUCCESS) size = 0;
+    initial_cache.resize(size);
+    if (size && vkGetPipelineCacheData(handle, pipelines_cache, &size, initial_cache.data()) != VK_SUCCESS) size = 0;
+    initial_cache.resize(size);
     last_saved_cache_size = initial_cache.size();
     last_saved_cache_hash = hash_cache_bytes(initial_cache);
     bindings = std::make_unique<Bindings>(*this, capacity);
@@ -988,8 +1001,6 @@ void Device::save_pipeline_cache() {
     if (!handle || !pipelines_cache || pipeline_cache_path.empty()) return;
     size_t size = 0;
     if (vkGetPipelineCacheData(handle, pipelines_cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
-    constexpr size_t max_bytes = 128u << 20;
-    if (size > max_bytes) return;
     std::vector<uint8_t> data(size);
     if (vkGetPipelineCacheData(handle, pipelines_cache, &size, data.data()) != VK_SUCCESS || size == 0) return;
     data.resize(size);
