@@ -1,6 +1,7 @@
 // Drives the window's scene with key presses: what starts a title, what stops it from starting, and where
 // the focus goes. The host and the guest's picture are stand-ins.
 #include "consolestore.h"
+#include "controllers.h"
 #include "latinkey.h"
 #include "logs.h"
 #include "modstore.h"
@@ -72,6 +73,28 @@ namespace {
 constexpr const char *kFirst = "0005000010000001", *kSecond = "0005000010000002";
 QQuickView *view;
 int restarts, stops;
+// The connected controllers, the layout asked for and what was sent to the host.
+std::vector<CafeUiController> pads;
+int setupStep = -1, rumbles;
+QStringList sent;
+
+CafeUiController controller(uint32_t id, const char *name, const char *model) {
+    CafeUiController pad{};
+    pad.id = id;
+    pad.name = name;
+    pad.model = model;
+    pad.guid = "guid";
+    pad.ready = pad.rumble = true;
+    pad.battery = 80;
+    const char *buttons[] = {"Cross", "Circle", "Square", "Triangle", "Create", nullptr, "Options"};
+    std::copy(std::begin(buttons), std::end(buttons), pad.sources);
+    pad.sources[16] = "Right paddle 1";
+    pad.sources[26] = "L2";
+    std::fill(std::begin(pad.defaults), std::end(pad.defaults), -1);
+    for (int i = 0; i < 4; ++i) pad.defaults[i] = i;
+    pad.defaults[10] = 26;
+    return pad;
+}
 std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the runtime heard about the games it waits for
 
 QString focused() {
@@ -205,6 +228,27 @@ int main(int argc, char **argv) {
     host.title_id = [](void *) -> uint64_t { return 0; };
     host.setting = [](void *, const char *, double) {};
     host.stop = [](void *) { ++stops; };
+    host.text = [](void *, const char *key, const char *value) {
+        sent << QString("%1=%2").arg(key, value);
+        // By position, A is on the right.
+        const bool places = QString(value).contains("faces=1");
+        for (auto &pad : pads)
+            if (QString(key).endsWith(pad.model))
+                for (int i = 0; i < 4; ++i) pad.defaults[i] = places ? i ^ 1 : i;
+    };
+    host.controllers = [](void *, const CafeUiController **list, uint32_t *count) {
+        *list = pads.data();
+        *count = uint32_t(pads.size());
+    };
+    host.test_rumble = [](void *, uint32_t id) { rumbles += int(id); };
+    host.controller_setup = [](void *, CafeUiSetupAction action, uint32_t, CafeUiSetup *out) {
+        if (action == CAFE_UI_SETUP_BEGIN) setupStep = 0;
+        if (action == CAFE_UI_SETUP_SKIP) ++setupStep;
+        if (action == CAFE_UI_SETUP_BACK) setupStep = std::max(0, setupStep - 1);
+        if (action == CAFE_UI_SETUP_END) setupStep = -1;
+        *out = {uint32_t(setupStep), 2, setupStep ? "lefty" : "a", setupStep == 2 ? "guid,Odd,a:b0," : ""};
+        return setupStep >= 0;
+    };
     host.restart = [](void *) { ++restarts; };
     host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     // What every title needs is built.
@@ -218,6 +262,7 @@ int main(int argc, char **argv) {
     host.title_count = 2;
     Session::setHost(&host);
     Preferences::setHost(&host);
+    Controllers::setHost(&host);
     NandStore::setHost(&host);
     TitleLibrary::setHost(&host);
     TitleLibrary::setTitles(titles, 2);
@@ -226,6 +271,7 @@ int main(int argc, char **argv) {
     qmlRegisterType<Session>("Cafe.Ui", 1, 0, "Session");
     qmlRegisterType<TitleLibrary>("Cafe.Ui", 1, 0, "TitleLibrary");
     qmlRegisterSingletonType<Preferences>("Cafe.Ui", 1, 0, "Preferences", [](QQmlEngine *, QJSEngine *) -> QObject * { return new Preferences; });
+    qmlRegisterSingletonType<Controllers>("Cafe.Ui", 1, 0, "Controllers", [](QQmlEngine *, QJSEngine *) -> QObject * { return new Controllers; });
     qmlRegisterSingletonType<NandStore>("Cafe.Ui", 1, 0, "NandStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new NandStore; });
     qmlRegisterSingletonType<ModStore>("Cafe.Ui", 1, 0, "ModStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ModStore; });
     qmlRegisterSingletonType<ConsoleStore>("Cafe.Ui", 1, 0, "ConsoleStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ConsoleStore; });
@@ -346,10 +392,134 @@ int main(int argc, char **argv) {
         press(key);
     };
     const auto percent = [&](const char *name) { return qRound(preferences->values().value(name).toDouble() * 1000) / 10.0; };
+
+    // Without a controller the page says so. One shows up as it connects, with what older versions saved.
+    auto *controllers = window.engine()->singletonInstance<Controllers *>("Cafe.Ui", "Controllers");
+    CHECK(find("No controller is connected. Connect one with USB or Bluetooth.") && !with("slot", "a"));
+    preferences->set("deadzone", 0.2);
+    pads = {controller(7, "Pad", "1-1")};
+    CHECK(controllers->index() == 0 && find("Battery 80%") && with("slot", "a"));
+    CHECK(controllers->settings()["deadzone"].toDouble() == 0.2 && with("slot", "a")->property("text") == "Cross");
     slide("Stick dead zone", Qt::Key_Right);
-    CHECK(percent("deadzone") == 11);
+    CHECK(sent.contains("pad.profile.1-1=deadzone=0.21"));
     slide("Trigger threshold", Qt::Key_Left);
-    CHECK(percent("trigger") == 45);
+    CHECK(sent.last() == "pad.profile.1-1=deadzone=0.21;trigger=0.45");
+    CHECK(percent("deadzone") == 20 && percent("trigger") == 50);
+    controllers->reset();
+    CHECK(controllers->settings()["deadzone"].toDouble() == 0.1 && controllers->settings()["trigger"].toDouble() == 0.5);
+
+    // What the controller does shows at once.
+    pads[0].left_x = 0.5f;
+    pads[0].pressed = 1 | 1 << 10;
+    CHECK(controllers->live()["leftX"].toFloat() == 0.5f && find("A, ZL"));
+    pads[0].pressed = 0;
+    CHECK(find("Nothing pressed"));
+
+    // A slot takes the next button pressed, not the one that chose it. The buttons do not reach the menu until
+    // all are let go.
+    const auto text = [&](const char *slot) { return with("slot", slot)->property("text").toString(); };
+    const auto listen = [&](const char *slot) {
+        with("slot", slot)->forceActiveFocus(Qt::TabFocusReason);
+        pads[0].held = 1;
+        press(Qt::Key_Return, true);
+        CHECK(controllers->listening() == slot && preferences->capturing() && Controllers::capturing());
+        QTest::qWait(60);
+        CHECK(controllers->listening() == slot);
+        pads[0].held = 0;
+        QTest::qWait(60);
+    };
+    listen("a2");
+    pads[0].held = 1 << 5; // Guide
+    QTest::qWait(60);
+    CHECK(controllers->listening() == "a2");
+    pads[0].held = 1 << 16;
+    CHECK(controllers->listening().isEmpty() && text("a2") == "Right paddle 1" && text("a") == "Cross");
+    CHECK(!preferences->capturing() && Controllers::capturing() && focused() == "Right paddle 1");
+    pads[0].held = 0;
+    CHECK(!Controllers::capturing());
+    // One in use swaps.
+    listen("b");
+    pads[0].held = 1;
+    CHECK(text("b") == "Cross" && text("a") == "Circle");
+    pads[0].held = 0;
+    CHECK(!Controllers::capturing());
+    // Its own button clears a slot.
+    listen("a2");
+    pads[0].held = 1 << 16;
+    CHECK(text("a2") == "Not set");
+    pads[0].held = 0;
+    CHECK(!Controllers::capturing());
+    // Escape, waiting and leaving keep it.
+    listen("zl");
+    press(Qt::Key_Escape);
+    CHECK(controllers->listening().isEmpty() && text("zl") == "L2" && !Controllers::capturing());
+    listen("zl");
+    CHECK(QTest::qWaitFor([&] { return controllers->listening().isEmpty(); }, 6000) && text("zl") == "L2");
+    listen("zl");
+    section(0);
+    CHECK(controllers->listening().isEmpty() && !Controllers::capturing() && !preferences->capturing() && !controllers->watching());
+    section(3);
+    // The other face button layout takes its buttons from other slots too, along the whole chain of swaps.
+    const auto bind = [&](const char *slot, int source) {
+        listen(slot);
+        pads[0].held = 1u << source;
+        CHECK(controllers->listening().isEmpty());
+        pads[0].held = 0;
+        CHECK(!Controllers::capturing());
+    };
+    controllers->reset();
+    bind("zl", 0);
+    bind("minus", 26);
+    bind("x2", 16);
+    CHECK(text("zl") == "Cross");
+    controllers->set("faces", 1);
+    CHECK(text("a") == "Circle" && text("b") == "Cross" && text("x") == "Triangle" && text("zl") == "L2" && text("minus") == "Not set");
+    CHECK(text("x2") == "Right paddle 1");
+    controllers->testRumble();
+    CHECK(rumbles == 7);
+    // The next start sends it all again.
+    controllers->set("rumble", 0.5);
+    sent.clear();
+    {
+        Controllers next;
+        CHECK(sent.size() == 1 && sent[0].startsWith("pad.profile.1-1=") && sent[0].contains("rumble=0.5") && sent[0].contains("faces=1"));
+    }
+
+    // Another model has its own settings. One without a layout is no choice until it is picked, and gets its layout.
+    pads.push_back(controller(8, "Pad", "1-2"));
+    pads.push_back({});
+    pads[2].id = 9;
+    pads[2].name = "Odd";
+    pads[2].model = pads[2].guid = "2-2";
+    // Alone, such a device is no controller.
+    const auto all = pads;
+    pads = {all[2]};
+    CHECK(find("Unknown device") && find("No controller is connected. Connect one with USB or Bluetooth."));
+    pads = {all[0]};
+    CHECK(find("Connected controller") && !find("No controller is connected. Connect one with USB or Bluetooth."));
+    pads = all;
+    CHECK(controllers->list().size() == 3 && controllers->list()[1].toMap()["name"] == "Pad (2)" && controllers->index() == 0);
+    controllers->setIndex(1);
+    CHECK(controllers->settings()["rumble"].toDouble() == 1 && !controllers->settings()["faces"].toInt());
+    controllers->setIndex(2);
+    CHECK(find("Not set up") && !with("slot", "a"));
+    find("Set up")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(find("Press the bottom face button") && focused() == "Skip" && !Controllers::capturing());
+    press(Qt::Key_Return);
+    CHECK(find("Push the left stick down"));
+    press(Qt::Key_Escape);
+    CHECK(controllers->setup().isEmpty() && setupStep == -1);
+    CHECK(QTest::qWaitFor([&] { return focused() == "Set up"; }, 1000));
+    press(Qt::Key_Return);
+    CHECK(focused() == "Skip");
+    press(Qt::Key_Return);
+    press(Qt::Key_Return);
+    CHECK(controllers->setup().isEmpty() && sent.last() == "pad.mapping=guid,Odd,a:b0,");
+    CHECK(controllers->current()["own"].toBool());
+    // The one shown leaves.
+    pads.clear();
+    CHECK(controllers->index() == -1 && find("No controller is connected. Connect one with USB or Bluetooth."));
     preferences->reset("controls");
     section(0);
     slide("Sharpening", Qt::Key_Right);

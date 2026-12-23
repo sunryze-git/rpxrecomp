@@ -16,7 +16,7 @@ namespace remote {
 
 enum class Message : quint8 {
     // Window to title.
-    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Compiled, Mouse,
+    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Compiled, Mouse, Text,
     // Title to window.
     Frame, Title, Performance, Missing, Compile, WantsMouse,
 };
@@ -65,6 +65,7 @@ public:
     void start();
 
     void setting(const char *key, double value);
+    void text(const char *key, const char *value);
     void key(int qt_key, int latin, uint32_t position, bool down);
     void aim(float dx, float dy);
     void pointer(uint32_t screens, float x, float y, float width, float height, bool pressed);

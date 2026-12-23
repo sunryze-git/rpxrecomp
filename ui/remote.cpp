@@ -108,6 +108,10 @@ void Link::setting(const char *key, double value) {
     send(Message::Setting, [&](QDataStream &out) { out << QString::fromUtf8(key) << value; });
 }
 
+void Link::text(const char *key, const char *value) {
+    send(Message::Text, [&](QDataStream &out) { out << QByteArray(key) << QByteArray(value); });
+}
+
 void Link::key(int qt_key, int latin, uint32_t position, bool down) {
     send(Message::Key, [&](QDataStream &out) { out << qint32(qt_key) << qint32(latin) << quint32(position) << down; });
 }
@@ -212,6 +216,10 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
         // The menu's controller is read here, as the title's is there.
         if (!window->connected() || std::strncmp(key, "pad.", 4) == 0) base->setting(user, key, value);
     };
+    host.text = [](void *user, const char *key, const char *value) {
+        window->text(key, value);
+        if (base->text) base->text(user, key, value);
+    };
     host.stop = [](void *user) {
         if (window->running()) window->stop();
         else base->stop(user);
@@ -289,6 +297,12 @@ void Client::handle(Message type, QDataStream &in) {
         double value = 0;
         in >> key >> value;
         host->setting(host->user, key.toUtf8().constData(), value);
+        break;
+    }
+    case Message::Text: {
+        QByteArray key, value;
+        in >> key >> value;
+        if (host->text) host->text(host->user, key.constData(), value.constData());
         break;
     }
     case Message::Key: {

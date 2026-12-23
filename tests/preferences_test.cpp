@@ -1,4 +1,5 @@
 #include "display_controls.h"
+#include "controllers.h"
 #include "latinkey.h"
 #include "preferences.h"
 #include <QTemporaryDir>
@@ -177,8 +178,14 @@ int main() {
     state = {};
     Preferences prefs;
     assert(prefs.integer("motion") == 2);
+    // The controllers without settings of their own keep what older versions saved for all of them.
+    prefs.set("deadzone", 0.25);
     prefs.reset("controls");
     assert(prefs.integer("motion") == 0);
+    assert(prefs.values()["deadzone"].toDouble() == 0.25 && Preferences::initial("deadzone").toDouble() == 0.1);
+    // The interface and the host name the GamePad's buttons alike.
+    for (size_t i = 0; i < Controllers::outputs.size(); ++i)
+        assert(!std::strcmp(Controllers::outputs[i], display::pad::kOutputs[i].id));
     assert(prefs.integer("discordEnabled"));
     assert(state.volume == 0 && prefs.integer("muteAll"));
     assert(!prefs.integer("showMenuHint") && !prefs.integer("pauseWhileMenu"));

@@ -72,6 +72,8 @@ int main(int argc, char **argv) {
     host.mouse = [](void *, const CafeUiMouse *mouse) { mice.push_back(*mouse); };
     host.wants_mouse = [](void *) { return wants_mouse; };
     host.setting = [](void *, const char *key, double value) { received << QString("%1=%2").arg(key).arg(value); };
+    static QStringList texts;
+    host.text = [](void *, const char *key, const char *value) { texts << QString("title %1=%2").arg(key, value); };
     host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     GuestView::setHost(&host);
 
@@ -209,6 +211,12 @@ int main(int argc, char **argv) {
     require(settings == QStringList{"pad.faces=1"}, "the menu misses a controller setting");
     require(QTest::qWaitFor([] { return received.size() == 2; }), "the title misses a setting");
     require(received == QStringList({"pad.faces=1", "volume=0.5"}), "the title gets the wrong settings");
+
+    here.text = [](void *, const char *key, const char *value) { texts << QString("menu %1=%2").arg(key, value); };
+    remote::through(here, link).text(nullptr, "pad.profile.1-2", "a=1;b=0");
+    require(QTest::qWaitFor([] { return texts.size() == 2; }), "a text setting misses the title or the menu");
+    require(texts.contains("menu pad.profile.1-2=a=1;b=0") && texts.contains("title pad.profile.1-2=a=1;b=0"),
+            "a text setting changes on its way");
 
     // The pointer hides while it rests over a game that has the focus, and is there again when it is of use.
     const auto hidden = [&] { return window.cursor().shape() == Qt::BlankCursor; };

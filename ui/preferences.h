@@ -49,6 +49,8 @@ public:
     static QProcessEnvironment gameEnvironment();
     // A setting as saved, for what is read before the interface loads.
     static QVariant saved(const QString &name);
+    // Its default.
+    static QVariant initial(const QString &name);
     // The height of a font's capitals. QML's FontMetrics has it from Qt 6.9 only.
     Q_INVOKABLE static double capHeight(const QFont &font);
 

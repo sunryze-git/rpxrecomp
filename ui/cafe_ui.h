@@ -46,6 +46,33 @@ struct CafeUiMouse {
     float x, y, width, height;
 };
 
+// A connected controller, or another device that reports a joystick.
+constexpr int CAFE_UI_OUTPUTS = 17, CAFE_UI_SOURCES = 28;
+struct CafeUiController {
+    uint32_t id;
+    // model names its settings, and guid its layout.
+    const char *name, *model, *guid;
+    bool ready; // its layout is known; without one it does nothing and only the fields above are set
+    bool rumble, charging;
+    int battery; // percent, -1 if unknown
+    // The controller's own buttons (kSources in pad_profile.h): one bit each while held, and their names, null for one
+    // that it lacks or that cannot be bound.
+    uint32_t held;
+    const char *sources[CAFE_UI_SOURCES];
+    // For each of the GamePad's buttons (kOutputs in pad_profile.h), the controller's button that presses it by default,
+    // or -1, and one bit while it is pressed in games.
+    int defaults[CAFE_UI_OUTPUTS];
+    uint32_t pressed;
+    float left_x, left_y, right_x, right_y, left_trigger, right_trigger; // as read, up and right positive
+};
+
+enum CafeUiSetupAction { CAFE_UI_SETUP_BEGIN, CAFE_UI_SETUP_POLL, CAFE_UI_SETUP_SKIP, CAFE_UI_SETUP_BACK, CAFE_UI_SETUP_END };
+struct CafeUiSetup {
+    uint32_t step, count;
+    const char *input; // SDL's name for what to press now
+    const char *mapping; // the finished layout once step is count, empty if everything was skipped
+};
+
 struct CafeUiHost {
     void (*performance)(bool show, CafeUiPerformance *out);
     void *user;
@@ -102,6 +129,18 @@ struct CafeUiHost {
     //   "bind.<button>": the Qt::Key that presses a button (a, b, x, y, up, down, left, right, l, r, zl, zr,
     //     plus, minus, home); 0 unbinds it.
     void (*setting)(void *user, const char *key, double value);
+    // Applies a text setting. Keys:
+    //   "pad.mapping": a controller's layout as an SDL mapping.
+    //   "pad.profile.<model>": what the user set for a model of controller (Profile::parse in pad_profile.h). What it
+    //     leaves out follows the "pad." settings above.
+    void (*text)(void *user, const char *key, const char *value);
+    // Main thread. The list stays valid until the next call.
+    void (*controllers)(void *user, const CafeUiController **list, uint32_t *count);
+    // Vibrates a controller for a moment.
+    void (*test_rumble)(void *user, uint32_t id);
+    // Asks for a controller's layout one button at a time. Main thread. False when no setup runs, as after the
+    // controller left.
+    bool (*controller_setup)(void *user, CafeUiSetupAction action, uint32_t id, CafeUiSetup *out);
     // Ends the runtime process for the running title.
     void (*stop)(void *user);
     // Answers cafe_ui_compile_title. An answer nobody waits for does nothing.

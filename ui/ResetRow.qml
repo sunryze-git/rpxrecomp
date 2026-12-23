@@ -9,7 +9,7 @@ SettingRow {
         display: "Restore display defaults",
         graphics: "Restore graphics defaults",
         audio: "Restore audio defaults",
-        controls: "Restore controller and mouse defaults",
+        controls: "Restore motion and mouse defaults",
         keyboard: "Restore default key bindings",
         appearance: "Restore appearance defaults",
         engine: "Restore rendering defaults",

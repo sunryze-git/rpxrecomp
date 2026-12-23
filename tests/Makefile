@@ -447,8 +447,12 @@ $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
-$(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h
+$(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp ../ui/controllers.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/moc_controllers.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan sdl3)
+
+$(BUILD)/moc_controllers.cpp: ../ui/controllers.h ../ui/cafe_ui.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
@@ -516,7 +520,7 @@ $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
 	{ echo "module Cafe.Ui"; for file in $(basename $(notdir $^)); do \
 	    [ $$file = Theme ] && printf 'singleton '; echo "$$file 1.0 $$file.qml"; done; } > $@
 
-$(BUILD)/window_test: window_test.cpp ../ui/typeface.h $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences logs modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
+$(BUILD)/window_test: window_test.cpp ../ui/typeface.h $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6Test vulkan) -lpthread -ldl
 
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir

@@ -16,7 +16,7 @@ find_package(PkgConfig REQUIRED)
 separate_arguments(CAFE_PACKAGES UNIX_COMMAND "${CAFE_PACKAGES}")
 pkg_check_modules(Runtime REQUIRED IMPORTED_TARGET ${CAFE_PACKAGES})
 separate_arguments(CAFE_OBJECTS UNIX_COMMAND "${CAFE_OBJECTS}")
-qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp mousecapture.cpp session.cpp crashreport.cpp discord.cpp titles.cpp preferences.cpp remote.cpp logs.cpp nandstore.cpp modstore.cpp consolestore.cpp shadercache.cpp)
+qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp mousecapture.cpp session.cpp crashreport.cpp discord.cpp titles.cpp preferences.cpp controllers.cpp remote.cpp logs.cpp nandstore.cpp modstore.cpp consolestore.cpp shadercache.cpp)
 qt_add_qml_module(cafe
     URI Cafe.Ui
     VERSION 1.0
@@ -25,11 +25,11 @@ qt_add_qml_module(cafe
     QML_FILES
         Main.qml GamePad.qml Shell.qml Library.qml Mods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Sidebar.qml GameSettings.qml PageHeader.qml FocusRing.qml CafeScrollBar.qml
         Theme.qml CafeButton.qml CafeDialog.qml ControlLabel.qml Icon.qml NavItem.qml Notice.qml SessionBar.qml Tabs.qml TitleCover.qml CafeSwitch.qml CafeSlider.qml CafeTextField.qml Segmented.qml SettingRow.qml SettingGroup.qml
-        ValueSlider.qml NumberField.qml ResetRow.qml RestartRow.qml KeyBinder.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
+        ValueSlider.qml NumberField.qml ResetRow.qml RestartRow.qml KeyBinder.qml ControllerBinder.qml ControllerSetup.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
         ControlsSettings.qml PerformanceOverlay.qml CompilePopup.qml SetupGuide.qml
         AppearanceSettings.qml AccentPicker.qml ConsoleSettings.qml AdvancedSettings.qml Picker.qml
-        ScreenPreview.qml StickPreview.qml
-    SOURCES guestview.h mousecapture.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h latinkey.h screenawake.h)
+        ScreenPreview.qml ControllerPreview.qml
+    SOURCES guestview.h mousecapture.h session.h titles.h preferences.h controllers.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h latinkey.h screenawake.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
     fonts/Inter-Regular.ttf fonts/Inter-Medium.ttf fonts/Inter-SemiBold.ttf)
 target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)

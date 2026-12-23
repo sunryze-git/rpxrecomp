@@ -9,11 +9,14 @@
 #include "platform.h"
 #include "runtime.h"
 #include "../ui/cafe_ui.h"
+#include <algorithm>
 #include <condition_variable>
 #include <exception>
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -90,6 +93,9 @@ struct Session {
     pad::Router router;
     pad::SharedTuning tuning;
     std::vector<uint8_t> captured;
+    std::vector<pad::Gamepads::Info> controllers;
+    std::vector<CafeUiController> controllers_ui;
+    std::string setup_mapping;
 
     Session(Diagnostics &diagnostics, const Ui *ui, Options opts)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
@@ -111,7 +117,8 @@ struct Session {
     template<class Send> void route_pads(pad::Target target, Send send) {
         std::vector<pad::MenuKey> keys;
         const pad::Tuning tuned = tuning.load();
-        auto state = pad::orient(router.update(pads.state(target, tuned), target, SDL_GetTicks(), keys), tuned);
+        const auto [menu, guest] = pads.states(target, tuned);
+        auto state = router.update(menu, guest, target, SDL_GetTicks(), keys);
         auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
         on_pad(state, motion);
         pads.rumble(target == pad::Target::Guest && g_input.rumble.on());
@@ -248,6 +255,50 @@ void apply_setting(Session &session, std::string_view name, double value) {
     }
 }
 
+// The controllers as the settings show them.
+void list_controllers(Session &session) {
+    static_assert(pad::kOutputCount == CAFE_UI_OUTPUTS && pad::kSources == CAFE_UI_SOURCES);
+    session.controllers = session.pads.list(session.tuning.load());
+    session.controllers_ui.clear();
+    for (const auto &pad : session.controllers) {
+        CafeUiController out{};
+        out.id = pad.id;
+        out.name = pad.name.c_str();
+        out.model = pad.model.c_str();
+        out.guid = pad.guid.c_str();
+        out.ready = pad.ready;
+        out.rumble = pad.rumble;
+        out.charging = pad.charging;
+        out.battery = pad.battery;
+        out.held = pad.held;
+        std::ranges::copy(pad.sources, out.sources);
+        std::ranges::copy(pad.defaults, out.defaults);
+        for (size_t i = 0; i < pad::kOutputCount; i++)
+            if (pad.guest.buttons & pad::kOutputs[i].button) out.pressed |= 1u << i;
+        out.left_x = pad.axes[SDL_GAMEPAD_AXIS_LEFTX];
+        out.left_y = -pad.axes[SDL_GAMEPAD_AXIS_LEFTY];
+        out.right_x = pad.axes[SDL_GAMEPAD_AXIS_RIGHTX];
+        out.right_y = -pad.axes[SDL_GAMEPAD_AXIS_RIGHTY];
+        out.left_trigger = pad.axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER];
+        out.right_trigger = pad.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER];
+        session.controllers_ui.push_back(out);
+    }
+}
+
+bool setup_controller(Session &session, CafeUiSetupAction action, uint32_t id, CafeUiSetup &out) {
+    auto &pads = session.pads;
+    if (action == CAFE_UI_SETUP_BEGIN && !pads.begin_setup(id)) return false;
+    if (action == CAFE_UI_SETUP_END) pads.end_setup();
+    pad::Setup *setup = pads.poll_setup();
+    if (!setup) return false;
+    if (action == CAFE_UI_SETUP_SKIP) setup->skip();
+    if (action == CAFE_UI_SETUP_BACK) setup->back();
+    session.setup_mapping = setup->done() ? pads.setup_mapping() : "";
+    out = {uint32_t(setup->step()), uint32_t(pad::Setup::kStepCount), setup->done() ? "" : pad::Setup::kSteps[setup->step()],
+           session.setup_mapping.c_str()};
+    return true;
+}
+
 void request_quit(int status, bool user_quit) {
     std::lock_guard guard(loop.mutex);
     if (!loop.quit) {
@@ -309,6 +360,23 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.setting = [](void *user, const char *key, double value) {
         apply_setting(*static_cast<Session *>(user), key, value);
         frame_ready();
+    };
+    host.text = [](void *user, const char *key, const char *value) {
+        auto &pads = static_cast<Session *>(user)->pads;
+        constexpr std::string_view profile = "pad.profile.";
+        const std::string_view name = key;
+        if (name.starts_with(profile)) pads.set_profile(name.substr(profile.size()), value);
+        else if (name == "pad.mapping" && !pads.add_mapping(value)) log_line("Cannot use a controller's saved layout: %s", SDL_GetError());
+    };
+    host.controllers = [](void *user, const CafeUiController **list, uint32_t *count) {
+        auto &session = *static_cast<Session *>(user);
+        list_controllers(session);
+        *list = session.controllers_ui.data();
+        *count = uint32_t(session.controllers_ui.size());
+    };
+    host.test_rumble = [](void *user, uint32_t id) { static_cast<Session *>(user)->pads.test_rumble(id); };
+    host.controller_setup = [](void *user, CafeUiSetupAction action, uint32_t id, CafeUiSetup *out) {
+        return setup_controller(*static_cast<Session *>(user), action, id, *out);
     };
     host.restart = [](void *) {
         std::vector<std::string> words;

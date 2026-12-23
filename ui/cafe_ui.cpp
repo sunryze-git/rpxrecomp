@@ -1,4 +1,5 @@
 #include "cafe_ui.h"
+#include "controllers.h"
 #include "crashreport.h"
 #include "guestview.h"
 #include "logs.h"
@@ -267,6 +268,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     GuestView::setHost(&window_host);
     Session::setHost(&window_host);
     Preferences::setHost(&window_host);
+    Controllers::setHost(&window_host);
     NandStore::setHost(host);
     TitleLibrary::setHost(host);
     TitleLibrary::setTitles(host->titles, host->title_count);
@@ -322,6 +324,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     // Follow the main view's first frame, since the hidden GamePad cannot render its own.
     auto *guest = view.rootObject()->findChild<GuestView *>();
     auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
+    // It sends what the user set for the controllers, which count before the settings page is ever opened.
+    auto *controllers = view.engine()->singletonInstance<Controllers *>("Cafe.Ui", "Controllers");
     auto *nand = view.engine()->singletonInstance<NandStore *>("Cafe.Ui", "NandStore");
     InputWatcher input;
     input.preferences = preferences;
@@ -414,8 +418,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         if (error == QProcess::FailedToStart) restore(runtime.errorString());
     });
     // The title takes up the settings the library holds, once it is listening.
-    QObject::connect(&link, &remote::Link::ready, preferences, [preferences, &link] {
+    QObject::connect(&link, &remote::Link::ready, preferences, [preferences, controllers, &link] {
         preferences->resend();
+        controllers->resend();
         GuestView::syncInput();
         link.start();
         GuestView::frameReady(); // the views ask the title for their pictures
@@ -495,6 +500,7 @@ extern "C" bool cafe_ui_compile_title(uint64_t id) {
 
 extern "C" int cafe_ui_input_target() {
     if (const int target = remote::input_target; target >= 0) return target;
+    if (Controllers::capturing()) return CAFE_UI_INPUT_NONE;
     if (GuestView::hasInput()) return CAFE_UI_INPUT_GUEST;
     return window_active ? CAFE_UI_INPUT_MENU : CAFE_UI_INPUT_NONE;
 }

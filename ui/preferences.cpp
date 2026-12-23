@@ -60,6 +60,7 @@ const std::vector<Entry> &entries() {
             {"routing", "audio", 0, 0, 2, "audio.routing"},
             {"outputDevice", "audio", QString(), 0, 0, nullptr, "RECOMP_AUDIO_OUTPUT", nullptr, true},
 
+            // Up to motion, these stand in for what a controller has no setting of its own for (controllers.h).
             {"deadzone", "controls", 0.1, 0, 0.5, "pad.deadzone"},
             {"trigger", "controls", 0.5, 0.1, 0.9, "pad.trigger"},
             {"faces", "controls", 0, 0, 1, "pad.faces"},
@@ -199,6 +200,11 @@ QVariant Preferences::saved(const QString &name) {
     return entry ? normalized(*entry, QSettings("cafe", "cafe").value(path(*entry), entry->fallback)) : QVariant();
 }
 
+QVariant Preferences::initial(const QString &name) {
+    const Entry *entry = find(name);
+    return entry ? entry->fallback : QVariant();
+}
+
 double Preferences::capHeight(const QFont &font) { return QFontMetricsF(font).capHeight(); }
 
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
@@ -265,8 +271,9 @@ void Preferences::reload() {
 }
 
 void Preferences::reset(const QString &group) {
-    // Saved with the rendering options, but not one of them.
-    static const QStringList apart{"network", "asyncTrace"};
+    // Saved with the group, but not shown with it. The controllers' are in controllers.h.
+    static const QStringList apart{"network", "asyncTrace", "deadzone", "trigger", "faces", "swapSticks", "invertLeftY",
+                                   "invertRightY"};
     for (const Entry &entry : entries())
         if (group == entry.group && !apart.contains(entry.name)) set(entry.name, entry.fallback);
 }
