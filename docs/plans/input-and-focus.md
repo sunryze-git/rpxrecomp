@@ -25,7 +25,8 @@ Landed, with a case in window_test unless noted:
   app under a private KWin with real clicks and keys.
 - 2: ZL is E and ZR is R. A saved binding on E or R stays, and ZL or ZR then starts unset (preferences_test).
   Letters of other alphabets count as the Latin letter on their key, in games and when binding (guestview_test,
-  preferences_test). In the app, E + R passes Splatoon's title screen with a Russian layout.
+  preferences_test). A letter that an older version saved as it is keeps its button, also on the key that ZL now has
+  (preferences_test, display_test). In the app, E + R passes Splatoon's title screen with a Russian layout.
 - 3: Y opens the settings of the selected game, and the button shows a Y while a controller is in use. In the log,
   Right from the filter reaches its buttons, Down reaches the list, and Up and Down scroll it. A file or color picker
   opened with a controller is Qt's own: B closes it, L and R step through it, A presses its buttons. The pickers were
@@ -33,8 +34,10 @@ Landed, with a case in window_test unless noted:
 - 4: the menu asks for the focus of the GamePad's window and gives it back. KWin grants that after a key but refuses it
   after a controller's button, so the GamePad's window then hides until play goes on. The hiding was run in the app under
   a private KWin only, since the offscreen platform never refuses.
-- 5: Plus, Minus, L3 and R3 reach the game 50 ms late, and not at all as part of a pair (gamepad_test). Also run in the
-  app with Splatoon.
+- 5: Plus, Minus, L3 and R3 reach the game 50 ms late, each press and release in order. The game does not see a pair
+  whose buttons both go down within 50 ms. After a slower start it has already seen the first one. Only buttons held at
+  the same time are a pair, and a press made for the menu or without the focus never reaches the game (gamepad_test).
+  An earlier version of this was also run in the app with Splatoon.
 - 6: controller settings changed during a game reach the menu (guestview_test). The console's rumble setting turns
   vibration off (input_test).
 - 7: all of it. The question before removing a mod or clearing the shader cache starts on Cancel. Arrow keys
@@ -43,12 +46,14 @@ Landed, with a case in window_test unless noted:
 - 8: the screen stays on while a game plays and the menu is closed. In the app, a stand-in screen saver service got the
   request and its end. The mouse pointer hides after resting for 2 seconds over the game or the GamePad
   (guestview_test, and the cursor requests of the app under KWin).
+- Also: the names in the library keep their place when it switches between grid and list.
 
 Not run: vibration on a physical controller, a real idle timeout, the Windows build, the desktop portal's pickers,
-and compositors other than KWin.
+and compositors other than KWin. The review's fixes to 2 and 5 were run in tests only, not in the app or with a physical
+controller.
 
-The full `make test` passes on the final code of this branch. The commits before the last code change were not built one
-by one after their final rebase.
+The full `make test` passes on the final code of this branch. After the final rebase, gamepad_test, preferences_test and
+guestview_test were also run on four of the rebased commits, not every commit.
 
 ## Friction
 
@@ -60,6 +65,7 @@ by one after their final rebase.
 - The QML files in build/recomp/tests/qml are links to ui/. Writing an old version there changes the source.
 - Qt gives no item the active focus in a window without the focus, so keys cannot be passed on to the menu while the
   GamePad's window keeps it.
+- preferences_test links only with the tools of `scripts/shell.sh`, and window_test needs its Qt modules.
 - KWin leaves the pointer out of screenshots. The cursor requests in WAYLAND_DEBUG show it.
 
 ## Later
@@ -68,5 +74,5 @@ by one after their final rebase.
 - Escape in an open Picker list would close the menu while a game runs. Every Picker is disabled then today.
 - Keys that a non-Latin layout puts signs on are only known for Q and W in Greek and Hebrew.
 - A picker that was opened with the mouse stays the desktop's own for a controller until the page is opened again.
-- Switching the library between grid and list leaves the captions in the wrong place.
 - On Wayland the GamePad's window can come back in another place after it hid for the menu.
+- A press waiting for its 50 ms still counts if the window loses and gets back the focus between two looks at the controller, about 16 ms apart.
