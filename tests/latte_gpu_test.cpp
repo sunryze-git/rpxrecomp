@@ -7260,6 +7260,43 @@ void cube_array() {
         }
 }
 
+// The CPU replaces a level drawn as its own target, and only a sample after that invalidates it. The
+// level then comes from guest memory, also when a newer target still supplies the other level.
+void replaced_mip_level(bool other) {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    gx2::Texture tex{};
+    auto &s = tex.surface;
+    s = fixture_surface(0x20000);
+    s.tile_mode = 4;
+    s.mip_levels = tex.view_num_mips = 2;
+    tex.view_num_slices = 1;
+    gx2::calc_surface(s);
+    s.mipmaps = 0x28000;
+    auto draw = [&](uint32_t level, uint8_t value) {
+        auto t = fixture_surface(level ? s.mipmaps : s.image);
+        t.width = t.height = 32 >> level;
+        t.tile_mode = gx2::surface_level_info(s,level).tile_mode;
+        gx2::calc_surface(t);
+        const auto view = resources.color(t);
+        recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,
+                              std::vector<uint8_t>(t.width*t.height*4,value));
+        resources.written(t);
+    };
+    draw(0,11);
+    if (other) draw(1,12);
+    std::memset(MEM(s.image),77,s.image_size);
+    resources.sample(tex);
+    resources.guest_changed(s.image,s.image_size);
+    const auto view = resources.sample(tex);
+    for (uint32_t level = 0; level < (other ? 2u : 1u); ++level) {
+        const auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,level,0,4);
+        assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == (level ? 12 : 77); }));
+    }
+    recorder.finish(true);
+}
+
 void render_to_mip() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
@@ -18171,7 +18208,7 @@ int main(int argc, char **argv) {
             else if (name == "replaced-target-mips" || name == "remapped-target-mips")
                 replaced_target_mips(name == "remapped-target-mips");
             else if (name == "retained-target-pages") retained_target_pages();
-            else if (name == "render-to-mip") render_to_mip();
+            else if (name == "render-to-mip") { render_to_mip(); replaced_mip_level(false); replaced_mip_level(true); }
             else if (name == "cube-mips") { cube_mips(false); cube_mips(true); }
             else if (name == "cube-map-reuse") cube_map_reuse();
             else if (name == "cube-redraw") cube_redraw(cp);

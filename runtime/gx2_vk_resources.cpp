@@ -4088,8 +4088,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if ((alias_levels >> level & 1) && !claim_written(level_span(s,level),nullptr).empty())
             gpu_levels &= ~(1u << level);
     const bool by_level = per_level && !(view_levels & ~gpu_levels);
-    // Guest memory may lack what this image copied from targets, so leaving them needs their stores.
-    changed |= reinterpret && !by_level && std::ranges::any_of(cached.level_revisions,[](uint64_t r) { return r != 0; });
+    // A level that this image copied from a target comes from guest memory once no target supplies it.
+    for (uint32_t level = 0; level < cached.level_revisions.size(); ++level)
+        changed |= cached.level_revisions[level] &&
+                   (!by_level || ((view_levels >> level & 1) && !level_targets[level]));
     // The one producer of every byte this texture reads converts its texels on the GPU: it tiles them
     // into the guest bytes it would store, which load as this texture reads them, with no readback.
     // A cached result stays while its source, revision, conversion and aspect match.
