@@ -692,7 +692,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             sync2.pNext = &provoking;
             provoking_last = true;
         }
-        if (properties.limits.strictLines && selected.lines.bresenhamLines &&
+        if (selected.lines.bresenhamLines &&
             extension(selected.extensions, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) {
             extensions.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
             lines.bresenhamLines = VK_TRUE;
