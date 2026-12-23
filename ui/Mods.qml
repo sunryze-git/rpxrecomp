@@ -296,6 +296,7 @@ Column {
                 CafeButton {
                     visible: !entry.confirming
                     text: "Folder"
+                    Accessible.name: "Folder of " + entry.mod.name
                     quiet: true
                     subtle: true
                     onClicked: ModStore.openModFolder(entry.mod.id)
@@ -312,6 +313,7 @@ Column {
                 CafeButton {
                     id: removeButton
                     text: entry.confirming ? "Remove" : "Remove…"
+                    Accessible.name: "Remove " + entry.mod.name
                     quiet: !entry.confirming
                     subtle: !entry.confirming
                     danger: entry.confirming

@@ -9,6 +9,7 @@
 #include "shadercache.h"
 #include "titles.h"
 #include "typeface.h"
+#include <QAccessible>
 #include <QDir>
 #include <QDropEvent>
 #include <QMimeData>
@@ -289,6 +290,10 @@ int main(int argc, char **argv) {
         press(Qt::Key_Right);
         CHECK(!inSidebar() && focused() != "Stop game" && focused() != "Resume");
     }
+
+    // Moving over the covers names the selected title to a screen reader.
+    open(0);
+    CHECK(QAccessible::queryAccessibleInterface(scrollerOf(window.contentItem()))->text(QAccessible::Description) == "First");
 
     // Another title can be selected while one runs. Its Play asks first, and Cancel changes nothing.
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
@@ -776,6 +781,27 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Down goes on to the rows below the last control that takes the focus.
+    window.resize(1280, 720);
+    open(2);
+    QMetaObject::invokeMethod(shell, "focusTab");
+    for (int i = 0; i < 40; ++i) press(i ? Qt::Key_Down : Qt::Key_Right);
+    QTest::qWait(400);
+    QQuickItem *rows = find("HOME Menu and system apps");
+    CHECK(!inSidebar() && rows && rows->mapRectToScene(QRectF(0, 0, 1, rows->height())).bottom() < 720);
+    // Buttons with the same label say what they are for.
+    const auto name = [](QQuickItem *item) { return QAccessible::queryAccessibleInterface(item)->text(QAccessible::Name); };
+    CHECK(name(find("Show in files")) == "Show in files, console storage" && name(find("Choose…")) == "Choose dump folder");
+
+    // An empty library starts on the open step's button, and comes back to it after a job that failed.
+    CHECK(QDir(base + "/nand/mlc/usr/title").removeRecursively());
+    TitleLibrary::setTitles(titles, 0);
+    open(0);
+    CHECK(find("Set up Cafe") && focused() == "Reset storage…");
+    QMetaObject::invokeMethod(shell, "focusTab");
+    QMetaObject::invokeMethod(shell, "focusResult");
+    CHECK(focused() == "Reset storage…");
+
     // When not even the old storage could be put back, the guide says where it is.
     write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nmkdir -p \"$5/slc\" \"$5/mlc\" && cp -r \"$4\"/system/* \"$5/slc\" && echo '{}' > \"$5/nand.json\"\n", true);
     int moves = 0;
@@ -818,6 +844,7 @@ int main(int argc, char **argv) {
     write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
     nand->rebuildTitle(kFirst, "First");
     asked("Stop compiling and quit?", "First is still compiling. If you quit, it starts over next time. Finished builds are kept.", "Keep compiling");
+    TitleLibrary::setTitles(titles, 2);
     // Play compiles a game again when its code mods changed since its build, and that ends the need.
     write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\n", true);
     write(base + "/code/mod.toml", QByteArray("[mod]\nname = \"Code\"\ntitle_ids = [\"") + kFirst + "\", \"0005000010000009\"]\ncode_hooks = [\"02000000\"]\n");

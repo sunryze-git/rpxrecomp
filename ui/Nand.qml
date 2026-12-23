@@ -66,7 +66,12 @@ Item {
         SettingRow {
             title: "Location"
             detail: NandStore.path
-            CafeButton { text: "Show in files"; onClicked: NandStore.showInFiles() }
+            CafeButton {
+                text: "Show in files"
+                Accessible.name: "Show in files, console storage"
+                enabled: NandStore.exists
+                onClicked: NandStore.showInFiles()
+            }
         }
         SettingRow {
             // The status shows creating and verifying, and how that went until the storage is repaired.
@@ -190,7 +195,11 @@ Item {
         SettingRow {
             title: "Backups"
             detail: NandStore.backups
-            CafeButton { text: "Show in files"; onClicked: NandStore.showBackups() }
+            CafeButton {
+                text: "Show in files"
+                Accessible.name: "Show in files, backups"
+                onClicked: NandStore.showBackups()
+            }
         }
 
         SettingGroup { text: "Console dump" }
@@ -201,11 +210,13 @@ Item {
                 spacing: Theme.s2
                 CafeButton {
                     text: "Choose…"
+                    Accessible.name: "Choose dump folder"
                     enabled: !page.locked
                     onClicked: dumpChooser.open()
                 }
                 CafeButton {
                     text: "Show in files"
+                    Accessible.name: "Show in files, dump folder"
                     quiet: true
                     enabled: !page.locked
                     onClicked: NandStore.showDumps()
@@ -223,6 +234,7 @@ Item {
             detail: [NandStore.firmwareStatus, NandStore.hasFirmware || NandStore.firmwareWrong ? NandStore.firmware : ""].filter(text => text).join("\n")
             CafeButton {
                 text: "Choose…"
+                Accessible.name: "Choose firmware"
                 enabled: !page.locked
                 onClicked: fwChooser.open()
             }

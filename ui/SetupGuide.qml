@@ -41,7 +41,9 @@ Column {
         const buttons = openStep === 1 ? [dumpButton, firmwareButton] : openStep === 2 ? [createButton, resetButton] : [gameButton]
         const next = buttons.find(button => button.visible && button.enabled && button.primary)
                   ?? buttons.find(button => button.visible && button.enabled)
-        if (visible) next?.forceActiveFocus(Qt.TabFocusReason)
+        if (!visible || !next) return false
+        next.forceActiveFocus(Qt.TabFocusReason)
+        return true
     }
     Keys.onPressed: event => {
         if (event.key !== Qt.Key_Escape && event.key !== Qt.Key_Back) return

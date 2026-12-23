@@ -63,7 +63,7 @@ Item {
     }
     function focusFirst() {
         if (visibleCount > 0) scroller.forceActiveFocus()
-        else if (setupScroll.visible) setupScroll.nextItemInFocusChain(true)?.forceActiveFocus(Qt.TabFocusReason)
+        else if (setupScroll.visible) guide.focusStep() || setupScroll.nextItemInFocusChain(true)?.forceActiveFocus(Qt.TabFocusReason)
         else return false
         return true
     }
@@ -242,6 +242,7 @@ Item {
         maxWidth: 760
 
         SetupGuide {
+            id: guide
             running: page.running
             showHeading: false
         }
@@ -339,6 +340,11 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: CafeScrollBar { rightPadding: Theme.s1; bottomPadding: Theme.s2 }
         activeFocusOnTab: page.visibleCount > 0
+        // The focus stays here while the selection moves, so moving says what is selected.
+        Accessible.role: Accessible.List
+        Accessible.name: "Games"
+        Accessible.description: page.currentTitle.name
+        Accessible.focusable: true
         Keys.onLeftPressed: event => {
             event.accepted = page.current % page.columns > 0
             if (event.accepted) page.move(-1)
@@ -387,6 +393,7 @@ Item {
                     Accessible.role: Accessible.ListItem
                     Accessible.name: cell.name
                     Accessible.selected: selected
+                    Accessible.onPressAction: { page.current = cell.index; page.play() }
 
                     Rectangle {
                         visible: page.list
@@ -466,6 +473,7 @@ Item {
         const next = Math.max(0, Math.min(titles.rowCount() - 1, current + step))
         current = next
         revealCurrent()
+        scroller.Accessible.announce(currentTitle.name)
     }
 
     function revealCurrent() {

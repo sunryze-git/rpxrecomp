@@ -110,9 +110,12 @@ Item {
         if (showSession) pages.item?.pageHeader.session?.focusResume()
         else pages.item?.focusPlay()
     }
-    // After a compile or an error: on Play when the page can start the title, else on the sidebar.
+    // After a compile or an error: on Play when the page can start the title, on the setup guide's open step in
+    // an empty library, else on the sidebar.
     function focusResult() {
-        if (!pages.item?.focusPlay?.()) focusTab()
+        if (pages.item?.focusPlay?.()) return
+        if (nav.current === libraryPage && !pages.item?.hasTitles) focusHome()
+        else focusTab()
     }
     // The running game's own settings have Stop and Resume. The other pages show them under their name.
     readonly property bool showSession: running && !(nav.current === gamePage && selectedId === runningId)

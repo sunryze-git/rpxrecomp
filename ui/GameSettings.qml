@@ -204,6 +204,7 @@ Item {
                 title: "Save folder"
                 CafeButton {
                     text: "Show in files"
+                    Accessible.name: "Show in files, save folder"
                     enabled: savePage.present
                     onClicked: NandStore.showSaves(page.titleId)
                 }
@@ -228,6 +229,7 @@ Item {
                 title: "Game folder"
                 CafeButton {
                     text: "Show in files"
+                    Accessible.name: "Show in files, game folder"
                     onClicked: NandStore.showTitle(page.titleId)
                 }
             }

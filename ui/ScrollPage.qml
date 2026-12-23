@@ -8,6 +8,21 @@ Flickable {
     property int maxWidth: 840
     default property alias content: column.data
 
+    function holds(item) {
+        for (let parent = item; parent; parent = parent.parent)
+            if (parent === column) return true
+        return false
+    }
+    // Below the last control that takes the focus there can be rows to read. Down goes on to them.
+    Keys.onDownPressed: event => {
+        const item = Window.window.activeFocusItem, end = Math.max(0, contentHeight - height)
+        event.accepted = holds(item) && !holds(item.nextItemInFocusChain(true)) && contentY < end
+        if (!event.accepted) return
+        cancelFlick()
+        scroll.to = Math.min(end, (scroll.running ? scroll.to : contentY) + height / 2)
+        scroll.start()
+    }
+
     function toTop() {
         scroll.stop()
         cancelFlick()
@@ -72,9 +87,7 @@ Flickable {
         target: flick.Window.window
         function onActiveFocusItemChanged() {
             const item = flick.Window.window.activeFocusItem
-            let inside = false
-            for (let parent = item; parent && !inside; parent = parent.parent) inside = parent === column
-            if (!inside) return
+            if (!flick.holds(item)) return
             scroll.stop()
             const top = item.mapToItem(flick.contentItem, 0, 0).y - Theme.s4
             const bottom = top + item.height + 2 * Theme.s4
