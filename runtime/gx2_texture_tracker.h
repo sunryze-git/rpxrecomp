@@ -1,5 +1,6 @@
 #pragma once
 #include "gx2_page_table.h"
+#include "host_cores.h"
 #include "host_workers.h"
 #include "runtime.h"
 #include <algorithm>
@@ -1010,6 +1011,7 @@ class WriteTracker {
     }
 
     void worker_loop() {
+        host_cores::use_all();
         pollfd fds[2] = {
             {uffd_sync, POLLIN, 0},
             {wake_fd, POLLIN, 0},

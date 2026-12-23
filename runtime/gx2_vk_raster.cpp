@@ -6,6 +6,7 @@
 #include "clock.h"
 #include "gx2_fetch.h"
 #include "gx2_flat_map.h"
+#include "host_cores.h"
 #include "latte_cp.h"
 #include "latte_indices.h"
 #include <bit>
@@ -202,6 +203,7 @@ class Compiler {
             workers.reserve(count);
             for (unsigned i = 0; i < count; ++i) {
                 workers.emplace_back([this] {
+                    host_cores::use_all();
                     std::unique_lock guard(lock);
                     for (;;) {
                         ready.wait(guard, [&] { return !queue.empty() || !prewarms.empty() || stopping; });

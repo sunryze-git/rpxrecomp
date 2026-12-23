@@ -30,7 +30,20 @@ void check_modes(host_workers::Pool &pool, int rounding, unsigned flush) {
 
 } // namespace
 
+// The fastest cores keep near equals together, and equal cores leave the scheduler free.
+void check_cores() {
+    using host_cores::Core;
+    const Core mixed[] = {{0, 216}, {1, 216}, {2, 855}, {3, 803}, {4, 1024}};
+    assert(host_cores::fastest(mixed) == std::vector{4});
+    const Core close[] = {{0, 500}, {2, 1024}, {3, 990}};
+    assert((host_cores::fastest(close) == std::vector{2, 3}));
+    const Core equal[] = {{0, 1024}, {1, 1000}};
+    assert(host_cores::fastest(equal).empty());
+    assert(host_cores::fastest({}).empty());
+}
+
 int main() {
+    check_cores();
     host_workers::Pool pool(4);
 
     std::vector<std::atomic<int>> seen(10007);

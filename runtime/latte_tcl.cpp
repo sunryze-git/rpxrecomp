@@ -1,5 +1,6 @@
 // Host side of the recompiled TCL hardware exports. AddrLib runs in the bundle.
 #include "avm.h"
+#include "host_cores.h"
 #include "kernel.h"
 #include "latte_cp.h"
 #include "latte_render.h"
@@ -333,6 +334,7 @@ void dispatch_interrupts(PPCContext *c, Driver &d) {
 // emulated PPC cores and without holding the global scheduler lock.
 void cp_worker(Process *process) {
     Driver &d = *driver;
+    if (render) host_cores::prefer_fastest();
     auto gpu = render ? latte::make_work_wait() : nullptr;
     std::vector<uint32_t> interrupts;
     for (;;) {

@@ -1,4 +1,5 @@
 #include "gx2_vk_prewarm.h"
+#include "host_cores.h"
 #include "platform.h"
 #include <bit>
 #include <cstdio>
@@ -129,7 +130,10 @@ void PipelineArchive::prefetch(Device &device, uint64_t title) {
         job->path = archive.path;
         // The worker owns only the resolved path. Destroying an unused future
         // joins it even when device construction fails or no raster is created.
-        job->contents = std::async(std::launch::async, [archive = std::move(archive)] { return archive.load(); });
+        job->contents = std::async(std::launch::async, [archive = std::move(archive)] {
+            host_cores::use_all();
+            return archive.load();
+        });
         device.prefetch.store(std::move(job));
     } catch (const std::exception &) {
         // Prefetch is optional. The raster can still load synchronously.

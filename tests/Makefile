@@ -570,7 +570,7 @@ latte_test: $(BUILD)/latte_test
 latte_tcl_test: $(BUILD)/latte_tcl_test
 
 $(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
-    ../runtime/gx2_page_table.h ../runtime/host_workers.h
+    ../runtime/gx2_page_table.h ../runtime/host_workers.h ../runtime/host_cores.h
 
 $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../runtime/performance.h
 	mkdir -p $(BUILD)
@@ -809,14 +809,14 @@ check-host-workers: $(BUILD)/host_workers_test $(BUILD)/host_workers_test_tsan
 	$(BUILD)/host_workers_test
 	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_workers_test_tsan
 
-$(BUILD)/host_workers_test: host_workers_test.cpp ../runtime/host_workers.h
+$(BUILD)/host_workers_test: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ host_workers_test.cpp -lpthread
-$(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h
+$(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ host_workers_test.cpp -lpthread
 
-SURFACE_TEST_DEPS := surface_test.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h
+SURFACE_TEST_DEPS := surface_test.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h ../runtime/host_cores.h
 $(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
@@ -851,7 +851,7 @@ check-harness-scorecard:
 check-spike:
 	python3 spike_test.py
 
-$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h
+$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread
 

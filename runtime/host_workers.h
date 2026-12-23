@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "host_cores.h"
 
 namespace host_workers {
 
@@ -51,6 +52,7 @@ class Pool {
     bool stopping{};
 
     void work() {
+        host_cores::use_all();
         std::unique_lock guard(lock);
         for (;;) {
             ready.wait(guard, [&] { return stopping || !jobs.empty(); });
