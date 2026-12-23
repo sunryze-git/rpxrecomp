@@ -9,6 +9,7 @@
 #include <QTest>
 #include <cstdio>
 #include <memory>
+#include <vector>
 
 namespace {
 constexpr int kTv = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, kGamepad = CAFE_UI_SCREEN_GAMEPAD;
@@ -17,6 +18,7 @@ QColor shown[4]; // what the title draws in each view, invalid for nothing
 QStringList settings, received; // what the window's host and the title's are set to
 QList<int> keys; // what the guest hears, each key and its Latin meaning, a release as the negative keys
 int failures;
+std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the title heard about the games it waits for
 
 // Drops a node without a texture, which the scene graph must never get.
 class View : public GuestView {
@@ -63,6 +65,7 @@ int main(int argc, char **argv) {
         for (const int code : {key, latin}) keys << (down ? code : -code);
     };
     host.setting = [](void *, const char *key, double value) { received << QString("%1=%2").arg(key).arg(value); };
+    host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     GuestView::setHost(&host);
 
     remote::Link link;
@@ -119,6 +122,21 @@ int main(int argc, char **argv) {
     QObject::connect(&link, &remote::Link::titleMissing, [&](quint64 id) { missing = id; });
     title->missingTitle(0x000500301001010A);
     require(QTest::qWaitFor([&] { return missing == 0x000500301001010A; }), "a missing title is not reported");
+
+    // So does a game it starts without one, and the answer goes back through the window's host.
+    quint64 wanted = 0;
+    QObject::connect(&link, &remote::Link::titleWanted, [&](quint64 id) { wanted = id; });
+    const CafeUiHost window_host = remote::through(host, link);
+    for (const CafeUiCompiled outcome : {CAFE_UI_COMPILED, CAFE_UI_NOT_COMPILED, CAFE_UI_NOT_OFFERED}) {
+        wanted = 0;
+        title->compileTitle(0x0005000010000007);
+        require(QTest::qWaitFor([&] { return wanted == 0x0005000010000007; }), "a wanted title is not reported");
+        require(answers.empty(), "an answer nobody gave");
+        window_host.compiled(window_host.user, wanted, outcome);
+        require(QTest::qWaitFor([&] { return !answers.empty(); }), "the answer does not arrive");
+        require(answers.size() == 1 && answers[0] == std::pair(uint64_t(0x0005000010000007), outcome), "another answer arrives");
+        answers.clear();
+    }
 
     // The window draws nothing between two titles, so the node still holds the first one's picture.
     updates = false;

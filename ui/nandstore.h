@@ -78,6 +78,8 @@ class NandStore : public QObject {
     Q_PROPERTY(QString rebuildingName READ rebuildingName NOTIFY changed)
     // Whether the running command compiles titles (build, rebuild, import or play), and how far it is.
     Q_PROPERTY(bool compiling READ compiling NOTIFY changed)
+    // The running or last play() compiles for a title that runs and waits.
+    Q_PROPERTY(bool held READ held NOTIFY changed)
     // The progress popup was hidden, so the build runs on in the background, until the command ends.
     Q_PROPERTY(bool progressHidden READ progressHidden NOTIFY changed)
     // cancel() was called and the command has not ended yet.
@@ -151,6 +153,7 @@ public:
     QString rebuildingId() const { return building; }
     QString rebuildingName() const { return building_name; }
     bool compiling() const;
+    bool held() const { return for_running && (running.isEmpty() ? ended : running) == "play"; }
     bool progressHidden() const { return hidden; }
     bool canceling() const { return canceled && process; }
     QString progressTitle() const;
@@ -196,8 +199,9 @@ public:
     // run yet, or all of them when all can.
     Q_INVOKABLE void build();
     // Starts a title (id in hex) with launchReady, after compiling what it lacks, or also a game whose build
-    // is outdated for its mods.
-    Q_INVOKABLE void play(const QString &id, const QString &name, bool outdated = false);
+    // is outdated for its mods. held is for a game that a running title starts and waits for: finished says how
+    // it went, and nothing is launched.
+    Q_INVOKABLE void play(const QString &id, const QString &name, bool outdated = false, bool held = false);
     // Installs a decrypted game dump (a folder path or file URL) into the NAND, then builds it.
     Q_INVOKABLE void importTitle(const QString &location);
     Q_INVOKABLE void rebuildTitle(const QString &id, const QString &name = {});
@@ -272,7 +276,7 @@ private:
     QList<quint64> ready_titles;
     bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,
          firmware_ready = false, firmware_wrong = false, needs_restart = false,
-         success = false, canceled = false, hidden = false,
+         success = false, canceled = false, hidden = false, for_running = false,
          subject = false; // the title itself is compiling, not what it needs
     QByteArray program_identity, verified_state; // the storage when the last verify started
     QFile started_program;

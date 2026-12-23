@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+namespace kernel { enum class Compiled; }
 namespace gx2::vk { class Device; class Display; class Image; struct Diagnostics; }
 
 namespace display {
@@ -92,7 +93,10 @@ void set_owner(Process *process, uint64_t title);
 // Tells the interface that the running title opened one without a recompiled program. The HOME Menu's ID
 // also opens the interface's own menu, and 0 does only that. Any thread.
 void missing_title(uint64_t title);
-// Ends the run as the interface's stop does, so that the title can save first. Any thread.
+// Asks the interface to compile a title that the running one starts, and waits for how that ended or for the
+// end of the run. Any thread, without the runtime lock.
+kernel::Compiled compile_title(uint64_t title);
+// Ends the run as the interface's stop does, so that a title still running can save first. Any thread.
 void leave();
 
 // The saved frames, which GX2 keeps for the next process to draw (GX2GetLastFrame): two sets, as

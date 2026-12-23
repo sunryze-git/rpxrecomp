@@ -5,10 +5,12 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <cassert>
+#include <vector>
 
 namespace {
 uint64_t reported; // the title the runtime last reported
 int stops;
+std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the runtime heard about the games it waits for
 
 void write(const QString &path, const QByteArray &data) {
     QDir().mkpath(QFileInfo(path).absolutePath());
@@ -31,6 +33,7 @@ int main(int argc, char **argv) {
     host.launch = [](void *, uint64_t) {};
     host.title_id = [](void *) { return reported; };
     host.stop = [](void *) { ++stops; };
+    host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     Session::setHost(&host);
     TitleLibrary::setHost(&host);
 
@@ -98,19 +101,18 @@ int main(int argc, char **argv) {
     assert(session.stopping() && session.starting() && stops == 1);
     session.returned({});
     assert(!session.stopping() && !session.starting());
-    // The Wii U Menu asked for a game that is not compiled. The game is named, and can be compiled from here.
+    // The run ended because a title asked for one that has no program. It is named.
     const auto cannot = [](const char *id) { return QStringLiteral("[main] kernel: cannot launch %1: no recompiled program").arg(id); };
     QStringList notices, errors;
     int menus = 0;
     QObject::connect(&session, &Session::notice, [&](const QString &text) { notices << text; });
     QObject::connect(&session, &Session::menuRequested, [&] { ++menus; });
     QObject::connect(&session, &Session::returnedToLibrary, [&](const QString &error) { errors << error; });
-    write(data.path() + "/nand/mlc/usr/title/00050000/10000007/code/app.xml", "<app/>");
     session.launch("0005000010000005", "Five");
     session.returned(cannot("0005000010000007"));
     assert(session.failedTitle() == "Seven" && session.failedTitleId() == "0005000010000007");
-    assert(session.failedToStart() && session.failedUncompiled() && session.canRestartFailed());
-    assert(session.failureCause() == "Seven is not compiled. Compile it to play it.");
+    assert(session.failedToStart() && session.failedUncompiled() && !session.canRestartFailed());
+    assert(session.failureCause() == "Seven is not in the console storage.");
     // An app that Cafe has no way to compile.
     install("00050010/10099100");
     session.returned(cannot("0005001010099100"));
@@ -134,6 +136,51 @@ int main(int argc, char **argv) {
     assert(menus == 1 && !notices.takeFirst().isEmpty());
     session.missing(0);
     assert(menus == 2 && notices.isEmpty());
+
+    // The running title starts a game that is not compiled, and waits for the answer.
+    QStringList requests;
+    QObject::connect(&session, &Session::compileRequested, [&](const QString &id, const QString &name) { requests << id + " " + name; });
+    const auto answered = [&](uint64_t id, CafeUiCompiled outcome) {
+        const bool only = answers.size() == 1 && answers[0].first == id && answers[0].second == outcome;
+        answers.clear();
+        return only;
+    };
+    constexpr uint64_t kFive = 0x0005000010000005, kSeven = 0x0005000010000007;
+    for (const bool ok : {true, false}) {
+        session.launch("0005000010000005", "Five");
+        session.started();
+        session.compile(kSeven);
+        assert(requests.takeFirst() == "0005000010000007 Seven" && session.compilingId() == "0005000010000007" && answers.empty());
+        // The same request again changes nothing, and another one does not take its place.
+        session.compile(kSeven);
+        assert(requests.isEmpty() && answers.empty());
+        session.compile(kFive);
+        assert(requests.isEmpty() && answered(kFive, CAFE_UI_NOT_OFFERED) && session.compilingId() == "0005000010000007");
+        session.compiled(ok);
+        assert(answered(kSeven, ok ? CAFE_UI_COMPILED : CAFE_UI_NOT_COMPILED) && session.compilingId().isEmpty());
+        // A second answer is late.
+        session.compiled(!ok);
+        assert(answers.empty());
+    }
+    // Only a game of the library is compiled.
+    for (const uint64_t id : {uint64_t(0), uint64_t(0x0005000010000099), uint64_t(0x0005001010040200), uint64_t(0x000500301001510A)}) {
+        session.compile(id);
+        assert(requests.isEmpty() && session.compilingId().isEmpty() && answered(id, CAFE_UI_NOT_OFFERED));
+    }
+    // Stopping the title, or its end, ends the wait, and the build's end finds nobody.
+    int changes = 0;
+    QObject::connect(&session, &Session::compilingChanged, [&] { ++changes; });
+    for (const bool stopped : {true, false}) {
+        session.compile(kSeven);
+        assert(changes == 1 && requests.size() == 1);
+        if (stopped) session.stop();
+        else session.returned({});
+        assert(changes == 2 && session.compilingId().isEmpty());
+        session.compiled(true);
+        assert(answers.empty());
+        changes = 0;
+        requests.clear();
+    }
 
     // A title that ends normally leaves the last failure in place, since the dialog may still show it.
     session.launch("0005000010000006", "Six");

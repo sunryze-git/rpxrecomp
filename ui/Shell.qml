@@ -169,7 +169,7 @@ Item {
         width: shell.narrow ? 166 : 204
         height: parent.height
         current: nav.current
-        showBuild: shell.backgroundBuild && !shell.running
+        showBuild: shell.backgroundBuild && (!shell.running || NandStore.held)
         showRestart: shell.restartNeeded && !shell.running && !shell.starting
         onPicked: page => nav.current = page
         onEntered: shell.enterPage()

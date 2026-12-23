@@ -123,6 +123,10 @@ struct State {
     // The title the next master runs, between a launch and root's recycle.
     Launch prepared;
     uint32_t recycle_cores = 0, recycles = 0;
+    // A launch waits for its title's program (TitleLoader::compile).
+    bool compiling = false;
+    // A launch found no program. The run ends when root asks for the next title.
+    bool ending = false;
     // Root asked for the prepared title and waits for RECYCLE until the master is gone.
     bool root_awaits_recycle = false;
     std::vector<uint8_t> bucket;
@@ -319,11 +323,31 @@ void recycle_if_ready() {
     post(*root, kRecycle);
 }
 
+bool has_program(uint64_t title) {
+    return title && (!g_state.loader.has_title || g_state.loader.has_title(title));
+}
+
+// Waits for a launched title's program. The other threads run meanwhile unless compile holds the guest.
+Compiled compile(uint64_t title) {
+    if (!title || !g_state.loader.compile) return Compiled::NotOffered;
+    g_state.compiling = true;
+    sched_leave();
+    const Compiled outcome = g_state.loader.compile(title);
+    sched_enter();
+    g_state.compiling = false;
+    return g_state.power_off ? Compiled::Stopped : outcome;
+}
+
 // A launch: the title waits for root's recycle, and the master is told to exit. Root's own request
 // (the default-title sentinel after the master exits) keeps a title another process prepared.
-int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
-    if (!g_state.system || g_state.power_off) return kError;
+int32_t prepare(KProcess &caller, uint64_t title, std::string args) {
+    if (!g_state.system || g_state.power_off || g_state.compiling) return kError;
     const TitleLoader &loader = g_state.loader;
+    if (g_state.ending) {
+        if (caller.upid != kUpidRoot) return 0;
+        if (loader.leave) loader.leave();
+        return kError;
+    }
     const bool use_default = title == kDefaultTitleRequest || !title;
     const bool keep = use_default && g_state.prepared.title;
     if (use_default) {
@@ -331,13 +355,36 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
         if (!title && loader.default_title) title = loader.default_title();
         else if (!title && loader.coldboot_title) title = loader.coldboot_title();
     }
-    if (!title || (loader.has_title && !loader.has_title(title))) {
-        // Neither the Menu nor the HOME Menu goes on after this error.
-        log("cannot launch %016llX: no recompiled program", (unsigned long long)title);
-        if (loader.leave) loader.leave();
-        return kError;
+    if (!has_program(title)) {
+        const Compiled outcome = compile(title);
+        if (outcome == Compiled::Stopped) return kError;
+        const uint64_t menu = loader.default_title ? loader.default_title() : 0;
+        if (has_program(title)) {
+            // The launch goes on.
+        } else if (outcome != Compiled::NotOffered && menu != title && has_program(menu)) {
+            log("%016llX was not compiled: starting %016llX", (unsigned long long)title, (unsigned long long)menu);
+            // The window knows of a compile that failed, but not of a program that does not load.
+            if (outcome == Compiled::Yes && loader.missing) loader.missing(title);
+            title = menu;
+            args.clear();
+        } else {
+            if (outcome == Compiled::NotOffered)
+                log("cannot launch %016llX: no recompiled program", (unsigned long long)title);
+            else
+                log("%016llX was not compiled, and neither is a Wii U Menu to go back to", (unsigned long long)title);
+            // Neither the Menu nor the HOME Menu goes on after an error. The master exits as for any
+            // launch, so that it can save.
+            KProcess *master = find_master();
+            if (caller.upid == kUpidRoot || !master) {
+                if (loader.leave) loader.leave();
+                return kError;
+            }
+            g_state.ending = true;
+            post(*master, kExit);
+            return 0;
+        }
     }
-    if (!keep) g_state.prepared = {title, std::string(args)};
+    if (!keep) g_state.prepared = {title, std::move(args)};
     if (g_log) log("process %u prepared %016llX", caller.upid, (unsigned long long)title);
     if (caller.upid == kUpidRoot) {
         g_state.root_awaits_recycle = true;
@@ -1060,7 +1107,7 @@ bool exit_process() {
 }
 
 int32_t launch_title(uint64_t title_id, std::string_view args) {
-    return prepare(find(current_process()), title_id, args);
+    return prepare(find(current_process()), title_id, std::string(args));
 }
 
 int32_t launch_title_by_path(uint32_t path, uint32_t length, std::string_view args) {

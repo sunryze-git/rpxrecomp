@@ -1061,21 +1061,26 @@ std::string installed_problem(const std::string &path, const RecompBundle &bundl
     return path + " was compiled before the game or its update changed. Rebuild this bundle.";
 }
 
-// Loads the bundles that are not loaded yet, from the host's bundles directory and the cache that
-// rpxrecomp builds into without -o (src/cache.rs), or only from RECOMP_BUNDLES. A title in both runs
-// the newer build. A broken or unfinished bundle must not prevent other titles from loading. Titles
-// whose file is gone or replaced are closed, so only a host that runs no title may scan again.
-void scan_titles() {
-    std::lock_guard scan(g_scan_mutex);
+// The host's bundles directory and the cache that rpxrecomp builds into without -o (src/cache.rs), or
+// only RECOMP_BUNDLES.
+std::vector<std::string> bundle_directories() {
     std::vector<std::string> directories{system_directory("RECOMP_BUNDLES", "bundles")};
     if (const std::string cache = platform::user_directory(platform::UserDirectory::Cache);
         package::default_bundles() && !cache.empty())
         directories.push_back(cache + "/rpxrecomp/programs");
+    return directories;
+}
+
+// Loads the bundles that are not loaded yet. A title in both directories runs the newer build. A broken or
+// unfinished bundle must not prevent other titles from loading. Titles whose file is gone or replaced are
+// closed, so only a host that runs no title may scan again.
+void scan_titles() {
+    std::lock_guard scan(g_scan_mutex);
     std::map<std::string, ScannedBundle> previous = std::move(g_scanned);
     g_scanned.clear();
     std::unordered_map<uint64_t, const RecompBundle *> titles;
     std::vector<const RecompBundle *> standalone;
-    for (const std::string &path : bundle_files(directories, platform::kLibrarySuffix)) {
+    for (const std::string &path : bundle_files(bundle_directories(), platform::kLibrarySuffix)) {
         ScannedBundle &now = g_scanned[path];
         now.file = identify(path);
         const auto old = previous.find(path);
@@ -1171,6 +1176,35 @@ void find_titles(bool required) {
     }
 }
 
+// Loads the bundles that were built since the last scan, while a title runs: nothing that is loaded
+// closes, and a title that has a program keeps it. The newest build of a new title counts, as in a scan.
+void add_titles() {
+    std::lock_guard scan(g_scan_mutex);
+    std::unordered_map<uint64_t, const RecompBundle *> added;
+    for (const std::string &path : bundle_files(bundle_directories(), platform::kLibrarySuffix)) {
+        ScannedBundle &now = g_scanned[path];
+        const FileIdentity file = identify(path);
+        if (now.bundle || now.file == file) continue;
+        now.file = file;
+        now.bundle = open_program(path, now.problem, &now.library);
+        if (!now.bundle) {
+            log_line("skipping %s", now.problem.c_str());
+            continue;
+        }
+        now.problem = installed_problem(path, *now.bundle);
+        if (!now.problem.empty()) {
+            log_line("skipping %s", now.problem.c_str());
+            platform::library_close(now.library);
+            now.bundle = nullptr;
+            now.library = nullptr;
+            continue;
+        }
+        if (now.bundle->title_id) added[now.bundle->title_id] = now.bundle;
+    }
+    std::lock_guard guard(g_titles_mutex);
+    for (const auto &[title, bundle] : added) g_titles.try_emplace(title, bundle);
+}
+
 bool has_title(uint64_t title_id) {
     std::lock_guard guard(g_titles_mutex);
     return g_titles.contains(title_id);
@@ -1239,6 +1273,16 @@ void show_process(Process *process) {
     display::set_owner(process, master ? master : process->bundle->title_id);
 }
 
+// Gets a program for a game that the running title starts. The guest is held until it is loaded, so for the
+// guest no time passes.
+kernel::Compiled compile_title(uint64_t title_id) {
+    guest_set_held(true);
+    const kernel::Compiled outcome = display::compile_title(title_id);
+    if (outcome == kernel::Compiled::Yes) add_titles();
+    guest_set_held(false);
+    return outcome;
+}
+
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
 void start_console(const RecompBundle *bundle) {
     static std::once_flag trace_started;
@@ -1249,7 +1293,7 @@ void start_console(const RecompBundle *bundle) {
         bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
         find_titles(true);
         kernel::boot_system({load_title, start_program, coldboot_title, show_process, has_title, default_title,
-                             display::missing_title, display::leave});
+                             display::missing_title, display::leave, compile_title});
     }
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);

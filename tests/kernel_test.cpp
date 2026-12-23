@@ -13,12 +13,15 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 // The program's link table, as a program built with the recompiled coreinit has it.
 uint32_t bundle_link_or_zero(const char *name) {
@@ -194,6 +197,7 @@ constexpr uint64_t kMenuTitle = 0x0005001010040100ull, kSettingsTitle = 0x000500
 using kernel::kHomeMenuTitle;
 constexpr uint64_t kDownloadManagementTitle = 0x000500301001810Aull;
 constexpr uint64_t kBrowserTitle = 0x000500301001210Aull, kMiiverseTitle = 0x000500301001610Aull;
+constexpr uint64_t kGameTitle = 0x00050000101ABC00ull;
 constexpr uint32_t kBrowserUpid = 8, kMiiverseUpid = 9, kDownloadManagementUpid = 12;
 
 Process g_root, g_master, g_settings, g_home_menu, g_applet, g_browser, g_dlmgr2, g_returned_menu;
@@ -448,14 +452,15 @@ void test_waits() {
 }
 
 // The whole system's loader, for the titles that have a program in these tests.
-bool g_menu_available = true;
+bool g_menu_available = true, g_game_available = false;
 bool has_title(uint64_t title) {
+    if (title == kGameTitle) return g_game_available;
     if (title == kMenuTitle) return g_menu_available;
     return title == kSettingsTitle || title == kHomeMenuTitle || title == kDownloadManagementTitle || title == kBrowserTitle;
 }
 Process *load(uint64_t title) {
     if (title == kMenuTitle) return &g_returned_menu;
-    if (title == kSettingsTitle) return &g_settings;
+    if (title == kSettingsTitle || title == kGameTitle) return &g_settings;
     if (title == kHomeMenuTitle) return &g_home_menu;
     if (title == kBrowserTitle) return &g_browser;
     if (title == kDownloadManagementTitle) return g_dlmgr_loads++ == 0 ? &g_applet : &g_dlmgr2;
@@ -470,19 +475,154 @@ bool started(Process &process) { return std::find(g_started.begin(), g_started.e
 uint64_t g_shown_title;
 std::vector<uint64_t> g_missing;
 int g_leaves = 0;
+// How the loader answers a launch that needs a compile, which it is asked without the runtime lock.
+std::function<kernel::Compiled()> g_compile = [] { return kernel::Compiled::NotOffered; };
+std::vector<uint64_t> g_compiles;
+kernel::Compiled compile(uint64_t title) {
+    std::thread([] { CHECK(g_lock.try_lock()); g_lock.unlock(); }).join();
+    g_compiles.push_back(title);
+    return g_compile();
+}
+
+// Runs a test that ends in a state the next ones cannot go on from.
+void apart(void (*test)()) {
+    fflush(stderr);
+    const pid_t child = fork();
+    if (!child) {
+        g_failures = 0;
+        test();
+        _exit(g_failures ? 1 : 0);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+}
+
+void exit_title(Process &process) {
+    sched_enter();
+    {
+        ProcessScope scope(&process);
+        CHECK(kernel::exit_process());
+    }
+    sched_leave();
+}
+
+// The Menu starts a game that has no program.
+constexpr uint32_t kGameArgs = 0x10100700;
+uint32_t launch_game(Process &caller = g_master) {
+    ProcessScope scope(&caller);
+    memcpy(MEM(kGameArgs), "arg\0", 5);
+    return result(caller, 0x2B, {uint32_t(kGameTitle >> 32), uint32_t(kGameTitle), kGameArgs, 5});
+}
+// What root starts once the master is gone.
+uint64_t next_title() {
+    static uint64_t loaded;
+    exit_title(g_master);
+    CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == 0);
+    std::vector<std::thread> cores;
+    for (uint32_t core : {0u, 2u}) cores.emplace_back([core] { result(g_root, 0x73, {}, core); });
+    result(g_root, 0x73, {}, 1);
+    for (std::thread &core : cores) core.join();
+    sched_enter();
+    loaded = kernel::master_title();
+    sched_leave();
+    return loaded;
+}
+
+void test_compile_done() {
+    g_compile = [] {
+        // Another thread's launch and root's messages change nothing meanwhile.
+        CHECK(launch_game() == kError);
+        CHECK(message(g_master) == kernel::kNoMessage);
+        g_game_available = true;
+        return kernel::Compiled::Yes;
+    };
+    CHECK(launch_game() == 0);
+    CHECK(g_compiles == std::vector<uint64_t>{kGameTitle});
+    CHECK(message(g_master) == kernel::kExit && message(g_master) == kernel::kNoMessage);
+    CHECK(next_title() == kGameTitle && !g_leaves);
+    ProcessScope scope(&g_settings);
+    PPCContext c{};
+    sched_enter();
+    kernel::start_process(&c);
+    sched_leave();
+    CHECK(c.r[3] == 1 && !strcmp(guest_string(ld32(c.r[4])), "arg"));
+}
+
+// Canceled or failed, or built and still refused by the loader: the Menu starts in place of the game.
+template <kernel::Compiled Outcome> void test_compile_failed() {
+    g_compile = [] { return Outcome; };
+    CHECK(launch_game() == 0);
+    CHECK(message(g_master) == kernel::kExit && message(g_master) == kernel::kNoMessage);
+    CHECK(next_title() == kMenuTitle && !g_leaves);
+    // Only a program that was built and does not load is news to the window.
+    CHECK(g_missing.size() == (Outcome == kernel::Compiled::Yes));
+    PPCContext c{};
+    ProcessScope scope(&g_returned_menu);
+    sched_enter();
+    kernel::start_process(&c);
+    sched_leave();
+    CHECK(c.r[3] == 0);
+}
+
+// Without a Menu, or for a title that nobody can compile, the run ends once the master has exited.
+template <kernel::Compiled Outcome, bool Menu> void test_compile_ends() {
+    g_menu_available = Menu;
+    g_compile = [] { return Outcome; };
+    CHECK(launch_game() == 0);
+    CHECK(message(g_master) == kernel::kExit && !g_leaves);
+    CHECK(launch_game() == 0 && message(g_master) == kernel::kNoMessage && !g_leaves);
+    exit_title(g_master);
+    CHECK(message(g_root) != 0xAAFECAAA && !g_leaves);
+    CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == kError && g_leaves == 1);
+}
+
+// The user stops the run during the compile. The title that asked gets its EXIT from the power-off alone.
+void test_compile_stopped() {
+    static std::atomic<bool> waiting, stopped;
+    g_compile = [] {
+        waiting = true;
+        while (!stopped) std::this_thread::yield();
+        return kernel::Compiled::Stopped;
+    };
+    std::thread launch([] { CHECK(launch_game() == kError); });
+    while (!waiting) std::this_thread::yield();
+    stopped = true;
+    launch.join();
+    CHECK(message(g_master) == kernel::kNoMessage && !g_leaves);
+}
+
+// The window's answer and the end of the run cross.
+void test_compile_crossed() {
+    g_compile = [] {
+        sched_enter();
+        CHECK(kernel::request_power_off() == &g_settings);
+        sched_leave();
+        g_game_available = true;
+        return kernel::Compiled::Yes;
+    };
+    CHECK(launch_game(g_settings) == kError);
+    CHECK(message(g_settings) == kernel::kExit && message(g_settings) == kernel::kNoMessage);
+}
 
 void test_launch() {
     CHECK(!kernel::has_home_menu());
     sched_enter();
     kernel::boot_system({load, start, [] { return kSettingsTitle; }, [](Process *) { g_shown_title = kernel::master_title(); },
                          has_title, [] { return kMenuTitle; }, [](uint64_t title) { g_missing.push_back(title); },
-                         [] { g_leaves++; }});
+                         [] { g_leaves++; }, compile});
     CHECK(kernel::has_home_menu());
     sched_leave();
     // test_waits left the master's switch to root pending.
+    apart(test_compile_stopped);
     release_on_three_cores(g_master);
     CHECK(message(g_root) == kernel::kAcquire);
     CHECK(result(g_root, 0x6A) == 0);
+
+    apart(test_compile_done);
+    apart(test_compile_failed<kernel::Compiled::No>);
+    apart(test_compile_failed<kernel::Compiled::Yes>);
+    apart(test_compile_ends<kernel::Compiled::No, false>);
+    apart(test_compile_ends<kernel::Compiled::NotOffered, true>);
 
     // The master launches a title: the kernel prepares it and tells the master to exit.
     constexpr uint32_t kPath = 0x10100300, kArgs = 0x10100400;
@@ -522,9 +662,6 @@ void test_launch() {
     }
     CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, sizeof args}) == kError);
     CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, 4097}) == kError);
-    CHECK(g_leaves == 0);
-    CHECK(result(g_master, 0x2B, {0x00050010, 0x1004FFFF}) == kError);
-    CHECK(g_leaves == 1);
     CHECK(message(g_master) == kernel::kNoMessage);
     // Root's own request (OSLaunchTitlel(-1, -3)) keeps that title; RECYCLE waits for the master.
     CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
@@ -592,6 +729,7 @@ void test_home_menu() {
     release_on_three_cores(g_root);
     CHECK(started(g_settings));
     CHECK(message(g_settings) == kernel::kNoMessage);
+    apart(test_compile_crossed);
 
     constexpr uint32_t kArgs = 0x10100200, kBuffer = 0x10100300;
     {
@@ -625,23 +763,26 @@ void test_home_menu() {
     CHECK(message(g_home_menu) == kernel::kAcquire);
     CHECK(result(g_home_menu, 0x6A) == 0);
 
-    // Close Software needs the configured Menu even when boot chose another title.
-    g_menu_available = false;
-    g_leaves = 0;
-    CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == kError);
-    CHECK(result(g_home_menu, 0x2B, {0, 0}) == kError);
-    {
+    // Close Software needs the configured Menu even when boot chose another title. Without it the run ends,
+    // after the game's own exit and the HOME Menu's release.
+    apart([] {
+        g_menu_available = false;
         ProcessScope scope(&g_home_menu);
         strcpy((char *)MEM(kBuffer), "/vol/storage_mlc01/sys/title/00050010/10040100");
         PPCContext c{};
         g_functions.at("OSLaunchTitlel")(&c);
-        CHECK(c.r[3] == kError);
-    }
-    CHECK(result(g_home_menu, 0x62, {kBuffer, 48}) == kError);
-    CHECK(g_leaves == 4);
-    CHECK(message(g_settings) == kernel::kNoMessage);
-    CHECK(message(g_home_menu) == kernel::kNoMessage);
-    g_menu_available = true;
+        CHECK(c.r[3] == 0);
+        CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == 0);
+        CHECK(result(g_home_menu, 0x62, {kBuffer, 48}) == 0);
+        CHECK(message(g_settings) == kernel::kExit && message(g_settings) == kernel::kNoMessage);
+        CHECK(message(g_home_menu) == kernel::kNoMessage);
+        exit_title(g_settings);
+        CHECK(message(g_home_menu) == kernel::kReleaseShutdown);
+        release_on_three_cores(g_home_menu);
+        CHECK(message(g_root) == kernel::kAcquire && !g_leaves);
+        CHECK(result(g_root, 0x6A) == 0);
+        CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == kError && g_leaves == 1);
+    });
     {
         ProcessScope scope(&g_home_menu);
         PPCContext c{};

@@ -115,8 +115,13 @@ original arguments.
 
 - System Settings switches to HOME, which launches the default title.
 - If the master exits on its own, root also starts the default title.
-- A launch of a title without a recompiled program is refused. The titles that ask wait forever after that
-  error, so the kernel ends the run as Stop game does.
+- **No recompiled program.** The titles that launch one wait forever after an error, so the kernel does not
+  answer with one:
+  - For a game of the library, in Cafe's window, the launch call waits while the guest is paused and Cafe
+    compiles the game. The launch then goes on with the new bundle.
+  - When that is canceled or fails, the Wii U Menu starts in its place.
+  - Otherwise, and without a compiled Wii U Menu, the running title gets its normal EXIT. The run ends when
+    root asks for the next title.
 
 #### Processes and applets
 

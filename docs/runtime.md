@@ -562,6 +562,9 @@ is open**), it also pauses the guest on the host side:
 - Guest time (`os_ticks`) and IOSU timers freeze.
 - SDL audio streams pause in place, so resuming continues without audio or timing jumps.
 
+The guest is also paused while Cafe compiles a game that the running title starts, whether the menu is
+open or not. It goes on when neither needs the pause any more.
+
 This is a host pause, not a HOME ProcUI foreground release. It takes effect at once on every title,
 loading screens and titles that disable the HOME button included.
 
@@ -575,6 +578,8 @@ changes. The child has no window. Over a local socket (`ui/remote.cpp`), it:
 
 - composes the picture the window asks for and sends it as pixels
 - takes the window's input and settings
+- asks for a program for a game that the running title starts, and waits for the answer. The window's
+  process compiles it. The child then only adds the new bundle: it closes and replaces nothing it has loaded
 
 | Event | From the library | Direct boot |
 |---|---|---|
@@ -584,7 +589,7 @@ changes. The child has no window. Over a local socket (`ui/remote.cpp`), it:
 #### Settings
 
 The UI reaches the host through the `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`,
-`restart`, `setting`).
+`restart`, `setting`, `compiled`).
 
 **Live settings** take effect immediately. The `setting` keys, all listed in the header, cover
 volume per device, GamePad placement, layout, order and size, scaling filter, internal resolution,

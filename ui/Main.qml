@@ -30,6 +30,16 @@ Item {
         }
         onMenuRequested: if (root.running) root.menuOpen = true
         onNotice: message => toast.show(message)
+        // The running title starts a game that is not compiled, and waits until compiled() says how it went.
+        onCompileRequested: (id, name) => {
+            gameQuestion.close()
+            if (NandStore.busy) {
+                compiled(false)
+                toast.show(name + " is not compiled. Start it again when Cafe's current task ends.")
+            } else NandStore.play(id, name, false, true)
+        }
+        // Nobody waits any more when the run ends meanwhile.
+        onCompilingChanged: if (!compilingId && NandStore.held && NandStore.busy) compile.cancel()
         discordEnabled: Preferences.values.discordEnabled
     }
 
@@ -44,6 +54,7 @@ Item {
     Connections {
         target: NandStore
         function onLaunchReady(id, name) { root.launch(id, name) }
+        function onFinished() { if (NandStore.held) session.compiled(NandStore.succeeded) }
     }
     function launch(id, name) {
         if (!mayLaunch(name)) return
@@ -435,6 +446,7 @@ Item {
             }
             CafeButton {
                 id: detailsButton
+                // No log says more about a title without a program.
                 visible: !session.failedUncompiled
                 x: -leftPadding
                 text: runtimeError.details ? "Hide details" : "Show details"
@@ -469,7 +481,7 @@ Item {
                 CafeButton {
                     id: retry
                     visible: runtimeError.canRetry
-                    text: session.failedUncompiled ? "Compile and play" : session.failedToStart ? "Try again" : "Restart game"
+                    text: session.failedToStart ? "Try again" : "Restart game"
                     primary: true
                     KeyNavigation.left: dismiss
                     KeyNavigation.up: detailsButton
@@ -568,7 +580,12 @@ Item {
 
     CompilePopup {
         id: compile
-        onReturned: shell.focusResult()
+        onReturned: {
+            // Not from the dialog that says how the title ended.
+            if (!root.shellShown) guest.forceActiveFocus()
+            else if (!root.dialogOpen) shell.focusResult()
+            if (NandStore.held && NandStore.compiling) toast.show(NandStore.rebuildingName + " starts when it is compiled.")
+        }
         canPlay: !root.running && !session.starting && session.hasLibrary
         onPlay: (id, name) => {
             shell.showTitle(id)
@@ -576,7 +593,10 @@ Item {
             root.start(id, name)
         }
         onOpenStorage: shell.openStorage()
-        onOpenLogs: shell.openLogs()
+        onOpenLogs: {
+            root.menuOpen = true
+            shell.openLogs()
+        }
         onCopied: toast.show("Copied")
     }
 
@@ -612,7 +632,7 @@ Item {
         Timer { id: hide; interval: 4000; onTriggered: toast.opacity = 0 }
         Connections {
             target: NandStore
-            function onFinished(message) { if (!shell.showsResult()) toast.show(message) }
+            function onFinished(message) { if (!shell.showsResult() && !(NandStore.held && NandStore.succeeded)) toast.show(message) }
         }
         Text {
             id: toastText

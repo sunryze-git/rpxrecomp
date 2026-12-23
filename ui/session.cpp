@@ -26,7 +26,6 @@ QString name_of(uint64_t id) {
 QString uncompiled_cause(uint64_t id) {
     const QString name = name_of(id);
     if (!TitleLibrary::installed(id)) return name + QStringLiteral(" is not in the console storage.");
-    if ((id >> 32) == 0x00050000 && TitleLibrary::contains(id)) return name + QStringLiteral(" is not compiled. Compile it to play it.");
     for (const auto &title : NandStore::systemTitles())
         if (title.id.toULongLong(nullptr, 16) == id) return name + QStringLiteral(" is not compiled. Build it on the Storage page.");
     return QStringLiteral("Cafe cannot run %1.").arg(name);
@@ -88,6 +87,7 @@ void Session::returned(const QString &error, const QString &report, const QStrin
     launched.clear();
     launched_id = 0;
     discord.browse();
+    forgetCompile();
     emit startingChanged();
     emit stoppingChanged();
     emit titleChanged();
@@ -97,6 +97,26 @@ void Session::returned(const QString &error, const QString &report, const QStrin
 void Session::missing(uint64_t id) {
     if (!id || id == kHomeMenu) emit menuRequested();
     if (id) emit notice(uncompiled_cause(id));
+}
+
+void Session::compile(uint64_t id) {
+    if (id && id == compiling_id) return;
+    // Only games are compiled on their own.
+    if (compiling_id || (id >> 32) != 0x00050000 || !TitleLibrary::contains(id))
+        return host->compiled(host->user, id, CAFE_UI_NOT_OFFERED);
+    compiling_id = id;
+    emit compilingChanged();
+    emit compileRequested(hex(id), name_of(id));
+}
+
+void Session::compiled(bool ok) {
+    if (!compiling_id) return;
+    host->compiled(host->user, compiling_id, ok ? CAFE_UI_COMPILED : CAFE_UI_NOT_COMPILED);
+    forgetCompile();
+}
+
+void Session::forgetCompile() {
+    if (std::exchange(compiling_id, 0)) emit compilingChanged();
 }
 
 void Session::started() {
@@ -121,7 +141,7 @@ void Session::refresh() {
 bool Session::failedUncompiled() const { return !uncompiled_title(failure).isEmpty(); }
 
 bool Session::canRestartFailed() const {
-    return hasLibrary() && refused_title(failure) != failed_id && TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
+    return hasLibrary() && !failedUncompiled() && refused_title(failure) != failed_id && TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
 }
 
 QString Session::failureCause() const {
@@ -143,4 +163,5 @@ void Session::stop() {
     emit stoppingChanged();
     // This can end the title at once.
     host->stop(host->user);
+    forgetCompile();
 }

@@ -12,6 +12,8 @@ class Session : public QObject {
     Q_PROPERTY(QString title READ title NOTIFY titleChanged)
     Q_PROPERTY(QString titleId READ titleId NOTIFY titleChanged)
     Q_PROPERTY(bool hasLibrary READ hasLibrary CONSTANT)
+    // The game (its ID in hex) that the running title starts and that is being compiled, or empty.
+    Q_PROPERTY(QString compilingId READ compilingId NOTIFY compilingChanged)
     Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
     // stop() was called and the title has not ended yet.
     Q_PROPERTY(bool stopping READ stopping NOTIFY stoppingChanged)
@@ -24,8 +26,8 @@ class Session : public QObject {
     Q_PROPERTY(bool failedToStart READ failedToStart NOTIFY titleChanged)
     // Whether failedTitle is one that the title which ran asked for, and that is not compiled.
     Q_PROPERTY(bool failedUncompiled READ failedUncompiled NOTIFY titleChanged)
-    // Whether to offer that title's start again. Not HOME Menu, which has no entry in the library,
-    // nor one that the console software just refused.
+    // Whether to offer that title's start again. Not HOME Menu, which has no entry in the library, nor one
+    // that the console software just refused or that is not compiled.
     Q_PROPERTY(bool canRestartFailed READ canRestartFailed NOTIFY titleChanged)
 
 public:
@@ -35,6 +37,7 @@ public:
     bool hasLibrary() const;
     bool starting() const { return waiting; }
     bool stopping() const { return ending; }
+    QString compilingId() const { return compiling_id ? QStringLiteral("%1").arg(compiling_id, 16, 16, QLatin1Char('0')) : QString(); }
     bool discordEnabled() const { return discord.enabled(); }
     void setDiscordEnabled(bool value) { discord.setEnabled(value); }
     QString failedTitle() const { return failed_title; }
@@ -58,8 +61,14 @@ public:
     Q_INVOKABLE void stop();
     // The running title opened one that is not compiled (cafe_ui_missing_title), and goes on without it.
     void missing(uint64_t id);
+    // The running title starts one that is not compiled and waits for it (cafe_ui_compile_title).
+    void compile(uint64_t id);
+    // How compiling it ended. The running title goes on. Nothing when none waits.
+    Q_INVOKABLE void compiled(bool ok);
 
 signals:
+    void compileRequested(const QString &id, const QString &name);
+    void compilingChanged();
     void launchRequested(const QString &id, const QString &name);
     void returnedToLibrary(const QString &error);
     void menuRequested();
@@ -69,8 +78,9 @@ signals:
     void titleChanged();
 
 private:
+    void forgetCompile();
     bool waiting = false, ending = false, failed_start = false;
     QString launched, shown_name, failed_title, failed_id, failure, failure_file;
-    uint64_t shown = 0, launched_id = 0;
+    uint64_t shown = 0, launched_id = 0, compiling_id = 0;
     DiscordPresence discord;
 };

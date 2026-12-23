@@ -16,9 +16,9 @@ namespace remote {
 
 enum class Message : quint8 {
     // Window to title.
-    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start,
+    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Compiled,
     // Title to window.
-    Frame, Title, Performance, Missing,
+    Frame, Title, Performance, Missing, Compile,
 };
 
 // What cafe_ui_input_target reports in a title's process, where the window says who has the keyboard.
@@ -76,6 +76,7 @@ public:
     quint64 serial(uint32_t screens) const { return pictures[screens & 3].serial; }
     uint64_t title() const { return title_id; }
     void performance(bool show, CafeUiPerformance *out);
+    void compiled(uint64_t id, CafeUiCompiled outcome);
 
     static Link *current() { return window; }
     static void setCurrent(Link *link) { window = link; }
@@ -87,6 +88,8 @@ signals:
     void titleArrived();
     // cafe_ui_missing_title in the title's process.
     void titleMissing(quint64 id);
+    // cafe_ui_compile_title there.
+    void titleWanted(quint64 id);
 
 protected:
     void handle(Message type, QDataStream &in) override;
@@ -123,6 +126,7 @@ public:
     // Any thread.
     void frameReady();
     void missingTitle(uint64_t id);
+    void compileTitle(uint64_t id);
 
 protected:
     void handle(Message type, QDataStream &in) override;

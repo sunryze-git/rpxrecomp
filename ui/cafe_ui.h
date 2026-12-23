@@ -28,6 +28,10 @@ struct CafeUiBundle {
     const char *problem; // why it cannot be used, or empty
 };
 
+// How the window answers cafe_ui_compile_title: it compiled the title, that was canceled or failed, or it
+// cannot compile that title.
+enum CafeUiCompiled { CAFE_UI_COMPILED, CAFE_UI_NOT_COMPILED, CAFE_UI_NOT_OFFERED };
+
 struct CafeUiHost {
     void (*performance)(bool show, CafeUiPerformance *out);
     void *user;
@@ -86,6 +90,8 @@ struct CafeUiHost {
     void (*setting)(void *user, const char *key, double value);
     // Ends the runtime process for the running title.
     void (*stop)(void *user);
+    // Answers cafe_ui_compile_title. An answer nobody waits for does nothing.
+    void (*compiled)(void *user, uint64_t id, CafeUiCompiled outcome);
     // Starts the host over with the arguments it began with, to take up settings read at start.
     void (*restart)(void *user);
     // The library holds the queue while Qt uses it: resizing or releasing a swapchain, submitting and
@@ -125,6 +131,9 @@ void cafe_ui_frame_ready();
 // Any thread. The running title opened one that has no recompiled program. The HOME Menu's ID also opens
 // the menu, and 0 does only that.
 void cafe_ui_missing_title(uint64_t id);
+// Any thread. Asks the window to compile a title that the running one starts, which CafeUiHost::compiled
+// answers. False when no window can: the title runs in the window's own process.
+bool cafe_ui_compile_title(uint64_t id);
 
 // Where controller input goes, as cafe_ui_input_target reports it.
 enum CafeUiInput { CAFE_UI_INPUT_NONE, CAFE_UI_INPUT_MENU, CAFE_UI_INPUT_GUEST };

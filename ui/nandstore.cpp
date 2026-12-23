@@ -657,6 +657,7 @@ QString NandStore::canceledMessage() const {
         return building.isEmpty() ? QString("Canceled. Nothing was added.")
              : isReady && isReady(building) ? "Canceled. The previous build of " + building_name + " is kept."
                                             : "Canceled. " + building_name + " is in your library. Press Play to compile it from the beginning.";
+    if (ended == "play" && for_running) return building_name + " was not compiled, so it did not start.";
     if (ended == "play")
         return isReady && isReady(building) ? QString("Canceled. Press Play to try again.")
                                             : "Canceled. " + building_name + " starts compiling from the beginning when you press Play.";
@@ -986,18 +987,23 @@ void NandStore::buildParts(const QString &job, const QStringList &parts, const Q
     run(job, setup, arguments, done, failed, std::move(then));
 }
 
-void NandStore::play(const QString &id, const QString &name, bool outdated) {
+void NandStore::play(const QString &id, const QString &name, bool outdated, bool held) {
     if (process) return;
+    for_running = held;
     // Bundles can change while Cafe is open.
     recheck();
     const bool ready = !outdated && (!isReady || isReady(id));
-    if (ready && missingCore().isEmpty()) {
+    if (ready && missingCore().isEmpty() && !held) {
         emit launchReady(id, name);
         return;
     }
     running = "play";
     building = id;
     building_name = name;
+    // The running title was started with other system files than the ones a build would make now.
+    if (held && !missingCore().isEmpty())
+        return finish("Could not start " + name + ". Cafe's system files changed while a title runs. Stop it, then press Play.", false);
+    if (ready && held) return finish(name + " is ready to play.", true);
     const auto launch = [this, id, name] {
         const bool wait = hidden;
         if (onTitlesBuilt) onTitlesBuilt();
@@ -1006,7 +1012,7 @@ void NandStore::play(const QString &id, const QString &name, bool outdated) {
         if ((isReady && !isReady(id)) || !missingCore().isEmpty())
             return finish("Could not start " + name + ": " + (stale_bundle.isEmpty() ? "its build is missing" : "its build is outdated"), false);
         finish(name + " is ready to play.", true);
-        if (!wait) emit launchReady(id, name);
+        if (!wait && !for_running) emit launchReady(id, name);
     };
     if (id.startsWith("00050000")) return buildGame("play", id, name, ready && isReady, launch);
     QStringList needed = missingCore();

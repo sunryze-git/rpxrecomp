@@ -832,9 +832,34 @@ int main(int argc, char **argv) {
     importer.play("0005000012345600", "Gambit");
     waiting.exec();
     assert(!importer.succeeded() && message.startsWith("Could not start Gambit") && launched.size() == 2);
-    // Without what every title needs, it says what to choose.
+    // For a running title it never starts another one: it only tells that the game is ready.
+    int ends = 0;
+    const auto counted = QObject::connect(&importer, &NandStore::finished, [&] { ++ends; });
+    NandStore::onTitlesBuilt = {};
+    importer.play("0005000012345600", "Gambit", false, true);
+    assert(importer.busy() && importer.held() && importer.compiling() && importer.progressTitle() == "Getting Gambit ready");
+    NandStore::onTitlesBuilt = [&] { compiled = true; };
+    waiting.exec();
+    assert(importer.succeeded() && importer.held() && message == "Gambit is ready to play." && ends == 1 && launched.size() == 2);
+    // Compiled meanwhile by someone else, it is ready at once.
+    logged.readAll();
+    importer.play("0005000012345600", "Gambit", false, true);
+    assert(!importer.busy() && importer.succeeded() && ends == 2 && launched.size() == 2 && logged.readAll().isEmpty());
+    // A canceled one says what that means.
+    compiled = false;
+    NandStore::onTitlesBuilt = {};
+    importer.play("0005000012345600", "Gambit", false, true);
+    importer.cancel();
+    waiting.exec();
+    assert(!importer.succeeded() && ends == 3 && message == "Gambit was not compiled, so it did not start.");
+    // It does not build the system files that the running title uses.
     bundles.clear();
+    importer.play("0005000012345600", "Gambit", false, true);
+    assert(!importer.busy() && !importer.succeeded() && ends == 4 && message.startsWith("Could not start Gambit. Cafe's system files changed"));
+    QObject::disconnect(counted);
+    // Without what every title needs, it says what to choose.
     importer.play("0005000012345600", "Gambit");
+    assert(!importer.held());
     assert(!importer.busy() && !importer.succeeded() && message.startsWith("Cafe's system files need compiling first."));
 
     // The parts that cannot run are the only ones setup.sh builds, before the title.

@@ -47,6 +47,11 @@ CafeDialog {
         returned()
     }
 
+    function cancel() {
+        canceling = true
+        NandStore.cancel()
+    }
+
     function sync() {
         if (NandStore.compiling && !NandStore.progressHidden && !visible) {
             outcome = ""
@@ -60,10 +65,14 @@ CafeDialog {
         target: NandStore
         function onChanged() { popup.sync() }
         function onFinished(message) {
-            // Play that ended well starts the title, and one that never ran has something to say.
-            if (NandStore.lastJob === "play" && !NandStore.succeeded && !popup.visible && !popup.canceling && !popup.wasHidden) popup.open()
+            // Play that ended well starts the title, and one that never ran has something to say. So has one
+            // that a running title waited for.
+            if (NandStore.lastJob === "play" && !NandStore.succeeded && !popup.visible && !popup.canceling && (!popup.wasHidden || NandStore.held)) popup.open()
             popup.wasHidden = false
-            if (!popup.visible) return
+            if (!popup.visible) {
+                popup.canceling = false
+                return
+            }
             if (popup.canceling || (NandStore.lastJob === "play" && NandStore.succeeded)) return popup.close()
             popup.outcome = message
             popup.outcomeOk = NandStore.succeeded
@@ -170,7 +179,8 @@ CafeDialog {
             Text {
                 width: parent.width
                 topPadding: Theme.s2
-                text: NandStore.job === "play" ? "The game starts when this is done. If you hide this, press Play when it is ready."
+                text: NandStore.held ? "The game starts when this is done. You can hide this meanwhile."
+                    : NandStore.job === "play" ? "The game starts when this is done. If you hide this, press Play when it is ready."
                     : NandStore.job === "import" ? "You can hide this and keep using Cafe. The game will be in your library."
                     : "You can hide this and keep using Cafe."
                 color: Theme.muted
@@ -292,10 +302,7 @@ CafeDialog {
                 danger: true
                 enabled: !NandStore.canceling
                 KeyNavigation.right: hideButton
-                onClicked: {
-                    popup.canceling = true
-                    NandStore.cancel()
-                }
+                onClicked: popup.cancel()
             }
         }
     }

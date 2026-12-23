@@ -424,6 +424,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     // A title that crashes right after switching is reported under the title it switched to.
     QObject::connect(&link, &remote::Link::titleArrived, session, &Session::refresh);
     QObject::connect(&link, &remote::Link::titleMissing, session, &Session::missing);
+    QObject::connect(&link, &remote::Link::titleWanted, session, &Session::compile);
     QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &) {
         QSettings("cafe", "cafe").sync();
         failure.clear();
@@ -483,6 +484,12 @@ extern "C" void cafe_ui_missing_title(uint64_t id) {
     QMetaObject::invokeMethod(running_app, [id] {
         if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id);
     }, Qt::QueuedConnection);
+}
+
+extern "C" bool cafe_ui_compile_title(uint64_t id) {
+    std::lock_guard guard(app_lock);
+    if (title_client) title_client->compileTitle(id);
+    return title_client;
 }
 
 extern "C" int cafe_ui_input_target() {

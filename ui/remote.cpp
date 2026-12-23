@@ -141,6 +141,10 @@ void Link::performance(bool show, CafeUiPerformance *out) {
     *out = latest;
 }
 
+void Link::compiled(uint64_t id, CafeUiCompiled outcome) {
+    send(Message::Compiled, [&](QDataStream &out) { out << quint64(id) << quint8(outcome); });
+}
+
 void Link::handle(Message type, QDataStream &in) {
     switch (type) {
     case Message::Frame: {
@@ -174,6 +178,12 @@ void Link::handle(Message type, QDataStream &in) {
         emit titleMissing(id);
         break;
     }
+    case Message::Compile: {
+        quint64 id = 0;
+        in >> id;
+        emit titleWanted(id);
+        break;
+    }
     default: break;
     }
 }
@@ -197,6 +207,10 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
     host.stop = [](void *user) {
         if (window->running()) window->stop();
         else base->stop(user);
+    };
+    host.compiled = [](void *user, uint64_t id, CafeUiCompiled outcome) {
+        if (window->connected()) window->compiled(id, outcome);
+        else base->compiled(user, id, outcome);
     };
     host.restart = [](void *user) {
         window->terminate();
@@ -245,6 +259,12 @@ void Client::frameReady() {
 void Client::missingTitle(uint64_t id) {
     QMetaObject::invokeMethod(this, [this, id] {
         send(Message::Missing, [id](QDataStream &out) { out << quint64(id); });
+    }, Qt::QueuedConnection);
+}
+
+void Client::compileTitle(uint64_t id) {
+    QMetaObject::invokeMethod(this, [this, id] {
+        send(Message::Compile, [id](QDataStream &out) { out << quint64(id); });
     }, Qt::QueuedConnection);
 }
 
@@ -299,6 +319,13 @@ void Client::handle(Message type, QDataStream &in) {
     }
     case Message::Statistics: in >> statistics; break;
     case Message::Start: host->launch(host->user, title); break;
+    case Message::Compiled: {
+        quint64 id = 0;
+        quint8 outcome = CAFE_UI_NOT_COMPILED;
+        in >> id >> outcome;
+        host->compiled(host->user, id, CafeUiCompiled(outcome));
+        break;
+    }
     default: break;
     }
 }

@@ -72,6 +72,7 @@ namespace {
 constexpr const char *kFirst = "0005000010000001", *kSecond = "0005000010000002";
 QQuickView *view;
 int restarts, stops;
+std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the runtime heard about the games it waits for
 
 QString focused() {
     const QQuickItem *item = view->activeFocusItem();
@@ -189,8 +190,9 @@ int main(int argc, char **argv) {
     const QByteArray meta[] = {(base + "/meta/1").toUtf8(), (base + "/meta/2").toUtf8()};
     write(meta[0] + "/meta.xml", "<menu><longname_en>First</longname_en></menu>");
     write(meta[1] + "/meta.xml", "<menu><longname_en>Second</longname_en></menu>");
-    // The build of a title. With a file called update, someone also builds another Cafe meanwhile.
-    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nsleep 0.2\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; printf CAFE > " + base + "/cafe; touch -d @1700000000 " + base + "/cafe; }\n").toUtf8(), true);
+    // The build of a title. With a file called update, someone also builds another Cafe meanwhile. It waits while
+    // there is a file called hold, and fails with one called broken.
+    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nsleep 0.2\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n[ ! -e " + base + "/broken ] || exit 1\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; printf CAFE > " + base + "/cafe; touch -d @1700000000 " + base + "/cafe; }\n").toUtf8(), true);
     NandStore::program = base + "/cafe";
     link("cafe");
 
@@ -204,6 +206,7 @@ int main(int argc, char **argv) {
     host.setting = [](void *, const char *, double) {};
     host.stop = [](void *) { ++stops; };
     host.restart = [](void *) { ++restarts; };
+    host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     // What every title needs is built.
     host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
         static const CafeUiBundle core[] = {{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""}};
@@ -398,14 +401,14 @@ int main(int argc, char **argv) {
     confirms("Clear…", "Clear cache");
     QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(kFirst)));
     QTest::qWait(50);
-    const auto mods = [&] { return QDir(base + "/nand/mods").entryList(QDir::Dirs | QDir::NoDotAndDotDot); };
+    const auto modFolders = [&] { return QDir(base + "/nand/mods").entryList(QDir::Dirs | QDir::NoDotAndDotDot); };
     confirms("Remove…", "Remove");
     press(Qt::Key_Escape);
-    CHECK(!find("Remove") && focused() == "Remove…" && mods() == QStringList({"Extra", "Faster", "Slower"}));
+    CHECK(!find("Remove") && focused() == "Remove…" && modFolders() == QStringList({"Extra", "Faster", "Slower"}));
     press(Qt::Key_Return);
     press(Qt::Key_Left);
     press(Qt::Key_Return);
-    CHECK(mods() == QStringList({"Faster", "Slower"}) && !find("Extra") && find("Faster"));
+    CHECK(modFolders() == QStringList({"Faster", "Slower"}) && !find("Extra") && find("Faster"));
 
     // The log and its buttons are reached and scrolled with the arrow keys alone.
     auto *logs = window.engine()->singletonInstance<LogModel *>("Cafe.Ui", "LogModel");
@@ -851,6 +854,132 @@ int main(int argc, char **argv) {
     session->missing(0x000500301001710A);
     CHECK(!find("Resume") && find("000500301001710a is not in the console storage."));
 
+    // The running title starts a game that is not compiled. It is compiled at once, over the held picture, and
+    // the running title hears how that went. No new run starts.
+    write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
+    bool compiled = false;
+    NandStore::isReady = [&](const QString &) { return compiled; };
+    NandStore::onTitlesBuilt = [&] { compiled = !QFile::exists(base + "/hold") && !QFile::exists(base + "/broken"); };
+    constexpr uint64_t kWanted = 0x0005000010000002;
+    const int runs = started.size(), stopped = stops;
+    const auto hold_build = [&](bool on) {
+        if (on) write(base + "/hold", "");
+        else QFile::remove(base + "/hold");
+    };
+    const auto request = [&] {
+        compiled = false;
+        answers.clear();
+        session->compile(kWanted);
+        CHECK(nand->busy() && find("Getting Second ready") && focused() == "Hide" && answers.empty());
+    };
+    const auto answered = [&](CafeUiCompiled outcome) {
+        CHECK(!nand->busy() && !answers.empty());
+        QTest::qWait(50);
+        CHECK(answers.size() == 1 && answers[0] == std::pair(kWanted, outcome) && started.size() == runs);
+    };
+    const auto back_in_guest = [&] {
+        CHECK(!find("Getting Second ready") && !find("Resume") && window.activeFocusItem() == guest);
+    };
+    hold_build(true);
+    request();
+    CHECK(!find("Resume") && !find("Compile and play"));
+    hold_build(false);
+    answered(CAFE_UI_COMPILED);
+    back_in_guest();
+    // Cancel in the popup.
+    hold_build(true);
+    request();
+    press(Qt::Key_Left);
+    CHECK(focused() == "Cancel");
+    press(Qt::Key_Return);
+    answered(CAFE_UI_NOT_COMPILED);
+    back_in_guest();
+    CHECK(find("Second was not compiled, so it did not start."));
+    // Hidden, it goes on, and Cafe's menu opens and closes over it.
+    request();
+    press(Qt::Key_Return);
+    back_in_guest();
+    CHECK(nand->busy() && find("Second starts when it is compiled."));
+    press(Qt::Key_Escape);
+    CHECK(focused() == "Resume" && nand->busy());
+    press(Qt::Key_Escape);
+    CHECK(!find("Resume") && nand->busy() && answers.empty());
+    hold_build(false);
+    answered(CAFE_UI_COMPILED);
+    back_in_guest();
+    // A build that fails tells so, also when it was hidden, and leads to the logs.
+    for (const bool hide : {false, true}) {
+        write(base + "/broken", "");
+        hold_build(true);
+        request();
+        if (hide) press(Qt::Key_Return);
+        hold_build(false);
+        answered(CAFE_UI_NOT_COMPILED);
+        CHECK(find("Could not get Second ready") && focused() == "Close" && find("Open Logs"));
+        if (hide) {
+            press(Qt::Key_Return);
+        } else {
+            QTest::mouseClick(view, Qt::LeftButton, {}, find("Open Logs")->mapToScene(QPointF(5, 5)).toPoint());
+            CHECK(find("Resume") && shell->property("page") == 4);
+            shell->setProperty("page", 0);
+            press(Qt::Key_Escape);
+        }
+        CHECK(!find("Could not get Second ready"));
+        back_in_guest();
+        QFile::remove(base + "/broken");
+    }
+    // Stopping the title from Cafe's menu ends the build, and nobody waits for it any more.
+    hold_build(true);
+    request();
+    press(Qt::Key_Return);
+    press(Qt::Key_Escape);
+    CHECK(focused() == "Resume");
+    press(Qt::Key_Left);
+    CHECK(focused() == "Stop game");
+    press(Qt::Key_Return);
+    CHECK(focused() == "Keep playing" && nand->busy());
+    press(Qt::Key_Right);
+    press(Qt::Key_Return);
+    CHECK(stops == stopped + 1 && session->compilingId().isEmpty() && !nand->busy() && !nand->succeeded());
+    end({});
+    CHECK(answers.empty() && !find("Could not get Second ready"));
+    // So does the end of the title while the popup is up, which leaves the library.
+    session->launch(kFirst, "First");
+    started.removeLast();
+    guest->show(true);
+    QTest::qWait(50);
+    request();
+    end("The runtime crashed.");
+    CHECK(!nand->busy() && answers.empty() && !find("Getting Second ready") && focused() == "Restart game");
+    press(Qt::Key_Escape);
+    // Quitting asks first, as for every build.
+    session->launch(kFirst, "First");
+    started.removeLast();
+    guest->show(true);
+    QTest::qWait(50);
+    request();
+    QMetaObject::invokeMethod(window.rootObject(), "quit");
+    CHECK(find("Quit Cafe?") && focused() == "Keep playing");
+    press(Qt::Key_Return);
+    CHECK(nand->busy() && answers.empty() && focused() == "Hide");
+    hold_build(false);
+    answered(CAFE_UI_COMPILED);
+    back_in_guest();
+    // While Cafe builds something else, the game cannot be compiled.
+    hold_build(true);
+    nand->rebuildTitle(kFirst, "First");
+    CHECK(focused() == "Hide");
+    press(Qt::Key_Return);
+    answers.clear();
+    session->compile(kWanted);
+    CHECK(answers.size() == 1 && answers[0] == std::pair(kWanted, CAFE_UI_NOT_COMPILED) && nand->job() == "rebuild");
+    CHECK(find("Second is not compiled. Start it again when Cafe's current task ends."));
+    hold_build(false);
+    CHECK(!nand->busy());
+    CHECK(answers.size() == 1 && started.size() == runs);
+    NandStore::isReady = {};
+    NandStore::onTitlesBuilt = {};
+
     // The dialog keeps the focus after the guest's last frame, and its button starts the title again.
     end("The runtime crashed.");
     CHECK(focused() == "Restart game" && !find("Resume"));
@@ -879,12 +1008,10 @@ int main(int argc, char **argv) {
     CHECK(!find("Close") && focused() == "Play" && !inSidebar() && shell->property("selectedId") == kFirst);
     window.resize(1280, 720);
 
-    // One that is not compiled is offered with its compile. No log says more.
+    // A run that ended for want of a program says which. No log says more.
     session->returned(QStringLiteral("kernel: cannot launch %1: no recompiled program").arg(kSecond));
     QTest::qWait(50);
-    CHECK(find("Second could not start") && focused() == "Compile and play" && !find("Open Logs") && !find("Copy"));
-    press(Qt::Key_Left);
-    CHECK(focused() == "Close");
+    CHECK(find("Second could not start") && focused() == "Close" && !find("Try again") && !find("Open Logs") && !find("Copy"));
     press(Qt::Key_Return);
     CHECK(!find("Close") && started.size() == 2);
 

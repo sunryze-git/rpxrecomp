@@ -4,6 +4,7 @@
 #include "gx2_vk_display.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
+#include "kernel.h"
 #include "platform.h"
 #include "runtime.h"
 #include "../ui/cafe_ui.h"
@@ -42,6 +43,7 @@ struct Ui {
     int (*input_target)();
     void (*key)(int, bool, bool);
     void (*missing_title)(uint64_t);
+    bool (*compile_title)(uint64_t);
 };
 
 // The variables set from the user's saved engine settings, which a restart takes back out so that a
@@ -65,7 +67,8 @@ std::optional<Ui> find_ui() {
         return {};
     cafe_ui_environment(export_variable);
     return Ui{cafe_ui_instance_extensions, cafe_ui_run, cafe_ui_quit, cafe_ui_frame_ready,
-              cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title};
+              cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title,
+              cafe_ui_compile_title};
 #else
     return {};
 #endif
@@ -125,6 +128,9 @@ struct EventLoop {
     Process *owner{};
     // The running title, read by the interface from its own thread.
     std::atomic<uint64_t> shown_title{0};
+    // The title compile_title waits for, and the interface's answer.
+    uint64_t wanted_title{};
+    std::optional<kernel::Compiled> compiled;
     std::optional<Ui> ui;
     Library library;
     // The list the interface got from its last rescan.
@@ -320,6 +326,15 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         quit(1);
     };
     host.stop = [](void *) { request_quit(0, true); };
+    host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) {
+        std::lock_guard guard(loop.mutex);
+        // Late, or for another title.
+        if (!id || id != loop.wanted_title) return;
+        loop.compiled = outcome == CAFE_UI_COMPILED      ? kernel::Compiled::Yes
+                        : outcome == CAFE_UI_NOT_OFFERED ? kernel::Compiled::NotOffered
+                                                         : kernel::Compiled::No;
+        loop.wake();
+    };
     host.user = &session;
     host.instance = session.device.vulkan_instance();
     host.gpu = session.device.gpu();
@@ -525,6 +540,17 @@ void leave() { request_quit(0, true); }
 void missing_title(uint64_t title) {
     std::lock_guard guard(loop.mutex);
     if (loop.ui) loop.ui->missing_title(title);
+}
+
+kernel::Compiled compile_title(uint64_t title) {
+    std::unique_lock guard(loop.mutex);
+    if (loop.quit) return kernel::Compiled::Stopped;
+    if (!loop.ui || !loop.ui->compile_title(title)) return kernel::Compiled::NotOffered;
+    loop.compiled.reset();
+    loop.wanted_title = title;
+    loop.changed.wait(guard, [] { return loop.quit || loop.compiled; });
+    loop.wanted_title = 0;
+    return loop.quit ? kernel::Compiled::Stopped : *loop.compiled;
 }
 
 void stop() {
