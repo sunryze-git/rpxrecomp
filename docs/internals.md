@@ -43,6 +43,7 @@ After analysis:
 - [ppc.rs](../src/ppc.rs) translates instructions into C statements.
 - [emit.rs](../src/emit.rs) writes those statements and the tables the loader needs.
 - At run time, `bind_imports` in [core.cpp](../runtime/core.cpp) looks for a function export in the named module first, then checks the host function registry.
+  coreinit's `memcpy`, `memmove`, `memset`, `OSBlockMove` and `OSBlockSet` use the host function even when coreinit is recompiled.
 
 See [how guest addresses reach native functions](memory.md) and the [two build paths](architecture.md#build-time).
 

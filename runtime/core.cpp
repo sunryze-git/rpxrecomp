@@ -28,6 +28,7 @@
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -176,11 +177,19 @@ void bind_data_imports(const RecompBundle &bundle, uint32_t module) {
     }
 }
 
-// Functions a recompiled module exports are called directly; the rest go to host functions.
+// coreinit's block copies and fills, which the host runs faster than the recompiled ones.
+bool prefers_host(const char *name) {
+    static constexpr std::string_view names[] = {"memcpy", "memmove", "memset", "OSBlockMove", "OSBlockSet"};
+    return std::ranges::find(names, name) != std::end(names);
+}
+
+// Functions a recompiled module exports are called directly, except those the host is preferred for; the
+// rest go to host functions.
 void bind_imports(Process &process) {
     const RecompBundle &bundle = *process.bundle;
+    const int coreinit = module_by_name("coreinit");
     // OSDynLoad_FindExport and static imports must see the same screen flip.
-    if (uint32_t flip = module_export(bundle, module_by_name("coreinit"), "OSScreenFlipBuffersEx", true)) {
+    if (uint32_t flip = module_export(bundle, coreinit, "OSScreenFlipBuffersEx", true)) {
         uint32_t offset = flip - process.code_base;
         if (offset < process.code_size) {
             auto &fn = process.code_table[offset >> 2];
@@ -191,9 +200,13 @@ void bind_imports(Process &process) {
     for (uint32_t i = 0; i < bundle.import_count; i++) {
         const RecompImport &import = bundle.imports[i];
         if (import.is_func) {
-            if (uint32_t addr = module_export(bundle, module_by_name(import.lib), import.name, true)) {
+            const int module = module_by_name(import.lib);
+            const uint32_t addr = module_export(bundle, module, import.name, true);
+            const auto found = function_registry().find(import.name);
+            const bool host = found != function_registry().end();
+            if (addr && !(host && module == coreinit && prefers_host(import.name))) {
                 process.imports[i].fn = ppc_lookup(addr);
-            } else if (auto found = function_registry().find(import.name); found != function_registry().end()) {
+            } else if (host) {
                 process.imports[i].fn = found->second;
             }
             process.host_functions[import.addr] = import.thunk;

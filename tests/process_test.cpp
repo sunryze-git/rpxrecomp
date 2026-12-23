@@ -19,6 +19,8 @@ ProcessLocal<State> g_state;
 void entry(PPCContext *) {}
 void screen_flip(PPCContext *) {}
 void wrapped_flip(PPCContext *) {}
+void host_copy(PPCContext *) {}
+HleFunction g_host_copy("OSBlockMove", host_copy), g_host_ticks("OSGetTick", host_copy);
 } // namespace
 
 void crash_report(const char *message) { fprintf(stderr, "%s\n", message); }
@@ -241,8 +243,14 @@ int main() {
     check_bundle_scan();
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
-    const RecompExport flip{1, "OSScreenFlipBuffersEx", 0x02000004, 1};
-    const RecompImport import{0, "coreinit", flip.name, 0xC0000000, 1, nullptr};
+    const RecompExport exports[] = {{1, "OSScreenFlipBuffersEx", 0x02000004, 1},
+                                    {1, "OSBlockMove", 0x02000000, 1},
+                                    {1, "OSGetTick", 0x02000000, 1},
+                                    {0, "OSBlockMove", 0x02000000, 1}};
+    const RecompImport imports[] = {{0, "coreinit", "OSBlockMove", 0xC0000004, 1, nullptr},
+                                    {0, "coreinit", "OSScreenFlipBuffersEx", 0xC0000000, 1, nullptr},
+                                    {0, "coreinit", "OSGetTick", 0xC0000008, 1, nullptr},
+                                    {1, "main", "OSBlockMove", 0xC000000C, 1, nullptr}};
     ppc_func_t **tables[2]{};
     uint32_t bases[2]{}, sizes[2]{};
     RecompBundle bundles[2]{};
@@ -252,10 +260,10 @@ int main() {
         bundle.func_count = 2;
         bundle.modules = modules;
         bundle.module_count = 2;
-        bundle.exports = &flip;
-        bundle.export_count = 1;
-        bundle.imports = &import;
-        bundle.import_count = i;
+        bundle.exports = exports;
+        bundle.export_count = std::size(exports);
+        bundle.imports = imports;
+        bundle.import_count = i * std::size(imports);
         bundle.mem_base = PPC_DEFAULT_MEM_BASE;
         bundle.code_table = &tables[i];
         bundle.code_base = &bases[i];
@@ -312,7 +320,12 @@ int main() {
         assert(processes().front() == &home && processes().back() == title && releases == n);
         assert(tables[n % 2][0] == entry && !tables[1 - n % 2] && !sizes[1 - n % 2]);
         assert(tables[n % 2][1] == wrapped_flip);
-        if (n % 2) assert(title->imports[0].fn == wrapped_flip);
+        if (n % 2) {
+            // Only coreinit's block copies and fills prefer the host over the recompiled export.
+            assert(title->imports[0].fn == host_copy);
+            assert(title->imports[1].fn == wrapped_flip);
+            assert(title->imports[2].fn == entry && title->imports[3].fn == entry);
+        }
         previous = title->instance;
         title->exiting = true;
         assert(guest_clock::refresh_hz() == 60);
