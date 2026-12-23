@@ -289,6 +289,9 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         *list = loop.bundles_ui.data();
         *count = uint32_t(loop.bundles_ui.size());
     };
+#ifdef CAFE_WITH_QT
+    host.version = cafe_version;
+#endif
     host.build_id = library.build_id;
     host.iosu_build_id = library.iosu_build_id;
     if (library.launch) host.launch = [](void *, uint64_t id) {

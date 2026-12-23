@@ -241,7 +241,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     char name[] = "cafe";
     char *argv[] = {name, nullptr};
     QGuiApplication app(argc, argv);
+    app.setApplicationVersion(host->version);
     LogCapture logs;
+    std::fprintf(stderr, "Cafe %s\n", host->version);
     AppScope scope(&app);
     remote::Link link;
     remote::Link::setCurrent(&link);

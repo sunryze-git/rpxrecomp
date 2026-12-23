@@ -46,6 +46,8 @@ struct CafeUiHost {
     // What a title's and IOSU's build ID must be for this host to load them: the hash of the sha256sum lines
     // of recomp_abi.h and ppc.h, and of iosu_abi.h and arm.h (recomp.mk, iosu.mk). Empty when it takes any.
     const char *build_id, *iosu_build_id;
+    // The commit or tag Cafe was built from.
+    const char *version;
     // The bundles found by the last rescan, with root and IOSU where they exist. Valid until the next call.
     // Null when booting directly. Main thread.
     void (*bundles)(void *user, const CafeUiBundle **list, uint32_t *count);

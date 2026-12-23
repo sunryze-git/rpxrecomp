@@ -31,6 +31,7 @@ if [[ -f "$app/Cafe Release.AppImage" ]]; then
     export APPIMAGE_EXTRACT_AND_RUN=1
     launcher="$app/Cafe Release.AppImage"
 fi
+[[ $("$launcher" --version) == "Cafe "* ]] || fail "no version"
 if [[ $phase == first ]]; then
     # Without a driver Cafe says why, in the log and in a message that needs none.
     VK_DRIVER_FILES=/nonexistent "$launcher" >"$log" 2>&1 &

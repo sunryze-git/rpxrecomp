@@ -144,6 +144,7 @@ int main(int argc, char **argv) {
     link("cafe");
 
     QGuiApplication app(argc, argv);
+    app.setApplicationVersion("1a2b3c4d");
     QQuickStyle::setStyle("Basic");
     useTypeface("../ui/fonts");
     CafeUiHost host{};
@@ -254,6 +255,7 @@ int main(int argc, char **argv) {
     for (const int page : {2, 3, 4, 0}) {
         open(page);
         CHECK(find("Resume") && find("Stop game"));
+        CHECK(page != 3 || find("Cafe 1a2b3c4d"));
         CHECK(right("Stop game") <= left("Resume") && right("Resume") <= 760);
         QMetaObject::invokeMethod(shell, "focusTab");
         press(Qt::Key_Right);

@@ -27,7 +27,7 @@ ifdef WINDOWS
 # takes %zu and %lld; Linux builds check the formats.
 CXXFLAGS += -D_USE_MATH_DEFINES -D_POSIX_THREAD_SAFE_FUNCTIONS -Wno-format
 endif
-OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES))
+OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES)) $(HOST)/version.o
 
 .SECONDARY:
 
@@ -49,6 +49,20 @@ $(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
 GX2_EMITTER_SOURCES := $(sort $(wildcard $(RUNTIME)/gx2_shader*.cpp $(RUNTIME)/gx2_shader*.h))
 $(HOST)/gx2_vk_prewarm.o: $(GX2_EMITTER_SOURCES)
 $(HOST)/gx2_vk_prewarm.o: CPPFLAGS += -DGX2_EMITTER_ID='"$(shell sha256sum $(GX2_EMITTER_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
+
+# The commit or tag, for people to tell builds apart. In a file of its own, so that a new commit only links
+# Cafe again, and apart from the build IDs, so that compiled games stay valid. A tag may hold quotes, which
+# would not survive the line below.
+ifndef CAFE_VERSION
+CAFE_VERSION := $(if $(wildcard $(RUNTIME)/../.git),$(shell git -C $(RUNTIME) describe --tags --always --abbrev=8 --dirty=-modified 2>/dev/null | grep -x "[[:alnum:]._+/-]*" || git -C $(RUNTIME) rev-parse --short=8 HEAD 2>/dev/null))
+endif
+VERSION_LINE := extern const char cafe_version[]; const char cafe_version[] = "$(or $(CAFE_VERSION),unknown)";
+.PHONY: version
+$(HOST)/version.cpp: version
+	@mkdir -p $(HOST)
+	@echo '$(VERSION_LINE)' | cmp -s - $@ || echo '$(VERSION_LINE)' >$@
+$(HOST)/version.o: $(HOST)/version.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 RECOMP_ABI_SOURCES := $(RUNTIME)/recomp_abi.h $(RUNTIME)/ppc.h
 $(HOST)/core.o: $(RECOMP_ABI_SOURCES)

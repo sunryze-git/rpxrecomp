@@ -43,6 +43,9 @@ template <typename T = uint8_t> T *host(uint32_t addr, const char *caller = __bu
 }
 const char *guest_string(uint32_t addr);
 
+// The commit or tag Cafe was built from (host.mk).
+extern const char cafe_version[];
+
 [[noreturn]] void fatal(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // Crash reports (crash.cpp). crash_init installs the handlers; crash_thread_init gives a host
 // thread a signal stack, so a host stack overflow is reported too.

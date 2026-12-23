@@ -1346,9 +1346,13 @@ display::Library make_library() {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        printf("Cafe %s\n", cafe_version);
+        return 0;
+    }
     bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
     if (help || argc > 2) {
-        fprintf(help ? stdout : stderr, "usage: %s [bundle directory or program .so]\n"
+        fprintf(help ? stdout : stderr, "usage: %s [--version | bundle directory or program .so]\n"
                 "Open the title library or run the specified bundle directly.\n"
                 "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n", argv[0]);
         return help ? 0 : 2;

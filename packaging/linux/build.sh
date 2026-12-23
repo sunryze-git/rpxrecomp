@@ -53,7 +53,7 @@ image=${image#sha256:}
 work=$out/work-${image:0:12}
 mkdir -p "$work/home"
 
-version=$(git -C "$repo" rev-parse --short=8 HEAD)
+version=$(git -C "$repo" describe --tags --always --abbrev=8 | grep -x '[[:alnum:]._+/-]*' || git -C "$repo" rev-parse --short=8 HEAD)
 [[ -z $(git -C "$repo" status --porcelain) ]] || version+=-modified
 epoch=$(git -C "$repo" log -1 --format=%ct)
 

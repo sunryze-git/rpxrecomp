@@ -13,7 +13,7 @@ body:
     id: revisions
     attributes:
       label: Earlier and current revisions
-      description: Give both commit IDs if available, or the current commit and when you first noticed the change.
+      description: Give both commit IDs if available, or the current commit and when you first noticed the change. Cafe shows its version at the bottom of Settings.
     validations:
       required: true
   - type: textarea

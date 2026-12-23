@@ -45,5 +45,8 @@ export RECOMP_BUNDLES="$CAFE_BUILD_ROOT/bundles"
 if command -v xdg-open >/dev/null 2>&1; then PATH=$root/libexec/desktop-bin:$PATH; fi
 export PATH="$root/toolchain/bin:$PATH"
 
-"$root/libexec/desktop-entry" offer
+case ${1-} in
+    --version|--help|-h) ;;
+    *) "$root/libexec/desktop-entry" offer ;;
+esac
 exec "$root/bin/cafe" "$@"

@@ -46,6 +46,12 @@ Item {
             width: parent.width
             sourceComponent: page.sections[page.section]
         }
+        Text {
+            topPadding: Theme.s5
+            text: "Cafe " + Qt.application.version
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+        }
     }
 
     Component { id: displayPage; DisplaySettings {} }
