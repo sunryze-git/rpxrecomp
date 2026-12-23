@@ -185,7 +185,8 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
     host.title_id = [](void *user) -> uint64_t { return window->connected() ? window->title() : base->title_id(user); };
     host.setting = [](void *user, const char *key, double value) {
         if (window->connected()) window->setting(key, value);
-        else base->setting(user, key, value);
+        // The menu's controller is read here, as the title's is there.
+        if (!window->connected() || std::strncmp(key, "pad.", 4) == 0) base->setting(user, key, value);
     };
     host.stop = [](void *user) {
         if (window->running()) window->stop();

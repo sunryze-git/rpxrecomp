@@ -14,6 +14,7 @@ namespace {
 constexpr int kTv = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, kGamepad = CAFE_UI_SCREEN_GAMEPAD;
 constexpr int kWidth = 64, kHeight = 48;
 QColor shown[4]; // what the title draws in each view, invalid for nothing
+QStringList settings, received; // what the window's host and the title's are set to
 QList<int> keys; // what the guest hears, each key and its Latin meaning, a release as the negative keys
 int failures;
 
@@ -60,6 +61,7 @@ int main(int argc, char **argv) {
     host.key = [](void *, int key, int latin, bool down) {
         for (const int code : {key, latin}) keys << (down ? code : -code);
     };
+    host.setting = [](void *, const char *key, double value) { received << QString("%1=%2").arg(key).arg(value); };
     GuestView::setHost(&host);
 
     remote::Link link;
@@ -164,6 +166,16 @@ int main(int argc, char **argv) {
     key(QEvent::KeyRelease, Qt::Key_Z, 21);
     require(keys == QList<int>({0x42f, Qt::Key_Z, Qt::Key_Left, Qt::Key_Left, -0x42f, -Qt::Key_Z, -Qt::Key_Left, -Qt::Key_Left,
                                 Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}), "the wrong keys reach the guest");
+
+    // How the controller is read changes for the title and for the menu, the rest for the title alone.
+    CafeUiHost here = host;
+    here.setting = [](void *, const char *key, double value) { settings << QString("%1=%2").arg(key).arg(value); };
+    const CafeUiHost both = remote::through(here, link);
+    both.setting(nullptr, "pad.faces", 1);
+    both.setting(nullptr, "volume", 0.5);
+    require(settings == QStringList{"pad.faces=1"}, "the menu misses a controller setting");
+    require(QTest::qWaitFor([] { return received.size() == 2; }), "the title misses a setting");
+    require(received == QStringList({"pad.faces=1", "volume=0.5"}), "the title gets the wrong settings");
 
     end();
     remote::Link::setCurrent(nullptr);
