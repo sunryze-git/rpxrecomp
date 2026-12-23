@@ -76,15 +76,23 @@ constexpr uint8_t reordered[] = {
     0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x29, 0xb1, 0x0a, 0xff, 0xfe, 0x70, 0x00,
     0x00, 0x00, 0x01, 0x09, 0x50, 0x00, 0x00, 0x01, 0x01, 0x9e, 0x45, 0xe4, 0x2b, 0xff, 0x93, 0x81,
 };
+// SEI units: a recovery point at the next picture, and an empty user data message.
+constexpr uint8_t recovery[] = {0x00, 0x00, 0x01, 0x06, 0x06, 0x01, 0x84, 0x80};
+constexpr uint8_t user_data[] = {0x00, 0x00, 0x01, 0x06, 0x05, 0x00, 0x80};
 constexpr uint32_t stream = 0x1000, image = 0x2000, work = 0x10000, callback = 0x1234;
 constexpr uint32_t buffers[] = {image, 0x9000, 0x7000};
 static int frames;
-static bool buffered;
+static bool buffered, without_reference;
 
 uint32_t guest_call(PPCContext *, uint32_t addr, uint32_t info, uint32_t, uint32_t, uint32_t) {
     assert(!locked);
     assert(addr == callback && ld32(info) == 1 && ld32(info + 8) == 0x5678);
     uint32_t frame = ld32(ld32(info + 4));
+    if (without_reference) {
+        assert(ld32(frame + 0x44) == image);
+        frames++;
+        return 0;
+    }
     assert(!buffered || frames < 3);
     uint32_t output = buffered ? buffers[frames] : image;
     assert(ld32(frame) == 100 && ldf64(frame + 8) == (buffered ? frames + 1.25 : 1.25));
@@ -167,6 +175,37 @@ int main() {
     assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered), 0x114}) == 0x01000000);
     assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered) + 1, 0x114}) == 0x01010000);
     assert(call("H264DECEnd", {work}) == 0 && frames == 3);
+    // After Begin, the P-frame decodes nothing and keeps no image until an IDR picture or a recovery point.
+    buffered = false;
+    without_reference = true;
+    frames = 0;
+    auto execute = [&](uint32_t start, uint32_t end) {
+        assert(call("H264DECSetBitstream", {work, stream + start, end - start}) == 0);
+        return call("H264DECExecute", {work, image});
+    };
+    assert(call("H264DECBegin", {work}) == 0);
+    assert(execute(67, 84) == 0x01100000);
+    assert(call("H264DECEnd", {work}) == 0 && frames == 0);
+    assert(call("H264DECBegin", {work}) == 0);
+    assert(execute(67, 84) == 0x01100000 && execute(0, 67) == 0xe4 && execute(67, 84) == 0xe4);
+    assert(call("H264DECEnd", {work}) == 0 && frames == 2);
+    frames = 0;
+    assert(call("H264DECBegin", {work}) == 0);
+    memcpy(ppc_mem + stream, user_data, sizeof(user_data));
+    memcpy(ppc_mem + stream + sizeof(user_data), reordered + 67, 84 - 67);
+    assert(execute(0, sizeof(user_data) + 84 - 67) == 0x01100000);
+    memcpy(ppc_mem + stream, recovery, sizeof(recovery));
+    memcpy(ppc_mem + stream + sizeof(recovery), reordered + 67, 84 - 67);
+    assert(execute(0, sizeof(recovery) + 84 - 67) == 0xe4);
+    assert(call("H264DECEnd", {work}) == 0 && frames == 1);
+    st32(0x110, 1);
+    assert(call("H264DECSetParam", {work, 0x20000030, 0x110}) == 0);
+    assert(call("H264DECBegin", {work}) == 0);
+    assert(execute(sizeof(recovery), sizeof(recovery) + 84 - 67) == 0xe4);
+    assert(call("H264DECEnd", {work}) == 0 && frames == 2);
+    // Parameter sets alone are read, but give no picture.
+    memcpy(ppc_mem + stream, reordered, sizeof(reordered));
+    assert(execute(0, 43) == 0x01100000);
     assert(call("H264DECClose", {work}) == 0);
     assert(!allocations);
 }

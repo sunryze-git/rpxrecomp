@@ -19,8 +19,11 @@ constexpr int32_t kOk = 0;
 constexpr int32_t kBadStream = 0x01000000;
 constexpr int32_t kInvalidParameter = 0x01010000;
 constexpr int32_t kOutOfMemory = 0x01020000;
+// H264DECExecute decoded no picture. Without bit 0x80 the program keeps the image it passed.
+constexpr int32_t kNoPicture = 0x01100000;
 constexpr uint32_t kFrameCallback = 1;
 constexpr uint32_t kOutputPerFrame = 0x20000002;
+constexpr uint32_t kStartAnywhere = 0x20000030;
 constexpr uint32_t kUserMemory = 0x70000001;
 
 struct FrameInfo {
@@ -34,6 +37,8 @@ struct Decoder {
     uint32_t memory = 0;
     std::deque<std::shared_ptr<AVFrame>> ready;
     unsigned submitted = 0;
+    // Whether a picture that decoding can start at arrived since H264DECBegin.
+    bool started = false;
     ~Decoder() {
         av_frame_free(&frame);
         avcodec_free_context(&codec);
@@ -192,6 +197,46 @@ struct BitReader {
     }
 };
 
+// Whether an SEI unit has a recovery point (payload type 6) at the picture that follows it.
+bool recovery_point(const uint8_t *data, size_t size) {
+    try {
+        BitReader bits(data, size);
+        for (;;) {
+            uint32_t type = 0, length = 0, byte;
+            do type += byte = bits.read(8);
+            while (byte == 255);
+            do length += byte = bits.read(8);
+            while (byte == 255);
+            size_t end = bits.bit + size_t(length) * 8;
+            if (type == 6 && bits.ue() == 0) return true;
+            bits.bit = end;
+        }
+    } catch (...) {
+        return false;
+    }
+}
+
+// Whether the unit has a picture to decode. h264.rpl skips the slices after H264DECBegin until an
+// IDR picture or a recovery point (0x0200453C), but reads the parameter sets, so this cuts size to those.
+bool find_picture(Decoder &d, const uint8_t *data, uint32_t &size) {
+    uint32_t cursor = 0;
+    Nal nal;
+    while (next_nal(data, size, cursor, nal)) {
+        if (nal.type == 6) {
+            uint32_t following = cursor;
+            Nal next;
+            uint32_t end = next_nal(data, size, following, next) ? next.start : size;
+            d.started |= recovery_point(data + cursor, end - cursor);
+        }
+        d.started |= nal.type == 5;
+        if (nal.type != 1 && nal.type != 5) continue;
+        if (d.started || ld32(d.memory + 0x1c) == 1) return true;
+        size = nal.start;
+        return false;
+    }
+    return false;
+}
+
 bool sps_dimensions(const uint8_t *data, size_t size, int &width, int &height) {
     uint32_t cursor = 0;
     Nal nal;
@@ -295,7 +340,8 @@ HLE(H264DECSetParam) {
     case kUserMemory:
         st32(ARG(0) + 0x18, ARG(2));
         break;
-    case 0x20000030:
+    case kStartAnywhere:
+        st32(ARG(0) + 0x1c, ld32(ARG(2)));
         break;
     default:
         RETURN(kInvalidParameter);
@@ -332,7 +378,8 @@ HLE(H264DECOpen) {
     d->memory = memory;
     d->codec->max_pixels = 2800 * 1408;
     d->codec->apply_cropping = 0;
-    d->codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+    // Each picture that H264DECExecute accepts returns its image, even when its references are missing.
+    d->codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE | AV_CODEC_FLAG_OUTPUT_CORRUPT;
     if (avcodec_open2(d->codec, codec, nullptr) < 0) RETURN(kOutOfMemory);
     g_state->decoders[memory] = std::move(d);
     RETURN(kOk);
@@ -343,6 +390,7 @@ HLE(H264DECBegin) {
     avcodec_flush_buffers(d->codec);
     d->ready.clear();
     d->submitted = 0;
+    d->started = false;
     RETURN(kOk);
 }
 HLE(H264DECSetBitstream) {
@@ -361,6 +409,8 @@ HLE(H264DECExecute) {
     if (!stream || !length || length > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE ||
         uint64_t(stream) + length > (1ull << 32))
         RETURN(kInvalidParameter);
+    bool picture = find_picture(*d, host<uint8_t>(stream), length);
+    if (!length) RETURN(kNoPicture);
     AVPacket *packet = av_packet_alloc();
     if (!packet || av_new_packet(packet, length) < 0 ||
         !(packet->opaque_ref = av_buffer_alloc(sizeof(FrameInfo)))) {
@@ -373,6 +423,8 @@ HLE(H264DECExecute) {
     memcpy(packet->opaque_ref->data, &info, sizeof(info));
     int ret = avcodec_send_packet(d->codec, packet);
     av_packet_free(&packet);
+    // FFmpeg reports parameter sets without a picture as an error, but keeps them.
+    if (!picture) RETURN(kNoPicture);
     if (ret < 0) RETURN(kBadStream);
     ++d->submitted;
     int32_t result = receive_frames(c, *d, false);
