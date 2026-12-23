@@ -5,6 +5,8 @@ user namespaces and enough scratch space for the extracted image and build.
 Use a trusted package and a separate minimal Debian 13 root filesystem. The
 following preparation uses rootless Podman and needs network access once.
 Keep the root filesystem outside the checkout. Use a fresh output directory.
+The test unpacks the image in the temporary directory, about 700 MB. Set `TMPDIR`
+if `/tmp` has less.
 
 ```sh
 rootfs=$(mktemp -d)

@@ -20,17 +20,24 @@ backend unless `--backend c` is given. Other platforms and PGO keep C.
 
 - [x] Source builds: default, errors, documentation, `shell.nix`
 - [x] AppImage: Clang in the toolchain, tests, documentation
-- [ ] Real games with the AppImage's toolchain
+- [x] Real games with the AppImage's toolchain
 - [ ] Full checks and review
 
 ## Progress
 
-- The toolchain test passes with Clang 23.1.6.
+- The toolchain test passes with Clang 23.1.6, with hostile compiler settings in the environment.
+- The package acceptance test passes in all three phases on Debian 13.
+- The AppImage grew from 102 to 183 MB, nearly all of it LLVM's libraries.
+- With only the AppImage's tools and 12 jobs, on a computer busy with other work, Mario Kart 8 compiled in
+  306 s (609 s with `--backend c`) and Splatoon in 331 s. Mario Kart 8 reached its menu and Splatoon its
+  title screen. No races or matches were played.
 
 ## Friction
 
 - `toolchain/tests/test.py` fails inside `scripts/shell.sh`: Nix's `ldconfig` has no cache. Run it with
   the host's Python.
 - Assembling the toolchain in `/tmp` hit its disk quota. Use a folder under `build/`.
+- The acceptance test fails with "no mapped Cafe window, setup guide trace or settings file" when `/tmp` is
+  nearly at its quota, because Cafe cannot save its settings. Set `TMPDIR` to a folder on disk.
 
 ## Later
