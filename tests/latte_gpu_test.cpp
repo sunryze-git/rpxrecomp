@@ -10263,8 +10263,12 @@ void batched_occlusion() {
     };
     latte::wait_work();
     const uint64_t before = latte::completed_work();
+    const auto scopes = render_scopes.load();
     run(commands);
     latte::wait_work();
+    // Counter events do not end a pass. The first draw clears the target, so it can have its own scope.
+    std::printf("%u occlusion queries in %u scopes\n",queries + 1,render_scopes - scopes);
+    assert(render_scopes - scopes <= 2);
     const uint64_t submissions = latte::completed_work() - before;
     std::printf("%u occlusion queries in %llu submissions\n",queries + 1,(unsigned long long)submissions);
     assert(submissions <= 2);

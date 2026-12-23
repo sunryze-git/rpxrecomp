@@ -890,6 +890,8 @@ struct Packet {
     uint32_t count{}, instances{};
     uint16_t attachment_idx{}, dynamic_idx{}, back_dynamic_idx = UINT16_MAX;
     uint8_t pushed_textures{};
+    // Index into the batch's occlusion intervals.
+    uint16_t query = UINT16_MAX;
 };
 
 // The Menu's edge filter gathers native luma and samples scaled color on either side of an edge.
@@ -1686,57 +1688,31 @@ struct Raster::Impl {
         uint32_t slot{};
         uint64_t saved{};
     };
+    // Scopes drawn between two counter events. Queued draws add theirs when they are issued.
+    using OcclusionInterval = std::shared_ptr<std::vector<OcclusionScope>>;
     struct OcclusionQueryRing {
         static constexpr uint32_t capacity = 2048;
         Device &device;
         VkQueryPool pool{};
-        VkBuffer results{};
-        VmaAllocation allocation{};
-        const uint8_t *mapped{};
-        VkDeviceSize stride{};
-        bool coherent{};
         uint32_t head{};
         std::atomic<uint32_t> used{};
 
         explicit OcclusionQueryRing(Device &device) : device(device) {
-            // An invalidate must not touch another slot that the GPU may still be writing.
-            stride = std::max<VkDeviceSize>(sizeof(uint64_t),device.properties.limits.nonCoherentAtomSize);
-            VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            buffer.size = capacity*stride;
-            buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            VmaAllocationCreateInfo alloc{};
-            alloc.usage = VMA_MEMORY_USAGE_AUTO;
-            alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-            alloc.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-            alloc.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            VmaAllocationInfo mapping{};
-            check(vmaCreateBuffer(device.vma(),&buffer,&alloc,&results,&allocation,&mapping),"allocate occlusion results");
-            mapped = static_cast<const uint8_t *>(mapping.pMappedData);
-            VkMemoryPropertyFlags properties;
-            vmaGetAllocationMemoryProperties(device.vma(),allocation,&properties);
-            coherent = properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            if (coherent) stride = sizeof(uint64_t);
             VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             info.queryType = VK_QUERY_TYPE_OCCLUSION;
             info.queryCount = capacity;
-            const auto result = vkCreateQueryPool(device.logical(),&info,nullptr,&pool);
-            if (result != VK_SUCCESS) {
-                vmaDestroyBuffer(device.vma(),results,allocation);
-                check(result,"create occlusion query pool");
-            }
+            check(vkCreateQueryPool(device.logical(),&info,nullptr,&pool),"create occlusion query pool");
         }
         ~OcclusionQueryRing() {
             vkDestroyQueryPool(device.logical(),pool,nullptr);
-            vmaDestroyBuffer(device.vma(),results,allocation);
         }
+        // The scope's submission has completed, so this does not block.
         void retire(OcclusionScope &scope) {
             if (scope.slot == UINT32_MAX) return;
-            if (*scope.receipt) {
-                const auto offset = stride*scope.slot;
-                if (!coherent)
-                    check(vmaInvalidateAllocation(device.vma(),allocation,offset,sizeof(uint64_t)),"invalidate occlusion result");
-                std::memcpy(&scope.saved,mapped+offset,sizeof(scope.saved));
-            }
+            if (*scope.receipt)
+                check(vkGetQueryPoolResults(device.logical(),pool,scope.slot,1,sizeof(scope.saved),&scope.saved,
+                                            sizeof(scope.saved),VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                      "read occlusion result");
             scope.slot = UINT32_MAX;
             --used;
         }
@@ -1744,7 +1720,7 @@ struct Raster::Impl {
     struct OcclusionCounter {
         std::mutex lock;
         std::shared_ptr<OcclusionQueryRing> ring;
-        std::deque<std::vector<OcclusionScope>> queue;
+        std::deque<OcclusionInterval> queue;
         uint64_t samples{};
         std::atomic<uint64_t> pending{0};
         uint64_t read_scopes(std::vector<OcclusionScope> &scopes) {
@@ -1763,12 +1739,14 @@ struct Raster::Impl {
                 auto scopes = std::move(self.queue.front());
                 self.queue.pop_front();
                 self.pending.fetch_sub(1, std::memory_order_release);
-                self.read_scopes(scopes);
+                self.read_scopes(*scopes);
             }
             return self.samples;
         }
     };
-    std::vector<OcclusionScope> occlusion_scopes;
+    OcclusionInterval occlusion_scopes = std::make_shared<std::vector<OcclusionScope>>();
+    bool occlusion_drawn{};
+    std::vector<OcclusionInterval> batch_queries;
     std::shared_ptr<OcclusionCounter> occlusion_counter;
     unsigned open_queries{};
     std::vector<TextureSpan> pending_writes;
@@ -1827,6 +1805,7 @@ struct Raster::Impl {
         batch_pipelines.clear();
         batch_owners.clear();
         batch_futures.clear();
+        batch_queries.clear();
         reset_retention();
         arena.reset();
     }
@@ -2005,7 +1984,6 @@ struct Raster::Impl {
         }
     }
     ~Impl() {
-        occlusion_scopes.clear();
         if (occlusion_counter) {
             std::lock_guard guard(occlusion_counter->lock);
             occlusion_counter->queue.clear();
@@ -2635,7 +2613,8 @@ struct Raster::Impl {
     }
     void issue(std::span<Packet> group, const AttachmentSet &att, std::span<const DrawState> draw_states,
                std::span<const Packet::TextureUse> all_textures, std::span<const ImagePtr> images,
-               std::span<Future> futures, uint16_t dead = 0, std::span<const Crop *const> resolves = {}) {
+               std::span<Future> futures, std::span<const OcclusionInterval> queries, uint16_t dead = 0,
+               std::span<const Crop *const> resolves = {}) {
         if (!++scope) {
             std::ranges::fill(image_scope,0);
             ++scope;
@@ -2785,19 +2764,34 @@ struct Raster::Impl {
             last_push_valid = false;
         }
         auto &ring = occlusion_counter->ring;
-        uint32_t q = 0;
-        if (open_queries) {
+        uint32_t scopes = 0;
+        for (uint16_t open = UINT16_MAX; const auto &draw : group)
+            if (draw.ready && std::exchange(open,draw.query) != draw.query && draw.query != UINT16_MAX) ++scopes;
+        if (scopes) {
             if (!ring) ring = std::make_shared<OcclusionQueryRing>(device);
-            q = ring->head++ % OcclusionQueryRing::capacity;
-            occlusion_scopes.push_back({r.submission_receipt(),att.scale*att.scale,q});
-            ++ring->used;
             r.retain(ring);
-            vkCmdResetQueryPool(cmd,ring->pool,q,1);
+            // Reset every slot this pass uses; a pass cannot reset queries itself.
+            const uint32_t first = ring->head % OcclusionQueryRing::capacity;
+            const uint32_t tail = std::min(scopes,OcclusionQueryRing::capacity - first);
+            vkCmdResetQueryPool(cmd,ring->pool,first,tail);
+            if (tail < scopes) vkCmdResetQueryPool(cmd,ring->pool,0,scopes - tail);
         }
+        uint16_t query = UINT16_MAX;
+        uint32_t slot = 0;
+        const auto count_samples = [&](uint16_t next) {
+            if (next == query) return;
+            if (query != UINT16_MAX) vkCmdEndQuery(cmd,ring->pool,slot);
+            query = next;
+            if (next == UINT16_MAX) return;
+            slot = ring->head++ % OcclusionQueryRing::capacity;
+            queries[next]->push_back({r.submission_receipt(),att.scale*att.scale,slot});
+            ++ring->used;
+            vkCmdBeginQuery(cmd,ring->pool,slot,VK_QUERY_CONTROL_PRECISE_BIT);
+        };
         device.cmd_begin_rendering(cmd, &rendering);
-        if (open_queries) vkCmdBeginQuery(cmd,ring->pool,q,VK_QUERY_CONTROL_PRECISE_BIT);
         for (const auto &draw : group) {
             if (!draw.ready) continue;
+            count_samples(draw.query);
             if (last_pipeline != draw.ready) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.ready);
                 last_pipeline = draw.ready;
@@ -2842,14 +2836,8 @@ struct Raster::Impl {
             }
             vkCmdDrawIndexed(cmd, draw.count, draw.instances, 0, 0, 0);
         }
-        if (open_queries) vkCmdEndQuery(cmd,ring->pool,q);
+        count_samples(UINT16_MAX);
         device.cmd_end_rendering(cmd);
-        if (open_queries) {
-            const auto offset = q*ring->stride;
-            vkCmdCopyQueryPoolResults(cmd,ring->pool,q,1,ring->results,offset,sizeof(uint64_t),
-                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            r.host_visible(ring->results,offset,sizeof(uint64_t));
-        }
         if (att.scale != 1) {
             for (unsigned i = 0; i < att.color_count; ++i)
                 if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
@@ -3005,6 +2993,7 @@ struct Raster::Impl {
         auto pipelines = std::move(batch_pipelines);
         auto owners = std::move(batch_owners);
         auto futures = std::move(batch_futures);
+        auto queries = std::move(batch_queries);
         pending_writes.clear();
         pending_stream_reads.clear();
         pending_writes_lo = UINT64_MAX;
@@ -3034,7 +3023,7 @@ struct Raster::Impl {
             }
             try {
                 issue(std::span(group).subspan(step.first, step.count), attachments[step.attachment_idx],
-                      draw_states, textures, images, futures, dead[k], resolves);
+                      draw_states, textures, images, futures, queries, dead[k], resolves);
             } catch (const std::invalid_argument &e) {
                 // This failure belongs to previously accepted packets, even
                 // when allocation during the current draw triggered the flush.
@@ -3073,13 +3062,18 @@ struct Raster::Impl {
         pipelines.clear(); batch_pipelines.swap(pipelines);
         owners.clear(); batch_owners.swap(owners);
         futures.clear(); batch_futures.swap(futures);
+        queries.clear(); batch_queries.swap(queries);
         ++counts.flushes;
         if (start) counts.flush_ns += SDL_GetTicksNS()-start;
+    }
+    void next_occlusion_interval() {
+        occlusion_scopes = std::make_shared<std::vector<OcclusionScope>>();
+        occlusion_drawn = false;
     }
     std::optional<uint64_t> sample_occlusion(bool begin) {
         if (!device.enabled.occlusionQueryPrecise) return {};
         flush();
-        if (!occlusion_scopes.empty() || occlusion_counter->pending.load(std::memory_order_acquire) > 0)
+        if (occlusion_drawn || occlusion_counter->pending.load(std::memory_order_acquire) > 0)
             r.finish(true);
         uint64_t total = 0;
         {
@@ -3088,31 +3082,30 @@ struct Raster::Impl {
                 auto scopes = std::move(occlusion_counter->queue.front());
                 occlusion_counter->queue.pop_front();
                 occlusion_counter->pending.fetch_sub(1, std::memory_order_release);
-                occlusion_counter->read_scopes(scopes);
+                occlusion_counter->read_scopes(*scopes);
             }
-            total = occlusion_counter->read_scopes(occlusion_scopes);
+            total = occlusion_counter->read_scopes(*occlusion_scopes);
         }
-        occlusion_scopes.clear();
+        next_occlusion_interval();
         if (begin) ++open_queries;
         else if (open_queries) --open_queries;
         return total;
     }
     std::optional<OcclusionSample> queue_occlusion(bool begin) {
         if (!device.enabled.occlusionQueryPrecise) return {};
-        flush();
         OcclusionSample out{};
-        if (occlusion_scopes.empty() && occlusion_counter->pending.load(std::memory_order_acquire) == 0) {
+        if (!occlusion_drawn && occlusion_counter->pending.load(std::memory_order_acquire) == 0) {
             std::lock_guard guard(occlusion_counter->lock);
             out.samples = occlusion_counter->samples;
         } else {
-            // The scopes stay in the open command buffer. Each sample resolves in queue order once
-            // the command processor's next submission completes.
+            // The draws stay queued, so a pass can span the event. Each sample resolves in queue order
+            // once the command processor's next submission completes.
             {
                 std::lock_guard guard(occlusion_counter->lock);
-                occlusion_counter->queue.push_back(std::move(occlusion_scopes));
+                occlusion_counter->queue.push_back(occlusion_scopes);
                 occlusion_counter->pending.fetch_add(1, std::memory_order_release);
             }
-            occlusion_scopes.clear();
+            next_occlusion_interval();
             out.work = latte::kNextSubmission;
             out.state = occlusion_counter;
             out.resolve = &OcclusionCounter::resolve;
@@ -3123,7 +3116,9 @@ struct Raster::Impl {
     }
     void reset_occlusion() {
         open_queries = 0;
-        occlusion_scopes.clear();
+        for (auto &draw : pending) draw.query = UINT16_MAX;
+        batch_queries.clear();
+        next_occlusion_interval();
         if (occlusion_counter) {
             std::lock_guard guard(occlusion_counter->lock);
             occlusion_counter->queue.clear();
@@ -3150,8 +3145,8 @@ struct Raster::Impl {
                 }
                 return true;
             };
-            for (auto &scopes : occlusion_counter->queue) if (!retire(scopes)) return;
-            retire(occlusion_scopes);
+            for (auto &scopes : occlusion_counter->queue) if (!retire(*scopes)) return;
+            retire(*occlusion_scopes);
         };
         harvest(device.completed());
         if (ring->used.load() == OcclusionQueryRing::capacity) {
@@ -4946,6 +4941,11 @@ struct Raster::Impl {
         pkt.attachment_idx = att_idx;
         pkt.dynamic_idx = dyn_idx;
         pkt.back_dynamic_idx = back_dyn_idx;
+        if (open_queries) {
+            if (batch_queries.empty() || batch_queries.back() != occlusion_scopes) batch_queries.push_back(occlusion_scopes);
+            pkt.query = uint16_t(batch_queries.size() - 1);
+            occlusion_drawn = true;
+        }
         texture_scope.finish();
         // Start GPU work while the command processor is still recording the rest of
         // a long submission. Don't force a wait on a pipeline that's still compiling.
