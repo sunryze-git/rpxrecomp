@@ -17,6 +17,7 @@ pub const SHF_EXECINSTR: u32 = 4;
 const SHF_RPL_TLS: u32 = 0x0400_0000;
 const SHF_RPL_ZLIB: u32 = 0x0800_0000;
 
+const STB_WEAK: u8 = 2;
 const STT_TLS: u8 = 6;
 
 const R_PPC_NONE: u8 = 0;
@@ -443,7 +444,8 @@ impl Rpx {
             let shndx = be16(raw, 14) as usize;
             let name_offset = be32(raw, 0) as usize;
             let named = strtab.get(name_offset).is_some_and(|&b| b != 0);
-            let undefined = shndx == 0 && named;
+            // A stripped title keeps its weak references without their names.
+            let undefined = shndx == 0 && (named || raw[12] >> 4 == STB_WEAK);
             let shift = match kind {
                 STT_TLS => 0, // an offset into the module's thread-local block
                 _ => shifts.get(shndx).copied().unwrap_or(0),
@@ -935,6 +937,42 @@ mod tests {
         .unwrap();
         let word = be32(&rpx.sections[0].data, 0);
         assert_eq!(crate::ppc::flow(word, addr), crate::ppc::Flow::Call(0));
+    }
+
+    #[test]
+    fn a_call_to_an_unnamed_symbol_is_null_only_for_a_weak_reference() {
+        let addr = 0x02AA_0000; // too far from 0 for a relative branch
+        for (binding, weak) in [(0, false), (STB_WEAK, true)] {
+            let mut rpx = Rpx::from_code(addr, addr, &[0x4800_0001]);
+            let mut symbols = vec![0u8; 32];
+            symbols[16 + 12] = binding << 4;
+            let mut relocations = relocation(R_PPC_REL24, addr);
+            relocations[6] = 1;
+            for (name, kind, link, data) in [
+                (".symtab", SHT_SYMTAB, 2, symbols),
+                (".strtab", SHT_STRTAB, 0, vec![0]),
+                (".rela.text", SHT_RELA, 0, relocations),
+            ] {
+                rpx.sections.push(Section {
+                    name: name.into(),
+                    kind,
+                    flags: 0,
+                    addr: 0,
+                    size: data.len() as u32,
+                    data,
+                    raw_data: Vec::new(),
+                    file_section_index: None,
+                    link,
+                    info: 0,
+                });
+            }
+            let linked = rpx.link(&[0; 4], &DataExports::new());
+            assert_eq!(linked.is_ok(), weak, "{linked:?}");
+            if weak {
+                let word = be32(&rpx.sections[0].data, 0);
+                assert_eq!(crate::ppc::flow(word, addr), crate::ppc::Flow::Call(0));
+            }
+        }
     }
 
     #[test]
