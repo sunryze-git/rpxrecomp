@@ -193,6 +193,11 @@ Image::Image(Device &device, const ImageInfo &desc)
     writes.resize(committed.size());
     VmaAllocationCreateInfo alloc{};
     alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    // Turnip copies through the mapping its memory had when the image was bound, and forgets the image when
+    // that memory is unmapped. Buffers share the block, so the image holds a mapping of its own.
+    if (device.hardware.is_uma && (info.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
+        alloc.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                      VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT;
     VkResult result = vmaCreateImage(device.vma(), &ci, &alloc, &handle, &memory, nullptr);
     if (ci.tiling == VK_IMAGE_TILING_LINEAR && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
         result == VK_ERROR_FORMAT_NOT_SUPPORTED || result == VK_ERROR_FEATURE_NOT_PRESENT)) {
