@@ -261,12 +261,12 @@ fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
 fn no_ticket(source: &Path, rights: &Path, id: u64) -> String {
     let reason = if super::has_tickets(rights) {
         format!(
-            "this NAND has no ticket for title {id:016x}. If your console has this title, make a new \
-             dump that includes system/rights, then reset the NAND from it"
+            "your console storage has no ticket for it ({id:016x}). If your console has it, make a new dump \
+             that includes system/rights, choose it on the Storage page, then use Reset there"
         )
     } else {
-        "this NAND has no game tickets, because its dump had no system/rights. Choose a complete dump, \
-         then reset the NAND from it"
+        "your console storage has no game tickets, because its dump had no system/rights. Choose a complete \
+         dump on the Storage page, then use Reset there"
             .into()
     };
     format!("{}: {reason}", source.display())

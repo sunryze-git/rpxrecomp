@@ -1675,7 +1675,7 @@ mod tests {
         assert_eq!(missing, ["title/00050010/1000400a", "config", "rights"]);
         assert_eq!(verify(&nand).unwrap_err(), "3 problems");
         let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
-        assert!(error.contains("this NAND has no game tickets"), "{error}");
+        assert!(error.contains("your console storage has no game tickets"), "{error}");
         let complete = Scratch::new("complete");
         assert!(missing_parts(&init_in(&complete, true).join("slc")).is_empty());
     }
@@ -1702,7 +1702,7 @@ mod tests {
         let nand = init_in(&scratch, true);
         let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
         assert!(
-            error.contains("no ticket for title 0005000010176900"),
+            error.contains("no ticket for it (0005000010176900)"),
             "{error}"
         );
         assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
@@ -1719,7 +1719,7 @@ mod tests {
         fs::write(&ticket, &other).unwrap();
         let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
         assert!(
-            error.contains("no ticket for title 0005000010176900"),
+            error.contains("no ticket for it (0005000010176900)"),
             "{error}"
         );
         assert_eq!(fs::read(&ticket).unwrap(), other);
