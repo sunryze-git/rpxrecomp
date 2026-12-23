@@ -107,6 +107,8 @@ struct InputWatcher : QObject {
         case QEvent::ShortcutOverride: // a key that opens the menu comes only as this
         case QEvent::KeyPress:
             preferences->noteInput(controller_key);
+            // The desktop's own file and color pickers do not hear the controller, and Cafe's do.
+            QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, controller_key);
             preferences->notePointer(false);
             break;
         case QEvent::MouseMove:
@@ -118,6 +120,7 @@ struct InputWatcher : QObject {
         case QEvent::TouchBegin:
         case QEvent::Wheel:
             preferences->noteInput(false);
+            QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, false);
             preferences->notePointer(true);
             break;
         default: break;
@@ -470,16 +473,29 @@ extern "C" int cafe_ui_input_target() {
     return window_active ? CAFE_UI_INPUT_MENU : CAFE_UI_INPUT_NONE;
 }
 
+// Another window than the main one is the GamePad's, which has only Escape, or a file or color picker of Qt's:
+// B closes it, L and R step through its list and buttons, and its buttons take only Space.
+static int picker_key(QWindow *window, int key) {
+    const auto *picker = qobject_cast<QQuickWindow *>(window);
+    const QQuickItem *item = picker ? picker->activeFocusItem() : nullptr;
+    switch (key) {
+    case Qt::Key_Back: return Qt::Key_Escape;
+    case Qt::Key_PageUp: return Qt::Key_Backtab;
+    case Qt::Key_PageDown: return Qt::Key_Tab;
+    case Qt::Key_Return: return item && item->inherits("QQuickButton") ? Qt::Key_Space : key;
+    default: return key;
+    }
+}
+
 extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
     std::lock_guard guard(app_lock);
     if (!running_app) return;
     QMetaObject::invokeMethod(running_app, [key, down, repeat] {
         if (!main_view) return;
-        // The GamePad's window, or a file or color picker, which closes on Escape alone.
         QWindow *focus = QGuiApplication::focusWindow();
         const bool other = focus && focus != main_view;
-        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, other && key == Qt::Key_Back ? int(Qt::Key_Escape) : key,
-                        Qt::NoModifier, QString(), repeat);
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, other ? picker_key(focus, key) : key, Qt::NoModifier,
+                        QString(), repeat);
         controller_key = true;
         QCoreApplication::sendEvent(other ? focus : main_view.data(), &event);
         controller_key = false;

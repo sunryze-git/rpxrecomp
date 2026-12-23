@@ -120,6 +120,8 @@ Row {
     ColorDialog {
         id: dialog
         title: "Accent color"
+        // Escape closes this alone, and not the menu over a game too.
+        onVisibleChanged: Preferences.capturing = visible
         onAccepted: Preferences.set("accent", selectedColor.toString())
     }
 }

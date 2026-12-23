@@ -514,6 +514,9 @@ focus like a keyboard key:
 | L / R | Page Up / Page Down (previous and next tab) |
 | Guide, or both stick clicks where the platform reserves Guide | Escape: opens and closes the menu over a running title |
 
+In a file or color picker, B closes it, L and R step through the list and the buttons, and A presses
+them. A picker opened with a controller is Qt's own, as the desktop's would not get these keys.
+
 Back steps from the page's controls to the tab bar, and from there closes the menu. A button held
 when the guest gets the controller back, such as the B that closed the menu, stays unpressed until
 released.
