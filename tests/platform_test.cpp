@@ -1,6 +1,7 @@
-// What net_host.h gives the runtime, the same on Linux and Windows: truncated datagrams, out-of-band
-// data and SO_LINGER.
+// What net_host.h and platform.h give the runtime, the same on Linux and Windows: truncated datagrams,
+// out-of-band data, SO_LINGER, and reads of untouched pages.
 #include "net_host.h"
+#include "platform.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -136,6 +137,22 @@ void test_close() {
 }
 #endif
 
+void test_untouched_pages() {
+    constexpr uint64_t kSize = 1 << 20, kPage = 0x40000;
+    uint8_t *memory = platform::map(kSize);
+    CHECK(memory != nullptr);
+    if (!memory) return;
+    uint32_t word = ~0u;
+    CHECK(platform::read_memory(memory + kPage, &word, sizeof word) && word == 0);
+    memory[kPage - 1] = 0x12;
+    memory[0x80000] = 0x34;
+    uint8_t bytes[2] = {0xFF, 0xFF};
+    CHECK(platform::read_memory(memory + kPage - 1, bytes, sizeof bytes) && bytes[0] == 0x12 && bytes[1] == 0);
+    CHECK(platform::read_memory(memory + 0x80000, bytes, sizeof bytes) && bytes[0] == 0x34 && bytes[1] == 0);
+    platform::unmap(memory, kSize);
+    CHECK(!platform::read_memory(memory, &word, sizeof word));
+}
+
 } // namespace
 
 int main() {
@@ -149,6 +166,7 @@ int main() {
 #ifdef _WIN32
     test_close();
 #endif
+    test_untouched_pages();
     if (g_failures) return 1;
     puts("platform_test: ok");
 }

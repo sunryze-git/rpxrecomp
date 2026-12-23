@@ -344,7 +344,7 @@ A bad guest access is a host fault that ends the program. The handlers only writ
 ### Other differences on Windows
 
 - **Guest memory base.** Generated code reaches guest memory at a compile-time base. The slots sit 1 TiB higher than on Linux (`GUEST_BASE` in `runtime/recomp.mk`, `IOS_MEM_BASE` in `runtime/arm.h`), because MinGW DLLs prefer image bases between 4 and 16 GiB, inside the Linux slots.
-- **No overcommit.** Fixed mappings commit 64 KiB at a time from a vectored exception handler when first touched. A system call that reads or writes untouched pages fails instead of faulting. Code that hands guest memory to the C runtime calls `platform::prepare_access` first, as `ios_fsa.cpp` does around `fread` and `fwrite`.
+- **No overcommit.** Fixed mappings commit 64 KiB at a time from a vectored exception handler when first touched. A system call that reads or writes untouched pages fails instead of faulting. `platform::read_memory`, which crash reports use, commits them first. Code that hands guest memory to the C runtime calls `platform::prepare_access` first, as `ios_fsa.cpp` does around `fread` and `fwrite`.
 - **Files.** Files open in binary mode (`_set_fmode`). `platform::remove_path` removes empty directories, which the C runtime's `remove` does not.
 - **`setjmp`.** It takes a null frame (`runtime/ppc.h`), so `longjmp` does not unwind through SEH, like `_longjmp` on Linux.
 - **Bundles and IOSU images.** They are COFF. Only `recomp_bundle`, the CPU level (`recomp_x86_level` or `recomp_arm64_level`) and `iosu_bundle` are exported.

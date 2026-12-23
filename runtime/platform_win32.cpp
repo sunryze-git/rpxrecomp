@@ -120,6 +120,8 @@ void unmap(void *at, uint64_t) {
 }
 
 bool read_memory(const void *at, void *out, size_t size) {
+    // Untouched pages of a lazy range read as zeros, as on Linux.
+    prepare_access(const_cast<void *>(at), size);
     SIZE_T done = 0;
     return ReadProcessMemory(GetCurrentProcess(), at, out, size, &done) && done == size;
 }
