@@ -19,6 +19,7 @@ Column {
         ValueSlider {
             label: "Stick dead zone"
             to: 0.5
+            step: 0.01
             value: values.deadzone
             onMoved: value => Preferences.set("deadzone", value)
         }

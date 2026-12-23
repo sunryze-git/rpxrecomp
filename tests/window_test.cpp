@@ -330,6 +330,39 @@ int main(int argc, char **argv) {
     CHECK(!preferences->capturing() && bound("a") == Qt::Key_Z && focused() == "Z");
     preferences->reset("keyboard");
 
+    // Left and Right move a slider in steps small enough to reach what it offers.
+    const auto slide = [&](const char *label, Qt::Key key) {
+        with("label", label)->childItems()[0]->forceActiveFocus(Qt::TabFocusReason);
+        press(key);
+    };
+    const auto percent = [&](const char *name) { return qRound(preferences->values().value(name).toDouble() * 1000) / 10.0; };
+    slide("Stick dead zone", Qt::Key_Right);
+    CHECK(percent("deadzone") == 11);
+    slide("Trigger threshold", Qt::Key_Left);
+    CHECK(percent("trigger") == 45);
+    preferences->reset("controls");
+    section(0);
+    slide("Sharpening", Qt::Key_Right);
+    CHECK(percent("sharpening") == 5);
+    preferences->reset("display");
+
+    // Holding Left stops at the first choice or tab. Another press goes to the sidebar.
+    for (const bool releases : {false, true}) {
+        section(3);
+        QQuickItem *motion = with("label", "Motion input"), *names = with("label", "Settings section");
+        preferences->set("motion", 2);
+        motion->forceActiveFocus(Qt::TabFocusReason);
+        hold(Qt::Key_Left, releases);
+        CHECK(preferences->integer("motion") == 0 && motion->hasActiveFocus());
+        press(Qt::Key_Left);
+        CHECK(inSidebar());
+        names->forceActiveFocus(Qt::TabFocusReason);
+        hold(Qt::Key_Left, releases);
+        CHECK(names->property("currentIndex") == 0 && names->hasActiveFocus());
+        press(Qt::Key_Left);
+        CHECK(inSidebar());
+    }
+
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
     QTest::qWait(50);
 

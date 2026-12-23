@@ -13,9 +13,10 @@ Item {
     Accessible.role: Accessible.Grouping
     Accessible.name: label
     Accessible.description: model[currentIndex] ?? ""
+    // Left on the first one leaves, but a held key stops there.
     Keys.onLeftPressed: event => {
-        event.accepted = currentIndex > 0
-        if (event.accepted) activated(currentIndex - 1)
+        event.accepted = currentIndex > 0 || event.isAutoRepeat
+        if (currentIndex > 0) activated(currentIndex - 1)
     }
     Keys.onRightPressed: activated(Math.min(model.length - 1, currentIndex + 1))
 

@@ -7,6 +7,8 @@ Row {
     property real from: 0
     property real to: 1
     property real value: 0
+    // How far an arrow key moves it. The mouse reaches everything between.
+    property real step: 0.05
     // How the value reads, by default as a percentage.
     property var format: v => Math.round(v * 100) + "%"
     signal moved(real value)
@@ -16,6 +18,7 @@ Row {
         label: control.label
         from: control.from
         to: control.to
+        stepSize: control.step
         value: control.value
         onMoved: control.moved(value)
     }

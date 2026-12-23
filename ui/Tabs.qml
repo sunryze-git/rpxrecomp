@@ -20,9 +20,10 @@ Item {
     Accessible.role: Accessible.PageTabList
     Accessible.name: label
     Accessible.description: model[currentIndex] ?? ""
+    // Left on the first one leaves, but a held key stops there.
     Keys.onLeftPressed: event => {
-        event.accepted = currentIndex > 0
-        if (event.accepted) activated(currentIndex - 1)
+        event.accepted = currentIndex > 0 || event.isAutoRepeat
+        if (currentIndex > 0) activated(currentIndex - 1)
     }
     Keys.onRightPressed: if (currentIndex + 1 < model.length) activated(currentIndex + 1)
 
