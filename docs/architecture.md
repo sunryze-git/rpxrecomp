@@ -4,7 +4,7 @@ A Wii U title runs on the PowerPC side of the console, under Cafe OS. It asks IO
 the software on the ARM processor, for services such as opening files and launching
 other titles.
 
-rpxrecomp translates the title, its libraries and selected IOSU processes into C.
+rpxrecomp translates the title, its libraries and selected IOSU processes into LLVM IR and C.
 The host program `cafe` loads the compiled code and implements both kernels. For example,
 the console's own management process (MCP) handles title launches, while host code
 handles filesystem requests.
@@ -12,14 +12,14 @@ handles filesystem requests.
 In the diagrams, blue marks recompiled code, orange marks host code and gray marks
 data or build steps.
 
-![The Cafe OS and IOSU stacks: console code is recompiled to C, and each side's kernel, the devices and the graphics, audio and input are host code. The stacks talk over IPC.](architecture.svg)
+![The Cafe OS and IOSU stacks: console code is recompiled, and each side's kernel, the devices and the graphics, audio and input are host code. The stacks talk over IPC.](architecture.svg)
 
 [System boot](system.md#booting-the-whole-system) · [Process memory](memory.md) ·
 [Guest threads](threading.md) · [IOSU and IPC](iosu.md) · [AX audio](audio.md)
 
 ## Build time
 
-![RPX and RPL files and the decrypted fw.img body become C, then set.so and iosu.so, which cafe loads.](architecture-build.svg)
+![RPX and RPL files and the decrypted fw.img body become LLVM IR and C, then set.so and iosu.so, which cafe loads.](architecture-build.svg)
 
 A [bundle](usage.md#what-a-bundle-holds) contains a compiled program and the files it needs.
 The recompiler writes a Makefile for each bundle, with C for the ARM processes and LLVM IR or C

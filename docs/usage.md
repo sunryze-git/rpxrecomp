@@ -229,7 +229,8 @@ setting.
 |---|---|
 | Pull fresh dumps from a live console, with [cafe-debug](#pull-from-console). It never runs unless you ask for it | `scripts/setup.sh --pull` |
 | Name the console, if it needs an address | `--console <address>` |
-| Build only some titles, or keep the C and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
+| Build only some titles, or keep the sources and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
+| Compile PowerPC programs from C, for example without Clang | `--backend c` |
 | Leave a part as it is (`iosu`, `root`, `menu` or another title) | `--skip <name>` |
 
 After each part it checks that a usable build is there, new or kept from before, and stops if not.
@@ -373,7 +374,7 @@ target/release/rpxrecomp program path/to/title
 | `set.sources` | The SHA-256 and path of each RPX and RPL the bundle was built from |
 | `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
 | `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
-| `build` | A list of the files the recompiler made, so it never replaces others. With `--keep-build`, also the generated C, objects and Makefile |
+| `build` | A list of the files the recompiler made, so it never replaces others. With `--keep-build`, also the generated LLVM IR and C, objects and Makefile |
 
 The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
 (or `HOST=...`). It takes a bundle directory or a `.so`.
@@ -487,7 +488,7 @@ Cost and gain, for the Wii U Menu:
 |---|---|
 | Instrumented build | 6 minutes and up to 5.2 GiB of memory |
 | Rebuild | 4 minutes |
-| Default `-O2` build | 5 minutes |
+| `-O2` build with `--backend c` | 5 minutes |
 | Training and measurement | Trained on one Menu run from startup to frame 1,500 and measured on frames 1,200-1,499 of other runs, the rebuilt Menu used 7% less guest CPU time than the default build |
 
 - Both builds use link-time optimization.
@@ -573,7 +574,7 @@ rpxrecomp set.rpx erreula.rpl -o out
 | Option | Effect |
 |---|---|
 | `--nand` | Leave out `vol`. The title runs on the virtual NAND |
-| `--keep-build` | Compile in the output and keep the generated C and objects. Needs `-o` |
+| `--keep-build` | Compile in the output and keep the generated sources and objects. Needs `-o` |
 | `--no-build` | Generate the sources and stop before `make`. Needs `-o` |
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |
@@ -581,7 +582,7 @@ rpxrecomp set.rpx erreula.rpl -o out
 | `--gx2 real\|hle` | `real` runs GX2 and TCL's AddrLib as recompiled PowerPC and sends the hardware's command packets to the host. It is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. `hle` uses the HLE GX2 layer. See [Graphics](graphics.md) |
 | `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
-| `--trace-pc` | Make the generated code record the guest address of each instruction in the context |
+| `--trace-pc` | Make the generated code record the guest address of each instruction in the context. Uses the C backend |
 | `--process <name> ...` | With `rpxrecomp iosu`: which IOSU processes to build. See [IOSU processes](runtime.md#iosu-processes) |
 | `--listing <file>` | With `rpxrecomp iosu`: write the instructions the analysis reached, and build nothing |
 

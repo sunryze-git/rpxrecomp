@@ -788,12 +788,14 @@ $(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
 
-.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup
-check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup
+.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend
+check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend
 check-skip-host:
 	python3 skip_host_test.py
 check-setup:
 	python3 setup_test.py
+check-backend:
+	python3 backend_test.py
 check-shot-diff:
 	python3 shot_diff_test.py
 check-render-gate:

@@ -70,7 +70,8 @@ CFLAGS += $(PGO_FLAGS)
 PGO_LINK := $(OPT) $(PGO_FLAGS)
 endif
 
-ifdef LLVM_CODE
+# Also when every function was left to C: the build still records Clang's version.
+ifdef RPX_LLVM
 ifneq ($(findstring x86_64,$(TARGET_MACHINE))$(findstring linux,$(TARGET_MACHINE)),x86_64linux)
 $(error The LLVM backend builds x86-64 Linux bundles only. Recompile with --backend c)
 endif

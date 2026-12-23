@@ -21,6 +21,9 @@ grep -q 'rpx-progress: stage .* iosu' /tmp/setup.log || fail "missing IOSU progr
 [[ -s $nand/nand.json ]] || fail "no NAND manifest in XDG data"
 "$root/bin/rpxrecomp" "$inputs/dump/system/title/00050010/1000400a/code/root.rpx" -o "$RECOMP_ROOT"
 "$root/bin/rpxrecomp" "$inputs/Game Folder" --nand -o "$RECOMP_BUNDLES/game"
+for program in "$RECOMP_ROOT/app" "$RECOMP_BUNDLES/game/game"; do
+    grep -q '"llvm_compiler": "clang version' "$program.so.build.json" || fail "not built with the LLVM backend: $program.so"
+done
 save="$nand/mlc/usr/save/00050000/12345678/user/common"
 mkdir -p "$save"
 echo saved >"$save/test.sav"

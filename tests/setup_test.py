@@ -55,6 +55,13 @@ with tempfile.TemporaryDirectory() as scratch:
     # The other apps do not need it either.
     status, output, calls = setup("--skip", "menu")
     assert status == 0 and f"-o {out}/bundles/set" in calls, output
+    # The backend goes to the PowerPC programs, not to IOSU's ARM ones.
+    status, output, calls = setup("--skip", "menu", "--backend", "c")
+    lines = calls.splitlines()
+    assert status == 0 and all(("--backend c" in line) == (f"-o {out}/root" in line or "bundles/set" in line) for line in lines), calls
+    assert sum("--backend c" in line for line in lines) == 2, calls
+    assert "--backend" not in setup("--skip", "menu")[2]
+    assert setup("--backend", "gcc")[0] == 2
     # Asked for, it is missed, before anything is built.
     for arguments in ((), ("--title", "menu"), ("--title", "set")):
         status, output, calls = setup(*arguments)

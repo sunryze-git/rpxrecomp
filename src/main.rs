@@ -493,6 +493,8 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
+    // Only C records the addresses.
+    options.llvm &= !options.trace_pc;
     keep |= !build;
     if keep && output.is_none() {
         return Err("--no-build and --keep-build need -o <output-dir>".into());

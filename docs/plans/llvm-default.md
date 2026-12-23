@@ -7,7 +7,7 @@ backend unless `--backend c` is given. Other platforms and PGO keep C.
 
 ## Done criteria
 
-1. `rpxrecomp` without `--backend` writes `.ll` files on x86-64 Linux and C elsewhere (`cargo test`).
+1. `rpxrecomp` without `--backend` writes `.ll` files on x86-64 Linux and C elsewhere (`tests/backend_test.py`).
 2. The AppImage carries Clang, and its toolchain compiles LLVM IR offline
    (`packaging/linux/toolchain/tests/test.py`).
 3. The packaged app compiles a program without any tools of the host
@@ -31,6 +31,9 @@ backend unless `--backend c` is given. Other platforms and PGO keep C.
 - With only the AppImage's tools and 12 jobs, on a computer busy with other work, Mario Kart 8 compiled in
   306 s (609 s with `--backend c`) and Splatoon in 331 s. Mario Kart 8 reached its menu and Splatoon its
   title screen. No races or matches were played.
+- Review by GPT 6.3 Astra: `setup.sh` could not choose C, and a program without LLVM functions skipped the
+  checks for a missing Clang and PGO. Both are fixed, with `tests/backend_test.py`. The package acceptance
+  test now also checks that Clang was used.
 
 ## Friction
 
@@ -41,3 +44,5 @@ backend unless `--backend c` is given. Other platforms and PGO keep C.
   nearly at its quota, because Cafe cannot save its settings. Set `TMPDIR` to a folder on disk.
 
 ## Later
+
+- Building a kept folder again with the other backend leaves the first one's sources there. They are not used.
