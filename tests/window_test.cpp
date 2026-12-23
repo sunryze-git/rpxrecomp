@@ -10,6 +10,7 @@
 #include "titles.h"
 #include "typeface.h"
 #include <QAccessible>
+#include <QDesktopServices>
 #include <QDir>
 #include <QDropEvent>
 #include <QMimeData>
@@ -54,6 +55,15 @@ signals:
 private:
     bool shown = false;
     int screens = 3;
+};
+
+// Takes the place of the web browser.
+class FakeBrowser : public QObject {
+    Q_OBJECT
+
+public:
+    QUrl opened;
+    Q_INVOKABLE void open(const QUrl &url) { opened = url; }
 };
 
 namespace {
@@ -661,6 +671,17 @@ int main(int argc, char **argv) {
     CHECK(QDir().rename(base + "/aside", base + "/nand"));
     comeBack();
     CHECK(status() == lacks && find("First-time setup"));
+    // The step that asks for the console's files links to the page that explains them.
+    FakeBrowser browser;
+    QDesktopServices::setUrlHandler("https", &browser, "open");
+    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Change")));
+    CHECK(find("How to get these files"));
+    QTest::qWait(50);
+    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("How to get these files")));
+    CHECK(browser.opened.path().endsWith("/docs/getting-started.md"));
+    QDesktopServices::unsetUrlHandler("https");
+    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Done")));
+    CHECK(find("Reset storage…"));
     // Repaired, it is ready, while a system app of the dump is still not built. The old failure is gone.
     write(base + "/repo/scripts/system-titles.txt", "menu:00050010/10040?00::Wii U Menu\n");
     const char *const needed[] = {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"};

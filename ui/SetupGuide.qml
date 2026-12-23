@@ -286,6 +286,12 @@ Column {
                 onClicked: NandStore.recheck()
             }
             CafeButton {
+                text: "How to get these files"
+                quiet: true
+                link: true
+                onClicked: Qt.openUrlExternally("https://github.com/sunryze-git/rpxrecomp/blob/main/docs/getting-started.md")
+            }
+            CafeButton {
                 visible: guide.revisiting
                 text: "Done"
                 quiet: true
