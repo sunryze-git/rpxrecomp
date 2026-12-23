@@ -7870,6 +7870,15 @@ void polygon_offset(latte::Processor &cp) {
             else if (enable) assert(value > 0.5f);
             else assert(std::abs(value - 0.5f) < precision);
         }
+        // The offset must not shrink with the depth, as float attachments' own units do.
+        submit(cp,{0x28450/4,std::bit_cast<uint32_t>(0.1f),0x28814/4,0x1800,0xC0012D00,3,2},false);
+        assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
+        float low;
+        std::memcpy(&low,MEM(to.image),4);
+        std::printf("polygon-offset: format %u moved 0.1 by %g\n",guest,low - 0.1f);
+        if (guest == 5 || display::open_vulkan().device.cmd_set_depth_bias2)
+            assert(std::abs(low - (0.1f + 180.f/65536)) < precision);
+        submit(cp,{0x28450/4,std::bit_cast<uint32_t>(0.5f)},false);
         const auto read_depth = [&](uint32_t enable) {
             submit(cp,{0x28814/4,enable,0x28E0C/4,std::bit_cast<uint32_t>(-180.f),0xC0012D00,3,2},false);
             assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
@@ -7884,12 +7893,14 @@ void polygon_offset(latte::Processor &cp) {
         const auto reverse_both = read_depth(0x1800);
         for (unsigned n = 0; n < 8; ++n) std::swap(ram[positions+8+n],ram[positions+16+n]);
         const float rest = std::min(front_only,reverse_front_only);
-        assert(guest == 5 ? std::abs(rest - 0.5f) < precision : rest == 0.5f);
+        assert(std::abs(rest - 0.5f) < precision);
         assert(std::max(front_only,reverse_front_only) > rest);
         assert(std::min(both,reverse_both) < rest && std::max(both,reverse_both) > rest);
         assert((front_only > rest) == (both > rest));
     }
-    std::printf("polygon-offset: float depth bias %s\n",display::open_vulkan().device.cmd_set_depth_bias2 ? "on" : "off");
+    const auto &device = display::open_vulkan().device;
+    std::printf("polygon-offset: %s depth bias\n",!device.cmd_set_depth_bias2 ? "default" :
+                device.depth_bias_representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT ? "float" : "exact unorm");
 }
 
 void depth_as_r16() {

@@ -243,12 +243,20 @@ struct Candidate {
             {"extendedDynamicState2", &eds2.extendedDynamicState2},
             {"depthClipEnable", &clip_enable.depthClipEnable},
             {"depthBiasControl", &bias.depthBiasControl},
+            {"floatRepresentation", &bias.floatRepresentation},
             {"bresenhamLines", &lines.bresenhamLines},
             {"shaderFloatControls2", &float_controls2.shaderFloatControls2},
             {"customBorderColorWithoutFormat", &border_features.customBorderColorWithoutFormat},
         };
         for (auto [name, value] : named)
             if (hidden_by_environment(name)) *value = VK_FALSE;
+    }
+
+    // Whether a depth bias can be given in units the depth format does not change.
+    bool absolute_depth_bias() const {
+        return bias.depthBiasControl && (bias.floatRepresentation ||
+                   (bias.leastRepresentableValueForceUnormRepresentation && bias.depthBiasExact)) &&
+               extension(extensions, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
     }
 
     // A feature that Vulkan 1.3 made core, reached on 1.2 through its extension.
@@ -375,8 +383,7 @@ Device::Capabilities Device::capabilities() const {
         .extended_dynamic_state2 = core13(selected.api) ||
             selected.promoted(selected.eds2.extendedDynamicState2, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME),
         .descriptor_indexing = selected.f12.descriptorIndexing != VK_FALSE,
-        .depth_bias_control = selected.bias.depthBiasControl && selected.bias.floatRepresentation &&
-            extension(selected.extensions, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME),
+        .depth_bias_control = selected.absolute_depth_bias(),
         .depth_clip_enable = selected.clip_enable.depthClipEnable &&
             extension(selected.extensions, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME),
         .shader_clip_distance = selected.features.features.shaderClipDistance != VK_FALSE,
@@ -624,10 +631,15 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             hardware.min_imported_host_pointer_alignment = host.minImportedHostPointerAlignment;
             hardware.has_external_memory_host = true;
         }
-        if (selected.bias.depthBiasControl && selected.bias.floatRepresentation &&
-            extension(selected.extensions,VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+        if (selected.absolute_depth_bias()) {
             extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
-            bias.depthBiasControl = bias.floatRepresentation = VK_TRUE;
+            bias.depthBiasControl = VK_TRUE;
+            if (selected.bias.floatRepresentation) {
+                bias.floatRepresentation = VK_TRUE;
+            } else {
+                bias.leastRepresentableValueForceUnormRepresentation = bias.depthBiasExact = VK_TRUE;
+                depth_bias_representation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+            }
             bias.pNext = sync2.pNext;
             sync2.pNext = &bias;
         }

@@ -151,7 +151,7 @@ inline bool same_draw_state(const DrawState &a, const DrawState &b) noexcept {
         !sf(a.viewport.width, b.viewport.width) || !sf(a.viewport.height, b.viewport.height) ||
         !sf(a.viewport.minDepth, b.viewport.minDepth) || !sf(a.viewport.maxDepth, b.viewport.maxDepth) ||
         !sf(a.line_width, b.line_width) ||
-        (a.depth_bias && (a.float_bias != b.float_bias || !sf(a.bias_constant, b.bias_constant) ||
+        (a.depth_bias && (a.absolute_bias != b.absolute_bias || !sf(a.bias_constant, b.bias_constant) ||
                           !sf(a.bias_clamp, b.bias_clamp) || !sf(a.bias_slope, b.bias_slope))) ||
         (a.uses_blend_constants() && std::memcmp(a.constants, b.constants, sizeof(a.constants)) != 0))
         return false;
@@ -1360,9 +1360,10 @@ void limit_extent(VkExtent2D &extent, const RawView &target) {
 }
 
 // The guest's constant offset counts units of 2^exponent, -16 for D16 and -24 for D24 buffers.
-// With VK_EXT_depth_bias_control every attachment takes the exact absolute offset, since UNORM
-// units may be up to twice 2^-bits without depthBiasExact. Otherwise UNORM attachments bias in
-// units of 2^-bits and float attachments use the D24 unit near 1. A float guest buffer counts
+// With VK_EXT_depth_bias_control every attachment takes the exact offset, as a depth or in exact units
+// of 2^-bits (2^-24 on float attachments), since UNORM units may be up to twice 2^-bits without
+// depthBiasExact. Otherwise UNORM attachments bias in units of 2^-bits and float attachments use the
+// D24 unit near 1. A float guest buffer counts
 // units of 2^(e+exponent) for the primitive's largest exponent e, where Vulkan's float unit is
 // 2^(e-23).
 void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, bool back) {
@@ -1370,15 +1371,16 @@ void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, b
     d.depth_bias = back ? s.polygon_offset_back : s.polygon_offset_front;
     d.bias_slope = s.polygon_offset[face];
     d.bias_constant = s.polygon_offset[face+1];
-    d.float_bias = false;
+    d.absolute_bias = false;
     if (d.depth_bias && s.polygon_offset_exponent < 0) {
         if (s.polygon_offset_float) {
             if (depth == VK_FORMAT_D32_SFLOAT || depth == VK_FORMAT_D32_SFLOAT_S8_UINT)
                 d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + 23);
         } else {
             const int bits = depth == VK_FORMAT_D16_UNORM ? 16 : depth == VK_FORMAT_D24_UNORM_S8_UINT ? 24 : 0;
-            d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
-            d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : bits ? bits : 24));
+            d.absolute_bias = dev.cmd_set_depth_bias2 != nullptr;
+            const bool as_depth = d.absolute_bias && dev.depth_bias_representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+            d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (as_depth ? 0 : bits ? bits : 24));
         }
     }
     d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;

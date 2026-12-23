@@ -223,6 +223,8 @@ public:
     PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask{};
     PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable{};
     PFN_vkCmdSetDepthBias2EXT cmd_set_depth_bias2{};
+    // How cmd_set_depth_bias2 reads its constant: as a depth, or in exact units of 2^-bits (2^-24 on D32F).
+    VkDepthBiasRepresentationEXT depth_bias_representation = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
     PFN_vkCmdSetProvokingVertexModeEXT cmd_set_provoking_vertex_mode{};
     PFN_vkCmdSetAlphaToCoverageEnableEXT cmd_set_alpha_to_coverage_enable{};
     PFN_vkCmdSetLogicOpEnableEXT cmd_set_logic_op_enable{};
