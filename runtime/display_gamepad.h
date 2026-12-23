@@ -1,5 +1,7 @@
 #pragma once
 #include "pad_input.h"
+#include "pad_profile.h"
+#include "pad_setup.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
@@ -8,30 +10,14 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace display::pad {
-
-// The GamePad's VPAD button bits.
-inline constexpr uint32_t kA = 0x8000, kB = 0x4000, kX = 0x2000, kY = 0x1000;
-inline constexpr uint32_t kLeft = 0x0800, kRight = 0x0400, kUp = 0x0200, kDown = 0x0100;
-inline constexpr uint32_t kZL = 0x0080, kZR = 0x0040, kL = 0x0020, kR = 0x0010;
-inline constexpr uint32_t kPlus = 0x0008, kMinus = 0x0004, kHome = 0x0002;
-inline constexpr uint32_t kStickR = 0x20000, kStickL = 0x40000;
-
-enum class MotionMode { Auto, Mouse, Stick, Off };
-
-// How the controller's raw input is read, as the user sets it.
-struct Tuning {
-    float deadzone = 0.1f;           // of a stick's travel
-    int16_t trigger = 16384;         // axis value at which ZL and ZR count as pressed
-    bool face_by_position = false;   // the four face buttons follow their place, not their letter
-    bool swap_sticks = false;
-    bool invert_left_y = false, invert_right_y = false;
-    MotionMode motion = MotionMode::Auto;
-    bool operator==(const Tuning &) const = default;
-};
 
 // A Tuning that one thread changes while another reads.
 class SharedTuning {
@@ -53,34 +39,6 @@ public:
     }
 };
 
-// What a controller reports, before it is mapped. The labels are those SDL gives the four face
-// buttons by position (south, east, west, north).
-struct RawPad {
-    std::bitset<SDL_GAMEPAD_BUTTON_COUNT> down;
-    std::array<int16_t, SDL_GAMEPAD_AXIS_COUNT> axes{};
-    std::array<SDL_GamepadButtonLabel, 4> face_labels{};
-};
-
-// The button a face button stands for. Letters follow the label on the controller, so A is A on
-// an Xbox and a Switch controller alike; a controller with no letters follows the Xbox layout.
-// With by_position, the buttons keep the GamePad's places instead (east is A, south is B, north is X
-// and west is Y).
-inline uint32_t face_button(SDL_GamepadButtonLabel label, int position, bool by_position = false) {
-    if (by_position) {
-        constexpr uint32_t places[] = {kB, kA, kY, kX};
-        return places[position];
-    }
-    switch (label) {
-    case SDL_GAMEPAD_BUTTON_LABEL_A: case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return kA;
-    case SDL_GAMEPAD_BUTTON_LABEL_B: case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return kB;
-    case SDL_GAMEPAD_BUTTON_LABEL_X: case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return kX;
-    case SDL_GAMEPAD_BUTTON_LABEL_Y: case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return kY;
-    default: break;
-    }
-    constexpr uint32_t xbox[] = {kA, kB, kX, kY};
-    return xbox[position];
-}
-
 // Radial dead zone with the remaining travel rescaled to the full range.
 inline void stick(int16_t raw_x, int16_t raw_y, float &x, float &y, float deadzone = Tuning{}.deadzone) {
     float sx = std::max(raw_x / 32767.0f, -1.0f), sy = std::max(-raw_y / 32767.0f, -1.0f);
@@ -94,37 +52,29 @@ inline void stick(int16_t raw_x, int16_t raw_y, float &x, float &y, float deadzo
     y = sy * scale;
 }
 
-inline PadState translate(const RawPad &raw, const Tuning &tuning = {}) {
+inline PadState translate(RawPad raw, const Tuning &tuning = {}, const Bindings &bindings = {}) {
     PadState state;
-    auto held = [&](SDL_GamepadButton button) { return raw.down[button]; };
     uint32_t buttons = 0;
-    constexpr SDL_GamepadButton faces[] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST,
-                                           SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH};
-    for (int i = 0; i < 4; i++)
-        if (held(faces[i])) buttons |= face_button(raw.face_labels[i], i, tuning.face_by_position);
-    const struct { SDL_GamepadButton button; uint32_t mask; } others[] = {
-        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight},
-        {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
-        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kL}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kR},
-        {SDL_GAMEPAD_BUTTON_START, kPlus}, {SDL_GAMEPAD_BUTTON_BACK, kMinus},
-        {SDL_GAMEPAD_BUTTON_LEFT_STICK, kStickL}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kStickR},
-        {SDL_GAMEPAD_BUTTON_MISC1, kHome},
+    const auto take = [&](SDL_GamepadButton first, SDL_GamepadButton second) {
+        if (!raw.down[first] || !raw.down[second]) return false;
+        raw.down[first] = raw.down[second] = false;
+        return true;
     };
-    for (const auto &[button, mask] : others)
-        if (held(button)) buttons |= mask;
-    if (raw.axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] >= tuning.trigger) buttons |= kZL;
-    if (raw.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] >= tuning.trigger) buttons |= kZR;
     // Few controllers have a HOME button to spare: Back and Start together are HOME.
-    if (held(SDL_GAMEPAD_BUTTON_BACK) && held(SDL_GAMEPAD_BUTTON_START)) buttons = (buttons & ~(kPlus | kMinus)) | kHome;
+    if (take(SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START)) buttons |= kHome;
     // Platforms such as SteamOS reserve Guide for their own overlay: both stick clicks together also open the menu.
-    const bool stick_chord = held(SDL_GAMEPAD_BUTTON_LEFT_STICK) && held(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
-    if (stick_chord) buttons &= ~(kStickL | kStickR);
+    const bool stick_chord = take(SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+    for (size_t i = 0; i < kOutputCount; i++) {
+        auto [first, second] = bindings.outputs[i];
+        if (first == kDefaultSource) first = default_source(i, raw.face_labels, tuning.face_by_position);
+        if (source_held(raw, first, tuning.trigger) || source_held(raw, second, tuning.trigger)) buttons |= kOutputs[i].button;
+    }
     stick(raw.axes[SDL_GAMEPAD_AXIS_LEFTX], raw.axes[SDL_GAMEPAD_AXIS_LEFTY], state.left_x, state.left_y,
           tuning.deadzone);
     stick(raw.axes[SDL_GAMEPAD_AXIS_RIGHTX], raw.axes[SDL_GAMEPAD_AXIS_RIGHTY], state.right_x, state.right_y,
           tuning.deadzone);
     state.buttons = buttons | directions(state);
-    state.guide = held(SDL_GAMEPAD_BUTTON_GUIDE) || stick_chord;
+    state.guide = raw.down[SDL_GAMEPAD_BUTTON_GUIDE] || stick_chord;
     return state;
 }
 
@@ -258,14 +208,19 @@ class Router {
 public:
     // Returns what the guest gets and appends the menu's key events to menu.
     PadState update(const PadState &state, Target now, uint64_t time_ms, std::vector<MenuKey> &menu) {
-        const bool sticks = state.left_x || state.left_y || state.right_x || state.right_y;
+        return update(state, state, now, time_ms, menu);
+    }
+    // The menu reads the controller as it is and the guest as the user set it up, so that no binding can
+    // lock the user out of the menu.
+    PadState update(const PadState &state, PadState guest, Target now, uint64_t time_ms, std::vector<MenuKey> &menu) {
+        const bool sticks = guest.left_x || guest.left_y || guest.right_x || guest.right_y;
         if (now == Target::Guest && target != Target::Guest) {
-            suppressed = state.buttons;
+            suppressed = guest.buttons;
             stick_suppressed = sticks;
         }
         const bool to_menu = now == Target::Menu && target != Target::Menu;
         target = now;
-        suppressed &= state.buttons;
+        suppressed &= guest.buttons;
         stick_suppressed &= sticks;
         auto want = wanted(state);
         for (size_t i = 0; i < keys.size(); i++) {
@@ -287,7 +242,6 @@ public:
             key.down = press;
         }
         if (target != Target::Guest) return {};
-        PadState guest = state;
         guest.buttons &= ~suppressed;
         if (stick_suppressed) guest.left_x = guest.left_y = guest.right_x = guest.right_y = 0;
         return guest;
@@ -366,40 +320,101 @@ public:
 
 // The controllers SDL has opened. Use it from one thread that also pumps SDL's events.
 class Gamepads {
+public:
+    // What the settings show of a controller.
+    struct Info {
+        SDL_JoystickID id = 0;
+        std::string name, model, guid;
+        bool ready = false; // SDL knows its layout
+        bool rumble = false, gyro = false, charging = false;
+        int battery = -1; // percent
+        uint32_t held = 0; // one bit per source, with triggers at the press point
+        std::array<float, SDL_GAMEPAD_AXIS_COUNT> axes{};
+        PadState guest;
+        std::array<const char *, kSources> sources{}; // names, null for one it lacks
+        std::array<int, kOutputCount> defaults{};
+    };
+    struct States {
+        PadState menu, guest;
+    };
+
+private:
     struct Pad {
         SDL_Gamepad *gamepad;
+        std::string model;
         Chord home{SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START};
         Chord menu{SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK};
     };
-    std::unordered_map<SDL_JoystickID, Pad> open;
+    std::map<SDL_JoystickID, Pad> open;
+    std::map<std::string, std::string, std::less<>> profiles; // by model
     bool started = false;
     SDL_JoystickID sensor_pad = 0;
     Aim aim;
     bool rumbling = false;
+    std::unique_ptr<SDL_Joystick, decltype(&SDL_CloseJoystick)> setup_joystick{nullptr, SDL_CloseJoystick};
+    std::optional<Setup> setup;
 
-    void rumble_pad(SDL_Gamepad *pad, bool on) {
-        // The strength and the duration cap a pattern that stays on; stopping is explicit.
-        if (on) SDL_RumbleGamepad(pad, 0x8000, 0xC000, 60'000);
-        else SDL_RumbleGamepad(pad, 0, 0, 0);
+    // Every connection of a controller shares its settings. One without an ID is told apart by all SDL knows.
+    static std::string model_of(SDL_JoystickID id) {
+        const uint16_t vendor = SDL_GetJoystickVendorForID(id), product = SDL_GetJoystickProductForID(id);
+        if (!vendor && !product) return guid_of(id);
+        char text[10];
+        SDL_snprintf(text, sizeof text, "%04x-%04x", vendor, product);
+        return text;
+    }
+    static std::string guid_of(SDL_JoystickID id) {
+        char text[33];
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), text, sizeof text);
+        return text;
+    }
+    Profile profile(const std::string &model, const Tuning &base) const {
+        const auto found = profiles.find(model);
+        return found == profiles.end() ? Profile{base} : Profile::parse(found->second, base);
+    }
+    static RawPad read(SDL_Gamepad *gamepad) {
+        RawPad raw;
+        for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; button++)
+            raw.down[button] = SDL_GetGamepadButton(gamepad, SDL_GamepadButton(button));
+        for (int axis = 0; axis < SDL_GAMEPAD_AXIS_COUNT; axis++)
+            raw.axes[axis] = SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis(axis));
+        for (int i = 0; i < 4; i++)
+            raw.face_labels[i] = SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(SDL_GAMEPAD_BUTTON_SOUTH + i));
+        return raw;
+    }
+    static bool in_use(SDL_Gamepad *gamepad, const RawPad &raw) {
+        for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
+            if (raw.down[i] && !touch_sensor(SDL_GetGamepadVendor(gamepad), SDL_GetGamepadProduct(gamepad), i)) return true;
+        return std::ranges::any_of(raw.axes, [](int value) { return std::abs(value) >= 16384; });
     }
 
-    void select_sensor() {
-        for (const auto &[id, entry] : open) {
-            SDL_Gamepad *pad = entry.gamepad;
-            if (!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) ||
-                !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true)) continue;
-            if (SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL))
-                SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
-            sensor_pad = id;
-            break;
+    // The strength and the duration cap a pattern that stays on; stopping is explicit.
+    void rumble_pad(const Pad &pad, bool on, uint32_t ms = 60'000) {
+        const float strength = on ? profile(pad.model, {}).rumble : 0;
+        SDL_RumbleGamepad(pad.gamepad, uint16_t(0x8000 * strength), uint16_t(0xC000 * strength), strength ? ms : 0);
+    }
+
+    bool use_sensor(SDL_JoystickID id) {
+        SDL_Gamepad *pad = open.at(id).gamepad;
+        if (!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) || !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true)) return false;
+        if (SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL)) SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
+        if (const auto old = open.find(sensor_pad); old != open.end()) {
+            SDL_SetGamepadSensorEnabled(old->second.gamepad, SDL_SENSOR_GYRO, false);
+            SDL_SetGamepadSensorEnabled(old->second.gamepad, SDL_SENSOR_ACCEL, false);
         }
+        sensor_pad = id;
+        aim = {};
+        return true;
+    }
+    void select_sensor() {
+        for (const auto &[id, pad] : open)
+            if (use_sensor(id)) break;
     }
 
     void add(SDL_JoystickID id) {
         if (open.contains(id)) return;
         if (SDL_Gamepad *gamepad = SDL_OpenGamepad(id)) {
-            open.emplace(id, Pad{gamepad});
-            if (rumbling) rumble_pad(gamepad, true);
+            const auto &pad = open.emplace(id, Pad{gamepad, model_of(id)}).first->second;
+            if (rumbling) rumble_pad(pad, true);
         } else SDL_Log("Cannot open the controller: %s", SDL_GetError());
         if (!sensor_pad) select_sensor();
     }
@@ -411,30 +426,72 @@ public:
             return;
         }
         started = true;
-        int count = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&count);
-        for (int i = 0; i < count; i++) add(ids[i]);
-        SDL_free(ids);
+        add_all();
     }
     ~Gamepads() {
+        setup_joystick.reset();
         for (auto &[id, pad] : open) SDL_CloseGamepad(pad.gamepad);
         if (started) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
     Gamepads(const Gamepads &) = delete;
     Gamepads &operator=(const Gamepads &) = delete;
 
+    void add_all() {
+        int count = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&count);
+        for (int i = 0; i < count; i++) add(ids[i]);
+        SDL_free(ids);
+    }
+
     bool available() const { return started; }
-    bool connected() const { return !open.empty(); }
+    bool connected() const { return !open.empty() || setup; }
     void drag(float dx, float dy) { aim.drag(dx, dy); }
     // Vibrates every controller that can, or stops them. Only a change reaches the controllers.
     void rumble(bool on) {
         if (on == rumbling) return;
         rumbling = on;
-        for (const auto &[id, pad] : open) rumble_pad(pad.gamepad, on);
+        for (const auto &[id, pad] : open) rumble_pad(pad, on);
+    }
+    void test_rumble(SDL_JoystickID id) {
+        if (const auto pad = open.find(id); pad != open.end() && !rumbling) rumble_pad(pad->second, true, 400);
     }
     Motion motion(PadState &pad, MotionMode source, bool guest, uint64_t now) {
         if (source == MotionMode::Auto && !sensor_pad) source = MotionMode::Mouse;
         return aim.update(pad, source, guest, now);
+    }
+
+    void set_profile(std::string_view model, std::string_view text) {
+        profiles.insert_or_assign(std::string(model), std::string(text));
+    }
+    // Teaches SDL a controller's layout. Those already connected with it work at once.
+    bool add_mapping(const char *mapping) {
+        if (!started || SDL_AddGamepadMapping(mapping) < 0) return false;
+        add_all();
+        return true;
+    }
+
+    // Asks for the layout of a controller. One that has a layout can get another.
+    bool begin_setup(SDL_JoystickID id) {
+        setup.reset();
+        setup_joystick.reset(SDL_OpenJoystick(id));
+        if (setup_joystick) setup.emplace(RawJoystick::read(setup_joystick.get()));
+        return bool(setup);
+    }
+    void end_setup() {
+        setup.reset();
+        setup_joystick.reset();
+    }
+    // The running setup after another look at the controller. Null when none runs or the controller left.
+    Setup *poll_setup() {
+        if (setup && !SDL_JoystickConnected(setup_joystick.get())) end_setup();
+        if (!setup) return nullptr;
+        setup->update(RawJoystick::read(setup_joystick.get()));
+        return &*setup;
+    }
+    std::string setup_mapping() const {
+        if (!setup) return {};
+        const char *name = SDL_GetJoystickName(setup_joystick.get());
+        return setup->mapping(SDL_GetJoystickGUID(setup_joystick.get()), name ? name : "");
     }
 
     void handle(const SDL_Event &event) {
@@ -455,22 +512,69 @@ public:
         }
     }
 
-    PadState state(Target target, const Tuning &tuning = {}) {
-        PadState result;
+    // The menu gets the controllers as they are and the guest as the user set them up.
+    States states(Target target, const Tuning &tuning = {}) {
+        States result;
+        SDL_JoystickID used = 0;
         for (auto &[id, pad] : open) {
-            SDL_Gamepad *gamepad = pad.gamepad;
-            RawPad raw;
-            for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; button++)
-                raw.down[button] = SDL_GetGamepadButton(gamepad, SDL_GamepadButton(button));
-            for (int axis = 0; axis < SDL_GAMEPAD_AXIS_COUNT; axis++)
-                raw.axes[axis] = SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis(axis));
-            for (int i = 0; i < 4; i++)
-                raw.face_labels[i] = SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(SDL_GAMEPAD_BUTTON_SOUTH + i));
+            // Its buttons answer the setup.
+            if (setup && id == SDL_GetJoystickID(setup_joystick.get())) continue;
+            RawPad raw = read(pad.gamepad);
+            if (id != sensor_pad && SDL_GamepadHasSensor(pad.gamepad, SDL_SENSOR_GYRO) && in_use(pad.gamepad, raw)) used = id;
             pad.home.update(raw, target, SDL_GetTicks());
             pad.menu.update(raw, target, SDL_GetTicks());
-            result = merge(result, translate(raw, tuning));
+            const Profile own = profile(pad.model, tuning);
+            result.menu = merge(result.menu, translate(raw, own.tuning));
+            result.guest = merge(result.guest, orient(translate(raw, own.tuning, own.bindings), own.tuning));
         }
+        // Motion comes from the controller in use, if it has a gyro. Two in use at once do not take turns.
+        const auto current = open.find(sensor_pad);
+        if (used && (current == open.end() || !in_use(current->second.gamepad, read(current->second.gamepad)))) use_sensor(used);
         return result;
+    }
+    PadState state(Target target, const Tuning &tuning = {}) { return states(target, tuning).menu; }
+
+    std::vector<Info> list(const Tuning &tuning) const {
+        std::vector<Info> result;
+        int count = 0;
+        SDL_JoystickID *ids = SDL_GetJoysticks(&count);
+        for (int n = 0; n < count; n++) {
+            Info info;
+            info.id = ids[n];
+            const auto found = open.find(info.id);
+            const char *name = found != open.end() ? SDL_GetGamepadName(found->second.gamepad) : SDL_GetJoystickNameForID(info.id);
+            info.name = name ? name : "";
+            info.model = model_of(info.id);
+            info.guid = guid_of(info.id);
+            if (found != open.end()) describe(info, found->second.gamepad, profile(info.model, tuning));
+            result.push_back(std::move(info));
+        }
+        SDL_free(ids);
+        return result;
+    }
+
+private:
+    static void describe(Info &info, SDL_Gamepad *gamepad, const Profile &own) {
+        info.ready = true;
+        const SDL_PropertiesID properties = SDL_GetGamepadProperties(gamepad);
+        info.rumble = SDL_GetBooleanProperty(properties, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+        info.gyro = SDL_GamepadHasSensor(gamepad, SDL_SENSOR_GYRO);
+        const SDL_PowerState power = SDL_GetGamepadPowerInfo(gamepad, &info.battery);
+        info.charging = power == SDL_POWERSTATE_CHARGING || power == SDL_POWERSTATE_CHARGED;
+        const RawPad raw = read(gamepad);
+        const SDL_GamepadType type = SDL_GetGamepadType(gamepad);
+        for (int i = 0; i < kSources; i++) {
+            const bool trigger = i >= kLeftTrigger;
+            const bool has = trigger ? SDL_GamepadHasAxis(gamepad, i == kLeftTrigger ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+                                     : SDL_GamepadHasButton(gamepad, SDL_GamepadButton(i));
+            const auto label = trigger ? SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN : SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(i));
+            if (touch_sensor(SDL_GetGamepadVendor(gamepad), SDL_GetGamepadProduct(gamepad), i)) continue;
+            if (has) info.sources[i] = source_name(type, label, i);
+            if (source_held(raw, i, own.tuning.trigger)) info.held |= 1u << i;
+        }
+        for (size_t i = 0; i < raw.axes.size(); i++) info.axes[i] = std::max(raw.axes[i] / 32767.f, -1.f);
+        for (size_t i = 0; i < kOutputCount; i++) info.defaults[i] = default_source(i, raw.face_labels, own.tuning.face_by_position);
+        info.guest = orient(translate(raw, own.tuning, own.bindings), own.tuning);
     }
 };
 

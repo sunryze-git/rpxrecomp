@@ -447,7 +447,7 @@ $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
-$(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h
+$(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan sdl3)
 
 $(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h
@@ -541,7 +541,7 @@ $(BUILD)/geometry_test: geometry_test.cpp ../runtime/display_geometry.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ geometry_test.cpp $(shell pkg-config --cflags sdl3)
 
-$(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/pad_input.h ../runtime/pad_script.h
+$(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/pad_input.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/pad_script.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ gamepad_test.cpp $(shell pkg-config --cflags --libs sdl3)
 
@@ -550,7 +550,7 @@ $(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
 DISPLAY_TEST_SOURCES := ../runtime/gx2_vk_host.cpp ../runtime/mods.cpp $(filter-out ../runtime/gx2_vk_scan.cpp ../runtime/gx2_surface.cpp,$(VULKAN_SOURCES))
-$(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
+$(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_SOURCES) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
 

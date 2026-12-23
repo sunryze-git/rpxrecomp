@@ -544,6 +544,346 @@ void test_virtual_controller() {
     SDL_Quit();
 }
 
+void test_bindings() {
+    const Tuning base{0.3f, 9000};
+    CHECK(Profile::parse("", base).tuning == base && Profile::parse("", base).bindings == Bindings{});
+    const Profile own = Profile::parse("deadzone=0.2;trigger=0.5;faces=1;swapSticks=1;rumble=0.25;a=16;a2=27;minus=-1", base);
+    CHECK(own.tuning.deadzone == 0.2f && own.tuning.trigger == 16384 && own.tuning.face_by_position && own.tuning.swap_sticks);
+    CHECK(own.rumble == 0.25f && own.bindings.outputs[0].first == 16 && own.bindings.outputs[0].second == kRightTrigger);
+    // Text that cannot be right changes nothing.
+    const Profile bad = Profile::parse("deadzone=x;=1;a;a=99;a=1.5;a3=1;zz=1;;trigger=nan;b=-2", base);
+    CHECK(bad.tuning == base && bad.bindings == Bindings{});
+
+    // A paddle presses A in addition to its button, and a button can move to another one.
+    Bindings bindings = Profile::parse("a2=16;b=9;l=1", {}).bindings;
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1}), {}, bindings).buttons == kA);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_SOUTH}), {}, bindings).buttons == kA);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}), {}, bindings).buttons == kB);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_EAST}), {}, bindings).buttons == kL);
+    bindings = Profile::parse("home=26;zl=5", {}).bindings;
+    RawPad trigger = pressed({});
+    trigger.axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = 32767;
+    CHECK(translate(trigger, {}, bindings).buttons == kHome);
+    // The pairs keep their meaning whatever their buttons are bound to.
+    bindings = Profile::parse("a2=4;b2=6;x2=7;y2=8", {}).bindings;
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START}), {}, bindings).buttons == kHome);
+    const PadState menu = translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK}), {}, bindings);
+    CHECK(menu.guide && !menu.buttons);
+
+    // The menu and the guest can see different buttons. One held as the menu closes stays unpressed as the guest has it.
+    Router router;
+    std::vector<MenuKey> keys;
+    PadState plain, bound;
+    plain.buttons = kB;
+    bound.buttons = kL;
+    router.update({}, {}, Target::Menu, 0, keys);
+    router.update(plain, bound, Target::Menu, 10, keys);
+    CHECK(keys.size() == 1 && has(keys, kKeyBack, true));
+    CHECK(router.update(plain, bound, Target::Guest, 20, keys).buttons == 0);
+    router.update({}, {}, Target::Guest, 30, keys);
+    CHECK(router.update(plain, bound, Target::Guest, 40, keys).buttons == kL);
+}
+
+void test_setup() {
+    RawJoystick rest{std::vector<bool>(12), {0, 0, 0, 0}, {0}};
+    Setup setup(rest);
+    // One trigger rests at the end of its axis, which it reports late.
+    rest.axes[2] = -32768;
+    setup.update(rest);
+    const auto give = [&](auto change) {
+        RawJoystick raw = rest;
+        change(raw);
+        const size_t before = setup.step();
+        setup.update(raw);
+        CHECK(setup.step() == before + 1);
+        setup.update(raw); // still held
+        CHECK(setup.step() == before + 1);
+        setup.update(rest);
+    };
+    for (int button : {1, 2, 0, 3}) give([&](RawJoystick &raw) { raw.buttons[button] = true; });
+    for (int side : {SDL_HAT_UP, SDL_HAT_DOWN, SDL_HAT_LEFT}) give([&](RawJoystick &raw) { raw.hats[0] = side; });
+    give([&](RawJoystick &raw) { raw.hats[0] = SDL_HAT_RIGHT; });
+    // A button that has a place already skips a step, here the left shoulder.
+    give([&](RawJoystick &raw) { raw.buttons[1] = true; });
+    give([&](RawJoystick &raw) { raw.buttons[5] = true; });
+    setup.back();
+    setup.update(rest);
+    CHECK(setup.step() == 9);
+    give([&](RawJoystick &raw) { raw.buttons[6] = true; });
+    give([&](RawJoystick &raw) { raw.axes[2] = 32767; });
+    give([&](RawJoystick &raw) { raw.axes[3] = -32768; });
+    while (setup.step() < Setup::kFirstStick) setup.skip();
+    setup.update(rest);
+    give([&](RawJoystick &raw) { raw.axes[0] = 32767; });
+    give([&](RawJoystick &raw) { raw.axes[1] = -32768; });
+    CHECK(!setup.done());
+    // A stick's axis has one place, whichever way it is pushed.
+    RawJoystick same = rest;
+    same.axes[0] = -32768;
+    setup.update(same);
+    CHECK(setup.step() == 18);
+    setup.update(rest);
+    give([&](RawJoystick &raw) { raw.buttons[2] = true; });
+    setup.skip();
+    CHECK(setup.done());
+    const std::string mapping = setup.mapping({}, "Odd, pad");
+    CHECK(mapping == std::string(32, '0') + ",Odd  pad,a:b1,b:b2,x:b0,y:b3,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,"
+          "rightshoulder:b6,lefttrigger:a2,righttrigger:-a3,leftx:a0,lefty:a1~,platform:" + SDL_GetPlatform() + ",");
+    // The button and the hat held as it starts count after they were let go.
+    RawJoystick held = rest;
+    held.buttons[0] = true;
+    held.hats[0] = SDL_HAT_UP;
+    Setup early(held);
+    early.update(held);
+    early.update(held);
+    CHECK(early.step() == 0);
+    early.update(rest);
+    early.update(held);
+    CHECK(early.step() == 1);
+    // The two halves of an axis can be two triggers.
+    Setup shared(rest);
+    while (shared.step() < 10) shared.skip();
+    for (int value : {32767, -32768}) {
+        shared.update(rest);
+        RawJoystick pulled = rest;
+        pulled.axes[3] = int16_t(value);
+        shared.update(pulled);
+    }
+    CHECK(shared.step() == 12);
+    Setup empty(rest);
+    while (!empty.done()) empty.skip();
+    CHECK(empty.mapping({}, "x").empty());
+}
+
+// A virtual device whose state the test sets.
+struct Device {
+    struct Motors {
+        uint16_t low = 0, high = 0;
+    } motors;
+    SDL_JoystickID id = 0;
+    SDL_Joystick *joystick = nullptr;
+
+    Device(const char *name, uint16_t vendor, uint16_t product, SDL_JoystickType type, bool gyro = false) {
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = type;
+        desc.vendor_id = vendor;
+        desc.product_id = product;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.name = name;
+        const SDL_VirtualJoystickSensorDesc sensors[] = {{SDL_SENSOR_GYRO, 100}};
+        desc.sensors = sensors;
+        desc.nsensors = gyro;
+        desc.SetSensorsEnabled = [](void *, bool) { return true; };
+        desc.userdata = &motors;
+        desc.Rumble = [](void *user, Uint16 low, Uint16 high) {
+            *static_cast<Motors *>(user) = {low, high};
+            return true;
+        };
+        id = SDL_AttachVirtualJoystick(&desc);
+        joystick = SDL_OpenJoystick(id);
+        CHECK(id && joystick);
+    }
+    ~Device() {
+        SDL_CloseJoystick(joystick);
+        SDL_DetachVirtualJoystick(id);
+    }
+    void press(int button, bool down = true) {
+        SDL_SetJoystickVirtualButton(joystick, button, down);
+        SDL_UpdateJoysticks();
+    }
+    void axis(int index, int16_t value) {
+        SDL_SetJoystickVirtualAxis(joystick, index, value);
+        SDL_UpdateJoysticks();
+    }
+};
+
+// Only what the test attaches takes part.
+void pump(Gamepads &pads, std::initializer_list<const Device *> devices) {
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        const bool pad = event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED;
+        for (const Device *device : devices)
+            if (pad && event.gdevice.which == device->id) pads.handle(event);
+    }
+}
+
+const Gamepads::Info *info(const std::vector<Gamepads::Info> &list, const Device &device) {
+    const auto found = std::ranges::find(list, device.id, &Gamepads::Info::id);
+    return found == list.end() ? nullptr : &*found;
+}
+
+void test_devices() {
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        std::printf("skip virtual devices: %s\n", SDL_GetError());
+        return;
+    }
+    {
+        Gamepads pads;
+        Device first("First", 0x1111, 1, SDL_JOYSTICK_TYPE_GAMEPAD, true), second("Second", 0x1111, 2, SDL_JOYSTICK_TYPE_GAMEPAD, true);
+        pump(pads, {&first, &second});
+        auto list = pads.list({});
+        CHECK(info(list, first) && info(list, first)->ready && info(list, first)->name == "First");
+        CHECK(info(list, first)->model == "1111-0001" && info(list, first)->rumble && info(list, first)->gyro);
+        CHECK(!info(list, first)->sources[SDL_GAMEPAD_BUTTON_GUIDE]);
+
+        // Settings reach the model they are for, and only the guest.
+        pads.set_profile("1111-0002", "a=9;l=-1;rumble=0.5");
+        second.press(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        auto states = pads.states(Target::Guest);
+        CHECK(states.guest.buttons == kA && states.menu.buttons == kL);
+        list = pads.list({});
+        CHECK(info(list, second)->held == 1u << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER && info(list, second)->guest.buttons == kA);
+        CHECK(!info(list, first)->held);
+        second.press(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        first.press(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        CHECK(pads.states(Target::Guest).guest.buttons == kL);
+
+        // Motion follows the controller in use, and stays while both are.
+        const auto sensing = [&](const Device &device) {
+            return SDL_GamepadSensorEnabled(SDL_GetGamepadFromID(device.id), SDL_SENSOR_GYRO);
+        };
+        CHECK(sensing(first) && !sensing(second));
+        second.press(SDL_GAMEPAD_BUTTON_SOUTH);
+        pads.states(Target::Guest);
+        CHECK(sensing(first) && !sensing(second));
+        first.press(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        pads.states(Target::Guest);
+        CHECK(!sensing(first) && sensing(second));
+        second.press(SDL_GAMEPAD_BUTTON_SOUTH, false);
+        pads.states(Target::Guest);
+        CHECK(!sensing(first) && sensing(second));
+
+        // The controller whose layout is asked for drives nothing meanwhile, and the others still do.
+        CHECK(pads.begin_setup(first.id));
+        first.press(SDL_GAMEPAD_BUTTON_SOUTH);
+        CHECK(!pads.states(Target::Menu).menu.buttons);
+        second.press(SDL_GAMEPAD_BUTTON_EAST);
+        CHECK(pads.states(Target::Menu).menu.buttons == kB);
+        second.press(SDL_GAMEPAD_BUTTON_EAST, false);
+        first.press(SDL_GAMEPAD_BUTTON_SOUTH, false);
+        pads.end_setup();
+
+        pads.rumble(true);
+        CHECK(first.motors.low == 0x8000 && first.motors.high == 0xC000);
+        CHECK(second.motors.low == 0x4000 && second.motors.high == 0x6000);
+        pads.rumble(false);
+        CHECK(!first.motors.low && !second.motors.low);
+        pads.test_rumble(second.id);
+        CHECK(!first.motors.low && second.motors.low == 0x4000);
+    }
+    {
+        // A thumb resting on a Steam controller, or a controller without a gyro, does not hold or take the motion.
+        Gamepads pads;
+        Device steam("Steam", 0x28de, 0x1142, SDL_JOYSTICK_TYPE_GAMEPAD, true), other("Other", 0x1111, 3, SDL_JOYSTICK_TYPE_GAMEPAD, true),
+            plain("Plain", 0x1111, 4, SDL_JOYSTICK_TYPE_GAMEPAD);
+        pump(pads, {&steam, &other, &plain});
+        steam.press(SDL_GAMEPAD_BUTTON_MISC3);
+        other.press(SDL_GAMEPAD_BUTTON_SOUTH);
+        plain.press(SDL_GAMEPAD_BUTTON_SOUTH);
+        pads.states(Target::Guest);
+        CHECK(SDL_GamepadSensorEnabled(SDL_GetGamepadFromID(other.id), SDL_SENSOR_GYRO));
+        CHECK(!SDL_GamepadSensorEnabled(SDL_GetGamepadFromID(steam.id), SDL_SENSOR_GYRO));
+    }
+    std::string mapping;
+    {
+        // A joystick without a layout is listed and does nothing until its setup is done.
+        Gamepads pads;
+        Device odd("Odd stick", 0x2222, 1, SDL_JOYSTICK_TYPE_UNKNOWN);
+        pump(pads, {&odd});
+        odd.press(3);
+        auto list = pads.list({});
+        CHECK(info(list, odd) && !info(list, odd)->ready && info(list, odd)->name == "Odd stick");
+        CHECK(!pads.states(Target::Guest).guest.buttons);
+        odd.press(3, false);
+        CHECK(!pads.poll_setup() && pads.begin_setup(odd.id));
+        pads.poll_setup();
+        odd.press(3);
+        CHECK(pads.poll_setup()->step() == 1);
+        odd.press(3, false);
+        pads.poll_setup();
+        while (!pads.poll_setup()->done()) pads.poll_setup()->skip();
+        mapping = pads.setup_mapping();
+        pads.end_setup();
+        CHECK(!pads.add_mapping("nonsense"));
+        CHECK(pads.add_mapping(mapping.c_str()));
+        pump(pads, {&odd});
+        list = pads.list({});
+        CHECK(info(list, odd)->ready);
+        odd.press(3);
+        CHECK(pads.states(Target::Guest).guest.buttons == kA);
+    }
+    SDL_Quit();
+    // The next start gets the saved layout first and the controller later.
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) return;
+    for (const bool saved : {false, true}) {
+        Gamepads pads;
+        if (saved) CHECK(pads.add_mapping(mapping.c_str()));
+        Device odd("Odd stick", 0x2222, 1, SDL_JOYSTICK_TYPE_UNKNOWN);
+        pump(pads, {&odd});
+        odd.press(3);
+        CHECK(pads.states(Target::Guest).guest.buttons == (saved ? kA : 0));
+    }
+    SDL_Quit();
+}
+
+// Each type of controller with names or letters of its own, by the IDs of a real one: its letters
+// give the right buttons and every button it has gets a name of its own.
+void test_types() {
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) return;
+    const struct {
+        uint16_t vendor, product;
+        SDL_GamepadType type;
+        uint32_t south, east, west, north;
+        const char *bottom, *trigger;
+    } types[] = {
+        {0x045e, 0x028e, SDL_GAMEPAD_TYPE_XBOX360, kA, kB, kX, kY, "A", "LT"},
+        {0x054c, 0x0268, SDL_GAMEPAD_TYPE_PS3, kA, kB, kX, kY, "Cross", "L2"},
+        {0x054c, 0x09cc, SDL_GAMEPAD_TYPE_PS4, kA, kB, kX, kY, "Cross", "L2"},
+        {0x054c, 0x0ce6, SDL_GAMEPAD_TYPE_PS5, kA, kB, kX, kY, "Cross", "L2"},
+        {0x057e, 0x2009, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO, kB, kA, kY, kX, "B", "ZL"},
+        {0x057e, 0x2006, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT, kB, kA, kY, kX, "B", "ZL"},
+        {0x057e, 0x2007, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT, kB, kA, kY, kX, "B", "ZL"},
+        {0x057e, 0x0337, SDL_GAMEPAD_TYPE_GAMECUBE, kA, kX, kB, kY, "A", "L"},
+        {0x28de, 0x1142, SDL_GAMEPAD_TYPE_STEAM, kA, kB, kX, kY, "A", "LT"},
+    };
+    for (const auto &type : types) {
+        Gamepads pads;
+        Device device("Typed", type.vendor, type.product, SDL_JOYSTICK_TYPE_GAMEPAD);
+        pump(pads, {&device});
+        const auto list = pads.list({});
+        const auto *pad = info(list, device);
+        CHECK(pad && pad->ready);
+        if (!pad || !pad->ready) continue;
+        SDL_Gamepad *gamepad = SDL_GetGamepadFromID(device.id);
+        RawPad raw;
+        for (int i = 0; i < 4; i++) raw.face_labels[i] = SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(i));
+        const uint32_t faces[] = {type.south, type.east, type.west, type.north};
+        for (int i = 0; i < 4; i++) {
+            raw.down.reset();
+            raw.down[i] = true;
+            const uint32_t got = translate(raw).buttons;
+            if (got != faces[i]) std::printf("%04x:%04x type %d button %d gives %x\n", type.vendor, type.product, SDL_GetGamepadType(gamepad), i, got);
+            CHECK(got == faces[i]);
+        }
+        CHECK(SDL_GetGamepadType(gamepad) == type.type);
+        CHECK(pad->sources[0] && std::string(pad->sources[0]) == type.bottom);
+        CHECK(pad->sources[kLeftTrigger] && std::string(pad->sources[kLeftTrigger]) == type.trigger);
+        // A thumb that rests on a Steam controller's stick presses nothing.
+        const bool steam = type.type == SDL_GAMEPAD_TYPE_STEAM;
+        device.press(SDL_GAMEPAD_BUTTON_MISC3);
+        const auto touched = pads.list({});
+        CHECK(bool(info(touched, device)->held) == !steam && bool(pad->sources[SDL_GAMEPAD_BUTTON_MISC3]) == !steam);
+        // The virtual device has every button. A single Joy-Con has no triggers and one button beside Guide.
+        if (type.product == 0x2006 || type.product == 0x2007) continue;
+        for (int i = 0; i < kSources; i++)
+            for (int j = 0; j < i; j++)
+                CHECK(!pad->sources[i] || !pad->sources[j] || std::string(pad->sources[i]) != pad->sources[j]);
+    }
+    SDL_Quit();
+}
+
 } // namespace
 
 int main() {
@@ -558,6 +898,10 @@ int main() {
     test_motion();
     test_script();
     test_virtual_controller();
+    test_bindings();
+    test_setup();
+    test_devices();
+    test_types();
     std::printf(failures ? "gamepad_test: %d failure(s)\n" : "gamepad_test: ok\n", failures);
     return failures != 0;
 }
