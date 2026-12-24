@@ -21,6 +21,8 @@ void screen_flip(PPCContext *) {}
 void wrapped_flip(PPCContext *) {}
 void host_copy(PPCContext *) {}
 HleFunction g_host_copy("OSBlockMove", host_copy), g_host_ticks("OSGetTick", host_copy);
+HleFunction g_internal("TestInternal", host_copy);
+HleInternal g_internal_mark("TestInternal");
 } // namespace
 
 void crash_report(const char *message) { fprintf(stderr, "%s\n", message); }
@@ -143,6 +145,16 @@ static void check_generated_code(Process &title) {
 }
 
 // Bundles that cannot load are skipped with a reason, from both directories unless RECOMP_BUNDLES names one.
+// A name the guest gives never reaches a runtime-internal function, even once the runtime has
+// given it an address.
+static void check_internal_names() {
+    assert(!hle_address_or_zero("TestInternal") && !hle_stub_address("TestInternal"));
+    const uint32_t address = hle_address("TestInternal");
+    assert(address && ppc_lookup_slow(address) == host_copy);
+    assert(!hle_address_or_zero("TestInternal") && !hle_stub_address("TestInternal"));
+    assert(hle_address_or_zero("OSGetTick") && hle_stub_address("TestUnknown"));
+}
+
 static void check_bundle_scan() {
     namespace fs = std::filesystem;
     char pattern[] = "/tmp/recomp-bundles-XXXXXX";
@@ -240,6 +252,7 @@ static void check_bundle_scan() {
 }
 
 int main() {
+    check_internal_names();
     check_bundle_scan();
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
@@ -247,7 +260,8 @@ int main() {
                                     {1, "OSBlockMove", 0x02000000, 1},
                                     {1, "OSGetTick", 0x02000000, 1},
                                     {0, "OSBlockMove", 0x02000000, 1}};
-    const RecompImport imports[] = {{0, "coreinit", "OSBlockMove", 0xC0000004, 1, nullptr},
+    const RecompImport imports[] = {{0, "coreinit", "TestInternal", 0xC0000010, 1, nullptr},
+                                    {0, "coreinit", "OSBlockMove", 0xC0000004, 1, nullptr},
                                     {0, "coreinit", "OSScreenFlipBuffersEx", 0xC0000000, 1, nullptr},
                                     {0, "coreinit", "OSGetTick", 0xC0000008, 1, nullptr},
                                     {1, "main", "OSBlockMove", 0xC000000C, 1, nullptr}};
@@ -322,9 +336,9 @@ int main() {
         assert(tables[n % 2][1] == wrapped_flip);
         if (n % 2) {
             // Only coreinit's block copies and fills prefer the host over the recompiled export.
-            assert(title->imports[0].fn == host_copy);
-            assert(title->imports[1].fn == wrapped_flip);
-            assert(title->imports[2].fn == entry && title->imports[3].fn == entry);
+            assert(!title->imports[0].fn && title->imports[1].fn == host_copy);
+            assert(title->imports[2].fn == wrapped_flip);
+            assert(title->imports[3].fn == entry && title->imports[4].fn == entry);
         }
         previous = title->instance;
         title->exiting = true;

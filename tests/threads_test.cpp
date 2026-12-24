@@ -820,6 +820,7 @@ bool test_coreinit_system_thread_band() {
                     g_fake_create.resumed_eff_prio, g_fake_create.resumed_base_prio, test.main.ctx.r[1]);
         return ok;
     };
+    if (!hle_internal_names().contains("RecompSystemThreadEntry")) return false;
     return check(false) && check(true);
 }
 

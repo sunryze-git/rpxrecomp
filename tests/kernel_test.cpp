@@ -275,6 +275,10 @@ void test_boot() {
         CHECK(ld32(functions) == hle_address("__KernelHostDriverName0"));
         CHECK(ld32(functions + 8) == hle_address("__KernelHostDriverAcquired"));
         CHECK(ld32(functions + 0xC) == hle_address("__KernelHostDriverReleased"));
+        // No library exports them.
+        for (const char *name : {"__KernelHostDriverName0", "__KernelHostDriverName3", "__KernelHostDriverAcquired",
+                                 "__KernelHostDriverReleased"})
+            CHECK(hle_internal_names().contains(name));
         // The name does not depend on the context passed.
         CHECK(strcmp(guest_string(call("__KernelHostDriverName0", 7)), "TestDriver") == 0);
     }

@@ -943,9 +943,13 @@ template <size_t Index> void driver_name(PPCContext *c) {
     c->r[3] = find(current_process()).driver_names.at(Index);
     sched_leave();
 }
+HleFunction register_driver_name(size_t index, ppc_func_t *fn) {
+    const std::string name = "__KernelHostDriverName" + std::to_string(index);
+    HleInternal{name.c_str()};
+    return HleFunction(name.c_str(), fn);
+}
 template <size_t... Index> auto make_driver_names(std::index_sequence<Index...>) {
-    return std::array<HleFunction, sizeof...(Index)>{
-        HleFunction(("__KernelHostDriverName" + std::to_string(Index)).c_str(), driver_name<Index>)...};
+    return std::array<HleFunction, sizeof...(Index)>{register_driver_name(Index, driver_name<Index>)...};
 }
 const auto g_driver_names = make_driver_names(std::make_index_sequence<kMaxHostDrivers>());
 
@@ -979,6 +983,8 @@ void register_host_drivers(PPCContext *c, KProcess &p) {
 
 } // namespace
 
+static HleInternal internal_driver_acquired("__KernelHostDriverAcquired");
+static HleInternal internal_driver_released("__KernelHostDriverReleased");
 HLE(__KernelHostDriverAcquired) {
     if (ARG(0) >= host_drivers().size()) RETURN(kError);
     if (g_log) log("%s acquired the foreground", host_drivers()[ARG(0)].name);

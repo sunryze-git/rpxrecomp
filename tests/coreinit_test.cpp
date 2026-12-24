@@ -81,7 +81,7 @@ uint32_t hle_address(const char *) { return 0; }
 void mem_commit(uint32_t, uint32_t) {}
 std::pair<uint32_t, uint32_t> kernel::foreground_bucket(Process &) { return {}; }
 uint32_t hle_address_or_zero(const char *name) { return !strcmp(name, "AXGetRendererFreq") ? 0x5200 : 0; }
-uint32_t hle_stub_address(const char *) { return 0; }
+uint32_t hle_stub_address(const char *name) { return !strcmp(name, "Unimplemented") ? 0x5600 : 0; }
 const char *hle_name(uint32_t address, bool &) { return address == 0xC8000000 ? "callback" : nullptr; }
 
 constexpr uint32_t kEntryX = 0x5000;
@@ -365,8 +365,16 @@ static void test_unit_heap() {
     impl_MEMDestroyUnitHeap(&c);
 }
 
+// The default heap's functions are reached through the variables that hold their addresses.
+static void test_internal_names() {
+    for (const char *name : {"default_heap_alloc", "default_heap_alloc_aligned", "default_heap_free"})
+        assert(hle_internal_names().contains(name));
+    assert(!hle_internal_names().contains("MEMAllocFromUnitHeap"));
+}
+
 int main() {
     alarm(30);
+    test_internal_names();
     test_local_time();
     static uint8_t memory[4096];
     memcpy(memory + kNameX, "X", 2);
@@ -394,6 +402,20 @@ int main() {
     };
     assert(lookup("AXGetRendererFreq") == 0x5200);
     assert(lookup("DRCVS_Process") == 0x5400);
+    // A library without recompiled code: a stub stands in for what is missing, and a name the
+    // lookups refuse is not found.
+    auto host_lookup = [&](const char *name) {
+        strcpy((char *)memory + 512, name);
+        cpu.r[3] = kHostLibraryHandle;
+        cpu.r[4] = 0;
+        cpu.r[5] = 512;
+        cpu.r[6] = 544;
+        st32(544, 1);
+        impl_OSDynLoad_FindExport(&cpu);
+        return std::pair{(int32_t)cpu.r[3], ld32(544)};
+    };
+    assert((host_lookup("Unimplemented") == std::pair{0, 0x5600u}));
+    assert((host_lookup("default_heap_free") == std::pair{kModuleNotFound, 0u}));
     test_block_copies(memory);
     test_unit_heap();
     test_second_acquire_waits(process);

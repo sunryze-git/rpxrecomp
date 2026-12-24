@@ -697,6 +697,7 @@ void start_coreinit_thread(const char *name, void (*body)(PPCContext *), int cor
 } // namespace
 
 // The entry of a system thread on the recompiled coreinit.
+static HleInternal internal_system_thread_entry("RecompSystemThreadEntry");
 HLE_UNLOCKED(RecompSystemThreadEntry) {
     sched_enter();
     void (*body)(PPCContext *) = g_coreinit_thread_bodies.at(ARG(0));

@@ -96,6 +96,9 @@ HLE(default_heap_alloc_aligned) { RETURN(default_alloc(ARG(0), (int32_t)ARG(1)))
 HLE(default_heap_free) {
     if (ARG(0)) heap_at(g_heap_table->mem2)->blocks.free(ARG(0));
 }
+static HleInternal internal_default_alloc("default_heap_alloc");
+static HleInternal internal_default_alloc_aligned("default_heap_alloc_aligned");
+static HleInternal internal_default_free("default_heap_free");
 static HleData data_MEMAllocFromDefaultHeap("MEMAllocFromDefaultHeap", [](uint32_t addr) { st32(addr, hle_address("default_heap_alloc")); });
 static HleData data_MEMAllocFromDefaultHeapEx("MEMAllocFromDefaultHeapEx", [](uint32_t addr) { st32(addr, hle_address("default_heap_alloc_aligned")); });
 static HleData data_MEMFreeToDefaultHeap("MEMFreeToDefaultHeap", [](uint32_t addr) { st32(addr, hle_address("default_heap_free")); });

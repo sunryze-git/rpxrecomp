@@ -392,8 +392,9 @@ HLE(OSDynLoad_FindExport) {
         RETURN(kModuleNotFound);
     }
     uint32_t addr = hle_address_or_zero(name);
-    st32(out, addr ? addr : hle_stub_address(name));
-    RETURN(0);
+    if (!addr) addr = hle_stub_address(name);
+    st32(out, addr);
+    RETURN(addr ? 0 : kModuleNotFound);
 }
 HLE(OSDynLoad_SetAllocator) { RETURN(0); }
 

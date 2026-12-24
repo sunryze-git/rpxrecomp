@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -274,6 +275,15 @@ WaitTimes &wait_times();
 struct HleFunction {
     HleFunction(const char *name, ppc_func_t *fn);
 };
+// Names of host functions that no library exports. Only the runtime resolves them (hle_address):
+// a program that imports one or asks for it by name finds nothing. Inline for the unit tests.
+inline std::set<std::string, std::less<>> &hle_internal_names() {
+    static std::set<std::string, std::less<>> names;
+    return names;
+}
+struct HleInternal {
+    explicit HleInternal(const char *name) { hle_internal_names().emplace(name); }
+};
 // GamePad input, written by the window's event loop and read by the vpad functions.
 struct InputState {
     // Keyboard buttons and controller buttons are kept apart so neither releases the other's.
@@ -330,12 +340,13 @@ struct HleData {
 
 // Guest address that calls the named host function, for storing in guest function pointers.
 uint32_t hle_address(const char *name);
-// As hle_address, but returns 0 when there is no host implementation.
+// For a name the guest gave: returns 0 when no library exports a host implementation of it.
 uint32_t hle_address_or_zero(const char *name);
 // The name of the host function or stub at an address hle_address or hle_stub_address gave out, or
 // null. stub says whether it is a stub for an unimplemented export.
 const char *hle_name(uint32_t addr, bool &stub);
 // Guest address of a stub for a function nothing implements. Calling it logs once and returns 0.
+// Returns 0 for a runtime-internal name.
 uint32_t hle_stub_address(const char *name);
 
 #define ARG(n) (c->r[3 + (n)])

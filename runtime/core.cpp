@@ -203,7 +203,7 @@ void bind_imports(Process &process) {
             const int module = module_by_name(import.lib);
             const uint32_t addr = module_export(bundle, module, import.name, true);
             const auto found = function_registry().find(import.name);
-            const bool host = found != function_registry().end();
+            const bool host = found != function_registry().end() && !hle_internal_names().contains(import.name);
             if (addr && !(host && module == coreinit && prefers_host(import.name))) {
                 process.imports[i].fn = ppc_lookup(addr);
             } else if (host) {
@@ -474,13 +474,10 @@ uint32_t map_codegen_area(uint32_t size) {
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { function_registry()[name] = fn; }
 HleData::HleData(const char *name, void (*init)(uint32_t)) { data_registry()[name] = init; }
 
-uint32_t hle_address(const char *name) {
-    uint32_t addr = hle_address_or_zero(name);
-    if (!addr) fatal("no host implementation of %s", name);
-    return addr;
-}
+namespace {
 
-uint32_t hle_address_or_zero(const char *name) {
+// The address of the host function registered under a name, or 0.
+uint32_t registered_address(const char *name) {
     std::unique_lock lock(g_hle_lock);
     auto existing = g_hle_addresses.find(name);
     if (existing != g_hle_addresses.end()) return existing->second;
@@ -491,6 +488,18 @@ uint32_t hle_address_or_zero(const char *name) {
     if (slot < kMaxHleSlots) g_hle_table[slot].store(found->second, std::memory_order_release);
     else g_hle_functions[addr] = found->second;
     return addr;
+}
+
+} // namespace
+
+uint32_t hle_address(const char *name) {
+    uint32_t addr = registered_address(name);
+    if (!addr) fatal("no host implementation of %s", name);
+    return addr;
+}
+
+uint32_t hle_address_or_zero(const char *name) {
+    return hle_internal_names().contains(name) ? 0 : registered_address(name);
 }
 
 namespace {
@@ -520,6 +529,7 @@ void call_generated(PPCContext *c) {
 } // namespace
 
 uint32_t hle_stub_address(const char *name) {
+    if (hle_internal_names().contains(name)) return 0;
     std::unique_lock lock(g_hle_lock);
     auto existing = g_hle_addresses.find(name);
     if (existing != g_hle_addresses.end()) return existing->second;
