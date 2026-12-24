@@ -1410,7 +1410,8 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
     if (type == 3) {
         // A variable-size memcpy call costs more than decoding a small packet, so copy 32 bytes where
         // the buffer has them.
-        if (count <= 8 && cursor.words - cursor.pos > 8) memcpy(packet_body.data(), p + 4, 32);
+        const bool set = (header & 0xF800) == 0x6800;
+        if ((set || count <= 8) && cursor.words - cursor.pos > 8) memcpy(packet_body.data(), p + 4, 32);
         else memcpy(packet_body.data(), p + 4, size_t(count) * 4);
     }
     auto arg = [&](uint32_t n) { return word(packet_body.data() + n * 4); };
