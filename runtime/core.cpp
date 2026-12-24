@@ -1454,7 +1454,14 @@ int main(int argc, char **argv) {
     // Apply saved engine settings before starting the guest.
     const bool window = display::has_window();
     // With the application window and nothing chosen on the command line, the library comes first.
-    if (argc == 1 && window && !getenv("RECOMP_COLDBOOT_TITLE")) {
+    const bool library_first = argc == 1 && window && !getenv("RECOMP_COLDBOOT_TITLE");
+    // For coding agents, whose own runners would disturb the test bench (docs/bench.md).
+    if (getenv("CAFE_BENCH_ONLY") && !getenv("CAFE_BENCH_JOB") && !library_first) {
+        fputs("cafe: CAFE_BENCH_ONLY is set, so titles start only through scripts/bench.py. "
+              "Use its submit command, or debug --reason for a live process.\n", stderr);
+        return 2;
+    }
+    if (library_first) {
         find_titles(false);
         auto library = make_library();
         // The library started this process for one title, which it already chose.
