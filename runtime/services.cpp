@@ -97,6 +97,20 @@ constexpr uint32_t kUcFailed = 0xFFFFFFFF;
 
 std::string item_name(const SysConfigItem &item) { return std::string(item.name, strnlen(item.name, sizeof item.name)); }
 
+// The host allocates by the guest's counts and sizes. Both are far above what a title asks for
+// in one call or stores in one item.
+constexpr uint32_t kMaxUcItems = 1024, kMaxUcItemSize = 0x10000;
+
+// Whether a call's item count and array are in range.
+bool valid_items(uint32_t count, uint32_t items) {
+    return !count || (count <= kMaxUcItems && mapped_memory(items, count * sizeof(SysConfigItem)));
+}
+
+// An item's data, or null when it is too large or not all mapped.
+uint8_t *item_data(uint32_t data, uint32_t size) {
+    return size <= kMaxUcItemSize ? mapped_memory(data, size) : nullptr;
+}
+
 } // namespace
 
 // RECOMP_SYSCONFIG=name=b0,b1,...[;name=...] replaces items, given as bytes in stored order.
@@ -113,14 +127,20 @@ HLE(UCOpen) { RETURN(1); }
 HLE(UCClose) { RETURN(0); }
 
 HLE(UCReadSysConfig) {
+    if (!valid_items(ARG(1), ARG(2))) RETURN(kUcFailed);
     SysConfigItem *items = host<SysConfigItem>(ARG(2));
     for (uint32_t n = 0; n < ARG(1); n++) {
         SysConfigItem &item = items[n];
         std::string name = item_name(item);
         uint32_t size = item.size, data = item.data;
         if (data && size) {
+            uint8_t *out = item_data(data, size);
+            if (!out) {
+                item.error = kUcFailed;
+                continue;
+            }
             std::vector<uint8_t> bytes = ucdb().read(name, size);
-            memcpy(MEM(data), bytes.data(), size);
+            memcpy(out, bytes.data(), size);
         }
         item.error = 0;
         if (g_log_sys_config) log_line("UCReadSysConfig %s (type %u, %u bytes)", name.c_str(), (uint32_t)item.type, size);
@@ -130,12 +150,14 @@ HLE(UCReadSysConfig) {
 
 HLE(UCWriteSysConfig) {
     uint32_t count = ARG(1);
+    if (!valid_items(count, ARG(2))) RETURN(kUcFailed);
     SysConfigItem *items = host<SysConfigItem>(ARG(2));
     if (count == 1) {
         SysConfigItem &item = items[0];
         std::string name = item_name(item);
         uint32_t size = item.size, data = item.data;
-        bool stored = !data || !size || ucdb().write(name, (UcType)(uint32_t)item.type, size, MEM(data));
+        const uint8_t *in = data && size ? item_data(data, size) : nullptr;
+        bool stored = !data || !size || (in && ucdb().write(name, (UcType)(uint32_t)item.type, size, in));
         item.error = stored ? 0 : kUcFailed;
         if (g_log_sys_config)
             log_line("UCWriteSysConfig %s (type %u, access %#x, %u bytes)%s", name.c_str(), (uint32_t)item.type, (uint32_t)item.access, size, stored ? "" : " refused");
@@ -155,7 +177,12 @@ HLE(UCWriteSysConfig) {
                          (uint32_t)item.type, (uint32_t)item.access, size);
             continue;
         }
-        ops.push_back({item_name(item), (UcType)(uint32_t)item.type, size, MEM(data)});
+        const uint8_t *in = item_data(data, size);
+        if (!in) {
+            item.error = kUcFailed;
+            continue;
+        }
+        ops.push_back({item_name(item), (UcType)(uint32_t)item.type, size, in});
         op_indices.push_back(n);
     }
     if (!ops.empty()) {
@@ -174,6 +201,7 @@ HLE(UCWriteSysConfig) {
 
 HLE(UCDeleteSysConfig) {
     uint32_t count = ARG(1);
+    if (!valid_items(count, ARG(2))) RETURN(kUcFailed);
     SysConfigItem *items = host<SysConfigItem>(ARG(2));
     if (count == 1) {
         ucdb().remove(item_name(items[0]));

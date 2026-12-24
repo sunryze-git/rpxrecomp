@@ -30,7 +30,7 @@ bool g_act_loaded = false;
 constexpr uint32_t kSendMessage = 0xF000, kGetPersistentId = 0xF100, kCallback = 0xF200;
 constexpr uint32_t kQueue = 0x100, kStack = 0x200, kAsyncData = 0x300, kHandle = 0x310, kStat = 0x400;
 constexpr uint32_t kPath = 0x500, kMode = 0x600, kOut = 0x700, kBuffer = 0x1000, kArena = 0x8000;
-uint8_t g_memory[0x10000];
+uint8_t g_memory[0x40000];
 
 // A message queue of capacity one, which the issuing thread drains.
 std::mutex g_queue_lock;
@@ -75,6 +75,9 @@ uint32_t Arena::alloc(uint32_t size, int32_t) {
     return addr;
 }
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
+uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
+    return uint64_t(addr) + size <= sizeof g_memory ? g_memory + addr : nullptr;
+}
 void log_line(const char *, ...) {}
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
 const char *guest_string(uint32_t addr) { return (const char *)MEM(addr); }
@@ -293,6 +296,38 @@ void test_fs_status_imports() {
     CHECK(!returns_fs_status("coreinit", "OSSendMessage"));
 }
 
+// UC items: counts, pointers and sizes are the guest's, and one out of range is refused.
+void test_sys_config_bounds() {
+    constexpr uint32_t kItems = 0x20000, kData = 0x21000, kEnd = sizeof g_memory, kFailed = 0xFFFFFFFF;
+    constexpr uint32_t kError = 0x48, kSize = 0x4C, kPointer = 0x50, kItemBytes = 0x54;
+    auto item = [](uint32_t n, uint32_t data, uint32_t size) {
+        const uint32_t at = kItems + n * kItemBytes;
+        memset(MEM(at), 0, kItemBytes);
+        text(at, "cafe.fs_test");
+        st32(at + 0x44, 3);
+        st32(at + kError, 0x12345678);
+        st32(at + kSize, size);
+        st32(at + kPointer, data);
+    };
+    auto error = [](uint32_t n) { return ld32(kItems + n * kItemBytes + kError); };
+    st32(kData, 0xAAAAAAAA);
+    item(0, kData, 4);
+    CHECK(call("UCReadSysConfig", {1, 1, kItems}) == 0 && !error(0) && !ld32(kData));
+    for (auto [data, size] : {std::pair{kEnd - 4, 16u}, std::pair{kData, 0x10001u}, std::pair{kData, 0xFFFFFFFFu}}) {
+        for (const char *name : {"UCReadSysConfig", "UCWriteSysConfig"}) {
+            item(0, data, size);
+            CHECK(call(name, {1, 1, kItems}) == 0 && error(0) == kFailed);
+        }
+        item(0, data, size);
+        item(1, kData, 4);
+        CHECK(call("UCWriteSysConfig", {1, 2, kItems}) == 0 && error(0) == kFailed && !error(1));
+    }
+    for (const char *name : {"UCReadSysConfig", "UCWriteSysConfig", "UCDeleteSysConfig"}) {
+        for (uint32_t count : {1025u, 0xFFFFFFFFu}) CHECK(call(name, {1, count, kItems}) == -1);
+        CHECK(call(name, {1, 1, kEnd - 4}) == -1);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -324,6 +359,7 @@ int main() {
     test_save_account();
     test_shared_save_path();
     test_fs_status_imports();
+    test_sys_config_bounds();
     fsys::remove_all(vol);
     if (g_failures) {
         fprintf(stderr, "%d checks failed\n", g_failures);
