@@ -597,7 +597,7 @@ struct ViewClass {
         return snorm_rgb10() && (op == 3 || (op >= 0x10 && op <= 0x17));
     }
     constexpr bool gradient_lod() const {
-        return dim == ViewDim::D2 || dim == ViewDim::D2Array || dim == ViewDim::D3 || dim == ViewDim::Cube;
+        return dim == ViewDim::D2 || dim == ViewDim::D2Array || dim == ViewDim::D3 || is_cube();
     }
 
     constexpr bool operator==(const ViewClass &) const = default;
@@ -606,7 +606,7 @@ struct ViewClass {
     constexpr ViewClass instruction_view(uint32_t op) const {
         auto view = *this;
         // LD addresses a cube by integer X, Y and face, without direction projection.
-        if (op == 0x03 && dim == ViewDim::Cube) view.dim = ViewDim::D2Array;
+        if (op == 0x03 && is_cube()) view.dim = ViewDim::D2Array;
         return view;
     }
 

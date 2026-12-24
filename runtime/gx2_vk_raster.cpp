@@ -1568,7 +1568,7 @@ struct Raster::Impl {
     // Counts programs erased, so pointers into a program's reflection never outlive it unnoticed.
     uint64_t program_evict_epoch{};
     const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
-    // Draw with the vertex shader that reads any fetch layout until the one for the bound layout is ready.
+    // Draw with a stopgap pipeline that can be compiled in advance until the exact one is ready.
     const bool generic_first = std::getenv("RECOMP_LATTE_GENERIC_FIRST") != nullptr;
     std::vector<Packet> pending;
     unsigned recorded_draws{};
@@ -4678,7 +4678,7 @@ struct Raster::Impl {
         }
         const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
             fetch_inputs.decode(s,shader_bytes,shader_bytes.key(resources.current_batch()));
-        const auto pipeline_slot = [&](PipelineSet &set, bool background) -> PipelineSlot & {
+        const auto pipeline_slot = [&](PipelineSet &set, const PipelineState &state, bool background) -> PipelineSlot & {
             auto &slot = set.lookup(state, device.eds3_blend);
             if (!slot.future.valid()) {
                 ++counts.pipelines;
@@ -4698,15 +4698,22 @@ struct Raster::Impl {
             return slot;
         };
         auto &set = pipelines_for(prog, layout, s);
-        auto *chosen = &set == &prog.generic || !generic_first ? nullptr : &set.lookup(state, device.eds3_blend);
-        if (chosen && !chosen->settled && (!chosen->future.valid() ||
-                chosen->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
-            // The generic request goes first, so the fragment stage they share is not left to the background.
-            chosen = &pipeline_slot(prog.generic,false);
-            pipeline_slot(set,true);
-        } else {
-            chosen = &pipeline_slot(set,false);
+        const auto ready = [&](PipelineSet &set, const PipelineState &state) {
+            const auto &slot = set.lookup(state, device.eds3_blend);
+            return slot.settled || (slot.future.valid() && slot.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+        };
+        PipelineSlot *chosen{};
+        if (generic_first && !ready(set, state)) {
+            // The stopgap does not depend on the vertex layout or on whether the draw tests alpha.
+            auto open = state;
+            if (prog.ps.reflection.caps.uses_alpha_test) open.alpha_test |= abi::kAlphaTestEnable;
+            if (&set != &prog.generic || open.alpha_test != state.alpha_test) {
+                // It goes first, so the fragment stage the two share is not left to the background.
+                chosen = &pipeline_slot(prog.generic,open,false);
+                pipeline_slot(set,state,true);
+            }
         }
+        if (!chosen) chosen = &pipeline_slot(set,state,false);
         auto &slot = *chosen;
         constexpr size_t max_pending_draws = 1024;
         if (pending.size() >= max_pending_draws) flush();

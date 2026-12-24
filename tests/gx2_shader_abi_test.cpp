@@ -2846,10 +2846,10 @@ void test_shadow_lod_and_query_ops() {
         return std::pair{ps.error, ps.spirv};
     };
     const Op pixel_ops[] = {
-        {0x18, 2}, {0x1B, 2}, {0x1F, 2}, {0x18, 3}, {0x1C, 1}, {0x1F, 1}, {0x19, 0}, {0x1A, 0}, {0x1D, 0}, {0x1E, 0},
+        {0x18, 2}, {0x1B, 2}, {0x1F, 2}, {0x18, 3}, {0x1B, 3}, {0x1C, 1}, {0x1F, 1}, {0x19, 0}, {0x1A, 0}, {0x1D, 0}, {0x1E, 0},
         {0x06, 4}, {0x06, 5}, {0x06, 6}, {0x15, 4}, {0x16, 4}, {0x17, 4},
     };
-    const Op vertex_ops[] = {{0x18, 0}, {0x18, 1}, {0x18, 2}, {0x1A, 0}, {0x1C, 1}, {0x06, 4}};
+    const Op vertex_ops[] = {{0x18, 0}, {0x18, 1}, {0x18, 2}, {0x18, 3}, {0x1A, 0}, {0x1C, 1}, {0x06, 4}};
     const Op shadow[] = {{0x1B, 0}};
     auto code = program(shadow, false);
     gx2::PsTranslateInput in{};
@@ -2891,14 +2891,14 @@ void test_shadow_lod_and_query_ops() {
         if (direct) {
             auto ps_ops = count_texture_ops(ps_spirv);
             assert(ps_ops[spv::Op::OpImageSampleDrefImplicitLod] == 3);
-            assert(ps_ops[spv::Op::OpImageSampleDrefExplicitLod] == 7);
+            assert(ps_ops[spv::Op::OpImageSampleDrefExplicitLod] == 8);
             // Cube queries use the sampler. Planar queries measure the two gradients.
             assert(ps_ops[spv::Op::OpImageQueryLod] >= 1);
             assert(ps_ops[spv::Op::OpDPdxFine] >= 2 && ps_ops[spv::Op::OpDPdyFine] >= 2);
             // Vertex compares use an explicit LOD, and GET_LOD has no derivatives to query.
             auto vs_ops = count_texture_ops(vs_spirv);
             assert(vs_ops[spv::Op::OpImageSampleDrefImplicitLod] == 0);
-            assert(vs_ops[spv::Op::OpImageSampleDrefExplicitLod] == 5);
+            assert(vs_ops[spv::Op::OpImageSampleDrefExplicitLod] == 6);
             assert(vs_ops[spv::Op::OpImageQueryLod] == 0);
         }
         // An LOD or bias for a compare needs src.z, which arrays and cubes use for coordinates.
@@ -2906,8 +2906,6 @@ void test_shadow_lod_and_query_ops() {
         const Reject rejects[] = {
             {{0x19, 1}, false, "shadow sampler dimension or stage"},
             {{0x1A, 2}, false, "shadow sampler dimension or stage"},
-            {{0x1B, 3}, false, "shadow sampler dimension or stage"},
-            {{0x18, 3}, true, "shadow sampler dimension or stage"},
             {{0x1C, 2}, false, "gradients for cube or multisample texture"},
             {{0x16, 6}, false, "gradients for cube or multisample texture"},
         };

@@ -19,6 +19,11 @@ inline VkImageViewType view_type(const Surface &s) {
     default: return VK_IMAGE_VIEW_TYPE_2D;
     }
 }
+// The view type to sample a surface with, matching the class apply_cube_rules gives it.
+inline VkImageViewType sample_view_type(const Surface &s, bool cube_array_enabled) {
+    const auto type = view_type(s);
+    return type == VK_IMAGE_VIEW_TYPE_CUBE && cube_array_enabled ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : type;
+}
 inline abi::NumericClass numeric_class_from_guest(uint32_t format) {
     if (format == 0x111 || format == 0x11C) return abi::NumericClass::UInt;
     const uint32_t base = format & 63;
@@ -50,9 +55,10 @@ inline abi::ViewClass texture_class(const Texture &t) {
 }
 // Device-dependent cube rules shared by Resources::classify and the draw-path fast check.
 inline void apply_cube_rules(abi::ViewClass &v, uint32_t format, bool cube_array_enabled, bool linear_gather_823) {
-    if (v.dim == abi::ViewDim::Cube)
-        v.cube_linear_gather = format == 0x1a || (format == 0x823 && linear_gather_823);
-    if (v.dim == abi::ViewDim::CubeArray && !cube_array_enabled) v.dim = abi::ViewDim::Cube;
+    if (!v.is_cube()) return;
+    v.cube_linear_gather = format == 0x1a || (format == 0x823 && linear_gather_823);
+    // A single cube samples as an array of one, so a shader does not depend on which of the two is bound.
+    v.dim = cube_array_enabled ? abi::ViewDim::CubeArray : abi::ViewDim::Cube;
 }
 abi::NumericClass numeric_class(VkFormat format);
 // The clear value for a depth from 0 to 1. Vulkan lets a driver round a depth between two D16 codes either
