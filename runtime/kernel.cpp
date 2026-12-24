@@ -821,8 +821,10 @@ void sc_register_driver(PPCContext *c, KProcess &) {
 void copy_save_area(PPCContext *c, bool to_area) {
     constexpr uint32_t kDataLow = 0x10000000, kDataHigh = 0xC0000000;
     constexpr size_t kMaxAreas = 256, kMaxName = 0x100;
-    const char *name = guest_string(ARG(0));
-    if (strnlen(name, kMaxName) == kMaxName ||
+    // Copied once, as another core can change it.
+    const char *guest_name = guest_string(ARG(0));
+    const std::string name(guest_name, strnlen(guest_name, kMaxName));
+    if (name.size() == kMaxName ||
         (g_state.save_areas.size() >= kMaxAreas && !g_state.save_areas.contains(name)))
         RETURN(kError);
     auto &area = g_state.save_areas[name];
@@ -1209,7 +1211,7 @@ void syscall(PPCContext *c, uint32_t addr) {
             pipe.base = c->r[3];
             pipe.end = c->r[4];
             pipe.overflow.store(false, std::memory_order_relaxed);
-            pipe.data = pipe.end > pipe.base ? mapped_memory(pipe.base, pipe.end - pipe.base) : nullptr;
+            pipe.memory = pipe.end > pipe.base && mapped_memory(pipe.base, pipe.end - pipe.base) ? MEM(0) : nullptr;
             break;
         case 0x15: pipe.next = c->r[3]; break;
         case 0x17: RETURN(pipe.next);
@@ -1274,8 +1276,10 @@ extern "C" void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
         pipe.overflow.store(true, std::memory_order_relaxed);
         return;
     }
-    if (__builtin_expect(!pipe.data, 0)) fatal("gather pipe %u destination %08X is unmapped", index, next);
-    uint8_t *dst = pipe.data + (next - pipe.base);
+    uint8_t *memory = pipe.memory;
+    if (__builtin_expect(!memory, 0)) fatal("gather pipe %u destination %08X is unmapped", index, next);
+    // From the start of guest memory: the pipe's core can set another range during this store.
+    uint8_t *dst = memory + next;
     if (__builtin_expect(size == 4, 1)) {
         uint32_t be = __builtin_bswap32((uint32_t)value);
         memcpy(dst, &be, 4);
