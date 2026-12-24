@@ -137,7 +137,7 @@ endif
 
 # A DLL resolves every symbol when it is linked: the runtime's come from cafe.exe's import library.
 $(APP).dll: $(OBJECTS) $(RUNTIME)/recomp.mk $(HOST)/libcafe.dll.a
-	$(CC) -shared -o '$@' $(OBJECTS) $(HOST)/libcafe.dll.a $(LDFLAGS)
+	$(CC) -shared -o '$@' $(OBJECTS) $(call shell_quote,$(HOST)/libcafe.dll.a) $(LDFLAGS)
 	@$(RPX_RECORD)
 
 $(APP): Makefile $(RUNTIME)/recomp.mk | $(APP).so

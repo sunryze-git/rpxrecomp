@@ -13,7 +13,8 @@ OBJECTS := $(CODE:.c=.o) iosu_tables.o
 ifneq ($(findstring mingw,$(shell $(CC) -dumpmachine)),)
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 # As in recomp.mk.
-HOST_ARG = 'HOST=$(subst ','\'',$(subst $$,$$$$,$(HOST)))'
+shell_quote = '$(subst ','\'',$(1))'
+HOST_ARG = $(call shell_quote,HOST=$(subst $$,$$$$,$(HOST)))
 all: iosu.dll
 
 # host.mk writes it with cafe.exe, as recomp.mk does. RPX_SKIP_HOST links against the one that is there.
@@ -32,7 +33,7 @@ iosu.so: $(OBJECTS) $(RUNTIME)/iosu.mk
 
 # The runtime's symbols come from cafe.exe's import library.
 iosu.dll: $(OBJECTS) $(RUNTIME)/iosu.mk $(HOST)/libcafe.dll.a
-	$(CC) -shared -o $@ $(OBJECTS) $(HOST)/libcafe.dll.a $(LDFLAGS)
+	$(CC) -shared -o $@ $(OBJECTS) $(call shell_quote,$(HOST)/libcafe.dll.a) $(LDFLAGS)
 	@$(RPX_RECORD)
 
 %.o: %.c decls.h $(RUNTIME)/arm.h $(RUNTIME)/iosu_abi.h $(RUNTIME)/iosu.mk Makefile

@@ -303,7 +303,16 @@ mod tests {
         for file in ["recomp.mk", "host.mk", "texel-shaders.mk"] {
             fs::copy(rules.join(file), runtime.join(file)).unwrap();
         }
-        for file in ["recomp_abi.h", "ppc.h", "one.cpp"] {
+        fs::create_dir(scratch.path.join("scripts")).unwrap();
+        fs::write(scratch.path.join("scripts/compile-texel-shaders.cpp"), "").unwrap();
+        for file in [
+            "recomp_abi.h",
+            "ppc.h",
+            "gx2_shader.cpp",
+            "gx2_shader_vk.cpp",
+            "gx2_vk_texel.cpp",
+            "gx2_vk_texel_shaders.h",
+        ] {
             fs::write(runtime.join(file), "").unwrap();
         }
         let script = |path: &Path, text: &str| {
@@ -312,6 +321,11 @@ mod tests {
         };
         // In place of CMake, which would link the host.
         script(&tools.join("cmake"), "touch linked");
+        // Each output is a script, as make runs the shader compiler that it builds.
+        let compiler = r##"if [ "$1" = -dumpmachine ]; then echo "$(uname -m)-linux-gnu"; exit; fi
+while [ "$1" != -o ]; do shift; done
+echo '#!/bin/sh' >"$2" && chmod +x "$2""##;
+        script(&tools.join("compiler"), compiler);
         let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
         for name in ["x$(touch${IFS}made)", "it's"] {
             let output = scratch.path.join(name);
@@ -320,11 +334,12 @@ mod tests {
             out.makefile(&format!("RUNTIME := {runtime}\nMEM_BASE := 0x1\n"), "recomp").unwrap();
             let make = |arguments: &[&str]| {
                 let mut command = std::process::Command::new("make");
-                command.arg("-C").arg(&output).args(["-f", "Makefile", "CXX=true"]).args(arguments);
+                command.arg("-C").arg(&output).args(["-f", "Makefile", "CXX=compiler"]).args(arguments);
                 assert!(command.env("PATH", &path).status().unwrap().success(), "{name}: {arguments:?}");
             };
             make(&["host"]);
             assert!(output.join("linked").exists(), "{name}");
+            assert!(output.join("build/recomp/host/gx2_texel_spv.inc").exists(), "{name}");
             script(&output.join("build/recomp/host/cafe"), "touch ran");
             make(&["-o", "app.so", "app"]);
             let run = std::process::Command::new("./app").current_dir(&output).status().unwrap();
