@@ -192,6 +192,8 @@ static void check_format_limits() {
     assert(format("%*s", {100000, kText}).size() == 4096);
     assert(format("%*s", {0x80000000, kText}) == "x" + std::string(4095, ' '));
     assert(format("%.100000d", {1}).size() < 4096);
+    assert(format("%.*4096f", {4096}).size() < 4096);
+    assert(format("%.*s|%-*d|%.0s|", {0xFFFFFFFF, kText, 3, 7, kText}) == "x|7  ||");
     std::string repeated;
     for (int n = 0; n < 600; n++) repeated += "%4096s";
     strcpy((char *)MEM(kFormat), repeated.c_str());

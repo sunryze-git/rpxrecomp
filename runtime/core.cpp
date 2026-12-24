@@ -726,18 +726,22 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
         }
         std::string spec = "%";
         p++;
+        while (*p && strchr("-+ #0", *p)) spec += *p++;
         // Widths and precisions given as '*' are read from the arguments.
-        while (*p && strchr("-+ #0123456789.*", *p)) {
+        const auto number = [&] {
             if (*p == '*') {
-                spec += std::to_string(std::clamp((int32_t)args.word(), -kMaxWidth, kMaxWidth));
                 p++;
-            } else if (*p >= '1' && *p <= '9') {
-                int number = 0;
-                for (; *p >= '0' && *p <= '9'; p++) number = std::min(number * 10 + (*p - '0'), kMaxWidth);
-                spec += std::to_string(number);
-            } else {
-                spec += *p++;
+                return std::clamp((int32_t)args.word(), -kMaxWidth, kMaxWidth);
             }
+            int value = 0;
+            for (; *p >= '0' && *p <= '9'; p++) value = std::min(value * 10 + (*p - '0'), kMaxWidth);
+            return value;
+        };
+        if (const int width = number()) spec += std::to_string(width);
+        if (*p == '.') {
+            p++;
+            // A negative precision counts as none.
+            if (const int precision = number(); precision >= 0) spec += '.' + std::to_string(precision);
         }
         bool wide = false;
         while (*p && strchr("hlLzjt", *p)) {
