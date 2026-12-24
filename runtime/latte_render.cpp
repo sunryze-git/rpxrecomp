@@ -209,6 +209,8 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
     if (gx2::is_block_compressed(format)) pitch = ((pitch / 4 + 7) & ~7u);
     if (!surface(t.surface, cp.reg(base + 8) << 8, width, height, pitch, (w0 >> 3) & 15,
                  format, dim, depth)) return false;
+    // TILE_TYPE: the texels are in depth buffer element order.
+    t.surface.use = w0 & (1u << 7) ? 5 : 1;
     t.view_first_slice = first_slice;
     t.view_num_slices = last_slice - first_slice + 1;
     if (multisample) t.surface.aa = w5 & 15;

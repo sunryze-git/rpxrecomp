@@ -3688,7 +3688,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     const uint32_t *sh = reinterpret_cast<const uint32_t *>(&s);
     const Cached *failed_ack = nullptr;
     for (auto &sc : sc_set) {
-        if (sc.live(static_sample_epoch,rt_sample_epoch) && sc.comparison == comparison && (!comparison || sc.hdr_raw[7] == sh[7]) &&
+        if (sc.live(static_sample_epoch,rt_sample_epoch) && sc.comparison == comparison && sc.hdr_raw[7] == sh[7] &&
             sc.component_map_raw == tex.component_map.raw &&
             sc.hdr_raw[9] == sh[9] && sc.hdr_raw[5] == sh[5] &&
             sc.hdr_raw[1] == sh[1] && sc.hdr_raw[2] == sh[2] &&
@@ -3736,7 +3736,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if (auto *bucket_it = textures.get(s.image)) {
             auto try_fast = [&](Cached &entry) -> bool {
                 if (entry.no_overlap_epoch != target_coverage_epoch || !entry.image || entry.invalidated ||
-                    entry.layout.format != s.format || !matches(entry.layout, s))
+                    entry.layout.format != s.format || entry.depth_order != bool(s.use & 4) || !matches(entry.layout, s))
                     return false;
                 if (entry.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16)) return false;
                 const uint32_t mips = entry.image->info.mips;
@@ -3959,8 +3959,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     const auto mips = info_for(s,storage_format,sampled,aspect).mips;
     // A level-zero copy and a later sample of a full mip chain can share the guest descriptor.
     const auto stored_mips = bc_alias ? 1u : color_pixels ? std::min(mips,rt->image->info.mips) : mips;
-    // The guest surface usage determines the tile order even for shadow samplers.
-    const bool depth_order = comparison && (s.use & 4);
+    // The guest surface usage determines the tile order, whatever the sampler.
+    const bool depth_order = s.use & 4;
     auto &bucket = textures[s.image];
     Cached *slot = nullptr;
     auto slot_matches = [&](const Cached &c) {

@@ -7872,6 +7872,50 @@ void depth_as_r16() {
     assert(recorder.readback_plane(cpu.image,VK_IMAGE_ASPECT_COLOR_BIT,0,1,2) == zero);
 }
 
+// A texture narrower than the padded depth target it reads converts the target's bytes in the element
+// order its descriptor names.
+void cropped_depth_order() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    std::vector<float> z(64*64);
+    for (uint32_t i = 0; i < z.size(); ++i) z[i] = float(i) / 4096;
+    for (uint32_t format : {5u, 0x0eu}) {
+        Resources resources(device,recorder);
+        auto from = fixture_surface(0x30000,format);
+        from.width = from.height = 64;
+        from.tile_mode = 4;
+        from.use = 4;
+        gx2::calc_surface(from);
+        const auto target = resources.depth(from).image;
+        recorder.upload_plane(target,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_plane(target->format,z));
+        resources.written(from,0,0,true);
+        gx2::Texture tex{};
+        tex.surface = from;
+        tex.surface.width = 56;
+        gx2::calc_surface(tex.surface);
+        assert(tex.surface.pitch == from.pitch);
+        tex.view_num_mips = tex.view_num_slices = 1;
+        const uint32_t bytes = gx2::format_bits(format) / 8;
+        std::vector<std::vector<uint8_t>> texels;
+        const bool orders[] = {true,false,true};
+        for (bool depth_order : orders) {
+            tex.surface.use = depth_order ? 4 : 1;
+            const auto view = resources.sample(tex);
+            texels.push_back(recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,bytes));
+        }
+        resources.store_surface(from);
+        for (size_t n = 0; n < std::size(orders); ++n) {
+            uint32_t width, height;
+            assert(gx2::read_level(tex.surface,0,0,width,height,orders[n]) == texels[n]);
+        }
+        if (format == 0x0e)
+            for (uint32_t y = 0; y < 64; ++y)
+                assert(!std::memcmp(texels[0].data() + y*56*4,&z[y*64],56*4));
+        recorder.finish(true);
+    }
+}
+
 void target_array_views(bool depth) {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
@@ -9932,6 +9976,14 @@ void draw_address_lookups(latte::Processor &cp) {
         submit(cp, {0x38004/4, (format << 26) | 31, 0x38010/4, (0x688u << 16) | 0x100, 0xC0012D00, 3, 2}, false);
     }
     assert(states.draws == 7 + draws);
+    // TILE_TYPE selects the element order of a depth buffer.
+    for (bool depth_order : {true, false}) {
+        states.check = [&](const gx2::State &state) {
+            assert(state.pixel_texture_set[0] && bool(state.pixel_textures[0].surface.use & 4) == depth_order);
+        };
+        submit(cp, {0x38000/4, 1u | (depth_order << 7) | ((32 / 8 - 1) << 8) | (31 << 19), 0xC0012D00, 3, 2}, false);
+    }
+    assert(states.draws == 9 + draws);
     uint64_t program_gen{}, targets_gen{}, draw_gen{}, vb_gen{}, tex_gen{}, sampler_gen{};
     states.check = [&](const gx2::State &s) {
         program_gen = s.program_gen;
@@ -10022,7 +10074,7 @@ void draw_address_lookups(latte::Processor &cp) {
                0xC0012D00,3,2,0xC0012D00,3,2},false);
     stride = 8;
     submit(cp,{0x288A8/4,stride,(0x3C000+36*12)/4,stride,0x28ADC/4,stride,0xC0012D00,3,2},false);
-    assert(states.draws == 23 + draws);
+    assert(states.draws == 25 + draws);
     cp.write(0x28A40,0);
     cp.write(0x28AB0,0);
     cp.write(0x38000,1 | (3 << 8) | (31 << 19));
@@ -18349,6 +18401,7 @@ int main(int argc, char **argv) {
                 shadow_border_colors();
                 swizzled_border_kinds();
                 depth_as_r16();
+                cropped_depth_order();
             }
             else if (name == "color-array-views") { target_array_views(false); texel_reinterpret_gpu(); mip_texel_reinterpret_gpu(); depth_sampled_as_color(); }
             else if (name == "sparse-color-exports") sparse_color_exports(cp);
