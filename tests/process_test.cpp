@@ -169,6 +169,41 @@ static void check_stub_limits() {
     assert(ppc_lookup_slow(hle_address("TestLate")) == host_copy);
 }
 
+// Widths come from the guest and size host strings.
+static void check_format_limits() {
+    static uint8_t memory[0x200000];
+    Process process;
+    process.mem = memory;
+    ProcessScope scope(&process);
+    constexpr uint32_t kFormat = 0x100, kStack = 0x8000, kText = 0x10000;
+    auto format = [&](const std::string &text, std::initializer_list<uint32_t> args) {
+        strcpy((char *)MEM(kFormat), text.c_str());
+        PPCContext c{};
+        c.r[1] = kStack;
+        int reg = 4;
+        for (uint32_t arg : args) c.r[reg++] = arg;
+        return guest_format(&c, kFormat, 4);
+    };
+    strcpy((char *)MEM(kText), "x");
+    assert(format("%05d|%-3s|%.1s|%10.4d|", {7, kText, kText, 5}) == "00007|x  |x|      0005|");
+    assert(format("%100000s", {kText}).size() == 4096);
+    assert(format("%2147483648100000s", {kText}).size() == 4096);
+    assert(format("%*s", {100000, kText}).size() == 4096);
+    assert(format("%*s", {0x80000000, kText}) == "x" + std::string(4095, ' '));
+    assert(format("%.100000d", {1}).size() < 4096);
+    std::string repeated;
+    for (int n = 0; n < 600; n++) repeated += "%4096s";
+    strcpy((char *)MEM(kFormat), repeated.c_str());
+    PPCContext c{};
+    c.r[1] = kStack;
+    for (int reg = 4; reg <= 10; reg++) c.r[reg] = kText;
+    for (uint32_t n = 0; n < 600; n++) st32(kStack + 8 + 4 * n, kText);
+    assert(guest_format(&c, kFormat, 4).size() <= 0x100000 + 4096);
+    // A long argument is cut at the same size.
+    memset(MEM(kText), 'y', 0x180000);
+    assert(format("%s", {kText}).size() == 0x100000);
+}
+
 static void check_bundle_scan() {
     namespace fs = std::filesystem;
     char pattern[] = "/tmp/recomp-bundles-XXXXXX";
@@ -267,6 +302,7 @@ static void check_bundle_scan() {
 
 int main() {
     check_internal_names();
+    check_format_limits();
     check_bundle_scan();
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};

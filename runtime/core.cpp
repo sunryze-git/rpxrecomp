@@ -715,9 +715,12 @@ struct ArgReader {
 } // namespace
 
 std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
+    // The guest's widths and strings size host allocations; no log line needs more than these.
+    constexpr int kMaxWidth = 4096;
+    constexpr size_t kMaxOutput = 0x100000;
     ArgReader args{c, first_reg, 1, c->r[1] + 8};
     std::string out;
-    for (const char *p = guest_string(format); *p; p++) {
+    for (const char *p = guest_string(format); *p && out.size() < kMaxOutput; p++) {
         if (*p != '%') {
             out += *p;
             continue;
@@ -726,9 +729,16 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
         p++;
         // Widths and precisions given as '*' are read from the arguments.
         while (*p && strchr("-+ #0123456789.*", *p)) {
-            if (*p == '*') spec += std::to_string((int32_t)args.word());
-            else spec += *p;
-            p++;
+            if (*p == '*') {
+                spec += std::to_string(std::clamp((int32_t)args.word(), -kMaxWidth, kMaxWidth));
+                p++;
+            } else if (*p >= '1' && *p <= '9') {
+                int number = 0;
+                for (; *p >= '0' && *p <= '9'; p++) number = std::min(number * 10 + (*p - '0'), kMaxWidth);
+                spec += std::to_string(number);
+            } else {
+                spec += *p++;
+            }
         }
         bool wide = false;
         while (*p && strchr("hlLzjt", *p)) {
@@ -761,9 +771,9 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
             uint32_t text = args.word();
             int length = snprintf(buffer, sizeof buffer, spec.c_str(), guest_string(text));
             if (length >= (int)sizeof buffer) {
-                std::string large(length + 1, '\0');
+                std::string large(std::min<size_t>(length, kMaxOutput) + 1, '\0');
                 snprintf(large.data(), large.size(), spec.c_str(), guest_string(text));
-                large.resize(length);
+                large.pop_back();
                 out += large;
                 continue;
             }
