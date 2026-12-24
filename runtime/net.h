@@ -8,8 +8,8 @@
 
 namespace net {
 
-// Whether titles reach the host's network. RECOMP_NETWORK=0 keeps the console offline: every socket
-// command fails with "network unreachable", every TLS command fails and nn_ac does not connect.
+// Whether titles reach the host's network. RECOMP_NETWORK=0 keeps the console offline: what would send
+// or receive fails with "network unreachable", bind stays on loopback and nn_ac does not connect.
 bool online();
 
 // The host interface the console reports: the default route's, IPv4 addresses in host byte order.

@@ -861,11 +861,63 @@ void test_ncl() {
     CHECK(call("IOS_Close", {(uint32_t)ncl}) == 0);
 }
 
+// Offline, no datagram from the network reaches a guest socket, though bind still succeeds.
+void test_offline_sockets(int32_t handle) {
+    auto bind_to = [&](int32_t fd, uint32_t ip) {
+        put_words(kBlock, {(uint32_t)fd});
+        put_address(kBlock + 4, 0, ip);
+        st32(kBlock + 0x14, 16);
+        return ioctl(handle, 0x02, kBlock, 0x18);
+    };
+    auto name = [&](int32_t fd) {
+        put_words(kBlock, {(uint32_t)fd});
+        CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
+    };
+    int32_t fd = guest_socket(handle, 2);
+    CHECK(bind_to(fd, INADDR_ANY) == 0);
+    name(fd);
+    uint16_t port = guest_port(kAnswer + 4);
+    CHECK(port != 0 && ld32(kAnswer + 8) == INADDR_LOOPBACK);
+
+    // A LAN sender reaches the host's address, where nothing of the guest's listens.
+    if (uint32_t host_address = net::host_interface().address) {
+        int sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(host_address);
+        address.sin_port = htons(port);
+        CHECK(sendto(sender, "peer", 4, 0, (sockaddr *)&address, sizeof address) == 4);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(guest_recv(handle, fd, 0x20, 16) == kWouldBlock);
+        close(sender);
+    }
+
+    // No multicast membership: ip_mreq {224.0.0.251, any}.
+    put_words(kData2, {0xE00000FB, 0});
+    put_words(kBlock + 0x18, {(uint32_t)fd, 0, 12});
+    put_vectors({{kData2, 8}, {kBlock, 0x24}});
+    CHECK(ioctlv(handle, 0x09, 2, 0) == kNetUnreach);
+    CHECK(guest_close(handle, fd) == 0);
+
+    // An address the host does not have binds too.
+    fd = guest_socket(handle, 2);
+    CHECK(bind_to(fd, 0xC0000201) == 0);
+    CHECK(guest_close(handle, fd) == 0);
+
+    // send on an unbound socket would give it a port on every interface.
+    fd = guest_socket(handle, 2);
+    CHECK(guest_send(handle, fd, "data") == kNetUnreach);
+    name(fd);
+    CHECK(guest_port(kAnswer + 4) == 0);
+    CHECK(guest_close(handle, fd) == 0);
+}
+
 void test_offline() {
     int32_t handle = open_device("/dev/socket");
     CHECK(handle >= 0);
     int32_t fd = guest_socket(handle, 1);
     CHECK(fd >= 0 && guest_connect(handle, fd, 80) == kNetUnreach && guest_close(handle, fd) == 0);
+    test_offline_sockets(handle);
     int32_t nssl = open_device("/dev/nsec/nssl");
     // NSSL needs no network until a connection, which needs a socket.
     put_words(kBlock, {0});

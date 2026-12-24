@@ -375,7 +375,7 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 
 | Variable | Value | Effect |
 |---|---|---|
-| `RECOMP_NETWORK` | `0` | Keep titles offline: connecting, sending to an address, DNS lookups and listening fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. On by default |
+| `RECOMP_NETWORK` | `0` | Keep titles offline: connecting, sending, DNS lookups, listening and joining a multicast group fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. Binding succeeds on the host's loopback address, so nothing from the network arrives. On by default |
 | `RECOMP_NSSL_VERIFY` | `0` | Accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
 | `RECOMP_NET_LOG` | set | Log socket commands, connections, DNS lookups and TLS handshakes |
 

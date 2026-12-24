@@ -443,6 +443,8 @@ class Socket : public ios::Device {
         sockaddr_in address;
         if (!read_address(block + kRequestAddress, ld32(block + kRequestAddressLength), address))
             return failure(kAfNoSupport);
+        // Offline, a bound socket gets its port where nothing from the network reaches it.
+        if (!net::online()) address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         return guest_result(host_result(::bind(socket->fd, (sockaddr *)&address, sizeof address)));
     }
 
@@ -694,6 +696,7 @@ class Socket : public ios::Device {
             case kIpMulticastIf:
             case kIpAddMembership:
             case kIpDropMembership: {
+                if (name == kIpAddMembership && !net::online()) return failure(kNetUnreach);
                 // in_addr and ip_mreq hold addresses in network order, as the guest's do.
                 int host_name = name == kIpMulticastIf     ? IP_MULTICAST_IF
                                 : name == kIpAddMembership ? IP_ADD_MEMBERSHIP
@@ -843,9 +846,11 @@ class Socket : public ios::Device {
     }
 
     // Offline, what would reach another host fails, as on a console without a connection, and so does
-    // listening, so nothing connects in. Sockets, their options and NET's settings still work.
+    // listening, so nothing connects in. send fails too: on an unbound socket the host would pick a
+    // port on every interface first. Sockets, bind, their options and NET's settings still work.
     static bool needs_network(uint32_t command) {
-        return command == kConnect || command == kSendTo || command == kDnsQuery || command == kListen;
+        return command == kConnect || command == kSend || command == kSendTo || command == kDnsQuery ||
+               command == kListen;
     }
 
     int32_t offline(uint32_t command) {
