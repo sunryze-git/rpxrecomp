@@ -837,14 +837,16 @@ $(BUILD)/gx2_hle_test: gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surfac
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 
-.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend
-check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend
+.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend check-shell
+check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend check-shell
 check-skip-host:
 	python3 skip_host_test.py
 check-setup:
 	python3 setup_test.py
 check-backend:
 	python3 backend_test.py
+check-shell:
+	python3 shell_test.py
 check-shot-diff:
 	python3 shot_diff_test.py
 check-render-gate:

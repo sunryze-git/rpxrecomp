@@ -24,7 +24,20 @@ command -v nix >/dev/null || {
 # A fresh Nix has these off.
 nix=(nix --extra-experimental-features 'nix-command flakes')
 
-if (($#)); then
-    exec "${nix[@]}" develop --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "$@"
+(($#)) || set -- "${SHELL:-bash}"
+
+# Evaluating shell.nix takes seconds, so keep the result in build/dev-shell until shell.nix, nixpkgs or
+# Nix changes. The profile also keeps the packages from being garbage collected. Delete the directory
+# after changing your own nixpkgs configuration or overlays, which the key does not cover.
+profiles=$repo/build/dev-shell
+if inputs=$("${nix[@]}" eval --impure --raw --expr '"${(builtins.getFlake "nixpkgs").outPath} ${builtins.nixVersion}"' 2>/dev/null); then
+    key=$({ printf '%s\n' "$inputs" "$repo"; cat "$repo/shell.nix"; } | sha256sum)
+    profile=$profiles/${key%% *}
+    if [[ -e $profile ]]; then
+        exec "${nix[@]}" develop "$profile" --command env RECOMP_IN_SHELL=1 "$@"
+    fi
+    if mkdir -p "$profiles" 2>/dev/null && [[ -w $profiles ]]; then
+        exec "${nix[@]}" develop --profile "$profile" --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "$@"
+    fi
 fi
-exec "${nix[@]}" develop --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "${SHELL:-bash}"
+exec "${nix[@]}" develop --impure --expr "$expr" --command env RECOMP_IN_SHELL=1 "$@"
