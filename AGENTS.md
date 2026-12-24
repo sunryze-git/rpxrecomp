@@ -12,6 +12,9 @@ instead of working around it.
 - When filing issues or opening PRs with CLI tools that bypass `.github/` templates, fill in the
   matching sections and labels by hand.
 - Assume no local console files are available; use synthetic inputs for tests.
+- Wait for a job by its PID (`tail --pid=<pid> -f /dev/null`) or by your tool's own completion notice, and
+  give the wait a time limit. Never loop on `pgrep -f <pattern>`: the waiting shell's own command line
+  matches the pattern, so the loop never ends. Avoid a fixed `sleep` for a job that can report its end.
 
 ## Branches and pull requests
 
