@@ -1296,30 +1296,33 @@ static int aux_index(uint32_t device, uint32_t id, uint32_t bus) {
 
 // (device, device id, auxiliary bus, callback, context)
 HLE_UNLOCKED(AXRegisterAuxCallback) {
-    int index = aux_index(ARG(0), ARG(1), ARG(2));
+    const uint32_t bus = ARG(2);
+    int index = aux_index(ARG(0), ARG(1), bus);
     if (index < 0) RETURN(index);
     std::lock_guard lock(g_audio_lock);
-    AuxCallback &callback = g_ax->aux[index][ARG(2)];
+    AuxCallback &callback = g_ax->aux[index][bus];
     callback.function = ARG(3);
     callback.context = ARG(4);
     update_callback_mask(*g_ax);
     RETURN(0);
 }
 HLE_UNLOCKED(AXGetAuxCallback) {
-    int index = aux_index(ARG(0), ARG(1), ARG(2));
+    const uint32_t bus = ARG(2);
+    int index = aux_index(ARG(0), ARG(1), bus);
     if (index < 0) RETURN(index);
     std::lock_guard lock(g_audio_lock);
-    const AuxCallback &callback = g_ax->aux[index][ARG(2)];
+    const AuxCallback &callback = g_ax->aux[index][bus];
     if (ARG(3)) st32(ARG(3), callback.function);
     if (ARG(4)) st32(ARG(4), callback.context);
     RETURN(0);
 }
 // (device, device id, auxiliary bus, volume)
 HLE_UNLOCKED(AXSetAuxReturnVolume) {
-    int index = aux_index(ARG(0), ARG(1), ARG(2));
+    const uint32_t bus = ARG(2);
+    int index = aux_index(ARG(0), ARG(1), bus);
     if (index < 0) RETURN(index);
     std::lock_guard lock(g_audio_lock);
-    g_ax->aux[index][ARG(2)].return_volume = (ARG(3) & 0xFFFF) / kUnity;
+    g_ax->aux[index][bus].return_volume = (ARG(3) & 0xFFFF) / kUnity;
     RETURN(0);
 }
 HLE_UNLOCKED(AXRegisterDeviceFinalMixCallback) {

@@ -449,8 +449,12 @@ Vehicle *vehicle_for(Cores &cores, uint32_t context) {
 // Whether the context a vehicle runs tests for interrupts at its next loop back-edge.
 void set_attention(Vehicle *v, bool attention) { __atomic_store_n(&v->ctx.attention, attention, __ATOMIC_RELEASE); }
 
-void give(Core &core, uint32_t number, Vehicle *v) {
+void check_idle(const Vehicle *v, uint32_t number) {
     if (v->core >= 0) fatal("a context is loaded on core %u while it still runs on core %d", number, v->core);
+}
+
+void give(Core &core, uint32_t number, Vehicle *v) {
+    check_idle(v, number);
     core.running = v;
     v->core = (int)number;
     v->ctx.core = number;
@@ -537,6 +541,8 @@ void write_context(const PPCContext &c, uint32_t context, uint32_t resume, uint3
     uint32_t pc = ld32(context + kSrr0);
     Vehicle *target = v->saved == context ? v : vehicle_for(cores, context);
     bool resume = target->saved == context && target->resume == pc && target->point;
+    // Checked before its registers change: host code on that core still uses them.
+    if (target != v) check_idle(target, number);
     read_context(target->ctx, context, !resume || target->fp_saved);
     target->ctx.core = number;
     set_attention(target, core.pending != 0);
@@ -1384,6 +1390,7 @@ extern "C" void host_SwitchStack(PPCContext *c) {
     }
     Vehicle *s = core.scheduler;
     if (s != v) {
+        check_idle(s, number);
         auto *fiber = s->ctx.fiber;
         s->ctx = *c;
         s->ctx.fiber = fiber;

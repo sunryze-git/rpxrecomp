@@ -8,6 +8,7 @@
 #include <execinfo.h>
 #endif
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/threads.cpp"
@@ -32,7 +33,11 @@ Process::~Process() {
 __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
 void ppc_no_process(const char *) { abort(); }
-void fatal(const char *, ...) { abort(); }
+static void (*on_fatal)();
+void fatal(const char *, ...) {
+    if (on_fatal) on_fatal();
+    abort();
+}
 void crash_thread_init() {}
 namespace display {
 void quit(int) {}
@@ -653,6 +658,29 @@ static void stress_carriers(Process &process) {
 }
 #endif
 
+// Loading a context that still runs on another core ends the process before its registers change.
+static bool test_load_of_running_context(uint32_t context) {
+    pid_t child = fork();
+    if (!child) {
+        static Vehicle *running;
+        sched_enter();
+        Cores &cores = *g_cores;
+        Vehicle *v = new_vehicle(cores);
+        tls_vehicle = v;
+        v->core = 0;
+        running = new_vehicle(cores);
+        running->core = 1;
+        running->ctx.r[3] = 0x1234;
+        set_saved(cores, running, context);
+        on_fatal = [] { _exit(running->ctx.r[3] == 0x1234 ? 0 : 1); };
+        load(&v->ctx, context);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+    fputs("a load changes the registers of a context another core runs\n", stderr);
+    return false;
+}
+
 int main() {
     Process process;
     process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
@@ -661,6 +689,7 @@ int main() {
     // Sanitizer runtimes start a helper thread on the first pthread_create, which would count as a leak.
     std::thread([] {}).join();
     int before = task_count();
+    if (!test_load_of_running_context(kThread)) return 1;
     test_event_interrupt(process);
     test_tls_modules(process);
     bool reused = test_exiting_thread_vehicle(process);
