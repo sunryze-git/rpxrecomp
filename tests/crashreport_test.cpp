@@ -1,6 +1,11 @@
 #include "crashreport.h"
+#include <QBuffer>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QTimeZone>
 #include <cassert>
+#include <sys/stat.h>
+#include <unistd.h>
 
 int main() {
     // A crash is explained in words, whatever the signal and address, and so is a graphics failure.
@@ -75,4 +80,38 @@ int main() {
     // The report file's header names the title that crashed.
     assert(crash_title_id("\ncrash [GX2]: SIGSEGV\ntitle 0005000010176900, pid 42, 20261221-120000\n") == "0005000010176900");
     assert(crash_title_id("crash [GX2]: SIGSEGV\npid 42, 20261221-120000\n").isEmpty());
+
+    // The runtime's standard error carries what the game writes. A line without an end comes in parts.
+    QByteArray text = "one\n" + QByteArray(200000, 'x') + "\ntwo\nrest";
+    QBuffer errors(&text);
+    assert(errors.open(QIODevice::ReadOnly));
+    QByteArray line, all;
+    qsizetype longest = 0;
+    while (runtime_line(errors, false, line)) {
+        longest = qMax(longest, line.size());
+        all += line;
+    }
+    assert(longest <= 65536 && all == text.chopped(4));
+    // What stays without a newline is read once the runtime has ended, or when it grows too long.
+    assert(runtime_line(errors, true, line) && line == "rest" && !runtime_line(errors, true, line));
+    QByteArray endless(200000, 'y');
+    QBuffer flood(&endless);
+    assert(flood.open(QIODevice::ReadOnly));
+    qsizetype taken = 0;
+    while (runtime_line(flood, false, line)) {
+        assert(line.size() <= 65536);
+        taken += line.size();
+    }
+    assert(endless.size() - taken < 65536);
+
+    // The report's path comes from the same lines, so only a plain file is read.
+    QTemporaryDir scratch;
+    const QString plain = scratch.filePath("recomp-crash-1.txt"), pipe = scratch.filePath("recomp-crash-2.txt");
+    QFile file(plain);
+    assert(file.open(QIODevice::WriteOnly) && file.write("title 0005000010176900, pid 42\n") > 0);
+    file.close();
+    assert(crash_report_title(plain) == "0005000010176900");
+    assert(mkfifo(QFile::encodeName(pipe).constData(), 0600) == 0);
+    alarm(10); // reading a pipe that nothing writes to would never end
+    assert(crash_report_title(pipe).isEmpty() && crash_report_title(scratch.path()).isEmpty());
 }

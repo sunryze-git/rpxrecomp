@@ -1,6 +1,7 @@
 // What the crash dialog shows and copies when a title's runtime ends with an error.
 #pragma once
 #include <QDateTime>
+#include <QIODevice>
 #include <QString>
 #include <QVariantMap>
 
@@ -18,6 +19,10 @@ QString uncompiled_title(const QString &line);
 QString crash_report_file(const QString &line);
 // The title a crash report file names on its "title <16 hex digits>," line, in lower case, or empty.
 QString crash_title_id(const QString &report_text);
+// That title, from the file at this path.
+QString crash_report_title(const QString &path);
+// The next line of the runtime's standard error, and once it has ended also what it left without a newline.
+bool runtime_line(QIODevice &errors, bool ended, QByteArray &line);
 // Text to paste into a bug report. settings holds the Preferences values. Paths under home start with ~, so
 // the report doesn't name the user.
 QString crash_report(const QString &title, const QString &title_id, const QString &error, const QString &report_path,

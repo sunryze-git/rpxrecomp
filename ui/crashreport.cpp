@@ -1,4 +1,5 @@
 #include "crashreport.h"
+#include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
 
@@ -49,6 +50,20 @@ QString crash_report_file(const QString &line) {
 QString crash_title_id(const QString &report_text) {
     static const QRegularExpression line(R"(^title ([0-9A-Fa-f]{16}),)", QRegularExpression::MultilineOption);
     return line.match(report_text).captured(1).toLower();
+}
+
+QString crash_report_title(const QString &path) {
+    QFile file(path);
+    // A line of the runtime's says where the report is. Opening a pipe that nothing writes to never returns.
+    return QFileInfo(path).isFile() && file.open(QIODevice::ReadOnly) ? crash_title_id(QString::fromUtf8(file.read(4096))) : QString();
+}
+
+bool runtime_line(QIODevice &errors, bool ended, QByteArray &line) {
+    // The game writes there too. A longer line comes in parts, so that one without an end is not kept.
+    constexpr qsizetype kLongest = 65536;
+    if (!errors.canReadLine() && errors.bytesAvailable() < kLongest && !(ended && errors.bytesAvailable())) return false;
+    line = errors.readLine(kLongest);
+    return true;
 }
 
 QString crash_report(const QString &title, const QString &title_id, const QString &error, const QString &report_path,

@@ -11,7 +11,6 @@
 #include "titles.h"
 #include "typeface.h"
 #include <QAnimationDriver>
-#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QKeyEvent>
@@ -384,8 +383,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     link.follow(&runtime);
     runtime.setProcessChannelMode(QProcess::ForwardedOutputChannel);
     const auto read_errors = [&] {
-        while (runtime.canReadLine() || (runtime.state() == QProcess::NotRunning && runtime.bytesAvailable())) {
-            const auto line = runtime.readLine();
+        for (QByteArray line; runtime_line(runtime, runtime.state() == QProcess::NotRunning, line);) {
             std::fwrite(line.constData(), 1, line.size(), stderr);
             if (line.startsWith("fatal [") || line.startsWith("crash ["))
                 failure = QString::fromUtf8(line.left(512)).trimmed();
@@ -400,11 +398,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     const auto restore = [&](const QString &error) {
         link.close();
         GuestView::frameReady();
-        QString crashed;
-        if (!error.isEmpty() && !report.isEmpty()) {
-            QFile file(report);
-            if (file.open(QIODevice::ReadOnly)) crashed = crash_title_id(QString::fromUtf8(file.read(4096)));
-        }
+        const QString crashed = !error.isEmpty() && !report.isEmpty() ? crash_report_title(report) : QString();
         session->returned(error, error.isEmpty() ? QString() : report, crashed);
     };
     QObject::connect(&runtime, &QProcess::finished, &view, [&, read_errors, restore](int code, QProcess::ExitStatus how) {
