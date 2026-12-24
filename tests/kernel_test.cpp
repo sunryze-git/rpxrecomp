@@ -115,7 +115,6 @@ uint32_t guest_call(PPCContext *, uint32_t addr, uint32_t a0, uint32_t a1, uint3
 }
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
 uint32_t hle_address(const char *name) { return g_addresses.emplace(name, 0xC8000000 + 4 * g_addresses.size()).first->second; }
-const char *guest_string(uint32_t addr) { return (const char *)MEM(addr); }
 bool message_queue_empty(uint32_t queue) { return g_queue_messages[queue] == 0; }
 bool sched_wait_host_ticks(uint64_t ticks, const void *key) { return sched_wait_until(os_ticks() + ticks, key); }
 std::atomic<bool> g_paused;
@@ -308,7 +307,7 @@ void test_boot() {
                                  "__KernelHostDriverReleased"})
             CHECK(hle_internal_names().contains(name));
         // The name does not depend on the context passed.
-        CHECK(strcmp(guest_string(call("__KernelHostDriverName0", 7)), "TestDriver") == 0);
+        CHECK(guest_string(call("__KernelHostDriverName0", 7)) == "TestDriver");
     }
     call("__KernelHostDriverReleased", 0);
     CHECK(!g_driver_in_foreground);
@@ -588,7 +587,7 @@ void test_compile_done() {
     sched_enter();
     kernel::start_process(&c);
     sched_leave();
-    CHECK(c.r[3] == 1 && !strcmp(guest_string(ld32(c.r[4])), "arg"));
+    CHECK(c.r[3] == 1 && guest_string(ld32(c.r[4])) == "arg");
 }
 
 // Canceled or failed, or built and still refused by the loader: the Menu starts in place of the game.
@@ -750,8 +749,8 @@ void test_launch() {
         kernel::start_process(&c);
         sched_leave();
         CHECK(c.r[3] == 2);
-        CHECK(strcmp(guest_string(ld32(c.r[4])), "set.rpx") == 0);
-        CHECK(strcmp(guest_string(ld32(c.r[4] + 4)), "mode") == 0);
+        CHECK(guest_string(ld32(c.r[4])) == "set.rpx");
+        CHECK(guest_string(ld32(c.r[4] + 4)) == "mode");
         CHECK(ld32(c.r[4] + 8) == 0);
         uint32_t argv = c.r[4];
         c.r[3] = kArgs;

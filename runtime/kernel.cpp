@@ -755,7 +755,7 @@ template <bool ByPath> void sc_prepare_title(PPCContext *c, KProcess &) {
 uint64_t title_from_path(uint32_t address, uint32_t length) {
     auto *data = (const char *)mapped_memory(address, length);
     if (!data || !length || length > 0x1000) return 0;
-    std::string path(data, strnlen(data, length));
+    std::string path = guest_text(data, length);
     unsigned high = 0, low = 0;
     int end = 0;
     if (sscanf(path.c_str(), "/vol/storage_%*[a-z0-9]/%*[a-z]/title/%8x/%8x%n", &high, &low, &end) != 2 ||
@@ -807,7 +807,7 @@ void sc_set_error_args(PPCContext *c, KProcess &) {
 // (name, size, out, out) from OSDriver_Register (0x0200A318): the kernel's record of the driver.
 // The two words are only passed back to the kernel when the driver is deregistered.
 void sc_register_driver(PPCContext *c, KProcess &) {
-    if (g_log) log("driver %s registered", guest_string(ARG(0)));
+    if (g_log) log("driver %s registered", guest_string(ARG(0)).c_str());
     st32(ARG(2), 0);
     st32(ARG(3), 0);
     RETURN(0);
@@ -821,9 +821,7 @@ void sc_register_driver(PPCContext *c, KProcess &) {
 void copy_save_area(PPCContext *c, bool to_area) {
     constexpr uint32_t kDataLow = 0x10000000, kDataHigh = 0xC0000000;
     constexpr size_t kMaxAreas = 256, kMaxName = 0x100;
-    // Copied once, as another core can change it.
-    const char *guest_name = guest_string(ARG(0));
-    const std::string name(guest_name, strnlen(guest_name, kMaxName));
+    const std::string name = guest_string(ARG(0), kMaxName);
     if (name.size() == kMaxName ||
         (g_state.save_areas.size() >= kMaxAreas && !g_state.save_areas.contains(name)))
         RETURN(kError);
@@ -1178,7 +1176,7 @@ void start_process(PPCContext *c) {
         memcpy(MEM(data), p.launch_args.data(), p.launch_args.size());
         while (p.argc < kMaxLaunchArgs && ld8(data)) {
             st32(p.argv + 4 * p.argc++, data);
-            data += strlen(guest_string(data)) + 1;
+            data += guest_string(data).size() + 1;
         }
         st32(p.argv + 4 * p.argc, 0);
         c->r[3] = p.argc;

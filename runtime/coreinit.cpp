@@ -60,9 +60,9 @@ HLE(COSError) { report(guest_format(c, ARG(1), 5)); }
 HLE(COSInfo) { report(guest_format(c, ARG(1), 5)); }
 HLE(COSVerbose) { report(guest_format(c, ARG(1), 5)); }
 HLE(OSLogPrintf) { report(guest_format(c, ARG(3), 7)); }
-HLE(OSConsoleWrite) { report(std::string(guest_string(ARG(0)), ARG(1))); }
-HLE(OSPanic) { fatal("OSPanic at %s:%u: %s", guest_string(ARG(0)), ARG(1), guest_format(c, ARG(2), 6).c_str()); }
-HLE(OSFatal) { fatal("OSFatal: %s", guest_string(ARG(0))); }
+HLE(OSConsoleWrite) { report(guest_string(ARG(0), std::min(ARG(1), 0x10000u))); }
+HLE(OSPanic) { fatal("OSPanic at %s:%u: %s", guest_string(ARG(0)).c_str(), ARG(1), guest_format(c, ARG(2), 6).c_str()); }
+HLE(OSFatal) { fatal("OSFatal: %s", guest_string(ARG(0)).c_str()); }
 // A title ends its process; root, or a program run alone, ends the host.
 HLE(exit) {
     if (kernel::exit_process()) stop_thread_if_exiting();
@@ -297,7 +297,7 @@ uint32_t loaded_library_function(const char *library, const char *name) {
 }
 
 HLE(OSDynLoad_Acquire) {
-    int module = find_module(guest_string(ARG(0)));
+    int module = find_module(guest_string(ARG(0)).c_str());
     if (module < 0) {
         st32(ARG(1), kHostLibraryHandle);
         RETURN(0);
@@ -357,7 +357,7 @@ HLE(OSDynLoad_Release) {
 
 // System libraries implemented on the host count as always loaded.
 HLE(OSDynLoad_IsModuleLoaded) {
-    int module = find_module(guest_string(ARG(0)));
+    int module = find_module(guest_string(ARG(0)).c_str());
     if (module < 0) {
         if (ARG(1)) st32(ARG(1), kHostLibraryHandle);
         RETURN(0);
@@ -369,7 +369,8 @@ HLE(OSDynLoad_IsModuleLoaded) {
 
 HLE(OSDynLoad_FindExport) {
     uint32_t handle = ARG(0), is_data = ARG(1), out = ARG(3);
-    const char *name = guest_string(ARG(2));
+    const std::string export_name = guest_string(ARG(2));
+    const char *name = export_name.c_str();
     if (int module = module_of(handle); module >= 0) {
         if (uint32_t addr = module_export(module, is_data, name)) {
             st32(out, addr);

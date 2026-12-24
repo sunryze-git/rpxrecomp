@@ -175,7 +175,9 @@ bool nand_writes(const char *mode) { return strpbrk(mode, "wa+") != nullptr; }
 std::string nand_change_dir(const std::string &cwd, const std::string &path) {
     std::string result = path[0] == '/' ? path : cwd + "/" + path;
     while (result.size() > 1 && result.back() == '/') result.pop_back();
-    return result;
+    // A relative path can always make it longer. The console's paths stay below this.
+    constexpr size_t kMaxPath = 0x280;
+    return result.size() < kMaxPath ? result : cwd;
 }
 
 std::string nand_default_root() {
@@ -514,6 +516,8 @@ std::string Nand::merged_directory(const std::string &base, const std::string &u
 }
 
 NandPath Nand::resolve(const NandView &view, const std::string &guest, NandIntent intent) {
+    // The host would end the path at a zero, which none of the checks below do.
+    if (guest.find('\0') != std::string::npos) return {NandStatus::InvalidPath, {}};
     PartList parts;
     if (guest.empty() || guest[0] != '/') {
         if (!split_path_views(view.cwd, parts)) return {NandStatus::InvalidPath, {}};

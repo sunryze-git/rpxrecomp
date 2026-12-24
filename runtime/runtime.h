@@ -7,11 +7,13 @@
 #include "pad_input.h"
 #include "platform.h"
 #include "rpx_source.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -42,7 +44,18 @@ using be64 = be<uint64_t>;
 template <typename T = uint8_t> T *host(uint32_t addr, const char *caller = __builtin_FUNCTION()) {
     return (T *)(ppc_guest_mem(caller) + addr);
 }
-const char *guest_string(uint32_t addr);
+// A copy of guest text: up to its first zero, or `limit` characters. Other cores can change the text at
+// any time, so the host checks and uses the copy and never reads the text twice.
+inline std::string guest_text(const char *text, size_t limit) {
+    std::string copy(text, strnlen(text, limit));
+    // A zero can have arrived after its length was taken.
+    copy.resize(strlen(copy.c_str()));
+    return copy;
+}
+inline std::string guest_string(uint32_t addr, size_t limit = 0x10000) {
+    if (!addr) return "(null)";
+    return guest_text(host<char>(addr), std::min<uint64_t>(limit, (uint64_t(1) << 32) - addr));
+}
 
 // The commit or tag Cafe was built from (host.mk).
 extern const char cafe_version[];

@@ -246,7 +246,7 @@ HLE(MCP_TitleListByAppType) {
 
 // (handle, device name, count out, list, size). Every title is on the internal storage.
 HLE(MCP_TitleListByDevice) {
-    bool mlc = strcmp(guest_string(ARG(1)), "mlc") == 0;
+    bool mlc = guest_string(ARG(1)) == "mlc";
     title_list(ARG(2), ARG(3), ARG(4), [&](const Title &) { return mlc; });
     RETURN(kMcpSuccess);
 }
@@ -262,7 +262,7 @@ HLE(MCP_GetTitleInfo) {
 // (handle, title, device name, info)
 HLE(MCP_GetTitleInfoByTitleAndDevice) {
     const Title *title = find_title(arg_u64(c, 5));
-    if (!title || !ARG(5) || strcmp(guest_string(ARG(4)), "mlc") != 0) RETURN(kMcpFailed);
+    if (!title || !ARG(5) || guest_string(ARG(4)) != "mlc") RETURN(kMcpFailed);
     write_entry(ARG(5), *title);
     RETURN(kMcpSuccess);
 }

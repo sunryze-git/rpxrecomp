@@ -66,7 +66,6 @@ thread_local const char *tls_host_function;
 GuestThread *current_thread() { return nullptr; }
 void stop_thread_if_exiting() {}
 void fatal(const char *, ...) { abort(); }
-const char *guest_string(uint32_t addr) { return (const char *)ppc_mem + addr; }
 std::string guest_format(PPCContext *, uint32_t, int) { return {}; }
 void ppc_log_write(const char *, size_t) {}
 uint64_t title_id() { return 0; }

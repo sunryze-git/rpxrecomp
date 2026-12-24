@@ -83,7 +83,6 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
 }
 void log_line(const char *, ...) {}
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
-const char *guest_string(uint32_t addr) { return (const char *)MEM(addr); }
 void sched_enter() { g_lock.lock(); }
 void sched_leave() { g_lock.unlock(); }
 void sched_wait(const void *) { g_wake.wait(g_lock); }

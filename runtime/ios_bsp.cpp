@@ -146,14 +146,11 @@ std::vector<Attribute> &attributes() {
     return table;
 }
 
-std::string_view name_at(uint32_t address) {
-    const char *text = (const char *)MEM(address);
-    return std::string_view(text, strnlen(text, kNameSize));
-}
+std::string name_at(uint32_t address) { return guest_string(address, kNameSize); }
 
 // The attribute a request names, or BSP's status for why there is none.
 Attribute *find_attribute(uint32_t request, int32_t &status) {
-    std::string_view entity = name_at(request + kEntity), name = name_at(request + kAttribute);
+    const std::string entity = name_at(request + kEntity), name = name_at(request + kAttribute);
     uint32_t instance = ld32(request + kInstance);
     const Entity *found = nullptr;
     for (const Entity &e : kEntities)

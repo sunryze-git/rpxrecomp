@@ -327,8 +327,6 @@ uint32_t bundle_link(const char *name) {
     return addr;
 }
 
-const char *guest_string(uint32_t addr) { return addr ? (const char *)MEM(addr) : "(null)"; }
-
 const std::string &vol_root() {
     static const std::string root = [] {
         if (const char *text = getenv("RECOMP_VOL")) return std::string(text);
@@ -662,9 +660,9 @@ void frame_reached(uint32_t frame) {
 }
 
 void ppc_trap(PPCContext *c, uint32_t addr) {
-    const char *file = is_mapped_string(c->r[4]) ? guest_string(c->r[4]) : "?";
-    const char *text = is_mapped_string(c->r[5]) ? guest_string(c->r[5]) : "?";
-    fatal("trap at %08X (r3=%08X r4=\"%s\" r5=\"%s\")", addr, c->r[3], file, text);
+    const std::string file = is_mapped_string(c->r[4]) ? guest_string(c->r[4]) : "?";
+    const std::string text = is_mapped_string(c->r[5]) ? guest_string(c->r[5]) : "?";
+    fatal("trap at %08X (r3=%08X r4=\"%s\" r5=\"%s\")", addr, c->r[3], file.c_str(), text.c_str());
 }
 
 void ppc_syscall(PPCContext *c, uint32_t addr) { kernel::syscall(c, addr); }
@@ -720,7 +718,8 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
     constexpr size_t kMaxOutput = 0x100000;
     ArgReader args{c, first_reg, 1, c->r[1] + 8};
     std::string out;
-    for (const char *p = guest_string(format); *p && out.size() < kMaxOutput; p++) {
+    const std::string text = guest_string(format, kMaxOutput);
+    for (const char *p = text.c_str(); *p && out.size() < kMaxOutput; p++) {
         if (*p != '%') {
             out += *p;
             continue;
@@ -747,7 +746,7 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
             p++;
         }
         if (!*p) break;
-        char buffer[512];
+        char buffer[512] = "";
         switch (*p) {
         case '%': out += '%'; continue;
         case 'd': case 'i':
@@ -767,12 +766,16 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
             snprintf(buffer, sizeof buffer, "%08X", args.word());
             break;
         case 's': {
+            // Text with a precision need not end in a zero.
+            const size_t point = spec.find('.');
+            const int precision = point == std::string::npos ? -1 : atoi(spec.c_str() + point + 1);
             spec += 's';
-            uint32_t text = args.word();
-            int length = snprintf(buffer, sizeof buffer, spec.c_str(), guest_string(text));
+            const std::string argument =
+                guest_string(args.word(), precision < 0 ? kMaxOutput : std::min<size_t>(precision, kMaxOutput));
+            int length = snprintf(buffer, sizeof buffer, spec.c_str(), argument.c_str());
             if (length >= (int)sizeof buffer) {
                 std::string large(std::min<size_t>(length, kMaxOutput) + 1, '\0');
-                snprintf(large.data(), large.size(), spec.c_str(), guest_string(text));
+                snprintf(large.data(), large.size(), spec.c_str(), argument.c_str());
                 large.pop_back();
                 out += large;
                 continue;

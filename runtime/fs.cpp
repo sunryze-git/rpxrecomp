@@ -64,7 +64,7 @@ struct Target {
 };
 
 // Maps a guest path for the calling process. A path the NAND refuses has no host path.
-Target target(const char *guest, NandIntent intent) {
+Target target(const std::string &guest, NandIntent intent) {
     NandPath path = nand().resolve(fs_client().view, guest, intent);
     switch (path.status) {
     case NandStatus::Ok: return {kOk, std::move(path.host)};
@@ -243,6 +243,12 @@ void fs_complete_async(uint32_t client, uint32_t block, int32_t status, uint32_t
         completions.thread_started = true;
         start_system_thread("FS callbacks", completion_thread);
     }
+    // A callback that never returns keeps the rest waiting. A title has far fewer calls under way.
+    constexpr size_t kMaxWaiting = 0x10000;
+    if (completions.queue.size() >= kMaxWaiting) {
+        log_line("FS: too many calls wait for their callbacks; one is dropped");
+        return;
+    }
     completions.queue.push_back(done);
     sched_notify(&completions.queue);
 }
@@ -269,7 +275,7 @@ HLE(FSGetLastError) { RETURN(0); }
 HLE(FSGetLastErrorCodeForViewer) { RETURN(0); }
 
 HLE(FSChangeDir) {
-    const char *path = guest_string(ARG(2));
+    const std::string path = guest_string(ARG(2));
     std::string &cwd = fs_client().view.cwd;
     cwd = nand_change_dir(cwd, path);
     RETURN(kOk);
@@ -286,9 +292,10 @@ HLE(FSGetCwd) {
 HLE(FSOpenFile) {
     // Copied once: the file must be opened with the mode that the path was resolved for.
     const std::string mode = guest_string(ARG(3));
-    Target path = target(guest_string(ARG(2)), intent_for(mode.c_str()));
+    const std::string name = guest_string(ARG(2));
+    Target path = target(name, intent_for(mode.c_str()));
     if (path.status != kOk) {
-        log_line("FSOpenFile: %s (%s) refused", guest_string(ARG(2)), mode.c_str());
+        log_line("FSOpenFile: %s (%s) refused", name.c_str(), mode.c_str());
         RETURN(path.status);
     }
     struct stat info;
@@ -296,7 +303,7 @@ HLE(FSOpenFile) {
     if (exists && S_ISDIR(info.st_mode)) RETURN(kNotFile);
     FILE *file = nand().open_file(path.host, mode.c_str());
     if (!file) {
-        log_line("FSOpenFile: %s (%s) not found", guest_string(ARG(2)), mode.c_str());
+        log_line("FSOpenFile: %s (%s) not found", name.c_str(), mode.c_str());
         RETURN(exists ? kAccessError : kNotFound);
     }
     st32(ARG(4), add_file(file, mode.c_str(), path.host));
@@ -429,7 +436,7 @@ HLE(FSGetStatFile) {
 HLE(FSGetStat) {
     Target path = target(guest_string(ARG(2)), NandIntent::Read);
     int32_t status = path.status == kOk ? stat_path(path.host, ARG(3)) : path.status;
-    if (status != kOk) log_line("FSGetStat: %s not found", guest_string(ARG(2)));
+    if (status != kOk) log_line("FSGetStat: %s not found", guest_string(ARG(2)).c_str());
     RETURN(status);
 }
 
@@ -437,7 +444,7 @@ HLE(FSOpenDir) {
     Target path = target(guest_string(ARG(2)), NandIntent::Read);
     DIR *directory = path.status == kOk ? opendir(path.host.c_str()) : nullptr;
     if (!directory) {
-        log_line("FSOpenDir: %s not found", guest_string(ARG(2)));
+        log_line("FSOpenDir: %s not found", guest_string(ARG(2)).c_str());
         RETURN(path.status == kOk ? kNotFound : path.status);
     }
     st32(ARG(3), add_directory(directory, path.host));
@@ -527,7 +534,7 @@ uint32_t persistent_id(PPCContext *c, uint32_t slot) {
 }
 
 // The save path of a slot for the calling title, mapped for intent.
-Target save_target(PPCContext *c, uint32_t slot, const char *rel, NandIntent intent) {
+Target save_target(PPCContext *c, uint32_t slot, const std::string &rel, NandIntent intent) {
     uint64_t tid = title_id();
     char prefix[128];
     slot &= 0xFF;
@@ -544,11 +551,11 @@ Target save_target(PPCContext *c, uint32_t slot, const char *rel, NandIntent int
                  (uint32_t)(tid >> 32), (uint32_t)tid, id);
     }
     std::string path = prefix;
-    if (rel && rel[0]) {
+    if (!rel.empty()) {
         if (rel[0] != '/') path += '/';
         path += rel;
     }
-    return target(path.c_str(), intent);
+    return target(path, intent);
 }
 
 } // namespace

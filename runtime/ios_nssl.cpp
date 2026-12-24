@@ -329,8 +329,8 @@ class Nssl : public ios::Device {
         uint32_t options = ld32(block + 4);
         auto socket = net::process_socket((int32_t)ld32(block + 8));
         if (!socket) return kInvalidFd;
-        const char *name = (const char *)host(request.in[0].addr);
-        std::string host_name(name, strnlen(name, std::min<size_t>(request.in[0].len, kMaxHostName)));
+        std::string host_name =
+            guest_text(host<char>(request.in[0].addr), std::min<size_t>(request.in[0].len, kMaxHostName));
         SSL *ssl = SSL_new(found);
         if (!ssl || !SSL_set_fd(ssl, socket->fd)) {
             SSL_free(ssl);

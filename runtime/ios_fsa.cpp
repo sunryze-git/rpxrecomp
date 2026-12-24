@@ -117,7 +117,7 @@ struct Clients {
 };
 ProcessLocal<Clients> g_clients;
 
-std::string guest_path(uint32_t addr) { return std::string(host<char>(addr), strnlen(host<char>(addr), kPathSize)); }
+std::string guest_path(uint32_t addr) { return guest_string(addr, kPathSize); }
 
 // The devices the FS process has attached by the time MCP starts, in the order MCP waits for them
 // (0x05027c74): the SLC, the RAM disk MCP has just created, the MLC and vWii's SLC. Each is the first
@@ -250,7 +250,7 @@ int32_t read_dir(Client &client, uint32_t request, uint32_t response) {
 int32_t open_file(Clients &state, Client &client, uint32_t request, uint32_t response) {
     std::string path = guest_path(request + 4);
     char mode[0x10];
-    snprintf(mode, sizeof mode, "%s", host<char>(request + 4 + kPathSize));
+    snprintf(mode, sizeof mode, "%s", guest_string(request + 4 + kPathSize, sizeof mode).c_str());
     NandPath target = resolve(client, path, nand_writes(mode) ? NandIntent::Write : NandIntent::Read);
     if (target.status != NandStatus::Ok) return error_for(target.status);
     struct stat info;

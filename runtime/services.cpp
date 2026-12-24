@@ -95,7 +95,7 @@ static_assert(sizeof(SysConfigItem) == 0x54);
 const bool g_log_sys_config = getenv("RECOMP_SYSCONFIG_LOG") != nullptr;
 constexpr uint32_t kUcFailed = 0xFFFFFFFF;
 
-std::string item_name(const SysConfigItem &item) { return std::string(item.name, strnlen(item.name, sizeof item.name)); }
+std::string item_name(const SysConfigItem &item) { return guest_text(item.name, sizeof item.name); }
 
 // The host allocates by the guest's counts and sizes. Both are far above what a title asks for
 // in one call or stores in one item.
@@ -254,12 +254,12 @@ HLE(SAVEShutdown) {
 HLE_UNLOCKED(SAVEGetSharedSaveDataPath) {
     char path[96];
     snprintf(path, sizeof path, "/vol/storage_mlc01/usr/save/%08x/%08x/user/common/", c->r[3], c->r[4]);
-    write_path(c->r[6], c->r[7], path + std::string(guest_string(c->r[5])));
+    write_path(c->r[6], c->r[7], path + guest_string(c->r[5]));
     RETURN(kSaveOk);
 }
 HLE_UNLOCKED(SAVEGetSharedDataTitlePath) {
     char path[96];
     snprintf(path, sizeof path, "/vol/storage_mlc01/sys/title/%08x/%08x/content/", c->r[3], c->r[4]);
-    write_path(c->r[6], c->r[7], path + std::string(guest_string(c->r[5])));
+    write_path(c->r[6], c->r[7], path + guest_string(c->r[5]));
     RETURN(kSaveOk);
 }

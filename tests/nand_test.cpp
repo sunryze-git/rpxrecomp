@@ -537,6 +537,9 @@ static void test_protected_ancestors(const fs::path &base) {
     nand->set_content_overlays(game.title_id, {(root / "mod/mods/m/content").string()});
     errno = 0;
     CHECK(!nand->rename((root / "mod").string(), (root / "slc/aside").string()) && errno == EPERM);
+    // The host would take the path to end at the zero, so to be the protected directory.
+    for (std::string name : {"/vol/storage_mlc01/usr/title", "/vol/storage_mlc01/usr/title/.."})
+        CHECK(nand->resolve({}, name + '\0', NandIntent::Write).status == NandStatus::InvalidPath);
     nand->clear_content_overlays(game.title_id);
 
     // Nothing takes the place of a missing one either.

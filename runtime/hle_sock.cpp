@@ -79,7 +79,7 @@ HLE_UNLOCKED(ntohs) { RETURN(ARG(0) & 0xFFFF); }
 // (const char *text, struct in_addr *out): 1 when text is a valid address
 HLE_UNLOCKED(inet_aton) {
     uint32_t address;
-    if (!ARG(0) || !parse_inet_address(guest_string(ARG(0)), address)) RETURN(0);
+    if (!ARG(0) || !parse_inet_address(guest_string(ARG(0)).c_str(), address)) RETURN(0);
     if (ARG(1)) st32(ARG(1), address);
     RETURN(1);
 }

@@ -6,6 +6,7 @@
 #include <csetjmp>
 #include <fstream>
 #include <sys/mman.h>
+#include <thread>
 
 namespace {
 int live_locals, releases;
@@ -204,6 +205,37 @@ static void check_format_limits() {
     assert(format("%s", {kText}).size() == 0x100000);
 }
 
+// Another core changes the conversion while the text is read. A second read of it would let "%n" write to
+// the host address in the arguments.
+static void check_format_race() {
+    static uint8_t memory[0x10000];
+    Process process;
+    process.mem = memory;
+    ProcessScope scope(&process);
+    constexpr uint32_t kFormat = 0x100;
+    strcpy((char *)MEM(kFormat), "%llx");
+    uint64_t target = 1;
+    volatile uint8_t *conversion = MEM(kFormat + 3);
+    std::atomic<bool> stop{false};
+    std::thread core([&] {
+        while (!stop) {
+            *conversion = 'x';
+            *conversion = 'n';
+        }
+    });
+    for (int n = 0; n < 200000 && target == 1; n++) {
+        PPCContext c{};
+        c.r[1] = 0x8000;
+        c.r[5] = uint32_t(uintptr_t(&target) >> 32);
+        c.r[6] = uint32_t(uintptr_t(&target));
+        const std::string text = guest_format(&c, kFormat, 4);
+        assert(text == "%n" || text.size() > 6);
+    }
+    stop = true;
+    core.join();
+    assert(target == 1);
+}
+
 static void check_bundle_scan() {
     namespace fs = std::filesystem;
     char pattern[] = "/tmp/recomp-bundles-XXXXXX";
@@ -303,6 +335,7 @@ static void check_bundle_scan() {
 int main() {
     check_internal_names();
     check_format_limits();
+    check_format_race();
     check_bundle_scan();
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
