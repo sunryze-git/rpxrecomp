@@ -74,6 +74,8 @@ struct Driver {
     std::atomic<uint32_t> cp_queued_words{0};
     std::atomic<bool> cp_faulted{false};
     std::atomic<bool> flip_pending_atomic{false};
+    // A vsync or flip may have left a frame to present.
+    std::atomic<bool> scans_changed{false};
     std::atomic<bool> flush_requested{false};
     uint64_t deferred_retired{};
     std::chrono::steady_clock::time_point deferred_since{};
@@ -263,7 +265,10 @@ void lock_cp() {
     }
 }
 void unlock_cp() { driver->cp_lock.unlock(); }
-void wake_cp() { driver->wake(); }
+void wake_cp() {
+    driver->scans_changed.store(true, std::memory_order_release);
+    driver->wake();
+}
 
 // TCL supplies the callbacks from its own slot allocator. The rest of its
 // hardware bring-up is represented by the processor's initial registers.
@@ -337,6 +342,7 @@ void cp_worker(Process *process) {
     if (render) host_cores::prefer_fastest();
     auto gpu = render ? latte::make_work_wait() : nullptr;
     std::vector<uint32_t> interrupts;
+    bool presented = false;
     for (;;) {
         if (process->exiting.load(std::memory_order_acquire)) break;
         bool need_swap = false;
@@ -357,8 +363,16 @@ void cp_worker(Process *process) {
             auto state = latte::Result::Idle;
             for (unsigned bursts = 0; bursts < 64; ++bursts) {
                 if (process->exiting.load(std::memory_order_acquire)) break;
+                // The guest often sends its next frame right after the flip. Present before recording it, but
+                // never twice without recording in between, or steady flips would starve the queue.
+                if (render && !std::exchange(presented, false) &&
+                    d.scans_changed.exchange(false, std::memory_order_acq_rel) &&
+                    (need_swap = latte::present_scans(cp))) {
+                    if (cp.queued_word_count()) state = latte::Result::Busy;
+                    break;
+                }
                 d.pumping = true;
-                state = cp.run(65536,bursts == 0 || drained);
+                state = cp.run(65536,bursts == 0 || drained,render ? &d.scans_changed : nullptr);
                 d.pumping = false;
                 {
                     std::lock_guard lock(d.inbox_lock);
@@ -391,7 +405,8 @@ void cp_worker(Process *process) {
                 d.registered_publisher = true;
             }
             d.flip_pending_atomic.store(false, std::memory_order_release);
-            if (render) need_swap = latte::present_scans(cp);
+            if (render && !need_swap) need_swap = latte::present_scans(cp);
+            presented = need_swap;
             while (uint32_t source = cp.take_interrupt()) interrupts.push_back(source);
             const bool overdue = d.deferred_since != std::chrono::steady_clock::time_point{} &&
                                  std::chrono::steady_clock::now() >= d.deferred_since + kMaxDeferral;

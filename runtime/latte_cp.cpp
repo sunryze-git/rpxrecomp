@@ -2006,7 +2006,7 @@ Result Processor::pump(unsigned budget) {
     return result;
 }
 
-Result Processor::run(unsigned budget, bool) {
+Result Processor::run(unsigned budget, bool, const std::atomic<bool> *stop) {
     ++run_seq;
     wait_reason = Wait::Writeback;
     blocked_work = 0;
@@ -2026,8 +2026,9 @@ Result Processor::run(unsigned budget, bool) {
     struct SubmissionScope {
         ~SubmissionScope() { set_current_submission(0); running_memory_wait = 0; }
     } scope;
-    while (!queue.empty() && budget) {
+    for (bool first = true; !queue.empty() && budget; first = false) {
         if (stack.empty()) {
+            if (!first && stop && stop->load(std::memory_order_acquire)) return Result::Busy;
             const auto &submission = queue.front();
             stack.push_back({submission.bytes.data(), 0, (uint32_t)submission.bytes.size() / 4, 0});
             ++started;

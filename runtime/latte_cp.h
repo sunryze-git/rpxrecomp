@@ -116,7 +116,8 @@ public:
     void recycle_submissions(std::vector<std::vector<uint8_t>> &pool);
     Result pump(unsigned budget);
     // A worker can combine several bursts and assign all deferred writes at its submission boundary.
-    Result run(unsigned budget, bool sync_pages = true);
+    // Once `stop` is set, it returns before starting another submission, but always works on one.
+    Result run(unsigned budget, bool sync_pages = true, const std::atomic<bool> *stop = nullptr);
     void assign_unsubmitted(uint64_t work);
     void submit_unsubmitted();
     uint32_t read(uint32_t offset) const;

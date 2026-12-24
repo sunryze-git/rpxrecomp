@@ -21,7 +21,9 @@ void *operator new(size_t bytes) {
 [[gnu::noinline]] void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 static std::atomic<bool> hold_draw{}, entered_draw{};
+static std::atomic<unsigned> draws{}, allowed_draws{UINT32_MAX};
 void latte::render_draw(Processor &) {
+    for (const auto draw = ++draws; draw > allowed_draws;) std::this_thread::yield();
     if (!hold_draw) return;
     entered_draw = true;
     while (hold_draw) std::this_thread::yield();
@@ -35,6 +37,7 @@ bool latte::has_pending_stream_publishes() { return false; }
 latte::StreamCallbacks latte::stream_callbacks() { return {}; }
 static std::atomic<bool> step_worker{};
 static std::atomic<bool> request_swap{}, in_swap{};
+static std::atomic<unsigned> swaps{}, released_swaps{};
 static std::atomic<unsigned> worker_step{}, released_step{};
 bool latte::present_scans(Processor &cp) {
     if (step_worker) {
@@ -45,7 +48,7 @@ bool latte::present_scans(Processor &cp) {
 }
 void latte::swap_frame() {
     in_swap = true;
-    while (request_swap) std::this_thread::yield();
+    for (const auto swap = ++swaps; request_swap && swap > released_swaps;) std::this_thread::yield();
     in_swap = false;
 }
 void latte::present(Processor &) {}
@@ -776,6 +779,37 @@ int main() {
         assert(!call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}));
         await_progress(prior);
         assert(!call(host_TCLReadTimestamp, {1, 0x58}) && !ld64(0x58));
+        // A flip during one of two queued submissions is presented before the second is recorded.
+        auto await = [](auto reached) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!reached()) {
+                assert(std::chrono::steady_clock::now() < until);
+                std::this_thread::yield();
+            }
+        };
+        completed_work = UINT64_MAX;
+        const unsigned drawn = draws;
+        allowed_draws = drawn;
+        st32(0x100, 0xC0012D00);
+        st32(0x104, 3);
+        st32(0x108, 2);
+        assert(!call(host_TCLSubmitToRing, {0x100, 3, 0x40, 0x48}));
+        await([&] { return draws == drawn + 1; });
+        for (unsigned i = 0; i < 2; ++i) assert(!call(host_TCLSubmitToRing, {0x100, 3, 0x40, 0x48}));
+        allowed_draws = drawn + 1;
+        await([&] { return draws == drawn + 2; });
+        request_swap = true;
+        assert(avm_call("AVMFlipTVScanBuffer", {1, 0, 0x18000}));
+        allowed_draws = UINT32_MAX;
+        await([] { return in_swap.load(); });
+        assert(draws == drawn + 2);
+        // Flips that keep coming still let a queued submission through between two swaps.
+        const unsigned swapped = swaps;
+        assert(avm_call("AVMFlipTVScanBuffer", {1, 0, 0x18000}));
+        released_swaps = swapped;
+        await([&] { return swaps == swapped + 1; });
+        assert(draws == drawn + 3);
+        request_swap = false;
     }
     other.exiting = true;
     wake_worker(&other);
