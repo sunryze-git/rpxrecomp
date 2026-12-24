@@ -176,6 +176,9 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(REPO / "scripts"))
+    import bench
+    bench.enter()
     try:
         main()
     except ValueError as e:

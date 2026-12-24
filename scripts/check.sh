@@ -11,6 +11,11 @@
 set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Where the test bench is in use, share the machine with its jobs and never overlap a timed run.
+bench=${RECOMP_BENCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp-bench}
+if [[ -d $bench && -z ${CAFE_BENCH_LANE-} ]]; then
+    exec python3 "$repo/scripts/bench.py" run -- "$0" "$@"
+fi
 mkdir -p "$repo/build/run-output"
 target=check
 if [[ ${1-} == --ui ]]; then

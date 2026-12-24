@@ -13,6 +13,8 @@ import tempfile
 import threading
 import time
 
+import bench
+
 
 def build(command, bundle):
     start = time.monotonic()
@@ -113,4 +115,5 @@ def main():
 
 
 if __name__ == "__main__":
+    bench.enter(timed=True)
     main()
