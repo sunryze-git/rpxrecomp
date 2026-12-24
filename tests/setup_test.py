@@ -6,6 +6,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SETUP = REPO / "scripts" / "setup.sh"
@@ -41,10 +42,10 @@ with tempfile.TemporaryDirectory() as scratch:
                     "FAKE_LOG": str(log), "FAKE_RUNTIME": str(REPO / "runtime"), "FAKE_REAL": RPXRECOMP,
                     "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}
 
-    def setup(*arguments, **extra):
+    def setup(*arguments, out=out, log=log, **extra):
         log.write_text("")
         run = subprocess.run([SETUP, "--dumps", dump, "--nand", nand, "--out", out, "--fw", firmware, "--jobs", "1", *arguments],
-                             env=environment | extra, text=True, capture_output=True)
+                             env=environment | {"FAKE_LOG": str(log)} | extra, text=True, capture_output=True)
         return run.returncode, run.stdout + run.stderr, log.read_text()
 
     out.mkdir()
@@ -92,14 +93,21 @@ with tempfile.TemporaryDirectory() as scratch:
     # asked for. Neither does the setup go on to the next part.
     everything = ("--skip", "nothing")
     ways = ("nothing", "no-library", "empty", "truncated", "old", "no-sources", "other", "changed")
-    for arguments, match, part in ((everything, "iosu ", "iosu"), (everything, "root.rpx", "root"), (("--title", "set"), "10047100", "set"),
-                                   (("--only", "set"), "10047100", "set"), (("--title", "set"), "10040200", "menu"),
-                                   (("--skip", "menu", "--skip", "set"), "root.rpx", "root")):
-        for way in ways:
-            shutil.rmtree(out, ignore_errors=True)
-            status, output, calls = setup(*arguments, FAKE_BREAK=way, FAKE_MATCH=match)
-            assert status and f"the build of {part} ended" in output and "Built in" not in output, (way, output)
-            assert match in calls.splitlines()[-1], calls
+    asked = ((everything, "iosu ", "iosu"), (everything, "root.rpx", "root"), (("--title", "set"), "10047100", "set"),
+             (("--only", "set"), "10047100", "set"), (("--title", "set"), "10040200", "menu"),
+             (("--skip", "menu", "--skip", "set"), "root.rpx", "root"))
+
+    def broken(case):
+        (arguments, match, part), way = case
+        with tempfile.TemporaryDirectory(dir=scratch) as own:
+            own = pathlib.Path(own)
+            status, output, calls = setup(*arguments, out=own / "out", log=own / "log", FAKE_BREAK=way, FAKE_MATCH=match)
+        assert status and f"the build of {part} ended" in output and "Built in" not in output, (way, output)
+        assert match in calls.splitlines()[-1], calls
+
+    # Each has its own output, so they run side by side.
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        list(pool.map(broken, [(what, way) for what in asked for way in ways]))
     shutil.rmtree(out, ignore_errors=True)
     status, output, calls = setup("--only", "set")
     assert status == 0 and "Built in" in output and [path.name for path in out.iterdir()] == ["bundles"], output
