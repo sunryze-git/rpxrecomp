@@ -296,6 +296,8 @@ private:
     bool pending_query_clear(uint32_t address, bool begin);
     bool predicated_out();
     std::array<uint32_t, 0x40000 / 4> registers{};
+    // packet()'s host copy of the body it decodes: up to the header count field's 0x4000 words.
+    std::array<uint8_t, 0x4000 * 4> packet_body;
     Queue<Submission> queue;
     std::vector<std::vector<uint8_t>> recycled;
     std::vector<Cursor> stack;

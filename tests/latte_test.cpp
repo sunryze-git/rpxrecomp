@@ -1475,6 +1475,56 @@ void idle_load() {
     cp.publish_completed_writes(submitted);
     assert(load(0x400) == 0x1111 && load(0x404) == 0x2222 && load(0x408) == 0x3333);
 }
+// Another core writes into an indirect buffer while the command processor decodes it. A map() call
+// or a draw falls between the processor's checks and its uses, so a packet field read again would show.
+uint32_t racing_map_address, racing_word, racing_value;
+uint8_t *racing_map(uint32_t address, uint32_t bytes) {
+    if (address == racing_map_address) put(racing_word,{racing_value});
+    return list_map(address,bytes);
+}
+void racing_writes() {
+    uint64_t stamp;
+    auto run = [&](latte::Processor &p, uint32_t words) {
+        const uint32_t ring = put(0,{0xC0023200,0x1000,0,words});
+        assert(p.submit({ram,ring*4},0,stamp) && p.pump(100) == Result::Idle);
+    };
+    {
+        // LOAD_CONTEXT_REG: the offset changes when the processor maps the whole bank.
+        latte::Processor cp(racing_map,clock_value);
+        put(0x3800,{0x1234,0x5678});
+        const uint32_t n = put(0x1000,{0xC0012800,0x80000002,0x80000002, 0xC0036100,0x3000,0,0x200,1});
+        racing_map_address = 0x3000;
+        racing_word = 0x1000+6*4;
+        racing_value = 0x201;
+        run(cp,n);
+        assert(load(racing_word) == 0x201);
+        assert(cp.read(0x28800) == 0x1234 && cp.read(0x28804) == 0);
+    }
+    {
+        // STRMOUT_BUFFER_UPDATE: the save address changes after it was mapped.
+        latte::Processor cp(racing_map,clock_value);
+        put(0x3100,{0xAAAAAAAA});
+        put(0x3200,{0xAAAAAAAA});
+        const uint32_t n = put(0x1000,{0xC0043400,7,0x3102,0,0,0});
+        racing_map_address = 0x3100;
+        racing_word = 0x1000+2*4;
+        racing_value = 0x3202;
+        run(cp,n);
+        assert(load(racing_word) == 0x3202);
+        assert(load(0x3100) == 0 && load(0x3200) == 0xAAAAAAAA);
+    }
+    {
+        // Immediate index data stays as it was checked for the whole draw.
+        static std::vector<uint8_t> indices;
+        latte::Processor cp(list_map,clock_value,[](latte::Processor &p) {
+            put(0x1000+3*4,{0xFFFFFFFF,0xFFFFFFFF});
+            indices.assign(p.last_draw.immediate.begin(),p.last_draw.immediate.end());
+        });
+        const uint32_t n = put(0x1000,{0xC0032E00,4,2,0x00010002,0x00030004});
+        run(cp,n);
+        assert((indices == std::vector<uint8_t>{0,1,0,2,0,3,0,4}));
+    }
+}
 void invalid(std::initializer_list<uint32_t> words) {
     latte::Processor cp(map, clock_value);
     uint64_t stamp;
@@ -1593,6 +1643,7 @@ int main() {
     predication_progress();
     stream_offsets();
     stream_forwarding();
+    racing_writes();
     ring_wrap();
     invalid({0xC0033D00, 2}); // truncated
     invalid({0xC0002A00, 4, 0xC0022E00, 3, 1, 0x10000}); // missing final halfword

@@ -1404,10 +1404,19 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
     }
     uint32_t count = ((header >> 16) & 0x3FFF) + 1;
     if (count >= cursor.words - cursor.pos) return fail("truncated packet");
-    auto arg = [&](uint32_t n) { return word(p + 4 + n * 4); };
+    // An indirect buffer is live guest memory that other cores write. A field that is checked, or that
+    // picks a size, index or destination, is read once: type-3 packets are decoded from a host copy.
+    // Type-0 and SET data only fill registers and shadows, so it is used from where it is.
+    if (type == 3) {
+        // A variable-size memcpy call costs more than decoding a small packet, so copy 32 bytes where
+        // the buffer has them.
+        if (count <= 8 && cursor.words - cursor.pos > 8) memcpy(packet_body.data(), p + 4, 32);
+        else memcpy(packet_body.data(), p + 4, size_t(count) * 4);
+    }
+    auto arg = [&](uint32_t n) { return word(packet_body.data() + n * 4); };
     if (__builtin_expect(g_trace_packets, 0))
         fprintf(stderr, "Latte packet %08X %08X (%u words) %08X %08X\n", fault_address,
-                header, count, arg(0), count > 1 ? arg(1) : 0);
+                header, count, word(p + 4), count > 1 ? word(p + 8) : 0);
     if (type == 0) {
         uint32_t reg = (header & 0xFFFF) * 4;
         if (reg + count * 4 > registers.size() * 4) return fail("type-0 register range");
@@ -1416,7 +1425,7 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
                      return reg >= bank.start && reg + count * 4 <= bank.end;
                  }))
             write_words(reg, p + 4, count);
-        else for (uint32_t n = 0; n < count; n++, reg += 4) write(reg, arg(n));
+        else for (uint32_t n = 0; n < count; n++, reg += 4) write(reg, word(p + 4 + n * 4));
     } else if (type == 3) {
         uint32_t op = (header >> 8) & 0xFF;
         switch (op) {
@@ -1464,7 +1473,7 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
         case 0x27: case 0x2B: case 0x2D: case 0x2E: {
             if (op == 0x2E) {
                 if (count < 2) return fail("immediate draw length");
-                if (draw(op,arg(0),arg(1),0,{p+12,(count-2)*4}) == Result::Fault) return Result::Fault;
+                if (draw(op,arg(0),arg(1),0,{packet_body.data()+8,(count-2)*4}) == Result::Fault) return Result::Fault;
             } else {
                 if (count != (op == 0x27 ? 5u : op == 0x2B ? 4u : 2u)) return fail("draw length");
                 draw(op,arg(count-2),arg(count-1),op == 0x2D ? 0 : arg(op == 0x27 ? 1 : 0),{});
@@ -1736,9 +1745,10 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
             const unsigned bank_idx = op - 0x68;
             Bank bank = banks[bank_idx];
             if (count == 1) break; // Offset only, no data words to write.
-            if (uint64_t(arg(0)) + count - 1 > (bank.end - bank.start) / 4)
+            const uint32_t first = arg(0);
+            if (uint64_t(first) + count - 1 > (bank.end - bank.start) / 4)
                 return fail("register bank range");
-            uint32_t offset = arg(0) * 4;
+            uint32_t offset = first * 4;
             if (shadow_enable & (1u << bank_idx)) {
                 uint32_t base = shadow_base[bank_idx];
                 uint8_t *dst = nullptr;
