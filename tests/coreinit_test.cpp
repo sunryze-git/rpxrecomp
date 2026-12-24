@@ -376,6 +376,27 @@ static void test_internal_names() {
     assert(!hle_internal_names().contains("MEMAllocFromUnitHeap"));
 }
 
+// The host keeps a frame heap's recorded states, so their number is bounded.
+static void test_frame_heap_states() {
+    PPCContext c{};
+    c.r[3] = 0x900;
+    c.r[4] = 0x200;
+    c.r[5] = 0;
+    impl_MEMCreateFrmHeapEx(&c);
+    const uint32_t heap = c.r[3];
+    auto run = [&](ppc_func_t *function, uint32_t tag) {
+        c.r[3] = heap;
+        c.r[4] = tag;
+        function(&c);
+        return c.r[3];
+    };
+    for (uint32_t tag = 1; tag <= 0x10000; tag++) assert(run(impl_MEMRecordStateForFrmHeap, tag) == 1);
+    assert(run(impl_MEMRecordStateForFrmHeap, 0) == 0);
+    assert(run(impl_MEMFreeByStateToFrmHeap, 0) == 1 && run(impl_MEMRecordStateForFrmHeap, 0) == 1);
+    c.r[3] = heap;
+    impl_MEMDestroyFrmHeap(&c);
+}
+
 // Locked cache DMA with a range that is not all mapped copies nothing.
 static void test_locked_cache_dma() {
     constexpr uint32_t kFrom = 0x400, kTo = 0x800, kEnd = kMemorySize;
@@ -443,6 +464,7 @@ int main() {
     test_block_copies(memory);
     test_unit_heap();
     test_locked_cache_dma();
+    test_frame_heap_states();
     test_second_acquire_waits(process);
     test_release_waits_for_load(process);
     test_nested_acquire(process);

@@ -263,6 +263,8 @@ HLE(MEMGetAllocatableSizeForFrmHeapEx) {
 }
 HLE(MEMRecordStateForFrmHeap) {
     Heap *heap = heap_at(ARG(0));
+    // The host keeps the records, which on the console take up the heap.
+    if (heap->states.size() >= 0x10000) RETURN(0);
     heap->states.push_back({ARG(1), heap->head, heap->tail});
     RETURN(1);
 }
