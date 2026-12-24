@@ -26,7 +26,7 @@ namespace {
 
 constexpr uint32_t kRequestBase = 0x0814400C, kRequestSize = 0xB4, kRequestCount = 256;
 constexpr uint32_t kHandleSlots = 96, kClientCount = 22;
-constexpr uint32_t kEmbeddedVectors = 8, kVectorSize = 12;
+constexpr uint32_t kEmbeddedVectors = 8, kVectorSize = 12, kMaxVectors = 0x1000;
 // Request fields: the public 0x38 bytes a manager reads, then the embedded vector copies.
 constexpr uint32_t kCommand = 0x00, kResult = 0x04, kFd = 0x08, kCpu = 0x10, kClientPid = 0x14, kTitleId = 0x18,
                    kGroupId = 0x20, kArgs = 0x24;
@@ -223,7 +223,8 @@ int32_t send_request(uint32_t client, Handle *handle, const Manager &manager, ui
     }
     // MCP's syslog service keeps the lines processes write in its rings; the IOSU log gets them too.
     if (command == kWrite && handle && handle->path == "/dev/syslog" && args[0])
-        log_line_for(client, std::string((const char *)IMEM(args[0]), strnlen((const char *)IMEM(args[0]), args[1])));
+        log_line_for(client, std::string((const char *)IMEM(args[0]),
+                                         strnlen((const char *)IMEM(args[0]), std::min<uint64_t>(args[1], (1ull << 32) - args[0]))));
     *free = Request{true, command, client, &manager, handle, std::move(completion)};
     mark_request_used(index);
     int32_t result = send_message(manager.queue, address);
@@ -267,13 +268,19 @@ int32_t call_device(Handle &handle, uint32_t pid, uint32_t command, const std::a
     case kResume:
     case kServiceMessage:
         return kOk;
+    // Devices may use any buffer's whole length, so each must end within IOSU's memory.
     case kIoctl:
+        if (!ios::in_window(args[1], args[2]) || !ios::in_window(args[3], args[4])) return kInvalidArgument;
         return device.ioctl(handle.fd, {args[0], {args[1], args[2]}, {args[3], args[4]}});
     case kIoctlv: {
         ios::Ioctlv request{args[0], {}, {}, pid};
-        for (uint32_t i = 0; i < args[1] + args[2]; i++) {
+        const uint64_t total = (uint64_t)args[1] + args[2];
+        if (total > kMaxVectors || !ios::in_window(args[3], total * kVectorSize)) return kInvalidArgument;
+        for (uint32_t i = 0; i < total; i++) {
             uint32_t entry = args[3] + i * kVectorSize;
-            (i < args[1] ? request.in : request.out).push_back({ild32(entry), ild32(entry + 4)});
+            const ios::Buffer buffer{ild32(entry), ild32(entry + 4)};
+            if (!ios::in_window(buffer.addr, buffer.len)) return kInvalidArgument;
+            (i < args[1] ? request.in : request.out).push_back(buffer);
         }
         return device.ioctlv(handle.fd, request);
     }
