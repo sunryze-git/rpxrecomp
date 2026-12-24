@@ -24,9 +24,11 @@ Each fix has a regression test that fails on `c152df36` and passes here.
    leave the storage with a backslash: `nand_test`, `ios_test`.
 7. IOS refuses buffers that pass the end of the 4 GiB window and absurd vector counts: `ios_test`.
 8. Titles cannot connect or send to the host itself unless allowed, and offline titles receive nothing: `net_test`.
-9. `make test-core` and `make test` pass.
-10. Command processor speed is unchanged within noise on the same synthetic stream.
-11. **Manual (user):** rebuild and play a title, online and offline.
+9. Cafe's window survives any message from a title's process, shows names as plain text, and builds a title a
+   running game asked for without a question only if its files are as installed: `make test-ui`.
+10. `make test-core` and `make test` pass.
+11. Command processor speed is unchanged within noise on the same synthetic stream.
+12. **Manual (user):** rebuild and play a title, online and offline.
 
 ## Chunks
 
@@ -36,6 +38,9 @@ Each fix has a regression test that fails on `c152df36` and passes here.
 - [ ] build: names in `emit`, `iosu`, `recomp.mk`, links in `title`
 - [ ] storage: `nand`, `ios_fsa`, `fs`
 - [ ] network: `ios`, `ios_socket`
+- [ ] ui: `remote`, `performance.h`, compile requests, text formats
+- [ ] second audit round: linear store-back and depth reload (`gx2_vk_resources`, `gx2_surface`), `FSOpenFile`
+      and `SAVEOpenFile` modes, handle reuse in `do_open`
 
 ## Progress
 
@@ -45,4 +50,6 @@ Each fix has a regression test that fails on `c152df36` and passes here.
 
 - Run each title in a `bwrap` sandbox.
 - One checked helper for guest pointers and lengths, with guard pages around the windows.
+- Vulkan robustness features, with a frame time measurement.
+- Bounds on the sampler cache, shader translation output and the pipeline recipe cache.
 - Fuzz the packet, shader, H.264 and IOS parsers.
