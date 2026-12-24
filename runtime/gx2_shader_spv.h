@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <bitset>
 #include <cfloat>
 #include <cstdint>
 #include <cstring>
@@ -302,7 +301,6 @@ struct FnBuilder {
     bool terminated = false;
     // Per-basic-block SSA caches for read-only uniform/constant loads (cleared on every label).
     std::unordered_map<uint64_t, uint32_t> bb_const_vec_cache;
-    std::unordered_map<uint32_t, uint32_t> bb_multiplier_masks;
     std::unordered_map<uint32_t, uint32_t> bb_block_ref_cache;
     std::unordered_map<uint32_t, uint32_t> bb_tex_slots_cache;
     uint32_t bb_alu_ref = 0;
@@ -387,7 +385,6 @@ struct FnBuilder {
         SpvBuilder::emit(body, spv::Op::OpLabel, lbl);
         terminated = false;
         bb_const_vec_cache.clear();
-        bb_multiplier_masks.clear();
         bb_block_ref_cache.clear();
         bb_tex_slots_cache.clear();
         bb_alu_ref = 0;
@@ -594,7 +591,6 @@ struct DirectSpvTranslator {
     uint32_t clip_distances = 0;
     bool fragment_clip = false;
     uint32_t static_block_mask = 0;
-    std::bitset<256 * 4> repeated_multipliers;
     uint32_t r0_read_ch_mask = 0;
     uint64_t r_used_mask[2] = {0, 0};
     uint32_t params_written_mask = 0;
@@ -846,7 +842,6 @@ struct DirectSpvTranslator {
         if (dispatched) uses_pred_or_exec = true;
 
         // Scan reachable clauses for fine-grained capabilities/helpers.
-        std::bitset<256 * 4> seen_multipliers;
         std::set<unsigned> todo{0}, visited;
         while (!todo.empty()) {
             unsigned pc = *todo.begin();
@@ -901,11 +896,6 @@ struct DirectSpvTranslator {
                         for (uint32_t n = 0; n < len; ++n) {
                             uint32_t v0 = word((addr + slot + n) * 2), v1 = word((addr + slot + n) * 2 + 1);
                             bool three = ((v1 >> 15) & 7u) != 0;
-                            if (static_alu_multiplier(v0) && (three ? ((v1 >> 15) & 7u) == 4 : ((v1 >> 7) & 0x7FFu) == 1)) {
-                                const auto lane = multiplier_lane(v0);
-                                if (seen_multipliers[lane]) repeated_multipliers.set(lane);
-                                seen_multipliers.set(lane);
-                            }
                             if (snap.register_draw && ((v0 >> 29) & 3u)) uses_pred_or_exec = true;
                             note_src(v0 & 0x1FFu, (v0 & (1u << 9)) != 0, (v0 >> 10) & 3u);
                             note_src((v0 >> 13) & 0x1FFu, (v0 & (1u << 22)) != 0, (v0 >> 23) & 3u);
@@ -3347,10 +3337,6 @@ struct DirectSpvTranslator {
 
     // ---- R700 instruction emission helpers ----
 
-    static uint32_t multiplier_lane(uint32_t w0) {
-        return ((w0 >> 13) & 255u) * 4 + ((w0 >> 23) & 3u);
-    }
-
     uint32_t emit_index_offset(FnBuilder &fn, bool constant) {
         if (!snap.register_draw) {
             return fn.load(m.t_i32(), fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_i32()), v_AR, m.c_i32(0)));
@@ -3566,21 +3552,12 @@ struct DirectSpvTranslator {
             };
             // R700 MUL, MULADD and DOT4 give +0.0 when either operand is zero or subnormal, even for inf and NaN
             // (the *_IEEE opcodes do not).
-            auto mul_dx9 = [&](uint32_t x, uint32_t y, bool rounded = true, uint32_t src = 0) {
+            auto mul_dx9 = [&](uint32_t x, uint32_t y, bool rounded = true) {
                 uint32_t product = rounded ? fmul(x, y) : fn.res(f32, spv::Op::OpFMul, x, y);
                 if (fast_math) return product;
-                auto zero_exponent = [&](uint32_t v) {
-                    return fn.res(b_t, spv::Op::OpIEqual, fn.res(u32, spv::Op::OpBitwiseAnd, to_u(v), m.c_u32(0x7F800000u)),
-                                  m.c_u32(0u));
-                };
-                uint32_t either_zero;
-                if (static_alu_multiplier(src) && repeated_multipliers[multiplier_lane(src)]) {
-                    auto &mask = fn.bb_multiplier_masks[multiplier_lane(src)];
-                    if (!mask) mask = fn.res(u32, spv::Op::OpSelect, zero_exponent(y), m.c_u32(0u), m.c_u32(0x7F800000u));
-                    either_zero = fn.res(b_t, spv::Op::OpIEqual, fn.res(u32, spv::Op::OpBitwiseAnd, to_u(x), mask), m.c_u32(0u));
-                } else {
-                    either_zero = fn.res(b_t, spv::Op::OpLogicalOr, zero_exponent(x), zero_exponent(y));
-                }
+                // A NaN operand loses the minimum, so one test covers both operands.
+                const uint32_t least = fn.glsl(f32, GLSLstd450NMin, fn.glsl(f32, GLSLstd450FAbs, x), fn.glsl(f32, GLSLstd450FAbs, y));
+                const uint32_t either_zero = fn.res(b_t, spv::Op::OpFOrdLessThan, least, m.c_f32(FLT_MIN));
                 return fn.res(f32, spv::Op::OpSelect, either_zero, m.c_f32(0.0f), product);
             };
             // The output CLAMP bit saturates to [0, 1] on the bits: NaN and negative values, -0.0 included, give
@@ -3693,7 +3670,7 @@ struct DirectSpvTranslator {
                     break;
                 }
                 case 0x10: {
-                    val = muladd(a, b, c, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b, false, w0), c));
+                    val = muladd(a, b, c, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b, false), c));
                     if (!fast_math && act_known_true && !group_guard && !slot.pred_sel && !clamp &&
                         !((w0 >> 12) & 1) && !((w0 >> 25) & 1) &&
                         is_lit_1_5(w1 & 0x1FFu, (w1 >> 9) & 1, (w1 >> 10) & 3u, (w1 >> 12) & 1, false, literals)) {
@@ -3712,7 +3689,7 @@ struct DirectSpvTranslator {
                     val = scale_output(fn, muladd(a, b, c, fadd(fmul(a, b), c)), (op & 3) << 5);
                     break;
                 case 0x11: case 0x12: case 0x13:
-                    val = muladd(a, b, c, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b, false, w0), c));
+                    val = muladd(a, b, c, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b, false), c));
                     val = scale_output(fn, val, (op - 0x10) << 5);
                     break;
                 case 0x18: val = cnd(cnd_zero(a), b, c); break;
@@ -3887,7 +3864,7 @@ struct DirectSpvTranslator {
                     uint32_t val = m.c_f32(0.0f);
                     switch (op) {
                     case 0x00: val = fadd(a, b); break;
-                    case 0x01: val = mul_dx9(a, b, true, w0); break;
+                    case 0x01: val = mul_dx9(a, b); break;
                     case 0x02: val = fmul(a, b); break;
                     case 0x03: case 0x05: val = minmax(true, op == 0x05, a, b); break;
                     case 0x04: case 0x06: val = minmax(false, op == 0x06, a, b); break;

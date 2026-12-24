@@ -3405,13 +3405,50 @@ void int_to_float_rounding() {
     assert(got[0] == f(16777220.f) && got[1] == f(-16777220.f) && got[2] == f(-2147483648.f) && got[3] == f(4294967296.f));
 }
 
-// MUL gives +0.0 for a subnormal operand, even times infinity or NaN.
-void mul_subnormal_operand() {
+// MUL, MULADD and DOT4 take a product as +0.0 when either operand is zero or subnormal, even times infinity or NaN.
+void zero_operand_products() {
     AluRig rig;
-    rig.constants = {0x00000001u, 0x807FFFFFu, 0x7F800000u, 0x00000001u, 0x7F800000u, 0x7FC00000u, 0x00400000u, 0x4B000000u};
-    std::vector<uint32_t> alu;
-    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256, k, 257, k, k == 3), alu_op2(0x01,0,k)});
-    for (uint32_t bits : rig.render(std::move(alu))) assert(bits == 0u);
+    constexpr std::array<uint32_t,14> values{
+        0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x00800000u,
+        0x3F800000u, 0xC0000000u, 0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F812345u};
+    const auto product = [](uint32_t a, uint32_t b) {
+        return !(a & 0x7F800000u) || !(b & 0x7F800000u) ? 0.f : std::bit_cast<float>(a)*std::bit_cast<float>(b);
+    };
+    const auto check = [](const char *op, uint32_t a, uint32_t b, uint32_t got, float want) {
+        if (std::isnan(want) ? std::isnan(std::bit_cast<float>(got)) : got == f(want)) return;
+        std::fprintf(stderr,"%s %08X * %08X: %08X, expected %08X\n",op,a,b,got,f(want));
+        assert(false);
+    };
+    for (uint32_t b : values) {
+        for (size_t first = 0; first < values.size(); first += 4) {
+            for (unsigned k = 0; k < 4; ++k) {
+                rig.constants[k] = values[(first+k) % values.size()];
+                rig.constants[4+k] = b;
+                rig.constants[8+k] = f(3.f);
+            }
+            // The second pass multiplies all four lanes by one register component.
+            for (bool shared : {false,true}) {
+                std::vector<uint32_t> mul, muladd;
+                for (unsigned k = 0; k < 4; ++k) {
+                    const auto w0 = alu_w0(256,k,257,shared ? 0 : k,k == 3);
+                    mul.insert(mul.end(),{w0,alu_op2(0x01,0,k)});
+                    muladd.insert(muladd.end(),{w0,258u | (k << 10) | (0x10u << 13) | (k << 29)});
+                }
+                const auto products = rig.render(std::move(mul)), sums = rig.render(std::move(muladd));
+                for (unsigned k = 0; k < 4; ++k) {
+                    const auto a = rig.constants[k];
+                    check("MUL",a,b,products[k],product(a,b));
+                    check("MULADD",a,b,sums[k],product(a,b)+3.f);
+                }
+            }
+        }
+        for (uint32_t a : values) {
+            rig.constants = {a,f(1.f),f(1.f),f(1.f),b,f(1.f),f(2.f),0};
+            std::vector<uint32_t> dot;
+            for (unsigned k = 0; k < 4; ++k) dot.insert(dot.end(),{alu_w0(256,k,257,k,k == 3),alu_op2(0x50,0,k)});
+            for (uint32_t bits : rig.render(std::move(dot))) check("DOT4",a,b,bits,product(a,b)+3.f);
+        }
+    }
 }
 
 // A MUL or MUL_IEEE result is rounded before a later ADD reads it, so no driver may fuse them. The console gives
@@ -5562,7 +5599,7 @@ void hardware_measurements(latte::Processor &cp) {
     hw::sin_cos_range();
     hw::unary_special_inputs();
     hw::int_to_float_rounding();
-    hw::mul_subnormal_operand();
+    hw::zero_operand_products();
     hw::unfused_products();
     hw::dot4_output_modifiers();
     hw::output_modifiers();
