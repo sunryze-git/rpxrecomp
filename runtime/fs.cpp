@@ -284,21 +284,22 @@ HLE(FSGetCwd) {
 }
 
 HLE(FSOpenFile) {
-    const char *mode = guest_string(ARG(3));
-    Target path = target(guest_string(ARG(2)), intent_for(mode));
+    // Copied once: the file must be opened with the mode that the path was resolved for.
+    const std::string mode = guest_string(ARG(3));
+    Target path = target(guest_string(ARG(2)), intent_for(mode.c_str()));
     if (path.status != kOk) {
-        log_line("FSOpenFile: %s (%s) refused", guest_string(ARG(2)), mode);
+        log_line("FSOpenFile: %s (%s) refused", guest_string(ARG(2)), mode.c_str());
         RETURN(path.status);
     }
     struct stat info;
     bool exists = stat(path.host.c_str(), &info) == 0;
     if (exists && S_ISDIR(info.st_mode)) RETURN(kNotFile);
-    FILE *file = nand().open_file(path.host, mode);
+    FILE *file = nand().open_file(path.host, mode.c_str());
     if (!file) {
-        log_line("FSOpenFile: %s (%s) not found", guest_string(ARG(2)), mode);
+        log_line("FSOpenFile: %s (%s) not found", guest_string(ARG(2)), mode.c_str());
         RETURN(exists ? kAccessError : kNotFound);
     }
-    st32(ARG(4), add_file(file, mode, path.host));
+    st32(ARG(4), add_file(file, mode.c_str(), path.host));
     RETURN(kOk);
 }
 
@@ -604,19 +605,20 @@ HLE(SAVEGetStat) {
 // (client, block, slot, path, mode, handle_out, error_mask)
 HLE(SAVEOpenFile) {
     uint32_t slot = ARG(2), rel = ARG(3), handle_out = ARG(5);
-    const char *mode = guest_string(ARG(4));
-    Target path = save_target(c, slot, guest_string(rel), intent_for(mode));
+    // Copied once, as in FSOpenFile.
+    const std::string mode = guest_string(ARG(4));
+    Target path = save_target(c, slot, guest_string(rel), intent_for(mode.c_str()));
     if (path.status != kOk) RETURN(path.status);
-    if (nand_writes(mode)) {
+    if (nand_writes(mode.c_str())) {
         size_t slash = path.host.rfind('/');
         if (slash != std::string::npos) nand().make_dirs(path.host.substr(0, slash));
     }
     struct stat info;
     bool exists = stat(path.host.c_str(), &info) == 0;
     if (exists && S_ISDIR(info.st_mode)) RETURN(kNotFile);
-    FILE *file = nand().open_file(path.host, mode);
+    FILE *file = nand().open_file(path.host, mode.c_str());
     if (!file) RETURN(exists ? kAccessError : kNotFound);
-    st32(handle_out, add_file(file, mode, path.host));
+    st32(handle_out, add_file(file, mode.c_str(), path.host));
     RETURN(kOk);
 }
 

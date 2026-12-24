@@ -14,6 +14,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <utility>
 
 namespace fsys = std::filesystem;
 
@@ -24,6 +25,8 @@ std::mutex &g_lock = *new std::mutex;
 std::condition_variable_any &g_wake = *new std::condition_variable_any;
 std::thread::id g_issuer;
 std::unique_ptr<Nand> g_nand;
+// Runs at the next use of the NAND, as another guest core would in the middle of a call.
+std::function<void()> g_meanwhile;
 bool g_act_loaded = false;
 
 // Guest addresses.
@@ -98,7 +101,10 @@ uint32_t loaded_library_function(const char *library, const char *name) {
     return act ? kGetPersistentId : 0;
 }
 uint64_t title_id() { return 0x000500101004a100ull; }
-Nand &nand() { return *g_nand; }
+Nand &nand() {
+    if (g_meanwhile) std::exchange(g_meanwhile, nullptr)();
+    return *g_nand;
+}
 
 // Guest code: it may change every volatile register, as a call does.
 uint32_t guest_call(PPCContext *c, uint32_t function, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
@@ -273,6 +279,26 @@ void test_save_account() {
     CHECK(call("FSCloseFile", {1, 2, ld32(kHandle)}) == 0);
 }
 
+// The mode that decides whether a path may be written is the one the file is opened with.
+void test_mode_changed_meanwhile() {
+    g_meanwhile = [] { text(kMode, "w"); };
+    CHECK(call("FSOpenFile", {1, 2, text(kPath, "/vol/content/data.bin"), text(kMode, "r"), kHandle}) == 0);
+    CHECK(!strcmp((const char *)MEM(kMode), "w"));
+    CHECK(call("FSGetStat", {1, 2, kPath, kStat}) == 0);
+    CHECK(stat_size() == 12);
+    CHECK(call("FSCloseFile", {1, 2, ld32(kHandle)}) == 0);
+
+    const char *save = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat";
+    g_meanwhile = [] { text(kMode, "w"); };
+    CHECK(call("SAVEOpenFile", {1, 2, 0xFF, text(kPath, "a.dat"), text(kMode, "r"), kHandle, 0}) == 0);
+    CHECK(call("FSGetStat", {1, 2, text(kPath, save), kStat}) == 0);
+    CHECK(stat_size() == 100);
+    CHECK(call("FSCloseFile", {1, 2, ld32(kHandle)}) == 0);
+
+    // A mode that is not the console's opens nothing.
+    CHECK(call("FSOpenFile", {1, 2, text(kPath, "/vol/content/data.bin"), text(kMode, "r,ccs=UTF-16"), kHandle}) == -9);
+}
+
 // SAVEGetSharedSaveDataPath(title ID, path, out, out size)
 void test_shared_save_path() {
     CHECK(call("SAVEGetSharedSaveDataPath", {0x00050010, 0x1004a000, text(kPath, "db/FFL_ODB.dat"), kOut, 0x100}) == 0);
@@ -357,6 +383,7 @@ int main() {
     test_async();
     test_is_eof();
     test_save_account();
+    test_mode_changed_meanwhile();
     test_shared_save_path();
     test_fs_status_imports();
     test_sys_config_bounds();

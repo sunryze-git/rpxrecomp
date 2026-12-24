@@ -88,7 +88,8 @@ public:
 
     // Changes to the tree go through these, so the directory caches stay right.
     // A writable file is unbuffered: each write reaches the host file before the call returns, so
-    // stats and other readers see it, as on the console.
+    // stats and other readers see it, as on the console. The mode must be one of the console's
+    // (errno EINVAL).
     FILE *open_file(const std::string &host, const char *mode);
     bool make_dirs(const std::string &host);
     // Atomic: a reader sees the old or the new target, never neither. Both directories are synced

@@ -763,6 +763,32 @@ static void test_unbuffered_writes(const fs::path &base) {
     }
 }
 
+// The host's fopen takes more than the console's modes, such as ",ccs=" which loads a converter.
+static void test_modes(const fs::path &base) {
+    fs::path dir = base / "modes";
+    fs::create_directories(dir);
+    auto nand = Nand::vol(dir.string());
+    const std::string path = (dir / "file").string();
+    for (const char *mode : {"r", "rb", "r+", "rb+", "r+b", "w", "wb", "w+", "wb+", "w+b", "a", "ab", "a+", "ab+", "a+b"}) {
+        touch(path, "old");
+        FILE *file = nand->open_file(path, mode);
+        CHECK(file);
+        if (!file) continue;
+        CHECK((fwide(file, 0) <= 0));
+        const bool writes = fputc('n', file) != EOF && fflush(file) == 0;
+        CHECK(writes == nand_writes(mode));
+        fclose(file);
+    }
+    for (const char *mode : {"", "b", "+", "x", "rt", "rm", "rc", "re", "wx", "r++", "rbb", "r ", "r,ccs=UTF-16", "w+,ccs=UTF-8"}) {
+        touch(path, "old");
+        errno = 0;
+        FILE *file = nand->open_file(path, mode);
+        CHECK(!file && errno == EINVAL);
+        if (file) fclose(file);
+        CHECK(slurp(path) == "old");
+    }
+}
+
 static void test_default_root() {
     setenv("XDG_DATA_HOME", "/data", 1);
     setenv("HOME", "/home/user", 1);
@@ -801,6 +827,7 @@ int main() {
     test_rename(base);
     test_client_state(base);
     test_unbuffered_writes(base);
+    test_modes(base);
     test_default_root();
     fs::remove_all(base);
     if (g_failures) {

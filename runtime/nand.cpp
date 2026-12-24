@@ -139,6 +139,24 @@ constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "pro
 // Where titles create the Mii database, as MII_DATABASE in src/nand.rs. Titles that use Miis stop without it.
 constexpr const char *kMiiDirectories[] = {"mlc", "usr", "save", "00050010", "1004a100", "user", "common", "db"};
 
+// The mode for the host's fopen: a console mode is r, w or a with '+' and 'b'. Anything else is
+// refused, as glibc takes more, such as ",ccs=" which loads a character set converter.
+bool host_mode(const char *mode, char (&out)[4]) {
+    if (mode[0] != 'r' && mode[0] != 'w' && mode[0] != 'a') return false;
+    bool update = false, binary = false;
+    for (const char *letter = mode + 1; *letter; letter++) {
+        if (*letter == '+' && !update) update = true;
+        else if (*letter == 'b' && !binary) binary = true;
+        else return false;
+    }
+    size_t length = 0;
+    out[length++] = mode[0];
+    if (update) out[length++] = '+';
+    if (binary) out[length++] = 'b';
+    out[length] = '\0';
+    return true;
+}
+
 } // namespace
 
 bool nand_windows_name(std::string_view part) {
@@ -740,8 +758,13 @@ void Nand::changed(const std::string &host) {
 }
 
 FILE *Nand::open_file(const std::string &host, const char *mode) {
-    FILE *file = fopen(host.c_str(), mode);
-    if (!file || !nand_writes(mode)) return file;
+    char parsed[4];
+    if (!host_mode(mode, parsed)) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    FILE *file = fopen(host.c_str(), parsed);
+    if (!file || !nand_writes(parsed)) return file;
     changed(host);
     if (setvbuf(file, nullptr, _IONBF, 0) != 0) {
         fclose(file);
