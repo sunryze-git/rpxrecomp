@@ -639,8 +639,8 @@ void *system_thread_main(void *arg) {
     return nullptr;
 }
 
-// The bodies of system threads on the recompiled coreinit, indexed by their entry's argument.
-// Under the runtime lock.
+// The bodies of system threads on the recompiled coreinit, indexed by their entry's argument, and
+// null once run. Under the runtime lock.
 std::vector<void (*)(PPCContext *)> g_coreinit_thread_bodies;
 
 void start_coreinit_thread(const char *name, void (*body)(PPCContext *), int core, uint32_t priority) {
@@ -699,10 +699,13 @@ void start_coreinit_thread(const char *name, void (*body)(PPCContext *), int cor
 // The entry of a system thread on the recompiled coreinit.
 static HleInternal internal_system_thread_entry("RecompSystemThreadEntry");
 HLE_UNLOCKED(RecompSystemThreadEntry) {
+    // The entry's address and argument are in guest memory: a guest call must not end the host or
+    // start a second service loop.
+    void (*body)(PPCContext *) = nullptr;
     sched_enter();
-    void (*body)(PPCContext *) = g_coreinit_thread_bodies.at(ARG(0));
+    if (ARG(0) < g_coreinit_thread_bodies.size()) body = std::exchange(g_coreinit_thread_bodies[ARG(0)], nullptr);
     sched_leave();
-    body(c);
+    if (body) body(c);
 }
 
 struct HostWorkerStart {

@@ -824,6 +824,27 @@ bool test_coreinit_system_thread_band() {
     return check(false) && check(true);
 }
 
+// The system thread entry's address is in guest memory: a body runs once, and only for a thread
+// the host started.
+bool test_coreinit_system_thread_entry() {
+    TestProcess &test = *new TestProcess;
+    g_runs_coreinit = true;
+    g_running_ctx = &test.main.ctx;
+    test.main.ctx.r[1] = 0x30010000;
+    static std::atomic<int> runs{0};
+    const uint32_t index = g_coreinit_thread_bodies.size();
+    test.enter();
+    start_system_thread("once", [](PPCContext *) { runs++; }, -1, 16);
+    test.leave();
+    for (uint32_t argument : {index + 1, 0xFFFFFFFFu, index, index}) {
+        PPCContext c{};
+        c.r[3] = argument;
+        impl_RecompSystemThreadEntry(&c);
+    }
+    if (runs != 1) fprintf(stderr, "coreinit system thread entry: body ran %d times\n", runs.load());
+    return runs == 1;
+}
+
 // Pausing parks guest threads, triggers pause hooks, resumes cleanly, and does not hang on exit.
 bool test_pause_resume_and_exit() {
     alarm(5);
@@ -957,7 +978,7 @@ int main() {
     bool rearmed = run(test_alarm_rearmed_by_callback);
     bool exited = run(test_exited_process_threads) && run(test_display_exit);
     bool paused = run(test_pause_resume_and_exit);
-    bool band = run(test_coreinit_system_thread_band);
+    bool band = run(test_coreinit_system_thread_band) && run(test_coreinit_system_thread_entry);
     if (!interrupts || !affinity || !suspend || !signal_all || !signal_twice || !signal_reset || !signal_kept || !signal_none || !mutexes || !alarm || !rearmed || !exited || !paused || !band) return 1;
     puts("threads_test: ok");
 }
