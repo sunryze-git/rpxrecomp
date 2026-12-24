@@ -495,6 +495,19 @@ int main() {
             assert(!ld32(0x84));
         }
     }
+    // DMA copies need both ranges mapped, whole.
+    st32(0x80, 0x11223344);
+    st32(0x84, 0x55667788);
+    assert(avm_call("DMAECopyMem", {0x90, 0x80, 2, 2}) == 0 && cpu.r[4] == 1);
+    assert(ld32(0x90) == 0x44332211 && ld32(0x94) == 0x88776655);
+    assert(avm_call("DMAECopyMem", {0x90, 0x80, 0, 0}) == 0 && cpu.r[4] == 1);
+    constexpr uint32_t kEnd = sizeof ram;
+    st32(kEnd - 4, 0xCCCCCCCC);
+    for (auto [dst, src, count] : {std::array{kEnd - 4, 0x80u, 2u}, std::array{0x90u, kEnd - 4, 2u},
+                                   std::array{kEnd - 4, 0x80u, 0x40000001u}}) {
+        assert(avm_call("DMAECopyMem", {dst, src, count, 0}) == 0 && cpu.r[4] == 0);
+        assert(ld32(kEnd - 4) == 0xCCCCCCCC && ld32(0x90) == 0x44332211);
+    }
     assert(avm_call("AVMSetTVBits", {2, 0}) == 1);
     assert(avm_call("AVMSetTVBits", {3, 255}) == 1);
     assert(avm_call("AVMSetTVBits", {3, 256}) == 0);

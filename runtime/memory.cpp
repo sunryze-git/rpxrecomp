@@ -290,8 +290,10 @@ struct LockedCache {
 ProcessLocal<LockedCache> g_locked_cache;
 
 void locked_cache_copy(PPCContext *c) {
-    uint32_t blocks = ARG(2) ? ARG(2) : 128;
-    memmove(MEM(ARG(0)), MEM(ARG(1)), blocks * 32);
+    const uint64_t bytes = uint64_t(ARG(2) ? ARG(2) : 128) * 32;
+    if (bytes > UINT32_MAX) return;
+    uint8_t *dst = mapped_memory(ARG(0), bytes), *src = mapped_memory(ARG(1), bytes);
+    if (dst && src) memmove(dst, src, bytes);
 }
 } // namespace
 

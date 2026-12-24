@@ -510,9 +510,14 @@ HLE_UNLOCKED(DMAEFillMemPhys) {
 HLE_UNLOCKED(DMAEFillMem) { impl_DMAEFillMemPhys(c); }
 // (dst, src, word count, swap mode: none, 16, 32, 64 bit units)
 HLE_UNLOCKED(DMAECopyMem) {
-    uint8_t *dst = host(ARG(0));
-    const size_t bytes = (size_t)ARG(2) * 4;
-    memmove(dst, host(ARG(1)), bytes);
+    const uint32_t words = ARG(2);
+    if (!words) return return_u64(c, 1);
+    if (words > UINT32_MAX / 4) return return_u64(c, 0);
+    const size_t bytes = words * 4;
+    uint8_t *dst = mapped_memory(ARG(0), words * 4);
+    const uint8_t *src = mapped_memory(ARG(1), words * 4);
+    if (!dst || !src) return return_u64(c, 0);
+    memmove(dst, src, bytes);
     switch (ARG(3)) {
     case 1:
         for (size_t at = 0; at + 2 <= bytes; at += 2) {

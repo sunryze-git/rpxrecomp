@@ -70,6 +70,10 @@ const char *guest_string(uint32_t addr) { return (const char *)ppc_mem + addr; }
 std::string guest_format(PPCContext *, uint32_t, int) { return {}; }
 void ppc_log_write(const char *, size_t) {}
 uint64_t title_id() { return 0; }
+constexpr uint32_t kMemorySize = 4096;
+uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
+    return uint64_t(addr) + size <= kMemorySize ? ppc_mem + addr : nullptr;
+}
 uint32_t Arena::alloc(uint32_t, int32_t) { return 0; }
 void Arena::init(uint32_t, uint32_t) {}
 bool Arena::free(uint32_t) { return false; }
@@ -372,11 +376,31 @@ static void test_internal_names() {
     assert(!hle_internal_names().contains("MEMAllocFromUnitHeap"));
 }
 
+// Locked cache DMA with a range that is not all mapped copies nothing.
+static void test_locked_cache_dma() {
+    constexpr uint32_t kFrom = 0x400, kTo = 0x800, kEnd = kMemorySize;
+    memset(MEM(kFrom), 0x5A, 64);
+    memset(MEM(kTo), 0, 64);
+    auto copy = [](uint32_t to, uint32_t from, uint32_t blocks) {
+        PPCContext c{};
+        c.r[3] = to;
+        c.r[4] = from;
+        c.r[5] = blocks;
+        impl_LCLoadDMABlocks(&c);
+    };
+    copy(kTo, kEnd - 32, 2);
+    copy(kEnd - 32, kFrom, 2);
+    copy(kTo, kFrom, 0x08000001);
+    assert(!*MEM(kTo) && !*MEM(kEnd - 32));
+    copy(kTo, kFrom, 2);
+    assert(!memcmp(MEM(kTo), MEM(kFrom), 64) && !*MEM(kTo + 64));
+}
+
 int main() {
     alarm(30);
     test_internal_names();
     test_local_time();
-    static uint8_t memory[4096];
+    static uint8_t memory[kMemorySize];
     memcpy(memory + kNameX, "X", 2);
     Process process;
     process.mem = memory;
@@ -418,6 +442,7 @@ int main() {
     assert((host_lookup("default_heap_free") == std::pair{kModuleNotFound, 0u}));
     test_block_copies(memory);
     test_unit_heap();
+    test_locked_cache_dma();
     test_second_acquire_waits(process);
     test_release_waits_for_load(process);
     test_nested_acquire(process);
