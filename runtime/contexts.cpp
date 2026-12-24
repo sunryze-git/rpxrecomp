@@ -14,6 +14,7 @@
 // Frames that a _longjmp skips belong to generated code or to the functions here, which hold no
 // objects with destructors across a call that can jump.
 #include "frame_timeline.h"
+#include "host_cores.h"
 #include "ios.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -316,6 +317,7 @@ bool fibers_enabled() {
 
 void *carrier_main(void *arg) {
     [[maybe_unused]] frame_timeline::Guest guest_timer;
+    host_cores::avoid_slow();
     Core &core = *static_cast<Core *>(arg);
     ProcessScope::enter(core.process);
     sched_mark_pausable();
@@ -382,6 +384,7 @@ void start_carriers(Cores &cores) {
 
 void *vehicle_main(void *arg) {
     [[maybe_unused]] frame_timeline::Guest guest_timer;
+    host_cores::avoid_slow();
     Vehicle *v = (Vehicle *)arg;
     tls_vehicle = v;
     ProcessScope::enter(v->process);

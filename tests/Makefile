@@ -448,7 +448,7 @@ check: check-contexts
 .PHONY: check-contexts
 check-contexts: $(BUILD)/contexts_test
 	$<
-$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/platform_posix.cpp -lpthread
 

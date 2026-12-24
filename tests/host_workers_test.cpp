@@ -40,6 +40,14 @@ void check_cores() {
     const Core equal[] = {{0, 1024}, {1, 1000}};
     assert(host_cores::fastest(equal).empty());
     assert(host_cores::fastest({}).empty());
+
+    // Only cores under half the speed of the fastest are dropped, and only while enough are left.
+    assert((host_cores::without_slow(mixed, 3) == std::vector{2, 3, 4}));
+    assert(host_cores::without_slow(mixed, 4).empty());
+    assert((host_cores::without_slow(close, 2) == std::vector{2, 3}));
+    const Core near[] = {{0, 600}, {1, 1024}};
+    assert(host_cores::without_slow(near, 1).empty());
+    assert(host_cores::without_slow({}, 0).empty());
 }
 
 int main() {
