@@ -209,9 +209,11 @@ HLE(MEMAllocFromUnitHeap) {
     Heap *heap = heap_at(ARG(0));
     if (!heap->unit_size) RETURN(0);
     uint32_t list = heap->handle + kUnitFreeList, block = ld32(list);
-    if (!block) RETURN(0);
+    // The head is guest memory: only one of the heap's blocks may index unit_allocated.
+    uint32_t offset = block - heap->start;
+    if (!block || offset >= heap->end - heap->start || offset % heap->unit_size) RETURN(0);
     st32(list, ld32(block));
-    heap->unit_allocated[(block - heap->start) / heap->unit_size] = true;
+    heap->unit_allocated[offset / heap->unit_size] = true;
     RETURN(finish_alloc(heap, block, heap->unit_size));
 }
 

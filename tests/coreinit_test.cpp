@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../runtime/coreinit.cpp"
+#include "../runtime/memory.cpp"
 
 using namespace std::chrono_literals;
 
@@ -70,6 +71,15 @@ std::string guest_format(PPCContext *, uint32_t, int) { return {}; }
 void ppc_log_write(const char *, size_t) {}
 uint64_t title_id() { return 0; }
 uint32_t Arena::alloc(uint32_t, int32_t) { return 0; }
+void Arena::init(uint32_t, uint32_t) {}
+bool Arena::free(uint32_t) { return false; }
+uint32_t Arena::largest_free(int32_t) const { return 0; }
+uint32_t Arena::total_free() const { return 0; }
+uint32_t Arena::block_size(uint32_t) const { return 0; }
+HleData::HleData(const char *, void (*)(uint32_t)) {}
+uint32_t hle_address(const char *) { return 0; }
+void mem_commit(uint32_t, uint32_t) {}
+std::pair<uint32_t, uint32_t> kernel::foreground_bucket(Process &) { return {}; }
 uint32_t hle_address_or_zero(const char *name) { return !strcmp(name, "AXGetRendererFreq") ? 0x5200 : 0; }
 uint32_t hle_stub_address(const char *) { return 0; }
 const char *hle_name(uint32_t address, bool &) { return address == 0xC8000000 ? "callback" : nullptr; }
@@ -328,6 +338,33 @@ void test_block_copies(uint8_t *memory) {
     }
 }
 
+// The free list is in guest memory: a head that is not one of the heap's blocks is refused.
+static void test_unit_heap() {
+    constexpr uint32_t kBase = 0x800, kSize = 0x100, kBlock = 4;
+    PPCContext c{};
+    c.r[3] = kBase;
+    c.r[4] = kSize;
+    c.r[5] = kBlock;
+    c.r[6] = 4;
+    c.r[7] = 0;
+    impl_MEMCreateUnitHeapEx(&c);
+    const uint32_t heap = c.r[3], start = ld32(heap + 0x18), end = ld32(heap + 0x1C);
+    assert(heap == kBase && start < end);
+    auto alloc = [&] {
+        c.r[3] = heap;
+        impl_MEMAllocFromUnitHeap(&c);
+        return c.r[3];
+    };
+    for (uint32_t head : {start + 0x400, start - kBlock, end, start + 2}) {
+        st32(heap + 0x40, head);
+        assert(!alloc() && ld32(heap + 0x40) == head);
+    }
+    st32(heap + 0x40, start);
+    assert(alloc() == start && alloc() == start + kBlock);
+    c.r[3] = heap;
+    impl_MEMDestroyUnitHeap(&c);
+}
+
 int main() {
     alarm(30);
     test_local_time();
@@ -358,6 +395,7 @@ int main() {
     assert(lookup("AXGetRendererFreq") == 0x5200);
     assert(lookup("DRCVS_Process") == 0x5400);
     test_block_copies(memory);
+    test_unit_heap();
     test_second_acquire_waits(process);
     test_release_waits_for_load(process);
     test_nested_acquire(process);
