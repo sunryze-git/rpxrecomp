@@ -31,6 +31,11 @@ pkgs.mkShell {
           export CCACHE_DIR="''${CCACHE_DIR:-$_cache_root/ccache}"
           export CCACHE_COMPILERCHECK="''${CCACHE_COMPILERCHECK:-content}"
           export CCACHE_SLOPPINESS="''${CCACHE_SLOPPINESS:-time_macros}"
+          # Worktrees share objects only when neither absolute paths nor the working directory are
+          # hashed. Debug info in a shared object names the worktree that compiled it.
+          export CCACHE_BASEDIR="''${CCACHE_BASEDIR:-${toString ./.}}"
+          export CCACHE_NOHASHDIR="''${CCACHE_NOHASHDIR:-1}"
+          export CCACHE_MAXSIZE="''${CCACHE_MAXSIZE:-20G}"
           _ccache_bin="$_cache_root/rpxrecomp-ccache-bin"
           _ccache_exe="$(command -v ccache)"
           mkdir -p "$_ccache_bin"

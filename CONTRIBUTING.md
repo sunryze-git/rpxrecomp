@@ -139,6 +139,10 @@ tests, including label scale cases and modstore, through `scripts/shell.sh`. It 
 display, GPU or console data. Use `make test` for the full Rust, runtime and Vulkan suite.
 Limit either build with `make -j4 test-ui` or `make -j4 test`. An explicit `JOBS` takes precedence.
 
+The development shell compiles C and C++ through a ccache (20 GB by default) that all worktrees
+share. Debug info in a shared object names the worktree that compiled it first. If a debugger opens
+the wrong copy of a source file, rebuild with `RECOMP_NO_CACHE=1` set before entering the shell.
+
 `make test-core` runs the first four rows.
 
 - **Before submitting code:** run `make test` if you have a Vulkan driver. This includes the host
