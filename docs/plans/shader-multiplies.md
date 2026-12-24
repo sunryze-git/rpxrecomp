@@ -18,6 +18,9 @@ same measurements pointed at the multiplies.
 
 ## Design
 - `min(|x|, |y|) < FLT_MIN ? 0 : x * y`, with NMin so a NaN operand never hides a zero.
+- Drivers may assume there is no NaN, and SignedZeroInfNanPreserve does not cover NMin. So the check's own
+  instructions carry VK_KHR_shader_float_controls2 decorations, and other instructions keep their defaults. Without
+  the extension, and in safe mode, the magnitudes are compared as integers: exact, but no faster than before.
 - The result does not depend on whether the driver flushes subnormals: a flushed one is 0, a kept one is below FLT_MIN.
 - This replaces the exponent masks and the reuse of masks for repeated constants (#62), which is not needed any more.
 - The shaderc emitter keeps its own check. It is not the default.
@@ -26,8 +29,10 @@ same measurements pointed at the multiplies.
 - [x] Uniform buffers for guest constants: measured and dropped. 0.7 ms less GPU time per frame on the GPU-bound
       device, 0.4 ms more CPU time, no change on a tile-based GPU.
 - [x] Final multiply code and the all-pairs test.
+- [x] First review: the float form needs declared NaN rules. Added, with the integer form as fallback.
+- [x] Second review: the module-wide mode does not cover NMin. Replaced by per-instruction rules.
+- [x] Vulkan commands on RADV with validation, both forms included; `make test-core`.
 - [ ] Final measurements.
-- [ ] One independent review.
 
 ## Friction
 - The first exactness check ran test cases that never reached these multiplies. The fast math control, which must
@@ -35,6 +40,9 @@ same measurements pointed at the multiplies.
 - Whole-pass GPU timing names a pass after its first operation, which first looked like slow clears.
 - A test variable (`RECOMP_VK_READBACK_STRICT=1`) left in the shell aborted a series of game runs.
 - Desktop builds disturb measurements that another session runs on the same machine.
+
+- A demo reel is not a repeatable scene: its cuts and loads land on different frames in every run.
+- A CMake build folder cannot be copied to a new path.
 
 ## Later
 - Test only the other operand when one is a normal literal: 15 to 26% of the multiplies in the heaviest shaders.
