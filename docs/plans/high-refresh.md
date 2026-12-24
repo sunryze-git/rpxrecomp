@@ -72,6 +72,18 @@ An in-between frame is a whole frame again. At 120 Hz the render thread needs 12
 included, before any optimization. At 240 Hz it does not fit without reusing recorded work. The replay also turns off one vertex fetch
 cache while it blends, so part of the extra time belongs to the prototype.
 
+## Recommendation
+Build A as interpolation for 120 Hz, off by default, in steps that each can stop the work:
+1. Replay the last frame's draws live with nothing blended and no side effects, and check that the title is unaffected.
+2. Blend, with cut detection, in about five titles.
+3. Reuse recorded work to cut the render thread's cost. 144 Hz and up needs this.
+
+Offer C only as a low delay choice after A works, since it shares everything but the blend factor. Keep B for GPUs or
+titles where a second frame costs too much, after timing a real one.
+
+The added delay of A at 120 Hz is 8.3 ms plus the time to draw the in-between frame, which has to wait for the next
+real one: about 12 to 17 ms here, computed and not measured. B has the same 8.3 ms plus its own run time. C adds none.
+
 ## Before A could ship
 - Keep the last frame's constants, commands and vertex data alive while the title writes the next one.
 - Draw in-between frames without side effects: no guest memory writes, fences, occlusion results or stream output, and
