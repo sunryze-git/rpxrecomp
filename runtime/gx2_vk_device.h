@@ -215,6 +215,8 @@ public:
     bool maintenance5 = false;
     // Quad subgroup operations in the fragment stage.
     bool fragment_quad_ops = false;
+    // Shaders may ask for IEEE NaN rules on single 32-bit instructions.
+    bool float_controls2 = false;
     bool attachment_feedback_loop = false;
     bool attachment_feedback_loop_dynamic = false;
     PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable{};

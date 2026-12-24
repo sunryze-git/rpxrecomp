@@ -156,6 +156,8 @@ struct Candidate {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dyn{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
     std::vector<VkExtensionProperties> extensions;
     uint32_t api = 0, graphics = UINT32_MAX, present = UINT32_MAX, timestamp_bits = 0;
 
@@ -195,6 +197,7 @@ struct Candidate {
         feedback_layout.pNext = &feedback_dyn;
         feedback_dyn.pNext = &bias;
         bias.pNext = &clip_enable;
+        clip_enable.pNext = &float_controls2;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         hide_features();
         uint32_t n = 0;
@@ -247,6 +250,7 @@ struct Candidate {
             {"depthClipEnable", &clip_enable.depthClipEnable},
             {"depthBiasControl", &bias.depthBiasControl},
             {"bresenhamLines", &lines.bresenhamLines},
+            {"shaderFloatControls2", &float_controls2.shaderFloatControls2},
             {"customBorderColorWithoutFormat", &border_features.customBorderColorWithoutFormat},
         };
         for (auto [name, value] : named)
@@ -608,6 +612,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
     if (!core13(api_version)) {
         // KHR_dynamic_rendering also provides STORE_OP_NONE on 1.2, even with optional extensions disabled.
         for (auto *name : {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
@@ -668,6 +674,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             demote.pNext = sync2.pNext;
             sync2.pNext = &demote;
             shader_demote = true;
+        }
+        if (selected.float_controls2.shaderFloatControls2 && selected.limits.shaderSignedZeroInfNanPreserveFloat32 &&
+            extension(selected.extensions, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME)) {
+            extensions.push_back(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
+            float_controls.shaderFloatControls2 = VK_TRUE;
+            float_controls.pNext = sync2.pNext;
+            sync2.pNext = &float_controls;
+            float_controls2 = true;
         }
         if (selected.provoking.provokingVertexLast && extension(selected.extensions, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) {
             extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);

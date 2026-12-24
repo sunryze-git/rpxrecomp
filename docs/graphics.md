@@ -80,6 +80,7 @@ Everything else is optional and has a fallback:
 - Custom border colors
 - Mirror-clamp-to-edge
 - Demote to helper
+- NaN rules for single shader instructions (`VK_KHR_shader_float_controls2`)
 - `VK_EXT_extended_dynamic_state3`
 - Graphics pipeline libraries
 - Host image copy

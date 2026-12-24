@@ -849,6 +849,9 @@ struct StageCompileOptions {
     // The console's MULADD and DOT4 rounding instead of the driver's multiply-add and dot product
     // (RECOMP_LATTE_EXACT_MULADD).
     bool exact_muladd = false;
+    // Per-instruction NaN rules, for devices with shaderFloatControls2. Multiplies then need one float test
+    // for the 0 * x = 0 rule.
+    bool float_controls2 = false;
     // Coarse derivatives as the fine derivative of the quad's first invocation, for devices whose
     // fragment stage has quad subgroup operations.
     bool quad_derivatives = false;
@@ -1080,7 +1083,8 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
                            (inline_blocks ? 32u : 0u) | (texture_binding == TextureBinding::PushDescriptors ? 64u : 0u) |
                            (uint32_t(register_binding) << 7) | (fragment_clip ? 1u << 9 : 0u) |
                            (clip_distances << 10) | (exact_muladd ? 1u << 16 : 0u) |
-                           (quad_derivatives ? 1u << 18 : 0u) | (minor_axis ? 1u << 19 : 0u);
+                           (quad_derivatives ? 1u << 18 : 0u) | (minor_axis ? 1u << 19 : 0u) |
+                           (float_controls2 ? 1u << 20 : 0u);
     if (flags) append_u32(out, flags);
     if (!fetch_formats.empty()) {
         append_u32(out, uint32_t(fetch_formats.size()));

@@ -91,6 +91,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< hardware-measurements
 	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< hardware-measurements
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< hardware-measurements
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderFloatControls2 $< hardware-measurements
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_EXACT_MULADD=1 $< exact-muladd
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_EXACT_MULADD=1 RECOMP_SHADER_EMITTER=shaderc $< exact-muladd
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< depth-readback

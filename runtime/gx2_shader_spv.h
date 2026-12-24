@@ -571,6 +571,7 @@ struct DirectSpvTranslator {
     uint32_t inline_block_mask = 0;
     bool fast_math = false;
     bool exact_muladd = false;
+    bool float_controls2 = false;
     bool quad_derivatives = false;
     std::span<const abi::FetchLayout> fetch_formats;
     bool uses_quad_active = false;
@@ -3555,9 +3556,24 @@ struct DirectSpvTranslator {
             auto mul_dx9 = [&](uint32_t x, uint32_t y, bool rounded = true) {
                 uint32_t product = rounded ? fmul(x, y) : fn.res(f32, spv::Op::OpFMul, x, y);
                 if (fast_math) return product;
-                // A NaN operand loses the minimum, so one test covers both operands.
-                const uint32_t least = fn.glsl(f32, GLSLstd450NMin, fn.glsl(f32, GLSLstd450FAbs, x), fn.glsl(f32, GLSLstd450FAbs, y));
-                const uint32_t either_zero = fn.res(b_t, spv::Op::OpFOrdLessThan, least, m.c_f32(FLT_MIN));
+                // The smaller magnitude tells whether either operand is zero or subnormal. NMin skips a NaN operand,
+                // but without these decorations a driver may assume there is none. The bits then give the same answer.
+                uint32_t either_zero;
+                if (float_controls2) {
+                    m.cap(spv::Capability::FloatControls2);
+                    m.exts.insert("SPV_KHR_float_controls2");
+                    auto strict = [&](uint32_t id) {
+                        m.decorate(id, spv::Decoration::FPFastMathMode, uint32_t(spv::FPFastMathModeMask::MaskNone));
+                        return id;
+                    };
+                    auto magnitude = [&](uint32_t v) { return strict(fn.glsl(f32, GLSLstd450FAbs, v)); };
+                    const uint32_t least = strict(fn.glsl(f32, GLSLstd450NMin, magnitude(x), magnitude(y)));
+                    either_zero = strict(fn.res(b_t, spv::Op::OpFOrdLessThan, least, m.c_f32(FLT_MIN)));
+                } else {
+                    auto magnitude = [&](uint32_t v) { return fn.res(u32, spv::Op::OpBitwiseAnd, to_u(v), m.c_u32(0x7FFFFFFFu)); };
+                    const uint32_t least = fn.glsl(u32, GLSLstd450UMin, magnitude(x), magnitude(y));
+                    either_zero = fn.res(b_t, spv::Op::OpULessThan, least, m.c_u32(0x00800000u));
+                }
                 return fn.res(f32, spv::Op::OpSelect, either_zero, m.c_f32(0.0f), product);
             };
             // The output CLAMP bit saturates to [0, 1] on the bits: NaN and negative values, -0.0 included, give
@@ -6647,6 +6663,7 @@ inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &
     if (caps && options.inline_blocks) tr.inline_block_mask = abi::inline_blocks(*caps).mask;
     tr.fast_math = options.fast_math;
     tr.exact_muladd = options.exact_muladd;
+    tr.float_controls2 = options.float_controls2;
     tr.quad_derivatives = options.quad_derivatives;
     tr.fetch_formats = options.fetch_formats;
     if (vs_ref || ps_ref) {

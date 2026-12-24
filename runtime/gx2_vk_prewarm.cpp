@@ -108,6 +108,7 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
     id += device.fast_pipeline_link ? "-gpl" : "-mono";
     if (device.eds3_mask()) id += "-d" + std::to_string(device.eds3_mask());
     if (device.shader_demote) id += "-dm";
+    if (device.float_controls2) id += "-fc";
     if (device.cmd_push_descriptor_set) id += "-pd";
     id += device.push_registers ? "-rp" : "-rs";
     if (fast_shader_math()) id += "-fm";

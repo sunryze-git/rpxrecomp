@@ -342,6 +342,13 @@ void test_sample_vs_and_ps() {
     assert(sampled.error.empty() && sampled.spirv != exact_words);
     run_spirv_val(sampled.spirv, "fast_math_ps");
     direct.fast_math = false;
+    // So do per-instruction NaN rules.
+    direct.float_controls2 = true;
+    assert(gx2::make_stage_module_digest(sampled, direct) != exact);
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty() && sampled.spirv != exact_words);
+    run_spirv_val(sampled.spirv, "float_controls2_ps");
+    direct.float_controls2 = false;
     std::vector<uint32_t> exact_key;
     gx2::abi::StageCompileOptions{}.serialize(exact_key);
     assert(exact_key.size() == 3);

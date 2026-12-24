@@ -577,13 +577,14 @@ bool use_direct_emitter() {
     return !emitter || std::string_view(emitter) != "shaderc";
 }
 
-abi::StageCompileOptions compile_options(bool has_snapshot, bool use_demote = false) {
+abi::StageCompileOptions compile_options(const Device &device, bool has_snapshot, bool use_demote = false) {
     abi::StageCompileOptions options;
     options.fast_math = fast_shader_math();
     options.exact_muladd = exact_multiply_add();
     if (has_snapshot && use_direct_emitter()) {
         options.emitter = abi::SpirvEmitter::Direct;
         options.use_demote = use_demote;
+        options.float_controls2 = device.float_controls2;
     }
     return options;
 }
@@ -619,11 +620,11 @@ struct CaptureProgram {
     StreamCaptureKernel kernel;
     // Empty when the kernel writes no stream.
     std::shared_ptr<CapturePipeline> pipeline;
-    explicit CaptureProgram(const VsTranslateInput &input)
+    CaptureProgram(const Device &device, const VsTranslateInput &input)
         : kernel(translate_stream_capture_glsl(input, !use_direct_emitter())) {
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
         if (!kernel.recipe.active_stream_mask) return;
-        compile_stage(kernel,compile_options(bool(kernel.source_snapshot)));
+        compile_stage(kernel,compile_options(device,bool(kernel.source_snapshot)));
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
     }
 };
@@ -2105,7 +2106,7 @@ struct Raster::Impl {
         // Avoid making the driver inline the software border taps only to specialize them away.
         const auto options = [this](const auto &stage, bool border, abi::InlineBlocks &layout) {
             using S = std::decay_t<decltype(stage)>;
-            auto opt = compile_options(bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
+            auto opt = compile_options(device, bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
             opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
             const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
             opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
@@ -2563,7 +2564,7 @@ struct Raster::Impl {
             SchedUnlockGuard unlock;
             guest_clock::CompileHold hold;
             const auto start = profile ? SDL_GetTicksNS() : 0;
-            program = std::make_shared<CaptureProgram>(input);
+            program = std::make_shared<CaptureProgram>(device,input);
             if (program->kernel.recipe.active_stream_mask) program->pipeline = capture_pipeline(program->kernel.recipe.spirv);
             if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
         }
