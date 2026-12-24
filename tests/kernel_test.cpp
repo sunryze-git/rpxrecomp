@@ -247,6 +247,34 @@ void release_on_three_cores(Process &process) {
     for (uint32_t core : {0u, 2u, 1u}) CHECK(result(process, 0x28, {}, core) == 0);
 }
 
+// What the kernel keeps for a process is sized and counted by the process.
+void test_kept_sizes() {
+    constexpr uint32_t kData = 0x10000000, kPastEnd = 0x101FFFF0, kName = 0x10100600, kWords = 0x10100700;
+    // Arguments of a switch request: at most 1 MiB, all mapped.
+    CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, kData, 0x100001}) == kError);
+    CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, kPastEnd, 0x100}) == kError);
+    CHECK(result(g_root, 0x6C, {kData, 0x1001}) == kError);
+    CHECK(result(g_root, 0x6C, {kPastEnd, 0xD4}) == kError);
+    // Save areas, one per driver name.
+    auto save = [&](const std::string &name) {
+        {
+            ProcessScope scope(&g_root);
+            strcpy((char *)MEM(kName), name.c_str());
+        }
+        return result(g_root, 0x48, {kName, (uint32_t)name.size() + 1, kWords, 4});
+    };
+    CHECK(save(std::string(0x100, 'n')) == kError);
+    for (int n = 0; n < 256; n++) CHECK(save("driver" + std::to_string(n)) == 0);
+    CHECK(save("one more") == kError);
+    CHECK(save("driver0") == 0);
+    // Waiting kernel messages: the notification word counts them in 16 bits.
+    for (int n = 0; n < 0xFFFF; n++) sc(g_root, 0x5A, {0x1234});
+    CHECK(result(g_root, 0x5A, {0x1234}) == kError);
+    uint32_t waiting = 0;
+    while (message(g_root) == 0x1234) waiting++;
+    CHECK(waiting == 0xFFFF);
+}
+
 void test_boot() {
     // Step 1: root is the first process, so it owns the foreground.
     sched_enter();
@@ -310,6 +338,7 @@ void test_boot() {
     PPCContext bucket = sc(g_root, 0x29);
     CHECK(bucket.r[3] == 0xE0000000 && bucket.r[4] == 0x04000000);
     CHECK(result(g_root, 0x68) == 0);
+    test_kept_sizes();
 
     {
         ProcessScope scope(&g_root);

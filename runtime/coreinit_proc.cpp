@@ -122,7 +122,7 @@ HLE(OSGetSystemMessageQueue) { RETURN(system_queue()); }
 // find never appears, and the request fails instead of waiting as coreinit does.
 HLE(OSSendAppSwitchRequest) {
     uint32_t args = ARG(1), size = args ? ARG(2) : 0;
-    int32_t result = kernel::send_switch_request((int32_t)ARG(0), MEM(args), size);
+    int32_t result = kernel::send_switch_request((int32_t)ARG(0), mapped_memory(args, size), size);
     if (result != 0) log_line("OSSendAppSwitchRequest(%d) refused: %d", (int32_t)ARG(0), result);
     RETURN(result == 0);
 }

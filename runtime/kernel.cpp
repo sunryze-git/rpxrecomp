@@ -633,8 +633,12 @@ void sc_get_foreground_bucket(PPCContext *c, KProcess &p) {
     c->r[4] = size;
 }
 
-// The target gets the arguments as its call arguments.
+// Far above what a title passes to another; the kernel's own limit is unknown.
+constexpr uint32_t kMaxCallArgs = 0x100000;
+
+// The target gets the arguments as its call arguments. args is null when they are not all mapped.
 int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_t size, bool shutdown = false) {
+    if (size > kMaxCallArgs || (size && !args)) return kError;
     // coreinit defers EXIT by switching to root. On power-off accept that request even when
     // running a standalone bundle without root.
     if (g_state.power_off && (&p != g_state.foreground || target != kTargetRoot)) return kError;
@@ -662,7 +666,7 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
 // its launch timeout), negative refused.
 void sc_send_switch_request(PPCContext *c, KProcess &p) {
     uint32_t args = ARG(1), size = args ? ARG(2) : 0;
-    RETURN(request_switch(p, (int32_t)ARG(0), MEM(args), size));
+    RETURN(request_switch(p, (int32_t)ARG(0), mapped_memory(args, size), size));
 }
 
 // Blocks for a moment or until a kernel message arrives. coreinit calls it in loops that also
@@ -700,6 +704,8 @@ void sc_return_zero(PPCContext *c, KProcess &) { RETURN(0); }
 // The code comes back to the caller as a kernel message (ProcUI's Net IO and HOME denied
 // messages, an EXIT).
 void sc_policy_request(PPCContext *c, KProcess &p) {
+    // The notification word counts the waiting messages in 16 bits.
+    if (p.mailbox.size() >= 0xFFFF) RETURN(kError);
     post(p, ARG(0));
     RETURN(0);
 }
@@ -792,7 +798,9 @@ void sc_recycle(PPCContext *c, KProcess &) {
 // (args, size): what root passes for the error display (0xD4 bytes from Root_Start_Master).
 void sc_set_error_args(PPCContext *c, KProcess &) {
     uint32_t args = ARG(0), size = args ? ARG(1) : 0;
-    g_state.error_args.assign(MEM(args), MEM(args) + size);
+    const uint8_t *data = mapped_memory(args, size);
+    if (size > 0x1000 || (size && !data)) RETURN(kError);
+    g_state.error_args.assign(data, data + size);
     RETURN(0);
 }
 
@@ -809,10 +817,15 @@ void sc_register_driver(PPCContext *c, KProcess &) {
 // kernel keeps across process switches, zeroed on first use (OSDriver_CopyFromSaveArea 0x0200B100,
 // OSDriver_CopyToSaveArea 0x0200B250). The kernel (0xFFF1134C, 0xFFF1144C) copies at most the page
 // and rejects data outside 0x10000000-0xC0000000. It also fails for a driver it has no record of;
-// the host keeps none, so any name gets an area.
+// the host keeps none, so any name gets an area, up to far more drivers than a system has.
 void copy_save_area(PPCContext *c, bool to_area) {
     constexpr uint32_t kDataLow = 0x10000000, kDataHigh = 0xC0000000;
-    auto &area = g_state.save_areas[guest_string(ARG(0))];
+    constexpr size_t kMaxAreas = 256, kMaxName = 0x100;
+    const char *name = guest_string(ARG(0));
+    if (strnlen(name, kMaxName) == kMaxName ||
+        (g_state.save_areas.size() >= kMaxAreas && !g_state.save_areas.contains(name)))
+        RETURN(kError);
+    auto &area = g_state.save_areas[name];
     uint32_t data = ARG(2), size = std::min<uint32_t>(ARG(3), area.size());
     if (size && (data < kDataLow || data >= kDataHigh)) RETURN(kError);
     if (to_area)
