@@ -108,7 +108,8 @@ void finish_fsa_op(const std::shared_ptr<FsaFileLock> &fl) {
 
 uint32_t read_register(uint32_t bank, uint32_t index) {
     std::lock_guard lock(g_registers_lock);
-    uint32_t value = g_registers[{bank, index}];
+    auto entry = g_registers.find({bank, index});
+    uint32_t value = entry == g_registers.end() ? 0 : entry->second;
     if (bank == kSerialBank && index == kSerialControl) return value & ~kSerialBusy;
     if (bank == kSerialBank && index == kSerialStatus) return value | kSerialNoResponse;
     return value;
@@ -116,7 +117,9 @@ uint32_t read_register(uint32_t bank, uint32_t index) {
 
 void write_register(uint32_t bank, uint32_t index, uint32_t value) {
     std::lock_guard lock(g_registers_lock);
-    g_registers[{bank, index}] = value;
+    // Far more than a title writes.
+    constexpr size_t kMaxRegisters = 4096;
+    if (g_registers.size() < kMaxRegisters || g_registers.contains({bank, index})) g_registers[{bank, index}] = value;
 }
 
 // FSGetFreeSpaceSize(client, block, path, uint64_t *size, errorMask)

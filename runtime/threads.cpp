@@ -1415,7 +1415,9 @@ HLE(OSTryWaitSemaphore) {
 
 HLE(OSInitMessageQueue) {
     MessageQueue &queue = g_tables->queues[ARG(0)];
-    queue.capacity = ARG(2);
+    // The host keeps the messages, so this bounds them, at 16 MiB.
+    constexpr uint32_t kMaxCapacity = 1 << 20;
+    queue.capacity = std::min(ARG(2), kMaxCapacity);
     queue.messages.clear();
     if (queue.waiters) sched_notify(&queue);
 }

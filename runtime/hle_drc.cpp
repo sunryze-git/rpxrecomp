@@ -315,13 +315,16 @@ HLE(MICClose) {
 HLE(MICGetState) {
     Microphone *mic = mic_from_handle((int32_t)ARG(0));
     if (!mic) RETURN(kMicErrorInvalidHandle);
-    if (ARG(2)) st32(ARG(2), mic->states[(int32_t)ARG(1)]);
+    auto state = mic->states.find((int32_t)ARG(1));
+    if (ARG(2)) st32(ARG(2), state == mic->states.end() ? 0 : state->second);
     RETURN(0);
 }
 HLE(MICSetState) {
     Microphone *mic = mic_from_handle((int32_t)ARG(0));
     if (!mic) RETURN(kMicErrorInvalidHandle);
-    mic->states[(int32_t)ARG(1)] = ARG(2);
+    // Far more than the library defines.
+    constexpr size_t kMaxStates = 64;
+    if (mic->states.size() < kMaxStates || mic->states.contains((int32_t)ARG(1))) mic->states[(int32_t)ARG(1)] = ARG(2);
     RETURN(0);
 }
 // MICStatus: state, availableData, bufferPos. No samples are ever available.

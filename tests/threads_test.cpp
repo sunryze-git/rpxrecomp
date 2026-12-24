@@ -940,6 +940,19 @@ bool test_pause_resume_and_exit() {
     return stayed_frozen && helper_resumed;
 }
 
+// The host keeps a queue's messages, so a title cannot ask for more than fit in guest memory.
+bool test_queue_capacity() {
+    Process process;
+    ProcessScope scope(&process);
+    PPCContext c{};
+    c.r[3] = 0x1000;
+    c.r[5] = 0xFFFFFFFF;
+    impl_OSInitMessageQueue(&c);
+    if (g_tables->queues[0x1000].capacity == 1 << 20) return true;
+    fprintf(stderr, "a message queue has no limit\n");
+    return false;
+}
+
 // Runs a test in a child process, so the threads one leaves behind do not affect the next.
 bool run(bool (*test)()) {
     fflush(stderr);
@@ -979,6 +992,7 @@ int main() {
     bool exited = run(test_exited_process_threads) && run(test_display_exit);
     bool paused = run(test_pause_resume_and_exit);
     bool band = run(test_coreinit_system_thread_band) && run(test_coreinit_system_thread_entry);
-    if (!interrupts || !affinity || !suspend || !signal_all || !signal_twice || !signal_reset || !signal_kept || !signal_none || !mutexes || !alarm || !rearmed || !exited || !paused || !band) return 1;
+    bool capacity = run(test_queue_capacity);
+    if (!capacity || !interrupts || !affinity || !suspend || !signal_all || !signal_twice || !signal_reset || !signal_kept || !signal_none || !mutexes || !alarm || !rearmed || !exited || !paused || !band) return 1;
     puts("threads_test: ok");
 }
