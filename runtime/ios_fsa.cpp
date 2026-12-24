@@ -198,6 +198,7 @@ int32_t remove_entry(Client &client, uint32_t request) {
     if (target.status != NandStatus::Ok) return error_for(target.status);
     if (nand().remove(target.host)) return kOk;
     if (errno == ENOENT) return kNotFound;
+    if (errno == EPERM) return kPermissionError;
     return errno == ENOTEMPTY || errno == EEXIST ? kNotEmpty : kAccessError;
 }
 
@@ -210,7 +211,8 @@ int32_t rename_entry(Client &client, uint32_t request) {
     if (to.status != NandStatus::Ok) return error_for(to.status);
     struct stat info;
     if (stat(from.host.c_str(), &info) != 0) return kNotFound;
-    return nand().rename(from.host, to.host) ? kOk : kAccessError;
+    if (nand().rename(from.host, to.host)) return kOk;
+    return errno == EPERM ? kPermissionError : kAccessError;
 }
 
 int32_t open_dir(Clients &state, Client &client, uint32_t request, uint32_t response) {

@@ -608,10 +608,12 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
 }
 
 namespace {
-bool read_only_relative(bool vol, std::string_view rel, std::string_view child = {}) {
+// The first three names of a path below the tree's directory, which tell the protected places apart.
+struct TreeNames {
     std::string_view p[3];
     size_t count = 0;
-    auto scan = [&](std::string_view text) {
+
+    void scan(std::string_view text) {
         for (size_t pos = 0; pos < text.size() && count < 3;) {
             while (pos < text.size() && text[pos] == '/') pos++;
             if (pos >= text.size()) break;
@@ -621,15 +623,32 @@ bool read_only_relative(bool vol, std::string_view rel, std::string_view child =
             if (part != ".") p[count++] = part;
             pos = end;
         }
-    };
-    scan(rel);
-    if (!child.empty() && count < 3) scan(child);
-    auto is = [&](size_t index, std::string_view name) { return index < count && same_name(p[index], name); };
+    }
+    bool is(size_t index, std::string_view name) const { return index < count && same_name(p[index], name); }
+};
+
+bool read_only_relative(bool vol, std::string_view rel, std::string_view child = {}) {
+    TreeNames names;
+    names.scan(rel);
+    if (!child.empty()) names.scan(child);
+    auto is = [&](size_t index, std::string_view name) { return names.is(index, name); };
     // The fallback layout has every mount under its own name.
     if (vol && is(0, "content")) return true;
     bool mlc = is(0, vol ? "storage_mlc01" : "mlc");
     bool slc = vol ? is(0, "storage_slc01") || is(0, "system") || is(0, "system_slc") : is(0, "slc");
     return (mlc && (is(1, "sys") || is(1, "usr")) && is(2, "title")) || (slc && is(1, "title"));
+}
+
+// Whether a directory has one that read_only_relative protects below it. The RAM volume holds the
+// merged content and the add-on links.
+bool above_read_only_relative(bool vol, std::string_view rel) {
+    TreeNames names;
+    names.scan(rel);
+    if (names.count == 0) return true;
+    bool mlc = names.is(0, vol ? "storage_mlc01" : "mlc");
+    bool slc = vol ? names.is(0, "storage_slc01") || names.is(0, "system") || names.is(0, "system_slc") : names.is(0, "slc");
+    if (names.count == 1) return mlc || slc || (!vol && names.is(0, "ram"));
+    return names.count == 2 && mlc && (names.is(1, "sys") || names.is(1, "usr"));
 }
 } // namespace
 
@@ -659,6 +678,19 @@ bool Nand::read_only(const std::string &dir, std::string_view child) const {
     const std::string &base = vol ? vol_ : root_;
     if (dir.compare(0, base.size(), base) != 0 || (dir.size() > base.size() && dir[base.size()] != '/')) return false;
     return read_only_relative(vol, std::string_view(dir.data() + base.size(), dir.size() - base.size()), child);
+}
+
+// Renaming or removing such a directory would take the protection from what is below it.
+bool Nand::above_read_only(const std::string &host) const {
+    {
+        std::lock_guard lock(content_lock_);
+        for (const auto &[title, dirs] : content_overlays_) for (const auto &dir : dirs)
+            if (dir.size() > host.size() && dir[host.size()] == '/' && dir.compare(0, host.size(), host) == 0) return true;
+    }
+    const bool vol = root_.empty();
+    const std::string &base = vol ? vol_ : root_;
+    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
+    return above_read_only_relative(vol, std::string_view(host.data() + base.size(), host.size() - base.size()));
 }
 
 bool Nand::is_ephemeral(const std::string &host) const {
@@ -717,6 +749,10 @@ bool Nand::make_dirs(const std::string &host) {
 }
 
 bool Nand::rename(const std::string &from, const std::string &to) {
+    if (above_read_only(from) || above_read_only(to)) {
+        errno = EPERM;
+        return false;
+    }
     if (!platform::replace_file(from.c_str(), to.c_str())) return false;
     changed(from);
     changed(to);
@@ -726,6 +762,10 @@ bool Nand::rename(const std::string &from, const std::string &to) {
 }
 
 bool Nand::remove(const std::string &host) {
+    if (above_read_only(host)) {
+        errno = EPERM;
+        return false;
+    }
     if (!platform::remove_path(host.c_str())) return false;
     changed(host);
     return true;

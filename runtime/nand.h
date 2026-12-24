@@ -92,7 +92,8 @@ public:
     FILE *open_file(const std::string &host, const char *mode);
     bool make_dirs(const std::string &host);
     // Atomic: a reader sees the old or the new target, never neither. Both directories are synced
-    // to storage afterwards.
+    // to storage afterwards. Neither this nor remove moves a directory with a read-only one below
+    // it (errno EPERM).
     bool rename(const std::string &from, const std::string &to);
     // A file or an empty directory; errno says why not.
     bool remove(const std::string &host);
@@ -106,6 +107,7 @@ private:
 
     Nand() = default;
     bool make_mii_directory(std::string &error);
+    bool above_read_only(const std::string &host) const;
     std::string content_directory(uint64_t title_id) const;
     // The content of the add-on title that a mount named aoc<title ID> stands for.
     std::string add_on_directory(std::string_view mount) const;

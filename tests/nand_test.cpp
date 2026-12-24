@@ -501,6 +501,73 @@ static void test_read_only(const fs::path &base) {
     CHECK(nand->resolve(iosu, "/vol/sys/proc_slc/prefs/cafe.xml", NandIntent::Write).status == NandStatus::Ok);
 }
 
+// A protected directory stays protected only while every directory above it keeps its name.
+static void test_protected_ancestors(const fs::path &base) {
+    fs::path root = make_tree(base / "ancestors");
+    touch(root / "slc/title/00050010/1000400a/code/coreinit.rpl", "os");
+    touch(root / "mod/mods/m/content/a", "mod");
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand);
+    if (!nand) return;
+    const NandView game{0x0005000010145000ull}, iosu{0, "/vol", true};
+    auto refused = [&](const NandView &view, const std::string &guest) {
+        NandPath from = nand->resolve(view, guest, NandIntent::Write);
+        CHECK(from.status == NandStatus::Ok);
+        if (from.status != NandStatus::Ok) return;
+        const std::string aside = (root / "slc/aside").string();
+        errno = 0;
+        bool renamed = nand->rename(from.host, aside);
+        CHECK(!renamed && errno == EPERM);
+        if (renamed) fs::rename(aside, from.host);
+        errno = 0;
+        CHECK(!nand->remove(from.host) && errno == EPERM);
+        CHECK(fs::exists(from.host));
+    };
+    for (const char *path : {"/vol/storage_mlc01", "/vol/storage_mlc01/usr", "/vol/storage_MLC01/SYS", "/vol/storage_slc01"})
+        refused(game, path);
+    for (const char *path : {"/vol/system", "/vol/system_slc", "/vol/system_ram"}) refused(iosu, path);
+    // The same directories through volumes mounted on them.
+    CHECK(nand->bind_volume(game, "/vol/bound", "/vol/storage_mlc01/usr") == NandStatus::Ok);
+    refused(game, "/vol/bound");
+    nand->set_add_on_mount("/vol/aoc0005000c10145000", "/vol/system_ram");
+    refused(game, "/vol/aoc0005000c10145000");
+    nand->unmount_add_on("/vol/aoc0005000c10145000");
+    // A mod's directory is read-only wherever it is.
+    nand->set_content_overlays(game.title_id, {(root / "mod/mods/m/content").string()});
+    errno = 0;
+    CHECK(!nand->rename((root / "mod").string(), (root / "slc/aside").string()) && errno == EPERM);
+    nand->clear_content_overlays(game.title_id);
+
+    // Nothing takes the place of a missing one either.
+    fs::remove_all(root / "mlc/sys");
+    CHECK(nand->make_dirs((root / "mlc/planted/title").string()));
+    errno = 0;
+    CHECK(!nand->rename((root / "mlc/planted").string(), (root / "mlc/sys").string()) && errno == EPERM);
+    // Names in another letter case on disk.
+    fs::rename(root / "mlc/usr", root / "mlc/USR");
+    refused(game, "/vol/storage_mlc01/usr");
+
+    // Everything else moves as before.
+    const std::string save = (root / "mlc/USR/save/00050010/1004a100/user/common").string();
+    CHECK(nand->rename(save + "/db", save + "/moved"));
+    CHECK(nand->rename(save, save + "-2"));
+    CHECK(nand->make_dirs((root / "mlc/usr-tmp").string()) && nand->remove((root / "mlc/usr-tmp").string()));
+    CHECK(nand->rename((root / "slc/config").string(), (root / "slc/config2").string()));
+
+    fs::path vol = base / "ancestors-vol";
+    auto fallback = Nand::vol(vol.string());
+    for (const char *directory : {"storage_mlc01", "storage_mlc01/sys", "storage_mlc01/USR", "storage_slc01", "system", "system_slc"}) {
+        const std::string host = (vol / directory).string();
+        fs::create_directories(host);
+        errno = 0;
+        CHECK(!fallback->remove(host) && errno == EPERM);
+        fs::create_directories(host);
+    }
+    CHECK(fallback->make_dirs((vol / "storage_mlc01/usr/save").string()));
+    CHECK(fallback->remove((vol / "storage_mlc01/usr/save").string()));
+}
+
 static void set_modified(const fs::path &path, int seconds_from_now) {
     time_t when = time(nullptr) + seconds_from_now;
     struct timespec times[2] = {{when, 0}, {when, 0}};
@@ -705,6 +772,7 @@ int main() {
     test_mounts(base);
     test_dot_dot(base);
     test_read_only(base);
+    test_protected_ancestors(base);
     test_case_cache(base);
     test_vol_fallback(base);
     test_rename(base);
