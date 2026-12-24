@@ -1,5 +1,5 @@
 // The GX2 host functions in runtime/gx2.cpp against a recording renderer: guest descriptors past the
-// hardware's limits.
+// hardware's limits and self-calling display lists.
 #include "gx2.h"
 #include "gx2_vk_raster.h"
 #include "kernel.h"
@@ -62,6 +62,7 @@ uint32_t call(const char *name, std::initializer_list<uint32_t> args) {
 }
 
 constexpr uint32_t kFrom = 0x10000, kTo = 0x11000, kColor = 0x12000, kDepth = 0x13000, kTexture = 0x14000;
+constexpr uint32_t kList = 0x20000, kListBytes = 0x100;
 constexpr uint32_t kSource = 0x100000, kDest = 0x200000;
 
 gx2::Surface &surface(uint32_t address, uint32_t image) {
@@ -148,6 +149,29 @@ void bound_surfaces() {
     assert(!recorder->color_set);
 }
 
+// Records a list that runs one command and returns its size.
+template <typename Command> uint32_t record(uint32_t list, Command command) {
+    call("GX2BeginDisplayListEx", {list, kListBytes, 0});
+    command();
+    return call("GX2EndDisplayList", {list});
+}
+
+void display_lists() {
+    const uint32_t self = record(kList, [] { call("GX2CallDisplayList", {kList, kListBytes}); });
+    call("GX2CallDisplayList", {kList, self});
+
+    // Eight nested lists run; the ninth does not.
+    uint32_t size = record(kList, [] { call("GX2DrawEx", {0, 0, 0, 0}); });
+    uint32_t list = kList;
+    for (unsigned depth = 1; depth <= 9; ++depth) {
+        const unsigned before = recorder->draws;
+        call("GX2CallDisplayList", {list, size});
+        assert(recorder->draws - before == (depth <= 8 ? 1u : 0u));
+        size = record(list + kListBytes, [&] { call("GX2CallDisplayList", {list, size}); });
+        list += kListBytes;
+    }
+}
+
 } // namespace
 
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
@@ -204,5 +228,6 @@ int main() {
     surface_copies();
     aa_resolves();
     bound_surfaces();
+    display_lists();
     std::puts("gx2_hle_test: ok");
 }

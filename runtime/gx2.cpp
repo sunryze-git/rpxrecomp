@@ -192,6 +192,7 @@ struct Args {
     uint32_t i[16];
     float f[8];
     const uint8_t *data; // inline data of the uniform register commands
+    uint32_t depth; // display lists this command runs in
 };
 
 struct Command {
@@ -280,7 +281,11 @@ void submit(PPCContext *c, uint32_t id, const uint8_t *data = nullptr, uint32_t 
     list.used += words * 4;
 }
 
-void replay(uint32_t list, uint32_t size) {
+// As deep as the command processor follows indirect buffers. A list can call itself.
+constexpr uint32_t kMaxListDepth = 8;
+
+void replay(uint32_t list, uint32_t size, uint32_t depth) {
+    if (depth >= kMaxListDepth) return;
     backend();
     if (g_log_lists) {
         std::string words;
@@ -300,6 +305,7 @@ void replay(uint32_t list, uint32_t size) {
         }
         const Command &command = commands()[id];
         Args args{};
+        args.depth = depth + 1;
         for (uint32_t n = 0; n < command.ints; n++) args.i[n] = ld32(list + offset + 4 + 4 * n);
         memcpy(args.f, MEM(list + offset + 4 + 4 * command.ints), 4 * command.floats);
         args.data = MEM(list + offset + 4 + 4 * (command.ints + command.floats));
@@ -436,8 +442,8 @@ GX2_COMMAND(GX2ResolveAAColorBuffer, 4, 0) {
 }
 GX2_COMMAND(GX2ExpandAAColorBuffer, 1, 0) {}
 GX2_COMMAND(GX2ExpandDepthBuffer, 1, 0) {}
-GX2_COMMAND(GX2CallDisplayList, 2, 0) { replay(a.i[0], a.i[1]); }
-GX2_COMMAND(GX2DirectCallDisplayList, 2, 0) { replay(a.i[0], a.i[1]); }
+GX2_COMMAND(GX2CallDisplayList, 2, 0) { replay(a.i[0], a.i[1], a.depth); }
+GX2_COMMAND(GX2DirectCallDisplayList, 2, 0) { replay(a.i[0], a.i[1], a.depth); }
 GX2_COMMAND(GX2QueryBeginConditionalRender, 4, 0) {}
 GX2_COMMAND(GX2QueryEndConditionalRender, 0, 0) {}
 
