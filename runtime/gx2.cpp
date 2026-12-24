@@ -218,10 +218,19 @@ DisplayListRecording &recording() {
     return fiber ? fiber->recording : local;
 }
 
+// The registers kept for a context. A title has a few; each takes about 16 KiB, so past the limit
+// another one is forgotten.
+State &context_state(uint32_t context) {
+    constexpr size_t kMaxContexts = 1024;
+    auto &contexts = g_gx2->contexts;
+    if (contexts.size() >= kMaxContexts && !contexts.contains(context)) contexts.erase(contexts.begin());
+    return contexts[context];
+}
+
 void switch_context(uint32_t context) {
     Gx2 &gx2 = *g_gx2;
-    if (gx2.active_context) gx2.contexts[gx2.active_context] = gx2.registers;
-    if (context) gx2.registers = gx2.contexts[context];
+    if (gx2.active_context) context_state(gx2.active_context) = gx2.registers;
+    if (context) gx2.registers = context_state(context);
     gx2.active_context = context;
 }
 std::unique_ptr<Backend> g_backend;
@@ -399,7 +408,7 @@ static State default_state() {
 GX2_COMMAND(GX2SetDefaultState, 0, 0) { g_gx2->registers = default_state(); }
 HLE(GX2SetupContextStateEx) {
     // A new context starts from the default state and becomes active.
-    g_gx2->contexts[ARG(0)] = default_state();
+    context_state(ARG(0)) = default_state();
     switch_context(ARG(0));
 }
 
