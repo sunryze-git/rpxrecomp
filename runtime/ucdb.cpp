@@ -127,6 +127,10 @@ std::string escape(const std::string &text) {
     return out;
 }
 
+// Elements within elements. The guest writes these files, and parsing, writing and freeing a tree all
+// recurse over it; the names of its items reach about half as deep.
+constexpr int kMaxNesting = 64;
+
 struct Parser {
     const std::string &text;
     size_t pos = 0;
@@ -145,7 +149,8 @@ struct Parser {
 
     bool lookat(const char *prefix) const { return text.compare(pos, strlen(prefix), prefix) == 0; }
 
-    bool element(UcNode &node) {
+    bool element(UcNode &node, int depth) {
+        if (depth > kMaxNesting) return fail("elements nest too deeply");
         if (!lookat("<")) return fail("expected an element");
         pos++;
         size_t start = pos;
@@ -187,7 +192,7 @@ struct Parser {
             if (!all_space(node.text)) return fail("text beside child elements");
             if (lookat("<!") || lookat("<?")) return fail("comments are not supported");
             auto child = std::make_unique<UcNode>();
-            if (!element(*child)) return false;
+            if (!element(*child, depth + 1)) return false;
             child->tail = whitespace();
             node.children.push_back(std::move(child));
         }
@@ -359,7 +364,7 @@ bool UcXml::parse(const std::string &text, UcXml &document, std::string &error) 
     }
     document.prolog = text.substr(0, parser.pos);
     document.root = UcNode{};
-    bool ok = parser.element(document.root);
+    bool ok = parser.element(document.root, 1);
     if (ok) {
         document.root.tail = parser.whitespace();
         if (parser.pos != text.size()) ok = parser.fail("text after the root element");

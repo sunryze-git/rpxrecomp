@@ -102,6 +102,18 @@ static void test_xml(const fs::path &) {
         CHECK(!UcXml::parse(bad, other, error));
     }
     CHECK(UcXml::parse("<a></a>", document, error));
+
+    // The guest writes these files, and the parser follows their nesting on the host's stack.
+    auto nested = [](size_t levels) {
+        std::string text;
+        for (size_t i = 0; i < levels; i++) text += "<a>";
+        for (size_t i = 0; i < levels; i++) text += "</a>";
+        return text;
+    };
+    UcXml deep;
+    CHECK(UcXml::parse(nested(64), deep, error));
+    CHECK(!UcXml::parse(nested(65), deep, error));
+    CHECK(!UcXml::parse(nested(1000000), deep, error));
     CHECK(document.text() == "<a></a>");
 }
 
