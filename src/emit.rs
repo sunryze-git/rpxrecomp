@@ -789,6 +789,20 @@ pub const IMAGE_PROLOGUE: &str = "#ifdef _WIN32\n#define HIDDEN(symbol)\n.sectio
 pub const IMAGE_EPILOGUE: &str =
     "#ifndef _WIN32\n.section .note.GNU-stack,\"\",@progbits\n#endif\n";
 
+/// The bundle's file name for a program named `stem`. The generated Makefile and its recipes expand
+/// the name, so each ASCII byte that make or the shell could act on is written as `_` and two hex digits.
+pub fn bundle_name(stem: &str) -> String {
+    let mut name = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() || "._-+@,".contains(c) || !c.is_ascii() {
+            name.push(c);
+        } else {
+            write!(name, "_{:02x}", c as u32).unwrap();
+        }
+    }
+    name
+}
+
 // Encode arbitrary input stems as safe, unambiguous Make and C identifiers.
 fn module_names(modules: &[Module]) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -1062,6 +1076,10 @@ fn tables<'a>(
 }
 
 pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> io::Result<Stats> {
+    let name = options.app.strip_prefix("../").unwrap_or(&options.app);
+    if bundle_name(name) != name {
+        return Err(io::Error::other(format!("{:?}: not a bundle name", options.app)));
+    }
     output.check(&options.app)?;
     output.check(&format!("{}.so", options.app))?;
     output.check(&format!("{}.so.build.json", options.app))?;
@@ -1361,6 +1379,31 @@ mod tests {
              int main(void) {{ return sizeof text != sizeof bytes || memcmp(text, bytes, sizeof bytes); }}\n",
             bytes.join(",")
         ));
+    }
+
+    #[test]
+    fn a_makefile_is_not_written_for_an_app_name_that_make_would_expand() {
+        let rpx = Rpx::from_code(0x1000, 0x1000, &[0x4E80_0020]);
+        let modules = [Module {
+            name: "main".into(),
+            program: Program::analyze(&rpx, &BTreeSet::new()),
+            import_base: 0,
+            overrides: Overrides::default(),
+        }];
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("app")).unwrap();
+        let options = Options {
+            runtime: PathBuf::from("runtime"),
+            trace_pc: false,
+            llvm: false,
+            title_id: 0,
+            app: "../$(shell id)".into(),
+            slot: None,
+            interrupt_tests: false,
+            real_gx2: false,
+        };
+        let output = Output::new(&scratch.path, &[]).unwrap();
+        assert!(write(&modules, output, &options).is_err());
+        assert!(!scratch.path.join("Makefile").exists());
     }
 
     #[test]

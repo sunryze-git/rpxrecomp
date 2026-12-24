@@ -127,19 +127,19 @@ $(APP).so: FORCE
 else
 $(APP).so: $(OBJECTS) $(RUNTIME)/recomp.mk
 	$(call RPX_PROGRESS_LINE,link)
-	$(CC) $(PGO_LINK) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
+	$(CC) $(PGO_LINK) -shared -Wl,-z,now -Wl,-Bsymbolic -o '$@' $(OBJECTS) -lm
 	@$(RPX_RECORD)
 
 endif
 
 # A DLL resolves every symbol when it is linked: the runtime's come from cafe.exe's import library.
 $(APP).dll: $(OBJECTS) $(RUNTIME)/recomp.mk $(HOST)/libcafe.dll.a
-	$(CC) -shared -o $@ $(OBJECTS) $(HOST)/libcafe.dll.a $(LDFLAGS)
+	$(CC) -shared -o '$@' $(OBJECTS) $(HOST)/libcafe.dll.a $(LDFLAGS)
 	@$(RPX_RECORD)
 
 $(APP): Makefile $(RUNTIME)/recomp.mk | $(APP).so
-	printf '#!/bin/sh\nexec "%s" "$$(dirname "$$0")/%s" "$$@"\n' '$(subst ','\'',$(CAFE))' '$(notdir $(APP)).so' >$@
-	chmod +x $@
+	printf '#!/bin/sh\nexec "%s" "$$(dirname "$$0")/%s" "$$@"\n' '$(subst ','\'',$(CAFE))' '$(notdir $(APP)).so' >'$@'
+	chmod +x '$@'
 	@$(RPX_RECORD)
 
 # The build driver forces a rebuild on slot or flag changes. Otherwise only

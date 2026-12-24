@@ -220,6 +220,76 @@ mod tests {
         );
     }
 
+    /// An RPX with one blr, as little as `Rpx::read` takes.
+    fn minimal_rpx() -> Vec<u8> {
+        let names = b"\0.text\0.info\0.shstrtab\0";
+        let blr = 0x4E80_0020u32.to_be_bytes();
+        let info = [0; 0x60];
+        // Name offset, type, flags, address and data of each section.
+        let sections: [(u32, u32, u32, u32, &[u8]); 4] = [
+            (0, 0, 0, 0, &[]),
+            (1, 1, 6, 0x0200_0000, &blr),
+            (7, 0x8000_0004, 0, 0, &info),
+            (13, 3, 0, 0, names),
+        ];
+        let mut file = vec![0; 0x34];
+        file[..6].copy_from_slice(b"\x7fELF\x01\x02");
+        file[0x12..0x14].copy_from_slice(&20u16.to_be_bytes());
+        file[0x18..0x1C].copy_from_slice(&0x0200_0000u32.to_be_bytes());
+        let mut table = Vec::new();
+        for (name, kind, flags, addr, data) in sections {
+            let offset = if data.is_empty() { 0 } else { file.len() as u32 };
+            file.extend_from_slice(data);
+            for word in [name, kind, flags, addr, offset, data.len() as u32, 0, 0, 4, 0] {
+                table.extend(word.to_be_bytes());
+            }
+        }
+        let headers = file.len() as u32;
+        file[0x20..0x24].copy_from_slice(&headers.to_be_bytes());
+        file.extend(table);
+        for (at, value) in [(0x2E, 40u16), (0x30, 4), (0x32, 3)] {
+            file[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        file
+    }
+
+    #[test]
+    fn a_program_file_name_adds_no_make_or_shell_text() {
+        let root = std::env::temp_dir().join(format!("rpx-program-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runtime = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
+        for (n, (name, app)) in [
+            ("Plain_game-1.v2+@,é", "Plain_game-1.v2+@,é"),
+            ("g$(shell touch made);`id`", "g_24_28shell_20touch_20made_29_3b_60id_60"),
+            ("My Game (it's)#:&=%", "My_20Game_20_28it_27s_29_23_3a_26_3d_25"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = root.join(format!("title{n}"));
+            let out = root.join(format!("out{n}"));
+            std::fs::create_dir_all(title.join("code")).unwrap();
+            std::fs::write(title.join("code/app.xml"), "<title_id>0000000000000001</title_id>").unwrap();
+            std::fs::write(title.join(format!("code/{name}.rpx")), minimal_rpx()).unwrap();
+            let args = [
+                title.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+                "--runtime",
+                runtime,
+                "--backend",
+                "c",
+                "--nand",
+                "--no-build",
+            ];
+            run(args.into_iter().map(String::from)).unwrap();
+            let makefile = std::fs::read_to_string(out.join("build/Makefile")).unwrap();
+            assert!(makefile.contains(&format!("\nAPP := ../{app}\n")), "{makefile}");
+            assert!(out.join(format!("build/../{app}.sources")).is_file());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn mods_dir_requires_a_value_and_title_input() {
         for (args, reason) in [
@@ -723,9 +793,10 @@ fn recompile_title(
         println!("warning: no console storage found, so vol will hold only the title's content");
     }
     options.title_id = title.id;
-    options.app = format!("../{}", title.name);
+    let name = emit::bundle_name(&title.name);
+    options.app = format!("../{name}");
     let target = new_build(output, keep)?;
-    check(&target, &title.name, true, &inputs)?;
+    check(&target, &name, true, &inputs)?;
     let sources = target.dir.join("build");
     recompile(
         &inputs,
@@ -759,8 +830,8 @@ fn recompile_title(
         println!("build with: make -C {} -f Makefile -j", sources.display());
         return Ok(());
     }
-    finish(target, "build", &title.name, &inputs)?;
-    println!("run with: {}", output.join(&title.name).display());
+    finish(target, "build", &name, &inputs)?;
+    println!("run with: {}", output.join(&name).display());
     Ok(())
 }
 

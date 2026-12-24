@@ -371,7 +371,7 @@ target/release/rpxrecomp program path/to/title
 
 | Path | Contents |
 |---|---|
-| `set.so` | The recompiled program, named after the RPX, with the title ID compiled in |
+| `set.so` | The recompiled program, named after the RPX, with the title ID compiled in. A space or other character that make or the shell could act on is written as `_` and its hex code, as in `My_20Game.so` |
 | `set.sources` | The SHA-256 and path of each RPX and RPL the bundle was built from |
 | `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
 | `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
