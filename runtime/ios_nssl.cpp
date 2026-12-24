@@ -15,6 +15,7 @@
 #include "net.h"
 #include "net_host.h"
 #include "runtime.h"
+#include <csignal>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -282,6 +283,10 @@ class Nssl : public ios::Device {
     }
 
     int32_t create_context(Session &session) {
+#ifndef _WIN32
+        // OpenSSL writes with write(), which would end the process on a connection the server closed.
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
         SSL_CTX *context = SSL_CTX_new(TLS_client_method());
         if (!context) return kOutOfMemory;
         SSL_CTX_set_verify(context, verify_servers() ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);

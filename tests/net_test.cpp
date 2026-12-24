@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -676,6 +677,45 @@ void test_nssl(int32_t handle) {
         CHECK(guest_close(handle, fd) == 0);
         server.join();
     }
+    // Writing on after the server closed fails; it must not end the process with SIGPIPE.
+    {
+        uint16_t port;
+        int listener = host_listener(port);
+        std::thread server([&, listener] {
+            int fd = accept(listener, nullptr, nullptr);
+            SSL *ssl = SSL_new(server_context);
+            SSL_set_fd(ssl, fd);
+            SSL_accept(ssl);
+            SSL_free(ssl);
+            close(fd);
+            close(listener);
+        });
+        put_words(kBlock, {0});
+        int32_t context = ioctl(nssl, 1, kBlock, 4);
+        memcpy(host(kCert), test.der.data(), test.der.size());
+        put_words(kBlock, {(uint32_t)context, 0});
+        put_vectors({{kCert, (uint32_t)test.der.size()}, {kBlock, 8}});
+        CHECK(ioctlv(nssl, 7, 2, 0) == 0);
+        int32_t fd = guest_socket(handle, 1);
+        CHECK(guest_connect(handle, fd, port) == 0);
+        strcpy((char *)host(kName), "localhost");
+        put_words(kBlock, {(uint32_t)context, 7, (uint32_t)fd, 0});
+        put_vectors({{kName, 9}, {kBlock, 0x10}});
+        int32_t connection = ioctlv(nssl, 8, 2, 0);
+        CHECK(handshake(nssl, connection) == 0);
+        server.join();
+        int32_t result = 0;
+        for (int i = 0; i < 4; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            put_words(kAnswer, {(uint32_t)connection});
+            put_vectors({{kAnswer, 4}, {kData2, 4}, {kAnswer + 0x10, 4}});
+            result = ioctlv(nssl, 12, 2, 1);
+        }
+        CHECK(result < 0);
+        put_words(kAnswer, {(uint32_t)connection});
+        CHECK(ioctl(nssl, 9, kAnswer, 4) == 0);
+        CHECK(guest_close(handle, fd) == 0);
+    }
     // A socket the session does not hold is refused.
     put_words(kBlock, {0});
     int32_t context = ioctl(nssl, 1, kBlock, 4);
@@ -1107,6 +1147,8 @@ void test_offline() {
 int main(int argc, char **argv) {
     bool offline = argc > 1 && strcmp(argv[1], "offline") == 0;
     bool policy = argc > 1 && strcmp(argv[1], "policy") == 0;
+    // As a host started from a shell has it, whatever ran the test.
+    signal(SIGPIPE, SIG_DFL);
     if (offline) setenv("RECOMP_NETWORK", "0", 1);
     // The tests talk to host peers on loopback; `net_test policy` checks the default.
     if (policy) unsetenv("RECOMP_NETWORK_HOST");
