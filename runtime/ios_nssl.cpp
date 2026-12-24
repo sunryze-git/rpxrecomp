@@ -337,6 +337,9 @@ class Nssl : public ios::Device {
             return kOutOfMemory;
         }
         SSL_set_connect_state(ssl);
+        // A title may give no name, and then any certificate of a trusted issuer passes.
+        if (host_name.empty() && verify_servers())
+            log_line("nssl: a connection without a server name checks the certificate chain only");
         if (!host_name.empty()) {
             in_addr address;
             bool literal = inet_pton(AF_INET, host_name.c_str(), &address) == 1;

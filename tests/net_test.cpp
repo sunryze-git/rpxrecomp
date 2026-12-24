@@ -46,6 +46,7 @@ std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
     return types;
 }
 std::string g_vol;
+std::string g_logged; // every line logged, formats only
 } // namespace
 
 __thread Process *tls_process;
@@ -68,6 +69,8 @@ void ppc_no_process(const char *caller) {
 }
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
 void log_line(const char *format, ...) {
+    g_logged += format;
+    g_logged += '\n';
     if (!getenv("NET_TEST_LOG")) return;
     va_list args;
     va_start(args, format);
@@ -715,6 +718,25 @@ void test_nssl(int32_t handle) {
         put_words(kAnswer, {(uint32_t)connection});
         CHECK(ioctl(nssl, 9, kAnswer, 4) == 0);
         CHECK(guest_close(handle, fd) == 0);
+    }
+    // A connection without a server name checks the chain only, which the log says.
+    {
+        uint16_t port;
+        int listener = host_listener(port);
+        put_words(kBlock, {0});
+        int32_t context = ioctl(nssl, 1, kBlock, 4);
+        int32_t fd = guest_socket(handle, 1);
+        CHECK(guest_connect(handle, fd, port) == 0);
+        put_words(kBlock, {(uint32_t)context, 7, (uint32_t)fd, 0});
+        put_vectors({{0, 0}, {kBlock, 0x10}});
+        g_logged.clear();
+        int32_t connection = ioctlv(nssl, 8, 2, 0);
+        CHECK(connection > 0);
+        CHECK(g_logged.find("without a server name") != std::string::npos);
+        put_words(kAnswer, {(uint32_t)connection});
+        CHECK(ioctl(nssl, 9, kAnswer, 4) == 0);
+        CHECK(guest_close(handle, fd) == 0);
+        close(listener);
     }
     // A socket the session does not hold is refused.
     put_words(kBlock, {0});
