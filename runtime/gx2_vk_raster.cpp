@@ -7,6 +7,7 @@
 #include "gx2_fetch.h"
 #include "gx2_flat_map.h"
 #include "host_cores.h"
+#include "latte_blend.h"
 #include "latte_cp.h"
 #include "latte_indices.h"
 #include <bit>
@@ -1162,7 +1163,7 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     const size_t count = sem_count + direct.size();
     if (!count) return;
     // The fast layout cache only tracks buffers referenced by the fetch shader.
-    if (!direct.empty()) dedup_epoch = 0;
+    if (!direct.empty() || latte::blend::session) dedup_epoch = 0;
     const uint64_t batch = resources.current_batch();
     FetchInputs::FastFetchEntry *fast_slot = nullptr;
     std::array<FetchInputs::FastBuf, 8> fast_bufs{};
@@ -1293,6 +1294,7 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     const bool preflight = resources.has_stream_outputs() && !std::has_single_bit(used_buffers);
     auto upload_buffer = [&](unsigned i) {
         GeometryKey key{s.attrib_buffers[i].addr & ~3u,uint32_t(spans[i].size())};
+        if (latte::blend::session) latte::blend::session->note_buffer(key.address,spans[i]);
         addresses[i] = abi::make_bda(fetch_buffer(key,std::as_bytes(spans[i])).address);
     };
     for (uint16_t bm = used_buffers; bm; bm &= uint16_t(bm - 1)) {
@@ -3986,6 +3988,7 @@ struct Raster::Impl {
             }
             r.flush_barriers();
             if (ring.owner) r.retain(ring.owner);
+            if (latte::blend::session) latte::blend::session->note_stage(true,kernel.caps,kernel.recipe.textures);
             push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft,ring.slice.address);
             auto in = r.upload_data(std::as_bytes(std::span(inputs)),16);
             Recorder::BufferSlice capture;
@@ -4813,6 +4816,10 @@ struct Raster::Impl {
                                        regs->ps_constants,aa_constants);
         std::array<float,4*abi::kMaxClipDistances> planes;
         const uint32_t clips = prog.clip_distances ? clip_planes(regs,&planes) : 0;
+        if (latte::blend::session) {
+            latte::blend::session->note_stage(true,prog.vs.reflection.caps,prog.vs.reflection.textures);
+            latte::blend::session->note_stage(false,prog.ps.reflection.caps,prog.ps.reflection.textures);
+        }
         push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,
                                   ring.slice.address,slot.vs_inline,{},std::span(planes).first(4*clips));
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;

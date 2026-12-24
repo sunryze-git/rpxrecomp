@@ -6,6 +6,7 @@
 #include "import_trace.h"
 #include "gx2_vk_scan.h"
 #include "gx2_vk_scale.h"
+#include "latte_blend.h"
 #include "latte_stats.h"
 #include "pad_script.h"
 #include <bit>
@@ -246,7 +247,12 @@ public:
         const bool masked = draw_masked(draws++);
         const bool measure = stats || g_import_trace || frame_stats.enabled.load(std::memory_order_relaxed);
         const uint64_t start = measure ? SDL_GetTicksNS() : 0;
-        context().raster.draw(s, mode, count, type, index, offset, instances, masked, immediate);
+        if (auto *blend = latte::blend::session) {
+            context().raster.draw(blend->before_draw(s, mode, count, index, instances), mode, count, type, index,
+                                  offset, instances, masked, immediate);
+            blend->after_draw();
+        } else
+            context().raster.draw(s, mode, count, type, index, offset, instances, masked, immediate);
         if (measure) draw_ns += SDL_GetTicksNS() - start;
     }
     void clear_color(uint32_t buffer, const float rgba[4]) override {

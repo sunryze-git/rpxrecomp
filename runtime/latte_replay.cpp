@@ -2,6 +2,7 @@
 #include "display.h"
 #include "gx2.h"
 #include "gx2_frame_stats.h"
+#include "latte_blend.h"
 #include "latte_render.h"
 #include <cinttypes>
 #include <ctime>
@@ -73,6 +74,8 @@ class Player {
     InstructionCounter instructions;
     size_t next_clock = 0;
     uint64_t flips = 0, frame_draws = 0;
+    std::optional<blend::Session> blend;
+    unsigned blend_pass = 0;
     bool unsubmitted = false;
     std::optional<bool> passing; // the recorded end of the next wait, and whether it had blocked
 
@@ -201,6 +204,9 @@ class Player {
         frame.submits = stats.submits;
         frame.draws = cp.draws-std::exchange(frame_draws,cp.draws);
         if (options.hash) frame.images = shown_images();
+        if (blend) {
+            if (recorded.scans[display::kTv].flips) blend->shown(recorded.scans[display::kTv].addr);
+        }
     }
 
     static bool changes_memory(const CaptureEvent &e) {
@@ -259,8 +265,17 @@ public:
         bind_display_lists(cp);
         set_work_publisher([] { player->cp.publish_completed_writes(); });
         gpu = make_work_wait();
+        if (auto from_environment = blend::Options::from_environment(); !from_environment.modes.empty()) {
+            blend.emplace(std::move(from_environment));
+            std::set<uint32_t> scans;
+            for (const auto &f : file.frames)
+                for (const auto &s : f.scans)
+                    if (s.flips) scans.insert(s.addr);
+            blend->set_scan_buffers(std::move(scans));
+        }
     }
     ~Player() {
+        blend.reset();
         set_work_publisher(nullptr);
         platform::unmap(initial,kAddressSpace);
         player = nullptr;
@@ -268,9 +283,13 @@ public:
     Player(const Player &) = delete;
     Player &operator=(const Player &) = delete;
 
+    unsigned blend_passes() const { return blend ? blend->passes() : 0; }
     // Returns false when stopped.
     bool pass(ReplayPass &result, const std::atomic<bool> &stop) {
         rewind();
+        if (blend) {
+            blend->begin_pass(blend_pass++);
+        }
         for (std::span<const CaptureEvent> events = file.events; !events.empty();) {
             if (stop) return false;
             const auto &e = events.front();
@@ -284,6 +303,7 @@ public:
             else if (cp.queued_word_count()) run();
         }
         finish_gpu();
+        if (blend) blend->end_pass();
         if (!instructions.working())
             for (auto &f : result.frames) f.instructions = 0;
         result.draws = cp.draws;
@@ -313,7 +333,8 @@ std::array<uint64_t, 2> shown_images() {
 void replay(const CaptureFile &file, const ReplayOptions &options, const std::atomic<bool> &stop,
             const std::function<void(unsigned, const ReplayPass &)> &report) {
     Player player(file,options);
-    for (unsigned i = 0; i < options.warmups+options.passes; ++i) {
+    const unsigned passes = player.blend_passes() ? player.blend_passes() : options.warmups+options.passes;
+    for (unsigned i = 0; i < passes; ++i) {
         ReplayPass result;
         if (!player.pass(result,stop)) return;
         report(i,result);
