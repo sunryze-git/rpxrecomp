@@ -458,6 +458,8 @@ class Nssl : public ios::Device {
     int32_t command(Session &session, const ios::Ioctl &request) {
         uint32_t in = request.in.addr, out = request.out.len ? request.out.addr : in;
         auto needs = [&](uint32_t size) { return request.in.len >= size; };
+        // Whether the block the answer goes to holds `size` bytes of it.
+        auto answers = [&](uint32_t size) { return !request.out.len || request.out.len >= size; };
         switch (request.cmd) {
         case kCreateContext: return create_context(session);
         case kDestroyContext: {
@@ -502,14 +504,14 @@ class Nssl : public ios::Device {
             return ssl_error(*found, result, kHandshakeError);
         }
         case kGetPending: {
-            if (!needs(8)) return kInvalidArg;
+            if (!needs(8) || !answers(8)) return kInvalidArg;
             Connection *found = connection(session, ld32(in));
             if (!found) return kInvalidConnection;
             st32(out + 4, SSL_pending(found->ssl));
             return kOk;
         }
         case kGetPeerCertSize: {
-            if (!needs(8)) return kInvalidArg;
+            if (!needs(8) || !answers(8)) return kInvalidArg;
             Connection *found = connection(session, ld32(in));
             if (!found) return kInvalidConnection;
             std::vector<uint8_t> der = peer_cert(*found);

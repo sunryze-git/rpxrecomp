@@ -19,6 +19,8 @@ namespace {
 // slot, the rest a generation that makes a reused slot a different handle.
 constexpr uint32_t kSlotCount = 96, kSlotMask = 0xFFF, kGenerationShift = 12, kHandleMask = 0x7FFFFFFF;
 constexpr uint32_t kVectorSize = 12; // pointer, length, physical address
+// Far above what any manager takes: IOSU's default limit is 8, and one that needs more raises its own.
+constexpr uint32_t kMaxVectors = 0x1000;
 
 // coreinit's IPC message: command, result and handle, then the
 // command's arguments from +0x24. Before submitting it, coreinit moves each buffer's address to
@@ -107,9 +109,12 @@ template <typename Describe> int32_t traced(const char *name, int32_t result, De
 }
 
 // A NULL pointer with a length is what coreinit stops on with "IPC Fatal: NULL ... passed in IOS
-// IOCTL" (fn_02033758 at 0x02033758); it returns -29 after the panic.
+// IOCTL" (fn_02033758 at 0x02033758); it returns -29 after the panic. A buffer past the window gets
+// the same, so devices may use any buffer's whole length.
 int32_t check_buffers(const Ioctl &request) {
     if ((!request.in.addr && request.in.len) || (!request.out.addr && request.out.len)) return kInvalidArgument;
+    if (!in_window(request.in.addr, request.in.len) || !in_window(request.out.addr, request.out.len))
+        return kInvalidArgument;
     return kOk;
 }
 
@@ -119,7 +124,7 @@ int32_t check_buffers(const Ioctl &request) {
 int32_t read_vectors(Ioctlv &request, uint32_t in_count, uint32_t out_count, uint32_t vectors,
                      uint32_t address = 0) {
     uint64_t total = (uint64_t)in_count + out_count;
-    if (total * kVectorSize + vectors > (1ull << 32)) return kInvalidArgument;
+    if (total > kMaxVectors || !in_window(vectors, total * kVectorSize)) return kInvalidArgument;
     for (uint32_t i = 0; i < total; i++) {
         uint32_t entry = vectors + i * kVectorSize;
         Buffer buffer{ld32(entry + address), ld32(entry + 4)};
@@ -127,6 +132,7 @@ int32_t read_vectors(Ioctlv &request, uint32_t in_count, uint32_t out_count, uin
             log_line("ios: IPC Fatal: NULL vector[%u] base passed to IOS IOCTLV", i);
             return kInvalidArgument;
         }
+        if (!in_window(buffer.addr, buffer.len)) return kInvalidArgument;
         (i < in_count ? request.in : request.out).push_back(buffer);
     }
     return kOk;
@@ -431,7 +437,7 @@ Pool *find_pool(uint32_t handle) {
 HLE(IPCBufPoolCreate) {
     uint32_t range = ARG(0), size = ARG(1), buffer_size = ARG(2), count_out = ARG(3);
     if (count_out) st32(count_out, 0);
-    if (!range || !size || !buffer_size || buffer_size > 0xFFFFFFC0) RETURN(0);
+    if (!range || !size || !ios::in_window(range, size) || !buffer_size || buffer_size > 0xFFFFFFC0) RETURN(0);
     memset(host(range), 0, size);
     uint32_t pool = align_up(range, 4);
     uint32_t queue = (pool + kPoolHeaderSize) & ~3u;

@@ -285,6 +285,39 @@ void test_ioctlv() {
     CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
 }
 
+// Buffers must end within the 4 GiB window: the page after it belongs to another process.
+void test_window() {
+    constexpr uint32_t kTop = 0xFFFFF000, kVectors = 0x10002000;
+    constexpr uint64_t kPast = PPC_DEFAULT_MEM_BASE + (1ull << 32);
+    int32_t handle = open_device("/dev/test");
+    g_recorder->result = 0;
+    uint32_t before = g_recorder->calls;
+    CHECK(call("IOS_Ioctl", {(uint32_t)handle, 1, kTop, 0x1001, 0, 0}) == ios::kInvalidArgument);
+    CHECK(call("IOS_Ioctl", {(uint32_t)handle, 1, 0, 0, kTop, 0xFFFFFFFF}) == ios::kInvalidArgument);
+    CHECK(call("IOS_IoctlAsync", {(uint32_t)handle, 2, 0, 0, kTop, 0x2000, 0xCB000001, 0}) == ios::kInvalidArgument);
+    put_vector(kVectors, 0, 0x10003000, 0x10);
+    put_vector(kVectors, 1, 0xFFFF0000, 0x7FFFFFFF);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 2, 0, kVectors}) == ios::kInvalidArgument);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 1, 1, kVectors}) == ios::kInvalidArgument);
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 9, 1, 1, kVectors, 0xCB000002, 0}) == ios::kInvalidArgument);
+    CHECK(g_recorder->calls == before);
+    // Up to the window's end is fine.
+    CHECK(call("IOS_Ioctl", {(uint32_t)handle, 1, kTop, 0x1000, 0, 0}) == 0);
+
+    // More vectors than any manager takes.
+    for (int i = 0; i < 0x1001; i++) put_vector(kVectors, i, 0x10003000, 0x10);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 0x1000, 1, kVectors}) == ios::kInvalidArgument);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 0x1000, 0, kVectors}) == 0);
+    CHECK(g_recorder->ioctlv_request.in.size() == 0x1000);
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+
+    constexpr uint32_t kCount = 0x10005000;
+    memset((void *)kPast, 0xAA, 0x1000);
+    st32(kCount, 99);
+    CHECK(call("IPCBufPoolCreate", {kTop, 0x2000, 0x40, kCount, 0}) == 0 && ld32(kCount) == 0);
+    CHECK(*(uint8_t *)kPast == 0xAA);
+}
+
 bool wait_for_calls(size_t count) {
     std::unique_lock lock(g_calls_lock);
     return g_calls_changed.wait_for(lock, std::chrono::seconds(5), [&] { return g_calls.size() >= count; });
@@ -598,6 +631,12 @@ int main() {
         perror("mmap");
         return 2;
     }
+    // The window's last page and the first one past it.
+    if (mmap((void *)(PPC_DEFAULT_MEM_BASE + 0xFFFFF000), 0x2000, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) {
+        perror("mmap");
+        return 2;
+    }
     Process process;
     process.mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
     ProcessScope scope(&process);
@@ -615,6 +654,7 @@ int main() {
     test_quota();
     test_ioctl();
     test_ioctlv();
+    test_window();
     test_async();
     test_async_kept();
     test_pools();

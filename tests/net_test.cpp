@@ -686,6 +686,45 @@ void test_nssl(int32_t handle) {
     EVP_PKEY_free(test.key);
 }
 
+// Answers are not written past the 4 GiB window: the page after it belongs to another process.
+void test_window(int32_t handle) {
+    constexpr uint32_t kTop = 0xFFFFFFFC;
+    uint8_t *past = (uint8_t *)(PPC_DEFAULT_MEM_BASE + (1ull << 32));
+    memset(past, 0xAA, 0x20);
+    int32_t fd = guest_socket(handle, 2);
+    put_words(kBlock, {(uint32_t)fd});
+    put_address(kBlock + 4, 0);
+    st32(kBlock + 0x14, 16);
+    CHECK(ioctl(handle, 0x02, kBlock, 0x18) == 0);
+    // getsockname and select with an output block too small for their answers.
+    put_words(kBlock, {(uint32_t)fd});
+    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kTop, 4) == socket_error(11));
+    put_words(kBlock, {32, 0, 1u << fd, 0, 0, 0, 1});
+    CHECK(ioctl(handle, 0x27, kBlock, 0x1C, kTop, 4) == socket_error(11));
+    CHECK(ioctl(handle, 0x2E, kBlock, 4, 0xFFFFF000, 0x2000) == -29);
+
+    // recvfrom's sender address, in a vector at the window's end.
+    CHECK(ioctl(handle, 0x07, (put_words(kBlock, {(uint32_t)fd}), kBlock), 0x18, kAnswer, 0x18) == 0);
+    int peer = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(guest_port(kAnswer + 4));
+    CHECK(sendto(peer, "pong", 4, 0, (sockaddr *)&address, sizeof address) == 4);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_vectors({{kBlock, 8}, {kData, 8}, {0, 0}, {0, 0}, {0xFFFFFFF8, 8}});
+    CHECK(ioctlv(handle, 0x0D, 1, 4) == 4);
+    close(peer);
+    CHECK(guest_close(handle, fd) == 0);
+
+    int32_t nssl = open_device("/dev/nsec/nssl");
+    put_words(kBlock, {1, 0});
+    CHECK(ioctl(nssl, 16, kBlock, 8, kTop, 4) == -0x28001b);
+    CHECK(ioctl(nssl, 17, kBlock, 8, kTop, 4) == -0x28001b);
+    CHECK(call("IOS_Close", {(uint32_t)nssl}) == 0);
+    for (int i = 0; i < 0x20; i++) CHECK(past[i] == 0xAA);
+}
+
 // The profiles through /dev/net/ifmgr/ncl as netconf builds its requests, and in NETCfg<n>.xml.
 void test_ncl() {
     constexpr uint32_t kGetStartup = 8, kSetStartup = 9, kNvRead = 7, kNvWrite = 0x1D, kProfileState = 0x1B, kDelete = 0x15,
@@ -774,6 +813,13 @@ int main(int argc, char **argv) {
         std::filesystem::remove_all(vol);
         return 2;
     }
+    // The window's last page and the first one past it.
+    if (mmap((void *)(PPC_DEFAULT_MEM_BASE + 0xFFFFF000), 0x2000, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) {
+        perror("mmap");
+        std::filesystem::remove_all(vol);
+        return 2;
+    }
     Process process;
     process.mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
     ProcessScope scope(&process);
@@ -787,6 +833,7 @@ int main(int argc, char **argv) {
         test_server(handle);
         test_udp(handle);
         test_dns(handle);
+        test_window(handle);
         test_nssl(handle);
         CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
         test_ncl();

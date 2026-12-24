@@ -38,6 +38,9 @@ struct Buffer {
     uint32_t addr = 0, len = 0;
 };
 
+// Whether a range ends within the 4 GiB window of guest memory. What follows is another process's.
+inline bool in_window(uint32_t addr, uint64_t len) { return len <= (1ull << 32) - addr; }
+
 struct Ioctl {
     uint32_t cmd = 0;
     Buffer in, out;

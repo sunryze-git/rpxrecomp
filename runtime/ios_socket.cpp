@@ -470,7 +470,9 @@ class Socket : public ios::Device {
         auto finish = [data, sender, out](int32_t result) {
             if (result < 0) return guest_result(result);
             scatter(data->data(), result, out.data(), 3);
-            if (out.size() > 3 && out[3].len >= 8 && (size_t)sender->second >= sizeof(sockaddr_in))
+            // The address is written whole, so a shorter vector must have room for it too.
+            if (out.size() > 3 && out[3].len >= 8 && ios::in_window(out[3].addr, kSockAddrSize) &&
+                (size_t)sender->second >= sizeof(sockaddr_in))
                 write_address(out[3].addr, sender->first);
             return result;
         };
@@ -864,6 +866,8 @@ public:
         Session &session = *found;
         uint32_t in = request.in.addr, out = request.out.len ? request.out.addr : in;
         auto needs = [&](uint32_t size) { return request.in.len >= size; };
+        // Whether the block the answer goes to holds `size` bytes of it.
+        auto answers = [&](uint32_t size) { return !request.out.len || request.out.len >= size; };
         if (g_log && request.cmd != kSelect) log_line("socket: command 0x%x", request.cmd);
         switch (request.cmd) {
         case kSocket:
@@ -880,11 +884,15 @@ public:
             for (uint32_t socket = 0; socket < (uint32_t)kSocketCount; socket++) close_socket(session, socket);
             return 0;
         case kConnect: return needs(kAddressRequestSize) ? connect(session, in) : failure(kInval);
-        case kAccept: return needs(kAddressRequestSize) ? accept(session, fd, in, out) : failure(kInval);
+        case kAccept:
+            return needs(kAddressRequestSize) && answers(kAddressRequestSize) ? accept(session, fd, in, out)
+                                                                              : failure(kInval);
         case kBind: return needs(kAddressRequestSize) ? bind(session, in) : failure(kInval);
         case kGetPeerName:
         case kGetSockName:
-            return needs(kAddressRequestSize) ? name(session, in, out, request.cmd == kGetPeerName) : failure(kInval);
+            return needs(kAddressRequestSize) && answers(kAddressRequestSize)
+                       ? name(session, in, out, request.cmd == kGetPeerName)
+                       : failure(kInval);
         case kListen: {
             if (!needs(8)) return failure(kInval);
             auto socket = find(session, ld32(in));
@@ -897,7 +905,9 @@ public:
             if (!socket) return failure(kBadFd);
             return guest_result(host_result(::shutdown(socket->fd, (int)ld32(in + 4))));
         }
-        case kSelect: return needs(kSelectSize) ? select(session, in, out) : failure(kInval);
+        // select's answer is the three masks.
+        case kSelect:
+            return needs(kSelectSize) && answers(kSelectTimeout) ? select(session, in, out) : failure(kInval);
         // No proxy: the configuration reads as zeros.
         case kGetProxyConfig:
             if (request.out.addr) memset(host(request.out.addr), 0, request.out.len);
