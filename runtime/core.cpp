@@ -529,14 +529,17 @@ void call_generated(PPCContext *c) {
 } // namespace
 
 uint32_t hle_stub_address(const char *name) {
-    if (hle_internal_names().contains(name)) return 0;
+    // A guest names the stubs: bound each name, and their number by the address table. Mangled
+    // C++ export names stay well under this.
+    constexpr size_t kMaxName = 0x400;
+    if (strnlen(name, kMaxName + 1) > kMaxName || hle_internal_names().contains(name)) return 0;
     std::unique_lock lock(g_hle_lock);
     auto existing = g_hle_addresses.find(name);
     if (existing != g_hle_addresses.end()) return existing->second;
+    if (g_next_hle_address - kHleBase >= 4 * kMaxHleSlots) return 0;
     uint32_t addr = new_hle_address(name);
     auto [it, _] = g_stubs.try_emplace(addr, name);
-    uint32_t slot = (addr - kHleBase) >> 2;
-    if (slot < kMaxHleSlots) g_stub_table[slot].store(&it->second, std::memory_order_release);
+    g_stub_table[(addr - kHleBase) >> 2].store(&it->second, std::memory_order_release);
     return addr;
 }
 
@@ -566,10 +569,6 @@ ppc_func_t *ppc_lookup_slow(uint32_t addr) {
     }
     if (auto found = process.host_functions.find(addr); found != process.host_functions.end()) return found->second;
     std::shared_lock lock(g_hle_lock);
-    if (auto stub = g_stubs.find(addr); stub != g_stubs.end()) {
-        tls_stub = &stub->second;
-        return call_stub;
-    }
     auto found = g_hle_functions.find(addr);
     if (found == g_hle_functions.end()) fatal("call to %08X, which is not a known function", addr);
     return found->second;

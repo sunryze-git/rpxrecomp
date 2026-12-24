@@ -23,6 +23,7 @@ void host_copy(PPCContext *) {}
 HleFunction g_host_copy("OSBlockMove", host_copy), g_host_ticks("OSGetTick", host_copy);
 HleFunction g_internal("TestInternal", host_copy);
 HleInternal g_internal_mark("TestInternal");
+HleFunction g_late("TestLate", host_copy);
 } // namespace
 
 void crash_report(const char *message) { fprintf(stderr, "%s\n", message); }
@@ -153,6 +154,19 @@ static void check_internal_names() {
     assert(address && ppc_lookup_slow(address) == host_copy);
     assert(!hle_address_or_zero("TestInternal") && !hle_stub_address("TestInternal"));
     assert(hle_address_or_zero("OSGetTick") && hle_stub_address("TestUnknown"));
+}
+
+// A guest names the stubs, so their names and their number are bounded.
+static void check_stub_limits() {
+    assert(!hle_stub_address(std::string(0x401, 'n').c_str()));
+    assert(hle_stub_address(std::string(0x400, 'n').c_str()));
+    int given = 0;
+    while (given < 20000 && hle_stub_address(("Stub" + std::to_string(given)).c_str())) given++;
+    assert(given > 10000 && given < 16384);
+    // What was given out stays, and host functions still get addresses.
+    const uint32_t first = hle_stub_address("Stub0");
+    assert(first && ppc_lookup_slow(first) == call_stub);
+    assert(ppc_lookup_slow(hle_address("TestLate")) == host_copy);
 }
 
 static void check_bundle_scan() {
@@ -359,5 +373,6 @@ int main() {
     delete last;
     assert(live_locals == 1 && processes().size() == 1);
     std::filesystem::remove_all(root);
+    check_stub_limits();
     puts("process_test: ok");
 }
