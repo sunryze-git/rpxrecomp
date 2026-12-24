@@ -305,6 +305,22 @@ void test_shared_save_path() {
     CHECK(!strcmp((const char *)MEM(kOut), "/vol/storage_mlc01/usr/save/00050010/1004a000/user/common/db/FFL_ODB.dat"));
 }
 
+// UC calls refuse the item counts and value sizes they would otherwise allocate for.
+void test_sys_config_limits() {
+    constexpr uint32_t kItem = 0x2000, kError = kItem + 72, kSize = kItem + 76, kData = kItem + 80;
+    text(kItem, "fs_test.item");
+    st32(kItem + 68, 7);
+    st32(kSize, 0x200000);
+    st32(kData, kBuffer);
+    st32(kError, 0);
+    CHECK(call("UCReadSysConfig", {1, 1, kItem}) == 0 && ld32(kError) == 0xFFFFFFFF);
+    st32(kError, 0);
+    CHECK(call("UCWriteSysConfig", {1, 1, kItem}) == 0 && ld32(kError) == 0xFFFFFFFF);
+    CHECK(call("UCReadSysConfig", {1, 0x1001, kItem}) == -1);
+    CHECK(call("UCWriteSysConfig", {1, 0xFFFFFFFF, kItem}) == -1);
+    CHECK(call("UCDeleteSysConfig", {1, 0xFFFFFFFF, kItem}) == -1);
+}
+
 // Imports without an implementation fail when they return an FSStatus.
 void test_fs_status_imports() {
     CHECK(returns_fs_status("coreinit", "FSRename"));
@@ -385,6 +401,7 @@ int main() {
     test_save_account();
     test_mode_changed_meanwhile();
     test_shared_save_path();
+    test_sys_config_limits();
     test_fs_status_imports();
     test_sys_config_bounds();
     fsys::remove_all(vol);
