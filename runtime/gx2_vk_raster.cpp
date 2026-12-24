@@ -4275,6 +4275,7 @@ struct Raster::Impl {
         clear_target(image, range, value, scale);
     }
     void clear_color(const Surface &surface, uint32_t mip, uint32_t layer, const float rgba[4]) {
+        if (!Resources::has_plane(surface, mip, layer)) return;
         auto target = resources.color(surface, mip, layer, flush_first(), true);
         VkClearValue value{};
         for (unsigned n = 0; n < 4; ++n) {
@@ -4288,6 +4289,7 @@ struct Raster::Impl {
         resources.written(surface, mip, layer);
     }
     void clear_depth(const Surface &surface, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) {
+        if (!Resources::has_plane(surface, 0, layer)) return;
         auto layout = surface;
         if (!(resources.supported_samples(resources.depth_format(layout.format), VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
               (1u << std::min(uint32_t(layout.aa), 3u)))) layout.aa = 0;

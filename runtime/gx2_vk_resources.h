@@ -711,6 +711,8 @@ public:
             display_lists = std::make_shared<DisplayListTracker>(page_table,writes,lock,pages);
         return display_lists;
     }
+    // Whether the image made for a surface has this level and layer.
+    static bool has_plane(const Surface &, uint32_t mip, uint32_t layer);
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
     BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr, bool discard_reload = false);
     TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);

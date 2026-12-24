@@ -563,6 +563,11 @@ uint32_t Resources::depth_clear_color(const Surface &s, uint64_t drawn) {
     return clear->second.word;
 }
 
+bool Resources::has_plane(const Surface &s, uint32_t mip, uint32_t layer) {
+    const auto info = info_for(s, VK_FORMAT_UNDEFINED, 0, 0);
+    return mip < info.mips && layer < (info.type == VK_IMAGE_VIEW_TYPE_3D ? info.extent.depth : info.layers);
+}
+
 BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
     if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
     auto &mru = color_mru[(s.image.raw * 0x9E3779B1u) >> 29];
@@ -582,6 +587,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             }
         }
     }
+    if (!has_plane(s, mip, layer)) throw std::invalid_argument("GX2 color view outside its surface");
     const Consume consume{consume_fn,consume_ctx};
     VkFormat format = guest_format(s.format);
     if ((format == VK_FORMAT_R8G8B8A8_SNORM || format == VK_FORMAT_R16G16B16A16_UNORM ||
@@ -880,6 +886,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
         }
     }
+    if (!has_plane(s, 0, layer)) throw std::invalid_argument("GX2 depth view outside its surface");
     const Consume consume{consume_fn,consume_ctx};
     auto &t = depths[s.image];
     const VkFormat host_format = depth_format(s.format);
@@ -2874,7 +2881,10 @@ BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2>
     VkImageSubresourceRange sub{aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, i->info.mips - mip),
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
     if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
-    if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
+    if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) {
+        sub.baseArrayLayer = std::min(layer, i->info.layers - std::min(i->info.layers, 6u));
+        sub.layerCount = 6;
+    }
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     Image::ViewSlots *slots;
     const VkImageView h = resolve_view(i, memos, pos, format, vtype, sub, swizzle, &slots);
@@ -2889,7 +2899,10 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
     VkImageSubresourceRange sub{aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, i->info.mips - mip),
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
     if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
-    if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
+    if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) {
+        sub.baseArrayLayer = std::min(layer, i->info.layers - std::min(i->info.layers, 6u));
+        sub.layerCount = 6;
+    }
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     const VkImageUsageFlags usage = (format == i->format && aspect == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;

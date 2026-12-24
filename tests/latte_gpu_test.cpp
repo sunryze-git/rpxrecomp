@@ -1261,6 +1261,12 @@ void tbdr_extended() {
     gx2::calc_surface(cb.surface);
     cb.view_mip = cb.view_first_slice = 1;
     const auto array = resources.color(cb.surface,1,1).image;
+    for (const auto &[mip, layer] : {std::pair{0u, 2u}, std::pair{2u, 0u}, std::pair{13u, 2047u}}) {
+        bool refused = false;
+        try { resources.color(cb.surface,mip,layer); } catch (const std::invalid_argument &) { refused = true; }
+        assert(refused);
+        raster.clear_color(cb.surface,mip,layer,clear_red);
+    }
 #ifdef GX2_TEST_WRAP_PIPELINE
     const auto scopes = render_scopes.load(), loads = color_load_clears.load(), drops = color_dropped_stores.load();
     const auto transfers = transfer_color_clears.load();
