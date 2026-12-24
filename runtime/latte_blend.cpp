@@ -244,7 +244,7 @@ struct Session::Impl {
     uint32_t alu[2][1024];
     uint64_t generation = 1ull << 48;
     std::map<size_t, size_t> blended_frames;
-    uint64_t blend_ns = 0, blended_words = 0, blended_draws = 0;
+    uint64_t blend_ns = 0, blended_words = 0, blended_draws = 0, skipped_draws = 0;
     struct {
         const gx2::State *s = nullptr;
         uint32_t mode, count, index, instances;
@@ -379,7 +379,16 @@ struct Session::Impl {
         const auto start = std::chrono::steady_clock::now();
         const Frame &fb = frames[frame], &fa = frames[frame-m.gap];
         const auto &pairs = matched(frame-m.gap,frame);
-        if (draw >= fb.draws.size()) throw std::runtime_error("blended frame has more draws than the recorded one");
+        // Find the recorded draw again when an occlusion result dropped or added some before it.
+        const uint64_t shaders = mix(s.vertex_shader,s.pixel_shader), size = mix(current.count,current.instances);
+        size_t at = draw;
+        while (at < fb.draws.size() && at < draw+64 && (fb.draws[at].shaders != shaders || fb.draws[at].size != size)) ++at;
+        if (at >= fb.draws.size() || at == draw+64) {
+            ++skipped_draws;
+            --draw; // after_draw() counts this one, which the recording lacks
+            return s;
+        }
+        draw = at;
         const uint32_t from = pairs.to[draw];
         const gx2::State *result = &s;
         if (from != kNone) {
@@ -600,7 +609,7 @@ Session::~Session() { session = nullptr; }
 unsigned Session::passes() const { return 2+unsigned(impl->options.modes.size()); }
 void Session::begin_pass(unsigned pass) {
     impl->pass = pass;
-    impl->blend_ns = impl->blended_words = impl->blended_draws = 0;
+    impl->blend_ns = impl->blended_words = impl->blended_draws = impl->skipped_draws = 0;
     impl->in_scans = false;
     impl->drawn.clear();
     impl->start_frame(0);
@@ -631,9 +640,9 @@ void Session::end_pass() {
     const double count = double(std::max<size_t>(impl->blended_frames.size(),1));
     impl->blended_frames.clear();
     if (const auto *m = impl->mode())
-        std::printf("blend: gap=%u t=%.2f took %.3f ms per blended frame, %zu draws, %.1f KB\n",m->gap,m->t,
+        std::printf("blend: gap=%u t=%.2f took %.3f ms per blended frame, %zu draws, %.1f KB, %zu draws not in the recording\n",m->gap,m->t,
                     impl->blend_ns/1e6/count,size_t(double(impl->blended_draws)/count),
-                    double(impl->blended_words)*4/1024/count);
+                    double(impl->blended_words)*4/1024/count,size_t(impl->skipped_draws));
 }
 const gx2::State &Session::before_draw(const gx2::State &s, uint32_t mode, uint32_t count, uint32_t index, uint32_t instances) {
     impl->current.s = &s;

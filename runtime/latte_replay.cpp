@@ -188,7 +188,8 @@ class Player {
     }
 
     void show(const CaptureFrame &recorded) {
-        if (cp.retired != recorded.retired || cp.draws != recorded.draws)
+        // Blended draws can change an occlusion result, and with it which predicated draws run.
+        if (cp.retired != recorded.retired || (!blend && cp.draws != recorded.draws))
             fail("frame " + std::to_string(&recorded-file.frames.data()) + " has " + std::to_string(cp.draws) +
                  " draws in total, but the recording has " + std::to_string(recorded.draws) + " and retired " +
                  std::to_string(recorded.retired) + ",");
