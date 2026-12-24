@@ -960,7 +960,10 @@ uint32_t param_word(const uint8_t *params, uint32_t offset) {
 // The first two channels of the parameters' sample data, as host samples.
 std::vector<int16_t> transition_samples(const uint8_t *params) {
     uint32_t channels = param_word(params, kTransitionTvMode) == kSurroundMode ? kSurroundChannels : 2;
-    uint32_t frames = param_word(params, kTransitionDataSize) / (2 * channels), data = param_word(params, kTransitionData);
+    uint32_t size = param_word(params, kTransitionDataSize), data = param_word(params, kTransitionData);
+    // The host copies the samples. coreinit's buffer for them holds 9 MiB (__OSGetTransitionAudioBuffer).
+    if (size > 0x900000 || !mapped_memory(data, size)) return {};
+    uint32_t frames = size / (2 * channels);
     std::vector<int16_t> samples(2 * frames);
     for (uint32_t frame = 0; frame < frames; frame++)
         for (uint32_t channel = 0; channel < 2; channel++)
@@ -1268,6 +1271,8 @@ HLE_UNLOCKED(AXRegisterExceedCallback) {
 HLE(AXRegisterAppFrameCallback) {
     start();
     std::lock_guard lock(g_audio_lock);
+    // The host keeps the list, so its length is bounded, far above what a title registers.
+    if (g_ax->frame_callbacks.size() >= 64) RETURN(-1);
     g_ax->frame_callbacks.push_back(ARG(0));
     update_callback_mask(*g_ax);
     RETURN(0);

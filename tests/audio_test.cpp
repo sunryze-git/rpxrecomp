@@ -68,6 +68,15 @@ uint32_t hle_address(const char *name) {
     return strcmp(name, "OSDisableInterrupts") == 0 ? kDisableInterrupts : kRestoreInterrupts;
 }
 void log_line(const char *, ...) {}
+// Only a first AXInit reaches these, and the tests start with AX running.
+uint32_t Arena::alloc(uint32_t, int32_t) { abort(); }
+GuestThread *current_thread() { abort(); }
+void start_system_thread(const char *, void (*)(PPCContext *), int, uint32_t) { abort(); }
+PPCContext *kernel::running_context() { abort(); }
+constexpr uint32_t kMemorySize = 4096;
+uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
+    return uint64_t(addr) + size <= kMemorySize ? ppc_mem + addr : nullptr;
+}
 
 uint32_t drop_call(PPCContext *c, uint32_t address, uint32_t voice_addr, uint32_t context, uint32_t reason) {
     if (address == kDisableInterrupts) return g_interrupt_depth++ == 0;
@@ -749,8 +758,35 @@ void test_output_device() {
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
+// The host keeps the app callbacks and a copy of the transition audio, so both are bounded.
+void test_guest_sizes(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    ax.started = true;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    for (uint32_t n = 0; n < 64; n++) assert(call(impl_AXRegisterAppFrameCallback, {0x1000 + 4 * n}) == 0);
+    assert(call(impl_AXRegisterAppFrameCallback, {0x2000}) == uint32_t(-1) && ax.frame_callbacks.size() == 64);
+    assert(call(impl_AXDeregisterAppFrameCallback, {0x1000}) == 0);
+    assert(call(impl_AXRegisterAppFrameCallback, {0x2000}) == 0);
+
+    uint8_t params[kTransitionParamsSize] = {};
+    auto set = [&](uint32_t offset, uint32_t value) {
+        for (int byte = 0; byte < 4; byte++) params[offset + byte] = (uint8_t)(value >> (24 - 8 * byte));
+    };
+    set(kTransitionData, 128);
+    set(kTransitionDataSize, 8);
+    assert(transition_samples(params).size() == 4);
+    set(kTransitionData, kMemorySize - 4);
+    assert(transition_samples(params).empty());
+    set(kTransitionData, 128);
+    set(kTransitionDataSize, 0xFFFFFFFF);
+    assert(transition_samples(params).empty());
+}
+
 int main() {
-    uint8_t memory[4096] = {};
+    uint8_t memory[kMemorySize] = {};
     test_stream_lifetime(memory);
     ppc_mem = memory;
     test_decode();
@@ -767,6 +803,7 @@ int main() {
     test_adpcm_overflow(memory);
     test_voice_offsets_before_data(memory);
     test_src_clamp(memory);
+    test_guest_sizes(memory);
     test_resampler(memory);
     test_latency();
     test_routing();
