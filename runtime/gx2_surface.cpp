@@ -119,6 +119,9 @@ bool slice_in_window(uint32_t base, const LevelInfo &info, uint32_t slice) {
     if (is_macro(info.tile_mode)) {
         constexpr uint64_t mask = 8 * kPipeInterleaveBytes - 1;
         end = ((end + mask) & ~mask) + (std::has_single_bit(bytes) ? 0 : bytes);
+    } else if (info.tile_mode >= kMicroThin && info.tile_mode != kLinearSpecial && info.pitch % kMicroTile) {
+        // The pitch of 3-byte elements can end inside a tile, which is addressed whole.
+        end += kMicroTile * kMicroTile * bytes;
     }
     return base + end <= uint64_t(1) << 32;
 }

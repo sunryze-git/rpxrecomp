@@ -160,6 +160,14 @@ void check_limits() {
         assert(gx2::read_level(s, 0, 0, width, height) == data);
         std::memset(ppc_mem + uint32_t(s.image), 0, s.image_size);
     }
+    // A row of 3-byte elements can end inside a tile, past the size of the level.
+    for (uint32_t past = 0; past < 192; past++) {
+        auto s = make_surface({0x2c, 2, 20, 8, 1, 1, 1, false}, 0);
+        s.image = 0u - uint32_t(s.image_size) - past;
+        gx2::write_level(s, 0, 0, data);
+        gx2::read_level(s, 0, 0, width, height);
+    }
+    std::memset(ppc_mem + 0xFFFFF000u, 0, 0x1000);
 }
 
 } // namespace
