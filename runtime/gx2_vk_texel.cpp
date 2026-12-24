@@ -495,6 +495,41 @@ bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const
     return true;
 }
 
+// Whether every texel of the slices read as to_level is the drawn depth texel at the same place, bit for bit.
+bool TexelPipe::same_texels(const ImagePtr &from, const TexelLevel &from_level, uint64_t from_layers,
+                            const TexelLevel &to_level, TexelConversion conversion, uint32_t to_layers) {
+    const bool d16 = from->format == VK_FORMAT_D16_UNORM && from_level.format == 5 && conversion == TexelConversion::Raw;
+    const bool d32 = (from->format == VK_FORMAT_D32_SFLOAT || from->format == VK_FORMAT_D32_SFLOAT_S8_UINT) &&
+        from_level.format == 0x0e && (conversion == TexelConversion::Raw ||
+                                      (conversion == TexelConversion::DepthFloat && to_level.format == 0x0e));
+    return (d16 || d32) && from_level.bpp == to_level.bpp && from_level.pitch == to_level.pitch &&
+        from_level.padded_height == to_level.padded_height && from_level.tile_mode == to_level.tile_mode &&
+        from_level.swizzle == to_level.swizzle && from_level.slice_bytes == to_level.slice_bytes &&
+        from_level.depth_order == to_level.depth_order && to_level.width <= from_level.width &&
+        to_level.height <= from_level.height && uint32_t(std::countr_one(from_layers)) >= to_layers;
+}
+
+void TexelPipe::copy_texels(const ImagePtr &from, const ImagePtr &to, VkImageAspectFlagBits aspect, VkExtent2D size,
+                            uint32_t layers) {
+    const uint32_t bytes = from->format == VK_FORMAT_D16_UNORM ? 2 : 4;
+    const VkDeviceSize plane = align_up(VkDeviceSize(size.width) * size.height * bytes, 4);
+    const auto linear = scratch(plane * layers);
+    constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    recorder.queue_image_access(from, {from->info.aspects, 0, 1, 0, layers}, src, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
+    recorder.image_access(to, {to->info.aspects, 0, 1, 0, layers}, dst, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    std::vector<VkBufferImageCopy> regions(layers);
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        regions[layer].bufferOffset = linear.slice.offset + layer * plane;
+        regions[layer].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, layer, 1};
+        regions[layer].imageExtent = {size.width, size.height, 1};
+    }
+    vkCmdCopyImageToBuffer(recorder.commands(), from->handle, src, linear.slice.buffer, layers, regions.data());
+    barrier(copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
+    for (auto &region : regions) region.imageSubresource.aspectMask = aspect;
+    vkCmdCopyBufferToImage(recorder.commands(), linear.slice.buffer, to->handle, dst, layers, regions.data());
+}
+
 bool TexelPipe::transcode(const ImagePtr &from, const TexelLevel &from_level, uint64_t from_layers, const ImagePtr &to,
                           const TexelLevel &to_level, TexelConversion conversion, VkImageAspectFlagBits aspect,
                           uint32_t to_layers, std::span<const uint8_t> guest) {
@@ -516,6 +551,10 @@ bool TexelPipe::transcode(const ImagePtr &from, const TexelLevel &from_level, ui
     if (!any || !to_layers) return false;
     for (uint32_t layer = 0; layer < to_layers; ++layer)
         if (!loads(to_level, layer, bytes, conversion, to, aspect, 0, layer)) return false;
+    if (same_texels(from, from_level, from_layers, to_level, conversion, to_layers)) {
+        copy_texels(from, to, aspect, {to_level.width, to_level.height}, to_layers);
+        return true;
+    }
     // Tiled layers without padding that cover every byte need no guest copy underneath. 0x1c keeps
     // its padding bytes, and depth without the stencil it packs with keeps the stencil bytes.
     const bool keeps = depth && (from_level.format == 0x1c ||
