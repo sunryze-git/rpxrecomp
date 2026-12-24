@@ -45,6 +45,7 @@ void Channel::read() {
             // Nothing after it can be read without it.
             buffer.clear();
             socket->abort();
+            refused();
             return;
         }
         if (buffer.size() < qsizetype(sizeof size) + qsizetype(size)) return;
@@ -97,6 +98,11 @@ void Link::reset() {
 // A message is its type and its fields, a picture's being its view, its size and its pixels.
 qsizetype Link::longest() const {
     return 1 + std::max<qsizetype>(sizeof(CafeUiPerformance), 3 * sizeof(quint32) + largest_picture);
+}
+
+// A title that sends such a message is not left running.
+void Link::refused() {
+    if (running()) process->kill();
 }
 
 void Link::stop() {

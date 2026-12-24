@@ -41,6 +41,7 @@ protected:
     void send(Message type, const std::function<void(QDataStream &)> &fill = {});
     // The longest message the other side has a reason to send. A longer one ends the connection.
     virtual qsizetype longest() const { return std::numeric_limits<quint32>::max(); }
+    virtual void refused() {}
     virtual void handle(Message type, QDataStream &in) = 0;
     QPointer<QLocalSocket> socket;
 
@@ -101,6 +102,7 @@ signals:
 
 protected:
     qsizetype longest() const override;
+    void refused() override;
     void handle(Message type, QDataStream &in) override;
 
 private:

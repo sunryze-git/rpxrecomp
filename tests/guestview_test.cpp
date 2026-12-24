@@ -145,8 +145,14 @@ void hostile_title(remote::Link &link) {
     for (const quint32 length : {quint32(14 + kWidth * kHeight * 4), quint32(UINT32_MAX)}) {
         connect();
         link.want(CAFE_UI_SCREEN_GAMEPAD, kWidth, kHeight);
+        QProcess process; // the title's, which does not stop by itself
+        process.start("sleep", {"30"});
+        require(process.waitForStarted(), "no process");
+        link.follow(&process);
         send(length, remote::Message::Frame, {});
         check(QTest::qWaitFor([&] { return !link.connected(); }, 1000), "the window waits for a message that is too long");
+        check(QTest::qWaitFor([&] { return !link.running(); }, 3000), "the title that sent it goes on");
+        link.follow(nullptr);
     }
     QObject::disconnect(counting);
     title.abort();
