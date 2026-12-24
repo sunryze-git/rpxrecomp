@@ -713,6 +713,10 @@ public:
     }
     // Whether the image made for a surface has this level and layer.
     static bool has_plane(const Surface &, uint32_t mip, uint32_t layer);
+    // Vulkan does not require 3D depth images, and RADV has none.
+    static bool has_depth_plane(const Surface &s, uint32_t layer) {
+        return view_type(s) != VK_IMAGE_VIEW_TYPE_3D && has_plane(s, 0, layer);
+    }
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
     BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr, bool discard_reload = false);
     TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);

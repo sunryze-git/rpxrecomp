@@ -4289,7 +4289,7 @@ struct Raster::Impl {
         resources.written(surface, mip, layer);
     }
     void clear_depth(const Surface &surface, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) {
-        if (!Resources::has_plane(surface, 0, layer)) return;
+        if (!Resources::has_depth_plane(surface, layer)) return;
         auto layout = surface;
         if (!(resources.supported_samples(resources.depth_format(layout.format), VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
               (1u << std::min(uint32_t(layout.aa), 3u)))) layout.aa = 0;

@@ -1267,6 +1267,17 @@ void tbdr_extended() {
         assert(refused);
         raster.clear_color(cb.surface,mip,layer,clear_red);
     }
+    {
+        auto volume = depth;
+        volume.dim = 2;
+        volume.depth = 4;
+        volume.image = 0x60000;
+        gx2::calc_surface(volume);
+        bool refused = false;
+        try { resources.depth(volume,1); } catch (const std::invalid_argument &) { refused = true; }
+        assert(refused);
+        raster.clear_depth(volume,1,0,0,3);
+    }
 #ifdef GX2_TEST_WRAP_PIPELINE
     const auto scopes = render_scopes.load(), loads = color_load_clears.load(), drops = color_dropped_stores.load();
     const auto transfers = transfer_color_clears.load();
@@ -7264,6 +7275,11 @@ void cube_array() {
             auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,level,face,4);
             assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == 1+face+12*level; }));
         }
+    // A view that starts in the last cube still holds a whole one.
+    tex.view_first_slice = 11;
+    tex.view_num_slices = 1;
+    view = resources.sample(tex);
+    assert(view.range.baseArrayLayer == faces - 6 && view.range.layerCount == 6);
 }
 
 // The CPU replaces a level drawn as its own target, and only a sample after that invalidates it. The

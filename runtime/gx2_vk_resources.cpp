@@ -886,7 +886,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
         }
     }
-    if (!has_plane(s, 0, layer)) throw std::invalid_argument("GX2 depth view outside its surface");
+    if (!has_depth_plane(s, layer)) throw std::invalid_argument("GX2 depth view outside its surface");
     const Consume consume{consume_fn,consume_ctx};
     auto &t = depths[s.image];
     const VkFormat host_format = depth_format(s.format);
@@ -2872,19 +2872,25 @@ VkImageView Resources::resolve_view(const ImagePtr &i, std::array<ViewMemo, 2> &
     return h;
 }
 
+// The levels and layers a guest view selects, kept inside the image. Cube views hold whole cubes.
+static VkImageSubresourceRange view_range(const ImageInfo &info, const Texture &t, VkImageViewType type,
+                                          VkImageAspectFlags aspect) {
+    const uint32_t mip = std::min(uint32_t(t.view_first_mip), info.mips - 1);
+    uint32_t layer = std::min(uint32_t(t.view_first_slice), info.layers - 1);
+    uint32_t count = std::clamp(uint32_t(t.view_num_slices), 1u, info.layers - layer);
+    if (type == VK_IMAGE_VIEW_TYPE_2D) count = 1;
+    if (type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+        layer = std::min(layer, info.layers - std::min(info.layers, 6u));
+        count = type == VK_IMAGE_VIEW_TYPE_CUBE ? 6 : std::max(count / 6 * 6, 6u);
+    }
+    return {aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, info.mips - mip), layer, count};
+}
+
 BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2> &memos, uint8_t &pos,
                                       const Texture &t, VkFormat format, VkImageAspectFlags aspect,
                                       bool allow_swizzle) {
-    uint32_t mip = std::min(uint32_t(t.view_first_mip), i->info.mips - 1);
-    uint32_t layer = std::min(uint32_t(t.view_first_slice), i->info.layers - 1);
     const auto vtype = view_type(t.surface);
-    VkImageSubresourceRange sub{aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, i->info.mips - mip),
-                                layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
-    if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
-    if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) {
-        sub.baseArrayLayer = std::min(layer, i->info.layers - std::min(i->info.layers, 6u));
-        sub.layerCount = 6;
-    }
+    const auto sub = view_range(i->info, t, vtype, aspect);
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     Image::ViewSlots *slots;
     const VkImageView h = resolve_view(i, memos, pos, format, vtype, sub, swizzle, &slots);
@@ -2893,16 +2899,8 @@ BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2>
 
 TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format, VkImageAspectFlags aspect,
                             bool allow_swizzle) {
-    uint32_t mip = std::min(uint32_t(t.view_first_mip), i->info.mips - 1);
-    uint32_t layer = std::min(uint32_t(t.view_first_slice), i->info.layers - 1);
     const auto vtype = view_type(t.surface);
-    VkImageSubresourceRange sub{aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, i->info.mips - mip),
-                                layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
-    if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
-    if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) {
-        sub.baseArrayLayer = std::min(layer, i->info.layers - std::min(i->info.layers, 6u));
-        sub.layerCount = 6;
-    }
+    const auto sub = view_range(i->info, t, vtype, aspect);
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     const VkImageUsageFlags usage = (format == i->format && aspect == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
