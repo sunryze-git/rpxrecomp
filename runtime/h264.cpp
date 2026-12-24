@@ -260,7 +260,8 @@ bool find_picture(Decoder &d, const uint8_t *data, uint32_t &size) {
             uint32_t following = cursor;
             Nal next;
             uint32_t end = next_nal(data, size, following, next) ? next.start : size;
-            d.started |= recovery_point(data + cursor, end - cursor);
+            // Another core can change the data, and with it where the next unit starts.
+            if (end > cursor) d.started |= recovery_point(data + cursor, end - cursor);
         }
         d.started |= nal.type == 5;
         if (nal.type != 1 && nal.type != 5) continue;
