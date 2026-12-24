@@ -849,6 +849,15 @@ void test_ncl() {
     put_words(kBlock, {3});
     CHECK(ioctl(ncl, kDelete, kBlock, 4) == 0);
     CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
+
+    // A request is read once: an answer written over it, or another core, changes nothing.
+    constexpr uint32_t kIpv4Info = 0xB, kDnsServers = 0x29;
+    st16(kBlock, 1);
+    CHECK(ioctl(ncl, kIpv4Info, kBlock, 2, kBlock, 0x18) == 0);
+    CHECK(ld32(kBlock + 4) == (connected ? net::host_interface().address : 0));
+    st16(kBlock, 1);
+    CHECK(ioctl(ncl, kDnsServers, kBlock, 2, kBlock, 8) == 0);
+    CHECK(ld32(kBlock) == (connected ? net::host_interface().dns[0] : 0));
     CHECK(call("IOS_Close", {(uint32_t)ncl}) == 0);
 }
 

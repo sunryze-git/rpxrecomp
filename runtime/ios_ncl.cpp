@@ -169,58 +169,65 @@ class Ncl : public ios::Device {
             memcpy(current().data() + offset, host(in), size);
             return ios::kOk;
         };
-        // The profile ID or interface the request starts with, or -1 when it is out of range.
-        auto id = [&]() -> int32_t {
-            if (!fits(4, 0) || ld32(in) >= net::kProfileCount) return -1;
-            return (int32_t)ld32(in);
-        };
-        auto interface = [&]() -> int32_t { return fits(2, 0) && ld16(in) <= kEthernet ? ld16(in) : -1; };
+        // The profile ID and the interface a request starts with, or -1 when out of range. Each is read
+        // once, as another core or the command's own answer may write over the request.
+        const int32_t id = [&]() -> int32_t {
+            if (!fits(4, 0)) return -1;
+            uint32_t value = ld32(in);
+            return value < net::kProfileCount ? (int32_t)value : -1;
+        }();
+        const int32_t interface = [&]() -> int32_t {
+            if (!fits(2, 0)) return -1;
+            uint16_t value = ld16(in);
+            return value <= kEthernet ? value : -1;
+        }();
         const net::Interface &host_net = net::host_interface();
         switch (request.cmd) {
         case kGetRunning: return copy_out(current().data(), net::kProfileSize);
         case kSetRunning: return copy_in(0, net::kProfileSize);
         case kNvLoad:
-            if (id() < 0) return ios::kInvalidArgument;
-            running = net::read_profile(id());
+            if (id < 0) return ios::kInvalidArgument;
+            running = net::read_profile(id);
             loaded = true;
             return ios::kOk;
         case kNvStore:
-            if (id() < 0) return ios::kInvalidArgument;
-            net::write_profile(id(), current());
+            if (id < 0) return ios::kInvalidArgument;
+            net::write_profile(id, current());
             return ios::kOk;
         case kNvRead: {
-            if (id() < 0) return ios::kInvalidArgument;
-            net::Profile profile = net::read_profile(id());
+            if (id < 0) return ios::kInvalidArgument;
+            net::Profile profile = net::read_profile(id);
             return copy_out(profile.data(), net::kProfileSize);
         }
         case kNvWrite: {
-            if (!fits(net::kProfileSize + 2, 0) || ld16(in + net::kProfileSize) >= net::kProfileCount)
-                return ios::kInvalidArgument;
+            if (!fits(net::kProfileSize + 2, 0)) return ios::kInvalidArgument;
+            uint16_t target = ld16(in + net::kProfileSize);
+            if (target >= net::kProfileCount) return ios::kInvalidArgument;
             net::Profile profile;
             memcpy(profile.data(), host(in), net::kProfileSize);
-            net::write_profile(ld16(in + net::kProfileSize), profile);
+            net::write_profile(target, profile);
             return ios::kOk;
         }
         case kDeleteProfile:
-            if (id() < 0) return ios::kInvalidArgument;
-            net::delete_profile(id());
+            if (id < 0) return ios::kInvalidArgument;
+            net::delete_profile(id);
             return ios::kOk;
         case kGetStartupProfile: return (int32_t)net::startup_profile();
         case kSetStartupProfile:
-            if (id() < 0) return ios::kInvalidArgument;
-            net::set_startup_profile(id());
+            if (id < 0) return ios::kInvalidArgument;
+            net::set_startup_profile(id);
             return ios::kOk;
         case kReadCompatProfile:
             if (!fits(0, 4)) return ios::kInvalidArgument;
             st32(out, net::compat_profile());
             return ios::kOk;
         case kWriteCompatProfile:
-            if (id() < 0) return ios::kInvalidArgument;
-            net::set_compat_profile(id());
+            if (id < 0) return ios::kInvalidArgument;
+            net::set_compat_profile(id);
             return ios::kOk;
         case kGetProfileState:
-            if (id() < 0 || !fits(4, 4)) return ios::kInvalidArgument;
-            st32(out, net::profile_exists(id()));
+            if (id < 0 || !fits(4, 4)) return ios::kInvalidArgument;
+            st32(out, net::profile_exists(id));
             return ios::kOk;
         case kGetAllProfileState:
         case kGetValidFlags:
@@ -230,30 +237,32 @@ class Ncl : public ios::Device {
                                                                       : net::profile_exists(profile));
             return ios::kOk;
         case kSetValidFlag:
-            if (id() < 0 || !fits(8, 0)) return ios::kInvalidArgument;
-            net::set_profile_valid(id(), ld32(in + 4) != 0);
+            if (id < 0 || !fits(8, 0)) return ios::kInvalidArgument;
+            net::set_profile_valid(id, ld32(in + 4) != 0);
             return ios::kOk;
         case kGetMacAddress:
-            if (interface() < 0) return ios::kInvalidArgument;
+            if (interface < 0) return ios::kInvalidArgument;
             return copy_out(net::kMacAddress, sizeof net::kMacAddress);
         case kGetInterfaceState: {
-            if (interface() < 0 || !fits(2, 6)) return ios::kInvalidArgument;
-            bool up = interface_up(interface());
-            st16(out, admin[interface()]);
+            if (interface < 0 || !fits(2, 6)) return ios::kInvalidArgument;
+            bool up = interface_up(interface);
+            st16(out, admin[interface]);
             st16(out + 2, up ? kUp : kDown);
-            st16(out + 4, up && admin[interface()] == kUp ? kUp : kDown);
+            st16(out + 4, up && admin[interface] == kUp ? kUp : kDown);
             return ios::kOk;
         }
-        case kSetAdminState:
-            if (interface() < 0 || !fits(4, 0) || (ld16(in + 2) != kUp && ld16(in + 2) != kDown))
-                return ios::kInvalidArgument;
-            admin[interface()] = ld16(in + 2);
+        case kSetAdminState: {
+            if (interface < 0 || !fits(4, 0)) return ios::kInvalidArgument;
+            uint16_t state = ld16(in + 2);
+            if (state != kUp && state != kDown) return ios::kInvalidArgument;
+            admin[interface] = state;
             return ios::kOk;
+        }
         case kGetIpv4Info: {
-            if (interface() < 0 || !fits(2, kIpv4Size)) return ios::kInvalidArgument;
-            uint32_t base = kInterfaceOffset[interface()] + kIpv4Offset;
+            if (interface < 0 || !fits(2, kIpv4Size)) return ios::kInvalidArgument;
+            uint32_t base = kInterfaceOffset[interface] + kIpv4Offset;
             memcpy(host(out), current().data() + base, kIpv4Size);
-            if (interface_up(interface())) {
+            if (interface_up(interface)) {
                 const uint32_t values[] = {host_net.address, host_net.netmask, host_net.gateway, host_net.dns[0],
                                            host_net.dns[1]};
                 for (uint32_t i = 0; i < 5; i++) st32(out + 4 + i * 4, values[i]);
@@ -261,28 +270,28 @@ class Ncl : public ios::Device {
             return ios::kOk;
         }
         case kSetIpv4Info:
-            if (interface() < 0 || !fits(kIpv4Offset + kIpv4Size, 0)) return ios::kInvalidArgument;
-            memcpy(current().data() + kInterfaceOffset[interface()] + kIpv4Offset, host(in + kIpv4Offset), kIpv4Size);
+            if (interface < 0 || !fits(kIpv4Offset + kIpv4Size, 0)) return ios::kInvalidArgument;
+            memcpy(current().data() + kInterfaceOffset[interface] + kIpv4Offset, host(in + kIpv4Offset), kIpv4Size);
             return ios::kOk;
         case kGetAssignedAddress:
         case kGetAssignedSubnet:
         case kGetAssignedGateway: {
-            if (interface() < 0 || !fits(2, 4)) return ios::kInvalidArgument;
+            if (interface < 0 || !fits(2, 4)) return ios::kInvalidArgument;
             uint32_t value = request.cmd == kGetAssignedAddress  ? host_net.address
                              : request.cmd == kGetAssignedSubnet ? host_net.netmask
                                                                  : host_net.gateway;
-            st32(out, assigned(interface(), value));
+            st32(out, assigned(interface, value));
             return ios::kOk;
         }
         case kGetDns:
         case kGetAssignedDns:
-            if (interface() < 0 || !fits(2, 8)) return ios::kInvalidArgument;
+            if (interface < 0 || !fits(2, 8)) return ios::kInvalidArgument;
             memset(host(out), 0, request.out.len);
-            st32(out, assigned(interface(), host_net.dns[0]));
-            st32(out + 4, assigned(interface(), host_net.dns[1]));
+            st32(out, assigned(interface, host_net.dns[0]));
+            st32(out + 4, assigned(interface, host_net.dns[1]));
             return ios::kOk;
         case kGetInterfaceMtu:
-            if (interface() < 0 || !fits(2, 4)) return ios::kInvalidArgument;
+            if (interface < 0 || !fits(2, 4)) return ios::kInvalidArgument;
             st32(out, kMtu);
             return ios::kOk;
         case kGetWifiConfig: return copy_out(current().data() + kWifiOffset, kWifiSize);
@@ -297,7 +306,7 @@ class Ncl : public ios::Device {
             return ios::kOk;
         // No automatic Wi-Fi setup was ever run; nn_ac keeps none either.
         case kReadAossConfig:
-            if (id() < 0 || !fits(4, kAossSize)) return ios::kInvalidArgument;
+            if (id < 0 || !fits(4, kAossSize)) return ios::kInvalidArgument;
             memset(host(out), 0, kAossSize);
             return ios::kOk;
         case kWriteAossConfig: return ios::kOk;
