@@ -21,7 +21,7 @@ from splitting render passes, and run the render thread on a fast core. No title
 - [x] Measurements for criteria 3 to 5.
 - [x] One independent review of the first two changes: no blocking defect, criterion 4 not met as written.
 - [x] Keep the render thread on the fastest cores (`host_cores.h`, `latte_tcl.cpp` and the worker pools).
-- [ ] A short review of the core change.
+- [x] A short review of the core change: no blocking defect, no helper thread found that stays narrowed.
 
 ## Progress
 - With both changes, all 186 raster test commands pass on RADV with validation and no messages, `async-occlusion`
@@ -55,9 +55,13 @@ from splitting render passes, and run the render thread on a fast core. No title
 - Refuted, one run each: retiring frames before pending occlusion results land gave 57.5 FPS with a lead of 2
   submissions and 54.1 with 16, against 57.3 without it. Raising the thread's minimum utilization clamp gave 58.6.
 
+- Known limit of the core change: the cores a helper gets back are the ones the process had when rendering began. If
+  something changes the process's CPU affinity later, a new helper undoes that. Cgroup limits still hold.
+
 ## Friction
 - The raster suite needs `RECOMP_VK_READBACK_STRICT=1`, which only the Makefile sets; a hand-written runner fails
   `strict-readback` without it.
+- Ran the raster suite outside the project shell once: the build and every case fail there.
 
 ## Later
 - Small cube faces are drawn to separate targets and copied into the sampled cube every frame.
