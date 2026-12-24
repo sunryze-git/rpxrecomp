@@ -424,6 +424,14 @@ $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runti
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
 
+.PHONY: check-shader-files
+check: check-shader-files
+check-shader-files: $(BUILD)/shader_files_test
+	$<
+$(BUILD)/shader_files_test: shader_files_test.cpp ../runtime/shader_files.cpp ../runtime/shader_files.h ../runtime/host_cores.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ shader_files_test.cpp ../runtime/shader_files.cpp
+
 .PHONY: check-rpx-source
 check: check-rpx-source
 check-rpx-source: $(BUILD)/rpx_source_test
