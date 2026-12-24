@@ -45,9 +45,22 @@ run: host
 package:
 	@"$(REPO)/packaging/linux/build.sh" $(if $(requested_jobs),--jobs "$(requested_jobs)")
 
+# Checks that run the recompiler wait for its build, so that they do not hold a job while Cargo has its lock.
+# That chain takes the longest, so the other checks give way to it.
+CORE_CHECKS := check-ppc-helpers check-recomp-flags check-hash check-shot-diff check-render-gate check-clean-stale check-harness-scorecard check-spike check-skip-host
+CORE_RUST_CHECKS := check-ppc-diff check-ppc-diff-pgo check-setup check-backend
+.PHONY: core-build core-rust core-checks core-rust-checks
 test-core:
-	cargo test --locked
-	$(MAKE) -C tests check-ppc-helpers check-ppc-diff check-ppc-diff-pgo check-recomp-flags check-hash check-shot-diff check-render-gate check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend
+	@$(MAKE) --no-print-directory -j$(JOBS) --output-sync=target core-rust core-checks core-rust-checks
+# Cargo schedules its own jobs, and the tests run make themselves, so neither takes this make's job options.
+core-build:
+	MAKEFLAGS= MFLAGS= cargo test --locked --no-run
+core-rust: core-build
+	MAKEFLAGS= MFLAGS= cargo test --locked
+core-checks:
+	nice $(MAKE) -C tests $(CORE_CHECKS)
+core-rust-checks: core-build
+	$(MAKE) -C tests $(CORE_RUST_CHECKS)
 
 test-ui:
 	@$(if $(requested_jobs),JOBS="$(requested_jobs)") "$(REPO)/scripts/check.sh" --ui

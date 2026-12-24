@@ -660,10 +660,6 @@ $(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h ../runtime/platform.h
 # ppc.h as recompiled code includes it: C, with the flags of recomp.mk.
 .PHONY: check-ppc-helpers check-ppc-diff
 check: check-ppc-helpers check-ppc-diff
-check-ppc-helpers: $(BUILD)/ppc_helpers_test
-	$(BUILD)/ppc_helpers_test
-	$(foreach level,$(OLDER_LEVELS),$(BUILD)/ppc_helpers_test-$(level) && ) true
-
 check-ppc-diff: $(BUILD)/ppc_diff_test
 	$(BUILD)/ppc_diff_test
 
@@ -741,6 +737,15 @@ FLAGS_BASELINE_CPP := -DPPC_ARM64_BASELINE
 else
 OLDER_LEVELS :=
 endif
+# One target per level, so that make -j runs them side by side.
+PPC_HELPERS_LEVELS := $(addprefix check-ppc-helpers-,$(OLDER_LEVELS))
+.PHONY: check-ppc-helpers-default $(PPC_HELPERS_LEVELS)
+check-ppc-helpers: check-ppc-helpers-default $(PPC_HELPERS_LEVELS)
+check-ppc-helpers-default: $(BUILD)/ppc_helpers_test
+	$<
+$(PPC_HELPERS_LEVELS): check-ppc-helpers-%: $(BUILD)/ppc_helpers_test
+	$<-$*
+
 FLAGS_OLD := -O1 $(addprefix -march=,$(firstword $(OLDER_LEVELS))) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
 FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 PGO= --eval='flags:; @echo $$(CFLAGS)' flags)
 FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) PGO= --eval='flags:; @echo $$(CFLAGS)' flags)
