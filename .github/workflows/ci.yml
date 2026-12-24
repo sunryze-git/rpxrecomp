@@ -16,6 +16,11 @@ jobs:
     # Generated C uses musttail, which requires GCC 15 or newer.
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    env:
+      # Optimizing the recompiler takes far longer than its tests save by it.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
+      # Enough for file and line numbers in backtraces.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
         with:
