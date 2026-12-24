@@ -504,7 +504,9 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         query_format(VK_FORMAT_A4B4G4R4_UNORM_PACK16, a4b4g4r4_features, a4b4g4r4_features2);
     if (extension(selected.extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME))
         query_format(VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, a1b5g5r5_features, a1b5g5r5_features2);
-    // RECOMP_VK_HIDE takes the packed formats that hold guest formats natively by name.
+    // RECOMP_VK_HIDE takes the formats that hold guest formats natively by name.
+    if (hidden_by_environment("VK_FORMAT_D24_UNORM_S8_UINT"))
+        optimal_formats[VK_FORMAT_D24_UNORM_S8_UINT] = 0, optimal_formats2[VK_FORMAT_D24_UNORM_S8_UINT] = 0;
     if (hidden_by_environment("VK_FORMAT_B5G6R5_UNORM_PACK16"))
         optimal_formats[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0, optimal_formats2[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0;
     if (hidden_by_environment("VK_FORMAT_A4B4G4R4_UNORM_PACK16")) a4b4g4r4_features = 0, a4b4g4r4_features2 = 0;

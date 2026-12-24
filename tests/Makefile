@@ -150,6 +150,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< polygon-offset
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< polygon-offset
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=floatRepresentation $< polygon-offset
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=floatRepresentation,VK_FORMAT_D24_UNORM_S8_UINT $< polygon-offset
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< depth-array-views
 	RECOMP_VK_VALIDATION=1 $< masked-target-store
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-overlap-write

@@ -1388,15 +1388,20 @@ void tbdr_extended() {
         const auto pixels = rec.readback(fresh);
         for (size_t i = 0; i < pixels.size(); ++i)
             if (i/4%32 >= 16) assert(pixels[i] == (clear != 0.f ? 255 : 0));
-        // The write that follows gets its own pass, and the next sample reads it.
+        // A write right after a sample gets its own pass, and the next sample reads it.
+        sample();
         state.depth_write = true;
         draw();
         state.depth_write = false;
         sample();
         raster.flush();
 #ifdef GX2_TEST_WRAP_PIPELINE
-        assert(read_only_scopes == scopes+2);
+        assert(read_only_scopes == scopes+3);
 #endif
+        // After a clear to 0 this is only white if the write landed.
+        const auto rewritten = rec.readback(fresh);
+        for (size_t i = 0; i < rewritten.size(); ++i)
+            if (i/4%32 >= 16) assert(rewritten[i] == 255);
     }
     std::puts("tbdr-extended: aspect and layered loads, read-only stores, discarded loads, feedback and sRGB passed");
 }
@@ -7854,6 +7859,23 @@ void depth_readback(bool msaa) {
 // stencil test, which always passes, has no stencil attachment to use on D16.
 void polygon_offset(latte::Processor &cp) {
     submit_triangle(cp,false,0,target,false);
+    using gx2::vk::hidden_by_environment;
+    const auto &device = display::open_vulkan().device;
+    // The device must take the exact offset whenever the driver offers either form of it.
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    for (const auto &extension : gx2::vk::enumerate<VkExtensionProperties>([&](auto count, auto values) {
+             return vkEnumerateDeviceExtensionProperties(device.gpu(),nullptr,count,values);
+         },"enumerate depth bias extensions"))
+        if (!strcmp(extension.extensionName,VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&bias};
+            vkGetPhysicalDeviceFeatures2(device.gpu(),&features);
+        }
+    const bool float_form = bias.floatRepresentation && !hidden_by_environment("floatRepresentation");
+    const bool exact = bias.depthBiasControl && !hidden_by_environment("depthBiasControl") &&
+        !std::getenv("RECOMP_VK_DISABLE_OPTIONAL") &&
+        (float_form || (bias.leastRepresentableValueForceUnormRepresentation && bias.depthBiasExact));
+    assert(bool(device.cmd_set_depth_bias2) == exact);
+    if (exact) assert((device.depth_bias_representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) == float_form);
     for (auto [db_format,guest] : {std::pair{1u,5u},std::pair{3u,0x11u}}) {
         auto depth = fixture_surface(0x18000,guest), to = fixture_surface(0x20000,0x0e);
         const float precision = guest == 5 ? 2.f/65535 : 0.00001f;
@@ -7865,7 +7887,7 @@ void polygon_offset(latte::Processor &cp) {
             assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
             float value;
             std::memcpy(&value,MEM(to.image),4);
-            if (enable && (guest == 5 || display::open_vulkan().device.cmd_set_depth_bias2))
+            if (enable && (guest == 5 || exact))
                 assert(std::abs(value - (0.5f + 180.f/65536)) < precision);
             else if (enable) assert(value > 0.5f);
             else assert(std::abs(value - 0.5f) < precision);
@@ -7876,7 +7898,7 @@ void polygon_offset(latte::Processor &cp) {
         float low;
         std::memcpy(&low,MEM(to.image),4);
         std::printf("polygon-offset: format %u moved 0.1 by %g\n",guest,low - 0.1f);
-        if (guest == 5 || display::open_vulkan().device.cmd_set_depth_bias2)
+        if (guest == 5 || exact)
             assert(std::abs(low - (0.1f + 180.f/65536)) < precision);
         submit(cp,{0x28450/4,std::bit_cast<uint32_t>(0.5f)},false);
         const auto read_depth = [&](uint32_t enable) {
@@ -7898,9 +7920,8 @@ void polygon_offset(latte::Processor &cp) {
         assert(std::min(both,reverse_both) < rest && std::max(both,reverse_both) > rest);
         assert((front_only > rest) == (both > rest));
     }
-    const auto &device = display::open_vulkan().device;
-    std::printf("polygon-offset: %s depth bias\n",!device.cmd_set_depth_bias2 ? "default" :
-                device.depth_bias_representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT ? "float" : "exact unorm");
+    std::printf("polygon-offset: %s depth bias, %s\n",!exact ? "default" : float_form ? "float" : "exact unorm",
+                device.optimal_features(VK_FORMAT_D24_UNORM_S8_UINT) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT ? "D24" : "D32F");
 }
 
 void depth_as_r16() {
