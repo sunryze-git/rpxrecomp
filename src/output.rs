@@ -267,6 +267,29 @@ mod tests {
         assert!(out.runtime(&scratch.path.join("first place")).is_err());
     }
 
+    /// With a runtime reached by a link, HOST names the output directory.
+    #[test]
+    fn the_output_directory_name_stays_out_of_the_shell_when_make_builds_the_host() {
+        let scratch = Staging::new(&std::env::temp_dir().join("host")).unwrap();
+        let runtime = scratch.path.join("a runtime");
+        fs::create_dir(&runtime).unwrap();
+        let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/recomp.mk");
+        fs::copy(rules, runtime.join("recomp.mk")).unwrap();
+        for file in ["recomp_abi.h", "ppc.h"] {
+            fs::write(runtime.join(file), "").unwrap();
+        }
+        fs::write(runtime.join("host.mk"), "all:\n\t@touch built\n").unwrap();
+        for name in ["x$(touch${IFS}made);$(shell touch expanded)", "it's"] {
+            let output = scratch.path.join(name);
+            let mut out = Output::new(&output, &[]).unwrap();
+            let runtime = out.runtime(&runtime).unwrap();
+            out.makefile(&format!("RUNTIME := {runtime}\nMEM_BASE := 0x1\n"), "recomp").unwrap();
+            crate::run_make(&output, "host").unwrap();
+            assert!(output.join("built").exists(), "{name}");
+            assert!(!output.join("made").exists() && !output.join("expanded").exists());
+        }
+    }
+
     #[test]
     fn runtime_link_is_owned_and_published_with_the_makefile() {
         let scratch = Staging::new(&std::env::temp_dir().join("runtime")).unwrap();

@@ -5,6 +5,8 @@ CC ?= cc
 # Use OPT=-O1 for faster rebuilds at the cost of slower guest execution.
 OPT ?= -O2
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
+# HOST can name the output directory: the shell and the submake take it as it is.
+HOST_ARG = 'HOST=$(subst ','\'',$(subst $$,$$$$,$(HOST)))'
 # What the script runs. A package names its image, whose files are mounted somewhere else each time.
 CAFE ?= $(HOST)/cafe
 TARGET_MACHINE := $(shell $(CC) -dumpmachine)
@@ -111,13 +113,13 @@ host: $(HOST)/libcafe.dll.a
 # it changed. RPX_SKIP_HOST links against the one that is there.
 ifeq ($(RPX_SKIP_HOST),)
 $(HOST)/libcafe.dll.a: FORCE
-	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) $(HOST_ARG)
 endif
 else
 all: $(APP) $(APP).so $(if $(RPX_SKIP_HOST),,host)
 
 host:
-	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) $(HOST_ARG)
 endif
 
 ifeq ($(RPX_INNER),)

@@ -34,7 +34,12 @@ pub fn program_dir(rpx: &Path) -> Result<PathBuf, String> {
 }
 
 fn program_name(path: &Path) -> String {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    // Make recipes can name this directory, so it takes nothing from the file that a shell would run.
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(|c: char| c.is_control() || "$`;&|<>".contains(c), "_");
     let hash = sha256::bytes(path.as_os_str().as_encoded_bytes());
     format!("{stem}-{}", &hash[..16])
 }
@@ -42,6 +47,13 @@ fn program_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_entry_name_holds_no_shell_text() {
+        let name = program_name(Path::new("/a/x$(id);`id`&|<>\n.rpx"));
+        assert!(!name.contains(['$', '`', ';', '&', '|', '<', '>', '\n']), "{name}");
+        assert!(program_name(Path::new("/a/My Game (1).v2.rpx")).starts_with("My Game (1).v2-"));
+    }
 
     #[test]
     fn relative_and_missing_directories_are_not_used() {
