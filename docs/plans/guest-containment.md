@@ -6,8 +6,6 @@ A title that an attacker controls, through its own netcode or a crafted file, mu
 host files or the build. This scope fixes the escapes the 2026-12-23 audit reproduced. A sandbox for the
 title's process is a separate scope.
 
-This branch stays local until the maintainer picks a time to publish it.
-
 ## Done criteria
 
 Each fix has a regression test that fails without it, except those listed under Progress.
@@ -70,6 +68,7 @@ Each fix has a regression test that fails without it, except those listed under 
   (medians of 30 alternating runs), about 1 ns a packet. A copy on the stack that skips SET packets was slower.
   No title was measured.
 - Bundles need one rebuild: the setjmp change raises the bundle ABI to 6.
+- The maintainer play-tested the branch and asked to publish it (criterion 12).
 
 ## Friction
 
