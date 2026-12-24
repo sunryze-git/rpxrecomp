@@ -157,10 +157,7 @@ const char *tex_view_error(uint32_t op, const abi::ViewClass &vc, bool vertex) {
     if (op == 0x0F && (vc.dim == abi::ViewDim::D3 || vc.msaa)) return "texture gather on 3D or multisample texture";
     if (tex_gradients(op) && (vc.is_cube() || vc.msaa)) return "gradients for cube or multisample texture";
     if (op >= 0x18 && op <= 0x1F) {
-        // GLSL compares cube arrays only with an implicit LOD.
-        const bool cube_array_ok = op == 0x18 && !vertex;
-        if (vc.dim == abi::ViewDim::D3 || (tex_compare_level(op) && vc.dim != abi::ViewDim::D2) ||
-            (vc.dim == abi::ViewDim::CubeArray && !cube_array_ok))
+        if (vc.dim == abi::ViewDim::D3 || (tex_compare_level(op) && vc.dim != abi::ViewDim::D2))
             return "shadow sampler dimension or stage";
     }
     return nullptr;
@@ -1249,7 +1246,7 @@ struct Translator {
                     const char *zero = vc.dim == abi::ViewDim::Cube ? "vec3(0)" : "vec2(0)";
                     const bool level = op == 0x19 || op == 0x1D || (op == 0x1A && vertex);
                     // GLSL has no bias argument for array shadow samplers.
-                    const bool bias_overload = vc.dim == abi::ViewDim::D2 || vc.dim == abi::ViewDim::Cube;
+                    const bool bias_overload = vc.dim == abi::ViewDim::D2 || vc.is_cube();
                     if (op == 0x18 && !vertex && lod_bias != 0.0f && !bias_overload) approximate("TEX instruction LOD bias");
                     if ((op == 0x18 || op == 0x1A) && !vertex)
                         fetch = "texture" + std::string(suffix) + "(" + args + offset_arg +
@@ -1260,6 +1257,7 @@ struct Translator {
                                 offset_arg + ")";
                         if (!((w1 >> 28) & 1)) approximate("unnormalized user gradients");
                     } else if (vc.dim == abi::ViewDim::D2) fetch = lod(level ? "c.z" : "0.0");
+                    else if (vc.dim == abi::ViewDim::CubeArray) fetch = lod("0.0");
                     // GLSL has no explicit-LOD compare for arrays and cubes; zero gradients select level 0.
                     else {
                         if (lod_bias != 0.0f) approximate("TEX instruction LOD bias");
@@ -1397,8 +1395,8 @@ struct Translator {
                             line(format("    c.%c = 1.0 + (c.%c - 1.0) / float(textureSize(%s, 0).%c);",
                                         lane, lane, img_slot_expr.c_str(), lane));
                         }
-                        if (vc.dim == abi::ViewDim::Cube && lod_bias == 0) {
-                            line(format("    vec2 faceGrid = vec2(textureSize(%s, 0)) * 64.0;", img_slot_expr.c_str()));
+                        if (vc.is_cube() && lod_bias == 0) {
+                            line(format("    vec2 faceGrid = vec2(textureSize(%s, 0).xy) * 64.0;", img_slot_expr.c_str()));
                             line("    c.xy = 1.0 + roundEven((c.xy - 1.0) * faceGrid) / faceGrid;");
                         }
                     }
@@ -1459,7 +1457,7 @@ struct Translator {
                     }
                 } else if (gradient_lod) {
                     line(format("    vec2 size = vec2(textureSize(%s, 0).xy);", img_slot_expr.c_str()));
-                    if (vc.dim == abi::ViewDim::Cube) {
+                    if (vc.is_cube()) {
                         line("    vec2 uv = clamp(c.xy, vec2(1.0), vec2(2.0));");
                         line("    vec2 dx = dFdxFine(uv), dy = dFdyFine(uv);");
                         line("#ifdef RECOMP_QUAD_DERIVATIVES");
@@ -1489,7 +1487,7 @@ struct Translator {
                     line(format("    float limited = min(clamp(level, lo, max(lo,hi)), float(textureQueryLevels(%s)-1));", img_slot_expr.c_str()));
                     line(format("    if (((tr.map.w >> %uu) & 3u) == 1u) limited = floor(limited + 0.5);", abi::kTexMapMipShift));
                     line("    vec4 t = vec4(level, limited, level, limited);");
-                    if (vc.dim == abi::ViewDim::Cube) {
+                    if (vc.is_cube()) {
                         // Gradients across different faces still need the direction-space query.
                         line("    float face = floor(clamp(c.z + 1.0 / 128.0, 0.0, 5.0));");
                         line("    bool seam = any(notEqual(vec2(dFdxFine(face), dFdyFine(face)), vec2(0.0)));");
@@ -2744,6 +2742,8 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
                     "#ifdef RECOMP_QUAD_DERIVATIVES\n"
                     "#extension GL_KHR_shader_subgroup_quad : require\n"
                     "#endif\n";
+    // Only comparisons on cube arrays take a bias or an explicit LOD that core GLSL lacks.
+    if (t.body.find("samplerCubeArrayShadow") != std::string::npos) s += "#extension GL_EXT_texture_shadow_lod : require\n";
     if (is_vs) {
         s += format("layout(constant_id = %u) const uint kSpecZRemap = 0u;\n", abi::kSpecIdZRemap);
         s += format("layout(constant_id = %u) const uint kSpecZClamp = 0u;\n", abi::kSpecIdZClamp);

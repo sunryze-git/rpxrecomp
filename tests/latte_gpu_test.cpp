@@ -3799,6 +3799,145 @@ std::vector<uint32_t> tex_at(uint32_t op, float u, float v, uint32_t w2 = 0, uns
     };
 }
 
+// A cube, and one cube of an array, must sample the same bits whether the shader sees a cube or a cube array.
+void cube_view_types() {
+    auto &enabled = display::open_vulkan().device.enabled;
+    if (!enabled.imageCubeArray) return;
+    struct Scan { float scale_y, face_scale, face; };
+    enum { Plain, Array, Layer };
+    const auto draw_all = [&](int kind) {
+        enabled.imageCubeArray = kind != Plain;
+        AluRig rig;
+        auto &tex = rig.state.pixel_textures[0];
+        tex.component_map = 0x00010203;
+        rig.state.pixel_texture_set[0] = true;
+        rig.regs.ps[2] = (1u << 8) | (1u << 10); // R1 = gl_FragCoord
+        std::vector<std::vector<uint8_t>> results;
+        auto &rejected = latte::feature_stats().features;
+        for (unsigned format : {0x1au,0x823u,0x11au,0x80eu}) {
+            tex.surface = fixture_surface(0x10000,format);
+            const unsigned side = format == 0x823 ? 8 : 16;
+            tex.surface.dim = 3;
+            tex.surface.width = tex.surface.height = side;
+            tex.surface.depth = tex.view_num_slices = kind == Layer ? 12 : 6;
+            tex.surface.mip_levels = tex.view_num_mips = 3;
+            gx2::calc_surface(tex.surface);
+            tex.surface.mipmaps = 0x10000+((tex.surface.image_size+0xfffu) & ~0xfffu);
+            assert(tex.surface.mipmaps+tex.surface.mipmap_size <= 0x40000);
+            const unsigned texel = format == 0x823 ? 16 : 4;
+            for (unsigned level = 0; level < 3; ++level) {
+                for (unsigned face = 0; face < tex.surface.depth; ++face) {
+                    std::vector<uint8_t> data(size_t(texel)*(side>>level)*(side>>level));
+                    uint32_t seed = level*97 + face%6*31 + (kind == Layer && face < 6 ? 5000 : 1);
+                    for (size_t i = 0; i < data.size(); i += 4) {
+                        seed = seed*1664525u + 1013904223u;
+                        const uint32_t value = format == 0x1a || format == 0x11a ? seed : f(float(seed >> 8)*0x1p-24f);
+                        std::memcpy(data.data()+i,&value,4);
+                    }
+                    gx2::write_level(tex.surface,level,face,data);
+                }
+            }
+            rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+            rig.resources.invalidate(tex.surface.mipmaps,tex.surface.mipmap_size);
+            const bool depth = format == 0x80e, integer = format == 0x11a;
+            const std::vector<unsigned> ops = depth ? std::vector<unsigned>{0x18,0x1b}
+                : integer ? std::vector<unsigned>{0x03,0x04,0x13}
+                : std::vector<unsigned>{0x03,0x04,0x06,0x0f,0x10,0x11,0x12,0x13,0x14};
+            for (unsigned op : ops) for (unsigned filter = 0; filter < 5; ++filter) {
+                if ((integer || op == 0x03 || op == 0x04) && filter) continue;
+                // Point, trilinear with a biased and limited LOD, mirror, border and anisotropic sampling.
+                static constexpr std::array<std::array<uint32_t,2>,5> samplers{{
+                    {2u | (2u << 3), 1023u << 10},
+                    {2u | (2u << 3) | (1u << 9) | (1u << 12) | (2u << 17), 16u | (160u << 10) | (24u << 20)},
+                    {1u | (1u << 3) | (1u << 9) | (1u << 12) | (1u << 17), 1023u << 10},
+                    {6u | (6u << 3) | (1u << 9) | (1u << 12) | (2u << 22), 1023u << 10},
+                    {2u | (2u << 3) | (1u << 9) | (1u << 12) | (2u << 17) | (2u << 19), 1023u << 10}}};
+                rig.state.pixel_samplers[0][0] = samplers[filter][0] | (depth ? 3u << 26 : 0u);
+                rig.state.pixel_samplers[0][1] = samplers[filter][1];
+                // One face past its edges, a face change inside quads, and steep gradients.
+                for (const auto scan : {Scan{1.3f/32,0,2}, Scan{1.f/32,7.f/32,-0.5f}, Scan{0.37f,0.41f,0}}) {
+                    const bool load = op == 0x03 || op == 0x04;
+                    const float k = load ? 16 : 1;
+                    rig.constants = {f(1.3f/32*k),f(scan.scale_y*k),f(scan.face_scale),f(4.f/32),
+                                     f(load ? 0 : 0.85f),f(load ? 0 : 0.85f),f(scan.face),f(-0.5f)};
+                    std::vector<uint32_t> words{3,(8u << 26) | ((load ? 11u : 7u) << 18),load ? 16u : 12u,(1u << 23) | (1u << 10),0,export_rgba};
+                    for (unsigned c = 0; c < 4; ++c)
+                        words.insert(words.end(),{alu_w0(1,c == 1 || c == 2,256,c,c == 3),alu_op2(0x01,2,c)});
+                    for (unsigned c = 0; c < 4; ++c)
+                        words.insert(words.end(),{alu_w0(2,c,257,c,c == 3),alu_op2(0x00,2,c)});
+                    // LD and the size query take integers. FLT_TO_INT runs in the t slot, one per group.
+                    if (load) for (unsigned c = 0; c < 4; ++c)
+                        words.insert(words.end(),{alu_w0(2,c,248,0,true),alu_op2(0x6b,2,c)});
+                    while (words.size() < (load ? 32u : 24u)) words.push_back(0);
+                    words.insert(words.end(),{0x0eu | (2u << 16),0,(kind == Layer ? 5u : 4u) << 20,0});
+                    words.insert(words.end(),{op | (2u << 16),(0x688u << 9) | (0xfu << 28),
+                                              (0u << 20) | (1u << 23) | (2u << 26) | (3u << 29),0});
+                    std::map<std::pair<std::string,uint32_t>,uint64_t> before;
+                    for (const auto &[key,count] : rejected) before[{key.first,key.second}] = count;
+                    auto pixels = rig.draw(words);
+                    bool supported = true;
+                    for (const auto &[key,count] : rejected) {
+                        const bool more = count != before[{key.first,key.second}];
+                        if (more && op != 0x14) std::fprintf(stderr,"format %x op %x: %s\n",format,op,key.first.c_str());
+                        supported &= !more;
+                    }
+                    assert(supported == (op != 0x14)); // Both reject user gradients on a cube.
+                    // LD takes the face of the whole array, so the cube index does not reach it.
+                    if (kind == Layer && op == 0x03) pixels.clear();
+                    if (supported) results.push_back(std::move(pixels));
+                }
+            }
+        }
+        enabled.imageCubeArray = true;
+        return results;
+    };
+    const auto plain = draw_all(Plain);
+    std::set<std::vector<uint8_t>> distinct(plain.begin(),plain.end());
+    std::fprintf(stderr,"cube-view-types: %zu images, %zu distinct\n",plain.size(),distinct.size());
+    assert(distinct.size() > plain.size()/2);
+    for (int kind : {Array,Layer}) {
+        const auto other = draw_all(kind);
+        assert(other.size() == plain.size());
+        unsigned bad = 0;
+        for (size_t i = 0; i < plain.size(); ++i) if (!other[i].empty() && plain[i] != other[i]) { ++bad; std::fprintf(stderr,"kind %d image %zu differs\n",kind,i); }
+        assert(!bad);
+    }
+}
+
+// Every alpha comparison, with NaN on either side, through the stopgap pipeline and the exact one.
+void alpha_compare() {
+    AluRig rig;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    // MOV R0, c0
+    std::vector<uint32_t> words{2,(8u << 26) | (3u << 18),0,export_rgba};
+    for (unsigned c = 0; c < 4; ++c) words.insert(words.end(),{alu_w0(256,c,248,0,c == 3),alu_op2(0x19,0,c)});
+    const auto &surface = rig.state.color_buffers[0].surface;
+    const float clear[4]{-1,-1,-1,-1};
+    rig.raster.take_counts();
+    for (bool enabled : {false,true}) for (uint32_t func = 0; func < 8; ++func)
+        for (float ref : {0.5f,nan}) for (float alpha : {0.25f,0.5f,0.75f,nan,-nan}) for (unsigned again = 0; again < 2; ++again) {
+            rig.state.alpha_test = enabled;
+            rig.state.alpha_func = func;
+            rig.state.alpha_ref = ref;
+            rig.constants = {f(1),f(2),f(3),f(alpha)};
+            rig.raster.clear_color(fixture_surface(0x40000,0x23),0,0,clear);
+            const auto pixels = rig.draw(words);
+            assert(surface.image == 0x40000);
+            const bool passes[8]{false,alpha < ref,alpha == ref,alpha <= ref,alpha > ref,alpha != ref,alpha >= ref,true};
+            float got[4];
+            std::memcpy(got,pixels.data(),16);
+            const bool drawn = got[0] == 1;
+            if (drawn != (!enabled || passes[func]) || (drawn && std::isnan(got[3]) != std::isnan(alpha))) {
+                std::fprintf(stderr,"alpha test %d func %u: alpha %g, reference %g drew %d\n",enabled,func,alpha,ref,drawn);
+                assert(false);
+            }
+        }
+    const auto built = rig.raster.take_counts().pipelines;
+    std::printf("alpha-compare: %u pipelines\n",unsigned(built));
+    // The generic stopgap comes on top when the layout has a specialized vertex shader.
+    assert(built == 2u || (std::getenv("RECOMP_LATTE_GENERIC_FIRST") && built == 3u));
+}
+
 void dirty_draw() {
     using namespace gx2::vk;
     auto &dev = display::open_vulkan().device;
@@ -18526,6 +18665,8 @@ int main(int argc, char **argv) {
             else if (name == "cube-map-reuse") cube_map_reuse();
             else if (name == "cube-redraw") cube_redraw(cp);
             else if (name == "cube-array") cube_array();
+            else if (name == "cube-view-types") hw::cube_view_types();
+            else if (name == "alpha-compare") hw::alpha_compare();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
             else if (name == "depth-array-views") {

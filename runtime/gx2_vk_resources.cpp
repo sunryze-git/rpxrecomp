@@ -2888,8 +2888,8 @@ static VkImageSubresourceRange view_range(const ImageInfo &info, const Texture &
 BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2> &memos, uint8_t &pos,
                                       const Texture &t, VkFormat format, VkImageAspectFlags aspect,
                                       bool allow_swizzle) {
-    const auto vtype = view_type(t.surface);
-    const auto sub = view_range(i->info, t, vtype, aspect);
+    const auto vtype = sample_view_type(t.surface, device.enabled.imageCubeArray);
+    const auto sub = view_range(i->info, t, view_type(t.surface), aspect);
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     Image::ViewSlots *slots;
     const VkImageView h = resolve_view(i, memos, pos, format, vtype, sub, swizzle, &slots);
@@ -2898,8 +2898,8 @@ BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2>
 
 TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format, VkImageAspectFlags aspect,
                             bool allow_swizzle) {
-    const auto vtype = view_type(t.surface);
-    const auto sub = view_range(i->info, t, vtype, aspect);
+    const auto vtype = sample_view_type(t.surface, device.enabled.imageCubeArray);
+    const auto sub = view_range(i->info, t, view_type(t.surface), aspect);
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     const VkImageUsageFlags usage = (format == i->format && aspect == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -2910,7 +2910,7 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
 abi::ViewClass Resources::classify(const Texture &tex) const {
     auto result = texture_class(tex);
     apply_cube_rules(result, tex.surface.format, device.enabled.imageCubeArray,
-        result.dim == abi::ViewDim::Cube && tex.surface.format == 0x823 &&
+        result.is_cube() && tex.surface.format == 0x823 &&
         (device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
     const auto *depth = (tex.surface.format & 63) == 0x0e ? depths.get(tex.surface.image) : nullptr;
     if (depth && depth->image) {
@@ -4705,7 +4705,7 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture,s
     const VkImageUsageFlags usage = (format == info.format && range.aspectMask == info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
     Image::ViewSlots *slots;
-    return {image,image->subview(format,view_type(texture.surface),range,usage,swizzle,&slots),range,format,slots};
+    return {image,image->subview(format,sample_view_type(texture.surface,device.enabled.imageCubeArray),range,usage,swizzle,&slots),range,format,slots};
 }
 Resources::Sampler::Sampler(Device &device, const VkSamplerCreateInfo &info) : device(device) {
     check(vkCreateSampler(device.logical(), &info, nullptr, &handle), "create Latte sampler");

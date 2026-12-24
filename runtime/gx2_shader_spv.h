@@ -1010,7 +1010,7 @@ struct DirectSpvTranslator {
                             abi::ViewClass vc = resolve_view_class(unit, cmp).instruction_view(top);
                             if (top == 0x06 && !snap.is_vertex && vc.gradient_lod()) {
                                 uses_deriv = true;
-                                if (vc.dim == abi::ViewDim::Cube) uses_coarse_gradient = true;
+                                if (vc.is_cube()) uses_coarse_gradient = true;
                             }
                             if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query)
                                 vc.msaa = false;
@@ -4200,12 +4200,13 @@ struct DirectSpvTranslator {
     uint32_t gradient_lod(FnBuilder &fn, uint32_t image, uint32_t uv, abi::ViewDim dim, uint32_t rec, float bias) {
         using enum spv::Op;
         const bool volume = dim == abi::ViewDim::D3;
+        const bool layered = dim == abi::ViewDim::D2Array || dim == abi::ViewDim::CubeArray;
         const auto f = m.t_f32(), u = m.t_u32(), i = m.t_i32(), v = volume ? m.t_v3f() : m.t_v2f();
-        auto size = fn.res(volume || dim == abi::ViewDim::D2Array ? m.t_v3i() : m.t_v2i(), OpImageQuerySizeLod, image, m.c_i32(0));
-        if (dim == abi::ViewDim::D2Array) size = fn.res(m.t_v2i(), OpVectorShuffle, size, size, 0u, 1u);
+        auto size = fn.res(volume || layered ? m.t_v3i() : m.t_v2i(), OpImageQuerySizeLod, image, m.c_i32(0));
+        if (layered) size = fn.res(m.t_v2i(), OpVectorShuffle, size, size, 0u, 1u);
         const auto scale = fn.res(v, OpConvertSToF, size);
         auto axis = [&](spv::Op derivative) {
-            const auto grad = dim == abi::ViewDim::Cube ? coarse_gradient(fn, uv, derivative == OpDPdxFine, 2)
+            const auto grad = dim == abi::ViewDim::Cube || dim == abi::ViewDim::CubeArray ? coarse_gradient(fn, uv, derivative == OpDPdxFine, 2)
                                                         : fn.res(v, derivative, uv);
             auto delta = fn.res(v, OpFMul, fn.glsl(v, GLSLstd450FAbs, grad), scale);
             auto component = [&](unsigned k) {
@@ -4559,9 +4560,9 @@ struct DirectSpvTranslator {
                 }
             } else {
                 uint32_t folded_cube_dir = 0;
-                const bool face_grid = vc.dim == abi::ViewDim::Cube && lod_bias == 0 &&
+                const bool face_grid = vc.is_cube() && lod_bias == 0 &&
                     (op == 0x13 || op == 0x17 || (op == 0x0F && vc.cube_linear_gather));
-                if (!load && !face_grid && !(op == 0x06 && vc.dim == abi::ViewDim::Cube) && vc.is_cube() && ((w1 >> 28) & 3) == 3) {
+                if (!load && !face_grid && op != 0x06 && vc.is_cube() && ((w1 >> 28) & 3) == 3) {
                     const uint32_t s0 = (w2 >> 20) & 7u, s1 = (w2 >> 23) & 7u, s2 = (w2 >> 26) & 7u;
                     CubeTag t0 = (src < 128u && s0 < 4u) ? cube_reg_tags[src][s0] : CubeTag{};
                     CubeTag t1 = (src < 128u && s1 < 4u) ? cube_reg_tags[src][s1] : CubeTag{};
@@ -5028,12 +5029,12 @@ struct DirectSpvTranslator {
                                 : fn.res(t_tex_rec, spv::Op::OpFunctionCall, get_fn_read_tex_rec(), m.c_u32(rec_idx));
                             const bool array = vc.dim == abi::ViewDim::D2Array;
                             auto uv = array ? fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, coord, coord, 0u, 1u) : coord;
-                            if (vc.dim == abi::ViewDim::Cube) {
+                            if (vc.is_cube()) {
                                 auto limit = [&](uint32_t x) { return fn.glsl(f32, GLSLstd450FClamp, x, m.c_f32(1), m.c_f32(2)); };
                                 uv = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, limit(cx), limit(cy));
                             }
                             fetched = gradient_lod(fn, img_val, uv, vc.dim, rec, detail::query_bias(w1));
-                            if (vc.dim == abi::ViewDim::Cube) {
+                            if (vc.is_cube()) {
                                 using enum spv::Op;
                                 auto face = fn.res(f32, OpFAdd, c2, m.c_f32(1.f/128));
                                 face = fn.glsl(f32, GLSLstd450Floor, fn.glsl(f32, GLSLstd450FClamp, face, m.c_f32(0), m.c_f32(5)));
@@ -5041,7 +5042,8 @@ struct DirectSpvTranslator {
                                     return fn.res(m.t_bool(), OpFUnordNotEqual, fn.res(f32, op, face), m.c_f32(0));
                                 };
                                 auto seam = fn.res(m.t_bool(), OpLogicalOr, changes(OpDPdxFine), changes(OpDPdyFine));
-                                auto q = fn.res(m.t_v2f(), OpImageQueryLod, make_combined(), coord);
+                                auto q = fn.res(m.t_v2f(), OpImageQueryLod, make_combined(),
+                                                fn.res(m.t_v3f(), OpVectorShuffle, coord, coord, 0u, 1u, 2u));
                                 auto projected = fn.res(v4f, OpVectorShuffle, q, q, 1u, 0u, 1u, 0u);
                                 fetched = fn.res(v4f, OpSelect, seam, projected, fetched);
                             }
@@ -5049,8 +5051,6 @@ struct DirectSpvTranslator {
                             uint32_t lod_coord = coord;
                             if (vc.dim == abi::ViewDim::D2Array)
                                 lod_coord = fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, coord, coord, 0u, 1u);
-                            else if (vc.dim == abi::ViewDim::CubeArray)
-                                lod_coord = fn.res(m.t_v3f(), spv::Op::OpVectorShuffle, coord, coord, 0u, 1u, 2u);
                             uint32_t ql = fn.res(m.t_v2f(), spv::Op::OpImageQueryLod, make_combined(), lod_coord);
                             uint32_t computed = fn.res(f32, spv::Op::OpCompositeExtract, ql, 1u);
                             uint32_t clamped = fn.res(f32, spv::Op::OpCompositeExtract, ql, 0u);
