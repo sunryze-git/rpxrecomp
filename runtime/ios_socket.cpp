@@ -195,6 +195,10 @@ constexpr uint32_t kSetOptFd = 0x18, kGetOptFd = 0x24;
 constexpr uint32_t kSelectSize = 0x1C, kSelectSets = 4, kSelectTimeout = 0x10, kSelectHasTimeout = 0x18;
 // select's descriptor masks are 32 bits wide, so a session has descriptors 1 to 31.
 constexpr int32_t kSocketCount = 32;
+// What one request can make the host hold: the most one recv or send moves, a longer one being short,
+// and how many requests of all sessions wait on threads of their own.
+constexpr size_t kMaxTransfer = 4u << 20;
+constexpr int kMaxWaiting = 256;
 
 // The DNS query: the name, then the query type at 0x80 (1 for an address); the answer is the 0x2BC
 // bytes nsysnet copies out and relocates by the address it was written at (0x02103A38).
@@ -220,6 +224,8 @@ struct Session {
 // Sessions by descriptor. Touched only under the runtime lock.
 std::map<int32_t, Session> g_sessions;
 int32_t g_next_session = 0;
+// The threads run_blocking has waiting. Touched only under the runtime lock.
+int g_waiting = 0;
 
 const bool g_log = getenv("RECOMP_NET_LOG") != nullptr;
 
@@ -262,7 +268,7 @@ std::vector<uint8_t> gather(const ios::Buffer *buffers, size_t count) {
     std::vector<uint8_t> data;
     for (size_t i = 0; i < count; i++) {
         const uint8_t *start = host(buffers[i].addr);
-        data.insert(data.end(), start, start + buffers[i].len);
+        data.insert(data.end(), start, start + std::min<size_t>(buffers[i].len, kMaxTransfer - data.size()));
     }
     return data;
 }
@@ -271,8 +277,9 @@ std::vector<uint8_t> gather(const ios::Buffer *buffers, size_t count) {
 // touch guest memory; `finish` runs under it, as the request's process, with wait's result, and
 // returns the device's answer. A PowerPC request that can be kept (coreinit's IPC message or an
 // asynchronous ioctl) is kept and answered from a thread of its own, so its core is free while it
-// waits; any other request waits on the calling thread with the runtime lock released. Returns the
-// answer, or ios::kKeep.
+// waits; any other request waits on the calling thread with the runtime lock released. With
+// kMaxWaiting threads waiting, one more request fails with no buffers. Returns the answer, or
+// ios::kKeep.
 int32_t run_blocking(const std::shared_ptr<Waits> &waits, std::function<int32_t()> wait,
                      std::function<int32_t(int32_t)> finish) {
     ios::Request request = ios::current_request();
@@ -282,11 +289,14 @@ int32_t run_blocking(const std::shared_ptr<Waits> &waits, std::function<int32_t(
         sched_relock_raw(locked);
         return finish(result);
     }
+    if (g_waiting == kMaxWaiting) return finish(-ENOBUFS);
+    g_waiting++;
     uint64_t id = waits->next++;
     waits->kept[id] = request;
     std::thread([waits, id, wait = std::move(wait), finish = std::move(finish)] {
         int32_t result = wait();
         sched_enter();
+        g_waiting--;
         // Gone once the session closed: answered then, or dropped with the process.
         auto found = waits->kept.find(id);
         if (found != waits->kept.end()) {
@@ -458,7 +468,7 @@ class Socket : public ios::Device {
         if (!socket) return failure(kBadFd);
         size_t size = 0;
         for (size_t i = 0; i < 3; i++) size += request.out[i].len;
-        auto data = std::make_shared<std::vector<uint8_t>>(size);
+        auto data = std::make_shared<std::vector<uint8_t>>(std::min(size, kMaxTransfer));
         auto sender = std::make_shared<std::pair<sockaddr_in, socklen_t>>();
         int extra = host_flags(flags);
         auto attempt = [socket, data, sender, extra] {
@@ -502,6 +512,10 @@ class Socket : public ios::Device {
             sockaddr_in address{};
             bool addressed = false;
         };
+        // A datagram cannot be cut short.
+        if (socket->type == kSockDgram &&
+            (uint64_t)request.in[1].len + request.in[2].len + request.in[3].len > kMaxTransfer)
+            return failure(kMsgSize);
         auto state = std::make_shared<Send>();
         state->data = gather(&request.in[1], 3);
         if (to && ld32(block + kSendToAddressLength)) {

@@ -20,6 +20,7 @@
 #include <openssl/x509v3.h>
 #include <stdexcept>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -686,6 +687,77 @@ void test_nssl(int32_t handle) {
     EVP_PKEY_free(test.key);
 }
 
+// What one request can make the host allocate, and how many requests can wait on threads.
+void test_limits(int32_t handle) {
+    constexpr uint32_t kBig = 0x20000000, kBigSize = 6u << 20, kMaxTransfer = 4u << 20;
+    constexpr int kMaxWaiting = 256;
+    CHECK(mmap((void *)(PPC_DEFAULT_MEM_BASE + kBig), kBigSize, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != MAP_FAILED);
+    uint16_t port;
+    int listener = host_listener(port);
+    int32_t fd = guest_socket(handle, 1);
+    CHECK(guest_connect(handle, fd, port) == 0);
+    int peer = accept(listener, nullptr, nullptr);
+
+    // A receive into huge vectors costs what arrives, not what the vectors claim.
+    CHECK(write(peer, "tiny", 4) == 4);
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_vectors({{kBlock, 8}, {kData, 64u << 20}, {kData, 64u << 20}, {kData, 64u << 20}});
+    CHECK(ioctlv(handle, 0x0C, 1, 3) == 4);
+    getrusage(RUSAGE_SELF, &after);
+    CHECK(after.ru_maxrss - before.ru_maxrss < 64 << 10); // KiB
+
+    // A longer send than the limit is short.
+    size_t received = 0;
+    std::thread reader([peer, &received] {
+        std::vector<char> data(1 << 16);
+        for (ssize_t size; (size = read(peer, data.data(), data.size())) > 0;) received += size;
+    });
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_vectors({{kBlock, 8}, {kBig, kBigSize}, {0, 0}, {0, 0}});
+    CHECK(ioctlv(handle, 0x0E, 4, 0) == kMaxTransfer);
+
+    // Past the limit of waiting requests, one more that would wait is refused.
+    size_t delivered = g_calls.size();
+    put_recv(fd, 0, 16);
+    for (int i = 0; i <= kMaxWaiting; i++)
+        CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 0x0C, 1, 3, kVectors, 0xCB000004, (uint32_t)i}) == 0);
+    CHECK(wait_for_calls(delivered + 1));
+    CHECK(g_calls.size() == delivered + 1 && (int32_t)g_calls[delivered].args[0] == socket_error(1) &&
+          g_calls[delivered].args[1] == kMaxWaiting);
+    CHECK(guest_close(handle, fd) == 0);
+    CHECK(wait_for_calls(delivered + 1 + kMaxWaiting));
+    reader.join();
+    CHECK(received == kMaxTransfer);
+    close(peer);
+
+    // The threads are gone, so requests wait again.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    fd = guest_socket(handle, 1);
+    CHECK(guest_connect(handle, fd, port) == 0);
+    peer = accept(listener, nullptr, nullptr);
+    delivered = g_calls.size();
+    put_recv(fd, 0, 16);
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 0x0C, 1, 3, kVectors, 0xCB000005, 0}) == 0);
+    CHECK(write(peer, "late", 4) == 4);
+    CHECK(wait_for_calls(delivered + 1));
+    CHECK(g_calls[delivered].args[0] == 4);
+    CHECK(guest_close(handle, fd) == 0);
+    close(peer);
+    close(listener);
+
+    // A datagram that long was never sent.
+    fd = guest_socket(handle, 2);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_address(kBlock + 8, 9);
+    st32(kBlock + 0x18, 16);
+    put_vectors({{kBlock, 0x1C}, {kBig, kBigSize}, {0, 0}, {0, 0}});
+    CHECK(ioctlv(handle, 0x0F, 4, 0) == socket_error(12));
+    CHECK(guest_close(handle, fd) == 0);
+}
+
 // Answers are not written past the 4 GiB window: the page after it belongs to another process.
 void test_window(int32_t handle) {
     constexpr uint32_t kTop = 0xFFFFFFFC;
@@ -834,6 +906,7 @@ int main(int argc, char **argv) {
         test_udp(handle);
         test_dns(handle);
         test_window(handle);
+        test_limits(handle);
         test_nssl(handle);
         CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
         test_ncl();
