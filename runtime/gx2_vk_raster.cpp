@@ -1568,6 +1568,8 @@ struct Raster::Impl {
     // Counts programs erased, so pointers into a program's reflection never outlive it unnoticed.
     uint64_t program_evict_epoch{};
     const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
+    // Draw with the vertex shader that reads any fetch layout until the one for the bound layout is ready.
+    const bool generic_first = std::getenv("RECOMP_LATTE_GENERIC_FIRST") != nullptr;
     std::vector<Packet> pending;
     unsigned recorded_draws{};
     std::vector<AttachmentSet> batch_attachments;
@@ -2032,7 +2034,8 @@ struct Raster::Impl {
 
     template<typename Stage,typename Cache,typename Prewarmed>
     std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, const Prewarmed &prewarmed,
-                                              const abi::StageCompileOptions &options, const StageDigest &digest) {
+                                              const abi::StageCompileOptions &options, const StageDigest &digest,
+                                              bool background = false) {
         auto [it,new_module] = cache.try_emplace(digest);
         it->second.last_used = ++module_epoch;
         if (new_module) {
@@ -2078,7 +2081,7 @@ struct Raster::Impl {
                     promise->set_exception(std::current_exception());
                 }
                 task->complete();
-            });
+            },background);
         }
         return it->second.task;
     }
@@ -2110,7 +2113,8 @@ struct Raster::Impl {
         return *fixed;
     }
 
-    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, PipelineSlot &slot) {
+    // A background request leaves the vertex stage and its library to the workers that link in the background.
+    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, PipelineSlot &slot, bool background = false) {
         slot.from_archive = false;
         // Avoid making the driver inline the software border taps only to specialize them away.
         const auto options = [this](const auto &stage, bool border, abi::InlineBlocks &layout) {
@@ -2159,8 +2163,8 @@ struct Raster::Impl {
                 return *future;
             }
         }
-        if (!vs.task) vs.task = compile(program.vs,vertex_modules,archive.prewarmed_vs,vs_opt,*vs.digest);
-        if (!ps.task) ps.task = compile(program.ps,pixel_modules,archive.prewarmed_ps,ps_opt,*ps.digest);
+        if (!vs.task) vs.task = compile(program.vs,vertex_modules,archive.prewarmed_vs,vs_opt,*vs.digest,background);
+        if (!ps.task) ps.task = compile(program.ps,pixel_modules,archive.prewarmed_ps,ps_opt,*ps.digest,background);
         auto pipe_promise = std::make_shared<PipelinePromise>();
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
@@ -2174,7 +2178,7 @@ struct Raster::Impl {
         auto remaining = std::make_shared<std::atomic<int>>(2);
         auto vs_task = vs.task;
         auto ps_task = ps.task;
-        auto on_stage = [this,state,key,vs_task,ps_task,pipe_promise,remaining]() mutable {
+        auto on_stage = [this,state,key,vs_task,ps_task,pipe_promise,remaining,background]() mutable {
             if (remaining->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
             compiler.post([this,state,key,vs_task=std::move(vs_task),ps_task=std::move(ps_task),
                            pipe_promise=std::move(pipe_promise)]() mutable {
@@ -2195,7 +2199,7 @@ struct Raster::Impl {
                 } catch (const std::exception &e) {
                     log_line("Vulkan recipe cache update failed: %s",e.what());
                 }
-            });
+            },background);
         };
         vs_task->on_complete(on_stage);
         ps_task->on_complete(on_stage);
@@ -4674,23 +4678,36 @@ struct Raster::Impl {
         }
         const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
             fetch_inputs.decode(s,shader_bytes,shader_bytes.key(resources.current_batch()));
-        auto &set = pipelines_for(prog, layout, s);
-        auto &slot = set.lookup(state, device.eds3_blend);
-        if (!slot.future.valid()) {
-            ++counts.pipelines;
-            slot.future = request_pipeline(prog,set,state,slot);
-            counts.cached += slot.from_archive;
-            if (!pending_prewarm.empty()) prewarm_next();
-        }
-        // A draw can retain an in-flight prewarm even after the archive drops a failed build.
-        if (slot.from_archive && slot.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            slot.from_archive = false;
-            try {
-                slot.future.get();
-            } catch (...) {
-                slot.future = request_pipeline(prog,set,state,slot);
+        const auto pipeline_slot = [&](PipelineSet &set, bool background) -> PipelineSlot & {
+            auto &slot = set.lookup(state, device.eds3_blend);
+            if (!slot.future.valid()) {
+                ++counts.pipelines;
+                slot.future = request_pipeline(prog,set,state,slot,background);
+                counts.cached += slot.from_archive;
+                if (!pending_prewarm.empty()) prewarm_next();
             }
+            // A draw can retain an in-flight prewarm even after the archive drops a failed build.
+            if (slot.from_archive && slot.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                slot.from_archive = false;
+                try {
+                    slot.future.get();
+                } catch (...) {
+                    slot.future = request_pipeline(prog,set,state,slot,background);
+                }
+            }
+            return slot;
+        };
+        auto &set = pipelines_for(prog, layout, s);
+        auto *chosen = &set == &prog.generic || !generic_first ? nullptr : &set.lookup(state, device.eds3_blend);
+        if (chosen && !chosen->settled && (!chosen->future.valid() ||
+                chosen->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+            // The generic request goes first, so the fragment stage they share is not left to the background.
+            chosen = &pipeline_slot(prog.generic,false);
+            pipeline_slot(set,true);
+        } else {
+            chosen = &pipeline_slot(set,false);
         }
+        auto &slot = *chosen;
         constexpr size_t max_pending_draws = 1024;
         if (pending.size() >= max_pending_draws) flush();
         (void)r.commands();
