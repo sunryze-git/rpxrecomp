@@ -5,6 +5,8 @@ CXX ?= c++
 RUNTIME ?= $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
 RUNTIME := $(RUNTIME)
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
+# HOST can name a program's output directory (recomp.mk), so recipes give it to the shell with
+# shell_quote (texel-shaders.mk).
 RUNTIME_PACKAGES := sdl3 vulkan shaderc zlib libssl libcrypto libavcodec libavutil
 TARGET_MACHINE := $(shell $(CXX) -dumpmachine)
 WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
@@ -38,13 +40,13 @@ UI_BUILD := $(abspath $(HOST))/qt
 $(HOST)/gx2_vk_host.o: CPPFLAGS += -DCAFE_WITH_QT
 
 host: $(OBJECTS)
-	@cmake -S $(UI) -B $(UI_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=Release \
-	    -DCAFE_OBJECTS="$(abspath $(OBJECTS))" -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
-	@cmake --build $(UI_BUILD) $(if $(JOBS),--parallel $(JOBS))
+	@cmake -S $(call shell_quote,$(UI)) -B $(call shell_quote,$(UI_BUILD)) -G Ninja -DCMAKE_BUILD_TYPE=Release \
+	    -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
+	@cmake --build $(call shell_quote,$(UI_BUILD)) $(if $(JOBS),--parallel $(JOBS))
 
 $(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
-	@mkdir -p $(HOST)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c -o $@ $<
+	@mkdir -p $(call shell_quote,$(HOST))
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c -o $(call shell_quote,$@) $(call shell_quote,$<)
 
 GX2_EMITTER_SOURCES := $(sort $(wildcard $(RUNTIME)/gx2_shader*.cpp $(RUNTIME)/gx2_shader*.h))
 $(HOST)/gx2_vk_prewarm.o: $(GX2_EMITTER_SOURCES)
@@ -59,10 +61,10 @@ endif
 VERSION_LINE := extern const char cafe_version[]; const char cafe_version[] = "$(or $(CAFE_VERSION),unknown)";
 .PHONY: version
 $(HOST)/version.cpp: version
-	@mkdir -p $(HOST)
-	@echo '$(VERSION_LINE)' | cmp -s - $@ || echo '$(VERSION_LINE)' >$@
+	@mkdir -p $(call shell_quote,$(HOST))
+	@echo '$(VERSION_LINE)' | cmp -s - $(call shell_quote,$@) || echo '$(VERSION_LINE)' >$(call shell_quote,$@)
 $(HOST)/version.o: $(HOST)/version.cpp
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) $(CXXFLAGS) -c -o $(call shell_quote,$@) $(call shell_quote,$<)
 
 # Guest arithmetic, with the rules recomp.mk gives recompiled code.
 $(HOST)/ppc_interpreter.o: CXXFLAGS += -ffp-contract=off -fno-math-errno -frounding-math

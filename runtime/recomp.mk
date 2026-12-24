@@ -6,7 +6,8 @@ CC ?= cc
 OPT ?= -O2
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 # HOST can name the output directory: the shell and the submake take it as it is.
-HOST_ARG = 'HOST=$(subst ','\'',$(subst $$,$$$$,$(HOST)))'
+shell_quote = '$(subst ','\'',$(1))'
+HOST_ARG = $(call shell_quote,HOST=$(subst $$,$$$$,$(HOST)))
 # What the script runs. A package names its image, whose files are mounted somewhere else each time.
 CAFE ?= $(HOST)/cafe
 TARGET_MACHINE := $(shell $(CC) -dumpmachine)
@@ -140,7 +141,7 @@ $(APP).dll: $(OBJECTS) $(RUNTIME)/recomp.mk $(HOST)/libcafe.dll.a
 	@$(RPX_RECORD)
 
 $(APP): Makefile $(RUNTIME)/recomp.mk | $(APP).so
-	printf '#!/bin/sh\nexec "%s" "$$(dirname "$$0")/%s" "$$@"\n' '$(subst ','\'',$(CAFE))' '$(notdir $(APP)).so' >'$@'
+	printf '#!/bin/sh\nexec %s "$$(dirname "$$0")/%s" "$$@"\n' $(call shell_quote,$(call shell_quote,$(CAFE))) '$(notdir $(APP)).so' >'$@'
 	chmod +x '$@'
 	@$(RPX_RECORD)
 

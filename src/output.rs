@@ -290,6 +290,49 @@ mod tests {
         }
     }
 
+    /// The host's own rules and the script that runs the program take it as it is too.
+    #[test]
+    fn the_output_directory_name_stays_out_of_the_shell_in_the_host_build_and_the_run_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Staging::new(&std::env::temp_dir().join("host")).unwrap();
+        let runtime = scratch.path.join("a runtime");
+        let tools = scratch.path.join("tools");
+        fs::create_dir(&runtime).unwrap();
+        fs::create_dir(&tools).unwrap();
+        let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
+        for file in ["recomp.mk", "host.mk", "texel-shaders.mk"] {
+            fs::copy(rules.join(file), runtime.join(file)).unwrap();
+        }
+        for file in ["recomp_abi.h", "ppc.h", "one.cpp"] {
+            fs::write(runtime.join(file), "").unwrap();
+        }
+        let script = |path: &Path, text: &str| {
+            fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // In place of CMake, which would link the host.
+        script(&tools.join("cmake"), "touch linked");
+        let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+        for name in ["x$(touch${IFS}made)", "it's"] {
+            let output = scratch.path.join(name);
+            let mut out = Output::new(&output, &[]).unwrap();
+            let runtime = out.runtime(&runtime).unwrap();
+            out.makefile(&format!("RUNTIME := {runtime}\nMEM_BASE := 0x1\n"), "recomp").unwrap();
+            let make = |arguments: &[&str]| {
+                let mut command = std::process::Command::new("make");
+                command.arg("-C").arg(&output).args(["-f", "Makefile", "CXX=true"]).args(arguments);
+                assert!(command.env("PATH", &path).status().unwrap().success(), "{name}: {arguments:?}");
+            };
+            make(&["host"]);
+            assert!(output.join("linked").exists(), "{name}");
+            script(&output.join("build/recomp/host/cafe"), "touch ran");
+            make(&["-o", "app.so", "app"]);
+            let run = std::process::Command::new("./app").current_dir(&output).status().unwrap();
+            assert!(run.success() && output.join("ran").exists(), "{name}");
+            assert!(!output.join("made").exists(), "{name}");
+        }
+    }
+
     #[test]
     fn runtime_link_is_owned_and_published_with_the_makefile() {
         let scratch = Staging::new(&std::env::temp_dir().join("runtime")).unwrap();
