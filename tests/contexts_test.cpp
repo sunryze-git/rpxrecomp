@@ -106,6 +106,7 @@ static void longjmp_from_interrupt(PPCContext *);
 static void setjmp_in_callback(PPCContext *);
 static void frames_entry(PPCContext *);
 static void frames_restarted(PPCContext *);
+static void load_first_context(PPCContext *);
 #endif
 ppc_func_t *ppc_lookup(uint32_t addr) {
 #ifdef PPC_FIBERS
@@ -116,6 +117,7 @@ ppc_func_t *ppc_lookup(uint32_t addr) {
     if (addr == 0x2010) return frames_entry;
     if (addr == 0x2014) return frames_restarted;
     if (addr == 0x2018) return setjmp_in_callback;
+    if (addr == 0x201C) return load_first_context;
 #endif
     if (addr == 0x1238) return wait_before_park;
     if (addr == kAllocate) return allocate;
@@ -504,6 +506,22 @@ static void load_saved_context(PPCContext *c) {
 
 static void setjmp_then_load(PPCContext *c) { bundle_setjmp_call(c, load_saved_context, do_nothing); }
 
+// Leaves the core to another context, which loads the first one.
+static void load_other_context(PPCContext *c) {
+    constexpr uint32_t kSecondThread = 0x10002000;
+    write_context(*c, kThread, self("load")->resume, kMsrUser);
+    write_context(*c, kSecondThread, 0x201C, kMsrUser);
+    sched_enter();
+    load(c, kSecondThread);
+}
+
+static void load_first_context(PPCContext *c) {
+    sched_enter();
+    load(c, kThread);
+}
+
+static void setjmp_then_switch(PPCContext *c) { bundle_setjmp_call(c, load_other_context, do_nothing); }
+
 static void after_load(PPCContext *c) {
     check(!bundle_jump_count(c), c, "a setjmp deeper than a resumed save point is still live");
 }
@@ -564,6 +582,7 @@ static void frames_entry(PPCContext *c) {
     bundle_save_point_call(c, kThread, longjmp_under_save_point, do_nothing);
     bundle_setjmp_call(c, interrupt_and_return, do_nothing);
     bundle_save_point_call(c, kThread, setjmp_then_load, after_load);
+    bundle_save_point_call(c, kThread, setjmp_then_switch, after_load);
     bundle_save_point_call(c, kOtherContext, setjmp_then_restart, do_nothing);
     abort();
 }
