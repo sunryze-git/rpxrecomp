@@ -24,6 +24,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <iphlpapi.h>
@@ -237,31 +238,42 @@ bool host_allowed() {
     return value;
 }
 
-// The IPv4 addresses of the host's interfaces and of all hosts on their networks, in host byte order;
-// left alone if they cannot be read.
-void read_host_addresses(std::vector<uint32_t> &addresses);
+// First and last addresses of ranges, in host byte order.
+using AddressRanges = std::vector<std::pair<uint32_t, uint32_t>>;
+
+// The IPv4 addresses that reach the host through its interfaces; false if they cannot be read.
+bool read_host_addresses(AddressRanges &ranges);
 
 // Adds an interface's address and the first and last of its network, which can both mean all its hosts.
-void add_host_addresses(std::vector<uint32_t> &addresses, uint32_t address, uint32_t netmask) {
-    addresses.push_back(address);
+// The host has the whole network of a loopback interface.
+void add_host_addresses(AddressRanges &ranges, uint32_t address, uint32_t netmask, bool loopback) {
+    const uint32_t first = address & netmask, last = address | ~netmask;
+    if (loopback) return ranges.push_back({first, last}), void();
+    ranges.push_back({address, address});
     if (~netmask <= 1) return; // a network of one or two hosts has no such address
-    addresses.push_back(address & netmask);
-    addresses.push_back(address | ~netmask);
+    ranges.push_back({first, first});
+    ranges.push_back({last, last});
 }
 
 // Whether what is sent to an address, in host byte order, can reach the host itself: loopback,
 // 0.0.0.0/8, an interface's address, multicast and broadcast, of which the host gets a copy. Also
-// true for link-local addresses.
+// true for link-local addresses, and for all while the host's own cannot be told apart.
 bool is_host(uint32_t address) {
     if (address >> 24 == 127 || address >> 24 == 0 || address >> 16 == 0xA9FE || address >> 28 >= 14) return true;
     // Read again once a second at most, as sendto asks for every datagram.
-    static std::vector<uint32_t> own;
+    static AddressRanges own;
+    static bool known = false;
     static std::chrono::steady_clock::time_point next;
     if (auto now = std::chrono::steady_clock::now(); now >= next) {
         next = now + std::chrono::seconds(1);
-        read_host_addresses(own);
+        own.clear();
+        known = read_host_addresses(own);
+        if (static bool logged = false; !known && !std::exchange(logged, true))
+            log_line("socket: the host's addresses cannot be read, so titles reach no other address");
     }
-    return std::find(own.begin(), own.end(), address) != own.end();
+    return !known || std::any_of(own.begin(), own.end(), [address](const auto &range) {
+        return address >= range.first && address <= range.second;
+    });
 }
 
 // Whether only a guest socket can receive what a socket of `type` sends to an address of the host: a
@@ -879,7 +891,7 @@ class Socket : public ios::Device {
             report("DNS query type", ld8(block + kDnsQueryType));
             return failure(kInval);
         }
-        std::string name((const char *)host(block), strnlen((const char *)host(block), kDnsQueryType));
+        std::string name = guest_text(host<char>(block), kDnsQueryType);
         struct Found {
             std::vector<uint32_t> addresses;
             std::string canonical;
@@ -1061,15 +1073,16 @@ IP_ADAPTER_ADDRESSES *list_adapters(std::vector<uint8_t> &buffer) {
     return status == NO_ERROR ? (IP_ADAPTER_ADDRESSES *)buffer.data() : nullptr;
 }
 
-void read_host_addresses(std::vector<uint32_t> &addresses) {
+bool read_host_addresses(AddressRanges &ranges) {
     std::vector<uint8_t> buffer;
     auto *list = list_adapters(buffer);
-    if (!list) return;
-    addresses.clear();
+    if (!list) return false;
     for (auto *adapter = list; adapter; adapter = adapter->Next)
         for (auto *unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next)
-            add_host_addresses(addresses, ipv4(unicast->Address),
-                               unicast->OnLinkPrefixLength ? ~0u << (32 - unicast->OnLinkPrefixLength) : 0);
+            add_host_addresses(ranges, ipv4(unicast->Address),
+                               unicast->OnLinkPrefixLength ? ~0u << (32 - unicast->OnLinkPrefixLength) : 0,
+                               adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK);
+    return true;
 }
 
 // The first adapter that is up with an IPv4 address, preferring one with a default gateway, and its
@@ -1094,17 +1107,21 @@ void read_adapters(net::Interface &result) {
     }
 }
 #else
-void read_host_addresses(std::vector<uint32_t> &addresses) {
+bool read_host_addresses(AddressRanges &ranges) {
     ifaddrs *list = nullptr;
-    if (getifaddrs(&list) != 0) return;
-    addresses.clear();
+    if (getifaddrs(&list) != 0) return false;
     auto ipv4 = [](const sockaddr *address) { return ntohl(((const sockaddr_in *)address)->sin_addr.s_addr); };
     for (ifaddrs *entry = list; entry; entry = entry->ifa_next) {
         if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET) continue;
-        add_host_addresses(addresses, ipv4(entry->ifa_addr), entry->ifa_netmask ? ipv4(entry->ifa_netmask) : ~0u);
-        if (entry->ifa_flags & IFF_BROADCAST && entry->ifa_broadaddr) addresses.push_back(ipv4(entry->ifa_broadaddr));
+        add_host_addresses(ranges, ipv4(entry->ifa_addr), entry->ifa_netmask ? ipv4(entry->ifa_netmask) : ~0u,
+                           entry->ifa_flags & IFF_LOOPBACK);
+        if (entry->ifa_flags & IFF_BROADCAST && entry->ifa_broadaddr) {
+            const uint32_t broadcast = ipv4(entry->ifa_broadaddr);
+            ranges.push_back({broadcast, broadcast});
+        }
     }
     freeifaddrs(list);
+    return true;
 }
 
 // The first IPv4 nameservers of the host's resolver configuration.

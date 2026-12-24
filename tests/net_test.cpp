@@ -1034,6 +1034,19 @@ void test_policy() {
     int32_t handle = open_device("/dev/socket");
     uint32_t own = net::host_interface().address;
 
+    // Without a descriptor left the host's addresses cannot be read, and then any address could be its own.
+    if (own) {
+        int32_t fd = guest_socket(handle, 2);
+        rlimit before;
+        CHECK(getrlimit(RLIMIT_NOFILE, &before) == 0);
+        const rlimit none{0, before.rlim_max};
+        CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
+        CHECK(guest_connect(handle, fd, 9, own) == kNetUnreach);
+        CHECK(setrlimit(RLIMIT_NOFILE, &before) == 0);
+        CHECK(guest_close(handle, fd) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100)); // until they are read again
+    }
+
     uint16_t port = 0;
     int service = host_socket(SOCK_STREAM, INADDR_ANY, port);
     for (uint32_t ip : {(uint32_t)INADDR_LOOPBACK, (uint32_t)INADDR_ANY, kOther, kLinkLocal, own}) {
