@@ -111,6 +111,13 @@ bool split_path(const std::string &path, std::vector<std::string> &parts) {
     return true;
 }
 
+// Whether a host path is the directory or lies below it, ignoring case: where the file system does,
+// a path keeps the guest's case.
+bool in_tree(const std::string &host, const std::string &directory) {
+    return strncasecmp(host.c_str(), directory.c_str(), directory.size()) == 0 &&
+           (host.size() == directory.size() || host[directory.size()] == '/');
+}
+
 bool is_directory(const std::string &path) {
     struct stat info;
     return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
@@ -473,19 +480,11 @@ std::string Nand::update_content_directory(uint64_t title_id) const {
 // Under the RAM volume, which Nand::open empties, so nothing outlives a run.
 std::string Nand::merge_root() const { return root_ + "/ram/content-merge"; }
 
-bool Nand::in_merge_root(const std::string &host) const {
-    if (root_.empty()) return false;
-    const std::string root = merge_root();
-    return host.compare(0, root.size(), root) == 0 && (host.size() == root.size() || host[root.size()] == '/');
-}
+bool Nand::in_merge_root(const std::string &host) const { return !root_.empty() && in_tree(host, merge_root()); }
 
 std::string Nand::aoc_link_root() const { return root_ + "/ram/aoc-link"; }
 
-bool Nand::in_aoc_link_root(const std::string &host) const {
-    if (root_.empty()) return false;
-    const std::string root = aoc_link_root();
-    return host.compare(0, root.size(), root) == 0 && (host.size() == root.size() || host[root.size()] == '/');
-}
+bool Nand::in_aoc_link_root(const std::string &host) const { return !root_.empty() && in_tree(host, aoc_link_root()); }
 
 std::string Nand::merged_directory(const std::string &base, const std::string &update) {
     namespace stdfs = std::filesystem;

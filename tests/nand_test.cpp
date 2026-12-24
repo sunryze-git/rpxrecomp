@@ -555,6 +555,10 @@ static void test_protected_ancestors(const fs::path &base) {
     CHECK(nand->make_dirs((root / "mlc/usr-tmp").string()) && nand->remove((root / "mlc/usr-tmp").string()));
     CHECK(nand->rename((root / "slc/config").string(), (root / "slc/config2").string()));
 
+    // Where the file system ignores case, the merged content and the add-on links have other names.
+    for (const char *name : {"ram/content-merge/1", "ram/CONTENT-MERGE/1", "ram/Aoc-Link"})
+        CHECK(nand->read_only((root / name).string()) && nand->read_only((root / name).string(), "a"));
+
     fs::path vol = base / "ancestors-vol";
     auto fallback = Nand::vol(vol.string());
     for (const char *directory : {"storage_mlc01", "storage_mlc01/sys", "storage_mlc01/USR", "storage_slc01", "system", "system_slc"}) {
