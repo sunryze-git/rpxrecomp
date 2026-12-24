@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <limits>
 
 namespace remote {
 
@@ -38,6 +39,8 @@ signals:
 protected:
     void adopt(QLocalSocket *connection);
     void send(Message type, const std::function<void(QDataStream &)> &fill = {});
+    // The longest message the other side has a reason to send. A longer one ends the connection.
+    virtual qsizetype longest() const { return std::numeric_limits<quint32>::max(); }
     virtual void handle(Message type, QDataStream &in) = 0;
     QPointer<QLocalSocket> socket;
 
@@ -97,6 +100,7 @@ signals:
     void titleWanted(quint64 id);
 
 protected:
+    qsizetype longest() const override;
     void handle(Message type, QDataStream &in) override;
 
 private:
@@ -111,6 +115,8 @@ private:
     QPointer<QProcess> process;
     std::array<Picture, 4> pictures;
     quint64 arrivals = 0;
+    // Of the sizes asked for on this connection, in bytes. One asked for earlier can still be on its way.
+    qsizetype largest_picture = 0;
     uint64_t title_id = 0;
     bool statistics = false, stop_requested = false, wants_mouse = false;
     CafeUiPerformance latest{};

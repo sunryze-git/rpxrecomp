@@ -3,6 +3,7 @@
 #include "guestview.h"
 #include "latinkey.h"
 #include "remote.h"
+#include <QFile>
 #include <QGuiApplication>
 #include <QQuickWindow>
 #include <QSGSimpleTextureNode>
@@ -54,6 +55,102 @@ void require(bool condition, const char *what) {
     if (condition) return;
     std::fprintf(stderr, "guestview_test: %s\n", what);
     std::exit(1);
+}
+
+void check(bool condition, const char *what) {
+    if (condition) return;
+    std::fprintf(stderr, "guestview_test: %s\n", what);
+    ++failures;
+}
+
+// The most address space the process has had, in KiB.
+long address_space_peak() {
+    QFile status("/proc/self/status");
+    if (!status.open(QIODevice::ReadOnly)) return 0;
+    for (const QByteArray &line : status.readAll().split('\n'))
+        if (line.startsWith("VmPeak:")) return line.mid(7).trimmed().split(' ').first().toLong();
+    return 0;
+}
+
+// The title's process runs the guest, so the window trusts nothing it sends.
+void hostile_title(remote::Link &link) {
+    QLocalSocket title;
+    int fences = 0;
+    const auto counting = QObject::connect(&link, &remote::Link::titleArrived, [&] { ++fences; });
+    const auto connect = [&] {
+        title.abort();
+        link.close();
+        require(QTest::qWaitFor([&] { return !link.connected(); }), "the title stays connected");
+        title.connectToServer(link.open());
+        require(QTest::qWaitFor([&] { return link.connected(); }), "a hostile title does not connect");
+    };
+    // A message that claims `length` bytes and brings these.
+    const auto send = [&](quint32 length, remote::Message type, const QByteArray &body) {
+        QByteArray header;
+        QDataStream(&header, QIODevice::WriteOnly) << length << quint8(type);
+        title.write(header + body);
+        title.flush();
+    };
+    const auto message = [&](remote::Message type, const QByteArray &body) { send(quint32(body.size() + 1), type, body); };
+    // Waits until the window has handled everything sent so far.
+    const auto handled = [&] {
+        const int before = fences;
+        message(remote::Message::Title, QByteArray(8, '\0'));
+        require(QTest::qWaitFor([&] { return fences > before; }), "the window stops listening");
+    };
+    const auto statistics = [](const CafeUiPerformance &stats, qsizetype size = sizeof(CafeUiPerformance)) {
+        return QByteArray(reinterpret_cast<const char *>(&stats), size);
+    };
+    const auto frame = [](quint32 width, quint32 height, const QByteArray &pixels) {
+        QByteArray body;
+        QDataStream(&body, QIODevice::WriteOnly) << quint32(CAFE_UI_SCREEN_GAMEPAD) << width << height;
+        return body + pixels;
+    };
+
+    connect();
+    CafeUiPerformance stats, shown_stats;
+    stats.frames = 7;
+    stats.count = 3;
+    message(remote::Message::Performance, statistics(stats));
+    handled();
+    CafeUiPerformance cut;
+    cut.frames = 9;
+    message(remote::Message::Performance, statistics(cut, 8));
+    handled();
+    link.performance(true, &shown_stats);
+    check(shown_stats.frames == 7 && shown_stats.count == 3, "statistics that were cut short are taken");
+    for (const uint32_t count : {CafeUiPerformance::capacity + 80, UINT32_MAX}) {
+        stats.count = count;
+        message(remote::Message::Performance, statistics(stats));
+        handled();
+        link.performance(true, &shown_stats);
+        check(shown_stats.count == CafeUiPerformance::capacity, "more intervals are counted than there are");
+    }
+
+    // A picture that is not there takes no room.
+    const long before = address_space_peak();
+    message(remote::Message::Frame, frame(16384, 16384, {}));
+    handled();
+    check(address_space_peak() - before < 512 * 1024, "a picture that did not arrive got memory");
+    check(link.frame(CAFE_UI_SCREEN_GAMEPAD).isNull(), "a picture that did not arrive is shown");
+
+    // A picture of a size the window asked for earlier can still be on its way.
+    link.want(CAFE_UI_SCREEN_GAMEPAD, kWidth, kHeight);
+    link.want(CAFE_UI_SCREEN_GAMEPAD, kWidth / 2, kHeight / 2);
+    message(remote::Message::Frame, frame(kWidth, kHeight, QByteArray(kWidth * kHeight * 4, '\x40')));
+    handled();
+    check(link.frame(CAFE_UI_SCREEN_GAMEPAD).size() == QSize(kWidth, kHeight), "a late picture is lost");
+
+    // Nothing longer than the largest picture asked for is waited for.
+    for (const quint32 length : {quint32(14 + kWidth * kHeight * 4), quint32(UINT32_MAX)}) {
+        connect();
+        link.want(CAFE_UI_SCREEN_GAMEPAD, kWidth, kHeight);
+        send(length, remote::Message::Frame, {});
+        check(QTest::qWaitFor([&] { return !link.connected(); }, 1000), "the window waits for a message that is too long");
+    }
+    QObject::disconnect(counting);
+    title.abort();
+    link.close();
 }
 } // namespace
 
@@ -296,6 +393,7 @@ int main(int argc, char **argv) {
     require(QTest::qWaitFor([&] { return !hidden(); }), "the pointer stays hidden without a title");
 
     end();
+    hostile_title(link);
     remote::Link::setCurrent(nullptr);
     if (failures) return 1;
     std::printf("guestview: ok\n");

@@ -2,6 +2,8 @@
 #include <QCoreApplication>
 #include <QDataStream>
 #include <QTimer>
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace remote {
@@ -38,6 +40,13 @@ void Channel::read() {
         quint32 size = 0;
         if (buffer.size() < qsizetype(sizeof size)) return;
         QDataStream(buffer) >> size;
+        if (qsizetype(size) > longest()) {
+            std::fprintf(stderr, "cafe: dropped a connection for a message of %u bytes\n", size);
+            // Nothing after it can be read without it.
+            buffer.clear();
+            socket->abort();
+            return;
+        }
         if (buffer.size() < qsizetype(sizeof size) + qsizetype(size)) return;
         const QByteArray body = QByteArray::fromRawData(buffer.constData() + sizeof size, size);
         QDataStream in(body);
@@ -82,6 +91,12 @@ void Link::reset() {
     title_id = 0;
     statistics = wants_mouse = false;
     latest = {};
+    largest_picture = 0;
+}
+
+// A message is its type and its fields, a picture's being its view, its size and its pixels.
+qsizetype Link::longest() const {
+    return 1 + std::max<qsizetype>(sizeof(CafeUiPerformance), 3 * sizeof(quint32) + largest_picture);
 }
 
 void Link::stop() {
@@ -138,6 +153,7 @@ void Link::want(uint32_t screens, uint32_t width, uint32_t height) {
     slot.width = width;
     slot.height = height;
     slot.outstanding = true;
+    largest_picture = std::max(largest_picture, qsizetype(width) * height * 4);
     send(Message::Want, [&](QDataStream &out) { out << quint32(screens & 3) << quint32(width) << quint32(height); });
 }
 
@@ -160,8 +176,9 @@ void Link::handle(Message type, QDataStream &in) {
         in >> view >> width >> height;
         if (view > 3 || !width || !height || width > kMaxSide || height > kMaxSide) return;
         auto &slot = pictures[view];
-        QImage image(int(width), int(height), QImage::Format_RGBX8888);
         const qint64 bytes = qint64(width) * height * 4;
+        // A picture whose pixels did not come gets no memory.
+        QImage image = in.device()->bytesAvailable() < bytes ? QImage() : QImage(int(width), int(height), QImage::Format_RGBX8888);
         if (image.isNull() || in.readRawData(reinterpret_cast<char *>(image.bits()), int(bytes)) != bytes) {
             slot.outstanding = false;
             return;
@@ -179,7 +196,14 @@ void Link::handle(Message type, QDataStream &in) {
         emit titleArrived();
         break;
     }
-    case Message::Performance: in.readRawData(reinterpret_cast<char *>(&latest), sizeof latest); break;
+    case Message::Performance: {
+        CafeUiPerformance stats;
+        if (in.readRawData(reinterpret_cast<char *>(&stats), sizeof stats) != sizeof stats) break;
+        // It says how many of the intervals to read.
+        stats.count = std::min(stats.count, CafeUiPerformance::capacity);
+        latest = stats;
+        break;
+    }
     case Message::Missing: {
         quint64 id = 0;
         in >> id;
