@@ -282,6 +282,12 @@ void test_boot() {
     CHECK(!g_driver_in_foreground);
     call("__KernelHostDriverAcquired", 0);
     CHECK(g_driver_in_foreground);
+    // The context is the guest's: one past the registered drivers is refused.
+    for (uint32_t index : {1u, 0x1000u, 0xFFFFFFFFu}) {
+        CHECK(call("__KernelHostDriverAcquired", index) == kError);
+        CHECK(call("__KernelHostDriverReleased", index) == kError);
+    }
+    CHECK(g_driver_in_foreground);
 
     // Step 2: boot information for a warm boot, and the notification word.
     constexpr uint32_t kInfo = 0x10100000;

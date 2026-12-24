@@ -980,12 +980,14 @@ void register_host_drivers(PPCContext *c, KProcess &p) {
 } // namespace
 
 HLE(__KernelHostDriverAcquired) {
-    if (g_log) log("%s acquired the foreground", host_drivers().at(ARG(0)).name);
+    if (ARG(0) >= host_drivers().size()) RETURN(kError);
+    if (g_log) log("%s acquired the foreground", host_drivers()[ARG(0)].name);
     host_drivers()[ARG(0)].acquired_foreground();
     RETURN(0);
 }
 HLE(__KernelHostDriverReleased) {
-    if (g_log) log("%s released the foreground", host_drivers().at(ARG(0)).name);
+    if (ARG(0) >= host_drivers().size()) RETURN(kError);
+    if (g_log) log("%s released the foreground", host_drivers()[ARG(0)].name);
     host_drivers()[ARG(0)].released_foreground();
     RETURN(0);
 }
