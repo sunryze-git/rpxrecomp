@@ -7985,7 +7985,7 @@ void depth_as_r16() {
     assert(recorder.readback_plane(cpu.image,VK_IMAGE_ASPECT_COLOR_BIT,0,1,2) == zero);
 }
 
-// A texture narrower than the padded depth target it reads converts the target's bytes in the element
+// A texture smaller than the padded depth target it reads converts the target's bytes in the element
 // order its descriptor names.
 void cropped_depth_order() {
     using namespace gx2::vk;
@@ -7993,38 +7993,54 @@ void cropped_depth_order() {
     Recorder recorder(device);
     std::vector<float> z(64*64);
     for (uint32_t i = 0; i < z.size(); ++i) z[i] = float(i) / 4096;
-    for (uint32_t format : {5u, 0x0eu}) {
+    for (uint32_t format : {5u, 0x0eu})
+    for (uint32_t layers : {1u, 2u}) {
         Resources resources(device,recorder);
         auto from = fixture_surface(0x30000,format);
         from.width = from.height = 64;
+        from.dim = layers > 1 ? 5 : 1;
+        from.depth = layers;
         from.tile_mode = 4;
         from.use = 4;
         gx2::calc_surface(from);
-        const auto target = resources.depth(from).image;
-        recorder.upload_plane(target,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_plane(target->format,z));
-        resources.written(from,0,0,true);
+        auto drawn = [&](uint32_t layer) {
+            auto plane = z;
+            if (layer) std::ranges::reverse(plane);
+            return plane;
+        };
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            const auto target = resources.depth(from,layer).image;
+            recorder.upload_plane(target,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,depth_plane(target->format,drawn(layer)));
+            resources.written(from,0,layer,true);
+        }
         gx2::Texture tex{};
         tex.surface = from;
         tex.surface.width = 56;
+        tex.surface.height = 60;
         gx2::calc_surface(tex.surface);
-        assert(tex.surface.pitch == from.pitch);
-        tex.view_num_mips = tex.view_num_slices = 1;
+        assert(tex.surface.pitch == from.pitch && tex.surface.image_size == from.image_size);
+        tex.view_num_mips = 1;
+        tex.view_num_slices = layers;
         const uint32_t bytes = gx2::format_bits(format) / 8;
         std::vector<std::vector<uint8_t>> texels;
         const bool orders[] = {true,false,true};
         for (bool depth_order : orders) {
             tex.surface.use = depth_order ? 4 : 1;
             const auto view = resources.sample(tex);
-            texels.push_back(recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,bytes));
+            for (uint32_t layer = 0; layer < layers; ++layer)
+                texels.push_back(recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,bytes));
         }
         resources.store_surface(from);
-        for (size_t n = 0; n < std::size(orders); ++n) {
+        for (size_t n = 0; n < texels.size(); ++n) {
             uint32_t width, height;
-            assert(gx2::read_level(tex.surface,0,0,width,height,orders[n]) == texels[n]);
+            assert(gx2::read_level(tex.surface,0,n % layers,width,height,orders[n / layers]) == texels[n]);
         }
         if (format == 0x0e)
-            for (uint32_t y = 0; y < 64; ++y)
-                assert(!std::memcmp(texels[0].data() + y*56*4,&z[y*64],56*4));
+            for (uint32_t layer = 0; layer < layers; ++layer) {
+                const auto expected = drawn(layer);
+                for (uint32_t y = 0; y < 60; ++y)
+                    assert(!std::memcmp(texels[layer].data() + y*56*4,&expected[y*64],56*4));
+            }
         recorder.finish(true);
     }
 }

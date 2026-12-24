@@ -124,6 +124,10 @@ private:
     // tile or tile_depth, by the image's aspects, with depth and stencil.
     void tile_any(const ImagePtr &, uint32_t mip, uint32_t layer, const TexelLevel &, uint32_t slice,
                   Recorder::BufferSlice tiled, VkDeviceSize tiled_bytes);
+    static bool same_texels(const ImagePtr &from, const TexelLevel &from_level, uint64_t from_layers,
+                            const TexelLevel &to_level, TexelConversion, uint32_t to_layers);
+    // Copies the depth of the first layers of from into an aspect of to with texels of the same size.
+    void copy_texels(const ImagePtr &from, const ImagePtr &to, VkImageAspectFlagBits aspect, VkExtent2D size, uint32_t layers);
     // A scratch copy of guest bytes, addressed from their first byte.
     Scratch stage(std::span<const uint8_t> bytes);
 };
