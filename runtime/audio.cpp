@@ -287,7 +287,10 @@ inline float cubic(float a, float b, float c, float d, float t) {
 // One frame of a voice: resampled, filtered and scaled by its volume. Returns the sample count.
 template <uint16_t Format, Resampler Mode>
 int render_samples(Voice &voice, float *out, int samples) {
-    const uint8_t *const base = MEM(voice.data);
+    // The offsets are the guest's: every address wraps within guest memory.
+    const uint8_t *const memory = MEM(0);
+    const uint32_t data = voice.data;
+    auto sample_data = [&](int64_t offset) { return memory + uint32_t(data + offset); };
     const bool loop = voice.loop;
     const bool streaming = voice.streaming;
     const bool streaming_loop = streaming && loop;
@@ -353,16 +356,16 @@ int render_samples(Voice &voice, float *out, int samples) {
             }
             int32_t sample;
             if constexpr (Format == kFormatPcm16) {
-                sample = read_be16(base + current * 2);
+                sample = read_be16(sample_data(current * 2));
             } else if constexpr (Format == kFormatPcm8) {
-                sample = (int8_t)base[current] << 8;
+                sample = (int8_t)*sample_data(current) << 8;
             } else {
                 if ((current & 15) == 0) {
-                    pred_scale = base[current >> 1];
+                    pred_scale = *sample_data(current >> 1);
                     update_adpcm_header();
                     current += 2;
                 }
-                uint8_t byte = base[current >> 1];
+                uint8_t byte = *sample_data(current >> 1);
                 int32_t nibble = (current & 1) ? (byte & 15) : (byte >> 4);
                 if (nibble >= 8) nibble -= 16;
                 int64_t sum = (int64_t)nibble * adpcm_scale * 2048 + 1024 + (int64_t)adpcm_c0 * hist0 + (int64_t)adpcm_c1 * hist1;

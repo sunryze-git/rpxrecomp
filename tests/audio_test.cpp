@@ -26,6 +26,8 @@ size_t process_local_register(void *(*)(), void (*)(void *)) { return 0; }
 Process::Process(bool) {}
 Process::~Process() {}
 
+#include <sys/mman.h>
+
 // Samples per frame the aux callback is to receive.
 int g_aux_samples = kFrameSamples;
 
@@ -431,6 +433,40 @@ void test_voice_offsets_before_data(uint8_t *memory) {
     assert(out[0] == 0x7F00 && !voice.running);
 }
 
+// A sample offset before the start of guest memory wraps to its end, and never reads the host's memory.
+void test_voice_offsets_wrap() {
+    constexpr size_t kBelow = 0x2000, kWindow = size_t{1} << 32, kTop = 0x1000;
+    uint8_t *map = (uint8_t *)mmap(nullptr, kBelow + kWindow, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    assert(map != MAP_FAILED);
+    uint8_t *memory = map + kBelow;
+    memset(map, 0x5E, kBelow);
+    memset(memory + kWindow - kTop, 0x12, kTop);
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    {
+        ProcessScope scope(&process);
+        for (uint16_t format : {kFormatPcm16, kFormatPcm8, kFormatAdpcm}) {
+            Voice voice{};
+            voice.addr = 0x4000;
+            voice.acquired = voice.running = true;
+            voice.interpolate = false;
+            voice.data = 0x100;
+            voice.format = format;
+            voice.current = uint32_t(-0x410);
+            voice.end_offset = 0x1000;
+            float out;
+            assert(render(voice, &out, 1) == 1);
+            if (format == kFormatPcm16) assert(out == 0x1212);
+            if (format == kFormatPcm8) assert(out == 0x1200);
+            if (format == kFormatAdpcm) assert(voice.pred_scale == 0x12);
+        }
+    }
+    munmap(map, kBelow + kWindow);
+}
+
 void test_stream_lifetime(uint8_t *memory) {
     assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
     Process process;
@@ -802,6 +838,8 @@ int main() {
     test_stolen_voice_reset_by_quit(memory);
     test_adpcm_overflow(memory);
     test_voice_offsets_before_data(memory);
+    test_voice_offsets_wrap();
+    ppc_mem = memory;
     test_src_clamp(memory);
     test_guest_sizes(memory);
     test_resampler(memory);
