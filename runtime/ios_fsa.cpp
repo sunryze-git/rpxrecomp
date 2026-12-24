@@ -476,7 +476,8 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     default: log_line("fsa: command 0x%x is not implemented", command); return kUnsupportedCommand;
     }
     // Commands on an open file, whose handle comes first.
-    NandFile *file = find_file(client, ld32(request + 4));
+    const uint32_t handle = ld32(request + 4);
+    NandFile *file = find_file(client, handle);
     if (!file) return kInvalidFileHandle;
     struct stat info;
     switch (command) {
@@ -491,7 +492,7 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     }
     // CloseFile.
     file->close();
-    client.files.erase(ld32(request + 4));
+    client.files.erase(handle);
     return kOk;
 }
 
