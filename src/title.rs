@@ -402,9 +402,11 @@ pub fn make_vol(title: &Title, storage: Option<&Path>, vol: &Path) -> io::Result
     }
     let staging = Staging::new(vol)?;
     if title.content.is_dir() {
-        copy_tree(&title.content, &staging.path.join("content"))?;
+        refuse_link(&title.content)?;
+        copy_title_tree(&title.content, &staging.path.join("content"))?;
     }
     if let Some(update) = title.update_content.as_ref().filter(|path| path.is_dir()) {
+        refuse_link(update)?;
         overlay_tree(update, &staging.path.join("content"))?;
     }
     if let Some(storage) = storage {
@@ -435,7 +437,8 @@ pub fn make_vol(title: &Title, storage: Option<&Path>, vol: &Path) -> io::Result
     }
 }
 
-/// Copies a directory tree. On btrfs and XFS the file copies share their data with the originals.
+/// Copies a directory tree. On btrfs and XFS the file copies share their data with the originals. It
+/// follows links, so it is for the user's own storage, which may keep parts on other drives.
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for path in list(from)? {
@@ -445,6 +448,32 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         } else {
             copy_writable(&path, &target)?;
         }
+    }
+    Ok(())
+}
+
+/// `copy_tree` for a title, which can come from anyone.
+pub(crate) fn copy_title_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for path in list(from)? {
+        refuse_link(&path)?;
+        let target = to.join(path.file_name().unwrap_or_default());
+        if path.is_dir() {
+            copy_title_tree(&path, &target)?;
+        } else {
+            copy_writable(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// A link in a title would copy a file of the user's to where the title reads it.
+fn refuse_link(path: &Path) -> io::Result<()> {
+    if path.is_symlink() {
+        return Err(io::Error::other(format!(
+            "{}: this game folder holds a link. Put the file or folder itself in its place",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -507,6 +536,7 @@ fn overlay_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     let existing = list(to)?;
     for path in list(from)? {
+        refuse_link(&path)?;
         let name = path.file_name().unwrap_or_default();
         let target = existing
             .iter()
@@ -705,6 +735,53 @@ mod tests {
         assert_eq!(read("keep.bin"), "old");
         assert_eq!(list(&vol.join("content")).unwrap().len(), 3);
         fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_a_title_is_not_copied() {
+        use std::os::unix::fs::symlink;
+        let scratch = Staging::new(&std::env::temp_dir().join("links")).unwrap();
+        let private = scratch.path.join("private");
+        write(&private.join("key"), "secret");
+        let title = |dir: &Path| Title {
+            name: "app".into(),
+            id: 0x0005000010176900,
+            program: dir.join("game/code/app.rpx"),
+            libraries: Vec::new(),
+            content: dir.join("game/content"),
+            update_content: Some(dir.join("update/content")),
+        };
+        for (n, (link, target)) in [
+            ("game/content/key", "private/key"),
+            ("game/content/dir/private", "private"),
+            ("game/content", "private"),
+            ("update/content/key", "private/key"),
+            ("update/content/private", "private"),
+            ("update/content", "private"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = scratch.path.join(n.to_string());
+            for part in ["game", "update"] {
+                if !link.ends_with(&format!("{part}/content")) {
+                    write(&dir.join(part).join("content/dir/file"), "data");
+                }
+            }
+            fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
+            symlink(scratch.path.join(target), dir.join(link)).unwrap();
+            let vol = dir.join("vol");
+            let error = make_vol(&title(&dir), None, &vol).unwrap_err().to_string();
+            assert!(error.contains(link), "{error}");
+            assert!(!vol.exists());
+        }
+        // The title itself can be reached by a link.
+        let dir = scratch.path.join("whole");
+        write(&dir.join("game/content/file"), "data");
+        symlink(&dir, scratch.path.join("by link")).unwrap();
+        let vol = scratch.path.join("vol");
+        make_vol(&title(&scratch.path.join("by link")), None, &vol).unwrap();
+        assert_eq!(fs::read_to_string(vol.join("content/file")).unwrap(), "data");
     }
 
     #[test]

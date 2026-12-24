@@ -79,7 +79,7 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     require_ticket(source, &rights, id)?;
 
     let staging = title::Staging::new(&destination).map_err(io_error(&destination))?;
-    title::copy_tree(source, &staging.path).map_err(io_error(&staging.path))?;
+    title::copy_title_tree(source, &staging.path).map_err(io_error(&staging.path))?;
     let mut files = BTreeMap::new();
     for path in files_under(&staging.path).map_err(io_error(&staging.path))? {
         let hash = sha256::file(&path).map_err(io_error(&path))?;
