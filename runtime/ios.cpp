@@ -282,6 +282,24 @@ int32_t answered(int32_t result, int32_t handle) {
     if (result == kKeep) fatal("a synchronous request on %s was kept", handle_text(handle).c_str());
     return result;
 }
+
+// coreinit's request holds a name of up to 0x1F characters and answers -5 for a longer one
+// (fn_02035554 at 0x02035554).
+constexpr uint32_t kNameSize = 0x20;
+
+// Opens the name at a guest address. The device gets a copy, which the guest cannot change once its
+// length is checked.
+int32_t open_guest(uint32_t address, uint32_t mode) {
+    if (!address) return kInvalidArgument;
+    const char *guest = (const char *)host(address);
+    size_t limit = std::min<uint64_t>(kNameSize, (1ull << 32) - address);
+    size_t length = strnlen(guest, limit);
+    if (length == limit) return kMax;
+    char name[kNameSize];
+    memcpy(name, guest, length);
+    name[length] = 0;
+    return open(name, mode);
+}
 } // namespace
 
 namespace {
@@ -328,7 +346,7 @@ bool submit(uint32_t message, uint32_t core) {
     g_request = {message, core, handle, tls_process};
     switch (command) {
     case kOpen:
-        result = open((const char *)MEM(buffer1), arg(2));
+        result = open_guest(buffer1, arg(2));
         break;
     case kClose:
         result = close(handle);
@@ -382,14 +400,8 @@ int32_t ioctlv_async(int32_t handle, uint32_t cmd, uint32_t in_count, uint32_t o
 
 } // namespace ios
 
-// (name, mode): the handle or a negative error. coreinit's request holds a name of up to 0x1F
-// characters and answers -5 for a longer one (fn_02035554 at 0x02035554).
-HLE(IOS_Open) {
-    if (!ARG(0)) RETURN(ios::kInvalidArgument);
-    const char *name = (const char *)host(ARG(0));
-    if (!memchr(name, 0, 0x20)) RETURN(ios::kMax);
-    RETURN(ios::open(name, ARG(1)));
-}
+// (name, mode): the handle or a negative error.
+HLE(IOS_Open) { RETURN(ios::open_guest(ARG(0), ARG(1))); }
 
 HLE(IOS_Close) { RETURN(ios::close(ARG(0))); }
 

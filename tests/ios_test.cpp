@@ -116,12 +116,14 @@ public:
     int32_t result = 0;
     int32_t opened = 0, closed = -1;
     std::string path;
+    const void *path_address = nullptr;
     uint32_t mode = 0, calls = 0;
     ios::Ioctl ioctl_request;
     ios::Ioctlv ioctlv_request;
 
     int32_t open(const char *open_path, uint32_t open_mode) override {
         path = open_path;
+        path_address = open_path;
         mode = open_mode;
         return opened;
     }
@@ -316,6 +318,52 @@ void test_window() {
     st32(kCount, 99);
     CHECK(call("IPCBufPoolCreate", {kTop, 0x2000, 0x40, kCount, 0}) == 0 && ld32(kCount) == 0);
     CHECK(*(uint8_t *)kPast == 0xAA);
+}
+
+// coreinit's IPC message for an open: the name in buffer 1 and the mode as the third argument.
+int32_t submit_open(uint32_t name) {
+    constexpr uint32_t kMessage = 0x10004000;
+    memset(host(kMessage), 0, 0x80);
+    st32(kMessage, 1);
+    st32(kMessage + 0x40, name);
+    CHECK(ios::submit(kMessage, 1));
+    return (int32_t)ld32(kMessage + 4);
+}
+
+// Both ways to open take a name of up to 0x1F characters, and the device gets a copy of it, which
+// the guest cannot change after the length check.
+void test_open_names() {
+    constexpr uint32_t kName = 0x10000100, kLong = 0x10004100;
+    auto guest_memory = [](const void *pointer) {
+        return (uintptr_t)pointer >= PPC_DEFAULT_MEM_BASE && (uintptr_t)pointer < PPC_DEFAULT_MEM_BASE + (1ull << 32);
+    };
+    g_recorder->opened = 0;
+    int32_t handle = open_device("/dev/test");
+    CHECK(handle >= 0 && !guest_memory(g_recorder->path_address));
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+    strcpy((char *)host(kName), "/dev/test");
+    handle = submit_open(kName);
+    CHECK(handle >= 0 && g_recorder->path == "/dev/test" && !guest_memory(g_recorder->path_address));
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+
+    memset(host(kLong), 'a', 0x1000);
+    memcpy(host(kLong), "/dev/test/", 10);
+    *(char *)host(kLong + 0xFFF) = 0;
+    CHECK(submit_open(kLong) == ios::kMax);
+    *(char *)host(kLong + 0x20) = 0;
+    CHECK(submit_open(kLong) == ios::kMax);
+    *(char *)host(kLong + 0x1F) = 0;
+    handle = submit_open(kLong);
+    CHECK(handle >= 0 && g_recorder->path.size() == 0x1F);
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+    CHECK(submit_open(0) == ios::kInvalidArgument);
+
+    // A name that is not terminated within the window.
+    constexpr uint32_t kEnd = 0xFFFFFFF7;
+    memcpy(host(kEnd), "/dev/test", 9);
+    *(char *)(PPC_DEFAULT_MEM_BASE + (1ull << 32)) = 0;
+    CHECK(call("IOS_Open", {kEnd, 0}) == ios::kMax);
+    CHECK(submit_open(kEnd) == ios::kMax);
 }
 
 bool wait_for_calls(size_t count) {
@@ -655,6 +703,7 @@ int main() {
     test_ioctl();
     test_ioctlv();
     test_window();
+    test_open_names();
     test_async();
     test_async_kept();
     test_pools();
