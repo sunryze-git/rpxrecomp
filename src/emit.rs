@@ -766,8 +766,19 @@ fn fill<'a>(text: &'a str, save: &str, load: &str) -> Cow<'a, str> {
     Cow::Owned(text.replace(&format!("{SAVE} "), &save).replace(LOAD, load))
 }
 
+/// A C string literal of `text`, which can come from a file. Three octal digits stand for every byte
+/// that could end the literal or its line, splice lines or start a trigraph.
 fn c_string(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut literal = String::from("\"");
+    for byte in text.bytes() {
+        if matches!(byte, b' '..=b'~') && !matches!(byte, b'\\' | b'"' | b'?') {
+            literal.push(byte as char);
+        } else {
+            write!(literal, "\\{byte:03o}").unwrap();
+        }
+    }
+    literal.push('"');
+    literal
 }
 
 /// Starts the assembler file of section images. It builds as ELF, or as COFF when `_WIN32` is
@@ -1335,6 +1346,21 @@ mod tests {
         assert_eq!(manifest_once, run_make());
         let tables = fs::read_to_string(scratch.path.join("recomp_tables.c")).unwrap();
         assert!(tables.contains("imp_mod_gx2_0(PPCContext *c) { hle_dispatch(c, 1); }"));
+    }
+
+    #[test]
+    fn a_c_string_holds_any_bytes_and_stays_on_one_line() {
+        // A backslash before a newline splices the lines of a C file.
+        let text = "x\\\n\"\r\t??/ */ \u{1}7\u{7f}é\u{2028}";
+        let literal = c_string(text);
+        assert!(literal.bytes().all(|byte| (b' '..=b'~').contains(&byte)), "{literal}");
+        let bytes: Vec<String> = text.bytes().map(|byte| byte.to_string()).collect();
+        crate::tests::run_c(&format!(
+            "#include <string.h>\nstatic const unsigned char bytes[] = {{{}, 0}};\n\
+             static const char text[] = {literal};\n\
+             int main(void) {{ return sizeof text != sizeof bytes || memcmp(text, bytes, sizeof bytes); }}\n",
+            bytes.join(",")
+        ));
     }
 
     #[test]
