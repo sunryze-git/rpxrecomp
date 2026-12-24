@@ -380,8 +380,10 @@ int32_t mount(Client &client, uint32_t request) {
 // MountWithProcess: the source and the volume as for Mount, then the process's title. The NAND tree
 // gives each process the volumes of its title, except the save directory, which ACP chooses (e.g.
 // the Internet Browser's 000500301001210A is usr/save/00050030/10012100), and add-on mounts
-// (/vol/aoc<title ID>), which MCP binds to the add-on's link directory after checking rights.
+// (/vol/aoc<title ID>), which MCP binds to the add-on's link directory after checking rights. Only
+// those two IOSU processes send this and the unmount.
 int32_t mount_with_process(uint32_t request) {
+    if (!current_process().iosu) return kPermissionError;
     std::string source = guest_path(request + 4), volume = guest_path(request + 4 + kPathSize);
     uint64_t title = (uint64_t)ld32(request + kMountProcessTitle) << 32 | ld32(request + kMountProcessTitle + 4);
     if (volume == "/vol/save" || volume == "/vol/save/") nand().set_save_directory(title, source);
@@ -391,6 +393,7 @@ int32_t mount_with_process(uint32_t request) {
 
 // A title keeps the save directory ACP last mounted for it; add-on mounts close with AOC_CloseTitle.
 int32_t unmount_with_process(uint32_t request) {
+    if (!current_process().iosu) return kPermissionError;
     nand().unmount_add_on(guest_path(request + 4));
     return kOk;
 }

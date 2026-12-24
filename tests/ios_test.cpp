@@ -1,16 +1,19 @@
-// Host test of the IOS layer: handles, marshalling, async completion and buffer pools. It runs
-// the guest-facing functions on their own, with stand-ins for the rest of the runtime.
+// Host test of the IOS layer: handles, marshalling, async completion, buffer pools and /dev/fsa.
+// It runs the guest-facing functions on their own, with stand-ins for the rest of the runtime.
 //
-// c++ -std=c++20 -Wall -Iruntime tests/ios_test.cpp runtime/ios.cpp runtime/ios_nodev.cpp
-//     -o ios_test -lpthread && ./ios_test
+// make -C tests ../build/recomp/tests/ios_test
+#include "fs.h"
 #include "ios.h"
 #include "runtime.h"
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 
 // The parts of the runtime that ios.cpp uses.
@@ -25,6 +28,7 @@ struct GuestCall {
 std::mutex g_calls_lock;
 std::condition_variable g_calls_changed;
 std::vector<GuestCall> g_calls;
+std::unique_ptr<Nand> g_nand;
 } // namespace
 
 __thread Process *tls_process;
@@ -62,6 +66,9 @@ void sched_leave() { g_lock.unlock(); }
 void sched_wait(const void *) { g_wake.wait(g_lock); }
 void sched_notify(const void *) { g_wake.notify_all(); }
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
+uint64_t title_id() { return 0x0005000010145000ull; }
+Nand &nand() { return *g_nand; }
+void write_fs_stat(uint32_t, const struct stat &, bool) {}
 void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t) {
     std::thread([body, process = tls_process] {
         ProcessScope scope(process);
@@ -490,6 +497,83 @@ void test_camera_unavailable() {
     CHECK(!ld32(kBuffer) && ld32(kBuffer + 4) == 0x2800060);
 }
 
+// Requests to /dev/fsa, in the layouts of wut's coreinit/filesystem_fsa.h.
+constexpr uint32_t kFsaRequest = 0x10200000, kFsaResponse = 0x10201000;
+constexpr uint32_t kFsaRemove = 0x08, kFsaRename = 0x09, kFsaOpenDir = 0x0A, kFsaOpenFile = 0x0E,
+                   kFsaMountWithProcess = 0x67, kFsaUnmountWithProcess = 0x68;
+constexpr int32_t kFsaDenied = -0x3001A;
+
+int32_t fsa(int32_t fd, uint32_t command, const char *first, const char *second = "") {
+    memset(host(kFsaRequest), 0, 0x520);
+    strcpy((char *)host(kFsaRequest + 4), first);
+    strcpy((char *)host(kFsaRequest + 4 + 0x280), second);
+    return call("IOS_Ioctl", {(uint32_t)fd, command, kFsaRequest, 0x520, kFsaResponse, 0x293});
+}
+
+// A compromised title with a content mod: the mod's files are outside every volume, and stay as
+// they are.
+void test_fsa_containment() {
+    namespace fsys = std::filesystem;
+    const char *temp = getenv("TMPDIR");
+    std::string pattern = std::string(temp ? temp : "/tmp") + "/ios-test-XXXXXX";
+    CHECK(mkdtemp(pattern.data()));
+    const fsys::path root = pattern;
+    auto touch = [&](const char *path, const char *text) {
+        fsys::create_directories((root / path).parent_path());
+        std::ofstream(root / path) << text;
+    };
+    auto slurp = [&](const char *path) {
+        std::ifstream file(root / path);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    touch("mlc/usr/title/00050000/10145000/content/dir/a", "game");
+    touch("mods/m/content/dir/b", "mod");
+    fsys::create_directories(root / "slc/config");
+    std::string error;
+    g_nand = Nand::open(root.string(), error);
+    CHECK(g_nand);
+    if (!g_nand) return;
+    g_nand->set_content_overlays(title_id(), {(root / "mods/m/content").string()});
+
+    int32_t title = open_device("/dev/fsa");
+    CHECK(title >= 0);
+    // Listing the directory that both have builds the merged one.
+    CHECK(fsa(title, kFsaOpenDir, "/vol/content/dir") == 0);
+    CHECK(fsys::is_symlink(root / "ram/content-merge/1/b"));
+
+    // ACP and MCP, which are IOSU processes, mount for other processes; a title may not.
+    const char *volume = "/vol/aoc0005000c10145000";
+    CHECK(fsa(title, kFsaMountWithProcess, "/vol/system_ram", volume) == kFsaDenied);
+    CHECK(fsa(title, kFsaOpenDir, volume) != 0);
+    tls_process->iosu = true;
+    int32_t server = open_device("/dev/fsa");
+    CHECK(fsa(server, kFsaMountWithProcess, "/vol/system_ram", volume) == 0);
+    tls_process->iosu = false;
+    CHECK(fsa(title, kFsaUnmountWithProcess, volume) == kFsaDenied);
+    CHECK(fsa(title, kFsaOpenDir, volume) == 0);
+
+    // Even with the RAM volume mounted, the links neither move nor take a write.
+    CHECK(fsa(title, kFsaRename, volume, "/vol/storage_mlc01/r") == kFsaDenied);
+    CHECK(fsa(title, kFsaRemove, volume) == kFsaDenied);
+    CHECK(fsa(title, kFsaOpenFile, "/vol/aoc0005000c10145000/content-merge/1/b", "w") == kFsaDenied);
+    CHECK(fsa(title, kFsaOpenFile, "/vol/aoc0005000c10145000/content-merge/1/new", "w") == kFsaDenied);
+    CHECK(slurp("mods/m/content/dir/b") == "mod");
+    CHECK(!fsys::exists(root / "mods/m/content/dir/new"));
+
+    // Nor do the installed titles, from under a renamed directory.
+    CHECK(fsa(title, kFsaRename, "/vol/storage_mlc01/usr", "/vol/storage_mlc01/u2") == kFsaDenied);
+    CHECK(fsa(title, kFsaRename, "/vol/storage_slc01", "/vol/storage_mlc01/slc") == kFsaDenied);
+    CHECK(fsys::exists(root / "mlc/usr/title/00050000/10145000/content/dir/a"));
+
+    tls_process->iosu = true;
+    CHECK(fsa(server, kFsaUnmountWithProcess, volume) == 0);
+    CHECK(call("IOS_Close", {(uint32_t)server}) == 0);
+    tls_process->iosu = false;
+    CHECK(call("IOS_Close", {(uint32_t)title}) == 0);
+    g_nand.reset();
+    fsys::remove_all(root);
+}
+
 // Registrations at namespace scope run before ios.cpp's own initializers (this file links first); the
 // second replaces the first.
 ios::Device *g_early_second;
@@ -536,6 +620,7 @@ int main() {
     test_pools();
     test_no_devices();
     test_camera_unavailable();
+    test_fsa_containment();
     test_exit_before_open_returns();
     test_exit_during_close();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
