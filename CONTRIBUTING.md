@@ -131,6 +131,7 @@ below run from the repository root. Use `make shell` for host and graphics tests
 | PowerPC instructions or helpers | `make -C tests check-ppc-helpers check-ppc-diff check-recomp-flags` |
 | Texture hashing | `make -C tests check-hash` |
 | Image comparisons or renderer test scripts | `make -C tests check-shot-diff check-render-gate` |
+| Test bench | `make -C tests check-bench` |
 | Vulkan renderer or shader translation | `make -C tests check-vulkan` and the [graphics tests](docs/graphics.md#tests) |
 | Runtime or UI | `make test` and a manual check of the affected behavior |
 

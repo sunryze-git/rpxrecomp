@@ -111,6 +111,7 @@ Experimental.
 | [Runtime reference](docs/runtime.md) | Console storage (virtual NAND), crash reports, tracing, environment variables, window and input, IOSU processes |
 | [Title compatibility](docs/titles.md) | Which titles run, their status and known faults |
 | [Internals and limits](docs/internals.md) | Source layout, instruction semantics, known limits and host platforms |
+| [Test bench](docs/bench.md) | Queued screenshot comparisons and timings of title runs |
 | [Fast title experiments](docs/spikes.md) | Single-title rebuilds, short timed runs, build telemetry and ABI checks |
 | [Forced MSAA](docs/msaa-investigation.md) | A study of forcing MSAA on guest render targets, which is not implemented |
 

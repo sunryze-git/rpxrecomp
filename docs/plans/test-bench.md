@@ -37,6 +37,7 @@ own small supervisor process, and all state is in `$XDG_STATE_HOME/rpxrecomp-ben
 | `status` | Who runs, who waits, for how long and why |
 | `cancel JOB` | Stop or drop a job |
 | `run [--timed] -- COMMAND` | Hold a lane around any command, such as a build |
+| `nand [--source DIR]` | Take a new NAND snapshot for later jobs |
 | `debug --reason TEXT -- COMMAND` | The way out: a supervised interactive launch, logged with its reason |
 
 `submit --wait` does both steps. `--env NAME=VALUE` passes a setting, `--wrap 'perf record ...'`

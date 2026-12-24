@@ -847,8 +847,8 @@ $(BUILD)/gx2_hle_test: gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surfac
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 
-.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend check-shell
-check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend check-shell
+.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-bench check-skip-host check-setup check-backend check-shell
+check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-bench check-skip-host check-setup check-backend check-shell
 check-skip-host:
 	python3 skip_host_test.py
 check-setup:
@@ -875,6 +875,8 @@ check-harness-scorecard:
 	python3 harness_scorecard_test.py
 check-spike:
 	python3 spike_test.py
+check-bench:
+	python3 bench_test.py
 
 $(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
