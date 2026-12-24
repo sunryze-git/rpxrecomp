@@ -17,7 +17,7 @@ enum class NandStatus {
     Ok,
     NotFound,         // not under a mount the guest can reach
     PermissionDenied, // a write to a read-only part of the tree
-    InvalidPath,      // contains ".."
+    InvalidPath,      // contains "..", or on Windows a name that could mean the same
 };
 
 // Write is anything that creates, changes or removes.
@@ -149,6 +149,10 @@ std::string nand_default_root();
 
 // The working directory after a change to path (absolute, or relative to cwd), without a trailing slash.
 std::string nand_change_dir(const std::string &cwd, const std::string &path);
+
+// Whether Windows takes a path part as the name of an entry of its directory. There '\' separates
+// parts, ':' names a drive or a stream, and trailing dots and spaces are dropped, so ".. " is "..".
+bool nand_windows_name(std::string_view part);
 
 // Whether a fopen mode can change the file.
 bool nand_writes(const char *mode);

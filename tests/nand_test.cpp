@@ -568,6 +568,28 @@ static void test_protected_ancestors(const fs::path &base) {
     CHECK(fallback->remove((vol / "storage_mlc01/usr/save").string()));
 }
 
+// Names that Windows would read as a way out of their directory are refused there. Elsewhere they
+// are ordinary names.
+static void test_windows_names(const fs::path &base) {
+    for (const char *name : {"a", "Common.arc", ".hidden", "a b", " a", "a..b", "~1"}) CHECK(nand_windows_name(name));
+    for (const char *name : {"a\\..\\..", "..\\x", "\\", "c:", "a:stream", "x.", "x ", "...", ".. ", ". ."})
+        CHECK(!nand_windows_name(name));
+
+    fs::path root = make_tree(base / "names");
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand);
+    if (!nand) return;
+    for (const char *name : {"a\\b", "c:", "x.", "x ", "..."}) {
+        NandPath found = nand->resolve({}, std::string("/vol/storage_mlc01/") + name, NandIntent::Write);
+#ifdef _WIN32
+        CHECK(found.status == NandStatus::InvalidPath);
+#else
+        CHECK(found.status == NandStatus::Ok && found.host == (root / "mlc" / name).string());
+#endif
+    }
+}
+
 static void set_modified(const fs::path &path, int seconds_from_now) {
     time_t when = time(nullptr) + seconds_from_now;
     struct timespec times[2] = {{when, 0}, {when, 0}};
@@ -771,6 +793,7 @@ int main() {
     test_bound_volume(base);
     test_mounts(base);
     test_dot_dot(base);
+    test_windows_names(base);
     test_read_only(base);
     test_protected_ancestors(base);
     test_case_cache(base);

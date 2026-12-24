@@ -77,26 +77,34 @@ struct PartList {
     std::string_view operator[](size_t i) const { return data()[i]; }
 };
 
-// Appends the names of a path's parts as string_views; false for a path with "..".
+// Whether a part names something in the directory it is appended to on this host.
+bool stays_inside(std::string_view part) {
+#ifdef _WIN32
+    if (part != "." && !nand_windows_name(part)) return false;
+#endif
+    return part != "..";
+}
+
+// Appends the names of a path's parts as string_views; false for a path that could leave a directory.
 bool split_path_views(std::string_view path, PartList &parts) {
     for (size_t start = 0; start <= path.size();) {
         size_t end = path.find('/', start);
         if (end == std::string_view::npos) end = path.size();
         std::string_view part = path.substr(start, end - start);
-        if (part == "..") return false;
+        if (!stays_inside(part)) return false;
         if (!part.empty() && part != ".") parts.push(part);
         start = end + 1;
     }
     return true;
 }
 
-// The names of a path's parts; false for a path with "..".
+// The names of a path's parts; false as above.
 bool split_path(const std::string &path, std::vector<std::string> &parts) {
     for (size_t start = 0; start <= path.size();) {
         size_t end = path.find('/', start);
         if (end == std::string::npos) end = path.size();
         std::string_view part(path.data() + start, end - start);
-        if (part == "..") return false;
+        if (!stays_inside(part)) return false;
         if (!part.empty() && part != ".") parts.emplace_back(part);
         start = end + 1;
     }
@@ -132,6 +140,10 @@ constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "pro
 constexpr const char *kMiiDirectories[] = {"mlc", "usr", "save", "00050010", "1004a100", "user", "common", "db"};
 
 } // namespace
+
+bool nand_windows_name(std::string_view part) {
+    return part.find_first_of("\\:") == std::string_view::npos && (part.empty() || (part.back() != '.' && part.back() != ' '));
+}
 
 bool nand_writes(const char *mode) { return strpbrk(mode, "wa+") != nullptr; }
 
