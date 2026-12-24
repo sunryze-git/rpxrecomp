@@ -251,15 +251,14 @@ public:
     }
     void clear_color(uint32_t buffer, const float rgba[4]) override {
         RenderGuard guard(render_lock);
-        if (!buffer) return;
-        const auto &cb = *host<ColorBuffer>(buffer);
-        if (!cb.surface.image) return;
+        ColorBuffer cb;
+        if (!buffer || !load_surface(buffer, cb) || !cb.surface.image) return;
         context().raster.clear_color(cb.surface, cb.view_mip, cb.view_first_slice, rgba);
     }
     void clear_depth(uint32_t buffer, float depth, uint32_t stencil, uint32_t mode) override {
         RenderGuard guard(render_lock);
-        if (!buffer || !(mode & 3)) return;
-        const auto &db = *host<DepthBuffer>(buffer);
+        DepthBuffer db;
+        if (!buffer || !(mode & 3) || !load_surface(buffer, db)) return;
         if (!db.surface.image || db.view_first_slice >= db.surface.depth) return;
         context().raster.clear_depth(db.surface, db.view_first_slice, depth, stencil, mode);
     }
@@ -297,9 +296,9 @@ public:
     void copy_to_scan(uint32_t buffer, uint32_t target) override {
         RenderGuard guard(render_lock);
         display::Output output;
-        if (!buffer || !scan_target_output(target, output)) return;
-        const auto &s = host<ColorBuffer>(buffer)->surface;
-        scan_surface(s, output, s.width, s.height);
+        ColorBuffer cb;
+        if (!buffer || !scan_target_output(target, output) || !load_surface(buffer, cb)) return;
+        scan_surface(cb.surface, output, cb.surface.width, cb.surface.height);
     }
     void scan_surface(const Surface &s, display::Output output, uint32_t width, uint32_t height, bool cpu = false) override {
         RenderGuard guard(render_lock);
@@ -429,9 +428,8 @@ public:
     void copy_surface(uint32_t src, uint32_t src_mip, uint32_t src_layer,
                       uint32_t dst, uint32_t dst_mip, uint32_t dst_layer) override {
         RenderGuard guard(render_lock);
-        if (!src || !dst) return;
-        const auto &from = *host<Surface>(src), &to = *host<Surface>(dst);
-        if (!to.image) return;
+        Surface from, to;
+        if (!src || !dst || !load_surface(src, from) || !load_surface(dst, to) || !to.image) return;
         NoReadbackScope gpu_only(gpu_readbacks());
         auto &c = context();
         if (c.resources.drawn_color(from) || c.resources.drawn_color(to)) c.raster.flush();

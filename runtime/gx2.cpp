@@ -408,7 +408,8 @@ GX2_COMMAND(GX2SetClearDepthStencil, 2, 1) {}
 GX2_COMMAND(GX2CopySurface, 6, 0) {
     // Programs use this to move loaded textures into their final tiled layout, so the copy
     // happens in guest memory; the renderer also copies when the source was drawn into.
-    const Surface &from = *host<Surface>(a.i[0]), &to = *host<Surface>(a.i[3]);
+    Surface from, to;
+    if (!load_surface(a.i[0], from) || !load_surface(a.i[3], to)) return;
     // The console only queues this command, so a surface without an image never faults the CPU.
     if (!from.image || !to.image) return;
     if (format_bits(from.format) == format_bits(to.format)) {
@@ -422,12 +423,13 @@ GX2_COMMAND(GX2CopySurface, 6, 0) {
 GX2_COMMAND(GX2CopyColorBufferToScanBuffer, 2, 0) { backend().copy_to_scan(a.i[0], a.i[1]); }
 GX2_COMMAND(GX2ResolveAAColorBuffer, 4, 0) {
     if (!a.i[0] || !a.i[1]) return;
-    const auto &source = *host<ColorBuffer>(a.i[0]);
-    const auto &destination = *host<Surface>(a.i[1]);
+    ColorBuffer source;
+    Surface destination;
+    if (!load_surface(a.i[0], source) || !load_surface(a.i[1], destination)) return;
     if (!source.surface.image || !destination.image) return;
     // The renderer already draws into single-sample textures.
     backend().invalidate(kInvalidateTexture, destination.image, destination.image_size);
-    if (!on_render_thread()) return;
+    if (!on_render_thread() || source.view_num_slices > kMaxSurfaceDepth) return;
     for (uint32_t i = 0; i < source.view_num_slices; ++i)
         backend().copy_surface(a.i[0], source.view_mip, source.view_first_slice + i,
                                a.i[1], a.i[2], a.i[3] + i);
@@ -439,13 +441,16 @@ GX2_COMMAND(GX2DirectCallDisplayList, 2, 0) { replay(a.i[0], a.i[1]); }
 GX2_COMMAND(GX2QueryBeginConditionalRender, 4, 0) {}
 GX2_COMMAND(GX2QueryEndConditionalRender, 0, 0) {}
 
+// A surface past the limits stays unbound, so no draw sizes an image from it.
 GX2_STRUCT_COMMAND(GX2SetColorBuffer, 2, ColorBuffer) {
-    g_gx2->registers.color_set[a.i[1] & 7] = a.i[0] != 0;
-    if (a.i[0]) memcpy(&g_gx2->registers.color_buffers[a.i[1] & 7], a.data, sizeof(ColorBuffer));
+    ColorBuffer &buffer = g_gx2->registers.color_buffers[a.i[1] & 7];
+    if (a.i[0]) memcpy(&buffer, a.data, sizeof buffer);
+    g_gx2->registers.color_set[a.i[1] & 7] = a.i[0] && in_limits(buffer);
 }
 GX2_STRUCT_COMMAND(GX2SetDepthBuffer, 1, DepthBuffer) {
-    g_gx2->registers.depth_set = a.i[0] != 0;
-    if (a.i[0]) memcpy(&g_gx2->registers.depth_buffer, a.data, sizeof(DepthBuffer));
+    DepthBuffer &buffer = g_gx2->registers.depth_buffer;
+    if (a.i[0]) memcpy(&buffer, a.data, sizeof buffer);
+    g_gx2->registers.depth_set = a.i[0] && in_limits(buffer);
 }
 GX2_COMMAND(GX2SetViewport, 0, 6) { memcpy(g_gx2->registers.viewport, a.f, sizeof g_gx2->registers.viewport); }
 GX2_COMMAND(GX2SetScissor, 4, 0) { memcpy(g_gx2->registers.scissor, a.i, sizeof g_gx2->registers.scissor); }
@@ -542,8 +547,9 @@ GX2_COMMAND(GX2SetVertexUniformBlock, 3, 0) { g_gx2->registers.vertex_blocks[a.i
 GX2_COMMAND(GX2SetPixelUniformBlock, 3, 0) { g_gx2->registers.pixel_blocks[a.i[0] & 15] = {a.i[2], a.i[1], 0}; }
 GX2_COMMAND(GX2SetGeometryUniformBlock, 3, 0) {}
 static void set_texture(Texture (&textures)[16], bool (&set)[16], const Args &a) {
-    set[a.i[1] & 15] = a.i[0] != 0;
-    if (a.i[0]) memcpy(&textures[a.i[1] & 15], a.data, sizeof(Texture));
+    Texture &texture = textures[a.i[1] & 15];
+    if (a.i[0]) memcpy(&texture, a.data, sizeof texture);
+    set[a.i[1] & 15] = a.i[0] && in_limits(texture);
 }
 GX2_STRUCT_COMMAND(GX2SetPixelTexture, 2, Texture) {
     set_texture(g_gx2->registers.pixel_textures, g_gx2->registers.pixel_texture_set, a);
@@ -641,8 +647,8 @@ bool describe_last_frame(uint32_t target, uint32_t texture_addr, display::SavedS
     display::Image frame = display::saved_frame(output, set);
     std::vector<uint8_t> pixels = backend().read_image(frame);
     if (pixels.empty()) return false;
-    Texture &texture = *host<Texture>(texture_addr);
-    memset(&texture, 0, sizeof texture);
+    // Built in host memory: write_level must not see another core's changes to it.
+    Texture texture{};
     Surface &surface = texture.surface;
     surface.dim = 1;
     surface.width = frame.width;
@@ -659,13 +665,15 @@ bool describe_last_frame(uint32_t target, uint32_t texture_addr, display::SavedS
         image = system_arena().alloc(surface.image_size, surface.alignment);
         size = image ? (uint32_t)surface.image_size : 0;
     }
-    if (!image) return false;
-    surface.image = image;
-    write_level(surface, 0, 0, pixels);
-    texture.view_num_mips = 1;
-    texture.view_num_slices = 1;
-    texture.component_map = 0x00010203;
-    return true;
+    if (image) {
+        surface.image = image;
+        write_level(surface, 0, 0, pixels);
+        texture.view_num_mips = 1;
+        texture.view_num_slices = 1;
+        texture.component_map = 0x00010203;
+    }
+    std::memcpy(host(texture_addr), &texture, sizeof texture);
+    return image != 0;
 }
 
 } // namespace

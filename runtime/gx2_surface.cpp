@@ -105,6 +105,24 @@ LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level)
     return info;
 }
 
+// The guest address of a mip level.
+uint32_t level_address(const Surface &surface, uint32_t level) {
+    return level == 0 ? (uint32_t)surface.image
+                      : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+}
+
+// Whether a slice of a level ends inside the guest's 4 GiB window. Macro tiles interleave pipes and
+// banks over 2 KiB, and elements of 3, 6 and 12 bytes can straddle that.
+bool slice_in_window(uint32_t base, const LevelInfo &info, uint32_t slice) {
+    const uint32_t bytes = info.bpp / 8;
+    uint64_t end = (uint64_t(slice) + 1) * info.pitch * info.height * bytes;
+    if (is_macro(info.tile_mode)) {
+        constexpr uint64_t mask = 8 * kPipeInterleaveBytes - 1;
+        end = ((end + mask) & ~mask) + (std::has_single_bit(bytes) ? 0 : bytes);
+    }
+    return base + end <= uint64_t(1) << 32;
+}
+
 } // namespace
 
 bool is_block_compressed(uint32_t format) { return (format & 0x3F) >= 0x31 && (format & 0x3F) <= 0x35; }
@@ -163,8 +181,7 @@ template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &s
         width = (width + 3) / 4;
         height = (height + 3) / 4;
     }
-    const uint32_t base = level == 0 ? (uint32_t)surface.image
-                                     : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+    const uint32_t base = level_address(surface, level);
     const uint64_t slice_offset = slice * (uint64_t)info.pitch * info.height * Bytes;
     uint16_t micro[64];
     for (uint32_t i = 0; i < 64; i++) micro[i] = micro_tile_index(i & 7, i >> 3, info.bpp, depth_order) * Bytes;
@@ -306,6 +323,11 @@ std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t
 
 void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t level, uint32_t slice,
                      uint32_t &width, uint32_t &height, bool depth_order, LevelRows rows) {
+    if (!in_limits(surface) || level >= kMaxMipLevels) {
+        out.clear();
+        width = height = 0;
+        return;
+    }
     const LevelInfo info = read_layout(surface, level);
     width = std::max<uint32_t>(surface.width >> level, 1);
     height = std::max<uint32_t>(surface.height >> level, 1);
@@ -318,9 +340,12 @@ void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t
     uint32_t bytes = info.bpp / 8;
     out.resize((size_t)width * height * bytes);
     if (out.empty()) return;
+    const uint32_t base = level_address(surface, level);
+    if (!slice_in_window(base, info, slice)) {
+        std::fill(out.begin(), out.end(), 0);
+        return;
+    }
     if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
-        const uint32_t base = level == 0 ? (uint32_t)surface.image
-                                         : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
         const uint64_t slice_offset = (uint64_t(slice) * info.height + rows.first) * info.pitch * bytes;
         const uint64_t row_stride = (uint64_t)info.pitch * bytes;
         const size_t row_bytes = (size_t)width * bytes;
@@ -348,7 +373,8 @@ void write_level(const Surface &surface, uint32_t level, uint32_t slice, const s
 }
 
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order) {
-    LevelInfo info = surface_level_info(surface, level);
+    if (!in_limits(surface) || level >= kMaxMipLevels) return;
+    const LevelInfo info = read_layout(surface, level);
     uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
     uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
     if (is_block_compressed(surface.format)) {
@@ -356,12 +382,9 @@ void write_level(const Surface &surface, uint32_t level, uint32_t slice, const s
         height = (height + 3) / 4;
     }
     const uint32_t bytes = info.bpp / 8;
+    const uint32_t base = level_address(surface, level);
+    if (!slice_in_window(base, info, slice)) return;
     if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
-        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
-            uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
-            info.pitch = surface.pitch;
-        const uint32_t base = level == 0 ? (uint32_t)surface.image
-                                         : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
         const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
         const uint64_t row_stride = (uint64_t)info.pitch * bytes;
         const size_t row_bytes = (size_t)width * bytes;

@@ -799,7 +799,8 @@ $(BUILD)/gx2_page_table_test: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h 
 
 .PHONY: check-surface
 check: check-surface
-check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan
+check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan $(BUILD)/gx2_hle_test
+	$(BUILD)/gx2_hle_test
 	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test > $(BUILD)/surface_serial.txt
 	RECOMP_HOST_WORKERS=4 $(BUILD)/surface_test > $(BUILD)/surface_workers.txt
 	cmp $(BUILD)/surface_serial.txt $(BUILD)/surface_workers.txt
@@ -825,6 +826,9 @@ $(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
 $(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
+$(BUILD)/gx2_hle_test: gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 
 .PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend
 check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-skip-host check-setup check-backend

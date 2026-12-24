@@ -119,12 +119,58 @@ void check_cube_mips() {
     }
 }
 
+// A guest's descriptor can name any size, level and address.
+void check_limits() {
+    uint32_t width, height;
+    auto largest = make_surface({0x1a, 4, 64, 64, 1, 1, 1, false}, 0x100000);
+    largest.width = largest.height = 8192;
+    largest.depth = 2048;
+    largest.pitch = 16384;
+    largest.mip_levels = 14;
+    assert(gx2::in_limits(largest));
+    for (auto field : {&gx2::Surface::width, &gx2::Surface::height, &gx2::Surface::depth, &gx2::Surface::pitch,
+                       &gx2::Surface::mip_levels}) {
+        auto past = largest;
+        past.*field = uint32_t(past.*field) + 1;
+        assert(!gx2::in_limits(past));
+    }
+    // width * height * 16 bytes wraps to 32.
+    for (uint32_t mode : {2u, 16u}) {
+        auto s = make_surface({0x22, mode, 16, 16, 1, 1, 1, false}, 0x100000);
+        s.width = 0x6CC31C19;
+        s.height = 0x25A90052;
+        assert(gx2::read_level(s, 0, 0, width, height).empty() && !width && !height);
+        gx2::write_level(s, 0, 0, std::vector<uint8_t>(32, 1));
+        assert(!ppc_mem[0x100000]);
+    }
+    // A level past the mip offsets.
+    auto small = make_surface({0x1a, 4, 64, 64, 1, 1, 1, false}, 0x100000);
+    assert(gx2::read_level(small, 14, 0, width, height).empty());
+    // A level that runs past the end of guest memory is left alone and reads as zeros.
+    const std::vector<uint8_t> data(64 * 64 * 4, 1);
+    for (uint32_t mode : {1u, 2u, 4u}) {
+        auto s = make_surface({0x1a, mode, 64, 64, 1, 1, 1, false}, 0);
+        s.image = 0u - uint32_t(s.image_size) / 2 - 2;
+        gx2::write_level(s, 0, 0, data);
+        assert(gx2::read_level(s, 0, 0, width, height) == std::vector<uint8_t>(data.size()));
+        assert(!ppc_mem[0] && !ppc_mem[uint32_t(s.image)]);
+        // One that ends at the last byte is whole.
+        s.image = 0u - uint32_t(s.image_size);
+        gx2::write_level(s, 0, 0, data);
+        assert(gx2::read_level(s, 0, 0, width, height) == data);
+        std::memset(ppc_mem + uint32_t(s.image), 0, s.image_size);
+    }
+}
+
 } // namespace
 
 int main() {
-    void *map = mmap(nullptr, size_t{1} << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (map == MAP_FAILED) return 1;
+    // The guard past the window turns a host access beyond guest memory into a crash.
+    constexpr size_t window = size_t{1} << 32, guard = 1 << 20;
+    void *map = mmap(nullptr, window + guard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (map == MAP_FAILED || mprotect(map, window, PROT_READ | PROT_WRITE)) return 1;
     ppc_mem = static_cast<uint8_t *>(map);
+    check_limits();
     check_dirty_rows();
     check_cube_mips();
     std::mt19937_64 rng(11);
@@ -161,5 +207,5 @@ int main() {
         address = (address + total + 0xFFFFu) & ~0xFFFFu;
     }
     std::fprintf(stderr, "surface_test: ok\n");
-    munmap(map, size_t{1} << 32);
+    munmap(map, window + guard);
 }

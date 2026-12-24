@@ -6,6 +6,7 @@
 #include "gx2_shader.h"
 #include "latte_render.h"
 #include "runtime.h"
+#include <cstring>
 #include <vector>
 
 namespace gx2 {
@@ -40,6 +41,21 @@ struct DepthBuffer {
     be32 regs[7];
 };
 static_assert(sizeof(ColorBuffer) == 0x9C && sizeof(DepthBuffer) == 0xAC);
+
+// The largest surface the GPU addresses. A guest descriptor past these is refused.
+constexpr uint32_t kMaxSurfaceSize = 8192, kMaxSurfaceDepth = 2048, kMaxSurfacePitch = 16384, kMaxMipLevels = 14;
+inline bool in_limits(const Surface &s) {
+    return s.width <= kMaxSurfaceSize && s.height <= kMaxSurfaceSize && s.depth <= kMaxSurfaceDepth &&
+           s.pitch <= kMaxSurfacePitch && s.mip_levels <= kMaxMipLevels;
+}
+inline bool in_limits(const ColorBuffer &b) { return in_limits(b.surface) && b.view_mip < kMaxMipLevels; }
+inline bool in_limits(const DepthBuffer &b) { return in_limits(b.surface); }
+inline bool in_limits(const Texture &t) { return in_limits(t.surface); }
+// Copies a guest descriptor, so that another core cannot change it after this check.
+template <typename T> bool load_surface(uint32_t address, T &out) {
+    std::memcpy(&out, host(address), sizeof out);
+    return in_limits(out);
+}
 
 struct Blend {
     uint32_t color_src = 1, color_dst = 0, color_op = 0;
