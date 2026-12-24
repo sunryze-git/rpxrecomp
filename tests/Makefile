@@ -281,6 +281,7 @@ $(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gx2_zero_alloc.map $(VK_RA
 VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
 SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp
 SHADER_OBJECTS := $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(SHADER_SOURCES))
+VULKAN_OBJECTS := $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES))
 $(BUILD)/vk-objects/gx2_shader_reflect.o: gx2_shader_reflect.cpp gx2_shader_reflect.h
 	mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
@@ -301,9 +302,9 @@ ifeq ($(shell uname -s),Linux)
 VK_WSI_TEST_FLAGS = -DGX2_TEST_WRAP_WSI -Wl,--wrap=vkAcquireNextImageKHR,--wrap=vkQueuePresentKHR,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
 endif
 VK_FIXTURES = gx2_vk_display_test.cpp gx2_vk_bindings_test.cpp gx2_vk_scan_test.cpp
-$(BUILD)/gx2_vk_display_test: $(VK_FIXTURES) $(VULKAN_SOURCES) $(SHADER_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/gx2_shader_abi.h ../runtime/display_selection.h ../runtime/display_geometry.h Makefile
+$(BUILD)/gx2_vk_display_test: $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/gx2_shader_abi.h ../runtime/display_selection.h ../runtime/display_geometry.h Makefile
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(VK_WSI_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_SOURCES) $(SHADER_SOURCES) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_WSI_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
 
 .PHONY: check-vulkan-hle
 check-vulkan: check-vulkan-hle
@@ -560,10 +561,10 @@ $(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
-DISPLAY_TEST_SOURCES := ../runtime/gx2_vk_host.cpp ../runtime/mods.cpp $(filter-out ../runtime/gx2_vk_scan.cpp ../runtime/gx2_surface.cpp,$(VULKAN_SOURCES))
-$(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
+DISPLAY_TEST_OBJECTS := $(addprefix $(BUILD)/vk-objects/,gx2_vk_host.o mods.o) $(filter-out %/gx2_vk_scan.o %/gx2_surface.o,$(VULKAN_OBJECTS))
+$(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_SOURCES) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
+	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
 
 $(BUILD)/ucdb_test: ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h
 	mkdir -p $(BUILD)
