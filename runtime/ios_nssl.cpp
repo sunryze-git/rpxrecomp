@@ -164,6 +164,15 @@ X509 *parse_cert(const uint8_t *data, size_t size) {
     return cert;
 }
 
+// A certificate or key that a title passes, copied so that it cannot change while OpenSSL parses it.
+// Empty when it is larger than any real one.
+std::vector<uint8_t> copy_der(const ios::Buffer &buffer) {
+    constexpr uint32_t kMaxSize = 0x100000;
+    if (buffer.len > kMaxSize) return {};
+    const uint8_t *data = host(buffer.addr);
+    return {data, data + buffer.len};
+}
+
 const StoredCert *stored_cert(uint32_t id, uint32_t type) {
     auto found = stored_certs().find(id);
     return found == stored_certs().end() || found->second.type != type ? nullptr : &found->second;
@@ -408,18 +417,17 @@ class Nssl : public ios::Device {
         if (request.in.size() < 3 || request.in[2].len < 0xC) return kInvalidArg;
         SSL_CTX *found = context(session, ld32(request.in[2].addr));
         if (!found) return kInvalidContext;
-        const ios::Buffer &key_data = request.in[1];
-        if (key_data.len == stand_in_key_der().size() &&
-            memcmp(host(key_data.addr), stand_in_key_der().data(), key_data.len) == 0) {
+        const std::vector<uint8_t> cert_data = copy_der(request.in[0]), key_data = copy_der(request.in[1]);
+        if (key_data == stand_in_key_der()) {
             if (!stand_in_reported)
                 log_line("nssl: a client certificate with the exported stand-in key is not sent to servers");
             stand_in_reported = true;
             return kOk;
         }
-        X509 *cert = parse_cert(host(request.in[0].addr), request.in[0].len);
+        X509 *cert = parse_cert(cert_data.data(), cert_data.size());
         if (!cert) return kInvalidCert;
-        const uint8_t *cursor = host(key_data.addr);
-        EVP_PKEY *key = d2i_AutoPrivateKey(nullptr, &cursor, key_data.len);
+        const uint8_t *cursor = key_data.data();
+        EVP_PKEY *key = d2i_AutoPrivateKey(nullptr, &cursor, (long)key_data.size());
         int32_t result = !key                                         ? kInvalidPrivateKey
                          : SSL_CTX_use_certificate(found, cert) != 1 ? kInvalidCert
                          : SSL_CTX_use_PrivateKey(found, key) != 1   ? kInvalidPrivateKey
@@ -569,7 +577,8 @@ class Nssl : public ios::Device {
             if (request.in.size() < 2 || request.in[1].len < 8) return kInvalidArg;
             SSL_CTX *found = context(session, ld32(request.in[1].addr));
             if (!found) return kInvalidContext;
-            return add_cert(found, parse_cert(host(request.in[0].addr), request.in[0].len)) ? kOk : kInvalidCert;
+            const std::vector<uint8_t> cert = copy_der(request.in[0]);
+            return add_cert(found, parse_cert(cert.data(), cert.size())) ? kOk : kInvalidCert;
         }
         case kGetPeerCert: {
             if (request.in.empty() || request.in[0].len < 4 || request.out.size() < 2 || request.out[1].len < 4)
