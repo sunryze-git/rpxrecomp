@@ -376,7 +376,7 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 | Variable | Value | Effect |
 |---|---|---|
 | `RECOMP_NETWORK` | `0` | Keep titles offline: connecting, sending, DNS lookups, listening and joining a multicast group fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. Binding succeeds on the host's loopback address, so nothing from the network arrives. On by default |
-| `RECOMP_NETWORK_HOST` | `1` | Let titles connect and send to the host itself and to link-local addresses. By default loopback, `0.0.0.0/8`, `169.254.0.0/16` and the host's own addresses answer "network unreachable", except for a title's own listening TCP and bound UDP sockets and the DNS port of the host's nameserver. LAN addresses are always allowed |
+| `RECOMP_NETWORK_HOST` | `1` | Let titles connect and send to the host itself and to link-local addresses. By default loopback, `0.0.0.0/8`, `169.254.0.0/16`, the host's own addresses, multicast and broadcast answer "network unreachable", except for a title's own listening TCP and bound UDP sockets and the DNS port of the host's nameserver. So a title can broadcast to a port that it has bound itself, without `SO_REUSEADDR`. On Windows other programs can share such a port, so titles cannot broadcast there without this setting. Other LAN addresses are always allowed |
 | `RECOMP_NSSL_VERIFY` | `0` | Accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
 | `RECOMP_NET_LOG` | set | Log socket commands, connections, DNS lookups and TLS handshakes |
 

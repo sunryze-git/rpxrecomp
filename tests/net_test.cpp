@@ -1150,6 +1150,29 @@ void test_policy() {
         CHECK(!reached(service, SOCK_DGRAM));
         close(service);
     }
+
+    // The host gets a copy of what it broadcasts or multicasts, so that goes only to a port that a guest
+    // socket holds alone.
+    std::vector<uint32_t> everyone = {0x7FFFFFFF, 0xFFFFFFFF, 0xE0000001, 0xE00000FB};
+    if (uint32_t mask = net::host_interface().netmask; own && ~mask > 1) everyone.push_back(own | ~mask);
+    port = 0;
+    service = host_socket(SOCK_DGRAM, INADDR_ANY, port);
+    receiver = guest_socket(handle, 2);
+    CHECK(guest_bind(handle, receiver, 0, INADDR_ANY) == 0);
+    for (uint32_t ip : everyone) {
+        sender = guest_socket(handle, 2);
+        CHECK(guest_setopt(handle, sender, -1, 0x0020, 1) == 0);
+        CHECK(guest_sendto(handle, sender, port, ip) == kNetUnreach);
+        CHECK(guest_connect(handle, sender, port, ip) == kNetUnreach);
+        CHECK(guest_close(handle, sender) == 0);
+    }
+    CHECK(!reached(service, SOCK_DGRAM));
+    close(service);
+    sender = guest_socket(handle, 2);
+    CHECK(guest_setopt(handle, sender, -1, 0x0020, 1) == 0);
+    CHECK(guest_sendto(handle, sender, guest_bound_port(handle, receiver), 0x7FFFFFFF) == 4);
+    CHECK(guest_recv(handle, receiver, 0, 8) == 4);
+    CHECK(guest_close(handle, sender) == 0 && guest_close(handle, receiver) == 0);
     CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
 }
 

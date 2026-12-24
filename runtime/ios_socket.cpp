@@ -237,13 +237,23 @@ bool host_allowed() {
     return value;
 }
 
-// The IPv4 addresses of the host's interfaces, in host byte order; left alone if they cannot be read.
+// The IPv4 addresses of the host's interfaces and of all hosts on their networks, in host byte order;
+// left alone if they cannot be read.
 void read_host_addresses(std::vector<uint32_t> &addresses);
 
-// Whether an address, in host byte order, is the host itself (loopback, 0.0.0.0/8 or one of its
-// interfaces') or link-local.
+// Adds an interface's address and the first and last of its network, which can both mean all its hosts.
+void add_host_addresses(std::vector<uint32_t> &addresses, uint32_t address, uint32_t netmask) {
+    addresses.push_back(address);
+    if (~netmask <= 1) return; // a network of one or two hosts has no such address
+    addresses.push_back(address & netmask);
+    addresses.push_back(address | ~netmask);
+}
+
+// Whether what is sent to an address, in host byte order, can reach the host itself: loopback,
+// 0.0.0.0/8, an interface's address, multicast and broadcast, of which the host gets a copy. Also
+// true for link-local addresses.
 bool is_host(uint32_t address) {
-    if (address >> 24 == 127 || address >> 24 == 0 || address >> 16 == 0xA9FE) return true;
+    if (address >> 24 == 127 || address >> 24 == 0 || address >> 16 == 0xA9FE || address >> 28 >= 14) return true;
     // Read again once a second at most, as sendto asks for every datagram.
     static std::vector<uint32_t> own;
     static std::chrono::steady_clock::time_point next;
@@ -1058,7 +1068,8 @@ void read_host_addresses(std::vector<uint32_t> &addresses) {
     addresses.clear();
     for (auto *adapter = list; adapter; adapter = adapter->Next)
         for (auto *unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next)
-            addresses.push_back(ipv4(unicast->Address));
+            add_host_addresses(addresses, ipv4(unicast->Address),
+                               unicast->OnLinkPrefixLength ? ~0u << (32 - unicast->OnLinkPrefixLength) : 0);
 }
 
 // The first adapter that is up with an IPv4 address, preferring one with a default gateway, and its
@@ -1087,9 +1098,12 @@ void read_host_addresses(std::vector<uint32_t> &addresses) {
     ifaddrs *list = nullptr;
     if (getifaddrs(&list) != 0) return;
     addresses.clear();
-    for (ifaddrs *entry = list; entry; entry = entry->ifa_next)
-        if (entry->ifa_addr && entry->ifa_addr->sa_family == AF_INET)
-            addresses.push_back(ntohl(((sockaddr_in *)entry->ifa_addr)->sin_addr.s_addr));
+    auto ipv4 = [](const sockaddr *address) { return ntohl(((const sockaddr_in *)address)->sin_addr.s_addr); };
+    for (ifaddrs *entry = list; entry; entry = entry->ifa_next) {
+        if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET) continue;
+        add_host_addresses(addresses, ipv4(entry->ifa_addr), entry->ifa_netmask ? ipv4(entry->ifa_netmask) : ~0u);
+        if (entry->ifa_flags & IFF_BROADCAST && entry->ifa_broadaddr) addresses.push_back(ipv4(entry->ifa_broadaddr));
+    }
     freeifaddrs(list);
 }
 
