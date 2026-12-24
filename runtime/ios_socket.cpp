@@ -282,10 +282,17 @@ bool guest_receives(int type, const sockaddr_in &to) {
     return false;
 }
 
+// Whether this is the nameserver that NCL reports, which can be a resolver on the host.
+bool is_nameserver(const sockaddr_in &to) {
+    const auto &dns = net::host_interface().dns;
+    const uint32_t address = ntohl(to.sin_addr.s_addr);
+    return to.sin_port == htons(53) && address && (address == dns[0] || address == dns[1]);
+}
+
 // The destinations a title may connect or send to. The host's own services are not for titles, but
 // their sockets reach each other.
 bool may_reach(int type, const sockaddr_in &to) {
-    return !is_host(ntohl(to.sin_addr.s_addr)) || host_allowed() || guest_receives(type, to);
+    return !is_host(ntohl(to.sin_addr.s_addr)) || host_allowed() || is_nameserver(to) || guest_receives(type, to);
 }
 
 bool read_address(uint32_t address, uint32_t length, sockaddr_in &out) {

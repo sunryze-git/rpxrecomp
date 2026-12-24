@@ -1048,6 +1048,14 @@ void test_policy() {
     CHECK(!reached(service, SOCK_STREAM));
     close(service);
 
+    // The nameserver NCL reports can be a resolver on the host. Only its DNS port is open to titles.
+    if (uint32_t dns = net::host_interface().dns[0]; dns >> 24 == 127) {
+        int32_t fd = guest_socket(handle, 2);
+        CHECK(guest_connect(handle, fd, 54, dns) == kNetUnreach);
+        CHECK(guest_connect(handle, fd, 53, dns) == 0);
+        CHECK(guest_close(handle, fd) == 0);
+    }
+
     // Another host is as reachable as for the host itself. A UDP connect sends nothing.
     int probe = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     sockaddr_in remote{};
