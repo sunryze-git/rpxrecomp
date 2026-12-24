@@ -2183,7 +2183,7 @@ void Resources::reload_target(Target &target, bool depth, uint64_t planes) {
         std::vector<uint8_t> depth_plane(texels*(d16 ? 2 : 4)), stencil_plane(texels);
         for (size_t i = 0; i < texels; ++i) {
             const auto *src = rows.data()+i*stride;
-            float z;
+            float z = 0;
             switch (format) {
             case 5: z = (src[0] | uint32_t(src[1]) << 8) / 65535.f; break;
             case 0x11: case 0x12: {
@@ -2193,7 +2193,8 @@ void Resources::reload_target(Target &target, bool depth, uint64_t planes) {
                 break;
             }
             default:
-                std::memcpy(&z,src,4);
+                // A title can bind a surface whose format is no depth format, with smaller texels.
+                std::memcpy(&z,src,std::min<size_t>(stride,4));
                 if (format == 0x1c) stencil_plane[i] = src[4];
                 break;
             }
