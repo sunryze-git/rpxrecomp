@@ -32,7 +32,14 @@ same measurements pointed at the multiplies.
 - [x] First review: the float form needs declared NaN rules. Added, with the integer form as fallback.
 - [x] Second review: the module-wide mode does not cover NMin. Replaced by per-instruction rules.
 - [x] Vulkan commands on RADV with validation, both forms included; `make test-core`.
-- [ ] Final measurements.
+- [x] Final measurements. Each pair alternates the old and new build.
+  - UHD 630 (NAS), Menu plaza: GPU 24.17 to 22.93, 24.16 to 22.79, 24.14 to 22.84 ms (1.2 to 1.4 ms less), GPU busy
+    87% both, about 1 core of CPU both. Three earlier pairs gained 0.8, 0.7 and 1.0 ms.
+  - RX 9070 XT: GPU 1.37 to 1.30 ms, CPU unchanged, GPU busy 20%.
+  - Adreno 750 (Steam Frame), 3 pairs: GPU 6.75 to 6.54 ms, about 59 FPS both, GPU busy 40%, CPU time unchanged.
+- [ ] Manual: a look at games on a real display.
+- [ ] ANV: `hardware-measurements` stops at a border color check for format 008, also without this change. The
+      multiply cases run first and pass.
 
 ## Friction
 - The first exactness check ran test cases that never reached these multiplies. The fast math control, which must
