@@ -1,6 +1,6 @@
 # Shared test bench
 
-Status: approved, in progress. Base: `ab4a93ba`.
+Status: approved, in progress. Base: `c3272c89`.
 
 ## Goal
 
@@ -63,8 +63,10 @@ job's record.
   another job waits, and only between pairs.
 - **Limits.** Every job has a time limit. A queued job that nobody has waited on for 60 minutes expires.
 - **Recovery.** The supervisor holds its lane with a file lock, which the kernel releases if it dies. The
-  host is killed with its supervisor. For other commands, the next job kills the recorded process
-  group, after checking its start time, before it starts.
+  host is killed with its supervisor. Everything a job starts carries the job's ID in its environment, and
+  what is left of a job is killed before the next one starts.
+- **Lifetime.** A submitted job runs in its own systemd scope, so it survives the end of the agent session
+  that submitted it.
 
 ### Results
 
@@ -75,8 +77,9 @@ job's record.
 - **Reuse.** An identical screenshot job returns the stored result. An identical comparison does too.
   `--fresh` forces a run and needs `--reason`.
 - **Baselines.** Stored baseline timings are reused only with the same machine, driver, kernel and
-  settings, for 24 hours, and only if one fresh baseline run falls within 2% of their range. Otherwise the
-  baseline is measured again. Queued jobs with the same baseline share it.
+  settings, for 24 hours, and only if one fresh baseline run agrees with them. Otherwise the baseline is
+  measured again. Queued jobs with the same baseline share it.
+- **Verdict.** A metric counts as changed only if Welch's t test and a 0.5% floor both say so.
 - **Repeat cap.** 3 pairs by default and 5 at most. More needs `--reason`.
 
 ### Existing tools
@@ -103,7 +106,7 @@ kind, so `submit replay` can be added when both are merged, and become the defau
 - The check in `cafe` is off unless the variable is set, so players and contributors never see it. An
   agent's harness sets it. It is about six lines in `runtime/core.cpp`.
 - Opening the Cafe window without a title stays allowed, because interface work needs it. Playing a title
-  from that window is not blocked.
+  from that window is not blocked. Without a display, `cafe` boots a title by default, so that is refused.
 - Every message names the bench command to use, with the path of a checkout that has it.
 - Whether a benchmark was needed, or its conclusion is sound, stays guidance.
 
@@ -135,15 +138,16 @@ Tests use a stand-in host and synthetic data.
 Two pull requests, so the bench is in use before anything is blocked.
 
 **First: the bench**
-- [ ] Queue, lanes, recovery, `run`, `status`, `cancel`: `scripts/bench.py`, `tests/bench_test.py`
-- [ ] Title runs, snapshots, results, reuse and comparison: same files
-- [ ] Lanes for `render-gate.py`, `spike.py` and `check.sh`. Guide in `docs/bench.md`
-- [ ] Trial on this machine with Menu, then the move from the old lock
+- [x] Queue, lanes, recovery, `run`, `status`, `cancel`: `scripts/bench.py`, `tests/bench_test.py`
+- [x] Title runs, snapshots, results, reuse and comparison: same files
+- [x] Lanes for `render-gate.py`, `spike.py` and `check.sh`. Guide in `docs/bench.md`
+- [x] Trial on this machine with Menu
+- [ ] Move from the old lock, once merged
 
 **Second: enforcement**
-- [ ] Hook rules, `tests/guard_tool_test.py`, history replay
-- [ ] Check in `runtime/core.cpp`
-- [ ] Rule in `AGENTS.md`, after rebasing onto #212, #213, #217 and #218
+- [x] Hook rules, `tests/guard_tool_test.py`, history replay
+- [x] Check in `runtime/core.cpp`
+- [x] Rule in `AGENTS.md`, after rebasing onto #212, #213, #217 and #218
 - [ ] Harness changes outside this repository, once merged
 
 ## Moving from the old lock
@@ -157,11 +161,28 @@ Two pull requests, so the bench is in use before anything is blocked.
 ## Progress
 
 - 2026-12-24: plan approved, with the check in `cafe` and two pull requests.
+- Bench written and tested with a stand-in host. Eight deliberately broken copies each fail the tests.
+- `make host` and `make test` pass on the enforcement branch, rebased onto #212, #213, #217 and #218.
+- Menu with one build on both sides: GPU and render CPU times agreed to within 0.6%. The first version called
+  one of seven metrics different, so the verdict now uses a t test. Two launches differ in 51% of the TV
+  pixels, so only the GamePad picture is a sensitive check for Menu.
+- The hook ran over 37,900 recorded commands. It flags 291 of them. Reading results by hand found 9
+  false alarms, which are now fixed and tested. Scripts deleted since then could not be checked.
+- An independent review found ten blocking problems, among them processes that outlived their job, a race on
+  the first NAND copy and a verdict that was too sure. All are fixed and have tests. A second review of the
+  fixes found one more, a child that clears its environment, and four small ones, also fixed and tested.
+- Fifteen deliberately broken copies of the reviewed version each fail the tests.
+- The full test run then showed that ended orphans of a job stayed as zombies until it finished. Fixed and tested.
+- Known limits: if a supervisor is killed with `SIGKILL`, a child that cleared its environment is not found.
+  The hook misses some launches from Python, which the check in `cafe` refuses.
+- With `CAFE_BENCH_ONLY=1`, the new build refuses Menu outside the bench and ran it inside.
 
 ## Friction
 
 - The secrets guard blocked two harmless read-only checks: a synthetic hook test and a `jq` filter for
   `.env` keys in a settings file.
+- Restarting an agent session killed a job it had submitted, because T3 Code runs each session in its own
+  systemd scope.
 
 ## Later
 
