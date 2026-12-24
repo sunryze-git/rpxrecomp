@@ -1476,6 +1476,8 @@ void message_queue_create(uint32_t queue, uint32_t capacity) {
 }
 void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) {
     MessageQueue &target = g_tables->queues[queue];
+    // A title can post these to itself without end; a process's mailbox holds as many.
+    if (target.messages.size() >= 0xFFFF) return;
     target.messages.push_back(message);
     if (target.waiters) sched_notify(&target);
 }
