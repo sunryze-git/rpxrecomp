@@ -7,7 +7,8 @@ instead of working around it.
 
 - Check the current branch and working tree first. Never commit directly to `main`.
 - Preserve unrelated work and stage only your changes.
-- Push, open a PR or merge only when asked. Ask before force-pushing a rewritten branch.
+- Push, open a PR or merge only when asked. Once asked to push a feature branch, you may
+  update it with `--force-with-lease` after a rewrite. Ask before any other force-push.
 - When filing issues or opening PRs with CLI tools that bypass `.github/` templates, fill in the
   matching sections and labels by hand.
 - Assume no local console files are available; use synthetic inputs for tests.
@@ -31,8 +32,8 @@ Use `upstream` on a fork or `origin` on a direct clone.
   `git commit --fixup=<sha>`, then run
   `git fetch <remote> && git rebase --autosquash <remote>/main` (no `-i`, so no editor is needed).
   Build and test each remaining commit, rerun checks on the final branch and record results in the
-  PR. Push rewritten branches with `git push --force-with-lease origin HEAD` (after asking), then
-  mark the PR ready.
+  PR. Push rewritten branches with `git push --force-with-lease origin HEAD`, then mark
+  the PR ready.
 - **Maintainer merge:** Keep the PR open for review and CI, and finish rebasing/signing before
   final review. To preserve commit IDs and signatures on an authorized merge, fast-forward the
   exact reviewed head from a direct clone without touching the local checkout: verify
