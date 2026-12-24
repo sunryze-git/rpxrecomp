@@ -543,6 +543,8 @@ Run these in the dev shell.
 make -C tests check-vulkan
 ```
 
+The raster cases run four at a time. Set `VULKAN_JOBS=1` to run them one by one.
+
 Checks shader ABI reflection, raster readbacks, descriptor lifetimes and both scan images, offscreen.
 
 - The fixture covers raster draws, multisampled textures, depth and stencil tests, geometry shaders,

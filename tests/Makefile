@@ -34,7 +34,12 @@ $(BUILD)/gx2_vk_plan_test: gx2_vk_plan_test.cpp ../runtime/gx2_vk_plan.h
 
 check-vulkan: check-vulkan-raster
 .PHONY: check-vulkan-raster
+# Each line is a process of its own, so several run at a time. Lower VULKAN_JOBS on a small GPU.
+VULKAN_JOBS ?= 4
+check-vulkan-raster: private export VULKAN_RASTER_CASES = $(RASTER_CASES)$(RASTER_CASES_LINUX)
 check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
+	python3 run_cases.py $(VULKAN_JOBS) VULKAN_RASTER_CASES
+define RASTER_CASES
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $<
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_OPTIONAL=1 $<
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_LATTE_RENDER_SCALE=2 $<
@@ -205,7 +210,10 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< stream-statistics
 	RECOMP_VK_VALIDATION=1 $< geometry-rings
 	RECOMP_VK_VALIDATION=1 $< geometry-high-ring
+endef
 ifeq ($(shell uname -s),Linux)
+define RASTER_CASES_LINUX
+
 	RECOMP_VK_VALIDATION=1 $< small-target-tiling
 	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< shader-failure
 	RECOMP_VK_VALIDATION=1 $< pipeline-libraries
@@ -229,6 +237,7 @@ ifeq ($(shell uname -s),Linux)
 	RECOMP_VK_VALIDATION=1 $< pending-shutdown-write
 	RECOMP_VK_VALIDATION=1 $< shutdown-owner
 	RECOMP_VK_VALIDATION=1 $< shutdown-tracked-watches
+endef
 endif
 
 VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
