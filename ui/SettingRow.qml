@@ -24,11 +24,12 @@ Item {
         y: row.stacked ? Theme.s3 : Math.round((row.height - implicitHeight) / 2)
         width: row.stacked ? row.width : Math.max(0, row.width - slot.width - Theme.s5)
         spacing: 3
-        Text { text: row.title; color: row.enabled ? Theme.ink : Theme.muted; font.pixelSize: Theme.tLabel; width: parent.width; elide: Text.ElideRight }
+        Text { text: row.title; textFormat: Text.PlainText; color: row.enabled ? Theme.ink : Theme.muted; font.pixelSize: Theme.tLabel; width: parent.width; elide: Text.ElideRight }
         Text {
             width: parent.width
             visible: text.length > 0
             text: row.detail
+            textFormat: Text.PlainText
             color: Theme.muted
             font.pixelSize: Theme.tBody
             wrapMode: Text.Wrap

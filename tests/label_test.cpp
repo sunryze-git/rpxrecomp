@@ -107,6 +107,8 @@ int main(int argc, char **argv) {
                 QQuickItem *root = make(text), *item = root->property("control").value<QQuickItem *>();
                 QQuickItem *label = find(item, text);
                 CHECK(label && label->property("capitals").toBool());
+                // A name in a label is never read as markup.
+                CHECK(label->property("textFormat").toInt() == Qt::PlainText);
                 const auto font = label->property("font").value<QFont>();
                 CHECK(QFontInfo(font).family() == family);
                 // Within half a device pixel of the middle, on a whole one.

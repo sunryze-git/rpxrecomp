@@ -115,6 +115,7 @@ CafeDialog {
                 visible: NandStore.progressStep.length > 0
                 width: parent.width
                 text: NandStore.progressStep
+                textFormat: Text.PlainText
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
             }

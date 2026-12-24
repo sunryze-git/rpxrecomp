@@ -16,5 +16,6 @@ Text {
         ? Math.round((parent.height + Preferences.capHeight(font)) / 2 * Screen.devicePixelRatio) / Screen.devicePixelRatio : 0
 
     verticalAlignment: Text.AlignVCenter
+    textFormat: Text.PlainText
     transform: Translate { y: label.capitals ? label.standAt - label.y - label.baselineOffset : 0 }
 }

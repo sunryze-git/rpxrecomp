@@ -15,6 +15,7 @@ Rectangle {
         anchors.centerIn: parent
         visible: !cover.icon || image.status === Image.Error
         text: cover.name.charAt(0).toUpperCase()
+        textFormat: Text.PlainText
         font.pixelSize: cover.width / 2
         font.weight: Font.Medium
         color: Theme.muted

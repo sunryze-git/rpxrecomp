@@ -221,6 +221,7 @@ Item {
                 detail: ["Game"].concat(extras).join(", ")
                 Text {
                     text: page.entry.code ?? ""
+                    textFormat: Text.PlainText
                     color: Theme.muted
                     font.pixelSize: Theme.tBody
                 }

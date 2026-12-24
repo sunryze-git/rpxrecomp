@@ -675,6 +675,7 @@ Item {
             width: parent.width - 2 * Theme.s4
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideMiddle
+            textFormat: Text.PlainText
             color: Theme.ink
             font.pixelSize: Theme.tBody
         }

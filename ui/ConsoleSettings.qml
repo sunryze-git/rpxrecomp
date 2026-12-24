@@ -38,6 +38,7 @@ Column {
                 anchors.rightMargin: Theme.s4
                 anchors.verticalCenter: parent.verticalCenter
                 text: ConsoleStore.problem
+                textFormat: Text.PlainText
                 color: Theme.danger
                 font.pixelSize: Theme.tBody
                 wrapMode: Text.WordWrap

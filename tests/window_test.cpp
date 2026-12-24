@@ -139,6 +139,26 @@ QQuickItem *with(const char *property, const QVariant &value, QQuickItem *from =
     return nullptr;
 }
 
+// The text items in and under this one, shown or not, that hold `part`, and whether any reads it as markup.
+int holding(const QString &part, bool &markup, QQuickItem *from = view->contentItem()) {
+    int found = 0;
+    if (from->inherits("QQuickText") && from->property("text").toString().contains(part)) {
+        ++found;
+        if (from->property("textFormat").toInt() != Qt::PlainText) {
+            std::fprintf(stderr, "window_test: read as markup: \"%s\"\n", qPrintable(from->property("text").toString()));
+            markup = true;
+        }
+    }
+    for (QQuickItem *child : from->childItems()) found += holding(part, markup, child);
+    return found;
+}
+
+// Whether `part` is shown, and everywhere as it is.
+bool plain(const QString &part) {
+    bool markup = false;
+    return holding(part, markup) && !markup;
+}
+
 QPoint centerOf(QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); }
 
 void click(QQuickItem *item) {
@@ -1593,6 +1613,65 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
     CHECK(started == QStringList{kFirst} && QFile::exists(built));
     end({});
+    // Names from titles and mods are shown as they are, never read as markup. An image in one would be fetched.
+    {
+        const QByteArray marked = (base + "/meta/3").toUtf8();
+        write(marked + "/meta.xml", "<menu><longname_en>&lt;b&gt;Name&lt;/b&gt;</longname_en>"
+                                    "<product_code>&lt;b&gt;Code&lt;/b&gt;</product_code></menu>");
+        const CafeUiTitle renamed[] = {titles[0], {0x0005000010000002, marked.constData(), ""}};
+        const QString name = "<b>Name</b>";
+        write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
+        TitleLibrary::setTitles(renamed, 2);
+        const auto section = [&](int index) {
+            settings(kSecond);
+            for (QQuickItem *item = find("Game settings"); item; item = item->parentItem())
+                if (item->property("section").isValid()) { item->setProperty("section", index); break; }
+            QTest::qWait(50);
+        };
+        section(2);
+        CHECK(plain("<b>Code</b>"));
+        session->missing(0x0005000010000002);
+        CHECK(plain(name));
+        section(0);
+        write(base + "/marked/mod.toml", QByteArray("[mod]\nname = \"<b>Mod</b>\"\ntitle_ids = [\"") + kSecond + "\"]\n");
+        CHECK(mods->importMod(base + "/marked"));
+        QTest::qWait(50);
+        CHECK(plain("<b>Mod</b>"));
+        // The page and the popup name the game while it compiles.
+        write(base + "/hold", "");
+        write(base + "/repo/target/release/rpxrecomp",
+              ("#!/bin/sh\necho 'rpx-progress: stage 1 2 game'\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
+        nand->rebuildTitle(kSecond, name);
+        CHECK(find("Step 1 of 2: Compiling " + name) && find("Recompiling " + name + "\u2026"));
+        CHECK(plain(name));
+        QFile::remove(base + "/hold");
+        CHECK(!nand->busy());
+        press(Qt::Key_Escape);
+        // A bundle to build again is named on the Storage page.
+        const auto bundles = host.bundles;
+        host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+            static const CafeUiBundle stale[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/title.so", "outdated"}};
+            *list = stale;
+            *count = 1;
+        };
+        NandStore::nameOf = [](const QString &) { return QString("<b>Stale</b>"); };
+        nand->recheck();
+        open(2);
+        CHECK(plain("<b>Stale</b>"));
+        host.bundles = bundles;
+        NandStore::nameOf = {};
+        nand->recheck();
+        // The running title, also in a library without titles.
+        session->launch(kSecond, name);
+        guest->show(true);
+        QTest::qWait(50);
+        press(Qt::Key_Escape);
+        TitleLibrary::setTitles(renamed, 0);
+        open(0);
+        CHECK(plain(name));
+        TitleLibrary::setTitles(titles, 2);
+        end({});
+    }
     // With nothing to lose the window closes and Cafe quits.
     CHECK(quits == 1);
     window.close();

@@ -143,6 +143,7 @@ Item {
             anchors.horizontalCenter: parent.horizontalCenter
             text: page.running ? page.runningTitle || "A game is running"
                 : page.runningTitle ? "Starting " + page.runningTitle + "…" : "Starting…"
+            textFormat: Text.PlainText
             color: Theme.ink
             font.pixelSize: Theme.tTitle
             font.weight: Font.DemiBold

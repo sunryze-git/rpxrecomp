@@ -143,6 +143,7 @@ Column {
                         : rebuildWrap.failed ? "Rebuild failed"
                         : page.needsRebuild ? "Rebuild needed"
                         : "Rebuild complete"
+                    textFormat: Text.PlainText
                     color: Theme.ink
                     font.pixelSize: Theme.tLabel
                     font.weight: Font.DemiBold
@@ -157,6 +158,7 @@ Column {
                         if (NandStore.importBlocked) return action + ". " + NandStore.importBlocked
                         return rebuildWrap.failed ? action + ". " + NandStore.result : action
                     }
+                    textFormat: Text.PlainText
                     color: Theme.label
                     font.pixelSize: Theme.tBody
                     wrapMode: Text.WordWrap
@@ -218,6 +220,7 @@ Column {
                 anchors.rightMargin: Theme.s4
                 anchors.verticalCenter: parent.verticalCenter
                 text: ModStore.status
+                textFormat: Text.PlainText
                 color: ModStore.succeeded ? Theme.ink : Theme.danger
                 font.pixelSize: Theme.tBody
                 wrapMode: Text.WordWrap
