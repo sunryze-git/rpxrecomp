@@ -30,7 +30,7 @@ Mesa 26.3.1:
 |---|---|---|
 | RADV | exact (today) | exact |
 | lavapipe | 6 cases differ, 6 pixels each | exact (today) |
-| ANV | exact on an older renderer (today's setting) | not tested |
+| ANV (UHD 630, Mesa 26.1.8) | exact (today) | exact |
 
 So the change is not expected to alter RADV. It matters for drivers whose default lines differ from the
 console's. The suite covers thin, single-sample lines only.
@@ -59,16 +59,16 @@ console's. The suite covers thin, single-sample lines only.
 
 Run in this order, one commit each. They touch the same files.
 
-- [ ] **1. Count and baseline.** Temporary counter for draws that sample bound depth, saved as a patch
+- [x] **1. Count and baseline.** Temporary counter for draws that sample bound depth, saved as a patch
       outside the repository. Headless runs of both titles on RADV. No commit.
-- [ ] **2. Read-only depth layout.** `gx2_vk_device`, `gx2_vk_pipeline`, `gx2_vk_raster`,
+- [x] **2. Read-only depth layout.** `gx2_vk_device`, `gx2_vk_pipeline`, `gx2_vk_raster`,
       `gx2_vk_recorder`, `gx2_vk_resources`, `tests/latte_gpu_test.cpp`. Extend `tbdr-extended` first.
-- [ ] **3. Exact depth bias.** `gx2_vk_device`, `gx2_vk_pipeline`, `gx2_vk_raster`, `tests/Makefile`.
+- [x] **3. Exact depth bias.** `gx2_vk_device`, `gx2_vk_pipeline`, `gx2_vk_raster`, `tests/Makefile`.
       Add `floatRepresentation` to `hide_features` and the failing test first.
-- [ ] **4. Bresenham lines.** `gx2_vk_device`, then the geometry suite on RADV, lavapipe and ANV.
-- [ ] **5. Remove host import.** `gx2_vk_uma.*`, `gx2_vk_recorder`, `gx2_vk_device`,
+- [x] **4. Bresenham lines.** `gx2_vk_device`, then the geometry suite on RADV, lavapipe and ANV.
+- [x] **5. Remove host import.** `gx2_vk_uma.*`, `gx2_vk_recorder`, `gx2_vk_device`,
       `tests/gx2_vk_uma_test.cpp`, `tests/latte_gpu_test.cpp`, `tests/Makefile`.
-- [ ] **6. Docs, full checks, before and after timing, review.**
+- [x] **6. Docs, full checks, before and after timing, review.**
 
 ## Risks
 
@@ -82,10 +82,42 @@ Run in this order, one commit each. They touch the same files.
 
 - Plan written on 7a3f4bcf. Line comparison run before the plan. Outputs are in
   `~/.local/state/rpxrecomp-vulkan-matrix/lines`.
+- Chunks 2 to 5 done. ANV matches all 52 line cases with Bresenham on and off, so the `strictLines`
+  condition is gone.
+- All 209 commands of `check-vulkan` pass on RADV, and `make test-core` passes. The commands ran six at a
+  time from `make -n`, with the suite's own environment.
+- An independent review of 11ccb4ed found no runtime defects and three test gaps, all fixed: the polygon
+  offset test now works out from the driver's features which form it must use, runs on D32F on lavapipe
+  too by hiding D24, and `tbdr-extended` checks that the write after a sample lands. The suite has 210
+  commands since, all passing on RADV.
+- On the base build, Mario Kart 8 (race start, frames 2500 to 2899) samples bound depth in 3.85 draws a
+  frame, and Splatoon (tutorial balloons, 1500 to 2599) in 2.07. Neither takes the snapshot copy.
+- Median GPU time per frame on RADV (RX 9070 XT), three alternating runs of 7a3f4bcf and 11ccb4ed. The
+  later commits change only tests, this plan and a `RECOMP_VK_HIDE` name. No measurable difference:
+
+  | Title | Base (ms) | New (ms) |
+  |---|---|---|
+  | Splatoon | 1.368, 1.362, 1.359 | 1.358, 1.358, 1.357 |
+  | Mario Kart 8 | 1.921, 1.906, 1.876 | 1.924, 1.882, 1.935 |
+
+- Turnip (Steam Frame, Mesa 27.0.0-devel), no validation layer: 5 of 188 renderer test commands fail,
+  against 8 of 186 on `main`. The three fixed cases are `polygon-offset`. Mario Kart 8 race screenshots
+  match by eye. One Mario Kart 8 run froze while loading, and 61 later runs did not. The cause is unknown.
+- The results above are from before the rebase onto c152df36. After it, `check-vulkan` passes on RADV for
+  each code commit (212 commands at the end), `make test-core` passes, and the 52 line cases still match
+  on RADV and lavapipe. ANV and Turnip were not run again.
+- Timed again after the rebase while other work used the GPU, without the host import removal: Splatoon
+  1.17 to 1.21 ms before and 1.20 to 1.21 ms after, Mario Kart 8 1.61 to 1.89 ms and 1.82 to 1.93 ms.
+- Criterion 8, the look check in the headset, is still open.
+- On lavapipe, which the suite does not normally run on, 7 of the original 209 fail. The same 7 fail on 7a3f4bcf.
 
 ## Friction
 
 - `nix-shell` fails without `NIX_PATH`. The runs pinned nixpkgs from the flake lock.
+- Validation runs outside `nix-shell` abort with VkResult -6, since the layer is missing there.
+- Other sessions' games and tests loaded the GPU, so the first Mario Kart 8 timing set was discarded and
+  repeated.
+- The saved Splatoon input script stalled in the intro with the frame clock and needed later inputs.
 - A Nix-built test binary cannot load the system's RADV. It needs the Nix store's Mesa.
 
 ## Later
