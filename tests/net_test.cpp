@@ -1,6 +1,7 @@
 // Host test of /dev/socket and /dev/nsec/nssl over loopback: the requests nsysnet builds, sent through
 // the IOS layer to a host peer, with stand-ins for the rest of the runtime. Also /dev/net/ifmgr/ncl and
-// the connection profiles. `net_test offline` checks the devices with RECOMP_NETWORK=0.
+// the connection profiles. `net_test offline` checks the devices with RECOMP_NETWORK=0 and `net_test
+// policy` which destinations they refuse by default.
 #include "fs.h"
 #include "ios.h"
 #include "net.h"
@@ -194,9 +195,9 @@ int32_t guest_socket(int32_t handle, uint32_t type) {
     put_words(kBlock, {2, type, 0});
     return ioctl(handle, 0x11, kBlock, 0xC);
 }
-int32_t guest_connect(int32_t handle, int32_t fd, uint16_t port) {
+int32_t guest_connect(int32_t handle, int32_t fd, uint16_t port, uint32_t ip = INADDR_LOOPBACK) {
     put_words(kBlock, {(uint32_t)fd});
-    put_address(kBlock + 4, port);
+    put_address(kBlock + 4, port, ip);
     st32(kBlock + 0x14, 16);
     return ioctl(handle, 0x04, kBlock, 0x18);
 }
@@ -912,6 +913,176 @@ void test_offline_sockets(int32_t handle) {
     CHECK(guest_close(handle, fd) == 0);
 }
 
+int32_t guest_bind(int32_t handle, int32_t fd, uint16_t port, uint32_t ip) {
+    put_words(kBlock, {(uint32_t)fd});
+    put_address(kBlock + 4, port, ip);
+    st32(kBlock + 0x14, 16);
+    return ioctl(handle, 0x02, kBlock, 0x18);
+}
+int32_t guest_listen(int32_t handle, int32_t fd) {
+    put_words(kBlock, {(uint32_t)fd, 4});
+    return ioctl(handle, 0x0A, kBlock, 8);
+}
+int32_t guest_sendto(int32_t handle, int32_t fd, uint16_t port, uint32_t ip = INADDR_LOOPBACK) {
+    memcpy(host(kData2), "ping", 4);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_address(kBlock + 8, port, ip);
+    st32(kBlock + 0x18, 16);
+    put_vectors({{kBlock, 0x1C}, {kData2, 4}, {0, 0}, {0, 0}});
+    return ioctlv(handle, 0x0F, 4, 0);
+}
+uint16_t guest_bound_port(int32_t handle, int32_t fd) {
+    put_words(kBlock, {(uint32_t)fd});
+    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
+    return guest_port(kAnswer + 4);
+}
+
+// A host socket bound to `ip`, with SO_REUSEADDR, on `port` or a free one.
+int host_socket(int type, uint32_t ip, uint16_t &port) {
+    int fd = socket(AF_INET, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(ip);
+    address.sin_port = htons(port);
+    CHECK(bind(fd, (sockaddr *)&address, sizeof address) == 0);
+    if (type == SOCK_STREAM) CHECK(listen(fd, 4) == 0);
+    socklen_t length = sizeof address;
+    getsockname(fd, (sockaddr *)&address, &length);
+    port = ntohs(address.sin_port);
+    return fd;
+}
+// Whether anything reached the host socket.
+bool reached(int fd, int type) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (type == SOCK_DGRAM) {
+        char data[8];
+        return recv(fd, data, sizeof data, 0) >= 0;
+    }
+    int peer = accept(fd, nullptr, nullptr);
+    if (peer >= 0) close(peer);
+    return peer >= 0;
+}
+
+// By default a title reaches neither the host's own services nor link-local addresses, while its own
+// sockets still reach each other.
+void test_policy() {
+    constexpr uint32_t kOther = 0x7F000002, kLinkLocal = 0xA9FE0001;
+    int32_t handle = open_device("/dev/socket");
+    uint32_t own = net::host_interface().address;
+
+    uint16_t port = 0;
+    int service = host_socket(SOCK_STREAM, INADDR_ANY, port);
+    for (uint32_t ip : {(uint32_t)INADDR_LOOPBACK, (uint32_t)INADDR_ANY, kOther, kLinkLocal, own}) {
+        int32_t fd = guest_socket(handle, 1);
+        CHECK(guest_connect(handle, fd, port, ip) == kNetUnreach);
+        CHECK(guest_close(handle, fd) == 0);
+        fd = guest_socket(handle, 2);
+        CHECK(guest_connect(handle, fd, port, ip) == kNetUnreach);
+        CHECK(guest_sendto(handle, fd, port, ip) == kNetUnreach);
+        CHECK(guest_close(handle, fd) == 0);
+    }
+    CHECK(!reached(service, SOCK_STREAM));
+    close(service);
+
+    // Another host is as reachable as for the host itself. A UDP connect sends nothing.
+    int probe = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    remote.sin_addr.s_addr = htonl(0xC0000201);
+    remote.sin_port = htons(9);
+    if (connect(probe, (sockaddr *)&remote, sizeof remote) == 0) {
+        int32_t fd = guest_socket(handle, 2);
+        CHECK(guest_connect(handle, fd, 9, 0xC0000201) == 0);
+        CHECK(guest_close(handle, fd) == 0);
+    }
+    close(probe);
+
+    // A title connects to its own listener, on loopback and on the console's address.
+    int32_t server = guest_socket(handle, 1);
+    CHECK(guest_setopt(handle, server, -1, 0x0004, 1) == 0);
+    CHECK(guest_bind(handle, server, 0, INADDR_ANY) == 0);
+    port = guest_bound_port(handle, server);
+    int32_t client = guest_socket(handle, 1);
+    CHECK(guest_connect(handle, client, port) == kNetUnreach); // not listening yet
+    CHECK(guest_listen(handle, server) == 0);
+    for (uint32_t ip : {(uint32_t)INADDR_LOOPBACK, (uint32_t)INADDR_ANY, own}) {
+        int32_t fd = guest_socket(handle, 1);
+        CHECK(guest_connect(handle, fd, port, ip) == 0);
+        CHECK(guest_close(handle, fd) == 0);
+    }
+    CHECK(guest_close(handle, server) == 0);
+    CHECK(guest_connect(handle, client, port) == kNetUnreach);
+    CHECK(guest_close(handle, client) == 0);
+
+    // And sends datagrams between its sockets, answers included.
+    int32_t receiver = guest_socket(handle, 2), sender = guest_socket(handle, 2);
+    CHECK(guest_bind(handle, receiver, 0, INADDR_LOOPBACK) == 0);
+    port = guest_bound_port(handle, receiver);
+    CHECK(guest_sendto(handle, sender, port) == 4);
+    CHECK(guest_recv(handle, receiver, 0, 8) == 4);
+    // 0.0.0.0 is the sender's own address, so only a wildcard socket surely receives.
+    CHECK(guest_sendto(handle, sender, port, INADDR_ANY) == kNetUnreach);
+    CHECK(guest_close(handle, sender) == 0 && guest_close(handle, receiver) == 0);
+
+    receiver = guest_socket(handle, 2);
+    sender = guest_socket(handle, 2);
+    CHECK(guest_bind(handle, receiver, 0, INADDR_ANY) == 0);
+    port = guest_bound_port(handle, receiver);
+    CHECK(guest_sendto(handle, sender, port) == 4);
+    put_words(kBlock, {(uint32_t)receiver, 0});
+    memset(host(kAnswer), 0, 16);
+    put_vectors({{kBlock, 8}, {kData, 8}, {0, 0}, {0, 0}, {kAnswer, 16}});
+    CHECK(ioctlv(handle, 0x0D, 1, 4) == 4);
+    CHECK(guest_sendto(handle, receiver, guest_port(kAnswer)) == 4);
+    CHECK(guest_recv(handle, sender, 0, 8) == 4);
+    CHECK(guest_close(handle, sender) == 0 && guest_close(handle, receiver) == 0);
+
+    // A host service keeps a port the guest shares or half takes.
+    port = 0;
+    service = host_socket(SOCK_DGRAM, INADDR_LOOPBACK, port);
+    int32_t shared = guest_socket(handle, 2);
+    CHECK(guest_setopt(handle, shared, -1, 0x0004, 1) == 0);
+    CHECK(guest_bind(handle, shared, port, INADDR_ANY) == 0);
+    CHECK(guest_sendto(handle, shared, port) == kNetUnreach);
+    CHECK(guest_setopt(handle, shared, -1, 0x0004, 0) == 0);
+    CHECK(guest_sendto(handle, shared, port) == kNetUnreach);
+    CHECK(guest_connect(handle, shared, port) == kNetUnreach);
+    CHECK(guest_close(handle, shared) == 0);
+    int32_t beside = guest_socket(handle, 2);
+    CHECK(guest_bind(handle, beside, port, kOther) == 0);
+    CHECK(guest_sendto(handle, beside, port) == kNetUnreach);
+    CHECK(guest_close(handle, beside) == 0);
+    CHECK(!reached(service, SOCK_DGRAM));
+    close(service);
+
+    port = 0;
+    service = host_socket(SOCK_STREAM, INADDR_LOOPBACK, port);
+    beside = guest_socket(handle, 1);
+    CHECK(guest_bind(handle, beside, port, kOther) == 0 && guest_listen(handle, beside) == 0);
+    client = guest_socket(handle, 1);
+    CHECK(guest_connect(handle, client, port) == kNetUnreach);
+    CHECK(guest_close(handle, client) == 0 && guest_close(handle, beside) == 0);
+    CHECK(!reached(service, SOCK_STREAM));
+    close(service);
+
+    // 0.0.0.0 is the sender's own address, so only a wildcard socket surely receives.
+    if (own) {
+        port = 0;
+        service = host_socket(SOCK_DGRAM, own, port);
+        receiver = guest_socket(handle, 2);
+        CHECK(guest_bind(handle, receiver, port, INADDR_LOOPBACK) == 0);
+        sender = guest_socket(handle, 2);
+        CHECK(guest_bind(handle, sender, 0, own) == 0);
+        CHECK(guest_sendto(handle, sender, port, INADDR_ANY) == kNetUnreach);
+        CHECK(guest_close(handle, sender) == 0 && guest_close(handle, receiver) == 0);
+        CHECK(!reached(service, SOCK_DGRAM));
+        close(service);
+    }
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+}
+
 void test_offline() {
     int32_t handle = open_device("/dev/socket");
     CHECK(handle >= 0);
@@ -935,7 +1106,11 @@ void test_offline() {
 
 int main(int argc, char **argv) {
     bool offline = argc > 1 && strcmp(argv[1], "offline") == 0;
+    bool policy = argc > 1 && strcmp(argv[1], "policy") == 0;
     if (offline) setenv("RECOMP_NETWORK", "0", 1);
+    // The tests talk to host peers on loopback; `net_test policy` checks the default.
+    if (policy) unsetenv("RECOMP_NETWORK_HOST");
+    else setenv("RECOMP_NETWORK_HOST", "1", 1);
     char vol[] = "/tmp/net_test_XXXXXX";
     if (!mkdtemp(vol)) return 2;
     g_vol = vol;
@@ -958,6 +1133,8 @@ int main(int argc, char **argv) {
     ProcessScope scope(&process);
     if (offline) {
         test_offline();
+    } else if (policy) {
+        test_policy();
     } else {
         int32_t handle = open_device("/dev/socket");
         CHECK(handle >= 0);
@@ -974,7 +1151,7 @@ int main(int argc, char **argv) {
     }
     std::filesystem::remove_all(vol);
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
-    else printf("net_test%s: ok\n", offline ? " offline" : "");
+    else printf("net_test%s: ok\n", offline ? " offline" : policy ? " policy" : "");
     // The callback thread is still waiting on the stand-in lock.
     fflush(nullptr);
     _Exit(g_failures ? 1 : 0);

@@ -229,6 +229,65 @@ int g_waiting = 0;
 
 const bool g_log = getenv("RECOMP_NET_LOG") != nullptr;
 
+bool host_allowed() {
+    static const bool value = [] {
+        const char *setting = getenv("RECOMP_NETWORK_HOST");
+        return setting && strcmp(setting, "1") == 0;
+    }();
+    return value;
+}
+
+// The IPv4 addresses of the host's interfaces, in host byte order; left alone if they cannot be read.
+void read_host_addresses(std::vector<uint32_t> &addresses);
+
+// Whether an address, in host byte order, is the host itself (loopback, 0.0.0.0/8 or one of its
+// interfaces') or link-local.
+bool is_host(uint32_t address) {
+    if (address >> 24 == 127 || address >> 24 == 0 || address >> 16 == 0xA9FE) return true;
+    // Read again once a second at most, as sendto asks for every datagram.
+    static std::vector<uint32_t> own;
+    static std::chrono::steady_clock::time_point next;
+    if (auto now = std::chrono::steady_clock::now(); now >= next) {
+        next = now + std::chrono::seconds(1);
+        read_host_addresses(own);
+    }
+    return std::find(own.begin(), own.end(), address) != own.end();
+}
+
+// Whether only a guest socket can receive what a socket of `type` sends to an address of the host: a
+// listening TCP socket or a UDP socket holds the port, and no host socket can be in its place. A
+// socket bound to the address itself is certain to receive; so is a wildcard one where the host
+// keeps others off its port. 0.0.0.0 reaches the sender's own address, so only a wildcard will do.
+bool guest_receives(int type, const sockaddr_in &to) {
+    if (!to.sin_port) return false;
+    for (const auto &[id, session] : g_sessions) {
+        for (const auto &socket : session.sockets) {
+            if (!socket || socket->type != type) continue;
+            if (socket->shares_port && (type == kSockDgram || !net::kWildcardBindIsExclusive)) continue;
+            sockaddr_in bound{};
+            socklen_t length = sizeof bound;
+            if (getsockname(socket->fd, (sockaddr *)&bound, &length) < 0 || bound.sin_port != to.sin_port) continue;
+            bool wildcard = net::kWildcardBindIsExclusive && bound.sin_addr.s_addr == INADDR_ANY;
+            bool exact = bound.sin_addr.s_addr == to.sin_addr.s_addr && to.sin_addr.s_addr != INADDR_ANY;
+            if (!wildcard && !exact) continue;
+            if (type == kSockStream) {
+                int listening = 0;
+                socklen_t size = sizeof listening;
+                if (getsockopt(socket->fd, SOL_SOCKET, SO_ACCEPTCONN, (char *)&listening, &size) < 0 || !listening)
+                    continue;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// The destinations a title may connect or send to. The host's own services are not for titles, but
+// their sockets reach each other.
+bool may_reach(int type, const sockaddr_in &to) {
+    return !is_host(ntohl(to.sin_addr.s_addr)) || host_allowed() || guest_receives(type, to);
+}
+
 bool read_address(uint32_t address, uint32_t length, sockaddr_in &out) {
     if (!address || length < 8 || ld16(address) != kAfInet) return false;
     out = {};
@@ -386,6 +445,7 @@ class Socket : public ios::Device {
         if (!read_address(block + kRequestAddress, ld32(block + kRequestAddressLength), address))
             return failure(kAfNoSupport);
         if (g_log) log_line("socket: connect %s", address_text(address).c_str());
+        if (!may_reach(socket->type, address)) return failure(kNetUnreach);
         int32_t result = host_result(net::connect(socket->fd, (sockaddr *)&address, sizeof address));
         if (result != -EINPROGRESS || socket->nonblocking) return guest_result(result);
         return run_blocking(
@@ -520,9 +580,10 @@ class Socket : public ios::Device {
             return failure(kMsgSize);
         auto state = std::make_shared<Send>();
         state->data = gather(&request.in[1], 3);
-        if (to && ld32(block + kSendToAddressLength)) {
-            if (!read_address(block + kSendToAddress, ld32(block + kSendToAddressLength), state->address))
-                return failure(kAfNoSupport);
+        if (uint32_t length = to ? ld32(block + kSendToAddressLength) : 0) {
+            if (!read_address(block + kSendToAddress, length, state->address)) return failure(kAfNoSupport);
+            // A connected TCP socket ignores the address.
+            if (socket->type == kSockDgram && !may_reach(socket->type, state->address)) return failure(kNetUnreach);
             state->addressed = true;
         }
         int extra = host_flags(flags) & MSG_OOB;
@@ -659,7 +720,9 @@ class Socket : public ios::Device {
             case kSoNbio: socket->nonblocking = true; return 0;
             case kSoBio: socket->nonblocking = false; return 0;
             case kSoNonblock: socket->nonblocking = value != 0; return 0;
-            case kSoReuseAddr: return set_int(SOL_SOCKET, SO_REUSEADDR);
+            case kSoReuseAddr:
+                socket->shares_port |= value != 0;
+                return set_int(SOL_SOCKET, SO_REUSEADDR);
             case kSoKeepAlive: return set_int(SOL_SOCKET, SO_KEEPALIVE);
             case kSoDontRoute: return set_int(SOL_SOCKET, SO_DONTROUTE);
             case kSoBroadcast: return set_int(SOL_SOCKET, SO_BROADCAST);
@@ -970,18 +1033,32 @@ const int g_winsock = [] {
 
 uint32_t ipv4(const SOCKET_ADDRESS &address) { return ntohl(((sockaddr_in *)address.lpSockaddr)->sin_addr.s_addr); }
 
-// The first adapter that is up with an IPv4 address, preferring one with a default gateway, and its
-// nameservers.
-void read_adapters(net::Interface &result) {
-    std::vector<uint8_t> buffer;
+// The adapters and their IPv4 addresses, held in `buffer`; null if they cannot be read.
+IP_ADAPTER_ADDRESSES *list_adapters(std::vector<uint8_t> &buffer) {
     ULONG size = 16 << 10, status;
     do {
         buffer.resize(size);
         status = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
                                       nullptr, (IP_ADAPTER_ADDRESSES *)buffer.data(), &size);
     } while (status == ERROR_BUFFER_OVERFLOW);
-    if (status != NO_ERROR) return;
-    for (auto *adapter = (IP_ADAPTER_ADDRESSES *)buffer.data(); adapter; adapter = adapter->Next) {
+    return status == NO_ERROR ? (IP_ADAPTER_ADDRESSES *)buffer.data() : nullptr;
+}
+
+void read_host_addresses(std::vector<uint32_t> &addresses) {
+    std::vector<uint8_t> buffer;
+    auto *list = list_adapters(buffer);
+    if (!list) return;
+    addresses.clear();
+    for (auto *adapter = list; adapter; adapter = adapter->Next)
+        for (auto *unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next)
+            addresses.push_back(ipv4(unicast->Address));
+}
+
+// The first adapter that is up with an IPv4 address, preferring one with a default gateway, and its
+// nameservers.
+void read_adapters(net::Interface &result) {
+    std::vector<uint8_t> buffer;
+    for (auto *adapter = list_adapters(buffer); adapter; adapter = adapter->Next) {
         if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
             !adapter->FirstUnicastAddress)
             continue;
@@ -999,6 +1076,16 @@ void read_adapters(net::Interface &result) {
     }
 }
 #else
+void read_host_addresses(std::vector<uint32_t> &addresses) {
+    ifaddrs *list = nullptr;
+    if (getifaddrs(&list) != 0) return;
+    addresses.clear();
+    for (ifaddrs *entry = list; entry; entry = entry->ifa_next)
+        if (entry->ifa_addr && entry->ifa_addr->sa_family == AF_INET)
+            addresses.push_back(ntohl(((sockaddr_in *)entry->ifa_addr)->sin_addr.s_addr));
+    freeifaddrs(list);
+}
+
 // The first IPv4 nameservers of the host's resolver configuration.
 void read_nameservers(uint32_t (&dns)[2]) {
     std::ifstream file("/etc/resolv.conf");

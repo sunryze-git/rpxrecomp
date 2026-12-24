@@ -50,6 +50,8 @@ struct HostSocket {
     int type = 0;
     bool nonblocking = false;
     std::atomic<bool> closed{false};
+    // Set once the guest asks for SO_REUSEADDR: a host socket may then hold the same port.
+    bool shares_port = false;
     ~HostSocket();
 };
 // The socket `fd` of the calling process's /dev/socket session, or null. Needs the runtime lock.

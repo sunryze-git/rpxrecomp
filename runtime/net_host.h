@@ -29,6 +29,10 @@
 namespace net {
 
 #ifdef _WIN32
+// Winsock lets another socket bind a specific address beside a wildcard one, which then gets what is
+// sent to that address.
+constexpr bool kWildcardBindIsExclusive = false;
+
 // A Winsock error (WSAGetLastError, SO_ERROR) as errno names it.
 inline int errno_of(int error) {
     switch (error) {
@@ -146,6 +150,9 @@ inline int poll(pollfd *fds, size_t count, int timeout_ms) {
     return ready;
 }
 #else
+// A wildcard socket without SO_REUSEADDR holds its port on every address.
+constexpr bool kWildcardBindIsExclusive = true;
+
 inline int errno_of(int error) { return error; }
 
 inline int socket_errno() { return errno; }
