@@ -32,19 +32,34 @@ Each fix has a regression test that fails on `c152df36` and passes here.
 
 ## Chunks
 
-- [ ] gpu: `latte_cp`, `gx2_surface`, `gx2`, HLE copies in `gx2_vk_renderer`
-- [ ] hle: `memory`, `kernel`, `coreinit`, `threads`, `avm`
-- [ ] jumps: `ppc.h`, setjmp and save points in `emit` and `emit_llvm`, `contexts`
-- [ ] build: names in `emit`, `iosu`, `recomp.mk`, links in `title`
-- [ ] storage: `nand`, `ios_fsa`, `fs`
-- [ ] network: `ios`, `ios_socket`
-- [ ] ui: `remote`, `performance.h`, compile requests, text formats
-- [ ] second audit round: linear store-back and depth reload (`gx2_vk_resources`, `gx2_surface`), `FSOpenFile`
+- [x] gpu: `latte_cp`, `gx2_surface`, `gx2`, HLE copies in `gx2_vk_renderer`
+- [x] hle: `memory`, `kernel`, `coreinit`, `threads`, `avm`
+- [x] jumps: `ppc.h`, setjmp and save points in `emit` and `emit_llvm`, `contexts`
+- [x] build: names in `emit`, `iosu`, `recomp.mk`, links in `title`
+- [x] storage: `nand`, `ios_fsa`, `fs`
+- [x] network: `ios`, `ios_socket`
+- [x] ui: `remote`, `performance.h`, compile requests, text formats
+- [x] second audit round: linear store-back and depth reload (`gx2_vk_resources`, `gx2_surface`), `FSOpenFile`
       and `SAVEOpenFile` modes, handle reuse in `do_open`
 
 ## Progress
 
+- All chunks are on the branch. `e45bad4e` passes `cargo test`, `check-vulkan`, `check-ui` and the rest of
+  `check`, run as four parts with a build directory each. Optional checks that need console files were skipped.
+- The audit's reproducers, rebuilt against this branch, no longer get through: packet race, unit heap, driver
+  callbacks, stale setjmp and context, surface copy, linear store-back, depth reload, renames and mounts, host
+  connections, buffers past the window, names in the build, and backslash paths under Wine.
+- **Criterion 11 is missed.** Decoding is 4.5% slower on a mixed synthetic stream and 7.4% on small packets
+  (medians of 30 alternating runs), about 1 ns a packet. A copy on the stack that skips SET packets was slower.
+  No title was measured.
+- Bundles need one rebuild: the setjmp change raises the bundle ABI to 6.
+
 ## Friction
+
+- The shared `sccache` server kept a worker's temporary directory after that shell ended, and every other
+  build failed. `shell.nix` sets the wrapper, so it must be cleared inside the shell.
+- A long `TMPDIR` breaks `discord_test` through the socket path limit.
+- A guard hook takes `git checkout --detach` in a linked worktree for a branch switch in the main checkout.
 
 ## Later
 
