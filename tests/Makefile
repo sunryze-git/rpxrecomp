@@ -826,7 +826,7 @@ $(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
 $(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
-$(BUILD)/gx2_hle_test: gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/runtime.h
+$(BUILD)/gx2_hle_test: gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/gx2_fetch.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 

@@ -171,6 +171,7 @@ constexpr uint32_t kAttribStreamSize = 0x20;
 HLE(GX2CalcFetchShaderSizeEx) { RETURN(ARG(0) * kAttribStreamSize + 0x10); }
 HLE(GX2InitFetchShaderEx) {
     uint32_t shader = ARG(0), buffer = ARG(1), count = ARG(2), attribs = ARG(3);
+    if (count > abi::kMaxAttributes) return;
     memset(MEM(shader), 0, 0x20);
     st32(shader + 0x00, ARG(4));
     st32(shader + 0x04, kOwnFetchShader);

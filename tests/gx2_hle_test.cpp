@@ -1,6 +1,7 @@
 // The GX2 host functions in runtime/gx2.cpp against a recording renderer: guest descriptors past the
-// hardware's limits and self-calling display lists.
+// hardware's limits, self-calling display lists and oversized fetch shader counts.
 #include "gx2.h"
+#include "gx2_fetch.h"
 #include "gx2_vk_raster.h"
 #include "kernel.h"
 #include <cassert>
@@ -172,6 +173,35 @@ void display_lists() {
     }
 }
 
+void fetch_shaders() {
+    constexpr uint32_t shader = 0x30000, buffer = 0x31000, attribs = 0x32000;
+    std::memset(MEM(attribs), 0, 0x400);
+    st32(attribs + 0x0C, 0x13);
+    call("GX2InitFetchShaderEx", {shader, buffer, 1, attribs, 0});
+    std::vector<gx2::Stream> streams;
+    gx2::read_own_streams(shader, streams);
+    assert(streams.size() == 1);
+
+    st32(shader + 0x10, 0xFFFFFFFF);
+    streams.clear();
+    gx2::read_own_streams(shader, streams);
+    assert(streams.empty());
+
+    // The descriptions would run past the end of the guest's memory.
+    st32(shader + 0x10, 0);
+    call("GX2InitFetchShaderEx", {shader, 0xFFFFF000, 0x100000, attribs, 0});
+    assert(ld32(shader + 0x10) == 0);
+
+    // A program the guest built: its size bounds the reads.
+    bool unsupported = false;
+    gx2::State state;
+    state.fetch_shader = shader;
+    st32(shader + 0x04, 0);
+    st32(shader + 0x08, 0xFFFFFFF8);
+    st32(shader + 0x0C, 0xFFFFFFF0);
+    assert(gx2::read_streams(state, unsupported).empty());
+}
+
 } // namespace
 
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
@@ -229,5 +259,6 @@ int main() {
     aa_resolves();
     bound_surfaces();
     display_lists();
+    fetch_shaders();
     std::puts("gx2_hle_test: ok");
 }

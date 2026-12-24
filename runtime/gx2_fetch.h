@@ -38,6 +38,7 @@ inline void read_own_streams(uint32_t shader, std::vector<Stream> &streams) {
     // GX2 attribute format type (low byte) to GPU data format.
     static const uint8_t formats[0x14] = {0x01, 0x02, 0x05, 0x06, 0x07, 0x0D, 0x0E, 0x0F, 0x10, 0x16, 0x1A, 0x1B, 0x1D, 0x1E, 0x1F, 0x20, 0x2F, 0x30, 0x22, 0x23};
     uint32_t count = ld32(shader + 0x10), base = ld32(shader + 0x0C);
+    if (count > abi::kMaxAttributes) return;
     streams.reserve(streams.size() + count);
     for (uint32_t n = 0; n < count; n++) {
         uint32_t entry = base + n * 0x20, format = ld32(entry + 0x0C), select = ld32(entry + 0x18);
@@ -58,6 +59,8 @@ inline void read_own_streams(uint32_t shader, std::vector<Stream> &streams) {
 // Streams of a fetch shader the program assembled itself: vertex-fetch instructions.
 inline void read_fetch_program(uint32_t program, uint32_t size, std::vector<Stream> &streams,
                         const ShaderRegisters *regs, bool &unsupported_fetch) {
+    // The most the command processor takes for a program, and inside guest memory.
+    if (size > 0x80000 || uint64_t(program) + size > (1ull << 32)) return;
     const uint8_t *base = MEM(program);
     const uint32_t words = size / 4;
     auto word = [&](uint64_t index) -> uint32_t {
