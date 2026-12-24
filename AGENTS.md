@@ -11,6 +11,10 @@ instead of working around it.
   update it with `--force-with-lease` after a rewrite. Ask before any other force-push.
 - When filing issues or opening PRs with CLI tools that bypass `.github/` templates, fill in the
   matching sections and labels by hand.
+- Start titles only through `scripts/bench.py` ([guide](docs/bench.md)): `submit shots` or `submit time`,
+  then `wait`. Never write a runner, benchmark script or lock of your own. If the bench cannot do
+  something, use its `debug --reason` command and report the gap. Wrap other long builds and tests in
+  `scripts/bench.py run --`.
 - Assume no local console files are available; use synthetic inputs for tests.
 - Wait for a job by its PID (`tail --pid=<pid> -f /dev/null`) or by your tool's own completion notice, and
   give the wait a time limit. Never loop on `pgrep -f <pattern>`: the waiting shell's own command line

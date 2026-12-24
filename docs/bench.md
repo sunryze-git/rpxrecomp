@@ -72,6 +72,16 @@ job fails if an `--at` command does.
   a second comparison. "No clear change" does not prove that two builds are equal: look at the ranges.
 - A timed run is repeated if other programs used more than 10% of the CPU. The table names those programs.
 
+## Agents
+
+`AGENTS.md` tells coding agents to start titles only through the bench. Two checks back that up:
+
+- `.agents/hooks/guard-tool.py` refuses commands and untracked scripts that launch `cafe` with a title.
+- With `CAFE_BENCH_ONLY=1` in its environment, `cafe` refuses a title that the bench did not start. Set it for
+  an agent's shell, not your own. It catches launches that the hook cannot see, but not older builds.
+
+Opening the Cafe window without a title stays allowed. A headless `cafe` without one boots the default title, so it counts as a launch. To drive the window over a running title, use `debug`.
+
 ## Setup
 
 State lives in `$XDG_STATE_HOME/rpxrecomp-bench`, or `RECOMP_BENCH_DIR`. The first job copies your NAND there. On a

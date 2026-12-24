@@ -2,15 +2,19 @@
 """PreToolUse hook for Antigravity and Claude Code.
 
 Blocks edits and commits that touch console-private artifacts, leak private keys,
-fail `git diff --check`, or commit directly to `main`.
+fail `git diff --check`, or commit directly to `main`. Also blocks starting a title
+outside the test bench.
 """
 
+import ast
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import warnings
 
 PRIVATE_ROOT_DIRS = {
     "dumps",
@@ -255,6 +259,208 @@ def check_git_commit(commit_args: list[str], target_cwd: str) -> str | None:
     return None
 
 
+# Commands that start the program named later on their command line.
+WRAPPERS = {"env", "timeout", "nice", "ionice", "taskset", "nohup", "time", "setsid", "stdbuf", "exec", "strace", "ltrace",
+            "flock", "gamescope", "dbus-run-session", "bwrap", "devrun", "heavy", "timed", "shell.sh", "do", "then", "else", "!", "{", "chrt", "systemd-run"}
+INTERPRETERS = {"python", "python3", "bash", "sh", "zsh"}
+# Settings that a title run needs, unlike a program that only mentions cafe.
+WINDOWLESS_RE = re.compile(r"\b(?:RECOMP_COLDBOOT_TITLE=|SDL_VIDEO_?DRIVER=offscreen|CAFE_UI=sdl)")
+LAUNCH_SETTING_RE = re.compile(r"\bRECOMP_(?:NAND|GX2_SHOT|LATTE_FRAME_STATS|COLDBOOT_TITLE)\b")
+STARTS_PROCESS_RE = re.compile(r"run|Popen|call|check_call|check_output|system|(?:exec|spawn)[lv]\w*|create_subprocess_\w+")
+HEREDOC_RE = re.compile(r"^([^\n]*?)<<(-?)[ \t]*(['\"]?)(\w+)\3([^\n]*)\n(.*?)^(?(2)\t*)\4$", re.S | re.M)
+
+
+def simple_commands(text: str) -> list[list[str]]:
+    """Commands as words, one per line or separator. Comments and here documents must be gone."""
+    def split(part: str) -> list[list[str]]:
+        lexer = shlex.shlex(part, posix=True, punctuation_chars=";&|()\n")
+        lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+        commands: list[list[str]] = [[]]
+        for token in lexer:
+            if token and not token.strip(";&|()\n"):
+                commands.append([])
+            else:
+                commands[-1].append(token)
+        return [c for c in commands if c]
+
+    try:
+        return split(text)
+    except ValueError:
+        commands = []
+        for line in text.splitlines():
+            try:
+                commands += split(line)
+            except ValueError:
+                pass
+        return commands
+
+
+def runs_title(words: list[str]) -> bool:
+    """Whether the words after a program name a title, rather than an option or a redirection."""
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+        elif re.search(r"[<>]", word):
+            skip = word.endswith((">", "<"))
+        elif not word.startswith("-"):
+            return True
+    return False
+
+
+def wraps(words: list[str], i: int) -> bool:
+    """Whether the program at this place starts one that is named after it."""
+    name = os.path.basename(words[i])
+    return (name in WRAPPERS or name == "gdb" and "--args" in words
+            or name == "perf" and words[i + 1 : i + 2] in (["record"], ["stat"], ["trace"]))
+
+
+def is_tracked(path: str) -> bool:
+    folder, name = os.path.split(path)
+    return in_hook_repo(folder) and subprocess.run(
+        ["git", "-C", folder, "ls-files", "--error-unmatch", name], capture_output=True).returncode == 0
+
+
+def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
+    """What starts a title without the bench in a shell command, or None."""
+    if depth > 3 or not (depth or "cafe" in command or "ARGS=" in command or re.search(r"\.(?:py|sh)\b|\b(?:ba|z)?sh\b|python", command)):
+        return None
+    inline = []
+
+    def drop_heredoc(match: re.Match) -> str:
+        words = (simple_commands(match[1]) or [[]])[-1]
+        inline.append((words, match[6]))
+        return match[1] + match[5]
+
+    command = HEREDOC_RE.sub(drop_heredoc, command.replace("\\\n", " "))
+    command = re.sub(r"(?m)(^|[ \t;])#[^\n]*", r"\1", command)
+    for words, body in inline:
+        names = [os.path.basename(w) for w in words]
+        if INTERPRETERS & set(names[:1]) and all(n in INTERPRETERS or n.startswith("-") for n in names):
+            if script_launch(body, names[0], cwd, depth):
+                return "an inline script"
+
+    variables: dict[str, str] = {}
+    exported = ""
+
+    def expand(word: str) -> str:
+        return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: variables.get(m[1] or m[2], m[0]), word)
+
+    for words in simple_commands(command):
+        words = [expand(w) for w in words]
+        settings, exports = exported, words[:1] == ["export"]
+        while words and (ENV_ASSIGN_RE.match(words[0]) or words[0] in ("export", "local")):
+            name, _, value = words[0].partition("=")
+            variables[name] = value
+            settings += words.pop(0) + " "
+        if not words:
+            exported = settings if exports else exported
+            continue
+        head = os.path.basename(words[0])
+        if head == "unset":
+            exported = "".join(s + " " for s in exported.split() if s.partition("=")[0] not in words)
+            continue
+        if head == "cd":
+            target = words[1] if len(words) > 1 else "~"
+            if not target.startswith(("$", "-")):
+                cwd = resolve_dir(target, cwd)
+            continue
+        if head == "make" and "run" in words and any(
+                w.startswith("ARGS=") and runs_title(w[5:].split()) for w in words + settings.split()):
+            return "make run"
+        wrapped = wraps(words, 0)
+        for i, word in enumerate(words):
+            name = os.path.basename(word)
+            if i and not wrapped:
+                break
+            if i and wrapped and ENV_ASSIGN_RE.match(word):
+                settings += word + " "
+            elif name in ("cafe", "cafe.exe"):
+                options = {"--version", "--help", "-h"} & set(words[i + 1:])
+                if not options and (runs_title(words[i + 1:]) or WINDOWLESS_RE.search(settings)):
+                    return word
+                break
+            elif word.startswith("$") and LAUNCH_SETTING_RE.search(settings) and runs_title(words[i + 1:]):
+                return word
+            elif name in INTERPRETERS or word.endswith((".sh", ".py")) and name not in WRAPPERS:
+                rest = words[i + 1:] if name in INTERPRETERS else words[i:]
+                while rest and rest[0].startswith("-"):
+                    option = rest.pop(0)
+                    if option in ("-c", "-lc", "-ec") and rest:
+                        if script_launch(rest[0], name, cwd, depth):
+                            return f"the code after {name} {option}"
+                        rest = []
+                    elif option in ("-m", "-c") or option == "-n" and not name.startswith("python"):
+                        rest = []
+                path = resolve_dir(rest[0], cwd) if rest else ""
+                if os.path.isfile(path) and os.path.getsize(path) < 1 << 18 and not is_tracked(path):
+                    with open(path, errors="replace") as file:
+                        if script_launch(file.read(), "python3" if path.endswith(".py") else "sh", cwd, depth):
+                            return rest[0]
+                break
+            elif i and "/" not in word and not wraps(words, i) and shutil.which(word):
+                break  # The wrapper starts another program.
+    return None
+
+
+def script_launch(text: str, interpreter: str, cwd: str, depth: int) -> bool:
+    if not interpreter.startswith("python"):
+        return title_launch(text, cwd, depth + 1) is not None
+    # Whole strings and names only, because scripts that edit source files contain launches as text.
+    try:
+        with warnings.catch_warnings(action="ignore"):
+            nodes = list(ast.walk(ast.parse(text)))
+    except (SyntaxError, ValueError):
+        return False
+
+    def strings(node: ast.AST) -> set[str]:
+        return {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+
+    def names_cafe(node: ast.AST) -> bool:
+        return any(re.fullmatch(r"(?:\S*/)?cafe(?:\.exe)?", s) for s in strings(node))
+
+    starts = [n for n in nodes if isinstance(n, ast.Call)
+              and STARTS_PROCESS_RE.fullmatch(getattr(n.func, "attr", getattr(n.func, "id", "")))]
+    every = strings(ast.Module([n for n in nodes if isinstance(n, ast.stmt)], []))
+    if not starts or any(s.endswith("scripts/bench.py") for s in every):
+        return False  # If a script uses the bench for only some of its launches, cafe itself refuses the others.
+    harmless = 0
+    for command in (n for call in starts for arg in call.args for n in ast.walk(arg) if isinstance(n, ast.List)):
+        at = next((i for i, e in enumerate(command.elts) if names_cafe(e)), None)
+        if at is None:
+            continue
+        rest = [strings(e) for e in command.elts[at + 1:]]
+        if any(r and all(s.startswith("-") for s in r) for r in rest[:1]):
+            harmless += 1  # Such as --help.
+        elif rest and wraps_only(command.elts[:at]):
+            return True
+    named = sum(isinstance(n, ast.Constant) and names_cafe(n) for n in nodes)
+    names = every | {n.arg for n in nodes if isinstance(n, ast.keyword) and n.arg}
+    return (named > harmless and any(LAUNCH_SETTING_RE.fullmatch(n) for n in names)
+            and not {"CAFE_UI_KEYS", "CAFE_UI_SHOT"} & names)  # Drives the window, not a title.
+
+
+def wraps_only(elements: list[ast.AST]) -> bool:
+    """Whether the program before cafe in a Python command, if any, is one that starts it."""
+    if not elements:
+        return True
+    words = [e.value if isinstance(e, ast.Constant) else "" for e in elements]
+    return wraps([str(w) for w in words], 0)
+
+
+def bench_advice(found: str, cwd: str) -> str:
+    root = git_root(cwd)
+    if not os.path.isfile(os.path.join(root, "scripts/bench.py")):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    bench = os.path.join(root, "scripts/bench.py")
+    return (f"Blocked: {found} starts a title outside the test bench, where it can disturb other sessions' timings. "
+            f"Do not write a runner. Use the bench, which copies the NAND and compares images or frame, CPU and GPU times:\n"
+            f"  {bench} submit shots TITLE --host NEW/cafe --base OLD/cafe --wait\n"
+            f"  {bench} submit time TITLE --host NEW/cafe --base OLD/cafe --wait\n"
+            f"--env, --frames, --wrap and --at cover settings, perf, strace and gdb. For work that needs a live process, or "
+            f"a user who asked to play: {bench} debug --reason 'WHY' -- COMMAND. See docs/bench.md.")
+
+
 def main() -> None:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -300,6 +506,9 @@ def main() -> None:
 
     if tool_name in ("run_command", "Bash"):
         cmd = args.get("CommandLine") or args.get("command") or ""
+        found = title_launch(cmd, cwd)
+        if found:
+            deny(is_agy, bench_advice(found, cwd))
         for seg in split_shell_segments(cmd):
             # Follow `cd` so `cd other-repo && git commit` is judged in other-repo.
             # A target that can't be resolved statically keeps the current directory.
