@@ -232,7 +232,8 @@ class Compiler {
             ready.notify_one();
         }
     };
-    // Fast jobs can enqueue optimized links and cache saves until the last worker joins.
+    // Jobs in either pool can post to the other, so both must be idle before one is destroyed.
+    std::atomic<size_t> unfinished{};
     Pool bg_pool;
     Pool fast_pool;
     size_t next_prewarm{};
@@ -240,9 +241,16 @@ public:
     Compiler()
         : bg_pool(std::thread::hardware_concurrency() >= 8 ? 2u : 1u),
           fast_pool(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u)) {}
+    ~Compiler() {
+        for (size_t n; (n = unfinished.load()) != 0;) unfinished.wait(n);
+    }
 
     void post(std::function<void()> fn, bool background = false) {
-        (background ? bg_pool : fast_pool).post(std::move(fn));
+        unfinished.fetch_add(1);
+        (background ? bg_pool : fast_pool).post([this, fn = std::move(fn)] {
+            fn();
+            if (unfinished.fetch_sub(1) == 1) unfinished.notify_all();
+        });
     }
     // Increasing tickets keep archive order and let a draw claim a queued build.
     size_t prewarm(Task fn) {
