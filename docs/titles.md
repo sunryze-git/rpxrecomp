@@ -1,7 +1,6 @@
 # Title compatibility
 
-The titles this project has been run against, with where each one stands. Status comes from boot
-surveys and fixes recorded in the project's task list and GitHub issues, last updated 2026-12-23.
+Last updated ``2026-12-23``
 
 | Status | Meaning |
 |---|---|
