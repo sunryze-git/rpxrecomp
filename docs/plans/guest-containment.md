@@ -10,7 +10,7 @@ This branch stays local until the maintainer picks a time to publish it.
 
 ## Done criteria
 
-Each fix has a regression test that fails on `c152df36` and passes here.
+Each fix has a regression test that fails without it, except those listed under Progress.
 
 1. The Latte command processor reads each packet field it checks once, so a guest write between check and
    use changes nothing: `latte_test`.
@@ -41,11 +41,19 @@ Each fix has a regression test that fails on `c152df36` and passes here.
 - [x] ui: `remote`, `performance.h`, compile requests, text formats
 - [x] second audit round: linear store-back and depth reload (`gx2_vk_resources`, `gx2_surface`), `FSOpenFile`
       and `SAVEOpenFile` modes, handle reuse in `do_open`
+- [x] counterexample round: broadcast and multicast, voice sample addresses, gather pipe and save area races,
+      3-byte tiled surfaces, host.mk quoting, bounds on queues, microphone states and registers
 
 ## Progress
 
-- All chunks are on the branch. `e45bad4e` passes `cargo test`, `check-vulkan`, `check-ui` and the rest of
+- All chunks are on the branch. `5557adf0` passes `cargo test`, `check-vulkan`, `check-ui` and the rest of
   `check`, run as four parts with a build directory each. Optional checks that need console files were skipped.
+  `host.mk` also builds the real host there.
+- Titles can broadcast only to a port that they hold alone, and on Windows not at all without
+  `RECOMP_NETWORK_HOST=1`. LAN play was not tested with a title.
+- No regression test: the depth reload, the descriptor copies in `gx2_vk_renderer` and `GX2GetLastFrame`, the
+  gather pipe and save area name races, the H.264 SEI race, and the bounds on microphone states and registers.
+  Reproducers outside the repo cover the depth reload and the first two races.
 - The audit's reproducers, rebuilt against this branch, no longer get through: packet race, unit heap, driver
   callbacks, stale setjmp and context, surface copy, linear store-back, depth reload, renames and mounts, host
   connections, buffers past the window, names in the build, and backslash paths under Wine.
@@ -60,6 +68,8 @@ Each fix has a regression test that fails on `c152df36` and passes here.
   build failed. `shell.nix` sets the wrapper, so it must be cleared inside the shell.
 - A long `TMPDIR` breaks `discord_test` through the socket path limit.
 - A guard hook takes `git checkout --detach` in a linked worktree for a branch switch in the main checkout.
+- A deletion check blocked a Python edit script in a heredoc that deleted nothing.
+- Two confirmed audit findings were assigned to no chunk, and nothing compared the audit's list with the plan.
 
 ## Later
 
@@ -68,3 +78,11 @@ Each fix has a regression test that fails on `c152df36` and passes here.
 - Vulkan robustness features, with a frame time measurement.
 - Bounds on the sampler cache, shader translation output and the pipeline recipe cache.
 - Fuzz the packet, shader, H.264 and IOS parsers.
+- Confirmed by the audit, low severity and not fixed:
+  - Imported mods with a native plugin are enabled without a question that names it as native code.
+  - HLE shader translation has no bounds checks for relative register access or push depth.
+  - The HLE texture watch hashes guest pages without checking that they are mapped.
+  - The direct SPIR-V emitter emits an invalid module for control flow op 0x14 in a straight-line shader.
+  - No hardening flags or stack probes, and one 4 KiB guard page under guest stacks.
+  - Guest memory is at a fixed host address.
+  - `FSChangeDir` lets the working directory grow without a limit.
