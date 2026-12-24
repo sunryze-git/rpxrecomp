@@ -160,6 +160,7 @@ Guest code that saves a stack pointer and return address and later restores them
 
 - Records are per host thread and per bundle (`PPC_BUNDLE_STATE` in `recomp_tables.c`).
 - Recording a call site drops the records of deeper C frames, which have returned.
+- A function with a call site drops its records as it returns: a jump buffer is only used while its C frame is live.
 - If nothing matches, the runtime prints a warning once and the function returns to its C caller.
 
 **Not handled:**

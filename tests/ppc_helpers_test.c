@@ -414,6 +414,76 @@ static void test_nested_invoke(void) {
     if (ppc_thread_records.count || ppc_thread_records.extra) ++failures;
 }
 
+// Functions shaped as emit.rs writes them around guest setjmp calls.
+#define JUMP_SCOPE(c) \
+    PPCJumpScope ppc_scope __attribute__((cleanup(ppc_scope_end))) = {c, (uintptr_t)__builtin_frame_address(0)}
+#define GUEST_SETJMP(c, point, sp, link)                                 \
+    do {                                                                 \
+        (c)->r[1] = (sp);                                                \
+        (c)->lr = (link);                                                \
+        if (!ppc_setjmp(c, point)) ppc_guest_setjmp(c, &point, __builtin_frame_address(0)); \
+    } while (0)
+
+static __attribute__((noinline)) void deep_longjmp(PPCContext *c, uint32_t sp, uint32_t link, int depth) {
+    volatile int frame = depth;
+    if (frame) deep_longjmp(c, sp, link, frame - 1);
+    c->r[1] = sp;
+    c->lr = link;
+    ppc_guest_longjmp(c);
+    ++failures;
+}
+
+static __attribute__((noinline)) void setjmp_and_return(PPCContext *c) {
+    JUMP_SCOPE(c);
+    jmp_buf point;
+    GUEST_SETJMP(c, point, 0x700, 0x30);
+    if (ppc_thread_records.count != 2) ++failures;
+}
+
+static __attribute__((noinline)) void inner_setjmp(PPCContext *c) {
+    JUMP_SCOPE(c);
+    jmp_buf point;
+    volatile int landed = 0;
+    GUEST_SETJMP(c, point, 0x800, 0x20);
+    if (ppc_thread_records.count != 2) ++failures;
+    if (++landed < 4) deep_longjmp(c, 0x800, 0x20, 4);
+    deep_longjmp(c, 0x900, 0x10, 4);
+}
+
+static __attribute__((noinline)) void outer_setjmp(PPCContext *c) {
+    JUMP_SCOPE(c);
+    jmp_buf point;
+    volatile int round, landed = 0;
+    for (round = 0; round < 100; round++) {
+        GUEST_SETJMP(c, point, 0x900, 0x10);
+        if (ppc_thread_records.count != 1) ++failures;
+    }
+    if (++landed == 1) {
+        setjmp_and_return(c);
+        if (ppc_thread_records.count != 1) ++failures;
+        inner_setjmp(c);
+    }
+    if (landed != 2) ++failures;
+}
+
+static __attribute__((noinline)) void recursive_setjmp(PPCContext *c, int depth) {
+    JUMP_SCOPE(c);
+    jmp_buf point;
+    volatile int landed = 0;
+    GUEST_SETJMP(c, point, 0x1000u - depth, 0x40);
+    if (ppc_thread_records.count != (size_t)depth + 1) ++failures;
+    if (depth < PPC_INLINE_JUMPS + 4) recursive_setjmp(c, depth + 1);
+    if (depth == 2 && !landed++) deep_longjmp(c, 0x1000u - depth, 0x40, 2);
+}
+
+static void test_guest_setjmp_scopes(void) {
+    PPCContext ctx = {0};
+    outer_setjmp(&ctx);
+    if (ppc_thread_records.count) ++failures;
+    recursive_setjmp(&ctx, 0);
+    if (ppc_thread_records.count || ppc_thread_records.extra) ++failures;
+}
+
 static void test_reservations(void) {
     PPCContext ctx = {0};
     const uint32_t ea = 0x200;
@@ -434,6 +504,7 @@ int main(void) {
     if (mem != (void *)PPC_DEFAULT_MEM_BASE) { perror("mmap"); return 1; }
     test_reservations();
     test_nested_invoke();
+    test_guest_setjmp_scopes();
     test_memory_helpers();
     test_f32_store();
     test_f32_load();

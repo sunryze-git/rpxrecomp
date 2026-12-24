@@ -544,8 +544,17 @@ impl Emitter<'_> {
         let has_buffer = |line: &&Line| {
             line.text.contains("ppc_save_point") || line.text.contains("ppc_guest_setjmp")
         };
-        for line in lines.iter().filter(has_buffer) {
-            writeln!(out, "  jmp_buf ppc_jb_{:08X};", line.addr).unwrap();
+        let buffers: Vec<u32> = lines.iter().filter(has_buffer).map(|line| line.addr).collect();
+        if !buffers.is_empty() {
+            writeln!(
+                out,
+                "  PPCJumpScope ppc_scope __attribute__((cleanup(ppc_scope_end))) = \
+                 {{ c, (uintptr_t)__builtin_frame_address(0) }};"
+            )
+            .unwrap();
+        }
+        for addr in buffers {
+            writeln!(out, "  jmp_buf ppc_jb_{addr:08X};").unwrap();
         }
         if self.jumps.longjmps.contains(&function.entry) {
             writeln!(
@@ -2005,6 +2014,7 @@ int main(void) {{
         assert_eq!(jumps.longjmps, BTreeSet::from([0x1080]));
         let out = emit_all(&rpx);
         assert!(out.contains("jmp_buf ppc_jb_00001010;"));
+        assert!(out.contains("PPCJumpScope ppc_scope __attribute__((cleanup(ppc_scope_end)))"));
         assert!(out.contains(
             "c->lr = 0x1014; if (!ppc_setjmp(c, ppc_jb_00001010)) { ppc_guest_setjmp(c, &ppc_jb_00001010, __builtin_frame_address(0)); fn_00001040(c); }"
         ));
@@ -2050,7 +2060,57 @@ int main(void) {{
         source.push_str(
             "int main(void) {\n  PPCContext ctx = {0}, *c = &ctx;\n  for (int n = 0; n < 2; n++) {\n\
              c->r[1] = 0x800; c->lr = 0xABC0;\n  fn_00001000(c);\n\
-             if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0) return 1;\n  }\n  return 0;\n}\n",
+             if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0 || ppc_thread_records.count) return 1;\n\
+             }\n  return 0;\n}\n",
+        );
+        crate::tests::run_c(&source);
+    }
+
+    /// Functions 0x40 apart, from 0x1000: `returner` calls setjmp(0x100) and returns, setjmp,
+    /// longjmp, `outer` calls `inner`, and `inner` calls longjmp(0x100) with that stale buffer.
+    fn stale_setjmp_program() -> Rpx {
+        // mflr r0; stwu r1,-16(r1); stw r0,20(r1) ... lwz r0,20(r1); mtlr r0; addi r1,r1,16; blr
+        let framed = |at: u32, target: u32, r3: Option<u32>| {
+            let mut code = vec![0x7C08_02A6, 0x9421_FFF0, 0x9001_0014];
+            code.extend(r3.map(|value| 0x3860_0000 | value));
+            let from = at + 4 * code.len() as u32;
+            code.push(0x4800_0001 | (target.wrapping_sub(from) & 0x03FF_FFFC));
+            code.extend([0x8001_0014, 0x7C08_03A6, 0x3821_0010, 0x4E80_0020]);
+            code
+        };
+        let functions = [
+            framed(0x1000, 0x1040, Some(0x100)),
+            vec![0x7C08_02A6, 0x9003_0000, 0x9023_0004, 0x3860_0000, 0x4E80_0020],
+            vec![0x8003_0000, 0x7C08_03A6, 0x8023_0004, 0x3860_0001, 0x4E80_0020],
+            framed(0x10C0, 0x1100, None),
+            framed(0x1100, 0x1080, Some(0x100)),
+        ];
+        let mut words = vec![0x6000_0000; 0x10 * functions.len()];
+        for (n, code) in functions.iter().enumerate() {
+            words[0x10 * n..][..code.len()].copy_from_slice(code);
+        }
+        let mut rpx = Rpx::from_code(0x1000, 0x1000, &words);
+        rpx.code_pointers.extend([0x1040, 0x1080, 0x10C0, 0x1100]);
+        rpx
+    }
+
+    #[test]
+    fn a_longjmp_cannot_resume_a_setjmp_function_that_returned() {
+        let rpx = stale_setjmp_program();
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        let mut source = String::from(
+            "#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n\
+             #define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\n\
+             ppc_func_t **ppc_code_table;\nuint32_t ppc_code_base, ppc_code_size;\n",
+        );
+        for function in &program.functions {
+            writeln!(source, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
+        }
+        source.push_str(&emit_all(&rpx));
+        source.push_str(
+            "int main(void) {\n  PPCContext ctx = {0}, *c = &ctx;\n  c->r[1] = 0x800; c->lr = 0xABC0;\n\
+             fn_00001000(c);\n  if (ppc_thread_records.count) return 1;\n  c->lr = 0xABC4;\n\
+             fn_000010C0(c);\n  return 0;\n}\n",
         );
         crate::tests::run_c(&source);
     }

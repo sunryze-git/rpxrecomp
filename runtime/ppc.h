@@ -177,6 +177,15 @@ static inline ppc_func_t *ppc_lookup(uint32_t addr) {
 // tail transfers become calls followed by the same check.
 // Returning anywhere else is a longjmp: ppc_guest_longjmp resumes the host frame of the setjmp
 // that saved this LR and r1, as that setjmp's second return.
+//
+// A function with such a jump buffer declares a PPCJumpScope with the cleanup ppc_scope_end, so
+// that no record of its frame outlives it. longjmp skips cleanups: a jump that pops frames drops
+// their records itself.
+typedef struct {
+    PPCContext *c;
+    uintptr_t frame;
+} PPCJumpScope;
+__attribute__((visibility("hidden"))) void ppc_scope_end(const PPCJumpScope *scope);
 __attribute__((visibility("hidden"))) void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame);
 __attribute__((visibility("hidden"), cold)) void ppc_guest_longjmp(PPCContext *c);
 __attribute__((visibility("hidden"))) int ppc_guest_invoke(PPCContext *c, ppc_func_t *fn, uint32_t pad);
@@ -516,9 +525,8 @@ static inline void psq_st_(double ps0, double ps1, uint32_t ea, uint32_t one, ui
 #include <stdlib.h>
 uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
 
-// The guest setjmps whose host frames may still be live on this thread, oldest first. `frame` is
-// the frame of the generated function that called setjmp; the stack grows down, so a smaller one
-// is deeper.
+// The guest setjmps whose host frames are live on this thread, oldest first. `frame` is the frame
+// of the generated function that called setjmp; the stack grows down, so a smaller one is deeper.
 static __thread PPCJumpRecords ppc_thread_records;
 static PPCJumpRecords *ppc_records(PPCContext *c) {
     return c->fiber ? &c->fiber->jumps : &ppc_thread_records;
@@ -552,6 +560,10 @@ static void ppc_guest_record(PPCJumpRecords *records, uint32_t r1, uint32_t targ
         if (!records->extra) abort();
     }
     *ppc_guest_jump_at(records, records->count++) = (PPCGuestJump){r1, target, point, frame};
+}
+
+void ppc_scope_end(const PPCJumpScope *scope) {
+    ppc_guest_jumps_keep(ppc_records(scope->c), (void *)(scope->frame + 1), NULL);
 }
 
 void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame) {
