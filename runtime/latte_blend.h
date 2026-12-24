@@ -27,10 +27,24 @@ struct Options {
     static Options from_environment();
 };
 
-class Session {
+// What the renderer tells a replay about each draw.
+struct DrawHook {
+    virtual ~DrawHook() = default;
+    // Changes the state's constant bindings, or returns the state as it is.
+    virtual const gx2::State &before_draw(const gx2::State &s, uint32_t mode, uint32_t count, uint32_t index,
+                                          uint32_t instances) = 0;
+    virtual void after_draw() = 0;
+    virtual void note_buffer(uint32_t address, std::span<const uint8_t> bytes) = 0;
+    virtual void note_stage(bool vertex, const gx2::abi::StageCapabilities &caps,
+                            std::span<const gx2::abi::TextureUseDesc> textures) = 0;
+};
+// Set only while a replay blends.
+inline DrawHook *session = nullptr;
+
+class Session : public DrawHook {
 public:
     explicit Session(Options options);
-    ~Session();
+    ~Session() override;
     unsigned passes() const;
     void begin_pass(unsigned pass);
     // Buffers that the outputs show, over the whole recording. A title's frame ends with its draws to them.
@@ -38,18 +52,16 @@ public:
     // Writes the shown TV image, from this buffer, when the pass wants it.
     void shown(uint32_t address);
     void end_pass();
-    // Changes the state's constant bindings, or returns the state as it is.
-    const gx2::State &before_draw(const gx2::State &s, uint32_t mode, uint32_t count, uint32_t index, uint32_t instances);
-    void after_draw();
-    void note_buffer(uint32_t address, std::span<const uint8_t> bytes);
-    void note_stage(bool vertex, const gx2::abi::StageCapabilities &caps, std::span<const gx2::abi::TextureUseDesc> textures);
+    const gx2::State &before_draw(const gx2::State &s, uint32_t mode, uint32_t count, uint32_t index,
+                                  uint32_t instances) override;
+    void after_draw() override;
+    void note_buffer(uint32_t address, std::span<const uint8_t> bytes) override;
+    void note_stage(bool vertex, const gx2::abi::StageCapabilities &caps,
+                    std::span<const gx2::abi::TextureUseDesc> textures) override;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
-
-// Set only while a replay blends.
-extern Session *session;
 
 }

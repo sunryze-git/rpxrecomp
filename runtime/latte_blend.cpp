@@ -14,8 +14,6 @@
 #include <unordered_map>
 
 namespace latte::blend {
-Session *session = nullptr;
-
 namespace {
 constexpr uint32_t kNone = UINT32_MAX, kMaxBlock = 4096 * 16;
 
@@ -54,6 +52,9 @@ struct Frame {
     std::unordered_map<uint64_t, uint32_t> known; // address and size, to the copy in words
     std::vector<DrawRecord> draws;
     std::unordered_map<uint64_t, uint64_t> buffers; // vertex data hashes
+    std::unordered_map<uint32_t, uint64_t> sizes; // vertices drawn with depth, by target width and height
+    uint64_t most = 0;
+    uint32_t scene = 0; // the size with the most
 };
 
 // Zero, or a size that a matrix, a position, a color or a factor can have. Small integers and most
@@ -311,6 +312,8 @@ struct Session::Impl {
         return it->second;
     }
 
+    uint64_t scene_vertices(Frame &f, uint32_t size) const { return f.sizes[size] += current.count; }
+
     void record() {
         const auto &s = *current.s;
         const auto &regs = *s.shader_regs;
@@ -326,6 +329,10 @@ struct Session::Impl {
             const auto &c = s.color_buffers[i].surface;
             // Not the size: a title can change its resolution from frame to frame.
             weak = mix(weak,mix(i,uint32_t(c.format)));
+            if (s.depth_set && scene_vertices(f,uint32_t(c.width) << 16 | uint32_t(c.height)) > f.most) {
+                f.most = f.sizes[uint32_t(c.width) << 16 | uint32_t(c.height)];
+                f.scene = uint32_t(c.width) << 16 | uint32_t(c.height);
+            }
             d.targets.push_back(c.image);
         }
         if (s.depth_set) {
@@ -487,8 +494,9 @@ struct Session::Impl {
                                     fb.draws[i].targets.empty() ? 0 : fb.draws[i].targets[0],fb.draws[i].targets.size(),any,same);
                     }
                 }
-                std::printf("blend: frame %zu draws=%zu unmatched=%zu (shaders not in the last frame %zu) changed=%zu\n",
-                            k,fb.draws.size(),missing,new_shader,moved_words);
+                std::printf("blend: frame %zu draws=%zu unmatched=%zu (shaders not in the last frame %zu) changed=%zu scene=%ux%u\n",
+                            k,fb.draws.size(),missing,new_shader,moved_words,
+                            fb.scene >> 16,fb.scene & 0xFFFF);
             }
             std::set<uint32_t> before, now;
             for (const auto &d : fa.draws) before.insert(d.targets.begin(),d.targets.end());

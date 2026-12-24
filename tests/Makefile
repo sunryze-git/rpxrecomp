@@ -274,9 +274,9 @@ check-vulkan: check-vulkan-replay
 check-vulkan-replay: $(BUILD)/latte_replay_test
 	RECOMP_VK_VALIDATION=1 $<
 latte_replay_test: $(BUILD)/latte_replay_test
-$(BUILD)/latte_replay_test: latte_replay_test.cpp ../runtime/latte_tcl.cpp $(BUILD)/vk-objects/latte_capture.o $(BUILD)/vk-objects/latte_replay.o $(VK_RASTER_OBJECTS)
+$(BUILD)/latte_replay_test: latte_replay_test.cpp ../runtime/latte_tcl.cpp $(BUILD)/vk-objects/latte_capture.o $(BUILD)/vk-objects/latte_replay.o $(BUILD)/vk-objects/latte_blend.o $(VK_RASTER_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $< $(filter %.o,$^) $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
--include $(BUILD)/vk-objects/latte_capture.d $(BUILD)/vk-objects/latte_replay.d
+-include $(BUILD)/vk-objects/latte_capture.d $(BUILD)/vk-objects/latte_replay.d $(BUILD)/vk-objects/latte_blend.d
 check-vulkan: check-vulkan-zero-alloc
 .PHONY: check-vulkan-zero-alloc gx2_zero_alloc_test
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
