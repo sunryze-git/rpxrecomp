@@ -124,9 +124,12 @@ uint64_t ppc_timebase(void);
 __attribute__((noreturn, cold)) void ppc_trap(PPCContext *c, uint32_t addr);
 void ppc_syscall(PPCContext *c, uint32_t addr);
 // A call to OSSaveContext (rpxrecomp --coreinit all) is emitted as
-// `if (!ppc_setjmp(c, ppc_jb)) { ppc_save_point(c, &ppc_jb); call; }`: loading the context it saves
-// returns from that ppc_setjmp, in the caller's frame, which stays alive meanwhile.
-void ppc_save_point(PPCContext *c, jmp_buf *point);
+// `if (!ppc_setjmp(c, ppc_jb)) { ppc_save_point(c, &ppc_jb, ppc_scope.frame); call; }`: loading the
+// context it saves returns from that ppc_setjmp, in the caller's frame. Once that frame is gone,
+// the save point is dropped (ppc_unwound).
+void ppc_save_point(PPCContext *c, jmp_buf *point, uintptr_t frame);
+// The host frames below the address `below` have returned or were jumped over.
+void ppc_unwound(uintptr_t below);
 // With all of coreinit, each loop back-edge at `addr` is emitted as
 // `if (ppc_attention(c)) { store registers; ppc_interrupt(c, addr); load registers; }`. The host
 // takes the interrupt there when coreinit has interrupts enabled, and loading the interrupted
@@ -186,6 +189,8 @@ typedef struct {
     uintptr_t frame;
 } PPCJumpScope;
 __attribute__((visibility("hidden"))) void ppc_scope_end(const PPCJumpScope *scope);
+// Drops the records of the frames below `below`, for the runtime when it pops them (recomp_bundle).
+__attribute__((visibility("hidden"))) void ppc_forget_jumps(PPCContext *c, uintptr_t below);
 __attribute__((visibility("hidden"))) void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame);
 __attribute__((visibility("hidden"), cold)) void ppc_guest_longjmp(PPCContext *c);
 __attribute__((visibility("hidden"))) int ppc_guest_invoke(PPCContext *c, ppc_func_t *fn, uint32_t pad);
@@ -562,8 +567,13 @@ static void ppc_guest_record(PPCJumpRecords *records, uint32_t r1, uint32_t targ
     *ppc_guest_jump_at(records, records->count++) = (PPCGuestJump){r1, target, point, frame};
 }
 
+void ppc_forget_jumps(PPCContext *c, uintptr_t below) {
+    ppc_guest_jumps_keep(ppc_records(c), (void *)below, NULL);
+}
+
 void ppc_scope_end(const PPCJumpScope *scope) {
-    ppc_guest_jumps_keep(ppc_records(scope->c), (void *)(scope->frame + 1), NULL);
+    ppc_forget_jumps(scope->c, scope->frame + 1);
+    ppc_unwound(scope->frame + 1);
 }
 
 void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame) {
@@ -594,6 +604,7 @@ void ppc_guest_longjmp(PPCContext *c) {
         PPCGuestJump j = *ppc_guest_jump_at(records, i);
         if (j.r1 == c->r[1] && j.lr == c->lr && (uintptr_t)j.frame > (uintptr_t)here) {
             ppc_guest_jumps_keep(records, j.frame, NULL);
+            ppc_unwound((uintptr_t)j.frame);
             ppc_jump(c, j.point);
         }
     }

@@ -414,6 +414,8 @@ static void test_nested_invoke(void) {
     if (ppc_thread_records.count || ppc_thread_records.extra) ++failures;
 }
 
+void ppc_unwound(uintptr_t below) { (void)below; }
+
 // Functions shaped as emit.rs writes them around guest setjmp calls.
 #define JUMP_SCOPE(c) \
     PPCJumpScope ppc_scope __attribute__((cleanup(ppc_scope_end))) = {c, (uintptr_t)__builtin_frame_address(0)}

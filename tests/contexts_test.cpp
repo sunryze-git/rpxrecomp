@@ -102,12 +102,20 @@ static void preinit(PPCContext *) { modules_at_preinit = ld32(kTlsHeader); }
 static void stress_entry(PPCContext *);
 static void stress_switch(PPCContext *);
 static void stress_schedule(PPCContext *);
+static void longjmp_from_interrupt(PPCContext *);
+static void setjmp_in_callback(PPCContext *);
+static void frames_entry(PPCContext *);
+static void frames_restarted(PPCContext *);
 #endif
 ppc_func_t *ppc_lookup(uint32_t addr) {
 #ifdef PPC_FIBERS
     if (addr == 0x2000) return stress_entry;
     if (addr == 0x2004) return stress_switch;
     if (addr == 0x2008) return stress_schedule;
+    if (addr == 0x200C) return longjmp_from_interrupt;
+    if (addr == 0x2010) return frames_entry;
+    if (addr == 0x2014) return frames_restarted;
+    if (addr == 0x2018) return setjmp_in_callback;
 #endif
     if (addr == 0x1238) return wait_before_park;
     if (addr == kAllocate) return allocate;
@@ -262,7 +270,7 @@ void save_current_thread(Vehicle *v, uint8_t state) {
     c.lr = 0x02020EFC;
     jmp_buf point;
     tls_vehicle = v;
-    ppc_save_point(&c, &point);
+    ppc_save_point(&c, &point, (uintptr_t)__builtin_frame_address(0));
     tls_vehicle = nullptr;
 }
 
@@ -332,6 +340,7 @@ bool test_exited_process_vehicles(Process &process, int before) {
 #ifdef PPC_FIBERS
 extern "C" void ppc_guest_longjmp(PPCContext *);
 extern "C" int ppc_guest_invoke(PPCContext *, ppc_func_t *, uint32_t);
+constexpr uint32_t kCallbackContext = 0x10001800;
 struct Stress {
     Vehicle *pair[2]{};
     unsigned turns = 0;
@@ -377,7 +386,7 @@ static void stress_switch(PPCContext *c) {
     if (!ppc_setjmp(c, point)) {
         c->r[3] = v == stress->pair[0] ? kThread : kOtherContext;
         c->lr = 0x2240;
-        ppc_save_point(c, &point);
+        ppc_save_point(c, &point, (uintptr_t)__builtin_frame_address(0));
         write_context(*c, c->r[3], c->lr, kMsrUser);
         // A normal save leaves the live FP state in the vehicle.
         st32(c->r[3] + kFpscr, 0);
@@ -428,11 +437,177 @@ static void stress_entry(PPCContext *c) {
     while (true) sched_wait(&stress->finished);
 }
 
+extern "C" size_t bundle_jump_count(PPCContext *);
+extern "C" void bundle_save_point_call(PPCContext *, uint32_t, ppc_func_t *, ppc_func_t *);
+extern "C" void bundle_setjmp_call(PPCContext *, ppc_func_t *, ppc_func_t *);
+extern "C" void ppc_forget_jumps(PPCContext *, uintptr_t);
+
+// Host frames that hold jump buffers, popped in every way they can be: nothing keeps one.
+struct Frames {
+    std::atomic<bool> finished{false};
+    bool failed = false;
+};
+static Frames frames;
+
+static void check(bool ok, PPCContext *c, const char *what) {
+    if (ok) return;
+    frames.failed = true;
+    fprintf(stderr, "%s frames: %s\n", c->fiber ? "fiber" : "thread", what);
+}
+
+static void do_nothing(PPCContext *) {}
+
+static void longjmp_from_interrupt(PPCContext *c) {
+    c->r[1] = 0x10000;
+    c->lr = 0x2222;
+    ppc_guest_longjmp(c);
+    abort();
+}
+
+// An ICI for the current thread, whose callback is at `callback`.
+static void interrupt(PPCContext *c, uint32_t callback) {
+    sched_enter();
+    Core &core = g_cores->core[c->core];
+    core.context = kThread;
+    core.ici = {callback, 0x20000, kCallbackContext};
+    set_pending(&current_process(), c->core, kSourceIci);
+    st32(core_word(c->core, kWordEnabled), 1);
+    sched_leave();
+    ppc_interrupt(c, 0x2220);
+}
+
+static void interrupt_and_longjmp(PPCContext *c) {
+    interrupt(c, 0x200C);
+    abort();
+}
+
+static void load_interrupted(PPCContext *c) {
+    sched_enter();
+    load(c, kThread);
+}
+
+static void setjmp_in_callback(PPCContext *c) {
+    bundle_setjmp_call(c, load_interrupted, do_nothing);
+    abort();
+}
+
+static void interrupt_and_return(PPCContext *c) {
+    interrupt(c, 0x2018);
+    check(bundle_jump_count(c) == 1, c, "a load of the interrupted context keeps the wrong setjmps");
+}
+
+static void load_saved_context(PPCContext *c) {
+    write_context(*c, kThread, self("load")->resume, kMsrUser);
+    sched_enter();
+    load(c, kThread);
+}
+
+static void setjmp_then_load(PPCContext *c) { bundle_setjmp_call(c, load_saved_context, do_nothing); }
+
+static void after_load(PPCContext *c) {
+    check(!bundle_jump_count(c), c, "a setjmp deeper than a resumed save point is still live");
+}
+
+static void save_then_longjmp(PPCContext *c) {
+    bundle_save_point_call(c, kThread, longjmp_from_interrupt, do_nothing);
+}
+
+static void after_longjmp_past_interrupt(PPCContext *c) {
+    check(!self("longjmp")->point, c, "a save point survives a longjmp past its interrupt");
+}
+
+static void after_longjmp_past_save(PPCContext *c) {
+    check(!self("longjmp")->point, c, "a save point survives a longjmp past its function");
+}
+
+static void after_longjmp_below_save(PPCContext *c) {
+    check(self("longjmp")->point, c, "a longjmp drops a live save point above it");
+}
+
+static void longjmp_under_save_point(PPCContext *c) {
+    Vehicle *v = self("longjmp");
+    bundle_setjmp_call(c, do_nothing, do_nothing);
+    bundle_setjmp_call(c, longjmp_from_interrupt, after_longjmp_below_save);
+    check(v->point, c, "a function's return drops a live save point above it");
+}
+
+static void restart_stack(PPCContext *c) {
+    Vehicle *v = self("restart");
+    sched_enter();
+    g_cores->core[c->core].scheduler = v;
+    v->scheduler = true;
+    sched_leave();
+    c->r[3] = 0x2014;
+    c->r[4] = 0x30000;
+    host_SwitchStack(c);
+    abort();
+}
+
+static void setjmp_then_restart(PPCContext *c) { bundle_setjmp_call(c, restart_stack, do_nothing); }
+
+static void frames_restarted(PPCContext *c) {
+    check(!self("restarted")->point, c, "a save point survives a restart");
+    check(!bundle_jump_count(c), c, "a setjmp survives a restart");
+    sched_enter();
+    frames.finished = true;
+    while (true) sched_wait(&frames.finished);
+}
+
+static void frames_entry(PPCContext *c) {
+    Vehicle *v = self("frames");
+    bundle_save_point_call(c, kThread, do_nothing, do_nothing);
+    check(!v->point, c, "a save point survives the return of its function");
+    bundle_setjmp_call(c, do_nothing, do_nothing);
+    check(!bundle_jump_count(c), c, "a setjmp survives the return of its function");
+    bundle_setjmp_call(c, interrupt_and_longjmp, after_longjmp_past_interrupt);
+    bundle_setjmp_call(c, save_then_longjmp, after_longjmp_past_save);
+    bundle_save_point_call(c, kThread, longjmp_under_save_point, do_nothing);
+    bundle_setjmp_call(c, interrupt_and_return, do_nothing);
+    bundle_save_point_call(c, kThread, setjmp_then_load, after_load);
+    bundle_save_point_call(c, kOtherContext, setjmp_then_restart, do_nothing);
+    abort();
+}
+
+static bool test_popped_frames(bool fibers) {
+    Process process;
+    process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    assert(process.mem != MAP_FAILED);
+    ProcessScope scope(&process);
+    RecompBundle bundle{};
+    bundle.forget_jumps = ppc_forget_jumps;
+    process.bundle = &bundle;
+    frames.finished = false;
+    frames.failed = false;
+    sched_enter();
+    Cores &cores = *g_cores;
+    cores.runs_coreinit = 1;
+    if (fibers) start_carriers(cores);
+    Vehicle *v = new_vehicle(cores);
+    v->start = 0x2010;
+    v->next = Vehicle::Next::Start;
+    give(cores.core[0], 0, v);
+    sched_leave();
+    for (int i = 0; i < 10000 && !frames.finished; ++i) usleep(1000);
+    assert(frames.finished);
+    sched_enter();
+    process.exiting = true;
+    end_contexts(process);
+    wake_threads_for_exit();
+    while (!cores.vehicles.empty() || cores.carriers) sched_wait(&cores.vehicles);
+    sched_leave();
+    munmap(process.mem, 1ull << 32);
+    return !frames.failed;
+}
+
 static void stress_carriers(Process &process) {
     process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     assert(process.mem != MAP_FAILED);
     ProcessScope scope(&process);
+    RecompBundle bundle{};
+    bundle.forget_jumps = ppc_forget_jumps;
+    process.bundle = &bundle;
     sched_enter();
     Cores &cores = *g_cores;
     cores.signal_event = 0x2004;
@@ -485,7 +660,10 @@ int main() {
         sched_leave();
     }
     unsetenv("RECOMP_FIBERS");
+    bool popped = test_popped_frames(false);
     bool default_on = fibers_enabled();
+    if (default_on) popped = test_popped_frames(true) && popped;
+    if (!popped) return 1;
     setenv("RECOMP_FIBERS", "1", 1);
     assert(fibers_enabled() == default_on);
     unsetenv("RECOMP_FIBERS");

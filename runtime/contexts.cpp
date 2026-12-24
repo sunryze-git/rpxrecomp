@@ -6,7 +6,8 @@
 // jump. Each context that runs gets a host stack of its own (a vehicle), and per core one vehicle
 // runs at a time. A vehicle saves its place with a jump buffer in a frame that stays alive: the
 // caller of OSSaveContext (ppc_save_point), or the host function that took an interrupt. Loading
-// that context later resumes the vehicle there, on its own stack. Loading any other
+// that context later resumes the vehicle there, on its own stack. A save point is dropped when its
+// frame returns or is jumped over (ppc_unwound), so no load resumes a dead frame. Loading any other
 // context starts a vehicle at its SRR0 from the bottom of its stack. Pick-next and the idle loop
 // run on each core's scheduler vehicle, which 0x02008998 starts on the core's scheduler stack.
 //
@@ -94,6 +95,8 @@ struct Vehicle {
     // the console's lazy FPU switch, so they stay in ctx.
     uint32_t saved = 0, resume = 0;
     jmp_buf *point = nullptr;
+    // The host frame that holds `point`.
+    uintptr_t frame = 0;
     bool fp_saved = false;
     // The bottom of its host stack, where it starts at `start`.
     jmp_buf base;
@@ -244,6 +247,12 @@ Vehicle *self(const char *what) {
     }
 }
 
+// The host frames below `below` on the vehicle's stack are gone without having returned: drops the
+// guest setjmps in them. Runs on the vehicle.
+void forget_jumps(Vehicle *v, uintptr_t below) {
+    if (auto forget = current_bundle().forget_jumps) forget(&v->ctx, below);
+}
+
 #ifdef PPC_FIBERS
 static_assert(sizeof(jmp_buf) >= 70);
 
@@ -282,7 +291,10 @@ bool fibers_enabled() {
         v->state = {};
     }
     sched_leave();
-    if (next == Vehicle::Next::Resume) ppc_jump(&v->ctx, point);
+    if (next == Vehicle::Next::Resume) {
+        forget_jumps(v, v->frame);
+        ppc_jump(&v->ctx, point);
+    }
     ppc_apply_rounding(v->ctx.fpscr);
     enter_stack((char *)v->mapping + v->length, v, run);
 }
@@ -346,7 +358,10 @@ void start_carriers(Cores &cores) {
     sched_leave();
     // The context's rounding mode, not the one the previous context left on this host thread.
     ppc_apply_rounding(fpscr);
-    if (next == Vehicle::Next::Resume) _longjmp(*point, 1);
+    if (next == Vehicle::Next::Resume) {
+        forget_jumps(v, v->frame);
+        _longjmp(*point, 1);
+    }
     _longjmp(v->base, 1);
 }
 
@@ -363,6 +378,8 @@ void *vehicle_main(void *arg) {
         sched_enter();
         park(v);
     }
+    // The stack starts over, on the first run and on each later start.
+    forget_jumps(v, UINTPTR_MAX);
     run(v);
 }
 
@@ -543,6 +560,7 @@ void write_context(const PPCContext &c, uint32_t context, uint32_t resume, uint3
         sched_leave();
         ppc_apply_rounding(fpscr);
         if (!resume) _longjmp(v->base, 1);
+        forget_jumps(v, v->frame);
         ppc_jump(&v->ctx, point);
     }
     hand_over(cores, core, number, v, target);
@@ -600,9 +618,9 @@ void deliver_event(Vehicle *v) {
 
 // Calls the callback for one of the core's pending interrupt sources as the kernel does: the
 // registers go into the current context with SRR0 = resume, the callback runs on its own stack
-// with interrupts disabled, and its final load of the interrupted context returns to `point`.
-// Needs the lock and a pending source; does not return.
-[[noreturn]] void deliver(Vehicle *v, uint32_t resume, jmp_buf *point) {
+// with interrupts disabled, and its final load of the interrupted context returns to `point`, in
+// the host frame `frame`. Needs the lock and a pending source; does not return.
+[[noreturn]] void deliver(Vehicle *v, uint32_t resume, jmp_buf *point, uintptr_t frame) {
     Cores &cores = *g_cores;
     uint32_t number = v->ctx.core;
     Core &core = cores.core[number];
@@ -637,6 +655,7 @@ void deliver_event(Vehicle *v) {
     set_saved(cores, v, interrupted);
     v->resume = resume;
     v->point = point;
+    v->frame = frame;
     v->fp_saved = true;
     // The callback context becomes current (0xFFF02AD4-0xFFF02B58).
     uint32_t context = callback->context;
@@ -1283,7 +1302,7 @@ bool context_syscall(PPCContext *c, uint32_t addr) {
         break;
     case 0x4A:
         // Coreinit enabled interrupts with one pending (0x02016F5C).
-        if (core.pending) deliver(v, addr + 4, &point);
+        if (core.pending) deliver(v, addr + 4, &point, (uintptr_t)__builtin_frame_address(0));
         st32(core_word(c->core, kWordEnabled), 1);
         st32(core_word(c->core, kWordPending), 0);
         break;
@@ -1313,7 +1332,7 @@ bool exiting_thread(uint32_t core, uint32_t context) {
 }
 } // namespace
 
-extern "C" void ppc_save_point(PPCContext *c, jmp_buf *point) {
+extern "C" void ppc_save_point(PPCContext *c, jmp_buf *point, uintptr_t frame) {
     Vehicle *v = self("OSSaveContext");
     sched_enter();
     // coreinit saves an exiting thread's context once more and never loads it again (0x02020B84):
@@ -1321,8 +1340,17 @@ extern "C" void ppc_save_point(PPCContext *c, jmp_buf *point) {
     bool final = exiting_thread(c->core, c->r[3]);
     v->resume = c->lr;
     v->point = final ? nullptr : point;
+    v->frame = frame;
     v->fp_saved = false;
     set_saved(*g_cores, v, final ? 0 : c->r[3]);
+    sched_leave();
+}
+
+extern "C" void ppc_unwound(uintptr_t below) {
+    Vehicle *v = current_vehicle();
+    if (!v || !v->point || v->frame >= below) return;
+    sched_enter();
+    v->point = nullptr;
     sched_leave();
 }
 
@@ -1334,7 +1362,8 @@ extern "C" void ppc_interrupt(PPCContext *c, uint32_t addr) {
     if (ppc_setjmp(c, point)) return;
     sched_enter();
     set_attention(v, false);
-    if (g_cores->core[c->core].pending && ld32(core_word(c->core, kWordEnabled))) deliver(v, addr, &point);
+    if (g_cores->core[c->core].pending && ld32(core_word(c->core, kWordEnabled)))
+        deliver(v, addr, &point, (uintptr_t)__builtin_frame_address(0));
     sched_leave();
 }
 
@@ -1362,6 +1391,7 @@ extern "C" void host_SwitchStack(PPCContext *c) {
     s->ctx.r[1] = stack;
     s->ctx.lr = 0;
     s->ctx.ctr = entry;
+    s->point = nullptr;
     s->start = entry;
     s->next = Vehicle::Next::Start;
     if (s == v) {
@@ -1406,7 +1436,8 @@ extern "C" void host_IdlePoll(PPCContext *c) {
             core.pending &= ~kSourceIci;
             break;
         }
-        if (core.pending && ld32(core_word(c->core, kWordEnabled))) deliver(v, resume, &point);
+        if (core.pending && ld32(core_word(c->core, kWordEnabled)))
+            deliver(v, resume, &point, (uintptr_t)__builtin_frame_address(0));
         if (messages_waiting(links, c->core)) {
             pump = true;
             break;

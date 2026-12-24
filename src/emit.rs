@@ -389,7 +389,7 @@ impl Emitter<'_> {
             String::new()
         } else if self.save_points.contains(&target) {
             format!(
-                "{SAVE} if (!ppc_setjmp(c, ppc_jb_{addr:08X})) {{ ppc_save_point(c, &ppc_jb_{addr:08X}); fn_{target:08X}(c); }} {LOAD}"
+                "{SAVE} if (!ppc_setjmp(c, ppc_jb_{addr:08X})) {{ ppc_save_point(c, &ppc_jb_{addr:08X}, ppc_scope.frame); fn_{target:08X}(c); }} {LOAD}"
             )
         } else if self.jumps.setjmps.contains(&target) {
             format!(
@@ -1067,6 +1067,7 @@ fn tables<'a>(
         ("code_table", "&ppc_code_table".into()),
         ("code_base", "&ppc_code_base".into()),
         ("code_size", "&ppc_code_size".into()),
+        ("forget_jumps", "ppc_forget_jumps".into()),
     ];
     text.push_str("RECOMP_EXPORT const RecompBundle recomp_bundle = {\n");
     for (field, value) in fields {
@@ -1583,8 +1584,9 @@ mod tests {
         let entry =
             &out[out.find("void fn_00001000").unwrap()..out.find("void fn_00001008").unwrap()];
         assert!(entry.contains("jmp_buf ppc_jb_00001000;"));
+        assert!(entry.contains("PPCJumpScope ppc_scope __attribute__((cleanup(ppc_scope_end)))"));
         assert!(entry.contains(
-            "c->lr = 0x1004; if (!ppc_setjmp(c, ppc_jb_00001000)) { ppc_save_point(c, &ppc_jb_00001000); fn_00001008(c); }"
+            "c->lr = 0x1004; if (!ppc_setjmp(c, ppc_jb_00001000)) { ppc_save_point(c, &ppc_jb_00001000, ppc_scope.frame); fn_00001008(c); }"
         ));
         assert!(entry.contains("return fn_00001008(c);") && !entry.contains("TAIL"));
         let callee = &out[out.find("void fn_00001008").unwrap()..];
@@ -1605,7 +1607,7 @@ mod tests {
         for site in ["00001000", "00001004"] {
             assert!(entry.contains(&format!("jmp_buf ppc_jb_{site};")), "{entry}");
             assert!(entry.contains(&format!(
-                "if (!ppc_setjmp(c, ppc_jb_{site})) {{ ppc_save_point(c, &ppc_jb_{site});"
+                "if (!ppc_setjmp(c, ppc_jb_{site})) {{ ppc_save_point(c, &ppc_jb_{site}, ppc_scope.frame);"
             )));
         }
         assert!(!entry.contains("ppc_jb)") && !entry.contains("ppc_jb;"));
@@ -2051,7 +2053,8 @@ int main(void) {{
         let mut source = String::from(
             "#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n\
              #define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\n\
-             ppc_func_t **ppc_code_table;\nuint32_t ppc_code_base, ppc_code_size;\n",
+             ppc_func_t **ppc_code_table;\nuint32_t ppc_code_base, ppc_code_size;\n\
+             void ppc_unwound(uintptr_t below) {}\n",
         );
         for function in &program.functions {
             writeln!(source, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
@@ -2101,7 +2104,8 @@ int main(void) {{
         let mut source = String::from(
             "#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n\
              #define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\n\
-             ppc_func_t **ppc_code_table;\nuint32_t ppc_code_base, ppc_code_size;\n",
+             ppc_func_t **ppc_code_table;\nuint32_t ppc_code_base, ppc_code_size;\n\
+             void ppc_unwound(uintptr_t below) {}\n",
         );
         for function in &program.functions {
             writeln!(source, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();

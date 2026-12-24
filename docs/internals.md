@@ -161,6 +161,7 @@ Guest code that saves a stack pointer and return address and later restores them
 - Records are per host thread and per bundle (`PPC_BUNDLE_STATE` in `recomp_tables.c`).
 - Recording a call site drops the records of deeper C frames, which have returned.
 - A function with a call site drops its records as it returns: a jump buffer is only used while its C frame is live.
+- A jump that pops C frames without returning through them drops their records too: the guest longjmp itself, and the runtime when a context load resumes or restarts a host stack. The same holds for the jump buffers of `OSSaveContext`, so loading a context whose calling function has returned starts afresh at its SRR0 instead of resuming the frame.
 - If nothing matches, the runtime prints a warning once and the function returns to its C caller.
 
 **Not handled:**

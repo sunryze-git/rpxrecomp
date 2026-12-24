@@ -72,7 +72,7 @@ typedef struct {
 } RecompLink;
 
 // Changes whenever RecompBundle or the tables it points to change layout.
-#define RECOMP_ABI_VERSION 5
+#define RECOMP_ABI_VERSION 6
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {
@@ -106,6 +106,9 @@ typedef struct {
     ppc_func_t ***code_table;
     uint32_t *code_base;
     uint32_t *code_size;
+    // Drops the guest setjmps of the calling thread or `c`'s fiber in the host frames below
+    // `below`, which the runtime popped without returning through them.
+    void (*forget_jumps)(PPCContext *c, uintptr_t below);
 } RecompBundle;
 
 void hle_dispatch(PPCContext *c, uint32_t import);

@@ -982,7 +982,8 @@ fn generate(mut llvm: Option<&mut String>) -> String {
     out.push_str("uint64_t ppc_timebase(void) { return 0; }\n");
     out.push_str("void ppc_trap(PPCContext *c, uint32_t addr) { (void)c; fprintf(stderr, \"unexpected ppc_trap(0x%08x)\\n\", addr); abort(); }\n");
     out.push_str("void ppc_syscall(PPCContext *c, uint32_t addr) { (void)c; fprintf(stderr, \"unexpected ppc_syscall(0x%08x)\\n\", addr); abort(); }\n");
-    out.push_str("void ppc_save_point(PPCContext *c, jmp_buf *p) { (void)c; (void)p; abort(); }\n");
+    out.push_str("void ppc_save_point(PPCContext *c, jmp_buf *p, uintptr_t f) { (void)c; (void)p; (void)f; abort(); }\n");
+    out.push_str("void ppc_unwound(uintptr_t below) { (void)below; }\n");
     out.push_str("void ppc_interrupt(PPCContext *c, uint32_t addr) { (void)c; (void)addr; abort(); }\n");
     out.push_str("void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t w) { (void)c; fprintf(stderr, \"unsupported 0x%08x: 0x%08x\\n\", addr, w); abort(); }\n");
     out.push_str("void ppc_bad_branch(PPCContext *c, uint32_t addr, uint32_t t) { (void)c; fprintf(stderr, \"bad branch 0x%08x -> 0x%08x\\n\", addr, t); abort(); }\n\n");

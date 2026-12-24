@@ -12,6 +12,7 @@ static uint8_t g_mem[0x1000];
 #define PPC_MEM_BASE ((uintptr_t)g_mem)
 #define PPC_BUNDLE_STATE 1
 #include "ppc.h"
+void ppc_unwound(uintptr_t below) { (void)below; }
 
 #define NOINLINE __attribute__((noinline))
 static NOINLINE double op_sqrt(double a) { return sqrt(a); }

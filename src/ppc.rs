@@ -847,7 +847,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("test.c");
         let binary = dir.join("test");
-        fs::write(&source, format!("#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ({mem_base})\n#define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\nint main(void) {{ PPCContext ctx = {{0}}, *c = &ctx;\n{body}\n}}\n")).unwrap();
+        fs::write(&source, format!("#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ({mem_base})\n#define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\nvoid ppc_unwound(uintptr_t below) {{}}\nint main(void) {{ PPCContext ctx = {{0}}, *c = &ctx;\n{body}\n}}\n")).unwrap();
         let compile = Command::new("cc")
             .args([
                 "-std=gnu2x",
