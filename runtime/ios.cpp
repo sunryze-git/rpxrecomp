@@ -149,15 +149,19 @@ int32_t do_open(const char *path, uint32_t mode) {
     if (slot == slots.end()) return kQuota;
     uint32_t index = slot - slots.begin();
     *slot = Slot{device, -1, index | ((g_generation++ << kGenerationShift) & kHandleMask), path};
-    g_request.handle = (int32_t)slot->handle;
+    const uint32_t handle = slot->handle;
+    g_request.handle = (int32_t)handle;
     int32_t fd = device->open(path, mode);
     if (fd == kKeep) return kKeep;
+    // answer_open can publish the descriptor while the open waits, and another thread can then close it
+    // and open something else in the slot.
+    if (slot->handle != handle) return fd < 0 ? fd : (int32_t)handle;
     if (fd < 0) {
         *slot = Slot{};
         return fd;
     }
     slot->fd = fd;
-    return slot->handle;
+    return handle;
 }
 
 // The handle is gone whatever the device answers (the kernel invalidates it on the close reply).

@@ -535,6 +535,31 @@ void test_exit_before_open_returns() {
     sched_leave();
 }
 
+// Another thread closes a handle whose open still waits, and its next open takes the slot.
+void test_slot_reused_during_open() {
+    struct Slow : ios::Device {
+        int32_t other = 0;
+        int32_t open(const char *, uint32_t) override {
+            const ios::Request request = ios::current_request();
+            ios::answer_open(request, 5);
+            CHECK(ios::close(request.handle) == 0);
+            other = ios::open("/dev/test", 0);
+            return 5;
+        }
+    };
+    auto device = std::make_unique<Slow>();
+    auto *slow = device.get();
+    ios::register_device("/dev/slow", std::move(device));
+    sched_enter();
+    g_recorder->opened = 9;
+    g_recorder->result = 0;
+    const int32_t closed = ios::open("/dev/slow", 0);
+    CHECK((closed & 0xFFF) == (slow->other & 0xFFF) && closed != slow->other);
+    CHECK(ios::close(closed) == ios::kNotFound);
+    CHECK(ios::close(slow->other) == 0 && g_recorder->closed == 9);
+    sched_leave();
+}
+
 void test_exit_during_close() {
     struct Closing : ios::Device {
         int calls = 0;
@@ -711,6 +736,7 @@ int main() {
     test_camera_unavailable();
     test_fsa_containment();
     test_exit_before_open_returns();
+    test_slot_reused_during_open();
     test_exit_during_close();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
     else puts("ios_test: ok");
