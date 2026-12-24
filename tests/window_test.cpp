@@ -12,6 +12,7 @@
 #include "titles.h"
 #include "typeface.h"
 #include <QAccessible>
+#include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
 #include <QDropEvent>
@@ -1027,6 +1028,9 @@ int main(int argc, char **argv) {
     // The running title starts a game that is not compiled. It is compiled at once, over the held picture, and
     // the running title hears how that went. No new run starts.
     write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
+    // Its files are those recorded when it was added.
+    write(base + "/nand/nand.json", "{\"seed\":{\"files\":{\"mlc/usr/title/00050000/10000002/code/app.xml\":\""
+                                        + QCryptographicHash::hash("<app/>", QCryptographicHash::Sha256).toHex() + "\"}}}");
     bool compiled = false;
     NandStore::isReady = [&](const QString &) { return compiled; };
     NandStore::onTitlesBuilt = [&] { compiled = !QFile::exists(base + "/hold") && !QFile::exists(base + "/broken"); };
@@ -1147,6 +1151,52 @@ int main(int argc, char **argv) {
     hold_build(false);
     CHECK(!nand->busy());
     CHECK(answers.size() == 1 && started.size() == runs);
+
+    // A game whose files are not the recorded ones is only compiled when the user says so. Staying as it is,
+    // by any way out of the question, answers the waiting title.
+    const QString recorded = base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml";
+    const QString changed = "The game's files changed since it was added, or Cafe has no record of them.";
+    const auto held_question = [&] {
+        compiled = false;
+        answers.clear();
+        session->compile(kWanted);
+        CHECK(find("Compile Second?") && find(changed) && focused() == "Don't compile" && !nand->busy() && answers.empty());
+    };
+    write(recorded, "<app>changed</app>");
+    for (const Qt::Key way : {Qt::Key_Return, Qt::Key_Escape, Qt::Key_Back}) {
+        held_question();
+        press(way, way == Qt::Key_Back);
+        answered(CAFE_UI_NOT_COMPILED);
+        CHECK(!find("Compile Second?") && window.activeFocusItem() == guest);
+        CHECK(find("Second was not compiled, so it did not start."));
+    }
+    held_question();
+    press(Qt::Key_Right);
+    CHECK(focused() == "Compile anyway");
+    hold_build(true);
+    press(Qt::Key_Return);
+    CHECK(nand->busy() && find("Getting Second ready") && focused() == "Hide" && answers.empty());
+    hold_build(false);
+    answered(CAFE_UI_COMPILED);
+    back_in_guest();
+    // Without a record, too.
+    write(recorded, "<app/>");
+    write(base + "/nand/nand.json", "{}");
+    held_question();
+    // Another question in its place answers it.
+    QMetaObject::invokeMethod(window.rootObject(), "quit");
+    CHECK(find("Quit Cafe?") && !find("Compile Second?") && focused() == "Keep playing");
+    answered(CAFE_UI_NOT_COMPILED);
+    press(Qt::Key_Return);
+    // Nobody waits once the title ends, and the question goes with it.
+    held_question();
+    end("The runtime crashed.");
+    CHECK(!find("Compile Second?") && answers.empty() && !nand->busy() && focused() == "Restart game");
+    press(Qt::Key_Escape);
+    session->launch(kFirst, "First");
+    started.removeLast();
+    guest->show(true);
+    QTest::qWait(50);
     NandStore::isReady = {};
     NandStore::onTitlesBuilt = {};
 

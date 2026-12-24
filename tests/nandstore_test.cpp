@@ -1,5 +1,6 @@
 #include "nandstore.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QDirIterator>
@@ -10,6 +11,9 @@
 #include <QTemporaryDir>
 #include <QUrl>
 #include <cassert>
+#ifndef Q_OS_WIN
+#include <sys/stat.h>
+#endif
 
 namespace {
 void write(const QString &path, const QByteArray &data) {
@@ -52,6 +56,57 @@ QByteArray firmware(const QByteArray &magic, int offset) {
     data.replace(offset, 6, QByteArray("\x7f" "ELF\x01\x02", 6));
     data[offset + 0x13] = 40;
     return data;
+}
+
+// What nand.json records about a game and its update says whether their program files are still the added ones.
+void added_program() {
+    QTemporaryDir scratch;
+    const QString nand = scratch.path() + "/nand", id = "00050000101a2b00";
+    qputenv("RECOMP_NAND", nand.toUtf8());
+    const QString game = "mlc/usr/title/00050000/101a2b00/code/", update = "mlc/usr/title/0005000e/101a2b00/code/";
+    const auto entry = [](const QString &file, const QByteArray &data) {
+        return QString("\"%1\":\"%2\"").arg(file, QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
+    };
+    const auto record = [&](const QStringList &entries) {
+        write(nand + "/nand.json", "{\"layout\":2,\"seed\":{\"from\":\"/dump\",\"files\":{" + entries.join(',').toUtf8() + "}}}");
+    };
+    const QStringList added{entry(game + "game.rpx", "rpx"), entry(game + "extra.rpl", "rpl"),
+                            entry("mlc/usr/title/00050000/101a2b00/content/a.bin", "a")};
+    write(nand + "/" + game + "game.rpx", "rpx");
+    write(nand + "/" + game + "extra.rpl", "rpl");
+    NandStore store;
+    const auto unchanged = [&] { return store.programAsAdded(id); };
+    assert(!unchanged()); // no nand.json
+    record({});
+    assert(!unchanged()); // no record of the game
+    record(added);
+    assert(unchanged() && store.programAsAdded(id.toUpper()));
+    write(nand + "/" + game + "game.rpx", "other");
+    assert(!unchanged());
+    write(nand + "/" + game + "game.rpx", "rpx");
+    for (const QString &file : {game + "new.rpl", game + ".hidden", game + "deeper/new.rpl", update + "game.rpx"}) {
+        write(nand + "/" + file, "rpx");
+        assert(!unchanged()); // a file nobody recorded
+        assert(QFile::remove(nand + "/" + file));
+    }
+    assert(unchanged());
+    assert(QFile::remove(nand + "/" + game + "extra.rpl"));
+    assert(!unchanged()); // a recorded file is gone
+#ifndef Q_OS_WIN
+    // What is not a plain file is not read.
+    assert(mkfifo(QFile::encodeName(nand + "/" + game + "extra.rpl").constData(), 0600) == 0);
+    assert(!unchanged());
+    assert(QFile::remove(nand + "/" + game + "extra.rpl"));
+#endif
+    write(nand + "/" + game + "extra.rpl", "rpl");
+    // An added update is recorded as the game is.
+    write(nand + "/" + update + "game.rpx", "updated");
+    record(added + QStringList{entry(update + "game.rpx", "updated")});
+    assert(unchanged());
+    assert(QFile::remove(nand + "/" + update + "game.rpx"));
+    assert(!unchanged());
+    write(nand + "/nand.json", "not JSON");
+    assert(!unchanged());
 }
 
 // Cafe with the real setup.sh, on a made-up dump and NAND in different states, with stand-ins for cargo and
@@ -1134,4 +1189,5 @@ int main(int argc, char **argv) {
 
     system_apps();
     packaged();
+    added_program();
 }

@@ -192,6 +192,9 @@ public:
     Q_INVOKABLE bool hasSaves(const QString &id) const;
     Q_INVOKABLE void showSaves(const QString &id);
     Q_INVOKABLE void showTitle(const QString &id);
+    // Whether the program files of a game (id in hex) and of its update are those nand.json records from when
+    // they were added. Without a record they are not.
+    Q_INVOKABLE bool programAsAdded(const QString &id) const;
     // Pulls a fresh dump from the console agent (console: its address, or empty to find it), then
     // brings the NAND up to date with it.
     Q_INVOKABLE void pull(const QString &console);

@@ -31,15 +31,21 @@ Item {
         onMenuRequested: if (root.running) root.menuOpen = true
         onNotice: message => toast.show(message)
         // The running title starts a game that is not compiled, and waits until compiled() says how it went.
+        // It can have written the game's files itself, so others than the added ones are compiled only on request.
         onCompileRequested: (id, name) => {
             gameQuestion.close()
-            if (NandStore.busy) {
-                compiled(false)
-                toast.show(name + " is not compiled. Start it again when Cafe's current task ends.")
-            } else NandStore.play(id, name, false, true)
+            if (NandStore.busy || NandStore.programAsAdded(id)) root.compileHeld(id, name)
+            else gameQuestion.ask("compile", id, name)
         }
         // Nobody waits any more when the run ends meanwhile.
-        onCompilingChanged: if (!compilingId && NandStore.held && NandStore.busy) compile.cancel()
+        onCompilingChanged: {
+            if (compilingId) return
+            if (NandStore.held && NandStore.busy) compile.cancel()
+            if (gameQuestion.compileAsked) {
+                gameQuestion.compileAsked = false
+                gameQuestion.close()
+            }
+        }
         discordEnabled: Preferences.values.discordEnabled
     }
 
@@ -55,6 +61,13 @@ Item {
         target: NandStore
         function onLaunchReady(id, name) { root.launch(id, name) }
         function onFinished() { if (NandStore.held) session.compiled(NandStore.succeeded) }
+    }
+    // Compiles the game that the running title waits for.
+    function compileHeld(id, name) {
+        if (NandStore.busy) {
+            session.compiled(false)
+            toast.show(name + " is not compiled. Start it again when Cafe's current task ends.")
+        } else NandStore.play(id, name, false, true)
     }
     function launch(id, name) {
         if (!mayLaunch(name)) return
@@ -218,7 +231,8 @@ Item {
         session.stop()
     }
 
-    // Asks before the running title ends: to start another ("switch"), to stop it or to quit Cafe.
+    // Asks before the running title ends: to start another ("switch"), to stop it or to quit Cafe. Also before
+    // Cafe compiles a changed game that the running title waits for ("compile").
     CafeDialog {
         id: gameQuestion
         property string action
@@ -226,7 +240,18 @@ Item {
         property string name
         property Item returnFocus
         readonly property bool switching: action === "switch"
+        readonly property bool compiling: action === "compile"
+        // A title waits for the answer about compiling.
+        property bool compileAsked: false
+        function declineCompile() {
+            if (!compileAsked) return
+            compileAsked = false
+            session.compiled(false)
+            toast.show(name + " was not compiled, so it did not start.")
+        }
         function ask(what, id, title) {
+            declineCompile()
+            compileAsked = what === "compile"
             action = what
             titleId = id ?? ""
             name = title ?? ""
@@ -239,6 +264,7 @@ Item {
         }
         onOpened: switchCancel.forceActiveFocus()
         onClosed: {
+            declineCompile()
             if (root.dialogOpen) return
             if (root.shellShown && returnFocus === guest) root.focusShell()
             else returnFocus?.forceActiveFocus()
@@ -251,7 +277,7 @@ Item {
             // The running title can end while this asks.
             Connections {
                 target: root
-                function onRunningChanged() { gameQuestion.close() }
+                function onRunningChanged() { if (!gameQuestion.compileAsked) gameQuestion.close() }
             }
             Column {
                 width: parent.width
@@ -276,6 +302,7 @@ Item {
                         Text {
                             width: parent.width
                             text: gameQuestion.switching ? "Play " + gameQuestion.name + "?"
+                                : gameQuestion.compiling ? "Compile " + gameQuestion.name + "?"
                                 : gameQuestion.action === "quit" ? "Quit Cafe?" : "Stop " + shell.runningName + "?"
                             textFormat: Text.PlainText
                             color: Theme.ink
@@ -286,7 +313,9 @@ Item {
                         Text {
                             visible: gameQuestion.action !== "stop"
                             width: parent.width
-                            text: "This stops " + (session.title || "the running game") + "."
+                            text: gameQuestion.compiling
+                                ? "The game's files changed since it was added, or Cafe has no record of them."
+                                : "This stops " + (session.title || "the running game") + "."
                             textFormat: Text.PlainText
                             color: Theme.muted
                             font.pixelSize: Theme.tBody
@@ -297,7 +326,7 @@ Item {
                 Text {
                     id: switchWarning
                     width: parent.width
-                    text: "Progress that is not saved is lost."
+                    text: gameQuestion.compiling ? "Compile it only if you changed them yourself." : "Progress that is not saved is lost."
                     color: Theme.muted
                     font.pixelSize: Theme.tBody
                     wrapMode: Text.Wrap
@@ -310,19 +339,25 @@ Item {
                 layoutDirection: Qt.RightToLeft
                 CafeButton {
                     id: switchConfirm
-                    text: gameQuestion.switching ? "Switch game" : gameQuestion.action === "quit" ? "Quit" : "Stop game"
+                    text: gameQuestion.switching ? "Switch game" : gameQuestion.compiling ? "Compile anyway"
+                        : gameQuestion.action === "quit" ? "Quit" : "Stop game"
                     primary: gameQuestion.switching
                     danger: !gameQuestion.switching
                     KeyNavigation.left: switchCancel
                     onClicked: {
                         if (gameQuestion.action === "quit") return Qt.quit()
+                        if (gameQuestion.compiling) {
+                            gameQuestion.compileAsked = false
+                            gameQuestion.close()
+                            return root.compileHeld(gameQuestion.titleId, gameQuestion.name)
+                        }
                         if (gameQuestion.switching) root.noteInput()
                         root.endTitle(gameQuestion.titleId, gameQuestion.name)
                     }
                 }
                 CafeButton {
                     id: switchCancel
-                    text: gameQuestion.switching ? "Cancel" : "Keep playing"
+                    text: gameQuestion.switching ? "Cancel" : gameQuestion.compiling ? "Don't compile" : "Keep playing"
                     primary: !gameQuestion.switching
                     KeyNavigation.right: switchConfirm
                     onClicked: gameQuestion.close()

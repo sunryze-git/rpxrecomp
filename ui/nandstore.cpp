@@ -900,6 +900,32 @@ void NandStore::showTitle(const QString &id) {
     if (const QString path = titleDirectory(id); !path.isEmpty()) open_folder(path);
 }
 
+bool NandStore::programAsAdded(const QString &id) const {
+    QFile manifest(root + "/nand.json");
+    if (!manifest.open(QIODevice::ReadOnly)) return false;
+    const QJsonObject recorded = QJsonDocument::fromJson(manifest.readAll())["seed"]["files"].toObject();
+    const QStringList names = recorded.keys();
+    for (const QString group : {"00050000", "0005000e"}) {
+        const QString code = "mlc/usr/title/" + group + "/" + id.mid(8).toLower() + "/code/";
+        const auto expected = std::ranges::count_if(names, [&](const QString &name) { return name.startsWith(code); });
+        if (!expected && group == "00050000") return false;
+        qsizetype found = 0;
+        for (QDirIterator each(root + "/" + code, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                               QDirIterator::Subdirectories | QDirIterator::FollowSymlinks); each.hasNext();) {
+            const QString path = each.next();
+            if (each.fileInfo().isDir()) continue;
+            // Only a plain file is read: opening a pipe that nothing writes to never returns.
+            QFile file(path);
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if (!each.fileInfo().isFile() || !file.open(QIODevice::ReadOnly) || !hash.addData(&file)) return false;
+            if (recorded[QDir(root).relativeFilePath(path)].toString() != QLatin1String(hash.result().toHex())) return false;
+            ++found;
+        }
+        if (found != expected) return false;
+    }
+    return true;
+}
+
 void NandStore::backupSaves(const QString &id, const QString &name) {
     if (process) return;
     const QString source = id.isEmpty() ? root + "/mlc/usr/save" : saveDirectory(id);
