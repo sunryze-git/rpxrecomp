@@ -9,7 +9,6 @@
 namespace gx2::abi {
 
 struct ReflectedMember {
-    uint32_t index = 0;
     std::string name;
     uint32_t offset = UINT32_MAX;
     bool non_writable = false;
@@ -24,7 +23,6 @@ struct ReflectedStruct {
 };
 
 struct ReflectedBinding {
-    uint32_t var_id = 0;
     std::string name;
     uint32_t set = UINT32_MAX;
     uint32_t binding = UINT32_MAX;
@@ -32,10 +30,7 @@ struct ReflectedBinding {
 };
 
 struct ReflectedIoVar {
-    uint32_t var_id = 0;
-    std::string name;
     bool is_output = false;
-    bool has_location = false;
     uint32_t location = 0;
     uint32_t index = 0;
     NumericClass numeric = NumericClass::Float;
@@ -53,7 +48,6 @@ struct ReflectedSpirvModule {
     std::vector<ReflectedBinding> bindings;
     std::vector<ReflectedStruct> structs;
     std::vector<ReflectedIoVar> io_vars;
-    uint32_t physical_mem_ops = 0;
     uint32_t unaligned_physical_mem_ops = 0;
     uint32_t invalid_alignment_physical_mem_ops = 0;
     std::string error;
