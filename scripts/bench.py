@@ -215,6 +215,19 @@ def start_turn(turn):
     write(path, turns)
 
 
+def order_after(state, turn_s):
+    """Choose what follows a timed job that ends now, because emptying the machine for one costs the most. Queued timed
+    jobs come first until their group has run for turn_s. Then all shared jobs that wait by now do. Only stored turns
+    change, which every version of this script follows. This job had the lowest one. Needs the queue lock."""
+    queued = [s for s in active() if s["status"] == "queued"]
+    timed, shared = ([s for s in queued if s["timed"] == lane] for lane in (True, False))
+    if timed and time.time() - state["batch"] < turn_s:
+        save(timed[0] | dict(turn=state["turn"] - 1, batch=state["batch"]))
+    elif timed:
+        for place, other in enumerate(shared, -len(shared)):
+            save(other | dict(turn=state["turn"] + place))
+
+
 def worktree():
     found = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     return found.stdout.strip() or os.getcwd()
@@ -277,7 +290,7 @@ class Job:
                 reason = blocker(self.id, active(), self.config["shared"])
                 if reason is None:
                     start_turn(state["turn"])
-                    save(state | dict(status="running", started=time.time(), reason="running",
+                    save(state | dict(status="running", started=time.time(), reason="running", batch=state.get("batch") or time.time(),
                                       waited_s=state.get("waited_s", 0) + time.time() - state.get("requeued", state["submitted"])))
                     break
                 if reason != state["reason"]:
@@ -321,7 +334,8 @@ class Job:
             state = load(self.id)
             if time.time() - state["started"] < self.config["turn_s"] or len(active()) == 1:
                 return
-            save(state | dict(status="queued", reason="gave others a turn", requeued=time.time(),
+            order_after(state, self.config["turn_s"])
+            save(state | dict(status="queued", reason="gave others a turn", requeued=time.time(), batch=None,
                               used_s=state["used_s"] + time.time() - state["started"], turn=take_turn(state["owner"])))
         self.leave()
         self.enter()
@@ -349,7 +363,10 @@ class Job:
 
     def end(self, status, exit_code, reason):
         with locked():
-            finish(load(self.id), status, exit_code, reason)
+            state = load(self.id)
+            if state["timed"] and state["status"] == "running":
+                order_after(state, self.config["turn_s"])
+            finish(state, status, exit_code, reason)
         self.leave()
         os.close(self.alive)
 

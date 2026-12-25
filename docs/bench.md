@@ -51,6 +51,9 @@ job fails if an `--at` command does.
 
 - A timed job runs alone. Other jobs share the machine, four at a time.
 - Turns rotate between worktrees. A long timed job lets others in between pairs.
+- Before a timed job, the machine has to empty, and one long shared job then keeps the other places idle. Timed
+  jobs therefore follow one another. When one ends and 10 minutes have passed, the waiting shared jobs go first.
+- Split a long `run` or `debug` job into parts that do not depend on each other, at best under 10 minutes each.
 - A job that nobody waits for within an hour expires. `--limit` sets how long it may run.
 - Submitted jobs go on when the shell or the agent session that submitted them ends.
 - Nothing that a job starts outlives it, background processes included. Only `sccache` may stay.
