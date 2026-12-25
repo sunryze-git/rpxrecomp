@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Test bench</title><link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--page:light-dark(#fefefe,#1b1c20);--side:light-dark(#f4f5f7,#151619);--ink:light-dark(#1b1d23,#eceef2);
+--soft:light-dark(#5c606b,#a3a8b4);--line:light-dark(#dfe2e8,#30323a);--cell:light-dark(#f4f5f7,#24262c);--accent:light-dark(#2459c7,#8db2ff);
+--tint:light-dark(#dfe7f7,#25324f);--bad:light-dark(#b3261e,#ff9d94);--warn:light-dark(#855400,#f0bd62)}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+.app{font:14px/20px Inter,system-ui,sans-serif;color:var(--ink);background:var(--page);font-variant-numeric:tabular-nums;
+min-height:100vh;display:grid;grid-template-columns:248px minmax(0,1fr)}
+button,select{font:inherit;color:inherit;text-align:left}
+button{border:0;background:none;padding:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.app>[hidden],[hidden]{display:none!important}
+.side{background:var(--side);border-right:1px solid var(--line);padding:24px 12px}
+.side h1{font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.01em;margin:0 12px 16px}
+.side button{display:flex;gap:8px;width:100%;padding:6px 12px;border-radius:6px;color:var(--soft)}
+.side button:hover{color:var(--ink)}
+.side button[aria-pressed=true]{background:var(--tint);color:var(--accent);font-weight:500}
+.side span:first-child{flex:1;min-width:0}
+.cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pick{display:none}
+main{padding:24px 28px 32px;min-width:0}
+h2{font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.01em;margin:0}
+.why{color:var(--soft);margin:2px 0 20px;max-width:72ch}
+h3{font-size:14px;font-weight:600;margin:28px 0 10px}
+h3 small{font-size:13px;font-weight:400;color:var(--soft);margin-left:8px}
+.floor{display:grid;grid-template-columns:repeat(var(--places,4),minmax(0,1fr));gap:6px}
+.job,.empty{border-radius:6px;padding:9px 12px;min-width:0}
+.job{background:var(--cell);display:block;width:100%}
+.job b{display:block;font-weight:500}
+.job i span:last-child{flex:none}
+.job i{font-style:normal;color:var(--soft);font-size:13px;line-height:18px;display:flex;gap:8px;justify-content:space-between}
+.job.alone{grid-column:1/-1;background:var(--tint);display:flex;gap:12px;align-items:center}
+.job.alone b{color:var(--accent)}
+.job.alone i{flex:1;min-width:0}
+.job.alone.now{flex-wrap:wrap;row-gap:0}
+.job.alone .bar{flex:0 0 100%}
+.job.now{background:var(--page);box-shadow:inset 0 0 0 2px var(--accent)}
+.job[aria-expanded=true]{outline:2px solid var(--accent);outline-offset:1px}
+.job.other{opacity:.4}
+.soon{color:var(--warn)}
+.empty{border:1px dashed var(--line);color:var(--soft);font-size:13px;display:flex;align-items:center}
+svg{width:16px;height:16px;flex:none;color:var(--accent)}
+.bar{display:block;height:4px;border-radius:2px;background:var(--line);margin:8px 0 1px;overflow:hidden}
+.bar span{display:block;height:100%;background:var(--accent)}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+td{padding:7px 12px 7px 0;border-top:1px solid var(--line)}
+td:nth-child(1){width:130px}td:nth-child(3){width:26%;color:var(--soft)}td:nth-child(4),td:nth-child(5){width:84px;color:var(--soft);text-align:right}
+td:last-child{padding-right:0}
+.bad{color:var(--bad)}.warn{color:var(--warn)}.mute{color:var(--soft)}
+.more{grid-column:1/-1;border:1px solid var(--line);border-radius:6px;padding:12px 16px;margin:2px 0 6px;display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:4px 32px}
+.more p{margin:0;overflow-wrap:anywhere}.more header{font-weight:600;overflow-wrap:anywhere}
+.more code{font:13px/19px ui-monospace,monospace;overflow-wrap:anywhere;display:block;margin-top:4px}
+.open>td{border:0;padding:0 0 8px;text-align:left!important;color:var(--ink)!important}
+.result{grid-column:1/-1;margin-top:8px}.result table{table-layout:auto;margin-bottom:8px}
+.result td{padding:3px 16px 3px 0;width:auto!important;text-align:left!important;color:var(--ink)!important}
+.result p{color:var(--soft);font-size:13px}
+#trouble{color:var(--warn);margin:0 0 16px;overflow-wrap:anywhere}
+.toggle{color:var(--accent);margin-top:12px}
+tbody button{display:block;width:100%}
+@media(max-width:860px){
+.app{grid-template-columns:minmax(0,1fr)}
+.side{display:none}.pick{display:block;margin-bottom:18px}
+.pick select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--page)}
+main{padding:20px 20px 24px}.floor{grid-template-columns:repeat(2,minmax(0,1fr))}
+.more{grid-template-columns:minmax(0,1fr)}
+td:nth-child(1){width:112px}td:nth-child(4){display:none}}
+@media(max-width:480px){.floor{grid-template-columns:minmax(0,1fr)}.job.alone{flex-wrap:wrap;gap:0 10px}.job.alone i{flex-basis:100%}td:nth-child(3){display:none}}
+</style></head><body><div class="app">
+<nav class="side" aria-label="Worktrees"><h1>Test bench</h1><div id="trees"></div></nav>
+<main><label class="pick"><select aria-label="Worktree"></select></label><h2></h2><p class="why"></p><p id="trouble" role="status" hidden></p>
+<div class="floor" id="now"></div>
+<div id="queue" hidden><h3>Next<small>In turn order, left to right. The order can change while jobs wait.</small></h3><div class="floor" id="next"></div></div>
+<h3>Finished</h3><table><tbody id="done"></tbody></table><p class="mute" id="none" hidden>Nothing to show yet.</p><button class="toggle" hidden></button></main></div>
+<script>
+const $=s=>document.querySelector(s);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const span=s=>(s=Math.max(0,s))<60?`${Math.floor(s)} s`:s<5400?`${Math.floor(s/60)} min`:`${(s/3600).toFixed(1)} h`;
+const count=(n,word)=>`${n} ${word}${n==1?'':'s'}`;
+const sentence=s=>s.slice(0,1).toUpperCase()+s.slice(1);
+let data,now,tree='',open='',stopped=false,timer,lost=false;
+
+function icon(){
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),p=document.createElementNS(svg.namespaceURI,'path');
+  for(const[k,v]of Object.entries({viewBox:'0 0 16 16',fill:'none',stroke:'currentColor','stroke-width':1.5,'stroke-linecap':'round','aria-hidden':true}))svg.setAttribute(k,v);
+  p.setAttribute('d','M13.25 9a5.25 5.25 0 1 1-10.5 0a5.25 5.25 0 0 1 10.5 0M8 6v3M6.25 1.25h3.5');svg.append(p);return svg}
+function choose(button,id){
+  button.dataset.id=id;button.setAttribute('aria-expanded',id==open);
+  button.onclick=()=>{open=id==open?'':id;draw()}}
+const ran=j=>j.ran??now-j.started+j.used;
+function pair(j){
+  const m=/^running: (\w+)-(\d+)-try(\d+)$/.exec(j.reason);
+  return m&&j.kind=='time'?{text:`${j.compare?'pair':'run'} ${m[2]} of ${j.pairs}`,side:m[1],attempt:+m[3]}:null}
+function note(j){
+  if(j.dead)return['its process is gone','soon'];
+  if(j.status=='running')return[pair(j)?`${pair(j).text}, ${span(ran(j))}`:span(ran(j))];
+  if(j.expires&&j.expires-now<900)return[`expires in ${span(j.expires-now)}`,'soon'];
+  return[j.used?`paused, ${span(now-j.since)}`:span(now-j.submitted)]}
+function cell(j){
+  const e=el('button',`job${j.timed?' alone':''}${j.status=='running'?' now':''}${tree&&j.owner!=tree?' other':''}`),i=el('i');
+  if(j.timed)e.append(icon());
+  const [text,cls]=note(j);
+  i.append(el('span','cut',data.trees[j.owner].name),el('span',cls,text));e.append(el('b','cut',j.name),i);
+  if(j.status=='running'&&j.limit){const bar=el('span','bar'),fill=el('span');fill.style.width=`${Math.min(100,ran(j)/j.limit*100)}%`;bar.append(fill);e.append(bar)}
+  e.title=j.name;choose(e,j.id);return e}
+function about(j){
+  if(!j.pairs)return'';
+  const what=j.kind=='time'?`${count(j.pairs,j.compare?'pair':'run')}${j.compare?' of new build and baseline':''}`:j.compare?'Compares two builds':'Captures one build';
+  return what+(j.settings.length?`. Settings: ${j.settings.join(', ')}`:'')}
+function details(j){
+  const e=el('div','more'),left=el('div'),right=el('div','mute'),say=s=>right.append(el('p','',s));
+  left.append(el('header','',j.name));
+  if(about(j))left.append(el('p','mute',about(j)));
+  if(j.command)left.append(el('code','',j.command));
+  const limit=j.limit?span(j.limit):'';
+  if(j.ended){
+    if(!j.result||j.status!='done')left.append(el('p','mute',sentence(j.reason||'no reason given')));
+    say(j.ran!=null?`Ran for ${span(ran(j))}`:'Never started');
+  }else if(j.status=='running'){
+    const p=pair(j);
+    say(`Running for ${span(ran(j))}${limit?` of at most ${limit}`:''}`);
+    if(p)say(`${sentence(p.text)}, ${p.side}${p.attempt>1?`, attempt ${p.attempt} because other programs were busy`:''}`);
+    else if(j.reason&&j.reason!='running')say(sentence(j.reason));
+  }else{
+    left.append(el('p','mute',sentence(j.reason||'no reason given')));
+    say(`Waiting for ${span(now-j.since)}${j.used?`, after running for ${span(j.used)}`:''}`);
+    if(limit)say(`May run for ${limit}`)}
+  if(j.dead)say('Its process is gone. The next bench command clears it.');
+  if(j.usual)say(`${j.usual[2]} earlier jobs like it took ${span(j.usual[0])} to ${span(j.usual[1])}`);
+  say(data.trees[j.owner].path);say(`Job ${j.id}`);e.append(left,right);
+  if(j.result){
+    const box=el('div','result'),table=el('table');
+    for(const line of j.result){
+      if(line.startsWith('|---'))continue;
+      if(line.startsWith('|')){const r=el('tr');for(const c of line.slice(1,-1).split('|'))r.append(el('td','',c.trim().replaceAll('**','')));table.append(r)}
+      else box.append(el('p','',line))}
+    if(table.children.length)box.prepend(table);
+    e.append(box)}
+  return e}
+function outcome(j){
+  if(j.status=='cancelled')return['Cancelled','mute',true];
+  if(j.reason.startsWith('interrupted'))return['Interrupted','mute',true];
+  if(j.reason.startsWith('expired'))return['Expired','warn'];
+  if(j.status=='lost')return['Lost','bad'];
+  if(j.status!='done')return['Failed','bad'];
+  return j.reason=='inconclusive'?['Inconclusive','warn']:j.reason=='images differ'?['Images differ','bad']:['Finished','']}
+function fps(j){
+  const row=(j.result||[]).find(l=>l.startsWith('| FPS |'));if(!row)return'';
+  const c=row.slice(1,-1).split('|').slice(1).map(x=>x.trim().replace(/ \(.*?\)/,'').replaceAll('**',''));
+  return c.length>2?`FPS ${c[0]} to ${c[1]}, ${c[2]}`:`FPS ${c[0]}`}
+function finished(j){
+  const r=el('tr'),[text,cls]=outcome(j),name=el('td'),b=el('button','cut',j.name),f=fps(j);
+  if(f)b.append(el('span','mute',`  ${f}`));
+  b.title=j.name;choose(b,j.id);name.append(b);
+  r.append(el('td',cls,text),name,el('td','cut',data.trees[j.owner].name),el('td','',j.ran!=null?span(j.ran):''),el('td','',j.ended?`${span(now-j.ended)} ago`:''));
+  if(j.id!=open)return[r];
+  const d=el('tr','open'),c=el('td');c.colSpan=5;c.append(details(j));d.append(c);return[r,d]}
+function reason(run,wait){
+  const alone=run.find(j=>j.timed);
+  if(alone)return`${alone.name} runs alone, so that nothing disturbs its timing.`;
+  if(!wait.length)return'';
+  if(wait[0].timed)return run.length?`${wait[0].name} is next and must run alone. Nothing else starts until it is done.`:'';
+  return run.length>=data.places?`All ${data.places} shared places are taken.`:''}
+function fill(target,nodes){
+  const box=el('div');box.append(...nodes);
+  if($(target).innerHTML!=box.innerHTML)$(target).replaceChildren(...box.childNodes)}
+function draw(){
+  if(!data)return;
+  now=Date.now()/1000;
+  const focus=document.activeElement?.dataset.id,run=data.live.filter(j=>j.status=='running'),wait=data.live.filter(j=>j.status!='running');
+  document.title=data.live.length?`${run.length} running, ${wait.length} waiting`:'Test bench';
+  $('h2').textContent=data.live.length?document.title:'The bench is idle';
+  $('.why').textContent=reason(run,wait);
+  const trouble=[lost?'Not updating, because the monitor has stopped. Start scripts/bench_monitor.py again.':'',data.unreadable.length?`Could not read ${data.unreadable.join(', ')}.`:''].filter(Boolean).join(' ');
+  $('#trouble').hidden=!trouble;$('#trouble').textContent=trouble;
+  document.documentElement.style.setProperty('--places',Math.max(1,Math.min(6,data.places)));
+  const free=run.some(j=>j.timed)?0:Math.max(0,data.places-run.length),kept=run.length&&wait[0]?.timed;
+  fill('#now',[...run.map(cell),...Array.from({length:free},()=>el('div','empty',kept?'Kept free':'Free'))]);
+  $('#queue').hidden=!wait.length;fill('#next',wait.map(cell));
+  const n={};for(const j of data.live)n[j.owner]=(n[j.owner]||0)+1;
+  if(tree)n[tree]??=0;
+  const name=o=>data.trees[o]?.name??o;
+  const rows=[['','All worktrees',data.live.length],...Object.keys(n).sort((a,b)=>n[b]-n[a]||name(a).localeCompare(name(b))).map(o=>[o,name(o),n[o]])];
+  const pick=o=>{tree=o;draw()};
+  fill('#trees',rows.map(([o,text,c])=>{const b=el('button');b.append(el('span','cut',text),el('span','',c));b.title=text;b.dataset.id=`tree ${o}`;b.setAttribute('aria-pressed',o==tree);b.onclick=()=>pick(o);return b}));
+  if(document.activeElement!=$('select'))fill('select',rows.map(([o,text,c])=>{const e=el('option','',`${text} (${c})`);e.value=o;e.toggleAttribute('selected',o==tree);return e}));
+  $('select').onchange=e=>{e.target.blur();pick(e.target.value)};
+  const mine=data.done.filter(j=>!tree||j.owner==tree),gone=mine.filter(j=>outcome(j)[2]).length;
+  const shown=mine.filter(j=>stopped||!outcome(j)[2]);
+  fill('#done',shown.slice(0,stopped?shown.length:25).flatMap(finished));
+  $('#none').hidden=shown.length;
+  $('.toggle').hidden=!gone;$('.toggle').textContent=stopped?'Hide stopped jobs':`Show ${count(gone,'stopped job')}`;
+  $('.toggle').onclick=()=>{stopped=!stopped;draw()};
+  const job=data.live.find(j=>j.id==open),at=job&&$(`.floor [data-id="${CSS.escape(open)}"]`);
+  if(at){let last=at;while(last.nextElementSibling?.offsetTop==at.offsetTop)last=last.nextElementSibling;last.after(details(job))}
+  if(focus)$(`[data-id="${CSS.escape(focus)}"]`)?.focus({preventScroll:true})}
+async function refresh(){
+  clearTimeout(timer);
+  if(document.hidden)return;
+  try{const reply=await fetch('/state');if(!reply.ok)throw 0;data=await reply.json();lost=false}catch{lost=true;data??={live:[],done:[],trees:{},unreadable:[],places:4}}
+  clearTimeout(timer);timer=setTimeout(refresh,5000);
+  if(getSelection().isCollapsed)draw()} // Keep text that someone is copying.
+document.addEventListener('visibilitychange',refresh);addEventListener('resize',draw);refresh();
+</script></body></html>

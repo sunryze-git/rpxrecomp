@@ -34,6 +34,17 @@ has them, or else from `build/recomp`. Name another with `--recomp`. Comparing i
 `wait` exits with 0 if the job finished and the images are within their limits, 1 if they differ or the job failed, and 3
 if other programs disturbed every attempt at a timed run.
 
+## Watch the queue
+
+`scripts/bench_monitor.py` opens a page with what runs, what waits in which order and how jobs ended. It is only
+reachable from this machine, reads the state folder without taking the queue lock, and stops with Ctrl+C.
+
+- Each column is a shared place. A timed job spans all of them, because it runs alone.
+- Choose a worktree to pick out its jobs. Choose a job for its command, reason and result.
+- Values written as `NAME=VALUE` are hidden, with the text after them where the end of the value is not certain.
+  Everything else is shown, also paths and a value after a space as in `--token VALUE`.
+- The page refreshes every 5 seconds while it is visible.
+
 ## Special runs
 
 - `--frames 2000-2590` picks the frames to time, `--frames 250,400` the frames to capture.

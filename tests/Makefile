@@ -881,6 +881,7 @@ check-spike:
 	python3 spike_test.py
 check-bench:
 	python3 bench_test.py
+	python3 bench_monitor_test.py
 check-guard-tool:
 	python3 guard_tool_test.py
 
