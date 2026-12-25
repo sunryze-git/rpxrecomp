@@ -19,29 +19,23 @@
 - No title inside the picture. The heading above it says what it is. Alt text tells the same story.
 - Screenshots show invented games only, as a light and dark pair in `<picture>`.
 
-## Docs map (needs the user's agreement)
+## Docs map
 
-| Page | Change |
-|---|---|
-| `getting-started.md` | None here. Another scope owns it |
-| `usage.md` | Split: Cafe's pages and settings for players, and building and the command line for developers. The first-download scope owns "Linux AppImage", so split after it lands |
-| `titles.md` | Milestones for each title instead of one status |
-| `mods.md` | New: writing a mod. The mod repository scope supplies the content |
-| `architecture.md` | Stays the entry point to the internals and links the pages below |
-| `system.md`, `iosu.md`, `memory.md`, `threading.md`, `audio.md`, `graphics.md` | Stay, with redrawn diagrams |
-| `internals.md` | Known limits move to a page of their own |
-| `runtime.md` | Split: environment variables become a reference page |
-| `spikes.md`, `bench.md` (#220) | One page on measuring titles |
-| `msaa-investigation.md` | Moves to an issue or `docs/plans`, since nothing in it is implemented |
-| `plans/` | Stays, as working notes, with a line that says so |
+The user agreed to the style and the map on 2026-12-24, and to no pictures of real games for now.
 
-## Stale diagram text to fix
-
-- `internals-discovery.svg` says that `emit.rs` writes C, and `memory-process.svg` says "Compiled from C". LLVM IR is the
-  default on x86-64 Linux.
+| Page | Change | State |
+|---|---|---|
+| `limits.md`, `environment.md` | Split from `internals.md` and `runtime.md` | Done |
+| `titles.md` | Milestones for each game instead of one status | Done |
+| `bench.md` | Takes in `spikes.md` | Done |
+| `plans/forced-msaa.md` | Was `msaa-investigation.md` | Done |
+| All diagrams | Redrawn in the shared style, stale labels fixed | Done |
+| `usage.md` | Split: Cafe's pages and settings for players, and building and the command line for developers | Waits for the first-download scope, which owns "Linux AppImage" |
+| `mods.md` | New: writing a mod | Waits for the mod repository scope, which supplies the content |
+| `getting-started.md` | None here | Owned by the first-download scope |
 
 ## Later
 
-- Screenshots of games, if the user decides to publish any. `CONTRIBUTING.md` rules them out today.
+- Screenshots of games. `CONTRIBUTING.md` rules them out today.
 - A script in the repository that redraws the Cafe screenshots.
 - A social preview image for the repository.
