@@ -55,10 +55,12 @@ Two pull requests, because each is useful alone:
 
    The compiler hands them to every patch file of the mod. It needs no reader for `rules.txt`, and
    `rpxrecomp mod <folder>` shows the values.
-2. **Cafe keeps a copy of `rules.txt` in the mod's folder and the player's choices in `presets.json` beside it.** Names
-   of categories can hold quotes, which `mod.toml` cannot store.
+2. **Cafe keeps a copy of `rules.txt` in the mod's folder and the player's choices in `mod.toml`**, as the numbers of
+   the chosen presets under `[cemu]`. Changed on 2026-12-25 from a `presets.json` beside it: names of categories can
+   hold quotes, which `mod.toml` cannot store, but numbers need none, and one file is saved in one step.
 3. **A change needs a rebuild**, like any code patch. The values become part of the hash that Cafe compares, so going
-   back to the old choice ends the need. Several choices can be made before one rebuild.
+   back to the old choice ends the need. Several choices can be made before one rebuild. Only values that the
+   patches use are written, so a choice for shaders alone needs none.
 4. **`vsyncFrequency` becomes `refresh_hz`**, which the runtime already has. It follows the presets too.
 5. **What stays unsupported is said, not hidden.** 25 packs with patches also have shader or texture rules. Cafe imports
    their patches as today, and now says what it left out.
@@ -99,16 +101,48 @@ A mockup comes before the page is built.
 
 ## Chunks
 
-- [ ] `[presets]` in both readers of `mod.toml` and in the compiler (src/mods.rs, runtime/mods.cpp, src/cemu_patch.rs)
-- [ ] Reader of `rules.txt` with values, conditions and choices, as a part of its own (ui/cemurules.cpp), with tests
-- [ ] Import, `presets.json`, the rebuild hash and `refresh_hz` (ui/modstore.cpp)
-- [ ] Mockup, then the page (ui/Mods.qml)
-- [ ] Usage docs, the measurement again, slop check, independent review, full suite
+- [x] `[presets]` in both readers of `mod.toml` and in the compiler (src/mods.rs, runtime/mods.cpp, src/cemu_patch.rs)
+- [x] Reader of `rules.txt` with values, conditions and choices, as a part of its own (ui/cemurules.cpp), with tests
+- [x] Import, the choices, the rebuild hash and `refresh_hz` (ui/modstore.cpp)
+- [x] Mockup (user: "yes, build it like the mockup"), then the page (ui/Mods.qml)
+- [x] Usage docs, the measurement again, slop check
+- [x] Independent review of `39dc7379` (gpt-6.3-astra): 8 findings, 6 fixed. Conditions without a category stay as in
+  Cemu. A compile that finishes while a second Cafe window changes a mod is an older problem, with an issue of its own.
+- [x] Review of those fixes: 4 findings, all fixed. A random check then found that a few choices came to another result
+  when Cafe read them back. A test repeats 5,000 of those rules.
+- [ ] Full suite
+
+## Results
+
+Measured on 2026-12-25 with the finished code: Cafe imported each of the 257 packs, and the compiler applied the
+result to an empty stand-in for each version of its game.
+
+- 255 import. One has a title ID with too few digits, and one has two numbers where one belongs (`1.01 0x3F8147AE`).
+- 244 compile, as expected. The other 11 are those that [the plan before](cemu-patch-language.md) lists: 7 call a
+  system function, and 4 have mistakes of their own.
+- 50 of the 53 frame rate packs compile, not 51. FPS++ for Breath of the Wild and 60FPS for Xenoblade Chronicles X call
+  a system function, and the pack for Fist of the North Star writes code to an odd address. The estimate saw only the
+  first error of each pack.
+- 1,244 choices on those packs, up to 8 for each of the first 12 options, all worked.
+
+What Cemu does that the plan did not know:
+
+- Conditions are worked out in whole numbers, so 1.9 counts as 1. Two values are equal if they are very close.
+- A number with a leading zero and no point is hexadecimal, and a preset without a name is skipped.
+- A condition counts only in a preset with a category.
+- Types such as `:int` change nothing for patches. A value is cut where it is used.
+
+Different on purpose:
+
+- A division by zero and a condition that cannot be read refuse the pack. In Cemu they give 0 and hide the preset.
+- Conditions are worked out again until they agree with the values. A pack or a choice for which that never happens is
+  refused. So is a choice that leaves a patch without a value. No pack in the collection does either.
+
+A signed 16-bit field now also takes `0xFFFF` in parentheses or through a name or preset. Only a decimal number written
+in the patch itself is refused above 32767.
 
 ## Open and at risk
 
-- `[Default]` says `int`, `float` or nothing. Cemu treats `float` like no type. How a value with a fraction rounds in
-  `.int` has to match Cemu, and is not checked yet.
 - A patch file can set a variable itself in Cafe. In Cemu only presets can. No pack in the collection does both, so
   the file's own value stays the one that wins.
 - How long a rebuild takes for a large game after each change. It is the same as turning a patch on or off today.

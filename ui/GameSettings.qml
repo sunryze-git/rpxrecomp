@@ -149,7 +149,7 @@ Item {
                         : page.running ? (page.runningTitle || "Another game") + " is running"
                         : page.entry.state === TitleLibrary.NotCompiled ? "Not compiled yet"
                         : page.entry.state === TitleLibrary.Outdated ? "Needs compiling again"
-                        : page.needsRebuild ? "Rebuild needed for its mods" : "Ready to play"
+                        : page.needsRebuild ? "Needs compiling again for its mods" : "Ready to play"
                     textFormat: Text.PlainText
                     color: Theme.muted
                     font.pixelSize: Theme.tBody

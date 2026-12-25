@@ -855,7 +855,7 @@ int main(int argc, char **argv) {
     assert(importer.busy() && !importer.succeeded() && message.contains("busy"));
     waiting.exec();
     assert(importer.succeeded() && !importer.restartNeeded() && listed == 5 && importer.lastJob() == "rebuild");
-    assert(message == "Rebuilt Gambit." && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
+    assert(message == "Compiled Gambit." && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
 
     importer.rebuildTitle("00050000../badid");
     assert(!importer.busy() && !importer.succeeded() && message.contains("invalid", Qt::CaseInsensitive));

@@ -134,7 +134,7 @@ Item {
     }
     readonly property string titleStatus: currentTitle.state === TitleLibrary.NotCompiled ? "Not compiled yet"
         : currentTitle.state === TitleLibrary.Outdated ? "Needs compiling again"
-        : currentNeedsRebuild ? "Rebuild needed for its mods" : "Ready to play"
+        : currentNeedsRebuild ? "Needs compiling again for its mods" : "Ready to play"
 
     Column {
         anchors.centerIn: parent

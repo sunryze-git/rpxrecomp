@@ -101,9 +101,10 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
   and **Game settings**.
 - **Game settings** holds that game's [options](#options-for-one-game), mods, save data and folder. Add a mod there with
   **Add mod**, or drop its folder on the window.
-  A Cemu graphic pack can be added too. Cafe uses its files and its code patches, but not its shader or texture
-  rules, and refuses a pack whose patches need the values of its presets. A patch that calls a system function, or
-  has a line that Cafe does not understand, stops the build with the file and the line.
+  A Cemu graphic pack can be added too. Its presets become options under it, with the pack's default chosen, and
+  more than four start folded. Changing one needs compiling again if the pack's code patches use it. Cafe uses the
+  pack's files, code patches and refresh rate, but not its shaders or texture rules. A patch that calls a system
+  function, or has a line that Cafe does not understand, stops the build with the file and the line.
   A mod that gives itself an ID replaces the installed copy, stays on or off as that was, and keeps the old
   `mod.toml`, with any settings in it, as `mod.toml.previous` if the new one differs.
   The page says when a mod was made for another version of the game.
@@ -124,7 +125,7 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 
 | Action | Result |
 |---|---|
-| Select a game and press Return or controller A | Starts that game. One that is not compiled yet, needs compiling again or needs a rebuild for its mods is compiled first, and its button says **Compile and play**. A game needs compiling again when its build was made for another version of Cafe or before the game's files changed |
+| Select a game and press Return or controller A | Starts that game. One that is not compiled yet, needs compiling again or has changed mods is compiled first, and its button says **Compile and play**. A game needs compiling again when its build was made for another version of Cafe or before the game's files changed |
 | Press Up or Down, or Left or Right | Goes from row to row on a page, or along the controls of one row |
 | Press Y on a controller, or the Menu key | Opens the selected game's **Game settings**, or those of a game that is starting |
 | Escape, Guide or L3 + R3 during play | Opens the menu. The game does not see L3 or R3 if both go down within 50 ms |
@@ -209,7 +210,7 @@ own console.
 | Another version of an installed game, update or DLC | Replaces it completely. Saves stay. Except for DLC, the game is built again. If it fails, the installed one stays |
 | The same files as the installed ones | Copies nothing and says so. A game is built again, which retries a build that failed |
 | An update that is added but not compiled yet | Play compiles the game with it first |
-| A mod with code patches or hooks that was added, removed, or turned on or off | The game needs a rebuild. **Rebuild** on its Mods page or the next Play compiles it. Undoing the change ends the need |
+| A mod with code patches or hooks that was added, removed, turned on or off, or given other options | The game needs compiling again. **Compile** on its Mods page or the next Play compiles it. Undoing the change ends the need |
 | A folder that is no decrypted game | Cafe says what to choose instead |
 | A rebuilt game | The next Play uses the new build. A running game keeps the old one until it stops |
 
