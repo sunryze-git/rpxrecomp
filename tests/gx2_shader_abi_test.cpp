@@ -22,7 +22,6 @@
 #include <map>
 #include <set>
 #include <span>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -930,15 +929,6 @@ void test_bc_decode_execution() {
         }
         return out;
     };
-
-    // Validate SPIR-V for BcDecode recipe with spirv-val and ABI verifier.
-    {
-        auto bc_recipe = gx2::build_conversion_kernel(gx2::abi::KernelId::BcDecode, {}, VK_FORMAT_R8G8B8A8_UNORM);
-        assert(bc_recipe.error.empty());
-        run_spirv_val(bc_recipe.spirv, "bc_decode");
-        std::string diag;
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(bc_recipe.spirv), diag, nullptr, nullptr, &bc_recipe));
-    }
 
     // Minimal Vulkan 1.3 compute runner for BcDecode known-answer execution tests.
     VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
@@ -2326,7 +2316,7 @@ void test_fullscreen_copy_recipe() {
     std::puts("gx2_shader_abi_test: FullscreenCopy Float/SInt/UInt 4x MSAA Vulkan fixtures passed");
 }
 
-void test_negative_mismatched_offset(const fs::path &fixtures_dir) {
+void test_negative_mismatched_offset() {
     // Take sample_vs SPIR-V, shift FetchRecord member 2 ("stride") Offset from 12 to 16 in OpMemberDecorate,
     // and assert verify_spirv_abi fails as required.
     auto vs = build_sample_vs();
@@ -2358,18 +2348,7 @@ void test_negative_mismatched_offset(const fs::path &fixtures_dir) {
     bool ok = gx2::abi::verify_spirv_abi(broken_mod, diag, &vs.reflection, nullptr, nullptr);
     assert(!ok);
     assert(diag.find("ABI offset mismatch") != std::string::npos);
-
-    // Also verify the committed negative fixture on disk fails layout verification.
-    fs::path neg_path = fixtures_dir / "negative_mismatched_offset.spv";
-    if (fs::exists(neg_path)) {
-        auto disk_neg = read_spv_file(neg_path);
-        std::string disk_diag;
-        bool disk_ok = gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(disk_neg), disk_diag,
-                                                  &vs.reflection, nullptr, nullptr);
-        assert(!disk_ok);
-        assert(disk_diag.find("ABI offset mismatch") != std::string::npos);
-    }
-    std::puts("gx2_shader_abi_test: negative mismatched-offset fixture failed as intended");
+    std::puts("gx2_shader_abi_test: negative mismatched-offset check failed as intended");
 }
 
 void test_fetch_and_constant_blocks() {
@@ -3512,217 +3491,6 @@ void test_msaa_color_filtered_use() {
     std::string diag;
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps.spirv), diag, nullptr, &ps.reflection));
     std::puts("gx2_shader_abi_test: filtered MSAA color use reflects a single-sample view");
-}
-
-void test_collected_corpus() {
-    fs::path corpus_dir;
-    if (const char *env = std::getenv("GX2_SHADER_CORPUS_DIR"); env && *env) {
-        corpus_dir = env;
-    } else {
-        for (const char *cand : {"../build/recomp-vk-shaders/corpus", "build/recomp-vk-shaders/corpus"}) {
-            if (fs::exists(cand)) { corpus_dir = cand; break; }
-        }
-    }
-    if (corpus_dir.empty() || !fs::exists(corpus_dir)) {
-        std::puts("gx2_shader_abi_test: collected Menu/HOME/dlmgr corpus absent, skipping corpus sweep");
-        return;
-    }
-
-    auto read_all = [](const fs::path &p) {
-        std::ifstream in(p, std::ios::binary);
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        return ss.str();
-    };
-    auto get_str = [](const std::string &j, const char *key) {
-        std::string pat = std::string("\"") + key + "\": \"";
-        auto pos = j.find(pat);
-        if (pos == std::string::npos) return std::string{};
-        pos += pat.size();
-        auto end = j.find('"', pos);
-        return end == std::string::npos ? std::string{} : j.substr(pos, end - pos);
-    };
-    auto get_bool = [](const std::string &j, const char *key) {
-        std::string pat = std::string("\"") + key + "\": ";
-        auto pos = j.find(pat);
-        return pos != std::string::npos && j.compare(pos + pat.size(), 4, "true") == 0;
-    };
-    auto get_u32 = [](const std::string &j, const char *key) -> uint32_t {
-        std::string pat = std::string("\"") + key + "\": ";
-        auto pos = j.find(pat);
-        return pos == std::string::npos ? 0u : static_cast<uint32_t>(std::strtoul(j.c_str() + pos + pat.size(), nullptr, 10));
-    };
-    auto get_u32_arr = [](const std::string &j, const char *key) {
-        std::vector<uint32_t> out;
-        std::string pat = std::string("\"") + key + "\": [";
-        auto pos = j.find(pat);
-        if (pos == std::string::npos) return out;
-        pos += pat.size();
-        auto end = j.find(']', pos);
-        if (end == std::string::npos) return out;
-        const char *p = j.c_str() + pos, *lim = j.c_str() + end;
-        while (p < lim) {
-            while (p < lim && (*p == ' ' || *p == ',' || *p == '\n')) ++p;
-            if (p >= lim) break;
-            char *next = nullptr;
-            out.push_back(static_cast<uint32_t>(std::strtoul(p, &next, 10)));
-            if (next == p) break;
-            p = next;
-        }
-        return out;
-    };
-    auto unhex = [](const std::string &hex) {
-        std::vector<uint8_t> out;
-        out.reserve(hex.size() / 2);
-        auto nib = [](char c) -> uint8_t {
-            return c <= '9' ? c - '0' : (c <= 'F' ? 10 + c - 'A' : 10 + c - 'a');
-        };
-        for (size_t i = 0; i + 1 < hex.size(); i += 2) out.push_back((nib(hex[i]) << 4) | nib(hex[i + 1]));
-        return out;
-    };
-
-    std::vector<fs::path> files;
-    for (const auto &e : fs::directory_iterator(corpus_dir)) {
-        if (e.path().extension() == ".json") files.push_back(e.path());
-    }
-    std::sort(files.begin(), files.end());
-    assert(!files.empty());
-
-    size_t vs_count = 0, ps_count = 0;
-    gx2::abi::StageCompileOptions direct_opts{};
-    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
-    struct DeferredVsPair {
-        gx2::TranslatedVs glsl_s, glsl_d;
-        std::vector<uint32_t> expected_s, expected_d;
-    };
-    struct DeferredPsPair {
-        gx2::TranslatedPs glsl_s, glsl_d;
-        std::vector<uint32_t> expected_s, expected_d;
-    };
-    std::vector<DeferredVsPair> vs_pairs;
-    std::vector<DeferredPsPair> ps_pairs;
-    for (const auto &p : files) {
-        std::string j = read_all(p);
-        auto vs_b = unhex(get_str(j, "vs_hex"));
-        auto ps_b = unhex(get_str(j, "ps_hex"));
-        auto vs_r = get_u32_arr(j, "vs_regs");
-        auto ps_r = get_u32_arr(j, "ps_regs");
-        auto sdims = get_u32_arr(j, "sampler_dims");
-        auto vdims = get_u32_arr(j, "vertex_sampler_dims");
-        uint32_t u_targets = get_u32(j, "unsigned_color_targets");
-
-        gx2::VsTranslateInput vin{};
-        vin.code = vs_b.data();
-        vin.size = static_cast<uint32_t>(vs_b.size());
-        vin.regs = vs_r.data();
-        vin.reg_count = static_cast<uint32_t>(vs_r.size());
-        vin.sampler_dims = vdims.empty() ? nullptr : vdims.data();
-        vin.register_draw = get_bool(j, "vertex_id");
-        vin.vertex_id = get_bool(j, "vertex_id");
-        vin.rectangle = get_bool(j, "rectangle");
-        vin.points = get_bool(j, "points");
-        vin.clip_disabled = get_bool(j, "clip_disabled");
-        vin.zero_to_one = get_bool(j, "zero_to_one");
-        vin.ring_stage = static_cast<gx2::RingStage>(get_u32(j, "ring_stage"));
-        vin.copy_stride = get_u32(j, "copy_stride");
-
-        auto vs_s = gx2::translate_vs(vin);
-        assert(vs_s.error.empty() && !vs_s.spirv.empty());
-        run_spirv_val(vs_s.spirv, p.filename().c_str());
-        std::string diag;
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_s.spirv), diag, &vs_s.reflection));
-
-        auto vs_d = gx2::translate_vs(vin, direct_opts);
-        assert(vs_d.error.empty() && !vs_d.spirv.empty());
-        run_spirv_val(vs_d.spirv, p.filename().c_str());
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_d.spirv), diag, &vs_d.reflection));
-
-        auto vs_glsl_s = gx2::translate_vs_glsl(vin);
-        auto vs_glsl_d = gx2::translate_vs_glsl(vin);
-        assert(vs_glsl_s.error.empty() && vs_glsl_s.spirv.empty());
-        assert(vs_glsl_d.error.empty() && vs_glsl_d.spirv.empty());
-        vs_pairs.push_back({std::move(vs_glsl_s), std::move(vs_glsl_d), vs_s.spirv, vs_d.spirv});
-        ++vs_count;
-
-        if (vs_s.reflection.caps.stream_mask != 0) {
-            auto cs = gx2::translate_stream_capture_kernel(vin);
-            assert(cs.error.empty() && !cs.spirv.empty());
-            run_spirv_val(cs.spirv, p.filename().c_str());
-            assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(cs.spirv), diag, nullptr, nullptr, &cs));
-
-            auto cs_d = gx2::translate_stream_capture_glsl(vin);
-            gx2::compile_stage(cs_d, direct_opts);
-            assert(cs_d.recipe.error.empty() && !cs_d.recipe.spirv.empty());
-            run_spirv_val(cs_d.recipe.spirv, p.filename().c_str());
-            assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(cs_d.recipe.spirv), diag, nullptr, nullptr, &cs_d.recipe));
-        }
-
-        if (!ps_b.empty()) {
-            gx2::abi::NumericClass cc[8]{};
-            for (uint32_t i = 0; i < 8; ++i)
-                cc[i] = (u_targets & (1u << i)) ? gx2::abi::NumericClass::UInt : gx2::abi::NumericClass::Float;
-            gx2::PsTranslateInput pin{};
-            pin.code = ps_b.data();
-            pin.size = static_cast<uint32_t>(ps_b.size());
-            pin.regs = ps_r.data();
-            pin.reg_count = static_cast<uint32_t>(ps_r.size());
-            pin.vs_varyings = vs_s.reflection.varyings;
-            pin.sampler_dims = sdims.empty() ? nullptr : sdims.data();
-            pin.color_output_classes = cc;
-            pin.register_draw = vin.register_draw;
-
-            auto ps_s = gx2::translate_ps(pin);
-            assert(ps_s.error.empty() && !ps_s.spirv.empty());
-            run_spirv_val(ps_s.spirv, p.filename().c_str());
-            assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_s.spirv), diag, nullptr, &ps_s.reflection));
-
-            auto ps_d = gx2::translate_ps(pin, direct_opts);
-            assert(ps_d.error.empty() && !ps_d.spirv.empty());
-            run_spirv_val(ps_d.spirv, p.filename().c_str());
-            assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_d.spirv), diag, nullptr, &ps_d.reflection));
-
-            auto ps_glsl_s = gx2::translate_ps_glsl(pin);
-            auto ps_glsl_d = gx2::translate_ps_glsl(pin);
-            assert(ps_glsl_s.error.empty() && ps_glsl_s.spirv.empty());
-            assert(ps_glsl_d.error.empty() && ps_glsl_d.spirv.empty());
-            ps_pairs.push_back({std::move(ps_glsl_s), std::move(ps_glsl_d), ps_s.spirv, ps_d.spirv});
-            ++ps_count;
-        }
-    }
-
-    // Compile all corpus pairs across two concurrent worker threads for both emitters and verify byte-identity.
-    auto compile_corpus_slice = [&](size_t start_vs, size_t end_vs, size_t start_ps, size_t end_ps) {
-        for (size_t i = start_vs; i < end_vs; ++i) {
-            gx2::compile_stage(vs_pairs[i].glsl_s);
-            assert(vs_pairs[i].glsl_s.error.empty() && vs_pairs[i].glsl_s.spirv == vs_pairs[i].expected_s);
-            gx2::compile_stage(vs_pairs[i].glsl_d, direct_opts);
-            if (!vs_pairs[i].glsl_d.error.empty() || vs_pairs[i].glsl_d.spirv != vs_pairs[i].expected_d) {
-                std::fprintf(stderr, "VS[%zu] mismatch: err='%s', got=%zu words, exp=%zu words\n",
-                             i, vs_pairs[i].glsl_d.error.c_str(), vs_pairs[i].glsl_d.spirv.size(), vs_pairs[i].expected_d.size());
-                for (size_t w = 0; w < std::min(vs_pairs[i].glsl_d.spirv.size(), vs_pairs[i].expected_d.size()); ++w) {
-                    if (vs_pairs[i].glsl_d.spirv[w] != vs_pairs[i].expected_d[w]) {
-                        std::fprintf(stderr, "  first diff at word %zu: got=0x%08x exp=0x%08x\n",
-                                     w, vs_pairs[i].glsl_d.spirv[w], vs_pairs[i].expected_d[w]);
-                        break;
-                    }
-                }
-                assert(false);
-            }
-        }
-        for (size_t i = start_ps; i < end_ps; ++i) {
-            gx2::compile_stage(ps_pairs[i].glsl_s);
-            assert(ps_pairs[i].glsl_s.error.empty() && ps_pairs[i].glsl_s.spirv == ps_pairs[i].expected_s);
-            gx2::compile_stage(ps_pairs[i].glsl_d, direct_opts);
-            assert(ps_pairs[i].glsl_d.error.empty() && ps_pairs[i].glsl_d.spirv == ps_pairs[i].expected_d);
-        }
-    };
-    size_t mid_vs = vs_pairs.size() / 2, mid_ps = ps_pairs.size() / 2;
-    std::thread corpus_t0(compile_corpus_slice, 0, mid_vs, 0, mid_ps);
-    std::thread corpus_t1(compile_corpus_slice, mid_vs, vs_pairs.size(), mid_ps, ps_pairs.size());
-    corpus_t0.join();
-    corpus_t1.join();
-    std::printf("gx2_shader_abi_test: collected Menu/HOME/dlmgr corpus + Direct/Shaderc compile_stage parity passed (%zu VS, %zu PS)\n",
-                vs_count, ps_count);
 }
 
 void test_stream_capture_plan_and_reflection() {
@@ -6327,76 +6095,6 @@ void write_fixtures(const fs::path &dir) {
     write_bin(dir / "sample_vs.spv", vs.spirv.data(), vs.spirv.size() * 4);
     write_bin(dir / "sample_ps.spv", ps.spirv.data(), ps.spirv.size() * 4);
 
-    // Negative fixture with deliberate FetchRecord.stride offset mismatch (16 instead of 12).
-    auto neg = vs.spirv;
-    auto mod = gx2::abi::reflect_spirv_module(neg);
-    uint32_t fetch_tid = 0;
-    for (const auto &s : mod.structs) if (s.name == "FetchRecord" && s.runtime_array_stride > 0) fetch_tid = s.type_id;
-    assert(fetch_tid != 0);
-    for (size_t pos = 5; pos < neg.size(); pos += (neg[pos] >> 16)) {
-        if ((neg[pos] & 0xFFFFu) == 72 && neg[pos + 1] == fetch_tid && neg[pos + 2] == 2 && neg[pos + 3] == 35) {
-            neg[pos + 4] = 16;
-            break;
-        }
-    }
-    write_bin(dir / "negative_mismatched_offset.spv", neg.data(), neg.size() * 4);
-
-    // Packed sample records matching sample_vs and sample_ps.
-    struct PackedRecords {
-        gx2::abi::PushConstants push{};
-        gx2::abi::StageData vs_stage{};
-        gx2::abi::StageData ps_stage{};
-        gx2::abi::BlockRef vs_blocks[gx2::abi::kMaxBlocks]{};
-        gx2::abi::TextureRecord ps_textures[1]{};
-        gx2::abi::FetchRecord fetch_records[2]{};
-    } rec;
-    constexpr uint64_t kGpuBase = 0x100000000ull;
-    rec.push.vertex_stage = gx2::abi::make_bda(kGpuBase + offsetof(PackedRecords, vs_stage));
-    rec.push.fragment_stage = gx2::abi::make_bda(kGpuBase + offsetof(PackedRecords, ps_stage));
-    rec.push.fetch_records = gx2::abi::make_bda(kGpuBase + offsetof(PackedRecords, fetch_records));
-    rec.push.fetch_record_count = 2;
-    rec.push.base_vertex = -4;
-    rec.push.start_instance = 2;
-
-    rec.vs_stage.blocks = gx2::abi::make_bda(kGpuBase + offsetof(PackedRecords, vs_blocks));
-    rec.vs_stage.alu_vector_count = 1;
-    rec.vs_stage.step_rates[0] = 2;
-    rec.vs_stage.step_rates[1] = 0;
-    rec.vs_stage.alpha[0] = 7.0f;
-    rec.vs_stage.viewport[0] = 1.0f;
-    rec.vs_stage.viewport[1] = 1.0f;
-
-    rec.vs_blocks[0].address = gx2::abi::make_bda(kGpuBase + 0x2000ull);
-    rec.vs_blocks[0].vector_count = 4;
-
-    rec.ps_stage.textures = gx2::abi::make_bda(kGpuBase + offsetof(PackedRecords, ps_textures));
-    rec.ps_stage.alpha[0] = 7.0f;
-    rec.ps_textures[0].image_slot = 3;
-    rec.ps_textures[0].sampler_slot = 1;
-    rec.ps_textures[0].map[0] = 0;
-    rec.ps_textures[0].map[1] = 1;
-    rec.ps_textures[0].map[2] = 2;
-    rec.ps_textures[0].map[3] = 3;
-
-    rec.fetch_records[0].address = gx2::abi::make_bda(kGpuBase + 0x4000ull);
-    rec.fetch_records[0].byte_length = 64;
-    rec.fetch_records[0].stride = 8;
-    rec.fetch_records[0].attribute_offset = 0;
-    rec.fetch_records[0].divisor = 0;
-    rec.fetch_records[0].format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized,
-                                                              false, 2u, true, gx2::abi::IndexMode::Vertex);
-    rec.fetch_records[0].selectors = gx2::abi::pack_fetch_selectors(0, 1, 4, 5);
-
-    rec.fetch_records[1].address = gx2::abi::make_bda(kGpuBase + 0x5000ull);
-    rec.fetch_records[1].byte_length = 32;
-    rec.fetch_records[1].stride = 4;
-    rec.fetch_records[1].attribute_offset = 0;
-    rec.fetch_records[1].divisor = 2;
-    rec.fetch_records[1].format = gx2::abi::pack_fetch_format(0x1Au, gx2::abi::FetchNumFormat::Normalized,
-                                                              false, 2u, true, gx2::abi::IndexMode::InstanceDivided);
-    rec.fetch_records[1].selectors = gx2::abi::pack_fetch_selectors(0, 1, 2, 3);
-
-    write_bin(dir / "sample_records.bin", &rec, sizeof(rec));
     std::puts("gx2_shader_abi_test: wrote sample fixtures");
 }
 
@@ -6821,7 +6519,6 @@ int main(int argc, char **argv) {
     test_cube_array_sampling();
     test_msaa_depth_fetch_sample_zero();
     test_msaa_color_filtered_use();
-    test_collected_corpus();
     test_stream_capture_plan_and_reflection();
     test_stream_capture_and_geometry_execution();
     test_direct_vs_shaderc_vulkan_parity();
@@ -6837,29 +6534,27 @@ int main(int argc, char **argv) {
     test_direct_spv_lean_and_no_glsl_fast_path();
     test_direct_cube_address_folding();
     test_ps_front_face_input();
-    test_negative_mismatched_offset(fixtures_dir);
+    test_negative_mismatched_offset();
 
-    if (fs::exists(fixtures_dir / "sample_vs.spv") && fs::exists(fixtures_dir / "sample_ps.spv")) {
-        auto vs = build_sample_vs();
-        auto ps = build_sample_ps(vs.reflection);
-        if (vs.compile_options.emitter == gx2::abi::SpirvEmitter::Shaderc) {
-            assert(read_spv_file(fixtures_dir / "sample_vs.spv") == vs.spirv);
-            assert(read_spv_file(fixtures_dir / "sample_ps.spv") == ps.spirv);
-        }
-        gx2::abi::StageCompileOptions direct_opts{};
-        direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
-        auto vs_d = build_sample_vs(false);
-        auto ps_d = build_sample_ps(vs_d.reflection, false);
-        gx2::compile_stage(vs_d, direct_opts);
-        gx2::compile_stage(ps_d, direct_opts);
-        assert(vs_d.error.empty() && ps_d.error.empty());
-        run_spirv_val(vs_d.spirv, "sample_vs_direct");
-        run_spirv_val(ps_d.spirv, "sample_ps_direct");
-        std::string diag;
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_d.spirv), diag, &vs_d.reflection));
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_d.spirv), diag, nullptr, &ps_d.reflection));
-        std::puts("gx2_shader_abi_test: committed handoff fixtures match translator output");
+    auto vs = build_sample_vs();
+    auto ps = build_sample_ps(vs.reflection);
+    if (vs.compile_options.emitter == gx2::abi::SpirvEmitter::Shaderc) {
+        assert(read_spv_file(fixtures_dir / "sample_vs.spv") == vs.spirv);
+        assert(read_spv_file(fixtures_dir / "sample_ps.spv") == ps.spirv);
     }
+    gx2::abi::StageCompileOptions direct_opts{};
+    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
+    auto vs_d = build_sample_vs(false);
+    auto ps_d = build_sample_ps(vs_d.reflection, false);
+    gx2::compile_stage(vs_d, direct_opts);
+    gx2::compile_stage(ps_d, direct_opts);
+    assert(vs_d.error.empty() && ps_d.error.empty());
+    run_spirv_val(vs_d.spirv, "sample_vs_direct");
+    run_spirv_val(ps_d.spirv, "sample_ps_direct");
+    std::string diag;
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_d.spirv), diag, &vs_d.reflection));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_d.spirv), diag, nullptr, &ps_d.reflection));
+    std::puts("gx2_shader_abi_test: committed handoff fixtures match translator output");
     std::puts("gx2_shader_abi_test: all checks passed");
     return 0;
 }

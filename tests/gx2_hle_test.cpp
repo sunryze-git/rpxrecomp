@@ -107,8 +107,9 @@ void surface_copies() {
     // A level past the mip offsets.
     surface(kFrom, kSource);
     surface(kTo, kDest);
+    std::memset(MEM(kDest), 0x11, 0x1000);
     call("GX2CopySurface", {kFrom, 40, 0, kTo, 0, 0});
-    assert(*MEM(kDest) == 0);
+    assert(*MEM(kDest) == 0x11);
 }
 
 void aa_resolves() {
@@ -215,7 +216,7 @@ void fetch_shaders() {
     gx2::State state;
     state.fetch_shader = shader;
     st32(shader + 0x04, 0);
-    st32(shader + 0x08, 0xFFFFFFF8);
+    st32(shader + 0x08, 0x1000);
     st32(shader + 0x0C, 0xFFFFFFF0);
     assert(gx2::read_streams(state, unsupported).empty());
 }

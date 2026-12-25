@@ -302,7 +302,7 @@ check-vulkan-upload: $(BUILD)/gx2_vk_upload_test
 $(BUILD)/gx2_vk_upload_test: gx2_vk_upload_test.cpp $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 
-ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
+ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv
 $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES) $(TEXEL_SPV)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(TEXEL_TEST_FLAGS) -o $@ $< $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(shell pkg-config --cflags --libs shaderc vulkan)

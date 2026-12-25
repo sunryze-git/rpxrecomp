@@ -137,7 +137,7 @@ constexpr uint32_t kQueueArray = 0x08158000, kHostPath = 0x08159000, kHostMessag
 constexpr uint32_t kEntryA = 0x1000, kEntryB = 0x2000, kDetached = 1;
 std::atomic<int> g_outcome{-1};
 uint32_t g_queue, g_thread_b;
-int32_t g_open_result;
+int32_t g_open_result = -1;
 void (*g_case_a)(), (*g_case_b)();
 
 iosu::Thread &thread_b() { return iosu::g_threads[g_thread_b]; }
