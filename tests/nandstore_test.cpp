@@ -14,6 +14,21 @@
 #include <cassert>
 #ifndef Q_OS_WIN
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace {
+// Whether a command takes a while to get its process group, as on a busy machine.
+bool slow_group = false;
+} // namespace
+
+#ifndef Q_OS_WIN
+// In the place of libc's.
+extern "C" int setpgid(pid_t process, pid_t group) noexcept {
+    if (slow_group) usleep(200'000);
+    return int(syscall(SYS_setpgid, process, group));
+}
 #endif
 
 namespace {
@@ -700,6 +715,13 @@ int main(int argc, char **argv) {
             stopped.cancel();
             ended.exec();
             assert(left() == finished);
+            // Also before the command has its process group.
+            slow_group = true;
+            stopped.backupSaves();
+            stopped.cancel();
+            slow_group = false;
+            for (QDeadlineTimer limit(10000); stopped.busy() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            assert(!stopped.busy() && left() == finished);
         }
     }
     assert(left() == finished);

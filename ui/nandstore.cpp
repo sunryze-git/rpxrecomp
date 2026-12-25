@@ -195,7 +195,8 @@ bool is_own_copy(const QString &name, qint64 process) {
     return fits && QString::number(number) == count;
 }
 
-// Ends a command. Windows has no process groups to reach the commands' own children.
+// Ends a command that has started: before that, its process group may not exist, and the signal would reach
+// nothing. Windows has no process groups to reach the commands' own children.
 void stop(QProcess *process) {
 #ifdef Q_OS_WIN
     process->kill();
@@ -331,7 +332,8 @@ NandStore::~NandStore() {
     if (!process) return;
     // The commands' own children, such as make and cargo, go with them.
     process->disconnect(this);
-    stop(process);
+    if (process->waitForStarted(3000)) stop(process);
+    else process->kill();
     process->waitForFinished(3000);
     removeUnfinished();
 }
@@ -812,7 +814,8 @@ void NandStore::removeUnfinished() {
 void NandStore::cancel() {
     if (!process || canceled) return;
     canceled = true;
-    stop(process);
+    if (process->state() == QProcess::Starting) connect(process, &QProcess::started, this, [this] { stop(process); });
+    else stop(process);
     emit changed();
 }
 
