@@ -4,6 +4,7 @@
 #include "display_geometry.h"
 #include "gx2_vk_filter.h"
 #include "gx2_vk_recorder.h"
+#include <SDL3/SDL.h>
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>

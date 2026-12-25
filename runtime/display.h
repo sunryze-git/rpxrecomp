@@ -3,7 +3,6 @@
 // renderer fills and flips from its own thread.
 #pragma once
 #include "display_selection.h"
-#include <SDL3/SDL.h>
 #include <cstdint>
 #include <functional>
 #include <memory>
