@@ -163,13 +163,6 @@ Attribute *find_attribute(uint32_t request, int32_t &status) {
         if (entity == attribute.entity && name == attribute.name &&
             (attribute.instance == kAnyInstance || attribute.instance == instance))
             return &attribute;
-    static std::set<std::string> reported;
-    std::string key;
-    key.reserve(entity.size() + 1 + name.size());
-    key.append(entity);
-    key.push_back('.');
-    key.append(name);
-    if (reported.insert(key).second) log_line("bsp: %s is not implemented", key.c_str());
     status = kNoAttribute;
     return nullptr;
 }

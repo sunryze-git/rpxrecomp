@@ -240,6 +240,33 @@ void test_drcvs_mode(uint8_t *memory) {
     assert(ld32(kMode) == 0);
 }
 
+// AXSetVoiceDeviceMix sets one device's ramps, and the mixer then takes just the buses that sound.
+void test_device_mix(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    ax.voice_block = kVoiceBlock;
+    Voice &voice = ax.voices[0];
+    voice.addr = kVoiceBlock;
+    voice.acquired = true;
+    constexpr uint32_t kMix = 0x380;
+    memset(memory + kMix, 0, kMaxChannels * 16);
+    auto bit = [](int device, int channel, int bus) { return 1ull << ((device * kMaxChannels + channel) * kBuses + bus); };
+    // The first call also takes in what the other device had.
+    voice.mix[1][1][2] = Ramp{0.5f, 0.0f};
+    st16(kMix + 1 * 16 + 2 * 4, 0x4000);
+    call(impl_AXSetVoiceDeviceMix, {voice.addr, kTv, 0, kMix});
+    assert(voice.mix[kTv][1][2].value == 0.5f && voice.mix_mask_valid);
+    assert(voice.active_mix_mask == (bit(kTv, 1, 2) | bit(1, 1, 2)));
+    st16(kMix + 1 * 16 + 2 * 4, 0);
+    st16(kMix, 0x8000);
+    call(impl_AXSetVoiceDeviceMix, {voice.addr, kTv, 0, kMix});
+    assert(voice.mix[kTv][0][0].value == 1.0f && voice.mix[kTv][1][2].silent());
+    assert(voice.active_mix_mask == (bit(kTv, 0, 0) | bit(1, 1, 2)));
+}
+
 // With every voice taken, AXAcquireVoiceEx takes the oldest voice of the lowest priority below its
 // own and runs the old owner's callbacks with interrupts disabled before handing the voice over.
 void test_voice_steal(uint8_t *memory) {
@@ -834,6 +861,7 @@ int main() {
     test_48k_renderer(memory);
     test_src_ratio(memory);
     test_drcvs_mode(memory);
+    test_device_mix(memory);
     test_voice_steal(memory);
     test_stolen_voice_is_silent(memory);
     test_stolen_voice_reset_by_quit(memory);

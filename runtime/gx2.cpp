@@ -4,6 +4,7 @@
 #include "gx2_vk_raster.h"
 #include "kernel.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -387,12 +388,7 @@ struct Words1 { be32 w[1]; };
 struct Words2 { be32 w[2]; };
 struct Words4 { be32 w[4]; };
 struct Words5 { be32 w[5]; };
-static float word_float(be32 word) {
-    uint32_t bits = word;
-    float value;
-    memcpy(&value, &bits, 4);
-    return value;
-}
+static float word_float(be32 word) { return std::bit_cast<float>(uint32_t(word)); }
 
 GX2_COMMAND(GX2SetContextState, 1, 0) { switch_context(a.i[0]); }
 // The default state leaves the render targets alone.

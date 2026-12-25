@@ -9,7 +9,6 @@
 namespace {
 
 constexpr uint32_t kFsPid = 5, kPadPid = 6, kNetPid = 7, kNimPid = 11;
-constexpr unsigned kProfiles = 6;
 
 UcDb::Setting word(const std::string &key, uint32_t value = 0) {
     return {key, UcType::UnsignedInt, {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)}};
@@ -57,7 +56,7 @@ void start_net(UcDb &db) {
         {"version", UcType::Float, {0x3e, 0x19, 0x99, 0x9a}}, // 0.15
         word("default_netconf"),
     };
-    for (unsigned i = 0; i < kProfiles; ++i) {
+    for (unsigned i = 0; i < net::kProfileCount; ++i) {
         db.seed("NETCfg" + std::to_string(i), profile);
         common.push_back(word("profile_state.state" + std::to_string(i)));
         common.push_back(word("valid_flag.flag" + std::to_string(i)));
