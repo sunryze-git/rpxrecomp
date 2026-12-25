@@ -1,0 +1,102 @@
+"""Choose local checks. Print make targets on stdout and the reasons on stderr."""
+import os
+import subprocess
+import sys
+
+
+GRAPHICS = {"check-vulkan", "check-surface", "check-hash", "check-latte", "check-shader-files"}
+# Only map tests with a known run recipe. A binary target alone would just build the test.
+TESTS = {
+    f"tests/{name}_test.{extension}": "check-" + name.replace("_", "-")
+    for extension, names in {
+        "cpp": "fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
+               "package platform ppc_interpreter rpx_source shader_files surface",
+        "py": "backend bench clean_stale compare_vtx guard_tool host_header render_gate setup shell "
+              "shot_diff skip_host spike",
+    }.items()
+    for name in names.split()
+}
+TESTS.update({
+    "tests/bench_monitor_test.py": "check-bench",
+    "tests/check_changed_test.py": "check-changed-select",
+    "tests/display_test.cpp": "check-vulkan-hle",
+    "tests/gx2_hle_test.cpp": "check-surface",
+    "tests/gx2_page_table_test.cpp": "check-hash",
+    "tests/gx2_vk_plan_test.cpp": "check-vulkan-plan",
+    "tests/gx2_vk_upload_test.cpp": "check-vulkan-upload",
+    "tests/gx2_zero_alloc_test.cpp": "check-vulkan-zero-alloc",
+    "tests/gx2_vk_prewarm_test.py": "check-vulkan-raster",
+    "tests/gx2_vk_validation_test.py": "check-vulkan",
+})
+for target, names in {
+    "check-ui": "buildprogress consolestore crashreport discord guestview label nandstore preferences "
+                "session titles ui_logs window",
+    "check-latte": "latte latte_tcl",
+    "check-vulkan": "gx2_shader_abi gx2_vk_bindings gx2_vk_display gx2_vk_scan latte_cache latte_gpu",
+}.items():
+    TESTS.update({f"tests/{name}_test.cpp": target for name in names.split()})
+
+
+def checks_for(path):
+    if path.startswith("docs/") or path in {"README.md", "AGENTS.md", "CONTRIBUTING.md"}:
+        return set()
+    if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock"}:
+        return {"test-core", "check-recompiler-extra"}
+    # runtime/gx2_vk_host.cpp includes ui/cafe_ui.h outside the Qt UI build.
+    if path == "ui/cafe_ui.h":
+        return {"check-ui", "check-vulkan-hle"}
+    if path.startswith("ui/"):
+        return {"check-ui"}
+    # These headers also reach non-graphics tests via runtime.h, threads.cpp or kernel.cpp.
+    if path in {"runtime/latte_pipe.h", "runtime/latte_render.h", "runtime/gx2.h",
+                "runtime/gx2_shader.h", "runtime/gx2_shader_abi.h"}:
+        return {"check"}
+    if path.startswith(("runtime/gx2", "runtime/latte", "runtime/shader")):
+        return GRAPHICS
+    if path == "scripts/bench.py":
+        return {"check-bench"}
+    if path == "scripts/shell.sh":
+        return {"check-shell"}
+    return {TESTS.get(path, "check")}
+
+
+def select(paths):
+    targets = {target for path in paths for target in checks_for(path)}
+    return {"check"} if "check" in targets else targets
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def main(base=None):
+    if base is None:
+        origin = "refs/remotes/origin/main"
+        if git("for-each-ref", "--format=%(objectname)", origin):
+            base = git("merge-base", origin, "HEAD").decode().strip()
+        else:
+            base = "HEAD"
+    commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
+    # Keep both sides of a rename, including code moved into docs/.
+    changed = git("diff", "--name-only", "--no-renames", "-z", commit, "--")
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z")
+    paths = [os.fsdecode(path) for path in (changed + untracked).split(b"\0") if path]
+    targets = select(paths)
+    print(f"Changes since {base}:", file=sys.stderr)
+    for path in paths:
+        checks = checks_for(path)
+        reason = "full check (shared or unmapped)" if "check" in checks else " ".join(sorted(checks))
+        print(f"  {path!r} -> {reason or 'docs'}", file=sys.stderr)
+    if targets:
+        ordered = sorted(targets, key=lambda name: (name != "test-core", name))
+        print("Selected:", *ordered, file=sys.stderr)
+        print(*ordered)
+    else:
+        print("no code checks needed (docs only)" if paths else "no changes", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

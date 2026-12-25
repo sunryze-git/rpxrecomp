@@ -2,6 +2,7 @@
 # Run the recomp fast check in the recomp dev shell and print a short result.
 #
 #   check.sh [--ui] [MAKE_ARG...]     for example: check.sh BUILD=../build/recomp-test/check
+#   check.sh --changed [BASE] [MAKE_ARG...]    local checks for the diff and untracked files
 #   JOBS=8 check.sh            limit parallel compile jobs (default: half of nproc when >8, else nproc)
 #
 # The full output (about 500 lines, mostly Vulkan driver warnings) goes to
@@ -11,18 +12,30 @@
 set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+target=check
+if [[ -n ${_CAFE_CHECK_TARGET-} && -n ${CAFE_BENCH_LANE-} ]]; then
+    target=$_CAFE_CHECK_TARGET
+    unset _CAFE_CHECK_TARGET
+elif [[ ${1-} == --ui ]]; then
+    target=check-ui
+    shift
+elif [[ ${1-} == --changed ]]; then
+    shift
+    base=()
+    if (($#)) && [[ $1 != -* && $1 != *=* ]]; then
+        base=("$1")
+        shift
+    fi
+    target=$(cd "$repo" && python3 scripts/select_checks.py ${base[@]+"${base[@]}"}) || exit $?
+    [[ -n $target ]] || exit 0
+fi
 # Where the test bench is in use, share the machine with its jobs and never overlap a timed run.
 bench=${RECOMP_BENCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp-bench}
 if [[ -d $bench && -z ${CAFE_BENCH_LANE-} ]]; then
-    exec python3 "$repo/scripts/bench.py" run -- "$0" "$@"
+    exec env _CAFE_CHECK_TARGET="$target" python3 "$repo/scripts/bench.py" run -- "$0" "$@"
 fi
 mkdir -p "$repo/build/run-output"
-target=check
-if [[ ${1-} == --ui ]]; then
-    target=check-ui
-    shift
-fi
-log=$repo/build/run-output/$target-$(date +%Y%m%d-%H%M%S).log
+log=$repo/build/run-output/${target%% *}-$(date +%Y%m%d-%H%M%S).log
 start=$SECONDS
 
 nproc_val=$(nproc 2>/dev/null || echo 4)
@@ -35,13 +48,20 @@ jobs=${JOBS:-$default_jobs}
 "$repo/scripts/shell.sh" bash -euo pipefail -c '
     jobs=$1
     repo=$2
-    target=$3
+    read -ra checks <<< "$3"
     shift 3
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-$jobs}"
-    if [[ $target == check ]]; then
-        cargo test --locked --manifest-path "$repo/Cargo.toml"
+    rc=0
+    if [[ ${checks[0]} == check ]]; then
+        cargo test --locked --manifest-path "$repo/Cargo.toml" || rc=$?
+    elif [[ ${checks[0]} == test-core ]]; then
+        make -C "$repo" -j"$jobs" test-core "$@" || rc=$?
+        checks=("${checks[@]:1}")
     fi
-    make -k -C "$repo/tests" -j"$jobs" "$target" "$@"
+    if ((${#checks[@]})); then
+        make -k -C "$repo/tests" -j"$jobs" "${checks[@]}" "$@" || rc=$?
+    fi
+    exit "$rc"
 ' _ "$jobs" "$repo" "$target" "$@" >"$log" 2>&1
 status=$?
 

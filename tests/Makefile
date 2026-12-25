@@ -330,12 +330,8 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: check-ui $(BUILD)/process_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
-	$(BUILD)/latte_tcl_test
-	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
-	$(BUILD)/latte_test
-	RECOMP_WRITE_TRACKER=async $(BUILD)/latte_test
+check: check-ui check-latte $(BUILD)/process_test
+check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/nand_test
 	$(BUILD)/mods_test
 	$(BUILD)/ios_test
@@ -359,6 +355,13 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/gamepad_test
 	$(BUILD)/coreinit_test
 	$(BUILD)/process_test
+
+.PHONY: check-latte
+check-latte: $(BUILD)/latte_tcl_test $(BUILD)/latte_test
+	$(BUILD)/latte_tcl_test
+	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
+	$(BUILD)/latte_test
+	RECOMP_WRITE_TRACKER=async $(BUILD)/latte_test
 
 check-ui: check-modstore check-modcatalog $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/window_test $(BUILD)/label_test $(BUILD)/guestview_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/ui_logs_test $(BUILD)/buildprogress_test
 	$(BUILD)/buildprogress_test
@@ -878,6 +881,10 @@ $(BUILD)/gx2_hle_test: gx2_hle_test.cpp process_stubs.h ../runtime/gx2.cpp ../ru
 
 .PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell
 check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell
+.PHONY: check-changed-select
+check: check-changed-select
+check-changed-select:
+	python3 check_changed_test.py
 check-skip-host:
 	python3 skip_host_test.py
 check-host-header:
@@ -952,10 +959,12 @@ check-conformance:
 		$(BUILD)/conformance/host $(CONFORMANCE_VTX_REPORT) $(foreach s,$(CONFORMANCE_VTX),--suite $(s)) \
 		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));)
 
-.PHONY: check-ppc-diff-llvm
+.PHONY: check-ppc-diff-llvm check-recompiler-extra
+check-recompiler-extra: check-ppc-interpreter
 ifeq ($(shell uname -s)-$(PPC_TEST_ARCH),Linux-x86_64)
 ifneq ($(shell command -v clang 2>/dev/null),)
 check: check-ppc-diff-llvm
+check-recompiler-extra: check-ppc-diff-llvm
 endif
 endif
 check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o

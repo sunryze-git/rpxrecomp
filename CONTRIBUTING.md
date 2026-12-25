@@ -151,14 +151,23 @@ below run from the repository root. Use `make shell` for host and graphics tests
 | Vulkan renderer or shader translation | `make -C tests check-vulkan` and the [graphics tests](docs/graphics.md#tests) |
 | Runtime or UI | `make test` and a manual check of the affected behavior |
 
+For local iteration, `scripts/check.sh --changed` checks the diff from the merge base with
+`origin/main` (or `HEAD` without that ref), including untracked files. Pass a revision
+such as `scripts/check.sh --changed HEAD` to check only your working changes. It reports
+the targets it chose, skips doc-only edits (`docs/`, `README.md`, `AGENTS.md`,
+`CONTRIBUTING.md`) without waiting for the bench, and runs the full suite for shared or
+unknown code. Run `make test` before submitting.
+
 For faster UI iteration, run `make test-ui`. It builds and runs the Qt unit and interaction
 tests, including label scale cases and modstore, through `scripts/shell.sh`. It needs no
 display, GPU or console data. Use `make test` for the full Rust, runtime and Vulkan suite.
 Limit either build with `make -j4 test-ui` or `make -j4 test`. An explicit `JOBS` takes precedence.
 
 The development shell compiles C and C++ through a ccache (20 GB by default) that all worktrees
-share. Debug info in a shared object names the worktree that compiled it first. If a debugger opens
-the wrong copy of a source file, rebuild with `RECOMP_NO_CACHE=1` set before entering the shell.
+share. Test binaries use `-g1` by default (line numbers without full local variables) to keep
+relinks fast; pass `DEBUG_FLAGS=-g` to `make -C tests` when inspecting locals in GDB. Debug info
+in a shared object names the worktree that compiled it first. If a debugger opens the wrong copy of
+a source file, rebuild with `RECOMP_NO_CACHE=1` set before entering the shell.
 
 `make test-core` runs the first six rows.
 
