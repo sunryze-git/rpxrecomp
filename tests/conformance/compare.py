@@ -120,7 +120,7 @@ def read_notes(path):
     if os.path.exists(path):
         with open(path) as stream:
             for line in stream:
-                parts = line.rstrip("\n").split("\t")
+                parts = line.rstrip("\n").split("\t", 2)
                 if len(parts) == 3:
                     notes[int(parts[0])].append(parts[2])
     return notes
@@ -130,7 +130,7 @@ def summarize(cats):
     return ", ".join(f"{k} {v}" for k, v in cats.most_common())
 
 
-def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
+def load_results(name, suite_dir, console_dir, host_dir, configs):
     suite = read_suite(os.path.join(suite_dir, name + ".suite"))
     manifest = json.load(open(os.path.join(suite_dir, name + ".json")))
     console = read_results(os.path.join(console_dir, name + ".result"))
@@ -145,9 +145,14 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
         if hosts[cfg]["crc"] != suite["crc"]:
             raise SystemExit(f"{name}/{cfg}: host results are for another suite version")
         notes[cfg] = read_notes(os.path.join(host_dir, cfg, name + ".notes"))
-    cfgs = list(hosts)
-    if not cfgs:
+    if not hosts:
         raise SystemExit(f"{name}: no host results in {host_dir}")
+    return suite, manifest, console, hosts, notes
+
+
+def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
+    suite, manifest, console, hosts, notes = load_results(name, suite_dir, console_dir, host_dir, configs)
+    cfgs = list(hosts)
     out.append(f"## Suite `{name}` (version {manifest['version']}, crc {suite['crc']:08x})\n")
     out.append(f"{len(manifest['cases'])} cases, 4 lanes per pixel. Host configurations: "
                + ", ".join(f"`{c}`" for c in cfgs) + ".\n")
@@ -237,27 +242,32 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
     out += details
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def parse_args(doc, suite_help):
+    """The command line of a report script, with the host configurations to compare in args.config."""
+    p = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("suite_dir")
     p.add_argument("console_dir")
     p.add_argument("host_dir")
     p.add_argument("report")
-    p.add_argument("--suite", action="append",
-                   help="suite names (default: every ALU suite with console results; compare_tex.py does tex_*)")
+    p.add_argument("--suite", action="append", help=suite_help)
     p.add_argument("--config", action="append", help="host configurations (default: every directory in HOST_DIR)")
     args = p.parse_args()
+    args.config = sorted(args.config or (d for d in os.listdir(args.host_dir)
+                                         if os.path.isdir(os.path.join(args.host_dir, d))))
+    return args
+
+
+def main():
+    args = parse_args(__doc__, "suite names (default: every ALU suite with console results; compare_tex.py does tex_*)")
     names = args.suite or sorted(f[:-7] for f in os.listdir(args.console_dir)
                                  if f.endswith(".result") and not f.startswith("tex_"))
-    configs = sorted(args.config or (d for d in os.listdir(args.host_dir)
-                                     if os.path.isdir(os.path.join(args.host_dir, d))))
     out = ["# GX2 ALU conformance report\n",
            "Console results compared bit for bit with the host translator and Vulkan raster path. A tuple is "
            "one output lane of one pixel. Categories: NaN payload and NaN sign only mean both sides are NaN "
            "with different bits; kill or coverage means one side left the pixel unwritten (0xCDCDCDCD); "
            "`(notes)` marks cases where the host reported unsupported or approximated features.\n"]
     for name in names:
-        report_suite(name, args.suite_dir, args.console_dir, args.host_dir, configs, out)
+        report_suite(name, args.suite_dir, args.console_dir, args.host_dir, args.config, out)
     with open(args.report, "w") as f:
         f.write("\n".join(out) + "\n")
     print(f"report written to {args.report}")

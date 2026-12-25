@@ -11,7 +11,6 @@ left at the memory fill in every channel and the host at 0 are noted, not counte
 start cleared.
 """
 
-import argparse
 import json
 import os
 import struct
@@ -19,6 +18,7 @@ import sys
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from compare import is_nan, parse_args, read_notes
 from latte import SENTINEL, read_suite, read_vtx_results
 
 EXAMPLES = 4
@@ -31,10 +31,6 @@ def region_kind(region):
     """(label, kind, parameter): the generator writes (kind, parameter) or (label, kind)."""
     a, b = region
     return (a, a, b) if isinstance(b, int) else (a, b, None)
-
-
-def is_nan(x):
-    return (x & 0x7F800000) == 0x7F800000 and bool(x & 0x7FFFFF)
 
 
 def word_class(e, g):
@@ -137,15 +133,6 @@ def fmt(v):
     return f"0x{v:08X}" if isinstance(v, int) else f"`{v}`"
 
 
-def read_notes(path):
-    notes = defaultdict(list)
-    if os.path.exists(path):
-        for line in open(path):
-            n, _, rest = line.rstrip("\n").partition("\t")
-            notes[int(n)].append(rest.partition("\t")[2])
-    return notes
-
-
 def report_suite(name, args, configs, body, summary, lanes):
     suite = read_suite(os.path.join(args.suite_dir, name + ".suite"))
     manifest = json.load(open(os.path.join(args.suite_dir, name + ".json")))["cases"]
@@ -222,18 +209,10 @@ def report_suite(name, args, configs, body, summary, lanes):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("suite_dir")
-    p.add_argument("console_dir")
-    p.add_argument("host_dir")
-    p.add_argument("report")
-    p.add_argument("--suite", action="append", help="suite names (default: every vtx suite with console results)")
-    p.add_argument("--config", action="append", help="host configurations (default: every directory in HOST_DIR)")
-    args = p.parse_args()
+    args = parse_args(__doc__, "suite names (default: every vtx suite with console results)")
+    configs = args.config
     names = args.suite or sorted(f[:-7] for f in os.listdir(args.console_dir)
                                  if f.endswith(".result") and f.startswith("vtx_"))
-    configs = sorted(args.config or (d for d in os.listdir(args.host_dir)
-                                     if os.path.isdir(os.path.join(args.host_dir, d))))
     out = ["# GX2 vertex fetch and stream-out conformance report\n",
            "Console results compared bit for bit with the host, which replays the console's GX2 command "
            "words through the command processor and the Vulkan raster path. Counts are cases with any "
