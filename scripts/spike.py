@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quick Linux experiment, one process per run. See docs/spikes.md."""
+"""Quick Linux experiment, one process per run. See docs/bench.md."""
 import argparse
 import json
 import os

@@ -104,8 +104,7 @@ the supported platform, and a [Windows build](docs/usage.md#windows) exists but 
 | [Contributing](CONTRIBUTING.md) | Branches, tests and pull requests |
 | [Runtime reference](docs/runtime.md) | Console storage, crash reports, tracing, input and IOSU |
 | [Environment variables](docs/environment.md) | Settings for a single run |
-| [Test bench](docs/bench.md) | Comparing screenshots and timings of two builds |
-| [Fast title experiments](docs/spikes.md) | Rebuilding and timing a single title |
+| [Test bench](docs/bench.md) | Comparing screenshots and timings of two builds, and timing one title |
 
 ## Contributing
 
