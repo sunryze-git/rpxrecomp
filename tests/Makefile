@@ -370,7 +370,7 @@ check-ui: check-modstore check-modcatalog $(BUILD)/preferences_test $(BUILD)/cra
 check-latte-menu:
 	python3 latte_menu_test.py run "$(abspath ../build/run-output)/latte-menu-$$(date +%s%N)"
 
-$(BUILD)/nand_test: nand_test.cpp files.h ../runtime/nand.cpp ../runtime/nand.h ../runtime/platform.h
+$(BUILD)/nand_test: nand_test.cpp check.h files.h ../runtime/nand.cpp ../runtime/nand.h ../runtime/platform.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ nand_test.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp -lpthread
 
@@ -388,7 +388,7 @@ $(BUILD)/mods_test: mods_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) $(BUILD)/test_mo
 	$(CXX) $(CXXFLAGS) -o $@ mods_test.cpp $(MOD_SOURCES) -lpthread -ldl
 
 IOS_TEST_SOURCES := ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../runtime/ios_fsa.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp
-$(BUILD)/ios_test: ios_test.cpp process_stubs.h $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
+$(BUILD)/ios_test: ios_test.cpp check.h process_stubs.h $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ios_test.cpp $(IOS_TEST_SOURCES) -lpthread
 
@@ -405,7 +405,7 @@ $(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ crypto_test.cpp ../runtime/ios_crypto.cpp $(shell pkg-config --cflags --libs libcrypto)
 
-$(BUILD)/kernel_test: kernel_test.cpp process_stubs.h ../runtime/kernel.cpp ../runtime/coreinit_proc.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h ../runtime/latte_pipe.h
+$(BUILD)/kernel_test: kernel_test.cpp check.h process_stubs.h ../runtime/kernel.cpp ../runtime/coreinit_proc.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h ../runtime/latte_pipe.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ kernel_test.cpp ../runtime/kernel.cpp -lpthread
 
@@ -584,7 +584,7 @@ $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_OBJECTS) $(wildcard ../ru
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
 
-$(BUILD)/ucdb_test: ucdb_test.cpp files.h ../runtime/ucdb.cpp ../runtime/ucdb.h
+$(BUILD)/ucdb_test: ucdb_test.cpp check.h files.h ../runtime/ucdb.cpp ../runtime/ucdb.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
@@ -612,7 +612,7 @@ check-fs: $(BUILD)/fs_test
 	$(BUILD)/fs_test
 
 FS_TEST_SOURCES = ../runtime/fs.cpp ../runtime/services.cpp ../runtime/nand.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
-$(BUILD)/fs_test: fs_test.cpp process_stubs.h $(FS_TEST_SOURCES) ../runtime/fs.h ../runtime/nand.h ../runtime/ucdb.h ../runtime/runtime.h
+$(BUILD)/fs_test: fs_test.cpp check.h process_stubs.h $(FS_TEST_SOURCES) ../runtime/fs.h ../runtime/nand.h ../runtime/ucdb.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ fs_test.cpp $(FS_TEST_SOURCES) -lpthread
 
@@ -649,10 +649,10 @@ $(BUILD)/offline_test: offline_test.cpp files.h ../runtime/ios_startup.cpp ../ru
 check: check-platform
 check-platform: $(BUILD)/platform_test
 	$<
-$(BUILD)/platform_test: platform_test.cpp ../runtime/platform_posix.cpp ../runtime/platform.h ../runtime/net_host.h
+$(BUILD)/platform_test: platform_test.cpp check.h ../runtime/platform_posix.cpp ../runtime/platform.h ../runtime/net_host.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ platform_test.cpp ../runtime/platform_posix.cpp -lpthread -ldl
-$(BUILD)/platform_test.exe: platform_test.cpp ../runtime/platform_win32.cpp ../runtime/platform.h ../runtime/net_host.h
+$(BUILD)/platform_test.exe: platform_test.cpp check.h ../runtime/platform_win32.cpp ../runtime/platform.h ../runtime/net_host.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ platform_test.cpp ../runtime/platform_win32.cpp -lws2_32 -lpthread
 

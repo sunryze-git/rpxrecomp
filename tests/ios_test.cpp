@@ -2,6 +2,7 @@
 // It runs the guest-facing functions on their own, with stand-ins for the rest of the runtime.
 //
 // make -C tests ../build/recomp/tests/ios_test
+#include "check.h"
 #include "fs.h"
 #include "ios.h"
 #include "process_stubs.h"
@@ -64,15 +65,6 @@ uint32_t guest_call(PPCContext *, uint32_t function, uint32_t a0, uint32_t a1, u
 }
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(condition)                                                            \
-    do {                                                                            \
-        if (!(condition)) {                                                         \
-            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
-            g_failures++;                                                           \
-        }                                                                           \
-    } while (0)
 
 // Calls a guest-facing function by name, as recompiled code does.
 int32_t call(const char *name, std::initializer_list<uint32_t> args) {

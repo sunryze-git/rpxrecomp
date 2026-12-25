@@ -131,6 +131,7 @@ void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) 
 }
 #define deliver_message proc_deliver_message
 #include "../runtime/coreinit_proc.cpp"
+#include "check.h"
 #include "process_stubs.h"
 #undef deliver_message
 
@@ -165,15 +166,6 @@ void set_os_time(uint64_t) {}
 std::pair<uint32_t, uint32_t> shared_font(uint32_t) { throw std::runtime_error("no shared fonts"); }
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(condition)                                                            \
-    do {                                                                            \
-        if (!(condition)) {                                                         \
-            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
-            g_failures++;                                                           \
-        }                                                                           \
-    } while (0)
 
 constexpr uint64_t kMenuTitle = 0x0005001010040200ull, kSettingsTitle = 0x0005001010047100ull;
 // The console is a European one. Without its settings, the kernel takes America's titles.
