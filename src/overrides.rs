@@ -133,7 +133,6 @@ const ALL_LINKS: &[(u32, &str)] = &[
 const ALL_EXPORT_LINKS: &[&str] = &[
     "CoreInitDefaultHeap",
     "MEMSetBaseHeapHandle",
-    "OSCreateThread",
     "OSCreateThreadType",
     "OSSetThreadName",
     "OSResumeThread",

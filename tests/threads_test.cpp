@@ -47,7 +47,6 @@ const std::vector<Process *> &processes() {
 }
 bool g_runs_coreinit = false;
 PPCContext *g_running_ctx = nullptr;
-bool g_link_create_thread_type = false;
 PPCContext *kernel::running_context() { return g_running_ctx; }
 bool kernel::runs_coreinit() { return g_runs_coreinit; }
 bool kernel::exit_process() { return false; }
@@ -81,7 +80,7 @@ namespace {
 // Guest functions by address, for the threads and alarms the tests start.
 constexpr uint32_t kGetTime = 0x1000, kAlarmCallback = 0x1004, kSteps = 0x1008, kLockAndExit = 0x100C;
 constexpr uint32_t kLockAndReturn = 0x1010, kWaitForever = 0x1014, kWaitAndCount = 0x102C;
-constexpr uint32_t kFakeCreateThread = 0x1018, kFakeCreateThreadType = 0x101C;
+constexpr uint32_t kFakeCreateThreadType = 0x101C;
 constexpr uint32_t kFakeSetThreadName = 0x1020, kFakeResumeThread = 0x1024, kFakeSysEntry = 0x1028;
 constexpr uint32_t kMutexA = 0x30000000, kMutexB = 0x30000100, kMutexC = 0x30000200, kEvent = 0x30000300;
 constexpr uint32_t kAlarm = 0x30000400;
@@ -95,14 +94,6 @@ struct FakeCoreinitCreate {
     uint32_t thread = 0, stack_type = 0, resumed_type = 0, resumed_eff_prio = 0, resumed_base_prio = 0;
 } g_fake_create;
 
-void fake_create_thread(PPCContext *c) {
-    uint32_t thread = c->r[3], prio = c->r[9];
-    g_fake_create.thread = thread;
-    st32(thread + 0x32C, prio + 64);
-    st32(thread + 0x330, prio + 64);
-    st32(thread + 0x5BC, 2);
-    c->r[3] = 1;
-}
 void fake_create_thread_type(PPCContext *c) {
     uint32_t thread = c->r[3], prio = c->r[9], type = ld32(c->r[1] + 8);
     g_fake_create.called_type = true;
@@ -205,7 +196,6 @@ ppc_func_t *ppc_lookup(uint32_t addr) {
     case kWaitForever: return wait_forever;
     case kWaitAndCount: return wait_and_count;
     case kTimedWait: return timed_wait;
-    case kFakeCreateThread: return fake_create_thread;
     case kFakeCreateThreadType: return fake_create_thread_type;
     case kFakeSetThreadName: return fake_set_thread_name;
     case kFakeResumeThread: return fake_resume_thread;
@@ -218,8 +208,7 @@ uint32_t hle_address(const char *name) {
     return 0;
 }
 uint32_t bundle_link_or_zero(const char *name) {
-    if (strcmp(name, "OSCreateThreadType") == 0) return g_link_create_thread_type ? kFakeCreateThreadType : 0;
-    if (strcmp(name, "OSCreateThread") == 0) return kFakeCreateThread;
+    if (strcmp(name, "OSCreateThreadType") == 0) return kFakeCreateThreadType;
     if (strcmp(name, "OSSetThreadName") == 0) return kFakeSetThreadName;
     if (strcmp(name, "OSResumeThread") == 0) return kFakeResumeThread;
     return 0;
@@ -802,26 +791,20 @@ bool test_coreinit_system_thread_band() {
     uint32_t saved_args[8] = {11, 22, 33, 44, 55, 66, 77, 88};
     memcpy(&test.main.ctx.r[3], saved_args, sizeof saved_args);
 
-    auto check = [&](bool with_create_type) {
-        g_link_create_thread_type = with_create_type;
-        g_fake_create = {};
-        test.enter();
-        start_system_thread("Latte CP", [](PPCContext *) {}, -1, 16);
-        test.leave();
-        bool ok = g_fake_create.resumed_type == 1 && g_fake_create.resumed_eff_prio == 48 &&
-                  g_fake_create.resumed_base_prio == 48 && test.main.ctx.r[1] == 0x30010000 &&
-                  memcmp(&test.main.ctx.r[3], saved_args, sizeof saved_args) == 0 &&
-                  (!with_create_type || (g_fake_create.called_type && g_fake_create.stack_type == 1));
-        if (!ok)
-            fprintf(stderr,
-                    "coreinit system thread (with_type=%d): called_type=%d stack_type=%u resumed type=%u prio=%u/%u "
-                    "sp=%08X\n",
-                    with_create_type, g_fake_create.called_type, g_fake_create.stack_type, g_fake_create.resumed_type,
-                    g_fake_create.resumed_eff_prio, g_fake_create.resumed_base_prio, test.main.ctx.r[1]);
-        return ok;
-    };
     if (!hle_internal_names().contains("RecompSystemThreadEntry")) return false;
-    return check(false) && check(true);
+    g_fake_create = {};
+    test.enter();
+    start_system_thread("Latte CP", [](PPCContext *) {}, -1, 16);
+    test.leave();
+    bool ok = g_fake_create.resumed_type == 1 && g_fake_create.resumed_eff_prio == 48 &&
+              g_fake_create.resumed_base_prio == 48 && test.main.ctx.r[1] == 0x30010000 &&
+              memcmp(&test.main.ctx.r[3], saved_args, sizeof saved_args) == 0 && g_fake_create.called_type &&
+              g_fake_create.stack_type == 1;
+    if (!ok)
+        fprintf(stderr, "coreinit system thread: called_type=%d stack_type=%u resumed type=%u prio=%u/%u sp=%08X\n",
+                g_fake_create.called_type, g_fake_create.stack_type, g_fake_create.resumed_type,
+                g_fake_create.resumed_eff_prio, g_fake_create.resumed_base_prio, test.main.ctx.r[1]);
+    return ok;
 }
 
 // The system thread entry's address is in guest memory: a body runs once, and only for a thread
