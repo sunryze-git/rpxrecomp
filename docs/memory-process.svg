@@ -1,53 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="408" viewBox="0 0 880 408" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="378" viewBox="0 0 860 378" role="img" aria-labelledby="title desc">
   <title id="title">One guest address, two lookups</title>
   <desc id="desc">A data access selects bytes in a process reservation. An indirect call uses an indexed table to find the corresponding native function.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .label { font-weight: 600 }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="408" fill="#0d1117"/>
-  <text x="28" y="43" class="title" text-anchor="start">One guest address, two lookups</text>
-  <text x="852" y="41" class="label" text-anchor="end">POWERPC MEMORY</text>
-  <path class="rule" d="M28 63 L852 63"/>
-  <text x="28" y="103" class="label" text-anchor="start">DATA ACCESS</text>
-  <rect class="plain" x="28" y="120" width="196" height="66"/>
-  <text x="126" y="149" class="name" text-anchor="middle" style="fill: #e6edf3">Guest address</text>
-  <text x="126" y="171" class="note" text-anchor="middle" style="fill: #c9d1d9">32-bit byte offset</text>
-  <rect class="host" x="284" y="120" width="296" height="66"/>
-  <text x="432" y="149" class="name" text-anchor="middle" style="fill: #ffd9b3">Process memory</text>
-  <text x="432" y="171" class="note" text-anchor="middle" style="fill: #c9d1d9">Base address + guest offset</text>
-  <rect class="plain" x="640" y="120" width="212" height="66"/>
-  <text x="746" y="149" class="name" text-anchor="middle" style="fill: #e6edf3">Mapped bytes</text>
-  <text x="746" y="171" class="note" text-anchor="middle" style="fill: #c9d1d9">Section or heap</text>
-  <text x="28" y="232" class="label" text-anchor="start">INDIRECT CALL TO A COMPILED FUNCTION</text>
-  <rect class="plain" x="28" y="250" width="196" height="66"/>
-  <text x="126" y="279" class="name" text-anchor="middle" style="fill: #e6edf3">Guest address</text>
-  <text x="126" y="301" class="note" text-anchor="middle" style="fill: #c9d1d9">Instruction address</text>
-  <rect class="host" x="284" y="250" width="296" height="66"/>
-  <text x="432" y="279" class="name" text-anchor="middle" style="fill: #ffd9b3">Function table</text>
-  <text x="432" y="301" class="note" text-anchor="middle" style="fill: #c9d1d9">(address − code_base) / 4</text>
-  <rect class="guest" x="640" y="250" width="212" height="66"/>
-  <text x="746" y="279" class="name" text-anchor="middle" style="fill: #cfe3ff">Native function</text>
-  <text x="746" y="301" class="note" text-anchor="middle" style="fill: #c9d1d9">Compiled from C</text>
-  <path class="wire" d="M228 153 H278"/>
-  <path class="wire" d="M584 153 H634"/>
-  <path class="wire" d="M228 283 H278"/>
-  <path class="wire" d="M584 283 H634"/>
-  <path class="rule" d="M28 345 L852 345"/>
-  <text x="28" y="380" class="note" text-anchor="start" style="fill: #c9d1d9">ProcessScope selects the process whose memory and tables the host thread uses.</text>
+  <rect width="860" height="378" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="376" rx="12"/>
+  <rect class="guest" x="18" y="17" width="14" height="14" rx="3"/><text x="40" y="29">Recompiled</text>
+  <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
+  <text x="18" y="77" class="label">Data access</text>
+  <rect class="plain" x="18" y="94" width="196" height="66" rx="8"/>
+  <text x="116" y="123" class="name mid">Guest address</text>
+  <text x="116" y="145" class="mid">32-bit byte offset</text>
+  <rect class="host" x="274" y="94" width="296" height="66" rx="8"/>
+  <text x="422" y="123" class="name mid host-ink">Process memory</text>
+  <text x="422" y="145" class="mid host-ink">Base address + guest offset</text>
+  <rect class="plain" x="630" y="94" width="212" height="66" rx="8"/>
+  <text x="736" y="123" class="name mid">Mapped bytes</text>
+  <text x="736" y="145" class="mid">Section or heap</text>
+  <text x="18" y="206" class="label">Indirect call to a compiled function</text>
+  <rect class="plain" x="18" y="224" width="196" height="66" rx="8"/>
+  <text x="116" y="253" class="name mid">Guest address</text>
+  <text x="116" y="275" class="mid">Instruction address</text>
+  <rect class="host" x="274" y="224" width="296" height="66" rx="8"/>
+  <text x="422" y="253" class="name mid host-ink">Function table</text>
+  <text x="422" y="275" class="mid host-ink">(address − code_base) / 4</text>
+  <rect class="guest" x="630" y="224" width="212" height="66" rx="8"/>
+  <text x="736" y="253" class="name mid guest-ink">Native function</text>
+  <text x="736" y="275" class="mid guest-ink">Compiled ahead of time</text>
+  <path class="wire" d="M218 127H268"/>
+  <path class="wire" d="M574 127H624"/>
+  <path class="wire" d="M218 257H268"/>
+  <path class="wire" d="M574 257H624"/>
+  <path class="rule" d="M18 319L842 319"/>
+  <text x="18" y="354">ProcessScope selects the process whose memory and tables the host thread uses.</text>
 </svg>

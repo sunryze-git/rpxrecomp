@@ -1,54 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="480" viewBox="0 0 880 480" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="450" viewBox="0 0 860 450" role="img" aria-labelledby="title desc">
   <title id="title">Launching an installed title</title>
   <desc id="desc">On a successful launch the kernel asks MCP to partition, prepare and launch the title. PrepareTitle returns the memory layout. The kernel maps code generation memory if requested.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .code { font: 15px ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
     .dashed { stroke-dasharray: 5 5 }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="480" fill="#0d1117"/>
-  <text x="28" y="42" class="title" text-anchor="start">Launching an installed title</text>
-  <rect x="606" y="28" width="11" height="11" fill="#58a6ff"/>
-  <text x="625" y="39" class="note" text-anchor="start">Recompiled</text>
-  <rect x="744" y="28" width="11" height="11" fill="#e3883e"/>
-  <text x="763" y="39" class="note" text-anchor="start">Host code</text>
-  <path class="rule" d="M28 62 L852 62"/>
-  <rect class="guest" x="28" y="84" width="216" height="64"/>
-  <text x="136" y="112" class="name" text-anchor="middle" style="fill: #cfe3ff">coreinit</text>
-  <text x="136" y="134" class="note" text-anchor="middle">PowerPC caller</text>
-  <path class="rule dashed" d="M136 148 L136 444"/>
-  <rect class="host" x="292" y="84" width="216" height="64"/>
-  <text x="400" y="112" class="name" text-anchor="middle" style="fill: #ffd9b3">PowerPC kernel</text>
-  <text x="400" y="134" class="note" text-anchor="middle">Process creation</text>
-  <path class="rule dashed" d="M400 148 L400 444"/>
-  <rect class="guest" x="636" y="84" width="216" height="64"/>
-  <text x="744" y="112" class="name" text-anchor="middle" style="fill: #cfe3ff">MCP</text>
-  <text x="744" y="134" class="note" text-anchor="middle">IOSU service</text>
-  <path class="rule dashed" d="M744 148 L744 444"/>
-  <path class="wire" d="M139 194 H396"/>
-  <text x="268" y="184" class="code" text-anchor="middle">Title ID and arguments</text>
-  <path class="wire" d="M403 240 H740"/>
-  <text x="572" y="230" class="code" text-anchor="middle">PartitionTitles</text>
-  <path class="wire" d="M403 286 H740"/>
-  <text x="572" y="276" class="code" text-anchor="middle">PrepareTitle</text>
-  <path class="wire dashed" d="M741 332 H404"/>
-  <text x="572" y="322" class="note" text-anchor="middle">Memory layout</text>
-  <path class="wire" d="M403 378 H740"/>
-  <text x="572" y="368" class="code" text-anchor="middle">LaunchTitle</text>
-  <rect class="host" x="214" y="402" width="372" height="54"/>
-  <text x="400" y="435" class="name" text-anchor="middle" style="fill: #ffd9b3">Map codegen memory if requested</text>
+  <rect width="860" height="450" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="448" rx="12"/>
+  <rect class="guest" x="18" y="17" width="14" height="14" rx="3"/><text x="40" y="29">Recompiled</text>
+  <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
+  <rect class="guest" x="18" y="58" width="216" height="64" rx="8"/>
+  <text x="126" y="86" class="name mid guest-ink">coreinit</text>
+  <text x="126" y="108" class="mid guest-ink">PowerPC caller</text>
+  <path class="rule dashed" d="M126 122L126 418"/>
+  <rect class="host" x="282" y="58" width="216" height="64" rx="8"/>
+  <text x="390" y="86" class="name mid host-ink">PowerPC kernel</text>
+  <text x="390" y="108" class="mid host-ink">Process creation</text>
+  <path class="rule dashed" d="M390 122L390 418"/>
+  <rect class="guest" x="626" y="58" width="216" height="64" rx="8"/>
+  <text x="734" y="86" class="name mid guest-ink">MCP</text>
+  <text x="734" y="108" class="mid guest-ink">IOSU service</text>
+  <path class="rule dashed" d="M734 122L734 418"/>
+  <path class="wire" d="M129 168H386"/>
+  <text x="258" y="158" class="code mid">Title ID and arguments</text>
+  <path class="wire" d="M393 214H730"/>
+  <text x="562" y="204" class="code mid">PartitionTitles</text>
+  <path class="wire" d="M393 260H730"/>
+  <text x="562" y="250" class="code mid">PrepareTitle</text>
+  <path class="wire dashed" d="M731 306H394"/>
+  <text x="562" y="296" class="mid">Memory layout</text>
+  <path class="wire" d="M393 352H730"/>
+  <text x="562" y="342" class="code mid">LaunchTitle</text>
+  <rect class="host" x="204" y="376" width="372" height="54" rx="8"/>
+  <text x="390" y="409" class="name mid host-ink">Map codegen memory if requested</text>
 </svg>

@@ -1,51 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="338" viewBox="0 0 880 338" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="306" viewBox="0 0 860 306" role="img" aria-labelledby="title desc">
   <title id="title">Two paths to Vulkan</title>
   <desc id="desc">In real mode GX2 emits Latte packets for the host command processor. In HLE mode the host handles GX2 calls. Both paths use the Vulkan renderer.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .label { font-weight: 600 }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="338" fill="#0d1117"/>
-  <text x="28" y="42" class="title" text-anchor="start">Two paths to Vulkan</text>
-  <rect x="606" y="28" width="11" height="11" fill="#58a6ff"/>
-  <text x="625" y="39" class="note" text-anchor="start">Recompiled</text>
-  <rect x="744" y="28" width="11" height="11" fill="#e3883e"/>
-  <text x="763" y="39" class="note" text-anchor="start">Host code</text>
-  <path class="rule" d="M28 62 L852 62"/>
-  <text x="196" y="101" class="label" text-anchor="start">--gx2 real</text>
-  <text x="196" y="238" class="label" text-anchor="start">--gx2 hle</text>
-  <rect class="guest" x="28" y="167" width="122" height="74"/>
-  <text x="89" y="200" class="name" text-anchor="middle" style="fill: #cfe3ff">Title</text>
-  <text x="89" y="222" class="note" text-anchor="middle">GX2 calls</text>
-  <rect class="guest" x="196" y="116" width="178" height="74"/>
-  <text x="285" y="149" class="name" text-anchor="middle" style="fill: #cfe3ff">GX2</text>
-  <text x="285" y="171" class="note" text-anchor="middle">Emit Latte packets</text>
-  <rect class="host" x="418" y="116" width="210" height="74"/>
-  <text x="523" y="149" class="name" text-anchor="middle" style="fill: #ffd9b3">Latte processor</text>
-  <text x="523" y="171" class="note" text-anchor="middle">Decode packets</text>
-  <rect class="host" x="196" y="252" width="432" height="60"/>
-  <text x="412" y="288" class="name" text-anchor="middle" style="fill: #ffd9b3">Host GX2 implementation</text>
-  <rect class="host" x="678" y="167" width="174" height="74"/>
-  <text x="765" y="200" class="name" text-anchor="middle" style="fill: #ffd9b3">Vulkan renderer</text>
-  <text x="765" y="222" class="note" text-anchor="middle">Draw and present</text>
-  <path class="wire" d="M154 189 H173 V153 H190"/>
-  <path class="wire" d="M154 219 H173 V282 H190"/>
-  <path class="wire" d="M378 153 H412"/>
-  <path class="wire" d="M632 153 H653 V189 H672"/>
-  <path class="wire" d="M632 282 H653 V219 H672"/>
+  <rect width="860" height="306" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="304" rx="12"/>
+  <rect class="guest" x="18" y="17" width="14" height="14" rx="3"/><text x="40" y="29">Recompiled</text>
+  <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
+  <text x="186" y="75" class="label">--gx2 real</text>
+  <text x="186" y="212" class="label">--gx2 hle</text>
+  <rect class="guest" x="18" y="141" width="122" height="74" rx="8"/>
+  <text x="79" y="174" class="name mid guest-ink">Title</text>
+  <text x="79" y="196" class="mid guest-ink">GX2 calls</text>
+  <rect class="guest" x="186" y="90" width="178" height="74" rx="8"/>
+  <text x="275" y="123" class="name mid guest-ink">GX2</text>
+  <text x="275" y="145" class="mid guest-ink">Emit Latte packets</text>
+  <rect class="host" x="408" y="90" width="210" height="74" rx="8"/>
+  <text x="513" y="123" class="name mid host-ink">Latte processor</text>
+  <text x="513" y="145" class="mid host-ink">Decode packets</text>
+  <rect class="host" x="186" y="226" width="432" height="60" rx="8"/>
+  <text x="402" y="262" class="name mid host-ink">Host GX2 implementation</text>
+  <rect class="host" x="668" y="141" width="174" height="74" rx="8"/>
+  <text x="755" y="174" class="name mid host-ink">Vulkan renderer</text>
+  <text x="755" y="196" class="mid host-ink">Draw and present</text>
+  <path class="wire" d="M144 163H163V127H180"/>
+  <path class="wire" d="M144 193H163V256H180"/>
+  <path class="wire" d="M368 127H402"/>
+  <path class="wire" d="M622 127H643V163H662"/>
+  <path class="wire" d="M622 256H643V193H662"/>
 </svg>

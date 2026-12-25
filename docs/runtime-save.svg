@@ -1,48 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="427" viewBox="0 0 880 427" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="371" viewBox="0 0 860 371" role="img" aria-labelledby="title desc">
   <title id="title">Resolving a shared save file</title>
   <desc id="desc">A synthetic path follows the default save mapping through the client view to MLC. A title ID supplies two directory components.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .code { font: 15px ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="427" fill="#0d1117"/>
-  <text x="28" y="43" class="title" text-anchor="start">Resolving a shared save file</text>
-  <text x="852" y="41" class="label" text-anchor="end">VIRTUAL NAND</text>
-  <path class="rule" d="M28 63 L852 63"/>
-  <rect class="guest" x="28" y="88" width="42" height="42"/>
-  <text x="49" y="115" class="code" text-anchor="middle" style="fill: #e6edf3">01</text>
-  <text x="90" y="104" class="name" text-anchor="start">Read the guest path</text>
-  <text x="90" y="128" class="note" text-anchor="start" style="fill: #c9d1d9">/vol/save/common/settings.bin</text>
-  <rect class="host" x="28" y="160" width="42" height="42"/>
-  <text x="49" y="187" class="code" text-anchor="middle" style="fill: #e6edf3">02</text>
-  <text x="90" y="176" class="name" text-anchor="start">Select the calling title</text>
-  <text x="90" y="200" class="note" text-anchor="start" style="fill: #c9d1d9">Example title ID 1122334455667788 splits into 11223344 and 55667788.</text>
-  <rect class="host" x="28" y="232" width="42" height="42"/>
-  <text x="49" y="259" class="code" text-anchor="middle" style="fill: #e6edf3">03</text>
-  <text x="90" y="248" class="name" text-anchor="start">Expand the save mount</text>
-  <text x="90" y="272" class="note" text-anchor="start" style="fill: #c9d1d9">/vol/storage_mlc01/usr/save/11223344/55667788/user/common/settings.bin</text>
-  <rect class="plain" x="28" y="304" width="42" height="42"/>
-  <text x="49" y="331" class="code" text-anchor="middle" style="fill: #e6edf3">04</text>
-  <text x="90" y="320" class="name" text-anchor="start">Resolve the MLC mount under RECOMP_NAND</text>
-  <text x="90" y="344" class="note" text-anchor="start" style="fill: #c9d1d9">mlc/usr/save/11223344/55667788/user/common/settings.bin</text>
-  <path class="wire" d="M49 134 v20"/>
-  <path class="wire" d="M49 206 v20"/>
-  <path class="wire" d="M49 278 v20"/>
-  <path class="rule" d="M28 370 L852 370"/>
-  <text x="28" y="401" class="note" text-anchor="start" style="fill: #c9d1d9">A per-user save replaces common with the persistent user ID. The title directories stay the same.</text>
+  <rect width="860" height="371" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="369" rx="12"/>
+  <rect class="plain" x="18" y="34" width="42" height="42" rx="4"/>
+  <text x="39" y="61" class="code mid">01</text>
+  <text x="80" y="50" class="name">Read the guest path</text>
+  <text x="80" y="74">/vol/save/common/settings.bin</text>
+  <rect class="plain" x="18" y="106" width="42" height="42" rx="4"/>
+  <text x="39" y="133" class="code mid">02</text>
+  <text x="80" y="122" class="name">Select the calling title</text>
+  <text x="80" y="146">Example title ID 1122334455667788 splits into 11223344 and 55667788.</text>
+  <rect class="plain" x="18" y="178" width="42" height="42" rx="4"/>
+  <text x="39" y="205" class="code mid">03</text>
+  <text x="80" y="194" class="name">Expand the save mount</text>
+  <text x="80" y="218">/vol/storage_mlc01/usr/save/11223344/55667788/user/common/settings.bin</text>
+  <rect class="plain" x="18" y="250" width="42" height="42" rx="4"/>
+  <text x="39" y="277" class="code mid">04</text>
+  <text x="80" y="266" class="name">Resolve the MLC mount under RECOMP_NAND</text>
+  <text x="80" y="290">mlc/usr/save/11223344/55667788/user/common/settings.bin</text>
+  <path class="wire" d="M39 80v20"/>
+  <path class="wire" d="M39 152v20"/>
+  <path class="wire" d="M39 224v20"/>
+  <path class="rule" d="M18 316L842 316"/>
+  <text x="18" y="347">A per-user save replaces common with the persistent user ID. The title directories stay the same.</text>
 </svg>

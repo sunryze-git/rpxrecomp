@@ -1,63 +1,67 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="464" viewBox="0 0 880 464" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="404" viewBox="0 0 860 404" role="img" aria-labelledby="title desc">
   <title id="title">From a Latte draw to the display</title>
   <desc id="desc">The command processor supplies draw state. Vulkan needs shader stages and resources for the draw. A scan copy makes the resulting image available for display.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="464" fill="#0d1117"/>
-  <text x="28" y="43" class="title" text-anchor="start">From a Latte draw to the display</text>
-  <text x="852" y="41" class="label" text-anchor="end">GX2 REAL MODE</text>
-  <path class="rule" d="M28 63 L852 63"/>
-  <rect class="guest" x="28" y="89" width="222" height="66"/>
-  <text x="139" y="118" class="name" text-anchor="middle" style="fill: #cfe3ff">GX2</text>
-  <text x="139" y="140" class="note" text-anchor="middle" style="fill: #c9d1d9">Write command packets</text>
-  <path class="wire" d="M254 122 H314"/>
-  <rect class="host" x="320" y="89" width="240" height="66"/>
-  <text x="440" y="118" class="name" text-anchor="middle" style="fill: #ffd9b3">Latte processor</text>
-  <text x="440" y="140" class="note" text-anchor="middle" style="fill: #c9d1d9">Decode register writes</text>
-  <path class="wire" d="M564 122 H624"/>
-  <rect class="plain" x="630" y="89" width="222" height="66"/>
-  <text x="741" y="118" class="name" text-anchor="middle" style="fill: #e6edf3">Draw state</text>
-  <text x="741" y="140" class="note" text-anchor="middle" style="fill: #c9d1d9">Shaders and bindings</text>
-  <path class="wire" d="M741 159 V182 H152 V208"/>
-  <path class="wire" d="M440 182 V208"/>
-  <path class="wire" d="M741 182 V208"/>
-  <rect class="host" x="28" y="214" width="248" height="66"/>
-  <text x="152" y="243" class="name" text-anchor="middle" style="fill: #ffd9b3">Shader stages</text>
-  <text x="152" y="265" class="note" text-anchor="middle" style="fill: #c9d1d9">SPIR-V directly or via shaderc</text>
-  <rect class="host" x="316" y="214" width="248" height="66"/>
-  <text x="440" y="243" class="name" text-anchor="middle" style="fill: #ffd9b3">Vertex buffers</text>
-  <text x="440" y="265" class="note" text-anchor="middle" style="fill: #c9d1d9">Fetch vertex attributes</text>
-  <rect class="host" x="604" y="214" width="248" height="66"/>
-  <text x="728" y="243" class="name" text-anchor="middle" style="fill: #ffd9b3">Textures</text>
-  <text x="728" y="265" class="note" text-anchor="middle" style="fill: #c9d1d9">Resolve image views</text>
-  <path class="rule" d="M152 284 L152 309"/>
-  <path class="rule" d="M152 309 L728 309"/>
-  <path class="rule" d="M728 284 L728 309"/>
-  <path class="wire" d="M440 284 V338"/>
-  <rect class="host" x="316" y="344" width="248" height="66"/>
-  <text x="440" y="373" class="name" text-anchor="middle" style="fill: #ffd9b3">Vulkan draw</text>
-  <text x="440" y="395" class="note" text-anchor="middle" style="fill: #c9d1d9">Write the render target</text>
-  <path class="wire" d="M568 377 H598"/>
-  <rect class="host" x="604" y="344" width="248" height="66"/>
-  <text x="728" y="373" class="name" text-anchor="middle" style="fill: #ffd9b3">Scan copy</text>
-  <text x="728" y="395" class="note" text-anchor="middle" style="fill: #c9d1d9">TV or GamePad output</text>
-  <text x="28" y="370" class="note" text-anchor="start" style="fill: #c9d1d9">Surface layout determines how</text>
-  <text x="28" y="392" class="note" text-anchor="start" style="fill: #c9d1d9">guest bytes map to image pixels.</text>
+  <rect width="860" height="404" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="402" rx="12"/>
+  <rect class="guest" x="18" y="17" width="14" height="14" rx="3"/><text x="40" y="29">Recompiled</text>
+  <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
+  <rect class="guest" x="18" y="63" width="222" height="66" rx="8"/>
+  <text x="129" y="92" class="name mid guest-ink">GX2</text>
+  <text x="129" y="114" class="mid guest-ink">Write command packets</text>
+  <path class="wire" d="M244 96H304"/>
+  <rect class="host" x="310" y="63" width="240" height="66" rx="8"/>
+  <text x="430" y="92" class="name mid host-ink">Latte processor</text>
+  <text x="430" y="114" class="mid host-ink">Decode register writes</text>
+  <path class="wire" d="M554 96H614"/>
+  <rect class="plain" x="620" y="63" width="222" height="66" rx="8"/>
+  <text x="731" y="92" class="name mid">Draw state</text>
+  <text x="731" y="114" class="mid">Shaders and bindings</text>
+  <path class="wire" d="M731 133V156H142V182"/>
+  <path class="wire" d="M430 156V182"/>
+  <path class="wire" d="M731 156V182"/>
+  <rect class="host" x="18" y="188" width="248" height="66" rx="8"/>
+  <text x="142" y="217" class="name mid host-ink">Shader stages</text>
+  <text x="142" y="239" class="mid host-ink">SPIR-V directly or via shaderc</text>
+  <rect class="host" x="306" y="188" width="248" height="66" rx="8"/>
+  <text x="430" y="217" class="name mid host-ink">Vertex buffers</text>
+  <text x="430" y="239" class="mid host-ink">Fetch vertex attributes</text>
+  <rect class="host" x="594" y="188" width="248" height="66" rx="8"/>
+  <text x="718" y="217" class="name mid host-ink">Textures</text>
+  <text x="718" y="239" class="mid host-ink">Resolve image views</text>
+  <path class="rule" d="M142 258L142 283"/>
+  <path class="rule" d="M142 283L718 283"/>
+  <path class="rule" d="M718 258L718 283"/>
+  <path class="wire" d="M430 258V312"/>
+  <rect class="host" x="306" y="318" width="248" height="66" rx="8"/>
+  <text x="430" y="347" class="name mid host-ink">Vulkan draw</text>
+  <text x="430" y="369" class="mid host-ink">Write the render target</text>
+  <path class="wire" d="M558 351H588"/>
+  <rect class="host" x="594" y="318" width="248" height="66" rx="8"/>
+  <text x="718" y="347" class="name mid host-ink">Scan copy</text>
+  <text x="718" y="369" class="mid host-ink">TV or GamePad output</text>
+  <text x="18" y="344">Surface layout determines how</text>
+  <text x="18" y="366">guest bytes map to image pixels.</text>
 </svg>

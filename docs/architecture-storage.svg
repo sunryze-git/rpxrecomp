@@ -1,55 +1,55 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="514" viewBox="0 0 880 514" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="448" viewBox="0 0 860 448" role="img" aria-labelledby="title desc">
   <title id="title">Guest paths on the virtual NAND</title>
   <desc id="desc">Default mappings under RECOMP_NAND. Content and saves depend on the title ID. IOSU has additional system mounts.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .label { font-weight: 600 }
+    .code { font: 15px ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="514" fill="#0d1117"/>
-  <text x="28" y="42" class="title" text-anchor="start">Guest paths on the virtual NAND</text>
-  <path class="rule" d="M28 62 L852 62"/>
-  <text x="28" y="98" class="label" text-anchor="start">GUEST PATH</text>
-  <text x="374" y="98" class="label" text-anchor="start">DIRECTORY UNDER RECOMP_NAND</text>
-  <text x="28" y="136" class="code" text-anchor="start" style="fill: #cfe3ff">/vol/storage_mlc01</text>
-  <path class="wire" d="M298 131 H346"/>
-  <text x="374" y="136" class="code" text-anchor="start" style="fill: #ffd9b3">mlc/</text>
-  <text x="28" y="170" class="code" text-anchor="start" style="fill: #cfe3ff">/vol/storage_slc01</text>
-  <path class="wire" d="M298 165 H346"/>
-  <text x="374" y="170" class="code" text-anchor="start" style="fill: #ffd9b3">slc/</text>
-  <path class="rule" d="M28 192 L852 192"/>
-  <text x="28" y="222" class="label" text-anchor="start">TITLE DIRECTORIES</text>
-  <text x="374" y="222" class="note" text-anchor="start">hi and lo are the two halves of the title ID.</text>
-  <text x="28" y="258" class="code" text-anchor="start" style="fill: #cfe3ff">/vol/content</text>
-  <path class="wire" d="M298 253 H346"/>
-  <text x="374" y="258" class="code" text-anchor="start" style="fill: #ffd9b3">mlc/{sys,usr}/title/&lt;hi&gt;/&lt;lo&gt;/content/</text>
-  <text x="28" y="292" class="code" text-anchor="start" style="fill: #cfe3ff">/vol/save/&lt;user&gt;</text>
-  <path class="wire" d="M298 287 H346"/>
-  <text x="374" y="292" class="code" text-anchor="start" style="fill: #ffd9b3">mlc/usr/save/&lt;hi&gt;/&lt;lo&gt;/user/&lt;user&gt;/</text>
-  <text x="374" y="320" class="note" text-anchor="start">&lt;user&gt; is common or a persistent user ID.</text>
-  <path class="rule" d="M28 344 L852 344"/>
-  <text x="28" y="374" class="label" text-anchor="start">IOSU SYSTEM MOUNTS</text>
-  <text x="28" y="410" class="code" text-anchor="start" style="fill: #cfe3ff">/vol/system, /vol/system_slc</text>
-  <path class="wire" d="M298 405 H346"/>
-  <text x="374" y="410" class="code" text-anchor="start" style="fill: #ffd9b3">slc/</text>
-  <text x="28" y="444" class="code" text-anchor="start" style="fill: #cfe3ff">/vol/system_ram</text>
-  <path class="wire" d="M298 439 H346"/>
-  <text x="374" y="444" class="code" text-anchor="start" style="fill: #ffd9b3">ram/</text>
-  <text x="28" y="478" class="code" text-anchor="start" style="fill: #cfe3ff">/vol/compat_slc</text>
-  <path class="wire" d="M298 473 H346"/>
-  <text x="374" y="478" class="code" text-anchor="start" style="fill: #ffd9b3">slccmpt/</text>
+  <rect width="860" height="448" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="446" rx="12"/>
+  <text x="18" y="44" class="label">Guest path</text>
+  <text x="364" y="44" class="label">Directory under RECOMP_NAND</text>
+  <text x="18" y="82" class="code guest-ink">/vol/storage_mlc01</text>
+  <path class="wire" d="M288 77H336"/>
+  <text x="364" y="82" class="code host-ink">mlc/</text>
+  <text x="18" y="116" class="code guest-ink">/vol/storage_slc01</text>
+  <path class="wire" d="M288 111H336"/>
+  <text x="364" y="116" class="code host-ink">slc/</text>
+  <path class="rule" d="M18 138L842 138"/>
+  <text x="18" y="168" class="label">Title directories</text>
+  <text x="364" y="168">hi and lo are the two halves of the title ID.</text>
+  <text x="18" y="204" class="code guest-ink">/vol/content</text>
+  <path class="wire" d="M288 199H336"/>
+  <text x="364" y="204" class="code host-ink">mlc/{sys,usr}/title/&lt;hi&gt;/&lt;lo&gt;/content/</text>
+  <text x="18" y="238" class="code guest-ink">/vol/save/&lt;user&gt;</text>
+  <path class="wire" d="M288 233H336"/>
+  <text x="364" y="238" class="code host-ink">mlc/usr/save/&lt;hi&gt;/&lt;lo&gt;/user/&lt;user&gt;/</text>
+  <text x="364" y="266">&lt;user&gt; is common or a persistent user ID.</text>
+  <path class="rule" d="M18 290L842 290"/>
+  <text x="18" y="320" class="label">IOSU system mounts</text>
+  <text x="18" y="356" class="code guest-ink">/vol/system, /vol/system_slc</text>
+  <path class="wire" d="M288 351H336"/>
+  <text x="364" y="356" class="code host-ink">slc/</text>
+  <text x="18" y="390" class="code guest-ink">/vol/system_ram</text>
+  <path class="wire" d="M288 385H336"/>
+  <text x="364" y="390" class="code host-ink">ram/</text>
+  <text x="18" y="424" class="code guest-ink">/vol/compat_slc</text>
+  <path class="wire" d="M288 419H336"/>
+  <text x="364" y="424" class="code host-ink">slccmpt/</text>
 </svg>

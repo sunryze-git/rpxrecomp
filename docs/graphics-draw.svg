@@ -1,57 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="403" viewBox="0 0 880 403" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="352" viewBox="0 0 860 352" role="img" aria-labelledby="title desc">
   <title id="title">When a draw has to wait</title>
   <desc id="desc">On a cold pipeline, a worker compiles while the renderer keeps the draw inputs. A dependent copy waits until the draw completes. A warm pipeline skips compilation.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .label { font-weight: 600 }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
     .dashed { stroke-dasharray: 5 5 }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="403" fill="#0d1117"/>
-  <text x="28" y="43" class="title" text-anchor="start">When a draw has to wait</text>
-  <text x="852" y="41" class="label" text-anchor="end">VULKAN</text>
-  <path class="rule" d="M28 63 L852 63"/>
-  <text x="28" y="101" class="label" text-anchor="start">FIRST USE  /  ASYNCHRONOUS COMPILATION</text>
-  <path class="wire" d="M190 126 H847"/>
-  <text x="194" y="150" class="note" text-anchor="start" style="fill: #c9d1d9">Draw submitted</text>
-  <path class="rule dashed" d="M194 158 L194 272"/>
-  <text x="456" y="150" class="note" text-anchor="start" style="fill: #c9d1d9">Pixels needed</text>
-  <path class="rule dashed" d="M456 158 L456 272"/>
-  <text x="688" y="150" class="note" text-anchor="start" style="fill: #c9d1d9">Pipeline ready</text>
-  <path class="rule dashed" d="M688 158 L688 272"/>
-  <text x="28" y="195" class="name" text-anchor="start">Renderer</text>
-  <rect class="plain" x="194" y="169" width="262" height="42"/>
-  <text x="325" y="196" class="note" text-anchor="middle" style="fill: #e6edf3">Retain draw inputs</text>
-  <rect class="host" x="456" y="169" width="232" height="42"/>
-  <text x="572" y="196" class="note" text-anchor="middle" style="fill: #ffd9b3">Dependent copy waits</text>
-  <rect class="host" x="688" y="169" width="74" height="42"/>
-  <text x="725" y="196" class="note" text-anchor="middle" style="fill: #ffd9b3">Draw</text>
-  <rect class="host" x="762" y="169" width="86" height="42"/>
-  <text x="805" y="196" class="note" text-anchor="middle" style="fill: #ffd9b3">Copy</text>
-  <text x="28" y="255" class="name" text-anchor="start">Worker</text>
-  <rect class="host" x="194" y="229" width="494" height="42"/>
-  <text x="441" y="256" class="note" text-anchor="middle" style="fill: #ffd9b3">Compile shaders and build the Vulkan pipeline</text>
-  <path class="wire" d="M688 250 H724 V217"/>
-  <path class="rule" d="M28 296 L852 296"/>
-  <text x="28" y="326" class="label" text-anchor="start">REUSE  /  PIPELINE ALREADY AVAILABLE</text>
-  <text x="28" y="370" class="name" text-anchor="start">Renderer</text>
-  <rect class="plain" x="194" y="344" width="172" height="42"/>
-  <text x="280" y="371" class="note" text-anchor="middle" style="fill: #e6edf3">Pipeline lookup</text>
-  <rect class="host" x="366" y="344" width="74" height="42"/>
-  <text x="403" y="371" class="note" text-anchor="middle" style="fill: #ffd9b3">Draw</text>
-  <rect class="host" x="440" y="344" width="86" height="42"/>
-  <text x="483" y="371" class="note" text-anchor="middle" style="fill: #ffd9b3">Copy</text>
+  <rect width="860" height="352" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="350" rx="12"/>
+  <text x="18" y="47" class="label">First use: the pipeline compiles</text>
+  <path class="wire" d="M180 72H837"/>
+  <text x="184" y="96">Draw submitted</text>
+  <path class="rule dashed" d="M184 104L184 218"/>
+  <text x="446" y="96">Pixels needed</text>
+  <path class="rule dashed" d="M446 104L446 218"/>
+  <text x="678" y="96">Pipeline ready</text>
+  <path class="rule dashed" d="M678 104L678 218"/>
+  <text x="18" y="141" class="name">Renderer</text>
+  <rect class="plain" x="184" y="115" width="262" height="42" rx="4"/>
+  <text x="315" y="142" class="mid">Retain draw inputs</text>
+  <rect class="host" x="446" y="115" width="232" height="42" rx="4"/>
+  <text x="562" y="142" class="mid host-ink">Dependent copy waits</text>
+  <rect class="host" x="678" y="115" width="74" height="42" rx="4"/>
+  <text x="715" y="142" class="mid host-ink">Draw</text>
+  <rect class="host" x="752" y="115" width="86" height="42" rx="4"/>
+  <text x="795" y="142" class="mid host-ink">Copy</text>
+  <text x="18" y="201" class="name">Worker</text>
+  <rect class="host" x="184" y="175" width="494" height="42" rx="4"/>
+  <text x="431" y="202" class="mid host-ink">Compile shaders and build the Vulkan pipeline</text>
+  <path class="wire" d="M678 196H714V163"/>
+  <path class="rule" d="M18 242L842 242"/>
+  <text x="18" y="272" class="label">Later use: the pipeline is ready</text>
+  <text x="18" y="316" class="name">Renderer</text>
+  <rect class="plain" x="184" y="290" width="172" height="42" rx="4"/>
+  <text x="270" y="317" class="mid">Pipeline lookup</text>
+  <rect class="host" x="356" y="290" width="74" height="42" rx="4"/>
+  <text x="393" y="317" class="mid host-ink">Draw</text>
+  <rect class="host" x="430" y="290" width="86" height="42" rx="4"/>
+  <text x="473" y="317" class="mid host-ink">Copy</text>
 </svg>

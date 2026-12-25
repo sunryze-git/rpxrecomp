@@ -1,57 +1,57 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="453" viewBox="0 0 880 453" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="398" viewBox="0 0 860 398" role="img" aria-labelledby="title desc">
   <title id="title">Finding a function without symbols</title>
   <desc id="desc">A synthetic PowerPC graph illustrates how a conditional branch, call and switch contribute different addresses to the analysis.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .label { font-weight: 600 }
+    .code { font: 15px ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="453" fill="#0d1117"/>
-  <text x="28" y="43" class="title" text-anchor="start">Finding a function without symbols</text>
-  <text x="852" y="41" class="label" text-anchor="end">POWERPC ANALYSIS</text>
-  <path class="rule" d="M28 63 L852 63"/>
-  <text x="28" y="98" class="label" text-anchor="start">FUNCTION ENTRIES</text>
-  <rect class="plain" x="28" y="114" width="238" height="66"/>
-  <text x="147" y="143" class="name" text-anchor="middle" style="fill: #e6edf3">Entry points</text>
-  <text x="147" y="165" class="note" text-anchor="middle" style="fill: #c9d1d9">RPX entry and call targets</text>
-  <rect class="plain" x="28" y="202" width="238" height="66"/>
-  <text x="147" y="231" class="name" text-anchor="middle" style="fill: #e6edf3">Code pointers</text>
-  <text x="147" y="253" class="note" text-anchor="middle" style="fill: #c9d1d9">Relocated addresses</text>
-  <path class="wire" d="M270 147 H317"/>
-  <path class="wire" d="M270 235 H293 V163 H317"/>
-  <rect class="plain" x="323" y="114" width="222" height="66"/>
-  <text x="434" y="143" class="name" text-anchor="middle" style="fill: #e6edf3">Trace one entry</text>
-  <text x="434" y="165" class="note" text-anchor="middle" style="fill: #c9d1d9">Follow reachable code</text>
-  <path class="wire" d="M549 147 H612"/>
-  <rect class="plain" x="618" y="114" width="234" height="66"/>
-  <text x="735" y="143" class="name" text-anchor="middle" style="fill: #e6edf3">Call target</text>
-  <text x="735" y="165" class="note" text-anchor="middle" style="fill: #c9d1d9">Trace as a new function</text>
-  <path class="wire" d="M434 184 V230 H552"/>
-  <rect class="plain" x="558" y="197" width="294" height="66"/>
-  <text x="705" y="226" class="name" text-anchor="middle" style="fill: #e6edf3">Conditional branch</text>
-  <text x="705" y="248" class="note" text-anchor="middle" style="fill: #c9d1d9">Follow target and fall-through</text>
-  <path class="wire" d="M434 230 V312 H552"/>
-  <rect class="plain" x="558" y="279" width="294" height="66"/>
-  <text x="705" y="308" class="name" text-anchor="middle" style="fill: #e6edf3">Switch through a table</text>
-  <text x="705" y="330" class="note" text-anchor="middle" style="fill: #c9d1d9">Include recovered case targets</text>
-  <text x="28" y="318" class="name" text-anchor="start">Within the same function</text>
-  <text x="28" y="342" class="note" text-anchor="start" style="fill: #c9d1d9">Stop a path at another known entry.</text>
-  <path class="rule" d="M28 368 L852 368"/>
-  <text x="28" y="402" class="code" text-anchor="start" style="fill: #e6edf3">emit.rs</text>
-  <text x="142" y="402" class="note" text-anchor="start" style="fill: #c9d1d9">Write C for the traced instructions and record guest addresses for dispatch.</text>
-  <text x="142" y="428" class="note" text-anchor="start" style="fill: #c9d1d9">The generated function table maps those addresses to native functions.</text>
+  <rect width="860" height="398" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="396" rx="12"/>
+  <text x="18" y="44" class="label">Function entries</text>
+  <rect class="plain" x="18" y="60" width="238" height="66" rx="8"/>
+  <text x="137" y="89" class="name mid">Entry points</text>
+  <text x="137" y="111" class="mid">RPX entry and call targets</text>
+  <rect class="plain" x="18" y="148" width="238" height="66" rx="8"/>
+  <text x="137" y="177" class="name mid">Code pointers</text>
+  <text x="137" y="199" class="mid">Relocated addresses</text>
+  <path class="wire" d="M260 93H307"/>
+  <path class="wire" d="M260 181H283V109H307"/>
+  <rect class="plain" x="313" y="60" width="222" height="66" rx="8"/>
+  <text x="424" y="89" class="name mid">Trace one entry</text>
+  <text x="424" y="111" class="mid">Follow reachable code</text>
+  <path class="wire" d="M539 93H602"/>
+  <rect class="plain" x="608" y="60" width="234" height="66" rx="8"/>
+  <text x="725" y="89" class="name mid">Call target</text>
+  <text x="725" y="111" class="mid">Trace as a new function</text>
+  <path class="wire" d="M424 130V176H542"/>
+  <rect class="plain" x="548" y="143" width="294" height="66" rx="8"/>
+  <text x="695" y="172" class="name mid">Conditional branch</text>
+  <text x="695" y="194" class="mid">Follow target and fall-through</text>
+  <path class="wire" d="M424 176V258H542"/>
+  <rect class="plain" x="548" y="225" width="294" height="66" rx="8"/>
+  <text x="695" y="254" class="name mid">Switch through a table</text>
+  <text x="695" y="276" class="mid">Include recovered case targets</text>
+  <text x="18" y="264" class="name">Within the same function</text>
+  <text x="18" y="288">Stop a path at another known entry.</text>
+  <path class="rule" d="M18 314L842 314"/>
+  <text x="18" y="348" class="code">emit.rs</text>
+  <text x="132" y="348">Writes LLVM IR or C for the traced instructions and records their guest addresses.</text>
+  <text x="132" y="374">At run time a table maps those addresses to native functions.</text>
 </svg>

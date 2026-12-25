@@ -1,57 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="310" viewBox="0 0 880 310" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="278" viewBox="0 0 860 278" role="img" aria-labelledby="title desc">
   <title id="title">From console files to native code</title>
   <desc id="desc">rpxrecomp generates LLVM IR and C for PowerPC and C for ARM. Clang and the C compiler build the two shared objects that cafe loads.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .label { font-weight: 600 }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="310" fill="#0d1117"/>
-  <text x="28" y="42" class="title" text-anchor="start">From console files to native code</text>
-  <path class="rule" d="M28 62 L852 62"/>
-  <text x="28" y="98" class="label" text-anchor="start">INPUT</text>
-  <text x="210" y="98" class="label" text-anchor="start">RPXRECOMP</text>
-  <text x="448" y="98" class="label" text-anchor="start">CLANG, CC</text>
-  <text x="704" y="98" class="label" text-anchor="start">RUNTIME</text>
-  <rect class="plain" x="28" y="116" width="144" height="74"/>
-  <text x="100" y="149" class="name" text-anchor="middle" style="fill: #e6edf3">RPX / RPL</text>
-  <text x="100" y="171" class="note" text-anchor="middle">PowerPC</text>
-  <rect class="plain" x="210" y="116" width="200" height="74"/>
-  <text x="310" y="149" class="name" text-anchor="middle" style="fill: #e6edf3">PowerPC to IR, C</text>
-  <text x="310" y="171" class="note" text-anchor="middle">Generate sources</text>
-  <rect class="guest" x="448" y="116" width="190" height="74"/>
-  <text x="543" y="149" class="name" text-anchor="middle" style="fill: #cfe3ff">set.so</text>
-  <text x="543" y="171" class="note" text-anchor="middle">Title and libraries</text>
-  <path class="wire" d="M176 153 H204"/>
-  <path class="wire" d="M414 153 H442"/>
-  <path class="wire" d="M642 153 H698"/>
-  <rect class="plain" x="28" y="210" width="144" height="74"/>
-  <text x="100" y="243" class="name" text-anchor="middle" style="fill: #e6edf3">fw.img</text>
-  <text x="100" y="265" class="note" text-anchor="middle">Decrypted body</text>
-  <rect class="plain" x="210" y="210" width="200" height="74"/>
-  <text x="310" y="243" class="name" text-anchor="middle" style="fill: #e6edf3">ARM / Thumb to C</text>
-  <text x="310" y="265" class="note" text-anchor="middle">Generate C sources</text>
-  <rect class="guest" x="448" y="210" width="190" height="74"/>
-  <text x="543" y="243" class="name" text-anchor="middle" style="fill: #cfe3ff">iosu.so</text>
-  <text x="543" y="265" class="note" text-anchor="middle">IOSU processes</text>
-  <path class="wire" d="M176 247 H204"/>
-  <path class="wire" d="M414 247 H442"/>
-  <path class="wire" d="M642 247 H698"/>
-  <rect class="host" x="704" y="116" width="148" height="168"/>
-  <text x="778" y="196" class="name" text-anchor="middle" style="fill: #ffd9b3">cafe</text>
-  <text x="778" y="218" class="note" text-anchor="middle">Loads both</text>
+  <rect width="860" height="278" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="276" rx="12"/>
+  <rect class="guest" x="18" y="17" width="14" height="14" rx="3"/><text x="40" y="29">Recompiled</text>
+  <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
+  <text x="18" y="72" class="label">Input</text>
+  <text x="200" y="72" class="label">rpxrecomp</text>
+  <text x="438" y="72" class="label">Clang and cc</text>
+  <text x="694" y="72" class="label">Runtime</text>
+  <rect class="plain" x="18" y="90" width="144" height="74" rx="8"/>
+  <text x="90" y="123" class="name mid">RPX / RPL</text>
+  <text x="90" y="145" class="mid">PowerPC</text>
+  <rect class="plain" x="200" y="90" width="200" height="74" rx="8"/>
+  <text x="300" y="123" class="name mid">PowerPC to IR, C</text>
+  <text x="300" y="145" class="mid">Generate sources</text>
+  <rect class="guest" x="438" y="90" width="190" height="74" rx="8"/>
+  <text x="533" y="123" class="name mid guest-ink">set.so</text>
+  <text x="533" y="145" class="mid guest-ink">Title and libraries</text>
+  <path class="wire" d="M166 127H194"/>
+  <path class="wire" d="M404 127H432"/>
+  <path class="wire" d="M632 127H688"/>
+  <rect class="plain" x="18" y="184" width="144" height="74" rx="8"/>
+  <text x="90" y="217" class="name mid">fw.img</text>
+  <text x="90" y="239" class="mid">Decrypted body</text>
+  <rect class="plain" x="200" y="184" width="200" height="74" rx="8"/>
+  <text x="300" y="217" class="name mid">ARM / Thumb to C</text>
+  <text x="300" y="239" class="mid">Generate C sources</text>
+  <rect class="guest" x="438" y="184" width="190" height="74" rx="8"/>
+  <text x="533" y="217" class="name mid guest-ink">iosu.so</text>
+  <text x="533" y="239" class="mid guest-ink">IOSU processes</text>
+  <path class="wire" d="M166 221H194"/>
+  <path class="wire" d="M404 221H432"/>
+  <path class="wire" d="M632 221H688"/>
+  <rect class="host" x="694" y="90" width="148" height="168" rx="8"/>
+  <text x="768" y="170" class="name mid host-ink">cafe</text>
+  <text x="768" y="192" class="mid host-ink">Loads both</text>
 </svg>

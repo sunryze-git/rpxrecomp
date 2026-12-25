@@ -1,57 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="428" viewBox="0 0 880 428" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="399" viewBox="0 0 860 399" role="img" aria-labelledby="title desc">
   <title id="title">From startup to the foreground</title>
   <desc id="desc">MCP completes PowerPC startup before root starts the HOME Menu and the first master title. Standalone bundles take a separate path.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
-    .dashed { stroke-dasharray: 5 5 }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .label { font-weight: 600 }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="428" fill="#0d1117"/>
-  <text x="28" y="43" class="title" text-anchor="start">From startup to the foreground</text>
-  <text x="852" y="41" class="label" text-anchor="end">SYSTEM BOOT</text>
-  <path class="rule" d="M28 63 L852 63"/>
-  <text x="28" y="99" class="label" text-anchor="start">INSTALLED TITLE</text>
-  <rect class="host" x="28" y="118" width="224" height="66"/>
-  <text x="140" y="147" class="name" text-anchor="middle" style="fill: #ffd9b3">cafe</text>
-  <text x="140" y="169" class="note" text-anchor="middle" style="fill: #c9d1d9">Load iosu.so</text>
-  <rect class="guest" x="328" y="118" width="224" height="66"/>
-  <text x="440" y="147" class="name" text-anchor="middle" style="fill: #cfe3ff">MCP</text>
-  <text x="440" y="169" class="note" text-anchor="middle" style="fill: #c9d1d9">Start IOSU services</text>
-  <rect class="guest" x="628" y="118" width="224" height="66"/>
-  <text x="740" y="147" class="name" text-anchor="middle" style="fill: #cfe3ff">root</text>
-  <text x="740" y="169" class="note" text-anchor="middle" style="fill: #c9d1d9">Start both in order</text>
-  <path class="wire" d="M256 151 H322"/>
-  <path class="wire" d="M556 151 H622"/>
-  <path class="wire" d="M740 188 V201 H440 V211"/>
-  <rect class="guest" x="328" y="217" width="224" height="66"/>
-  <text x="440" y="246" class="name" text-anchor="middle" style="fill: #cfe3ff">2. First master title</text>
-  <text x="440" y="268" class="note" text-anchor="middle" style="fill: #c9d1d9">Selected or default</text>
-  <rect class="guest" x="28" y="217" width="224" height="66"/>
-  <text x="140" y="246" class="name" text-anchor="middle" style="fill: #cfe3ff">1. HOME Menu</text>
-  <text x="140" y="268" class="note" text-anchor="middle" style="fill: #c9d1d9">Process 5</text>
-  <path class="wire" d="M440 201 H140 V211"/>
-  <path class="rule" d="M28 300 L852 300"/>
-  <text x="28" y="327" class="label" text-anchor="start">STANDALONE RPX</text>
-  <rect class="host" x="28" y="339" width="224" height="66"/>
-  <text x="140" y="368" class="name" text-anchor="middle" style="fill: #ffd9b3">cafe</text>
-  <text x="140" y="390" class="note" text-anchor="middle" style="fill: #c9d1d9">Load standalone bundle</text>
-  <path class="wire" d="M256 372 H322"/>
-  <rect class="guest" x="328" y="339" width="224" height="66"/>
-  <text x="440" y="368" class="name" text-anchor="middle" style="fill: #cfe3ff">RPX entry point</text>
-  <text x="440" y="390" class="note" text-anchor="middle" style="fill: #c9d1d9">No installed title ID</text>
-  <text x="600" y="377" class="note" text-anchor="start" style="fill: #c9d1d9">Skips the root boot sequence.</text>
+  <rect width="860" height="399" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="397" rx="12"/>
+  <rect class="guest" x="18" y="17" width="14" height="14" rx="3"/><text x="40" y="29">Recompiled</text>
+  <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
+  <text x="18" y="73" class="label">Installed title</text>
+  <rect class="host" x="18" y="92" width="224" height="66" rx="8"/>
+  <text x="130" y="121" class="name mid host-ink">cafe</text>
+  <text x="130" y="143" class="mid host-ink">Load iosu.so</text>
+  <rect class="guest" x="318" y="92" width="224" height="66" rx="8"/>
+  <text x="430" y="121" class="name mid guest-ink">MCP</text>
+  <text x="430" y="143" class="mid guest-ink">Start IOSU services</text>
+  <rect class="guest" x="618" y="92" width="224" height="66" rx="8"/>
+  <text x="730" y="121" class="name mid guest-ink">root</text>
+  <text x="730" y="143" class="mid guest-ink">Start both in order</text>
+  <path class="wire" d="M246 125H312"/>
+  <path class="wire" d="M546 125H612"/>
+  <path class="wire" d="M730 162V175H430V185"/>
+  <rect class="guest" x="318" y="191" width="224" height="66" rx="8"/>
+  <text x="430" y="220" class="name mid guest-ink">2. First master title</text>
+  <text x="430" y="242" class="mid guest-ink">Selected or default</text>
+  <rect class="guest" x="18" y="191" width="224" height="66" rx="8"/>
+  <text x="130" y="220" class="name mid guest-ink">1. HOME Menu</text>
+  <text x="130" y="242" class="mid guest-ink">Process 5</text>
+  <path class="wire" d="M430 175H130V185"/>
+  <path class="rule" d="M18 274L842 274"/>
+  <text x="18" y="301" class="label">Standalone RPX</text>
+  <rect class="host" x="18" y="313" width="224" height="66" rx="8"/>
+  <text x="130" y="342" class="name mid host-ink">cafe</text>
+  <text x="130" y="364" class="mid host-ink">Load standalone bundle</text>
+  <path class="wire" d="M246 346H312"/>
+  <rect class="guest" x="318" y="313" width="224" height="66" rx="8"/>
+  <text x="430" y="342" class="name mid guest-ink">RPX entry point</text>
+  <text x="430" y="364" class="mid guest-ink">No installed title ID</text>
+  <text x="590" y="351">Skips the root boot sequence.</text>
 </svg>

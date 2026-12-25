@@ -1,53 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="464" viewBox="0 0 880 464" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="435" viewBox="0 0 860 435" role="img" aria-labelledby="title desc">
   <title id="title">Replacing the running title</title>
   <desc id="desc">A launch request records the target and arguments. Root recycles the current master, starts the prepared title through MCP and the new coreinit reads the arguments.</desc>
   <style>
-    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
-    .title { font-size: 24px; font-weight: bold }
-    .name { font-size: 18px; font-weight: bold }
-    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
-    .note { font-size: 15px; fill: #8b949e }
-    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
-    .guest { fill: #0f2238; stroke: #58a6ff }
-    .host { fill: #2b1d0e; stroke: #e3883e }
-    .plain { fill: #161b22; stroke: #6e7681 }
-    .rule { stroke: #6e7681 }
-    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .code { font: 15px ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .rule { fill: none; stroke: var(--line) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
     .dashed { stroke-dasharray: 5 5 }
+    .tip { fill: var(--line) }
   </style>
   <defs>
-    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
-    </marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
   </defs>
-  <rect width="880" height="464" fill="#0d1117"/>
-  <text x="28" y="43" class="title" text-anchor="start">Replacing the running title</text>
-  <text x="852" y="41" class="label" text-anchor="end">TITLE SWITCH</text>
-  <path class="rule" d="M28 63 L852 63"/>
-  <rect class="guest" x="28" y="86" width="224" height="66"/>
-  <text x="140" y="115" class="name" text-anchor="middle" style="fill: #cfe3ff">Current title</text>
-  <text x="140" y="137" class="note" text-anchor="middle" style="fill: #c9d1d9">Menu or application</text>
-  <path class="rule dashed" d="M140 152 L140 306"/>
-  <rect class="host" x="328" y="86" width="224" height="66"/>
-  <text x="440" y="115" class="name" text-anchor="middle" style="fill: #ffd9b3">PowerPC kernel</text>
-  <text x="440" y="137" class="note" text-anchor="middle" style="fill: #c9d1d9">Pending launch</text>
-  <path class="rule dashed" d="M440 152 L440 426"/>
-  <rect class="guest" x="628" y="86" width="224" height="66"/>
-  <text x="740" y="115" class="name" text-anchor="middle" style="fill: #cfe3ff">root</text>
-  <text x="740" y="137" class="note" text-anchor="middle" style="fill: #c9d1d9">System supervisor</text>
-  <path class="rule dashed" d="M740 152 L740 426"/>
-  <text x="290" y="187" class="note" text-anchor="middle" style="fill: #c9d1d9">Launch by ID or path</text>
-  <path class="wire" d="M143 196 H435"/>
-  <text x="290" y="231" class="note" text-anchor="middle" style="fill: #c9d1d9">Request exit</text>
-  <path class="wire" d="M437 240 H145"/>
-  <text x="290" y="275" class="note" text-anchor="middle" style="fill: #c9d1d9">Master exits</text>
-  <path class="wire" d="M143 284 H435"/>
-  <text x="590" y="319" class="note" text-anchor="middle" style="fill: #c9d1d9">Recycle and start next title</text>
-  <path class="wire" d="M737 328 H445"/>
-  <rect class="plain" x="274" y="351" width="332" height="66"/>
-  <text x="440" y="380" class="name" text-anchor="middle" style="fill: #e6edf3">Prepared title and arguments</text>
-  <text x="440" y="402" class="note" text-anchor="middle" style="fill: #c9d1d9">Kept when root requests the default</text>
-  <path class="wire" d="M440 420 V441 H150"/>
-  <text x="140" y="403" class="name" text-anchor="middle" style="fill: #cfe3ff">New coreinit</text>
-  <text x="140" y="424" class="code" text-anchor="middle" style="fill: #c9d1d9">__KernelGetInfo(3)</text>
+  <rect width="860" height="435" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="433" rx="12"/>
+  <rect class="guest" x="18" y="17" width="14" height="14" rx="3"/><text x="40" y="29">Recompiled</text>
+  <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
+  <rect class="guest" x="18" y="60" width="224" height="66" rx="8"/>
+  <text x="130" y="89" class="name mid guest-ink">Current title</text>
+  <text x="130" y="111" class="mid guest-ink">Menu or application</text>
+  <path class="rule dashed" d="M130 126L130 280"/>
+  <rect class="host" x="318" y="60" width="224" height="66" rx="8"/>
+  <text x="430" y="89" class="name mid host-ink">PowerPC kernel</text>
+  <text x="430" y="111" class="mid host-ink">Pending launch</text>
+  <path class="rule dashed" d="M430 126L430 400"/>
+  <rect class="guest" x="618" y="60" width="224" height="66" rx="8"/>
+  <text x="730" y="89" class="name mid guest-ink">root</text>
+  <text x="730" y="111" class="mid guest-ink">System supervisor</text>
+  <path class="rule dashed" d="M730 126L730 400"/>
+  <text x="280" y="161" class="mid">Launch by ID or path</text>
+  <path class="wire" d="M133 170H425"/>
+  <text x="280" y="205" class="mid">Request exit</text>
+  <path class="wire" d="M427 214H135"/>
+  <text x="280" y="249" class="mid">Master exits</text>
+  <path class="wire" d="M133 258H425"/>
+  <text x="580" y="293" class="mid">Recycle and start next title</text>
+  <path class="wire" d="M727 302H435"/>
+  <rect class="plain" x="264" y="325" width="332" height="66" rx="8"/>
+  <text x="430" y="354" class="name mid">Prepared title and arguments</text>
+  <text x="430" y="376" class="mid">Kept when root requests the default</text>
+  <path class="wire" d="M430 394V415H140"/>
+  <text x="130" y="377" class="name mid guest-ink">New coreinit</text>
+  <text x="130" y="398" class="code mid">__KernelGetInfo(3)</text>
 </svg>
