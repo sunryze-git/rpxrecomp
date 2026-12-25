@@ -13,7 +13,11 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// Folds whole blocks into the hash.
+type Compress = fn(&mut [u32; 8], &[[u8; 64]]);
+
 struct State {
+    compress: Compress,
     hash: [u32; 8],
     block: [u8; 64],
     filled: usize,
@@ -21,8 +25,9 @@ struct State {
 }
 
 impl State {
-    fn new() -> State {
+    fn new(compress: Compress) -> State {
         State {
+            compress,
             hash: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
                 0x5be0cd19,
@@ -35,49 +40,20 @@ impl State {
 
     fn update(&mut self, mut data: &[u8]) {
         self.length += data.len() as u64;
-        while !data.is_empty() {
+        if self.filled > 0 {
             let count = data.len().min(64 - self.filled);
             self.block[self.filled..self.filled + count].copy_from_slice(&data[..count]);
             self.filled += count;
             data = &data[count..];
-            if self.filled == 64 {
-                self.compress();
-                self.filled = 0;
+            if self.filled < 64 {
+                return;
             }
+            (self.compress)(&mut self.hash, std::slice::from_ref(&self.block));
         }
-    }
-
-    fn compress(&mut self) {
-        let mut w = [0u32; 64];
-        for (i, word) in self.block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.hash;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choose = (e & f) ^ (!e & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(choose)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(majority);
-            (h, g, f, e, d, c, b, a) =
-                (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-        }
-        for (state, value) in self.hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *state = state.wrapping_add(value);
-        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        (self.compress)(&mut self.hash, blocks);
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.filled = rest.len();
     }
 
     fn finish(mut self) -> String {
@@ -91,15 +67,144 @@ impl State {
     }
 }
 
+fn portable(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    for block in blocks {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *hash;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(choose)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(majority);
+            (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (state, value) in hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *state = state.wrapping_add(value);
+        }
+    }
+}
+
+/// The CPU's SHA-256 instructions where it has them.
+fn compressor() -> Compress {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") {
+        // SAFETY: the CPU has the features the function is compiled for.
+        return |hash, blocks| unsafe { sha_ni(hash, blocks) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: the CPU has the features the function is compiled for.
+        return |hash, blocks| unsafe { armv8_sha2(hash, blocks) };
+    }
+    portable
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse4.1")]
+fn sha_ni(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    use std::arch::x86_64::*;
+    // SAFETY: each unaligned load and store covers 16 bytes of its array.
+    unsafe {
+        // The instructions keep the state as ABEF and CDGH.
+        let dcba = _mm_loadu_si128(hash.as_ptr().cast());
+        let hgfe = _mm_loadu_si128(hash.as_ptr().add(4).cast());
+        let cdab = _mm_shuffle_epi32(dcba, 0xb1);
+        let efgh = _mm_shuffle_epi32(hgfe, 0x1b);
+        let mut abef = _mm_alignr_epi8(cdab, efgh, 8);
+        let mut cdgh = _mm_blend_epi16(efgh, cdab, 0xf0);
+        let big_endian = _mm_set_epi64x(0x0c0d0e0f08090a0b, 0x0405060700010203);
+        for block in blocks {
+            let before = (abef, cdgh);
+            // The last 16 words of the message schedule, four to a register.
+            let mut w: [__m128i; 4] = std::array::from_fn(|i| {
+                let word = _mm_loadu_si128(block.as_ptr().add(16 * i).cast());
+                _mm_shuffle_epi8(word, big_endian)
+            });
+            for i in 0..16 {
+                if i >= 4 {
+                    let partial = _mm_add_epi32(
+                        _mm_sha256msg1_epu32(w[i % 4], w[(i + 1) % 4]),
+                        _mm_alignr_epi8(w[(i + 3) % 4], w[(i + 2) % 4], 4),
+                    );
+                    w[i % 4] = _mm_sha256msg2_epu32(partial, w[(i + 3) % 4]);
+                }
+                let k = _mm_loadu_si128(K.as_ptr().add(4 * i).cast());
+                let sum = _mm_add_epi32(w[i % 4], k);
+                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, sum);
+                abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(sum, 0x0e));
+            }
+            abef = _mm_add_epi32(abef, before.0);
+            cdgh = _mm_add_epi32(cdgh, before.1);
+        }
+        let feba = _mm_shuffle_epi32(abef, 0x1b);
+        let dchg = _mm_shuffle_epi32(cdgh, 0xb1);
+        _mm_storeu_si128(hash.as_mut_ptr().cast(), _mm_blend_epi16(feba, dchg, 0xf0));
+        _mm_storeu_si128(
+            hash.as_mut_ptr().add(4).cast(),
+            _mm_alignr_epi8(dchg, feba, 8),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+fn armv8_sha2(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    use std::arch::aarch64::*;
+    // SAFETY: each load and store covers 16 bytes of its array.
+    unsafe {
+        let mut abcd = vld1q_u32(hash.as_ptr());
+        let mut efgh = vld1q_u32(hash.as_ptr().add(4));
+        for block in blocks {
+            let before = (abcd, efgh);
+            // The last 16 words of the message schedule, four to a register.
+            let mut w: [uint32x4_t; 4] = std::array::from_fn(|i| {
+                let bytes = vld1q_u8(block.as_ptr().add(16 * i));
+                vreinterpretq_u32_u8(vrev32q_u8(bytes))
+            });
+            for i in 0..16 {
+                if i >= 4 {
+                    let partial = vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]);
+                    w[i % 4] = vsha256su1q_u32(partial, w[(i + 2) % 4], w[(i + 3) % 4]);
+                }
+                let sum = vaddq_u32(w[i % 4], vld1q_u32(K.as_ptr().add(4 * i)));
+                let old = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, sum);
+                efgh = vsha256h2q_u32(efgh, old, sum);
+            }
+            abcd = vaddq_u32(abcd, before.0);
+            efgh = vaddq_u32(efgh, before.1);
+        }
+        vst1q_u32(hash.as_mut_ptr(), abcd);
+        vst1q_u32(hash.as_mut_ptr().add(4), efgh);
+    }
+}
+
 pub fn bytes(data: &[u8]) -> String {
-    let mut state = State::new();
+    let mut state = State::new(compressor());
     state.update(data);
     state.finish()
 }
 
 pub fn file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
-    let mut state = State::new();
+    let mut state = State::new(compressor());
     let mut buffer = vec![0; 1 << 16];
     loop {
         let count = file.read(&mut buffer)?;
@@ -107,5 +212,63 @@ pub fn file(path: &Path) -> io::Result<String> {
             return Ok(state.finish());
         }
         state.update(&buffer[..count]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(compress: Compress, pieces: &[&[u8]]) -> String {
+        let mut state = State::new(compress);
+        for piece in pieces {
+            state.update(piece);
+        }
+        state.finish()
+    }
+
+    #[test]
+    fn both_paths_match_known_values() {
+        let million = vec![b'a'; 1_000_000];
+        for (data, expected) in [
+            (
+                &b""[..],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                &million,
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            ),
+        ] {
+            assert_eq!(hash(portable, &[data]), expected);
+            assert_eq!(hash(compressor(), &[data]), expected);
+        }
+    }
+
+    #[test]
+    fn hardware_and_portable_paths_agree() {
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 197 + i / 7) as u8).collect();
+        for length in 0..=data.len() {
+            let data = &data[..length];
+            let expected = hash(portable, &[data]);
+            assert_eq!(hash(compressor(), &[data]), expected, "length {length}");
+            for step in [1, 3, 7, 31, 63, 65, 127, 129] {
+                let pieces: Vec<&[u8]> = data.chunks(step).collect();
+                assert_eq!(hash(portable, &pieces), expected, "{length} by {step}");
+                assert_eq!(hash(compressor(), &pieces), expected, "{length} by {step}");
+            }
+        }
+        for first in 0..=129 {
+            let pieces = [&data[..first], &[], &data[first..]];
+            assert_eq!(hash(compressor(), &pieces), hash(portable, &[&data]));
+        }
     }
 }
