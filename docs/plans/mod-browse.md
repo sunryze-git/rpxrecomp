@@ -1,6 +1,6 @@
 # Find and install mods in Cafe
 
-Status: approved by the user on 2026-12-25 ("yes to all"). Creating the public repository is a separate question. Third scope for #53, after mod identity (#229) and the catalog.
+Status: approved by the user on 2026-12-25 ("yes to all"). The public repository exists since the same day. Third scope for #53, after mod identity (#229) and the catalog.
 
 ## Goal
 
@@ -57,18 +57,25 @@ the index comes from there too. A signed index is under Later in the catalog's p
 
 ## Chunks
 
-- [ ] Catalog: the commit in the index, with a test
-- [ ] A `ModCatalog` class: load and check the index, download, check and hand over to `ModStore`, with tests against
-      a local server
-- [ ] The page, its states, focus and controller use, with `window_test`
-- [ ] The Mods page wording that was left for this scope (mod-identity.md, Later)
-- [ ] Usage docs, the packaged build, independent review
+- [x] Catalog: the commit in the index, with a test, and a workflow that publishes the index on a branch named `index`
+- [x] `ModCatalog` (ui/modcatalog.cpp): load and check the index, download, check and hand over to `ModStore`, with
+      tests against a local server (`check-modcatalog`)
+- [x] The page (ui/FindMods.qml), its states, focus and controller use, with `window_test`. "Details" is a button of
+      its own instead of a press on the row, so that a controller reaches it.
+- [x] The Mods page wording that was left for this scope. The Folder and Remove buttons are quiet already.
+- [x] Usage docs
+- [x] Two independent reviews (Astra, then Gemini Neon with its own tests under ASan and UBSan), their findings fixed.
+      Not changed: deleting `ModCatalog` inside its own signals, which nothing in Cafe does.
+- [x] The full suite on the final code
+- [x] The packaged build against the real catalog, in a Fedora container without developer tools, with and without a
+      network. The catalog has no mods yet, so the install was tried with a build that takes the catalog's own test
+      mods from the public repository over HTTPS.
 
-## Open points to measure
+## Measured and open
 
-- How GitHub's raw file server treats 2,000 requests in a row. If it slows or refuses them, large mods need an
-  archive after all, or a lower limit.
-- What a Cafe build calls its own version, for `min_cafe`. The first release is being prepared in #232.
+- GitHub's raw file server gave 200 small files in 3.1 s, six at a time, and 100 one by one in 9.5 s (2026-12-25),
+  none refused. 2,000 in a row were not tried. A refusal ends the download with a message.
+- A Cafe build only knows its version once #232 lands. Until then no mod is held back by `min_cafe`.
 
 ## Decisions (user, 2026-12-25)
 
@@ -78,7 +85,17 @@ the index comes from there too. A signed index is under Later in the catalog's p
 
 ## Later
 
+- `runtime/mods.cpp` accepts a vertical tab between patch bytes and text that is not UTF-8, `src/mods.rs` does not. Such
+  a mod is listed but skipped by the compiler. The catalog's own check uses the Rust reader, so it takes none.
 - A mark on the Mods tab when an update exists. It would need a check in the background.
 - Native plugins, once the catalog takes them, with the existing question before they run.
 - Pictures, search and sorting, once the catalog is large enough to need them.
 - Other catalogs.
+
+## Friction
+
+- `main` changed how the arrow keys move while this waited, so the page's own left and right wiring became needless.
+- Cafe rebuilds the font cache at each start if its cache folder is new and slow. Use a warm one for pictures.
+- Keys sent to a window under Xvfb without a window manager are lost, because it never gets the focus.
+- A test that leaves its server in another state fails much later, at a wait that names nothing. gdb stopped on SIGPIPE
+  first and pointed at the wrong line: use `handle SIGPIPE nostop pass`.

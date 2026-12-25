@@ -11,6 +11,8 @@ Column {
     property bool running: false
     property string runningName
     property string confirmingId: ""
+    signal find
+    function focusFind() { findButton.forceActiveFocus(Qt.TabFocusReason) }
     readonly property bool locked: running || NandStore.busy
     width: parent ? parent.width : 0
 
@@ -21,7 +23,7 @@ Column {
             const prefix = ModStore.modsDir + "/"
             if (text.startsWith(prefix)) text = text.slice(prefix.length)
         }
-        return text
+        return text.replace("/mod.toml: ", ": ")
     }
     // What a mod changes, and which other games it changes too.
     function summary(mod) {
@@ -32,7 +34,7 @@ Column {
         const others = mod.titleIds.filter(id => id.toLowerCase() !== page.titleId.toLowerCase()).map(id => titles.find(id).name).filter(name => name)
         return (mod.otherVersion ? "Made for another version of this game, so it is not used. " : "")
             + (mod.version ? "Version " + mod.version + ". " : "")
-            + (parts.length > 0 ? parts.join(", ") : "No runtime or code changes")
+            + (parts.length > 0 ? parts.join(", ") : "Changes nothing")
             + (mod.requiresRebuild ? ". Changing it needs a rebuild" : "") + (others.length > 0 ? ". Also for " + others.join(", ") : "")
     }
 
@@ -42,7 +44,7 @@ Column {
         function onChanged() { page.revision += 1 }
     }
     readonly property var items: revision >= 0 && titleId.length > 0 ? ModStore.modsForTitle(titleId) : []
-    readonly property int enabledCount: items.filter(item => item.enabled).length
+    readonly property int enabledCount: items.filter(item => item.enabled && !item.otherVersion).length
     readonly property bool needsRebuild: revision >= 0 && titleId.length > 0 && ModStore.titleNeedsRebuild(titleId)
     onTitleIdChanged: confirmingId = ""
     // How adding or removing a mod went is for this visit.
@@ -84,7 +86,14 @@ Column {
                 symbol: "plus"
                 text: "Add mod"
                 enabled: !page.locked
+                KeyNavigation.right: findButton
                 onClicked: chooser.open()
+            }
+            CafeButton {
+                id: findButton
+                text: "Find mods"
+                Accessible.name: "Find mods for " + page.name + " on the internet"
+                onClicked: page.find()
             }
         }
     }
@@ -292,7 +301,7 @@ Column {
         visible: page.items.length === 0 && !page.locked
         width: parent.width
         topPadding: Theme.s3
-        text: "Add a mod folder (mod.toml) or a Cemu graphic pack (rules.txt), or drop one on this window."
+        text: "Find mods on the internet, or add a mod folder or a Cemu graphic pack. You can also drop one on this window."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
@@ -479,10 +488,11 @@ Column {
 
                 Text {
                     width: parent.width
-                    text: "Skipped invalid mod manifests"
+                    text: "Cafe skipped these folders in the mods folder. Fix the line named here, or remove the folder."
                     color: Theme.danger
                     font.pixelSize: Theme.tBody
                     font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
                 }
                 Repeater {
                     model: ModStore.warnings

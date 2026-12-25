@@ -232,6 +232,25 @@ Item {
                 ModStore.clearRebuildNeeded(NandStore.rebuildingId)
         }
     }
+    // A download goes on while other pages are open, but not beside a game or a storage task.
+    function showsMod(id) {
+        return nav.current === gamePage && !!pages.item?.finding && ModCatalog.modsForTitle(selectedId).some(mod => mod.id === id)
+    }
+    readonly property bool modsWait: running || starting || NandStore.busy
+    onModsWaitChanged: if (modsWait && ModCatalog.installing.length > 0) {
+        ModCatalog.cancel()
+        notice("Stopped the download of a mod")
+    }
+    Connections {
+        target: ModCatalog
+        function onDownloaded(folder, id) {
+            ModStore.importMod(folder)
+            // The Mods tab shows the status itself.
+            const modsTab = nav.current === gamePage && pages.item?.section === 1 && !pages.item.finding
+            if (!modsTab && !shell.showsMod(id)) shell.notice(ModStore.status)
+        }
+        function onFailed(message, id) { if (!shell.showsMod(id)) shell.notice("Could not install the mod. " + message) }
+    }
     // A mod goes to the selected game unless it names another, and the settings of the game it changes open.
     function addMods(urls) {
         const added = []

@@ -107,6 +107,11 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
   A mod with native code runs with your full permissions, so it is imported turned off, and Cafe asks before it
   turns one on. An update of such a mod that changes any file but `mod.toml` is
   turned off again.
+- **Find mods**, beside Add mod, lists the mods for this game in the
+  [mod catalog](https://github.com/sunryze-git/rpxrecomp-mods) and installs or updates them. An installed mod is on.
+  Opening that page is the only time Cafe itself connects to the internet. It loads the list and the mods you
+  choose from GitHub, which sees your address and those files, and sends nothing about you or your games. The
+  setting for a game's own internet access does not change this. A download stops when a game or a storage task starts.
 - While a game runs, a strip under the page's name shows it with **Resume** and **Stop game**. Play on another
   game asks before it stops the running one. Mods and storage can change only after it stops.
 - While a game starts, **Cancel** beside Play stops it without a question.
