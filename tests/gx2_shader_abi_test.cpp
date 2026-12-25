@@ -4790,7 +4790,7 @@ void test_direct_vs_shaderc_vulkan_parity() {
     float k_thresh = 0.25f;
     uint32_t k_bits = std::bit_cast<uint32_t>(k_thresh);
     // Group 0: R2.xyzw = R1.xyzw * R0.xyzw (4 slots)
-    // Group 1: R3.x = SETGE(R0.x, cfile0) [op 0x0A], literal k_bits (1 inst + 1 literal = 2 slots)
+    // Group 1: R3.x = SETGE(R0.x, literal k_bits) [op 0x0A] (1 inst + 1 literal = 2 slots)
     // Group 2: KILLE R3.x, 0.0 (src1=248) [op 0x2C] (1 slot) -> total 7 slots
     std::vector<uint32_t> ps_a_alu = {
         alu_w0(1, 0, 0, 0, false), alu_op2_w1(0x01, 2, 0),
@@ -5311,7 +5311,7 @@ void test_direct_vs_shaderc_control_flow_parity() {
         return true;
     };
 
-    // Case 1 (Blocker #1): DX10 loop without an exit must cap cleanly via dispatch (not hang GPU).
+    // Case 1: DX10 loop without an exit must cap cleanly via dispatch (not hang GPU).
     // CF0: ALU (R2 = (0, 1, 0, 1))
     // CF1: EXPORT COLOR0 R2 (not done)
     // CF2: LOOP_START_DX10 (addr=5 -> end=4)
@@ -5565,7 +5565,7 @@ void test_direct_vs_shaderc_control_flow_parity() {
     assert(mapped[0x2100] == 0u && mapped[0x2101] == 255u && mapped[0x2102] == 0u && mapped[0x2103] == 255u);
     assert(std::memcmp(mapped + 0x2000, mapped + 0x2100, 4u * 4u * 4u) == 0);
 
-    // Case 2 (Major #2): POP restores active mask BEFORE condition evaluation.
+    // Case 2: POP restores active mask BEFORE condition evaluation.
     // CF0: PUSH (0x0B) -> pushes stk[0]=true, forces dispatch()
     // CF1: ALU_ELSE_AFTER (a=15) -> R2=(0,1,0,1), then act = stk[0] && !act = false
     // CF2: POP (0x0E, pop=1, cond=0) -> restores act=true, then evaluates cond (must be true)
@@ -5759,7 +5759,6 @@ void test_direct_vs_shaderc_control_flow_parity() {
     cf5_alu(7, {alu_w0(253, 0, 1, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u}, 14u << 26);
     cf5_alu(9, {alu_w0(253, 0, 2, 1, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u}, 14u << 26);
     auto [ps5_s, ps5_d] = make_ps_base(cf5_pb, "cf_nested_dx10_loops");
-    // 12 loop steps per invocation.
     run_pair(vs_s, ps5_s, 0x2800u);
     run_pair(vs_d, ps5_d, 0x2900u);
     assert(mapped[0x2900] == 0u && std::abs(int(mapped[0x2901]) - 191) <= 1 &&

@@ -1,6 +1,6 @@
 // Equivalence test of the load and store helpers in ppc.h against a frozen copy of the helpers as they
 // were before they were made branch-light and force-inlined (the ref_ functions). Built as C with the
-// flags of recomp.mk, which is how recompiled code includes ppc.h. Run: make -C recomp/tests check-ppc-helpers
+// flags of recomp.mk, which is how recompiled code includes ppc.h. Run: make -C tests check-ppc-helpers
 #include <fenv.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,7 +173,7 @@ static void test_f32_load(void) {
 
 static GatherCall last_gather(void) { return gather_log[0]; }
 
-// Plain loads and stores, and the gather pipe calls, of the helpers that are now always inline.
+// Plain loads and stores, and the gather pipe calls.
 static void test_memory_helpers(void) {
     for (int n = 0; n < 1 << 16; n++) {
         uint32_t ea = (uint32_t)rng() & 0x0FFFFFF8u;

@@ -452,7 +452,7 @@ int main() {
     test_bad_files(base);
     test_other_writer(base);
     if (const char *real = getenv("UCDB_REAL_FILES"); real && fs::is_directory(real)) test_real_files(base, real);
-    else puts("ucdb_test: UCDB_REAL_FILES not set, real files skipped");
+    else puts("ucdb_test: no directory at UCDB_REAL_FILES, real files skipped");
     fs::remove_all(base);
     if (g_failures) {
         fprintf(stderr, "%d checks failed\n", g_failures);

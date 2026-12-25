@@ -60,7 +60,7 @@ bool exit_process() { return false; }
 } // namespace kernel
 void log_line(const char *, ...) {}
 
-// What the rest of coreinit.cpp links against; the test calls none of it.
+// What the rest of coreinit.cpp links against; some of these stubs are on tested paths.
 HleFunction::HleFunction(const char *, ppc_func_t *) {}
 thread_local const char *tls_host_function;
 GuestThread *current_thread() { return nullptr; }

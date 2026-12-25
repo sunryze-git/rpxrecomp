@@ -1,7 +1,7 @@
 // Optional frame-locked guest clock (RECOMP_FRAME_CLOCK) for deterministic title captures.
 // When enabled, guest timebase and calendar time start from a fixed RTC epoch and advance from
-// the rendered frame count (60 Hz) instead of host wall time, so slower boots and shader compiles
-// reach each capture frame at the same guest timestamp.
+// the rendered frame count (the refresh rate defaults to 60 Hz) instead of host wall time, so
+// slower boots and shader compiles reach each capture frame at the same guest timestamp.
 // Without it, guest time is host time less the spans in which it was held.
 #pragma once
 

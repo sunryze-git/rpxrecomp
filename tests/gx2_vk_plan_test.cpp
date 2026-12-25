@@ -230,7 +230,7 @@ int main() {
         const PlanCrop copied[] = {{1, msaa, other}, {1, msaa, resolved, Op::Resolve}};
         plan_submission(plain, copied, plan, inline_all);
         CHECK(plan.boundary[1] == 1 && !plan.inlined[1]);
-        // A resolve whose source the scope does not draw stays a separate resolve.
+        // can_inline decides whether this resolve is inlined into the scope that draws its source.
         const PlanDraw unrelated[] = {{0, writes_target, {}}, {0, writes_msaa, {}}};
         const PlanCrop resolve[] = {{2, msaa, resolved, Op::Resolve}};
         plan_submission(unrelated, resolve, plan, inline_all);

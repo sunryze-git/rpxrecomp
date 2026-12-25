@@ -30,5 +30,5 @@ HLE_UNLOCKED(OSSetScreenCapturePermission) {
 }
 
 // 0x02006F18 is true for a program in the foreground, and on core 2 for UPID 2 or 15. The
-// foreground bucket and OSGetUPID (15) of this runtime both qualify.
+// runtime returns 1 for the foreground case and does not check the UPID.
 HLE_UNLOCKED(LCHardwareIsAvailable) { RETURN(1); }

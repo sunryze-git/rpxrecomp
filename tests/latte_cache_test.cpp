@@ -44,7 +44,7 @@ void check_pipeline_archive(gx2::vk::Device &device) {
     auto miss = another_title.take_prefetched(device);
     assert(miss && miss->recipes.empty());
 
-    // Deduplicated GXP2 archive supports well over 96 recipes sharing stages.
+    // The deduplicated archive holds many recipes that share a few stages.
     PipelineArchive dedup_archive(device,3);
     std::vector<WarmPipelineRecipe> many;
     many.reserve(120);

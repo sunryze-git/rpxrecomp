@@ -8,8 +8,6 @@
 
 namespace display {
 
-// Keyboard to GamePad buttons: arrows are the +Control Pad, Z/X/A/S are A/B/X/Y,
-// Q/W are L/R, E/R are ZL/ZR, Enter is +, Backspace is -, H is HOME.
 inline void on_button(uint32_t button, bool down) {
     if (down) g_input.buttons |= button;
     else g_input.buttons &= ~button;

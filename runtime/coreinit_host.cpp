@@ -51,8 +51,7 @@ FORWARD(OSGetCurrentThread)
 FORWARD(OSLogPrintf)
 // The thread type (the ninth argument) only matters to the console's scheduler.
 FORWARD_AS(__OSCreateThreadType, "OSCreateThread")
-// The PPC side of the IOSU boundary. Until the host IOS layer registers these, calling one stops
-// with "no host implementation".
+// The PPC side of the IOSU boundary.
 FORWARD(IPCBufPoolAllocate)
 FORWARD(IPCBufPoolFree)
 FORWARD(IOS_Open)

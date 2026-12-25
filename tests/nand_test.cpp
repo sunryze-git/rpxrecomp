@@ -56,7 +56,7 @@ static NandPath read(Nand &nand, const NandView &view, const char *path) {
     return nand.resolve(view, path, NandIntent::Read);
 }
 
-// The mapping both copies in fs.cpp and hle_coreinit.cpp used before the router.
+// The reference mapping that the Nand::vol fallback must match.
 static std::string old_resolve_case(const std::string &root, const std::string &path) {
     std::string resolved = root;
     size_t start = 0;

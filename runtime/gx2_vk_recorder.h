@@ -37,7 +37,7 @@ enum class ReadbackReason {
 };
 inline constexpr size_t readback_reason_count = size_t(ReadbackReason::Internal) + 1;
 const char *readback_reason_name(ReadbackReason);
-// Maps the free-form labels older callers pass; unknown or null labels are Internal.
+// Maps a free-form label to its reason; unknown or null labels are Internal.
 ReadbackReason readback_reason_from(const char *label);
 
 // Marks a region where CPU readbacks are unexpected. Readbacks on this thread with a reason
