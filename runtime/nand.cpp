@@ -30,21 +30,15 @@ std::string lower(std::string_view text) {
     return out;
 }
 
-// "common" or a persistent id.
-bool is_save_user(std::string_view name) {
-    if (same_name(name, "common")) return true;
-    if (name.size() != 8) return false;
-    for (char digit : name)
-        if (!isxdigit((unsigned char)digit)) return false;
-    return true;
-}
-
 bool is_hex8(std::string_view text) {
     if (text.size() != 8) return false;
     for (char digit : text)
         if (!isxdigit((unsigned char)digit)) return false;
     return true;
 }
+
+// "common" or a persistent id.
+bool is_save_user(std::string_view name) { return same_name(name, "common") || is_hex8(name); }
 
 // Normalizes "/vol/aoc0005000c<low>" (with optional trailing slash) to lowercase "aoc0005000c<low>".
 std::string parse_add_on_mount(std::string_view volume) {
@@ -100,14 +94,9 @@ bool split_path_views(std::string_view path, PartList &parts) {
 
 // The names of a path's parts; false as above.
 bool split_path(const std::string &path, std::vector<std::string> &parts) {
-    for (size_t start = 0; start <= path.size();) {
-        size_t end = path.find('/', start);
-        if (end == std::string::npos) end = path.size();
-        std::string_view part(path.data() + start, end - start);
-        if (!stays_inside(part)) return false;
-        if (!part.empty() && part != ".") parts.emplace_back(part);
-        start = end + 1;
-    }
+    PartList views;
+    if (!split_path_views(path, views)) return false;
+    parts.assign(views.data(), views.data() + views.count);
     return true;
 }
 
@@ -659,10 +648,9 @@ struct TreeNames {
     bool is(size_t index, std::string_view name) const { return index < count && same_name(p[index], name); }
 };
 
-bool read_only_relative(bool vol, std::string_view rel, std::string_view child = {}) {
+bool read_only_relative(bool vol, std::string_view rel) {
     TreeNames names;
     names.scan(rel);
-    if (!child.empty()) names.scan(child);
     auto is = [&](size_t index, std::string_view name) { return names.is(index, name); };
     // The fallback layout has every mount under its own name.
     if (vol && is(0, "content")) return true;
@@ -696,20 +684,6 @@ bool Nand::read_only(const std::string &host) const {
     const std::string &base = vol ? vol_ : root_;
     if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
     return read_only_relative(vol, std::string_view(host.data() + base.size(), host.size() - base.size()));
-}
-
-bool Nand::read_only(const std::string &dir, std::string_view child) const {
-    if (in_merge_root(dir) || in_aoc_link_root(dir)) return true;
-    {
-        const std::string host = child.empty() ? dir : dir + "/" + std::string(child);
-        std::lock_guard lock(content_lock_);
-        for (const auto &[title, dirs] : content_overlays_) for (const auto &overlay : dirs)
-            if (host.compare(0, overlay.size(), overlay) == 0 && (host.size() == overlay.size() || host[overlay.size()] == '/')) return true;
-    }
-    const bool vol = root_.empty();
-    const std::string &base = vol ? vol_ : root_;
-    if (dir.compare(0, base.size(), base) != 0 || (dir.size() > base.size() && dir[base.size()] != '/')) return false;
-    return read_only_relative(vol, std::string_view(dir.data() + base.size(), dir.size() - base.size()), child);
 }
 
 // Renaming or removing such a directory would take the protection from what is below it.

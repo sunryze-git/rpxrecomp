@@ -399,6 +399,31 @@ void test_sys_config_bounds() {
     }
 }
 
+// A listing gives each entry the mode that a stat of its path has, also for the directories of the RAM
+// volume that hold the merged content and the add-on links.
+void test_listing_modes(const fsys::path &root) {
+    for (const char *directory : {"slc", "slccmpt", "mlc/sys", "mlc/usr"}) fsys::create_directories(root / directory);
+    std::string error;
+    auto fallback = std::exchange(g_nand, Nand::open(root.string(), error));
+    CHECK(g_nand);
+    if (g_nand) {
+        for (const char *name : {"content-merge", "aoc-link"}) fsys::create_directories(root / "ram" / name);
+        g_nand->set_add_on_mount("/vol/aoc0005000c10145000", "/vol/system_ram");
+        const std::string volume = "/vol/aoc0005000c10145000";
+        CHECK(call("FSOpenDir", {1, 2, text(kPath, volume.c_str()), kHandle}) == 0);
+        const uint32_t handle = ld32(kHandle);
+        std::map<std::string, uint32_t> modes;
+        while (call("FSReadDir", {1, 2, handle, kBuffer}) == 0) modes[(const char *)MEM(kBuffer + 0x64)] = ld32(kBuffer + 4);
+        CHECK(call("FSCloseDir", {1, 2, handle}) == 0);
+        for (const auto &[name, mode] : modes) {
+            CHECK(call("FSGetStat", {1, 2, text(kPath, (volume + "/" + name).c_str()), kStat}) == 0);
+            CHECK(stat_mode() == mode);
+        }
+        CHECK(modes["content-merge"] == 0x444 && modes["aoc-link"] == 0x444 && modes["cache"] == 0x644);
+    }
+    g_nand = std::move(fallback);
+}
+
 } // namespace
 
 int main() {
@@ -434,6 +459,7 @@ int main() {
     test_flush_during_write();
     test_fs_status_imports();
     test_sys_config_bounds();
+    test_listing_modes(vol / "tree");
     fsys::remove_all(vol);
     if (g_failures) {
         fprintf(stderr, "%d checks failed\n", g_failures);

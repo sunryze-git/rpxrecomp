@@ -461,7 +461,7 @@ HLE(FSReadDir) {
         DirectoryEntry *out = host<DirectoryEntry>(ARG(3));
         struct stat info {};
         platform::stat_entry(found->second, dir_path, entry->d_name, info);
-        fill_stat(&out->stat, info, !nand().read_only(dir_path, entry->d_name));
+        fill_stat(&out->stat, info, !nand().read_only(dir_path + "/" + entry->d_name));
         snprintf(out->name, sizeof out->name, "%s", entry->d_name);
         RETURN(kOk);
     }
