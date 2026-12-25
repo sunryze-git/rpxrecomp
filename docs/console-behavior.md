@@ -1,0 +1,162 @@
+# Console behavior
+
+[Known limits](limits.md) / [Architecture](architecture.md)
+
+What a Wii U does where the host has to imitate its timing and order, how we know it, and how our code differs. Use this
+page to check a change to file requests, timers, threads, audio or video timing against the console.
+
+| Behavior | Console | Ours | Evidence |
+|---|---|---|---|
+| [File requests](#file-requests) | A read takes milliseconds and leaves the core free | Done within the call, in microseconds | Measured, SD card only |
+| [Thread order](#thread-order) | By priority, then first come first served | Same | Measured |
+| [Thread wake-up](#thread-wake-up) | 4 to 5 us on an idle core | 8 to 16 us, milliseconds on a loaded PC | Measured |
+| [Display rate](#display-rate) | 59.94 Hz | 60 Hz by default | Measured |
+| [Audio frames](#audio-frames) | 3 ms | 3 ms, adjusted by up to 10% | Measured |
+| [Sleeps and alarms](#sleeps-and-alarms) | About 3 us late | About 70 us late | Measured |
+| [GamePad samples](#gamepad-samples) | Not known | A new sample at each read | None |
+| [GPU completion](#gpu-completion) | Not known | Up to two submissions reported early | None |
+| [Free space and quotas](#free-space-and-quotas) | Not known | Fixed values | None |
+| [IOSU threads](#iosu-threads) | By priority | By priority, switching only at system calls | Notes in our code |
+
+## How the numbers were measured
+
+"Measured" means that `tests/homebrew/cafe_behavior.c` ran on a retail Wii U on 2026-12-25. Results are the range over
+four runs: two with log version 3 and two with version 4. The file results come only from the two with version 4, because no
+GamePad was paired and version 3 stops without one. "Not known" means that nobody has measured it.
+
+Our numbers are the range over three runs of version 4 on a Ryzen 7 7800X3D, with recompiled coreinit, no window and SDL's
+dummy audio device. The load average was 12 to 13 on 16 hardware threads, so an idle PC may do better.
+
+The program is small and leaves most of the console idle. A busy game can see longer times than these.
+
+To repeat a comparison, collect the output of one run here and at least two on a console, then:
+
+```sh
+python3 tests/behavior/compare.py HOST_LOG CONSOLE_LOG CONSOLE_LOG
+```
+
+## File requests
+
+The file was on the SD card. **Internal storage, USB storage and discs have not been measured.**
+
+| Median | Console | Ours |
+|---|---|---|
+| Open a file | 2.6 to 2.7 ms | 0.008 ms |
+| Read 4 KiB | 1.2 ms | 0.005 ms |
+| Read 64 KiB | 3.9 to 4.0 ms | 0.009 to 0.010 ms |
+| Read 1 MiB | 46.4 ms | 0.08 ms |
+| Request that reads nothing from the card | 0.09 to 0.10 ms | 0.004 ms |
+
+- **Core:** while a thread waits for a read, a lower-priority thread of the same core gets 99% of the time it gets alone.
+  Ours gets none.
+- **Async calls:** the call returns after 0.17 ms and the callback follows when the read is done. Ours finishes the read
+  before the call returns.
+- **Order:** four async reads of 256, 4, 256 and 4 KiB were started without waiting. Their callbacks always came in the
+  order the reads were started, in 16 rounds with one client and 16 with two clients taking turns. The first
+  callback always arrived after the program had begun to submit the fourth read. This is the order a program sees. It does
+  not show whether the storage works on several reads at once. All requests had the same priority and used the same file.
+
+Our code: `submit_ipc` in `runtime/contexts.cpp` and `runtime/ios_fsa.cpp`. A title can depend on the time a read takes
+([#169](https://github.com/sunryze-git/rpxrecomp/issues/169)).
+
+## Thread order
+
+These results are the same on both sides. Titles that setup builds with the system libraries run the console's own
+scheduler from the recompiled coreinit.
+
+- Events, semaphores, mutexes and thread queues wake waiting threads by priority. Threads of equal priority wake in the
+  order they began to wait.
+- Priority inheritance works: a low-priority thread that holds a mutex a high-priority thread waits for ran ahead of a
+  medium-priority one.
+- Two busy threads of equal priority took turns only after `OSSetThreadRunQuantum` gave them a time slice.
+- A thread that becomes ready takes the core from one with a lower priority. The time until it runs:
+
+| Made ready by | Console | Ours |
+|---|---|---|
+| A thread of the same core | 2.3 to 2.5 us | 1.9 to 2.0 us |
+| An alarm | 1.9 to 2.1 us | 11 to 14 us |
+| A thread of another core | 4.1 to 4.3 us | 2.0 to 14 us |
+
+Our code takes a core away only at the end of a loop pass or when interrupts are enabled again (`ppc_interrupt` in
+`runtime/contexts.cpp`). [Known limits](limits.md#threads) lists what the host coreinit lacks.
+
+## Thread wake-up
+
+A thread on one core wakes a thread that waits on another, idle core, then keeps running. 200 wakes per method and run:
+
+| Method | Console, median | Console, slowest | Ours, median | Ours, slowest |
+|---|---|---|---|---|
+| `OSResumeThread` | 4.3 to 4.4 us | 16 us | 15 to 16 us | 28 us |
+| `OSSignalSemaphore` | 4.4 us | 5.9 us | 7.6 to 16 us | 23 us |
+| `OSSendMessage` | 4.7 us | 9.1 us | 12 to 16 us | 31 us |
+| `OSSignalEvent` | 4.3 to 4.4 us | 8.9 us | 15 to 16 us | 23 us |
+
+- The waking call takes 0.7 to 0.8 us on the console (median), so the waking thread nearly always gets on first. In 1 of
+  3,200 wakes the woken thread read the clock before it.
+- On a loaded PC our delay grows a lot. At load averages of 27 to 29, medians reached 2.2 ms with 12 CPUs and 5.7 ms with
+  two. A title in which one core waits for another only by being slower can break there
+  ([#250](https://github.com/sunryze-git/rpxrecomp/issues/250)).
+
+## Display rate
+
+| | Console | Ours |
+|---|---|---|
+| Mean time between vsyncs | 16.6833 ms (59.94 Hz) | 16.6667 ms (60.00 Hz) |
+
+Ours is 0.1% fast, which is 3.6 seconds in an hour. 60 Hz is the default, and `RECOMP_REFRESH_HZ` takes other whole
+numbers. Our code: `vsync_thread` in `runtime/avm.cpp`.
+
+## Audio frames
+
+| | Console | Ours |
+|---|---|---|
+| Mean time between frames | 3.000 ms | 2.960 to 2.961 ms |
+| Shortest and longest | 2.98 to 3.02 ms | 2.67 to 3.09 ms |
+
+- The AX thread runs at priority 14 on the core that called `AXInit`, on both sides.
+- Ours aims for a 10% shorter frame while the host's audio queue is low, a 10% longer one while it is too full, and makes
+  up at most four frames after a stall (`audio_thread` in `runtime/audio.cpp`).
+- Our mean is 1.3% fast here with SDL's dummy device. It has not been measured with a real audio device.
+
+## Sleeps and alarms
+
+| Requested | Console, late by (median) | Ours, late by (median) |
+|---|---|---|
+| Sleep 0.1 ms | 2.5 to 2.6 us | 66 to 67 us |
+| Sleep 1 ms | 2.6 to 2.7 us | 67 us |
+| Sleep 5 ms | 2.7 to 2.8 us | 72 to 73 us |
+| Sleep 16.667 ms | 2.9 to 3.0 us | 73 to 76 us |
+
+A repeating 1 ms alarm keeps its rate on both sides. One interval lasts 0.99 to 1.01 ms on the console and up to 1.08 ms
+here. Our code: `timer_main` in `runtime/contexts.cpp`.
+
+## GamePad samples
+
+Not known: how often the console has a new sample, and how many a late reader gets. Without a paired GamePad, `VPADRead`
+reports `VPAD_READ_INVALID_CONTROLLER` on every read.
+
+Ours returns one new sample at each `VPADRead` of the program in the foreground, however fast it reads
+(`runtime/input.cpp`).
+
+## GPU completion
+
+Not known: how long the console's GPU takes to report finished work.
+
+Ours reports up to two submissions as finished before the host GPU has run them, in performance mode
+(`kMaxSpeculativeSubmissions` in `runtime/latte_tcl.cpp`). A title that picks its resolution from GPU time can choose
+another one than on the console.
+
+## Free space and quotas
+
+Not known: which values titles see on a console, and what they do when a quota is full.
+
+Ours reports 23 GiB free for file systems (`kInternalFreeBytes` in `runtime/fs.h`), and quotas never fill. The host's
+`SAVEGetFreeSpaceSize` reports 256 MiB (`runtime/fs.cpp`).
+
+## IOSU threads
+
+Notes in our code say that the console's IOSU kernel runs the ready thread with the highest priority. No test covers it,
+since a program cannot see IOSU's threads.
+
+Ours runs one IOSU thread at a time and switches at its system calls (`runtime/iosu.cpp`). A request from the PowerPC side
+that makes a higher-priority thread ready takes effect at the next one.

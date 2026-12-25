@@ -3,8 +3,8 @@
 **Goal:** know how close rpxrecomp is to a Wii U, in numbers where possible, and keep a short reference of
 console behavior that a maintainer can read, check and explain.
 
-Status: the texture fix (#243), the behavior test and the `tex_tiling` suite are done. The runs on a Wii U, the reference
-page and the plan for file timing are open. Runtime changes to timing need their own plan.
+Status: the texture fix (#243), the tests, the runs on a Wii U and the [reference page](../console-behavior.md) are done.
+The plan for file timing is open. Runtime changes to timing need their own plan.
 
 ## Graphics score
 
@@ -46,14 +46,14 @@ that current homebrew needs at startup (`FSAMount`, `ProcUIInitEx`), so the beha
 
 | # | Behavior | What we do | Evidence for the console | If it is wrong | Test |
 |---|---|---|---|---|---|
-| 1 | File requests | `/dev/fsa` reads the host file inside the system call. The calling core is held until then, and the answer is ready at once (`runtime/contexts.cpp` `submit_ipc`, `runtime/ios_fsa.cpp`) | none | Threads that rely on a read taking time run in another order: Pikmin 3's movie (#169) | `fs_*`, `read_*` (#260) |
-| 2 | Interrupts and preemption, recompiled coreinit | An alarm, IPC answer or reschedule reaches a running thread at its next loop back-edge, or when interrupts are enabled again (`ppc_interrupt`) | public: decaf and Cemu preempt. Latency: none | Late audio or input threads, races | `preempt_*`, `equal_*`, `wake_*`, `mutex_inheritance` |
-| 3 | Display rate | Vsync at 60.000 Hz (`runtime/avm.cpp`) | none. 59.94 Hz is likely | Video and audio of a movie drift by 0.1%, 3.6 s an hour | `vsync_rate` |
+| 1 | File requests | `/dev/fsa` reads the host file inside the system call. The calling core is held until then, and the answer is ready at once (`runtime/contexts.cpp` `submit_ipc`, `runtime/ios_fsa.cpp`) | console, SD card only | Threads that rely on a read taking time run in another order: Pikmin 3's movie (#169) | `fs_*`, `read_*` (#260) |
+| 2 | Interrupts and preemption, recompiled coreinit | An alarm, IPC answer or reschedule reaches a running thread at its next loop back-edge, or when interrupts are enabled again (`ppc_interrupt`) | console | Late audio or input threads, races | `preempt_*`, `equal_*`, `wake_*`, `mutex_inheritance` |
+| 3 | Display rate | Vsync at 60.000 Hz (`runtime/avm.cpp`) | console: 59.94 Hz | Video and audio of a movie drift by 0.1%, 3.6 s an hour | `vsync_rate` |
 | 4 | GPU completion times | In performance mode, up to 2 submissions count as finished before the GPU ran them (`runtime/latte_tcl.cpp`) | none | Titles that scale their resolution by GPU time choose another one | Later |
-| 5 | Audio frame timing | 3 ms frames, each up to 10% early or late to keep the host's queue full, and up to 4 made up after a stall (`runtime/audio.cpp`) | notes: period, order, priority 14. Regularity: none | Software mixers run out of time, music drifts from the game | `audio_*` |
-| 6 | Alarms and sleeps | A host thread waits for the earliest deadline and flags the core (`timer_main`) | public: 62.156 MHz ticks. Accuracy: none | Frame pacing by sleep is uneven | `sleep_*`, `alarm_1ms_*` |
-| 7 | GamePad samples | Each `VPADRead` returns one new sample (`runtime/input.cpp`) | none | Games that count samples, or read faster than they arrive, see other input | `pad_*` |
-| 8 | Save limits and free space | 23 GiB free always, quotas never fill, no owners or modes (`runtime/fs.h`, `runtime/ios_fsa.cpp`) | size: console. Free space: a placeholder | "Not enough space" never appears | Later |
+| 5 | Audio frame timing | 3 ms frames, each up to 10% early or late to keep the host's queue full, and up to 4 made up after a stall (`runtime/audio.cpp`) | console: period, regularity, priority 14. Notes: order | Software mixers run out of time, music drifts from the game | `audio_*` |
+| 6 | Alarms and sleeps | A host thread waits for the earliest deadline and flags the core (`timer_main`) | console | Frame pacing by sleep is uneven | `sleep_*`, `alarm_1ms_*` |
+| 7 | GamePad samples | Each `VPADRead` returns one new sample (`runtime/input.cpp`) | none: no GamePad was paired | Games that count samples, or read faster than they arrive, see other input | `pad_*` |
+| 8 | Save limits and free space | 23 GiB free always (the host's `SAVEGetFreeSpaceSize`: 256 MiB), quotas never fill, no owners or modes (`runtime/fs.h`, `runtime/ios_fsa.cpp`) | size: console. Free space: a placeholder | "Not enough space" never appears | Later |
 | 9 | IOSU scheduling | One ARM thread at a time, switching at system calls (`runtime/iosu.cpp`) | notes | Slow answers from MCP or ACP, no wrong ones known | Later |
 | 10 | Title load time | No added wait: a title starts as soon as the host has loaded it | none | How long the launch picture shows, and when the Menu's launch sound fades | none |
 | 11 | Locked cache DMA and data cache | DMA ends inside the call, and memory is always coherent | notes | Nothing for correct programs | none |
@@ -88,7 +88,7 @@ two that take turns, and gives the order of their callbacks in each of 8 rounds.
 storage may finish them in another order. `overlapped` counts the rounds in which the first read was not done when the
 last one had started. Without that the order says nothing.
 
-On the Wii U it should take about a minute and then return to the menu. Neither has been tried yet. It creates
+On the Wii U it takes about 22 seconds from `START` to `DONE` and then returns to the menu. It creates
 threads, plays silence, shows an empty screen, reads the GamePad and reads one file of random bytes on the SD card (46
 MiB or more). It writes nothing, neither to the SD card nor to system storage. A failed call, or a thread or callback
 that has not come after about 10 seconds, prints an error and ends the run. A system call that never returns, such as
@@ -98,7 +98,8 @@ The same visit can run one new graphics suite, `tex_tiling` (30 cases, 7 MiB of 
 It fills tiled volumes with their own byte offsets and reads them with the console's sampler, for tile modes 2, 3, 4
 and 7, 8 to 128 bpp, mip levels and swizzles. The recorded suites have no thick-tiled texture, and a code audit found
 that we address those (modes 3 and 7) as thin ones. The suite shows it: on this PC mode 3 gives the same addresses as
-mode 2, and mode 7 the same as mode 4 except at 8 bpp, on RADV and lavapipe.
+mode 2, and mode 7 the same as mode 4 except at 8 bpp, on RADV and lavapipe. On the Wii U, all 15 cases of modes 2 and 4
+equal ours in every texel, and all 15 of modes 3 and 7 differ (#277).
 
 Limit: the SD card is not the internal storage or a disc. Latency from those needs a second test that reads a
 file of an installed title and discards the data, which needs its own approval.
@@ -176,6 +177,11 @@ with both emitters. The fix keeps the mip levels when the bias is positive.
 - 2026-12-25: added `read_order_*`. With the barrier fix (#261), four runs here give the same orders as before it, and reads
   end in the order they started, with `overlapped` 0. A variant that starts B before A reports `BACD`, and a 40 MiB file
   ends the run with an error. The load average was near 30, so the times of these runs are not for the comparison.
+- 2026-12-25: the Wii U ran `cafe_behavior.rpx` four times and `tex_tiling` once (criterion 4). No GamePad was paired, so
+  the first two runs ended before the file tests. Version 4 of the program goes on without one, and `compare.py` then
+  accepts the missing `pad_*` results and nothing else. The numbers are in the reference page (criterion 6).
+- 2026-12-25: `compare.py` reports 23 or 24 differences in three runs on this PC, all in file requests, thread wake-up, display rate and audio
+  rate (criterion 5). File requests are #169 and #260, thread wake-up is #250. Display and audio rate have no issue yet.
 
 ## Friction
 
