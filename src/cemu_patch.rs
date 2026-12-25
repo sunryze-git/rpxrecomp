@@ -1,21 +1,36 @@
 //! Cemu patch groups applied to linked modules before control-flow analysis.
 
+mod assembler;
+mod expression;
+
 use crate::rpx::{Rpx, Section};
+use expression::{Place, Symbols};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
+/// The patch files of a pack, or one file.
+#[derive(Default)]
 pub struct Patch {
-    presets: HashMap<String, String>,
     groups: Vec<Group>,
 }
 
 #[derive(Default)]
 struct Group {
+    file: String,
     name: String,
     presets: HashMap<String, String>,
+    /// The presets of the whole file, which those of the group replace.
+    common: Rc<HashMap<String, String>>,
     checksums: Vec<u32>,
     lines: Vec<(usize, String)>,
+}
+
+impl Group {
+    fn error(&self, (n, line): (usize, &str), error: String) -> String {
+        format!("{} [{}] line {n}: {line}: {error}", self.file, self.name)
+    }
 }
 
 fn uncomment(line: &str) -> &str {
@@ -44,13 +59,22 @@ fn hex(s: &str) -> Option<u32> {
     .ok()
 }
 
+/// What is before and after the first `=` that is no part of a comparison.
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let at = line.match_indices('=').map(|(at, _)| at).find(|&at| {
+        !line[..at].ends_with(['=', '!', '<', '>']) && !line[at + 1..].starts_with('=')
+    })?;
+    Some((line[..at].trim(), line[at + 1..].trim()))
+}
+
 impl Patch {
-    pub fn parse(source: &str) -> Result<Self> {
-        let mut groups = Vec::new();
-        let mut presets = HashMap::new();
+    pub fn parse(file: &str, source: &str) -> Result<Self> {
+        let mut groups: Vec<Group> = Vec::new();
+        // Those before the first group are for all groups of the file.
+        let mut common = HashMap::new();
         for (i, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = uncomment(raw).trim();
-            let n = i + 1;
+            let error = |text: &str| format!("{file} line {}: {line}: {text}", i + 1);
             if line.is_empty() {
                 continue;
             }
@@ -60,51 +84,65 @@ impl Patch {
                     .and_then(|s| s.strip_suffix(']'))
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !s.contains(['[', ']']))
-                    .ok_or_else(|| format!("line {n}: invalid group header"))?;
+                    .ok_or_else(|| error("invalid group header"))?;
                 groups.push(Group {
+                    file: file.into(),
                     name: name.into(),
                     ..Group::default()
                 });
                 continue;
             }
-            if let Some((key, value)) = line.split_once('=')
-                && let Some(name) = key.trim().strip_prefix('$')
-                && identifier(name)
+            let place = groups
+                .last()
+                .map_or(String::new(), |group| format!(" [{}]", group.name));
+            let error = |text: &str| format!("{file}{place} line {}: {line}: {text}", i + 1);
+            if let Some((key, value)) = assignment(line)
+                && key.strip_prefix('$').is_some_and(preset_name)
             {
-                let vars = groups.last_mut().map_or(&mut presets, |g| &mut g.presets);
-                if value.trim().is_empty()
-                    || vars
-                        .insert(key.trim().into(), value.trim().into())
-                        .is_some()
+                let presets = groups
+                    .last_mut()
+                    .map_or(&mut common, |group| &mut group.presets);
+                if value.is_empty() || presets.insert(key.to_string(), value.to_string()).is_some()
                 {
-                    return Err(format!("line {n}: invalid or duplicate preset {key}"));
+                    return Err(error("invalid or duplicate preset"));
                 }
                 continue;
             }
-            let group = groups
-                .last_mut()
-                .ok_or_else(|| format!("line {n}: expected [group]"))?;
-            if let Some((key, value)) = line.split_once('=')
-                && key.trim() == "moduleMatches"
-            {
-                for item in value.split(',') {
-                    group.checksums.push(hex(item.trim()).ok_or_else(|| {
-                        format!("line {n}: invalid moduleMatches checksum {item}")
-                    })?);
+            let group = groups.last_mut().ok_or_else(|| error("expected [group]"))?;
+            match assignment(line) {
+                Some((key, value)) if key.eq_ignore_ascii_case("moduleMatches") => {
+                    for item in value.split(',') {
+                        let checksum = hex(item.trim()).ok_or_else(|| error("invalid checksum"))?;
+                        group.checksums.push(checksum);
+                    }
                 }
-            } else {
-                group.lines.push((n, line.into()));
+                // Otherwise a mistake here would only make the group match fewer modules.
+                _ if line
+                    .get(..13)
+                    .is_some_and(|start| start.eq_ignore_ascii_case("moduleMatches")) =>
+                {
+                    return Err(error("expected moduleMatches = checksum"));
+                }
+                _ => group.lines.push((i + 1, line.into())),
             }
         }
-        for g in &groups {
-            if g.checksums.is_empty() && !g.lines.is_empty() {
-                return Err(format!("[{}] missing moduleMatches", g.name));
+        let common = Rc::new(common);
+        for group in &mut groups {
+            if group.checksums.is_empty() && !group.lines.is_empty() {
+                return Err(format!("{file} [{}] missing moduleMatches", group.name));
             }
+            group.common = common.clone();
         }
-        Ok(Self { groups, presets })
+        Ok(Self { groups })
     }
 
-    /// All modules share an address space, including caves from earlier patch files.
+    /// Adds another file of the same pack. All of them share their names.
+    pub fn join(&mut self, other: Self) {
+        self.groups.extend(other.groups);
+    }
+
+    /// All modules share an address space, including caves from earlier packs. Nothing is changed
+    /// unless every line for them is understood.
     pub fn apply(&self, modules: &mut [(String, Rpx)]) -> Result<Vec<(String, String)>> {
         let mut end = modules
             .iter()
@@ -113,348 +151,403 @@ impl Patch {
             .map(|s| u64::from(s.addr) + u64::from(s.size))
             .max()
             .unwrap_or(0);
+        let lowest = modules
+            .iter()
+            .flat_map(|(_, r)| &r.sections)
+            .filter(|s| s.is_loaded() && s.is_code())
+            .map(|s| s.addr)
+            .min()
+            .unwrap_or(0);
         let mut applied = Vec::new();
+        let mut changes = Vec::new();
         for index in 0..modules.len() {
             let checksum = modules[index].1.patch_checksum;
-            for group in self
+            let groups: Vec<_> = self
                 .groups
                 .iter()
-                .filter(|g| g.checksums.contains(&checksum))
-            {
-                let mut layout = Layout::default();
-                for (name, value) in self.presets.iter().chain(&group.presets) {
-                    layout.symbols.vars.insert(name, value);
+                .filter(|group| group.checksums.contains(&checksum))
+                .collect();
+            let mut layout = Layout {
+                lowest,
+                ..Layout::default()
+            };
+            for group in &groups {
+                if let Some((base, size)) = layout.group(group, end)? {
+                    free(modules, base, size)
+                        .map_err(|e| format!("{} [{}] {e}", group.file, group.name))?;
+                    layout.caves.push(Section::codecave(base, size));
+                    end = u64::from(base) + u64::from(size);
                 }
-                for (n, line) in &group.lines {
-                    layout.line(line, *n, end).map_err(|e| {
-                        format!("{} [{}] line {n}: {e}", modules[index].0, group.name)
-                    })?;
-                }
-                if let Some(base) = layout.base {
-                    let size = layout.cave - base;
-                    if size != 0 {
-                        let cave_start = u64::from(base);
-                        let cave_end = cave_start + u64::from(size);
-                        for (other_name, other_rpx) in modules.iter() {
-                            for s in &other_rpx.sections {
-                                if !s.is_loaded() || s.size == 0 {
-                                    continue;
-                                }
-                                let sec_start = u64::from(s.addr);
-                                let sec_end = sec_start + u64::from(s.size);
-                                if cave_start < sec_end && cave_end > sec_start {
-                                    return Err(format!(
-                                        "{} [{}]: codecave {base:#x}..{cave_end:#x} overlaps {other_name} section {} ({sec_start:#x}..{sec_end:#x})",
-                                        modules[index].0, group.name, s.name
-                                    ));
-                                }
-                            }
-                        }
-                        modules[index].1.sections.push(Section::codecave(base, size));
-                        end = cave_end;
+            }
+            let module = &mut modules[index].1;
+            for constant in &layout.constants {
+                let place = Place {
+                    group: constant.group,
+                    pc: None,
+                };
+                layout
+                    .symbols
+                    .value(constant.value, place)
+                    .map_err(|e| groups[constant.group].error(constant.line, e))?;
+            }
+            let mut writes = Vec::new();
+            for write in &layout.writes {
+                let bytes = encode(write, &layout.symbols).and_then(|bytes| {
+                    // An alignment can need no bytes, and then its address can be the end of a section.
+                    if !bytes.is_empty() {
+                        let sections = module.sections.iter_mut().chain(&mut layout.caves);
+                        target(sections, write.pc, bytes.len())?;
                     }
-                }
-                for (n, pc, text) in layout.writes {
-                    encode(text, pc, &layout.symbols)
-                        .and_then(|data| write(&mut modules[index].1, pc, &data))
-                        .map_err(|e| {
-                            format!("{} [{}] line {n}: {e}", modules[index].0, group.name)
-                        })?;
-                }
-                applied.push((modules[index].0.clone(), group.name.clone()));
+                    Ok(bytes)
+                });
+                let bytes = bytes.map_err(|e| groups[write.group].error(write.line, e))?;
+                writes.push((write.pc, bytes));
+            }
+            changes.push((index, layout.caves, writes));
+            applied.extend(
+                groups
+                    .iter()
+                    .map(|group| (modules[index].0.clone(), group.name.clone())),
+            );
+        }
+        for (index, mut caves, writes) in changes {
+            let sections = &mut modules[index].1.sections;
+            sections.append(&mut caves);
+            for (pc, bytes) in writes.iter().filter(|(_, bytes)| !bytes.is_empty()) {
+                target(sections.iter_mut(), *pc, bytes.len())?.copy_from_slice(bytes);
             }
         }
         Ok(applied)
     }
 }
 
-fn write(rpx: &mut Rpx, pc: u32, data: &[u8]) -> Result<()> {
-    let section = rpx
-        .sections
-        .iter_mut()
-        .find(|s| s.is_loaded() && s.contains(pc))
-        .ok_or_else(|| format!("unmapped address {pc:#x}"))?;
-    let offset = (pc - section.addr) as usize;
-    let end = offset + data.len();
-    let dst = section
-        .data
-        .get_mut(offset..end)
-        .filter(|_| end <= section.size as usize)
-        .ok_or_else(|| format!("write at {pc:#x} exceeds backed section {}", section.name))?;
-    dst.copy_from_slice(data);
+/// Checks that added code overlaps no section.
+fn free(modules: &[(String, Rpx)], base: u32, size: u32) -> Result<()> {
+    let end = u64::from(base) + u64::from(size);
+    for (name, module) in modules {
+        for section in module
+            .sections
+            .iter()
+            .filter(|s| s.is_loaded() && s.size != 0)
+        {
+            let start = u64::from(section.addr);
+            let section_end = start + u64::from(section.size);
+            if u64::from(base) < section_end && end > start {
+                return Err(format!(
+                    "added code {base:#x}..{end:#x} overlaps {name} section {} ({start:#x}..{section_end:#x})",
+                    section.name
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
+fn target<'s>(
+    mut sections: impl Iterator<Item = &'s mut Section>,
+    pc: u32,
+    len: usize,
+) -> Result<&'s mut [u8]> {
+    let section = sections
+        .find(|s| s.is_loaded() && s.contains(pc))
+        .ok_or_else(|| format!("unmapped address {pc:#x}"))?;
+    let offset = (pc - section.addr) as usize;
+    let end = offset + len;
+    let size = section.size as usize;
+    let name = &section.name;
+    section
+        .data
+        .get_mut(offset..end)
+        .filter(|_| end <= size)
+        .ok_or_else(|| format!("write at {pc:#x} exceeds backed section {name}"))
+}
+
+/// A line that puts something at an address.
+struct Write<'a> {
+    group: usize,
+    /// The number and the text of the whole line, for an error.
+    line: (usize, &'a str),
+    pc: u32,
+    text: &'a str,
+}
+
+/// A name for a value. Each is checked, so that one that nothing uses cannot hide a mistake.
+struct Constant<'a> {
+    group: usize,
+    line: (usize, &'a str),
+    value: &'a str,
+}
+
+/// The groups that match one module, laid out one after the other.
 #[derive(Default)]
 struct Layout<'a> {
+    /// The lowest address of any code.
+    lowest: u32,
     symbols: Symbols<'a>,
-    writes: Vec<(usize, u32, &'a str)>,
-    cursor: Option<u32>,
+    constants: Vec<Constant<'a>>,
+    writes: Vec<Write<'a>>,
+    caves: Vec<Section>,
+}
+
+/// Where the lines of a group go.
+#[derive(Default)]
+struct Cursor<'a> {
+    next: Option<u32>,
     base: Option<u32>,
     cave: u32,
     in_cave: bool,
+    /// Labels that wait for the next line, which can go to an aligned address.
+    labels: Vec<&'a str>,
+}
+
+const OVERFLOW: &str = "patch address overflow";
+
+/// Added code starts on a page of its own.
+fn page(end: u64) -> Result<u32> {
+    u32::try_from((end + 4095) & !4095).map_err(|_| OVERFLOW.into())
+}
+
+fn preset_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn identifier(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
 }
 
 impl<'a> Layout<'a> {
-    fn line(&mut self, line: &'a str, n: usize, end: u64) -> Result<()> {
+    /// Returns the address and the size of the code that the group adds.
+    fn group(&mut self, group: &'a Group, end: u64) -> Result<Option<(u32, u32)>> {
+        let index = self.symbols.presets.len();
+        self.symbols.presets.push([&group.presets, &group.common]);
+        // A constant can be an address in the added code, so where that is comes first.
+        let (sizes, lines): (Vec<_>, Vec<_>) = group.lines.iter().partition(|(_, line)| {
+            assignment(line).is_some_and(|(key, _)| key.eq_ignore_ascii_case("codeCaveSize"))
+        });
+        for (n, line) in sizes {
+            self.cave(line, index, end)
+                .map_err(|e| group.error((*n, line), e))?;
+        }
+        let mut cursor = Cursor::default();
+        for (n, line) in lines {
+            self.line(line, *n, index, end, &mut cursor)
+                .map_err(|e| group.error((*n, line), e))?;
+        }
+        let next = cursor.next.unwrap_or_default();
+        self.settle(&mut cursor, next);
+        Ok(match self.symbols.caves.get(&index) {
+            Some(&cave) => Some(cave),
+            None => cursor.base.map(|base| (base, cursor.cave - base)),
+        }
+        .filter(|&(_, size)| size != 0))
+    }
+
+    fn line(
+        &mut self,
+        line: &'a str,
+        n: usize,
+        group: usize,
+        end: u64,
+        cursor: &mut Cursor<'a>,
+    ) -> Result<()> {
+        let place = Place { group, pc: None };
         let mut text = line;
         let mut explicit = None;
-        if let Some((key, value)) = line.split_once('=')
-            && !key.contains('"')
-        {
-            let key = key.trim();
-            let value = value.trim();
-            if key == ".origin" {
-                self.in_cave = value == "codecave";
-                self.cursor = Some(if self.in_cave {
-                    if self.base.is_none() {
-                        self.cave = u32::try_from((end + 4095) & !4095)
-                            .map_err(|_| "codecave address overflow")?;
-                        self.base = Some(self.cave);
-                    }
-                    self.cave
+        if let Some((key, value)) = assignment(line) {
+            if key.eq_ignore_ascii_case(".origin") {
+                self.settle(cursor, cursor.next.unwrap_or_default());
+                cursor.in_cave = value.eq_ignore_ascii_case("codecave");
+                cursor.next = Some(if !cursor.in_cave {
+                    self.symbols.address(value, place)?
+                } else if self.symbols.caves.contains_key(&group) {
+                    return Err("codeCaveSize and .origin = codecave cannot be combined".into());
                 } else {
-                    self.symbols.address(value)?
+                    if cursor.base.is_none() {
+                        cursor.cave = page(end)?;
+                        cursor.base = Some(cursor.cave);
+                    }
+                    cursor.cave
                 });
                 return Ok(());
             }
-            explicit = Some(self.symbols.address(key)?);
-            text = value;
+            if identifier(key) {
+                self.constants.push(Constant {
+                    group,
+                    line: (n, line),
+                    value,
+                });
+                return self.symbols.constant(key, value, group);
+            }
+            if key.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '$' | '(')) {
+                explicit = Some(self.symbols.address(key, place)?);
+                text = value;
+            }
         }
-        let pc = explicit
-            .or(self.cursor)
-            .ok_or("expected address or .origin")?;
-        if let Some(label) = text.strip_suffix(':') {
-            if !identifier(label) || self.symbols.labels.insert(label, pc).is_some() {
-                return Err(format!("invalid or duplicate label {label}"));
+        if let Some(label) = text.strip_suffix(':').map(str::trim_end)
+            && !label.contains('"')
+        {
+            if !identifier(label) {
+                return Err("invalid label".into());
+            }
+            match explicit {
+                Some(address) => {
+                    self.symbols.label(label)?;
+                    self.symbols.settle(label, address);
+                }
+                None => {
+                    let next = cursor
+                        .next
+                        .ok_or("expected an address or .origin before a label")?;
+                    self.symbols.label(label)?;
+                    cursor.labels.push(label);
+                    // No line is aligned to more than 8, so none can move it.
+                    if next % 8 == 0 {
+                        self.settle(cursor, next);
+                    }
+                }
             }
             return Ok(());
         }
-        let (op, value) = parts(text);
-        let size = match op {
-            ".byte" => 1,
-            ".short" => 2,
-            ".double" => 8,
-            ".string" => u32::try_from(string(self.symbols.sub(value)?)?.len())
-                .map_err(|_| "string too long")?,
-            _ => 4,
+        let start = explicit
+            .or(cursor.next)
+            .ok_or("expected an address or .origin")?;
+        let (size, align) = self.size(text, start, group)?;
+        // As in Cemu, a line moves to a multiple of its size, except one with its own address.
+        let pc = match explicit {
+            Some(address) => address,
+            None => start.checked_next_multiple_of(align).ok_or(OVERFLOW)?,
         };
-        let next = pc.checked_add(size).ok_or("patch address overflow")?;
-        self.writes.push((n, pc, text));
+        self.writes.push(Write {
+            group,
+            line: (n, line),
+            pc,
+            text,
+        });
         if explicit.is_none() {
-            self.cursor = Some(next);
-            if self.in_cave {
-                self.cave = next;
+            self.settle(cursor, pc);
+            let next = pc.checked_add(size).ok_or(OVERFLOW)?;
+            cursor.next = Some(next);
+            if cursor.in_cave {
+                cursor.cave = next;
             }
         }
         Ok(())
     }
-}
 
-#[derive(Default)]
-struct Symbols<'a> {
-    vars: HashMap<&'a str, &'a str>,
-    labels: HashMap<&'a str, u32>,
-}
-
-impl Symbols<'_> {
-    fn sub<'a>(&'a self, mut s: &'a str) -> Result<&'a str> {
-        for _ in 0..=self.vars.len() {
-            let Some(&next) = self.vars.get(s) else {
-                return Ok(s);
-            };
-            s = next;
-        }
-        Err(format!("preset cycle at {s}"))
-    }
-
-    fn address(&self, s: &str) -> Result<u32> {
-        u32::try_from(self.number(s)?).map_err(|_| format!("address out of range: {s}"))
-    }
-
-    fn number(&self, s: &str) -> Result<i64> {
-        self.evaluate(s)
-    }
-
-    fn evaluate<T: Scalar>(&self, s: &str) -> Result<T> {
-        Expression {
-            symbols: self,
-            presets: HashMap::new(),
-        }
-        .complete(s, 0)
-    }
-}
-
-// Arithmetic depends on the directive, even for literals nested inside presets.
-trait Scalar: Copy + From<u32> + From<i32> + std::str::FromStr {
-    fn validate(self) -> Result<Self> {
-        Ok(self)
-    }
-    fn binary(self, op: u8, rhs: Self) -> Result<Self>;
-    fn modifier(self, suffix: &str) -> Result<Self>;
-}
-
-impl Scalar for i64 {
-    fn binary(self, op: u8, rhs: Self) -> Result<Self> {
-        match op {
-            b'+' => self.checked_add(rhs),
-            b'-' => self.checked_sub(rhs),
-            b'*' => self.checked_mul(rhs),
-            b'/' if rhs == 0 => return Err("division by zero".into()),
-            _ => self.checked_div(rhs),
-        }
-        .ok_or_else(|| "expression overflow".into())
-    }
-
-    fn modifier(self, suffix: &str) -> Result<Self> {
-        let a = u32::try_from(self).map_err(|_| "address out of range")?;
-        Ok(i64::from(match suffix {
-            "l" => a & 65535,
-            "h" => a >> 16,
-            "ha" => a.wrapping_add(32768) >> 16,
-            _ => return Err(format!("unknown modifier @{suffix}")),
-        }))
-    }
-}
-
-impl Scalar for f64 {
-    fn validate(self) -> Result<Self> {
-        if self.is_finite() {
-            Ok(self)
-        } else {
-            Err("non-finite float".into())
+    /// Gives the waiting labels their address.
+    fn settle(&mut self, cursor: &mut Cursor<'a>, address: u32) {
+        for label in cursor.labels.drain(..) {
+            self.symbols.settle(label, address);
         }
     }
 
-    fn binary(self, op: u8, rhs: Self) -> Result<Self> {
-        let value = match op {
-            b'+' => self + rhs,
-            b'-' => self - rhs,
-            b'*' => self * rhs,
-            b'/' if rhs == 0.0 => return Err("division by zero".into()),
-            _ => self / rhs,
+    /// Makes room for the added code of a group that names its size.
+    fn cave(&mut self, line: &'a str, group: usize, end: u64) -> Result<()> {
+        let (_, value) = assignment(line).ok_or("expected a size")?;
+        let size = self.symbols.address(value, Place { group, pc: None })?;
+        if size > 0x0100_0000 || self.symbols.caves.contains_key(&group) {
+            return Err("invalid codeCaveSize".into());
+        }
+        let base = page(end)?;
+        base.checked_add(size).ok_or(OVERFLOW)?;
+        // An address below the size counts from the base, so no real address can be that low.
+        if self.lowest < size {
+            return Err("codeCaveSize reaches the addresses of the game".into());
+        }
+        self.symbols.caves.insert(group, (base, size));
+        Ok(())
+    }
+
+    /// The number of bytes that a line takes at an address, and its alignment.
+    fn size(&self, text: &'a str, pc: u32, group: usize) -> Result<(u32, u32)> {
+        let (op, args) = parts(text);
+        let Some(data) = Data::find(op) else {
+            return Ok((4, 4));
         };
-        value.validate()
-    }
-
-    fn modifier(self, _: &str) -> Result<Self> {
-        Err("address modifier requires an integer".into())
+        if data == Data::Align {
+            return Ok((padding(args, pc, &self.symbols, group)?, 1));
+        }
+        let mut size = 0;
+        for item in operands(args) {
+            size += if data == Data::Byte && item.starts_with('"') {
+                string(item)?.len()
+            } else {
+                data.size() as usize
+            };
+        }
+        Ok((
+            u32::try_from(size).map_err(|_| "too much data")?,
+            data.size(),
+        ))
     }
 }
 
-struct Expression<'a, T> {
-    symbols: &'a Symbols<'a>,
-    // None marks a preset currently being evaluated. Cache completed subexpressions
-    // so repeated references in a chain cannot cause exponential expansion.
-    presets: HashMap<&'a str, Option<T>>,
+#[derive(Clone, Copy, PartialEq)]
+enum Data {
+    Float,
+    Double,
+    Word,
+    Half,
+    Byte,
+    Align,
 }
 
-impl<'a, T: Scalar> Expression<'a, T> {
-    fn complete(&mut self, mut text: &'a str, depth: usize) -> Result<T> {
-        let value = self.parse(&mut text, 0, depth)?;
-        if !text.is_empty() {
-            return Err(format!("unexpected expression suffix {text:?}"));
-        }
-        Ok(value)
+impl Data {
+    fn find(op: &str) -> Option<Self> {
+        Some(match op.to_ascii_lowercase().as_str() {
+            ".float" => Self::Float,
+            ".double" => Self::Double,
+            ".int" | ".uint" | ".ptr" | ".long" | ".u32" => Self::Word,
+            ".short" | ".word" | ".u16" => Self::Half,
+            ".byte" | ".string" | ".char" | ".u8" => Self::Byte,
+            ".align" => Self::Align,
+            _ => return None,
+        })
     }
 
-    fn parse(&mut self, text: &mut &'a str, min: u8, depth: usize) -> Result<T> {
-        if depth >= 64 {
-            return Err("expression nesting too deep".into());
+    fn size(self) -> u32 {
+        match self {
+            Self::Double => 8,
+            Self::Float | Self::Word => 4,
+            Self::Half => 2,
+            Self::Byte | Self::Align => 1,
         }
-        *text = text.trim_start();
-        let mut lhs = if let Some(rest) = text.strip_prefix('(') {
-            *text = rest;
-            let v = self.parse(text, 0, depth + 1)?;
-            *text = text
-                .strip_prefix(')')
-                .ok_or("missing closing parenthesis")?;
-            v
-        } else if let Some(rest) = text.strip_prefix(['+', '-']) {
-            let neg = text.starts_with('-');
-            *text = rest;
-            let v = self.parse(text, 3, depth + 1)?;
-            if neg { v.binary(b'*', T::from(-1))? } else { v }
-        } else {
-            self.atom(text, depth)?
-        };
-        if let Some(rest) = text.strip_prefix('@') {
-            let end = rest
-                .find(|c: char| !c.is_ascii_alphabetic())
-                .unwrap_or(rest.len());
-            lhs = lhs.modifier(&rest[..end])?;
-            *text = &rest[end..];
-        }
-        loop {
-            *text = text.trim_start();
-            let Some(&op) = text.as_bytes().first() else {
-                break;
-            };
-            let precedence = match op {
-                b'+' | b'-' => 1,
-                b'*' | b'/' => 2,
-                _ => break,
-            };
-            if precedence < min {
-                break;
-            }
-            *text = &text[1..];
-            let rhs = self.parse(text, precedence + 1, depth + 1)?;
-            lhs = lhs.binary(op, rhs)?;
-        }
-        Ok(lhs)
     }
+}
 
-    fn atom(&mut self, text: &mut &'a str, depth: usize) -> Result<T> {
-        let input = *text;
-        let mut end = 0;
-        for (i, c) in input.char_indices() {
-            if !(c.is_ascii_alphanumeric()
-                || matches!(c, '_' | '.' | '$')
-                || (matches!(c, '+' | '-')
-                    && input[..i].ends_with(['e', 'E'])
-                    && input.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-                    && !input.starts_with("0x")
-                    && !input.starts_with("0X")))
-            {
-                break;
-            }
-            end = i + 1;
+/// The bytes up to a multiple of what `.align` names.
+fn padding<'a>(args: &'a str, pc: u32, symbols: &Symbols<'a>, group: usize) -> Result<u32> {
+    let align = symbols.integer(args, Place { group, pc: None })?;
+    match u32::try_from(align) {
+        // At the end of the address space the next multiple is 2^32.
+        Ok(align @ 1..=255) => {
+            Ok((u64::from(pc).next_multiple_of(align.into()) - u64::from(pc)) as u32)
         }
-        let atom = &input[..end];
-        *text = &input[end..];
-        if let Some(&expr) = self.symbols.vars.get(atom) {
-            if let Some(cached) = self.presets.get(atom) {
-                return cached.ok_or_else(|| format!("preset cycle at {atom}"));
-            }
-            self.presets.insert(atom, None);
-            let value = self.complete(expr, depth + 1)?;
-            self.presets.insert(atom, Some(value));
-            return Ok(value);
-        }
-        if let Some(&addr) = self.symbols.labels.get(atom) {
-            return Ok(T::from(addr));
-        }
-        if atom.starts_with("0x") || atom.starts_with("0X") {
-            return hex(atom)
-                .map(T::from)
-                .ok_or_else(|| format!("invalid hex {atom}"));
-        }
-        let value = atom
-            .parse::<T>()
-            .map_err(|_| format!("unknown label or invalid value {atom:?}"))?;
-        value.validate()
+        _ => Err("an alignment is a number from 1 to 255".into()),
     }
 }
 
 fn parts(text: &str) -> (&str, &str) {
     let (op, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     (op, args.trim())
+}
+
+/// Splits at the commas outside of strings. An empty text has no operands.
+fn operands(args: &str) -> Vec<&str> {
+    let (mut quoted, mut escaped) = (false, false);
+    let split = args.split(|c| {
+        let ends = c == ',' && !quoted;
+        quoted ^= c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    });
+    if args.is_empty() {
+        Vec::new()
+    } else {
+        split.map(str::trim).collect()
+    }
 }
 
 fn string(value: &str) -> Result<Vec<u8>> {
@@ -482,167 +575,65 @@ fn string(value: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn encode(text: &str, pc: u32, s: &Symbols) -> Result<Vec<u8>> {
-    let (op, args) = parts(text);
-    let range = || format!("value out of range for {op}: {args}");
-    let word = match op {
-        ".string" => return string(s.sub(args)?),
-        ".float" => {
-            let v = s.evaluate::<f64>(args)? as f32;
-            if !v.is_finite() {
-                return Err(range());
-            }
-            v.to_bits()
-        }
-        ".double" => return Ok(s.evaluate::<f64>(args)?.to_be_bytes().to_vec()),
-        ".int" => i32::try_from(s.number(args)?).map_err(|_| range())? as u32,
-        ".uint" => s.address(args)?,
-        ".byte" | ".short" => {
-            let v = s.number(args)?;
-            if op == ".byte" && (-128..=255).contains(&v) {
-                return Ok(vec![v as u8]);
-            }
-            if op == ".short" && (-32768..=65535).contains(&v) {
-                return Ok((v as u16).to_be_bytes().to_vec());
-            }
-            return Err(range());
-        }
-        _ if text.starts_with("0x") || text.starts_with("0X") || text.starts_with('$') => {
-            s.address(text)?
-        }
-        _ => assemble(op, args, pc, s)?,
+fn encode(write: &Write, symbols: &Symbols) -> Result<Vec<u8>> {
+    let &Write {
+        group, pc, text, ..
+    } = write;
+    let place = Place {
+        group,
+        pc: Some(pc),
     };
-    Ok(word.to_be_bytes().to_vec())
-}
-
-fn reg(s: &str, prefix: char) -> Result<u32> {
-    s.strip_prefix(prefix)
-        .and_then(|n| n.parse().ok())
-        .filter(|&n| n < 32)
-        .ok_or_else(|| format!("invalid {prefix} register {s:?}"))
-}
-
-fn assemble(op: &str, args: &str, pc: u32, s: &Symbols) -> Result<u32> {
-    if pc & 3 != 0 {
-        return Err(format!("unaligned instruction at {pc:#x}"));
+    let word = |text| {
+        let value = symbols.integer(text, place)?;
+        match i32::try_from(value)
+            .map(|value| value as u32)
+            .or_else(|_| u32::try_from(value))
+        {
+            Ok(value) => Ok(value.to_be_bytes().to_vec()),
+            Err(_) => Err(format!("{text} does not fit in 32 bits")),
+        }
+    };
+    if text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '$' | '(')) {
+        return word(text);
     }
-    let r = |v: &str| reg(s.sub(v)?, 'r');
-    let f = |v: &str| reg(s.sub(v)?, 'f');
-    let imm = |v: &str, signed: bool| -> Result<u32> {
-        let n = s.number(v)?;
-        let raw = s.sub(v)?;
-        let bits = raw.contains('@') || raw.starts_with("0x") || raw.starts_with("0X");
-        let range = if !signed {
-            0..=65535
-        } else if bits {
-            -32768..=65535
-        } else {
-            -32768..=32767
+    let (op, args) = parts(text);
+    let Some(data) = Data::find(op) else {
+        return Ok(assembler::assemble(op, args, pc, symbols, group)?
+            .to_be_bytes()
+            .to_vec());
+    };
+    if data == Data::Align {
+        return Ok(vec![0; padding(args, pc, symbols, group)? as usize]);
+    }
+    let items = operands(args);
+    if items.is_empty() {
+        return Err(format!("{op} needs a value"));
+    }
+    let mut bytes = Vec::new();
+    for item in items {
+        let small = |bits: u32| {
+            let value = symbols.integer(item, place)?;
+            if value < -(1 << (bits - 1)) || value >= 1 << bits {
+                return Err(format!("{item} does not fit in {bits} bits"));
+            }
+            Ok(value)
         };
-        if !range.contains(&n) {
-            return Err(format!("immediate out of range: {v}"));
-        }
-        Ok(n as u32 & 65535)
-    };
-    let operands: Vec<_> = args.split(',').map(str::trim).collect();
-    let word = match (op, operands.as_slice()) {
-        ("nop", [""]) => 0x60000000,
-        ("blr", [""]) => 0x4e800020,
-        ("bctr", [""]) => 0x4e800420,
-        ("bctrl", [""]) => 0x4e800421,
-        ("blrl", [""]) => 0x4e800021,
-        ("b" | "bl" | "bdnz" | "beq" | "bne" | "blt" | "bgt" | "ble" | "bge", [target]) => {
-            let delta = i64::from(s.address(target)?) - i64::from(pc);
-            let (base, bits) = match op {
-                "b" => (0x48000000, 26),
-                "bl" => (0x48000001, 26),
-                "bdnz" => (0x42000000, 16),
-                "beq" => (0x41820000, 16),
-                "bne" => (0x40820000, 16),
-                "blt" => (0x41800000, 16),
-                "bgt" => (0x41810000, 16),
-                "ble" => (0x40810000, 16),
-                _ => (0x40800000, 16),
-            };
-            let limit = 1i64 << (bits - 1);
-            if delta & 3 != 0 {
-                return Err(format!("unaligned branch target {target}"));
+        bytes.extend(match data {
+            Data::Byte if item.starts_with('"') => string(item)?,
+            Data::Byte => vec![small(8)? as u8],
+            Data::Half => (small(16)? as u16).to_be_bytes().to_vec(),
+            Data::Double => symbols.value(item, place)?.to_be_bytes().to_vec(),
+            Data::Float => {
+                let value = symbols.value(item, place)? as f32;
+                if !value.is_finite() {
+                    return Err(format!("{item} does not fit in a float"));
+                }
+                value.to_be_bytes().to_vec()
             }
-            if !(-limit..limit).contains(&delta) {
-                return Err(format!("branch from {pc:#x} to {target} out of range"));
-            }
-            base | (delta as u32 & ((1 << bits) - 4))
-        }
-        ("li" | "lis", [d, v]) => {
-            (if op == "li" { 14 } else { 15 }) << 26 | r(d)? << 21 | imm(v, true)?
-        }
-        ("addi" | "addis", [d, a, v]) => {
-            (if op == "addi" { 14 } else { 15 }) << 26 | r(d)? << 21 | r(a)? << 16 | imm(v, true)?
-        }
-        ("ori" | "oris", [a, d, v]) => {
-            (if op == "ori" { 24 } else { 25 }) << 26 | r(d)? << 21 | r(a)? << 16 | imm(v, false)?
-        }
-        ("mr", [a, d]) => 0x7c000378 | r(d)? << 21 | r(a)? << 16 | r(d)? << 11,
-        ("mflr" | "mtlr" | "mtctr", [d]) => {
-            let base = match op {
-                "mflr" => 0x7c0802a6,
-                "mtlr" => 0x7c0803a6,
-                _ => 0x7c0903a6,
-            };
-            base | r(d)? << 21
-        }
-        ("lwz" | "stw" | "stwu" | "lfs" | "stfs" | "lfd" | "stfd", [d, mem]) => {
-            let code = match op {
-                "lwz" => 32,
-                "stw" => 36,
-                "stwu" => 37,
-                "lfs" => 48,
-                "lfd" => 50,
-                "stfs" => 52,
-                _ => 54,
-            };
-            let (disp, a) = mem
-                .strip_suffix(')')
-                .and_then(|m| m.rsplit_once('('))
-                .ok_or("expected displacement(register)")?;
-            let d = if code >= 48 { f(d)? } else { r(d)? };
-            code << 26 | d << 21 | r(a.trim())? << 16 | imm(disp.trim(), true)?
-        }
-        ("cmpwi" | "cmplwi" | "cmpw", [fields @ .., a, b]) => {
-            let cr = match fields {
-                [] => 0,
-                [field] => field
-                    .strip_prefix("cr")
-                    .filter(|n| n.len() == 1)
-                    .and_then(|n| n.parse::<u32>().ok())
-                    .filter(|&n| n < 8)
-                    .ok_or_else(|| format!("invalid condition register {field}"))?,
-                _ => return Err(format!("invalid operands for {op}")),
-            };
-            let comparison = match op {
-                "cmpwi" => 11 << 26 | imm(b, true)?,
-                "cmplwi" => 10 << 26 | imm(b, false)?,
-                _ => 0x7c000000 | r(b)? << 11,
-            };
-            comparison | cr << 23 | r(a)? << 16
-        }
-        ("fmr", [d, b]) => 0xfc000090 | f(d)? << 21 | f(b)? << 11,
-        ("fmuls" | "fadds" | "fsubs" | "fdivs", [d, a, b]) => {
-            let tail = match op {
-                "fmuls" => 50 | f(b)? << 6,
-                "fadds" => 42 | f(b)? << 11,
-                "fsubs" => 40 | f(b)? << 11,
-                _ => 36 | f(b)? << 11,
-            };
-            0xec000000 | f(d)? << 21 | f(a)? << 16 | tail
-        }
-        _ => {
-            return Err(format!(
-                "unknown instruction or invalid operands: {op} {args}"
-            ));
-        }
-    };
-    Ok(word)
+            _ => word(item)?,
+        });
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -651,7 +642,7 @@ mod tests {
     use crate::{emit, ppc};
 
     fn apply(source: &str, rpx: &mut Rpx) -> Result<(), String> {
-        let patch = Patch::parse(source)?;
+        let patch = Patch::parse("test.asm", source)?;
         let mut modules = [("test".into(), std::mem::replace(rpx, image()))];
         let result = patch.apply(&mut modules).map(|_| ());
         let [(_, module)] = modules;
@@ -693,12 +684,13 @@ mod tests {
 .byte $v + 1
 .float 1.5
 .double -2
-.string "a#;=\n\t\"\\" ; comment
+.string "a#;=\n\t\"\\", $v ; comment
 .byte $v # comment"#,
             &mut r,
         )
         .unwrap();
-        let expected=b"\xff\xff\xff\xfe\xfe\xdc\xba\x98\x12\x34\x08\x3f\xc0\0\0\xc0\0\0\0\0\0\0\0a#;=\n\t\"\\\0\x07";
+        // Each value is at a multiple of its size, as in Cemu.
+        let expected = b"\xff\xff\xff\xfe\xfe\xdc\xba\x98\x12\x34\x08\0\x3f\xc0\0\0\xc0\0\0\0\0\0\0\0a#;=\n\t\"\\\0\x07\x07";
         assert_eq!(&r.sections[0].data[..expected.len()], expected);
     }
 
@@ -767,7 +759,8 @@ mod tests {
             ("main".into(), image()),
             ("library".into(), Rpx::from_code(0x9000, 0x9000, &[0])),
         ];
-        let patch = Patch::parse("[all]\nmoduleMatches=0\n.origin=codecave\nblr").unwrap();
+        let patch =
+            Patch::parse("test.asm", "[all]\nmoduleMatches=0\n.origin=codecave\nblr").unwrap();
         patch.apply(&mut modules).unwrap();
         patch.apply(&mut modules).unwrap();
         assert_eq!(modules[0].1.sections[1].addr, 0xa000);
@@ -869,7 +862,7 @@ li $d,$c
                 .unwrap_err()
                 .contains("cycle")
         );
-        assert!(Patch::parse("$a=1\n$a=2\n[g]").is_err());
+        assert!(Patch::parse("test.asm", "$a=1\n$a=2\n[g]").is_err());
         for body in [
             "$a=1\n$a=2",
             "0x1000=.float 1/0",
@@ -908,5 +901,528 @@ li $d,$c
         let mut r = image();
         r.sections[0].data.clear();
         assert!(patch("0x1000 = nop", &mut r).is_err());
+    }
+
+    /// `word text`, for an instruction that can be at any address.
+    fn encodings() -> impl Iterator<Item = (u32, &'static str)> {
+        include_str!("cemu_patch/encodings.txt")
+            .lines()
+            .map(|line| {
+                let (word, text) = line.split_once(' ').unwrap();
+                (u32::from_str_radix(word, 16).unwrap(), text)
+            })
+    }
+
+    fn assemble(text: &str) -> Result<u32> {
+        let (op, args) = parts(text);
+        let mut symbols = Symbols::default();
+        let none = HashMap::new();
+        symbols.presets.push([&none, &none]);
+        assembler::assemble(op, args, 0x0400_0000, &symbols, 0)
+    }
+
+    #[test]
+    fn instructions_have_the_words_of_the_devkitppc_assembler() {
+        let mut names = std::collections::BTreeSet::new();
+        for (word, text) in encodings() {
+            assert_eq!(
+                assemble(text).map(|w| format!("{w:08x}")),
+                Ok(format!("{word:08x}")),
+                "{text}"
+            );
+            assert_eq!(assemble(&text.to_ascii_uppercase()), Ok(word), "{text}");
+            names.insert(parts(text).0);
+        }
+        for name in assembler::names() {
+            // An absolute branch is encoded as a relative one.
+            assert!(
+                matches!(name.as_str(), "ba" | "bla") || names.contains(name.as_str()),
+                "{name}"
+            );
+        }
+        for (text, same) in [
+            ("ba .+8", "b .+8"),
+            ("bla .-8", "bl .-8"),
+            ("fcmpu f1,f2", "fcmpu cr0,f1,f2"),
+            ("lwz r3, 0xFFF8(r4)", "lwz r3,-8(r4)"),
+            ("lwz r3, (2+3)*4(r1)", "lwz r3,20(r1)"),
+        ] {
+            assert_eq!(assemble(text).unwrap(), assemble(same).unwrap(), "{text}");
+        }
+    }
+
+    /// Runs where devkitPPC is installed, to check the list itself.
+    #[test]
+    fn the_devkitppc_assembler_still_gives_the_same_words() {
+        let dir = std::env::temp_dir().join(format!("rpx-encodings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source: String = encodings().map(|(_, text)| format!("\t{text}\n")).collect();
+        std::fs::write(dir.join("list.s"), source).unwrap();
+        let run = |program: &str, args: &[&str]| {
+            std::process::Command::new(program)
+                .args(args)
+                .current_dir(&dir)
+                .status()
+        };
+        let assembled = run(
+            "powerpc-eabi-as",
+            &["-m750cl", "-mregnames", "-o", "list.o", "list.s"],
+        );
+        if let Ok(status) = &assembled {
+            assert!(status.success());
+            let copy = ["-O", "binary", "-j", ".text", "list.o", "list.bin"];
+            assert!(run("powerpc-eabi-objcopy", &copy).unwrap().success());
+            let words = std::fs::read(dir.join("list.bin")).unwrap();
+            let expected: Vec<u8> = encodings()
+                .flat_map(|(word, _)| word.to_be_bytes())
+                .collect();
+            assert!(words == expected);
+        } else {
+            println!("skipped: powerpc-eabi-as is not installed");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_compiler_translates_every_instruction() {
+        for (word, text) in encodings() {
+            let next = matches!(ppc::flow(word, 0x0400_0000), ppc::Flow::Next);
+            assert!(
+                !next || ppc::translate(word, 0x0400_0000).is_some(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_operands_that_do_not_exist_or_fit() {
+        for text in [
+            "add r1,r2",
+            "add r1,r2,r3,r4",
+            "add r1,r2,r32",
+            "add r1,r2,f3",
+            "add r1,r2,3",
+            "add+ r1,r2,r3",
+            "crxor+ 0,0,0",
+            "blr+",
+            "bctr-",
+            "lwzu r3,4(r3)",
+            "lwzu r3,4(r0)",
+            "stwu r3,4(r0)",
+            "lfsu f3,4(r0)",
+            "nop r1",
+            "li r3,-32769",
+            "li r3,32768",
+            "li r3,0x10000",
+            "ori r3,r3,65536",
+            "subi r3,r3,32769",
+            "cmpwi cr8,r3,0",
+            "slwi r3,r3,32",
+            "srwi r3,r3,-1",
+            "rlwinm r3,r3,0,0,32",
+            "crxor 32,0,0",
+            "crxor 4*cr8+eq,0,0",
+            "crxor 4*cr7+eq+lt+31,0,0",
+            "lwz r3,8",
+            "lwz r3,8(f1)",
+            "lwz r3,8(r1) r2",
+            "blr. ",
+            "beq .+32768",
+            "beq .-32772",
+            "b .+33554432",
+            "bla .-33554436",
+            "b .+2",
+            "blt cr8,.+8",
+            "fmr f1,f2,f3",
+            "lwzz r3,8(r1)",
+        ] {
+            assert!(assemble(text).is_err(), "{text}");
+        }
+    }
+
+    fn word(rpx: &Rpx, addr: u32) -> u32 {
+        let section = rpx.sections.iter().find(|s| s.contains(addr)).unwrap();
+        let at = (addr - section.addr) as usize;
+        u32::from_be_bytes(section.data[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn groups_and_files_of_a_pack_share_names() {
+        let shared = "[code]\nmoduleMatches=1,2\n.origin=codecave\n_shared:\nlis r3,_value@ha+4\nblr\nstep = $n*2";
+        let hooks = "[v1]\nmoduleMatches=1\n0x1000 = bla _shared\n0x1004 = .int step\n_value = 0x10007FFE\n[v2]\nmoduleMatches=2\n0x1008 = ba _shared\n_value = 0x20000000";
+        let mut pack = Patch::parse("a.asm", &format!("$n=4\n{shared}")).unwrap();
+        pack.join(Patch::parse("b.asm", &format!("$n=5\n{hooks}")).unwrap());
+        for (checksum, at, branch, high) in [
+            (1, 0x1000, 0x4800_1001, 0x3C60_1001),
+            (2, 0x1008, 0x4800_0FF8, 0x3C60_2000),
+        ] {
+            let mut modules = [("test".into(), image())];
+            modules[0].1.patch_checksum = checksum;
+            assert_eq!(pack.apply(&mut modules).unwrap().len(), 2);
+            assert_eq!(word(&modules[0].1, at), branch);
+            // The modifier is for the whole expression, and a preset belongs to its file.
+            assert_eq!(word(&modules[0].1, 0x2000), high);
+            assert_eq!(
+                word(&modules[0].1, 0x1004),
+                if checksum == 1 { 8 } else { 0 }
+            );
+        }
+        for second in ["_shared = 4", "0x1000 = _shared:"] {
+            let twice = format!("{shared}\n[again]\nmoduleMatches=1\n{second}");
+            let mut modules = [("test".into(), image())];
+            modules[0].1.patch_checksum = 1;
+            let error = Patch::parse("a.asm", &twice)
+                .unwrap()
+                .apply(&mut modules)
+                .unwrap_err();
+            assert!(
+                error.contains("a.asm [again] line 10") && error.contains("defined twice"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn older_packs_count_added_code_from_zero() {
+        let mut r = image();
+        patch(
+            "codeCaveSize = 0x20\n_fps = 0x00000000\n_float = 0x00000010\n_data = 0x1020
+0x00000000 = lis r3,_float@h
+0x00000004 = lfs f1,_float@l(r3)
+0x00000008 = blr
+0x00000010 = .float 60
+0x1000 = bla _fps
+0x1004 = .uint _data, _float, 0
+0x1010 = 1
+0x1014 = .int 0x1F",
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!((r.sections[1].addr, r.sections[1].size), (0x2000, 0x20));
+        assert_eq!(word(&r, 0x1000), 0x4800_1001);
+        assert_eq!([word(&r, 0x1004), word(&r, 0x1008)], [0x1020, 0x2010]);
+        // Only a name or an address is in the added code, not every small number.
+        assert_eq!(
+            [0x100C, 0x1010, 0x1014].map(|at| word(&r, at)),
+            [0, 1, 0x1F]
+        );
+        assert_eq!(
+            [word(&r, 0x2000), word(&r, 0x2004)],
+            [0x3C60_0000, 0xC023_2010]
+        );
+        assert_eq!(word(&r, 0x2010), 60f32.to_bits());
+        for body in [
+            "codeCaveSize=0x20\n.origin=codecave\nnop",
+            "codeCaveSize=4\n0x4=nop",
+            "codeCaveSize=-1",
+        ] {
+            assert!(patch(body, &mut image()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_address_space_is_no_place_for_more() {
+        let last = || Rpx::from_code(0xFFFF_F000, 0xFFFF_F000, &[0; 0x400]);
+        let mut r = last();
+        patch("0xFFFFFFFC = nop", &mut r).unwrap();
+        assert_eq!(word(&r, 0xFFFF_FFFC), 0x6000_0000);
+        for body in [
+            ".origin=0xFFFFFFFF\n.align 4",
+            ".origin=0xFFFFFFFF\nnop",
+            ".origin=codecave\nnop",
+            "codeCaveSize=4\n0=nop",
+        ] {
+            let error = patch(body, &mut last()).unwrap_err();
+            assert!(error.contains("overflow"), "{error}");
+        }
+        let mut before = Rpx::from_code(0xFFFF_E000, 0xFFFF_E000, &[0; 0x400]);
+        let error = patch("codeCaveSize=8192\n0x1000=blr", &mut before).unwrap_err();
+        assert!(error.contains("overflow"), "{error}");
+    }
+
+    #[test]
+    fn labels_stick_to_the_aligned_line_after_them() {
+        let mut r = image();
+        patch(
+            ".origin=0x1000\nstart:\n.byte 1\ncode:\nnop\n.byte 2,3\nend:\n.align 8\nafter:\n.uint start,code,end,after\nlast:\n.origin=0x1030\nb last\nb .",
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(word(&r, 0x1000), 0x0100_0000);
+        assert_eq!(
+            [word(&r, 0x1004), word(&r, 0x1008)],
+            [0x6000_0000, 0x0203_0000]
+        );
+        let labels = [0x1010, 0x1014, 0x1018, 0x101C].map(|at| word(&r, at));
+        assert_eq!(labels, [0x1000, 0x1004, 0x100A, 0x1010]);
+        assert_eq!(
+            [word(&r, 0x1030), word(&r, 0x1034)],
+            [0x4BFF_FFF0, 0x4800_0000]
+        );
+    }
+
+    #[test]
+    fn a_label_has_no_address_before_the_line_that_can_move_it() {
+        let mut r = image();
+        for (before, line) in [
+            (".byte 1", "(here+8) = .byte 7"),
+            (".byte 1\nother=here", "(other+8) = .byte 7"),
+            ("nop", ".align here"),
+        ] {
+            let body = format!(".origin=0x1000\n{before}\nhere:\n{line}\nnop");
+            let error = patch(&body, &mut r).unwrap_err();
+            assert!(error.contains("\"here\""), "{error}");
+        }
+        let body =
+            ".origin=0x1000\nhere:\n(here+8) = .byte 7\n.byte 1\nthere:\nnop\n(there+8) = .byte 9";
+        patch(body, &mut r).unwrap();
+        let words = [4, 8, 12].map(|at| word(&r, 0x1000 + at));
+        assert_eq!(words, [0x6000_0000, 0x0700_0000, 0x0900_0000]);
+    }
+
+    #[test]
+    fn the_size_of_the_added_code_counts_for_the_whole_group() {
+        let lines = ["codeCaveSize=8", "k=4", "(k+0)=.byte 7", "0x1008=.int k"];
+        for at in 0..lines.len() {
+            let mut lines = lines.to_vec();
+            lines[..=at].rotate_left(1);
+            let mut r = image();
+            patch(&lines.join("\n"), &mut r).unwrap();
+            let cave = r.sections[1].addr;
+            assert_eq!(word(&r, cave + 4), 0x0700_0000, "{lines:?}");
+            assert_eq!(word(&r, 0x1008), cave + 4, "{lines:?}");
+        }
+        for body in ["codeCaveSize=8\nk=4\ncodeCaveSize=8", "codeCaveSize=0x1001"] {
+            let error = patch(body, &mut image()).unwrap_err();
+            assert!(error.contains(": codeCaveSize"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_only_defined_once() {
+        for second in ["a=2", "a:", "0x1004=a:"] {
+            let body = format!(".origin=0x1001\na:\n{second}\nnop");
+            let error = patch(&body, &mut image()).unwrap_err();
+            assert!(
+                error.contains(&format!("line 5: {second}: a is defined twice")),
+                "{error}"
+            );
+        }
+        for value in [".", ".+4", "(.)"] {
+            let body = format!("$x={value}\n.origin=0x1000\nli r3,$x");
+            let error = patch(&body, &mut image()).unwrap_err();
+            assert!(error.contains("no current address"), "{error}");
+        }
+    }
+
+    /// Random lines, the same ones in each run.
+    struct Lines(u64);
+
+    impl Lines {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+
+        fn pick<'a>(&mut self, words: &'a str) -> &'a str {
+            let count = words.split(' ').count();
+            words.split(' ').nth(self.below(count)).unwrap()
+        }
+
+        fn value(&mut self, depth: usize) -> String {
+            if depth == 0 || self.below(3) == 0 {
+                return self
+                    .pick("a b c $x $y 0 4 8 0x1000 0x1008 1.5 a@ha b@l -1")
+                    .into();
+            }
+            let (left, right) = (self.value(depth - 1), self.value(depth - 1));
+            format!("({left}{}{right})", self.pick("+ - * / == != <= >= < >"))
+        }
+
+        fn line(&mut self) -> String {
+            let name = self.pick("a b c $x $y");
+            let value = self.value(2);
+            match self.below(12) {
+                0 => ".origin=codecave".into(),
+                1 => format!(".origin=0x{:x}", 0x1000 + self.below(64)),
+                2 => format!("codeCaveSize={}", self.pick("8 0x20 $x 0x4000")),
+                3 | 4 => format!("{}:", self.pick("a b c")),
+                5 => format!("{name}={value}"),
+                6 => format!(".align {}", self.pick("1 4 8 16 a")),
+                7 => self
+                    .pick(".byte;1 .double;1 nop b;. ( = $x==1 0x1000=a: .string;\"=;\" é=1")
+                    .replace(';', " "),
+                8 => format!("li r3,{value}"),
+                9 => format!("({value})=.byte 7"),
+                10 => format!(".int {value}+."),
+                _ => value,
+            }
+        }
+    }
+
+    /// A patch is applied as a whole or refused with its place, and an expression has one value at every line.
+    #[test]
+    fn random_patches_are_applied_whole_and_read_names_alike() {
+        let blank = || Rpx::from_code(0x1000, 0x1000, &[0; 0x80]);
+        let mut random = Lines(0x9E37_79B9_7F4A_7C15);
+        let (mut applied, mut compared) = (0, 0);
+        for _ in 0..100_000 {
+            let probe = random.value(2);
+            let mut lines: Vec<_> = (0..random.below(6)).map(|_| random.line()).collect();
+            lines.insert(
+                random.below(lines.len() + 1),
+                format!("0x1180=.int {probe}"),
+            );
+            lines.push(format!("0x11F0=.int {probe}\n({probe})=.byte 0x55"));
+            lines.insert(random.below(lines.len()), "[b]\nmoduleMatches=0".into());
+            let source = format!("[a]\nmoduleMatches=0\n{}", lines.join("\n"));
+            let mut r = blank();
+            if let Err(error) = apply(&source, &mut r) {
+                assert!(error.starts_with("test.asm "), "{error}\n{source}");
+                assert_eq!(
+                    (r.sections.len(), &r.sections[0].data),
+                    (1, &blank().sections[0].data)
+                );
+                continue;
+            }
+            applied += 1;
+            let value = word(&r, 0x1180);
+            let written = r.sections.iter().find(|s| s.contains(value));
+            // A small number can also be an address in the added code, and the byte can hit a probe.
+            if value < 0x1000 || matches!(value, 0x1180..=0x1183 | 0x11F0..=0x11F3) {
+                continue;
+            }
+            assert_eq!(value, word(&r, 0x11F0), "{source}");
+            let written = written.map(|s| s.data[(value - s.addr) as usize]);
+            assert_eq!(written, Some(0x55), "{source}");
+            compared += 1;
+        }
+        assert!(applied > 1000 && compared > 500, "{applied} {compared}");
+    }
+
+    #[test]
+    fn a_mistake_in_one_module_leaves_all_unchanged() {
+        let mut modules = [("a".to_string(), image()), ("b".to_string(), image())];
+        modules[1].1.patch_checksum = 1;
+        let source = "[a]\nmoduleMatches=0\n0x1000=nop\n.origin=codecave\nnop\n[b]\nmoduleMatches=1\n0x1000=";
+        let apply = |line: &str, modules: &mut _| {
+            Patch::parse("test.asm", &format!("{source}{line}"))
+                .unwrap()
+                .apply(modules)
+        };
+        assert!(apply("bad", &mut modules).is_err());
+        for (_, module) in &modules {
+            assert_eq!((module.sections.len(), word(module, 0x1000)), (1, 0));
+        }
+        apply("nop", &mut modules).unwrap();
+        let sections = modules.each_ref().map(|(_, module)| module.sections.len());
+        assert_eq!(sections, [2, 1]);
+        assert_eq!(word(&modules[1].1, 0x1000), 0x6000_0000);
+    }
+
+    #[test]
+    fn an_alignment_can_end_the_added_code() {
+        let mut r = image();
+        patch(".origin=codecave\nnop\n.align 4\nend:\n.align 4", &mut r).unwrap();
+        assert_eq!(r.sections[1].size, 4);
+    }
+
+    #[test]
+    fn a_mistake_in_a_setting_names_its_group() {
+        for line in [
+            "moduleMatches=xyz",
+            "moduleMatches==0",
+            "modulematches 0",
+            "$x=2",
+            "$y=",
+        ] {
+            let source = format!("[one]\nmoduleMatches=0\n[two]\n$x=1\n{line}");
+            let error = Patch::parse("test.asm", &source).err().unwrap();
+            assert!(
+                error.starts_with(&format!("test.asm [two] line 5: {line}: ")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_understood_changes_nothing_and_is_named() {
+        for (line, reason) in [
+            ("0x1004 = lwzz r3,8(r1)", "unknown instruction lwzz"),
+            ("0x1004 = bl _gone", "\"_gone\""),
+            ("0x1004 = li r3,70000", "does not fit"),
+            ("0x1004 = .int 1 2", "unexpected"),
+            ("0x1004 = nop nop", "takes 0 operands"),
+            ("0x9000 = nop", "unmapped address 0x9000"),
+            ("0x103E = .uint 4", "exceeds"),
+            (".callback entry _start", "unknown instruction .callback"),
+            ("_a: nop", ""),
+            ("unused = missing", "\"missing\""),
+            ("start:", "defined twice"),
+            (".align 4096", "from 1 to 255"),
+        ] {
+            let mut r = image();
+            let error = patch(
+                &format!("0x1000 = nop\n.origin=0x1008\nstart:\n{line}\nend:"),
+                &mut r,
+            )
+            .unwrap_err();
+            assert!(
+                error.starts_with(&format!("test.asm [test] line 6: {line}: ")),
+                "{error}"
+            );
+            assert!(error.contains(reason), "{error}");
+            assert!(
+                r.sections.len() == 1 && r.sections[0].data.iter().all(|&byte| byte == 0),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_are_only_cut_where_they_are_used() {
+        let mut r = image();
+        patch(
+            "$2on=1\n.origin=0x1000\n.int 1080/2160*100, ($2on==1)*0x4182000C + ($2on!=1)*5, 7-2-1\n.int (3>2)+(3>=3)+(2<3)+(2<=2)+(2<1)\n.long 0xFFFFFFFF\n.ptr -1\n.byte 0xFF, -128\n.short 65535\n(1==1)*2 + (1<=0)\n$2on==1\n(0x1028+(1==1)*4)=.int 3",
+            &mut r,
+        )
+        .unwrap();
+        let words = [0, 4, 8, 12, 16, 20, 24, 28, 32, 44].map(|at| word(&r, 0x1000 + at));
+        assert_eq!(
+            words,
+            [
+                50,
+                0x4182_000C,
+                4,
+                4,
+                u32::MAX,
+                u32::MAX,
+                0xFF80_FFFF,
+                2,
+                1,
+                3
+            ]
+        );
+        for body in [
+            ".int 4294967296",
+            ".short 65536",
+            ".byte -129",
+            ".int 1 = 1",
+            ".int 1@xy",
+            ".int 1@h+1@l",
+            ".int .5.5",
+            ".int nan",
+            ".float inf",
+            ".align 0",
+            ".align 256",
+            ".int",
+        ] {
+            assert!(
+                patch(&format!("0x1000 = {body}"), &mut image()).is_err(),
+                "{body}"
+            );
+        }
     }
 }

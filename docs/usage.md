@@ -101,6 +101,9 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
   and **Game settings**.
 - **Game settings** holds that game's [options](#options-for-one-game), mods, save data and folder. Add a mod there with
   **Add mod**, or drop its folder on the window.
+  A Cemu graphic pack can be added too. Cafe uses its files and its code patches, but not its shader or texture
+  rules, and refuses a pack whose patches need the values of its presets. A patch that calls a system function, or
+  has a line that Cafe does not understand, stops the build with the file and the line.
   A mod that gives itself an ID replaces the installed copy, stays on or off as that was, and keeps the old
   `mod.toml`, with any settings in it, as `mod.toml.previous` if the new one differs.
   The page says when a mod was made for another version of the game.
