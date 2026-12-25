@@ -230,8 +230,8 @@ Column {
     Step {
         number: 1
         title: "Console files"
-        purpose: "Cafe runs your own console's software. Choose your Wii U dump and its decrypted firmware, and keep both where they are: "
-            + "games read the firmware when they start, and an update of Cafe can need the dump again."
+        purpose: "Cafe runs your own console's software. Choose your Wii U dump and its decrypted firmware. Cafe keeps its own copy of the "
+            + "firmware in the console storage. Keep the dump, because an update of Cafe can need it again."
         canRevisit: true
 
         Status {

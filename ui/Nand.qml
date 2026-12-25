@@ -232,7 +232,14 @@ Item {
         }
         SettingRow {
             title: "Firmware"
-            detail: [NandStore.firmwareStatus, NandStore.hasFirmware || NandStore.firmwareWrong ? NandStore.firmware : ""].filter(text => text).join("\n")
+            detail: [NandStore.firmwareStatus, NandStore.firmwareCopyDiffers ? "Cafe still keeps its copy of another firmware." : "",
+                     NandStore.hasFirmware || NandStore.firmwareWrong ? NandStore.firmware : ""].filter(text => text).join("\n")
+            CafeButton {
+                text: "Replace copy"
+                visible: NandStore.firmwareCopyDiffers
+                enabled: !page.locked
+                onClicked: NandStore.replaceFirmwareCopy()
+            }
             CafeButton {
                 text: "Choose…"
                 Accessible.name: "Choose firmware"

@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
@@ -105,6 +106,22 @@ QByteArray head(const QString &path, qint64 size) {
 // Whether fw.img's program is at this offset: a big-endian ARM ELF, as src/iosu.rs checks.
 bool arm_program_at(const QByteArray &data, qsizetype offset) {
     return data.mid(offset, 6) == QByteArray("\x7f" "ELF\x01\x02", 6) && data.mid(offset + 0x12, 2) == QByteArray("\0\x28", 2);
+}
+
+// Whether this is a decrypted fw.img body.
+bool is_firmware(const QString &path) { return arm_program_at(head(path, 0x820), 0x604); }
+
+QByteArray contents(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+// The hash and the path of the firmware that IOSU was last compiled from, as sha256sum writes them: the hash,
+// two characters and the path.
+std::pair<QByteArray, QString> compiled_firmware() {
+    QFile sources(output_directory() + "/iosu/iosu.sources");
+    const QByteArray line = sources.open(QIODevice::ReadOnly) ? sources.readLine() : QByteArray();
+    return {line.left(64), QString::fromUtf8(line.mid(66)).trimmed()};
 }
 
 bool holds_files(const QString &path) {
@@ -309,16 +326,12 @@ NandStore::NandStore(QObject *parent)
     dumps = !envDump.isEmpty()   ? QDir::cleanPath(envDump)
           : !savedDump.isEmpty() ? QDir::cleanPath(savedDump)
                                  : default_dumps;
-    firmware = !envFw.isEmpty()   ? QDir::cleanPath(envFw)
-             : !savedFw.isEmpty() ? QDir::cleanPath(savedFw)
-                                  : default_firmware;
+    chosen_firmware = !envFw.isEmpty()   ? QDir::cleanPath(envFw)
+                    : !savedFw.isEmpty() ? QDir::cleanPath(savedFw)
+                                         : default_firmware;
     // The last build says where the firmware was, for example when setup.sh was run by hand.
-    if (envFw.isEmpty() && savedFw.isEmpty() && !QFileInfo(firmware).isFile()) {
-        QFile sources(output_directory() + "/iosu/iosu.sources");
-        // As sha256sum writes it: the hash, two characters and the path.
-        const QString last = sources.open(QIODevice::ReadOnly) ? QString::fromUtf8(sources.readLine()).mid(66).trimmed() : QString();
-        if (QFileInfo(last).isFile()) firmware = QDir::cleanPath(last);
-    }
+    if (envFw.isEmpty() && savedFw.isEmpty() && !QFileInfo(chosen_firmware).isFile())
+        if (const QString last = compiled_firmware().second; QFileInfo(last).isFile()) chosen_firmware = QDir::cleanPath(last);
     if (program.isEmpty()) program = QCoreApplication::applicationFilePath();
     program_identity = file_identity(program);
     // Kept open, so that the running program can still be read after a build replaced it.
@@ -508,33 +521,78 @@ void NandStore::readDump() {
 }
 
 void NandStore::readFirmware() {
+    // FW_BODY names the one file to use.
+    const bool copied = !QFileInfo(chosen_firmware).isFile() && qEnvironmentVariable("FW_BODY").trimmed().isEmpty()
+        && is_firmware(firmwareCopy());
+    firmware = copied ? firmwareCopy() : chosen_firmware;
     const QByteArray data = head(firmware, 0x820);
     const bool there = QFileInfo(firmware).isFile();
     firmware_ready = arm_program_at(data, 0x604);
     firmware_wrong = !firmware_ready && (there || firmware != default_firmware);
-    if (firmware_ready)
-        firmware_status = firmwareTested() ? QString()
-            : "Cafe was not tested with this firmware, so games may not start. It was tested with the one from system version 5.5.6.";
-    else if (!firmware_wrong) firmware_status = "Firmware: choose the decrypted body of your console's fw.img.";
+    if (firmware_ready) {
+        QStringList notes;
+        if (copied) notes << "Your firmware file is gone, so Cafe uses its own copy.";
+        if (firmwareHash() != testedFirmware)
+            notes << "Cafe was not tested with this firmware, so games may not start. It was tested with the one from system version 5.5.6.";
+        firmware_status = notes.join(' ');
+    } else if (!firmware_wrong) firmware_status = "Firmware: choose the decrypted body of your console's fw.img.";
     else if (!there) firmware_status = "This firmware file is gone. Choose it again.";
     else if (data.startsWith("\xEF\xA2\x82\xD9"))
         firmware_status = arm_program_at(data, 0x804)
             ? "This firmware still has its 0x200-byte header. Choose the file without it."
             : "This firmware is still encrypted. Choose the decrypted body, not the fw.img from the dump.";
     else firmware_status = "This file is not a decrypted fw.img body. Choose another one.";
+    keepFirmware();
 }
 
-// Whether the firmware is the tested one. The file is read again only once it is another one.
-bool NandStore::firmwareTested() {
+// The SHA-256 of the firmware, or empty. The file is read again only once it is another one.
+QByteArray NandStore::firmwareHash() {
     if (const QByteArray identity = file_identity(firmware); identity.isEmpty() || identity != firmware_identity) {
         QFile file(firmware);
         QCryptographicHash hash(QCryptographicHash::Sha256);
         // No firmware is this large, and reading it holds up the interface.
-        if (QFileInfo(firmware).size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly) || !hash.addData(&file)) return false;
+        if (QFileInfo(firmware).size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly) || !hash.addData(&file)) return {};
         firmware_hash = hash.result().toHex();
         firmware_identity = identity;
     }
-    return firmware_hash == testedFirmware;
+    return firmware_hash;
+}
+
+QString NandStore::firmwareCopy() const { return root + "/firmware/fw-body.bin"; }
+
+void NandStore::keepFirmware() {
+    const QString copy = firmwareCopy();
+    const QByteArray hash = initialized && firmware_ready && firmware != copy ? firmwareHash() : QByteArray();
+    // The first bytes do not tell a whole file from one that was cut off.
+    if (hash.isEmpty() || (hash != testedFirmware && hash != compiled_firmware().first)) {
+        copy_differs = false;
+        compared_copy.clear();
+        return;
+    }
+    if (!is_firmware(copy) && !writeFirmwareCopy()) {
+        report("cannot keep a copy of the firmware in " + copy);
+        firmware_status = (firmware_status + " Cafe could not make its own copy of this firmware, so keep your file.").trimmed();
+    }
+    const QByteArray both = file_identity(firmware) + ' ' + file_identity(copy);
+    if (both == compared_copy) return;
+    copy_differs = is_firmware(copy) && contents(firmware) != contents(copy);
+    compared_copy = both;
+}
+
+bool NandStore::writeFirmwareCopy() {
+    const QByteArray data = contents(firmware);
+    if (QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() != firmwareHash()) return false;
+    if (!QDir().mkpath(QFileInfo(firmwareCopy()).path())) return false;
+    QSaveFile file(firmwareCopy());
+    return file.open(QIODevice::WriteOnly) && file.setPermissions(QFile::ReadOwner | QFile::WriteOwner)
+        && file.write(data) == data.size() && file.commit();
+}
+
+void NandStore::replaceFirmwareCopy() {
+    if (busy()) return;
+    refresh();
+    if (copy_differs && !writeFirmwareCopy()) report("cannot replace the copy of the firmware in " + firmwareCopy());
+    refresh();
 }
 
 void NandStore::readNand() {
@@ -661,7 +719,7 @@ void NandStore::setFirmwarePath(const QString &location) {
     QSettings saved("cafe", "cafe");
     if (chosen.isEmpty()) saved.remove("console/firmwarePath");
     else saved.setValue("console/firmwarePath", chosen);
-    firmware = chosen.isEmpty() ? default_firmware : chosen;
+    chosen_firmware = chosen.isEmpty() ? default_firmware : chosen;
     refresh();
 }
 
@@ -880,6 +938,12 @@ void NandStore::reset() {
         if (const QStringList missing = missing_storage_parts(fresh); !missing.isEmpty()) {
             QDir(fresh).removeRecursively();
             return finish("Nothing was changed. The new storage is incomplete. Missing: " + missing.join(", ") + ".", false);
+        }
+        // The player's own file may be gone.
+        if (is_firmware(firmwareCopy())
+            && !(QDir().mkpath(fresh + "/firmware") && QFile::copy(firmwareCopy(), fresh + "/firmware/fw-body.bin"))) {
+            QDir(fresh).removeRecursively();
+            return finish("Nothing was changed. Could not copy the firmware to the new storage.", false);
         }
         const bool moved = resettable() && move(root, backup);
         if (!moved || !move(fresh, root)) {

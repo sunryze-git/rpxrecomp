@@ -446,8 +446,9 @@ from it, and an update of Cafe can need that again. If no file matches, the prog
 names the module. The library still opens.
 
 `iosu.so` needs the decrypted `fw.img` body in the same way, from `RECOMP_FW_IMG`, `RECOMP_DUMP_DIR`,
-`iosu.sources` or `fw-body.bin` beside it. The NAND has only the encrypted `fw.img`, so keep the body. Cafe passes the file chosen on the Storage page as
-`RECOMP_FW_IMG`.
+`iosu.sources` or `fw-body.bin` beside it. The system titles in the NAND have only the encrypted `fw.img`. Cafe
+passes the file chosen on the Storage page as `RECOMP_FW_IMG`. Without that file it passes its own copy,
+`firmware/fw-body.bin` in the NAND, unless `FW_BODY` is set.
 
 ### CPU levels
 

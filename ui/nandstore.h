@@ -43,6 +43,8 @@ class NandStore : public QObject {
     // Another dump was chosen since the storage was created.
     Q_PROPERTY(bool dumpChanged READ dumpChanged NOTIFY changed)
     Q_PROPERTY(bool firmwareWrong READ firmwareWrong NOTIFY changed)
+    // Whether the storage keeps a copy of another firmware than the chosen one. Only replaceFirmwareCopy() changes it.
+    Q_PROPERTY(bool firmwareCopyDiffers READ firmwareCopyDiffers NOTIFY changed)
     // The NAND is there and lacks nothing that games need. The system apps are optional and do not count.
     Q_PROPERTY(bool complete READ complete NOTIFY changed)
     // What the NAND lacks because its dump was incomplete, or empty.
@@ -143,6 +145,7 @@ public:
     bool dumpWrong() const { return dump_wrong; }
     bool dumpChanged() const { return !storage_dump.isEmpty() && storage_dump != dumps; }
     bool firmwareWrong() const { return firmware_wrong; }
+    bool firmwareCopyDiffers() const { return copy_differs; }
     QString nandProblem() const { return nand_problem; }
     int systemTotal() const { return system_total; }
     int systemBuilt() const { return system_built; }
@@ -200,6 +203,7 @@ public:
     // Whether this folder (a path or file URL) holds a console dump, complete or not.
     Q_INVOKABLE bool isDump(const QString &location) const;
     Q_INVOKABLE void setFirmwarePath(const QString &location);
+    Q_INVOKABLE void replaceFirmwareCopy();
     Q_INVOKABLE void recheck();
     // Looks for another Cafe on disk, and returns restartNeeded. Reads the program only when its file changed.
     Q_INVOKABLE bool programReplaced();
@@ -255,7 +259,12 @@ private:
     bool sourceChanged() const;
     void readDump();
     void readFirmware();
-    bool firmwareTested();
+    QByteArray firmwareHash();
+    // Cafe's own copy of the firmware, which stays on this computer.
+    QString firmwareCopy() const;
+    // Makes that copy once the firmware is known to work, or says that there is one of another firmware.
+    void keepFirmware();
+    bool writeFirmwareCopy();
     void readNand();
     void readBundles();
     void finish(const QString &message, bool ok);
@@ -297,7 +306,7 @@ private:
     // The path of a new backup, without its ending.
     QString backupFile(const QString &label) const;
     QString titleDirectory(const QString &id) const;
-    QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome;
+    QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, chosen_firmware, firmware, running, status, ended, outcome;
     // The title a command builds.
     QDateTime backed_up; // when the last backup was made
     QString building, building_name, backup_id, listed_id;
@@ -307,13 +316,14 @@ private:
     QString firstError, lastLine;
     // The dump that was chosen when the storage was there first, once another one is.
     QString storage_dump;
-    QByteArray firmware_identity, firmware_hash;
+    // firmware is the chosen one, or Cafe's copy while that is gone.
+    QByteArray firmware_identity, firmware_hash, compared_copy;
     QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_missing, system_unavailable;
     // Which of iosu and root can run, and the IDs of the titles that can.
     QStringList ready_parts;
     QList<quint64> ready_titles;
     bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,
-         firmware_ready = false, firmware_wrong = false, needs_restart = false,
+         firmware_ready = false, firmware_wrong = false, copy_differs = false, needs_restart = false,
          success = false, canceled = false, hidden = false, for_running = false,
          subject = false; // the title itself is compiling, not what it needs
     QByteArray program_identity, verified_state; // the storage when the last verify started

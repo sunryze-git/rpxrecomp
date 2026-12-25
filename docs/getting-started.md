@@ -98,8 +98,13 @@ The file dialogs open in your home folder. The AppImage uses your desktop's own 
 **Stop game**, **Quit** and the window's close button ask before they end a running game, because progress
 that is not saved is lost. Quitting also asks while Cafe copies or compiles.
 
-Keep the dump and the firmware where they are afterwards. Games read the firmware when they start. An update
-of Cafe can need the firmware to compile again, and the dump for the optional system apps. Games compile again
-without the dump, from the console storage.
+Keep the dump afterwards. An update of Cafe can need it to compile the optional system apps again. Games compile
+again without it, from the console storage.
+
+Games also read the firmware when they start. Cafe keeps its own copy, `firmware/fw-body.bin` in the console
+storage, and uses it when your file is gone. It makes the copy once the firmware is known to work: it is the
+tested one, or Cafe has compiled it. If you choose another firmware later, the copy stays until you press
+**Replace copy** on the Storage page. Cafe sends it nowhere and leaves it out of save
+backups. Like the dump, do not share it, or a console storage that has it.
 
 [Building and running](usage.md#first-time-setup) has the details of each step.

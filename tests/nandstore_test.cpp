@@ -74,6 +74,11 @@ QByteArray firmware(const QByteArray &magic, int offset) {
     return data;
 }
 
+QByteArray contents(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
 // What nand.json records about a game and its update says whether their program files are still the added ones.
 void added_program() {
     QTemporaryDir scratch;
@@ -613,8 +618,11 @@ void packaged() {
             return store.succeeded() && QFile::exists(build + "/root/app.so") && QFile::exists(build + "/iosu/iosu.so");
         };
         assert(build_core());
-        // IOSU needs the firmware and no dump.
-        assert(QFile::remove(build + "/iosu/iosu.so"));
+        // IOSU needs the firmware and no dump. The storage has a copy of the one that it was compiled from.
+        const QString kept = data + "/nand/firmware/fw-body.bin";
+        assert(contents(kept) == firmware("", 0x604) && store.firmwarePath() == kept);
+        assert(QFile::remove(build + "/iosu/iosu.so") && build_core());
+        assert(QFile::remove(build + "/iosu/iosu.so") && QFile::remove(kept));
         store.recheck();
         assert(store.playBlocked() == "Choose your console's decrypted firmware on the Storage page" && !build_core());
         write(build + "/iosu/iosu.sources", QByteArray(64, '0') + "  " + (base + "/elsewhere/fw/fw-body.bin").toUtf8() + '\n');
@@ -1201,7 +1209,8 @@ int main(int argc, char **argv) {
     write(tool, "#!/bin/sh\n[ -z \"$FAKE_FAIL\" ] || { echo 'simulated storage failure'; exit 1; }\n"
                 "[ -n \"$FAKE_EMPTY\" ] && exit 0\n"
                 "mkdir -p \"$5\" && cp -r '" + nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() + "/nand.json' \"$5\"\n"
-                "[ -z \"$FAKE_DROP\" ] || rm -r \"$5/$FAKE_DROP\"\n");
+                "[ -z \"$FAKE_DROP\" ] || rm -r \"$5/$FAKE_DROP\"\n"
+                "[ -z \"$FAKE_BLOCK\" ] || touch \"$5/firmware\"\n");
     qputenv("FAKE_FAIL", "1");
     builder.reset();
     waiting.exec();
@@ -1252,8 +1261,17 @@ int main(int argc, char **argv) {
     for (const QString &unused : backups()) assert(QDir(scratch.path() + "/" + unused).removeRecursively());
     builder.recheck();
     assert(builder.exists() && backups().isEmpty());
+    // Cafe's copy of the firmware goes into the new storage, or the current one stays.
+    write(nand + "/firmware/fw-body.bin", firmware("kept", 0x604));
+    qputenv("FAKE_BLOCK", "1");
     builder.reset();
     waiting.exec();
+    assert(!builder.succeeded() && message.startsWith("Nothing was changed.") && QFile::exists(nand + "/marker") && backups().isEmpty());
+    qunsetenv("FAKE_BLOCK");
+    builder.reset();
+    waiting.exec();
+    assert(contents(nand + "/firmware/fw-body.bin") == firmware("kept", 0x604));
+    assert(QFile::remove(nand + "/firmware/fw-body.bin"));
     assert(builder.succeeded() && builder.exists() && !QFile::exists(nand + "/marker") && backups().size() == 1);
     assert(QFile::exists(scratch.path() + "/" + backups()[0] + "/marker") && message.contains(backups()[0]));
 
@@ -1349,6 +1367,37 @@ int main(int argc, char **argv) {
     write(customFw, firmware("x", 0x604));
     setupStore.recheck();
     assert(setupStore.hasFirmware() && setupStore.firmwareStatus().contains("not tested"));
+    // The storage got a copy of the tested one. One that Cafe cannot vouch for neither replaces it nor is offered.
+    const QString copy = nand + "/firmware/fw-body.bin";
+    assert(contents(copy) == firmware("", 0x604) && !setupStore.firmwareCopyDiffers());
+    assert((QFile::permissions(copy) & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther)) == 0);
+    // Another good one replaces it only when the player says so.
+    NandStore::testedFirmware = QCryptographicHash::hash(firmware("x", 0x604), QCryptographicHash::Sha256).toHex();
+    setupStore.recheck();
+    assert(setupStore.firmwareCopyDiffers() && contents(copy) == firmware("", 0x604));
+    setupStore.replaceFirmwareCopy();
+    assert(!setupStore.firmwareCopyDiffers() && contents(copy) == firmware("x", 0x604));
+    // It stands in while the player's file is gone, and not for a file that is there and wrong.
+    assert(QFile::remove(customFw));
+    setupStore.recheck();
+    assert(setupStore.hasFirmware() && !setupStore.firmwareWrong() && setupStore.firmwarePath() == copy);
+    assert(setupStore.firmwareStatus() == "Your firmware file is gone, so Cafe uses its own copy.");
+    write(customFw, "fw");
+    setupStore.recheck();
+    assert(!setupStore.hasFirmware() && setupStore.firmwarePath() == customFw);
+    write(customFw, firmware("x", 0x604));
+    // A damaged copy is made again.
+    write(copy, "cut off");
+    setupStore.recheck();
+    assert(setupStore.firmwarePath() == customFw && contents(copy) == firmware("x", 0x604));
+    // Without a copy, the player must not delete their own file.
+    assert(QFile::remove(copy) && QDir().rmdir(nand + "/firmware"));
+    write(nand + "/firmware", "in the way");
+    setupStore.recheck();
+    assert(setupStore.hasFirmware() && setupStore.firmwareStatus() == "Cafe could not make its own copy of this firmware, so keep your file.");
+    assert(QFile::remove(nand + "/firmware"));
+    setupStore.recheck();
+    assert(setupStore.firmwareStatus().isEmpty() && contents(copy) == firmware("x", 0x604));
     NandStore::testedFirmware = tested;
     // Saved paths reload on a new NandStore instance when env vars are unset.
     NandStore reloaded;
@@ -1360,6 +1409,7 @@ int main(int argc, char **argv) {
     NandStore overridden;
     assert(overridden.dumpsPath() == scratch.path() + "/env-dumps" && !overridden.hasDump());
     assert(overridden.firmwarePath() == scratch.path() + "/env-fw.bin" && !overridden.hasFirmware());
+    assert(QFile::remove(copy));
     // Empty string clears saved path back to default.
     qunsetenv("CAFE_DUMPS");
     qunsetenv("FW_BODY");
