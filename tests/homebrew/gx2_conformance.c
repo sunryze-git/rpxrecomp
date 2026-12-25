@@ -701,12 +701,6 @@ static int call_raw(VtxCase *c, const uint32_t *words, uint32_t n) {
     return 1;
 }
 
-static float float_bits(uint32_t v) {
-    float f;
-    memcpy(&f, &v, 4);
-    return f;
-}
-
 static int bind_geometry(VtxCase *c, const uint32_t *a) {
     for (int i = 0; i < 5; ++i) {
         if (a[i] >= c->count || !c->size[a[i]]) return 0;
@@ -825,8 +819,8 @@ static int run_op(VtxCase *c, const uint8_t *op, uint32_t *used, uint32_t left) 
         const uint32_t words[3] = {0xC0016900, (a[0] - 0x28000) >> 2, a[1]};
         return a[0] >= 0x28000 && a[0] < 0x29000 && call_raw(c, words, 3);
     }
-    case 16: GX2SetPointSize(float_bits(a[0]), float_bits(a[1])); return 1;
-    case 17: GX2SetPointLimits(float_bits(a[0]), float_bits(a[1])); return 1;
+    case 16: GX2SetPointSize(bits_float(a[0]), bits_float(a[1])); return 1;
+    case 17: GX2SetPointLimits(bits_float(a[0]), bits_float(a[1])); return 1;
     case 18: if (a[1] >= c->count) return 0; GX2Invalidate(a[0], c->mem[a[1]], c->size[a[1]]); return 1;
     case 20: {
         if (a[0] >= c->count || (a[1] != 0x11 && a[1] != 0x80E)) return 0;

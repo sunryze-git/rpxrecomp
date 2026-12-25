@@ -2,7 +2,6 @@
 """Run paired fresh and reused Mesa cache measurements against known result hashes."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,10 +9,7 @@ import subprocess
 import sys
 import time
 
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+from stability import digest
 
 
 def measure(args, name, emitter, number, state, cache):
