@@ -589,11 +589,7 @@ static void test_windows_names(const fs::path &base) {
     if (!nand) return;
     for (const char *name : {"a\\b", "c:", "x.", "x ", "..."}) {
         NandPath found = nand->resolve({}, std::string("/vol/storage_mlc01/") + name, NandIntent::Write);
-#ifdef _WIN32
-        CHECK(found.status == NandStatus::InvalidPath);
-#else
         CHECK(found.status == NandStatus::Ok && found.host == (root / "mlc" / name).string());
-#endif
     }
 }
 

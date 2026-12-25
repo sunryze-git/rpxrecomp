@@ -17,7 +17,6 @@ void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
     if (gather_count < 16) gather_log[gather_count] = (GatherCall){ea, value, size};
     gather_count++;
 }
-uint32_t ppc_read_pipe_status(uint32_t core) { (void)core; return 0; }
 
 // ---- Frozen copy of the helpers as of 619aa93 ----
 static inline uint8_t ref_ld8(uint32_t ea) { return *MEM(ea); }
