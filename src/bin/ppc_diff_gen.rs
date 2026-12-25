@@ -1,6 +1,7 @@
 //! Generates C source containing recompiled PowerPC instruction sequences and their raw 32-bit
 //! machine code words for differential comparison against an independent reference interpreter.
 
+use rpxrecomp::cemu_patch::Patch;
 use rpxrecomp::emit;
 use rpxrecomp::rpx::Rpx;
 use std::env;
@@ -134,7 +135,7 @@ impl Builder {
 
     fn add(&mut self, name: impl Into<String>, family: &'static str, words: Vec<u32>, flags: u32) {
         let base = self.next_base;
-        self.next_base += 0x1000;
+        self.next_base += (words.len() as u32 * 4).next_multiple_of(0x1000);
         self.cases.push(Case {
             name: name.into(),
             family,
@@ -143,6 +144,19 @@ impl Builder {
             words,
             flags,
         });
+    }
+
+    /// A function that a Cemu patch writes, with the code that the patch adds on the next page.
+    fn patched(&mut self, name: &str, source: &str, flags: u32) {
+        let base = self.next_base;
+        let mut modules = [(name.into(), Rpx::from_code(base, base, &[BLR; 0x400]))];
+        let source = format!("[place]\nmoduleMatches=0\nbase={base:#x}\n{source}");
+        Patch::parse(name, &source).unwrap().apply(&mut modules).unwrap();
+        let sections = &modules[0].1.sections;
+        assert_eq!(sections[1].addr, base + 0x1000);
+        let bytes = [&sections[0].data[..], &sections[1].data].concat();
+        let words = bytes.chunks_exact(4).map(|word| u32::from_be_bytes(word.try_into().unwrap()));
+        self.add(name, "patch", words.collect(), flags);
     }
 
     fn single(&mut self, name: impl Into<String>, family: &'static str, word: u32, flags: u32) {
@@ -915,6 +929,105 @@ fn build_all_cases() -> Builder {
     b.single("stfdux", "mem", x_form(31, 2, 3, 4, 759, 0), FLAG_FP_EXACT | FLAG_MEM);
     b.single("stfiwx", "mem", x_form(31, 2, 3, 4, 983, 0), FLAG_FP_EXACT | FLAG_MEM);
 
+    // ---- 10. Cemu patches ----
+    // Some packs restore the base register along with the others.
+    b.single("lmw_base_in_range", "patch", d_form(46, 3, 3, 4), FLAG_MEM);
+    // The forms that the cases above leave out, with or without the record bit.
+    for (name, xo) in [
+        ("mulhw", 75),
+        ("mulhwu", 11),
+        ("divw", 491),
+        ("divwu", 459),
+        ("and", 28),
+        ("andc", 60),
+        ("nor", 124),
+        ("slw", 24),
+        ("srw", 536),
+        ("sraw", 792),
+        ("srawi", 824),
+    ] {
+        b.single(format!("{name}_rc0"), "patch", x_form(31, 3, 4, 5, xo, 0), FLAG_NONE);
+    }
+    for (name, xo) in [("extsb", 954), ("extsh", 922), ("cntlzw", 26)] {
+        b.single(format!("{name}_rc0"), "patch", x_form(31, 3, 4, 0, xo, 0), FLAG_NONE);
+    }
+    b.single("rlwimi_rc0", "patch", m_form(20, 3, 4, 5, 28, 3, 0), FLAG_NONE);
+    b.single("fadds_rc0", "patch", a_form(59, 1, 2, 4, 0, 21, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    for (op, flags) in [(59, FLAG_FP_ARITH | FLAG_SINGLE_IN), (63, FLAG_FP_ARITH)] {
+        // An extended opcode, the operand that is added or divides, and the one that multiplies.
+        for (xo, third, factor) in [
+            (18, 4, 0),
+            (20, 4, 0),
+            (21, 4, 0),
+            (25, 0, 3),
+            (28, 4, 3),
+            (29, 4, 3),
+            (30, 4, 3),
+            (31, 4, 3),
+        ] {
+            let word = a_form(op, 1, 2, third, factor, xo, 1);
+            b.single(format!("fp_{op}_{xo}_rc1"), "patch", word, flags);
+        }
+    }
+    b.single("fsel_rc1", "patch", a_form(63, 1, 2, 4, 3, 23, 1), FLAG_FP_EXACT);
+    for (name, xo) in [("fmr", 72), ("fneg", 40), ("fabs", 264)] {
+        b.single(format!("{name}_rc1"), "patch", x_form(63, 1, 0, 2, xo, 1), FLAG_FP_EXACT);
+    }
+    // Each branch once with a count or a condition that takes it and, for other input, one that does not.
+    let back = |bo: u32, bi: u32| (19 << 26) | (bo << 21) | (bi << 16) | (16 << 1);
+    let mut branches = vec![
+        ("bdnzlr".to_string(), back(16, 0)),
+        ("bdzlr".to_string(), back(18, 0)),
+        ("bdz".to_string(), bc_rel(18, 0, 8, 0)),
+    ];
+    for (bi, conditions) in [["ge", "lt"], ["le", "gt"], ["ne", "eq"], ["ns", "so"]].iter().enumerate() {
+        for (bo, condition) in [4, 12].into_iter().zip(conditions) {
+            branches.push((format!("b{condition}lr"), back(bo, bi as u32)));
+            branches.push((format!("b{condition}"), bc_rel(bo, bi as u32, 8, 0)));
+        }
+    }
+    for (name, branch) in branches {
+        let words = vec![
+            d_form(28, 3, 6, 1),   // andi. r6,r3,1
+            d_form(14, 6, 6, 1),   // addi r6,r6,1
+            spr_insn(6, 9, 467),   // mtctr r6
+            d_form(11, 0, 3, 0),   // cmpwi r3,0
+            branch,
+            d_form(14, 4, 0, 0x55), // li r4,0x55
+            BLR,
+        ];
+        b.add(name, "patch", words, FLAG_NONE);
+    }
+    // The shared code is in a group of its own, and an absolute branch goes each way.
+    b.patched(
+        "patch_absolute_branches",
+        "_back = base+0x10
+        [hooks]
+        moduleMatches=0
+        .origin = base
+        mflr r12
+        bla _largest
+        mtlr r12
+        ba _tail
+        add. r6, r6, r5
+        blr
+        [shared]
+        moduleMatches=0
+        .origin = codecave
+        .byte 1
+        _largest:
+        cmpw cr1, r3, r4
+        mr r5, r3
+        bgtlr cr1
+        mr r5, r4
+        blr
+        _tail:
+        slwi r6, r5, 3
+        xoris r6, r6, 0x8000
+        ba _back",
+        FLAG_NONE,
+    );
+
     b
 }
 
@@ -1080,4 +1193,41 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What makes an instruction a different one: its opcodes, the condition of a branch, and the last bit, which
+    /// records a result or sets the link register.
+    fn kind(word: u32) -> (u32, u32, u32) {
+        let (op, extended, last) = (word >> 26, word >> 1 & 0x3FF, word & 1);
+        // Without the hint.
+        let branch = (word >> 21 & 30) << 2 | word >> 16 & 3;
+        match op {
+            // Arithmetic has a third source in the upper bits.
+            59 | 63 if extended & 31 >= 18 => (op, extended & 31, last),
+            19 if matches!(extended, 16 | 528) => (op, extended, branch << 1 | last),
+            16 => (op, branch, last),
+            19 | 31 | 59 | 63 => (op, extended, last),
+            18 | 20 | 21 => (op, 0, last),
+            _ => (op, 0, 0),
+        }
+    }
+
+    #[test]
+    fn every_instruction_of_a_cemu_patch_has_a_case() {
+        let cases = build_all_cases().cases;
+        let covered: std::collections::BTreeSet<_> =
+            cases.iter().flat_map(|case| &case.words).map(|&word| kind(word)).collect();
+        let missing: Vec<_> = include_str!("../cemu_patch/encodings.txt")
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(word, _)| !covered.contains(&kind(u32::from_str_radix(word, 16).unwrap())))
+            .map(|(_, text)| text)
+            .collect();
+        // These need the runtime's table of functions.
+        assert_eq!(missing, ["blrl", "bctr", "bctrl"]);
+    }
 }
