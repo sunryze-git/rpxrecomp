@@ -450,13 +450,19 @@ static void gamepad(void) {
     VPADInit();
     sleep_us(100000);
     VPADRead(VPAD_CHAN_0, pad, 16, &error);
+    // Without a GamePad every read fails this way. The tests after this one do not need it.
+    bool absent = error == VPAD_READ_INVALID_CONTROLLER;
     uint32_t last = now();
-    for (uint32_t start = now(); now() - start < us(1000000); sleep_us(500))
+    for (uint32_t start = now(); now() - start < us(1000000); sleep_us(500)) {
         if (VPADRead(VPAD_CHAN_0, pad, 1, &error) > 0) {
             const uint32_t t = now();
             if (count < MAX_SAMPLES) samples[count++] = t - last;
             last = t;
         }
+        absent = absent && error == VPAD_READ_INVALID_CONTROLLER;
+    }
+    LOG("pad connected=%d", !absent);
+    if (absent) return;
     if (!count) {
         fail("gamepad", error);
         return;
@@ -703,7 +709,7 @@ int main(void) {
     WHBLogCafeInit();
     WHBLogUdpInit();
     const bool graphics = WHBGfxInit();
-    LOG("START version=3");
+    LOG("START version=4");
     if (!graphics) fail("graphics", 0);
     for (unsigned n = 0; n < sizeof tests / sizeof *tests && !failed; n++) tests[n]();
     LOG("DONE");
