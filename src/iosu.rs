@@ -1192,23 +1192,7 @@ int main(void) {{
             });
         }
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        let mut emitter = Emitter {
-            program: &program,
-            bad_branches: 0,
-        };
-        let mut out =
-            String::from("#include \"arm.h\"\n#include <stdlib.h>\n#include <unistd.h>\n");
-        for &entry in &program.entries {
-            let name = function_name(entry);
-            writeln!(
-                out,
-                "void {name}(ARMContext *); void {name}_body(ARMContext *, uint32_t);"
-            )
-            .unwrap();
-        }
-        for f in &program.functions {
-            emitter.function(f, &mut out);
-        }
+        let mut out = emit_all(&program, "#include <stdlib.h>\n#include <unistd.h>\n");
         out.push_str(
             r#"
 void arm_call(ARMContext *c, uint32_t target) { abort(); }
@@ -1225,6 +1209,27 @@ int main(void) {
 "#,
         );
         crate::tests::run_c(&out);
+    }
+
+    /// Every function of the program as C, after the includes.
+    fn emit_all(program: &Program, includes: &str) -> String {
+        let mut emitter = Emitter {
+            program,
+            bad_branches: 0,
+        };
+        let mut out = format!("#include \"arm.h\"\n{includes}");
+        for &entry in &program.entries {
+            let name = function_name(entry);
+            writeln!(
+                out,
+                "void {name}(ARMContext *); void {name}_body(ARMContext *, uint32_t);"
+            )
+            .unwrap();
+        }
+        for f in &program.functions {
+            emitter.function(f, &mut out);
+        }
+        out
     }
 
     // push {lr}; <define r3>; mov lr, pc; bx r3; add r0, r0, #1; pop {pc}. callee: mov r0, #41; bx lr.
@@ -1267,22 +1272,7 @@ int main(void) {
         let img = linked_bx(&[0xE59F_3014, 0xE92D_0008, 0xE8BD_0008]);
         let program = Program::analyze(&img, &BTreeSet::from([10]));
         assert!(program.entries.contains(&0x1024));
-        let mut emitter = Emitter {
-            program: &program,
-            bad_branches: 0,
-        };
-        let mut out = String::from("#include \"arm.h\"\n#include <sys/mman.h>\n");
-        for &entry in &program.entries {
-            let name = function_name(entry);
-            writeln!(
-                out,
-                "void {name}(ARMContext *); void {name}_body(ARMContext *, uint32_t);"
-            )
-            .unwrap();
-        }
-        for f in &program.functions {
-            emitter.function(f, &mut out);
-        }
+        let mut out = emit_all(&program, "#include <sys/mman.h>\n");
         out.push_str(
             r#"
 void arm_call(ARMContext *c, uint32_t target) { if (target != 0x1024u) __builtin_trap(); a_00001024(c); }
