@@ -652,8 +652,7 @@ void start_coreinit_thread(const char *name, void (*body)(PPCContext *), int cor
     strcpy((char *)MEM(label), name);
     uint32_t index = g_coreinit_thread_bodies.size();
     g_coreinit_thread_bodies.push_back(body);
-    uint32_t create_type = bundle_link_or_zero("OSCreateThreadType");
-    uint32_t create = create_type ? create_type : bundle_link("OSCreateThread");
+    uint32_t create = bundle_link("OSCreateThreadType");
     uint32_t set_name = bundle_link("OSSetThreadName");
     uint32_t resume = bundle_link("OSResumeThread"), entry = hle_address("RecompSystemThreadEntry");
     uint32_t arguments[8];
@@ -663,31 +662,18 @@ void start_coreinit_thread(const char *name, void (*body)(PPCContext *), int cor
     // 32..63) rather than type 2 (App, 64..95). During process exit coreinit's OSDrivers_Done
     // calls __OSSetMaxSchedulingBand(1) (0x02025308), which stops all type 2 threads before
     // GX2Driver_OnReleaseForeground runs GX2DrawDone (Latte CP) and GX2WaitForVsync (vsync).
-    constexpr uint32_t kTypeAppIo = 1, kEffectivePrio = 0x32C, kBasePrio = 0x330, kThreadType = 0x5BC;
+    constexpr uint32_t kTypeAppIo = 1;
     c->r[7] = stack + kStackSize;
     c->r[8] = kStackSize;
     c->r[9] = priority;
     c->r[10] = (core >= 0 ? 1u << core : kAffinityAny) | kDetached;
-    uint32_t ok;
-    if (create_type) {
-        // OSCreateThreadType(thread, entry, argc, argv, stack top, stack size, priority, attr, type)
-        uint32_t old_sp = c->r[1], sp = old_sp - 16;
-        st32(sp, old_sp);
-        st32(sp + 8, kTypeAppIo);
-        c->r[1] = sp;
-        ok = guest_call(c, create_type, thread, entry, index, 0);
-        c->r[1] = old_sp;
-    } else {
-        // Bundles built before OSCreateThreadType was linked still link OSCreateThread (type 2,
-        // priorities +64); promote the suspended OSThread to type 1 (+32) before OSResumeThread.
-        ok = guest_call(c, create, thread, entry, index, 0);
-        if (ok && ld32(thread + kThreadType) == 2 && ld32(thread + kEffectivePrio) == priority + 64 &&
-            ld32(thread + kBasePrio) == priority + 64) {
-            st32(thread + kEffectivePrio, priority + 32);
-            st32(thread + kBasePrio, priority + 32);
-            st32(thread + kThreadType, kTypeAppIo);
-        }
-    }
+    // OSCreateThreadType(thread, entry, argc, argv, stack top, stack size, priority, attr, type)
+    uint32_t old_sp = c->r[1], sp = old_sp - 16;
+    st32(sp, old_sp);
+    st32(sp + 8, kTypeAppIo);
+    c->r[1] = sp;
+    uint32_t ok = guest_call(c, create, thread, entry, index, 0);
+    c->r[1] = old_sp;
     if (!ok) fatal("cannot create system thread %s", name);
     guest_call(c, set_name, thread, label);
     guest_call(c, resume, thread);
