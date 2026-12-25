@@ -10,6 +10,7 @@
 #include "latte_render.h"
 #include "latte_stats.h"
 #include "avm.h"
+#include <SDL3/SDL_hints.h>
 #include <cassert>
 #include <bit>
 #include <chrono>

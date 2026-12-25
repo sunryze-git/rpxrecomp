@@ -10,6 +10,7 @@
 #include "host_cores.h"
 #include "latte_cp.h"
 #include "latte_indices.h"
+#include <SDL3/SDL_timer.h>
 #include <bit>
 #include <cmath>
 #include <condition_variable>

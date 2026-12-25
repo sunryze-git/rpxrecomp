@@ -7,6 +7,7 @@
 #include "gx2_vk_recorder.h"
 #include "latte_cp.h"
 #include "latte_render.h"
+#include <SDL3/SDL_hints.h>
 #include <bit>
 #include <cassert>
 #include <chrono>
