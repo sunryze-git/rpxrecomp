@@ -135,28 +135,6 @@ def is_console_private_path(raw_path: str, base_dir: str, repo_root: str) -> str
     return None
 
 
-def split_shell_segments(cmd: str) -> list[list[str]]:
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()")
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return [cmd.split()]
-
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in (";", "&", "&&", "|", "||", "(", ")"):
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
-    return segments
-
-
 def parse_git_invocation(seg: list[str], default_cwd: str) -> tuple[str, list[str], str] | None:
     i = 0
     while i < len(seg) and (ENV_ASSIGN_RE.match(seg[i]) or seg[i] == "env"):
@@ -270,8 +248,10 @@ STARTS_PROCESS_RE = re.compile(r"run|Popen|call|check_call|check_output|system|(
 HEREDOC_RE = re.compile(r"^([^\n]*?)<<(-?)[ \t]*(['\"]?)(\w+)\3([^\n]*)\n(.*?)^(?(2)\t*)\4$", re.S | re.M)
 
 
-def simple_commands(text: str) -> list[list[str]]:
-    """Commands as words, one per line or separator. Comments and here documents must be gone."""
+def simple_commands(text: str, loose: bool = False) -> list[list[str]]:
+    """Commands as words, one per line or separator. Comments and here documents must be gone.
+
+    With `loose`, a line with an open quote is split at spaces instead of dropped."""
     def split(part: str) -> list[list[str]]:
         lexer = shlex.shlex(part, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
@@ -291,8 +271,15 @@ def simple_commands(text: str) -> list[list[str]]:
             try:
                 commands += split(line)
             except ValueError:
-                pass
+                if loose:
+                    commands.append(line.split())
         return commands
+
+
+def shell_segments(command: str) -> list[list[str]]:
+    """The commands of a shell command, without here documents and whole-line comments."""
+    command = HEREDOC_RE.sub(lambda match: match[1] + match[5], command.replace("\\\n", " "))
+    return simple_commands(re.sub(r"(?m)^[ \t]*#.*$", "", command), loose=True)
 
 
 def runs_title(words: list[str]) -> bool:
@@ -481,25 +468,17 @@ def main() -> None:
         tool_name = payload.get("tool_name", "")
         args = payload.get("tool_input") or {}
 
-    if tool_name in ("write_file", "edit_file", "Write", "Edit"):
+    if tool_name in ("write_to_file", "replace_file_content", "multi_replace_file_content", "Write", "Edit"):
         root = git_root(cwd)
-        file_path = args.get("Path") or args.get("file_path") or ""
+        file_path = args.get("TargetFile") or args.get("file_path") or ""
         hit = is_console_private_path(file_path, cwd, root)
         if hit:
             deny(is_agy, f"Blocked edit: {hit} Keep console files out of the repo per CONTRIBUTING.md.")
 
-        texts = []
-        for key in ("Content", "Replacement", "content", "new_string"):
-            val = args.get(key)
-            if isinstance(val, str):
-                texts.append(val)
-        edits = args.get("Edits")
-        if isinstance(edits, list):
-            for item in edits:
-                if isinstance(item, dict) and isinstance(item.get("Replacement"), str):
-                    texts.append(item["Replacement"])
+        texts = [args.get(key) for key in ("CodeContent", "ReplacementContent", "content", "new_string")]
+        texts += [chunk.get("ReplacementContent") for chunk in args.get("ReplacementChunks") or [] if isinstance(chunk, dict)]
         for txt in texts:
-            if PRIVATE_KEY_RE.search(txt):
+            if isinstance(txt, str) and PRIVATE_KEY_RE.search(txt):
                 deny(is_agy, "Blocked edit: content contains a private key block.")
 
         allow(is_agy)
@@ -509,7 +488,7 @@ def main() -> None:
         found = title_launch(cmd, cwd)
         if found:
             deny(is_agy, bench_advice(found, cwd))
-        for seg in split_shell_segments(cmd):
+        for seg in shell_segments(cmd):
             # Follow `cd` so `cd other-repo && git commit` is judged in other-repo.
             # A target that can't be resolved statically keeps the current directory.
             if seg[0] == "cd":

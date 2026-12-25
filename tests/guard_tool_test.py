@@ -121,6 +121,32 @@ class GuardToolTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0 if "toolCall" in payload else 2)
             self.assertIn("scripts/bench.py submit", done.stdout + done.stderr)
 
+    def decide(self, name, args, cwd):
+        payload = dict(cwd=str(cwd), toolCall=dict(name=name, args=args))
+        done = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), text=True, capture_output=True, check=True)
+        return json.loads(done.stdout)["decision"]
+
+    def test_git_in_later_lines(self):
+        denied = ("git status\ngit add dumps/x.bin", "echo \\\n  a\ngit add x.rpx", "echo 'a\nb'\ngit add x.rpx",
+                  "# it's a comment\ngit add x.rpx", "echo it's\ngit add x.rpx", "cat <<'E'\nit's\nE\ngit add x.rpx")
+        allowed = ("git status\ngit add x.cpp", "cat >notes <<'E'\ngit add x.rpx\nE\n", "echo 'a\ngit add x.rpx'", "# git add x.rpx")
+        for decision, lines in (("deny", denied), ("allow", allowed)):
+            for line in lines:
+                with self.subTest(line):
+                    self.assertEqual(self.decide("run_command", dict(CommandLine=line), REPO), decision)
+
+    def test_antigravity_edits(self):
+        key = "-----BEGIN " + "PRIVATE KEY-----"
+        matcher = json.loads((REPO / ".agents/hooks.json").read_text())["rpxrecomp-guard"]["PreToolUse"][0]["matcher"]
+        for name, text in (("write_to_file", lambda t: dict(CodeContent=t)),
+                           ("replace_file_content", lambda t: dict(ReplacementContent=t)),
+                           ("multi_replace_file_content", lambda t: dict(ReplacementChunks=[dict(ReplacementContent=t)]))):
+            with self.subTest(name):
+                self.assertIn(name, matcher.split("|"))
+                self.assertEqual(self.decide(name, dict(TargetFile="notes.txt") | text("a"), REPO), "allow")
+                self.assertEqual(self.decide(name, dict(TargetFile="notes.txt") | text(key), REPO), "deny")
+                self.assertEqual(self.decide(name, dict(TargetFile="dumps/x.bin") | text("a"), REPO), "deny")
+
 
 if __name__ == "__main__":
     unittest.main()
