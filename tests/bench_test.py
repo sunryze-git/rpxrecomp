@@ -145,6 +145,51 @@ class BenchTest(unittest.TestCase):
                 if name != timed:
                     self.assertTrue(last <= spans[timed][0] or first >= spans[timed][1], (timed, name, spans))
 
+    def test_timed_jobs_follow_one_another_for_a_turn(self):
+        for turn_s, order in ((600, "t1 t2 t3 s1 s2 s3"), (0, "s1 s2 s3 t1 t2 t3")):
+            self.settings(turn_s=turn_s, shared=1)
+            self.log.unlink(missing_ok=True)
+            jobs = []
+            with self.held_queue():  # By a timed job.
+                for name in ("s1", "t1", "s2", "t2", "s3", "t3"):
+                    jobs.append(self.start("run", *(["--timed"] if name[0] == "t" else []), "--", *self.sleeper(name, 0)))
+                    self.until(lambda: len(list((self.state / "active").iterdir())) == len(jobs) + 1)
+            for job in jobs:
+                self.assertEqual(job.wait(60), 0, job.stdout.read())
+                job.stdout.close()
+            self.assertEqual(" ".join(sorted(self.spans(), key=lambda name: self.spans()[name])), order)
+
+    def test_long_timed_job_lets_shared_jobs_in(self):
+        self.settings(turn_s=0)
+        long = self.job("time", self.host("long"), "--pairs", "2", "--cold", "--env", "FAKE_TOOL=1")
+        self.until(lambda: self.starts() == 1)
+        others = []
+        for name in ("t1", "s1"):
+            others.append(self.start("run", *(["--timed"] if name[0] == "t" else []), "--", *self.sleeper(name, 0)))
+            self.until(lambda: len(list((self.state / "active").iterdir())) == len(others) + 1)
+
+        def let_runs_end():
+            for run in (self.state / "jobs" / long / "out").iterdir():
+                (run / "tool-ran").touch()
+            return self.load(long)["status"] == "done"
+
+        self.until(let_runs_end)
+        for job in others:
+            self.assertEqual(job.wait(60), 0, job.stdout.read())
+            job.stdout.close()
+        self.assertLess(self.spans()["s1"], self.spans()["t1"])
+
+    def test_no_shared_job_moves_back(self):
+        def job(name, turn, **state):
+            return dict(id=name, turn=turn, timed=name[0] == "t", status="queued") | state
+
+        running = job("t1", -3, status="running", batch=time.time() - 601)
+        jobs = [running, job("s1", -3), job("s2", 0), job("t2", 0), job("s3", 4), job("t3", 5)]
+        with unittest.mock.patch.object(bench, "active", lambda: jobs), unittest.mock.patch.object(bench, "save") as save:
+            bench.order_after(running, 600)
+        turns = {s["id"]: s["turn"] for s in jobs} | {s["id"]: s["turn"] for (s,), _ in save.call_args_list}
+        self.assertEqual(turns, dict(t1=-3, s1=-6, s2=-5, s3=-4, t2=0, t3=5))
+
     def test_shared_limit(self):
         self.settings(shared=2)
         jobs = [self.start("run", "--", *self.sleeper(f"s{i}", 1.5)) for i in range(4)]
