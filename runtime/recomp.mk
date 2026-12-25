@@ -176,4 +176,4 @@ endif
 
 .PHONY: clean-intermediates
 clean-intermediates:
-	@$(call RPX_CLEAN,$(LLVM_CODE) $(CODE) $(MODULE_HEADERS) $(BLOBS) $(OBJECTS) $(wildcard code_*.c code_*.o) recomp_tables.c recomp_funcs.h Makefile)
+	@$(call RPX_CLEAN,$(LLVM_CODE) $(CODE) $(MODULE_HEADERS) $(OBJECTS) $(wildcard code_*.c code_*.o) recomp_tables.c recomp_funcs.h Makefile)

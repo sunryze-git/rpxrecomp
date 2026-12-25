@@ -1,8 +1,6 @@
 //! Guest operations for the experimental backend. Unknown effects force whole-function fallback.
 use crate::analysis::Program;
-use crate::overrides::Overrides;
 use crate::ppc::{self, Flow, Insn};
-use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Address {
@@ -484,130 +482,9 @@ impl Leaf {
     }
 }
 
-// Propagate independent reasons over reverse direct edges. Imports and unknown indirect
-// destinations are possible suspension points, never evidence of an actual blocking call.
-pub fn suspension(
-    program: &Program<'_>,
-    overrides: &Overrides,
-    setjmps: &BTreeSet<u32>,
-    polls: bool,
-) -> [usize; 7] {
-    use Flow::*;
-    const SAVE: u8 = 1;
-    const JMP: u8 = 2;
-    const HOST: u8 = 4;
-    const INDIRECT: u8 = 8;
-    const INTERRUPT: u8 = 16;
-    let mut callers = HashMap::<u32, Vec<u32>>::new();
-    let mut reasons = HashMap::new();
-    let mut queue = Vec::new();
-    for f in &program.functions {
-        let mut bits = 0;
-        if overrides.save_points.contains(&f.entry) {
-            bits |= SAVE
-        }
-        if setjmps.contains(&f.entry) {
-            bits |= JMP
-        }
-        if overrides.functions.contains_key(&f.entry) {
-            bits |= HOST
-        } else {
-            for &pc in &f.body {
-                let word = program.word(pc).unwrap();
-                let flow = ppc::flow(word, pc);
-                let next = pc.wrapping_add(4);
-                if !matches!(flow, Jump(_) | Return | IndirectJump)
-                    && !f.body.contains(&next)
-                    && program.entries.contains(&next)
-                {
-                    callers.entry(next).or_default().push(f.entry);
-                }
-                if let Some(&pad) = program.rpx.landing_pads.get(&pc) {
-                    callers.entry(pad).or_default().push(f.entry);
-                }
-                if word >> 26 == 17 {
-                    bits |= HOST
-                }
-                if program.rpx.import_branches.contains_key(&pc) {
-                    bits |= HOST;
-                    if polls && matches!(flow, Jump(_) | CondJump(_)) {
-                        bits |= INTERRUPT
-                    }
-                    continue;
-                }
-                match flow {
-                    Jump(t) | CondJump(t) => {
-                        if polls && t <= pc {
-                            bits |= INTERRUPT
-                        }
-                        if !f.labels.contains(&t) {
-                            callers.entry(t).or_default().push(f.entry)
-                        }
-                    }
-                    Call(t) | CondCall(t) if t != pc + 4 => {
-                        callers.entry(t).or_default().push(f.entry)
-                    }
-                    IndirectCall => bits |= INDIRECT,
-                    IndirectJump | CondIndirectJump => {
-                        bits |= INDIRECT;
-                        if polls {
-                            bits |= INTERRUPT
-                        }
-                    }
-                    Return | CondReturn => {
-                        if let Some(t) = program.lr_entry(f, pc) {
-                            callers.entry(t).or_default().push(f.entry);
-                            if polls && t <= pc {
-                                bits |= INTERRUPT
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        reasons.insert(f.entry, bits);
-        if bits != 0 {
-            queue.push(f.entry)
-        }
-    }
-    while let Some(target) = queue.pop() {
-        let bits = reasons[&target];
-        for caller in callers.get(&target).into_iter().flatten() {
-            let old = reasons.get_mut(caller).unwrap();
-            if *old | bits != *old {
-                *old |= bits;
-                queue.push(*caller)
-            }
-        }
-    }
-    [
-        SAVE,
-        JMP,
-        HOST,
-        INDIRECT,
-        INTERRUPT,
-        SAVE | JMP | HOST | INDIRECT,
-        31,
-    ]
-    .map(|mask| reasons.values().filter(|&&v| v & mask != 0).count())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn suspension_includes_fallthrough_and_transitive_callers() {
-        let rpx = crate::rpx::Rpx::from_code(
-            0x1000,
-            0x1000,
-            &[0x48000009, 0x4e800020, 0x60000000, 0x44000002, 0x4e800020],
-        );
-        let program = Program::analyze(&rpx, &BTreeSet::from([0x100c]));
-        let reach = suspension(&program, &Overrides::default(), &BTreeSet::new(), false);
-        assert_eq!(reach, [0, 0, 3, 0, 0, 3, 3]);
-    }
-
     #[test]
     fn addresses_and_aliases() {
         for (a, addr) in [

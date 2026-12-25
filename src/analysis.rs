@@ -474,7 +474,7 @@ impl<'a> Program<'a> {
                 return None;
             }
             if let Some((index_at, index_reg)) = index
-                && !self.guards_index(index_at, index_reg, addr, word >> 16 & 31)
+                && !self.guards_index(index_at, index_reg, addr, word >> 16 & 31, 4)
             {
                 return None;
             }
@@ -490,11 +490,7 @@ impl<'a> Program<'a> {
     }
 
     /// Whether `cmp_reg` at `guard` feeds the switch index `reg` used at `index_at`.
-    fn guards_index(&self, index_at: u32, reg: u32, guard: u32, cmp_reg: u32) -> bool {
-        self.guards_index_depth(index_at, reg, guard, cmp_reg, 4)
-    }
-
-    fn guards_index_depth(
+    fn guards_index(
         &self,
         index_at: u32,
         mut reg: u32,
@@ -523,7 +519,7 @@ impl<'a> Program<'a> {
             // Follow stack spill reloads (`lwz reg, d(r1)`) back to the stored register.
             if depth > 0 && word >> 26 == 32 && word >> 21 & 31 == reg && word >> 16 & 31 == 1 {
                 if let Some((store_at, src)) = self.spilled_register(at, word & 0xFFFF) {
-                    return self.guards_index_depth(store_at, src, guard, cmp_reg, depth - 1);
+                    return self.guards_index(store_at, src, guard, cmp_reg, depth - 1);
                 }
                 return false;
             }

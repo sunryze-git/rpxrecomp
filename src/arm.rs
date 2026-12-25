@@ -190,21 +190,21 @@ fn shifter(word: u32, addr: u32, carry: bool) -> (String, Option<String>) {
     }
 }
 
-/// The result and flags of an ALU operation `op` on `a` and `b` into `dest` (an lvalue or `t`).
-/// Returns None for compare-only operations' destination.
-fn alu(op: u32, a: &str, b: &str, set: bool) -> (Option<String>, String) {
+/// The C expressions of the ALU operation `op` on `a` and `b`: one that also sets the flags if `set`,
+/// and one that never does.
+fn alu(op: u32, a: &str, b: &str, set: bool) -> (String, String) {
     let logical = |expr: String| {
         if set {
-            (Some(format!("arm_logic(c, {expr}, cy)")), expr)
+            (format!("arm_logic(c, {expr}, cy)"), expr)
         } else {
-            (Some(expr.clone()), expr)
+            (expr.clone(), expr)
         }
     };
     let arith = |a: &str, b: String, carry: &str, plain: String| {
         if set {
-            (Some(format!("arm_add(c, {a}, {b}, {carry})")), plain)
+            (format!("arm_add(c, {a}, {b}, {carry})"), plain)
         } else {
-            (Some(plain.clone()), plain)
+            (plain.clone(), plain)
         }
     };
     match op {
@@ -260,10 +260,9 @@ fn data_processing(word: u32, addr: u32) -> Insn {
     let (expr, plain) = alu(op, &a, &operand, set);
     if compare {
         // Flags only; the S bit is always set here.
-        text.push_str(&format!("{};", expr.unwrap()));
+        text.push_str(&format!("{expr};"));
         return b.text(text).done();
     }
-    let expr = expr.unwrap();
     if rd == 15 {
         if set {
             return unsupported(4, addr, word);
@@ -593,9 +592,6 @@ fn misc(word: u32, addr: u32) -> Option<Insn> {
     }
     if word & 0x0F90_0090 == 0x0100_0080 {
         return Some(dsp_multiply(word));
-    }
-    if word & 0x0FF0_00F0 == 0x0120_0070 {
-        return Some(unsupported(4, addr, word));
     }
     None
 }
