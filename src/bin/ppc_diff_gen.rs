@@ -172,6 +172,28 @@ fn exception_words() -> Vec<u32> {
     ]
 }
 
+fn put(buf: &mut [u32], byte_off: usize, insns: &[u32]) {
+    buf[byte_off / 4..][..insns.len()].copy_from_slice(insns);
+}
+
+/// Enters a 32-byte frame.
+fn prologue() -> [u32; 3] {
+    [
+        spr_insn(0, 8, 339),      // mflr r0
+        d_form(36, 0, 1, 4),      // stw r0, 4(r1)
+        d_form(37, 1, 1, 0xFFE0), // stwu r1, -32(r1)
+    ]
+}
+
+fn epilogue() -> [u32; 4] {
+    [
+        d_form(14, 1, 1, 32), // addi r1, r1, 32
+        d_form(32, 0, 1, 4),  // lwz r0, 4(r1)
+        spr_insn(0, 8, 467),  // mtlr r0
+        BLR,
+    ]
+}
+
 /// Builds a synthetic multi-function setjmp/longjmp program.
 /// Layout:
 ///   entry + 0x00: caller(r3=jb, r4=val, r5=throw_flag)
@@ -180,28 +202,13 @@ fn exception_words() -> Vec<u32> {
 ///   entry + 0xC0: longjmp(r3=jb, r4=val) -> restores r14, r15, lr, r1, returns val in r3
 fn setjmp_two_frame_words() -> Vec<u32> {
     let mut w = vec![0x6000_0000; 0x38];
-    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
-        let idx = byte_off / 4;
-        buf[idx..idx + insns.len()].copy_from_slice(insns);
-    };
-    let prologue = [
-        spr_insn(0, 8, 339),      // mflr r0
-        d_form(36, 0, 1, 4),      // stw r0, 4(r1)
-        d_form(37, 1, 1, 0xFFE0), // stwu r1, -32(r1)
-    ];
-    let epilogue = [
-        d_form(14, 1, 1, 32), // addi r1, r1, 32
-        d_form(32, 0, 1, 4),  // lwz r0, 4(r1)
-        spr_insn(0, 8, 467),  // mtlr r0
-        BLR,
-    ];
 
     // caller at 0x00:
     // Save r3 (jb), r4 (val), r5 (flag) on stack, call setjmp(jb).
     // If setjmp returned != 0, jump to done (return that value in r3).
     // If flag == 0, return 0x1234 + r14. Else call thrower(jb, val).
     let mut caller = Vec::new();
-    caller.extend_from_slice(&prologue); // 0x00..0x0C
+    caller.extend_from_slice(&prologue()); // 0x00..0x0C
     caller.extend_from_slice(&[
         d_form(36, 3, 1, 8),       // 0x0C: stw r3, 8(r1)
         d_form(36, 4, 1, 12),      // 0x10: stw r4, 12(r1)
@@ -220,7 +227,7 @@ fn setjmp_two_frame_words() -> Vec<u32> {
         b_rel(0x80 - 0x40, 1),     // 0x40: bl thrower (0x80)
         // 0x44 done:
     ]);
-    caller.extend_from_slice(&epilogue); // 0x44..0x54
+    caller.extend_from_slice(&epilogue()); // 0x44..0x54
     put(&mut w, 0x00, &caller);
 
     // setjmp at 0x60: leaf saving lr, r1, r14, r15 into r3[0..16], returning 0
@@ -240,14 +247,14 @@ fn setjmp_two_frame_words() -> Vec<u32> {
 
     // thrower at 0x80: clobbers r14, r15, calls longjmp(r3, r4)
     let mut thrower = Vec::new();
-    thrower.extend_from_slice(&prologue); // 0x80..0x8C
+    thrower.extend_from_slice(&prologue()); // 0x80..0x8C
     thrower.extend_from_slice(&[
         d_form(14, 14, 0, 0x7777), // 0x8C: li r14, 0x7777
         d_form(14, 15, 0, 0x6666), // 0x90: li r15, 0x6666
         b_rel(0xC0 - 0x94, 1),     // 0x94: bl longjmp (0xC0)
         d_form(14, 3, 0, 0x55),    // 0x98: unreachable sentinel
     ]);
-    thrower.extend_from_slice(&epilogue);
+    thrower.extend_from_slice(&epilogue());
     put(&mut w, 0x80, &thrower);
 
     // longjmp at 0xC0: restores r14, r15, lr, r1, mr r3, r4, blr
@@ -270,25 +277,10 @@ fn setjmp_two_frame_words() -> Vec<u32> {
 /// 3-frame unwind: caller -> mid -> thrower -> longjmp, restoring r14..r17.
 fn setjmp_three_frame_words() -> Vec<u32> {
     let mut w = vec![0x6000_0000; 0x50];
-    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
-        let idx = byte_off / 4;
-        buf[idx..idx + insns.len()].copy_from_slice(insns);
-    };
-    let prologue = [
-        spr_insn(0, 8, 339),
-        d_form(36, 0, 1, 4),
-        d_form(37, 1, 1, 0xFFE0),
-    ];
-    let epilogue = [
-        d_form(14, 1, 1, 32),
-        d_form(32, 0, 1, 4),
-        spr_insn(0, 8, 467),
-        BLR,
-    ];
 
     // caller at 0x00
     let mut caller = Vec::new();
-    caller.extend_from_slice(&prologue);
+    caller.extend_from_slice(&prologue());
     caller.extend_from_slice(&[
         d_form(36, 3, 1, 8),          // 0x0C
         d_form(36, 4, 1, 12),         // 0x10
@@ -300,7 +292,7 @@ fn setjmp_three_frame_words() -> Vec<u32> {
         b_rel(0x90 - 0x28, 1),        // 0x28: bl mid (0x90)
         // 0x2C done:
     ]);
-    caller.extend_from_slice(&epilogue);
+    caller.extend_from_slice(&epilogue());
     put(&mut w, 0x00, &caller);
 
     // setjmp at 0x60
@@ -322,25 +314,25 @@ fn setjmp_three_frame_words() -> Vec<u32> {
 
     // mid at 0x90: clobbers r14 and r16, adjusts r4 by +1, calls thrower (0xC0)
     let mut mid = Vec::new();
-    mid.extend_from_slice(&prologue); // 0x90..0x9C
+    mid.extend_from_slice(&prologue()); // 0x90..0x9C
     mid.extend_from_slice(&[
         d_form(14, 14, 0, 0x1111), // 0x9C
         d_form(14, 16, 0, 0x3333), // 0xA0
         d_form(14, 4, 4, 1),       // 0xA4: addi r4, r4, 1
         b_rel(0xC0 - 0xA8, 1),     // 0xA8: bl thrower (0xC0)
     ]);
-    mid.extend_from_slice(&epilogue);
+    mid.extend_from_slice(&epilogue());
     put(&mut w, 0x90, &mid);
 
     // thrower at 0xC0: clobbers r15, r17, calls longjmp (0x100)
     let mut thrower = Vec::new();
-    thrower.extend_from_slice(&prologue); // 0xC0..0xCC
+    thrower.extend_from_slice(&prologue()); // 0xC0..0xCC
     thrower.extend_from_slice(&[
         d_form(14, 15, 0, 0x2222), // 0xCC
         d_form(14, 17, 0, 0x4444), // 0xD0
         b_rel(0x100 - 0xD4, 1),    // 0xD4: bl longjmp (0x100)
     ]);
-    thrower.extend_from_slice(&epilogue);
+    thrower.extend_from_slice(&epilogue());
     put(&mut w, 0xC0, &thrower);
 
     // longjmp at 0x100
@@ -366,25 +358,10 @@ fn setjmp_three_frame_words() -> Vec<u32> {
 /// Accumulates returned values in stack slot 20(r1) and returns the sum in r3.
 fn setjmp_repeated_loop_words() -> Vec<u32> {
     let mut w = vec![0x6000_0000; 0x44];
-    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
-        let idx = byte_off / 4;
-        buf[idx..idx + insns.len()].copy_from_slice(insns);
-    };
-    let prologue = [
-        spr_insn(0, 8, 339),
-        d_form(36, 0, 1, 4),
-        d_form(37, 1, 1, 0xFFE0),
-    ];
-    let epilogue = [
-        d_form(14, 1, 1, 32),
-        d_form(32, 0, 1, 4),
-        spr_insn(0, 8, 467),
-        BLR,
-    ];
 
     // 0x00: caller, 0xA0: setjmp, 0xC0: thrower, 0xE0: longjmp
     let mut caller = Vec::new();
-    caller.extend_from_slice(&prologue); // 0x00..0x0C
+    caller.extend_from_slice(&prologue()); // 0x00..0x0C
     caller.extend_from_slice(&[
         d_form(36, 3, 1, 8),             // 0x0C: jb
         d_form(36, 4, 1, 12),            // 0x10: val
@@ -416,7 +393,7 @@ fn setjmp_repeated_loop_words() -> Vec<u32> {
         // 0x70 finish:
         d_form(32, 3, 1, 20),            // 0x70
     ]);
-    caller.extend_from_slice(&epilogue); // 0x74..0x84
+    caller.extend_from_slice(&epilogue()); // 0x74..0x84
     put(&mut w, 0x00, &caller);
 
     put(
@@ -432,9 +409,9 @@ fn setjmp_repeated_loop_words() -> Vec<u32> {
     );
 
     let mut thrower = Vec::new();
-    thrower.extend_from_slice(&prologue); // 0xC0..0xCC
+    thrower.extend_from_slice(&prologue()); // 0xC0..0xCC
     thrower.extend_from_slice(&[b_rel(0xE0 - 0xCC, 1)]); // 0xCC: bl longjmp (0xE0)
-    thrower.extend_from_slice(&epilogue);
+    thrower.extend_from_slice(&epilogue());
     put(&mut w, 0xC0, &thrower);
 
     put(
@@ -464,25 +441,10 @@ fn setjmp_repeated_loop_words() -> Vec<u32> {
 ///     return r3 + 1
 fn setjmp_nested_words() -> Vec<u32> {
     let mut w = vec![0x6000_0000; 0x58];
-    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
-        let idx = byte_off / 4;
-        buf[idx..idx + insns.len()].copy_from_slice(insns);
-    };
-    let prologue = [
-        spr_insn(0, 8, 339),
-        d_form(36, 0, 1, 4),
-        d_form(37, 1, 1, 0xFFE0),
-    ];
-    let epilogue = [
-        d_form(14, 1, 1, 32),
-        d_form(32, 0, 1, 4),
-        spr_insn(0, 8, 467),
-        BLR,
-    ];
 
     // outer at 0x00
     let mut outer = Vec::new();
-    outer.extend_from_slice(&prologue); // 0x00..0x0C
+    outer.extend_from_slice(&prologue()); // 0x00..0x0C
     outer.extend_from_slice(&[
         d_form(36, 3, 1, 8),           // 0x0C: jb_outer
         d_form(36, 4, 1, 12),          // 0x10: jb_inner
@@ -500,12 +462,12 @@ fn setjmp_nested_words() -> Vec<u32> {
         b_rel(0x100 - 0x3C, 1),        // 0x3C: bl longjmp (0x100)
         // 0x40 done:
     ]);
-    outer.extend_from_slice(&epilogue); // 0x40..0x50
+    outer.extend_from_slice(&epilogue()); // 0x40..0x50
     put(&mut w, 0x00, &outer);
 
     // inner at 0x60
     let mut inner = Vec::new();
-    inner.extend_from_slice(&prologue); // 0x60..0x6C
+    inner.extend_from_slice(&prologue()); // 0x60..0x6C
     inner.extend_from_slice(&[
         d_form(36, 3, 1, 8),           // 0x6C: jb_outer
         d_form(36, 4, 1, 12),          // 0x70: jb_inner
@@ -528,7 +490,7 @@ fn setjmp_nested_words() -> Vec<u32> {
         // 0xB0 inner_caught:
         d_form(14, 3, 3, 1),           // 0xB0: addi r3, r3, 1
     ]);
-    inner.extend_from_slice(&epilogue); // 0xB4..0xC4
+    inner.extend_from_slice(&epilogue()); // 0xB4..0xC4
     put(&mut w, 0x60, &inner);
 
     put(
