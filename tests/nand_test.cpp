@@ -1,4 +1,5 @@
 // Host tests for the virtual NAND (runtime/nand.cpp). Everything happens in temporary directories.
+#include "check.h"
 #include "files.h"
 #include "nand.h"
 #include <atomic>
@@ -15,16 +16,6 @@
 #include <unistd.h>
 
 namespace fs = std::filesystem;
-
-static int g_failures;
-
-#define CHECK(condition)                                                          \
-    do {                                                                          \
-        if (!(condition)) {                                                       \
-            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #condition); \
-            g_failures++;                                                         \
-        }                                                                         \
-    } while (0)
 
 static void touch(const fs::path &path, const std::string &text = "x") { spit(path, text); }
 

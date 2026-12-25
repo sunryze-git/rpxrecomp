@@ -1,22 +1,13 @@
 // What net_host.h and platform.h give the runtime, the same on Linux and Windows: truncated datagrams,
 // out-of-band data, SO_LINGER, and reads of untouched pages.
+#include "check.h"
 #include "net_host.h"
 #include "platform.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#define CHECK(condition)                                                            \
-    do {                                                                            \
-        if (!(condition)) {                                                         \
-            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
-            g_failures++;                                                           \
-        }                                                                           \
-    } while (0)
-
 namespace {
-
-int g_failures = 0;
 
 // Binds a socket to a free loopback port, whose address it returns.
 sockaddr_in bind_loopback(int fd) {

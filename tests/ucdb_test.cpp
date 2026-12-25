@@ -1,6 +1,7 @@
 // Host tests for the user configuration database (runtime/ucdb.cpp). Everything happens in
 // temporary directories. UCDB_REAL_FILES names a directory with the console's own config/ and
 // proc/prefs/ files; the round trip over them is skipped without it. Values are never printed.
+#include "check.h"
 #include "files.h"
 #include "ucdb.h"
 #include <cstdlib>
@@ -8,16 +9,6 @@
 #include <filesystem>
 
 namespace fs = std::filesystem;
-
-static int g_failures;
-
-#define CHECK(condition)                                                          \
-    do {                                                                          \
-        if (!(condition)) {                                                       \
-            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #condition); \
-            g_failures++;                                                         \
-        }                                                                         \
-    } while (0)
 
 static uint32_t be(const std::vector<uint8_t> &bytes) {
     uint32_t value = 0;
