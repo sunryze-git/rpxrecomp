@@ -1371,6 +1371,12 @@ std::vector<TextureSpan> Resources::claim_written(TextureSpan span, const Target
     return claims;
 }
 
+bool Resources::cpu_wrote(TextureSpan span) {
+    // On a page that this span shares, a claim can cover only the layer of another target next to it.
+    const auto claims = claim_written(span);
+    return std::ranges::any_of(claims,[&](TextureSpan claim) { return overlaps(claim,span); });
+}
+
 bool Resources::faces_current(Target &target, TextureSpan faces) {
     const bool tracked = target.guest && target.guest->planes[0].tracked;
     // Pages written after this scan get a later epoch, so a write during the hash below shows in the next check.
@@ -1380,7 +1386,7 @@ bool Resources::faces_current(Target &target, TextureSpan faces) {
         if (!scanned) return target.owned.contains(faces);
     }
     for (auto part : target.owned.parts(faces))
-        if (!claim_written(part).empty()) return false;
+        if (cpu_wrote(part)) return false;
     if (target.owned.contains(faces)) return true;
     const uint32_t bytes = face_bytes(target.layout);
     if (!bytes || !tracked) return false;
@@ -4092,7 +4098,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     bool changed = !cached.image || (reinterpret && cached.revision != alias_revision) || (view_levels & ~cached.levels);
     // CPU writes the aliased bytes have not claimed yet keep the guest path.
     for (uint32_t level = 0; (changed || cached_invalidated) && level < mips; ++level)
-        if ((alias_levels >> level & 1) && !claim_written(level_span(s,level),nullptr).empty())
+        if ((alias_levels >> level & 1) && cpu_wrote(level_span(s,level)))
             gpu_levels &= ~(1u << level);
     const bool by_level = per_level && !(view_levels & ~gpu_levels);
     // A level that this image copied from a target comes from guest memory once no target supplies it.
@@ -4138,7 +4144,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                                         uint64_t(s.depth)*to_level->slice_bytes);
         const auto *guest = bytes <= UINT32_MAX ? mapped_memory(s.image,uint32_t(bytes)) : nullptr;
         if (!layers || !guest) return std::nullopt;
-        if ((changed || cached_invalidated) && !claim_written(spans[0],nullptr).empty()) return std::nullopt;
+        if ((changed || cached_invalidated) && cpu_wrote(spans[0])) return std::nullopt;
         return Transcode{target,*from_level,*to_level,*conversion,layers,std::span(guest,size_t(bytes))};
     }();
     if (transcode) {

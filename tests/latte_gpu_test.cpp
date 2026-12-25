@@ -7383,11 +7383,11 @@ struct FaceCube {
     bool submissions = false;
     uint64_t submission = 0;
 
-    explicit FaceCube(gx2::vk::Device &device, bool tracked = true, uint32_t size = 32)
+    explicit FaceCube(gx2::vk::Device &device, bool tracked = true, uint32_t size = 32, uint32_t address = 0x20000)
         : recorder(device), resources(device,recorder) {
         if (!tracked) resources.detach_watches();
         auto &s = tex.surface;
-        s = fixture_surface(0x20000);
+        s = fixture_surface(address);
         s.dim = 3;
         s.width = s.height = size;
         s.depth = tex.view_num_slices = 6;
@@ -7585,6 +7585,33 @@ void cube_map_reuse() {
                 cube.draw(0,4,30);
                 cube.sample();
             }
+        }
+        // The cube starts in the middle of a page. An older array keeps the layer in the first half, which
+        // the CPU writes all the time. Those writes change no face, and one inside a face still shows.
+        {
+            FaceCube cube(device,true,32,0x20800);
+            auto older = cube.target(0);
+            older.image = 0x20000;
+            older.depth = 2;
+            older.height = 16;
+            older.tile_mode = 2;
+            gx2::calc_surface(older);
+            assert(older.image_size == 0x1000);
+            for (uint32_t layer : {0u,1u}) {
+                auto view = cube.resources.color(older,0,layer);
+                cube.recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,std::vector<uint8_t>(0x800,9));
+                cube.resources.written(older,0,layer);
+            }
+            for (uint8_t round = 0; round < 4; ++round) {
+                cube.draw(0,0,uint8_t(60+round));
+                std::memset(MEM(uint32_t(older.image)),200+round,0x800);
+                assert(!cube.sample());
+            }
+            cube.draw(0,0,70);
+            std::memset(MEM(uint32_t(older.image)),210,0x800);
+            cube.cpu_write(0,71);
+            cube.sample();
+            assert(std::ranges::all_of(std::span(MEM(uint32_t(older.image)),0x800),[](uint8_t v) { return v == 210; }));
         }
         // Another surface draws the stored pixels of a face over the cube's newer ones.
         {

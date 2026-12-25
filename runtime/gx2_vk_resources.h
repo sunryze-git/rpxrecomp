@@ -497,6 +497,8 @@ private:
     // Whether the CPU wrote pages of a face that the target owns since the last check, or may have.
     bool cpu_wrote_owned(const Target &, TextureSpan face);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
+    // Runs claim_written and returns whether the CPU wrote inside the span itself.
+    bool cpu_wrote(TextureSpan);
     // Whether the target's image holds the current pixels of all six faces: the CPU wrote no face the target
     // owns, and guest memory still holds what it stored of the others. When a write scan fails, only a target
     // that owns all six counts as current.
