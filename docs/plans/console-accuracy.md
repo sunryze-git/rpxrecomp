@@ -130,7 +130,8 @@ folder on the SD card.
 | How long after the end of its work does the GPU report it? | Ours reports up to two submissions early | A new test |
 | How much free space do titles see? | Ours reports fixed values. What a full quota does would need writes to system storage, so it stays out | A new test that only reads |
 | Where do the texels of thick volumes lie at 16 and 64 bits per texel, and with BC1 and BC3? | Only 8, 32 and 128 bits were measured (#277). The fix does not wait for this | New `tex_tiling` cases for tile modes 3 and 7 |
-| What does a copy or a draw into a 128-bit volume of 8 slices in tile mode 7 leave where two slices share memory? | Slices 2 and 3 read the same bytes as slices 4 and 5 (#277) | New cases that write with `GX2CopySurface` and with a draw, then read the memory back |
+| What does a copy or a draw into a 128-bit volume of 8 slices in tile mode 7 leave where two slices share memory? | Slices 2 and 3 read the same bytes as slices 4 and 5 (#277). Does the last write win? | New cases that write with `GX2CopySurface` and with a draw, then read the memory back |
+| Where do the elements of macro-tiled surfaces with 24, 48 and 96 bits per element lie? | Our layout for them is wrong, found while fixing #277 | New `tex_tiling` cases for these formats |
 | Do `SAMPLE_LZ` with a border and a positive LOD bias, and 3D point filtering with a positive bias, read the level and slice we read? | Two suspected differences, listed under Later | New `gx2_conformance` cases |
 
 ## Done criteria
