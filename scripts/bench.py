@@ -27,6 +27,7 @@ STATE = Path(os.getenv("RECOMP_BENCH_DIR") or
 LANE = "CAFE_BENCH_LANE"  # The lane that the process already holds.
 JOB = "CAFE_BENCH_JOB"  # Set for a cafe that the bench started.
 TAG = "CAFE_BENCH_ID"  # Set for everything that a job starts, to find it whatever its parent or group.
+OWNER = "CAFE_BENCH_STATE"  # Set next to TAG: the state folder, because two benches can give a job the same number.
 DEFAULTS = dict(shared=4, turn_s=600, unattended_s=3600, other_cpu_percent=10, baseline_s=86400, keep_s=14 * 86400,
                 old_lock=None, recomp=None)
 TICK = os.sysconf("SC_CLK_TCK")
@@ -102,14 +103,22 @@ def stat_fields(pid):
     return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
 
 
+def tags(job_id):
+    return {TAG: job_id, OWNER: str(STATE.resolve())}
+
+
 def members(job_id):
     """Processes that a job started, also those that left its process group."""
-    found, tag = set(), f"{TAG}={job_id}".encode()
+    found, (tag, owner) = set(), (f"{name}={value}".encode() for name, value in tags(job_id).items())
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
             try:
+                env = (entry / "environ").read_bytes().split(b"\0")
+                # Older versions of this script do not set the folder.
+                if tag not in env or owner not in env and any(e.startswith(f"{OWNER}=".encode()) for e in env):
+                    continue
                 # Builds in other jobs use the compile server that one build starts.
-                if tag in (entry / "environ").read_bytes().split(b"\0") and (entry / "comm").read_text() != "sccache\n":
+                if (entry / "comm").read_text() != "sccache\n":
                     found.add(int(entry.name))
             except OSError:
                 continue  # It has ended or belongs to someone else.
@@ -326,7 +335,7 @@ class Job:
             if os.getppid() != parent:
                 os._exit(1)
 
-        proc = subprocess.Popen(command, env=env | {TAG: self.id}, start_new_session=new_session,
+        proc = subprocess.Popen(command, env=env | tags(self.id), start_new_session=new_session,
                                 preexec_fn=die_with_parent, **options)
         self.children.add(proc.pid)
         return proc
@@ -534,7 +543,7 @@ def launch(job, spec, host, out, cache, timed):
                         raise Stopped(f"the title ran over {title.get('timeout', 300)} s, see {out / 'log.txt'}")
                     if reached.is_set() and tool is None:
                         tool = subprocess.Popen(shlex.split(spec["at"][1].replace("{pid}", str(title_pid(job.id, proc.pid, host)))),
-                                                cwd=out, env=os.environ | {TAG: job.id, LANE: env[LANE]}, stdin=subprocess.DEVNULL,
+                                                cwd=out, env=os.environ | tags(job.id) | {LANE: env[LANE]}, stdin=subprocess.DEVNULL,
                                                 stdout=(out / "at.txt").open("w"), stderr=subprocess.STDOUT)
                         job.children.add(tool.pid)
                     time.sleep(.05)
@@ -933,7 +942,7 @@ def submit(args):
             with (job.dir / "supervisor.txt").open("w") as log:
                 subprocess.Popen([*scope, sys.executable, __file__, "supervise", job_id, str(job.alive)], pass_fds=[job.alive],
                                  start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                 env={k: v for k, v in os.environ.items() if k not in (LANE, JOB, TAG)})
+                                 env={k: v for k, v in os.environ.items() if k not in (LANE, JOB, TAG, OWNER)})
             os.close(job.alive)  # Only the supervisor holds the lock now.
     print(job_id, flush=True)
     return wait([job_id], None) if args.wait else 0
