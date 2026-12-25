@@ -402,7 +402,7 @@ def hold(label, command, timed, limit_s, extra_env):
             raise SystemExit("bench: a timed run cannot start inside a shared job")
         return subprocess.run(command, env=os.environ | extra_env).returncode
     with locked():
-        job = Job.create(label, timed, limit_s, attended=True)
+        job = Job.create(label, timed, limit_s, attended=True, command=command)
     with supervise(job):
         with locked():
             reason = blocker(job.id, active(), job.config["shared"])
