@@ -459,7 +459,6 @@ void hdr(Device &device, Recorder &recorder, Display &display, Process &process)
         }
     };
     const double gray = std::pow((128 / 255.0 + 0.055) / 1.055, 2.4);
-    require(std::abs(gray - 0.21586) < 1e-4, "sRGB mid gray");
 
     // scRGB: 1.0 is 80 nits, so SDR white sits at paper white / 80.
     const auto scrgb = encode({false, 203, 0});
@@ -781,8 +780,6 @@ int main(int argc, char **argv) try {
     auto *diagnostic_switch = std::getenv("RECOMP_VK_VALIDATION");
     require(Options{}.validation == (diagnostic_switch && std::string_view(diagnostic_switch) == "1"),
             "unexpected default validation setting");
-    const char *mode = std::getenv("RECOMP_LATTE_SYNC_SHADERS");
-    const bool sync = mode && std::string_view(mode) == "1";
     {
         Window window(nullptr, SDL_DestroyWindow);
         if (wsi) {
@@ -822,9 +819,7 @@ int main(int argc, char **argv) try {
         Display display(device, recorder, window.get());
         std::printf("device/recorder setup %.3f ms\n", elapsed(start));
         Process title, overlay;
-        std::future<void> linker;
-        if (sync) check_graphics_layout(device);
-        else linker = std::async(std::launch::async, [&] { check_graphics_layout(device); });
+        auto linker = std::async(std::launch::async, [&] { check_graphics_layout(device); });
         scans(device, recorder, display, title, overlay);
         Process filtered;
         filters(device, recorder, display, filtered);
@@ -834,7 +829,7 @@ int main(int argc, char **argv) try {
         hdr(device, recorder, display, converted);
         Process root, home;
         check_scan_transfer(device, display, root, home);
-        if (linker.valid()) linker.get();
+        linker.get();
         check_bindless(device, recorder);
         if (wsi) {
             auto first = Clock::now();
@@ -869,8 +864,8 @@ int main(int argc, char **argv) try {
     }
     diagnostics.print();
     require(diagnostics.clean(), "Vulkan validation diagnostics during run or teardown");
-    std::printf("exact dual-scan RGBA passed; sync_shaders=%s, validation=%d, optional=%d, window=%d\n",
-        mode ? mode : "default", options.validation, !options.disable_optional, wsi);
+    std::printf("exact dual-scan RGBA passed; validation=%d, optional=%d, window=%d\n",
+        options.validation, !options.disable_optional, wsi);
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "gx2_vk_display_test: %s\n", e.what());

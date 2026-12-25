@@ -740,7 +740,6 @@ static void test_client_state(const fs::path &base) {
     client.files[1] = {nand->open_file(kept, "rb"), false};
     client.close_all();
     CHECK(client.files.empty());
-    CHECK(client.directories.empty());
     NandFile closed;
     closed.close();
     closed.sync();

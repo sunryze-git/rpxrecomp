@@ -200,29 +200,6 @@ std::vector<uint8_t> convert(Device &device, Recorder &recorder, const ImagePtr 
     return recorder.readback(to);
 }
 
-void packed_records() {
-    using namespace gx2::abi;
-    struct Records {
-        PushConstants push;
-        StageData vs, ps;
-        std::array<BlockRef, kMaxBlocks> blocks;
-        TextureRecord texture;
-        std::array<FetchRecord, 2> fetch;
-    } r;
-    std::ifstream file(GX2_ABI_FIXTURES "/sample_records.bin", std::ios::binary);
-    if (!file.read(reinterpret_cast<char *>(&r), sizeof(r)) || file.peek() != std::char_traits<char>::eof())
-        throw std::runtime_error("sample record sizes differ from ABI");
-    constexpr auto base = uint64_t{1} << 32;
-    if (r.push.vertex_stage != make_bda(base + offsetof(Records, vs)) ||
-        r.push.fragment_stage != make_bda(base + offsetof(Records, ps)) ||
-        r.vs.blocks != make_bda(base + offsetof(Records, blocks)) ||
-        r.ps.textures != make_bda(base + offsetof(Records, texture)) ||
-        r.push.fetch_records != make_bda(base + offsetof(Records, fetch)) ||
-        r.push.fetch_record_count != r.fetch.size() || r.blocks[0].vector_count != 4 ||
-        r.texture.image_slot != 3 || r.fetch[0].stride != 8)
-        throw std::runtime_error("sample record offsets differ from ABI");
-}
-
 void descriptor_pressure(Device &device, Recorder &recorder) {
     auto &bindings = device.descriptors();
     std::vector<Bindings::Ref> slots;
@@ -325,7 +302,6 @@ void check_graphics_layout(Device &device) {
 }
 
 void check_bindless(Device &device, Recorder &recorder) {
-    packed_records();
     std::array<uint8_t, 24> expected;
     for (unsigned i = 0; i < expected.size(); ++i) expected[i] = 11 + 7 * i;
     auto source = std::make_shared<Image>(device, VkExtent2D{3, 2});

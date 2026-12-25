@@ -56,7 +56,7 @@ void check_sizes(const std::vector<uint8_t> &buffer, uint32_t first, uint32_t la
 void check_maximum_size(StripeHash simd) {
     constexpr uint32_t size = UINT32_MAX;
     void *map = mmap(nullptr,size_t{1} << 32,PROT_READ,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
-    if (map == MAP_FAILED) return;
+    assert(map != MAP_FAILED);
     const auto *data = static_cast<const uint8_t *>(map);
     const auto expected = gx2::hash_impl::hash_stripes_scalar(data,size,0);
     assert(gx2::hash_bytes(data,size) == expected);
