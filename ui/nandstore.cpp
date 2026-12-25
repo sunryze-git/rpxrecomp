@@ -343,7 +343,7 @@ bool NandStore::compiling() const { return running == "build" || running == "reb
 QString NandStore::progressTitle() const {
     if (!compiling()) return {};
     if (running == "build") return "Building the system apps";
-    if (running == "rebuild") return "Rebuilding " + building_name;
+    if (running == "rebuild") return "Compiling " + building_name;
     return building_name.isEmpty() ? "Adding your game" : "Getting " + building_name + " ready";
 }
 
@@ -1272,7 +1272,7 @@ void NandStore::rebuildTitle(const QString &id, const QString &name) {
     const QString game = id.toLower();
     if (titleDirectory(game).isEmpty()) return finish("Could not find " + game + " in the console storage", false);
     const QString title = name.isEmpty() ? game : name;
-    buildTitleBundle("rebuild", game, title, [this, title] { finish("Rebuilt " + title + ".", true); });
+    buildTitleBundle("rebuild", game, title, [this, title] { finish("Compiled " + title + ".", true); });
 }
 
 void NandStore::buildTitleBundle(const QString &job, const QString &id, const QString &name, std::function<void()> then) {

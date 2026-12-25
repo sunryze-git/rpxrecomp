@@ -1828,9 +1828,9 @@ int main(int argc, char **argv) {
     auto *mods = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
     CHECK(mods->importMod(base + "/code"));
     settings(kFirst);
-    CHECK(find("1 code hook. Changing it needs a rebuild") && find("Rebuild needed for its mods"));
+    CHECK(find("1 code hook. A change needs compiling again") && find("Needs compiling again for its mods"));
     QMetaObject::invokeMethod(shell, "closeGame");
-    CHECK(find("Rebuild needed for its mods"));
+    CHECK(find("Needs compiling again for its mods"));
     started.clear();
     QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
     CHECK(started == QStringList{kFirst} && nand->lastJob() == "play" && nand->succeeded() && !mods->titleNeedsRebuild(kFirst));
@@ -2128,12 +2128,84 @@ int main(int argc, char **argv) {
         with("label", "Plugged")->forceActiveFocus(Qt::TabFocusReason);
         press(Qt::Key_Return);
         CHECK(!find("Turn on Plugged?") && !plugged());
+        // The presets of a Cemu pack are options under it. A choice keeps the focus while others come and go.
+        {
+            QByteArray rules = QByteArray("[Definition]\nname = Pack\ntitleIds = ") + kSecond + "\nversion = 6\n[Default]\n$fps = 60\n$mode = 0\n"
+                               "[Preset]\nname = Normal\ncategory = Mode\n[Preset]\nname = Advanced\ncategory = Mode\n$mode = 1\n"
+                               "[Preset]\nname = <b>60</b>\ncategory = Limit\ncondition = $mode == 0\n[Preset]\nname = 30\ncategory = Limit\ncondition = $mode == 0\n$fps = 30\n";
+            const auto pack = [&](const QString &folder, const QByteArray &text) {
+                write(base + "/" + folder + "/rules.txt", text);
+                write(base + "/" + folder + "/patch_a.asm", "[p]\nmoduleMatches=0\n0x1000 = .int $fps\n");
+                CHECK(mods->importMod(base + "/" + folder));
+            };
+            const auto chosen = [&](int option) { return with("label", QString(option ? "Limit" : "Mode") + " of Pack"); };
+            pack("pack", rules);
+            mods->clearRebuildNeeded("");
+            CHECK(chosen(0) && chosen(1) && plain("<b>60</b> (default)") && !find("Reset to defaults") && !find("Needs compiling again"));
+            CHECK(find("1 code patch. A change needs compiling again"));
+            chosen(1)->forceActiveFocus(Qt::TabFocusReason);
+            press(Qt::Key_Right);
+            CHECK(find("30") && find("Reset to defaults") && find("Needs compiling again") && find("Compile") && chosen(1)->hasActiveFocus());
+            press(Qt::Key_Left);
+            CHECK(plain("<b>60</b> (default)") && !find("Reset to defaults") && !find("Needs compiling again") && chosen(1)->hasActiveFocus());
+            // Pressing it opens the list, and the way up leads to the option above.
+            press(Qt::Key_Return);
+            press(Qt::Key_Down);
+            press(Qt::Key_Return);
+            CHECK(find("30") && chosen(1)->hasActiveFocus());
+            press(Qt::Key_Up);
+            CHECK(chosen(0)->hasActiveFocus());
+            press(Qt::Key_Right);
+            CHECK(find("Advanced") && !chosen(1) && chosen(0)->hasActiveFocus());
+            press(Qt::Key_Down);
+            CHECK(focused() == "Reset to defaults");
+            press(Qt::Key_Return);
+            CHECK(find("Normal (default)") && chosen(1) && !find("Reset to defaults") && !find("Needs compiling again"));
+            CHECK(with("label", "Pack")->hasActiveFocus());
+            // Many options start folded.
+            for (const char *name : {"One", "Two", "Three"}) rules += QByteArray("[Preset]\nname = A\ncategory = ") + name + "\n[Preset]\nname = B\ncategory = " + name + "\n";
+            CHECK(mods->removeMod("pack"));
+            pack("pack", rules);
+            CHECK(find("5 options") && !chosen(0));
+            find("5 options")->forceActiveFocus(Qt::TabFocusReason);
+            press(Qt::Key_Return);
+            CHECK(chosen(0) && with("label", "Three of Pack") && focused() == "5 options");
+            press(Qt::Key_Down);
+            press(Qt::Key_Down);
+            press(Qt::Key_Right);
+            CHECK(find("5 options, 1 changed") && chosen(1)->hasActiveFocus());
+            // Down goes along all of them, on screen, at each size and in both modes.
+            const auto mode = preferences->values().value("mode");
+            for (const QSize size : {QSize(760, 480), QSize(960, 636)})
+                for (const int dark : {0, 1}) {
+                    preferences->set("mode", dark);
+                    window.resize(size);
+                    CHECK(QTest::qWaitFor([&] { return window.rootObject()->size() == size; }));
+                    settle();
+                    find("5 options, 1 changed")->forceActiveFocus(Qt::TabFocusReason);
+                    for (const char *label : {"Mode of Pack", "Limit of Pack", "One of Pack", "Two of Pack", "Three of Pack", "Reset to defaults"}) {
+                        press(Qt::Key_Down);
+                        QTest::qWait(50);
+                        QQuickItem *item = view->activeFocusItem();
+                        CHECK(focused() == label || with("label", label) == item);
+                        CHECK(QRectF(QPointF(), size).contains(item->mapRectToScene(QRectF(0, 0, item->width(), item->height()))));
+                    }
+                }
+            preferences->set("mode", mode);
+            window.resize(1280, 720);
+            chosen(1)->forceActiveFocus(Qt::TabFocusReason);
+            // While a game runs they stay as they are.
+            session->launch(kSecond, name);
+            CHECK(!chosen(1)->isEnabled());
+            end({});
+            CHECK(chosen(1)->isEnabled() && mods->removeMod("pack"));
+        }
         // The page and the popup name the game while it compiles.
         write(base + "/hold", "");
         write(base + "/repo/target/release/rpxrecomp",
               ("#!/bin/sh\necho 'rpx-progress: stage 1 2 game'\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
         nand->rebuildTitle(kSecond, name);
-        CHECK(find("Step 1 of 2: Compiling " + name) && find("Recompiling " + name + "\u2026"));
+        CHECK(find("Step 1 of 2: Compiling " + name) && find("Compiling " + name + "\u2026"));
         CHECK(plain(name));
         QFile::remove(base + "/hold");
         CHECK(!nand->busy());

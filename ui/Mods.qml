@@ -3,7 +3,7 @@ import QtQuick.Dialogs
 import QtCore
 import Cafe.Ui
 
-// One title's mods: how many are on, a rebuild when they need one, and a row for each.
+// One title's mods: how many are on, a compile when they need one, and a row for each with its options.
 Column {
     id: page
     property string titleId
@@ -11,6 +11,8 @@ Column {
     property bool running: false
     property string runningName
     property string confirmingId: ""
+    // Whether a mod's options are folded, by its ID, once the user said so.
+    property var folded: ({})
     signal find
     function focusFind() { findButton.forceActiveFocus(Qt.TabFocusReason) }
     readonly property bool locked: running || NandStore.busy
@@ -35,7 +37,8 @@ Column {
         return (mod.otherVersion ? "Made for another version of this game, so it is not used. " : "")
             + (mod.version ? "Version " + mod.version + ". " : "")
             + (parts.length > 0 ? parts.join(", ") : "Changes nothing")
-            + (mod.requiresRebuild ? ". Changing it needs a rebuild" : "") + (others.length > 0 ? ". Also for " + others.join(", ") : "")
+            + (mod.requiresRebuild ? ". A change needs compiling again" : "") + (others.length > 0 ? ". Also for " + others.join(", ") : "")
+            + (mod.leftOut ? ". Cafe does not use its " + mod.leftOut : "")
     }
 
     property int revision: 0
@@ -208,10 +211,10 @@ Column {
 
                 Text {
                     width: parent.width
-                    text: rebuildWrap.active ? "Recompiling " + page.name + "…"
-                        : rebuildWrap.failed ? "Rebuild failed"
-                        : page.needsRebuild ? "Rebuild needed"
-                        : "Rebuild complete"
+                    text: rebuildWrap.active ? "Compiling " + page.name + "…"
+                        : rebuildWrap.failed ? "Compiling failed"
+                        : page.needsRebuild ? "Needs compiling again"
+                        : "Ready to play"
                     textFormat: Text.PlainText
                     color: Theme.ink
                     font.pixelSize: Theme.tLabel
@@ -223,7 +226,7 @@ Column {
                     text: {
                         if (rebuildWrap.active) return "Applying code hooks and patches"
                         if (!page.needsRebuild) return NandStore.result
-                        const action = "Rebuild " + page.name + " to apply changes to hooks and patches"
+                        const action = "Compile " + page.name + " again to apply changes to hooks, patches and options"
                         if (NandStore.importBlocked) return action + ". " + NandStore.importBlocked
                         return rebuildWrap.failed ? action + ". " + NandStore.result : action
                     }
@@ -251,7 +254,7 @@ Column {
                 anchors.rightMargin: Theme.s4
                 anchors.verticalCenter: parent.verticalCenter
                 visible: rebuildWrap.active || rebuildWrap.completed || page.needsRebuild
-                text: rebuildWrap.active ? "Cancel" : rebuildWrap.completed ? "Dismiss" : "Rebuild"
+                text: rebuildWrap.active ? "Cancel" : rebuildWrap.completed ? "Dismiss" : "Compile"
                 primary: !rebuildWrap.active && !rebuildWrap.completed
                 quiet: rebuildWrap.completed
                 enabled: rebuildWrap.active || rebuildWrap.completed || (!page.locked && !NandStore.importBlocked)
@@ -317,7 +320,7 @@ Column {
             readonly property var mod: page.items[index] ?? ({
                 id: "", name: "", enabled: false, titleIds: [], refreshHz: 0,
                 contentFiles: 0, dataPatchCount: 0, codePatchCount: 0,
-                codeHookCount: 0, hasPlugin: false, requiresRebuild: false
+                codeHookCount: 0, hasPlugin: false, requiresRebuild: false, options: [], leftOut: ""
             })
             readonly property bool confirming: page.confirmingId === mod.id
             function endRemove() {
@@ -329,11 +332,21 @@ Column {
                 if (event.accepted) endRemove()
             }
             width: parent ? parent.width : 0
-            implicitHeight: Math.max(70, copy.implicitHeight + 2 * Theme.s4)
+            implicitHeight: head.height + (options.visible ? options.height + Theme.s3 : 0)
 
+            readonly property bool foldable: mod.options.length > 4
+            readonly property bool folded: foldable && (page.folded[mod.id] ?? true)
+            readonly property int optionCount: mod.options.filter(option => option.choices.length > 0).length
+            readonly property int changedCount: mod.options.filter(option => option.changed).length
+
+            Item {
+                id: head
+                width: parent.width
+                height: Math.max(70, copy.implicitHeight + 2 * Theme.s4)
+            }
             Icon {
                 id: symbol
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.verticalCenter: head.verticalCenter
                 name: "mods"
                 size: 21
                 color: Theme.muted
@@ -344,7 +357,7 @@ Column {
                 anchors.leftMargin: 14
                 anchors.right: rowControls.left
                 anchors.rightMargin: Theme.s4
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.verticalCenter: head.verticalCenter
                 spacing: 3
                 Text {
                     width: parent.width
@@ -370,7 +383,7 @@ Column {
             Row {
                 id: rowControls
                 anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.verticalCenter: head.verticalCenter
                 spacing: Theme.s2
 
                 CafeButton {
@@ -439,6 +452,72 @@ Column {
                         }
                         if (!ModStore.setEnabled(entry.mod.id, checked))
                             checked = entry.mod.enabled
+                    }
+                }
+            }
+
+            // A pack's presets, one line for each kind. They start folded if they are many.
+            Column {
+                id: options
+                visible: entry.mod.options.length > 0
+                anchors.top: head.bottom
+                anchors.topMargin: -Theme.s2
+                anchors.left: copy.left
+                anchors.right: parent.right
+                CafeButton {
+                    visible: entry.foldable
+                    x: -leftPadding
+                    symbol: entry.folded ? "forward" : "down"
+                    text: entry.optionCount + " options" + (entry.changedCount > 0 ? ", " + entry.changedCount + " changed" : "")
+                    Accessible.name: (entry.folded ? "Show the options of " : "Hide the options of ") + entry.mod.name
+                    quiet: true
+                    subtle: true
+                    onClicked: page.folded = Object.assign({}, page.folded, { [entry.mod.id]: !entry.folded })
+                }
+                Repeater {
+                    // By number, so that a choice keeps the focus when it refreshes the list.
+                    model: entry.folded ? 0 : entry.mod.options.length
+                    delegate: Item {
+                        id: option
+                        required property int index
+                        readonly property var value: entry.mod.options[index] ?? ({ name: "", choices: [], ids: [], current: -1 })
+                        // Another choice can rule out all of its own.
+                        visible: value.choices.length > 0
+                        width: parent ? parent.width : 0
+                        height: Theme.controlHeight + Theme.s2
+                        ControlLabel {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: picker.x - Theme.s4
+                            text: option.value.name
+                            color: page.locked ? Theme.muted : Theme.label
+                            font.pixelSize: Theme.tLabel
+                            elide: Text.ElideRight
+                        }
+                        Picker {
+                            id: picker
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.min(260, parent.width * 0.6)
+                            enabled: !page.locked
+                            label: option.value.name + " of " + entry.mod.name
+                            model: option.value.choices
+                            currentIndex: option.value.current
+                            onActivated: index => ModStore.choose(entry.mod.id, option.index, option.value.ids[index])
+                        }
+                    }
+                }
+                CafeButton {
+                    visible: !entry.folded && entry.changedCount > 0
+                    x: -leftPadding
+                    text: "Reset to defaults"
+                    Accessible.name: "Reset the options of " + entry.mod.name + " to defaults"
+                    quiet: true
+                    subtle: true
+                    enabled: !page.locked
+                    onClicked: {
+                        // It goes away with the last change.
+                        modToggle.forceActiveFocus(Qt.TabFocusReason)
+                        ModStore.choose(entry.mod.id)
                     }
                 }
             }

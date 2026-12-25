@@ -115,7 +115,7 @@ Column {
         text: page.items.some(mod => mod.id === ModCatalog.failedId) ? ModCatalog.error + "."
             : ModStore.status.length > 0 && !ModStore.succeeded ? ModStore.status + "." : ""
     }
-    Notice { text: page.needsRebuild ? page.name + " needs a rebuild before its mods apply. Go back to its Mods to rebuild it." : "" }
+    Notice { text: page.needsRebuild ? page.name + " needs compiling again before its mods apply. Go back to its Mods to compile it." : "" }
 
     // The download of a mod for another game has no row here.
     Item {

@@ -118,7 +118,7 @@ Found on the way:
 - In the older format a name for a small number is an address in the added code, as in Cemu, so `k = 5` cannot be used
   as a plain 5 there. A number written directly stays a number.
 - A signed 16-bit field takes `0xFFFF` as it is and through a preset, but not in parentheses or through a name. That is
-  refused, not encoded wrongly, and no pack in the collection needs it.
+  refused, not encoded wrongly, and no pack in the collection needs it. The presets PR lifts it.
 - A name keeps its value once it has one. Reviews found two ways to read a name and get another value later: a label
   that moves when the next line goes to an aligned address, and a constant in a group that names its `codeCaveSize`
   below it. So a label has no value before the line after it, `codeCaveSize` counts from the start of its group, and a
