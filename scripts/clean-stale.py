@@ -4,6 +4,7 @@
 Defaults to --dry-run (prints what would be removed and estimated disk space).
 Pass --apply to actually delete stale scratch directories and remove clean worktrees.
 Git branch refs are always preserved; detached-HEAD worktrees are skipped.
+Scratch directories that hold a git checkout are skipped.
 Note: removing a clean git worktree also deletes any gitignored files inside it
 (for example build/ or target/); ignored entries are noted in the dry-run listing.
 """
@@ -107,6 +108,11 @@ def dir_stats(root: Path) -> tuple[int, float]:
     return total_bytes, newest_mtime
 
 
+def holds_git_checkout(root: Path) -> bool:
+    """Whether root is or contains a clone or worktree, which can hold work that exists nowhere else."""
+    return any(".git" in dirs or ".git" in files for _, dirs, files in os.walk(root))
+
+
 def scan_tmp_dirs(
     tmp_root: Path,
     patterns: tuple[str, ...],
@@ -142,6 +148,9 @@ def scan_tmp_dirs(
         path = Path(entry.path)
         if st.st_uid != uid:
             candidates.append(TmpCandidate(path, 0, 0.0, "skip", "owned by another user"))
+            continue
+        if holds_git_checkout(path):
+            candidates.append(TmpCandidate(path, 0, 0.0, "skip", "holds a git checkout"))
             continue
 
         size_bytes, newest_mtime = dir_stats(path)
@@ -361,7 +370,8 @@ def apply_tmp_removals(candidates: list[TmpCandidate], uid: int | None = None) -
             continue
         try:
             st = os.lstat(cand.path)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            if (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid
+                    or holds_git_checkout(cand.path)):
                 errors.append(f"{cand.path}: skipped (changed before removal)")
                 continue
             shutil.rmtree(cand.path)
