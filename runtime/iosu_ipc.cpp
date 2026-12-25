@@ -583,27 +583,16 @@ struct Call {
     struct Block {
         uint32_t iosu, ppc, size;
     };
-    static constexpr uint32_t kInlineBlocks = 10;
     uint32_t block_base = 0;
-    Block inline_blocks[kInlineBlocks];
-    uint32_t block_count = 0;
-    std::vector<Block> overflow_blocks;
+    std::vector<Block> blocks;
     // For the host's IOS_* functions, which wait for the answer.
     bool done = false;
     int32_t result = 0;
 
     static uint64_t align64(uint64_t n) { return (n + 63ull) & ~63ull; }
 
-    void add_block(uint32_t iosu, uint32_t ppc, uint32_t size) {
-        if (block_count < kInlineBlocks) inline_blocks[block_count++] = {iosu, ppc, size};
-        else overflow_blocks.push_back({iosu, ppc, size});
-    }
     void copy_back() const {
-        for (uint32_t i = 0; i < block_count; i++) {
-            const Block &block = inline_blocks[i];
-            if (block.size) memcpy(MEM(block.ppc), IMEM(block.iosu), block.size);
-        }
-        for (const Block &block : overflow_blocks)
+        for (const Block &block : blocks)
             if (block.size) memcpy(MEM(block.ppc), IMEM(block.iosu), block.size);
     }
     void release() {
@@ -611,8 +600,7 @@ struct Call {
             bridge_free(block_base);
             block_base = 0;
         }
-        block_count = 0;
-        overflow_blocks.clear();
+        blocks.clear();
     }
 };
 
@@ -717,11 +705,8 @@ public:
         const bool has_in = request.in.addr && request.in.len;
         const bool has_out = request.out.addr && request.out.len;
         uint64_t total = 0;
-        uint32_t in_off = 0, out_off = 0;
-        if (has_in) {
-            in_off = (uint32_t)total;
-            total += Call::align64(request.in.len);
-        }
+        uint32_t out_off = 0;
+        if (has_in) total += Call::align64(request.in.len);
         if (has_out) {
             out_off = (uint32_t)total;
             total += Call::align64(request.out.len);
@@ -732,14 +717,14 @@ public:
             call->block_base = bridge_alloc((uint32_t)total);
             if (!call->block_base) return kMax;
             if (has_in) {
-                in = call->block_base + in_off;
+                in = call->block_base;
                 memcpy(IMEM(in), MEM(request.in.addr), request.in.len);
-                call->add_block(in, request.in.addr, request.in.len);
+                call->blocks.push_back({in, request.in.addr, request.in.len});
             }
             if (has_out) {
                 out = call->block_base + out_off;
                 memcpy(IMEM(out), MEM(request.out.addr), request.out.len);
-                call->add_block(out, request.out.addr, request.out.len);
+                call->blocks.push_back({out, request.out.addr, request.out.len});
             }
         }
         return forward(lock, call, client, handle, {request.cmd, in, request.in.len, out, request.out.len});
@@ -771,7 +756,7 @@ public:
                     address = cursor;
                     cursor += (uint32_t)Call::align64(buffer.len);
                     memcpy(IMEM(address), MEM(buffer.addr), buffer.len);
-                    call->add_block(address, buffer.addr, buffer.len);
+                    call->blocks.push_back({address, buffer.addr, buffer.len});
                 }
                 ist32(vectors + i * kVectorSize, address);
                 ist32(vectors + i * kVectorSize + 4, buffer.len);
