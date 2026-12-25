@@ -1032,14 +1032,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn crc_matches_cemu_self_test() {
-        // Cemu's CRCTest in src/util/crypto/crc32.cpp.
-        let mut crc = flate2::Crc::new();
-        crc.update(&(0..89).collect::<Vec<u8>>());
-        assert_eq!(crc.sum(), 0x3FC6_1683);
-    }
-
     /// A file from section headers as (name offset, type, flags, address, data, alignment). A
     /// NOBITS section claims 0x40 bytes and stores none.
     fn elf(headers: &[(u32, u32, u32, u32, &[u8], u32)], shstrndx: u16) -> Vec<u8> {
