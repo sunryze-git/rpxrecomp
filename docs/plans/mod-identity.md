@@ -44,15 +44,19 @@ catalog repository, then browsing and installing in Cafe.
 
 ## Progress
 
-- The Rust tests and `mods_test` pass.
-- The bench is shared, so suites run through `scripts/bench.py`.
+- `make test` passed on the finished code: 247 s, 4 checks skipped (devkitPPC homebrew, D24S8 texel parity,
+  the collected shader corpus, real UCDB files).
+- Criteria 1 to 6 are covered by that run. Criterion 7 is open.
 
 ## Friction
 
 - Arch's own Qt does not link the UI tests. They need `scripts/shell.sh`.
 - Reading a missing key of a `QVariantMap` with `[]` adds it, which made every import look like a replacement.
   `modstore_test` caught it.
-- Short test runs waited minutes in the bench queue behind timed jobs.
+- Test runs waited up to an hour in the bench queue behind timed jobs, and a 30 minute limit on background
+  commands ended two of them there.
+- `check-bench` failed once in `test_turns_and_reasons` on a busy PC. Its timing is being fixed elsewhere.
+- `window_test` left a failing `NandStore::move` in place, which broke later imports.
 
 ## Later
 
