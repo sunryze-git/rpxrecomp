@@ -89,7 +89,7 @@ compile leaves behind, and the fourth must land before online play is promoted.
 ### PR 2: Lock the title's process
 
 - [ ] `runtime/isolation.{h,cpp}`: the rules, for x86-64 and ARM64. Any step that fails ends the process.
-- [ ] `ram` in the storage is emptied in place. Today `Nand::open` deletes and recreates the folder, which needs rights on the
+- [x] `ram` in the storage is emptied in place. Today `Nand::open` deletes and recreates the folder, which needs rights on the
       whole storage.
 - [ ] Called in `main` before any thread, bundle, mod or Vulkan driver. Folders named by developer variables
       such as `RECOMP_SHOT_DIR` are granted.

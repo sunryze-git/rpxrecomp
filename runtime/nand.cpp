@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -206,11 +207,23 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
         error = "in use by another process";
         return nullptr;
     }
-    std::error_code removed;
-    std::filesystem::remove_all(root + "/ram", removed);
-    if (removed) {
-        error = "cannot empty ram: " + removed.message();
-        return nullptr;
+    // The folder itself stays, since a locked process may only change what is in it.
+    std::error_code failed;
+    const auto ram = std::filesystem::symlink_status(root + "/ram", failed);
+    if (std::filesystem::exists(ram)) {
+        if (!std::filesystem::is_directory(ram)) {
+            error = "ram is not a folder";
+            return nullptr;
+        }
+        std::vector<std::filesystem::path> stale;
+        for (std::filesystem::directory_iterator entry(root + "/ram", failed), end; !failed && entry != end; entry.increment(failed))
+            stale.push_back(entry->path());
+        for (const auto &path : stale)
+            if (!failed) std::filesystem::remove_all(path, failed);
+        if (failed) {
+            error = "cannot empty ram: " + failed.message();
+            return nullptr;
+        }
     }
     for (const char *directory : kRamDirectories) {
         if (!nand->make_dirs(root + "/ram/" + directory)) {

@@ -74,9 +74,16 @@ static void test_open(const fs::path &base) {
 
     make_tree(root);
     touch(root / "ram/config/stale.xml");
+    // Held open, so that a new folder cannot get the same number.
+    const int held = open((root / "ram").c_str(), O_RDONLY | O_DIRECTORY);
+    struct stat before, after;
+    CHECK(held >= 0 && !fstat(held, &before));
     auto first = Nand::open(root.string(), error);
     CHECK(first);
     CHECK(!fs::exists(root / "ram/config/stale.xml"));
+    // The folder itself stays: a title may not change what is beside it.
+    CHECK(!stat((root / "ram").c_str(), &after) && after.st_ino == before.st_ino);
+    close(held);
     CHECK(fs::is_directory(root / "ram/config"));
     CHECK(fs::is_directory(root / "ram/proc/usb"));
     CHECK(!fs::exists(root / "mlc/sys/config"));
@@ -85,6 +92,14 @@ static void test_open(const fs::path &base) {
     CHECK(error == "in use by another process");
     first.reset();
     CHECK(Nand::open(root.string(), error));
+
+    // What a link in its place leads to is not emptied.
+    fs::remove_all(root / "ram");
+    touch(base / "behind-ram/kept.txt");
+    fs::create_directory_symlink(base / "behind-ram", root / "ram");
+    CHECK(!Nand::open(root.string(), error));
+    CHECK(error == "ram is not a folder" && fs::exists(base / "behind-ram/kept.txt"));
+    fs::remove(root / "ram");
 
     // Layout 1 NANDs are refused with an upgrade hint before MCP panics on missing slccmpt/slc/title.
     touch(root / "nand.json", "{\n  \"layout\": 1\n}\n");
