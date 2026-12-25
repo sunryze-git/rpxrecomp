@@ -32,6 +32,7 @@ The user approved both scopes on 2026-12-24, and decided:
 - The release is built as a draft. Only the user publishes it, and pushes, PRs and tags need their own yes.
 - Cafe may name the version and SHA-256 of the one firmware body it was tested with.
 - Decrypting the firmware stays out of Cafe and its docs.
+- Pull requests that change the packaging build and test the package on GitHub, without a draft.
 - The first version is `v0.1.0`. Merging, the tag and publishing are still to be decided.
 
 ## Done criteria
