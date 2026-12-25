@@ -641,6 +641,14 @@ std::atomic<uint32_t> g_security_level{30};
 constexpr std::pair<uint32_t, uint32_t> kPpcWindows[] = {
     {0x28000000, 0xD0000000}, {0x14000000, 0x1D000000}, {0x00000000, 0x02000000}, {0x08000000, 0x08120000}};
 
+int32_t check_ppc_range(uint32_t address, uint32_t size) {
+    if (!size) return kOk;
+    const uint64_t end = (uint64_t)address + size;
+    for (auto [low, high] : kPpcWindows)
+        if (address >= low && address < high && end <= high) return kOk;
+    return kAccess;
+}
+
 int32_t write_time(uint32_t out, uint64_t microseconds) {
     if (!out) return kInvalid;
     ist32(out, (uint32_t)(microseconds >> 32));
@@ -866,13 +874,8 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     case 0x51: // InvalidateDCache and FlushDCache: one coherent address space here.
     case 0x52:
         return kOk;
-    case 0x5E: { // Whether (address, size) lies in one of the PowerPC's memory windows.
-        if (!a(1)) return kOk;
-        uint64_t end = (uint64_t)a(0) + a(1);
-        for (auto [low, high] : kPpcWindows)
-            if (a(0) >= low && a(0) < high && end <= high) return kOk;
-        return kAccess;
-    }
+    case 0x5E: // Whether (address, size) lies in one of the PowerPC's memory windows.
+        return check_ppc_range(a(0), a(1));
     case 0x57: { // CreateSemaphore(maximum, initial)
         for (uint32_t slot = 0; slot < kSemaphoreCount; slot++) {
             Semaphore &semaphore = g_semaphores[slot];
@@ -1103,22 +1106,7 @@ extern "C" void ios_syscall(ARMContext *c, uint32_t number) {
         case 0x18: c->r[0] = (uint32_t)(uptime_us() * 248625 / 128000); return;
         case 0x51:
         case 0x52: c->r[0] = (uint32_t)kOk; return;
-        case 0x5E: {
-            uint32_t addr = c->r[0], size = c->r[1];
-            int32_t res = kAccess;
-            if (!size) {
-                res = kOk;
-            } else {
-                uint64_t end = (uint64_t)addr + size;
-                for (auto [low, high] : kPpcWindows)
-                    if (addr >= low && addr < high && end <= high) {
-                        res = kOk;
-                        break;
-                    }
-            }
-            c->r[0] = (uint32_t)res;
-            return;
-        }
+        case 0x5E: c->r[0] = (uint32_t)check_ppc_range(c->r[0], c->r[1]); return;
         case 0x7A: c->r[0] = g_security_level.load(std::memory_order_relaxed); return;
         case 0x7E: c->r[0] = (uint32_t)(c->r[0] + c->r[1] > c->r[0] ? kOk : kAccess); return;
         default: break;
