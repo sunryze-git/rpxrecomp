@@ -184,7 +184,8 @@ mod tests {
             patch.apply(&mut modules).unwrap();
             values.push(modules[0].1.sections[0].data[3]);
         }
-        assert_eq!(values, [1, 2, 3]);
+        // The two files of the mod are one patch.
+        assert_eq!(values, [2, 3]);
     }
 
     #[test]
@@ -456,13 +457,17 @@ fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), S
     Ok(())
 }
 
+/// Patches, with the name of the file or the mod they come from.
 type PatchFiles = Vec<(String, cemu_patch::Patch)>;
+
+fn read_patch(file: &str) -> Result<cemu_patch::Patch, String> {
+    let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    cemu_patch::Patch::parse(file, &source)
+}
 
 fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String> {
     let file = file.ok_or("--patch requires a file")?;
-    let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-    let patch = cemu_patch::Patch::parse(&source).map_err(|e| format!("{file}: {e}"))?;
-    patches.push((file.into(), patch));
+    patches.push((file.into(), read_patch(file)?));
     Ok(())
 }
 
@@ -494,11 +499,12 @@ fn load_mods(
                 continue;
             }
         }
+        let mut patch = cemu_patch::Patch::default();
         for file in &m.patches {
-            add_patch(
-                &mut discovered,
-                Some(file.to_str().ok_or("non-UTF-8 mod patch path")?),
-            )?;
+            patch.join(read_patch(file.to_str().ok_or("non-UTF-8 mod patch path")?)?);
+        }
+        if !m.patches.is_empty() {
+            discovered.push((format!("mod {}", m.id), patch));
         }
         println!(
             "mod {}: {} hooks, {} patch files",
@@ -938,9 +944,7 @@ fn recompile(
 
     let mut loaded = load(inputs, coreinit, discovered)?;
     for (file, patch) in patches {
-        let applied = patch
-            .apply(&mut loaded)
-            .map_err(|e| format!("{file}: {e}"))?;
+        let applied = patch.apply(&mut loaded)?;
         if applied.is_empty() {
             println!("warning: {file}: no patch groups matched any loaded module");
         } else {
