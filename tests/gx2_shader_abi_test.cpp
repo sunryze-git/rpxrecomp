@@ -1847,8 +1847,7 @@ void test_conversion_kernels_execution() {
 
 void test_fullscreen_copy_recipe() {
     // 1. Validate SPIR-V 1.5, ABI compliance, and reflection for Float, SInt, and UInt variants.
-    auto check_recipe = [](gx2::abi::NumericClass num, uint32_t expected_binding_bits, const char *label) {
-        (void)expected_binding_bits;
+    auto check_recipe = [](gx2::abi::NumericClass num, const char *label) {
         auto recipe = gx2::build_fullscreen_copy_recipe(num);
         assert(recipe.vs.error.empty() && recipe.ps.error.empty());
         assert(!recipe.vs.spirv.empty() && !recipe.ps.spirv.empty());
@@ -1884,9 +1883,9 @@ void test_fullscreen_copy_recipe() {
         return recipe;
     };
 
-    auto f_recipe = check_recipe(gx2::abi::NumericClass::Float, 1u << 0, "fullscreen_copy_float");
-    auto s_recipe = check_recipe(gx2::abi::NumericClass::SInt, 1u << 1, "fullscreen_copy_sint");
-    auto u_recipe = check_recipe(gx2::abi::NumericClass::UInt, 1u << 2, "fullscreen_copy_uint");
+    auto f_recipe = check_recipe(gx2::abi::NumericClass::Float, "fullscreen_copy_float");
+    auto s_recipe = check_recipe(gx2::abi::NumericClass::SInt, "fullscreen_copy_sint");
+    auto u_recipe = check_recipe(gx2::abi::NumericClass::UInt, "fullscreen_copy_uint");
     {
         auto bad = gx2::build_fullscreen_copy_recipe(static_cast<gx2::abi::NumericClass>(99));
         assert(!bad.vs.error.empty() && !bad.ps.error.empty() && bad.vs.spirv.empty() && bad.ps.spirv.empty());
@@ -2795,17 +2794,16 @@ void test_static_alu_registers() {
 // ADD reading a MUL result and MULADD_IEEE round the product, so its FMul and the FAdd that reads it are
 // NoContraction. The native MULADD and DOT4 may contract, so theirs are not.
 void test_alu_contraction() {
-    const auto &build = alu_clause_vs;
     const uint32_t pv = 254;
     // R3.x = MUL(R1.x, R1.y), then R3.y = ADD(PV.x, R1.z).
-    const auto mul_add = build({alu_w0(1, 0, 1, 1, true), alu_op2_w1(0x01, 3, 0),
-                                alu_w0(pv, 0, 1, 2, true), alu_op2_w1(0x00, 3, 1)}, 2);
+    const auto mul_add = alu_clause_vs({alu_w0(1, 0, 1, 1, true), alu_op2_w1(0x01, 3, 0),
+                                        alu_w0(pv, 0, 1, 2, true), alu_op2_w1(0x00, 3, 1)}, 2);
     // R3.x = MULADD_IEEE(R1.x, R1.y, R1.z).
-    const auto muladd_ieee = build({alu_w0(1, 0, 1, 1, true), alu_op3_w1(0x14, 1u | (2u << 10), 3, 0)}, 1);
+    const auto muladd_ieee = alu_clause_vs({alu_w0(1, 0, 1, 1, true), alu_op3_w1(0x14, 1u | (2u << 10), 3, 0)}, 1);
     // R3.x = MULADD(R1.x, R1.y, R1.z).
-    const auto muladd = build({alu_w0(1, 0, 1, 1, true), alu_op3_w1(0x10, 1u | (2u << 10), 3, 0)}, 1);
+    const auto muladd = alu_clause_vs({alu_w0(1, 0, 1, 1, true), alu_op3_w1(0x10, 1u | (2u << 10), 3, 0)}, 1);
     // R3 = DOT4(R1, R1).
-    const auto dot4 = build(dot4_alu(0x50), 4);
+    const auto dot4 = alu_clause_vs(dot4_alu(0x50), 4);
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
     for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
