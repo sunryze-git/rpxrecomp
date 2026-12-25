@@ -124,6 +124,7 @@ folder on the SD card.
 | How long do opens and reads of an installed game take, on internal storage and USB? | How long an answer would have to wait if step 2 of the file timing plan is needed (#169) | To read a file of an installed game and discard the data, which needs its own yes |
 | Can a request overtake another one with a different priority or for a different file? | We answer in the order of the requests. Only one file and one priority were measured | An addition to `cafe_behavior.c` |
 | How soon does a woken thread start when all three cores are busy? | Splatoon's launch hang (#250). Only idle cores were measured | An addition to `cafe_behavior.c` |
+| How far apart do two cores leave `OSWaitRendezvous`? How soon after does a detached thread that returns at once show as ended? | Pikmin 3 relies on both cores leaving nearly together (#280) | An addition to `cafe_behavior.c`: cores 0 and 1 meet a few thousand times, with core 0 last, core 1 last and both at once, and each reads the time base on return. Report the median, 99th percentile and maximum |
 | Does `stwcx.` fail after another core changed the word and put it back? | Ours can succeed (#262) | A small new test with two cores |
 | How often does the GamePad have a new sample, and how many does a late reader get? | Ours gives a new one at each read | A paired GamePad, a new test |
 | How long after the end of its work does the GPU report it? | Ours reports up to two submissions early | A new test |
