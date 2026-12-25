@@ -37,6 +37,7 @@ GOOD = {
     "audio_frame_rate": "mean_ns=3000000",
     "audio_frame_interval": SPREAD.format(3000000),
     "pad_interval": SPREAD.format(5000000),
+    "pad": "connected=1",
     "pad_history": "samples=16",
     "fs_request": SPREAD.format(200000),
     "fs_open": SPREAD.format(900000),
@@ -55,7 +56,7 @@ def changed(name, old, new):
     return GOOD | {name: GOOD[name].replace(old, new)}
 
 
-def log(run, start="CAFE START version=3", end="CAFE DONE"):
+def log(run, start="CAFE START version=4", end="CAFE DONE"):
     return "\n".join(["noise", start, *(f"12:00 CAFE {name} {rest}" for name, rest in run.items()), end])
 
 
@@ -118,15 +119,31 @@ class Compare(unittest.TestCase):
             with self.subTest(name):
                 self.assert_refused("missing or unknown", log({key: rest for key, rest in GOOD.items() if key != name}))
 
+    def test_a_run_without_a_gamepad_lacks_only_its_results(self):
+        absent = {name: rest for name, rest in GOOD.items() if name not in ("pad_interval", "pad_history")}
+        absent["pad"] = "connected=0"
+        other = absent | {"read_1m": SPREAD.format(40000001)}
+        code, printed = self.compare(log(GOOD), log(absent), log(other))
+        self.assertEqual((code, printed.count("skipped")), (0, 6))
+        self.assertNotIn("skipped", self.compare(log(GOOD))[1])
+        self.assertEqual(self.compare(log(GOOD | {"wake_queue": "order=ABCD early=0"}), log(absent), log(other))[0], 1)
+        for name in absent:
+            with self.subTest(name):
+                less = {key: rest for key, rest in absent.items() if key != name}
+                self.assert_refused("missing or unknown", log(GOOD), log(absent), log(less))
+        self.assert_refused("missing or unknown", log(absent | {"pad": "connected=1"}))
+        self.assert_refused("missing or unknown", log(GOOD | {"pad": "connected=0"}))
+        self.assert_refused("has the value", log(absent | {"pad": "connected=2"}))
+
     def test_bad_logs_are_refused(self):
         empty = log({})
         for reason, text in (
             ("missing or unknown", empty),
             ("missing or unknown", log(GOOD | {"new_test": "a=1"})),
             ("did not finish", log(GOOD, end="")),
-            ("DONE is not where", log(GOOD, start="CAFE DONE", end="CAFE START version=3")),
+            ("DONE is not where", log(GOOD, start="CAFE DONE", end="CAFE START version=4")),
             ("START is not where", log(GOOD) + "\n" + log(GOOD)),
-            ("not version", log(GOOD, start="CAFE START version=2")),
+            ("not version", log(GOOD, start="CAFE START version=3")),
             ("outside the run", "CAFE pad_history samples=1\n" + log(GOOD)),
             ("appears twice", log(GOOD, end="CAFE wake_queue order=ABCD early=0\nCAFE DONE")),
             ("has the value 'oops'", log(changed("sleep_1ms", "min_ns=1010000", "min_ns=oops"))),

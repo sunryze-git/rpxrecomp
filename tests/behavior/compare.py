@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-VERSION = "3"
+VERSION = "4"
 SPREAD = "count min_ns median_ns p99_ns max_ns"
 # What a complete run prints. Update it together with cafe_behavior.c.
 TESTS = {
@@ -27,6 +27,7 @@ TESTS = {
     **dict.fromkeys(("alarm_1ms_rate", "vsync_rate", "audio_frame_rate"), "mean_ns"),
     **dict.fromkeys(("alarm_1ms_interval", "vsync_interval", "audio_frame_interval", "pad_interval"), SPREAD),
     "audio_thread": "core_of_caller priority",
+    "pad": "connected",
     "pad_history": "samples",
     **dict.fromkeys(("fs_request", "fs_open", "read_4k", "read_64k", "read_1m"), SPREAD),
     "read_leaves_core": "percent",
@@ -34,6 +35,7 @@ TESTS = {
     **dict.fromkeys(("read_order_one_client", "read_order_two_clients"), "orders overlapped long_ns short_ns"),
 }
 KEYS = {f"{test} {key}" for test, keys in TESTS.items() for key in keys.split()}
+PAD_KEYS = {key for key in KEYS if key.startswith(("pad_interval ", "pad_history "))}  # absent without a GamePad
 
 # The shortest sleep may beat the console, but not the time that was asked for.
 ASKED = {"sleep_100us": 100_000, "sleep_1ms": 1_000_000, "sleep_5ms": 5_000_000, "sleep_16667us": 16_667_000}
@@ -44,7 +46,7 @@ LIMITS = [
     (r"clocks \w+_ppm", (1, 1000)),
     (r"sleep_\w+ min_ns", "asked"),
     (r"\S+ (min|p99|max)_ns", None),  # one late wake decides them
-    (r"\S+ (switches|count|before_return)", None),
+    (r"\S+ (switches|count|before_return|connected)", None),
     (r"read_leaves_core percent", (1, 10)),
     (r"sleep_\w+ median_ns", (1, 100_000)),
     (r"\w+_interval median_ns", (1.05, 0)),
@@ -65,6 +67,8 @@ def well_formed(key, value):
         return len(orders) == 8 and all(sorted(order) == sorted("ABCD") for order in orders)
     if key.startswith("idle_core_") and key.endswith((" count", " before_return")):  # of 200 wakes
         return value == "200" or key.endswith(" before_return") and re.fullmatch("1?[0-9]?[0-9]", value)
+    if key == "pad connected":
+        return value in ("0", "1")
     if key.endswith(" overlapped"):
         return re.fullmatch("[0-8]", value)
     return re.fullmatch(r"-?\d+" if key.endswith("_ppm") else r"\d+", value)
@@ -101,8 +105,9 @@ def read(path):
             values[key] = value
     if state != "end":
         refuse("the run did not finish")
-    if set(values) != KEYS:
-        refuse(f"missing or unknown results: {', '.join(sorted(set(values) ^ KEYS))}")
+    wanted = KEYS - PAD_KEYS if values.get("pad connected") == "0" else KEYS
+    if set(values) != wanted:
+        refuse(f"missing or unknown results: {', '.join(sorted(set(values) ^ wanted))}")
     return values
 
 
@@ -134,6 +139,9 @@ def main():
     host, consoles = read(args.host), [read(path) for path in args.console]
     failed = 0
     for key in sorted(KEYS):
+        if not all(key in run for run in (host, *consoles)):
+            print(f"{'skipped':9}{key:42}a run had no GamePad")
+            continue
         verdict, shown = judge(key, [run[key] for run in consoles], host[key])
         failed += verdict in ("DIFFERS", "unstable")
         print(f"{verdict:9}{key:42}console {shown:28} host {host[key]}")
