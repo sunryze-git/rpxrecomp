@@ -1,9 +1,11 @@
+#include "cemurules.h"
 #include "modstore.h"
 #include "nandstore.h"
 #include "qt_write.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <cassert>
@@ -140,7 +142,7 @@ int main(int argc, char **argv) {
     const auto imported = findMod(store, other, "Pack");
     assert(imported["name"] == "Frame rate" && imported["codePatchCount"] == 2 && imported["contentFiles"] == 1);
     assert(read(root + "/Pack/patch_extra.asm") == "other patch" && read(root + "/Pack/patches.txt") == "patch");
-    assert(!QFileInfo::exists(root + "/Pack/shader_vs.txt") && !QFileInfo::exists(root + "/Pack/rules.txt"));
+    assert(!QFileInfo::exists(root + "/Pack/shader_vs.txt") && findMod(store, game, "Pack")["leftOut"] == "shaders");
     store.clearRebuildNeeded("");
     assert(store.removeMod("Pack") && !QFileInfo::exists(root + "/Pack") && store.titleNeedsRebuild(game));
     const QString fallback = scratch.path() + "/Fallback";
@@ -177,22 +179,138 @@ int main(int argc, char **argv) {
     assert(QFile::link(scratch.path() + "/real_patch.txt", symMod + "/p.txt"));
     assert(!store.importMod(symMod) && !store.succeeded() && store.status().contains("symbolic link"));
 
-    // Cemu rules.txt with UTF-8 BOM and $var preset notes preset limitation.
-    const QString bomPack = scratch.path() + "/BomPack";
-    write(bomPack + "/rules.txt", "\xEF\xBB\xBF[Definition]\nname = BomMod\ntitleIds = 000500001234abcd\n[Preset]\n$w = 2560\n");
-    write(bomPack + "/patches.txt", "[p]\nmoduleMatches=0\n");
-    assert(store.importMod(bomPack) && store.succeeded() && store.status().contains("preset"));
-    assert(findMod(store, game, "BomPack")["name"] == "BomMod");
-
-    // Patches that need the values of presets could not be compiled.
-    const QString presets = scratch.path() + "/Presets";
-    write(presets + "/rules.txt", "[Definition]\nname = Rate\ntitleIds = 000500001234abcd\n[Preset]\n$fps:int = 60\n");
-    write(presets + "/patches.txt", "[p]\nmoduleMatches=0\n0x1000 = .float $fps ; rate\n");
-    assert(!store.importMod(presets) && store.status().contains("presets") && !QFileInfo::exists(root + "/Presets"));
-    write(presets + "/patches.txt", "$fps = 60\n[p]\nmoduleMatches=0\n0x1000 = .float $fps\n");
-    assert(store.importMod(presets) && store.removeMod("Presets"));
-    write(presets + "/patches.txt", "[p]\nmoduleMatches=0\n0x1000 = nop ; not $fps\n");
-    assert(store.importMod(presets));
+    // The presets of a Cemu pack become options, and the chosen ones give the patches their values.
+    const QString rate = scratch.path() + "/Rate";
+    const auto pack_rules = [&](const QByteArray &rest) {
+        write(rate + "/rules.txt", "\xEF\xBB\xBF[Definition]\r\nname = Rate ; comment\r\ntitleIds = 000500001234abcd\r\nversion = 6\r\n" + rest);
+    };
+    pack_rules("[Default]\n$fps:int = 60\n$mode = 0\n$aspect = 16/9\n$unused = 1\n"
+               "[Preset]\nname = Normal\ncategory = Mode\n$mode = 0\n"
+               "[Preset]\nName = Advanced\ncategory = Mode\n$mode = 1\n"
+               "[Preset]\nname = 30 FPS\ncategory = \"Limit #1\"\ncondition = $mode == 0\n$fps = 30\n"
+               "[Preset]\nname = 60 FPS\ncategory = \"Limit #1\"\ncondition = $mode == 0\nDefault = 1\n$fps = 60\n"
+               "[Preset]\nname = 0x78 FPS\ncategory = \"Limit #1\"\ncondition = ($mode + 1) * 2 == 4\n$half = 0x3C\n$fps = $half * 2\n$unused = 2\n"
+               "[Control]\nvsyncFrequency = ($fps > 60) * $fps\n[TextureRedefine]\nwidth = 1\n");
+    write(rate + "/patch_rate.asm", "[p]\nmoduleMatches=0\n$own = 1\n0x1000 = .float $fps*$aspect ; not $unused\n0x1004 = .int $own\n");
+    store.clearRebuildNeeded("");
+    assert(!store.importMod(rate) && store.status().contains("$half") && !QFileInfo::exists(root + "/Rate"));
+    write(rate + "/rules.txt", read(rate + "/rules.txt").replace("$half = 0x3C\n$fps = $half * 2", "$fps = 0x3C * 2"));
+    assert(store.importMod(rate) && store.titleNeedsRebuild(game));
+    const auto option = [&](int i) { return findMod(store, game, "Rate")["options"].toList().value(i).toMap(); };
+    const auto manifest_of = [&] { return read(root + "/Rate/mod.toml"); };
+    assert(findMod(store, game, "Rate")["options"].toList().size() == 2 && findMod(store, game, "Rate")["leftOut"] == "texture rules");
+    assert(option(0)["name"] == "Mode" && option(0)["choices"].toStringList() == (QStringList{"Normal (default)", "Advanced"}));
+    assert(option(1)["name"] == "Limit #1" && option(1)["choices"].toStringList() == (QStringList{"30 FPS", "60 FPS (default)"}));
+    assert(option(0)["current"] == 0 && option(1)["current"] == 1 && !option(1)["changed"].toBool());
+    assert(manifest_of().endsWith("[presets]\n$aspect = 1.7777777777777777\n$fps = 60\n") && !manifest_of().contains("refresh_hz"));
+    // Another value asks for a compile, and going back does not.
+    store.clearRebuildNeeded("");
+    assert(store.choose("Rate", 1, option(1)["ids"].toList()[0].toInt()) && store.status().isEmpty() && store.titleNeedsRebuild(game));
+    assert(option(1)["current"] == 0 && option(1)["changed"].toBool() && manifest_of().contains("\n$fps = 30\n"));
+    assert(store.choose("Rate", 1, 3) && !store.titleNeedsRebuild(game) && !option(1)["changed"].toBool());
+    // One choice can hide another. The refresh rate follows, and what the user wrote stays.
+    write(root + "/Rate/mod.toml", manifest_of().replace("enabled = true", "enabled = true # mine\r\npriority = 4").replace("$fps = 60", "$fps = 60 # rate\n# keep"));
+    assert(store.choose("Rate", 0, 1) && option(1)["choices"].toStringList() == QStringList{"0x78 FPS (default)"});
+    assert(manifest_of().contains("$fps = 120 # rate\n# keep\n") && findMod(store, game, "Rate")["refreshHz"] == 120);
+    assert(findMod(store, game, "Rate")["priority"] == 4 && manifest_of().contains("# mine\r\n"));
+    assert(ModStore().titleNeedsRebuild(game) && findMod(ModStore(), game, "Rate")["options"] == findMod(store, game, "Rate")["options"]);
+    // Without a refresh rate its line goes, but not what the user wrote behind it.
+    write(root + "/Rate/mod.toml", manifest_of().replace("refresh_hz = 120", "refresh_hz = 120 # my display"));
+    assert(store.choose("Rate", 0, 0) && !manifest_of().contains("refresh_hz") && manifest_of().contains("\n# my display\n"));
+    assert(store.choose("Rate", 0, 1) && manifest_of().contains("refresh_hz = 120\n") && manifest_of().contains("\n# my display\n"));
+    // A preset that is hidden or of another option makes place for the default.
+    assert(store.choose("Rate", 1, 2) && manifest_of().contains("$fps = 120 #") && store.choose("Rate", 1, 0) && option(1)["current"] == 0);
+    assert(!store.choose("Rate", 2, 0) && !store.status().isEmpty() && !store.choose("none", 0, 0));
+    assert(store.choose("Rate") && !store.titleNeedsRebuild(game) && option(0)["current"] == 0 && option(1)["current"] == 1);
+    assert(findMod(store, game, "Rate")["refreshHz"] == 0 && manifest_of().count("[presets]") == 1 && manifest_of().count("$fps") == 1);
+    // Off, it can be changed too, and asks for a compile only once it is on.
+    assert(store.setEnabled("Rate", false));
+    store.clearRebuildNeeded("");
+    assert(store.choose("Rate", 1, 2) && !store.titleNeedsRebuild(game) && store.setEnabled("Rate", true) && store.titleNeedsRebuild(game));
+    // Choices that somebody broke by hand fall back to the defaults.
+    write(root + "/Rate/mod.toml", manifest_of().replace("presets = [", "presets = [x, 99999999999, 7, "));
+    store.refresh();
+    assert(option(0)["current"] == 0 && option(1)["current"] == 1 && store.removeMod("Rate"));
+    write(rate + "/patch_rate.asm", "[p]\nmoduleMatches=0\n0x1000 = .float $fps\n");
+    // A pack that Cafe cannot read is refused with the reason, and leaves nothing behind.
+    const QByteArray head = "[Default]\n$fps = 60\n[Preset]\nname = A\ncategory = C\n";
+    for (const auto &[text, reason] : std::initializer_list<std::pair<QByteArray, QString>>{
+             {head + "$fps = $gone\n", "$gone"}, {head + "$fps = $fps\n", "$fps = $fps"}, {head + "$fps = 1/0\n", "1/0"},
+             {head + "$fps = (1\n", "(1"}, {head + "$fps = 1 2\n", "1 2"}, {head + "$fps =\n", "$fps"}, {head + "$other = 1\n", "[Default]"},
+             {head + "$f-s = 1\n", "$f-s"}, {head + "condition = $gone\n", "$gone"}, {head + "condition = $fps ==\n", "condition"},
+             {head + "$fps = " + QByteArray(1000, '(') + "1" + QByteArray(1000, ')') + "\n", "Cannot work out"},
+             {head + "$fps = 0x8000000000000000\n", "0x8"}, {head + "[Control]\nvsyncFrequency = $fps * 100\n", "vsyncFrequency"}, {"", "$fps"}}) {
+        pack_rules(text);
+        const int count = store.count();
+        assert(!store.importMod(rate) && store.status().contains(reason) && store.count() == count);
+        assert(QDir(root).entryList({"Rate*", ".import-*"}, QDir::Dirs | QDir::Hidden).isEmpty());
+    }
+    // As in Cemu: a preset without a name is skipped, conditions count in whole numbers, a leading zero is
+    // hexadecimal, and presets that hide each other come to an end.
+    pack_rules("[Default]\n$fps = 010 + -0x02\n$a = 0\n$b = 0\n[Preset]\ncategory = C\n$fps = 1\n"
+               "[Preset]\nname = One\ncategory = A\ncondition = $b == 0\n$a = 1.9\n[Preset]\nname = Two\ncategory = A\n$a = 0\n"
+               "[Preset]\nname = One\ncategory = B\ncondition = $a == 1\n$b = 1\n[Preset]\nname = Two\ncategory = B\n$b = 0\n");
+    assert(store.importMod(rate) && manifest_of().contains("$fps = 14\n") && findMod(store, game, "Rate")["options"].toList().size() == 2);
+    assert(store.removeMod("Rate"));
+    // A category that is hidden as a whole keeps its choice, but what is visible goes first.
+    pack_rules("[Default]\n$fps = 1\n$m = 0\n[Preset]\nname = X\ncategory = Hidden\ncondition = $m == 1\n$fps = 2\n"
+               "[Preset]\nname = Y\ncategory = Shown\n$fps = 3\n[Preset]\nname = Z\ncategory = Shown\n$m = 0\n");
+    assert(store.importMod(rate) && manifest_of().contains("$fps = 3\n") && option(0)["choices"].toStringList().isEmpty());
+    assert(store.choose("Rate", 1, 2) && manifest_of().contains("$fps = 2\n") && store.removeMod("Rate"));
+    // What is visible follows the values in the end: X counts at first and hides Seen, until it is hidden itself.
+    pack_rules("[Default]\n$fps = 0\n$m = 0\n[Preset]\nname = X\ncategory = Hidden\ncondition = $m == 1\n$fps = 1\n"
+               "[Preset]\nname = Y\ncategory = Shown\n$fps = 2\n[Preset]\nname = Seen\ncategory = Last\ncondition = $fps == 2\n");
+    assert(store.importMod(rate) && manifest_of().contains("$fps = 2\n") && option(2)["choices"].toStringList() == QStringList{"Seen (default)"});
+    assert(store.removeMod("Rate"));
+    // A choice that only seems hidden until the others settle stays.
+    pack_rules("[Default]\n$fps = 30\n$x = 0\n[Preset]\nname = X\ncategory = Hidden\ncondition = $x == 5\n$x = 1\n"
+               "[Preset]\nname = Y\ncategory = Shown\n$x = 2\n[Preset]\nname = 30\ncategory = Limit\n$fps = 30\n"
+               "[Preset]\nname = 60\ncategory = Limit\ncondition = $x == 2\n$fps = 60\n");
+    assert(store.importMod(rate) && store.choose("Rate", 2, 3) && manifest_of().contains("$fps = 60\n") && option(2)["current"] == 1);
+    assert(store.removeMod("Rate"));
+    // Conditions that never settle are refused.
+    pack_rules("[Default]\n$fps = 0\n[Preset]\nname = A\ncategory = C\ncondition = $fps == 1\n$fps = 0\n"
+               "[Preset]\nname = B\ncategory = C\ncondition = $fps == 0\n$fps = 1\n");
+    assert(!store.importMod(rate) && store.status().contains("contradict"));
+    // Read back, a saved choice comes to the same result, whatever the conditions. The rules are the same in each run.
+    QRandomGenerator random(1);
+    const auto below = [&](int n) { return random.bounded(n); };
+    const auto variable = [&] { return QString("$%1").arg(QChar('a' + below(3))); };
+    int read_back = 0;
+    for (int round = 0; round < 5000; ++round) {
+        QString text = "[Default]\n$a = 0\n$b = 0\n$c = 0\n";
+        for (int i = below(6) + 3; i > 0; --i) {
+            text += QString("[Preset]\nname = %1\ncategory = %2\ndefault = %3\n").arg(i).arg(below(4)).arg(below(4) / 3);
+            if (below(2)) text += "condition = " + variable() + QStringList{" == ", " != ", " < ", " > "}[below(4)] + QString::number(below(3)) + "\n";
+            text += variable() + " = " + QString::number(below(3)) + "\n" + variable() + " = " + QString::number(below(3)) + "\n";
+        }
+        CemuRules rules;
+        CemuRules::Choice first, second;
+        QList<int> wanted;
+        if (!rules.read(text.toUtf8()).isEmpty()) continue; // Its conditions never settle.
+        for (const auto &category : rules.categories) wanted << category.presets[below(category.presets.size())];
+        if (!rules.choose(wanted, first).isEmpty()) continue;
+        assert(rules.choose(first.chosen, second).isEmpty() && first.chosen == second.chosen && first.standard == second.standard);
+        assert(first.visible == second.visible && first.values == second.values);
+        ++read_back;
+    }
+    assert(read_back > 4000);
+    // A pack can have values and nothing to choose.
+    pack_rules("[Default]\n$fps = 75\n");
+    assert(store.importMod(rate) && findMod(store, game, "Rate")["options"].toList().isEmpty() && !store.choose("Rate"));
+    assert(manifest_of().contains("$fps = 75\n") && store.removeMod("Rate"));
+    // Older packs have one list, without conditions and defaults.
+    pack_rules("[Default]\n$gone = 1\n[Preset]\nname = A\ncondition = $gone\n$fps = 30\n[Preset]\nname = B\ndefault = 1\n$fps = 90\n");
+    write(rate + "/rules.txt", read(rate + "/rules.txt").replace("version = 6", "version = 4"));
+    assert(store.importMod(rate) && option(0)["name"] == "Preset" && option(0)["choices"].toStringList() == (QStringList{"A", "B (default)"}));
+    assert(manifest_of().contains("$fps = 90\n") && store.removeMod("Rate"));
+    // One that leaves a group of the patch without a value cannot be chosen, whatever other groups have. What a string or a comment holds is no variable.
+    write(rate + "/rules.txt", read(rate + "/rules.txt").replace("$fps = 30", "$other = 30"));
+    write(rate + "/patch_rate.asm", "[p]\nmoduleMatches=0\n0x1000 = .string \"\\\"$cash#\", $fps ; $gone\n[other]\nmoduleMatches=1\n$fps = 1\n0x1000 = .int $fps\n");
+    assert(store.importMod(rate));
+    const QByteArray before = manifest_of();
+    assert(before.contains("$fps = 90\n") && !store.choose("Rate", 0, 0) && store.status().contains("$fps"));
+    assert(manifest_of() == before && option(0)["current"] == 1 && store.removeMod("Rate"));
 
     // A mod with an ID replaces the installed one, whatever its folder is called, and stays off or on.
     const auto release = [&](const QString &folder, const QByteArray &version, const QByteArray &extra) {

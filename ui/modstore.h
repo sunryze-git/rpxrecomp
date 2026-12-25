@@ -33,6 +33,9 @@ public:
     Q_INVOKABLE void clearRebuildNeeded(const QString &titleId = {});
     // A mod with native code is turned on only with the pluginHash that the user agreed to.
     Q_INVOKABLE bool setEnabled(const QString &modId, bool enabled, const QString &agreedPlugin = {});
+    // Uses a preset of a Cemu pack for one of its options, by their numbers in `options`. Without an option, all go
+    // back to the default.
+    Q_INVOKABLE bool choose(const QString &modId, int option = -1, int preset = -1);
     Q_INVOKABLE bool isModFolder(const QString &location) const;
     // Replaces the installed mod with the same ID, if its manifest gives one. A native plugin that was not
     // installed before is left off.
