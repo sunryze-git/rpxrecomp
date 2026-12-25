@@ -427,23 +427,28 @@ bool test_signal_all_auto_reset() {
     return g_woken == 2;
 }
 
-// Two threads wait on an event of the given kind, then signal() runs before either can wake.
-bool wakes_both_waiters(uint32_t automatic, const char *name, void (*signal)(TestProcess &)) {
-    TestProcess &test = *new TestProcess;
+// Starts threads that wait on an event of the given kind and returns how many queued up.
+uint32_t queue_waiters(TestProcess &test, uint32_t automatic, uint32_t threads) {
     test.enter();
     test.main.ctx.r[4] = 0;
     test.main.ctx.r[5] = automatic;
     test.call(impl_OSInitEvent, kEvent);
-    test.start(0x30001000, kWaitAndCount);
-    test.start(0x30002000, kWaitAndCount);
+    for (uint32_t n = 0; n < threads; n++) test.start(0x30001000 + 0x1000 * n, kWaitAndCount);
     test.leave();
     uint32_t waiting = 0;
-    for (int tries = 0; tries < 200 && waiting < 2; tries++) {
+    for (int tries = 0; tries < 200 && waiting < threads; tries++) {
         usleep(10000);
         test.enter();
         waiting = g_tables->events[kEvent].waits.size();
         test.leave();
     }
+    return waiting;
+}
+
+// Two threads wait on an event of the given kind, then signal() runs before either can wake.
+bool wakes_both_waiters(uint32_t automatic, const char *name, void (*signal)(TestProcess &)) {
+    TestProcess &test = *new TestProcess;
+    const uint32_t waiting = queue_waiters(test, automatic, 2);
     test.enter();
     signal(test);
     test.leave();
@@ -476,20 +481,7 @@ bool test_signal_then_reset() {
 // Starts threads that wait on an auto-reset event, runs signal() before any can wake, and returns
 // how many woke by the time things settle. The event must then hold no signal for a later wait.
 int woken_by(TestProcess &test, uint32_t threads, void (*signal)(TestProcess &)) {
-    test.enter();
-    test.main.ctx.r[4] = 0;
-    test.main.ctx.r[5] = 1;
-    test.call(impl_OSInitEvent, kEvent);
-    for (uint32_t n = 0; n < threads; n++) test.start(0x30001000 + 0x1000 * n, kWaitAndCount);
-    test.leave();
-    uint32_t waiting = 0;
-    for (int tries = 0; tries < 200 && waiting < threads; tries++) {
-        usleep(10000);
-        test.enter();
-        waiting = g_tables->events[kEvent].waits.size();
-        test.leave();
-    }
-    if (waiting != threads) return -1;
+    if (queue_waiters(test, 1, threads) != threads) return -1;
     test.enter();
     signal(test);
     test.leave();
