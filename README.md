@@ -100,6 +100,7 @@ the supported platform, and a [Windows build](docs/usage.md#windows) exists but 
 | [System boot](docs/system.md) | How the console software starts and launches titles |
 | [Graphics](docs/graphics.md) | From GX2 calls to Vulkan, picture settings and graphics tests |
 | [Internals](docs/internals.md) | Source layout, and how code is found and translated |
+| [Console behavior](docs/console-behavior.md) | What a Wii U does in timing and order, how it was measured, and how ours differs |
 | **Develop** | |
 | [Contributing](CONTRIBUTING.md) | Branches, tests and pull requests |
 | [Runtime reference](docs/runtime.md) | Console storage, crash reports, tracing, input and IOSU |

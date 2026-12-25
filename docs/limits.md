@@ -1,12 +1,13 @@
 # Known limits
 
 What the runtime and the renderer do not support, or do differently from the console. [Title compatibility](titles.md)
-lists how far each title gets.
+lists how far each title gets, and [Console behavior](console-behavior.md) has the measurements behind the timing entries.
 
 | Area | Covers |
 |---|---|
 | [Control flow](#control-flow) | Indirect jumps |
 | [Threads](#threads) | Scheduling and the audio interrupt thread |
+| [Timing](#timing) | Files, display, sleeps and audio frames |
 | [Textures and shaders](#textures-and-shaders) | Sampling, border colors, device features |
 | [Audio](#audio) | AX mixing and resampling |
 | [HOME Menu and overlay applets](#home-menu-and-overlay-applets) | HOME button, Friend List, Miiverse, eShop |
@@ -28,7 +29,8 @@ the default for a title directory when the system libraries include `coreinit.rp
 
 - A higher-priority thread preempts a running one, but only at a point where the running code checks for
   interrupts: the end of a loop pass, or when it enables interrupts again. Straight code runs on until then.
-- A file request holds its core until the host has done the work. No other thread of that core runs meanwhile.
+- A file request holds its core until the host has done the work. No other thread of that core runs meanwhile, while on
+  the console the core [stays free](console-behavior.md#file-requests).
 
 Other builds use the host coreinit, for example a single RPX file by default. They are more limited:
 
@@ -39,10 +41,20 @@ Other builds use the host coreinit, for example a single RPX file by default. Th
   - A lower-priority thread of that core hands it the core at its next runtime call and gets it back first.
 - `OSSetThreadRunQuantum` is not implemented, and a mutex does not raise the priority of the thread that holds it.
 
+## Timing
+
+- [File requests](console-behavior.md#file-requests) finish in microseconds. From the console's SD card they take
+  milliseconds, and a title can depend on that ([#169](https://github.com/sunryze-git/rpxrecomp/issues/169)).
+- The [display](console-behavior.md#display-rate) runs at 60 Hz by default instead of 59.94 Hz.
+- [Sleeps](console-behavior.md#sleeps-and-alarms) end about 70 us late instead of 3 us.
+- [Audio frames](console-behavior.md#audio-frames) are aimed up to 10% early or late to keep the host's audio queue filled.
+
 ## Textures and shaders
 
 - Vertex and pixel shaders can sample tiled textures and rendered mip levels.
 - Guest-memory texture uploads include the mip chain, volume textures included.
+- Volume textures in the thick tile modes 3 and 7 are read with the wrong layout
+  ([#277](https://github.com/sunryze-git/rpxrecomp/issues/277)).
 - A program that reads a drawn color image with the CPU can get the old memory. Drawn pixels stay on the GPU until the
   renderer itself needs them in guest memory, and `GX2Invalidate` and `GX2DrawDone` do not copy them back
   ([#244](https://github.com/sunryze-git/rpxrecomp/issues/244)).

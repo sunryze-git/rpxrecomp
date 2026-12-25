@@ -32,6 +32,7 @@ The user agreed to the style and the map on 2026-12-24, and to no pictures of re
 | All diagrams | Redrawn in the shared style, stale labels fixed | Done |
 | `usage.md` | Split: Cafe's pages and settings for players, and building and the command line for developers | Waits for the first-download scope, which owns "Linux AppImage" |
 | `mods.md` | New: writing a mod | Waits for the mod repository scope, which supplies the content |
+| `console-behavior.md` | New: console timing and order, with evidence | Done |
 | `getting-started.md` | None here | Owned by the first-download scope |
 
 ## Later
