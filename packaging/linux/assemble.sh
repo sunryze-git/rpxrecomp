@@ -274,7 +274,9 @@ pack() {
     local image=/out/$1.AppImage
     check
     rm -f "/work/$1.squashfs"
-    mksquashfs "$app" "/work/$1.squashfs" -root-owned -noappend -no-xattrs -comp zstd -Xcompression-level 19 \
+    # The files have the time of their build, which would make every image another one. mksquashfs takes no
+    # time beside this variable.
+    env -u SOURCE_DATE_EPOCH mksquashfs "$app" "/work/$1.squashfs" -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH" -root-owned -noappend -no-xattrs -comp zstd -Xcompression-level 19 \
         -b 1M -processors "$JOBS" -no-progress -quiet
     cat /opt/src/runtime-x86_64 "/work/$1.squashfs" >"$image.new"
     chmod 755 "$image.new"

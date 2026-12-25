@@ -62,11 +62,13 @@ version=$(git -C "$repo" describe --tags --always --abbrev=8 | grep -x '[[:alnum
 [[ -z $(git -C "$repo" status --porcelain) ]] || version+=-modified
 epoch=$(git -C "$repo" log -1 --format=%ct)
 
-# The sources are read-only at /src, so no path of this computer gets into the program.
+# The sources are read-only at /src, so no path of this computer gets into the program. Qt puts a time in its
+# resources, which make does not build again for another commit, so that one is always the same.
 run() {
     "${engine[@]}" run --rm "${user[@]}" --security-opt label=disable \
         -v "$repo:/src:ro" -v "$out:/out" -v "$work:/work" -w /work \
         -e HOME=/work/home -e JOBS="$jobs" -e VERSION="$version" -e SOURCE_DATE_EPOCH="$epoch" \
+        -e QT_RCC_SOURCE_DATE_OVERRIDE=1 \
         -e BUILD_PATH="$repo" -e BUILD_HOME="$HOME" "$image" "$@"
 }
 
