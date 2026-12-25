@@ -660,6 +660,34 @@ int run_home_button_manager_refuses(uint32_t queue) {
     _exit(failures ? 1 : 0);
 }
 
+void test_clock_stops_and_never_goes_back() {
+    using namespace std::chrono_literals;
+    iosu::iosu_on_pause(true);
+    const uint64_t paused = iosu::uptime_us();
+    std::this_thread::sleep_for(2ms);
+    CHECK(iosu::uptime_us() == paused);
+    iosu::iosu_on_pause(false);
+    std::this_thread::sleep_for(2ms);
+    CHECK(iosu::uptime_us() > paused);
+
+    std::atomic<bool> running{true};
+    std::thread pauses([&] {
+        for (int n = 0; n < 200000; n++) {
+            iosu::iosu_on_pause(true);
+            iosu::iosu_on_pause(false);
+        }
+        running = false;
+    });
+    uint64_t last = 0, steps_back = 0;
+    while (running) {
+        const uint64_t now = iosu::uptime_us();
+        steps_back += now < last;
+        last = now;
+    }
+    pauses.join();
+    CHECK(steps_back == 0);
+}
+
 } // namespace
 
 int main() {
@@ -681,6 +709,7 @@ int main() {
     test_vector_limit(queue);
     test_heap_alignment();
     test_calendar();
+    test_clock_stops_and_never_goes_back();
     if (int result = run_bridge_async(queue)) {
         fprintf(stderr, "bridge async ioctlv: %d\n", result);
         failures++;

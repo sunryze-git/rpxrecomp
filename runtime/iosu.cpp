@@ -9,6 +9,7 @@
 //
 // RECOMP_IOSU_TRACE logs every system call.
 #include "iosu.h"
+#include "clock.h"
 #include "iosu_abi.h"
 #include "iosu_kernel.h"
 #include "platform.h"
@@ -55,28 +56,15 @@ inline uint32_t hash_arm_addr(uint32_t addr) {
     return h;
 }
 const auto g_boot = std::chrono::steady_clock::now();
-// Guarded by g_iosu_clock_seq (even = stable, odd = writer updating under g_kernel).
-std::atomic<uint32_t> g_iosu_clock_seq{0};
-std::atomic<int64_t> g_iosu_paused_us{0};
-std::atomic<int64_t> g_iosu_frozen_us{-1};
 
-uint64_t raw_uptime_us() {
+int64_t raw_uptime_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_boot).count();
 }
 
-uint64_t uptime_us() {
-    for (;;) {
-        const uint32_t seq = g_iosu_clock_seq.load(std::memory_order_acquire);
-        if (seq & 1) continue;
-        const int64_t frozen = g_iosu_frozen_us.load(std::memory_order_relaxed);
-        const int64_t offset = g_iosu_paused_us.load(std::memory_order_relaxed);
-        const uint64_t raw = frozen >= 0 ? 0 : raw_uptime_us();
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (g_iosu_clock_seq.load(std::memory_order_relaxed) != seq) continue;
-        if (frozen >= 0) return (uint64_t)frozen;
-        return raw > (uint64_t)offset ? raw - (uint64_t)offset : 0;
-    }
-}
+// Stops while the guest is paused. Shader compile waits hold only guest_clock::held_clock, not this one.
+guest_clock::HeldClock<raw_uptime_us> g_uptime;
+
+uint64_t uptime_us() { return g_uptime.now(); }
 
 // Threads and the scheduler.
 
@@ -453,7 +441,7 @@ int32_t create_timer(uint32_t pid, uint32_t delay, uint32_t period, uint32_t que
 [[noreturn]] void timer_thread() {
     Lock lock(g_kernel);
     for (;;) {
-        if (g_iosu_frozen_us.load(std::memory_order_relaxed) >= 0) {
+        if (g_uptime.held()) {
             g_timer_wake_deadline = UINT64_MAX;
             g_timers_changed.wait(lock);
             continue;
@@ -497,21 +485,9 @@ int32_t create_timer(uint32_t pid, uint32_t delay, uint32_t period, uint32_t que
 
 void iosu_on_pause(bool paused) {
     Lock lock(g_kernel);
-    const int64_t prev_frozen = g_iosu_frozen_us.load(std::memory_order_relaxed);
-    if (paused == (prev_frozen >= 0)) return;
-    const uint64_t raw = raw_uptime_us();
-    const uint32_t seq = g_iosu_clock_seq.load(std::memory_order_relaxed);
-    g_iosu_clock_seq.store(seq + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    if (paused) {
-        const uint64_t offset = (uint64_t)g_iosu_paused_us.load(std::memory_order_relaxed);
-        g_iosu_frozen_us.store((int64_t)(raw > offset ? raw - offset : 0), std::memory_order_relaxed);
-    } else {
-        const uint64_t frozen = (uint64_t)prev_frozen;
-        g_iosu_paused_us.store((int64_t)(raw > frozen ? raw - frozen : 0), std::memory_order_relaxed);
-        g_iosu_frozen_us.store(-1, std::memory_order_relaxed);
-    }
-    g_iosu_clock_seq.store(seq + 2, std::memory_order_release);
+    if (paused == g_uptime.held()) return;
+    if (paused) g_uptime.hold();
+    else g_uptime.release();
     g_timers_changed.notify_all();
 }
 const int g_iosu_pause_hook = (guest_on_pause(iosu_on_pause, false), 0);
