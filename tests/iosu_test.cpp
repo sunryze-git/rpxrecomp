@@ -217,15 +217,19 @@ void entry_b(ARMContext *) {
     call(0x02, {0, 0});
 }
 
-// Runs A (and B, when given) on host threads in a child process: 0 when the case passes.
-int run_threads(void (*a)(), void (*b)()) {
+// Forks. The parent gets the child's exit status, or 128 plus the signal that ended it; the child gets nothing.
+std::optional<int> fork_child() {
     fflush(stderr);
     pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (!pid) return std::nullopt;
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+// Runs A (and B, when given) on host threads in a child process: 0 when the case passes.
+int run_threads(void (*a)(), void (*b)()) {
+    if (auto status = fork_child()) return *status;
     g_case_a = a;
     g_case_b = b;
     iosu::g_functions[kEntryA] = entry_a;
@@ -244,12 +248,7 @@ int run_threads(void (*a)(), void (*b)()) {
 // No thread gets ID 0, which thread calls read as the caller: neither the first nor one after the
 // IDs wrap.
 int run_thread_ids() {
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     iosu::Lock lock(iosu::g_kernel);
     int32_t first = iosu::create_thread(1, 120, kEntryA, 0, kStackA, 0x1000, 100, kDetached);
     iosu::g_thread_hint = 0;
@@ -260,12 +259,7 @@ int run_thread_ids() {
 
 // A PowerPC process with no IOSU client is a fatal error, not an index past the client tables.
 bool unknown_client_is_fatal() {
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
-    }
+    if (auto status = fork_child()) return *status == 128 + SIGABRT;
     RecompBundle bundle{};
     Process *process = new Process;
     process->upid = 13;
@@ -296,13 +290,7 @@ void test_host_threads() {
 // The manager's reply copies the output back and answers it with the callback and context. Runs
 // in a child process: 0 when it passes.
 int run_bridge_async(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kIn = kMemory + 0x10000, kOut = kMemory + 0x10100;
     constexpr uint32_t kPpcClient = iosu::kProcessCount + 7, kOpenMessage = 0x10000000, kCallback = 0x0310B37C;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
@@ -410,13 +398,7 @@ int run_bridge_async(uint32_t queue) {
 // close of the cleared handle neither crashes nor leaves the bridge block allocated. Runs in a child
 // process: 0 when it passes.
 int run_home_button_unregister(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
              -1, 0) == MAP_FAILED)
@@ -474,13 +456,7 @@ void refuse_prepare() {
 // any other refusal of the prepare fails it at once. Only a prepared title is launched. Runs in a
 // child process: 0 when it passes.
 int run_mcp_title_not_scanned(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
              -1, 0) == MAP_FAILED)
@@ -520,13 +496,7 @@ void reply_then_unregister() {
 // one opens the manager again instead of using the cleared handle. Runs in a child process: 0 when it
 // passes.
 int run_mcp_unregistered_during_open(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
              -1, 0) == MAP_FAILED)
@@ -557,13 +527,7 @@ void count_wait() {
 // reuses the slot, and the title request must not go out on that handle. Runs in a child process: 0
 // when it passes.
 int run_mcp_handle_reused(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
              -1, 0) == MAP_FAILED)
@@ -595,13 +559,7 @@ int run_mcp_handle_reused(uint32_t queue) {
 // A kernel request chained after another, on a handle that unregistering the manager cleared in
 // between, ends with -41 instead of using the manager. Runs in a child process: 0 when it passes.
 int run_kernel_request_cleared_handle(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
              -1, 0) == MAP_FAILED)
@@ -632,13 +590,7 @@ void open_other_twice() {
 // request's completion and another open takes the cleared slots. The kernel's -41 callback must not
 // then close the new handle. Runs in a child process: 0 when it passes.
 int run_home_button_slot_reuse(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7, kIn = kMemory + 0x10000,
                        kOut = kMemory + 0x10100;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
@@ -684,13 +636,7 @@ int run_home_button_slot_reuse(uint32_t queue) {
 // the close, so the handle and the manager's descriptor are released. Runs in a child process: 0 when
 // it passes.
 int run_home_button_manager_refuses(uint32_t queue) {
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
+    if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7, kClose = 2;
     if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
              -1, 0) == MAP_FAILED)
