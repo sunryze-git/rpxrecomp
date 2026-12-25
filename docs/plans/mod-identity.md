@@ -44,9 +44,21 @@ catalog repository, then browsing and installing in Cafe.
 
 ## Progress
 
-- `make test` passed on the finished code: 247 s, 4 checks skipped (devkitPPC homebrew, D24S8 texel parity,
-  the collected shader corpus, real UCDB files).
-- Criteria 1 to 6 are covered by that run. Criterion 7 is open.
+- `make test` passed before the review: 247 s, 4 checks skipped (devkitPPC homebrew, D24S8 texel parity, the
+  collected shader corpus, real UCDB files).
+- An independent review found three blocking faults, all fixed with tests: a second Cafe window could turn on
+  native code without the question, a mod for another program asked for a rebuild, and a crash between the two
+  moves of a replacement left no copy in place. The folders are now swapped in one step on Linux. Elsewhere, or
+  on a file system that cannot, the two moves remain.
+- It also found, fixed: a leftover `.sources` file could be read, the manifest readers disagreed on Unicode
+  whitespace, and the docs promised a backup that an identical copy does not make.
+- `make test` passed on the fixed code: 362 s, the same 4 checks skipped.
+- A second review of those fixes found nothing blocking, but did not look for ways around the question. Two
+  were then found and fixed: an update could keep the plugin and change a library it loads, and a crafted
+  manifest stayed on after an import that turned it off.
+- A third review, of the question alone, reproduced two more, both fixed with tests: an update could hide code in
+  a `mod.toml.previous` of its own, or in `mod.toml` itself named as the plugin. The other paths it checked hold.
+- Criterion 7: accepted by the user from pictures of the page and the question, 2026-12-25.
 
 ## Friction
 
@@ -81,4 +93,8 @@ catalog repository, then browsing and installing in Cafe.
     once or only where it applies.
   - "No runtime or code changes" says what a mod is not.
   - The empty state should not name `mod.toml` and `rules.txt`. The error for a wrong folder can.
+  - A mod for another version shows its switch on and counts as enabled while its text says it is not used.
   - The buttons weigh as much as the switch, which is the main action.
+- The focus after the native code question goes to a row by its place, so a list that was reordered meanwhile
+  gives it to another mod.
+- Editing `programs` by hand after a build asks for no rebuild, as with any other edit of a manifest by hand.
