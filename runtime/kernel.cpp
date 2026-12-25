@@ -15,7 +15,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace kernel {
@@ -56,13 +55,6 @@ constexpr uint64_t kDefaultTitleRequest = 0xFFFFFFFFFFFFFFFDull;
 constexpr uint64_t kStandInTicks = kTicksPerSecond / 10;
 
 const bool g_log = getenv("RECOMP_KERNEL_LOG") != nullptr;
-// RECOMP_LOAD_DELAY: milliseconds each master title takes to load, 2000 when unset. The outgoing
-// title's last frame, its launch image, stays up meanwhile.
-const uint64_t g_load_delay = [] {
-    const char *text = getenv("RECOMP_LOAD_DELAY");
-    uint64_t ms = text ? strtoull(text, nullptr, 10) : (guest_clock::enabled() ? 0 : 2000);
-    return ms * kTicksPerSecond / 1000;
-}();
 const bool g_cold_boot = [] {
     const char *text = getenv("RECOMP_COLD_BOOT");
     return text && strcmp(text, "0") != 0;
@@ -783,17 +775,6 @@ uint64_t title_from_path(uint32_t address, uint32_t length) {
 void sc_recycle(PPCContext *c, KProcess &) {
     g_state.recycle_cores |= 1u << c->core;
     if (g_state.recycle_cores == kAllCores) {
-        if (g_load_delay) {
-            if (guest_clock::enabled()) {
-                uint64_t ms = g_load_delay * 1000 / kTicksPerSecond;
-                sched_leave();
-                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-                sched_enter();
-            } else {
-                for (uint64_t loaded = os_ticks() + g_load_delay; os_ticks() < loaded;)
-                    sched_wait_until(loaded, &g_load_delay);
-            }
-        }
         g_state.recycle_cores = 0;
         if (!find_master()) create_master();
         g_state.recycles++;

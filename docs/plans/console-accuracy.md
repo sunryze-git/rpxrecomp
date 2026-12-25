@@ -55,7 +55,7 @@ that current homebrew needs at startup (`FSAMount`, `ProcUIInitEx`), so the beha
 | 7 | GamePad samples | Each `VPADRead` returns one new sample (`runtime/input.cpp`) | none | Games that count samples, or read faster than they arrive, see other input | `pad_*` |
 | 8 | Save limits and free space | 23 GiB free always, quotas never fill, no owners or modes (`runtime/fs.h`, `runtime/ios_fsa.cpp`) | size: console. Free space: a placeholder | "Not enough space" never appears | Later |
 | 9 | IOSU scheduling | One ARM thread at a time, switching at system calls (`runtime/iosu.cpp`) | notes | Slow answers from MCP or ACP, no wrong ones known | Later |
-| 10 | Title load time | 2 s for each launch (`RECOMP_LOAD_DELAY`) | none | Only the launch picture's length | none |
+| 10 | Title load time | No added wait: a title starts as soon as the host has loaded it | none | How long the launch picture shows, and when the Menu's launch sound fades | none |
 | 11 | Locked cache DMA and data cache | DMA ends inside the call, and memory is always coherent | notes | Nothing for correct programs | none |
 | 12 | BOSS, NIM and camera services | Requests succeed with zeros, or the device is absent (`runtime/ios_offline.cpp`, `ios_nodev.cpp`) | notes | Online and camera features | none |
 | 13 | Threads with the host coreinit | No preemption except for the audio thread, no time slices. Events wake by priority. Semaphores, mutexes and queues go to whichever host thread is first (`runtime/threads.cpp`) | public: decaf and Cemu preempt, decaf orders mutexes by priority, and they disagree on slices | Only bundles that setup never builds | none |
