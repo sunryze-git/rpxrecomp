@@ -66,6 +66,9 @@ job fails if an `--at` command does.
   of that number and two. Setting `JOBS` updates the other three defaults; set any of them in your
   shell for `run`/`debug` (or pass `--env` to `submit shots`) to override. Timed jobs get no bench limits.
 - Turns rotate between worktrees. A long timed job lets others in between pairs.
+- A `debug` job with a time limit over 10 minutes counts as long. Once one is running, builds,
+  tests, screenshots and shorter debug jobs can pass queued long debug jobs. If no other shared
+  job is waiting, long debug jobs can fill every idle place. Running jobs keep their places.
 - Before a timed job, the machine has to empty, and one long shared job then keeps the other places idle. Timed
   jobs therefore follow one another. When one ends and 10 minutes have passed, the waiting shared jobs go first.
 - Split a long `run` or `debug` job into parts that do not depend on each other, at best under 10 minutes each.
@@ -119,7 +122,8 @@ Menu is built in. Describe other titles in `titles.json` there:
 `frames` is the range to time and `shots` the frames to capture. `timeout` limits one run in seconds (300 by
 default), and `tolerance` takes the limits of `tests/shot_diff.py` per screen (`tv`, `drc`).
 
-`config.json` can set `shared` (4), `turn_s` (600), `unattended_s` (3600), `other_cpu_percent` (10) and `recomp`, a
+`config.json` can set `shared` (4), `debug_slots` (1), `long_debug_s` (600), `turn_s` (600),
+`unattended_s` (3600), `other_cpu_percent` (10) and `recomp`, a
 default folder with bundles. `old_lock` names two files, a gate and a lane, that older scripts lock with
 `flock`. The bench then takes them too.
 

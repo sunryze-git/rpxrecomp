@@ -29,7 +29,7 @@ JOB = "CAFE_BENCH_JOB"  # Set for a cafe that the bench started.
 TAG = "CAFE_BENCH_ID"  # Set for everything that a job starts, to find it whatever its parent or group.
 OWNER = "CAFE_BENCH_STATE"  # Set next to TAG: the state folder, because two benches can give a job the same number.
 DEFAULTS = dict(shared=4, turn_s=600, unattended_s=3600, other_cpu_percent=10, baseline_s=86400, keep_s=14 * 86400,
-                old_lock=None, recomp=None)
+                debug_slots=1, long_debug_s=600, old_lock=None, recomp=None)
 TICK = os.sysconf("SC_CLK_TCK")
 FAILED, USAGE, INCONCLUSIVE, GOING = 1, 2, 3, 4
 TITLES = {
@@ -180,8 +180,9 @@ def describe(state):
     return f"{state['id']} ({state['label']}, {Path(state['owner']).name})"
 
 
-def blocker(job_id, jobs, limit):
+def blocker(job_id, jobs, settings):
     """Why a queued job must wait, or None. A timed job that is next holds back shared jobs behind it."""
+    limit = settings["shared"]
     me = next(s for s in jobs if s["id"] == job_id)
     ahead = [s for s in jobs[:jobs.index(me)] if s["status"] == "queued"]
     running = [s for s in jobs if s["status"] == "running"]
@@ -193,6 +194,24 @@ def blocker(job_id, jobs, limit):
         return "waits for the timed job " + describe(timed[0])
     if timed := [s for s in ahead if s["timed"]]:
         return "behind the timed job " + describe(timed[0])
+
+    def long_debug(s):
+        return not s["timed"] and s.get("label") == "debug" and s.get("limit_s", 0) > settings["long_debug_s"]
+
+    if sum(map(long_debug, running)) >= settings["debug_slots"]:
+        if long_debug(me):
+            # Only give way to regular shared jobs that are not themselves held behind a timed job.
+            before_timed = []
+            for s in jobs:
+                if s["status"] != "queued":
+                    continue
+                if s["timed"]:
+                    break
+                before_timed.append(s)
+            if any(not long_debug(s) for s in before_timed):
+                return f"long debug limit ({settings['debug_slots']}) reached while other shared jobs wait"
+        else:
+            ahead = [s for s in ahead if not long_debug(s)]
     if len(running) + len(ahead) >= limit:
         return f"all {limit} shared places are taken by " + ", ".join(map(describe, (running + ahead)[:limit]))
     return None
@@ -287,7 +306,7 @@ class Job:
             self.check()
             with locked():
                 state = load(self.id)
-                reason = blocker(self.id, active(), self.config["shared"])
+                reason = blocker(self.id, active(), self.config)
                 if reason is None:
                     start_turn(state["turn"])
                     save(state | dict(status="running", started=time.time(), reason="running", batch=state.get("batch") or time.time(),
@@ -421,7 +440,7 @@ def hold(label, command, timed, limit_s, extra_env):
         job = Job.create(label, timed, limit_s, attended=True, command=command)
     with supervise(job):
         with locked():
-            reason = blocker(job.id, active(), job.config["shared"])
+            reason = blocker(job.id, active(), job.config)
         if reason:
             print(f"bench: {job.id} {reason}", file=sys.stderr, flush=True)
         job.enter()
