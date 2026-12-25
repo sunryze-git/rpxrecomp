@@ -54,7 +54,7 @@ signals:
 private:
     struct Entry {
         uint64_t id;
-        QString name, code, detail, meta;
+        QString name, code, detail, meta, icon;
         bool standalone = false;
         State state = State::Ready;
         bool operator==(const Entry &) const = default;
@@ -70,7 +70,7 @@ private:
     std::vector<size_t> visible;
 };
 
-// image://title/<id as hex>
+// image://title/<id as hex>/<when the file last changed>
 class TitleIcons : public QQuickImageProvider {
 public:
     TitleIcons() : QQuickImageProvider(QQuickImageProvider::Image) {}

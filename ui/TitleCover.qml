@@ -24,7 +24,6 @@ Rectangle {
         id: image
         anchors.fill: parent
         source: cover.icon
-        sourceSize: Qt.size(cover.width * 2, cover.width * 2)
         smooth: true
         mipmap: true
         layer.enabled: true

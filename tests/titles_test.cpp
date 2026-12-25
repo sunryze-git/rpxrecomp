@@ -113,4 +113,34 @@ int main() {
     assert(!model.totalCount());
     TitleLibrary::setTitles(compiled, 2);
     assert(!model.totalCount());
+
+    TitleLibrary::setTitles(initial, 2);
+    // A replaced icon gets a new URL, so the image cache does not answer for it. One that is missing or cut short
+    // gives no image until it is whole.
+    const auto url = [&] { return model.data(model.index(1, 0), TitleLibrary::IconRole).toString(); };
+    const auto image = [&] {
+        QSize size;
+        return TitleIcons().requestImage(url().mid(QString("image://title/").size()), &size, {});
+    };
+    const auto tga = [&](int bytes) {
+        QByteArray data(18, 0);
+        data[2] = 2, data[12] = 2, data[14] = 2, data[16] = 32;
+        data.append(bytes, '\x40');
+        // Until the change time differs, however coarse the file system's clock is.
+        const QString path = metaA + "/iconTex.tga";
+        const QDateTime before = QFileInfo(path).metadataChangeTime();
+        do write(path, data);
+        while (QFileInfo(path).metadataChangeTime() == before);
+        TitleLibrary::setTitles(initial, 2);
+    };
+    assert(url().startsWith("image://title/0005000010101d00/") && image().isNull());
+    const QString missing = url();
+    tga(7);
+    const QString broken = url();
+    assert(broken != missing && image().isNull());
+    tga(16);
+    assert(url() != broken && image().size() == QSize(2, 2));
+    const QString whole = url();
+    TitleLibrary::setTitles(initial, 2);
+    assert(url() == whole);
 }

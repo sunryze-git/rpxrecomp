@@ -167,6 +167,11 @@ void TitleLibrary::reload() {
 TitleLibrary::Entry TitleLibrary::offered(const CafeUiTitle &title) {
     Entry entry = read(title.id, QString::fromUtf8(title.meta));
     entry.standalone = title.name && *title.name;
+    // The image cache goes by URL, so a replaced icon needs a new one.
+    if (!entry.meta.isEmpty())
+        entry.icon = QStringLiteral("image://title/%1/%2")
+                         .arg(entry.id, 16, 16, QLatin1Char('0'))
+                         .arg(QFileInfo(entry.meta + "/iconTex.tga").metadataChangeTime().toMSecsSinceEpoch());
     entry.detail = title_detail(entry.id, entry.code, entry.standalone);
     if (entry.name.isEmpty()) entry.name = QString::fromUtf8(title.name);
     if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
@@ -290,7 +295,7 @@ QVariant TitleLibrary::value(const Entry &entry, int role) {
     case NameRole: return entry.name;
     case CodeRole: return entry.code;
     case IdRole: return id;
-    case IconRole: return entry.meta.isEmpty() ? QString() : QStringLiteral("image://title/") + id;
+    case IconRole: return entry.icon;
     case StandaloneRole: return entry.standalone;
     case DetailRole: return entry.detail;
     case StateRole: return int(entry.state);
@@ -304,7 +309,7 @@ QHash<int, QByteArray> TitleLibrary::roleNames() const {
 }
 
 QImage TitleIcons::requestImage(const QString &id, QSize *size, const QSize &) {
-    const QImage image = TitleLibrary::icon(id.toULongLong(nullptr, 16));
+    const QImage image = TitleLibrary::icon(id.section('/', 0, 0).toULongLong(nullptr, 16));
     if (size) *size = image.size();
     return image;
 }
