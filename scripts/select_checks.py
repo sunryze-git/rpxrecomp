@@ -27,6 +27,7 @@ TESTS.update({
     "tests/gx2_zero_alloc_test.cpp": "check-vulkan-zero-alloc",
     "tests/gx2_vk_prewarm_test.py": "check-vulkan-raster",
     "tests/gx2_vk_validation_test.py": "check-vulkan",
+    "tests/sched_race_test.cpp": "check-sched-races",
 })
 for target, names in {
     "check-ui": "buildprogress consolestore crashreport discord guestview label nandstore preferences "

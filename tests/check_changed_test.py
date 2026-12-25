@@ -24,6 +24,7 @@ class Selection(unittest.TestCase):
             "check-shot-diff": ["tests/shot_diff_test.py"],
             "check-vulkan-plan": ["tests/gx2_vk_plan_test.cpp"],
             "check-changed-select": ["tests/check_changed_test.py"],
+            "check-sched-races": ["tests/sched_race_test.cpp"],
         }.items():
             for path in paths:
                 with self.subTest(path=path):

@@ -435,6 +435,14 @@ $(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/platform_posix.cpp -lpthread
 
+check: check-sched-races
+.PHONY: check-sched-races
+check-sched-races: $(BUILD)/sched_race_test
+	$<
+$(BUILD)/sched_race_test: sched_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ sched_race_test.cpp ../runtime/platform_posix.cpp -lpthread
+
 $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
