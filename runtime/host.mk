@@ -10,6 +10,11 @@ HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 RUNTIME_PACKAGES := sdl3 vulkan shaderc zlib libssl libcrypto libavcodec libavutil
 TARGET_MACHINE := $(shell $(CXX) -dumpmachine)
 WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
+ifneq ($(findstring linux,$(TARGET_MACHINE)),)
+ifneq ($(shell command -v mold),)
+CMAKE_LINKER_TYPE ?= MOLD
+endif
+endif
 
 ifeq ($(origin MARCH),undefined)
 MARCH :=
@@ -41,6 +46,7 @@ $(HOST)/gx2_vk_host.o: CPPFLAGS += -DCAFE_WITH_QT
 
 host: $(OBJECTS)
 	@cmake -S $(call shell_quote,$(UI)) -B $(call shell_quote,$(UI_BUILD)) -G Ninja -DCMAKE_BUILD_TYPE=Release \
+	    -DCMAKE_LINKER_TYPE=$(or $(CMAKE_LINKER_TYPE),DEFAULT) \
 	    -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
 	@cmake --build $(call shell_quote,$(UI_BUILD)) $(if $(JOBS),--parallel $(JOBS))
 

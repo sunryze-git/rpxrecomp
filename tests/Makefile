@@ -5,7 +5,14 @@ CXX ?= c++
 BUILD ?= ../build/recomp/tests
 # The console's own configuration files (config/ and proc/prefs/); the ucdb test skips them if absent.
 UCDB_REAL_FILES ?= ../build/dumps/console/system
-CXXFLAGS := -O1 -g -std=c++20 -Wall -I../runtime
+DEBUG_FLAGS ?= -g1
+CXXFLAGS := -O1 $(DEBUG_FLAGS) -std=c++20 -Wall -I../runtime
+TARGET_MACHINE := $(shell $(CXX) -dumpmachine)
+ifneq ($(findstring linux,$(TARGET_MACHINE)),)
+ifneq ($(shell command -v mold),)
+$(BUILD)/%_test $(BUILD)/%_test_tsan: private CXXFLAGS += -fuse-ld=mold
+endif
+endif
 
 .PHONY: check check-ui check-latte-menu check-vulkan check-mods
 # A CPU readback inside a GPU-only scope fails the Vulkan checks. strict-readback turns it off itself
@@ -280,7 +287,7 @@ $(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
-	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
 check-vulkan: check-vulkan-zero-alloc
 .PHONY: check-vulkan-zero-alloc
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
@@ -709,7 +716,7 @@ $(BUILD)/ppc_diff_cases.o: $(BUILD)/ppc_diff_cases.c ppc_diff_cases.h ../runtime
 # The reference changes rounding modes. Negating an FMA before rounding changes its result.
 $(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Makefile
 	mkdir -p $(BUILD)
-	$(CC) -O1 -g -std=gnu2x -ffp-contract=off -frounding-math -Wall -Wextra -I../runtime -I. -c -o $@ $<
+	$(CC) -O1 $(DEBUG_FLAGS) -std=gnu2x -ffp-contract=off -frounding-math -Wall -Wextra -I../runtime -I. -c -o $@ $<
 
 $(BUILD)/ppc_diff_test: $(BUILD)/ppc_diff_test.o $(BUILD)/ppc_diff_cases.o
 	$(CC) -o $@ $^ -lm
@@ -721,7 +728,7 @@ check-ppc-interpreter: $(BUILD)/ppc_interpreter_test
 	$<
 $(BUILD)/ppc_interpreter_diff.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Makefile
 	mkdir -p $(BUILD)
-	$(CC) -O1 -g -std=gnu2x -ffp-contract=off -frounding-math -w -DDIFF_INTERPRET -I../runtime -I. -c -o $@ $<
+	$(CC) -O1 $(DEBUG_FLAGS) -std=gnu2x -ffp-contract=off -frounding-math -w -DDIFF_INTERPRET -I../runtime -I. -c -o $@ $<
 $(BUILD)/ppc_interpreter_test: ppc_interpreter_test.cpp ../runtime/ppc_interpreter.cpp ../runtime/runtime.h $(BUILD)/ppc_interpreter_diff.o $(BUILD)/ppc_diff_cases.o
 	$(CXX) $(CXXFLAGS) -O2 -ffp-contract=off -fno-math-errno -frounding-math -I. -o $@ $< $(filter %.o,$^) -lm
 

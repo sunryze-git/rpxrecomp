@@ -6,7 +6,7 @@ pkgs.mkShell {
     ccache sccache
     (python3.withPackages (ps: [ ps.pillow ]))
   ] ++
-    lib.optionals stdenv.hostPlatform.isLinux [ weston xwayland openbox xauth xprop ] ++
+    lib.optionals stdenv.hostPlatform.isLinux [ mold weston xwayland openbox xauth xprop ] ++
     # Compiles the LLVM backend's IR. Unwrapped, so that it adds no flags and leaves cc alone.
     lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [ llvmPackages_latest.clang-unwrapped ];
   buildInputs = with pkgs; [
@@ -20,6 +20,13 @@ pkgs.mkShell {
   RECOMP_IN_SHELL = "1";
 
   shellHook = ''
+    # Cargo gives caller RUSTFLAGS priority. Keep the linker flag off cross targets.
+    _target_flags=CARGO_TARGET_${pkgs.lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] pkgs.stdenv.hostPlatform.rust.rustcTarget)}_RUSTFLAGS
+    if [ -z "''${!_target_flags+x}''${CARGO_BUILD_RUSTFLAGS+x}" ] \
+        && [ "$(uname -s)" = Linux ] && command -v mold >/dev/null 2>&1; then
+      export "$_target_flags=-C link-arg=-fuse-ld=mold"
+    fi
+    unset _target_flags
     if [ "''${RECOMP_NO_CACHE:-0}" != "1" ]; then
       _cache_root="''${XDG_CACHE_HOME:-''${HOME:+$HOME/.cache}}"
       if [ -n "$_cache_root" ]; then
