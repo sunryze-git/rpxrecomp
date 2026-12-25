@@ -83,7 +83,7 @@ Blue is the console's own software, recompiled. Orange is code written for this 
 - **Controls:** [controllers](docs/runtime.md#controllers) through SDL3, keyboard and mouse, with GamePad motion and touch
 - **Problem reports:** a log viewer and [crash reports](docs/runtime.md#crash-reports) that cover both the game and the runtime
 
-Nintendo Network services are not supported. The [limits](docs/internals.md#limits) list other known gaps. Linux x86_64 is
+Nintendo Network services are not supported. [Known limits](docs/limits.md) lists other gaps. Linux x86_64 is
 the supported platform, and a [Windows build](docs/usage.md#windows) exists but is less complete.
 
 ## Documentation
@@ -93,15 +93,17 @@ the supported platform, and a [Windows build](docs/usage.md#windows) exists but 
 | **Play** | |
 | [Getting started](docs/getting-started.md) | What to copy from your console, and the first setup |
 | [Title compatibility](docs/titles.md) | Which titles have been tried, and how far they get |
+| [Known limits](docs/limits.md) | What is missing or differs from the console |
 | [Building and running](docs/usage.md) | Cafe's pages and settings, build targets and the `rpxrecomp` command |
 | **Understand** | |
 | [Architecture](docs/architecture.md) | What is recompiled, what the host provides, and how they talk |
 | [System boot](docs/system.md) | How the console software starts and launches titles |
 | [Graphics](docs/graphics.md) | From GX2 calls to Vulkan, picture settings and graphics tests |
-| [Internals and limits](docs/internals.md) | Source layout, how code is translated, and known gaps |
+| [Internals](docs/internals.md) | Source layout, and how code is found and translated |
 | **Develop** | |
 | [Contributing](CONTRIBUTING.md) | Branches, tests and pull requests |
-| [Runtime reference](docs/runtime.md) | Console storage, environment variables, tracing and input |
+| [Runtime reference](docs/runtime.md) | Console storage, crash reports, tracing, input and IOSU |
+| [Environment variables](docs/environment.md) | Settings for a single run |
 | [Test bench](docs/bench.md) | Comparing screenshots and timings of two builds |
 | [Fast title experiments](docs/spikes.md) | Rebuilding and timing a single title |
 

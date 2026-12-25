@@ -322,7 +322,7 @@ Low answers sooner and can crackle when the host stalls. High survives stalls at
 
 `RECOMP_AUDIO_LATENCY`, `RECOMP_AUDIO_RESAMPLER`, `RECOMP_AUDIO_DEVICE` and `RECOMP_AUDIO_OUTPUT`
 set the same choices from the environment and win over the settings
-([environment](runtime.md#environment-variables)).
+([environment](environment.md)).
 
 ## Discord Rich Presence
 

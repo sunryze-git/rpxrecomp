@@ -1,6 +1,7 @@
-# Internals and limits
+# Internals
 
-How the recompiler finds and translates guest code, where the code lives, and what the runtime does not do.
+How the recompiler finds and translates guest code, and where the code lives. [Known limits](limits.md) lists what
+the runtime does not do.
 
 | Section | Covers |
 |---|---|
@@ -8,7 +9,6 @@ How the recompiler finds and translates guest code, where the code lives, and wh
 | [Layout](#layout) | What each source file and runtime file does |
 | [Instruction semantics](#instruction-semantics) | Floating point, loads and stores, reservations, division, `setjmp` and `longjmp` |
 | [devkitPPC programs](#devkitppc-programs) | Relocations, switch tables and C++ exceptions |
-| [Limits](#limits) | What the runtime and the renderer do not support |
 | [Host platforms](#host-platforms) | Linux and Windows differences, ARM64 levels |
 
 ## Function discovery
@@ -188,118 +188,6 @@ Guest code that saves a stack pointer and return address and later restores them
 - The guest unwinder selects the handler and restores the registers.
 - GCC's `add r1,r1,r10` followed by `blr` resumes the matching landing pad.
 - Other exception table encodings are ignored.
-
-## Limits
-
-| Area | Covers |
-|---|---|
-| [Control flow](#control-flow) | Indirect jumps |
-| [Threads](#threads) | Scheduling and the audio interrupt thread |
-| [Textures and shaders](#textures-and-shaders) | Sampling, border colors, device features |
-| [Audio](#audio) | AX mixing and resampling |
-| [HOME Menu and overlay applets](#home-menu-and-overlay-applets) | HOME button, Friend List, Miiverse, eShop |
-| [Internet Browser](#internet-browser) | Start page, code generation area |
-| [Network](#network) | Sockets, TLS, Nintendo Network |
-| [Wii U Menu saves](#wii-u-menu-saves) | The SpotPass prompt and when the Menu saves |
-| [System Settings](#system-settings) | The version it shows |
-| [Input and accounts](#input-and-accounts) | GamePad only, local accounts |
-
-### Control flow
-
-- Indirect jumps outside recognized tables require a known function entry at the target, or code in the
-  [code generation area](#generated-code).
-
-### Threads
-
-- Guest threads run in parallel, and threads pinned to one core take turns.
-- A thread gives up its core only when it blocks, so a higher-priority thread does not preempt a running one.
-- The only exception is an interrupt thread, which today means the audio thread:
-  - Like snd_core's AX thread, it runs at priority 14 on the core that called `AXInit`.
-  - A lower-priority thread of that core hands it the core at its next runtime call and gets it back first.
-
-### Textures and shaders
-
-- Vertex and pixel shaders can sample tiled textures and rendered mip levels.
-- Guest-memory texture uploads include the mip chain, volume textures included.
-
-Border colors:
-
-| Case | Result |
-|---|---|
-| Native | Border colors in general |
-| A custom color past the device's custom border sampler limit | Not native |
-| A custom color without `VK_EXT_custom_border_color` | Not native |
-| A texture view with a swizzle on a device without `borderColorSwizzleFromImage` | Not native |
-
-For the cases that are not native, the real GX2 path emulates the border of 2D textures in the shader, and other cases clamp to the edge.
-
-Device features:
-
-| Feature | With it | Without it |
-|---|---|---|
-| `samplerMirrorClampToEdge` | Mirror-clamp is native | Mirror-clamp clamps to the edge |
-| `dualSrcBlend` | Draws that need dual-source blending run | Those draws are rejected |
-| `logicOp` | Draws that need logic ops run | Those draws are rejected |
-| `sampleRateShading` | Draws that need sample shading run | Those draws are rejected |
-
-### Audio
-
-- Audio mixes AX voices into the TV and GamePad buses.
-- Each 3 ms AX frame passes 96 signed 32-bit samples per channel to each registered aux callback and mixes its output back at the aux return volume.
-- The runtime upsamples to 48 kHz, runs final-mix callbacks, and folds both devices to stereo.
-- The Wii Remote speakers, interaural delay and the GamePad's virtual surround do nothing.
-- Resampling is linear unless `RECOMP_AUDIO_RESAMPLER=cubic` (or the Resampling setting) selects cubic, where the console uses a 4-tap filter.
-
-### HOME Menu and overlay applets
-
-- The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running. Otherwise only sysapp requests reach it.
-- Without a HOME Menu bundle, or in a program run without the whole system, the HOME button opens Cafe's menu instead. The bare SDL window only logs it.
-- Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
-- Miiverse starts, but its online features need Nintendo Network ([title compatibility](titles.md#system-titles)).
-- With `wave.rpx` in the dump, setup builds the Nintendo eShop overlay:
-  - The Wii U Menu starts it only for an account linked to a Nintendo Network ID.
-  - Started directly, it tries to reach Nintendo's servers and stops at error 111-1809, "Could not display page".
-- Only one overlay applet runs at a time, as they share the overlay's address space. Opening a second overlay applet while another stays resident in the background automatically asks the parked applet to exit before loading the new one.
-
-### Internet Browser
-
-- The Internet Browser reaches its start page from HOME on HLE and real GX2.
-- The GamePad opens Settings and returns to the Wii U Menu when Close is tapped.
-- Its page engine compiles all JavaScript to PowerPC code, which the runtime [interprets](#generated-code). It has no other way to run a script, and stops at start without the area.
-- Started from the Wii U Menu, it loads `https://example.com` after its own certificate prompt (112-1820).
-- Google's start page loads.
-
-### Network
-
-- Titles reach the internet through the host's sockets and OpenSSL, on the recompiled `nsysnet` and `nlibcurl` only.
-- Nintendo Network servers are gone and need a client certificate the runtime cannot present, so online features of system titles still fail.
-- IPv6 and raw sockets are not supported.
-- NSSL does not read a connection's options: it always checks the server's certificate chain, and its name when the title gives one, unless `RECOMP_NSSL_VERIFY=0`.
-- The titles that pass constant options (`mintU`, `wave`) ask for 3, and `NSSLGetCipherInfo` has no caller in the system titles.
-
-### Wii U Menu saves
-
-Online, the Wii U Menu opens on its SpotPass prompt (`PushNews`) until it saves the answer to its own save files (`BaristaCommonSaveFile.dat` and the account's `BaristaAccountSaveFile.dat`).
-
-- Its save routine (`men.rpx` 0x02274a0c) runs when it starts a title from its icons and on orderly power-off.
-- Closing the prompt or switching to the Browser leaves the answer in memory.
-
-The power-off path in `men.rpx`:
-
-1. Menu registers an exit callback at 0x02274824 to 0x02274898.
-2. After the foreground release, ProcUI status 3 takes Menu to 0x0206a7ec, which runs the callbacks before `ProcUIShutdown`.
-3. The callback at 0x02274d1c checks whether it can save and calls 0x02274a0c from 0x02274d40.
-
-### System Settings
-
-- System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade --from <dumps>`).
-- Older partial dumps without `00050010/10041100/content/version.bin` show `0.0.0 U`.
-
-### Input and accounts
-
-- Only the GamePad is connected.
-- Accounts are the NAND's local ones, which FPD keeps. None has a network account, and requests to the account server fail.
-- Other system services are mostly stubs.
 
 ## Host platforms
 

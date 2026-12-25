@@ -512,7 +512,7 @@ The bars show the order of events. Their lengths are illustrative.
 | `RECOMP_LATTE_STATS=<file>` | Save the counts of unsupported features to a report |
 | `RECOMP_LATTE_STATS_VERBOSE=1` | List individual known-benign hardware setup registers in the unsupported feature report instead of a one-line summary |
 
-The other graphics variables are in the [environment table](runtime.md#environment-variables).
+The other graphics variables are in the [environment table](environment.md).
 
 Frame statistics fields:
 
