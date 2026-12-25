@@ -7,10 +7,10 @@ inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/input.cpp"
 #include "../runtime/hle_wpad.cpp"
 #include "../runtime/hle_drc.cpp"
+#include "process_stubs.h"
 
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
-void ppc_no_process(const char *) { abort(); }
 bool kernel::in_foreground() { return true; }
 bool g_home_menu, g_system;
 int g_home_presses;
@@ -28,21 +28,6 @@ uint32_t guest_call(PPCContext *, uint32_t, uint32_t, uint32_t, uint32_t, uint32
 UcDb &ucdb() {
     static UcDb db("");
     return db;
-}
-
-auto &types() {
-    static std::vector<std::pair<void *(*)(), void (*)(void *)>> registered;
-    return registered;
-}
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    types().emplace_back(create, destroy);
-    return types().size() - 1;
-}
-Process::Process(bool) {
-    for (size_t i = 0; i < types().size(); ++i) locals[i] = types()[i].first();
-}
-Process::~Process() {
-    for (size_t i = 0; i < types().size(); ++i) types()[i].second(locals[i]);
 }
 
 uint32_t call(ppc_func_t *fn, std::initializer_list<uint32_t> args = {}) {

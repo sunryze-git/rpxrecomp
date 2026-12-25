@@ -388,7 +388,7 @@ $(BUILD)/mods_test: mods_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) $(BUILD)/test_mo
 	$(CXX) $(CXXFLAGS) -o $@ mods_test.cpp $(MOD_SOURCES) -lpthread -ldl
 
 IOS_TEST_SOURCES := ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../runtime/ios_fsa.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp
-$(BUILD)/ios_test: ios_test.cpp $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
+$(BUILD)/ios_test: ios_test.cpp process_stubs.h $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ios_test.cpp $(IOS_TEST_SOURCES) -lpthread
 
@@ -405,11 +405,11 @@ $(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ crypto_test.cpp ../runtime/ios_crypto.cpp $(shell pkg-config --cflags --libs libcrypto)
 
-$(BUILD)/kernel_test: kernel_test.cpp ../runtime/kernel.cpp ../runtime/coreinit_proc.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h ../runtime/latte_pipe.h
+$(BUILD)/kernel_test: kernel_test.cpp process_stubs.h ../runtime/kernel.cpp ../runtime/coreinit_proc.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h ../runtime/latte_pipe.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ kernel_test.cpp ../runtime/kernel.cpp -lpthread
 
-$(BUILD)/threads_test: threads_test.cpp ../runtime/threads.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/threads_test: threads_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp -lpthread
 
@@ -417,7 +417,7 @@ $(BUILD)/fiber_bundle.o: fiber_bundle.c ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CC) -O2 -fPIC -I../runtime -c -o $@ $<
 
-$(BUILD)/contexts_test: contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/platform_posix.cpp -lpthread
 
@@ -448,11 +448,11 @@ check: check-input
 check-input: $(BUILD)/input_test
 	$<
 
-$(BUILD)/input_test: input_test.cpp ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/input_recording.h ../runtime/runtime.h ../runtime/pad_input.h ../runtime/ppc.h ../runtime/ucdb.cpp ../runtime/ucdb.h
+$(BUILD)/input_test: input_test.cpp process_stubs.h ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/input_recording.h ../runtime/runtime.h ../runtime/pad_input.h ../runtime/ppc.h ../runtime/ucdb.cpp ../runtime/ucdb.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ input_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
-$(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/memory.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/coreinit_test: coreinit_test.cpp process_stubs.h ../runtime/coreinit.cpp ../runtime/memory.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 
@@ -600,7 +600,7 @@ $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp -lpthread
 
-$(BUILD)/latte_tcl_test: $(MOD_SOURCES) $(MOD_HEADERS) latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h ../runtime/kernel.h
+$(BUILD)/latte_tcl_test: $(MOD_SOURCES) $(MOD_HEADERS) latte_tcl_test.cpp process_stubs.h ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h ../runtime/kernel.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -DLATTE_TCL_MAX_DEFERRAL_US=100000 -o $@ latte_tcl_test.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp $(MOD_SOURCES) -lpthread -ldl
 
@@ -612,7 +612,7 @@ check-fs: $(BUILD)/fs_test
 	$(BUILD)/fs_test
 
 FS_TEST_SOURCES = ../runtime/fs.cpp ../runtime/services.cpp ../runtime/nand.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
-$(BUILD)/fs_test: fs_test.cpp $(FS_TEST_SOURCES) ../runtime/fs.h ../runtime/nand.h ../runtime/ucdb.h ../runtime/runtime.h
+$(BUILD)/fs_test: fs_test.cpp process_stubs.h $(FS_TEST_SOURCES) ../runtime/fs.h ../runtime/nand.h ../runtime/ucdb.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ fs_test.cpp $(FS_TEST_SOURCES) -lpthread
 
@@ -621,7 +621,7 @@ check: check-h264
 check-h264: $(BUILD)/h264_test
 	$<
 
-$(BUILD)/h264_test: h264_test.cpp ../runtime/h264.cpp ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/h264_test: h264_test.cpp process_stubs.h ../runtime/h264.cpp ../runtime/runtime.h ../runtime/ppc.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ h264_test.cpp ../runtime/h264.cpp $(shell pkg-config --cflags --libs libavcodec libavutil)
 
@@ -630,7 +630,7 @@ check: check-ndm
 check-ndm: $(BUILD)/ndm_test
 	$(BUILD)/ndm_test
 
-$(BUILD)/ndm_test: ndm_test.cpp ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../runtime/net.h ../runtime/runtime.h
+$(BUILD)/ndm_test: ndm_test.cpp process_stubs.h ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../runtime/net.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ ndm_test.cpp
 
@@ -852,7 +852,7 @@ $(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
 $(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
-$(BUILD)/gx2_hle_test: gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/gx2_fetch.h ../runtime/runtime.h
+$(BUILD)/gx2_hle_test: gx2_hle_test.cpp process_stubs.h ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/gx2_fetch.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 

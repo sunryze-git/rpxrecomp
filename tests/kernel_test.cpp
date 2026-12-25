@@ -66,26 +66,6 @@ __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
 thread_local const char *tls_host_function;
 
-namespace {
-std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
-    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
-    return types;
-}
-} // namespace
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    local_types().push_back({create, destroy});
-    return local_types().size() - 1;
-}
-Process::Process(bool) {
-    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
-}
-Process::~Process() {
-    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
-}
-void ppc_no_process(const char *caller) {
-    fprintf(stderr, "%s has no guest process\n", caller);
-    abort();
-}
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
 void log_line(const char *, ...) {}
 uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
@@ -151,6 +131,7 @@ void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) 
 }
 #define deliver_message proc_deliver_message
 #include "../runtime/coreinit_proc.cpp"
+#include "process_stubs.h"
 #undef deliver_message
 
 // The side for programs on all of coreinit (contexts.cpp). The fake processes run only coreinit's

@@ -15,27 +15,12 @@
 
 #include "../runtime/coreinit.cpp"
 #include "../runtime/memory.cpp"
+#include "process_stubs.h"
 
 using namespace std::chrono_literals;
 
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
-void ppc_no_process(const char *) { abort(); }
-
-// Process-local state is created per test process, in registration order.
-std::vector<void *(*)()> g_local_creators;
-std::vector<void (*)(void *)> g_local_destroyers;
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    g_local_creators.push_back(create);
-    g_local_destroyers.push_back(destroy);
-    return g_local_creators.size() - 1;
-}
-Process::Process(bool) {
-    for (size_t n = 0; n < g_local_creators.size(); n++) locals[n] = g_local_creators[n]();
-}
-Process::~Process() {
-    for (size_t n = 0; n < g_local_destroyers.size(); n++) g_local_destroyers[n](locals[n]);
-}
 
 std::mutex g_runtime_lock;
 void sched_enter() { g_runtime_lock.lock(); }

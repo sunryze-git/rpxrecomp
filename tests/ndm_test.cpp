@@ -8,10 +8,10 @@
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/hle_netsvc.cpp"
+#include "process_stubs.h"
 
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
-void ppc_no_process(const char *) { abort(); }
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
 
 namespace net {
@@ -23,24 +23,6 @@ const Interface &host_interface() {
     return found;
 }
 } // namespace net
-
-namespace {
-std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
-    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
-    return types;
-}
-} // namespace
-
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    local_types().emplace_back(create, destroy);
-    return local_types().size() - 1;
-}
-Process::Process(bool) {
-    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
-}
-Process::~Process() {
-    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
-}
 
 uint32_t call(void (*function)(PPCContext *), std::initializer_list<uint32_t> args = {}) {
     PPCContext c{};
