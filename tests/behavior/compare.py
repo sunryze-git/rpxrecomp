@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-VERSION = "2"
+VERSION = "3"
 SPREAD = "count min_ns median_ns p99_ns max_ns"
 # What a complete run prints. Update it together with cafe_behavior.c.
 TESTS = {
@@ -19,6 +19,9 @@ TESTS = {
     **dict.fromkeys(("preempt_from_itself", "preempt_from_alarm", "preempt_from_other_core"), "preempts latency_ns"),
     **dict.fromkeys(("equal_default", "equal_quantum"), "quantum takes_turns switches"),
     **dict.fromkeys(("wake_event_auto", "wake_event_manual", "wake_semaphore", "wake_mutex", "wake_queue"), "order early"),
+    **dict.fromkeys(("idle_core_resume", "idle_core_semaphore", "idle_core_message", "idle_core_event"), SPREAD),
+    **dict.fromkeys(("idle_core_resume_waker", "idle_core_semaphore_waker", "idle_core_message_waker",
+                     "idle_core_event_waker"), "call_ns before_return"),
     "mutex_inheritance": "order",
     **dict.fromkeys(("sleep_100us", "sleep_1ms", "sleep_5ms", "sleep_16667us"), SPREAD),
     **dict.fromkeys(("alarm_1ms_rate", "vsync_rate", "audio_frame_rate"), "mean_ns"),
@@ -41,10 +44,11 @@ LIMITS = [
     (r"clocks \w+_ppm", (1, 1000)),
     (r"sleep_\w+ min_ns", "asked"),
     (r"\S+ (min|p99|max)_ns", None),  # one late wake decides them
-    (r"\S+ (switches|count)", None),
+    (r"\S+ (switches|count|before_return)", None),
     (r"read_leaves_core percent", (1, 10)),
     (r"sleep_\w+ median_ns", (1, 100_000)),
     (r"\w+_interval median_ns", (1.05, 0)),
+    (r"idle_core_\w+ \w+_ns", (2, 2_000)),  # a few microseconds decide which core gets further
     (r"\S+ \w+_ns", (2, 20_000)),
 ]
 
@@ -59,6 +63,8 @@ def well_formed(key, value):
     if key.endswith(" orders"):  # one for each of the 8 rounds
         orders = value.split(",")
         return len(orders) == 8 and all(sorted(order) == sorted("ABCD") for order in orders)
+    if key.startswith("idle_core_") and key.endswith((" count", " before_return")):  # of 200 wakes
+        return value == "200" or key.endswith(" before_return") and re.fullmatch("1?[0-9]?[0-9]", value)
     if key.endswith(" overlapped"):
         return re.fullmatch("[0-8]", value)
     return re.fullmatch(r"-?\d+" if key.endswith("_ppm") else r"\d+", value)

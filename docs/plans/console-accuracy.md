@@ -78,6 +78,11 @@ Results on this PC, recompiled coreinit, runs 3 to 5 on 2026-12-24, load average
   asynchronous read has finished before the call returns.
 - A GamePad sample is new on each read. The test reads every 0.5 ms.
 
+`idle_core_*` has a thread wake one that waits on core 2, by resume, semaphore, message and event, 200 times each, and
+stay busy on its own core for up to 10 ms. It gives the time from just before that call to the woken thread's first look at
+the clock, and how often that look came before the waker's own one after its call. A title whose threads load files on two
+cores can depend on this (#250).
+
 `read_order_*` starts four reads (256 KiB, 4 KiB, 256 KiB, 4 KiB) without waiting for any, through one client and through
 two that take turns, and gives the order of their callbacks in each of 8 rounds. A program sees no more than that: the
 storage may finish them in another order. `overlapped` counts the rounds in which the first read was not done when the
