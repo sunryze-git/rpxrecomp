@@ -71,19 +71,25 @@ uint32_t level_tile_mode(uint32_t mode, uint32_t bpp, uint32_t level, uint32_t w
     return mode;
 }
 
-LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level) {
-    uint32_t format = surface.format;
-    uint32_t bpp = format_bits(format);
+struct Extent {
+    uint32_t width, height;
+};
+
+// A level's size in elements: pixels, or the 4x4 blocks of a block-compressed format.
+Extent level_extent(const Surface &surface, uint32_t level) {
     uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
     uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
+    if (!is_block_compressed(surface.format)) return {width, height};
+    return {(width + 3) / 4, (height + 3) / 4};
+}
+
+LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level) {
+    uint32_t bpp = format_bits(surface.format);
+    auto [width, height] = level_extent(surface, level);
     bool cube = surface.dim == 3;
     bool volume = surface.dim == 2;
     uint32_t depth = cube ? std::max<uint32_t>(surface.depth, 6) :
                            std::max<uint32_t>(volume ? surface.depth >> level : surface.depth, 1);
-    if (is_block_compressed(format)) {
-        width = (width + 3) / 4;
-        height = (height + 3) / 4;
-    }
     if (level > 0) {
         width = next_pow2(width);
         height = next_pow2(height);
@@ -177,12 +183,7 @@ namespace {
 template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &surface, uint32_t level, uint32_t slice, bool depth_order, size_t count,
                                                                 uint32_t first_row, uint32_t end_row, Visit visit) {
     const LevelInfo info = surface_level_info(surface, level);
-    uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
-    uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
-    if (is_block_compressed(surface.format)) {
-        width = (width + 3) / 4;
-        height = (height + 3) / 4;
-    }
+    auto [width, height] = level_extent(surface, level);
     const uint32_t base = level_address(surface, level);
     const uint64_t slice_offset = slice * (uint64_t)info.pitch * info.height * Bytes;
     uint16_t micro[64];
@@ -331,13 +332,9 @@ void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t
         return;
     }
     const LevelInfo info = read_layout(surface, level);
-    width = std::max<uint32_t>(surface.width >> level, 1);
-    height = std::max<uint32_t>(surface.height >> level, 1);
-    if (is_block_compressed(surface.format)) {
-        width = (width + 3) / 4;
-        height = (height + 3) / 4;
-    }
-    const uint32_t end_row = std::min(height, rows.end);
+    const Extent extent = level_extent(surface, level);
+    width = extent.width;
+    const uint32_t end_row = std::min(extent.height, rows.end);
     height = end_row - std::min(rows.first, end_row);
     uint32_t bytes = info.bpp / 8;
     out.resize((size_t)width * height * bytes);
@@ -377,12 +374,7 @@ void write_level(const Surface &surface, uint32_t level, uint32_t slice, const s
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order) {
     if (!in_limits(surface) || level >= kMaxMipLevels) return;
     const LevelInfo info = read_layout(surface, level);
-    uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
-    uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
-    if (is_block_compressed(surface.format)) {
-        width = (width + 3) / 4;
-        height = (height + 3) / 4;
-    }
+    auto [width, height] = level_extent(surface, level);
     const uint32_t bytes = info.bpp / 8;
     const uint32_t base = level_address(surface, level);
     if (!slice_in_window(base, info, slice)) return;
@@ -417,12 +409,8 @@ void calc_surface(Surface &surface) {
     if (surface.tile_mode == 0) {
         uint32_t mode = surface.dim == 2 ? kMacroThick : kMacroThin1;
         LevelInfo info = level_info(surface, mode, 0);
-        uint32_t width = surface.width, height = surface.height;
-        if (is_block_compressed(surface.format)) {
-            width = (width + 3) / 4;
-            height = (height + 3) / 4;
-        }
-        if (width < info.pitch_align && height < info.height_align) mode = mode == kMacroThick ? kMicroThick : kMicroThin;
+        const Extent extent = level_extent(surface, 0);
+        if (extent.width < info.pitch_align && extent.height < info.height_align) mode = mode == kMacroThick ? kMicroThick : kMicroThin;
         surface.tile_mode = mode;
     }
 
