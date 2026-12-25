@@ -22,7 +22,7 @@ catalog repository, then browsing and installing in Cafe.
 
 ## Done criteria
 
-1. Both manifest readers accept and reject the same values of the three keys. `cargo test`, `mods_test`.
+1. Both manifest readers pass the same cases, `tests/manifests.txt`. `cargo test`, `mods_test`.
 2. A mod for another program adds no patches or hooks to a build and nothing to a running title, and one
    without `programs` still applies. `cargo test`, `mods_test`.
 3. Importing an installed ID replaces the files, keeps the switch, keeps the old manifest when it differs,
@@ -33,13 +33,28 @@ catalog repository, then browsing and installing in Cafe.
 
 ## Chunks
 
-- [ ] Manifest keys and the program check: `src/mods.rs`, `src/main.rs`, `runtime/mods.*`, `runtime/core.cpp`
-- [ ] Replacing and the notice in Cafe: `ui/modstore.*`, `ui/Mods.qml`, `ui/Shell.qml`
-- [ ] Docs: `docs/usage.md`
+- [x] Manifest keys and the program check: `src/mods.rs`, `src/main.rs`, `runtime/mods.*`, `runtime/core.cpp`
+- [x] Replacing and the notice in Cafe: `ui/modstore.*`, `ui/Mods.qml`, `ui/Shell.qml`
+- [x] Docs: `docs/usage.md`
+
+## Proposed, waiting for the user
+
+- **Ask before native code runs.** An imported mod with a plugin is turned on without a word that it is native
+  code with the user's full rights (a known gap in `guest-containment.md`). Proposal: import it turned off, and
+  turning it on asks first and says so. An update to another plugin file asks again. One small commit here, or
+  else the first item after this scope.
 
 ## Progress
 
+- The Rust tests and `mods_test` pass.
+- The bench is shared, so suites run through `scripts/bench.py`.
+
 ## Friction
+
+- Arch's own Qt does not link the UI tests. They need `scripts/shell.sh`.
+- Reading a missing key of a `QVariantMap` with `[]` adds it, which made every import look like a replacement.
+  `modstore_test` caught it.
+- Short test runs waited minutes in the bench queue behind timed jobs.
 
 ## Later
 
@@ -48,6 +63,12 @@ catalog repository, then browsing and installing in Cafe.
   source, a binary built by the catalog's CI from a reviewed commit, one archive per system and CPU, the
   plugin ABI version in the index, and a warning before the first start. A sandbox for the title's process
   would limit the damage.
-- Graphics packs: Cemu shader packs and presets are not supported.
+- Cemu presets, ahead of the other items here: many frame rate packs keep their settings in them, and
+  `importPack` refuses code patches that need one. Shader packs are a separate, larger job.
+- Mods for controls, a HUD or graphics settings without native code: declared input mappings, HUD elements and
+  settings that Cafe carries out. Sandboxed Wasm or Lua is the other way. No scripting layer now.
+- Show when two mods patch the same address, and offer to start a game without its mods.
+- A guide for mod authors with `id`, `version` and `programs`, once the format is settled. The docs thread
+  reserves the page.
 - A settings file beside `mod.toml`, so that an update can keep the user's settings.
 - Confirm with the user before the catalog scope: single Cemu packs whose license permits it, no mirroring.
