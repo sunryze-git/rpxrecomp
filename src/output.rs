@@ -12,20 +12,23 @@ const MANIFEST: &str = ".rpxrecomp-files";
 const RUNTIME_LINK: &str = ".rpxrecomp-runtime";
 const HEADER: &str = "# rpxrecomp generated files v1";
 
+/// What tells a generated file from a changed one: its size and time. Not its device, which Btrfs can number
+/// differently at each boot, or its inode, which a restored copy does not keep.
 fn identity(meta: &fs::Metadata) -> String {
-    format!(
-        "{}:{}:{}:{}.{:09}",
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec()
-    )
+    format!("{}:{}.{:09}", meta.len(), meta.mtime(), meta.mtime_nsec())
+}
+
+/// Earlier versions recorded the device and the inode before the rest.
+fn without_place(stamp: &str) -> &str {
+    match stamp.splitn(3, ':').nth(2) {
+        Some(rest) if rest.contains(':') => rest,
+        _ => stamp,
+    }
 }
 
 fn conflict(path: &Path) -> io::Error {
     io::Error::other(format!(
-        "{}: refusing to replace an input, modified or unowned file. Use a fresh output directory for legacy builds",
+        "{} was changed or was not made by Cafe, so it was not replaced. Move it to another folder and try again",
         path.display()
     ))
 }
@@ -63,7 +66,7 @@ impl<'a> Output<'a> {
             }
             for line in lines {
                 let (stamp, name) = line.split_once('\t').ok_or_else(|| conflict(&manifest))?;
-                owned.insert(name.to_owned(), stamp.to_owned());
+                owned.insert(name.to_owned(), without_place(stamp).to_owned());
             }
         } else if manifest.is_symlink() {
             return Err(conflict(&manifest));
@@ -217,7 +220,7 @@ pub(crate) fn publish(from: &Path, to: &Path, records: &Path, files: &[String]) 
 // Match identity() for files created by make, including manual builds after --no-build.
 // uutils 0.10 rounds %.9Y through a float. %y preserves all nine fractional digits.
 const OWNERSHIP_RULES: &str = r#"define RPX_STAMP
-info=$$(LC_ALL=C stat -c '%d:%i:%s:%Y %y' -- "$(1)") && \
+info=$$(LC_ALL=C stat -c '%s:%Y %y' -- "$(1)") && \
     fraction=$${info##*.} && \
     printf '%s.%s\t%s\n' "$${info%% *}" "$${fraction%% *}" "$(1)"
 endef
@@ -397,6 +400,80 @@ echo '#!/bin/sh' >"$2" && chmod +x "$2""##;
         fs::write(&path, "handwritten").unwrap();
         assert!(generate().is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "handwritten");
+    }
+
+    /// Btrfs can give its disk another device number at each boot, and a restored copy has other inodes.
+    #[test]
+    fn generated_files_stay_owned_on_another_device_and_in_a_copy() {
+        let scratch = Staging::new(&std::env::temp_dir().join("moved")).unwrap();
+        let generate = |dir: &Path, text: &[u8]| -> io::Result<()> {
+            let mut out = Output::new(dir, &[])?;
+            out.chunk(text)?;
+            out.makefile("RUNTIME := .\n", "iosu")
+        };
+        let first = scratch.path.join("first");
+        generate(&first, b"generated").unwrap();
+        // As earlier versions recorded it: the device and the inode come first.
+        let manifest = first.join(MANIFEST);
+        let text = fs::read_to_string(&manifest).unwrap();
+        let (header, records) = text.split_once('\n').unwrap();
+        let records: String = records
+            .lines()
+            .map(|line| {
+                let (stamp, name) = line.split_once('\t').unwrap();
+                let content = stamp.rsplitn(3, ':').take(2).collect::<Vec<_>>();
+                format!("62:7:{}:{}\t{name}\n", content[1], content[0])
+            })
+            .collect();
+        fs::write(&manifest, format!("{header}\n{records}")).unwrap();
+        let copy = scratch.path.join("copy");
+        let copied = std::process::Command::new("cp").arg("-a").arg(&first).arg(&copy).status();
+        assert!(copied.unwrap().success());
+        for dir in [&first, &copy] {
+            generate(dir, b"another").unwrap();
+            generate(dir, b"generated").unwrap();
+            let path = dir.join("code_000.c");
+            fs::write(&path, "handmade!").unwrap();
+            assert!(generate(dir, b"another").is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "handmade!");
+        }
+    }
+
+    #[test]
+    fn a_generated_file_without_a_record_with_a_second_name_or_as_an_input_is_kept() {
+        let scratch = Staging::new(&std::env::temp_dir().join("kept")).unwrap();
+        for case in ["replaced", "input", "second name", "no record"] {
+            let dir = scratch.path.join(case);
+            let path = dir.join("code_000.c");
+            let generate = |text: &[u8], inputs: &[PathBuf]| -> io::Result<()> {
+                let mut out = Output::new(&dir, inputs)?;
+                out.chunk(text)?;
+                out.makefile("RUNTIME := .\n", "iosu")
+            };
+            generate(b"generated", &[]).unwrap();
+            let mut inputs = Vec::new();
+            match case {
+                "input" => inputs.push(path.clone()),
+                "second name" => fs::hard_link(&path, dir.join("second")).unwrap(),
+                "no record" => {
+                    let manifest = dir.join(MANIFEST);
+                    let text = fs::read_to_string(&manifest).unwrap();
+                    let others: Vec<_> = text.lines().filter(|line| !line.ends_with("\tcode_000.c")).collect();
+                    assert_eq!(others.len() + 1, text.lines().count());
+                    fs::write(&manifest, others.join("\n") + "\n").unwrap();
+                }
+                _ => {}
+            }
+            let result = generate(b"another", &inputs);
+            if case == "replaced" {
+                result.unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), "another");
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.starts_with(path.to_str().unwrap()), "{case}: {error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "generated", "{case}");
+        }
     }
 
     #[test]
