@@ -14,13 +14,14 @@ Three stacked PRs, in this order: **A** restoring saves, **B** options for each 
 - **Where:** Game settings, Save data. Under the two rows of today, a **Backups** list, newest first: date, size, and where it
   came from when that is not a plain backup of this game (`Made before a restore`, `From a backup of every game`).
 - **Which archives count:** those in the backups folder that hold this title's folder, whatever their name. The name comes from
-  the game's title and can change or be shared, the title ID inside cannot. Archives that cannot be read are left out, and the log
-  names them.
+  the game's title and can change or be shared, the title ID inside cannot. Archives that cannot be recognized are left
+  out, and the log names them. The list reads only up to the first file of this title. A restore reads the whole archive first,
+  and refuses one that is damaged further on.
 - **What is restored:** the title's whole folder under `usr/save`: every user, the shared data and `meta`. Nothing is merged.
 - **The question:** a dialog with both dates (last change of the current save, and the backup's), that all saves of this game for
   every user are replaced, and that the current ones are backed up first. That sentence has the strongest text, the dates are
   the quieter ones. Cancel has the focus.
-- **Undo:** the backup made before the restore is a normal one, at the top of the same list.
+- **Undo:** the backup made before the restore is a normal one in the same list. Folders without any file are no saves, and get none.
 - **While a game runs or a job is busy:** the list shows, the buttons are off, and a line says what to stop.
 
 ### Steps of a restore, and what an interruption leaves
@@ -45,10 +46,11 @@ Where the file system cannot exchange folders, the restore ends with the old sav
 1. The list holds the backups of this game only, also from an "All saves" archive and after the game's name changed, newest first.
    `nandstore_test`
 2. Restoring gives back exactly the archived files, and a file that is only in the current save is gone. Rust test
-3. The backup before the restore holds the replaced save, and restoring that one returns to it. `nandstore_test`
+3. The backup before the restore holds the replaced save, and restoring that one returns to it. Rust test
 4. The old save is byte-identical after each of: a cut-off archive, an archive without this title, one with a link or a path that leads
    outside, a failed backup, a storage in use, a failed exchange, and `SIGKILL` at steps 1 to 4. Rust test and `nandstore_test`
-5. `SIGKILL` at step 5 or 6 leaves the old or the new save complete, and the next restore works. Rust test
+5. `SIGKILL` at step 5 or 6 leaves the old or the new save complete, and the next restore works. Rust test, killed at the first sight of the
+   exchanged folder and at 60 other times
 6. Another game's saves and `usr/save/system` do not change. Rust test
 7. With a controller alone: open the list, read the question, cancel, restore. Focus never leaves the page. `window_test`
 8. Captures in Light and Dark, at 960 by 636 and 760 by 480: list, question, no backups, running game, failure.
