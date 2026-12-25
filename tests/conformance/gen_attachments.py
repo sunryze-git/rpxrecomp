@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Attachment tests. Every case seeds the surface before the measured draw."""
 
-import argparse
-from pathlib import Path
-
 import gen_vtx as v
 import latte as l
 from gen_coverage import COLOR, MASK, MODE, DEFAULT_MODE, QUAD, TRI, reg, vertex
@@ -162,16 +159,9 @@ def multisample(s):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("out", type=Path)
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for name, fill in (("depth", depth_cases), ("stencil", stencil_cases), ("blend", blends),
-                       ("float_export", exports), ("packed_export", packed), ("color_layout", tiled),
-                       ("fragment_depth", fragment_depth), ("msaa", multisample)):
-        suite = v.Suite(name)
-        fill(suite)
-        suite.write(args.out)
+    v.write_suites(__doc__, {"depth": depth_cases, "stencil": stencil_cases, "blend": blends,
+                             "float_export": exports, "packed_export": packed, "color_layout": tiled,
+                             "fragment_depth": fragment_depth, "msaa": multisample})
 
 
 if __name__ == "__main__":

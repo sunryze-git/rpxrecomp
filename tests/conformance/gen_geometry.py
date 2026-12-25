@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic export, geometry and copy shaders for GX2 triangle draws."""
 
-import argparse
-from pathlib import Path
 import struct
 
 import gen_vtx as v
@@ -99,13 +97,7 @@ def generate(s):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("out", type=Path)
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    s = v.Suite("geometry")
-    generate(s)
-    s.write(args.out)
+    v.write_suites(__doc__, {"geometry": generate})
 
 
 if __name__ == "__main__":
