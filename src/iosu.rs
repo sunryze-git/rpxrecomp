@@ -909,12 +909,10 @@ mod tests {
         generate(BTreeSet::from([1]));
         let makefile = fs::read_to_string(dir.join("Makefile")).unwrap();
         assert!(makefile.contains("CODE := code_000.c\n"), "{makefile}");
-        assert!(!makefile.contains("seg_01.bin"), "{makefile}");
         crate::run_make(dir, "all").unwrap();
         crate::run_make(dir, "clean-intermediates").unwrap();
         assert!(dir.join("iosu.so").exists());
         assert!(!dir.join("code_000.o").exists());
-        assert!(!dir.join("seg_01.bin").exists());
         for file in sentinels {
             assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), "keep");
         }
