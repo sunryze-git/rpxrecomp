@@ -44,9 +44,11 @@ host: $(OBJECTS)
 	    -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
 	@cmake --build $(call shell_quote,$(UI_BUILD)) $(if $(JOBS),--parallel $(JOBS))
 
+# The .d file names its object as $(HOST)/name.o, which make expands. ccache would shorten the real path, and make
+# would then not see that a header changed. It also lets worktrees share the object.
 $(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
 	@mkdir -p $(call shell_quote,$(HOST))
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c -o $(call shell_quote,$@) $(call shell_quote,$<)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -MT '$$(HOST)/$*.o' -c -o $(call shell_quote,$@) $(call shell_quote,$<)
 
 GX2_EMITTER_SOURCES := $(sort $(wildcard $(RUNTIME)/gx2_shader*.cpp $(RUNTIME)/gx2_shader*.h))
 $(HOST)/gx2_vk_prewarm.o: $(GX2_EMITTER_SOURCES)
