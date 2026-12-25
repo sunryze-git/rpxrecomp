@@ -91,10 +91,7 @@ impl Placed {
     fn add(&mut self, module: &rpx::Rpx) {
         // A module without sections of a kind reports the extent (u32::MAX, 0).
         for (code, end) in [(true, &mut self.code_end), (false, &mut self.data_end)] {
-            let (low, high) = module.extent(code);
-            if low != u32::MAX {
-                *end = (*end).max(high);
-            }
+            *end = (*end).max(module.extent(code).1);
         }
     }
 
