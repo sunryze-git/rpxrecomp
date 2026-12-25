@@ -449,8 +449,7 @@ fn cr_op(i: Insn) -> Option<String> {
         0 => Some(format!("cr{} = cr{};", d >> 2, a >> 2)),
         33 => logic(&format!("!({x} | {y})")),
         129 => logic(&format!("{x} & !{y}")),
-        // isync
-        150 => Some("ppc_barrier();".to_string()),
+        150 => Some("ppc_isync();".to_string()),
         193 => logic(&format!("{x} ^ {y}")),
         225 => logic(&format!("!({x} & {y})")),
         257 => logic(&format!("{x} & {y}")),
@@ -581,8 +580,8 @@ fn extended(i: Insn, addr: u32) -> Option<String> {
         28 => return logic(format!("{rd} & {rb}")),
         32 => format!("cr{} = cmpl_({ra}, {rb}) | so;", i.crf()),
         54 | 86 | 246 | 278 | 470 | 982 => ";".to_string(),
-        // sync and eieio
-        598 | 854 => "ppc_barrier();".to_string(),
+        598 => "ppc_sync();".to_string(),
+        854 => "ppc_eieio();".to_string(),
         60 => return logic(format!("{rd} & ~{rb}")),
         75 => format!(
             "{rd} = (uint32_t)(((int64_t)(int32_t){ra} * (int32_t){rb}) >> 32);{}",
@@ -1190,6 +1189,55 @@ mod tests {
             &[x_form(31, 3, 0, 4, 20), x_form(31, 5, 0, 4, 150) | 1],
         );
         run_c("reservation", &body);
+    }
+
+    #[test]
+    fn sync_and_eieio_order_a_store_before_a_load() {
+        // Each core stores its own word and reads the other's. One must see the other: eieio
+        // promises that for device registers, some of which are plain memory here.
+        let store = translate(0x9085_0000, 0).unwrap(); // stw r4,0(r5)
+        let load = translate(0x8066_0000, 0).unwrap(); // lwz r3,0(r6)
+        let program = |barrier: String| {
+            format!(
+            r#"
+#include <pthread.h>
+#include <stdint.h>
+static uint8_t mem[256];
+#define PPC_MEM_BASE ((uintptr_t)mem)
+#include "ppc.h"
+enum {{ ROUNDS = 200000 }};
+static uint32_t seen[2][ROUNDS];
+static int arrived;
+static void *core(void *arg) {{
+    const uintptr_t self = (uintptr_t)arg;
+    PPCContext context = {{0}}, *c = &context;
+    const uint32_t r5 = self ? 128 : 0, r6 = self ? 0 : 128;
+    for (uint32_t r4 = 1; r4 <= ROUNDS; r4++) {{
+        __atomic_fetch_add(&arrived, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&arrived, __ATOMIC_ACQUIRE) < 2 * (int)r4) {{}}
+        uint32_t r3;
+        {store}
+        {barrier}
+        {load}
+        seen[self][r4 - 1] = r3;
+    }}
+    return 0;
+}}
+int main(void) {{
+    pthread_t other;
+    if (pthread_create(&other, 0, core, (void *)1)) return 2;
+    core(0);
+    pthread_join(other, 0);
+    for (uint32_t i = 0; i < ROUNDS; i++)
+        if (seen[0][i] != i + 1 && seen[1][i] != i + 1) return 1;
+    return 0;
+}}
+"#
+            )
+        };
+        for word in [0x7C00_04AC, 0x7C00_06AC] {
+            crate::tests::run_c(&program(translate(word, 0).unwrap()));
+        }
     }
 
     #[test]

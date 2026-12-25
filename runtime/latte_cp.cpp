@@ -1116,6 +1116,8 @@ void Processor::sync_surface(uint32_t control, uint32_t units, uint32_t base) {
 
 void Processor::writeback_memory(const Writeback &write) {
     if (!write.size) return;
+    // A guest core that sees this value must also see everything written before it.
+    std::atomic_thread_fence(std::memory_order_release);
     if (auto *memory = map(write.address, write.span())) {
         if (write.occlusion) {
             store_occlusion(memory, write.data, write.mode);

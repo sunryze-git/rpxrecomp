@@ -229,8 +229,15 @@ static inline void st64(uint32_t ea, uint64_t v) { PPC_GATHER(ea, v, 8); v = __b
 #undef PPC_GATHER
 
 // A compiler barrier. Recompiled code has one at every backward branch, so a loop that waits for
-// another guest thread to write memory reads it again on each pass. sync, eieio and isync use it too.
+// another guest thread to write memory reads it again on each pass.
 static inline void ppc_barrier(void) { __asm__ volatile("" ::: "memory"); }
+
+// The guest's cores are host threads, so its barriers must order the host's memory accesses too.
+static inline void ppc_sync(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+// eieio also keeps a device register's store ahead of a later load, and some registers are plain memory here.
+static inline void ppc_eieio(void) { ppc_sync(); }
+// After a load and a branch on it, isync keeps later accesses behind the load.
+static inline void ppc_isync(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
 
 // Let a descheduled lock holder run without changing guest scheduling or its reservation.
 static inline void ppc_spin_wait(void) {

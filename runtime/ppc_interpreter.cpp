@@ -42,7 +42,7 @@ bool cr_op(PPCContext *c, Insn i) {
     case 0: c->cr[i.crf()] = c->cr[i.a() >> 2]; return true;
     case 33: result = !(x || y); break;
     case 129: result = x && !y; break;
-    case 150: ppc_barrier(); return true; // isync
+    case 150: ppc_isync(); return true;
     case 193: result = x != y; break;
     case 225: result = !(x && y); break;
     case 257: result = x && y; break;
@@ -189,7 +189,8 @@ bool extended_op(PPCContext *c, Insn i, uint32_t pc) {
     case 536: return store(a, srw_(s, b));
     case 567: return memory(49);
     case 597: lswi_(c, i.d(), i.a() ? ppc_ea(c, a) : 0, i.b()); return true;
-    case 598: case 854: ppc_barrier(); return true; // sync, eieio
+    case 598: ppc_sync(); return true;
+    case 854: ppc_eieio(); return true;
     case 599: return memory(50);
     case 631: return memory(51);
     case 662: st32(ppc_ea(c, address), __builtin_bswap32(s)); return true;

@@ -100,14 +100,15 @@ HLE(OSCopyToClipboard) {
     RETURN(1);
 }
 
-HLE_UNLOCKED(DCFlushRange) {}
+// The forms without NoSync end in a sync, which callers use to publish the range to another core.
+HLE_UNLOCKED(DCFlushRange) { ppc_sync(); }
 HLE_UNLOCKED(DCFlushRangeNoSync) {}
-HLE_UNLOCKED(DCStoreRange) {}
+HLE_UNLOCKED(DCStoreRange) { ppc_sync(); }
 HLE_UNLOCKED(DCStoreRangeNoSync) {}
 HLE_UNLOCKED(DCInvalidateRange) {}
 HLE_UNLOCKED(DCTouchRange) {}
 HLE_UNLOCKED(ICInvalidateRange) {}
-HLE_UNLOCKED(OSMemoryBarrier) {}
+HLE_UNLOCKED(OSMemoryBarrier) { ppc_sync(); }
 HLE_UNLOCKED(DCZeroRange) {
     uint32_t start = ARG(0) & ~31u, end = (ARG(0) + ARG(1) + 31) & ~31u;
     memset(MEM(start), 0, end - start);
