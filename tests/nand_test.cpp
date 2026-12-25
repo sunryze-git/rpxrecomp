@@ -1,4 +1,5 @@
 // Host tests for the virtual NAND (runtime/nand.cpp). Everything happens in temporary directories.
+#include "files.h"
 #include "nand.h"
 #include <atomic>
 #include <cstdlib>
@@ -25,23 +26,7 @@ static int g_failures;
         }                                                                         \
     } while (0)
 
-static void touch(const fs::path &path, const std::string &text = "x") {
-    fs::create_directories(path.parent_path());
-    FILE *file = fopen(path.c_str(), "wb");
-    fwrite(text.data(), 1, text.size(), file);
-    fclose(file);
-}
-
-static std::string slurp(const std::string &path) {
-    std::string text;
-    if (FILE *file = fopen(path.c_str(), "rb")) {
-        char buffer[4096];
-        size_t count;
-        while ((count = fread(buffer, 1, sizeof buffer, file)) > 0) text.append(buffer, count);
-        fclose(file);
-    }
-    return text;
-}
+static void touch(const fs::path &path, const std::string &text = "x") { spit(path, text); }
 
 // A NAND tree with a Menu-like system title and a save.
 static fs::path make_tree(const fs::path &root) {

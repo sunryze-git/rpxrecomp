@@ -1,5 +1,6 @@
 #include "modstore.h"
 #include "nandstore.h"
+#include "qt_write.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -8,12 +9,6 @@
 #include <cassert>
 
 namespace {
-void write(const QString &path, const QByteArray &data) {
-    assert(QDir().mkpath(QFileInfo(path).absolutePath()));
-    QFile file(path);
-    assert(file.open(QIODevice::WriteOnly) && file.write(data) == data.size());
-}
-
 QByteArray read(const QString &path) {
     QFile file(path);
     assert(file.open(QIODevice::ReadOnly));

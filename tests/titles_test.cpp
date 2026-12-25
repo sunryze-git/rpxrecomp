@@ -1,16 +1,8 @@
+#include "qt_write.h"
 #include "titles.h"
 #include <QDir>
-#include <QFile>
 #include <QTemporaryDir>
 #include <cassert>
-
-namespace {
-void write(const QString &path, const QByteArray &data) {
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QFile file(path);
-    assert(file.open(QIODevice::WriteOnly) && file.write(data) == data.size());
-}
-} // namespace
 
 int main() {
     QTemporaryDir scratch;

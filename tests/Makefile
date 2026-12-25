@@ -370,7 +370,7 @@ check-ui: check-modstore $(BUILD)/preferences_test $(BUILD)/crashreport_test $(B
 check-latte-menu:
 	python3 latte_menu_test.py run "$(abspath ../build/run-output)/latte-menu-$$(date +%s%N)"
 
-$(BUILD)/nand_test: nand_test.cpp ../runtime/nand.cpp ../runtime/nand.h ../runtime/platform.h
+$(BUILD)/nand_test: nand_test.cpp files.h ../runtime/nand.cpp ../runtime/nand.h ../runtime/platform.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ nand_test.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp -lpthread
 
@@ -485,9 +485,9 @@ $(BUILD)/moc_modstore.cpp: ../ui/modstore.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
-$(BUILD)/modstore_test: modstore_test.cpp ../ui/modstore.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
+$(BUILD)/modstore_test: modstore_test.cpp qt_write.h ../ui/modstore.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
 $(BUILD)/nandstore_test: nandstore_test.cpp $(NANDSTORE_SOURCES)
-$(BUILD)/consolestore_test: consolestore_test.cpp ../ui/consolestore.cpp $(BUILD)/moc_consolestore.cpp ../runtime/ucdb.cpp $(NANDSTORE_SOURCES)
+$(BUILD)/consolestore_test: consolestore_test.cpp qt_write.h ../ui/consolestore.cpp $(BUILD)/moc_consolestore.cpp ../runtime/ucdb.cpp $(NANDSTORE_SOURCES)
 
 $(BUILD)/modstore_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan) -lpthread -ldl
@@ -496,7 +496,7 @@ $(BUILD)/moc_titles.cpp: ../ui/titles.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick) $< -o $@
 
-$(BUILD)/titles_test: titles_test.cpp ../ui/titles.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
+$(BUILD)/titles_test: titles_test.cpp qt_write.h ../ui/titles.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick vulkan) -lpthread -ldl
 
 $(BUILD)/moc_consolestore.cpp: ../ui/consolestore.h
@@ -518,7 +518,7 @@ $(BUILD)/moc_session.cpp: ../ui/session.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
-$(BUILD)/session_test: session_test.cpp ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
+$(BUILD)/session_test: session_test.cpp qt_write.h ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan) -lpthread -ldl
 
 $(BUILD)/moc_shadercache.cpp: ../ui/shadercache.h
@@ -575,7 +575,7 @@ $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_OBJECTS) $(wildcard ../ru
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
 
-$(BUILD)/ucdb_test: ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h
+$(BUILD)/ucdb_test: ucdb_test.cpp files.h ../runtime/ucdb.cpp ../runtime/ucdb.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
@@ -630,7 +630,7 @@ check: check-offline
 check-offline: $(BUILD)/offline_test
 	$(BUILD)/offline_test
 
-$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/net.h \
+$(BUILD)/offline_test: offline_test.cpp files.h ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/net.h \
                       ../runtime/clock.h ../runtime/fs.h ../runtime/nand.h ../runtime/nand.cpp ../runtime/platform_posix.cpp
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) -lpthread
