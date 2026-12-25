@@ -19,6 +19,7 @@ options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--backen
                       [--listing <file>]
        rpxrecomp checksum <module.rpx|.rpl> ...
        rpxrecomp program <title-dir>
+       rpxrecomp mod <mod-dir>
 Defaults: --backend llvm on x86-64 Linux, c elsewhere; titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
 --nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated C and objects in the output.";
@@ -305,6 +306,36 @@ mod tests {
     }
 
     #[test]
+    fn describes_a_mod_as_it_is_read() {
+        let root = std::env::temp_dir().join(format!("rpx-describe-mod-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let hash = "Ab".repeat(32);
+        let manifest = format!(
+            "[mod]\nid=a-mod\nversion=1.2.0\nname='A # mod' # note\nenabled=false\n\
+             title_ids=[0x000500001234ABCD, 0005000012340000]\nprograms={hash}\nplugin=sub\\p.so\n\
+             patches=./sub/p.txt\ncode_hooks=0x2000000\n[data_patches]\n1000=u8:1\n1001=ff"
+        );
+        std::fs::write(root.join("mod.toml"), manifest).unwrap();
+        let patch = root.join("sub/p.txt");
+        std::fs::write(&patch, "[p]\nmoduleMatches=0\n0x1000 = nop").unwrap();
+        let text = describe_mod(&root);
+        std::fs::write(&patch, "[p]\n0x1000 = nop").unwrap();
+        let bad_patch = describe_mod(&root);
+        std::fs::write(root.join("mod.toml"), "[mod]\nid=A").unwrap();
+        let bad_manifest = describe_mod(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        let hash = hash.to_lowercase();
+        let expected = format!(
+            "id\ta-mod\nversion\t1.2.0\nname\tA # mod\nenabled\tfalse\npriority\t0\nrefresh_hz\t0\n\
+             title_id\t000500001234abcd\ntitle_id\t0005000012340000\nprogram\t{hash}\nplugin\tsub/p.so\n\
+             patch\tsub/p.txt\ncode_hook\t02000000\ndata_patch\t00001000\ndata_patch\t00001001\n"
+        );
+        assert_eq!(text.unwrap(), expected);
+        assert!(bad_patch.unwrap_err().contains("missing moduleMatches"));
+        assert!(bad_manifest.unwrap_err().ends_with("mod.toml: invalid id at line 2"));
+    }
+
+    #[test]
     fn mods_dir_requires_a_value_and_title_input() {
         for (args, reason) in [
             (vec!["--mods-dir"], "requires a directory"),
@@ -542,6 +573,13 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         println!("{}", title::Title::open(Path::new(&dir))?.program.display());
         return Ok(());
     }
+    if args.next_if(|arg| arg == "mod").is_some() {
+        let (Some(dir), None) = (args.next(), args.next()) else {
+            return Err(USAGE.into());
+        };
+        print!("{}", describe_mod(Path::new(&dir))?);
+        return Ok(());
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
@@ -674,6 +712,31 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// What a mod's manifest says, as lines of a key, a tab and a value. A list has a line for each item.
+fn describe_mod(dir: &Path) -> Result<String, String> {
+    let m = mods::read(dir)?;
+    let inside = |path: &Path| path.strip_prefix(dir).unwrap().display().to_string();
+    let mut lines = vec![
+        ("id", m.package),
+        ("version", m.version),
+        ("name", m.name),
+        ("enabled", m.enabled.to_string()),
+        ("priority", m.priority.to_string()),
+        ("refresh_hz", m.refresh_hz.to_string()),
+    ];
+    lines.extend(m.title_ids.iter().map(|id| ("title_id", format!("{id:016x}"))));
+    lines.extend(m.programs.into_iter().map(|hash| ("program", hash)));
+    lines.extend(m.plugin_path.iter().map(|path| ("plugin", inside(path))));
+    let mut patches = Vec::new();
+    for path in &m.patches {
+        add_patch(&mut patches, path.to_str())?;
+        lines.push(("patch", inside(path)));
+    }
+    lines.extend(m.code_hooks.iter().map(|addr| ("code_hook", format!("{addr:08x}"))));
+    lines.extend(m.data_patches.iter().map(|addr| ("data_patch", format!("{addr:08x}"))));
+    Ok(lines.iter().map(|(key, value)| format!("{key}\t{value}\n")).collect())
 }
 
 /// Prints the checksum Cemu's graphic packs name in `moduleMatches`, for each module.
