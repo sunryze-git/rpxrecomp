@@ -1,6 +1,7 @@
 // Host tests for the user configuration database (runtime/ucdb.cpp). Everything happens in
 // temporary directories. UCDB_REAL_FILES names a directory with the console's own config/ and
 // proc/prefs/ files; the round trip over them is skipped without it. Values are never printed.
+#include "files.h"
 #include "ucdb.h"
 #include <cstdlib>
 #include <cstring>
@@ -17,24 +18,6 @@ static int g_failures;
             g_failures++;                                                         \
         }                                                                         \
     } while (0)
-
-static std::string slurp(const fs::path &path) {
-    std::string text;
-    if (FILE *file = fopen(path.c_str(), "rb")) {
-        char buffer[4096];
-        size_t count;
-        while ((count = fread(buffer, 1, sizeof buffer, file)) > 0) text.append(buffer, count);
-        fclose(file);
-    }
-    return text;
-}
-
-static void spit(const fs::path &path, const std::string &text) {
-    fs::create_directories(path.parent_path());
-    FILE *file = fopen(path.c_str(), "wb");
-    fwrite(text.data(), 1, text.size(), file);
-    fclose(file);
-}
 
 static uint32_t be(const std::vector<uint8_t> &bytes) {
     uint32_t value = 0;

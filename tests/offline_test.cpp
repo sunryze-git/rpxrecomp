@@ -1,4 +1,5 @@
 // Startup after a format, with and without the processes that own each setting.
+#include "files.h"
 #include "fs.h"
 #include "ios.h"
 #include "net.h"
@@ -19,24 +20,6 @@ UcDb &ucdb() { return *g_db; }
 Nand &nand() { return *g_nand; }
 bool net::connected() { return g_connected; }
 void net::save_host_profile() {}
-
-static std::string slurp(const fs::path &path) {
-    std::string text;
-    if (FILE *file = fopen(path.c_str(), "rb")) {
-        char buffer[4096];
-        size_t count;
-        while ((count = fread(buffer, 1, sizeof buffer, file)) > 0) text.append(buffer, count);
-        fclose(file);
-    }
-    return text;
-}
-
-static void spit(const fs::path &path, const std::string &text) {
-    fs::create_directories(path.parent_path());
-    FILE *file = fopen(path.c_str(), "wb");
-    fwrite(text.data(), 1, text.size(), file);
-    fclose(file);
-}
 
 constexpr const char *kPush = "nn.nim.auto_title_delivery.push_delivery_enabled";
 constexpr const char *kUpdate = "nn.nim.auto_title_delivery.update_list_enabled";

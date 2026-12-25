@@ -1,7 +1,6 @@
+#include "qt_write.h"
 #include "session.h"
 #include "titles.h"
-#include <QDir>
-#include <QFile>
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <cassert>
@@ -12,12 +11,6 @@ namespace {
 uint64_t reported; // the title the runtime last reported
 int stops;
 std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the runtime heard about the games it waits for
-
-void write(const QString &path, const QByteArray &data) {
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size()) std::exit(1);
-}
 }
 
 int main(int argc, char **argv) {
