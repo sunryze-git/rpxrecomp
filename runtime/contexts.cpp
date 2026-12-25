@@ -661,10 +661,12 @@ void deliver_event(Vehicle *v) {
     } else if (source == kSourceIpc) {
         callback = &core.ipc;
         // The kernel copies the batch out zero-padded (0xFFF0C0B4-0xFFF0C174).
-        size_t count = core.ipc_done.size();
+        size_t count = std::min<size_t>(core.ipc_done.size(), kIpcSlots);
         st32(core.ipc_batch, count);
         for (uint32_t n = 0; n < kIpcSlots; n++) st32(core.ipc_batch + 4 + 4 * n, n < count ? core.ipc_done[n] : 0);
-        core.ipc_done.clear();
+        core.ipc_done.erase(core.ipc_done.begin(), core.ipc_done.begin() + count);
+        // Answers that devices kept can pile up past the slots: the rest take another interrupt.
+        if (!core.ipc_done.empty()) set_pending(v->process, number, kSourceIpc);
     } else {
         Timer &timer = core.timers[__builtin_ctz(source)];
         callback = &timer;
@@ -888,7 +890,8 @@ void unregister_ipc(PPCContext *c) {
 
 // 0x2000(message): passes a message of the core's IPC driver on (0xFFF0B7A4). The host's IOS layer
 // answers it at once or keeps it, and an answer waits for the core's IPC callback as an interrupt.
-// A process has at most 48 answers waiting per core.
+// New submissions back off once 48 answers are queued; deferred completions can exceed 48 and drain
+// in batches of 48.
 void submit_ipc(PPCContext *c) {
     uint32_t message = c->r[3], number = c->core;
     Core &core = g_cores->core[number];
