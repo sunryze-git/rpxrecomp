@@ -74,11 +74,11 @@ Before publishing, **manual (user)**:
 
 ## Chunks
 
-- [ ] A1. Pin the Debian snapshot, compare two builds. `packaging/linux/builder`, `build.sh`
-- [ ] A2. Collect the sources. `packaging/linux/sources.sh`, `toolchain/README.md`
+- [x] A1. Pin the Debian snapshot, compare two builds. `packaging/linux/builder`, `build.sh`
+- [x] A2. Collect the sources. `packaging/linux/sources.sh`, `toolchain/README.md`
 - [ ] A3. Release workflow and acceptance on four distributions. `.github/workflows/release.yml`, `packaging/linux/tests`
-- [ ] A5. Bundle libXrandr. SDL crashes on X11 without it, instead of naming the missing Vulkan driver
-- [ ] A4. README Quick start, getting started, usage, issue forms, release notes template
+- [x] A5. Bundle libXrandr. SDL crashes on X11 without it, instead of naming the missing Vulkan driver
+- [x] A4. README Quick start, getting started, usage, issue forms, release notes template
 - [ ] B1. Ticket signatures
 - [ ] B2. Firmware version
 - [ ] B3. Regions
@@ -92,7 +92,16 @@ Before publishing, **manual (user)**:
   the 8 is the game that MCP is known to refuse (#29). Two are DLC. With one bit changed, none verifies.
 - The AppImage runtime has libfuse (LGPL) built in, which `SOURCES.txt` did not name.
 
+- Two clean builds of 93c9ee1b in different folders are the same file (SHA-256 bed0389d...). Before the fix, file
+  times made them differ.
+- The new package passes the acceptance test on Debian 13, Ubuntu 24.04, Arch and the minimal Fedora 43 that crashed.
+  It uses a software Vulkan driver and synthetic files. No game was played with it.
+- The source archive has 41 upstream files and 38 Debian packages, 1.4 GB. Checksums from the recipes or the publishers
+  confirm all but four: the AlmaLinux glibc and kernel, and GitHub's archives of ICU and the AppImage runtime.
+- Scope B is on `fix/setup-fail-early`. An independent review found six faults, which are fixed there.
+
 ## Friction
+- ftp.gnu.org drops large downloads, so the sources come from a mirror.
 
 - `podman build --output type=local` left image layers out for cached images. `podman export` of a container gave the whole system.
 - The first UI walk and image builds ran beside another thread's timed run, before the bench was on main.
