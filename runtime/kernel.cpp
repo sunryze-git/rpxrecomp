@@ -25,6 +25,8 @@ constexpr int32_t kSwitchAccepted = 0, kSwitchNotFound = 2, kError = -1;
 // The resident titles root starts at boot: the HOME Menu (hbm.rpx) and the error display
 // (error.rpx). The HOME Menu runs when its bundle is there; otherwise, and for the error display,
 // a stand-in takes the foreground and hands it straight back.
+// These IDs and those below are America's. regional() makes them those of the console's region.
+constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull;
 constexpr uint64_t kErrorDisplayTitle = 0x000500301001110Aull;
 // The applets the HOME Menu switches to, which the kernel starts the first time they are asked for
 // (a stand-in returns the foreground for one without a program):
@@ -196,6 +198,12 @@ uint32_t upid_for(uint64_t title) {
     return (title >> 32) == 0x00050010 && (title >> 12 & 0xFFFF) == 0x40 ? kUpidMenu : kUpidGame;
 }
 
+// A system title of the console's region, which is that of the Wii U Menu it starts, from America's.
+uint64_t regional(uint64_t title) {
+    const uint64_t menu = g_state.loader.default_title ? g_state.loader.default_title() : 0;
+    return upid_for(menu) == kUpidMenu ? (title & ~kRegionDigit) | (menu & kRegionDigit) : title;
+}
+
 // A resident title's process, waiting for the foreground; null when the title has no program.
 KProcess *create_resident(uint64_t title, uint32_t upid) {
     Process *process = g_state.loader.load(title);
@@ -237,18 +245,19 @@ Target resolve(int32_t target) {
     case kUpidGame: to = find_by_upid(kUpidGame); break;
     case kTargetHomeMenu:
         to = find_home_menu();
-        if (!to && g_state.system) to = create_resident(kHomeMenuTitle, kUpidHomeMenu);
-        if (!to) found.title = kHomeMenuTitle;
+        if (!to && g_state.system) to = create_resident(home_menu_title(), kUpidHomeMenu);
+        if (!to) found.title = home_menu_title();
         break;
-    case kTargetErrorDisplay: found.title = kErrorDisplayTitle; break;
+    case kTargetErrorDisplay: found.title = regional(kErrorDisplayTitle); break;
     default:
         for (const auto &applet : kApplets) {
             if ((int32_t)applet.upid != target) continue;
             to = find_by_upid(applet.upid);
             if (to || !g_state.system) break;
             // coreinit would ask for a missing process again until its launch timeout.
-            if (g_state.loader.has_title && !g_state.loader.has_title(applet.title)) {
-                found.title = applet.title;
+            const uint64_t title = regional(applet.title);
+            if (g_state.loader.has_title && !g_state.loader.has_title(title)) {
+                found.title = title;
                 break;
             }
             // Overlay applets share one guest address space (Slot::Overlay). Evict a resident
@@ -263,7 +272,7 @@ Target resolve(int32_t target) {
                 }
                 break;
             }
-            to = create_resident(applet.title, applet.upid);
+            to = create_resident(title, applet.upid);
             break;
         }
         break;
@@ -654,7 +663,7 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
         to->call_args.assign(args, args + size);
     }
     // Root itself starts the HOME Menu at boot, which nobody asked to see.
-    if (!to && title && title != kErrorDisplayTitle && p.upid != kUpidRoot && g_state.loader.missing) {
+    if (!to && title && title != regional(kErrorDisplayTitle) && p.upid != kUpidRoot && g_state.loader.missing) {
         log("cannot open %016llX: no recompiled program", (unsigned long long)title);
         g_state.loader.missing(title);
     }
@@ -1056,8 +1065,10 @@ void boot_system(const TitleLoader &loader) {
 
 bool system_mode() { return g_state.system; }
 
+uint64_t home_menu_title() { return regional(kHomeMenuTitle); }
+
 bool has_home_menu() {
-    return g_state.system && (!g_state.loader.has_title || g_state.loader.has_title(kHomeMenuTitle));
+    return g_state.system && (!g_state.loader.has_title || g_state.loader.has_title(home_menu_title()));
 }
 
 Process *request_power_off() {

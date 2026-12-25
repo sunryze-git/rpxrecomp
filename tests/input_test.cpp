@@ -14,8 +14,10 @@ void ppc_no_process(const char *) { abort(); }
 bool kernel::in_foreground() { return true; }
 bool g_home_menu, g_system;
 int g_home_presses;
+constexpr uint64_t kHomeMenuTitle = 0x000500301001020Aull;
 std::vector<uint64_t> g_missing;
 bool kernel::has_home_menu() { return g_home_menu; }
+uint64_t kernel::home_menu_title() { return kHomeMenuTitle; }
 bool kernel::system_mode() { return g_system; }
 void iosu::press_home_button(const Process &) { g_home_presses++; }
 void display::missing_title(uint64_t title) { g_missing.push_back(title); }
@@ -220,7 +222,7 @@ int main() {
         read();
     }
     assert(g_home_presses == 1);
-    assert((g_missing == std::vector<uint64_t>{kernel::kHomeMenuTitle, 0}));
+    assert((g_missing == std::vector<uint64_t>{kHomeMenuTitle, 0}));
     assert(!call(impl_WPADSetExtensionCallback, {0, 0x2000}));
     assert(call(impl_WPADSetExtensionCallback, {0, 0}) == 0x2000);
     assert(!call(impl_WPADGetStatus));

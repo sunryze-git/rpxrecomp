@@ -107,7 +107,11 @@ struct TitleLoader {
     void (*leave)() = nullptr;
     Compiled (*compile)(uint64_t title_id) = nullptr;
 };
-constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull;
+// The digit of a system title's ID that differs between the regions.
+constexpr uint64_t kRegionDigit = 0xF00;
+constexpr bool is_home_menu(uint64_t title) { return (title & ~kRegionDigit) == 0x000500301001000Aull; }
+// The HOME Menu of the console's region.
+uint64_t home_menu_title();
 void boot_system(const TitleLoader &loader);
 bool system_mode();
 // Whether the HOME button has a HOME Menu to open.

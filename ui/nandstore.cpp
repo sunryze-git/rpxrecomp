@@ -247,20 +247,24 @@ QString NandStore::describeError(const QString &line) {
 
 std::vector<NandStore::SystemTitle> NandStore::systemTitles(const QString &dump) {
     std::vector<SystemTitle> titles;
+    QString region; // the digit that ? stands for, from the Menu, which is first in the list
     const QString nand = location() + "/mlc/sys/title", source = dump.isEmpty() ? QString() : dump + "/storage_mlc01/sys/title";
     for (const QStringList &fields : system_title_fields()) {
         const QString group = fields[1].section('/', 0, 0) + "/";
         QString low = fields[1].section('/', 1);
         if (low.contains('?')) {
+            const qsizetype digit = low.indexOf('?');
+            const bool menu = fields[0] == "menu";
             const QRegularExpression pattern(QRegularExpression::anchoredPattern(QString(low).replace('?', "[0-9a-fA-F]")));
-            low = configured_menu(location());
-            // Without a configured one, setup.sh takes the first in the dump.
+            low = menu ? configured_menu(location()) : region.isEmpty() ? QString() : low.replace(digit, 1, region);
+            // Without a configured Menu, setup.sh takes the first in the dump.
             for (const QString &place : {source, nand}) {
                 if (!low.isEmpty() || place.isEmpty()) continue;
                 for (const QString &found : QDir(place + "/" + group).entryList(QDir::Dirs, QDir::Name).filter(pattern))
                     if (low.isEmpty() && has_program(place, group + found)) low = found;
             }
             if (low.isEmpty()) continue;
+            if (menu) region = low.mid(digit, 1);
         }
         const bool installed = has_program(nand, group + low), buildable = !source.isEmpty() && has_program(source, group + low);
         if (installed || buildable) titles.push_back({fields[0], fields[1].section('/', 0, 0) + low, fields[3], installed, buildable});

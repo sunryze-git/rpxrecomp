@@ -1,21 +1,21 @@
 # The console's own apps that scripts/setup.sh builds and Cafe's setup counts, in build order:
 #   name:title directory:extra rpxrecomp options:label
-# name is the bundle's directory. The Wii U Menu's directory depends on the
-# region, which ? stands for. An app whose dump has no
-# program is left out. HOME Menu uses slot hbm, and the overlay applets share slot overlay.
+# name is the bundle's directory. ? stands for the console's region, which is that of its Wii U Menu:
+# 0 for Japan, 1 for America, 2 for Europe. An app whose dump has no program is left out. HOME Menu
+# uses slot hbm, and the overlay applets share slot overlay.
 menu:00050010/10040?00::Wii U Menu
-set:00050010/10047100::System Settings
-mii:00050010/1004a100::Mii Maker
-notif:00050010/1004d100::Notifications
-pcl:00050010/10048100::Parental Controls
-activitylog:00050010/1004c100::Daily Log
-chat:00050010/1005a100::Wii U Chat
-safe:00050010/1004e100::Health and Safety Information
-usersettings:00050010/10049100::User Settings
-frd:00050030/1001510a:--slot overlay:Friend List
-miiverse:00050030/1001610a:--slot overlay:Miiverse
-hbm:00050030/1001010a:--slot hbm:HOME Menu
-browser:00050030/1001210a:--slot overlay:Internet Browser
-dlmgr:00050030/1001810a:--slot overlay:Download Management
-manual:00050030/1001710a:--slot overlay:Wii U Electronic Manual
-eshop:00050030/1001410a:--slot overlay:Nintendo eShop
+set:00050010/10047?00::System Settings
+mii:00050010/1004a?00::Mii Maker
+notif:00050010/1004d?00::Notifications
+pcl:00050010/10048?00::Parental Controls
+activitylog:00050010/1004c?00::Daily Log
+chat:00050010/1005a?00::Wii U Chat
+safe:00050010/1004e?00::Health and Safety Information
+usersettings:00050010/10049?00::User Settings
+frd:00050030/10015?0a:--slot overlay:Friend List
+miiverse:00050030/10016?0a:--slot overlay:Miiverse
+hbm:00050030/10010?0a:--slot hbm:HOME Menu
+browser:00050030/10012?0a:--slot overlay:Internet Browser
+dlmgr:00050030/10018?0a:--slot overlay:Download Management
+manual:00050030/10017?0a:--slot overlay:Wii U Electronic Manual
+eshop:00050030/10014?0a:--slot overlay:Nintendo eShop

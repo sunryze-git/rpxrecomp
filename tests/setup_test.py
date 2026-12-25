@@ -88,13 +88,41 @@ with tempfile.TemporaryDirectory() as scratch:
     other.write_text("x")
     status, output, calls = setup("--title", "menu")
     assert status == 0 and f"10040200 -o {out}/bundles/menu" in calls, output
+    # The other apps are those of the Menu's region, in the console's settings or else in the dump.
+    status, output, calls = setup("--title", "set")
+    assert status and "unavailable title: set" in output, output
+    american, settings = settings, dump / "storage_mlc01/sys/title/00050010/10047200/code/settings.rpx"
+    home_menu = dump / "storage_mlc01/sys/title/00050030/1001020a/code/hbm.rpx"
+    for file in (settings, home_menu):
+        file.parent.mkdir(parents=True)
+        file.write_text("x")
+    status, output, calls = setup("--title", "set", "--title", "hbm")
+    assert status == 0 and f"10047200 -o {out}/bundles/set" in calls and f"1001020a -o {out}/bundles/hbm" in calls, output
+    config.write_text('<system><default_title_id type="hexBinary" length="8">0005001010040200</default_title_id></system>')
+    other.rename(other.with_name("men.txt"))
+    status, output, calls = setup("--only", "set")
+    assert status == 0 and f"10047200 -o {out}/bundles/set" in calls, output
+    # Without a Menu there, the region is that of the one in the NAND.
+    config.write_text("<system/>")
+    installed = nand / "mlc/sys/title/00050010"
+    shutil.rmtree(installed)
+    (installed / "10040200/code").mkdir(parents=True)
+    (installed / "10040200/code/men.rpx").write_text("x")
+    status, output, calls = setup("--only", "set")
+    assert status == 0 and f"10047200 -o {out}/bundles/set" in calls, output
+    # Without any Menu, an app is the first one in the dump.
+    shutil.rmtree(installed)
+    status, output, calls = setup("--only", "hbm")
+    assert status == 0 and f"1001020a -o {out}/bundles/hbm" in calls, output
+    other.with_name("men.txt").rename(other)
+    shutil.rmtree(home_menu.parents[1])
 
     # A tool that ends well without a usable build is no success, whichever part it is and however it is
     # asked for. Neither does the setup go on to the next part.
     everything = ("--skip", "nothing")
     ways = ("nothing", "no-library", "empty", "truncated", "old", "no-sources", "other", "changed")
-    asked = ((everything, "iosu ", "iosu"), (everything, "root.rpx", "root"), (("--title", "set"), "10047100", "set"),
-             (("--only", "set"), "10047100", "set"), (("--title", "set"), "10040200", "menu"),
+    asked = ((everything, "iosu ", "iosu"), (everything, "root.rpx", "root"), (("--title", "set"), "10047200", "set"),
+             (("--only", "set"), "10047200", "set"), (("--title", "set"), "10040200", "menu"),
              (("--skip", "menu", "--skip", "set"), "root.rpx", "root"))
 
     def broken(case):
@@ -123,6 +151,7 @@ with tempfile.TemporaryDirectory() as scratch:
     assert status and "the build of set ended" in output, output
     other.rename(other.with_name("men.txt"))
     menu.with_name("men.txt").rename(menu)
+    settings = american
     status, output, calls = setup("--only", "menu", FAKE_BREAK="nothing")
     assert status and "10040100 -o" in calls and "the build of menu ended" in output, output
     # With a MinGW compiler the builds are DLLs, and a library for Linux does not stand in for one.
