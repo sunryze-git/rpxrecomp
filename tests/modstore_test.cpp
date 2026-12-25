@@ -40,6 +40,13 @@ int main(int argc, char **argv) {
     qputenv("RECOMP_MODS_DIR", root.toUtf8());
     store.refresh();
     assert(store.modsDir() == root && !store.count());
+    // Given mod folders, such as a catalog's, this only checks that Cafe imports each of them.
+    if (argc > 1) {
+        for (const QString &mod : app.arguments().mid(1))
+            if (!store.importMod(mod)) qFatal("%s: %s", qPrintable(mod), qPrintable(store.status()));
+        assert(store.count() == argc - 1);
+        return 0;
+    }
 
     const QString game = "000500001234abcd", other = "0005000012340000";
     const QString native = scratch.path() + "/Native";
