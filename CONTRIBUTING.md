@@ -101,6 +101,20 @@ This target uses the tools on your PATH.
 - Describe the console's behavior in your own words and name the evidence, such as an address in a
   dump or a measurement on hardware.
 
+### Reading console code
+
+Test the console from the outside first. If that cannot answer a question about the system software,
+you may disassemble the smallest part that does, from your own dump.
+
+- Record the behavior in your own words, with the library, its version and the address. Do not
+  commit, paste or translate the code.
+- Write the implementation from those notes, and add a test that checks the behavior.
+- Never use leaked source code or SDKs.
+- AI tools may read such an excerpt only after a maintainer approves the question. Never give them
+  keys, certificates, account data or whole dumps.
+- For a game's own code, ask a maintainer first, with or without AI tools.
+- Delete the disassembly once the question is answered.
+
 ## AI-assisted contributions
 
 AI tools are welcome. A contribution made with one is held to the same standard as any other,
@@ -114,7 +128,8 @@ and the person who submits it is its author. That means:
 - Follow every rule in this guide: use the issue forms and the PR template, keep each PR to one
   problem, add tests and report what you ran. A tool skipping a rule is not a reason to skip it.
 - Keep console files, keys, dumps and captured assets away from AI tools, as you would from
-  commits and issues. See [Rules for content](#rules-for-content).
+  commits and issues. The only exception is an approved excerpt of system software, as described in
+  [Reading console code](#reading-console-code).
 - Agents working in this repository also follow [AGENTS.md](AGENTS.md).
 
 Maintainers may close issues and PRs that are unchecked, padded or that the author cannot
