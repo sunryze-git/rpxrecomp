@@ -349,7 +349,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/coreinit_test
 	$(BUILD)/process_test
 
-check-ui: check-modstore $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/window_test $(BUILD)/label_test $(BUILD)/guestview_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/ui_logs_test $(BUILD)/buildprogress_test
+check-ui: check-modstore check-modcatalog $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/window_test $(BUILD)/label_test $(BUILD)/guestview_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/ui_logs_test $(BUILD)/buildprogress_test
 	$(BUILD)/buildprogress_test
 	$(BUILD)/preferences_test
 	$(BUILD)/crashreport_test
@@ -481,16 +481,25 @@ NANDSTORE_SOURCES := ../ui/nandstore.cpp $(BUILD)/moc_nandstore.cpp $(MOD_SOURCE
 check-modstore: $(BUILD)/modstore_test
 	$<
 
+.PHONY: check-modcatalog
+check-modcatalog: $(BUILD)/modcatalog_test
+	$<
+
+$(BUILD)/moc_modcatalog.cpp: ../ui/modcatalog.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml Qt6Network) $< -o $@
+
 $(BUILD)/moc_modstore.cpp: ../ui/modstore.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/modstore_test: modstore_test.cpp qt_write.h ../ui/modstore.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
+$(BUILD)/modcatalog_test: modcatalog_test.cpp catalog_server.h qt_write.h ../ui/modcatalog.cpp $(BUILD)/moc_modcatalog.cpp ../ui/modstore.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
 $(BUILD)/nandstore_test: nandstore_test.cpp $(NANDSTORE_SOURCES)
 $(BUILD)/consolestore_test: consolestore_test.cpp qt_write.h ../ui/consolestore.cpp $(BUILD)/moc_consolestore.cpp ../runtime/ucdb.cpp $(NANDSTORE_SOURCES)
 
-$(BUILD)/modstore_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS)
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan) -lpthread -ldl
+$(BUILD)/modstore_test $(BUILD)/modcatalog_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS)
+	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Network Qt6Qml vulkan) -lpthread -ldl
 
 $(BUILD)/moc_titles.cpp: ../ui/titles.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
@@ -537,7 +546,7 @@ $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
 	{ echo "module Cafe.Ui"; for file in $(basename $(notdir $^)); do \
 	    case $$file in Theme|GameOptionList) printf 'singleton ' ;; esac; echo "$$file 1.0 $$file.qml"; done; } > $@
 
-$(BUILD)/window_test: window_test.cpp ../ui/typeface.h $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
+$(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/modcatalog.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore modcatalog consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6Test vulkan) -lpthread -ldl
 
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir
