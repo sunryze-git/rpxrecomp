@@ -26,6 +26,19 @@ Item {
     readonly property bool canPlay: !host.stopping && (isRunning || !starting && !NandStore.busy && titleId.length > 0 && !(running && !compiled))
     readonly property int gutter: Theme.gutter(width)
     property int section: 0
+    // Its Mods show the catalog's instead of the installed ones.
+    property bool finding: false
+    onTitleIdChanged: finding = false
+    onSectionChanged: finding = false
+    onFindingChanged: scroller.toTop()
+    function closeFind() {
+        finding = false
+        part.item.focusFind()
+    }
+    Keys.onPressed: event => {
+        event.accepted = finding && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)
+        if (event.accepted) closeFind()
+    }
     // Whether Save data says how the last command ended.
     readonly property bool showsSaveResult: section === 2 && NandStore.backupId === titleId && ["backup", "restore"].includes(NandStore.lastJob)
 
@@ -37,11 +50,11 @@ Item {
               : Qt.formatDate(date, date.getFullYear() === now.getFullYear() ? "MMMM d" : "MMMM d, yyyy")) + time
     }
     function focusFirst() {
-        tabs.forceActiveFocus(Qt.TabFocusReason)
+        (finding ? backButton : tabs).forceActiveFocus(Qt.TabFocusReason)
         return true
     }
     function focusPlay() {
-        if (!playButton.visible || !playButton.enabled) return false
+        if (finding || !playButton.visible || !playButton.enabled) return false
         playButton.forceActiveFocus(Qt.TabFocusReason)
         return true
     }
@@ -65,11 +78,12 @@ Item {
             x: page.gutter - leftPadding - 3
             anchors.verticalCenter: parent.verticalCenter
             symbol: "back"
-            text: "Library"
+            width: Math.min(implicitWidth, page.width / 2)
+            text: page.finding ? page.name : "Library"
             quiet: true
             link: true
-            KeyNavigation.down: stopButton.visible ? stopButton : playButton
-            onClicked: page.back()
+            KeyNavigation.down: page.finding ? null : stopButton.visible ? stopButton : playButton
+            onClicked: page.finding ? page.closeFind() : page.back()
         }
         ControlLabel {
             id: slash
@@ -86,7 +100,7 @@ Item {
             parent: header.line
             x: slash.x + slash.width + Theme.s3
             anchors.verticalCenter: parent.verticalCenter
-            text: "Game settings"
+            text: page.finding ? "Find mods" : "Game settings"
             color: Theme.ink
             font.pixelSize: Theme.tBody
             font.weight: Font.Medium
@@ -95,11 +109,13 @@ Item {
     }
 
     ScrollPage {
+        id: scroller
         y: header.height
         width: parent.width
         height: parent.height - y
 
         Item {
+            visible: !page.finding
             width: parent.width
             height: 76 + Theme.s4
             TitleCover {
@@ -169,14 +185,16 @@ Item {
         }
         Tabs {
             id: tabs
+            visible: !page.finding
             label: "Game settings section"
             model: ["Options", "Mods", "Save data", "Files"]
             currentIndex: page.section
             onActivated: index => page.section = index
         }
         Loader {
+            id: part
             width: parent.width
-            sourceComponent: [options, mods, saves, files][page.section]
+            sourceComponent: page.finding ? findMods : [options, mods, saves, files][page.section]
         }
     }
 
@@ -195,6 +213,20 @@ Item {
             name: page.name
             running: page.running || page.starting
             runningName: page.runningName
+            onFind: {
+                page.finding = true
+                backButton.forceActiveFocus(Qt.TabFocusReason)
+            }
+        }
+    }
+    Component {
+        id: findMods
+        FindMods {
+            titleId: page.titleId
+            name: page.name
+            running: page.running || page.starting
+            runningName: page.runningName
+            onFocusLost: page.focusFirst()
         }
     }
     Component {

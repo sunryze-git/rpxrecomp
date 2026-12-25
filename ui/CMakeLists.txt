@@ -23,7 +23,7 @@ qt_add_qml_module(cafe
     NO_PLUGIN
     OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Cafe/Ui
     QML_FILES
-        Main.qml GamePad.qml Shell.qml Library.qml Mods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Sidebar.qml GameSettings.qml GameOptions.qml GameOptionList.qml PageHeader.qml FocusRing.qml CafeScrollBar.qml
+        Main.qml GamePad.qml Shell.qml Library.qml Mods.qml FindMods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Sidebar.qml GameSettings.qml GameOptions.qml GameOptionList.qml PageHeader.qml FocusRing.qml CafeScrollBar.qml
         Theme.qml CafeButton.qml CafeDialog.qml ControlLabel.qml Icon.qml NavItem.qml Notice.qml SessionBar.qml Tabs.qml TitleCover.qml CafeSwitch.qml CafeSlider.qml CafeTextField.qml Segmented.qml SettingRow.qml SettingGroup.qml
         ValueSlider.qml NumberField.qml ResetRow.qml RestartRow.qml KeyBinder.qml ControllerBinder.qml ControllerSetup.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
         ControlsSettings.qml PerformanceOverlay.qml CompilePopup.qml SetupGuide.qml

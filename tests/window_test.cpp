@@ -1,5 +1,7 @@
 // Drives the window's scene with key presses: what starts a title, what stops it from starting, and where
 // the focus goes. The host and the guest's picture are stand-ins.
+#include "modcatalog.h"
+#include "catalog_server.h"
 #include "consolestore.h"
 #include "controllers.h"
 #include "latinkey.h"
@@ -26,6 +28,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <cstdio>
+#include <functional>
 #include <sys/file.h>
 #include <vector>
 
@@ -313,6 +316,12 @@ int main(int argc, char **argv) {
     qmlRegisterSingletonType<Preferences>("Cafe.Ui", 1, 0, "Preferences", [](QQmlEngine *, QJSEngine *) -> QObject * { return new Preferences; });
     qmlRegisterSingletonType<Controllers>("Cafe.Ui", 1, 0, "Controllers", [](QQmlEngine *, QJSEngine *) -> QObject * { return new Controllers; });
     qmlRegisterSingletonType<NandStore>("Cafe.Ui", 1, 0, "NandStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new NandStore; });
+    static Server server; // the catalog of mods, from before the window opens
+    qmlRegisterSingletonType<ModCatalog>("Cafe.Ui", 1, 0, "ModCatalog", [](QQmlEngine *, QJSEngine *) -> QObject * {
+        auto *catalog = new ModCatalog;
+        catalog->setSource(server.url() + "index.json", server.url());
+        return catalog;
+    });
     qmlRegisterSingletonType<ModStore>("Cafe.Ui", 1, 0, "ModStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ModStore; });
     qmlRegisterSingletonType<ConsoleStore>("Cafe.Ui", 1, 0, "ConsoleStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ConsoleStore; });
     qmlRegisterSingletonType<ShaderCache>("Cafe.Ui", 1, 0, "ShaderCache", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ShaderCache; });
@@ -1823,6 +1832,232 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
     CHECK(started == QStringList{kFirst} && QFile::exists(built));
     end({});
+    // Find mods lists the catalog's mods for the game, and is what connects to it.
+    {
+        auto *catalog = window.engine()->singletonInstance<ModCatalog *>("Cafe.Ui", "ModCatalog");
+        const QString id = kSecond;
+        const auto files = [&](const QString &mod, const QString &version) {
+            return Files{{"mod.toml", manifest(mod, version, "name = \"" + mod.toUtf8() + "\"\n", id)}, {"content/data", QByteArray(300'000, 'x')}};
+        };
+        const auto publish = [&](const QString &version) {
+            QJsonArray list;
+            for (const QString mod : {"dials", "shelves"}) {
+                const Files these = files(mod, version);
+                for (const auto &[path, data] : these.asKeyValueRange()) server.files["/" + commit + "/mods/" + mod + "/" + path] = data;
+                auto entry = listed(mod, version, these, id);
+                entry["name"] = "<b>" + mod + "</b>";
+                entry["author"] = "<i>Ada</i>";
+                list << entry;
+            }
+            auto newer = listed("newer", version, {{"mod.toml", "text"}}, id);
+            newer["min_cafe"] = "9.0.0";
+            list << newer << listed("elsewhere", version, {{"mod.toml", "text"}}, kFirst);
+            server.files["/index.json"] = index(list);
+        };
+        app.setApplicationVersion("v1.0.0");
+        settings(kSecond);
+        QTest::qWait(100);
+        CHECK(server.requests.isEmpty());
+        // Without the list it says so, and Try again asks once more.
+        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(find("Could not load the list of mods") && focused() == "Second");
+        publish("1.0.0");
+        press(Qt::Key_Down);
+        CHECK(focused() == "Try again");
+        press(Qt::Key_Return);
+        CHECK(plain("<b>dials</b>") && find("3 mods for Second. A person checked each one before it was listed."));
+        CHECK(!find("Mod elsewhere") && find("Needs Cafe 9.0.0 or newer"));
+        const auto named = [&](const QString &name) {
+            const std::function<QQuickItem *(QQuickItem *)> look = [&](QQuickItem *from) -> QQuickItem * {
+                if (from->isVisible() && from->property("symbol").isValid() && QAccessible::queryAccessibleInterface(from)
+                    && QAccessible::queryAccessibleInterface(from)->text(QAccessible::Name) == name) return from;
+                for (QQuickItem *child : from->childItems())
+                    if (QQuickItem *found = look(child)) return found;
+                return nullptr;
+            };
+            return look(view->contentItem());
+        };
+        CHECK(!named("Install Mod newer")->isEnabled());
+        // Down goes from mod to mod and Right along its buttons, all on screen, at each size and in both modes.
+        // Left is the way out.
+        const auto mode = preferences->values().value("mode");
+        for (const QSize size : {QSize(760, 480), QSize(960, 636)})
+            for (const int dark : {0, 1}) {
+                preferences->set("mode", dark);
+                window.resize(size);
+                press(Qt::Key_Back);
+                CHECK(focused() == "Find mods");
+                press(Qt::Key_Return);
+                CHECK(focused() == "Second" && named("Install <b>dials</b>") && named("Install <b>dials</b>")->isEnabled());
+                QStringList walked;
+                for (const Qt::Key key : {Qt::Key_Down, Qt::Key_Right, Qt::Key_Down, Qt::Key_Left, Qt::Key_Down}) {
+                    press(key);
+                    QTest::qWait(50);
+                    QQuickItem *item = view->activeFocusItem();
+                    walked << QAccessible::queryAccessibleInterface(item)->text(QAccessible::Name);
+                    const QRectF box = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+                    if (!QRectF(0, 0, size.width(), size.height()).contains(box)) qFatal("%s is off screen", qPrintable(walked.last()));
+                }
+                CHECK(walked == QStringList{"Details of <b>dials</b>", "Install <b>dials</b>", "Install <b>shelves</b>",
+                                            "Details of <b>shelves</b>", "Details of Mod newer"});
+                press(Qt::Key_Left);
+                CHECK(inSidebar());
+                press(Qt::Key_Right);
+                CHECK(focused() == "Second");
+            }
+        preferences->set("mode", mode);
+        window.resize(1280, 720);
+        // The details, with a link to the source.
+        named("Details of <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(plain("<i>Ada</i>") && find("hud") && find("300.1 kB, 2 files"));
+        QDesktopServices::setUrlHandler("https", &browser, "open");
+        QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("example.com/")));
+        CHECK(browser.opened == QUrl("https://example.com/"));
+        QDesktopServices::unsetUrlHandler("https");
+        // Installing keeps the focus near, and the mod is on.
+        named("Install <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        const auto has = [&](const QString &mod, const QString &version) {
+            for (const auto &item : mods->modsForTitle(kSecond))
+                if (item.toMap()["package"] == mod) return item.toMap()["version"] == version && item.toMap()["enabled"].toBool();
+            return false;
+        };
+        CHECK(has("dials", "1.0.0") && find("Installed") && !named("Install <b>dials</b>") && focused() == "Hide details");
+        // B goes back to the button that opened the page.
+        press(Qt::Key_Back);
+        CHECK(focused() == "Find mods" && find("Game settings") && find("dials"));
+        // The next version is an update. Cancel stops its download and takes nothing away.
+        publish("1.10.0");
+        press(Qt::Key_Return);
+        CHECK(find("Words. Version 1.10.0, you have 1.0.0"));
+        server.silent = true;
+        named("Update <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(catalog->received() > 0 && named("Cancel <b>dials</b>") && !named("Install <b>shelves</b>")->isEnabled());
+        CHECK(focused() == "Cancel");
+        press(Qt::Key_Return);
+        CHECK(catalog->installing().isEmpty() && focused() == "Update" && has("dials", "1.0.0"));
+        // A download goes on while another page is open, which then says how it went.
+        press(Qt::Key_Return);
+        CHECK(catalog->received() > 0);
+        open(3);
+        CHECK(catalog->installing() == "dials");
+        server.release();
+        CHECK(has("dials", "1.10.0") && find("Replaced dials 1.0.0 with 1.10.0. The old mod.toml is now mod.toml.previous"));
+        // The page of another game shows that a download goes on, and can stop it.
+        server.silent = true;
+        settings(kSecond);
+        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled() == false);
+        server.release();
+        CHECK(named("Install <b>shelves</b>")->isEnabled());
+        server.silent = true;
+        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(catalog->received() > 0);
+        settings(kFirst);
+        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(find("A mod for another game is downloading. You can install one here after it."));
+        CHECK(named("Install Mod elsewhere") && !named("Install Mod elsewhere")->isEnabled());
+        press(Qt::Key_Down);
+        CHECK(focused() == "Cancel");
+        press(Qt::Key_Return);
+        CHECK(catalog->installing().isEmpty() && focused() == "Details" && named("Install Mod elsewhere")->isEnabled());
+        server.release();
+        press(Qt::Key_Back);
+        // Without a connection the earlier list stays, with a way to try again. A damaged entry is counted.
+        const QByteArray good = server.files["/index.json"];
+        server.files["/index.json"] = QByteArray(good).replace("\"newer\"", "\"NEWER\"");
+        server.status = 500;
+        settings(kSecond);
+        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(find("The mods are not available right now. Try again later. This is the list from before.") && find("Mod newer"));
+        server.status = 200;
+        press(Qt::Key_Down);
+        CHECK(focused() == "Try again");
+        press(Qt::Key_Return);
+        CHECK(focused() == "Details" && !find("Try again") && !find("Mod newer") && find("1 mod in the list is damaged and not shown. The list is for all games."));
+        server.files["/index.json"] = good;
+        press(Qt::Key_Back);
+        // A download from the earlier list says how it went, beside why the list is old.
+        server.status = 500;
+        press(Qt::Key_Return);
+        const char *old = "The mods are not available right now. Try again later. This is the list from before.";
+        CHECK(find(old) && named("Install <b>shelves</b>"));
+        server.status = 200;
+        const auto kept = server.files.take("/" + commit + "/mods/shelves/content/data");
+        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(find("The mods are not available right now. Try again later.") && find(old) && find("Try again")->isEnabled());
+        server.files["/" + commit + "/mods/shelves/content/data"] = kept;
+        // Another game's page does not show that error. Its focus stays on the page when the other download ends.
+        server.silent = true;
+        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(catalog->received() > 0);
+        settings(kFirst);
+        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(find("A mod for another game is downloading. You can install one here after it.") && !find("Try again")->isEnabled());
+        named("Cancel the download of the other mod")->forceActiveFocus(Qt::TabFocusReason);
+        server.files["/" + commit + "/mods/shelves/mod.toml"] = "damaged";
+        for (auto &[socket, rest] : server.held) rest.fill('?');
+        server.release();
+        CHECK(catalog->installing().isEmpty() && focused() == "Details" && !find("Try again later."));
+        CHECK(catalog->failedId() == "shelves" && !find(catalog->error() + "."));
+        press(Qt::Key_Back);
+        publish("1.10.0");
+        // Its own page takes the focus from a Cancel that is gone.
+        settings(kSecond);
+        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled());
+        server.silent = true;
+        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(catalog->received() > 0);
+        press(Qt::Key_Back);
+        press(Qt::Key_Return);
+        named("Cancel <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+        server.release();
+        CHECK(has("shelves", "1.10.0") && focused() == "Details");
+        CHECK(mods->removeMod("shelves"));
+        press(Qt::Key_Back);
+        // A storage task ends it.
+        write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
+        settings(kSecond);
+        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled());
+        server.silent = true;
+        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(catalog->received() > 0);
+        write(base + "/hold", "");
+        write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
+        nand->rebuildTitle(kSecond, "Second");
+        CHECK(nand->busy() && catalog->installing().isEmpty() && !has("shelves", "1.10.0"));
+        CHECK(find("Stopped the download of a mod"));
+        CHECK(find("You can install mods when the current task finishes.") && !named("Install <b>shelves</b>")->isEnabled());
+        QFile::remove(base + "/hold");
+        CHECK(!nand->busy());
+        press(Qt::Key_Escape);
+        server.silent = false;
+        // A server that fails afterwards is named on the page.
+        CHECK(named("Install <b>shelves</b>")->isEnabled());
+        server.status = 500;
+        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(find("The mods are not available right now. Try again later.") && focused() == "Install");
+        press(Qt::Key_Escape);
+        CHECK(focused() == "Find mods" && mods->removeMod("dials"));
+        app.setApplicationVersion("1a2b3c4d");
+    }
     // Names from titles and mods are shown as they are, never read as markup. An image in one would be fetched.
     {
         const QByteArray marked = (base + "/meta/3").toUtf8();
@@ -1844,7 +2079,7 @@ int main(int argc, char **argv) {
         write(base + "/versioned/mod.toml", QByteArray("[mod]\nid = \"versioned\"\nversion = \"1.2.0\"\ntitle_ids = [\"") + kSecond + "\"]\n");
         CHECK(mods->importMod(base + "/versioned"));
         QTest::qWait(50);
-        CHECK(find("Version 1.2.0. No runtime or code changes"));
+        CHECK(find("Version 1.2.0. Changes nothing"));
         // A mod for another program says that it is not used.
         const QByteArray hash(64, 'a'), foreign(64, 'b');
         write(base + "/foreign/mod.toml", QByteArray("[mod]\nprograms = [\"") + foreign + "\"]\ntitle_ids = [\"" + kSecond + "\"]\n");
@@ -1854,7 +2089,7 @@ int main(int argc, char **argv) {
         qputenv("CAFE_BUILD_ROOT", base.toUtf8());
         CHECK(mods->importMod(base + "/foreign"));
         QTest::qWait(50);
-        CHECK(find("Made for another version of this game, so it is not used. No runtime or code changes"));
+        CHECK(find("Made for another version of this game, so it is not used. Changes nothing"));
         qunsetenv("CAFE_PACKAGE_ROOT");
         qunsetenv("CAFE_BUILD_ROOT");
         CHECK(mods->removeMod("foreign"));
