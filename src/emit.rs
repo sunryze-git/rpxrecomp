@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 const CHUNK_BYTES: usize = 1 << 20;
 
+#[derive(Default)]
 pub struct Options {
     pub runtime: PathBuf,
     pub trace_pc: bool,
@@ -1224,16 +1225,7 @@ pub fn emit_mixed(
     let mut lowered = BTreeSet::new();
     let mut chunk = crate::emit_llvm::Chunk::default();
     let program = Program::analyze(rpx, &BTreeSet::new());
-    let options = Options {
-        runtime: PathBuf::new(),
-        trace_pc: false,
-        llvm: false,
-        title_id: 0,
-        app: String::new(),
-        slot: None,
-        interrupt_tests: false,
-        real_gx2: false,
-    };
+    let options = Options::default();
     let host_functions = BTreeMap::new();
     let save_points = BTreeSet::new();
     let mut emitter = Emitter {
@@ -1287,14 +1279,8 @@ mod tests {
     ) -> String {
         let program = Program::analyze(rpx, &host_functions.keys().copied().collect());
         let options = Options {
-            runtime: PathBuf::new(),
-            trace_pc: false,
-            llvm: false,
-            title_id: 0,
-            app: String::new(),
-            slot: None,
             interrupt_tests,
-            real_gx2: false,
+            ..Options::default()
         };
         let mut emitter = Emitter {
             program: &program,
@@ -1317,13 +1303,8 @@ mod tests {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("modules")).unwrap();
         let options = Options {
             runtime: PathBuf::from("runtime"),
-            trace_pc: false,
-            llvm: false,
-            title_id: 0,
             app: "app".into(),
-            slot: None,
-            interrupt_tests: false,
-            real_gx2: false,
+            ..Options::default()
         };
         let mut main = Rpx::from_code(0x1000, 0x1000, &[0x4E80_0020]);
         let mut lib = Rpx::from_code(0x2000, 0x2000, &[0x4800_0000]);
@@ -1399,13 +1380,8 @@ mod tests {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("app")).unwrap();
         let options = Options {
             runtime: PathBuf::from("runtime"),
-            trace_pc: false,
-            llvm: false,
-            title_id: 0,
             app: "../$(shell id)".into(),
-            slot: None,
-            interrupt_tests: false,
-            real_gx2: false,
+            ..Options::default()
         };
         let output = Output::new(&scratch.path, &[]).unwrap();
         assert!(write(&modules, output, &options).is_err());
@@ -1486,13 +1462,8 @@ mod tests {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("hooks")).unwrap();
         let options = Options {
             runtime: PathBuf::from("runtime"),
-            trace_pc: false,
-            llvm: false,
-            title_id: 0,
             app: "app".into(),
-            slot: None,
-            interrupt_tests: false,
-            real_gx2: false,
+            ..Options::default()
         };
         write(&modules, Output::new(&scratch.path, &[]).unwrap(), &options).unwrap();
         let read = |name| fs::read_to_string(scratch.path.join(name)).unwrap();
