@@ -597,6 +597,38 @@ void packaged() {
         store.play("0005001010047100", "System Settings");
         assert(launched && !store.busy());
     }
+    // An update of Cafe can need its system files compiled again after the dump and the firmware are gone.
+    // The storage has the root program, and the last build says where the firmware was.
+    {
+        write(data + "/nand/slc/title/00050010/1000400a/code/root.rpx", "rpx");
+        assert(QDir().rename(data + "/dumps", base + "/elsewhere"));
+        assert(QFile::remove(build + "/root/app.so"));
+        NandStore store;
+        listen(store);
+        store.recheck();
+        assert(store.playBlocked().isEmpty() && !store.hasDump());
+        const auto build_core = [&] {
+            store.play("0005001010047100", "System Settings");
+            if (store.busy()) waiting.exec();
+            return store.succeeded() && QFile::exists(build + "/root/app.so") && QFile::exists(build + "/iosu/iosu.so");
+        };
+        assert(build_core());
+        // IOSU needs the firmware and no dump.
+        assert(QFile::remove(build + "/iosu/iosu.so"));
+        store.recheck();
+        assert(store.playBlocked() == "Choose your console's decrypted firmware on the Storage page" && !build_core());
+        write(build + "/iosu/iosu.sources", QByteArray(64, '0') + "  " + (base + "/elsewhere/fw/fw-body.bin").toUtf8() + '\n');
+        NandStore next;
+        next.recheck();
+        assert(next.hasFirmware() && next.firmwarePath() == base + "/elsewhere/fw/fw-body.bin" && next.playBlocked().isEmpty());
+        // Not a file that is gone as well.
+        write(build + "/iosu/iosu.sources", QByteArray(64, '0') + "  " + (base + "/gone.bin").toUtf8() + '\n');
+        assert(NandStore().firmwarePath() == data + "/dumps/fw/fw-body.bin");
+        // Without the root program anywhere, the dump is what is missing.
+        assert(QFile::remove(build + "/root/app.so") && QFile::remove(data + "/nand/slc/title/00050010/1000400a/code/root.rpx"));
+        store.recheck();
+        assert(store.playBlocked() == "Choose your console dump on the Storage page");
+    }
     // Without its recompiler it does not send the user to a source tree.
     assert(QFile::remove(package + "/bin/rpxrecomp"));
     assert(NandStore().missingTools().contains("Download Cafe again"));
@@ -1225,9 +1257,9 @@ int main(int argc, char **argv) {
     assert(builder.succeeded() && builder.exists() && !QFile::exists(nand + "/marker") && backups().size() == 1);
     assert(QFile::exists(scratch.path() + "/" + backups()[0] + "/marker") && message.contains(backups()[0]));
 
-    // The console's root program is compiled from the dump, so a dump without it is good for nothing new.
+    // The console's root program is compiled from the dump or the storage. Without it in either, nothing new can be.
     const QString rootProgram = console + "/system/title/00050010/1000400a/code/root.rpx";
-    assert(QFile::remove(rootProgram));
+    assert(QFile::remove(rootProgram) && QFile::remove(nand + "/slc/title/00050010/1000400a/code/root.rpx"));
     builder.recheck();
     assert(builder.exists() && builder.nandProblem().isEmpty() && !builder.hasDump() && !builder.missingTools().isEmpty());
     assert(builder.dumpStatus().contains("system/title/00050010/1000400a/code/root.rpx") && builder.dumpStatus().contains("from your console"));

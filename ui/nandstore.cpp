@@ -122,7 +122,7 @@ QStringList missing_system_parts(const QString &system, const QString &prefix) {
     return missing;
 }
 
-// The console's root program, which every title runs under and which is compiled from the dump.
+// The console's root program, which every title runs under. It is compiled from the dump, or without one from the NAND.
 const char *const root_program = "title/00050010/1000400a/code/root.rpx";
 
 // What a storage folder that was just created from a dump lacks.
@@ -312,6 +312,13 @@ NandStore::NandStore(QObject *parent)
     firmware = !envFw.isEmpty()   ? QDir::cleanPath(envFw)
              : !savedFw.isEmpty() ? QDir::cleanPath(savedFw)
                                   : default_firmware;
+    // The last build says where the firmware was, for example when setup.sh was run by hand.
+    if (envFw.isEmpty() && savedFw.isEmpty() && !QFileInfo(firmware).isFile()) {
+        QFile sources(output_directory() + "/iosu/iosu.sources");
+        // As sha256sum writes it: the hash, two characters and the path.
+        const QString last = sources.open(QIODevice::ReadOnly) ? QString::fromUtf8(sources.readLine()).mid(66).trimmed() : QString();
+        if (QFileInfo(last).isFile()) firmware = QDir::cleanPath(last);
+    }
     if (program.isEmpty()) program = QCoreApplication::applicationFilePath();
     program_identity = file_identity(program);
     // Kept open, so that the running program can still be read after a build replaced it.
@@ -404,7 +411,9 @@ QStringList NandStore::missingCore() const {
 
 QString NandStore::partsBlocked(const QStringList &parts, const QString &place) const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
-    if (!dump_builds)
+    const bool stored = QFileInfo(root + "/slc/" + root_program).isFile();
+    const auto from_dump = [&](const QString &part) { return part != "iosu" && !(part == "root" && stored); };
+    if (!dump_builds && std::ranges::any_of(parts, from_dump))
         return QFileInfo(dumps + "/storage_mlc01/sys/title").isDir()
             ? QString("Copy system/") + root_program + " from your console into the dump, then recheck it " + place
             : "Choose your console dump " + place;
@@ -412,7 +421,8 @@ QString NandStore::partsBlocked(const QStringList &parts, const QString &place) 
     return {};
 }
 
-QString NandStore::buildBlocked() const { return partsBlocked(missingCore(), "above"); }
+// The apps are only in the dump.
+QString NandStore::buildBlocked() const { return partsBlocked(missingCore() << "apps", "above"); }
 
 QString NandStore::playBlocked() const {
     const QStringList core = missingCore();
@@ -1183,7 +1193,7 @@ void NandStore::play(const QString &id, const QString &name, bool outdated, bool
     if (id.startsWith("00050000")) return buildGame("play", id, name, ready && isReady, launch);
     QStringList needed = missingCore();
     const QString failed = "Could not get " + name + " ready";
-    if (const QString blocked = partsBlocked(needed); !blocked.isEmpty()) return finish(failed + ". " + blocked + ".", false);
+    if (const QString blocked = partsBlocked(ready ? needed : needed + QStringList{id}); !blocked.isEmpty()) return finish(failed + ". " + blocked + ".", false);
     if (!ready) {
         const auto titles = systemTitles(dumps);
         const auto title = std::ranges::find_if(titles, [&](const SystemTitle &each) { return each.id.compare(id, Qt::CaseInsensitive) == 0 && each.buildable; });
