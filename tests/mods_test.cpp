@@ -141,14 +141,10 @@ static void write(const fs::path &p, const std::string &s) {
 }
 
 static void set_mods_dir(const char *value) {
-#ifdef _WIN32
-  _putenv_s("RECOMP_MODS_DIR", value);
-#else
   if (*value)
     setenv("RECOMP_MODS_DIR", value, 1);
   else
     unsetenv("RECOMP_MODS_DIR");
-#endif
 }
 
 static void original(PPCContext *c) { c->r[3] = 1; }

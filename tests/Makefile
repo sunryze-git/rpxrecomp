@@ -279,10 +279,9 @@ $(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
 $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
 	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 check-vulkan: check-vulkan-zero-alloc
-.PHONY: check-vulkan-zero-alloc gx2_zero_alloc_test
+.PHONY: check-vulkan-zero-alloc
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $<
-gx2_zero_alloc_test: $(BUILD)/gx2_zero_alloc_test
 $(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gx2_zero_alloc.map $(VK_RASTER_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(ZERO_ALLOC_FLAGS) -o $@ $< $(VK_RASTER_OBJECTS) $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
@@ -589,10 +588,6 @@ $(BUILD)/ucdb_test: ucdb_test.cpp check.h files.h ../runtime/ucdb.cpp ../runtime
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
 
-.PHONY: latte_test latte_tcl_test
-latte_test: $(BUILD)/latte_test
-latte_tcl_test: $(BUILD)/latte_tcl_test
-
 $(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
     ../runtime/gx2_page_table.h ../runtime/host_workers.h ../runtime/host_cores.h
 
@@ -797,7 +792,7 @@ check-vulkan: check-draw-lookups
 check-draw-lookups: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< draw-address-lookups
 
-# Vulkan resources and device (scope 6) tests.
+# Vulkan resources and device tests.
 .PHONY: check-vulkan-resources
 check-vulkan: check-vulkan-resources
 check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
