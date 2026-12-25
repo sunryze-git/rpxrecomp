@@ -169,6 +169,34 @@ class CleanStaleTmpTest(unittest.TestCase):
             self.assertTrue(matching_link.is_symlink())
             self.assertTrue(symlink_target.is_dir())
 
+    def test_apply_keeps_git_checkouts_under_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmp_root = root / "tmp"
+            tmp_root.mkdir()
+            repo = make_synthetic_repo(root)
+            worktree = tmp_root / "rpx-worktree"
+            clone = tmp_root / "rpx-clone"
+            nested = tmp_root / "rpx-nested" / "deep" / "clone"
+            git(repo, "worktree", "add", "-b", "topic", str(worktree))
+            git(root, "clone", "-q", str(repo), str(clone))
+            git(root, "clone", "-q", str(repo), str(nested))
+            for checkout in (worktree, clone, nested):
+                (checkout / "unsaved.txt").write_text("work\n", encoding="utf-8")
+            late = tmp_root / "rpx-late"
+            late.mkdir()
+            backdate_tree(tmp_root, time.time() - 6 * 3600)
+
+            candidates = CLEAN.scan_tmp_dirs(tmp_root, ("rpx*",), 4 * 3600)
+            self.assertEqual({c.path.name: c.action for c in candidates},
+                             {"rpx-clone": "skip", "rpx-late": "remove", "rpx-nested": "skip", "rpx-worktree": "skip"})
+            git(root, "clone", "-q", str(repo), str(late))
+            removed, _, errors = CLEAN.apply_tmp_removals(candidates)
+            self.assertEqual((removed, len(errors)), (0, 1))
+            for checkout in (worktree, clone, nested):
+                self.assertTrue((checkout / "unsaved.txt").is_file())
+            self.assertTrue((late / "README.md").is_file())
+
 
 class CleanStaleWorktreeTest(unittest.TestCase):
     def test_worktree_dry_run_and_apply_preserve_main_and_branch_refs(self) -> None:
