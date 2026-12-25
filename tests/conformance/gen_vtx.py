@@ -841,26 +841,6 @@ def hang_suite(s):
         index_type(s, kind, [5, 0, 63, 1, 62, 2, 31, 32])
 
 
-def probe_suite(s):
-    """A few cases of each kind, for the first console pass."""
-    data = vertex_data(s.rng, [32] * 4, True, 16, 16, VERTS)
-    s.capture("probe_raw_f32x4", "format", [Vtx(0, 0x23, num=NUM_SCALED, endian=SWAP_8IN32, mega_count=15)], data)
-    for t in (0x00, 0x01, 0x09, 0x0B, 0x13):
-        tname, _, size, _, bits, floating = GX2_TYPES[t]
-        d = vertex_data(s.rng, bits, floating, size, 16, VERTS)
-        streams = [FetchStream(k, 0, 0, t | f, endian=e)
-                   for k, (e, f) in enumerate(((3, 0), (0, FLAG_INT), (1, FLAG_SIGNED), (2, FLAG_SCALED)))]
-        s.capture(f"probe_gx2_{tname}", "format", None, d, streams=streams)
-    streams = [FetchStream(0, 0, 0, 0x13 | FLAG_SCALED), FetchStream(1, 0, 0, 0x13 | FLAG_SCALED, 1, 1),
-               FetchStream(2, 0, 0, 0x13 | FLAG_SCALED, 1, 3), FetchStream(3, 0, 0, 0x13 | FLAG_SCALED, 1, 5)]
-    s.capture("probe_instances", "instancing", None, data, streams=streams, count=8,
-              draw=[(OP_DRAW, PRIM_POINTS, 8, 0, 6, 0)], records=48)
-    idx = struct.pack(">12H", 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8)
-    s.capture("probe_indexed_u16", "index", [Vtx(0, 0x23, num=NUM_INT, endian=SWAP_8IN32, mega_count=15)], data,
-              count=12, extra_slots=[Slot(len(idx), s.blob(idx))],
-              draw=[(OP_DRAW_INDEXED, PRIM_POINTS, 12, INDEX_U16, "slot0", 0, 0, 1, 0)])
-
-
 SUITES = {"vtx_format": format_suite, "vtx_layout": layout_suite, "vtx_index": index_suite,
           "vtx_export": export_suite, "vtx_stream": stream_suite, "vtx_risky": risky_suite,
           "vtx_hang": hang_suite}
@@ -869,10 +849,9 @@ SUITES = {"vtx_format": format_suite, "vtx_layout": layout_suite, "vtx_index": i
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out")
-    p.add_argument("--probe", action="store_true", help="write only the vtx_probe suite")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    for name, fill in ({"vtx_probe": probe_suite} if args.probe else SUITES).items():
+    for name, fill in SUITES.items():
         s = Suite(name)
         fill(s)
         s.write(args.out)
