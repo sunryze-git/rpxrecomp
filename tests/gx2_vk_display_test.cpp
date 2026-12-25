@@ -746,7 +746,7 @@ void window_cases(Device &device, Recorder &recorder, Display &display, SDL_Wind
         auto start = Clock::now();
         show(display);
         times.push_back(elapsed(start));
-        if (recorder.last_timing) gpu_times.push_back(recorder.last_timing->ms);
+        if (recorder.last_timing) gpu_times.push_back(*recorder.last_timing);
     }
     check(device.idle(), "fixture idle");
     show(display);

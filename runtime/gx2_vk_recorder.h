@@ -280,7 +280,6 @@ public:
     const uint8_t *completed_copy(const ReadbackBuffer &, size_t bytes);
     // The returned mapping lasts until the next command slot is prepared.
     std::span<const uint8_t> readback_buffers(std::span<const BufferRead>, ReadbackReason);
-    void host_visible(VkBuffer, VkDeviceSize offset, VkDeviceSize bytes);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
     void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
@@ -299,8 +298,7 @@ public:
     void retain(const std::shared_ptr<T> &resource) {
         if (auto *owner = retain_slot(resource.get())) *owner = resource;
     }
-    void bind_graphics(std::span<const Bindings::Ref> descriptors);
-    void bind_graphics_bindless() { bind_graphics({}); }
+    void bind_graphics_bindless();
     // Pressure can submit earlier draws while the current draw is still resolving textures.
     struct TextureScope {
         Recorder &rec;
@@ -348,8 +346,7 @@ public:
                     VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     void enable_timings();
     // Completed batch from the most recently recycled frame slot.
-    struct Timing { uint64_t submission; double ms; };
-    std::optional<Timing> last_timing;
+    std::optional<double> last_timing;
 };
 
 } // namespace gx2::vk
