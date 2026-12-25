@@ -2153,10 +2153,7 @@ mod tests {
 
     #[test]
     fn switches_and_indirect_jumps_lower_to_llvm() {
-        // GHS-style inline jump table: cmplwi r3, 1; bgt +0x24 (0x1028); slwi r0, r3, 2;
-        // lis r4, 0; ori r4, r4, 0x1020; add r0, r4, r0; mtctr r0; bctr;
-        // 0x1020: b 0x1028; 0x1024: b 0x1030;
-        // 0x1028: li r3, 10; blr; 0x1030: li r3, 20; blr
+        // GHS-style inline jump table with the cases 0x1020 and 0x1024.
         let sw_words = [
             0x2803_0001, // 0x1000: cmplwi r3, 1
             0x4181_0020, // 0x1004: bgt 0x1024

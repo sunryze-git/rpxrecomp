@@ -186,7 +186,7 @@ pub fn loads_stack_pointer(word: u32) -> bool {
 }
 
 /// The general-purpose registers an instruction can write, as a mask with bit n for rn. An
-/// encoding it does not know writes all of them.
+/// unknown opcode writes all of them, but an unknown form of opcode 31 only rD and of opcode 4 none.
 pub fn gpr_writes(word: u32) -> u32 {
     let insn = Insn(word);
     let (d, a) = (1 << insn.d(), 1 << insn.a());
