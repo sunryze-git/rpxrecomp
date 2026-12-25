@@ -257,13 +257,6 @@ struct TextureSpan {
         uint32_t head = -addr & (kBlockBytes - 1);
         return {addr + head, (size - head) & ~(kBlockBytes - 1)};
     }
-
-    uint64_t edge_hash() const {
-        auto middle = interior();
-        uint32_t head = middle.addr - addr, tail = size - head - middle.size;
-        uint64_t hash = head ? hash_image(addr, head) : 0;
-        return tail ? hash ^ hash_image(middle.addr + middle.size, tail) * 0x9E3779B97F4A7C15ull : hash;
-    }
 };
 
 // Reports whether guest pages were written since the last check. On Linux 6.4+ the default mode
@@ -288,7 +281,6 @@ class WriteTracker {
 
     int uffd_async = -1, uffd_sync = -1, pagemap = -1, wake_fd = -1;
     bool sync_mode = false;
-    bool arenas_registered = false;
     uint8_t *worker_guest_base = nullptr;
     std::atomic<bool> worker_stop{false};
     std::thread wp_worker;
@@ -362,7 +354,7 @@ class WriteTracker {
     }
 
     bool all_slabs_registered(size_t first, size_t last) const {
-        if (!arenas_registered || first >= last) return false;
+        if (first >= last) return false;
         const size_t first_slab = first / slab_pages;
         const size_t last_slab = (last - 1) / slab_pages;
         if (last_slab >= registered_slabs.size()) return false;
@@ -1273,13 +1265,6 @@ class WriteTracker {
         return drain_ok;
     }
 
-    template <typename Match, typename OnDirty>
-    bool sync_drain_matching(Match &&match_page, size_t min_page, size_t max_page,
-                             bool count_faults, OnDirty &&on_dirty) {
-        return sync_drain_matching_impl(std::forward<Match>(match_page), min_page, max_page, count_faults,
-                                        std::forward<OnDirty>(on_dirty), /*holds_vma_lock=*/false);
-    }
-
     template <typename OnDirty>
     bool sync_drain_range(size_t first, size_t last, bool count_faults, OnDirty &&on_dirty) {
         return sync_drain_matching_impl([](size_t) { return true; }, first, last, count_faults,
@@ -1435,7 +1420,6 @@ public:
             wake_fd = -1;
         }
         sync_mode = false;
-        arenas_registered = false;
         registered_slabs.fill(false);
         broken_page_count = 0;
         sync_reg_missing_count = 0;
@@ -1464,10 +1448,8 @@ public:
             while (i < registered_slabs.size() && mapped(i*slab_bytes)) ++i;
             if (i != begin) {
                 uffdio_register reg{{uint64_t(base)+begin*slab_bytes,(i-begin)*slab_bytes},UFFDIO_REGISTER_MODE_WP,0};
-                if (do_ioctl_retry(reg_fd,UFFDIO_REGISTER,&reg) == 0) {
+                if (do_ioctl_retry(reg_fd,UFFDIO_REGISTER,&reg) == 0)
                     std::fill(registered_slabs.begin()+begin,registered_slabs.begin()+i,true);
-                    arenas_registered = true;
-                }
             }
             ++i;
         }
@@ -2489,7 +2471,8 @@ inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::
             for (const auto &r : ranges)
                 ok &= try_recover_broken_range(r.first / kBlockBytes, (r.second + kBlockBytes - 1) / kBlockBytes, ignore);
         }
-        ok &= sync_drain_matching(match, min_page, max_page, /*count_faults=*/true, ignore);
+        ok &= sync_drain_matching_impl(match, min_page, max_page, /*count_faults=*/true, ignore,
+                                       /*holds_vma_lock=*/false);
         ensure_hot_async_runs();
         if (hot_async_runs.empty()) return ok;
         bool bumped = false;
