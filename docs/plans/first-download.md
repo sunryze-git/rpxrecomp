@@ -73,6 +73,10 @@ Before publishing, **manual (user)**:
 12. An installed older AppImage is replaced by the draft, and games, saves and settings are still there.
 13. The draft opens with a double click through FUSE, makes its desktop shortcut and finishes setup in the window.
     The acceptance test covers none of these.
+14. The package is rebuilt on a main that has #263. A game compiled by an older package then shows that it needs
+    compiling again, and Play compiles Cafe's system files and the game to the end.
+15. Find mods in the package loads the catalog from GitHub over HTTPS on the four distributions, with the
+    system's certificates, and says so when there is no connection.
 
 ## Chunks
 
