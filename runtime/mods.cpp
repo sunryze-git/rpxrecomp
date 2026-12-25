@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,10 +37,16 @@ std::string unquote(std::string s) {
     return s.substr(1, s.size() - 2);
   return s;
 }
+// The whole text as a number, with one plus sign allowed, whatever the locale.
+template <class T, class Format> bool parse(const std::string &s, T &v, Format format) {
+  const char *start = s.data(), *end = start + s.size();
+  if (s.starts_with('+') && !s.starts_with("+-"))
+    ++start;
+  const auto done = std::from_chars(start, end, v, format);
+  return done.ec == std::errc() && done.ptr == end;
+}
 bool number(std::string s, uint64_t &v, int base = 0) {
   s = trim(s);
-  if (s.empty() || s.front() == '-')
-    return false;
   if (base == 0 && s.size() > 2 && s[0] == '0' &&
       (s[1] == 'x' || s[1] == 'X')) {
     s.erase(0, 2);
@@ -47,20 +54,16 @@ bool number(std::string s, uint64_t &v, int base = 0) {
   }
   if (base == 0)
     base = 10;
-  try {
-    size_t n = 0;
-    v = std::stoull(s, &n, base);
-    return n == s.size();
-  } catch (...) {
-    return false;
-  }
+  return parse(s, v, base);
+}
+bool hex_digits(const std::string &s) {
+  return std::ranges::all_of(s, [](unsigned char c) { return std::isxdigit(c); });
 }
 bool address(std::string s, uint32_t &out) {
   if (s.starts_with("0x") || s.starts_with("0X"))
     s.erase(0, 2);
   uint64_t v;
-  if (!std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c); }) ||
-      !number(s, v, 16) || v > UINT32_MAX)
+  if (!hex_digits(s) || !number(s, v, 16) || v > UINT32_MAX)
     return false;
   out = (uint32_t)v;
   return true;
@@ -112,18 +115,13 @@ bool patch_value(std::string s, std::vector<uint8_t> &b) {
       return true;
     }
   if (s.rfind("f32:", 0) == 0) {
-    try {
-      size_t n = 0;
-      float f = std::stof(trim(s.substr(4)), &n);
-      if (n != trim(s.substr(4)).size())
-        return false;
-      uint32_t v = std::bit_cast<uint32_t>(f);
-      for (int i = 24; i >= 0; i -= 8)
-        b.push_back(v >> i);
-      return true;
-    } catch (...) {
+    float f;
+    if (s.ends_with(')') || !parse(trim(s.substr(4)), f, std::chars_format::general)) // As in nan(1).
       return false;
-    }
+    uint32_t v = std::bit_cast<uint32_t>(f);
+    for (int i = 24; i >= 0; i -= 8)
+      b.push_back(v >> i);
+    return true;
   }
   return parse_bytes(s, b);
 }
@@ -257,7 +255,7 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
         item = unquote(item);
         if (item.rfind("0x", 0) == 0 || item.rfind("0X", 0) == 0)
           item.erase(0, 2);
-        if (item.size() != 16 || !number(item, n, 16)) {
+        if (item.size() != 16 || !hex_digits(item) || !number(item, n, 16)) {
           error = "invalid title_ids";
           return false;
         }
