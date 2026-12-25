@@ -3577,7 +3577,7 @@ struct Raster::Impl {
             if (cur_gen && last_alu_bda[stage_idx] && last_alu_count[stage_idx] == word_count &&
                 last_alu_gen[stage_idx] == cur_gen) {
                 data.alu_constants = abi::make_bda(last_alu_bda[stage_idx]);
-            } else if ((!regs || word_count > 64) && last_alu_bda[stage_idx] && last_alu_count[stage_idx] == word_count &&
+            } else if (word_count > 64 && last_alu_bda[stage_idx] && last_alu_count[stage_idx] == word_count &&
                        std::memcmp(last_alu_words[stage_idx].data(), words, word_count * sizeof(uint32_t)) == 0) {
                 last_alu_gen[stage_idx] = cur_gen;
                 data.alu_constants = abi::make_bda(last_alu_bda[stage_idx]);
@@ -3606,7 +3606,7 @@ struct Raster::Impl {
                 if (!hit) {
                     alu_part_idx = int(count);
                     last_alu_bda[stage_idx] = 0;
-                    if (!regs || word_count > 64)
+                    if (word_count > 64)
                         std::memcpy(last_alu_words[stage_idx].data(), words, word_count * sizeof(uint32_t));
                     last_alu_count[stage_idx] = word_count;
                     last_alu_gen[stage_idx] = cur_gen;

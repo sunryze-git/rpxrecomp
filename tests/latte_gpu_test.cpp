@@ -1665,6 +1665,28 @@ void staged_constant_dedup() {
     assert(eight <= two + 128);
     for (size_t i = 0; i < images.size(); ++i)
         expect_rgba(rec.readback(images[i]),i & 1 ? std::array<uint8_t,4>{128,64,0,255} : std::array<uint8_t,4>{64,191,0,255});
+
+    // The same shaders through GX2 shader structures, with the constants in the uniform registers.
+    constexpr uint32_t vertex_struct = 0x4000, pixel_struct = 0x4100, fetch_struct = 0x4200;
+    for (uint32_t i = 0; i < 52; ++i) st32(vertex_struct+4*i,regs.vs[i]);
+    st32(vertex_struct+0xd0,regs.vs_size); st32(vertex_struct+0xd4,vs);
+    for (uint32_t i = 0; i < 41; ++i) st32(pixel_struct+4*i,regs.ps[i]);
+    st32(pixel_struct+0xa4,regs.ps_size); st32(pixel_struct+0xa8,state.pixel_shader);
+    st32(fetch_struct+8,regs.fs_size); st32(fetch_struct+12,fs);
+    state.shader_regs = nullptr;
+    state.vertex_shader = vertex_struct; state.pixel_shader = pixel_struct; state.fetch_shader = fetch_struct;
+    images.clear();
+    resources.begin_batch();
+    for (unsigned i = 0; i < 4; ++i) {
+        set(i & 1);
+        for (unsigned word = 0; word < constants.size(); ++word)
+            state.pixel_uniforms[word] = __builtin_bswap32(constants[word]);
+        images.push_back(draw());
+    }
+    raster.flush();
+    resources.end_batch();
+    for (size_t i = 0; i < images.size(); ++i)
+        expect_rgba(rec.readback(images[i]),i & 1 ? std::array<uint8_t,4>{128,64,0,255} : std::array<uint8_t,4>{64,191,0,255});
 }
 
 void cube_address_fold() {
