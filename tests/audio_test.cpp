@@ -75,7 +75,7 @@ uint32_t Arena::alloc(uint32_t, int32_t) { abort(); }
 GuestThread *current_thread() { abort(); }
 void start_system_thread(const char *, void (*)(PPCContext *), int, uint32_t) { abort(); }
 PPCContext *kernel::running_context() { abort(); }
-constexpr uint32_t kMemorySize = 4096;
+constexpr uint32_t kMemorySize = 0x8000, kVoiceBlock = 0x1000;
 uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return uint64_t(addr) + size <= kMemorySize ? ppc_mem + addr : nullptr;
 }
@@ -210,7 +210,7 @@ void test_src_ratio(uint8_t *memory) {
     process.locals[0] = &ax;
     ProcessScope scope(&process);
     Voice &voice = ax.voices[0];
-    voice.addr = 4000;
+    voice.addr = ax.voice_block = 4000;
     assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 2.0) == 0);
     assert(voice.ratio == 2.0);
     assert((int32_t)call(impl_AXSetVoiceSrcRatio, {voice.addr}, -0.5) == -1);
@@ -249,7 +249,8 @@ void test_voice_steal(uint8_t *memory) {
     process.locals[0] = &ax;
     ProcessScope scope(&process);
     PPCContext c{};
-    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = 0x400 + 0x10 * n;
+    ax.voice_block = kVoiceBlock;
+    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = kVoiceBlock + kVoiceStructSize * n;
     // Voices 0 to 2 at priority 5 with Ex callbacks, the rest at priority 20 with plain ones.
     for (uint32_t n = 0; n < kVoiceCount; n++) {
         bool ex = n < 3;
@@ -286,7 +287,8 @@ void test_voice_steal(uint8_t *memory) {
 void fill_running_voices(Ax &ax, PPCContext *c) {
     constexpr uint32_t kData = 3600, kSourceSamples = 200;
     for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, 1000);
-    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = 0x400 + 0x10 * n;
+    ax.voice_block = kVoiceBlock;
+    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = kVoiceBlock + kVoiceStructSize * n;
     for (Voice &voice : ax.voices) {
         assert(acquire(c, 5, kDropCallback, 0, 0x7000) == voice.addr);
         voice.running = true;
@@ -352,7 +354,7 @@ void test_src_clamp(uint8_t *memory) {
     process.locals[0] = &ax;
     ProcessScope scope(&process);
     Voice &voice = ax.voices[0];
-    voice.addr = 4000;
+    voice.addr = ax.voice_block = 4000;
     st32(100, 0xFFFF0000);
     st16(104, 0);
     call(impl_AXSetVoiceSrc, {voice.addr, 100});
@@ -397,7 +399,7 @@ void test_voice_offsets_before_data(uint8_t *memory) {
     process.locals[0] = &ax;
     ProcessScope scope(&process);
     Voice &voice = ax.voices[0];
-    voice.addr = 4000;
+    voice.addr = ax.voice_block = 4000;
     voice.acquired = voice.running = true;
     voice.interpolate = false;
     constexpr uint32_t data = 3600, earlier = data - 8;
@@ -567,7 +569,7 @@ void test_frame_order() {
     constexpr uint32_t kData = 20000, kSourceSamples = 2000;
     for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, 1000);
     Voice &voice = ax.voices[0];
-    voice.addr = 15000;
+    voice.addr = ax.voice_block = 15000;
     voice.acquired = true;
     voice.data = kData;
     voice.end_offset = kSourceSamples - 1;
@@ -850,6 +852,7 @@ int main() {
     ax.callback_data = 16;
     ax.bus_pointers[kTv] = 32;
     ax.aux[kTv][1] = AuxCallback{0x1000, 0x2000, 0.5f};
+    update_callback_mask(ax);
     Bus buses[kDevices][kBuses] = {};
     OutputBus output[kDevices] = {};
     for (int channel = 0; channel < 6; channel++) {
