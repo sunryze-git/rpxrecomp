@@ -19,7 +19,8 @@ catalog repository, then browsing and installing in Cafe.
   version is newer, and keeps whether it was on. Mods without an ID still get a `-2` folder.
 - Mods keep their settings in `mod.toml`, so a replaced manifest that differs stays as `mod.toml.previous`.
 - Native code that was not installed before is imported turned off, and turning it on asks first (user,
-  2026-12-24). Mods that are already on stay on. An update with another plugin file is turned off.
+  2026-12-24). Mods that are already on stay on. An update with another plugin file is turned off
+  and asks again (user, 2026-12-24).
 - None of the keys depends on the kind of mod, so plugins can join the catalog without a format change.
 
 ## Done criteria
