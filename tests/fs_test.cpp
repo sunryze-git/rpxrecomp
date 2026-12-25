@@ -4,18 +4,22 @@
 #include "fs.h"
 #include "process_stubs.h"
 #include "runtime.h"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 
 namespace fsys = std::filesystem;
@@ -30,6 +34,11 @@ std::unique_ptr<Nand> g_nand;
 // Runs at the next use of the NAND, as another guest core would in the middle of a call.
 std::function<void()> g_meanwhile;
 bool g_act_loaded = false;
+// The files synced to storage, and whether one was while the runtime lock was held.
+std::vector<std::string> g_synced;
+bool g_synced_under_lock = false;
+// Set while another guest thread is in a write.
+std::atomic<bool> g_writing = false, g_synced_during_write = false;
 
 // Guest addresses.
 constexpr uint32_t kSendMessage = 0xF000, kGetPersistentId = 0xF100, kCallback = 0xF200;
@@ -74,6 +83,13 @@ void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t
         PPCContext context{};
         body(&context);
     }).detach();
+}
+extern "C" int fsync(int fd) {
+    if (g_lock.try_lock()) g_lock.unlock();
+    else g_synced_under_lock = true;
+    if (g_writing) g_synced_during_write = true;
+    g_synced.push_back(fsys::read_symlink("/proc/self/fd/" + std::to_string(fd)).filename());
+    return 0;
 }
 uint32_t hle_address(const char *name) { return strcmp(name, "OSSendMessage") == 0 ? kSendMessage : 0; }
 uint32_t loaded_library_function(const char *library, const char *name) {
@@ -276,6 +292,64 @@ void test_shared_save_path() {
     CHECK(!strcmp((const char *)MEM(kOut), "/vol/storage_mlc01/usr/save/00050010/1004a000/user/common/db/FFL_ODB.dat"));
 }
 
+// Both flush calls sync what is open for writing, through FS and FSA. Files of the RAM volume have no
+// storage to reach.
+void test_flush_quota() {
+    const std::string save = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/";
+    FsClientState &client = fs_client();
+    uint32_t written = open((save + "written.dat").c_str(), "w");
+    uint32_t ram = open((save + "ram.dat").c_str(), "w");
+    client.files.at(ram).ephemeral = true;
+    uint32_t read = open((save + "a.dat").c_str(), "r");
+    const std::string host = g_nand->resolve({}, save + "fsa.dat", NandIntent::Write).host;
+    client.fsa_files[1] = {g_nand->open_file(host, "w"), true, host, false};
+    client.fsa_files[2] = {g_nand->open_file(host + ".ram", "w"), true, host + ".ram", true};
+    for (const char *flush : {"FSFlushQuota", "SAVEFlushQuota"}) {
+        g_synced.clear();
+        g_synced_under_lock = false;
+        CHECK(call(flush, {1, 2, 0, 0}) == 0);
+        std::ranges::sort(g_synced);
+        CHECK((g_synced == std::vector<std::string>{"fsa.dat", "written.dat"}));
+        CHECK(!g_synced_under_lock);
+    }
+    for (uint32_t handle : {written, ram, read}) CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+    for (auto &[handle, file] : client.fsa_files) file.close();
+    client.fsa_files.clear();
+}
+
+// A flush waits for a write that another thread has begun.
+void test_flush_during_write() {
+    constexpr uint32_t kSize = 0x30000; // More than a pipe holds.
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    FILE *file = fdopen(ends[1], "w");
+    setvbuf(file, nullptr, _IONBF, 0);
+    uint32_t handle = open("/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat", "r");
+    NandFile &entry = fs_client().files.at(handle);
+    fclose(std::exchange(entry.file, file));
+    entry.writable = true;
+    auto run = [process = tls_process](auto body) {
+        return std::async(std::launch::async, [=] {
+            ProcessScope scope(process);
+            return body();
+        });
+    };
+    g_writing = true;
+    auto write = run([=] { return call("FSWriteFile", {1, 2, kBuffer, 1, kSize, handle}); });
+    std::vector<char> data(kSize);
+    ssize_t got = read(ends[0], data.data(), 1); // The write is under way.
+    CHECK(got == 1);
+    auto flush = run([] { return call("SAVEFlushQuota", {1, 2, 0, 0}); });
+    CHECK(flush.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+    CHECK(!g_synced_during_write);
+    g_writing = false;
+    for (size_t left = kSize - 1; left && got > 0; left -= size_t(got)) got = read(ends[0], data.data(), left);
+    CHECK(write.get() == (int32_t)kSize);
+    CHECK(flush.get() == 0);
+    CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+    close(ends[0]);
+}
+
 // Imports without an implementation fail when they return an FSStatus.
 void test_fs_status_imports() {
     CHECK(returns_fs_status("coreinit", "FSRename"));
@@ -356,6 +430,8 @@ int main() {
     test_save_account();
     test_mode_changed_meanwhile();
     test_shared_save_path();
+    test_flush_quota();
+    test_flush_during_write();
     test_fs_status_imports();
     test_sys_config_bounds();
     fsys::remove_all(vol);

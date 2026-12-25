@@ -14,9 +14,7 @@
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_map>
-#include <vector>
 
 namespace {
 
@@ -152,32 +150,6 @@ HLE(FSGetStatAsync) {
     RETURN(kFsOk);
 }
 
-// Writes what the process has open to storage.
-HLE(FSFlushQuota) {
-    FsClientState &client = fs_client();
-    std::vector<int> fds;
-    auto collect = [&](const std::unordered_map<uint32_t, NandFile> &table) {
-        for (const auto &[handle, file] : table) {
-            if (!file.file || !file.writable) continue;
-            fflush(file.file);
-            int fd = dup(fileno(file.file));
-            if (fd >= 0) fds.push_back(fd);
-        }
-    };
-    collect(client.files);
-    collect(client.fsa_files);
-    if (!fds.empty()) {
-        sched_leave();
-        for (int fd : fds) {
-            fsync(fd);
-            close(fd);
-        }
-        fds.clear();
-        sched_enter();
-    }
-    RETURN(kFsOk);
-}
-
 // Bind mounts would need an alias table in the NAND's mount router, which does not have one.
 // An application is not permitted to mount on the console either.
 HLE(FSBindMount) { RETURN(kFsPermissionError); }
@@ -230,7 +202,7 @@ HLE(FSAOpenFile) {
         RETURN(kFsaInvalidClientHandle);
     }
     uint32_t handle = cur.next_fsa_file++;
-    cur.fsa_files[handle] = {file, writes, std::move(path.host)};
+    cur.fsa_files[handle] = {file, writes, path.host, nand().is_ephemeral(path.host)};
     g_fsa_io->locks[handle] = std::make_shared<FsaFileLock>();
     st32(out_handle, handle);
     RETURN(kFsaOk);

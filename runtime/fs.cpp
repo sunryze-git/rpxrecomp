@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -555,6 +556,36 @@ Target save_target(PPCContext *c, uint32_t slot, const std::string &rel, NandInt
     return target(path, intent);
 }
 
+// Writes what the process has open to storage. Writable files are unbuffered (Nand::open_file), so
+// only the host's own cache is left. The copies stay valid if the guest closes a file meanwhile, and
+// the gate lets a write that has begun finish first.
+void sync_open_files() {
+    struct Copy {
+        int descriptor;
+        std::shared_ptr<FileGate> gate;
+    };
+    const FsClientState &client = fs_client();
+    std::vector<Copy> copies;
+    for (const auto *files : {&client.files, &client.fsa_files})
+        for (const auto &[handle, open] : *files) {
+            if (!open.file || !open.writable || open.ephemeral) continue;
+            int copy = dup(fileno(open.file));
+            if (copy < 0) continue;
+            // Files opened through FSA have no gate.
+            auto gate = files == &client.files ? g_file_gates->at(handle) : nullptr;
+            copies.push_back({copy, std::move(gate)});
+        }
+    if (copies.empty()) return;
+    sched_leave();
+    for (const Copy &copy : copies) {
+        std::unique_lock<std::mutex> io;
+        if (copy.gate) io = std::unique_lock(copy.gate->io_lock);
+        fsync(copy.descriptor);
+        close(copy.descriptor);
+    }
+    sched_enter();
+}
+
 } // namespace
 
 HLE(SAVEInitSaveDir) {
@@ -563,31 +594,13 @@ HLE(SAVEInitSaveDir) {
     RETURN(path.status);
 }
 
-// Writes what the process has open to storage.
+HLE(FSFlushQuota) {
+    sync_open_files();
+    RETURN(kOk);
+}
+
 HLE(SAVEFlushQuota) {
-    FsClientState &client = fs_client();
-    struct PendingSync {
-        std::shared_ptr<FileGate> gate;
-        FILE *fp;
-        bool ephemeral;
-    };
-    std::vector<PendingSync> pending;
-    for (auto &[handle, nf] : client.files) {
-        if (!nf.file || !nf.writable) continue;
-        FILE *fp = nullptr;
-        if (auto gate = pin_file(handle, fp)) pending.push_back({std::move(gate), fp, nf.ephemeral});
-    }
-    if (!pending.empty()) {
-        sched_leave();
-        for (auto &p : pending) {
-            std::lock_guard io(p.gate->io_lock);
-            fflush(p.fp);
-            if (!p.ephemeral) fsync(fileno(p.fp));
-        }
-        sched_enter();
-        for (auto &p : pending) unpin_file(p.gate);
-    }
-    for (auto &[handle, nf] : client.fsa_files) nf.sync();
+    sync_open_files();
     RETURN(kOk);
 }
 
