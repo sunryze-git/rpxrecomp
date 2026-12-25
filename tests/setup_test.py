@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as scratch:
                     "FAKE_LOG": str(log), "FAKE_RUNTIME": str(REPO / "runtime"), "FAKE_REAL": RPXRECOMP,
                     "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}
 
-    def setup(*arguments, out=out, log=log, **extra):
+    def setup(*arguments, nand=nand, out=out, log=log, **extra):
         log.write_text("")
         run = subprocess.run([SETUP, "--dumps", dump, "--nand", nand, "--out", out, "--fw", firmware, "--jobs", "1", *arguments],
                              env=environment | {"FAKE_LOG": str(log)} | extra, text=True, capture_output=True)
@@ -129,11 +129,13 @@ with tempfile.TemporaryDirectory() as scratch:
         (arguments, match, part), way = case
         with tempfile.TemporaryDirectory(dir=scratch) as own:
             own = pathlib.Path(own)
-            status, output, calls = setup(*arguments, out=own / "out", log=own / "log", FAKE_BREAK=way, FAKE_MATCH=match)
+            shutil.copytree(nand, own / "nand")
+            status, output, calls = setup(*arguments, nand=own / "nand", out=own / "out", log=own / "log", FAKE_BREAK=way, FAKE_MATCH=match)
         assert status and f"the build of {part} ended" in output and "Built in" not in output, (way, output)
         assert match in calls.splitlines()[-1], calls
 
-    # Each has its own output, so they run side by side.
+    # Each has its own NAND and output, so they run side by side. The real rpxrecomp locks the NAND, but the
+    # stand-in does not.
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         list(pool.map(broken, [(what, way) for what in asked for way in ways]))
     shutil.rmtree(out, ignore_errors=True)
