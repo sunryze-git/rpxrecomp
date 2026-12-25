@@ -20,11 +20,9 @@ namespace guest_clock {
 inline constexpr int64_t kEpochOffset = 946684800;        // 2000-01-01 00:00:00 UTC
 inline constexpr int64_t kDefaultFixedEpoch = 1767268800; // 2026-01-01 12:00:00 UTC
 inline constexpr uint32_t kDefaultRefreshHz = 60;
-inline constexpr uint32_t kMinRefreshHz = 1;
 inline constexpr uint32_t kMaxRefreshHz = 1000;
 inline constexpr uint64_t kTicksPerSecond = 248625000 / 4;
 inline constexpr uint64_t kTicksPerFrame = kTicksPerSecond / kDefaultRefreshHz;
-inline constexpr uint64_t kCatchupStepTicks = kTicksPerFrame / 4;
 inline constexpr uint64_t kIdleQuiescenceNs = 20'000'000ull;
 
 struct State {
