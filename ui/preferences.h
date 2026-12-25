@@ -74,7 +74,6 @@ public:
     bool controllerInput() const { return controller_input; }
     bool pointerInput() const { return pointer_input; }
     QVariantMap restored() const { return restored_place; }
-    void reload();
     void setMenuOpen(bool value);
     void setAppActive(bool value);
     void setCapturing(bool value);

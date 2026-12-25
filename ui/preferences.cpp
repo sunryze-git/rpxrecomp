@@ -348,17 +348,6 @@ void Preferences::setEffective(const QString &key, const QVariant &value) {
     else set(key, value);
 }
 
-void Preferences::reload() {
-    settings.sync();
-    for (const Entry &entry : entries()) {
-        const QVariant next = normalized(entry, settings.value(path(entry), entry.fallback));
-        if (current[entry.name] == next) continue;
-        current[entry.name] = next;
-        send(entry.name);
-    }
-    emit changed();
-}
-
 void Preferences::reset(const QString &group) {
     // Saved with the group, but not shown with it. The controllers' are in controllers.h.
     static const QStringList apart{"network", "asyncTrace", "deadzone", "trigger", "faces", "swapSticks", "invertLeftY",
