@@ -98,6 +98,23 @@ CafeUiController controller(uint32_t id, const char *name, const char *model) {
 }
 std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the runtime heard about the games it waits for
 
+// How often each title's icon was read.
+class CountedIcons : public TitleIcons {
+public:
+    static inline QStringList read;
+    QImage requestImage(const QString &id, QSize *size, const QSize &requested) override {
+        read << id.section('/', 0, 0);
+        return TitleIcons::requestImage(id, size, requested);
+    }
+};
+
+// A small true-colour TGA.
+QByteArray icon() {
+    QByteArray data(18, 0);
+    data[2] = 2, data[12] = 64, data[14] = 64, data[16] = 24;
+    return data + QByteArray(64 * 64 * 3, '\x40');
+}
+
 QString focused() {
     const QQuickItem *item = view->activeFocusItem();
     return item ? item->property("text").toString() : QString();
@@ -234,6 +251,7 @@ int main(int argc, char **argv) {
     const QByteArray meta[] = {(base + "/meta/1").toUtf8(), (base + "/meta/2").toUtf8()};
     write(meta[0] + "/meta.xml", "<menu><longname_en>First</longname_en></menu>");
     write(meta[1] + "/meta.xml", "<menu><longname_en>Second</longname_en></menu>");
+    write(meta[0] + "/iconTex.tga", icon());
     // The build of a title. With a file called update, someone also builds another Cafe meanwhile. It waits while
     // there is a file called hold, and fails with one called broken.
     write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nsleep 0.2\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n[ ! -e " + base + "/broken ] || exit 1\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; printf CAFE > " + base + "/cafe; touch -d @1700000000 " + base + "/cafe; }\n").toUtf8(), true);
@@ -305,7 +323,7 @@ int main(int argc, char **argv) {
     window.engine()->addImportPath(argv[1]);
     window.setResizeMode(QQuickView::SizeRootObjectToView);
     window.resize(1280, 720);
-    window.engine()->addImageProvider("title", new TitleIcons);
+    window.engine()->addImageProvider("title", new CountedIcons);
     window.setSource(QUrl::fromLocalFile(QString(argv[1]) + "/Cafe/Ui/Main.qml"));
     if (window.status() != QQuickView::Ready) {
         for (const QQmlError &error : window.errors()) std::fprintf(stderr, "%s\n", qPrintable(error.toString()));
@@ -323,6 +341,20 @@ int main(int argc, char **argv) {
     QObject::connect(session, &Session::launchRequested, [&](const QString &id) { started << id; });
     int quits = 0;
     QObject::connect(window.engine(), &QQmlEngine::quit, [&] { ++quits; });
+    // The grid and the strip under it share one reading of an icon, until its file is replaced.
+    const auto reads = [] { return CountedIcons::read.count(kFirst); };
+    CHECK(reads() >= 1);
+    QTest::qWait(50);
+    CHECK(reads() == 1);
+    // Until the change time differs, however coarse the file system's clock is.
+    const QString path = meta[0] + "/iconTex.tga";
+    const QDateTime written = QFileInfo(path).metadataChangeTime();
+    do write(path, icon());
+    while (QFileInfo(path).metadataChangeTime() == written);
+    TitleLibrary::setTitles(titles, 2);
+    CHECK(reads() >= 2);
+    QTest::qWait(50);
+    CHECK(reads() == 2);
     const auto play = [&](bool controller = false) {
         if (inSidebar()) press(Qt::Key_Right, controller);
         for (int i = 0; i < 12 && focused() != "Play"; ++i) press(Qt::Key_Down, controller);
