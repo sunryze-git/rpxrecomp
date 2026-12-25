@@ -57,6 +57,8 @@ You have to bring that file yourself. Neither Cafe nor the methods on this page 
 provides no key, and these docs do not cover the step.
 
 Cafe checks the file you choose and says if it is still encrypted, still has its header or is something else.
+It was tested only with the firmware of system version 5.5.6. With another one it warns you, and games may not
+start.
 
 ## Games
 

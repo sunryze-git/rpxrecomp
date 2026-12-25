@@ -1168,7 +1168,15 @@ int main(int argc, char **argv) {
     assert(!setupStore.hasFirmware() && setupStore.firmwareStatus().contains("0x200-byte header"));
     write(customFw, firmware("", 0x604));
     setupStore.recheck();
-    assert(setupStore.hasFirmware());
+    assert(setupStore.hasFirmware() && !setupStore.firmwareWrong() && setupStore.firmwareStatus().contains("not tested"));
+    const QByteArray tested = NandStore::testedFirmware;
+    NandStore::testedFirmware = QCryptographicHash::hash(firmware("", 0x604), QCryptographicHash::Sha256).toHex();
+    setupStore.recheck();
+    assert(setupStore.hasFirmware() && setupStore.firmwareStatus().isEmpty());
+    write(customFw, firmware("x", 0x604));
+    setupStore.recheck();
+    assert(setupStore.hasFirmware() && setupStore.firmwareStatus().contains("not tested"));
+    NandStore::testedFirmware = tested;
     // Saved paths reload on a new NandStore instance when env vars are unset.
     NandStore reloaded;
     assert(reloaded.dumpsPath() == customDump && reloaded.hasDump());

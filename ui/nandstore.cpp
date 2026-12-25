@@ -205,6 +205,8 @@ void stop(QProcess *process) {
 }
 } // namespace
 
+QByteArray NandStore::testedFirmware = "fd492b8648fd6f8bf4f13d86575f4a348e294ced02b84b27ba652cd065490b7b";
+
 void NandStore::setHost(const CafeUiHost *value) { host = value; }
 
 QString NandStore::location() {
@@ -484,7 +486,9 @@ void NandStore::readFirmware() {
     const bool there = QFileInfo(firmware).isFile();
     firmware_ready = arm_program_at(data, 0x604);
     firmware_wrong = !firmware_ready && (there || firmware != default_firmware);
-    if (firmware_ready) firmware_status.clear();
+    if (firmware_ready)
+        firmware_status = firmwareTested() ? QString()
+            : "Cafe was not tested with this firmware, so games may not start. It was tested with the one from system version 5.5.6.";
     else if (!firmware_wrong) firmware_status = "Firmware: choose the decrypted body of your console's fw.img.";
     else if (!there) firmware_status = "This firmware file is gone. Choose it again.";
     else if (data.startsWith("\xEF\xA2\x82\xD9"))
@@ -492,6 +496,19 @@ void NandStore::readFirmware() {
             ? "This firmware still has its 0x200-byte header. Choose the file without it."
             : "This firmware is still encrypted. Choose the decrypted body, not the fw.img from the dump.";
     else firmware_status = "This file is not a decrypted fw.img body. Choose another one.";
+}
+
+// Whether the firmware is the tested one. The file is read again only once it is another one.
+bool NandStore::firmwareTested() {
+    if (const QByteArray identity = file_identity(firmware); identity.isEmpty() || identity != firmware_identity) {
+        QFile file(firmware);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        // No firmware is this large, and reading it holds up the interface.
+        if (QFileInfo(firmware).size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly) || !hash.addData(&file)) return false;
+        firmware_hash = hash.result().toHex();
+        firmware_identity = identity;
+    }
+    return firmware_hash == testedFirmware;
 }
 
 void NandStore::readNand() {

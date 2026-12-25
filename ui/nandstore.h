@@ -111,6 +111,8 @@ public:
         bool installed, buildable;
     };
     static std::vector<SystemTitle> systemTitles(const QString &dump = {});
+    // The SHA-256 of the one firmware body that Cafe was tested with, that of system version 5.5.6. Tests set it.
+    static QByteArray testedFirmware;
     // What the console calls a system app, whether anything holds it or not, or empty for another title.
     static QString systemName(uint64_t id);
     // SHA-256 of the program that a game (id in hex) was last compiled from, or empty.
@@ -233,6 +235,7 @@ private:
     bool sourceChanged() const;
     void readDump();
     void readFirmware();
+    bool firmwareTested();
     void readNand();
     void readBundles();
     void finish(const QString &message, bool ok);
@@ -279,6 +282,7 @@ private:
     QString firstError, lastLine;
     // The dump that was chosen when the storage was there first, once another one is.
     QString storage_dump;
+    QByteArray firmware_identity, firmware_hash;
     QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_missing, system_unavailable;
     // Which of iosu and root can run, and the IDs of the titles that can.
     QStringList ready_parts;
