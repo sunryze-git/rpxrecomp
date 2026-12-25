@@ -23,16 +23,29 @@ lists how far each title gets.
 
 ## Threads
 
+A build with `--coreinit all` runs the recompiled coreinit, which schedules threads with the console's own code. That is
+the default for a title directory when the system libraries include `coreinit.rpl`, `gx2.rpl` and `tcl.rpl`:
+
+- A higher-priority thread preempts a running one, but only at a point where the running code checks for
+  interrupts: the end of a loop pass, or when it enables interrupts again. Straight code runs on until then.
+- A file request holds its core until the host has done the work. No other thread of that core runs meanwhile.
+
+Other builds use the host coreinit, for example a single RPX file by default. They are more limited:
+
 - Guest threads run in parallel, and threads pinned to one core take turns.
-- A thread gives up its core only when it blocks, so a higher-priority thread does not preempt a running one.
+- A thread gives up its core only when it blocks or yields, so a higher-priority thread does not preempt a running one.
 - The only exception is an interrupt thread, which today means the audio thread:
   - Like snd_core's AX thread, it runs at priority 14 on the core that called `AXInit`.
   - A lower-priority thread of that core hands it the core at its next runtime call and gets it back first.
+- `OSSetThreadRunQuantum` is not implemented, and a mutex does not raise the priority of the thread that holds it.
 
 ## Textures and shaders
 
 - Vertex and pixel shaders can sample tiled textures and rendered mip levels.
 - Guest-memory texture uploads include the mip chain, volume textures included.
+- A program that reads a drawn color image with the CPU can get the old memory. Drawn pixels stay on the GPU until the
+  renderer itself needs them in guest memory, and `GX2Invalidate` and `GX2DrawDone` do not copy them back
+  ([#244](https://github.com/sunryze-git/rpxrecomp/issues/244)).
 
 Border colors:
 
