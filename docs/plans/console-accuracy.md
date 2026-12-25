@@ -113,6 +113,23 @@ With a bias of 2, the console reads two levels further down and we read the base
 just before and at `a8c77bed` confirmed the cause: that commit changed only cases 183, 186 and 189, from exact to wrong,
 with both emitters. The fix keeps the mip levels when the bias is positive.
 
+## Questions for the next Wii U session
+
+What we still want to know from the console. Add a row when a change depends on something nobody has measured. Nothing here
+is approved: the user is asked before each session, with what each program does. The programs write only to their own
+folder on the SD card.
+
+| Question | Why it matters | What the test needs |
+|---|---|---|
+| How long do opens and reads of an installed game take, on internal storage and USB? | How long an answer would have to wait if step 2 of the file timing plan is needed (#169) | To read a file of an installed game and discard the data, which needs its own yes |
+| Can a request overtake another one with a different priority or for a different file? | We answer in the order of the requests. Only one file and one priority were measured | An addition to `cafe_behavior.c` |
+| How soon does a woken thread start when all three cores are busy? | Splatoon's launch hang (#250). Only idle cores were measured | An addition to `cafe_behavior.c` |
+| Does `stwcx.` fail after another core changed the word and put it back? | Ours can succeed (#262) | A small new test with two cores |
+| How often does the GamePad have a new sample, and how many does a late reader get? | Ours gives a new one at each read | A paired GamePad, a new test |
+| How long after the end of its work does the GPU report it? | Ours reports up to two submissions early | A new test |
+| How much free space do titles see? | Ours reports fixed values. What a full quota does would need writes to system storage, so it stays out | A new test that only reads |
+| Do `SAMPLE_LZ` with a border and a positive LOD bias, and 3D point filtering with a positive bias, read the level and slice we read? | Two suspected differences, listed under Later | New `gx2_conformance` cases |
+
 ## Done criteria
 
 1. `functional_gate.py` on RADV and lavapipe against clean-final reports no lost case and no pair to review.
