@@ -92,8 +92,10 @@ above it, up to the NAND's own, cannot be links. The NAND itself can be one.
 and, except for DLC, an RPX. `code/title.tmd` is optional.
 
 **Ticket.** `install` requires the title's ES ticket to already exist in `slc/rights/ticket/apps`
-(from the console dump) and adds the title to `slc/rights/sys/title.list`. Titles without a valid
-signed ticket in `slc/rights` are refused.
+(from the console dump) and adds the title to `slc/rights/sys/title.list`. A title without a ticket
+is refused. So is a game whose ticket has a wrong signature, which `install` checks with the
+certificates in `slc/rights/sys/cert.sys`. For an update or DLC, and without that file, it does not
+check the signature.
 
 **Bundle.** `install` records the title's files in `nand.json`. The bundle is built from the
 installed copy, as in [Building and running](usage.md#title-directories).
