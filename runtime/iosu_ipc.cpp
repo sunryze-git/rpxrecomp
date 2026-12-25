@@ -49,7 +49,6 @@ public:
     virtual int32_t ioctl(uint32_t pid, uint32_t cmd, uint32_t in, uint32_t in_size, uint32_t out, uint32_t out_size) {
         return kInvalid;
     }
-    virtual int32_t write(uint32_t pid, uint32_t buffer, uint32_t size) { return kInvalid; }
 };
 std::map<std::string, std::unique_ptr<Node>> &g_nodes = *new std::map<std::string, std::unique_ptr<Node>>;
 
@@ -273,7 +272,7 @@ int32_t call_device(Handle &handle, uint32_t pid, uint32_t command, const std::a
         if (!ios::in_window(args[1], args[2]) || !ios::in_window(args[3], args[4])) return kInvalidArgument;
         return device.ioctl(handle.fd, {args[0], {args[1], args[2]}, {args[3], args[4]}});
     case kIoctlv: {
-        ios::Ioctlv request{args[0], {}, {}, pid};
+        ios::Ioctlv request{args[0], {}, {}};
         const uint64_t total = (uint64_t)args[1] + args[2];
         if (total > kMaxVectors || !ios::in_window(args[3], total * kVectorSize)) return kInvalidArgument;
         for (uint32_t i = 0; i < total; i++) {
@@ -296,8 +295,6 @@ int32_t call_node(Handle &handle, uint32_t pid, uint32_t command, const std::arr
     case kResume:
     case kServiceMessage:
         return kOk;
-    case kWrite:
-        return handle.node->write(pid, args[0], args[1]);
     case kIoctl:
         return handle.node->ioctl(pid, args[0], args[1], args[2], args[3], args[4]);
     }

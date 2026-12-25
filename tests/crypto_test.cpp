@@ -211,13 +211,13 @@ void sign(EVP_PKEY *key, const uint8_t *hash, uint32_t signature) {
 int32_t import(uint32_t handle) {
     st32(kBlock, kRootHandle);
     st32(kBlock + 4, handle);
-    return g_crypto->ioctlv(0, {0x11, {{kBlock, 0x10}, {kCertificate, 0x400}}, {}, iosu::kMcpPid});
+    return g_crypto->ioctlv(0, {0x11, {{kBlock, 0x10}, {kCertificate, 0x400}}, {}});
 }
 
-int32_t verify(uint32_t handle, const char *message, uint32_t signature_size, uint32_t pid = iosu::kMcpPid) {
+int32_t verify(uint32_t handle, const char *message, uint32_t signature_size) {
     SHA256((const uint8_t *)message, strlen(message), MEM(kHash));
     st32(kBlock, handle);
-    return g_crypto->ioctlv(0, {0x0F, {{kBlock, 4}, {kHash, 32}, {kSignature, signature_size}}, {}, pid});
+    return g_crypto->ioctlv(0, {0x0F, {{kBlock, 4}, {kHash, 32}, {kSignature, signature_size}}, {}});
 }
 
 // An RSA-2048 key in a certificate the root signs (signature type 0x10003, RSA-4096 over SHA-256),
@@ -254,7 +254,7 @@ void test_certificate() {
     CHECK(verify(handle, "another message", 0x100) == -2011);
     CHECK(verify(handle, message, 0x80) == -2014);
 
-    // Signature verification is strict for every signer and process, including MCP.
+    // Signature verification is strict for every signer.
     auto change_signer = [&](const char *name) {
         strcpy((char *)MEM(kCertificate + kBody + 0x44), name);
         SHA256(MEM(kCertificate + kBody), kBodySize, hash);
@@ -265,7 +265,6 @@ void test_certificate() {
         change_signer(name);
         CHECK(verify(handle, message, 0x100) == 0);
         CHECK(verify(handle, "another message", 0x100) == -2011);
-        CHECK(verify(handle, "another message", 0x100, 2) == -2011);
         CHECK(verify(handle, message, 0x80) == -2014);
     }
 

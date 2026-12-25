@@ -106,7 +106,6 @@ public:
 struct Ioctlv {
     uint32_t cmd = 0;
     BufferList in, out;
-    uint32_t iosu_pid = UINT32_MAX; // PowerPC callers have no IOSU process.
 };
 
 // An IOSU resource manager. fd is the service-local descriptor open returned. The guest's
