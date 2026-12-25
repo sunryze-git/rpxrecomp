@@ -100,12 +100,14 @@ Before publishing, **manual (user)**:
   into the package.
 - The new package passes the acceptance test on Debian 13, Ubuntu 24.04, Arch and the minimal Fedora 43 that crashed.
   It uses a software Vulkan driver and synthetic files. No game was played with it.
-- The source archive has 41 upstream files and 38 Debian packages, 1.4 GB. Checksums from the recipes or the publishers
+- Checksums from the recipes or the publishers
   confirm all but two: GitHub's archives of ICU and the AppImage runtime.
 - An independent review of 36ae82b3 held the release on three points, all fixed: files kept from an earlier
   download went into the source archive unchecked, a manual run on a tag could make a draft, and nothing compared
   the version in the package with the tag. A changed, cut off, longer or missing Debian file is now downloaded
   again. The draft job has not run yet, because it needs a tag on GitHub.
+- The package of b2cc5aae, built as `v0.1.0`, carries that version and passes the acceptance test on the four
+  distributions. Its source archive has 41 upstream files and 40 Debian packages, 1.4 GB.
 - Scope B is on `fix/setup-fail-early`. An independent review found six faults, which are fixed there.
 
 ## Friction
