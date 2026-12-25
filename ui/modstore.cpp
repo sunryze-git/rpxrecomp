@@ -43,6 +43,27 @@ QString codeHash(const mods::Mod &mod) {
     return hash.result().toHex();
 }
 
+// What a plugin in `dir` can run or load: every file but the manifest, or empty if one cannot be read.
+QString nativeHash(const mods::Mod &mod, const QString &dir) {
+    QStringList paths;
+    QDirIterator it(dir, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (it.hasNext()) paths << QDir(dir).relativeFilePath(it.next());
+    paths.removeAll("mod.toml");
+    paths.removeAll("mod.toml.previous");
+    paths.sort();
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const auto add = [&](const QString &text) { hash.addData(text.toUtf8() + '\0'); };
+    add(QDir(QString::fromStdString(mod.dir)).relativeFilePath(QString::fromStdString(mod.plugin_path)));
+    for (const QString &path : paths) {
+        QFile file(dir + "/" + path);
+        QCryptographicHash content(QCryptographicHash::Sha256);
+        if (!file.open(QIODevice::ReadOnly) || !content.addData(&file)) return {};
+        add(path);
+        add(content.result().toHex());
+    }
+    return hash.result().toHex();
+}
+
 QVariantMap inspect(const mods::Mod &mod) {
     int files = 0;
     if (!mod.content_dir.empty() && !QFileInfo(QString::fromStdString(mod.content_dir)).isSymLink()) {
@@ -68,7 +89,8 @@ QVariantMap inspect(const mods::Mod &mod) {
             {"programs", programs}, {"dir", QString::fromStdString(mod.dir)}, {"enabled", mod.enabled}, {"priority", mod.priority},
             {"refreshHz", int(mod.refresh_hz)}, {"titleIds", titleIds(mod)}, {"contentFiles", files},
             {"dataPatchCount", data}, {"codePatchCount", patches}, {"codeHookCount", hooks},
-            {"hasPlugin", !mod.plugin_path.empty()}, {"requiresRebuild", patches > 0 || hooks > 0},
+            {"hasPlugin", !mod.plugin_path.empty()},
+            {"pluginHash", mod.plugin_path.empty() ? QString() : nativeHash(mod, QString::fromStdString(mod.dir))}, {"requiresRebuild", patches > 0 || hooks > 0},
             {"codeHash", patches > 0 || hooks > 0 ? codeHash(mod) : QString()},
             {"summary", changes.isEmpty() ? QString("No runtime or code changes") : changes.join(", ")}};
 }
@@ -187,6 +209,18 @@ bool ModStore::finishMissing(const QString &id) {
 }
 
 namespace {
+// The line without its comment. As in the runtime's reader, a # in quotes starts none.
+QByteArray uncommented(const QByteArray &line) {
+    char quote = 0;
+    for (qsizetype i = 0; i < line.size(); ++i) {
+        if (quote) {
+            if (line[i] == quote) quote = 0;
+        } else if (line[i] == '"' || line[i] == '\'') quote = line[i];
+        else if (line[i] == '#') return line.first(i);
+    }
+    return line;
+}
+
 // Turns a mod on or off in its manifest. Returns what went wrong, or nothing.
 QString writeEnabled(const QString &path, bool enabled) {
     QFile input(path);
@@ -202,7 +236,7 @@ QString writeEnabled(const QString &path, bool enabled) {
     bool inMod = false, found = false;
     for (int i = 0; i < lines.size(); ++i) {
         auto &line = lines[i];
-        const auto text = line.first(line.indexOf('#') < 0 ? line.size() : line.indexOf('#')).trimmed();
+        const auto text = uncommented(line).trimmed();
         if (text.startsWith('[') && text.endsWith(']')) {
             inMod = text.mid(1, text.size() - 2).trimmed() == "mod";
             if (inMod) header = i;
@@ -219,6 +253,11 @@ QString writeEnabled(const QString &path, bool enabled) {
     const QByteArray updated = lines.join('\n');
     if (!output.open(QIODevice::WriteOnly) || output.write(updated) != updated.size() || !output.commit())
         return "Could not save " + path + ": " + output.errorString();
+    // The runtime's reader decides.
+    mods::Mod mod;
+    std::string error;
+    if (!mods::parse_manifest(path.toStdString(), QFileInfo(path).path().toStdString(), mod, error) || mod.enabled != enabled)
+        return QString("Could not turn the mod ") + (enabled ? "on" : "off") + ". Check the sections of " + path;
     return {};
 }
 
@@ -236,9 +275,14 @@ bool keepManifest(const QString &old, const QString &staged) {
 }
 } // namespace
 
-bool ModStore::setEnabled(const QString &modId, bool enabled) {
+bool ModStore::setEnabled(const QString &modId, bool enabled, const QString &agreedPlugin) {
+    read(); // Another open Cafe can have replaced the mod.
     const auto entry = installed(modId);
     if (entry.isEmpty()) return finishMissing(modId);
+    if (enabled && entry["hasPlugin"].toBool() && entry["pluginHash"].toString().isEmpty())
+        return finish("Could not read every file of " + entry["name"].toString());
+    if (enabled && entry["hasPlugin"].toBool() && entry["pluginHash"] != agreedPlugin)
+        return finish(entry["name"].toString() + " contains native code that you have not agreed to. Turn it on again to decide");
     if (entry["requiresRebuild"].toBool()) keepBuilt(entry["titleIds"].toStringList());
     const QString problem = writeEnabled(entry["dir"].toString() + "/mod.toml", enabled);
     if (!problem.isEmpty()) return finish(problem);
@@ -386,14 +430,10 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
     bool hasPresetVars = false;
     if (native) {
         if (!copyTree(source, staged)) return finish("Could not copy the mod folder");
+        QFile::remove(staged + "/mod.toml.previous"); // Only Cafe makes one, and nativeHash leaves it out.
     } else {
         const auto problem = importPack(source, staged, fallbackTitleId, hasPresetVars);
         if (!problem.isEmpty()) return finish(problem);
-    }
-    if (!old.isEmpty()) {
-        const QString problem = writeEnabled(staged + "/mod.toml", old.value("enabled").toBool());
-        if (!problem.isEmpty()) return finish(problem);
-        if (!keepManifest(old.value("dir").toString(), staged)) return finish("Could not keep the old mod.toml");
     }
     if (!mods::parse_manifest((staged + "/mod.toml").toStdString(), staged.toStdString(), mod, error))
         return finish("Invalid mod.toml: " + QString::fromStdString(error));
@@ -403,10 +443,21 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
                 return finish("Mod patch file is missing or a symbolic link");
         if (!mod.plugin_path.empty() && !regular(QString::fromStdString(mod.plugin_path)))
             return finish("Mod plugin file is missing or a symbolic link");
+        if (QFileInfo(QString::fromStdString(mod.plugin_path)).fileName().startsWith("mod.toml", Qt::CaseInsensitive))
+            return finish("A mod's plugin cannot be its mod.toml");
     }
+    // Native code that is new here stays off until the user turns it on.
+    const bool wanted = old.isEmpty() ? mod.enabled : old.value("enabled").toBool();
+    const QString native_hash = mod.plugin_path.empty() ? QString() : nativeHash(mod, staged);
+    const bool held = wanted && !mod.plugin_path.empty() &&
+                      (native_hash.isEmpty() || old.value("pluginHash").toString() != native_hash);
+    if (mod.enabled != (wanted && !held))
+        if (const QString problem = writeEnabled(staged + "/mod.toml", wanted && !held); !problem.isEmpty()) return finish(problem);
+    if (!old.isEmpty() && !keepManifest(old.value("dir").toString(), staged)) return finish("Could not keep the old mod.toml");
     if (!mods::parse_manifest((staged + "/mod.toml").toStdString(), destination.toStdString(), mod, error))
         return finish("Invalid mod.toml: " + QString::fromStdString(error));
-    if (mod.enabled && (!(mod.patches.empty() && mod.code_hooks.empty()) || old.value("requiresRebuild").toBool()))
+    if ((mod.enabled && !(mod.patches.empty() && mod.code_hooks.empty())) ||
+        (old.value("enabled").toBool() && old.value("requiresRebuild").toBool()))
         keepBuilt(titleIds(mod) + old.value("titleIds").toStringList());
     // Without a swap in one step, the old one is out of its place for a moment.
     const QString replaced = staging.path() + "/old";
@@ -422,14 +473,15 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
     }
     last_imported = QFileInfo(destination).fileName();
     const QString name = QString::fromStdString(mod.name);
+    const QString off = held ? ". It contains native code, so it is off until you turn it on" : "";
     if (!old.isEmpty()) {
         QStringList text{"Replaced", name, old.value("version").toString(), "with", QString::fromStdString(mod.version)};
         if (mod.version.empty()) text.last() = "another copy";
         text.removeAll(QString());
         const bool kept = QFileInfo::exists(destination + "/mod.toml.previous");
-        return finish(text.join(' ') + (kept ? ". The old mod.toml is now mod.toml.previous" : ""), true);
+        return finish(text.join(' ') + (kept ? ". The old mod.toml is now mod.toml.previous" : "") + off, true);
     }
-    return finish("Imported " + name + (hasPresetVars ? " (rules.txt preset variables are not imported yet)" : ""), true);
+    return finish("Imported " + name + (hasPresetVars ? " (rules.txt preset variables are not imported yet)" : "") + off, true);
 }
 
 bool ModStore::removeMod(const QString &modId) {

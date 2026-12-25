@@ -31,9 +31,11 @@ public:
     Q_INVOKABLE bool titleNeedsRebuild(const QString &titleId) const;
     Q_INVOKABLE QStringList titlesNeedingRebuild() const;
     Q_INVOKABLE void clearRebuildNeeded(const QString &titleId = {});
-    Q_INVOKABLE bool setEnabled(const QString &modId, bool enabled);
+    // A mod with native code is turned on only with the pluginHash that the user agreed to.
+    Q_INVOKABLE bool setEnabled(const QString &modId, bool enabled, const QString &agreedPlugin = {});
     Q_INVOKABLE bool isModFolder(const QString &location) const;
-    // Replaces the installed mod with the same ID, if its manifest gives one.
+    // Replaces the installed mod with the same ID, if its manifest gives one. A native plugin that was not
+    // installed before is left off.
     Q_INVOKABLE bool importMod(const QString &location, const QString &fallbackTitleId = {});
     // The mod (id) that importMod installed last.
     Q_INVOKABLE QString lastImported() const { return last_imported; }

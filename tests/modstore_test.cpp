@@ -67,6 +67,7 @@ int main(int argc, char **argv) {
     assert(store.titleModCount(game.toUpper()) == 2 && store.titleEnabledModCount(game) == 1);
     assert(store.titleModCount(other) == 1 && !store.titleModCount("1234abcd"));
     const auto info = store.modsForTitle(other).first().toMap();
+    const QString elf = info["pluginHash"].toString();
     assert(info["id"] == "Native" && info["name"] == "Example" && info["dir"] == root + "/Native");
     assert(!info["enabled"].toBool() && info["priority"] == -2 && info["refreshHz"] == 120);
     assert((info["titleIds"].toStringList() == QStringList{game, other}));
@@ -76,14 +77,14 @@ int main(int argc, char **argv) {
     assert(findMod(store, game, "plain")["summary"] == "No runtime or code changes");
     assert(store.setEnabled("plain", false) && store.titlesNeedingRebuild().isEmpty());
     assert(read(root + "/plain/mod.toml") == "[mod]\r\nenabled = false\r\ntitle_ids = [\"000500001234abcd\"]\r\n");
-    assert(store.setEnabled("Native", true) && store.titleEnabledModCount(game) == 1);
+    assert(store.setEnabled("Native", true, elf) && store.titleEnabledModCount(game) == 1);
     assert(read(root + "/Native/mod.toml") == QByteArray(manifest).replace("false # keep", "true # keep"));
     assert(store.titleNeedsRebuild(game.toUpper()) && store.titleNeedsRebuild(other));
     store.clearRebuildNeeded(game.toUpper());
     assert(store.titlesNeedingRebuild() == QStringList{other});
     // Undoing the change undoes the need.
     assert(store.setEnabled("Native", false) && store.titleNeedsRebuild(game) && !store.titleNeedsRebuild(other));
-    assert(store.setEnabled("Native", true) && !store.titleNeedsRebuild(game) && store.titleNeedsRebuild(other));
+    assert(store.setEnabled("Native", true, elf) && !store.titleNeedsRebuild(game) && store.titleNeedsRebuild(other));
     store.clearRebuildNeeded("");
     assert(store.setEnabled("Native", false) && store.titleNeedsRebuild(game));
     // A restart of Cafe remembers it, and that a build ended it.
@@ -92,7 +93,7 @@ int main(int argc, char **argv) {
     {
         ModStore second;
         store.clearRebuildNeeded("");
-        assert(store.setEnabled("Native", true) && second.titleNeedsRebuild(game));
+        assert(store.setEnabled("Native", true, elf) && second.titleNeedsRebuild(game));
         second.refresh();
         assert(second.titleNeedsRebuild(game) && second.titleEnabledModCount(game) == 1);
         store.clearRebuildNeeded("");
@@ -258,6 +259,68 @@ int main(int argc, char **argv) {
     store.refresh();
     assert(!store.importMod(second) && store.status().startsWith("High FPS is a link"));
     assert(QFile::remove(root + "/linked"));
+
+    // Native code that was not here before is off until the user turns it on. A mod that was on stays on.
+    const auto plugin = [&](const QByteArray &version, const QByteArray &code) {
+        const QString path = release("native", version, "plugin = \"p.so\"\ncode_hooks = [\"02001000\"]\n");
+        write(path + "/p.so", code);
+        return path;
+    };
+    const auto on = [&] { return findMod(store, game, "high-fps")["enabled"].toBool(); };
+    store.clearRebuildNeeded("");
+    assert(store.importMod(plugin("3.0.0", "one")) && !on() && store.status().contains("native code") && !store.titleNeedsRebuild(game));
+    const auto agreed = [&] { return findMod(store, game, "high-fps")["pluginHash"].toString(); };
+    assert(!store.setEnabled("high-fps", true) && !on() && store.setEnabled("high-fps", true, agreed()));
+    store.refresh();
+    assert(on() && store.importMod(plugin("3.0.1", "one")) && on() && !store.status().contains("native code"));
+    store.clearRebuildNeeded("");
+    assert(store.importMod(plugin("3.0.2", "two")) && !on() && store.status().contains("native code") && store.titleNeedsRebuild(game));
+    assert(store.importMod(plugin("3.0.3", "three")) && !on() && !store.status().contains("native code"));
+    // Neither does one whose plugin is the same but loads another library, wherever that is.
+    for (const char *helper : {"/lib/helper.so", "/content/helper.so"}) {
+        assert(store.setEnabled("high-fps", true, agreed()));
+        const QString path = plugin("3.0.3", "three");
+        write(path + helper, helper);
+        assert(store.importMod(path) && !on() && store.status().contains("native code"));
+        assert(store.setEnabled("high-fps", true, agreed()) && store.importMod(path) && on());
+    }
+    assert(QDir(scratch.path() + "/native/lib").removeRecursively() && QDir(scratch.path() + "/native/content").removeRecursively());
+    assert(store.importMod(plugin("3.0.3", "three")) && !on());
+    // Nor one that brings the backup's name, which only Cafe uses.
+    {
+        assert(store.removeMod("high-fps") && store.importMod(plugin("3.0.3", "three")) && store.setEnabled("high-fps", true, agreed()));
+        const QString path = plugin("3.0.3", "three");
+        write(path + "/mod.toml", read(installed + "/mod.toml"));
+        write(path + "/mod.toml.previous", "library");
+        assert(store.importMod(path) && !QFileInfo::exists(installed + "/mod.toml.previous"));
+        assert(store.setEnabled("high-fps", false) && QFile::remove(path + "/mod.toml.previous"));
+    }
+    // A plugin cannot hide in the manifest, which updates may change.
+    const QString odd = scratch.path() + "/odd";
+    for (const char *name : {"mod.toml", "./mod.toml", "MOD.TOML"}) {
+        write(odd + "/mod.toml", QByteArray("[mod]\nid = \"odd\"\ntitle_ids = [\"000500001234abcd\"]\nplugin = \"") + name + "\"\n");
+        assert(!store.importMod(odd) && store.status().contains("plugin") && !QFileInfo::exists(root + "/odd"));
+    }
+    // Only the switch of [mod] counts, whatever other sections look like.
+    write(odd + "/mod.toml", "[mod]\nid = \"odd\"\ntitle_ids = [\"000500001234abcd\"]\nplugin = \"p.so\"\n[x \"#\"]\nenabled = yes\n");
+    write(odd + "/p.so", "code");
+    assert(store.importMod(odd) && !findMod(store, game, "odd")["enabled"].toBool());
+    assert(read(root + "/odd/mod.toml").contains("enabled = yes") && store.removeMod("odd"));
+    // Agreeing to one copy does not turn on another that a second Cafe put in its place.
+    {
+        const QString shown = agreed();
+        ModStore second;
+        assert(second.importMod(plugin("3.0.4", "four")) && !store.setEnabled("high-fps", true, shown));
+        assert(!on() && store.status().contains("native code") && store.setEnabled("high-fps", true, agreed()) && on());
+    }
+    assert(store.removeMod("high-fps"));
+    // Nor does a switch from before the mod had any.
+    assert(store.importMod(first) && store.setEnabled("high-fps", false));
+    {
+        ModStore second;
+        assert(second.importMod(plugin("3.0.5", "five")) && !store.setEnabled("high-fps", true) && !on());
+    }
+    assert(store.removeMod("high-fps"));
 
     // A mod for other programs says so once the game was compiled.
     const QByteArray ours(64, 'a'), theirs(64, 'b');
