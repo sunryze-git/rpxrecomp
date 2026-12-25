@@ -1,4 +1,5 @@
 //! Code mods selected at recompile time. Keep in sync with runtime/mods.cpp.
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,8 @@ pub struct Mod {
     pub patches: Vec<PathBuf>,
     pub code_hooks: Vec<u32>,
     pub data_patches: Vec<u32>,
+    /// The values that a Cemu pack's choices give its patches, by name, such as `$fps`.
+    pub presets: BTreeMap<String, String>,
 }
 
 /// The runtime's reader trims only what C calls whitespace.
@@ -119,6 +122,24 @@ fn valid_version(s: &str) -> bool {
     s.split('.').count() == 3 && s.split('.').all(number)
 }
 
+/// A decimal number, written as C++ reads it too.
+fn valid_preset(name: &str, value: &str) -> bool {
+    let digits = value.split(['e', 'E']).next().unwrap_or_default();
+    name.strip_prefix('$').is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }) && value.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E'))
+        && value.parse::<f64>().is_ok_and(|v| {
+            // As the runtime does, refuse one too small to be anything but zero.
+            v.is_finite() && (v != 0.0 || !digits.contains(|c| matches!(c, '1'..='9')))
+        })
+}
+
 fn mod_path(dir: &Path, s: &str) -> Result<PathBuf, String> {
     let s = s.replace('\\', "/");
     if s.is_empty()
@@ -170,6 +191,13 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
                     return Err(invalid());
                 }
                 m.data_patches.push(address(key)?);
+            }
+            "presets" => {
+                if !valid_preset(key, value)
+                    || m.presets.insert(key.into(), value.into()).is_some()
+                {
+                    return Err(invalid());
+                }
             }
             "mod" => match key {
                 "name" => m.name = unquote(value).into(),

@@ -280,8 +280,8 @@ pub fn assemble(name: &str, args: &str, pc: u32, symbols: &Symbols, group: usize
 
     let mut word = base;
     let mut backward = false;
-    for (kind, text) in form.chars().zip(operands) {
-        let text = symbols.resolve(text, group)?;
+    for (kind, written) in form.chars().zip(operands) {
+        let text = symbols.resolve(written, group)?;
         let count = || {
             symbols
                 .integer(text, place)
@@ -290,11 +290,12 @@ pub fn assemble(name: &str, args: &str, pc: u32, symbols: &Symbols, group: usize
                 .filter(|&n| n < 32)
                 .ok_or_else(|| format!("{text:?} is not a number from 0 to 31"))
         };
-        let immediate = |text, signed: bool, negate: bool| -> Result<u32> {
+        let immediate = |written, signed: bool, negate: bool| -> Result<u32> {
+            let text = symbols.resolve(written, group)?;
             let value = symbols.integer(text, place)?;
             let value = if negate { -value } else { value };
-            // A signed field also takes the 16 bits of an address or a hexadecimal number.
-            let bits = text.contains('@') || text.starts_with("0x") || text.starts_with("0X");
+            // A signed field also takes any 16 bits, but not a decimal number that they would make negative.
+            let bits = !text.bytes().all(|c| c.is_ascii_digit()) || text != written;
             let range = match (signed, bits && !negate) {
                 (false, _) => 0..=0xFFFF,
                 (true, true) => -0x8000..=0xFFFF,
@@ -314,17 +315,16 @@ pub fn assemble(name: &str, args: &str, pc: u32, symbols: &Symbols, group: usize
             'a' => register(text, "f", 32)? << 16,
             'b' => register(text, "f", 32)? << 11,
             'c' => register(text, "f", 32)? << 6,
-            's' => immediate(text, true, false)?,
-            'u' => immediate(text, false, false)?,
-            'n' => immediate(text, true, true)?,
+            's' => immediate(written, true, false)?,
+            'u' => immediate(written, false, false)?,
+            'n' => immediate(written, true, true)?,
             'm' => {
                 let (displacement, register_name) = text
                     .strip_suffix(')')
                     .and_then(|text| text.rsplit_once('('))
                     .ok_or("expected displacement(register)")?;
                 let base = register(symbols.resolve(register_name.trim(), group)?, "r", 32)?;
-                let displacement = symbols.resolve(displacement.trim(), group)?;
-                base << 16 | immediate(displacement, true, false)?
+                base << 16 | immediate(displacement.trim(), true, false)?
             }
             'K' => register(text, "cr", 8)? << 23,
             'k' => register(text, "cr", 8)? << 18,

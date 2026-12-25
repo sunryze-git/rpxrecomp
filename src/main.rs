@@ -6,7 +6,7 @@ use rpxrecomp::{
 };
 
 use overrides::Coreinit;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -302,11 +302,11 @@ mod tests {
         let manifest = format!(
             "[mod]\nid=a-mod\nversion=1.2.0\nname='A # mod' # note\nenabled=false\n\
              title_ids=[0x000500001234ABCD, 0005000012340000]\nprograms={hash}\nplugin=sub\\p.so\n\
-             patches=./sub/p.txt\ncode_hooks=0x2000000\n[data_patches]\n1000=u8:1\n1001=ff"
+             patches=./sub/p.txt\ncode_hooks=0x2000000\n[data_patches]\n1000=u8:1\n1001=ff\n[presets]\n$fps=120"
         );
         std::fs::write(root.join("mod.toml"), manifest).unwrap();
         let patch = root.join("sub/p.txt");
-        std::fs::write(&patch, "[p]\nmoduleMatches=0\n0x1000 = nop").unwrap();
+        std::fs::write(&patch, "[p]\nmoduleMatches=0\n0x1000 = .int $fps").unwrap();
         let text = describe_mod(&root);
         std::fs::write(&patch, "[p]\n0x1000 = nop").unwrap();
         let bad_patch = describe_mod(&root);
@@ -317,7 +317,7 @@ mod tests {
         let expected = format!(
             "id\ta-mod\nversion\t1.2.0\nname\tA # mod\nenabled\tfalse\npriority\t0\nrefresh_hz\t0\n\
              title_id\t000500001234abcd\ntitle_id\t0005000012340000\nprogram\t{hash}\nplugin\tsub/p.so\n\
-             patch\tsub/p.txt\ncode_hook\t02000000\ndata_patch\t00001000\ndata_patch\t00001001\n"
+             patch\tsub/p.txt\ncode_hook\t02000000\ndata_patch\t00001000\ndata_patch\t00001001\npreset\t$fps 120\n"
         );
         assert_eq!(text.unwrap(), expected);
         assert!(bad_patch.unwrap_err().contains("missing moduleMatches"));
@@ -460,14 +460,18 @@ fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), S
 /// Patches, with the name of the file or the mod they come from.
 type PatchFiles = Vec<(String, cemu_patch::Patch)>;
 
-fn read_patch(file: &str) -> Result<cemu_patch::Patch, String> {
+/// `presets` are for the names that the file itself gives no value.
+fn read_patch(
+    file: &str,
+    presets: &BTreeMap<String, String>,
+) -> Result<cemu_patch::Patch, String> {
     let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-    cemu_patch::Patch::parse(file, &source)
+    cemu_patch::Patch::parse(file, &source, presets)
 }
 
 fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String> {
     let file = file.ok_or("--patch requires a file")?;
-    patches.push((file.into(), read_patch(file)?));
+    patches.push((file.into(), read_patch(file, &BTreeMap::new())?));
     Ok(())
 }
 
@@ -501,7 +505,8 @@ fn load_mods(
         }
         let mut patch = cemu_patch::Patch::default();
         for file in &m.patches {
-            patch.join(read_patch(file.to_str().ok_or("non-UTF-8 mod patch path")?)?);
+            let file = file.to_str().ok_or("non-UTF-8 mod patch path")?;
+            patch.join(read_patch(file, &m.presets)?);
         }
         if !m.patches.is_empty() {
             discovered.push((format!("mod {}", m.id), patch));
@@ -713,13 +718,13 @@ fn describe_mod(dir: &Path) -> Result<String, String> {
     lines.extend(m.title_ids.iter().map(|id| ("title_id", format!("{id:016x}"))));
     lines.extend(m.programs.into_iter().map(|hash| ("program", hash)));
     lines.extend(m.plugin_path.iter().map(|path| ("plugin", inside(path))));
-    let mut patches = Vec::new();
     for path in &m.patches {
-        add_patch(&mut patches, path.to_str())?;
+        read_patch(path.to_str().ok_or("non-UTF-8 mod patch path")?, &m.presets)?;
         lines.push(("patch", inside(path)));
     }
     lines.extend(m.code_hooks.iter().map(|addr| ("code_hook", format!("{addr:08x}"))));
     lines.extend(m.data_patches.iter().map(|addr| ("data_patch", format!("{addr:08x}"))));
+    lines.extend(m.presets.iter().map(|(name, value)| ("preset", format!("{name} {value}"))));
     Ok(lines.iter().map(|(key, value)| format!("{key}\t{value}\n")).collect())
 }
 
