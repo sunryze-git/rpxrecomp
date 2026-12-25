@@ -189,14 +189,14 @@ bool prefers_host(const char *name) {
 void bind_imports(Process &process) {
     const RecompBundle &bundle = *process.bundle;
     const int coreinit = module_by_name("coreinit");
-    // OSDynLoad_FindExport and static imports must see the same screen flip.
-    if (uint32_t flip = module_export(bundle, coreinit, "OSScreenFlipBuffersEx", true)) {
-        uint32_t offset = flip - process.code_base;
-        if (offset < process.code_size) {
-            auto &fn = process.code_table[offset >> 2];
-            if (fn) fn = avm::bind_screen_flip(fn);
-        }
-    }
+    // OSDynLoad_FindExport and static imports must see the same function.
+    const auto wrap = [&](const char *name, ppc_func_t *(*bind)(ppc_func_t *)) {
+        const uint32_t addr = module_export(bundle, coreinit, name, true);
+        if (!addr || addr - process.code_base >= process.code_size) return;
+        if (auto &fn = process.code_table[(addr - process.code_base) >> 2]) fn = bind(fn);
+    };
+    wrap("OSScreenFlipBuffersEx", avm::bind_screen_flip);
+    wrap("OSWaitRendezvous", kernel::bind_rendezvous);
     process.imports.resize(bundle.import_count);
     for (uint32_t i = 0; i < bundle.import_count; i++) {
         const RecompImport &import = bundle.imports[i];

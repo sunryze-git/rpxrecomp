@@ -20,6 +20,8 @@ ProcessLocal<State> g_state;
 void entry(PPCContext *) {}
 void screen_flip(PPCContext *) {}
 void wrapped_flip(PPCContext *) {}
+void rendezvous(PPCContext *) {}
+void wrapped_rendezvous(PPCContext *) {}
 void host_copy(PPCContext *) {}
 HleFunction g_host_copy("OSBlockMove", host_copy), g_host_ticks("OSGetTick", host_copy);
 HleFunction g_internal("TestInternal", host_copy);
@@ -34,6 +36,10 @@ void memory_init(uint32_t) {}
 ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) {
     assert(flip == screen_flip);
     return wrapped_flip;
+}
+ppc_func_t *kernel::bind_rendezvous(ppc_func_t *wait) {
+    assert(wait == rendezvous);
+    return wrapped_rendezvous;
 }
 std::string iosu::problem(const std::string &) { return {}; }
 bool kernel::runs_coreinit() { return false; }
@@ -339,9 +345,10 @@ int main() {
     check_format_limits();
     check_format_race();
     check_bundle_scan();
-    const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
+    const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}, {0x02000008, rendezvous}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
     const RecompExport exports[] = {{1, "OSScreenFlipBuffersEx", 0x02000004, 1},
+                                    {1, "OSWaitRendezvous", 0x02000008, 1},
                                     {1, "OSBlockMove", 0x02000000, 1},
                                     {1, "OSGetTick", 0x02000000, 1},
                                     {0, "OSBlockMove", 0x02000000, 1}};
@@ -349,14 +356,15 @@ int main() {
                                     {0, "coreinit", "OSBlockMove", 0xC0000004, 1, nullptr},
                                     {0, "coreinit", "OSScreenFlipBuffersEx", 0xC0000000, 1, nullptr},
                                     {0, "coreinit", "OSGetTick", 0xC0000008, 1, nullptr},
-                                    {1, "main", "OSBlockMove", 0xC000000C, 1, nullptr}};
+                                    {1, "main", "OSBlockMove", 0xC000000C, 1, nullptr},
+                                    {0, "coreinit", "OSWaitRendezvous", 0xC0000014, 1, nullptr}};
     ppc_func_t **tables[2]{};
     uint32_t bases[2]{}, sizes[2]{};
     RecompBundle bundles[2]{};
     for (int i = 0; i < 2; ++i) {
         auto &bundle = bundles[i];
         bundle.funcs = functions;
-        bundle.func_count = 2;
+        bundle.func_count = std::size(functions);
         bundle.modules = modules;
         bundle.module_count = 2;
         bundle.exports = exports;
@@ -418,12 +426,13 @@ int main() {
         assert(tls_process == &home && processes().size() == 2 && live_locals == 2);
         assert(processes().front() == &home && processes().back() == title && releases == n);
         assert(tables[n % 2][0] == entry && !tables[1 - n % 2] && !sizes[1 - n % 2]);
-        assert(tables[n % 2][1] == wrapped_flip);
+        assert(tables[n % 2][1] == wrapped_flip && tables[n % 2][2] == wrapped_rendezvous);
         if (n % 2) {
             // Only coreinit's block copies and fills prefer the host over the recompiled export.
             assert(!title->imports[0].fn && title->imports[1].fn == host_copy);
             assert(title->imports[2].fn == wrapped_flip);
             assert(title->imports[3].fn == entry && title->imports[4].fn == entry);
+            assert(title->imports[5].fn == wrapped_rendezvous);
         }
         previous = title->instance;
         title->exiting = true;

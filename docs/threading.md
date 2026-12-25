@@ -51,6 +51,16 @@ After waking, `OSWaitEventWithTimeout` checks the event again. It returns:
 | 1 | The event signaled |
 | 0 | The deadline passed without a signal |
 
+### Leaving a rendezvous
+
+On the console, cores leave `OSWaitRendezvous` together. Some programs rely on it: a thread ends right after a rendezvous
+while another core already reuses its stack. The host can pause that thread, which then returns to an overwritten address.
+
+With the recompiled coreinit, [contexts.cpp](../runtime/contexts.cpp) therefore holds the other cores back until the one
+that goes first has had 0.5 ms of CPU time, has switched threads or has gone on to another rendezvous. A detached
+thread goes first, because no other thread can wait for its end. Otherwise the last to arrive does. The wait ends after
+20 ms in any case, for example when the other core waits in the host, so a longer pause can still break such a program.
+
 ## IOSU scheduling
 
 [IOSU](../runtime/iosu.cpp) gives each ARM thread a host thread, but only one executes

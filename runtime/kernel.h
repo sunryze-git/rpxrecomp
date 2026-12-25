@@ -18,6 +18,7 @@
 #include <utility>
 
 struct PPCContext;
+typedef void ppc_func_t(PPCContext *c);
 struct Process;
 
 namespace kernel {
@@ -171,6 +172,8 @@ bool kernel_info(uint32_t type, uint32_t buffer, uint32_t size);
 bool context_syscall(PPCContext *c, uint32_t addr);
 // The context the calling host thread runs for a process on the recompiled coreinit, or null.
 PPCContext *running_context();
+// Wraps coreinit's OSWaitRendezvous so that no core runs ahead of one that has to go first.
+ppc_func_t *bind_rendezvous(ppc_func_t *wait);
 // A kernel message waits for the process: its idle cores look again. Needs the runtime lock.
 void wake_cores(Process &process);
 // Wakes the kernel timer thread (when started) after a virtual clock step. Needs the runtime lock.

@@ -23,15 +23,17 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 #ifdef PPC_FIBERS
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 namespace kernel {
@@ -173,6 +175,18 @@ struct Cores {
         uint64_t deadline;
     };
     std::vector<EventWait> waiters;
+    // OSWaitRendezvous (bind_rendezvous): coreinit's function, and per core the last arrival with its
+    // guest thread, and the host thread's CPU clock and its time as the core went on.
+    struct Rendezvous {
+        std::atomic<uint64_t> arrival{0}, left{0};
+        std::atomic<clockid_t> clock{};
+        std::atomic<uint64_t> cpu_time{0};
+        std::atomic<uint32_t> address{0}, thread{0};
+        std::atomic<bool> detached{false};
+    };
+    ppc_func_t *wait_rendezvous = nullptr;
+    std::atomic<uint64_t> arrivals{0};
+    Rendezvous rendezvous[kCores];
 };
 ProcessLocal<Cores> g_cores;
 thread_local Vehicle *tls_vehicle;
@@ -1453,6 +1467,79 @@ extern "C" void host_IdlePoll(PPCContext *c) {
     }
     sched_leave();
     if (pump) guest_call(c, links.pump_kernel_messages);
+}
+
+namespace {
+// How far a core that goes first has to get after a rendezvous, in host CPU time, and how long another
+// waits for it at most, in wall time. The thread that crashed (#280) needed up to 43 us to end.
+constexpr uint64_t kRendezvousLead = 500'000, kRendezvousLimit = 20'000'000;
+
+uint64_t clock_ns(clockid_t clock) {
+    timespec t;
+    return clock_gettime(clock, &t) == 0 ? uint64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec : UINT64_MAX;
+}
+
+// Holds a core back after a rendezvous until the others in the mask that go first got ahead. A detached
+// thread goes first, since no other can wait for its end, and among equals the last to arrive.
+void follow_rendezvous(Cores &cores, uint32_t number, uint32_t address, uint32_t mask, uint64_t own_arrival, bool detached,
+                       uint64_t limit) {
+    const uint64_t start = clock_ns(CLOCK_MONOTONIC);
+    for (uint32_t core = 0; core < kCores; core++) {
+        if (core == number || !(mask >> core & 1)) continue;
+        const auto &other = cores.rendezvous[core];
+        const uint64_t arrival = other.arrival;
+        for (;;) {
+            // The other core went on to another rendezvous, or prepared this one for its next use, which
+            // clears the marks.
+            if (other.arrival != arrival || other.address != address || !ld32(address + 4 * number)) break;
+            if (detached != other.detached ? detached : own_arrival > arrival) break;
+            if (other.left == arrival) {
+                if (ld32(core_word(core, kWordThread)) != other.thread) break;
+                // The clock of a host thread that ended normally reads as UINT64_MAX.
+                if (clock_ns(other.clock) - other.cpu_time >= kRendezvousLead) break;
+            }
+            const uint64_t waited = clock_ns(CLOCK_MONOTONIC) - start;
+            if (waited >= limit) return;
+            // Sleeping lets the host move the late thread to this CPU, which yielding may not.
+            if (waited < 50'000) sched_yield();
+            else usleep(50);
+        }
+    }
+}
+
+// The console's cores leave a rendezvous together, and programs rely on it: a thread ends there whose
+// stack another core reuses next (#280). The host can pause that thread.
+void wait_rendezvous(PPCContext *c) {
+    constexpr uint32_t kThreadAttributes = 0x325, kDetached = 8;
+    Cores &cores = *g_cores;
+    const uint32_t address = c->r[3], mask = c->r[4], number = c->core;
+    auto &own = cores.rendezvous[number];
+    const uint64_t arrival = ++cores.arrivals;
+    const uint32_t thread = ld32(core_word(number, kWordThread));
+    const bool detached = thread && (ld8(thread + kThreadAttributes) & kDetached);
+    own.address = address;
+    own.thread = thread;
+    own.detached = detached;
+    own.arrival = arrival;
+    // A core that sees this one's mark in the rendezvous must also see its arrival.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    cores.wait_rendezvous(c);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    follow_rendezvous(cores, number, address, mask, arrival, detached, kRendezvousLimit);
+    // An interrupt inside coreinit's function can move the thread or let another one arrive here.
+    if (c->core != number || own.arrival != arrival) return;
+    // The wait above is no progress of the thread, so its CPU time counts from here.
+    clockid_t clock;
+    pthread_getcpuclockid(pthread_self(), &clock);
+    own.clock = clock;
+    own.cpu_time = clock_ns(clock);
+    own.left = arrival;
+}
+} // namespace
+
+ppc_func_t *kernel::bind_rendezvous(ppc_func_t *wait) {
+    g_cores->wait_rendezvous = wait;
+    return wait_rendezvous;
 }
 
 // Describes each module's thread-local block for __tls_get_addr, which copies it for a thread on first

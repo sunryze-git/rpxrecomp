@@ -193,6 +193,164 @@ void test_event_interrupt(Process &process) {
     notifier.join();
 }
 
+// A core that leaves a rendezvous waits for one that goes first, but for no longer than the limit.
+void test_rendezvous_order(Process &process) {
+    constexpr uint32_t address = 0x10002100, thread = 0x10002200;
+    constexpr uint64_t never = 10'000'000'000;
+    Cores &cores = g_cores.of(process);
+    auto &own = cores.rendezvous[0], &other = cores.rendezvous[1];
+    std::atomic<bool> stop{false}, run{false};
+    std::thread peer([&] {
+        while (!stop) run.wait(false);
+    });
+    clockid_t clock;
+    assert(!pthread_getcpuclockid(peer.native_handle(), &clock));
+    // Core 0 came first, and core 1 has left with its thread still at the same point.
+    const auto reset = [&] {
+        run = false;
+        for (uint32_t core = 0; core < 2; core++) st32(address + 4 * core, 1);
+        st32(kernel::core_word(1, kernel::kWordThread), thread);
+        own.arrival = own.left = 1;
+        other.arrival = other.left = 2;
+        own.address = other.address = address;
+        own.detached = other.detached = false;
+        other.thread = thread;
+        other.clock = clock;
+        other.cpu_time = clock_ns(clock);
+    };
+    const auto waited = [&](uint64_t limit) {
+        const uint64_t start = clock_ns(CLOCK_MONOTONIC);
+        follow_rendezvous(cores, 0, address, 3, own.arrival, own.detached, limit);
+        return clock_ns(CLOCK_MONOTONIC) - start;
+    };
+    const auto released = [&] { return waited(never) < never; };
+    constexpr uint64_t brief = 3'000'000;
+    const auto held = [&] { return waited(brief) >= brief; };
+
+    // A suspended core gets no CPU time.
+    reset();
+    assert(held());
+    // One that runs releases the other, but not before it had its lead.
+    reset();
+    run = true;
+    run.notify_one();
+    assert(released() && clock_ns(clock) - other.cpu_time >= kRendezvousLead);
+    run = false;
+    // Whoever does not have to wait passes a core that never leaves.
+    const auto absent = [&](bool own_detached, bool other_detached, uint64_t own_arrival) {
+        reset();
+        other.left = 0;
+        own.detached = own_detached;
+        other.detached = other_detached;
+        own.arrival = own_arrival;
+    };
+    for (const bool detached : {false, true}) {
+        absent(detached, detached, 1);
+        assert(held());
+        absent(detached, detached, 3);
+        assert(released());
+    }
+    absent(true, false, 1);
+    assert(released());
+    absent(false, true, 3);
+    assert(held());
+    // A core outside the mask does not count.
+    reset();
+    other.left = 0;
+    const uint64_t start = clock_ns(CLOCK_MONOTONIC);
+    follow_rendezvous(cores, 0, address, 1, own.arrival, own.detached, never);
+    assert(clock_ns(CLOCK_MONOTONIC) - start < never);
+    // The other core runs another thread, is at another rendezvous, or has prepared this one again.
+    reset();
+    st32(kernel::core_word(1, kernel::kWordThread), thread + 0x1000);
+    assert(released());
+    reset();
+    other.left = 0;
+    other.address = address + 0x10;
+    assert(released());
+    reset();
+    other.left = 0;
+    st32(address, 0);
+    assert(released());
+    // Its host thread has ended.
+    reset();
+    stop = run = true;
+    run.notify_one();
+    peer.join();
+    assert(released());
+    st32(kernel::core_word(1, kernel::kWordThread), 0);
+}
+
+// The wrapper of OSWaitRendezvous records what the rule needs.
+void test_wait_rendezvous(Process &process) {
+    constexpr uint32_t address = 0x10002100, threads[] = {0x10002200, 0x10002700};
+    static std::atomic<uint32_t> arrived;
+    static std::atomic<uint64_t> passed;
+    arrived = 0;
+    for (uint32_t core = 0; core < 2; core++) {
+        st32(address + 4 * core, 0);
+        st32(kernel::core_word(core, kernel::kWordThread), threads[core]);
+        st32(threads[core] + 0x324, core ? 0x00080000 : 0x00030000);
+    }
+    ppc_func_t *wait = kernel::bind_rendezvous([](PPCContext *c) {
+        st32(c->r[3] + 4 * c->core, 1);
+        arrived++;
+        while (arrived < 2) usleep(10);
+        passed = clock_ns(CLOCK_MONOTONIC);
+    });
+    std::atomic<bool> ended{false};
+    const auto arrive = [&](uint32_t core) {
+        ProcessScope scope(&process);
+        PPCContext c{};
+        c.core = core;
+        c.r[3] = address;
+        c.r[4] = 3;
+        wait(&c);
+    };
+    // Core 0 arrives last. The detached thread on core 1 still ends first, though the host pauses it.
+    std::thread detached([&] {
+        arrive(1);
+        usleep(2000);
+        ended = true;
+        ProcessScope scope(&process);
+        st32(kernel::core_word(1, kernel::kWordThread), 0);
+    });
+    while (!arrived) usleep(10);
+    const uint64_t start = clock_ns(CLOCK_MONOTONIC);
+    arrive(0);
+    assert(ended || clock_ns(CLOCK_MONOTONIC) - start >= kRendezvousLimit);
+    detached.join();
+    // Core 0 never goes on. Core 1 has to wait for it, and must not count as gone on until then, as a
+    // third core would take the CPU time of that wait for progress.
+    auto &first = g_cores.of(process).rendezvous[0], &second = g_cores.of(process).rendezvous[1];
+    first.arrival = UINT64_MAX;
+    first.left = 0;
+    first.detached = true;
+    arrived = 1;
+    second.left = 0;
+    std::atomic<bool> returned{false};
+    std::thread waiting([&] {
+        arrive(1);
+        returned = true;
+    });
+    while (!second.left && !returned) sched_yield();
+    assert(second.left && clock_ns(CLOCK_MONOTONIC) - passed >= kRendezvousLimit);
+    waiting.join();
+    // A thread that comes back on another core, or after another one arrived on its core, still waits, but
+    // leaves the records alone.
+    ppc_func_t *const interrupted[] = {[](PPCContext *c) { c->core = 2; },
+                                       [](PPCContext *) { g_cores->rendezvous[1].arrival = UINT64_MAX - 1; }};
+    for (ppc_func_t *fn : interrupted) {
+        second.left = 0;
+        wait = kernel::bind_rendezvous(fn);
+        const uint64_t from = clock_ns(CLOCK_MONOTONIC);
+        arrive(1);
+        assert(clock_ns(CLOCK_MONOTONIC) - from >= kRendezvousLimit);
+        assert(!second.left && !g_cores.of(process).rendezvous[2].left);
+    }
+    st32(kernel::core_word(0, kernel::kWordThread), 0);
+}
+
 // The module records are as coreinit's __tls_get_addr reads them: found by number through the list,
 // with the block's flags, alignment shift, address and size.
 void test_tls_modules(Process &process) {
@@ -675,6 +833,8 @@ int main() {
     int before = task_count();
     if (!test_load_of_running_context(kThread)) return 1;
     test_event_interrupt(process);
+    test_rendezvous_order(process);
+    test_wait_rendezvous(process);
     test_tls_modules(process);
     bool reused = test_exiting_thread_vehicle(process);
     bool freed = test_free_timer_drops_pending(process);
