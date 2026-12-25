@@ -585,8 +585,6 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             "--system-libs" => system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--no-build" => build = false,
             "--keep-build" => keep = true,
-            // What a build does unless told to keep them.
-            "--clean" => keep = false,
             "--nand" => use_nand = true,
             "--gx2" => {
                 gx2_arg = Some(match args.next().as_deref() {
@@ -747,8 +745,6 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
             "--listing" => listing = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--no-build" => build = false,
             "--keep-build" => keep = true,
-            // What a build does unless told to keep them.
-            "--clean" => keep = false,
             _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
         }
