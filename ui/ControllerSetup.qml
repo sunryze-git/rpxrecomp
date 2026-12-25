@@ -18,7 +18,6 @@ CafeDialog {
     })
     // The last prompt stays while the dialog fades out.
     property string prompt
-    closePolicy: CafeDialog.CloseOnEscape
     onProgressChanged: {
         if (progress.input) prompt = prompts[progress.input]
         if (progress.count && !opened) open()

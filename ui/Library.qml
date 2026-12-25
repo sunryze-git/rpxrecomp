@@ -87,8 +87,6 @@ Item {
     Connections {
         target: titles
         function onModelReset() { page.libraryRevision += 1 }
-        function onRowsInserted() { page.libraryRevision += 1 }
-        function onRowsRemoved() { page.libraryRevision += 1 }
     }
     Connections {
         target: NandStore
@@ -164,7 +162,6 @@ Item {
         id: header
         text: setupScroll.visible ? "Set up Cafe" : "Library"
         shell: page.host
-        gutter: page.gutter
 
         CafeTextField {
             id: searchField

@@ -21,7 +21,6 @@ Item {
         list: { path: "M4 6h1 M9 6h11 M4 12h1 M9 12h11 M4 18h1 M9 18h11", stroke: 1.8 },
         back: { path: "M14 6l-6 6l6 6", stroke: 2 },
         down: { path: "M6 9.5l6 6l6-6", stroke: 2 },
-        check: { path: "M4.5 12.5l5 5l10-11", stroke: 2.4 },
         restart: { path: "M20 11a8 8 0 1 0-2.3 6.7 M20 4.5v6.5h-6.5", stroke: 1.9 },
         progress: { path: "M12 3a9 9 0 1 0 9 9", stroke: 1.9 },
         play: { path: "M4 2.5L20 12L4 21.5z", solid: true, x: 1.3 },

@@ -1,13 +1,11 @@
 import QtQuick
 
 // A label with its explanation on the left and its control on the right, over a hairline.
-// With a progress value the hairline fills with the accent from the left. A disabled row keeps its explanation
-// readable, since that can say why.
+// A disabled row keeps its explanation readable, since that can say why.
 Item {
     id: row
     property string title
     property string detail
-    property real progress: -1
     // Tighter rows, for long lists.
     property bool compact: false
     default property alias control: slot.data
@@ -50,13 +48,5 @@ Item {
         width: parent.width
         height: 1
         color: Theme.hairline
-    }
-    Rectangle {
-        visible: row.progress >= 0
-        anchors.bottom: parent.bottom
-        width: parent.width * Math.min(1, row.progress)
-        height: 2
-        radius: 1
-        color: Theme.accent
     }
 }
