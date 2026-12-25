@@ -952,7 +952,6 @@ const char *readback_reason_name(ReadbackReason reason) {
     case ReadbackReason::ProcessSave: return "process_save";
     case ReadbackReason::StreamAlias: return "stream_alias";
     case ReadbackReason::StreamOut: return "stream_out";
-    case ReadbackReason::ForegroundScan: return "foreground_scan";
     case ReadbackReason::Capture: return "capture";
     case ReadbackReason::ReadImage: return "read_image";
     case ReadbackReason::UiPixels: return "ui_pixels";

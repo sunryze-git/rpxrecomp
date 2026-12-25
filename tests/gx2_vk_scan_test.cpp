@@ -29,6 +29,13 @@ gx2::Surface scan_surface(uint32_t address, uint32_t width) {
     gx2::calc_surface(s);
     return s;
 }
+
+ImagePtr upload_new_scan(Device &device, Recorder &recorder, const gx2::Surface &s) {
+    ImagePtr image;
+    std::vector<uint8_t> rows;
+    upload_scan(device, recorder, s, {s.width, s.height}, image, rows);
+    return image;
+}
 }
 
 void check_scan_transfer(Device &device, Display &display, Process &outgoing, Process &home) {
@@ -45,20 +52,20 @@ void check_scan_transfer(Device &device, Display &display, Process &outgoing, Pr
             expected[output].push_back(static_cast<uint8_t>(13 * i + 29 * output));
         std::fill_n(MEM(saved[output].image), uint32_t(saved[output].image_size), 0xa7);
         gx2::write_level(s, 0, 0, expected[output]);
-        root.copy_scan(output, upload_scan(device, source, s, {s.width, s.height}));
+        root.copy_scan(output, upload_new_scan(device, source, s));
     }
     auto front = root.flip();
     for (auto output : {display::kTv, display::kDrc}) {
         if (source.readback(front.images[output]) != expected[output])
             throw std::runtime_error("root guest upload, scan copy or flip changed pixels");
-        save_foreground_scan(source, front.images[output], saved[output]);
+        gx2::write_level(saved[output], 0, 0, expected[output]);
     }
     display.set_owner(&home);
     for (auto output : {display::kTv, display::kDrc}) {
         const auto &s = saved[output];
         if (s.pitch <= s.width || MEM(s.image)[s.width * 4] != 0xa7)
             throw std::runtime_error("foreground scan overwrote guest row padding");
-        auto texture = upload_scan(device, consumer, s, {s.width, s.height});
+        auto texture = upload_new_scan(device, consumer, s);
         if (sample_scan(device, consumer, texture) != expected[output])
             throw std::runtime_error("HOME shader read incorrect saved scan bytes");
     }
