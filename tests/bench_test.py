@@ -69,7 +69,8 @@ class BenchTest(unittest.TestCase):
         self.until(lambda: not any((self.state / "active").glob("*")))
 
     def settings(self, **changes):
-        (self.state / "config.json").write_text(json.dumps(dict(other_cpu_percent=1000) | changes))
+        # In one step, because a supervisor that is still starting reads it.
+        bench.write(self.state / "config.json", dict(other_cpu_percent=1000) | changes)
 
     def driver(self, version):
         path = self.dir / "bin/vulkaninfo"
@@ -95,6 +96,12 @@ class BenchTest(unittest.TestCase):
         done = self.submit(*args, **options)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.strip()
+
+    def wait(self, *jobs, code=0):
+        """Wait for submitted jobs. A failure shows what they and their supervisors wrote."""
+        done = self.bench("wait", *jobs)
+        logs = [(self.state / "jobs" / job / "supervisor.txt").read_text() for job in jobs]
+        self.assertEqual(done.returncode, code, "\n".join([done.stdout, done.stderr, *logs]))
 
     def start(self, *args, cwd="a"):
         return subprocess.Popen([sys.executable, BENCH, *map(str, args)], env=self.env, cwd=self.dir / cwd,
@@ -211,7 +218,7 @@ class BenchTest(unittest.TestCase):
             text = self.bench("status").stdout
             self.assertEqual(text.count("queued"), 4, text)
             self.assertIn("(sh, a)", text)
-        self.assertEqual(self.bench("wait", *many, other).returncode, 0)
+        self.wait(*many, other)
         order = sorted([*many, other], key=lambda j: self.load(j)["started"])
         self.assertLess(order.index(other), 2, "one owner's series held back another owner")
 
@@ -225,7 +232,7 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(self.bench("run", "--timed", "--", "true").returncode, 0)
         self.assertEqual(self.load(job)["status"], "lost")
         self.until(lambda: not Path(f"/proc/{child}").exists())
-        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.wait(job, code=1)
 
     @staticmethod
     def read(path):
@@ -313,13 +320,13 @@ class BenchTest(unittest.TestCase):
         self.until(lambda: self.starts() == 1)
         cgroup = Path(f"/proc/{next(iter(self.members(job)))}/cgroup").read_text()
         self.assertNotEqual(cgroup, Path("/proc/self/cgroup").read_text())
-        self.assertEqual(self.bench("wait", job).returncode, 0)
+        self.wait(job)
 
     def test_submitted_inside_a_job(self):
         submit = [sys.executable, BENCH, "submit", "time", "fake", "--host", self.host("inner"), "--recomp", self.dir / "recomp",
                   "--env", "FAKE_SLEEP=1", "--pairs", "1"]
         done = self.bench("run", "--", *submit)
-        self.assertEqual(self.bench("wait", done.stdout.split()[0]).returncode, 0)
+        self.wait(done.stdout.split()[0])
 
     def test_first_submissions_at_once(self):
         jobs = [self.start("submit", "shots", "fake", "--host", self.host(f"h{i}"), "--recomp", self.dir / "recomp") for i in range(6)]
@@ -356,11 +363,11 @@ class BenchTest(unittest.TestCase):
                 active.unlink()
             self.assertFalse(unused.exists())
             self.settings()
-        self.assertEqual(self.bench("wait", job).returncode, 0)
+        self.wait(job)
 
     def test_prune_keeps_images_in_use(self):
         old, new = self.host("i1"), self.host("i2")
-        self.assertEqual(self.bench("wait", self.job("shots", new)).returncode, 0)
+        self.wait(self.job("shots", new))
         with self.held_queue():
             job = self.job("shots", new, "--base", old)
             captures = {p.name for p in (self.state / "captures").iterdir()}
@@ -369,7 +376,7 @@ class BenchTest(unittest.TestCase):
             time.sleep(1)
             self.job("shots", self.host("i3"))
             self.assertLessEqual(captures, {p.name for p in (self.state / "captures").iterdir()})
-        self.assertEqual(self.bench("wait", job).returncode, 0)
+        self.wait(job)
 
     def test_limits(self):
         done = self.bench("run", "--limit", ".01", "--", "sleep", "30")
@@ -377,7 +384,7 @@ class BenchTest(unittest.TestCase):
         self.assertIn("time limit", done.stderr)
         self.assertEqual(self.bench("run", "--limit", ".001", "--", "sleep", ".15").returncode, 1)
         job = self.job("time", self.host("slow"), "--limit", ".02", "--env", "FAKE_SLEEP=60")
-        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.wait(job, code=1)
         self.assertIn("time limit", self.load(job)["reason"])
 
     def test_unattended_job_expires(self):
@@ -404,11 +411,11 @@ class BenchTest(unittest.TestCase):
         with self.held_queue():
             job = self.job("shots", self.host("build"))
             (self.dir / "build").write_text("#!/bin/false\n")
-        self.assertEqual(self.bench("wait", job).returncode, 0)
+        self.wait(job)
         with self.held_queue():
             job = self.job("shots", self.host("other", color=99))
             (self.dir / "recomp/iosu/iosu.so").write_text("new")
-        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.wait(job, code=1)
         self.assertIn("changed after", self.load(job)["reason"])
 
     def test_images_and_reuse(self):
@@ -502,22 +509,22 @@ class BenchTest(unittest.TestCase):
     def test_tools(self):
         job = self.job("time", self.host("tooled"), "--pairs", "1", "--wrap", "env WRAPPED=1", "--env", "FAKE_TOOL=1",
                        "--at", "5", "sh -c 'cat /proc/{pid}/cmdline; touch tool-ran'")
-        self.assertEqual(self.bench("wait", job).returncode, 0)
+        self.wait(job)
         self.assertIn("cafe", next((self.state / "jobs" / job / "out").glob("candidate*/at.txt")).read_text())
         self.assertFalse((self.state / "timings").exists())
         nested = f"{sys.executable} {BENCH} run -- touch tool-ran"
         job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", "--env", "FAKE_TOOL=1", "--at", "5", nested)
-        self.assertEqual(self.bench("wait", job).returncode, 0)
+        self.wait(job)
         for tool, reason in ((["--env", "FAKE_TOOL=1", "--at", "5", "sh -c 'touch tool-ran; false'"], "ended with status 1"),
                              (["--at", "99", "true"], "was not reached")):
             job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", *tool)
-            self.assertEqual(self.bench("wait", job).returncode, 1)
+            self.wait(job, code=1)
             self.assertIn(reason, self.load(job)["reason"])
         job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", "--env", "FAKE_TOOL=1", "--at", "5",
                        "sh -c 'touch tool-ran; exec sleep 60'")
         self.until(lambda: self.starts() >= 5 and len(self.members(job)) == 1 and self.log.read_text().count("end") >= 5)
         self.assertEqual(self.bench("cancel", job).returncode, 0)
-        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.wait(job, code=1)
         self.assertEqual(self.load(job)["status"], "cancelled")
         self.assertFalse(self.members(job))
 
@@ -564,27 +571,27 @@ class BenchTest(unittest.TestCase):
         for wrap in ([], ["--wrap", "sh -c '\"$0\" \"$@\"; exit $?'"]):
             job = self.job("time", self.host("covered"), "--pairs", "1", "--cold", *wrap, "--env", f"FAKE_WRITE={self.dir}/link",
                            "--env", "FAKE_TOOL=1", "--at", "5", "sh -c 'cat /proc/{pid}/cmdline; touch tool-ran'")
-            self.assertEqual(self.bench("wait", job).returncode, 0, self.load(job)["reason"])
+            self.wait(job)
             seen = next((self.state / "jobs" / job / "out").glob("candidate*/at.txt")).read_text()
             self.assertIn("/cafe", "".join(seen.split("\0")[:2]))
             self.assertFalse((real / "written").exists())
         job = self.job("time", self.host("covered"), "--pairs", "1", "--cold", "--env", "FAKE_SLEEP=60")
         self.until(lambda: self.starts() == 3)
         self.assertEqual(self.bench("cancel", job).returncode, 0)
-        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.wait(job, code=1)
         self.assertFalse(self.members(job))
 
     def test_title_must_not_see_the_real_storage(self):
         self.fake_bwrap("echo no namespaces here >&2; exit 1")
         host = self.host("uncovered")
-        self.assertEqual(self.bench("wait", self.job("time", host, "--pairs", "1")).returncode, 0)
+        self.wait(self.job("time", host, "--pairs", "1"))
         self.named_storage()
         refused = self.submit("time", host, "--pairs", "1", "--cold")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("no namespaces here", refused.stderr)
         self.fake_bwrap('while [ "$1" != -- ]; do shift; done; shift; exec "$@"')
         job = self.job("time", host, "--pairs", "1", "--cold")
-        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.wait(job, code=1)
         self.assertIn("instead of its copy", self.load(job)["reason"])
 
     def test_debug_is_logged(self):
