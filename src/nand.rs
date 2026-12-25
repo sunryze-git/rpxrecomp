@@ -19,6 +19,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 mod install;
+mod signature;
 
 pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
        rpxrecomp nand install <title-dir> [<nand>]
@@ -1700,6 +1701,48 @@ mod tests {
         install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
         assert!(!titles.join(".rpxrecomp-1-0.partial").exists());
         assert!(titles.join("10101d00/code/a.rpx").exists());
+    }
+
+    #[test]
+    fn install_refuses_a_ticket_whose_signature_is_wrong() {
+        use super::signature::tests::{certificate, sign};
+        let scratch = Scratch::new("signature");
+        let nand = init_in(&scratch, true);
+        let path = "slc/rights/ticket/apps/0008/00000002.tik";
+        let game = game_dump(&scratch, "0005000010176900");
+        let mut wrong = seed_ticket(&nand, path, 0x0005_0000_1017_6900);
+        sign(&mut wrong, "XS");
+        let right = wrong.clone();
+        wrong[0x1E6] ^= 1;
+        fs::write(nand.join(path), &wrong).unwrap();
+        fs::create_dir_all(nand.join("slc/rights/sys")).unwrap();
+        fs::write(nand.join("slc/rights/sys/cert.sys"), certificate("XS")).unwrap();
+        let error = install_game(&game, &nand).unwrap_err();
+        assert!(error.contains("signature is wrong"), "{error}");
+        assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
+        assert!(!nand.join("slc/rights/sys/title.list").exists());
+        // Another ticket for the game in the same file is enough.
+        fs::write(nand.join(path), [&wrong[..], &right].concat()).unwrap();
+        install_game(&game, &nand).unwrap();
+        // It is checked again for a game that is already there.
+        fs::write(nand.join(path), &wrong).unwrap();
+        let error = install_game(&game, &nand).unwrap_err();
+        assert!(error.contains("signature is wrong"), "{error}");
+        // Of a ticket that is cut off, nobody can tell.
+        let mut long = [wrong, vec![0; 0xAC]].concat();
+        long[0x1BC] = 1;
+        long[0x2A8..0x2AC].copy_from_slice(&0xACu32.to_be_bytes());
+        sign(&mut long, "XS");
+        fs::write(nand.join(path), &long[..0x2B0]).unwrap();
+        install_game(&game, &nand).unwrap();
+        // DLC does not start by itself.
+        let id = 0x0005_000C_1017_6900;
+        let path = "slc/rights/ticket/apps/0002/00000006.tik";
+        let mut wrong = seed_ticket(&nand, path, id);
+        sign(&mut wrong, "XS");
+        wrong[0x1E6] ^= 1;
+        fs::write(nand.join(path), &wrong).unwrap();
+        install_game(&game_dump(&scratch, &format!("{id:016x}")), &nand).unwrap();
     }
 
     #[test]

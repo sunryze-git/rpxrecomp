@@ -62,14 +62,14 @@ impl State {
         self.filled = rest.len();
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> [u32; 8] {
         let bits = self.length * 8;
         self.update(&[0x80]);
         while self.filled != 56 {
             self.update(&[0]);
         }
         self.update(&bits.to_be_bytes());
-        self.hash.iter().map(|word| format!("{word:08x}")).collect()
+        self.hash
     }
 }
 
@@ -202,10 +202,21 @@ fn armv8_sha2(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
     }
 }
 
+fn text(hash: [u32; 8]) -> String {
+    hash.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+pub fn digest(data: &[u8]) -> [u8; 32] {
+    let mut state = State::new(compressor());
+    state.update(data);
+    let hash = state.finish();
+    std::array::from_fn(|i| hash[i / 4].to_be_bytes()[i % 4])
+}
+
 pub fn bytes(data: &[u8]) -> String {
     let mut state = State::new(compressor());
     state.update(data);
-    state.finish()
+    text(state.finish())
 }
 
 pub fn file(path: &Path) -> io::Result<String> {
@@ -215,7 +226,7 @@ pub fn file(path: &Path) -> io::Result<String> {
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
-            return Ok(state.finish());
+            return Ok(text(state.finish()));
         }
         state.update(&buffer[..count]);
     }
@@ -289,7 +300,7 @@ mod tests {
         for piece in pieces {
             state.update(piece);
         }
-        state.finish()
+        text(state.finish())
     }
 
     #[test]

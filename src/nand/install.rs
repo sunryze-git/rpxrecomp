@@ -3,6 +3,7 @@
 //! title list. Another version of an installed title replaces it. A game's add-on content (DLC) has
 //! no program, only `content`.
 
+use super::signature;
 use super::{Manifest, StagedManifest, files_under, lock, relative, sha256, stage_file, sync_dir};
 use crate::title;
 use std::collections::BTreeMap;
@@ -63,6 +64,8 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     title::remove_abandoned(titles).map_err(io_error(titles))?;
     let prefix = format!("mlc/usr/title/{high:08x}/{low:08x}/");
     let replaces = destination.exists();
+    let rights = root.join("slc/rights");
+    require_ticket(source, &rights, id)?;
     // An installed copy that cannot be read is replaced too.
     if replaces && title::same_tree(source, &destination).unwrap_or(false) {
         record_missing(&mut manifest, root, &destination, &prefix)?;
@@ -215,20 +218,24 @@ fn ticket_path(rights: &Path, id: u64) -> PathBuf {
     ))
 }
 
+/// The size that a ticket gives for itself, which is more than there is when it is cut off.
+fn record_size(record: &[u8]) -> usize {
+    if record[0x1BC] == 0 {
+        return TICKET_BASE;
+    }
+    record
+        .get(EXTENSION_SIZE..EXTENSION_SIZE + 4)
+        .map_or(usize::MAX, |size| {
+            TICKET_BASE + u32::from_be_bytes(size.try_into().unwrap()) as usize
+        })
+}
+
 /// The records of a ticket file, which can hold several tickets one after another.
 fn tickets(file: &[u8]) -> Vec<&[u8]> {
     let mut records = Vec::new();
     let mut rest = file;
     while rest.len() >= TICKET_BASE {
-        let extension = if rest[0x1BC] == 0 {
-            0
-        } else {
-            rest.get(EXTENSION_SIZE..EXTENSION_SIZE + 4)
-                .map_or(0, |size| {
-                    u32::from_be_bytes(size.try_into().unwrap()) as usize
-                })
-        };
-        let length = (TICKET_BASE + extension).min(rest.len());
+        let length = record_size(rest).min(rest.len());
         records.push(&rest[..length]);
         rest = &rest[length..];
     }
@@ -240,7 +247,9 @@ fn ticket_id(record: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(id.try_into().unwrap()))
 }
 
-/// Checks that `slc/rights` already holds an ES ticket for `id` from the user's console dump.
+/// Checks that `slc/rights` already holds an ES ticket for `id` from the user's console dump. MCP does not start
+/// a title when the signature on its ticket is wrong, so such a title is refused here. An update or DLC does not
+/// start by itself, so only the ticket's presence is checked for those.
 fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
     let path = ticket_path(rights, id);
     let file = match fs::read(&path) {
@@ -250,13 +259,28 @@ fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
         }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    if tickets(&file)
-        .iter()
-        .any(|record| ticket_id(record) == Some(id))
-    {
+    let mut records = tickets(&file);
+    records.retain(|record| ticket_id(record) == Some(id));
+    if records.is_empty() {
+        return Err(no_ticket(source, rights, id));
+    }
+    if matches!(id >> 32, 0x0005_000C | 0x0005_000E) {
         return Ok(());
     }
-    Err(no_ticket(source, rights, id))
+    // Without the console's certificates or the whole ticket, MCP is the first to tell.
+    let certificates = fs::read(rights.join("sys/cert.sys")).unwrap_or_default();
+    if records.iter().all(|record| {
+        record.len() == record_size(record)
+            && signature::verify(record, &certificates) == Some(false)
+    }) {
+        return Err(format!(
+            "{}: the signature is wrong on your console storage's ticket for it ({id:016x}), so the console's \
+             software would refuse to start it. If your console has a valid ticket for it, make a new dump of \
+             system/rights, choose it on the Storage page, then use Reset there",
+            source.display()
+        ));
+    }
+    Ok(())
 }
 
 fn no_ticket(source: &Path, rights: &Path, id: u64) -> String {
@@ -289,7 +313,7 @@ fn add_to_title_list(rights: &Path, id: u64) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn sha1(data: &[u8]) -> [u8; 20] {
+pub(super) fn sha1(data: &[u8]) -> [u8; 20] {
     let mut hash: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,
