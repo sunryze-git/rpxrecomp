@@ -636,7 +636,7 @@ void test_fsa_containment() {
     CHECK(fsa(title, kFsaOpenFile, "/vol/aoc0005000c10145000/content-merge/1/b", "w") == kFsaDenied);
     CHECK(fsa(title, kFsaOpenFile, "/vol/aoc0005000c10145000/content-merge/1/new", "w") == kFsaDenied);
     CHECK(slurp("mods/m/content/dir/b") == "mod");
-    CHECK(!fsys::exists(root / "mods/m/content/dir/new"));
+    CHECK(!fsys::exists(root / "ram/content-merge/1/new"));
 
     // Nor do the installed titles, from under a renamed directory.
     CHECK(fsa(title, kFsaRename, "/vol/storage_mlc01/usr", "/vol/storage_mlc01/u2") == kFsaDenied);
