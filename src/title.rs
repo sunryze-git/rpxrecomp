@@ -452,6 +452,62 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes that `copy_tree` copies from a directory, which need not exist, or that `copy_title_tree` does
+/// with `links` refused.
+pub(crate) fn tree_size(from: &Path, links: bool) -> io::Result<u64> {
+    let mut size = 0;
+    if !from.is_dir() {
+        return Ok(size);
+    }
+    for path in list(from)? {
+        if !links {
+            refuse_link(&path)?;
+        }
+        size += if path.is_dir() {
+            tree_size(&path, links)?
+        } else {
+            fs::metadata(&path)?.len()
+        };
+    }
+    Ok(size)
+}
+
+/// Refuses a copy of `needed` bytes that cannot fit in `directory`.
+pub fn require_space(directory: &Path, needed: u64) -> Result<(), String> {
+    match free_space(directory) {
+        Some(free) if free < needed => Err(format!(
+            "{}: there is not enough free space on this disk. The copy needs {:.1} GB and {:.1} GB is free",
+            directory.display(),
+            // Rounded apart, so that the two never read the same.
+            (needed as f64 / 1e8).ceil() / 10.0,
+            (free as f64 / 1e8).floor() / 10.0
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The free space on a file system where a copy takes its full size. Others can compress it or share its
+/// blocks with the source, so there only the copy itself can tell.
+#[cfg(target_os = "linux")]
+fn free_space(directory: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    const EXT4: u32 = 0xEF53;
+    const TMPFS: u32 = 0x0102_1994;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).ok()?;
+    let mut system = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(path.as_ptr(), system.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let system = unsafe { system.assume_init() };
+    matches!(system.f_type as u32, EXT4 | TMPFS)
+        .then(|| system.f_bavail as u64 * system.f_bsize as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
 /// `copy_tree` for a title, which can come from anyone.
 pub(crate) fn copy_title_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
@@ -602,6 +658,17 @@ fn id_from_path(dir: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_copy_that_cannot_fit_is_refused() {
+        // Always a tmpfs on Linux.
+        let directory = Path::new("/dev/shm");
+        assert!(require_space(directory, 0).is_ok());
+        let error = require_space(directory, u64::MAX).unwrap_err();
+        assert!(error.contains("not enough free space"), "{error}");
+        assert!(require_space(&directory.join("no such directory"), u64::MAX).is_ok());
+    }
 
     #[test]
     fn only_directories_named_like_staging_are_abandoned() {
