@@ -1236,6 +1236,7 @@ int main(int argc, char **argv) {
     // The Storage page has the dump above what needs it. Other pages name the page.
     setupStore.setDumpPath(customDump);
     assert(setupStore.buildBlocked() == "Choose your console dump above");
+    assert(setupStore.playBlocked() == "Choose your console dump on the Storage page");
     QString refused;
     QObject::connect(&setupStore, &NandStore::finished, [&](const QString &text) { refused = text; });
     setupStore.play("0005000012345600", "Gambit");

@@ -201,6 +201,10 @@ void TitleLibrary::replace(std::vector<Entry> list) {
     }
 }
 
+int TitleLibrary::outdatedGames() const {
+    return int(std::ranges::count_if(entries(), [](const Entry &entry) { return entry.state == State::Outdated && entry.id >> 32 == 0x00050000; }));
+}
+
 bool TitleLibrary::ready(uint64_t id) {
     return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id && entry.state == State::Ready; });
 }

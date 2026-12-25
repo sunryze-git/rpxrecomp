@@ -79,6 +79,8 @@ class NandStore : public QObject {
     // Why pulling or building is unavailable, or empty.
     Q_PROPERTY(QString pullBlocked READ pullBlocked CONSTANT)
     Q_PROPERTY(QString buildBlocked READ buildBlocked NOTIFY changed)
+    // Why Cafe's system files, which every title needs, cannot be compiled, or empty.
+    Q_PROPERTY(QString playBlocked READ playBlocked NOTIFY changed)
     Q_PROPERTY(QString importBlocked READ importBlocked NOTIFY changed)
     Q_PROPERTY(QString rebuildingId READ rebuildingId NOTIFY changed)
     // The name of that title, kept like its ID after the build ends.
@@ -162,6 +164,7 @@ public:
     QString missingTools() const;
     QString pullBlocked() const;
     QString buildBlocked() const;
+    QString playBlocked() const;
     QString importBlocked() const;
     QString rebuildingId() const { return building; }
     QString rebuildingName() const { return building_name; }
