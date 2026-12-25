@@ -120,7 +120,6 @@ See [Scripted runs](runtime.md#scripted-runs) for the format and an example.
 | `RECOMP_FRAME_CLOCK` | `1`, or a Unix time `>= 946684800` | Start guest calendar time at a fixed RTC epoch (`2026-01-01 12:00:00 UTC` by default) and advance guest time from the rendered frame count instead of wall time, at 60 frames per second unless `RECOMP_REFRESH_HZ` says otherwise. Slower boots and shader compiles then reach each capture frame at the same guest time |
 | `RECOMP_REFRESH_HZ` | `1` to `1000` | Display refresh rate the program sees, in Hz. Default `60`. A mod can ask for another rate |
 | `RECOMP_FIBERS` | `0`, `1` | Run recompiled-coreinit guest contexts as stackful SysV continuations on three permanent carrier threads on Linux x86-64 (default on; disabled automatically when a hardware shadow stack is active). Set `0` to fall back to one host pthread per context vehicle |
-| `RECOMP_WAIT_TIMES` | set | Log HLE thread wait/sleep durations in `runtime/threads.cpp` |
 
 ## IOSU
 

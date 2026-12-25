@@ -773,14 +773,6 @@ const char *thread_label() {
 }
 
 namespace {
-const bool g_wait_times = getenv("RECOMP_WAIT_TIMES") != nullptr;
-uint64_t now_ns() {
-    timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
-}
-thread_local WaitTimes tls_wait_times;
-
 void check_host_wait() {
     if (auto *c = kernel::running_context(); c && host_function(c))
         fatal("%s waits in host code, which keeps its core from coreinit's threads", host_function(c));
@@ -788,11 +780,6 @@ void check_host_wait() {
 } // namespace
 
 thread_local const char *tls_host_function;
-
-WaitTimes &wait_times() {
-    auto *fiber = current_fiber();
-    return fiber ? fiber->waits : tls_wait_times;
-}
 
 namespace {
 // A thread that OSSuspendThread suspended from another thread stops at its next runtime entry or
@@ -847,11 +834,7 @@ void guest_set_paused(bool paused) { set_pausers(kPausedByMenu, paused ? kPaused
 void guest_set_held(bool held) { set_pausers(kPausedByKernel, held ? kPausedByKernel : 0); }
 
 void sched_enter() {
-    if (pthread_mutex_trylock(&g_lock) != 0) {
-        uint64_t begin = g_wait_times ? now_ns() : 0;
-        pthread_mutex_lock(&g_lock);
-        if (g_wait_times) wait_times().lock += now_ns() - begin;
-    }
+    pthread_mutex_lock(&g_lock);
     tls_holds_g_lock = true;
     stop_if_exiting();
     wait_while_paused();
@@ -874,11 +857,7 @@ bool sched_unlock_raw() {
 }
 void sched_relock_raw(bool was_locked) {
     if (!was_locked) return;
-    if (pthread_mutex_trylock(&g_lock) != 0) {
-        uint64_t begin = g_wait_times ? now_ns() : 0;
-        pthread_mutex_lock(&g_lock);
-        if (g_wait_times) wait_times().lock += now_ns() - begin;
-    }
+    pthread_mutex_lock(&g_lock);
     tls_holds_g_lock = true;
 }
 CARRIER_ACCESS bool sched_holds_lock() { return tls_holds_g_lock; }
@@ -929,7 +908,6 @@ bool wait_on(const void *key, const timespec *deadline) {
     check_host_wait();
     Waiter &waiter = tls_waiter;
     add_waiter(&waiter, key);
-    uint64_t begin = g_wait_times ? now_ns() : 0;
     core_release();
     if (tls_thread) {
         tls_thread->blocked_in = "waiting";
@@ -943,7 +921,6 @@ bool wait_on(const void *key, const timespec *deadline) {
     wait_while_paused();
     wait_while_suspended();
     core_acquire();
-    if (g_wait_times) wait_times().blocked += now_ns() - begin;
     return rc == ETIMEDOUT;
 }
 
@@ -1033,7 +1010,6 @@ void sched_sleep(uint64_t ticks) {
     timespec duration;
     duration.tv_sec = ticks / kTicksPerSecond;
     duration.tv_nsec = (ticks % kTicksPerSecond) * 1000000000ull / kTicksPerSecond;
-    uint64_t begin = g_wait_times ? now_ns() : 0;
     core_release();
     if (tls_thread) tls_thread->blocked_in = "sleeping";
     sched_leave();
@@ -1041,7 +1017,6 @@ void sched_sleep(uint64_t ticks) {
     sched_enter();
     if (tls_thread) tls_thread->blocked_in = nullptr;
     core_acquire();
-    if (g_wait_times) wait_times().asleep += now_ns() - begin;
 }
 
 uint32_t guest_call(PPCContext *c, uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
