@@ -32,8 +32,7 @@ The user approved both scopes on 2026-12-24, and decided:
 - The release is built as a draft. Only the user publishes it, and pushes, PRs and tags need their own yes.
 - Cafe may name the version and SHA-256 of the one firmware body it was tested with.
 - Decrypting the firmware stays out of Cafe and its docs.
-
-`v0.1.0` is a working name for the first version, to be confirmed before a tag exists.
+- The first version is `v0.1.0`. Merging, the tag and publishing are still to be decided.
 
 ## Done criteria
 
@@ -100,8 +99,7 @@ Before publishing, **manual (user)**:
   into the package.
 - The new package passes the acceptance test on Debian 13, Ubuntu 24.04, Arch and the minimal Fedora 43 that crashed.
   It uses a software Vulkan driver and synthetic files. No game was played with it.
-- Checksums from the recipes or the publishers
-  confirm all but two: GitHub's archives of ICU and the AppImage runtime.
+- Checksums from the recipes or the publishers confirm all but two: GitHub's archives of ICU and the AppImage runtime.
 - An independent review of 36ae82b3 held the release on three points, all fixed: files kept from an earlier
   download went into the source archive unchecked, a manual run on a tag could make a draft, and nothing compared
   the version in the package with the tag. A changed, cut off, longer or missing Debian file is now downloaded
