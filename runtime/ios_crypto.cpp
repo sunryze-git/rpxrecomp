@@ -9,6 +9,7 @@
 #include "runtime.h"
 #include <cstring>
 #include <map>
+#include <memory>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/param_build.h>
@@ -100,21 +101,12 @@ int32_t encrypt(const ios::Ioctlv &request) {
     if (mode == 1) {
         memcpy(MEM(iv.addr), MEM(output.addr + input.len - kBlockSize), kBlockSize);
     } else if (mode == 2) {
-        uint64_t hi = 0, lo = 0;
-        for (int i = 0; i < 8; i++) hi = (hi << 8) | state[i];
-        for (int i = 8; i < 16; i++) lo = (lo << 8) | state[i];
-        uint64_t blocks = input.len / kBlockSize;
-        uint64_t new_lo = lo + blocks;
-        if (new_lo < lo) hi++;
-        for (int i = 7; i >= 0; i--) {
-            state[i] = (uint8_t)hi;
-            hi >>= 8;
-        }
-        for (int i = 15; i >= 8; i--) {
-            state[i] = (uint8_t)new_lo;
-            new_lo >>= 8;
-        }
-        memcpy(MEM(iv.addr), state, kBlockSize);
+        be64 counter[2]; // high, low
+        memcpy(counter, state, kBlockSize);
+        const uint64_t low = counter[1] + uint64_t(input.len / kBlockSize);
+        if (low < counter[1]) counter[0] = counter[0] + 1;
+        counter[1] = low;
+        memcpy(MEM(iv.addr), counter, kBlockSize);
     }
     return ios::kOk;
 }
@@ -164,32 +156,15 @@ int32_t not_implemented(const char *kind, uint32_t cmd) {
 enum : uint32_t { kSecretKey = 0, kPublicKey = 1 };
 enum : uint32_t { kRsa2048 = 2, kRsa4096 = 3, kEcc233 = 4 };
 
-struct PkeyPtr {
-    EVP_PKEY *ptr = nullptr;
-    PkeyPtr() = default;
-    ~PkeyPtr() { EVP_PKEY_free(ptr); }
-    PkeyPtr(const PkeyPtr &) = delete;
-    PkeyPtr &operator=(const PkeyPtr &) = delete;
-    PkeyPtr(PkeyPtr &&other) noexcept : ptr(other.ptr) { other.ptr = nullptr; }
-    PkeyPtr &operator=(PkeyPtr &&other) noexcept {
-        if (this != &other) {
-            EVP_PKEY_free(ptr);
-            ptr = other.ptr;
-            other.ptr = nullptr;
-        }
-        return *this;
-    }
-    void reset(EVP_PKEY *next = nullptr) {
-        EVP_PKEY_free(ptr);
-        ptr = next;
-    }
+struct PkeyDeleter {
+    void operator()(EVP_PKEY *key) const { EVP_PKEY_free(key); }
 };
 
 // An RSA key's exponent is up to four bytes, its length without the zero bytes that end them (0x040099bc).
 struct Object {
     uint32_t type = 0, subtype = 0;
     std::vector<uint8_t> key, exponent;
-    mutable PkeyPtr pkey;
+    mutable std::unique_ptr<EVP_PKEY, PkeyDeleter> pkey;
 };
 
 // Objects clients create, with the handles CRYPTO gives them, from 0x41 (0x0400bfd8).
@@ -267,7 +242,7 @@ int32_t get_data(const ios::Ioctlv &request) {
 
 // PKCS #1 v1.5 with the hash's DigestInfo, as CRYPTO checks it (0x0400c55c).
 EVP_PKEY *rsa_pkey(const Object &key) {
-    if (key.pkey.ptr) return key.pkey.ptr;
+    if (key.pkey) return key.pkey.get();
     size_t exponent_size = key.exponent.size();
     while (exponent_size && !key.exponent[exponent_size - 1]) exponent_size--;
     BIGNUM *modulus = BN_bin2bn(key.key.data(), (int)key.key.size(), nullptr),
@@ -289,7 +264,7 @@ EVP_PKEY *rsa_pkey(const Object &key) {
     OSSL_PARAM_BLD_free(build);
     BN_free(exponent);
     BN_free(modulus);
-    return key.pkey.ptr;
+    return key.pkey.get();
 }
 
 int rsa_verify(const Object &key, const uint8_t *hash, uint32_t hash_size, const uint8_t *signature) {

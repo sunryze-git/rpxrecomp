@@ -73,13 +73,9 @@ const char *guest_location(const Process &process, uint32_t addr) {
     return text;
 }
 
-// Walks the guest stack's back chain. Each frame's caller saved its return address at 4(frame).
-// Registers are as of the thread's last call into the runtime, since translated code keeps some
-// in host registers in between.
-void guest_stack(int targets, const Process &process, const PPCContext &ctx, const char *indent) {
-    emit(targets, "%slr  %s\n", indent, guest_location(process, ctx.lr));
-    uint32_t frame = ctx.r[1], previous = ctx.lr;
-    for (int depth = 0; depth < 64; depth++) {
+// Walks a guest stack's back chain. Each frame's caller saved its return address at 4(frame).
+void back_chain(int targets, const Process &process, uint32_t frame, uint32_t previous, int limit, const char *indent) {
+    for (int depth = 0; depth < limit; depth++) {
         uint32_t next, lr;
         if (!read32(process, frame, next) || next <= frame || next - frame > 0x100000) break;
         if (!read32(process, next + 4, lr) || !lr) break;
@@ -87,6 +83,13 @@ void guest_stack(int targets, const Process &process, const PPCContext &ctx, con
         previous = lr;
         frame = next;
     }
+}
+
+// Registers are as of the thread's last call into the runtime, since translated code keeps some
+// in host registers in between.
+void guest_stack(int targets, const Process &process, const PPCContext &ctx, const char *indent) {
+    emit(targets, "%slr  %s\n", indent, guest_location(process, ctx.lr));
+    back_chain(targets, process, ctx.r[1], ctx.lr, 64, indent);
 }
 
 // The recompiled function that holds pc, when pc is in a program's shared object, whose function
@@ -219,15 +222,7 @@ void coreinit_thread(const Process &process, uint32_t thread) {
     emit(kFile, "\n  %s  OSThread %08X  state %u  priority %d  attributes %02X\n", text[0] ? text : "(unnamed)", thread,
          state >> 24, (int32_t)priority, state >> 16 & 0xFF);
     emit(kFile, "    pc  %s\n", guest_location(process, resume));
-    uint32_t frame = sp, previous = resume;
-    for (int depth = 0; depth < 32; depth++) {
-        uint32_t next, lr;
-        if (!read32(process, frame, next) || next <= frame || next - frame > 0x100000) break;
-        if (!read32(process, next + 4, lr) || !lr) break;
-        if (lr != previous) emit(kFile, "    #%-2d %s\n", depth, guest_location(process, lr));
-        previous = lr;
-        frame = next;
-    }
+    back_chain(kFile, process, sp, resume, 32, "    ");
 }
 
 // A process on the recompiled coreinit keeps its threads in coreinit's active list: head and tail

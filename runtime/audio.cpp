@@ -1548,16 +1548,10 @@ HLE_UNLOCKED(AXSetVoiceDeviceMix) {
     uint32_t device = ARG(1), mix = ARG(3);
     if (device >= (uint32_t)kDevices) RETURN(0);
     with_voice(ARG(0), [&](Voice &voice) {
-        if (!voice.mix_mask_valid) rebuild_mix_mask(voice);
-        uint64_t device_clear = ((1ull << (kChannels[device] * kBuses)) - 1ull) << (device * kMaxChannels * kBuses);
-        uint64_t mask = voice.active_mix_mask & ~device_clear;
         for (int channel = 0; channel < kChannels[device]; channel++)
-            for (int bus = 0; bus < kBuses; bus++) {
-                Ramp ramp = read_ramp(mix + channel * 16 + bus * 4);
-                voice.mix[device][channel][bus] = ramp;
-                if (!ramp.silent()) mask |= 1ull << ((device * kMaxChannels + channel) * kBuses + bus);
-            }
-        voice.active_mix_mask = mask;
+            for (int bus = 0; bus < kBuses; bus++)
+                voice.mix[device][channel][bus] = read_ramp(mix + channel * 16 + bus * 4);
+        rebuild_mix_mask(voice);
     });
     RETURN(0);
 }

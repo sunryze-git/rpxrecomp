@@ -156,13 +156,10 @@ uint32_t titles_of_type(uint32_t app_type, uint32_t list, uint32_t size) {
 // The running title as a title list entry. wut's MCPTitleListType puts the SDK version at 0x52
 // and the device at 0x56, which sysapp reads (020005A0 in sysapp.rpl).
 void write_own_title_info(uint32_t info) {
-    uint64_t id = title_id();
-    memset(host(info), 0, kTitleListEntrySize);
-    st64(info + 0x00, id);
-    snprintf((char *)host(info + 0x0C), 56, "/vol/storage_mlc01/sys/title/%08x/%08x", (uint32_t)(id >> 32),
-             (uint32_t)id);
-    st32(info + 0x52, current_bundle().sdk_version);
-    strcpy((char *)host(info + 0x56), "mlc");
+    char path[56];
+    const uint64_t id = title_id();
+    snprintf(path, sizeof path, "/vol/storage_mlc01/sys/title/%08x/%08x", (uint32_t)(id >> 32), (uint32_t)id);
+    write_entry(info, {.id = id, .sdk_version = current_bundle().sdk_version, .path = path});
 }
 
 // System version 5.5.6U.

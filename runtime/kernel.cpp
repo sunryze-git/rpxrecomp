@@ -1104,10 +1104,7 @@ bool exit_process() {
     if (next) {
         give_foreground(*next);
     } else if (owned && root) {
-        g_state.foreground = root;
-        give_copy_data(*root);
-        g_state.loader.show(root->process);
-        post(*root, kAcquire);
+        give_foreground(*root);
     } else if (was_master && root && !g_state.switching && g_state.foreground != root) {
         // Root starts the prepared title or, if the background master quit on its own, the default.
         // ProcUIInShutdown distinguishes this release from a temporary app switch. The HOME
