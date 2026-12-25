@@ -8,7 +8,7 @@
 
 namespace net {
 
-// Whether titles reach the host's network. RECOMP_NETWORK=0 keeps the console offline: what would send
+// Whether titles reach the host's network, which takes RECOMP_NETWORK=1. Offline, what would send
 // or receive fails with "network unreachable", bind stays on loopback and nn_ac does not connect.
 bool online();
 

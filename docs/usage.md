@@ -268,7 +268,7 @@ directly. The settings are stored in `~/.config/cafe`.
 | Controls | The connected controllers with a live view, button bindings, stick and trigger tuning and vibration strength for each model, setup of unknown controllers, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
 | Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, whether the game pauses while the menu is open, and the menu hint at launch |
 | Console | The console's language, country, initial setup, parental controls and GamePad rumble |
-| Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+| Advanced | Compatibility mode, shader waiting, GPU texture conversion, the games' own internet access (off by default), traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
 
 ### Options for one game
 

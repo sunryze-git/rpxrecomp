@@ -108,7 +108,8 @@ Device features:
 
 ## Network
 
-- Titles reach the internet through the host's sockets and OpenSSL, on the recompiled `nsysnet` and `nlibcurl` only.
+- Titles are offline unless **Settings → Advanced → Internet access for games** or `RECOMP_NETWORK=1` turns the network on.
+- They reach the internet through the host's sockets and OpenSSL, on the recompiled `nsysnet` and `nlibcurl` only.
 - Nintendo Network servers are gone and need a client certificate the runtime cannot present, so online features of system titles still fail.
 - IPv6 and raw sockets are not supported.
 - NSSL does not read a connection's options: it always checks the server's certificate chain, and its name when the title gives one, unless `RECOMP_NSSL_VERIFY=0`.

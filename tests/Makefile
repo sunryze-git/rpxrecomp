@@ -336,6 +336,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/crypto_test
 	$(BUILD)/net_test
 	$(BUILD)/net_test offline
+	$(BUILD)/net_test default
 	$(BUILD)/net_test policy
 	$(BUILD)/kernel_test
 	$(BUILD)/threads_test

@@ -1,7 +1,7 @@
 // Host test of /dev/socket and /dev/nsec/nssl over loopback: the requests nsysnet builds, sent through
 // the IOS layer to a host peer, with stand-ins for the rest of the runtime. Also /dev/net/ifmgr/ncl and
-// the connection profiles. `net_test offline` checks the devices with RECOMP_NETWORK=0 and `net_test
-// policy` which destinations they refuse by default.
+// the connection profiles. `net_test offline` checks the devices with RECOMP_NETWORK=0,
+// `net_test default` without it, and `net_test policy` which destinations they refuse by default.
 #include "fs.h"
 #include "ios.h"
 #include "net.h"
@@ -1212,10 +1212,12 @@ void test_offline() {
 
 int main(int argc, char **argv) {
     bool offline = argc > 1 && strcmp(argv[1], "offline") == 0;
+    bool unset = argc > 1 && strcmp(argv[1], "default") == 0;
     bool policy = argc > 1 && strcmp(argv[1], "policy") == 0;
     // As a host started from a shell has it, whatever ran the test.
     signal(SIGPIPE, SIG_DFL);
-    if (offline) setenv("RECOMP_NETWORK", "0", 1);
+    if (unset) unsetenv("RECOMP_NETWORK");
+    else setenv("RECOMP_NETWORK", offline ? "0" : "1", 1);
     // The tests talk to host peers on loopback; `net_test policy` checks the default.
     if (policy) unsetenv("RECOMP_NETWORK_HOST");
     else setenv("RECOMP_NETWORK_HOST", "1", 1);
@@ -1239,7 +1241,7 @@ int main(int argc, char **argv) {
     Process process;
     process.mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
     ProcessScope scope(&process);
-    if (offline) {
+    if (offline || unset) {
         test_offline();
     } else if (policy) {
         test_policy();
@@ -1259,7 +1261,7 @@ int main(int argc, char **argv) {
     }
     std::filesystem::remove_all(vol);
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
-    else printf("net_test%s: ok\n", offline ? " offline" : policy ? " policy" : "");
+    else printf("net_test%s: ok\n", offline ? " offline" : unset ? " default" : policy ? " policy" : "");
     // The callback thread is still waiting on the stand-in lock.
     fflush(nullptr);
     _Exit(g_failures ? 1 : 0);

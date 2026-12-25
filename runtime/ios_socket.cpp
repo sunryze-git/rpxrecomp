@@ -1162,7 +1162,7 @@ namespace net {
 bool online() {
     static const bool value = [] {
         const char *setting = getenv("RECOMP_NETWORK");
-        return !setting || strcmp(setting, "0") != 0;
+        return setting && strcmp(setting, "1") == 0;
     }();
     return value;
 }

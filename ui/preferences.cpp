@@ -88,7 +88,7 @@ const std::vector<Entry> &entries() {
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1", true},
             {"fastShaderMath", "graphics", false, 0, 0, nullptr, "RECOMP_LATTE_FAST_MATH", "1", true},
             {"exactMultiplyAdd", "graphics", false, 0, 0, nullptr, "RECOMP_LATTE_EXACT_MULADD", "1", true},
-            {"network", "engine", true, 0, 0, nullptr, "RECOMP_NETWORK", "0", true},
+            {"network", "engine", false, 0, 0, nullptr, "RECOMP_NETWORK", "1", true},
             {"asyncTrace", "engine", false, 0, 0, nullptr, "RECOMP_TRACE_ASYNC", "1", true},
 
             {"wireframe", "debug", false, 0, 0, "graphics.wireframe"},

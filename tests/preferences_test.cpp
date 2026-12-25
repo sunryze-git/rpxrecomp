@@ -308,12 +308,22 @@ int main() {
         if (!std::strcmp(name, "RECOMP_TRACE_ASYNC")) trace = !std::strcmp(value, "1");
     });
     assert(trace);
+    // Games are offline until the user turns the network on, which the host then hears about.
+    assert(!prefs.integer("network"));
+    static bool online = false;
+    const auto network = [](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_NETWORK")) online = !std::strcmp(value, "1");
+    };
+    Preferences::exportEnvironment(network);
+    assert(!online);
+    prefs.set("network", true);
+    Preferences::exportEnvironment(network);
+    assert(online);
     // Restoring the rendering defaults changes nothing else that is saved with them.
-    prefs.set("network", false);
     prefs.set("safeMode", true);
     prefs.reset("engine");
-    assert(!Preferences::saved("safeMode").toBool() && !Preferences::saved("network").toBool() && Preferences::saved("asyncTrace").toBool());
-    prefs.set("network", true);
+    assert(!Preferences::saved("safeMode").toBool() && Preferences::saved("network").toBool() && Preferences::saved("asyncTrace").toBool());
+    prefs.set("network", false);
     prefs.set("asyncTrace", false);
     assert(!prefs.restartNeeded());
 

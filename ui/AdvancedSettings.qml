@@ -58,10 +58,10 @@ Column {
 
     SettingGroup { text: "Network" }
     SettingRow {
-        title: "Internet access"
+        title: "Internet access for games"
         detail: "Let games connect through this computer's network"
         CafeSwitch {
-            label: "Internet access"
+            label: "Internet access for games"
             checked: values.network
             onToggled: Preferences.set("network", checked)
         }

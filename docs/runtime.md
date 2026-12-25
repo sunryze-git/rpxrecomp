@@ -509,7 +509,7 @@ them all at start.
 | Compatibility mode | `RECOMP_VK_DISABLE_OPTIONAL` |
 | Wait for shaders | `RECOMP_LATTE_SYNC_SHADERS` |
 | GPU texture conversion | `RECOMP_VK_GPU_DETILE` |
-| Internet access | `RECOMP_NETWORK` |
+| Internet access for games | `RECOMP_NETWORK` |
 
 At startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for,
 and sets those not already in its environment. A variable set by hand wins.
