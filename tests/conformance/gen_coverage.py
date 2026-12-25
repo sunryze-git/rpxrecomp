@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Version 3 raster and stream reuse fixtures. Paint the background before measuring coverage."""
 
-import argparse
 from itertools import permutations
-from pathlib import Path
 import struct
 
 import gen_vtx as v
@@ -172,16 +170,9 @@ def reuse(s):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("out", type=Path)
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for name, fill in (("raster_edges", edges), ("raster_clip", clipping),
-                       ("raster_writes", writes), ("stream_reuse", reuse), ("raster_varyings", varyings),
-                       ("raster_layout", layouts), ("raster_position", positions), ("raster_alpha", alpha)):
-        suite = v.Suite(name)
-        fill(suite)
-        suite.write(args.out)
+    v.write_suites(__doc__, {"raster_edges": edges, "raster_clip": clipping, "raster_writes": writes,
+                             "stream_reuse": reuse, "raster_varyings": varyings, "raster_layout": layouts,
+                             "raster_position": positions, "raster_alpha": alpha})
 
 
 if __name__ == "__main__":

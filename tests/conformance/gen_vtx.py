@@ -826,16 +826,17 @@ SUITES = {"vtx_format": format_suite, "vtx_layout": layout_suite, "vtx_index": i
           "vtx_hang": hang_suite}
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def write_suites(doc, suites):
+    """The command line of a generator: writes each named suite after its function has filled it."""
+    p = argparse.ArgumentParser(description=doc)
     p.add_argument("out")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    for name, fill in SUITES.items():
+    for name, fill in suites.items():
         s = Suite(name)
         fill(s)
         s.write(args.out)
 
 
 if __name__ == "__main__":
-    main()
+    write_suites(__doc__, SUITES)
