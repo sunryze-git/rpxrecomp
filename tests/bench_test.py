@@ -231,6 +231,36 @@ class BenchTest(unittest.TestCase):
         self.wait(job)
         self.assertEqual((self.state / "jobs" / job / "out/candidate/budget").read_text(), "1 1 9 1\n")
 
+    def test_long_debug_gives_way_to_regular_jobs(self):
+        # These are the fields written by older supervisors, with no job class or priority.
+        running = dict(id="1", owner="a", status="running", timed=False, label="debug", limit_s=601)
+        debug = running | dict(id="2", status="queued")
+        settings = bench.DEFAULTS | dict(shared=2)
+        self.assertIsNone(bench.blocker("2", [running, debug], settings))
+        for other in (dict(label="make"), dict(label="shots fake"), dict(limit_s=600)):
+            jobs = [running, debug, debug | dict(id="3") | other]
+            self.assertIsNone(bench.blocker("3", jobs, settings))
+            self.assertIn("debug", bench.blocker("2", jobs, settings))
+            self.assertIsNotNone(bench.blocker("3", jobs, settings | dict(debug_slots=2)))
+            self.assertIsNotNone(bench.blocker("3", jobs, settings | dict(long_debug_s=601)))
+            self.assertIsNotNone(bench.blocker("3", jobs, settings | dict(shared=1)))
+        jobs = [running, debug, debug | dict(id="3", label="debug")]
+        del jobs[-1]["limit_s"]
+        self.assertIsNone(bench.blocker("3", jobs, settings))
+        jobs.insert(2, debug | dict(id="time", timed=True))
+        self.assertIn("timed", bench.blocker("3", jobs, settings))
+        # A regular job stuck behind a timed job does not hold back a long debug job ahead of the timed job.
+        self.assertIsNone(bench.blocker("2", jobs, settings))
+
+    def test_long_debug_uses_idle_slots(self):
+        self.settings(shared=2)
+        jobs = [self.start("debug", "--reason", "stress", "--", *self.sleeper(name, 1.5)) for name in ("a", "b")]
+        for job in jobs:
+            self.assertEqual(job.wait(30), 0, job.stdout.read())
+            job.stdout.close()
+        spans = self.spans()
+        self.assertLess(max(a for a, _ in spans.values()), min(b for _, b in spans.values()))
+
     def test_shared_limit(self):
         self.settings(shared=2)
         jobs = [self.start("run", "--", *self.sleeper(f"s{i}", 1.5)) for i in range(4)]
