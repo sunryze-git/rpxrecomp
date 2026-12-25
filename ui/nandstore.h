@@ -3,6 +3,7 @@
 #pragma once
 #include "buildprogress.h"
 #include "cafe_ui.h"
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QObject>
@@ -10,6 +11,7 @@
 #include <QProcess>
 #include <QQmlEngine>
 #include <QTimer>
+#include <QVariantList>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -57,10 +59,15 @@ class NandStore : public QObject {
     // this window does not match. Cafe's own builds leave it alone.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
-    // The running command (verify, init, reset, backup, pull, build, rebuild, import or play), or empty.
+    // The running command (verify, init, reset, backup, restore, pull, build, rebuild, import or play), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
-    // The title whose saves the running or last backup copies, or empty for every title's.
+    // The title whose saves the running or last backup or restore is about, or empty for every title's.
     Q_PROPERTY(QString backupId READ backupId NOTIFY changed)
+    // The backups that hold saves of the title listBackups() was last called for, newest first: file, date, size
+    // and origin (game, all for one of every title, or restore for one that a restore made).
+    Q_PROPERTY(QVariantList backupList READ backupList NOTIFY backupsChanged)
+    // Whether the list is complete, which reading the archives for the first time takes a moment for.
+    Q_PROPERTY(bool backupsListed READ backupsListed NOTIFY backupsChanged)
     // What a running setup.sh is doing, from its step lines.
     Q_PROPERTY(QString step READ step NOTIFY changed)
     // The last command that ended, how it went, and whether it succeeded.
@@ -123,6 +130,8 @@ public:
     QString firmwarePath() const { return firmware; }
     QString backupsPath() const;
     QString backupId() const { return backup_id; }
+    QVariantList backupList() const { return backup_list; }
+    bool backupsListed() const { return backups_listed; }
     bool canVerify() const { return !tool.isEmpty(); }
     bool exists() const { return initialized; }
     bool complete() const { return initialized && nand_problem.isEmpty(); }
@@ -197,7 +206,14 @@ public:
     Q_INVOKABLE void reset();
     // Archives the saves of one title (id in hex), or of every title, into the backups folder.
     Q_INVOKABLE void backupSaves(const QString &id = {}, const QString &name = {});
+    // Reads the backups of a title (id in hex) for backupList, again after each backup and restore.
+    Q_INVOKABLE void listBackups(const QString &id);
+    // Replaces a title's saves with those in one of its backups (a file name from backupList). The current ones
+    // go to a new backup first.
+    Q_INVOKABLE void restoreSaves(const QString &id, const QString &name, const QString &backup);
     Q_INVOKABLE bool hasSaves(const QString &id) const;
+    // When a title's saves last changed, or an invalid date without any.
+    Q_INVOKABLE QDateTime savesChanged(const QString &id) const;
     Q_INVOKABLE void showSaves(const QString &id);
     Q_INVOKABLE void showTitle(const QString &id);
     // Whether the program files of a game (id in hex) and of its update are those nand.json records from when
@@ -224,6 +240,7 @@ signals:
     void changed();
     // The progress of a compiling command moved, or a second passed.
     void progressChanged();
+    void backupsChanged();
     // A command ended, with its outcome.
     void finished(const QString &message);
     // Everything play() needs is there. Not sent when its progress was hidden.
@@ -274,10 +291,14 @@ private:
     // Whether the NAND is one, and no other process holds it.
     bool resettable() const;
     QString saveDirectory(const QString &id) const;
+    // The path of a new backup, without its ending.
+    QString backupFile(const QString &label) const;
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome;
     // The title a command builds.
-    QString building, building_name, backup_id;
+    QString building, building_name, backup_id, listed_id;
+    QVariantList backup_list;
+    bool backups_listed = false;
     // The first error a command printed, and the last line that says anything.
     QString firstError, lastLine;
     // The dump that was chosen when the storage was there first, once another one is.
@@ -295,7 +316,7 @@ private:
     QFile started_program;
     std::unique_ptr<QFile> checked_program;
     int installed = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
-    QProcess *process = nullptr;
+    QProcess *process = nullptr, *lister = nullptr;
     qint64 process_id = 0; // of the last command
     QString unfinished; // a file or folder that is complete only when the running command ends well
     BuildProgress progress;

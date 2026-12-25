@@ -6,6 +6,7 @@
 #include <QDirIterator>
 #include <QEventLoop>
 #include <QFile>
+#include <QLocale>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
@@ -107,6 +108,99 @@ void added_program() {
     assert(!unchanged());
     write(nand + "/nand.json", "not JSON");
     assert(!unchanged());
+}
+
+// The list of a game's backups, and restoring one. tests/nand_saves.rs checks what rpxrecomp does for both.
+void restoring() {
+    QTemporaryDir scratch;
+    const QString base = scratch.path(), nand = base + "/nand", tool = base + "/repo/target/release/rpxrecomp", id = "0005000010101d00";
+    const QString save = nand + "/mlc/usr/save/00050000/10101d00/user/80000001/save.dat";
+    qputenv("RECOMP_NAND", nand.toUtf8());
+    qputenv("CAFE_REPO", (base + "/repo").toUtf8());
+    write(nand + "/nand.json", "{}");
+    write(save, "current");
+    const auto script = [&](const QByteArray &text) {
+        write(tool, "#!/bin/sh\n" + text);
+        QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
+    };
+    const QByteArray list = "if [ \"$2\" = backups ]; then [ \"$3 $4\" = '" + (base + "/backups " + id).toUtf8() + "' ] && cat '" + base.toUtf8() + "/list'; exit; fi\n";
+    script(list);
+    NandStore store;
+    const auto listed = [&] {
+        QEventLoop waiting;
+        QObject::connect(&store, &NandStore::backupsChanged, &waiting, [&] { if (store.backupsListed()) waiting.quit(); });
+        store.listBackups(id);
+        if (!store.backupsListed()) waiting.exec();
+        QStringList rows;
+        for (const QVariant &backup : store.backupList()) {
+            const QVariantMap row = backup.toMap();
+            rows << row["date"].toDateTime().toString("yyyy-MM-dd HH:mm:ss") + " " + row["origin"].toString() + " " + row["size"].toString();
+        }
+        return rows;
+    };
+    // Without a backups folder there is nothing to read.
+    assert(listed().isEmpty() && store.backupsListed());
+    // The date is the one in the name, or else the file's. The newest comes first.
+    const QStringList files{"Kart 2026-12-20 21-14-00.tar.gz", "All saves 2026-12-22 19-30-00.tar.gz",
+                            "Kart before a restore 2026-12-23 20-51-07.tar.gz", "Kart 2026-12-23 08-02-00 (2).tar.gz", "renamed.tar.gz"};
+    for (const QString &file : files) write(base + "/backups/" + file, QByteArray(2048, 'x'));
+    QFile renamed(base + "/backups/renamed.tar.gz");
+    assert(renamed.open(QIODevice::ReadWrite) && renamed.setFileTime(QDateTime({2026, 12, 21}, {1, 2, 3}), QFileDevice::FileModificationTime));
+    renamed.close();
+    write(base + "/list", ("game\t" + files[0] + "\nall\t" + files[1] + "\ngame\t" + files[2] + "\ngame\t" + files[3] + "\ngame\t" + files[4] + "\n").toUtf8());
+    store.listBackups({});
+    const QString size = " " + QLocale().formattedDataSize(2048, 0);
+    assert(listed() == QStringList({"2026-12-23 20:51:07 restore" + size, "2026-12-23 08:02:00 game" + size, "2026-12-22 19:30:00 all" + size,
+                                    "2026-12-21 01:02:03 game" + size, "2026-12-20 21:14:00 game" + size}));
+    // Another title starts with an empty list, which does not yet say that it has none.
+    store.listBackups("0005000010101e00");
+    assert(store.backupList().isEmpty() && !store.backupsListed());
+    listed();
+
+    assert(store.savesChanged(id) == QFileInfo(save).lastModified() && !store.savesChanged("0005000010101e00").isValid());
+    // rpxrecomp backs up the current saves itself, to the name that it gets.
+    script(list + "[ \"$1 $2 $4 $6\" = 'nand restore-save " + (id + " " + nand).toUtf8() + "' ] && [ -f \"$3\" ] || exit 1\n"
+                  "cp '" + save.toUtf8() + "' \"$5\" && echo restored > '" + save.toUtf8() + "' && printf 'game\\t%s\\n' \"${5##*/}\" >> '" + base.toUtf8() + "/list'\n");
+    QEventLoop waiting;
+    QObject::connect(&store, &NandStore::finished, &waiting, &QEventLoop::quit);
+    store.restoreSaves(id, "Kart: Deluxe", files[0]);
+    assert(store.busy() && store.job() == "restore" && store.backupId() == id);
+    waiting.exec();
+    assert(store.succeeded() && store.result() == "Restored. The saves from before are in a new backup.");
+    const QStringList kept = archives(store, "Kart Deluxe before a restore");
+    assert(kept.size() == 1);
+    // The list follows by itself.
+    for (QDeadlineTimer limit(10000); store.backupList().size() < 6 && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    assert(store.backupList().size() == 6);
+    assert(store.backupList()[0].toMap()["file"] == kept[0] && store.backupList()[0].toMap()["origin"] == "restore");
+
+    script(list + "echo \"$3: this backup is empty\"; exit 1\n");
+    store.restoreSaves(id, "Kart", files[0]);
+    waiting.exec();
+    assert(!store.succeeded() && store.result() == "Your saves are unchanged. Could not restore the backup: this backup is empty");
+    // One that dies can have replaced the saves already.
+    script(list + "kill -9 $$\n");
+    store.restoreSaves(id, "Kart", files[0]);
+    waiting.exec();
+    assert(!store.succeeded() && store.result() == "The restore was interrupted. This game has either its old saves or the restored ones, complete.");
+    // A list that cannot be read again shows nothing old, and does not say that there are no backups.
+    script("exit 1\n");
+    store.listBackups(id);
+    for (QDeadlineTimer limit(10000); store.backupsListed() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    assert(store.backupList().isEmpty() && !store.backupsListed());
+    // Closing Cafe ends a restore and removes what it had written, but not another command's copies.
+    const QString group = nand + "/mlc/usr/save/00050000/";
+    script(list + "mkdir -p '" + group.toUtf8() + "'.rpxrecomp-$$-0.partial '" + group.toUtf8() + "'.rpxrecomp-1-0.partial\necho half > \"$5.partial\"\nsleep 30\n");
+    const auto partial = [&] { return QDir(store.backupsPath()).entryList({"*.partial"}, QDir::Files).size(); };
+    {
+        NandStore closing;
+        closing.restoreSaves(id, "Kart", files[0]);
+        for (QDeadlineTimer limit(10000); !partial() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        assert(partial() == 1);
+    }
+    assert(partial() == 0);
+    const QStringList copies = QDir(group).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden);
+    assert(copies == QStringList(".rpxrecomp-1-0.partial"));
 }
 
 // Cafe with the real setup.sh, on a made-up dump and NAND in different states, with stand-ins for cargo and
@@ -1221,4 +1315,5 @@ int main(int argc, char **argv) {
     system_apps();
     packaged();
     added_program();
+    restoring();
 }

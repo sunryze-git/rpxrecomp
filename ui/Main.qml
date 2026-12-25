@@ -163,6 +163,7 @@ Item {
             : copying ? "Your game is still being copied. If you quit, it is not added."
             : NandStore.job === "init" ? "The console storage is still being created. If you quit, you have to create it again."
             : NandStore.job === "reset" ? "The new storage is still being created. If you quit, you keep the storage you have."
+            : NandStore.job === "restore" ? "A backup is still being restored. If you quit, the game has either its current saves or the restored ones."
             : NandStore.job === "backup" ? "Your saves are still being backed up. If you quit, this backup is not kept."
             : "Cafe is still copying from your console. If you quit, the dump can be incomplete until you pull it again."
         z: 10

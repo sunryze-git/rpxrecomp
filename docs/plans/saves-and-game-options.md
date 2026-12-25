@@ -128,7 +128,8 @@ model of another family.
 
 ## Progress
 
-The user approved A, B and C in that order on 2026-12-24, with commits on this branch only. Pushing and PRs need another yes.
+The user approved A, B and C in that order on 2026-12-24, with commits on this branch only.
+On 2026-12-25 they approved pushing and a PR for A, then for B. Merging, and pushing C, need another yes.
 Their approval includes criterion A9 and the strongest text of the question.
 
 **A** is written. `make host` and `make -j4 test` passed on it before the review.
