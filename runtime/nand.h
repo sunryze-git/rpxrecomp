@@ -60,7 +60,6 @@ public:
     // Whether a host path from resolve lies in the installed titles, which no guest may change:
     // sys/title and usr/title of the MLC and title of the SLC, through any mount that reaches them.
     bool read_only(const std::string &host) const;
-    bool read_only(const std::string &dir, std::string_view child) const;
     // Whether a host path lies on the ephemeral RAM volume (system_ram), which skips fsync.
     bool is_ephemeral(const std::string &host) const;
     // The directory, a guest path, that ACP mounts at /vol/save for a title. Without one it is the

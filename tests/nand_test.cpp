@@ -211,7 +211,7 @@ static void test_update_content(const fs::path &base) {
     for (const auto &item : fs::directory_iterator(listed.host)) (void)item, count++;
     CHECK(count == 3);
     CHECK(nand->read_only(listed.host));
-    CHECK(nand->read_only(listed.host, "dir"));
+    CHECK(nand->read_only(listed.host + "/dir"));
     CHECK(nand->resolve(game, "/vol/content/data.bin", NandIntent::Write).status == NandStatus::PermissionDenied);
 
     // A title without an update is unchanged.
@@ -232,18 +232,21 @@ static void test_content_overlays(const fs::path &base) {
     touch(root / "mod-one/shared/same.txt", "one");
     touch(root / "mod-one/shared/update.txt", "mod-update");
     touch(root / "mod-one/shared/mod-one.txt", "one-only");
-    touch(root / "mod-two/shared/same.txt", "two");
+    touch(base / "mod-two/shared/same.txt", "two");
     std::string error;
     auto nand = Nand::open(root.string(), error);
     CHECK(nand && nand->root_directory() == root.string());
     if (!nand) return;
-    nand->set_content_overlays(title, {(root / "mod-one").string(), (root / "mod-two").string()});
+    nand->set_content_overlays(title, {(root / "mod-one").string(), (base / "mod-two").string()});
     NandView view{title};
     CHECK(slurp(read(*nand, view, "/vol/content/shared/SAME.txt").host) == "two");
     CHECK(slurp(read(*nand, view, "/vol/content/shared/update.txt").host) == "mod-update");
     CHECK(slurp(read(*nand, view, "/vol/content/shared/update-only.txt").host) == "update-only");
     CHECK(slurp(read(*nand, view, "/vol/content/shared/base.txt").host) == "base");
     CHECK(nand->resolve(view, "/vol/content/shared/same.txt", NandIntent::Write).status == NandStatus::PermissionDenied);
+    // A mod's folder is outside the tree, and read-only all the same.
+    CHECK(nand->read_only((root / "mod-one").string()) && nand->read_only((base / "mod-two/shared/same.txt").string()));
+    CHECK(!nand->read_only((base / "mod-two-2").string()));
     auto listing = read(*nand, view, "/vol/content/shared");
     CHECK(fs::exists(fs::path(listing.host) / "base.txt"));
     CHECK(fs::exists(fs::path(listing.host) / "update.txt"));
@@ -383,6 +386,14 @@ static void test_mounts(const fs::path &base) {
     CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/1001210a/user/common/a").string());
     nand->set_save_directory(applet.title_id, "/vol/storage_mlc01/usr/save/00050030/10012100/user/");
     CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/10012100/user/common/a").string());
+    // Empty names and dots add nothing, and a path that could leave a directory changes nothing.
+    nand->set_save_directory(applet.title_id, "/vol//storage_mlc01/./usr/save/00050030/1001210A/user");
+    CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/1001210A/user/common/a").string());
+    nand->set_save_directory(applet.title_id, "/vol/storage_mlc01/usr/save/../title/00050000");
+    CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/1001210A/user/common/a").string());
+    // A save directory is "common" or eight hex digits.
+    for (const char *name : {"/vol/save/8000000/a", "/vol/save/800000001/a", "/vol/save/8000000g/a"})
+        CHECK(read(*nand, applet, name).status == NandStatus::NotFound);
 
     NandView game{0x0005000000000000ull | 0x10145000, "/vol/content"};
     CHECK(read(*nand, game, "/vol/content/data.bin").host == (root / "mlc/usr/title/00050000/10145000/content/Data.bin").string());
@@ -536,7 +547,7 @@ static void test_protected_ancestors(const fs::path &base) {
 
     // Where the file system ignores case, the merged content and the add-on links have other names.
     for (const char *name : {"ram/content-merge/1", "ram/CONTENT-MERGE/1", "ram/Aoc-Link"})
-        CHECK(nand->read_only((root / name).string()) && nand->read_only((root / name).string(), "a"));
+        CHECK(nand->read_only((root / name).string()) && nand->read_only((root / name / "a").string()));
 
     fs::path vol = base / "ancestors-vol";
     auto fallback = Nand::vol(vol.string());
