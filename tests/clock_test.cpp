@@ -123,7 +123,7 @@ int main() {
     // Monotonicity: if ticks are ahead of frame_target_ticks, on_frame steps by 1/4 frame and
     // converges back onto frame_target_ticks without ever moving backwards.
     guest_clock::on_frame(10);
-    assert(guest_clock::ticks() == guest_clock::kTicksPerSecond + guest_clock::kCatchupStepTicks);
+    assert(guest_clock::ticks() == guest_clock::kTicksPerSecond + guest_clock::kTicksPerFrame / 4);
     guest_clock::on_frame(61);
     assert(guest_clock::ticks() == guest_clock::frame_target_ticks(61));
 
