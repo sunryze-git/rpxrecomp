@@ -125,16 +125,16 @@ class GitSelection(unittest.TestCase):
         (self.repo / "scripts").mkdir()
         for name in ["check.sh", "select_checks.py", "shell.sh"]:
             (self.repo / "scripts" / name).symlink_to(REPO / "scripts" / name)
-        (self.repo / ".gitignore").write_text("build/\nresult\n")
+        (self.repo / ".gitignore").write_text("build/\n*.out\n")
         (self.repo / "tests").mkdir()
         (self.repo / "Makefile").write_text(
             "test-core:\n"
-            "\t@echo $(if $(FAIL_CORE),core-fail,core) > result\n"
+            "\t@echo $(if $(FAIL_CORE),core-fail,core) > core.out\n"
             "\t@$(if $(FAIL_CORE),exit 2,true)\n"
         )
         (self.repo / "tests/Makefile").write_text(
-            "check-recompiler-extra:\n\t@echo extra >> ../result\n"
-            "check-ui:\n\t@echo $(BUILD) >> ../result\n"
+            "check-recompiler-extra:\n\t@echo extra > ../extra.out\n"
+            "check-ui:\n\t@echo $(BUILD) > ../ui.out\n"
         )
         self.git("add", ".")
         self.git("commit", "-qm", "test harness")
@@ -146,13 +146,17 @@ class GitSelection(unittest.TestCase):
         run = subprocess.run([self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=custom"],
                              cwd=self.repo / "tests", env=env, capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual((self.repo / "result").read_text(), "core\nextra\ncustom\n")
+        self.assertEqual((self.repo / "core.out").read_text(), "core\n")
+        self.assertEqual((self.repo / "extra.out").read_text(), "extra\n")
+        self.assertEqual((self.repo / "ui.out").read_text(), "custom\n")
 
         # A failing test-core must not hide failures or results from remaining selected targets.
         run = subprocess.run([self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=after-fail", "FAIL_CORE=1"],
                              cwd=self.repo / "tests", env=env, capture_output=True, text=True)
         self.assertNotEqual(run.returncode, 0)
-        self.assertEqual((self.repo / "result").read_text(), "core-fail\nextra\nafter-fail\n")
+        self.assertEqual((self.repo / "core.out").read_text(), "core-fail\n")
+        self.assertEqual((self.repo / "extra.out").read_text(), "extra\n")
+        self.assertEqual((self.repo / "ui.out").read_text(), "after-fail\n")
 
     def test_docs_only_skips_bench_and_code_reexecs_once(self):
         (self.repo / "scripts").mkdir()
