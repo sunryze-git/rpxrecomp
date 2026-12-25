@@ -151,7 +151,7 @@ impl Builder {
         let base = self.next_base;
         let mut modules = [(name.into(), Rpx::from_code(base, base, &[BLR; 0x400]))];
         let source = format!("[place]\nmoduleMatches=0\nbase={base:#x}\n{source}");
-        Patch::parse(name, &source).unwrap().apply(&mut modules).unwrap();
+        Patch::parse(name, &source, &Default::default()).unwrap().apply(&mut modules).unwrap();
         let sections = &modules[0].1.sections;
         assert_eq!(sections[1].addr, base + 0x1000);
         let bytes = [&sections[0].data[..], &sections[1].data].concat();

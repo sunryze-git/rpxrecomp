@@ -2,6 +2,7 @@
 #include "recomp_abi.h"
 #include "recomp_mod_abi.h"
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,6 +25,8 @@ struct Mod {
   std::vector<std::string> patches;
   std::vector<uint32_t> code_hooks;
   std::vector<DataPatch> data_patches;
+  // The values that a Cemu pack's choices give its code patches, by name, such as $fps.
+  std::map<std::string, std::string> presets;
 };
 bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
                     std::string &error);

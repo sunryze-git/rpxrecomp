@@ -5,7 +5,7 @@ mod expression;
 
 use crate::rpx::{Rpx, Section};
 use expression::{Place, Symbols};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 type Result<T, E = String> = std::result::Result<T, E>;
@@ -68,7 +68,8 @@ fn assignment(line: &str) -> Option<(&str, &str)> {
 }
 
 impl Patch {
-    pub fn parse(file: &str, source: &str) -> Result<Self> {
+    /// `presets` are for the names that the file itself gives no value.
+    pub fn parse(file: &str, source: &str, presets: &BTreeMap<String, String>) -> Result<Self> {
         let mut groups: Vec<Group> = Vec::new();
         // Those before the first group are for all groups of the file.
         let mut common = HashMap::new();
@@ -125,6 +126,9 @@ impl Patch {
                 }
                 _ => group.lines.push((i + 1, line.into())),
             }
+        }
+        for (name, value) in presets {
+            common.entry(name.clone()).or_insert_with(|| value.clone());
         }
         let common = Rc::new(common);
         for group in &mut groups {
@@ -642,12 +646,16 @@ mod tests {
     use crate::{emit, ppc};
 
     fn apply(source: &str, rpx: &mut Rpx) -> Result<(), String> {
-        let patch = Patch::parse("test.asm", source)?;
+        let patch = read("test.asm", source)?;
         let mut modules = [("test".into(), std::mem::replace(rpx, image()))];
         let result = patch.apply(&mut modules).map(|_| ());
         let [(_, module)] = modules;
         *rpx = module;
         result
+    }
+
+    fn read(file: &str, source: &str) -> Result<Patch> {
+        Patch::parse(file, source, &BTreeMap::new())
     }
 
     fn image() -> Rpx {
@@ -759,14 +767,54 @@ mod tests {
             ("main".into(), image()),
             ("library".into(), Rpx::from_code(0x9000, 0x9000, &[0])),
         ];
-        let patch =
-            Patch::parse("test.asm", "[all]\nmoduleMatches=0\n.origin=codecave\nblr").unwrap();
+        let patch = read("test.asm", "[all]\nmoduleMatches=0\n.origin=codecave\nblr").unwrap();
         patch.apply(&mut modules).unwrap();
         patch.apply(&mut modules).unwrap();
         assert_eq!(modules[0].1.sections[1].addr, 0xa000);
         assert_eq!(modules[1].1.sections[1].addr, 0xb000);
         assert_eq!(modules[0].1.sections[2].addr, 0xc000);
         assert_eq!(modules[1].1.sections[2].addr, 0xd000);
+    }
+
+    #[test]
+    fn a_decimal_offset_is_not_made_negative() {
+        for offset in ["65535", " 65535 ", "32768"] {
+            let body = format!("0x1000=lwz r3,{offset}(r4)");
+            let error = patch(&body, &mut image()).unwrap_err();
+            assert!(error.contains("does not fit"), "{error}");
+        }
+        let mut r = image();
+        patch(
+            "$x=65535\n0x1000=lwz r3,$x(r4)\n0x1004=lwz r3,0xFFFF(r4)",
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!([word(&r, 0x1000), word(&r, 0x1004)], [0x8064_FFFF; 2]);
+    }
+
+    #[test]
+    fn a_choice_gives_a_value_where_the_file_has_none() {
+        let source = "$a=1\n[g]\nmoduleMatches=0\n$b=2\n0x1000 = .int $a, $b, $c*2\n0x100C = li r3,$d\n0x1010 = li r3,$65535";
+        let chosen = [
+            ("$a", "9"),
+            ("$b", "9"),
+            ("$c", "1.5"),
+            ("$d", "65535"),
+            ("$65535", "65535"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        let patch = Patch::parse("test.asm", source, &chosen.into()).unwrap();
+        let mut modules = [("test".into(), image())];
+        patch.apply(&mut modules).unwrap();
+        let words = [0, 4, 8, 12, 16].map(|at| word(&modules[0].1, 0x1000 + at));
+        assert_eq!(words, [1, 2, 3, 0x3860_FFFF, 0x3860_FFFF]);
+        assert!(
+            read("test.asm", source)
+                .unwrap()
+                .apply(&mut modules)
+                .unwrap_err()
+                .contains("$c")
+        );
     }
 
     #[test]
@@ -862,7 +910,7 @@ li $d,$c
                 .unwrap_err()
                 .contains("cycle")
         );
-        assert!(Patch::parse("test.asm", "$a=1\n$a=2\n[g]").is_err());
+        assert!(read("test.asm", "$a=1\n$a=2\n[g]").is_err());
         for body in [
             "$a=1\n$a=2",
             "0x1000=.float 1/0",
@@ -1050,8 +1098,8 @@ li $d,$c
     fn groups_and_files_of_a_pack_share_names() {
         let shared = "[code]\nmoduleMatches=1,2\n.origin=codecave\n_shared:\nlis r3,_value@ha+4\nblr\nstep = $n*2";
         let hooks = "[v1]\nmoduleMatches=1\n0x1000 = bla _shared\n0x1004 = .int step\n_value = 0x10007FFE\n[v2]\nmoduleMatches=2\n0x1008 = ba _shared\n_value = 0x20000000";
-        let mut pack = Patch::parse("a.asm", &format!("$n=4\n{shared}")).unwrap();
-        pack.join(Patch::parse("b.asm", &format!("$n=5\n{hooks}")).unwrap());
+        let mut pack = read("a.asm", &format!("$n=4\n{shared}")).unwrap();
+        pack.join(read("b.asm", &format!("$n=5\n{hooks}")).unwrap());
         for (checksum, at, branch, high) in [
             (1, 0x1000, 0x4800_1001, 0x3C60_1001),
             (2, 0x1008, 0x4800_0FF8, 0x3C60_2000),
@@ -1071,7 +1119,7 @@ li $d,$c
             let twice = format!("{shared}\n[again]\nmoduleMatches=1\n{second}");
             let mut modules = [("test".into(), image())];
             modules[0].1.patch_checksum = 1;
-            let error = Patch::parse("a.asm", &twice)
+            let error = read("a.asm", &twice)
                 .unwrap()
                 .apply(&mut modules)
                 .unwrap_err();
@@ -1308,7 +1356,7 @@ li $d,$c
         modules[1].1.patch_checksum = 1;
         let source = "[a]\nmoduleMatches=0\n0x1000=nop\n.origin=codecave\nnop\n[b]\nmoduleMatches=1\n0x1000=";
         let apply = |line: &str, modules: &mut _| {
-            Patch::parse("test.asm", &format!("{source}{line}"))
+            read("test.asm", &format!("{source}{line}"))
                 .unwrap()
                 .apply(modules)
         };
@@ -1339,7 +1387,7 @@ li $d,$c
             "$y=",
         ] {
             let source = format!("[one]\nmoduleMatches=0\n[two]\n$x=1\n{line}");
-            let error = Patch::parse("test.asm", &source).err().unwrap();
+            let error = read("test.asm", &source).err().unwrap();
             assert!(
                 error.starts_with(&format!("test.asm [two] line 5: {line}: ")),
                 "{error}"

@@ -210,8 +210,9 @@ impl<'a> Expression<'_, 'a> {
                 "*" => lhs * rhs,
                 "/" if rhs == 0.0 => return Err("division by zero".into()),
                 "/" => lhs / rhs,
-                "==" => f64::from(lhs == rhs),
-                "!=" => f64::from(lhs != rhs),
+                // Close enough for a rounded 16/9 to be the same, as in Cemu.
+                "==" => f64::from((lhs - rhs).abs() <= 1e-10),
+                "!=" => f64::from((lhs - rhs).abs() > 1e-10),
                 "<=" => f64::from(lhs <= rhs),
                 ">=" => f64::from(lhs >= rhs),
                 "<" => f64::from(lhs < rhs),

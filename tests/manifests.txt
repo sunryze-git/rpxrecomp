@@ -90,3 +90,22 @@ bad [data_patches]\n1000 = u8:1.0
 bad title_ids = " 005000012345678"
 bad title_ids = "005000012345678 "
 bad title_ids = +005000012345678
+ok [presets]\n$fps = 120\n$2p_Scale = -1.7777777777777777\n$big = 4294967295\n$small = 1e-05 # comment\n$zero = -0
+ok [presets]\n$x = 1E+3\n$y = 5.\n[choices]\nanything = at all
+bad [presets]\n$fps = 120\n$fps = 60
+bad [presets]\nfps = 120
+bad [presets]\n$ = 120
+bad [presets]\n$f-s = 120
+bad [presets]\n$fps =
+bad [presets]\n$fps = +1
+bad [presets]\n$fps = .5
+bad [presets]\n$fps = 0x10
+bad [presets]\n$fps = "120"
+bad [presets]\n$fps = 1 2
+bad [presets]\n$fps = nan
+bad [presets]\n$fps = -inf
+bad [presets]\n$fps = 1e
+bad [presets]\n$fps = 1e999
+bad [presets]\n$fps = 1e-999
+bad [presets]\n$fps = 60*2
+bad [presets]\n$fps = 60)

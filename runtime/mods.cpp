@@ -142,6 +142,15 @@ bool valid_version(const std::string &s) {
   }
   return parts == 3;
 }
+// A decimal number, as the recompiler reads it too.
+bool valid_preset(const std::string &name, const std::string &value) {
+  double v;
+  return name.size() > 1 && name.front() == '$' &&
+         std::ranges::all_of(name.substr(1), [](unsigned char c) { return c < 128 && (std::isalnum(c) || c == '_'); }) &&
+         !value.empty() && (value.front() == '-' || std::isdigit((unsigned char)value.front())) &&
+         value.find_first_not_of("0123456789+-.eE") == std::string::npos &&
+         parse(value, v, std::chars_format::general);
+}
 } // namespace
 bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
                     std::string &error) {
@@ -154,7 +163,7 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
   m.dir = dir;
   m.id = fs::path(dir).filename().string();
   m.name = m.id;
-  enum { Other, ModSection, Patches, Hooks } section = Other;
+  enum { Other, ModSection, Patches, Hooks, Presets } section = Other;
   std::string line;
   size_t lineno = 0;
   while (std::getline(f, line)) {
@@ -179,6 +188,7 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
       section = sec == "mod"            ? ModSection
                 : sec == "code_hooks"   ? Hooks
                 : sec == "data_patches" ? Patches
+                : sec == "presets"      ? Presets
                                         : Other;
       continue;
     }
@@ -208,6 +218,13 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
         return false;
       }
       m.data_patches.push_back(std::move(p));
+      continue;
+    }
+    if (section == Presets) {
+      if (!valid_preset(key, val) || !m.presets.emplace(key, val).second) {
+        error = "invalid preset at line " + std::to_string(lineno);
+        return false;
+      }
       continue;
     }
     if (section != ModSection)
