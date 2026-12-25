@@ -729,14 +729,12 @@ static void test_client_state(const fs::path &base) {
         fwrite("kept", 1, 4, client.files[1].file);
         fwrite("synced", 1, 6, client.files[2].file);
         fwrite("fsa", 1, 3, client.fsa_files[3].file);
-        client.sync_all();
-        CHECK(slurp(synced) == "synced");
-        CHECK(slurp(kept) == "kept");
-        CHECK(slurp(fsa) == "fsa");
         fwrite("+more", 1, 5, client.files[1].file);
     }
     // Destroying the state closes what the process left open, writing it out.
     CHECK(slurp(kept) == "kept+more");
+    CHECK(slurp(synced) == "synced");
+    CHECK(slurp(fsa) == "fsa");
 
     FsClientState client;
     client.files[1] = {nand->open_file(kept, "rb"), false};

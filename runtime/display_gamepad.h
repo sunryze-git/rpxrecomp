@@ -207,9 +207,6 @@ class Router {
 
 public:
     // Returns what the guest gets and appends the menu's key events to menu.
-    PadState update(const PadState &state, Target now, uint64_t time_ms, std::vector<MenuKey> &menu) {
-        return update(state, state, now, time_ms, menu);
-    }
     // The menu reads the controller as it is and the guest as the user set it up, so that no binding can
     // lock the user out of the menu.
     PadState update(const PadState &state, PadState guest, Target now, uint64_t time_ms, std::vector<MenuKey> &menu) {
@@ -532,7 +529,6 @@ public:
         if (used && (current == open.end() || !in_use(current->second.gamepad, read(current->second.gamepad)))) use_sensor(used);
         return result;
     }
-    PadState state(Target target, const Tuning &tuning = {}) { return states(target, tuning).menu; }
 
     std::vector<Info> list(const Tuning &tuning) const {
         std::vector<Info> result;

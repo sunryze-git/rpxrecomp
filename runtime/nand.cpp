@@ -821,11 +821,6 @@ void NandFile::close() {
     file = nullptr;
 }
 
-void FsClientState::sync_all() {
-    for (auto &[handle, file] : files) file.sync();
-    for (auto &[handle, file] : fsa_files) file.sync();
-}
-
 void FsClientState::close_all() {
     for (auto &[handle, file] : files) file.close();
     for (auto &[handle, file] : fsa_files) file.close();
