@@ -320,7 +320,7 @@ fn setjmp_three_frame_words() -> Vec<u32> {
         ],
     );
 
-    // mid at 0x90: clobbers r14..r17, adjusts r4 by +1, calls thrower (0xC0)
+    // mid at 0x90: clobbers r14 and r16, adjusts r4 by +1, calls thrower (0xC0)
     let mut mid = Vec::new();
     mid.extend_from_slice(&prologue); // 0x90..0x9C
     mid.extend_from_slice(&[
@@ -362,7 +362,7 @@ fn setjmp_three_frame_words() -> Vec<u32> {
     w
 }
 
-/// Repeated setjmp/longjmp at the same call site in a loop (r5 iterations, 1..=5).
+/// Repeated setjmp/longjmp at the same call site in a loop (r5 iterations, 0..=5).
 /// Accumulates returned values in stack slot 20(r1) and returns the sum in r3.
 fn setjmp_repeated_loop_words() -> Vec<u32> {
     let mut w = vec![0x6000_0000; 0x44];

@@ -81,8 +81,8 @@ struct Emitter<'a> {
     stats: Stats,
 }
 
-/// The program's guest setjmp functions and the functions that may longjmp (README "Guest setjmp
-/// and longjmp"), by entry.
+/// The program's guest setjmp functions and the functions that may longjmp, by entry. See "Guest
+/// setjmp and longjmp" in docs/internals.md.
 #[derive(Default)]
 struct GuestJumps {
     setjmps: BTreeSet<u32>,

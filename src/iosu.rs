@@ -376,8 +376,6 @@ impl<'a> Program<'a> {
         None
     }
 
-    /// Traces the function at `entry`, adding the code it calls or jumps to outside itself to
-    /// `found`, and code addresses its literals hold to `pointers`.
     /// The cases of a Thumb `lsl rS, rI, #2; ldr rT, =table; ldr rX, [rS, rT]; mov pc, rX`, from
     /// the `cmp rI, #n` guarding it. The jump stays in Thumb state.
     fn thumb_switch(&self, addr: u32) -> Option<Vec<u32>> {
@@ -438,6 +436,8 @@ impl<'a> Program<'a> {
         be32(&s.data, (addr - s.vaddr) as usize)
     }
 
+    /// Traces the function at `entry`, adding the code it calls or jumps to outside itself to
+    /// `found`, and code addresses its literals hold to `pointers`.
     fn trace(
         &self,
         entry: u32,
@@ -701,8 +701,8 @@ pub struct Stats {
     pub unsupported: usize,
 }
 
-/// Writes the C for `pids` into `out`: code_*.c, decls.h, iosu_tables.c, iosu_image.S with the
-/// processes' segments and CRYPTO's read-only data, and a Makefile.
+/// Writes the C for `pids` into `out`: code_*.c, decls.h, a Makefile and iosu_tables.c,
+/// which has the file offsets of the processes' segments and of CRYPTO's read-only data in fw.img.
 pub fn write(
     image: &Image,
     pids: &BTreeSet<u32>,
@@ -1033,7 +1033,7 @@ mod tests {
         let program = Program::analyze(&img, &BTreeSet::from([10]));
         assert_eq!(program.thumb_switch(0x100E), Some(vec![0x1021, 0x1023, 0x1025]));
 
-        // Intervening flag-preserving nop and ldrh between cmp and bhi.
+        // An ldrh, which keeps the flags, between cmp and bhi.
         let img = image(
             &[
                 0xE350_0002,
