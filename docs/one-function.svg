@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="412" viewBox="0 0 860 412" role="img" aria-labelledby="title desc">
+  <title id="title">One function before and after recompiling</title>
+  <desc id="desc">A PowerPC function that adds coins to a player becomes x86-64 code. The load and store swap bytes with movbe, the add stays an add, the register copy needs no instruction, and blr becomes ret.</desc>
+  <style>
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0; --row: #e8f0fe; --row-ink: #17448f }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d; --row: #14264a; --row-ink: #c5d9ff }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .code { font: 15px ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; fill: var(--row-ink); white-space: pre }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .row { fill: var(--row) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
+  </style>
+  <defs>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
+  </defs>
+  <rect width="860" height="412" fill="var(--page)"/>
+  <rect class="band" x="1" y="1" width="858" height="52" rx="12"/>
+  <text x="24" y="33" class="name">C</text>
+  <text x="60" y="33" class="code">int add_coins(struct Player *p, int n) { return p->coins += n; }</text>
+
+  <rect class="band" x="1" y="68" width="310" height="343" rx="12"/>
+  <text x="24" y="101" class="name">PowerPC, from the console</text>
+  <rect class="band" x="471" y="68" width="388" height="343" rx="12"/>
+  <text x="494" y="101" class="name">x86-64, for your PC</text>
+
+  <rect class="row" x="16" y="120" width="280" height="42" rx="6"/><text x="30" y="146" class="code">lwz   r10, 4(r3)</text>
+  <rect class="row" x="16" y="176" width="280" height="42" rx="6"/><text x="30" y="202" class="code">mr    r9, r3</text>
+  <rect class="row" x="16" y="232" width="280" height="42" rx="6"/><text x="30" y="258" class="code">add   r3, r4, r10</text>
+  <rect class="row" x="16" y="288" width="280" height="42" rx="6"/><text x="30" y="314" class="code">stw   r3, 4(r9)</text>
+  <rect class="row" x="16" y="344" width="280" height="42" rx="6"/><text x="30" y="370" class="code">blr</text>
+
+  <text x="391" y="133" class="mid">load</text><path class="wire" d="M320 141H460"/>
+  <text x="391" y="189" class="mid">copy</text><path class="wire" d="M320 197H460"/>
+  <text x="391" y="245" class="mid">add</text><path class="wire" d="M320 253H460"/>
+  <text x="391" y="301" class="mid">store</text><path class="wire" d="M320 309H460"/>
+  <text x="391" y="357" class="mid">return</text><path class="wire" d="M320 365H460"/>
+
+  <rect class="row" x="486" y="120" width="358" height="42" rx="6"/><text x="500" y="146" class="code">movbe ecx, [r8 + r9]</text>
+  <text x="500" y="202">not needed</text>
+  <rect class="row" x="486" y="232" width="358" height="42" rx="6"/><text x="500" y="258" class="code">add   edx, ecx</text>
+  <rect class="row" x="486" y="288" width="358" height="42" rx="6"/><text x="500" y="314" class="code">movbe [r8 + r9], edx</text>
+  <rect class="row" x="486" y="344" width="358" height="42" rx="6"/><text x="500" y="370" class="code">ret</text>
+</svg>

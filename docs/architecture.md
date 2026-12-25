@@ -27,8 +27,18 @@ The recompiler writes a Makefile for each bundle, with C for the ARM processes a
 
 | Output | Holds |
 |---|---|
-| `set.so` | A PowerPC program |
+| `set.so`, named after the RPX | A PowerPC program |
 | `iosu.so` | The ARM processes |
+
+### One function, before and after
+
+![A small function in PowerPC and in x86-64. The load and the store swap bytes, the add stays an add and blr becomes ret.](one-function.svg)
+
+The Wii U is big-endian and a PC is little-endian, so each load and store swaps bytes. `r8` holds the base of
+the program's [memory](memory.md) and `r9` the guest address. The picture shows matching instructions from real
+compiler output. `mr` copies the address to another register, which needs no instruction of its own here because the
+address is already in `r9`. The function also loads and stores the guest registers it uses and checks the address of the
+load and the store.
 
 Further reading:
 
