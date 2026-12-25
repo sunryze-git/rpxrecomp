@@ -5742,7 +5742,10 @@ std::vector<gx2::Surface> load_textures(Reader &suite, uint32_t count, gx2::vk::
         s.height = suite.next();
         s.depth = suite.next();
         s.mip_levels = suite.next();
-        s.tile_mode = suite.next();
+        const uint32_t tile = suite.next();
+        const bool offsets = tile & 0x100; // no data: every element holds its own byte offset
+        s.tile_mode = offsets ? tile & 0xff : tile;
+        if (offsets) s.swizzle = (tile >> 16) << 8;
         const uint32_t size = suite.next();
         const uint8_t *data = suite.take((size + 3) & ~3u);
         s.image = address;
@@ -5752,7 +5755,14 @@ std::vector<gx2::Surface> load_textures(Reader &suite, uint32_t count, gx2::vk::
         if (uint64_t(address) + total > input_end) throw std::runtime_error("suite textures do not fit");
         const uint32_t bytes = gx2::format_bits(s.format) / 8;
         size_t pos = 0;
-        for (uint32_t level = 0; level < s.mip_levels; ++level) {
+        if (offsets) {
+            const uint32_t shift = tile >> 9 & 31, step = std::min(bytes, 4u);
+            for (uint32_t at = 0; at < total; at += step) {
+                const uint32_t value = at >> shift;
+                std::memcpy(ram+address+at, &value, step);
+            }
+        }
+        for (uint32_t level = 0; !offsets && level < s.mip_levels; ++level) {
             const auto [w, h, slices] = level_extent(s, level);
             const size_t level_slice = size_t(w) * h * bytes;
             for (uint32_t slice = 0; slice < slices; ++slice, pos += level_slice) {

@@ -363,6 +363,11 @@ DIM_1D, DIM_2D, DIM_3D, DIM_CUBE, DIM_1D_ARRAY, DIM_2D_ARRAY = range(6)
 TILE_LINEAR_ALIGNED = 1
 DEFAULT_COMP_MAP = 0x00010203
 
+
+def offset_tile(mode, shift=0, swizzle=0):
+    """Tile mode word of a texture without data. Each element holds its own byte offset >> shift in the tiled surface."""
+    return mode | 0x100 | shift << 9 | swizzle << 16
+
 # TEX instructions.
 TEX_LD, TEX_GET_RESINFO, TEX_GET_NUM_SAMPLES, TEX_GET_LOD = 0x03, 0x04, 0x05, 0x06
 TEX_GET_GRADIENTS_H, TEX_GET_GRADIENTS_V, TEX_SET_GRADIENTS_H, TEX_SET_GRADIENTS_V = 0x07, 0x08, 0x0B, 0x0C
@@ -427,6 +432,8 @@ class Texture:
 
     def expected_size(self):
         size = 0
+        if self.tile_mode & 0x100:
+            return 0
         for level in range(self.mips):
             w, h, s = level_extent(self.dim, self.width, self.height, self.depth, level, self.fmt)
             size += w * h * s * format_bits(self.fmt) // 8

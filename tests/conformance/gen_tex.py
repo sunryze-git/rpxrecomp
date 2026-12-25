@@ -9,8 +9,9 @@ bits.
 
 Suites: tex_format (format decode and component maps), tex_filter (filter weights, LOD and mip
 selection, anisotropy), tex_address (clamp modes, borders, cube faces, arrays, depth compare),
-tex_inst (every TEX instruction and its fields), and tex_risky (encodings outside what GX2 or the
-R700 documentation define), which runs last.
+tex_inst (every TEX instruction and its fields), tex_tiling (where each texel of a tiled volume
+lies in memory), and tex_risky (encodings outside what GX2 or the R700 documentation define), which
+runs last.
 """
 
 import argparse
@@ -21,7 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen_alu import FLOAT_SPECIALS, INT_SPECIALS, Rng
-from latte import (Binding, CLAMP_BORDER, CLAMP_HALF_BORDER, CLAMP_LAST, CLAMP_MIRROR,
+from latte import (DEFAULT_COMP_MAP, Binding, CLAMP_BORDER, CLAMP_HALF_BORDER, CLAMP_LAST, CLAMP_MIRROR,
                    CLAMP_MIRROR_ONCE_BORDER, CLAMP_MIRROR_ONCE_HALF_BORDER, CLAMP_WRAP, DIM_1D, DIM_1D_ARRAY,
                    DIM_2D, DIM_2D_ARRAY, DIM_3D, DIM_CUBE, FMT_RGBA32UI, SEL_MASK, Sampler, TEX_GATHER4,
                    TEX_GET_GRADIENTS_H, TEX_GET_GRADIENTS_V, TEX_GET_LOD, TEX_GET_NUM_SAMPLES,
@@ -30,7 +31,7 @@ from latte import (Binding, CLAMP_BORDER, CLAMP_HALF_BORDER, CLAMP_LAST, CLAMP_M
                    TEX_SAMPLE_G, TEX_SAMPLE_G_L, TEX_SAMPLE_G_LB, TEX_SAMPLE_G_LZ, TEX_SAMPLE_L,
                    TEX_SAMPLE_LB, TEX_SAMPLE_LZ, TEX_SET_GRADIENTS_H, TEX_SET_GRADIENTS_V,
                    TILE_LINEAR_ALIGNED, Tex, TexCase, Texture, f32, format_bits, group, is_block_compressed,
-                   level_extent, lit, op2, sampler_words, tex_fixture, write_tex_suite)
+                   level_extent, lit, offset_tile, op2, sampler_words, tex_fixture, write_tex_suite)
 
 # Bump when cases, data or the file layout change, so old results are not compared to new cases.
 SUITE_VERSION = 1
@@ -1131,8 +1132,35 @@ def risky_suite(s):
           op="SAMPLE_LZ", note="hung the console GPU before")
 
 
+def tiling_suite(s):
+    """Where each texel of a tiled volume lies in memory: every element holds its own byte offset."""
+    def volume(name, fmt, mode, w, h, depth, mips=1, shift=0, swizzle=0):
+        tid = s.texture(Texture(DIM_3D, fmt, w, h, depth, mips, b"", offset_tile(mode, shift, swizzle)))
+        # A channel that the format lacks reads differently on Vulkan, so formats with one channel show it in all four.
+        comp_map = DEFAULT_COMP_MAP if fmt == FMT_RGBA32UI else 0
+        for level in range(mips):
+            lw, lh, slices = level_extent(DIM_3D, w, h, depth, level, fmt)
+            texels = [(x, y, z, level) for z in range(slices) for y in range(lh) for x in range(lw)]
+            out_w = 1 << (len(texels).bit_length() // 2)
+            out_h = len(texels) // out_w
+            s.add(f"{name} mode {mode} level {level}", "tiling",
+                  [Tex(TEX_LD, 0, 2, UNIT, UNIT, normalized=(0, 0, 0, 0))], [Binding(UNIT, tid, comp_map=comp_map)], [point_sampler()], out_w, out_h,
+                  coords=[s.coords(texels, out_w, out_h)],
+                  result="int", op="LD", texture=tid, tile=mode, level=level, extent=[lw, lh, slices], shift=shift,
+                  swizzle=swizzle)
+
+    for mode in (2, 3, 4, 7):
+        for shift in (0, 8):
+            volume(f"8 bpp >>{shift}", 0x101, mode, 64, 32, 8, shift=shift)
+        volume("32 bpp", 0x10D, mode, 64, 32, 16, mips=3)
+        volume("128 bpp", FMT_RGBA32UI, mode, 64, 32, 8)
+    for mode in (4, 7):
+        for swizzle in (1, 2, 5):
+            volume(f"32 bpp swizzle {swizzle}", 0x10D, mode, 64, 32, 8, swizzle=swizzle)
+
+
 SUITES = {"tex_format": format_suite, "tex_filter": filter_suite, "tex_address": address_suite,
-          "tex_inst": inst_suite, "tex_risky": risky_suite}
+          "tex_inst": inst_suite, "tex_tiling": tiling_suite, "tex_risky": risky_suite}
 
 
 def main():
