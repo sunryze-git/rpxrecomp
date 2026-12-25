@@ -119,6 +119,17 @@ void test_calendar() {
     CHECK(ild32(kTime) == (uint32_t)date.tm_year + 1900 && ild32(kTime + 8) == (uint32_t)date.tm_mday);
 }
 
+// A range must lie in one of the PowerPC's memory windows. An empty one always passes.
+void test_ppc_range() {
+    CHECK(call(0x5E, {0x28000000, 0xA8000000}) == 0);
+    CHECK(call(0x5E, {0x28000000, 0xA8000001}) == iosu::kAccess);
+    CHECK(call(0x5E, {0x27FFFFFF, 2}) == iosu::kAccess);
+    CHECK(call(0x5E, {0x01FFFFFF, 1}) == 0);
+    CHECK(call(0x5E, {0x02000000, 1}) == iosu::kAccess);
+    CHECK(call(0x5E, {0x30000000, 0xFFFFFFFF}) == iosu::kAccess);
+    CHECK(call(0x5E, {0x02000000, 0}) == 0);
+}
+
 // An alignment that rounds up past 32 bits finds no block and leaves the heap as it was.
 void test_heap_alignment() {
     constexpr uint32_t kHeap = kMemory + 0x18000;
@@ -710,6 +721,7 @@ int main() {
     test_heap_alignment();
     test_calendar();
     test_clock_stops_and_never_goes_back();
+    test_ppc_range();
     if (int result = run_bridge_async(queue)) {
         fprintf(stderr, "bridge async ioctlv: %d\n", result);
         failures++;
