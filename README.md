@@ -2,17 +2,29 @@
 
 # rpxrecomp
 
-A static recompiler and host runtime that runs Wii U software on a PC.
+Runs Wii U games and system software as native programs on a PC.
 
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 ![Platform: Linux](https://img.shields.io/badge/PC-Linux%20x86__64-informational)
 ![Status: experimental](https://img.shields.io/badge/status-experimental-orange)
 
+[Quick start](#quick-start) · [Compatibility](docs/titles.md) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/cafe-library-dark.png">
+  <img src="docs/cafe-library-light.png" width="760" alt="Cafe's library: a grid of game covers, with the selected game and its Play button at the bottom.">
+</picture>
+
+<sub>Cafe's library, shown with invented games.</sub>
+
 </div>
 
-rpxrecomp turns a game you dumped from your own Wii U into a native program for your PC. Its app, Cafe, sets
-up the console's files, compiles your games and starts them. It is experimental, and not every game runs
-yet ([compatibility](docs/titles.md)).
+rpxrecomp is a static recompiler: it translates a game's code into a program for your PC before you play. Its app,
+**Cafe**, sets up the console's files, compiles your games and starts them. The console's own software, such as
+the Wii U Menu and the HOME Menu, runs the same way.
+
+> [!NOTE]
+> rpxrecomp is experimental, and not every game runs yet. [Title compatibility](docs/titles.md) lists what has been tried.
 
 ## Quick start
 
@@ -52,81 +64,58 @@ menu during play.
 
 ## How it works
 
-rpxrecomp translates the PowerPC code of Wii U RPX executables to LLVM IR and C, and links it against a host
-runtime that implements the Cafe OS libraries the program imports. The result is a native x86_64
-shared object that the host program `cafe` loads and runs. Rendering uses Vulkan. The game
-library, settings and game windows are Qt Quick, and SDL3 handles controllers and audio.
+![Compile: rpxrecomp and a compiler turn the game, the system apps and the firmware from your console into native libraries. Play: Cafe's host runtime runs those libraries and connects them to your PC.](docs/how-it-works.svg)
 
-The console's own software is recompiled too: `root`, the HOME Menu, the system applets and the ARM
-processes of IOSU (`MCP`, `ACP`, `FPD` and `AUXIL`). They run on host stand-ins for the PowerPC and
-IOSU kernels, so a title boots and launches other titles the way it does on the console.
+Blue is the console's own software, recompiled. Orange is code written for this project.
 
-## Status
+- **Compile.** rpxrecomp finds the functions in the console's programs and translates them to LLVM IR and C. A
+  compiler turns that into native code.
+- **Play.** Cafe loads the result next to its host runtime, which stands in for the console's kernels and hardware.
+  Graphics go through Vulkan.
 
-Experimental.
-
-- **Running:** some games, the Wii U Menu, the HOME Menu and several system apps. Others have faults or do not start
-  ([compatibility](docs/titles.md)).
-- **Not supported:** Nintendo Network services, though games can reach the internet through the host.
-- **Known gaps:** the [limits](docs/internals.md#limits) list what is known to be missing.
-- **Host:** Linux x86_64 is the supported host. Cafe and the bundles also cross-compile for Windows and run
-  under Wine, but that port is less complete ([host platforms](docs/internals.md#host-platforms)).
+[Architecture](docs/architecture.md) follows each part in more detail.
 
 ## Features
 
-- A recompiler for PowerPC (Espresso, with paired singles) and for the ARM and Thumb code of IOSU.
-  It finds functions and jump tables in RPX files that carry no symbols.
-- A host runtime for coreinit, GX2, audio, input, the file system and the IOS device layer.
-- A real GX2 mode, in which GX2 and the GPU driver's AddrLib run as recompiled code and the hardware's
-  command packets go to a Latte command processor and a Vulkan renderer.
-- A shader translator from Latte to SPIR-V, through GLSL and shaderc or by direct emission, with a
-  pipeline cache on disk.
-- Console storage that holds your games, saves and settings, built from your dump with `rpxrecomp nand`.
-- Cafe, the Qt Quick front end: a game library, mods and saves for each game, a storage page, a log viewer and settings for the
-  display, graphics, audio, controls, console and engine. Graphics settings include internal
-  resolution up to 4x, anisotropic filtering, scaling filters, FXAA, sharpening and color correction.
-- Controller support through SDL3, with GamePad motion from a controller's gyro, the mouse or a stick.
-- Crash reports with guest and host call stacks, registers and thread states.
+- **Library:** games with their updates and DLC, and [mods, saves and settings](docs/usage.md#cafe-interface) for each game
+- **System software:** the Wii U Menu, the HOME Menu and [several system apps](docs/titles.md#system-titles)
+- **Picture:** [internal resolution](docs/graphics.md#internal-resolution) up to 4x, anisotropic filtering, scaling filters and FXAA
+- **Controls:** [controllers](docs/runtime.md#controllers) through SDL3, keyboard and mouse, with GamePad motion and touch
+- **Problem reports:** a log viewer and [crash reports](docs/runtime.md#crash-reports) that cover both the game and the runtime
 
-## Contributing
-
-- All changes go through pull requests to `main`. Start with a [topic branch](CONTRIBUTING.md#start-a-branch)
-  and keep each PR focused on one change.
-- You can work on the recompiler and run the core tests without a Wii U, a dump or a GPU.
-  - **Needs:** Linux x86_64 with current Rust, GCC 15 or newer, G++, GNU Make, binutils and Python 3 with Pillow.
-  - **Run:** `make test-core`. If you use Nix, run `make shell` first to get the tools.
-- The [contributor guide](CONTRIBUTING.md) maps changes to tests and explains how to report a
-  problem.
-- The [source layout](docs/internals.md#layout) is a good place to start reading the code.
+Nintendo Network services are not supported. The [limits](docs/internals.md#limits) list other known gaps. Linux x86_64 is
+the supported platform, and a [Windows build](docs/usage.md#windows) exists but is less complete.
 
 ## Documentation
 
-| | |
+| Page | Covers |
 |---|---|
-| [Getting started](docs/getting-started.md) | What to copy from your console, the firmware file, game tickets and the first setup |
-| [Architecture](docs/architecture.md) | Which parts of the Wii U software run as recompiled code and which the host implements |
-| [Building and running](docs/usage.md) | Inputs, make targets, bundles, the `rpxrecomp` options and Windows builds |
-| [System boot](docs/system.md) | Recompiled coreinit, root, the HOME Menu and how titles launch |
-| [Graphics](docs/graphics.md) | GX2 modes, the Vulkan renderer, picture settings, the pipeline cache and graphics tests |
-| [Runtime reference](docs/runtime.md) | Console storage (virtual NAND), crash reports, tracing, environment variables, window and input, IOSU processes |
-| [Title compatibility](docs/titles.md) | Which titles run, their status and known faults |
-| [Internals and limits](docs/internals.md) | Source layout, instruction semantics, known limits and host platforms |
-| [Test bench](docs/bench.md) | Queued screenshot comparisons and timings of title runs |
-| [Fast title experiments](docs/spikes.md) | Single-title rebuilds, short timed runs, build telemetry and ABI checks |
-| [Forced MSAA](docs/msaa-investigation.md) | A study of forcing MSAA on guest render targets, which is not implemented |
+| **Play** | |
+| [Getting started](docs/getting-started.md) | What to copy from your console, and the first setup |
+| [Title compatibility](docs/titles.md) | Which titles have been tried, and how far they get |
+| [Building and running](docs/usage.md) | Cafe's pages and settings, build targets and the `rpxrecomp` command |
+| **Understand** | |
+| [Architecture](docs/architecture.md) | What is recompiled, what the host provides, and how they talk |
+| [System boot](docs/system.md) | How the console software starts and launches titles |
+| [Graphics](docs/graphics.md) | From GX2 calls to Vulkan, picture settings and graphics tests |
+| [Internals and limits](docs/internals.md) | Source layout, how code is translated, and known gaps |
+| **Develop** | |
+| [Contributing](CONTRIBUTING.md) | Branches, tests and pull requests |
+| [Runtime reference](docs/runtime.md) | Console storage, environment variables, tracing and input |
+| [Test bench](docs/bench.md) | Comparing screenshots and timings of two builds |
+| [Fast title experiments](docs/spikes.md) | Rebuilding and timing a single title |
 
-## Testing
+## Contributing
 
-GitHub Actions runs `make test-core` on pull requests. For the full suite, run
+You can work on the recompiler and run its tests without a Wii U, a dump or a GPU:
 
 ```sh
-make test
+make test-core
 ```
 
-- **Runs:** the Rust, C++ and Vulkan tests.
-- **Needs:** a Vulkan driver but no dump. Tests that read a dump skip themselves when it is absent.
-- **See also:** the renderer regression gate and the PowerPC instruction harness are described in
-  [Graphics](docs/graphics.md#tests).
+The [contributor guide](CONTRIBUTING.md) lists the tools this needs, the full test suite and how to send a change. All
+changes go through pull requests. For help with setup, ask in
+[Discussions](https://github.com/sunryze-git/rpxrecomp/discussions/categories/q-a).
 
 ## Legal
 

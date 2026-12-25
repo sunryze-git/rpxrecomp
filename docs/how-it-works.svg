@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="580" viewBox="0 0 860 580" role="img" aria-labelledby="title desc">
+  <title id="title">How rpxrecomp runs a game</title>
+  <desc id="desc">First, rpxrecomp and Clang compile the PowerPC code of the game and the system, and the ARM code of the firmware, into native libraries. Then Cafe loads those libraries next to a host runtime that provides the kernels, graphics, sound, input and files.</desc>
+  <style>
+    svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
+          --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
+    @media (prefers-color-scheme: dark) {
+      svg { --page: #0d1117; --ink: #f0f6fc; --muted: #9198a1; --line: #7d8590; --band: #151b23; --edge: #3d444d;
+            --card: #0d1117; --guest: #14264a; --guest-edge: #5b8ff0; --guest-ink: #c5d9ff; --host: #33210f; --host-edge: #d98a3d; --host-ink: #ffd8ad }
+    }
+    text { font: 15px -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--muted) }
+    .step { font-size: 18px; font-weight: 600; fill: var(--ink) }
+    .name { font-size: 16px; font-weight: 600; fill: var(--ink) }
+    .mid { text-anchor: middle }
+    .band { fill: var(--band); stroke: var(--edge) }
+    .plain { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
+    .guest { fill: var(--guest); stroke: var(--guest-edge); stroke-width: 1.5 }
+    .host { fill: var(--host); stroke: var(--host-edge); stroke-width: 1.5 }
+    .guest-ink { fill: var(--guest-ink) }
+    .host-ink { fill: var(--host-ink) }
+    .wire { fill: none; stroke: var(--line); stroke-width: 2; marker-end: url(#tip) }
+    .tip { fill: var(--line) }
+  </style>
+  <defs>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="tip" d="M0 0 6 3 0 6Z"/></marker>
+  </defs>
+  <rect width="860" height="580" fill="var(--page)"/>
+
+  <rect class="band" x="1" y="1" width="858" height="204" rx="12"/>
+  <text x="24" y="36" class="step">Compile</text>
+  <rect class="plain" x="24" y="56" width="216" height="124" rx="8"/>
+  <text x="132" y="84" class="name mid">Your console’s files</text>
+  <text x="132" y="112" class="mid">Game (PowerPC)</text>
+  <text x="132" y="136" class="mid">System apps (PowerPC)</text>
+  <text x="132" y="160" class="mid">Firmware (ARM)</text>
+  <path class="wire" d="M248 118H278"/>
+  <rect class="plain" x="288" y="56" width="136" height="124" rx="8"/>
+  <text x="356" y="104" class="name mid">rpxrecomp</text>
+  <text x="356" y="130" class="mid">Translates to</text>
+  <text x="356" y="150" class="mid">LLVM IR and C</text>
+  <path class="wire" d="M432 118H462"/>
+  <rect class="plain" x="472" y="56" width="124" height="124" rx="8"/>
+  <text x="534" y="104" class="name mid">Compiler</text>
+  <text x="534" y="130" class="mid">Builds code</text>
+  <text x="534" y="150" class="mid">for your CPU</text>
+  <path class="wire" d="M604 118H634"/>
+  <rect class="guest" x="644" y="56" width="192" height="124" rx="8"/>
+  <text x="740" y="104" class="name mid guest-ink">Native libraries</text>
+  <text x="740" y="130" class="mid guest-ink">One for each program,</text>
+  <text x="740" y="150" class="mid guest-ink">one for the firmware</text>
+
+  <path class="wire" d="M430 211V237"/>
+
+  <rect class="band" x="1" y="246" width="858" height="333" rx="12"/>
+  <text x="24" y="281" class="step">Play</text>
+  <rect class="guest" x="24" y="300" width="262" height="76" rx="8"/>
+  <text x="155" y="332" class="name mid guest-ink">Game</text>
+  <text x="155" y="356" class="mid guest-ink">and the libraries it uses</text>
+  <rect class="guest" x="299" y="300" width="262" height="76" rx="8"/>
+  <text x="430" y="332" class="name mid guest-ink">System apps</text>
+  <text x="430" y="356" class="mid guest-ink">root, Wii U Menu, HOME Menu</text>
+  <rect class="guest" x="574" y="300" width="262" height="76" rx="8"/>
+  <text x="705" y="332" class="name mid guest-ink">Firmware processes</text>
+  <text x="705" y="356" class="mid guest-ink">MCP, ACP, FPD, AUXIL</text>
+  <path class="wire" d="M155 382V408"/><path class="wire" d="M430 382V408"/><path class="wire" d="M705 382V408"/>
+  <rect class="host" x="24" y="416" width="812" height="76" rx="8"/>
+  <text x="430" y="448" class="name mid host-ink">Cafe’s host runtime</text>
+  <text x="430" y="472" class="mid host-ink">Kernels  ·  Graphics  ·  Sound  ·  Input  ·  Files  ·  Network</text>
+  <path class="wire" d="M430 498V520"/>
+  <text x="430" y="548" class="mid">Your PC: Vulkan, SDL3 and Linux</text>
+</svg>
