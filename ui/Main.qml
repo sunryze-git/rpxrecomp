@@ -657,9 +657,18 @@ Item {
             show(message)
             hint = true
         }
+        // How a command ended. It goes when the user comes to a page that says the same.
+        property bool result: false
+        readonly property bool repeated: result && !NandStore.busy && shell.showsResult()
+        onRepeatedChanged: {
+            if (!repeated) return
+            fade.enabled = false
+            opacity = 0
+            fade.enabled = true
+        }
         function dropHint() { if (hint) opacity = 0 }
         function show(message) {
-            hint = false
+            hint = result = false
             toastText.text = message
             opacity = 1
             hide.restart()
@@ -676,11 +685,15 @@ Item {
         border.color: Theme.hairlineStrong
         opacity: 0
         visible: opacity > 0
-        Behavior on opacity { NumberAnimation { duration: 300 } }
+        Behavior on opacity { id: fade; NumberAnimation { duration: 300 } }
         Timer { id: hide; interval: 4000; onTriggered: toast.opacity = 0 }
         Connections {
             target: NandStore
-            function onFinished(message) { if (!shell.showsResult() && !(NandStore.held && NandStore.succeeded)) toast.show(message) }
+            function onFinished(message) {
+                if (shell.showsResult() || NandStore.held && NandStore.succeeded) return
+                toast.show(message)
+                toast.result = true
+            }
         }
         Text {
             id: toastText

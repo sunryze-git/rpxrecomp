@@ -356,9 +356,12 @@ int main(int argc, char **argv) {
     CHECK(reads() >= 2);
     QTest::qWait(50);
     CHECK(reads() == 2);
+    const auto toPlay = [&](bool controller = false) {
+        for (int i = 0; i < 12 && focused() != "Play"; ++i) press(focused() == "Game settings" ? Qt::Key_Right : Qt::Key_Down, controller);
+    };
     const auto play = [&](bool controller = false) {
         if (inSidebar()) press(Qt::Key_Right, controller);
-        for (int i = 0; i < 12 && focused() != "Play"; ++i) press(Qt::Key_Down, controller);
+        toPlay(controller);
         CHECK(focused() == "Play");
         press(Qt::Key_Return, controller);
     };
@@ -598,11 +601,11 @@ int main(int argc, char **argv) {
     }
 
     // Opens a game's settings on its Options, Mods, Save data or Files.
-    const auto settings = [&](const char *id, int part = 1) {
+    const auto settings = [&](const char *id, int part = 1, int wait = 50) {
         QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
         for (QQuickItem *item = with("label", "Game settings section"); item; item = item->parentItem())
             if (item->property("section").isValid()) { item->setProperty("section", part); break; }
-        QTest::qWait(50);
+        if (wait) QTest::qWait(wait);
     };
 
     // Clearing the shader cache and removing a mod ask first, with the focus on Cancel.
@@ -675,7 +678,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 40; ++i) send(Qt::Key_Up, true, i > 0);
     CHECK(log->hasActiveFocus() && log->property("atYBeginning").toBool());
     press(Qt::Key_Up);
-    CHECK(focused() == "Clear");
+    CHECK(filter->hasActiveFocus());
     for (int i = 0; i < 40; ++i) QMetaObject::invokeMethod(log, "scrollLines", QVariant(3));
     CHECK(log->property("following").toBool());
     // Right moves the cursor while there is text after it.
@@ -857,7 +860,7 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
     QTest::qWait(50);
     CHECK(find("Play") && find("Resume") && shell->property("runningId") == kFirst);
-    for (int i = 0; i < 8 && focused() != "Play"; ++i) press(Qt::Key_Down);
+    toPlay();
     CHECK(focused() == "Play");
     press(Qt::Key_Return);
     CHECK(find("Play Second?") && focused() == "Cancel" && stops == 0);
@@ -950,7 +953,7 @@ int main(int argc, char **argv) {
         const auto ask = [&] {
             QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
             QTest::qWait(50);
-            for (int i = 0; i < 8 && focused() != "Play"; ++i) press(Qt::Key_Down);
+            toPlay();
             CHECK(focused() == "Play");
             press(Qt::Key_Return);
             CHECK(focused() == "Cancel");
@@ -1038,16 +1041,32 @@ int main(int argc, char **argv) {
     CHECK(detail("Back up saves") == none);
     CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && nand->succeeded() && nand->backupId() == kFirst);
     CHECK(detail("Back up saves") == none);
+    // Away from its row, a message names the game.
+    CHECK(find("Backed up the saves of First"));
     write(base + "/nand/mlc/usr/save/00050000/10000002/user/save.dat", "x");
-    saves(kFirst);
-    CHECK(detail("Back up saves") == nand->result() && nand->result().startsWith("Saved to First "));
+    // It goes at once where the row says it, so leaving again right away does not bring it back.
+    const QQuickItem *message = find("Backed up the saves of First")->parentItem();
+    settings(kFirst, 2, 0);
+    const double shown = message->opacity(); // CHECK would wait until it has faded
+    CHECK(shown == 0);
+    QTest::qWait(50);
+    CHECK(detail("Back up saves") == nand->result() && nand->result().startsWith("Backed up today, "));
     saves(kSecond);
     CHECK(detail("Back up saves") == copies);
+    // It stays while the next backup runs, and goes when the row here has an outcome.
+    nand->backupSaves(kFirst, "First");
+    CHECK(QTest::qWaitFor([&] { return !nand->busy() && find("Backed up the saves of First"); }, 5000));
+    nand->backupSaves(kSecond, "Second");
+    CHECK(nand->busy() && find("Backed up the saves of First"));
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && detail("Back up saves") == nand->result());
+    CHECK(!find("Backed up the saves of First") && !find("Backed up the saves of Second"));
     // Nor is it the outcome of backing up every title's saves.
     open(2);
     CHECK(detail("Back up saves") == "Copy every game's saves into a dated archive");
     nand->backupSaves();
     CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && detail("Back up saves") == nand->result());
+    // The row says it, so no message does.
+    CHECK(!find("Backed up every game's saves"));
     saves(kFirst);
     CHECK(detail("Back up saves") == copies);
     // With a controller alone: the question starts on Cancel, and the focus stays on the page after either answer.
@@ -1143,6 +1162,57 @@ int main(int argc, char **argv) {
     CHECK(focused() == "Share all");
     press(Qt::Key_Return, true);
     CHECK(preferences->games().isEmpty() && held() == "Game settings section");
+    // Up and Down go from row to row, and Left and Right within one. The place in the row stays where the next has it.
+    {
+        open(2);
+        const auto named = [&] {
+            QQuickItem *item = view->activeFocusItem();
+            QAccessibleInterface *interface = item ? QAccessible::queryAccessibleInterface(item) : nullptr;
+            return interface ? interface->text(QAccessible::Name) : QString();
+        };
+        find("Recheck")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Down, true);
+        CHECK(named() == "Choose firmware");
+        press(Qt::Key_Up, true);
+        CHECK(named() == "Choose dump folder");
+        press(Qt::Key_Right, true);
+        CHECK(named() == "Show in files, dump folder");
+        press(Qt::Key_Right, true);
+        press(Qt::Key_Right, true);
+        CHECK(focused() == "Recheck");
+        press(Qt::Key_Left, true);
+        CHECK(named() == "Show in files, dump folder");
+        press(Qt::Key_Up, true);
+        CHECK(named() == "Show in files, backups");
+        press(Qt::Key_Left, true);
+        CHECK(inSidebar());
+        // A row that is scrolled under the tabs is not beside them.
+        section(0);
+        QQuickItem *tabs = with("label", "Settings section"), *first = with("label", "Fullscreen"), *page = first;
+        while (!page->property("contentY").isValid()) page = page->parentItem();
+        tabs->forceActiveFocus(Qt::TabFocusReason);
+        page->setProperty("contentY", page->property("contentY").toReal() + centerOf(first).y() - centerOf(tabs).y());
+        QTest::qWait(30);
+        CHECK(centerOf(first).y() == centerOf(tabs).y());
+        press(Qt::Key_Down, true);
+        CHECK(first->hasActiveFocus());
+    }
+    // Add game says why it cannot.
+    open(0);
+    runAs("First");
+    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Add game")));
+    CHECK(find("Stop First to add games or mods"));
+    end({});
+    // While a game starts, the strip is about that one, whichever is selected.
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
+    QMetaObject::invokeMethod(window.rootObject(), "launch", QVariant(QString(kFirst)), QVariant(QString("First")));
+    started.removeLast();
+    QTest::qWait(50);
+    CHECK(shell->property("selectedId") == kSecond && find("Starting First…"));
+    CHECK(find("Starting First…")->parentItem()->childItems()[0]->property("text") == "First");
+    press(Qt::Key_Menu, true);
+    CHECK(shell->property("page") == 1 && shell->property("selectedId") == kFirst);
+    end({});
     window.resize(1280, 720);
     settings(kSecond);
     // Back goes to the same title in the Library.
@@ -1533,6 +1603,15 @@ int main(int argc, char **argv) {
     write(sys + "10040000/code/app.xml", "<app/>");
     comeBack();
     CHECK(!nand->busy() && nand->complete() && status() == unsure && find("Verify"));
+    // The Reset row says what it needs.
+    const QString program = base + "/repo/build/dumps/console/system/title/00050010/1000400a/code/root.rpx";
+    CHECK(QFile::remove(program));
+    nand->recheck();
+    CHECK(nand->complete() && find("Choose a complete console dump first.") && !find(confirm));
+    CHECK(!find("Creating is unavailable: Choose a complete console dump first."));
+    write(program, "x");
+    nand->recheck();
+    CHECK(!find("Choose a complete console dump first.") && status() == unsure);
     nand->verify();
     CHECK(!nand->busy() && status() == failed);
     CHECK(QDir(sys + "10040000").removeRecursively());
@@ -1623,7 +1702,8 @@ int main(int argc, char **argv) {
             } else {
                 press(Qt::Key_Return, way == 1);
                 asks();
-                for (int i = 0; i < 4 && focused() != confirm; ++i) press(ask == "Reset…" ? Qt::Key_Up : Qt::Key_Down, way == 1);
+                // Cancel has the place of the button that asked, which is the first one in the setup guide.
+                press(ask == "Reset…" ? Qt::Key_Left : Qt::Key_Right, way == 1);
                 CHECK(focused() == confirm);
                 press(Qt::Key_Return, way == 1);
             }

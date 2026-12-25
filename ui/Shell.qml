@@ -52,6 +52,9 @@ Item {
     // A restart would replace the process under a running command or a starting title.
     readonly property bool restartNeeded: (Preferences.restartNeeded || NandStore.restartNeeded) && !NandStore.busy
     readonly property bool backgroundBuild: NandStore.compiling && NandStore.progressHidden
+    // Why nothing can be added now, or empty.
+    readonly property string addBlocked: running || starting ? "Stop " + runningName + " to add games or mods"
+                                       : NandStore.busy ? "You can add games or mods when the current task finishes" : ""
     signal launch(string titleId, string name)
     signal switchTitle(string titleId, string name)
     signal resume
@@ -93,8 +96,9 @@ Item {
         if (focused && !Window.window.activeFocusItem?.visible) focusHome()
     }
 
-    // Controller and keyboard navigation: up and down walk the sidebar and the page's controls, right enters
-    // the page, left and B step back to the sidebar and then close the menu, and L and R change pages.
+    // Controller and keyboard navigation: up and down walk the sidebar and the page's rows, left and right the
+    // controls of a row. Right enters the page, left from a row's first control and B step back to the sidebar, B
+    // there closes the menu, and L and R change pages.
     function inPage(item) {
         for (let parent = item; parent; parent = parent.parent)
             if (parent === pages) return true
@@ -125,7 +129,8 @@ Item {
     // Whether the page already says how the last command ended.
     function showsResult() {
         return visible && (nav.current === libraryPage && pages.item?.dockStatusMessage === NandStore.result
-                           || nav.current === gamePage && pages.item.showsSaveResult)
+                           || nav.current === gamePage && !!pages.item?.showsSaveResult
+                           || nav.current === storagePage && NandStore.lastJob === "backup" && !NandStore.backupId)
     }
     function open(page) {
         nav.current = page
@@ -147,9 +152,39 @@ Item {
         const next = pages.item?.nextItemInFocusChain(true)
         if (next && inPage(next)) next.forceActiveFocus(Qt.TabFocusReason)
     }
+    // The controls beside this one, with itself, in their order. What scrolls is in no row with what stays.
+    function rowOf(item) {
+        const scroller = item => {
+            for (let parent = item.parent; parent; parent = parent.parent) if (parent instanceof Flickable) return parent
+            return null
+        }
+        const middle = item => item.mapToItem(pages, 0, item.height / 2).y
+        const spans = (item, y) => Math.abs(middle(item) - y) < item.height / 2
+        const row = [item]
+        for (const forward of [false, true]) {
+            let next = item.nextItemInFocusChain(forward)
+            while (next && !row.includes(next) && inPage(next) && scroller(next) === scroller(item) && (spans(next, middle(item)) || spans(item, middle(next)))) {
+                if (forward) row.push(next)
+                else row.unshift(next)
+                next = next.nextItemInFocusChain(forward)
+            }
+        }
+        return row
+    }
+    // To the control with the same place in the next row, or that row's last one.
     function step(forward) {
-        const next = Window.window.activeFocusItem?.nextItemInFocusChain(forward)
-        if (next && inPage(next)) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+        const item = Window.window.activeFocusItem, row = rowOf(item)
+        const next = row[forward ? row.length - 1 : 0].nextItemInFocusChain(forward)
+        if (next && inPage(next) && !row.includes(next)) {
+            const others = rowOf(next)
+            others[Math.min(row.indexOf(item), others.length - 1)].forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+        } else if (!forward) focusTab()
+        else for (let parent = item; parent; parent = parent.parent) if (parent.readOn) return parent.readOn()
+    }
+    function stepAside(forward) {
+        const row = rowOf(Window.window.activeFocusItem)
+        const next = row[row.indexOf(Window.window.activeFocusItem) + (forward ? 1 : -1)]
+        if (next) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
         else if (!forward) focusTab()
     }
     Keys.onPressed: event => {
@@ -157,7 +192,8 @@ Item {
         const inside = inPage(Window.window.activeFocusItem)
         if (event.key === Qt.Key_Down && inside) step(true)
         else if (event.key === Qt.Key_Up && inside) step(false)
-        else if (event.key === Qt.Key_Left && inside) focusTab()
+        else if (event.key === Qt.Key_Left && inside) stepAside(false)
+        else if (event.key === Qt.Key_Right && inside) stepAside(true)
         else if (event.key === Qt.Key_PageUp) sidebar.pick(sidebar.currentRow - 1)
         else if (event.key === Qt.Key_PageDown) sidebar.pick(sidebar.currentRow + 1)
         else if (event.key === Qt.Key_Back || event.key === Qt.Key_Escape) {
@@ -215,13 +251,11 @@ Item {
     DropArea {
         id: dropArea
         anchors.fill: parent
-        readonly property string blocked: shell.running || shell.starting ? "Stop " + shell.runningName + " to add games or mods"
-                                        : NandStore.busy ? "You can add games or mods when the current task finishes" : ""
         onDropped: drop => {
             if (!drop.hasUrls || drop.urls.length === 0) return
-            if (blocked) {
+            if (shell.addBlocked) {
                 drop.accepted = false
-                shell.notice(blocked)
+                shell.notice(shell.addBlocked)
                 return
             }
             const urls = []
@@ -255,7 +289,7 @@ Item {
             height: 96
             radius: Theme.rTile
             color: Theme.raised
-            border.color: dropArea.blocked ? Theme.hairlineStrong : Theme.accent
+            border.color: shell.addBlocked ? Theme.hairlineStrong : Theme.accent
             border.width: 2
             Text {
                 anchors.centerIn: parent
@@ -265,7 +299,7 @@ Item {
                 maximumLineCount: 3
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
-                text: dropArea.blocked || "Drop game or mod folder"
+                text: shell.addBlocked || "Drop game or mod folder"
                 color: Theme.ink
                 font.pixelSize: Theme.tTitle
                 font.weight: Font.DemiBold

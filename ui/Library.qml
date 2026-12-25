@@ -57,7 +57,7 @@ Item {
     }
 
     // Y on a controller. Down from most covers goes to other games, not to the button.
-    Keys.onMenuPressed: if (hasSettings) openGame(currentTitle.titleId)
+    Keys.onMenuPressed: if (dockHasSettings) openGame(dockTitle.titleId)
 
     Component.onCompleted: {
         select(initialId)
@@ -109,6 +109,9 @@ Item {
         titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? "",
         state: titles.data(titles.index(current, 0), TitleLibrary.StateRole) ?? TitleLibrary.Ready
     })
+    // The strip is about the title that starts, whichever is selected.
+    readonly property var dockTitle: starting && host.runningEntry.titleId ? host.runningEntry : currentTitle
+    readonly property bool dockHasSettings: dockTitle.titleId.length > 0 && !dockTitle.standalone
     readonly property bool needsCompile: currentTitle.titleId.length > 0 && (currentTitle.state !== TitleLibrary.Ready || currentNeedsRebuild)
 
     property int modRevision: 0
@@ -243,8 +246,11 @@ Item {
             visible: page.hasTitles
             symbol: "plus"
             text: "Add game"
-            enabled: !page.running && !page.starting && !NandStore.busy && NandStore.importBlocked.length === 0
-            onClicked: gameChooser.open()
+            // Dimmed while it cannot, but it takes a press to say why.
+            readonly property string blocked: page.host.addBlocked || NandStore.importBlocked
+            subtle: blocked.length > 0
+            Accessible.description: blocked
+            onClicked: blocked ? page.host.notice(blocked) : gameChooser.open()
         }
     }
 
@@ -523,8 +529,8 @@ Item {
             width: 43
             radius: Math.min(Theme.rControl, 10)
             anchors.verticalCenter: parent.verticalCenter
-            icon: page.currentTitle.icon
-            name: page.currentTitle.name
+            icon: page.dockTitle.icon
+            name: page.dockTitle.name
         }
         Column {
             x: dockCover.x + dockCover.width + Theme.s3
@@ -534,7 +540,7 @@ Item {
             Text {
                 width: parent.width
                 elide: Text.ElideRight
-                text: page.currentTitle.name
+                text: page.dockTitle.name
                 textFormat: Text.PlainText
                 color: Theme.ink
                 font.pixelSize: Theme.tNav
@@ -563,9 +569,9 @@ Item {
                 text: "Game settings"
                 padButton: "Y"
                 quiet: true
-                enabled: page.hasSettings
+                enabled: page.dockHasSettings
                 KeyNavigation.right: cancelButton.visible ? cancelButton : playButton
-                onClicked: page.openGame(page.currentTitle.titleId)
+                onClicked: page.openGame(page.dockTitle.titleId)
             }
             Item { width: Theme.s1; height: 1 }
             CafeButton {

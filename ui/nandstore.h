@@ -157,7 +157,7 @@ public:
     QString job() const { return running; }
     QString step() const { return status; }
     QString lastJob() const { return ended; }
-    QString result() const { return outcome; }
+    QString result() const;
     bool succeeded() const { return success; }
     QString missingTools() const;
     QString pullBlocked() const;
@@ -296,6 +296,7 @@ private:
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome;
     // The title a command builds.
+    QDateTime backed_up; // when the last backup was made
     QString building, building_name, backup_id, listed_id;
     QVariantList backup_list;
     bool backups_listed = false;

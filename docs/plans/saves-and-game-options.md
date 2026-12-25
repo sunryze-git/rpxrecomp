@@ -124,12 +124,12 @@ model of another family.
 - [x] A3 `ui/GameSettings.qml` list and question with `window_test`, `docs/usage.md`
 - [x] B1 `ui/preferences.*`, `ui/cafe_ui.cpp` own values with `preferences_test`
 - [x] B2 Options tab, the note in Settings, `docs/usage.md`
-- [ ] C the six fixes
+- [x] C the six fixes
 
 ## Progress
 
 The user approved A, B and C in that order on 2026-12-24, with commits on this branch only.
-On 2026-12-25 they approved pushing and a PR for A, then for B. Merging, and pushing C, need another yes.
+On 2026-12-25 they approved pushing and a PR for A, then for B. Later that day they approved merging A and B, the fixes from their reviews, and the same for C.
 Their approval includes criterion A9 and the strongest text of the question.
 
 **A** is written. `make host` and `make -j4 test` passed on it before the review.
@@ -147,7 +147,13 @@ reported its ID gave a bug report with the wrong renderer settings, and the note
 the wrong game. The report now has what Cafe last sent, and the notes name the game that Cafe started. Fixed too: a value that is not
 in the list showed as **Shared**, the layout of a game that is in the main window by its own choice could not be changed while
 it ran, a test that could not fail, and no test for one game starting another. Left: B9.
-The outcome of a backup or restore no longer also shows as a message over the page, which is part of C1.
+**C** is written. On a virtual display of 1920 by 1080, Cafe opened at the size it was closed at, maximized, at the
+default for a size that does not fit, and in fullscreen as before.
+An independent review (`gpt-6.3-astra`) found two problems, both fixed with tests: the message about a backup stayed next to the row that
+says the same, and Down could take a control that was scrolled under the tabs for one beside them. Two tests that missed part of a
+fix are stronger. `make host` and `make -k -j4 test` passed after that.
+Short checks after the reviews of A and B found more: paths through links where the new backup could go with the replaced saves, and a
+note in Settings that named the wrong game when the launched one had left the library. Both are fixed with tests.
 
 The review of the app drove the real QML over a stand-in host with invented games, in Light and Dark, at 1280 by 720, 960 by 636 and 760 by 480,
 and with controller keys. Not covered: a real GPU, a physical controller, a screen reader, 1.25x to 2x scaling.
@@ -161,6 +167,8 @@ and with controller keys. Not covered: a real GPU, a physical controller, a scre
   `rustfmt` only on new files that declare no modules.
 - The first `window_test` of a fix ran on the old code: `make` had started to compile seconds before the edit. Do not edit a tree
   whose job may just have started.
+- `make -k` skips the last recipe of `check` (25 test commands) when one of its prerequisites fails. The summary names only the failed
+  one, so the run looked complete but for that.
 - Bench jobs waited up to 40 minutes behind timed runs, and the reviewer's were ended before they started.
 - `window_test` failed once in 13 runs of the same code, at the double click on **Reset…** in Storage, which this scope does not
   change. It ran beside other tests then. Twelve more runs, four at a time, passed. The reviewer of B had one failure like it, at
@@ -176,4 +184,5 @@ and with controller keys. Not covered: a real GPU, a physical controller, a scre
 - Remove a game from the library. Cafe cannot do it at all today, and it needs its own plan for saves, updates, mods and builds
 - Sort by last played
 - A bug report does not know renderer variables that were set by hand (`RECOMP_LATTE_RENDERER_MODE`, `RECOMP_LATTE_RENDER_SCALE`)
+- With several screens, Cafe takes the last window size if any of them has room for it, not only the one it opens on
 - Say what to try when a game ends with an error Cafe does not know. Today it is only `The runtime exited with code 1.`

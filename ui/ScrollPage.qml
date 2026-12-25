@@ -14,10 +14,8 @@ Flickable {
         return false
     }
     // Below the last control that takes the focus there can be rows to read. Down goes on to them.
-    Keys.onDownPressed: event => {
-        const item = Window.window.activeFocusItem, end = Math.max(0, contentHeight - height)
-        event.accepted = holds(item) && !holds(item.nextItemInFocusChain(true)) && contentY < end
-        if (!event.accepted) return
+    function readOn() {
+        const end = Math.max(0, contentHeight - height)
         cancelFlick()
         scroll.to = Math.min(end, (scroll.running ? scroll.to : contentY) + height / 2)
         scroll.start()

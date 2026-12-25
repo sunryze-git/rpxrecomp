@@ -668,7 +668,8 @@ int main(int argc, char **argv) {
     assert(store.busy() && store.job() == "backup");
     waiting.exec();
     const QStringList kart = archives(store, "Kart Deluxe8");
-    assert(store.succeeded() && !store.busy() && kart.size() == 1 && message == "Saved to " + kart[0]);
+    assert(store.succeeded() && !store.busy() && kart.size() == 1 && message == "Backed up the saves of Kart: Deluxe/8");
+    assert(QRegularExpression("^Backed up (today|yesterday), \\d\\d:\\d\\d$").match(store.result()).hasMatch());
     const QString one = listing(store.backupsPath() + "/" + kart[0]);
     assert(one.contains("usr/save/00050000/10101d00/user/80000001/save.dat") && !one.contains("1004d100"));
 

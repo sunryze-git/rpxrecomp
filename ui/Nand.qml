@@ -112,6 +112,7 @@ Item {
             visible: NandStore.exists || NandStore.lastJob === "reset"
             title: "Reset"
             detail: page.confirming ? "Start with empty storage? Your games, saves and settings move to a dated backup folder."
+                  : NandStore.exists && NandStore.missingTools ? NandStore.missingTools + "."
                   : page.detail("reset", "Keep the current storage as a backup and start again from your dump")
             Row {
                 spacing: Theme.s2
@@ -147,10 +148,10 @@ Item {
             }
         }
         Text {
-            visible: NandStore.missingTools.length > 0
+            visible: !NandStore.exists && NandStore.missingTools.length > 0
             width: parent.width
             topPadding: Theme.s4
-            text: "Creating and resetting are unavailable: " + NandStore.missingTools + "."
+            text: "Creating is unavailable: " + NandStore.missingTools + "."
             color: Theme.muted
             font.pixelSize: Theme.tBody
             wrapMode: Text.WordWrap
