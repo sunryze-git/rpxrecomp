@@ -3011,7 +3011,8 @@ void tex_lod_bias() {
     for (auto [op,minor,bias,w,want] : {std::array{0x10u,0u,0u,4u,255u},
                                        {0x10u,1u,0u,4u,0u}, {0x10u,1u,16u,4u,64u},
                                        {0x10u,0u,0u,4u,255u}, {0x12u,1u,0u,5u,255u},
-                                       {0x11u,1u,0u,5u,255u}, {0x13u,1u,0u,5u,0u}}) {
+                                       {0x11u,1u,0u,5u,255u}, {0x13u,1u,0u,5u,0u},
+                                       {0x13u,0u,64u,4u,255u}, {0x13u,0u,16u,4u,64u}}) {
         state.pixel_samplers[1][0] = (minor << 31) | (2u << 17);
         state.pixel_samplers[1][1] = (64u << 10) | (bias << 20);
         write_ps(regs,{

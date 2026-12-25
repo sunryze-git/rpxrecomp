@@ -3253,7 +3253,9 @@ struct Raster::Impl {
                     use.samplerless() || use.size_query || use.lod_query || use.explicit_volume_lod)
                     return base_tex;
                 const auto *sw = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
-                if ((sw[1] & 1023u) == 0 && (use.level_zero_only || ((sw[0] >> 17) & 3u) == 0 || ((sw[1] >> 10) & 1023u) == 0)) {
+                // The console adds the LOD bias to SAMPLE_LZ too, so a positive one can select a smaller level.
+                const bool base_level = use.level_zero_only && int32_t(sw[1]) >> 20 <= 0;
+                if ((sw[1] & 1023u) == 0 && (base_level || ((sw[0] >> 17) & 3u) == 0 || ((sw[1] >> 10) & 1023u) == 0)) {
                     if (!view) view = base_tex;
                     view->view_num_mips = 1;
                     return *view;
