@@ -153,7 +153,8 @@ if ((pull)); then
     (cd "$dumps" && find . -type f -not -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
 fi
 
-[[ -d $dumps/storage_mlc01/sys/title ]] || die "$dumps/storage_mlc01/sys/title not found"
+# Without the apps, a NAND that is there has all that a build needs.
+[[ -d $dumps/storage_mlc01/sys/title ]] || { [[ -f $nand/nand.json ]] && skips menu; } || die "$dumps/storage_mlc01/sys/title not found"
 
 if ((packaged)); then
     rpxrecomp=$repo/bin/rpxrecomp
@@ -333,6 +334,8 @@ if ((!only)); then
         announce root
         echo "== root"
         root=$dumps/system/title/00050010/1000400a/code/root.rpx
+        # The NAND keeps it when the dump is gone.
+        [[ -f $root ]] || root=$nand/slc/title/00050010/1000400a/code/root.rpx
         "$rpxrecomp" "$root" -o "$out/root" --coreinit all "${backend_flag[@]}" "${keep_flag[@]}"
         usable "$out/root/app" "$root" "$(build_id recomp_abi.h ppc.h)" || unusable root "$out/root"
     fi

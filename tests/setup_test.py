@@ -212,6 +212,21 @@ with tempfile.TemporaryDirectory() as scratch:
         assert status and "set is both asked for and skipped" in output and not calls, output
     status, output, calls = setup("--title", "set", "--skip", "menu")
     assert status == 0 and "bundles/set" in calls and "bundles/menu" not in calls, output
+    # The NAND has the root program too, for who no longer has the dump. That of the dump comes first.
+    kept = nand / "slc/title/00050010/1000400a/code/root.rpx"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("x")
+    dumped = dump / "system/title/00050010/1000400a/code/root.rpx"
+    status, output, calls = setup("--skip", "menu", "--skip", "set")
+    assert status == 0 and f"{dumped} -o {out}/root" in calls, output
+    gone = dump.rename(scratch / "gone")
+    status, output, calls = setup("--skip", "menu", "--skip", "set")
+    assert status == 0 and f"{kept} -o {out}/root" in calls and f"-o {out}/iosu" in calls, output
+    for arguments, own in ((), nand), (("--skip", "menu"), scratch / "none"):
+        status, output, calls = setup(*arguments, nand=own)
+        assert status and "sys/title not found" in output and not calls, output
+    gone.rename(dump)
+    shutil.rmtree(nand / "slc/title")
     # A NAND that was not made is noticed as well.
     status, output, calls = setup("--nand", scratch / "none", "--no-build", FAKE_BREAK="nand")
     assert status and "made no NAND" in output, output
