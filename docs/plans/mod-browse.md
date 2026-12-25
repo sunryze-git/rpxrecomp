@@ -1,6 +1,6 @@
 # Find and install mods in Cafe
 
-Status: draft, not approved. No code yet. Third scope for #53, after mod identity (#229) and the catalog.
+Status: approved by the user on 2026-12-25 ("yes to all"). Creating the public repository is a separate question. Third scope for #53, after mod identity (#229) and the catalog.
 
 ## Goal
 
@@ -70,11 +70,11 @@ the index comes from there too. A signed index is under Later in the catalog's p
   archive after all, or a lower limit.
 - What a Cafe build calls its own version, for `min_cafe`. The first release is being prepared in #232.
 
-## Questions for the user
+## Decisions (user, 2026-12-25)
 
-1. Is a page inside each game's Mods tab right, as in the mockup? Recommended: yes.
-2. May Cafe connect to GitHub when someone opens "Find mods", and at no other time? Recommended: yes.
-3. Should an installed mod be on at once? Recommended: yes, since the person just chose it and it has no native code.
+1. A "Find mods" page inside each game's Mods tab, as in the mockup.
+2. Cafe connects to GitHub only when someone opens that page.
+3. An installed mod is on at once.
 
 ## Later
 
