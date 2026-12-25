@@ -407,6 +407,12 @@ void test_motion() {
     auto mouse = aim.update(pad, MotionMode::Mouse, true, 50'000'001);
     CHECK(std::abs(mouse.angle.x + 0.05f) < 1e-6f && std::abs(mouse.gyro.x + 1) < 1e-5f);
     CHECK(mouse.dir.y.z < 0 && mouse.dir.z.y > 0 && pad.right_y == 1);
+    // Looks closer together than a frame leave the rate, and lose no movement.
+    aim.drag(0, -120);
+    CHECK(aim.update(pad, MotionMode::Mouse, true, 54'000'001).gyro.x == mouse.gyro.x);
+    auto next = aim.update(pad, MotionMode::Mouse, true, 66'000'001);
+    CHECK(std::abs(next.angle.x + 0.1f) < 1e-6f && next.gyro.x < mouse.gyro.x);
+    mouse = next;
     auto held = aim.update(pad, MotionMode::Mouse, true, 100'000'001);
     CHECK(held.gyro.length() == 0 && held.angle.x == mouse.angle.x);
     aim.update(pad, MotionMode::Stick, true, 150'000'001);

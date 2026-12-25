@@ -290,6 +290,8 @@ public:
     }
 
     Motion update(PadState &pad, MotionMode source, bool guest, uint64_t now) {
+        // A mouse reports too seldom to give a steady rate over less than a frame.
+        if (mode == source && source == MotionMode::Mouse && guest && active && now - last_poll < 15'000'000) return pose;
         if (mode != source) {
             *this = {};
             mode = source;
