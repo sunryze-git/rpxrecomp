@@ -313,13 +313,12 @@ def modifier_cases(b, op, name, srcs, blob, int_result=False):
           [blob], CLAMP_LANES, op=op, kind="modifier", int_result=int_result)
 
 
-def unary_cases(b, op, name, int_result, srcmod=True):
+def unary_cases(b, op, name, int_result):
     b.add(name, one_per_group([op2(op, 0, k, gpr(2, k)) for k in range(4)]),
           ["unary"], ["op(a)", "op(b)", "op(c)", "op(d)"], op=op, kind="unary", int_result=int_result)
-    if srcmod:
-        b.add(name + " srcmod", one_per_group([op2(op, 0, 0, -A), op2(op, 0, 1, B.absolute()),
-                                               op2(op, 0, 2, -C.absolute()), op2(op, 0, 3, D)]),
-              ["unary"], ["op(-a)", "op(|b|)", "op(-|c|)", "op(d)"], op=op, kind="unary", int_result=int_result)
+    b.add(name + " srcmod", one_per_group([op2(op, 0, 0, -A), op2(op, 0, 1, B.absolute()),
+                                           op2(op, 0, 2, -C.absolute()), op2(op, 0, 3, D)]),
+          ["unary"], ["op(-a)", "op(|b|)", "op(-|c|)", "op(d)"], op=op, kind="unary", int_result=int_result)
 
 
 def predicate_body(op, x, y):
@@ -476,13 +475,10 @@ def hang_suite(b):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", help="output directory")
-    p.add_argument("--float-target", choices=("f32", "u32"), default="f32",
-                   help="render target for float results (int results always use RGBA32UI)")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    target = FMT_RGBA32F if args.float_target == "f32" else FMT_RGBA32UI
     for suite, build in (("alu", main_suite), ("alu_gaps", gap_suite), ("alu_hang", hang_suite)):
-        b = Builder(target)
+        b = Builder(FMT_RGBA32F)
         build(b)
         crc = write_suite(os.path.join(args.out, suite + ".suite"), f"{suite} v{SUITE_VERSION}",
                           [blob for _, blob in b.blobs], b.cases)

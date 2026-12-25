@@ -98,10 +98,6 @@ def pack_rows(words, size):
     return b"".join(struct.pack({1: "<B", 2: "<H", 4: "<I"}[size], w & ((1 << 8 * size) - 1)) for w in words)
 
 
-def f32_list(*vals):
-    return [f32(v) for v in vals]
-
-
 def permuted(count, bits, k):
     """A permutation of count codes of the given width: channel k of texel i."""
     mult = [0x9E37, 0x7F4B, 0x3C6F, 0x5A29][k] | 1
@@ -206,7 +202,6 @@ def decode_data(fmt, rng):
 class Suite:
     def __init__(self, name):
         self.name = name
-        self.rng = Rng(0x2F6E2B1D ^ hash_name(name))
         self.textures, self.tex_ids, self.cases, self.manifest = [], {}, [], []
 
     def texture(self, tex, key=None):
@@ -246,15 +241,8 @@ class Suite:
               f"result {pixels * 16 >> 10} KiB, crc {crc:08x}")
 
 
-def hash_name(name):
-    h = 0
-    for c in name.encode():
-        h = (h * 31 + c) & 0xFFFFFFFF
-    return h
-
-
-def tex2d(fmt, w, h, data, mips=1):
-    return Texture(DIM_2D, fmt, w, h, 1, mips, data)
+def tex2d(fmt, w, h, data):
+    return Texture(DIM_2D, fmt, w, h, 1, 1, data)
 
 
 def centers(width, height, tw=None, th=None, dx=0.5, dy=0.5, z=0.0, w=0.0):
@@ -383,12 +371,8 @@ def encode(fmt, chans):
         return struct.pack("<4H", *(half(v) for v in c))
     if base == 0x0E:
         return struct.pack("<f", c[0])
-    if base == 0x1E:
-        return struct.pack("<2f", c[0], c[1])
     if base == 0x23:
         return struct.pack("<4f", *c)
-    if base == 0x22:
-        return struct.pack("<4I", *(int(v) & 0xFFFFFFFF for v in c))
     if base == 0x08:
         return struct.pack("<H", unorm(c[0], 5) | unorm(c[1], 6) << 5 | unorm(c[2], 5) << 11)
     if base == 0x0B:
@@ -429,12 +413,12 @@ def grid(width, height, fn):
     return rows
 
 
-def linear_index(fn, count=4096, width=64):
-    """Coordinates for a 1D sweep over pixels in raster order: fn(i) for i < count."""
+def linear_index(fn, width=64):
+    """Coordinates for a 1D sweep over pixels in raster order: fn(i) for each pixel i."""
     return lambda x, y: fn(y * width + x)
 
 
-def quad_ramp(width, height, deriv, base=(0.3, 0.6)):
+def quad_ramp(width, deriv, base=(0.3, 0.6)):
     """Coordinates whose quad derivatives are deriv(q) = (dudx, dvdx, dudy, dvdy), normalized."""
     def fn(x, y):
         q = (y // 2) * (width // 2) + x // 2
@@ -540,7 +524,7 @@ def filter_suite(s):
         "rotated": rotated_ramp,
         "v only": lambda q: (0.0, 0.0, 0.0, 2.0 ** (-3 + q * 10 / 1024) / 64),
     }
-    ramp_cids = {k: s.coords(grid(64, 64, quad_ramp(64, 64, f)), 64, 64) for k, f in ramps.items()}
+    ramp_cids = {k: s.coords(grid(64, 64, quad_ramp(64, f)), 64, 64) for k, f in ramps.items()}
     for rname, cid in ramp_cids.items():
         for mn, mip, aniso in ((0, 1, 0), (1, 1, 0), (1, 2, 0), (1, 2, 2), (3, 2, 2), (3, 2, 4), (2, 1, 3), (1, 0, 0)):
             if rname in ("v only",) and (mn, mip, aniso) not in ((1, 2, 0), (3, 2, 4)):
@@ -742,7 +726,7 @@ def address_suite(s):
               [Sampler(UNIT, sampler_words(mag=1, min=1, mip=mip))], coords=[cid], op="SAMPLE_L",
               note="face 3 near a corner, LOD from -1 to 3")
 
-    depth_compare(s, edge)
+    depth_compare(s)
 
 
 DEPTH_DELTAS = [0.0, 2.0 ** -24, -2.0 ** -24, 2.0 ** -23, -2.0 ** -23, 2.0 ** -20, -2.0 ** -20, 2.0 ** -17,
@@ -772,7 +756,7 @@ def depth_texture(fmt, values):
     return image(0x80E, 8, 8, lambda x, y, z: (values(x, y),))
 
 
-def depth_compare(s, edge):
+def depth_compare(s):
     specials32 = {(1, 1): -0.5, (2, 1): 1.5, (3, 1): 0.0, (4, 1): 1.0, (5, 1): 2.0 ** -140, (6, 1): -0.0}
     textures = {}
     for fmt in (0x005, 0x011, 0x80E, 0x81C):
@@ -887,7 +871,7 @@ def inst_suite(s):
 
     # LOD bias field: every value on SAMPLE_L, a subset on the other ops.
     levels32 = s.texture(mip_chain(0x80E, 64, 64, 7, lambda l, x, y, z: (float(l),)))
-    lod_cid = s.coords(grid(16, 16, linear_index(lambda i: (0.3, 0.6, 0.0, -2.0 + i / 32), 256, 16)), 16, 16)
+    lod_cid = s.coords(grid(16, 16, linear_index(lambda i: (0.3, 0.6, 0.0, -2.0 + i / 32), 16)), 16, 16)
     trilinear = Sampler(UNIT, sampler_words(mag=1, min=1, mip=2))
     for n in range(-64, 64, 4):
         vals = list(range(n, n + 4))
@@ -896,7 +880,7 @@ def inst_suite(s):
               coords=[lod_cid], op="SAMPLE_L", lanes=[f"bias {v}/16" for v in vals],
               note="LOD in w from -2 to 6 in 1/32 steps; level n holds n")
     subset = [-64, -17, -8, -1, 1, 8, 17, 63]
-    iso = s.coords(grid(64, 64, quad_ramp(64, 64, lambda q: (2.0 ** (-3 + q * 10 / 1024) / 64, 0.0, 0.0,
+    iso = s.coords(grid(64, 64, quad_ramp(64, lambda q: (2.0 ** (-3 + q * 10 / 1024) / 64, 0.0, 0.0,
                                                              2.0 ** (-3 + q * 10 / 1024) / 64))), 64, 64)
     for op, cid, w, h in ((TEX_SAMPLE_LB, lod_cid, 16, 16), (TEX_SAMPLE, iso, 64, 64), (TEX_SAMPLE_LZ, lod_cid, 16, 16),
                           (TEX_GET_LOD, iso, 64, 64), (TEX_GATHER4, lod_cid, 16, 16)):
@@ -966,9 +950,9 @@ def inst_suite(s):
     def scaled(f, k):
         return lambda q: tuple(k * c for c in f(q))
     iso_f = lambda q: (2.0 ** (-3 + q * 10 / 1024) / 64, 0.0, 0.0, 2.0 ** (-3 + q * 10 / 1024) / 64)
-    cube_ramp = s.coords(grid(64, 64, lambda x, y: (*[1.2 + c for c in quad_ramp(64, 64, scaled(iso_f, 8))(x, y)[:2]],
+    cube_ramp = s.coords(grid(64, 64, lambda x, y: (*[1.2 + c for c in quad_ramp(64, scaled(iso_f, 8))(x, y)[:2]],
                                                     2.0, 0.0)), 64, 64)
-    vol_ramp = s.coords(grid(64, 64, lambda x, y: (*quad_ramp(64, 64, scaled(iso_f, 8))(x, y)[:2], 0.5, 0.0)), 64, 64)
+    vol_ramp = s.coords(grid(64, 64, lambda x, y: (*quad_ramp(64, scaled(iso_f, 8))(x, y)[:2], 0.5, 0.0)), 64, 64)
     for tid, cid, tname in ((cmip, cube_ramp, "cube"), (vmip, vol_ramp, "3D"), (arr, vol_ramp, "2D array")):
         smp = Sampler(UNIT, sampler_words(mag=1, min=1, mip=2, z=2))
         s.add(f"GET_LOD {tname}", "LOD/mip selection", [sample(TEX_GET_LOD, normalized=(1, 1, 0 if tid == arr else 1, 1))],
@@ -1006,7 +990,7 @@ def inst_suite(s):
     # Compare ops with an LOD or bias: z and w both tried as the reference.
     lod_ref = s.coords(grid(64, 64, linear_index(lambda i: (0.3, 0.6, -1 + i / 1024, 0.4))), 64, 64)
     ref_lod = s.coords(grid(64, 64, linear_index(lambda i: (0.3, 0.6, 0.4, -1 + i / 1024))), 64, 64)
-    c_ramp = s.coords(grid(64, 64, lambda x, y: (*quad_ramp(64, 64, iso_f)(x, y)[:2], 0.4, 0.4)), 64, 64)
+    c_ramp = s.coords(grid(64, 64, lambda x, y: (*quad_ramp(64, iso_f)(x, y)[:2], 0.4, 0.4)), 64, 64)
     variants = [(op, cid, tag) for op in (TEX_SAMPLE_C_L, TEX_SAMPLE_C_LB, TEX_SAMPLE_C_LZ)
                 for cid, tag in ((lod_ref, "z lod w ref"), (ref_lod, "z ref w lod"))]
     for op, cid, tag in variants + [(TEX_SAMPLE_C, c_ramp, "ramp")]:
