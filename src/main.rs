@@ -26,11 +26,6 @@ Without -o, the bundle goes to the cache, where cafe lists it, and a title uses 
 
 const DEFAULT_IOSU_PROCESSES: [&str; 4] = ["MCP", "ACP", "FPD", "AUXIL"];
 
-/// Rounds up to a multiple of `align`, a power of two.
-fn align_up(value: u32, align: u32) -> u32 {
-    (value + align - 1) & !(align - 1)
-}
-
 /// Place each module once. Bind imported data after all the exports have final addresses.
 fn load(
     inputs: &[PathBuf],
@@ -47,11 +42,7 @@ fn load(
             Some(module) => module,
             None => rpx::Rpx::read(input)?,
         };
-        let name = input
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let name = title::stem(input);
         let shift = if let Some((_, main)) = modules.first() {
             // All guest threads start with the main executable's r13 and r2.
             module.sda_base = main.sda_base;
@@ -114,7 +105,7 @@ impl Placed {
         let (data_start, _) = linked.extent(false);
         let after = |end: u32, align: u32, start: u32| match end {
             0 => 0,
-            _ => align_up(end, align).wrapping_sub(start),
+            _ => end.next_multiple_of(align).wrapping_sub(start),
         };
         rpx::Shift {
             code: after(self.code_end, 0x10_0000, code_start),
@@ -452,15 +443,7 @@ mod tests {
 
 fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), String> {
     let mut insert = |text: &str| {
-        let digits = text
-            .strip_prefix("0x")
-            .or_else(|| text.strip_prefix("0X"))
-            .unwrap_or(text);
-        let addr = u32::from_str_radix(digits, 16)
-            .ok()
-            .filter(|_| !digits.starts_with('+'))
-            .ok_or_else(|| format!("invalid hexadecimal hook address {text:?}"))?;
-        hooks.insert(addr);
+        hooks.insert(mods::address(text)?);
         Ok::<_, String>(())
     };
     if flag == "--hook" {

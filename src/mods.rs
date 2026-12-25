@@ -56,7 +56,7 @@ fn hex_digits(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn address(s: &str) -> Result<u32, String> {
+pub fn address(s: &str) -> Result<u32, String> {
     let digits = hex_digits(s);
     if digits.bytes().all(|c| c.is_ascii_hexdigit())
         && let Ok(addr) = u32::from_str_radix(digits, 16)
