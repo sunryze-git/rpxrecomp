@@ -1,8 +1,9 @@
 <!-- Complete the lines marked with TODO, then publish. -->
 rpxrecomp turns games from your own Wii U into programs for your PC. It is experimental, and not every game runs.
 
-**Download `Cafe-x86_64.AppImage`**, allow it to run as a program in its file properties, and open it. You need
-files from your own console, which [Getting started](https://github.com/sunryze-git/rpxrecomp/blob/main/docs/getting-started.md)
+**Download `Cafe-x86_64.AppImage`**, allow it to run as a program in its file properties, and open it. If nothing
+opens, install your distribution's `fuse3` package. You need the decrypted firmware, system files and a game
+from your own console, which [Getting started](https://github.com/sunryze-git/rpxrecomp/blob/main/docs/getting-started.md)
 lists. Nothing from a console is in the download.
 
 ### What was tested
@@ -20,11 +21,11 @@ lists. Nothing from a console is in the download.
 
 ### Updating
 
-Close Cafe and replace the file. Games, saves and settings stay. TODO: say if games compile again.
+TODO: update an installed earlier version, then say what stays and if games compile again.
 
 ### Files
 
 - `Cafe-x86_64.AppImage.sha256`: check the download with `sha256sum --check Cafe-x86_64.AppImage.sha256`.
-- `Cafe-x86_64-sources.tar`: the source of the programs and libraries that the package bundles. You do not need it
-  to play.
+- `Cafe-x86_64-sources.tar`: the source of the programs and libraries that the package bundles. Cafe's own is in the
+  source code files that GitHub adds below. You need neither to play.
 - GitHub built both files from this tag. To check: `gh attestation verify Cafe-x86_64.AppImage --repo sunryze-git/rpxrecomp`.

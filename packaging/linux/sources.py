@@ -57,19 +57,25 @@ def fetch(url, sha256, cache):
     return file
 
 
-def debian_source(name, version, cache):
-    """The files of a source package. apt checks them against Debian's signed index."""
-    directory = cache / f"{name}_{version.replace(':', '%3a')}"
-    if not directory.exists():
-        print(f"== {name} {version}", flush=True)
-        part = cache / "part"
-        shutil.rmtree(part, ignore_errors=True)
-        part.mkdir()
-        subprocess.run(["apt-get", "source", "--quiet=2", "--download-only", "--only-source", f"{name}={version}"], cwd=part, check=True)
-        if len(list(part.glob("*.dsc"))) != 1:
-            fail(f"Debian has no source of {name} {version}")
-        part.rename(directory)
-    return sorted(directory.iterdir())
+def debian_source(name, version, directory):
+    """The files of a source package. apt checks them against Debian's signed index, also those it had before."""
+    directory.mkdir(parents=True, exist_ok=True)
+    print(f"== {name} {version}", flush=True)
+    subprocess.run(["apt-get", "source", "--quiet=2", "--download-only", "--only-source", f"{name}={version}"], cwd=directory, check=True)
+    epochless = version.split(":", 1)[-1]
+    description = directory / f"{name}_{epochless}.dsc"
+    if not description.exists():
+        fail(f"Debian has no source of {name} {version}")
+    listed = re.search(r"^Checksums-Sha256:\n((?: .*\n)+)", description.read_text(), re.MULTILINE)
+    if not listed:
+        fail(f"{description.name} lists no files")
+    files = [description]
+    for line in listed[1].splitlines():
+        sha256, _, file = line.split()
+        if not (directory / file).is_file() or digest(directory / file) != sha256:
+            fail(f"{file} is not the file that {description.name} names")
+        files.append(directory / file)
+    return files
 
 
 def main():
@@ -90,10 +96,10 @@ def main():
     files = {f"upstream/{url.rsplit('/', 1)[1]}": url for url in lock}
     if len(files) != len(lock):
         fail("two files in sources.lock have one name")
-    (cache / "debian").mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
     files = {name: fetch(url, lock[url], cache) for name, url in files.items()}
     for name, version in debian:
-        for file in debian_source(name, version, cache / "debian"):
+        for file in debian_source(name, version, cache / "debian" / name):
             files[f"debian/{file.name}"] = file
     files["cafe-SOURCES.txt"] = listings["cafe-SOURCES.txt"]
     for directory, source in (("toolchain", listings["toolchain/SOURCES.txt"].parent), ("packaging", here)):

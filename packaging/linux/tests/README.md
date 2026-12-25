@@ -11,7 +11,8 @@ if `/tmp` has less.
 
 ```sh
 rootfs=$(mktemp -d)
-podman build --jobs=2 --output "type=local,dest=$rootfs" packaging/linux/tests
+podman build -t cafe-acceptance packaging/linux/tests
+podman export "$(podman create cafe-acceptance true)" | tar x -C "$rootfs" --exclude='dev/*'
 python3 -B packaging/linux/tests/acceptance.py "$rootfs" build/appimage/Cafe-x86_64.AppImage
 ```
 

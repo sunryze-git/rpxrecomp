@@ -55,6 +55,10 @@ def main():
                      "usr/lib/cafe/runtime/recomp.mk", "usr/lib/cafe/runtime/iosu.mk"):
             if not (package / path).is_file():
                 parser.error(f"missing package payload: {path}")
+        entry = (package / "usr/share/applications/cafe.desktop").read_text()
+        version = next((line.partition("=")[2] for line in entry.splitlines() if line.startswith("X-AppImage-Version=")), "")
+        if not version:
+            parser.error("the package has no version")
         for phase, location in [("first", "/tmp/Cafe Release"), ("compile", "/tmp/Cafe Release"),
                                 ("replacement", "/tmp/Updated Cafe")]:
             print(f"== {phase}", flush=True)
@@ -71,7 +75,7 @@ def main():
             if phase == "compile":
                 # Observe AppRun's actual environment without adding a test mode to Cafe.
                 mounts.extend(["--ro-bind", HERE / "compile.sh", location + "/usr/lib/cafe/bin/cafe"])
-            sandbox(root, profile, inputs, mounts, ["/bin/bash", "/tmp/launch.sh", phase, location])
+            sandbox(root, profile, inputs, mounts, ["/bin/bash", "/tmp/launch.sh", phase, location, version])
         print("Cafe package acceptance passed")
 
 

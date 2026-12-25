@@ -12,6 +12,10 @@ console files, so everything here comes from your own console.
 Nobody has checked the tools named below against Cafe from start to finish. The folders and checks come from
 Cafe's own code, and what each tool does from its documentation and source.
 
+> [!NOTE]
+> Cafe is experimental. It was tried only with the files of an American console on system version 5.5.6, and
+> [some games](titles.md) do not run yet.
+
 ## System files
 
 You need a console that runs homebrew, such as [Aroma](https://aroma.foryour.cafe/). The

@@ -27,7 +27,13 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc && df -h .
       - name: Build the package and collect its sources
-        run: packaging/linux/build.sh --jobs "$(nproc)" --sources
+        env:
+          CAFE_RELEASE: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          packaging/linux/build.sh --jobs "$(nproc)" --sources
+          [[ -z $CAFE_RELEASE ]] || grep -Fx "X-AppImage-Version=$CAFE_RELEASE" build/appimage/AppDir/usr/share/applications/cafe.desktop
+          # GitHub takes release files below 2 GiB.
+          (($(stat -c %s build/appimage/Cafe-x86_64-sources.tar) < 2 ** 31))
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package
@@ -84,7 +90,7 @@ jobs:
 
   draft:
     name: Draft release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [build, accept]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -100,6 +106,17 @@ jobs:
         with:
           merge-multiple: true
           path: package
+      - name: Check that the tag has no release and has not moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Drafts are only in the list. An upload that broke off leaves one.
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' | grep -Fx -- "$TAG"; then
+            echo "::error::$TAG has a release or a draft. Look at it, delete a draft that is incomplete, and run this job again."
+            exit 1
+          fi
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha) == "$GITHUB_SHA" ]]
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
@@ -111,4 +128,5 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Cafe $TAG" \
-            --notes-file .github/release-notes.md package/*
+            --notes-file .github/release-notes.md \
+            package/Cafe-x86_64.AppImage package/Cafe-x86_64.AppImage.sha256 package/Cafe-x86_64-sources.tar

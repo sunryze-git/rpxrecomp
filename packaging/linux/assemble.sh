@@ -165,13 +165,18 @@ copy_licenses() {
         echo "  which has in it, with the patch and build scripts there:"
         echo "  libfuse 3.15.0 (LGPL 2.1)  https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz"
         echo "  squashfuse 0.5.2  https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz"
+        echo "  musl (MIT), mimalloc (MIT), zstd (BSD) and zlib of Alpine Linux"
     } >"$licenses/SOURCES.txt"
 
-    sort -u /work/bundled.txt | while read -r path; do
-        [[ $path != /usr/local/* && $path != $qt/* ]] || continue
-        # Debian 13 records files below /usr; some packages still name them without it.
-        dpkg-query -S "$path" 2>/dev/null || dpkg-query -S "${path#/usr}" || die "no package owns $path"
-    done | sed 's/: .*//' | sort -u | while read -r package; do
+    {
+        sort -u /work/bundled.txt | while read -r path; do
+            [[ $path != /usr/local/* && $path != $qt/* ]] || continue
+            # Debian 13 records files below /usr; some packages still name them without it.
+            dpkg-query -S "$path" 2>/dev/null || dpkg-query -S "${path#/usr}" || die "no package owns $path"
+        done | sed 's/: .*//'
+        # Built into libshaderc.
+        printf '%s\n' glslang-dev:amd64 spirv-tools
+    } | sort -u | while read -r package; do
         install -m644 "/usr/share/doc/${package%%:*}/copyright" "$licenses/libraries/${package%%:*}.txt"
         dpkg-query -W -f '${binary:Package} ${Version}  https://snapshot.debian.org/package/${source:Package}/${source:Version}/\n' "$package"
     done >>"$licenses/SOURCES.txt"

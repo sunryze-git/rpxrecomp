@@ -71,18 +71,20 @@ Before publishing, **manual (user)**:
 11. Someone else's PC runs the draft and starts a game. Three newcomers finish setup from the page alone, and
     where they stop is written down.
 12. An installed older AppImage is replaced by the draft, and games, saves and settings are still there.
+13. The draft opens with a double click through FUSE, makes its desktop shortcut and finishes setup in the window.
+    The acceptance test covers none of these.
 
 ## Chunks
 
 - [x] A1. Pin the Debian snapshot, compare two builds. `packaging/linux/builder`, `build.sh`
-- [x] A2. Collect the sources. `packaging/linux/sources.sh`, `toolchain/README.md`
-- [ ] A3. Release workflow and acceptance on four distributions. `.github/workflows/release.yml`, `packaging/linux/tests`
+- [x] A2. Collect the sources. `packaging/linux/sources.py`, `toolchain/README.md`
+- [x] A3. Release workflow and acceptance on four distributions. `.github/workflows/release.yml`, `packaging/linux/tests`
 - [x] A5. Bundle libXrandr. SDL crashes on X11 without it, instead of naming the missing Vulkan driver
 - [x] A4. README Quick start, getting started, usage, issue forms, release notes template
-- [ ] B1. Ticket signatures
-- [ ] B2. Firmware version
-- [ ] B3. Regions
-- [ ] B4. Space and time
+- [x] B1. Ticket signatures
+- [x] B2. Firmware version
+- [x] B3. Regions
+- [x] B4. Space and time
 
 ## Progress
 
@@ -92,12 +94,18 @@ Before publishing, **manual (user)**:
   the 8 is the game that MCP is known to refuse (#29). Two are DLC. With one bit changed, none verifies.
 - The AppImage runtime has libfuse (LGPL) built in, which `SOURCES.txt` did not name.
 
-- Two clean builds of 93c9ee1b in different folders are the same file (SHA-256 bed0389d...). Before the fix, file
-  times made them differ.
+- Two clean builds of 93c9ee1b in different folders are the same file, SHA-256
+  `bed0389d55b9c7a78ad96bf5635c93f75c3a6006a89e346a81e77e7ab7e1138e` for both. Before the fix, file times made
+  them differ. Not fixed to a version: the Arch image of the acceptance test and GitHub's runner. Neither gets
+  into the package.
 - The new package passes the acceptance test on Debian 13, Ubuntu 24.04, Arch and the minimal Fedora 43 that crashed.
   It uses a software Vulkan driver and synthetic files. No game was played with it.
 - The source archive has 41 upstream files and 38 Debian packages, 1.4 GB. Checksums from the recipes or the publishers
-  confirm all but four: the AlmaLinux glibc and kernel, and GitHub's archives of ICU and the AppImage runtime.
+  confirm all but two: GitHub's archives of ICU and the AppImage runtime.
+- An independent review of 36ae82b3 held the release on three points, all fixed: files kept from an earlier
+  download went into the source archive unchecked, a manual run on a tag could make a draft, and nothing compared
+  the version in the package with the tag. A changed, cut off, longer or missing Debian file is now downloaded
+  again. The draft job has not run yet, because it needs a tag on GitHub.
 - Scope B is on `fix/setup-fail-early`. An independent review found six faults, which are fixed there.
 
 ## Friction

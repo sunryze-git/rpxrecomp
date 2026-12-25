@@ -2,6 +2,7 @@
 set -euo pipefail
 phase=$1
 app=$2
+version=$3
 fail() { echo "acceptance: $*" >&2; exit 1; }
 [[ ! -e /nix && ! -e /usr/include/stdio.h ]] || fail "rootfs contains Nix or development headers"
 for tool in cc gcc clang c++ g++ ld as make cargo rustc nix python3; do
@@ -31,7 +32,7 @@ if [[ -f "$app/Cafe Release.AppImage" ]]; then
     export APPIMAGE_EXTRACT_AND_RUN=1
     launcher="$app/Cafe Release.AppImage"
 fi
-[[ $("$launcher" --version) == "Cafe "* ]] || fail "no version"
+[[ $("$launcher" --version) == "Cafe $version" ]] || fail "it is not version $version"
 if [[ $phase == first ]]; then
     # Without a driver Cafe says why, in the log and in a message that needs none.
     VK_DRIVER_FILES=/nonexistent "$launcher" >"$log" 2>&1 &
