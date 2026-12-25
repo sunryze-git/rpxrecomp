@@ -107,7 +107,9 @@ Before publishing, **manual (user)**:
   again. The draft job has not run yet, because it needs a tag on GitHub.
 - The package of b2cc5aae, built as `v0.1.0`, carries that version and passes the acceptance test on the four
   distributions. Its source archive has 41 upstream files and 40 Debian packages, 1.4 GB.
-- Scope B is on `fix/setup-fail-early`. An independent review found six faults, which are fixed there.
+- The first run on GitHub passed: the build with its sources in 12 minutes, then the acceptance test on the four
+  distributions. The draft job was skipped, as it should be without a tag.
+- Scope B is merged (#231). An independent review found six faults, which were fixed first.
 
 ## Friction
 - ftp.gnu.org drops large downloads, so the sources come from a mirror.
