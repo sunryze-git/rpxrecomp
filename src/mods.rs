@@ -16,6 +16,7 @@ pub struct Mod {
     pub plugin_path: Option<PathBuf>,
     pub patches: Vec<PathBuf>,
     pub code_hooks: Vec<u32>,
+    pub data_patches: Vec<u32>,
 }
 
 /// The runtime's reader trims only what C calls whitespace.
@@ -162,10 +163,10 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
                 m.code_hooks.push(address(key)?);
             }
             "data_patches" => {
-                address(key)?;
                 if !valid_patch(value) {
                     return Err(invalid());
                 }
+                m.data_patches.push(address(key)?);
             }
             "mod" => match key {
                 "name" => m.name = unquote(value).into(),
@@ -229,6 +230,15 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
     Ok(m)
 }
 
+/// Reads the mod in a folder, whether it is enabled or not.
+pub fn read(dir: &Path) -> Result<Mod, String> {
+    let path = dir.join("mod.toml");
+    fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| parse_manifest(dir, &s))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// A zero title ID selects all enabled mods, as in the runtime.
 pub fn discover_for_title(root: &Path, title_id: u64) -> Vec<Mod> {
     let Ok(entries) = fs::read_dir(root) else {
@@ -237,19 +247,15 @@ pub fn discover_for_title(root: &Path, title_id: u64) -> Vec<Mod> {
     let mut mods = Vec::new();
     for entry in entries.flatten() {
         let dir = entry.path();
-        let path = dir.join("mod.toml");
-        if !path.is_file() {
+        if !dir.join("mod.toml").is_file() {
             continue;
         }
-        match fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|s| parse_manifest(&dir, &s))
-        {
+        match read(&dir) {
             Ok(m) if m.enabled && (title_id == 0 || m.title_ids.contains(&title_id)) => {
                 mods.push(m)
             }
             Ok(_) => {}
-            Err(e) => eprintln!("mods: skipping {}: {e}", path.display()),
+            Err(e) => eprintln!("mods: skipping {e}"),
         }
     }
     mods.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
@@ -302,6 +308,7 @@ code_hooks="0x02002000", "02001000"
             [dir.join("patches.txt"), dir.join("extra/more.txt")]
         );
         assert_eq!(m.code_hooks, [0x02001000, 0x02002000, 0x02003000]);
+        assert_eq!(m.data_patches, [0x1000, 0x1001, 0x1003, 0x1007, 0x100b]);
     }
 
     #[test]

@@ -371,6 +371,9 @@ target/release/rpxrecomp checksum path/to/title.rpx
 
 # Print the program that a title's build is made from: its one .rpx, or the one its cos.xml names
 target/release/rpxrecomp program path/to/title
+
+# Print what a mod's mod.toml says, as the recompiler reads it, and check its patch files
+target/release/rpxrecomp mod path/to/mod
 ```
 
 ### What a bundle holds
