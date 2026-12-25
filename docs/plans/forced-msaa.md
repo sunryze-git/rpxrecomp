@@ -5,7 +5,7 @@ enhancement, without changing what the guest reads back.
 
 > [!NOTE]
 > Nothing here is implemented. The picture setting for anti-aliasing is FXAA
-> ([picture effects](graphics.md#picture-effects)).
+> ([picture effects](../graphics.md#picture-effects)).
 
 | Section | Covers |
 |---|---|
