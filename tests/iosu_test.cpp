@@ -450,6 +450,67 @@ void reply_to_next_request() {
     }
     CHECK(call(0x49, {request, 0}) == 0);
 }
+int g_refusals, g_prepares, g_launches;
+int32_t g_refusal;
+bool g_launched_unprepared;
+// MCP refuses the next prepare requests, as it does before its title scan has reached the title.
+void refuse_prepare() {
+    CHECK(call(0x10, {g_hook_queue, kReceived, 1}) == 0);
+    uint32_t request = ild32(kReceived);
+    const bool ioctl = ild32(request) == iosu::kIoctl;
+    const bool prepare = ioctl && ild32(request + 0x24) == 0x52;
+    int32_t result = 0;
+    if (prepare) {
+        g_prepares++;
+        if (g_refusals > 0) g_refusals--, result = g_refusal;
+    }
+    static bool prepared;
+    if (prepare) prepared = result == 0;
+    if (ioctl && ild32(request + 0x24) == 0x51) g_launches++, g_launched_unprepared |= !prepared;
+    CHECK(call(0x49, {request, (uint32_t)result}) == 0);
+}
+
+// A launch before MCP's title scan has reached the title asks again, up to its limit of tries, and
+// any other refusal of the prepare fails it at once. Only a prepared title is launched. Runs in a
+// child process: 0 when it passes.
+int run_mcp_title_not_scanned(uint32_t queue) {
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == MAP_FAILED)
+        _exit(2);
+    iosu::ipc_init(1u << kMcpClient);
+    g_hook_queue = queue;
+    strcpy((char *)IMEM(kPath), "/dev/mcp");
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+    iosu::TitleMemory memory;
+    g_wait_hook = refuse_prepare;
+    g_refusal = iosu::kNotFound;
+    iosu::g_mcp_scan_tries = 5;
+    g_refusals = 4;
+    CHECK(iosu::launch_title(2, 0x0005001010040100, memory) == 0);
+    CHECK(g_prepares == 5 && g_launches == 1);
+
+    g_refusals = 100;
+    g_prepares = g_launches = 0;
+    CHECK(iosu::launch_title(2, 0x0005001010040100, memory) == iosu::kNotFound);
+    CHECK(g_prepares == 5 && g_launches == 0);
+
+    g_refusal = iosu::kAccess;
+    g_refusals = 1;
+    g_prepares = g_launches = 0;
+    CHECK(iosu::launch_title(2, 0x0005001010040100, memory) == iosu::kAccess);
+    CHECK(g_prepares == 1 && g_launches == 0);
+    CHECK(!g_launched_unprepared);
+    _exit(failures ? 1 : 0);
+}
+
 void reply_then_unregister() {
     reply_to_next_request();
     CHECK(call(0x83, {kPath}) == 1);
@@ -700,6 +761,10 @@ int main() {
     }
     if (int result = run_home_button_manager_refuses(queue)) {
         fprintf(stderr, "HOME button refused by its manager: %d\n", result);
+        failures++;
+    }
+    if (int result = run_mcp_title_not_scanned(queue)) {
+        fprintf(stderr, "MCP title not scanned yet: %d\n", result);
         failures++;
     }
     if (failures) return 1;
