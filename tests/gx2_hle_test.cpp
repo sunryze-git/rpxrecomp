@@ -36,10 +36,11 @@ std::vector<Local> &local_types() {
 
 struct Renderer : gx2::Backend {
     unsigned draws = 0, copies = 0;
-    bool color_set = false, depth_set = false, texture_set = false;
+    bool color_set = false, depth_set = false, texture_set = false, depth_test = false;
     void draw(const gx2::State &s, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
               std::span<const uint8_t>) override {
         ++draws;
+        depth_test = s.depth_test;
         color_set = s.color_set[0];
         depth_set = s.depth_set;
         texture_set = s.pixel_texture_set[0];
@@ -150,6 +151,23 @@ void bound_surfaces() {
     assert(!recorder->color_set);
 }
 
+// Setting up a context resets it, also when it is already active, and leaves the others alone.
+void context_setup() {
+    constexpr uint32_t first = 0x40000, second = 0x50000;
+    auto depth_test = [](const char *name, uint32_t context) {
+        call(name, {context});
+        call("GX2DrawEx", {0, 0, 0, 0});
+        return recorder->depth_test;
+    };
+    call("GX2SetupContextStateEx", {first, 0});
+    call("GX2SetDepthOnlyControl", {1, 1, 7});
+    assert(depth_test("GX2SetContextState", first));
+    assert(!depth_test("GX2SetupContextStateEx", second));
+    assert(depth_test("GX2SetContextState", first));
+    assert(!depth_test("GX2SetupContextStateEx", first));
+    call("GX2SetContextState", {0});
+}
+
 // Records a list that runs one command and returns its size.
 template <typename Command> uint32_t record(uint32_t list, Command command) {
     call("GX2BeginDisplayListEx", {list, kListBytes, 0});
@@ -258,6 +276,7 @@ int main() {
     surface_copies();
     aa_resolves();
     bound_surfaces();
+    context_setup();
     display_lists();
     fetch_shaders();
     std::puts("gx2_hle_test: ok");

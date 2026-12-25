@@ -407,7 +407,9 @@ static State default_state() {
 }
 GX2_COMMAND(GX2SetDefaultState, 0, 0) { g_gx2->registers = default_state(); }
 HLE(GX2SetupContextStateEx) {
-    // A new context starts from the default state and becomes active.
+    // The context starts from the default state and becomes active. Leaving the active one first keeps
+    // the switch from saving the old registers over it.
+    switch_context(0);
     context_state(ARG(0)) = default_state();
     switch_context(ARG(0));
 }
