@@ -8,8 +8,6 @@ float results the report adds the largest absolute error and its distribution, s
 differences can be told apart from wrong behavior.
 """
 
-import argparse
-import json
 import math
 import os
 import struct
@@ -18,7 +16,8 @@ from collections import Counter, defaultdict
 from itertools import combinations
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from latte import SENTINEL, format_bits, format_channels, level_extent, read_results, read_suite
+from compare import diff_count, is_inf, is_nan, load_results, parse_args
+from latte import SENTINEL, format_bits, format_channels, level_extent
 
 EXAMPLES = 4
 CONSOLE_TIMEOUT = 2
@@ -35,14 +34,6 @@ HOST_MISSING = {0, 1, 0x3F800000}
 
 def as_float(x):
     return struct.unpack("<f", struct.pack("<I", x))[0]
-
-
-def is_nan(x):
-    return (x & 0x7F800000) == 0x7F800000 and bool(x & 0x7FFFFF)
-
-
-def is_inf(x):
-    return (x & 0x7FFFFFFF) == 0x7F800000
 
 
 def to_signed(x):
@@ -146,20 +137,6 @@ def compare_case(meta, expected, got, inputs):
     return count, bins, max_err, examples, missing
 
 
-def diff_count(a, b):
-    return sum(1 for x, y in zip(a["words"], b["words"]) if x != y)
-
-
-def read_notes(path):
-    notes = defaultdict(list)
-    if os.path.exists(path):
-        for line in open(path):
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) == 3:
-                notes[int(parts[0])].append(parts[2])
-    return notes
-
-
 def fmt_err(x):
     return "0" if not x else f"{x:.3g}"
 
@@ -169,23 +146,8 @@ def bins_text(bins):
 
 
 def report_suite(name, suite_dir, console_dir, host_dir, configs, out, summary):
-    suite = read_suite(os.path.join(suite_dir, name + ".suite"))
-    manifest = json.load(open(os.path.join(suite_dir, name + ".json")))
-    console = read_results(os.path.join(console_dir, name + ".result"))
-    if console["crc"] != suite["crc"]:
-        raise SystemExit(f"{name}: console results are for suite crc {console['crc']:08x}, not {suite['crc']:08x}")
-    hosts, notes = {}, {}
-    for cfg in configs:
-        path = os.path.join(host_dir, cfg, name + ".result")
-        if not os.path.exists(path):
-            continue
-        hosts[cfg] = read_results(path)
-        if hosts[cfg]["crc"] != suite["crc"]:
-            raise SystemExit(f"{name}/{cfg}: host results are for another suite version")
-        notes[cfg] = read_notes(os.path.join(host_dir, cfg, name + ".notes"))
+    suite, manifest, console, hosts, notes = load_results(name, suite_dir, console_dir, host_dir, configs)
     cfgs = list(hosts)
-    if not cfgs:
-        raise SystemExit(f"{name}: no host results in {host_dir}")
     if len(console["cases"]) != len(manifest["cases"]):
         out.append(f"Console results hold {len(console['cases'])} of {len(manifest['cases'])} cases.\n")
 
@@ -310,18 +272,10 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out, summary):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("suite_dir")
-    p.add_argument("console_dir")
-    p.add_argument("host_dir")
-    p.add_argument("report")
-    p.add_argument("--suite", action="append", help="suite names (default: every tex suite with console results)")
-    p.add_argument("--config", action="append", help="host configurations (default: every directory in HOST_DIR)")
-    args = p.parse_args()
+    args = parse_args(__doc__, "suite names (default: every tex suite with console results)")
+    configs = args.config
     names = args.suite or sorted(f[:-7] for f in os.listdir(args.console_dir)
                                  if f.endswith(".result") and f.startswith("tex_"))
-    configs = sorted(args.config or (d for d in os.listdir(args.host_dir)
-                                     if os.path.isdir(os.path.join(args.host_dir, d))))
     out = ["# GX2 texture conformance report\n",
            "Console results compared bit for bit with the host translator and Vulkan raster path. A lane is "
            "one output channel of one pixel. Error bins hold the absolute difference of lanes that differ: "
