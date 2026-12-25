@@ -295,7 +295,8 @@ class Job:
                     break
                 if reason != state["reason"]:
                     save(state | dict(reason=reason))
-            time.sleep(.25)
+            # Many jobs can wait for long, and their checks count as other use of a timed run's machine.
+            time.sleep(.25 if time.time() - state["submitted"] < 10 else 1)
         if self.config["old_lock"]:
             self.enter_old_lock(state["timed"])
         self.holding = True
