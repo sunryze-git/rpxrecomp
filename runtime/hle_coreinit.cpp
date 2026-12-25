@@ -375,9 +375,8 @@ HLE_UNLOCKED(__OSWriteRegister32Ex) { write_register(ARG(0), ARG(1), ARG(2)); }
 HLE_UNLOCKED(OSReadRegister16) { RETURN(read_register(ARG(0), ARG(1)) & 0xFFFF); }
 HLE_UNLOCKED(OSWriteRegister16) { write_register(ARG(0), ARG(1), ARG(2) & 0xFFFF); }
 
-// Accesses to the registers are already in order on the host.
-HLE_UNLOCKED(OSEnforceInorderIO) {}
-HLE_UNLOCKED(OSCoherencyBarrier) {}
+HLE_UNLOCKED(OSEnforceInorderIO) { ppc_eieio(); }
+HLE_UNLOCKED(OSCoherencyBarrier) { ppc_sync(); }
 
 HLE_UNLOCKED(bspGetHardwareVersion) {
     st32(ARG(0), kHardwareVersion);

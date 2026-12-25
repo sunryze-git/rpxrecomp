@@ -1007,9 +1007,7 @@ impl Builder {
                     self.compare(0, &v, "0", true)
                 }
             }
-            19 if x == 150 => self
-                .code
-                .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n"),
+            19 if x == 150 => self.code.push_str("  fence acquire\n"),
             19 if x == 193 && a == b => {
                 let off = 700 + d / 4;
                 let cr = self.read(off, "i8");
@@ -2196,6 +2194,49 @@ mod tests {
         assert!(!tdirect.0.contains_key(&0x2000));
         let ttext = tchunk.finish(&tdirect);
         assert!(ttext.contains("musttail call void "));
+    }
+
+    /// Both backends' barriers must reach the machine code, on x86-64 and on ARM64.
+    #[test]
+    #[ignore = "requires clang, run by check-ppc-diff-llvm"]
+    fn llvm_edges_guest_barriers() {
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("barriers")).unwrap();
+        let assembly = |target: &str, language: &str, source: &str| {
+            let file = scratch.path.join("source");
+            std::fs::write(&file, source).unwrap();
+            let out = Command::new("clang")
+                .args([target, "-O2", "-Wno-override-module", "-S", "-o", "-", "-x", language])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        const ARM: &str = "--target=aarch64-linux-gnu";
+        const X86: &str = "--target=x86_64-linux-gnu";
+        let (sync, eieio, isync) = (0x7c0004ac, 0x7c0006ac, 0x4c00012c);
+        let helpers: String = include_str!("../runtime/ppc.h")
+            .lines()
+            .filter(|line| ["sync", "eieio", "isync"].iter().any(|n| line.contains(&format!("void ppc_{n}("))))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let c = |word| format!("{helpers}void f(void) {{ {} }}\n", ppc::translate(word, 0).unwrap());
+        assert!(assembly(ARM, "c", &c(sync)).contains("dmb\tish\n"));
+        assert!(assembly(ARM, "c", &c(eieio)).contains("dmb\tish\n"));
+        assert!(assembly(ARM, "c", &c(isync)).contains("dmb\tishld\n"));
+        for word in [sync, eieio] {
+            let x86 = assembly(X86, "c", &c(word));
+            assert!(x86.contains("mfence") || x86.contains("lock"), "{x86}");
+        }
+
+        let rpx = Rpx::from_code(0x1000, 0x1000, &[isync, 0x4e800020]);
+        let program = Program::analyze(&rpx, &Default::default());
+        let mut chunk = Chunk::default();
+        let body = lower(&program, &program.functions[0], true, "", |_| true).unwrap();
+        chunk.add(0x1000, body);
+        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+        let ir = header(true) + &chunk.finish(&direct);
+        assert!(assembly(ARM, "ir", &ir).contains("dmb\tishld\n"));
     }
 
     #[test]
