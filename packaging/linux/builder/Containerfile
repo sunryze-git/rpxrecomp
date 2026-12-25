@@ -2,6 +2,11 @@
 # its files use, which assemble.sh measures. A newer base can raise that requirement for every user.
 FROM docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
 
+# The packages of one day, so that a later build gets the same ones, and their sources for sources.py.
+RUN printf 'Types: deb deb-src\nURIs: http://snapshot.debian.org/archive/%s\nSuites: %s\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\n' \
+        debian/20261218T000000Z 'trixie trixie-updates' debian-security/20261218T000000Z trixie-security \
+        >/etc/apt/sources.list.d/debian.sources \
+    && printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' >/etc/apt/apt.conf.d/snapshot
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates cmake desktop-file-utils file g++ libarchive-tools librsvg2-bin make nasm ninja-build \
         patchelf pkg-config python3 squashfs-tools xz-utils zlib1g-dev \
@@ -10,8 +15,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         libpipewire-0.3-dev libpulse-dev libudev-dev libwayland-dev libxkbcommon-dev \
         libx11-xcb-dev libxcb1-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev \
         libicu76 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
-        libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0 \
-    && rm -rf /var/lib/apt/lists/*
+        libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0
 
 # Qt's own build of the version Cafe is developed with. Debian 13's 6.8.2 crashes in the graphics driver
 # when a Wayland window closes. This one needs only glibc 2.34.

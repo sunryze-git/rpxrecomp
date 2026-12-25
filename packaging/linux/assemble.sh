@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# assemble.sh stage | pack <name>
+# assemble.sh stage | pack <name> | sources <name>
 #
 # The parts of build.sh that run in its container. `stage` compiles Cafe and lays out /out/AppDir;
-# `pack` checks the finished AppDir and writes /out/<name>.AppImage.
+# `pack` checks the finished AppDir and writes /out/<name>.AppImage; `sources` writes /out/<name>-sources.tar.
 set -euo pipefail
 
 src=/src
@@ -103,8 +103,11 @@ PY
 
 copy_libraries() {
     local soname path
+    # SDL loads this by itself, so nothing names it, and crashes on X11 without it.
+    local xrandr=/usr/lib/x86_64-linux-gnu/libXrandr.so.2
     # ldd lists everything below a file, not only what it names itself.
-    elf_files "$root" | while read -r path; do LD_LIBRARY_PATH=$qt/lib ldd "$path"; done >/work/libraries.txt
+    { elf_files "$root"; echo "$xrandr"; } | while read -r path; do LD_LIBRARY_PATH=$qt/lib ldd "$path"; done >/work/libraries.txt
+    echo "${xrandr##*/} => $xrandr" >>/work/libraries.txt
     ! grep 'not found' /work/libraries.txt || die "libraries are missing"
     awk '$2 == "=>" { print $1, $3 }' /work/libraries.txt | sort -u | while read -r soname path; do
         [[ $path != "$app"/* ]] || continue
@@ -151,11 +154,17 @@ copy_licenses() {
         echo "Libraries in this package and where their sources are. Licenses are beside this file."
         echo
         echo "ffmpeg 8.0.4 (LGPL build, H.264 decoder only)  https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz"
-        echo "vulkan-loader 1.4.363.0  https://github.com/KhronosGroup/Vulkan-Loader/tree/vulkan-sdk-1.4.363.0"
-        echo "qt 6.12.1 (LGPL 3)  https://download.qt.io/archive/qt/6.12/6.12.1/submodules/"
-        echo "icu 73.2 (Qt's build)  https://github.com/unicode-org/icu/tree/release-73-2"
-        echo "sdl3 3.4.22  https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22"
-        echo "appimage runtime 20251108  https://github.com/AppImage/type2-runtime/tree/20251108"
+        echo "vulkan-loader 1.4.363.0  https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz"
+        local part
+        for part in qtbase qtdeclarative qtwayland qtsvg qtshadertools; do
+            echo "$part 6.12.1 (LGPL 3)  https://download.qt.io/archive/qt/6.12/6.12.1/submodules/$part-everywhere-src-6.12.1.tar.xz"
+        done
+        echo "icu 73.2 (Qt's build)  https://github.com/unicode-org/icu/archive/refs/tags/release-73-2.tar.gz"
+        echo "sdl3 3.4.22  https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz"
+        echo "appimage runtime 20251108  https://github.com/AppImage/type2-runtime/archive/refs/tags/20251108.tar.gz"
+        echo "  which has in it, with the patch and build scripts there:"
+        echo "  libfuse 3.15.0 (LGPL 2.1)  https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz"
+        echo "  squashfuse 0.5.2  https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz"
     } >"$licenses/SOURCES.txt"
 
     sort -u /work/bundled.txt | while read -r path; do
@@ -277,5 +286,6 @@ pack() {
 case ${1-} in
     stage) stage ;;
     pack) pack "$2" ;;
-    *) die "usage: assemble.sh stage | pack <name>" ;;
+    sources) python3 -B $here/sources.py "$app" /work/sources "/out/$2-sources.tar" ;;
+    *) die "usage: assemble.sh stage | pack <name> | sources <name>" ;;
 esac

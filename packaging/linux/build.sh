@@ -8,6 +8,8 @@
 #
 # Options:
 #   --jobs <n>            Parallel compile jobs (default: 4)
+#   --sources             Also write Cafe-x86_64-sources.tar, the source of everything that is bundled,
+#                         which has to be published with the AppImage (1.3 GB, more to download)
 #   --without-toolchain   For tests of the packaging alone: leave the compiler out. The result cannot
 #                         build games, and is named Cafe-x86_64-no-toolchain.AppImage
 set -euo pipefail
@@ -17,19 +19,22 @@ repo=$(cd "$here/../.." && pwd)
 out=$repo/build/appimage
 jobs=4
 toolchain=1
+sources=0
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 
 while (($#)); do
     case $1 in
         --jobs) [[ ${2-} =~ ^[1-9][0-9]*$ ]] || die "--jobs needs a number"; jobs=$2; shift 2 ;;
+        --sources) sources=1; shift ;;
         --without-toolchain) toolchain=0; shift ;;
-        -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
 done
 
 [[ $(uname -sm) == "Linux x86_64" ]] || die "builds on Linux x86_64 only"
+((toolchain || !sources)) || die "--sources is for the whole package"
 ((!toolchain)) || [[ -x $here/toolchain.sh ]] || die "packaging/linux/toolchain.sh is missing"
 
 if command -v podman >/dev/null; then
@@ -77,5 +82,6 @@ else
 fi
 
 run env TOOLCHAIN="$toolchain" bash /src/packaging/linux/assemble.sh pack "$name"
+((!sources)) || run bash /src/packaging/linux/assemble.sh sources "$name"
 echo
 echo "Built $out/$name.AppImage ($(du -h --apparent-size "$out/$name.AppImage" | cut -f1))"

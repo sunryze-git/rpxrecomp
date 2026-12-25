@@ -36,7 +36,8 @@ the first run needs the network. It needs Bash, Python 3.12, curl, zstd and read
 
 `toolchain/share/licenses` has the license, recipe and patches of each package, and `SOURCES.txt` names the
 packages and their upstream sources. Keep it in what is distributed. The GPL holds whoever distributes the
-programs to the availability of that source: mirror the files that `SOURCES.txt` names beside a public release.
+programs to the availability of that source. `packaging/linux/build.sh --sources` collects it, checked against
+`../sources.lock`, into the archive that goes with a release.
 
 ## Updating
 
@@ -51,4 +52,5 @@ CONDA_OVERRIDE_GLIBC=2.28 micromamba create --no-rc --override-channels -c conda
 Copy the `sha256` and `url` of the packages in `packages.lock`. The versions of GCC and Python are also in
 `assemble.py`, along with the sources that GCC's `contrib/download_prerequisites` builds in. `recomp.mk` needs
 GCC 15 or later for `musttail`. Keep Clang at the version of `shell.nix`, which the tests use. This build of
-libxml2 does without ICU, which would add 14 MB. The assembly fails when a file or a library is missing.
+libxml2 does without ICU, which would add 14 MB. The assembly fails when a file or a library is missing, or when
+`../sources.lock` lacks a source that a recipe names. Add its address and SHA-256 there.

@@ -55,7 +55,6 @@ FILES = {
 LINKS = {"bin/c++": "cc", "bin/gcc": "cc", "bin/size": f"{TARGET}-size", "bin/ld": f"{TARGET}-ld", "bin/as": f"{TARGET}-as", "bin/python": "python3"}
 # Built into GCC from these sources, which its packages do not have the licenses of.
 STATIC = {"isl-0.24.tar.bz2": "LICENSE", "mpc-1.2.1.tar.gz": "COPYING.LESSER"}
-GCC_SOURCES = "https://gcc.gnu.org/pub/gcc/infrastructure/"
 # Part of glibc, which every supported system has.
 SYSTEM = re.compile(r"(ld-linux-x86-64|lib(c|m|dl|rt|util|pthread))\.so\.\d+")
 
@@ -129,7 +128,16 @@ def add_libraries(out, sources, use):
                     name = os.readlink(source / "lib" / name)
 
 
-def notices(out, cache, sources, urls, used):
+def pinned(upstream, lock):
+    """Where sources.lock has these files. Recipes name several mirrors of one file, and not all of them last."""
+    places = {url.rsplit("/", 1)[1]: url for url in lock}
+    names = {url.rsplit("/", 1)[-1] for url in upstream}
+    if missing := names - set(places):
+        fail(f"sources.lock does not have {', '.join(sorted(missing))}")
+    return sorted(places[name] for name in names)
+
+
+def notices(out, cache, sources, urls, used, lock):
     licenses = out / "share/licenses"
     lines = ["The programs in this directory are unmodified conda-forge builds, apart from the install prefix in them.",
              "For each package: its license, the build, the recipe with its patches and build scripts, and the",
@@ -160,11 +168,11 @@ def notices(out, cache, sources, urls, used):
         extra = about.get("extra", {})
         lines += [f"{package} {index['version']} ({index['license']})", f"  build:  {urls[package]}"]
         lines += [f"  recipe: {extra['remote_url']}/tree/{extra['sha']}"] if "remote_url" in extra and "sha" in extra else []
-        lines += [f"  source: {url}" for url in upstream]
+        lines += [f"  source: {url}" for url in pinned(upstream, lock)]
         # GPLv3 counts the build scripts as source, so they go along.
         shutil.copytree(info / "recipe", licenses / package / "recipe", ignore=shutil.ignore_patterns("conda_build_config.yaml", "variant_config.yaml"))
     lines.append("Built into GCC, besides the GMP and MPFR of the versions below")
-    lines += [f"  source: {GCC_SOURCES}{name}" for name in ("gmp-6.2.1.tar.bz2", "mpfr-4.1.0.tar.bz2", *STATIC)]
+    lines += [f"  source: {url}" for url in pinned(["gmp-6.2.1.tar.bz2", "mpfr-4.1.0.tar.bz2", *STATIC], lock)]
     for name, text in STATIC.items():
         directory = name.split(".tar")[0]
         (licenses / directory).mkdir()
@@ -189,6 +197,7 @@ def main():
             if not url.endswith(".conda"):
                 continue
             urls[url.rsplit("/", 1)[1].rsplit("-", 2)[0]] = url
+    lock = [line.split()[1] for line in (here.parent / "sources.lock").read_text().splitlines() if line and not line.startswith("#")]
     with tempfile.TemporaryDirectory(dir=root, prefix=".toolchain-") as scratch:
         scratch = Path(scratch)
         out = scratch / "toolchain"
@@ -215,7 +224,7 @@ def main():
         for wrapper in (here / "bin").iterdir():
             shutil.copy(wrapper, out / "bin" / wrapper.name)
         compile_python(out)
-        notices(out, cache, sources, urls, used)
+        notices(out, cache, sources, urls, used, lock)
         for path in [out, *out.rglob("*")]:
             if path.is_symlink():
                 if not path.exists() or not path.resolve().is_relative_to(out):
