@@ -2028,7 +2028,7 @@ int main(void) {{
 
     #[test]
     fn guest_longjmp_resumes_after_its_setjmp() {
-        run_setjmp_program(&setjmp_program());
+        run_setjmp_program(&setjmp_program(), RUN_TWICE);
     }
 
     /// The longjmp's final blr is a function of its own, as when another call targets it, or the
@@ -2043,13 +2043,18 @@ int main(void) {{
             assert!(longjmp.contains(&format!(
                 "fn_{next:08X}(c); ppc_guest_return(c, ppc_entry_lr, ppc_entry_r1); return;"
             )));
-            run_setjmp_program(&rpx);
+            run_setjmp_program(&rpx, RUN_TWICE);
         }
     }
 
     /// Runs the program of `setjmp_program` twice, so the second setjmp replaces the first one's
     /// record.
-    fn run_setjmp_program(rpx: &Rpx) {
+    const RUN_TWICE: &str = "int main(void) {\n  PPCContext ctx = {0}, *c = &ctx;\n  for (int n = 0; n < 2; n++) {\n\
+         c->r[1] = 0x800; c->lr = 0xABC0;\n  fn_00001000(c);\n\
+         if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0 || ppc_thread_records.count) return 1;\n\
+         }\n  return 0;\n}\n";
+
+    fn run_setjmp_program(rpx: &Rpx, main: &str) {
         let program = Program::analyze(rpx, &BTreeSet::new());
         let mut source = String::from(
             "#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n\
@@ -2061,12 +2066,7 @@ int main(void) {{
             writeln!(source, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
         }
         source.push_str(&emit_all(rpx));
-        source.push_str(
-            "int main(void) {\n  PPCContext ctx = {0}, *c = &ctx;\n  for (int n = 0; n < 2; n++) {\n\
-             c->r[1] = 0x800; c->lr = 0xABC0;\n  fn_00001000(c);\n\
-             if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0 || ppc_thread_records.count) return 1;\n\
-             }\n  return 0;\n}\n",
-        );
+        source.push_str(main);
         crate::tests::run_c(&source);
     }
 
@@ -2100,24 +2100,12 @@ int main(void) {{
 
     #[test]
     fn a_longjmp_cannot_resume_a_setjmp_function_that_returned() {
-        let rpx = stale_setjmp_program();
-        let program = Program::analyze(&rpx, &BTreeSet::new());
-        let mut source = String::from(
-            "#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n\
-             #define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\n\
-             ppc_func_t **ppc_code_table;\nuint32_t ppc_code_base, ppc_code_size;\n\
-             void ppc_unwound(uintptr_t below) {}\n",
-        );
-        for function in &program.functions {
-            writeln!(source, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
-        }
-        source.push_str(&emit_all(&rpx));
-        source.push_str(
+        run_setjmp_program(
+            &stale_setjmp_program(),
             "int main(void) {\n  PPCContext ctx = {0}, *c = &ctx;\n  c->r[1] = 0x800; c->lr = 0xABC0;\n\
              fn_00001000(c);\n  if (ppc_thread_records.count) return 1;\n  c->lr = 0xABC4;\n\
              fn_000010C0(c);\n  return 0;\n}\n",
         );
-        crate::tests::run_c(&source);
     }
 
     /// 0x1000 (entry): mflr r30; bl 0x1010; mtlr r30; blr
