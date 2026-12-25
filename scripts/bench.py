@@ -500,6 +500,35 @@ def summarize(rows, before, after, gpu):
         others=[o for o in largest(others) if o[1] >= .05])
 
 
+def named_storages(recomp):
+    """NANDs outside the bench that the bundles were built from. Cafe reads their programs before those of RECOMP_NAND."""
+    found = set()
+    for record in (r for kind in ("bundles/*", "root", "iosu") for r in Path(recomp).glob(f"{kind}/*.sources")):
+        for line in record.read_text(errors="replace").splitlines():
+            path = line[66:]
+            for name in {path, os.path.realpath(path)}:
+                if (m := re.match("(/.*?)/[ms]lc/", name)) and Path(m[1], "mlc").is_dir():
+                    found.add(Path(m[1]).resolve())
+    return sorted(root for root in found if not root.is_relative_to(STATE.resolve()))
+
+
+def cover(storages, nand):
+    """A command prefix under which the storages show the private NAND of a run."""
+    prefix = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/"]
+    return [*prefix, *(str(x) for root in storages for x in ("--bind", nand, root)), "--"] if storages else []
+
+
+def check_cover(storages):
+    try:
+        probe = subprocess.run([*cover(storages, storages[0]), "true"], capture_output=True, text=True) if storages else None
+        error = probe.stderr.strip() or f"exit status {probe.returncode}" if probe and probe.returncode else None
+    except OSError as missing:
+        error = str(missing)
+    if error:
+        raise SystemExit(f"bench: the bundles were built from {', '.join(map(str, storages))}, and hiding that from the title "
+                         f"needs a working bwrap: {error}")
+
+
 def launch(job, spec, host, out, cache, timed):
     """Run a title once on private copies of its save data. Return the timings of its frame window."""
     title = spec["title"]
@@ -524,12 +553,22 @@ def launch(job, spec, host, out, cache, timed):
         if not timed:
             env["RECOMP_FRAME_CLOCK"] = "1"
         env |= title.get("env", {}) | spec["env"] | {JOB: job.id, LANE: "timed" if timed else "shared"}
-        command = [*shlex.split(spec["wrap"] or ""), STATE / "hosts" / host / "cafe", recomp / "bundles" / title["bundle"]]
+        storages = spec["storages"]
+        command = [*cover(storages, home / "nand"), *shlex.split(spec["wrap"] or ""),
+                   STATE / "hosts" / host / "cafe", recomp / "bundles" / title["bundle"]]
         with (out / "log.txt").open("w") as log:
             proc = job.spawn(list(map(str, command)), env={k: str(v) for k, v in env.items()}, cwd=out,
                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.PIPE, text=True, errors="replace")
             reached = threading.Event()
             done = threading.Event()
+            covered = []  # Filled at the first frame.
+
+            def sees_copy():
+                view = f"/proc/{title_pid(job.id, proc.pid, host)}/root"
+                try:
+                    return all(os.path.samefile(f"{view}{root}", home / "nand") for root in storages)
+                except OSError:
+                    return False
 
             def read():
                 for line in proc.stderr:
@@ -537,6 +576,8 @@ def launch(job, spec, host, out, cache, timed):
                     if not (m := re.search(r"Latte frame\s+(\d+) ", line)):
                         continue
                     frame = int(m[1])
+                    if not covered:
+                        covered.append(sees_copy())
                     if timed and frame in (first, last):
                         marks.append(usage(job.id))
                     if timed and first < frame <= last:
@@ -579,18 +620,20 @@ def launch(job, spec, host, out, cache, timed):
     if not timed:
         if missing := [name for name in images(title) if not (out / name).is_file()]:
             raise Stopped(f"the title did not capture {', '.join(missing)}, see {out / 'log.txt'}")
-        return None
-    if len(rows) != last - first or len(marks) != 2:
+    elif len(rows) != last - first or len(marks) != 2:
         raise Stopped(f"{len(rows)} of {last - first} frames were timed, see {out / 'log.txt'}")
-    return summarize(rows, *marks, gpu)
+    if storages and covered != [True]:
+        raise Stopped(f"the title may have used {', '.join(storages)} instead of its copy")
+    return summarize(rows, *marks, gpu) if timed else None
 
 
 def title_pid(job_id, leader, host):
-    """The host itself, which can be below a --wrap command."""
-    program = (STATE / "hosts" / host / "cafe").resolve()
-    for pid in members(job_id):
+    """The host itself, which can be below bwrap and a --wrap command."""
+    program = str(STATE / "hosts" / host / "cafe").encode()
+    for pid in sorted(members(job_id)):
         try:
-            if Path(f"/proc/{pid}/exe").resolve() == program:
+            # The second argument is for a host that is a script.
+            if program in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:2]:
                 return pid
         except OSError:
             continue
@@ -603,8 +646,9 @@ def images(title):
 
 
 def run_key(spec, host, kind):
+    # Older jobs have no storages.
     return digest([kind, host, *(spec[k] for k in ("title", "env", "shell", "cpus", "other_cpu_percent", "cold", "libraries",
-                                                   "nand", "machine"))])
+                                                   "nand", "machine")), *spec.get("storages", [])])
 
 
 def plain(spec):
@@ -918,9 +962,12 @@ def make_spec(args):
     env = dict(item.split("=", 1) for item in args.env)
     recomp = args.recomp or next((p for p in (args.host.resolve().parents[1], Path(config()["recomp"] or REPO / "build/recomp"))
                                   if (p / "bundles" / title["bundle"]).exists()), REPO / "build/recomp")
+    storages = named_storages(recomp)
+    check_cover(storages)
     spec = dict(kind=args.kind, title=title, host=store_host(args.host), base=store_host(args.base) if args.base else None,
                 env=env, pairs=pairs, cold=args.cold, wrap=args.wrap, at=[int(args.at[0]), args.at[1]] if args.at else None,
                 recomp=str(recomp.resolve()), libraries=library_digests(recomp, title["bundle"]), nand=nand_snapshot(),
+                storages=[str(root) for root in storages],
                 machine=machine(), fresh=args.fresh, reason=args.reason, cpus=sorted(os.sched_getaffinity(0)),
                 other_cpu_percent=config()["other_cpu_percent"],
                 # These choose the libraries and the driver, so they count as input.
