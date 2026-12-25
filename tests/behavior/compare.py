@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-VERSION = "1"
+VERSION = "2"
 SPREAD = "count min_ns median_ns p99_ns max_ns"
 # What a complete run prints. Update it together with cafe_behavior.c.
 TESTS = {
@@ -28,6 +28,7 @@ TESTS = {
     **dict.fromkeys(("fs_request", "fs_open", "read_4k", "read_64k", "read_1m"), SPREAD),
     "read_leaves_core": "percent",
     "read_async": "callback_after_return return_ns done_ns",
+    **dict.fromkeys(("read_order_one_client", "read_order_two_clients"), "orders overlapped long_ns short_ns"),
 }
 KEYS = {f"{test} {key}" for test, keys in TESTS.items() for key in keys.split()}
 
@@ -55,6 +56,11 @@ def limit_of(key):
 def well_formed(key, value):
     if key.endswith(" order"):
         return sorted(value) == sorted("HM" if key.startswith("mutex_inheritance") else "ABCD")
+    if key.endswith(" orders"):  # one for each of the 8 rounds
+        orders = value.split(",")
+        return len(orders) == 8 and all(sorted(order) == sorted("ABCD") for order in orders)
+    if key.endswith(" overlapped"):
+        return re.fullmatch("[0-8]", value)
     return re.fullmatch(r"-?\d+" if key.endswith("_ppm") else r"\d+", value)
 
 
@@ -124,7 +130,7 @@ def main():
     for key in sorted(KEYS):
         verdict, shown = judge(key, [run[key] for run in consoles], host[key])
         failed += verdict in ("DIFFERS", "unstable")
-        print(f"{verdict:9}{key:42}console {shown:28}host {host[key]}")
+        print(f"{verdict:9}{key:42}console {shown:28} host {host[key]}")
     print(f"{failed} to look at")
     return int(failed > 0)
 

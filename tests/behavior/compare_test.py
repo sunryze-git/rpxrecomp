@@ -43,6 +43,8 @@ GOOD = {
     "read_1m": SPREAD.format(40000000),
     "read_leaves_core": "percent=0",
     "read_async": "callback_after_return=1 return_ns=100000 done_ns=40000000",
+    "read_order_one_client": f"orders={','.join(['ABCD'] * 8)} overlapped=8 long_ns=10000000 short_ns=11000000",
+    "read_order_two_clients": f"orders={','.join(['BADC'] * 8)} overlapped=8 long_ns=10000000 short_ns=1000000",
 }
 
 
@@ -51,7 +53,7 @@ def changed(name, old, new):
     return GOOD | {name: GOOD[name].replace(old, new)}
 
 
-def log(run, start="CAFE START version=1", end="CAFE DONE"):
+def log(run, start="CAFE START version=2", end="CAFE DONE"):
     return "\n".join(["noise", start, *(f"12:00 CAFE {name} {rest}" for name, rest in run.items()), end])
 
 
@@ -92,6 +94,8 @@ class Compare(unittest.TestCase):
             ("read_1m", "median_ns=40000000", "median_ns=80020000", "median_ns=80020001"),
             ("read_1m", "median_ns=40000000", "median_ns=19980000", "median_ns=19979999"),
             ("read_1m", "max_ns=40000000", "max_ns=1", None),
+            ("read_order_two_clients", "BADC overlapped", "BADC overlapped", "BACD overlapped"),  # the last round
+            ("read_order_one_client", "overlapped=8", "overlapped=8", "overlapped=0"),
         ):
             with self.subTest(name, old=old):
                 self.assertEqual(self.compare(log(changed(name, old, inside)))[0], 0)
@@ -115,15 +119,18 @@ class Compare(unittest.TestCase):
             ("missing or unknown", empty),
             ("missing or unknown", log(GOOD | {"new_test": "a=1"})),
             ("did not finish", log(GOOD, end="")),
-            ("DONE is not where", log(GOOD, start="CAFE DONE", end="CAFE START version=1")),
+            ("DONE is not where", log(GOOD, start="CAFE DONE", end="CAFE START version=2")),
             ("START is not where", log(GOOD) + "\n" + log(GOOD)),
-            ("not version", log(GOOD, start="CAFE START version=2")),
+            ("not version", log(GOOD, start="CAFE START version=1")),
             ("outside the run", "CAFE pad_history samples=1\n" + log(GOOD)),
             ("appears twice", log(GOOD, end="CAFE wake_queue order=ABCD early=0\nCAFE DONE")),
             ("has the value 'oops'", log(changed("sleep_1ms", "min_ns=1010000", "min_ns=oops"))),
             ("has the value ''", log(changed("wake_queue", "order=BDCA", "order="))),
             ("has the value 'AAAA'", log(changed("wake_queue", "BDCA", "AAAA"))),
             ("has the value 'oops'", log(changed("clocks", "bus_hz=248625000", "bus_hz=oops"))),
+            ("orders has the value", log(changed("read_order_one_client", "ABCD overlapped", "ABCA overlapped"))),
+            ("orders has the value", log(changed("read_order_one_client", ",ABCD overlapped", " overlapped"))),
+            ("overlapped has the value '9'", log(changed("read_order_one_client", "overlapped=8", "overlapped=9"))),
             ("has the value '-1'", log(changed("pad_history", "16", "-1"))),
             ("the run reported", log(GOOD | {"error": "timeout_join=1"})),
         ):

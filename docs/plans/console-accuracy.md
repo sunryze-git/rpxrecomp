@@ -46,7 +46,7 @@ that current homebrew needs at startup (`FSAMount`, `ProcUIInitEx`), so the beha
 
 | # | Behavior | What we do | Evidence for the console | If it is wrong | Test |
 |---|---|---|---|---|---|
-| 1 | File requests | `/dev/fsa` reads the host file inside the system call. The calling core is held until then, and the answer is ready at once (`runtime/contexts.cpp` `submit_ipc`, `runtime/ios_fsa.cpp`) | none | Threads that rely on a read taking time run in another order: Pikmin 3's movie (#169) | `fs_*`, `read_*` |
+| 1 | File requests | `/dev/fsa` reads the host file inside the system call. The calling core is held until then, and the answer is ready at once (`runtime/contexts.cpp` `submit_ipc`, `runtime/ios_fsa.cpp`) | none | Threads that rely on a read taking time run in another order: Pikmin 3's movie (#169) | `fs_*`, `read_*` (#260) |
 | 2 | Interrupts and preemption, recompiled coreinit | An alarm, IPC answer or reschedule reaches a running thread at its next loop back-edge, or when interrupts are enabled again (`ppc_interrupt`) | public: decaf and Cemu preempt. Latency: none | Late audio or input threads, races | `preempt_*`, `equal_*`, `wake_*`, `mutex_inheritance` |
 | 3 | Display rate | Vsync at 60.000 Hz (`runtime/avm.cpp`) | none. 59.94 Hz is likely | Video and audio of a movie drift by 0.1%, 3.6 s an hour | `vsync_rate` |
 | 4 | GPU completion times | In performance mode, up to 2 submissions count as finished before the GPU ran them (`runtime/latte_tcl.cpp`) | none | Titles that scale their resolution by GPU time choose another one | Later |
@@ -78,8 +78,13 @@ Results on this PC, recompiled coreinit, runs 3 to 5 on 2026-12-24, load average
   asynchronous read has finished before the call returns.
 - A GamePad sample is new on each read. The test reads every 0.5 ms.
 
+`read_order_*` starts four reads (256 KiB, 4 KiB, 256 KiB, 4 KiB) without waiting for any, through one client and through
+two that take turns, and gives the order of their callbacks in each of 8 rounds. A program sees no more than that: the
+storage may finish them in another order. `overlapped` counts the rounds in which the first read was not done when the
+last one had started. Without that the order says nothing.
+
 On the Wii U it should take about a minute and then return to the menu. Neither has been tried yet. It creates
-threads, plays silence, shows an empty screen, reads the GamePad and reads one file of random bytes on the SD card (38
+threads, plays silence, shows an empty screen, reads the GamePad and reads one file of random bytes on the SD card (46
 MiB or more). It writes nothing, neither to the SD card nor to system storage. A failed call, or a thread or callback
 that has not come after about 10 seconds, prints an error and ends the run. A system call that never returns, such as
 a file read or a wait for vsync, has no limit.
@@ -163,6 +168,9 @@ with both emitters. The fix keeps the mip levels when the bias is positive.
 - 2026-12-25: `blend`, `color_layout` and `holdout_tex_filter`, which have console results, also hold no drawn pixel when the
   same program runs here (0 of 88 cases in the first two). Accurate mode gives the same bytes. The cause is row 14. So this
   program can only be checked on the console, and the suites are scored here by replay.
+- 2026-12-25: added `read_order_*`. With the barrier fix (#261), four runs here give the same orders as before it, and reads
+  end in the order they started, with `overlapped` 0. A variant that starts B before A reports `BACD`, and a 40 MiB file
+  ends the run with an error. The load average was near 30, so the times of these runs are not for the comparison.
 
 ## Friction
 
@@ -170,3 +178,4 @@ with both emitters. The fix keeps the mip levels when the bias is positive.
 - A default `gx2_vk_raster_test` run does not include `tex_lod_bias`. Use its `hardware-measurements` mode.
 - The Steam Frame has no `vk_mem_alloc.h` or SPIR-V headers, so the renderer test needs copies of them there.
 - The bench queue delayed short jobs by 35 to 60 minutes. `debug` cannot ask for a quiet machine (`--timed`).
+- `bench.py run` cannot start `cafe`, and bundling outside `scripts/shell.sh` rebuilds the host with the wrong compiler.
