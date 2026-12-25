@@ -429,6 +429,12 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
     };
     let temp = title::Staging::new(root).map_err(error(root))?;
     let staging = &temp.path;
+    let mut needed = title::tree_size(&storage, true).map_err(error(&storage))?;
+    for part in ["title", "config", "proc/prefs", "rights"] {
+        let part = from.join("system").join(part);
+        needed += title::tree_size(&part, true).map_err(error(&part))?;
+    }
+    title::require_space(root.parent().unwrap_or(root), needed)?;
     seed(from, &storage, staging).map_err(error(staging))?;
     for (part, without) in missing_parts(&staging.join("slc")) {
         println!(
@@ -855,6 +861,20 @@ fn sync_system_titles(
     let synthetic = sha256::bytes(EULA_APP_XML.as_bytes());
     let mut added = 0usize;
     let mut replaced_eula = false;
+    let mut needed = 0;
+    for high in title::list(&dump).map_err(error(&dump))? {
+        for title_dir in title::list(&high).unwrap_or_default() {
+            if !title_dir.is_dir() {
+                continue;
+            }
+            for path in files_under(&title_dir).map_err(error(&title_dir))? {
+                if !target_root.join(relative(&dump, &path)?).exists() {
+                    needed += fs::metadata(&path).map_err(error(&path))?.len();
+                }
+            }
+        }
+    }
+    title::require_space(&target_root, needed)?;
 
     for high in title::list(&dump).map_err(error(&dump))? {
         if !high.is_dir() {

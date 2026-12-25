@@ -78,10 +78,10 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    let rights = root.join("slc/rights");
-    require_ticket(source, &rights, id)?;
-
     let staging = title::Staging::new(&destination).map_err(io_error(&destination))?;
+    // The installed titles can be a link to another drive.
+    let needed = title::tree_size(source, false).map_err(io_error(source))?;
+    title::require_space(titles, needed)?;
     title::copy_title_tree(source, &staging.path).map_err(io_error(&staging.path))?;
     let mut files = BTreeMap::new();
     let paths = files_under(&staging.path).map_err(io_error(&staging.path))?;

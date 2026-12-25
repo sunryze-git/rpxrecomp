@@ -367,7 +367,7 @@ Column {
     Step {
         number: 3
         title: "Your first game"
-        purpose: "Choose a game folder. Cafe will copy the game and prepare it for this PC."
+        purpose: "Choose a game folder. Cafe will copy the game and compile it for this PC, which can take several minutes."
 
         Status {
             message: guide.working("import") || guide.failure("import")
