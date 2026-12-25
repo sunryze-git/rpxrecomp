@@ -25,6 +25,7 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickView>
+#include <QtQuickTest/quicktest.h>
 #include <QTemporaryDir>
 #include <QTest>
 #include <cstdio>
@@ -181,9 +182,23 @@ bool plain(const QString &part) {
 
 QPoint centerOf(QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); }
 
-void click(QQuickItem *item) {
-    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(item));
+// Waits for the layout. Until a Row or Flow has placed an item that it shows again, the mouse does not reach it.
+void settle() {
+    if (QQuickTest::qWaitForPolish(view)) return;
+    std::fprintf(stderr, "window_test: the layout does not settle\n");
+    std::exit(1);
+}
+
+void click(QPoint point, bool twice = false) {
+    settle();
+    if (twice) QTest::mouseDClick(view, Qt::LeftButton, {}, point);
+    else QTest::mouseClick(view, Qt::LeftButton, {}, point);
     QTest::qWait(30);
+}
+
+void click(QQuickItem *item) {
+    settle();
+    click(centerOf(item));
 }
 
 void press(Qt::Key key, bool controller = false) {
@@ -627,12 +642,11 @@ int main(int argc, char **argv) {
             CHECK(!find(yes) && focused() == ask);
         }
         for (const double part : {0.03, 0.5, 0.97}) {
+            settle();
             const QPoint point = find(ask)->mapToScene(QPointF(find(ask)->width() * part, find(ask)->height() / 2)).toPoint();
-            QTest::mouseClick(view, Qt::LeftButton, {}, point);
-            QTest::qWait(30);
+            click(point);
             CHECK(find(yes) && focused() == "Cancel");
-            QTest::mouseDClick(view, Qt::LeftButton, {}, point);
-            QTest::qWait(30);
+            click(point, true);
             CHECK(!find(yes) && focused() == ask);
         }
         press(Qt::Key_Return);
@@ -808,7 +822,7 @@ int main(int argc, char **argv) {
         press(Qt::Key_Return, true);
         CHECK(session->starting() && find("Starting First…") && find("Cancel")->isEnabled() && focused() != "Cancel");
         if (close) window.close();
-        else QTest::mouseClick(view, Qt::LeftButton, {}, find("Cancel")->mapToScene(QPointF(5, 5)).toPoint());
+        else click(find("Cancel"));
         CHECK(session->stopping() && window.isVisible() && !quits);
         end({});
         CHECK(!find("Cancel"));
@@ -1209,7 +1223,7 @@ int main(int argc, char **argv) {
     // Add game says why it cannot.
     open(0);
     runAs("First");
-    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Add game")));
+    click(find("Add game"));
     CHECK(find("Stop First to add games or mods"));
     end({});
     // While a game starts, the strip is about that one, whichever is selected.
@@ -1320,7 +1334,7 @@ int main(int argc, char **argv) {
         if (hide) {
             press(Qt::Key_Return);
         } else {
-            QTest::mouseClick(view, Qt::LeftButton, {}, find("Open Logs")->mapToScene(QPointF(5, 5)).toPoint());
+            click(find("Open Logs"));
             CHECK(find("Resume") && shell->property("page") == 4);
             shell->setProperty("page", 0);
             press(Qt::Key_Escape);
@@ -1558,7 +1572,7 @@ int main(int argc, char **argv) {
         return log.open(QIODevice::ReadOnly) ? int(log.readAll().count('\n')) : 0;
     };
     const QString confirm = "Back up and reset";
-    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Storage")));
+    click(find("Storage"));
 
     // The status row and the guide agree on whether the storage is complete.
     preferences->set("vsync", !preferences->values().value("vsync").toBool());
@@ -1587,13 +1601,13 @@ int main(int argc, char **argv) {
     // The step that asks for the console's files links to the page that explains them.
     FakeBrowser browser;
     QDesktopServices::setUrlHandler("https", &browser, "open");
-    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Change")));
+    click(find("Change"));
     CHECK(find("How to get these files"));
     QTest::qWait(50);
-    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("How to get these files")));
+    click(find("How to get these files"));
     CHECK(browser.opened.path().endsWith("/docs/getting-started.md"));
     QDesktopServices::unsetUrlHandler("https");
-    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Done")));
+    click(find("Done"));
     CHECK(find("Reset storage…"));
     // Repaired, it is ready, while a system app of the dump is still not built. The old failure is gone.
     write(base + "/repo/scripts/system-titles.txt", "menu:00050010/10040?00::Wii U Menu\n");
@@ -1694,12 +1708,11 @@ int main(int argc, char **argv) {
         // So does a double click, wherever on the button it is.
         for (const double part : {0.03, 0.5, 0.97}) {
             focus();
+            settle();
             const QPoint point = find(ask)->mapToScene(QPointF(find(ask)->width() * part, find(ask)->height() / 2)).toPoint();
-            QTest::mouseClick(view, Qt::LeftButton, {}, point);
-            QTest::qWait(30);
+            click(point);
             CHECK(find(confirm));
-            QTest::mouseDClick(view, Qt::LeftButton, {}, point);
-            QTest::qWait(30);
+            click(point, true);
             CHECK(!nand->busy() && resets() == expected);
             if (find(confirm)) press(Qt::Key_Escape);
         }
@@ -1707,10 +1720,9 @@ int main(int argc, char **argv) {
         for (const int way : {0, 1, 2}) {
             focus();
             if (way == 2) {
-                QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find(ask)));
+                click(find(ask));
                 CHECK(find(confirm));
-                QTest::qWait(30);
-                QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find(confirm)));
+                click(find(confirm));
             } else {
                 press(Qt::Key_Return, way == 1);
                 asks();
@@ -1739,7 +1751,7 @@ int main(int argc, char **argv) {
 
     // What the overlay shows can be chosen only while it is on. The rows open and close in steps.
     open(3);
-    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Graphics")));
+    click(find("Graphics"));
     CHECK(find("Performance overlay") && !find("Overlay position"));
     const auto accuracy = [&] { return find("Accuracy")->mapToScene(QPointF()).y(); };
     const qreal closed = accuracy();
@@ -1913,7 +1925,7 @@ int main(int argc, char **argv) {
         press(Qt::Key_Return);
         CHECK(plain("<i>Ada</i>") && find("hud") && find("300.1 kB, 2 files"));
         QDesktopServices::setUrlHandler("https", &browser, "open");
-        QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("example.com/")));
+        click(find("example.com/"));
         CHECK(browser.opened == QUrl("https://example.com/"));
         QDesktopServices::unsetUrlHandler("https");
         // Installing keeps the focus near, and the mod is on.
