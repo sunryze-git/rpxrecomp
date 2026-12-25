@@ -1,4 +1,5 @@
 #include "modstore.h"
+#include "cemurules.h"
 #include "nandstore.h"
 #include "../runtime/mods.h"
 #include "../runtime/platform.h"
@@ -6,6 +7,7 @@
 #include <QDesktopServices>
 #include <QDirIterator>
 #include <QFile>
+#include <QLocale>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -13,6 +15,7 @@
 #include <QTemporaryDir>
 #include <QUrl>
 #include <algorithm>
+#include <optional>
 
 namespace {
 QString localPath(const QString &location) {
@@ -40,6 +43,7 @@ QString codeHash(const mods::Mod &mod) {
         if (file.open(QIODevice::ReadOnly)) hash.addData(QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256));
     }
     for (const uint32_t hook : mod.code_hooks) hash.addData(QByteArray::number(hook) + ' ');
+    for (const auto &[name, value] : mod.presets) hash.addData(QByteArray::fromStdString(name + " " + value + "\n"));
     return hash.result().toHex();
 }
 
@@ -64,6 +68,223 @@ QString nativeHash(const mods::Mod &mod, const QString &dir) {
     return hash.result().toHex();
 }
 
+// The line without its comment. As in the runtime's reader, a # in quotes starts none.
+QByteArray uncommented(const QByteArray &line) {
+    char quote = 0;
+    for (qsizetype i = 0; i < line.size(); ++i) {
+        if (quote) {
+            if (line[i] == quote) quote = 0;
+        } else if (line[i] == '"' || line[i] == '\'') quote = line[i];
+        else if (line[i] == '#') return line.first(i);
+    }
+    return line;
+}
+
+// The lines of a manifest, for changes that leave the rest of it as it is.
+class Manifest {
+public:
+    explicit Manifest(const QString &path) : path(path) {
+        QFile input(path);
+        if (!regular(path) || !input.open(QIODevice::ReadOnly)) problem = "Could not read " + path;
+        else lines = input.readAll().split('\n');
+        if (input.error() != QFile::NoError) problem = input.errorString();
+    }
+
+    // The value of a key, or nothing. As in the runtime's reader, the last one counts.
+    QByteArray value(const QByteArray &section, const QByteArray &key) const {
+        QByteArray found;
+        visit(section, [&](int, const QByteArray &name, const QByteArray &value) {
+            if (name == key) found = value;
+        });
+        return found;
+    }
+
+    bool has(const QByteArray &section) const { return header(section) >= 0; }
+
+    // Replaces just the value, so that comments, indentation and line endings survive.
+    void set(const QByteArray &section, const QByteArray &key, const QByteArray &value) {
+        bool found = false;
+        visit(section, [&](int i, const QByteArray &name, const QByteArray &old) {
+            if (name != key) return;
+            auto &line = lines[i];
+            const auto start = line.indexOf('=') + 1;
+            line.replace(old.isEmpty() ? start : line.indexOf(old, start), old.size(), value);
+            found = true;
+        });
+        if (found) return;
+        if (const int at = header(section); at >= 0)
+            lines.insert(at + 1, key + " = " + value + (lines[at].endsWith('\r') ? "\r" : ""));
+        else problem = "Missing [" + section + "] section in " + path;
+    }
+
+    // Leaves a comment behind the value where it is.
+    void remove(const QByteArray &section, const QByteArray &key) {
+        QList<int> found;
+        visit(section, [&](int i, const QByteArray &name, const QByteArray &) {
+            if (name == key) found.prepend(i);
+        });
+        for (const int i : found) {
+            if (const auto comment = lines[i].sliced(uncommented(lines[i]).size()); !comment.isEmpty()) lines[i] = comment;
+            else lines.remove(i);
+        }
+    }
+
+    // Makes these the only keys of a section, which goes at the end if it is new.
+    void replace(const QByteArray &section, const QMap<QByteArray, QByteArray> &values) {
+        QList<QByteArray> old;
+        visit(section, [&](int, const QByteArray &name, const QByteArray &) { old << name; });
+        for (const auto &name : old)
+            if (!values.contains(name)) remove(section, name);
+        if (!values.isEmpty() && !has(section)) {
+            while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) lines.removeLast();
+            lines << "[" + section + "]" << "";
+        }
+        // A new key goes first in its section, so the last one starts.
+        for (auto it = values.cend(); it != values.cbegin();) {
+            --it;
+            set(section, it.key(), it.value());
+        }
+    }
+
+    // Returns what went wrong, or nothing.
+    QString save() {
+        if (!problem.isEmpty()) return problem;
+        QSaveFile output(path);
+        const QByteArray updated = lines.join('\n');
+        if (!output.open(QIODevice::WriteOnly) || output.write(updated) != updated.size() || !output.commit())
+            return "Could not save " + path + ": " + output.errorString();
+        return {};
+    }
+
+private:
+    // The name in a section's header.
+    static std::optional<QByteArray> title(const QByteArray &line) {
+        const auto text = uncommented(line).trimmed();
+        if (text.startsWith('[') && text.endsWith(']')) return text.mid(1, text.size() - 2).trimmed();
+        return {};
+    }
+    // The last one, where the first line of a repeated section would be.
+    int header(const QByteArray &section) const {
+        for (int i = lines.size() - 1; i >= 0; --i)
+            if (title(lines[i]) == section) return i;
+        return -1;
+    }
+    template <class Visit> void visit(const QByteArray &section, Visit &&visit) const {
+        bool inside = false;
+        for (int i = 0; i < lines.size(); ++i) {
+            const auto text = uncommented(lines[i]).trimmed();
+            if (const auto name = title(lines[i])) inside = name == section;
+            else if (const auto equals = text.indexOf('='); inside && equals >= 0)
+                visit(i, text.first(equals).trimmed(), text.mid(equals + 1).trimmed());
+        }
+    }
+
+    const QString path;
+    QList<QByteArray> lines;
+    QString problem;
+};
+
+// The variables of a patch file that need a value from elsewhere: some group uses them, and neither that group nor
+// the lines before the first one, which are for all groups, give them one.
+QSet<QString> variables(const QString &path) {
+    static const QRegularExpression variable(R"(\$\w+)"), definition(R"(^\s*(\$\w+)\s*=(?!=))"), ignored(R"("(?:\\.|[^"\\])*"?|[#;].*)"); // Strings and comments.
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
+    struct Group { QSet<QString> used, defined; };
+    QList<Group> groups{{}};
+    for (QString line : QString::fromUtf8(file.readAll()).split('\n')) {
+        line.remove(ignored);
+        if (line.trimmed().startsWith('[')) {
+            groups.append(Group{});
+            continue;
+        }
+        if (const auto match = definition.match(line); match.hasMatch()) {
+            groups.last().defined << match.captured(1);
+            line.remove(0, match.capturedEnd());
+        }
+        for (const auto &match : variable.globalMatch(line)) groups.last().used << match.captured();
+    }
+    const Group common = groups.takeFirst();
+    QSet<QString> needed;
+    for (auto &group : groups) needed += (group.used + common.used) - group.defined - common.defined;
+    return needed;
+}
+
+// What an installed Cemu pack keeps: its rules, and in the [cemu] section of its mod.toml what was chosen.
+struct Pack {
+    CemuRules rules;
+    CemuRules::Choice choice;
+    QString left_out;
+
+    explicit Pack(const QString &dir) {
+        const Manifest manifest(dir + "/mod.toml");
+        if (!manifest.has("cemu")) return;
+        left_out = QString::fromUtf8(manifest.value("cemu", "left_out")).remove('"');
+        QFile file(dir + "/rules.txt");
+        if (!regular(file.fileName()) || !file.open(QIODevice::ReadOnly) || !rules.read(file.readAll()).isEmpty()) rules = {};
+        QList<int> wanted;
+        for (const auto &item : manifest.value("cemu", "presets").replace('[', "").replace(']', "").split(',')) {
+            bool number;
+            const int id = item.trimmed().toInt(&number);
+            wanted << (number ? id : -1);
+        }
+        if (!rules.choose(wanted, choice).isEmpty()) rules = {};
+    }
+
+    // Whether another preset than the default is in use.
+    bool changed(int category) const {
+        return choice.visible[choice.chosen[category]] && choice.chosen[category] != choice.standard[category];
+    }
+
+    QVariantList options() const {
+        QVariantList list;
+        for (int i = 0; i < rules.categories.size(); ++i) {
+            QStringList names;
+            QVariantList ids;
+            for (const int id : rules.categories[i].presets) {
+                if (!choice.visible[id]) continue;
+                const QString &name = rules.presets[id].name;
+                const bool marked = id == choice.standard[i] && !name.contains("default", Qt::CaseInsensitive);
+                names << (marked ? name + " (default)" : name);
+                ids << id;
+            }
+            const QString &name = rules.categories[i].name;
+            list << QVariantMap{{"name", name.isEmpty() ? "Preset" : name}, {"choices", names}, {"ids", ids},
+                                {"current", ids.indexOf(choice.chosen[i])}, {"changed", changed(i)}};
+        }
+        return list;
+    }
+};
+
+// Puts a choice in a pack's manifest: what was chosen, and the values and the refresh rate it comes to. Only
+// values that the patches use go in, so that no other choice asks for a compile. Returns what went wrong, or nothing.
+QString writeChoice(const QString &dir, const CemuRules::Choice &choice) {
+    const QString path = dir + "/mod.toml";
+    mods::Mod mod;
+    std::string error;
+    if (!mods::parse_manifest(path.toStdString(), dir.toStdString(), mod, error)) return QString::fromStdString(error);
+    QSet<QString> used;
+    for (const auto &patch : mod.patches) {
+        const QString file = QString::fromStdString(patch);
+        for (const auto &variable : variables(file)) {
+            if (!choice.values.contains(variable))
+                return QFileInfo(file).fileName() + " needs a value for " + variable + ", and rules.txt has none";
+            used << variable;
+        }
+    }
+    QMap<QByteArray, QByteArray> values;
+    QList<QByteArray> chosen;
+    for (const auto &[name, value] : choice.values.asKeyValueRange())
+        if (used.contains(name)) values[name.toUtf8()] = QByteArray::number(value, 'g', QLocale::FloatingPointShortest);
+    for (const int id : choice.chosen) chosen << QByteArray::number(id);
+    Manifest manifest(path);
+    if (choice.refresh_hz) manifest.set("mod", "refresh_hz", QByteArray::number(choice.refresh_hz));
+    else manifest.remove("mod", "refresh_hz");
+    manifest.set("cemu", "presets", "[" + chosen.join(", ") + "]");
+    manifest.replace("presets", values);
+    return manifest.save();
+}
+
 QVariantMap inspect(const mods::Mod &mod) {
     int files = 0;
     if (!mod.content_dir.empty() && !QFileInfo(QString::fromStdString(mod.content_dir)).isSymLink()) {
@@ -82,6 +303,7 @@ QVariantMap inspect(const mods::Mod &mod) {
     if (patches) changes << QString::number(patches) + (patches == 1 ? " code patch" : " code patches");
     if (hooks) changes << QString::number(hooks) + (hooks == 1 ? " code hook" : " code hooks");
     if (!mod.plugin_path.empty()) changes << "plugin";
+    const Pack pack(QString::fromStdString(mod.dir));
     QStringList programs;
     for (const auto &program : mod.programs) programs << QString::fromStdString(program);
     return {{"id", QString::fromStdString(mod.id)}, {"name", QString::fromStdString(mod.name)},
@@ -92,6 +314,7 @@ QVariantMap inspect(const mods::Mod &mod) {
             {"hasPlugin", !mod.plugin_path.empty()},
             {"pluginHash", mod.plugin_path.empty() ? QString() : nativeHash(mod, QString::fromStdString(mod.dir))}, {"requiresRebuild", patches > 0 || hooks > 0},
             {"codeHash", patches > 0 || hooks > 0 ? codeHash(mod) : QString()},
+            {"options", pack.options()}, {"leftOut", pack.left_out},
             {"summary", changes.isEmpty() ? QString("No runtime or code changes") : changes.join(", ")}};
 }
 } // namespace
@@ -209,50 +432,13 @@ bool ModStore::finishMissing(const QString &id) {
 }
 
 namespace {
-// The line without its comment. As in the runtime's reader, a # in quotes starts none.
-QByteArray uncommented(const QByteArray &line) {
-    char quote = 0;
-    for (qsizetype i = 0; i < line.size(); ++i) {
-        if (quote) {
-            if (line[i] == quote) quote = 0;
-        } else if (line[i] == '"' || line[i] == '\'') quote = line[i];
-        else if (line[i] == '#') return line.first(i);
-    }
-    return line;
-}
-
 // Turns a mod on or off in its manifest. Returns what went wrong, or nothing.
 QString writeEnabled(const QString &path, bool enabled) {
-    QFile input(path);
-    if (!regular(path) || !input.open(QIODevice::ReadOnly)) return "Could not read " + path;
-    const QByteArray bytes = input.readAll();
-    if (input.error() != QFile::NoError) return input.errorString();
-    input.close();
-
-    // Replace just the boolean token so comments, indentation and line endings survive.
-    auto lines = bytes.split('\n');
-    const QByteArray value = enabled ? "true" : "false";
-    int header = -1;
-    bool inMod = false, found = false;
-    for (int i = 0; i < lines.size(); ++i) {
-        auto &line = lines[i];
-        const auto text = uncommented(line).trimmed();
-        if (text.startsWith('[') && text.endsWith(']')) {
-            inMod = text.mid(1, text.size() - 2).trimmed() == "mod";
-            if (inMod) header = i;
-        } else if (inMod && text.contains('=') && text.left(text.indexOf('=')).trimmed() == "enabled") {
-            const auto old = text.mid(text.indexOf('=') + 1).trimmed();
-            if (old != "true" && old != "false") return "Invalid enabled value in " + path;
-            line.replace(line.indexOf(old, line.indexOf('=') + 1), old.size(), value);
-            found = true;
-        }
-    }
-    if (header < 0) return "Missing [mod] section in " + path;
-    if (!found) lines.insert(header + 1, "enabled = " + value + (lines[header].endsWith('\r') ? "\r" : ""));
-    QSaveFile output(path);
-    const QByteArray updated = lines.join('\n');
-    if (!output.open(QIODevice::WriteOnly) || output.write(updated) != updated.size() || !output.commit())
-        return "Could not save " + path + ": " + output.errorString();
+    Manifest manifest(path);
+    const auto old = manifest.value("mod", "enabled");
+    if (!old.isEmpty() && old != "true" && old != "false") return "Invalid enabled value in " + path;
+    manifest.set("mod", "enabled", enabled ? "true" : "false");
+    if (const QString problem = manifest.save(); !problem.isEmpty()) return problem;
     // The runtime's reader decides.
     mods::Mod mod;
     std::string error;
@@ -289,6 +475,26 @@ bool ModStore::setEnabled(const QString &modId, bool enabled, const QString &agr
     return finish((enabled ? "Enabled " : "Disabled ") + entry["name"].toString(), true);
 }
 
+bool ModStore::choose(const QString &modId, int option, int preset) {
+    read(); // Another open Cafe can have changed the mod.
+    const auto entry = installed(modId);
+    if (entry.isEmpty()) return finishMissing(modId);
+    const QString dir = entry["dir"].toString();
+    const Pack pack(dir);
+    if (pack.rules.categories.isEmpty() || option >= pack.rules.categories.size()) return finish(entry["name"].toString() + " has no such option");
+    QList<int> wanted;
+    if (option >= 0) {
+        wanted = pack.choice.chosen;
+        wanted[option] = preset;
+    }
+    CemuRules::Choice choice;
+    QString problem = pack.rules.choose(wanted, choice);
+    if (!problem.isEmpty()) return finish(problem);
+    if (entry["requiresRebuild"].toBool()) keepBuilt(entry["titleIds"].toStringList());
+    problem = writeChoice(dir, choice);
+    return problem.isEmpty() ? finish({}, true) : finish(problem);
+}
+
 bool ModStore::isModFolder(const QString &location) const {
     const QString path = localPath(location);
     return QFileInfo(path).isDir() && (regular(path + "/mod.toml") || regular(path + "/rules.txt"));
@@ -307,52 +513,17 @@ bool copyTree(const QString &source, const QString &destination) {
     return true;
 }
 
-// Whether a patch file uses one of these variables without giving it a value itself.
-bool needsPreset(const QString &path, const QStringList &presets) {
-    static const QRegularExpression variable(R"(\$[A-Za-z_]\w*)"), definition(R"(^\s*(\$[A-Za-z_]\w*)\s*=)"), comment("[#;].*");
-    QFile file(path);
-    if (presets.isEmpty() || !file.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
-    QSet<QString> used, defined;
-    for (QString line : QString::fromUtf8(file.readAll()).split('\n')) {
-        line.remove(comment);
-        if (const auto match = definition.match(line); match.hasMatch()) {
-            defined << match.captured(1);
-            line.remove(0, match.capturedEnd());
-        }
-        for (const auto &match : variable.globalMatch(line)) used << match.captured();
-    }
-    return std::ranges::any_of(presets, [&](const QString &name) { return used.contains(name) && !defined.contains(name); });
-}
-
-QString importPack(const QString &source, const QString &destination, const QString &fallback, bool &hasPresetVars) {
-    QFile rules(source + "/rules.txt");
-    if (!rules.open(QIODevice::ReadOnly | QIODevice::Text)) return rules.errorString();
-    QString name, titles;
-    QStringList presets;
-    bool definition = false, firstLine = true;
-    QTextStream stream(&rules);
-    while (!stream.atEnd()) {
-        QString raw = stream.readLine();
-        if (firstLine) {
-            firstLine = false;
-            if (raw.startsWith(QChar(0xFEFF))) raw.remove(0, 1);
-        }
-        const QString line = raw.section('#', 0, 0).trimmed();
-        if (line.startsWith('[')) {
-            definition = line == "[Definition]";
-            continue;
-        }
-        if (!line.contains('=')) continue;
-        const QString key = line.section('=', 0, 0).trimmed(), value = line.section('=', 1).trimmed();
-        if (key.startsWith('$')) presets << key.section(':', 0, 0).trimmed();
-        if (!definition) continue;
-        if (key == "name") name = value;
-        if (key == "titleIds") titles = value;
-    }
-    if (name.isEmpty()) name = QFileInfo(source).fileName();
+QString importPack(const QString &source, const QString &destination, const QString &fallback) {
+    QFile file(source + "/rules.txt");
+    if (!file.open(QIODevice::ReadOnly)) return file.errorString();
+    CemuRules rules;
+    CemuRules::Choice choice;
+    if (const QString problem = rules.read(file.readAll()); !problem.isEmpty()) return problem;
+    if (const QString problem = rules.choose({}, choice); !problem.isEmpty()) return problem;
+    QString name = rules.name.isEmpty() ? QFileInfo(source).fileName() : rules.name;
     const QRegularExpression title(R"(^[0-9a-fA-F]{16}\z)");
     QStringList ids;
-    for (auto id : titles.split(',')) {
+    for (auto id : rules.titles.split(',')) {
         id = id.trimmed();
         if (id.isEmpty()) continue;
         if (id.startsWith("0x", Qt::CaseInsensitive)) id.remove(0, 2);
@@ -371,21 +542,24 @@ QString importPack(const QString &source, const QString &destination, const QStr
     } else if (patches.isEmpty()) return "Shader-only Cemu graphic packs are not supported yet";
     for (const auto &patch : patches) {
         if (patch.contains(QRegularExpression(R"([,"\\\r\n])"))) return "Unsupported patch filename";
-        if (needsPreset(source + "/" + patch, presets))
-            return "This pack's code patches need the presets in its rules.txt, which Cafe does not support yet";
         if (!QFile::copy(source + "/" + patch, destination + "/" + patch)) return "Could not copy " + patch;
     }
 
-    hasPresetVars = !presets.isEmpty();
+    if (!rules.presets.isEmpty() && !file.copy(destination + "/rules.txt")) return "Could not copy rules.txt";
     // The runtime's manifest reader does not decode TOML string escapes.
     name.replace('"', '\'').replace('\\', '/').replace(QRegularExpression("[[:cntrl:]]"), " ");
     QString manifest = "[mod]\nname = \"" + name + "\"\ntitle_ids = [\"" + ids.join("\", \"") + "\"]\nenabled = true\n";
     if (!patches.isEmpty()) manifest += "patches = [\"" + patches.join("\", \"") + "\"]\n";
+    const bool shaders = rules.output || !QDir(source).entryList({"*_vs.txt", "*_ps.txt", "*_gs.txt"}, QDir::Files).isEmpty();
+    manifest += "[cemu]\n";
+    if (shaders || rules.textures)
+        manifest += QString("left_out = \"%1\"\n").arg(!rules.textures ? "shaders" : shaders ? "shaders and texture rules" : "texture rules");
     QFile output(destination + "/mod.toml");
     const auto data = manifest.toUtf8();
     if (!output.open(QIODevice::WriteOnly) || output.write(data) != data.size() || !output.flush())
         return "Could not write mod.toml";
-    return {};
+    output.close();
+    return writeChoice(destination, choice);
 }
 } // namespace
 
@@ -427,12 +601,11 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
     if (!staging.isValid()) return finish(staging.errorString());
     const QString staged = staging.path() + "/mod";
     if (!QDir().mkdir(staged)) return finish("Could not create the mod folder");
-    bool hasPresetVars = false;
     if (native) {
         if (!copyTree(source, staged)) return finish("Could not copy the mod folder");
         QFile::remove(staged + "/mod.toml.previous"); // Only Cafe makes one, and nativeHash leaves it out.
     } else {
-        const auto problem = importPack(source, staged, fallbackTitleId, hasPresetVars);
+        const auto problem = importPack(source, staged, fallbackTitleId);
         if (!problem.isEmpty()) return finish(problem);
     }
     if (!mods::parse_manifest((staged + "/mod.toml").toStdString(), staged.toStdString(), mod, error))
@@ -481,7 +654,7 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
         const bool kept = QFileInfo::exists(destination + "/mod.toml.previous");
         return finish(text.join(' ') + (kept ? ". The old mod.toml is now mod.toml.previous" : "") + off, true);
     }
-    return finish("Imported " + name + (hasPresetVars ? " (rules.txt preset variables are not imported yet)" : "") + off, true);
+    return finish("Imported " + name + off, true);
 }
 
 bool ModStore::removeMod(const QString &modId) {
