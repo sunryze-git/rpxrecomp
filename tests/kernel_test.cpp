@@ -709,14 +709,7 @@ void test_launch() {
     // Root's own request (OSLaunchTitlel(-1, -3)) keeps that title; RECYCLE waits for the master.
     CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
     CHECK(message(g_root) == kernel::kNoMessage);
-    sched_enter();
-    bool exited;
-    {
-        ProcessScope scope(&g_master);
-        exited = kernel::exit_process();
-    }
-    sched_leave();
-    CHECK(exited);
+    exit_title(g_master);
     CHECK(message(g_root) == 0xAAFECAAA);
     // Root's recycle on its three cores creates the prepared title's process. Cores 0 and 2 wait
     // in it until core 1 is in too.
@@ -845,12 +838,7 @@ void test_home_menu() {
     }
     CHECK(message(g_settings) == kernel::kExit);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
-    sched_enter();
-    {
-        ProcessScope scope(&g_settings);
-        kernel::exit_process();
-    }
-    sched_leave();
+    exit_title(g_settings);
     CHECK(message(g_home_menu) == kernel::kReleaseShutdown);
     {
         ProcessScope scope(&g_home_menu);
@@ -917,12 +905,7 @@ void test_applet() {
 
     CHECK(result(g_applet, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
     CHECK(message(g_applet) == kernel::kRelease);
-    sched_enter();
-    {
-        ProcessScope scope(&g_applet);
-        kernel::exit_process();
-    }
-    sched_leave();
+    exit_title(g_applet);
     CHECK(message(g_home_menu) == kernel::kAcquire);
     CHECK(message(g_root) == kernel::kNoMessage);
 }
@@ -967,12 +950,7 @@ void test_applet_eviction() {
     CHECK(message(g_browser) == kernel::kNoMessage);
 
     // Browser exits in the background; HOME keeps the foreground.
-    sched_enter();
-    {
-        ProcessScope scope(&g_browser);
-        CHECK(kernel::exit_process());
-    }
-    sched_leave();
+    exit_title(g_browser);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
     CHECK(message(g_root) == kernel::kNoMessage);
 
@@ -985,24 +963,14 @@ void test_applet_eviction() {
     CHECK(g_dlmgr2.upid == kDownloadManagementUpid);
 
     // An applet can also return from main without first requesting a switch.
-    sched_enter();
-    {
-        ProcessScope scope(&g_dlmgr2);
-        CHECK(kernel::exit_process());
-    }
-    sched_leave();
+    exit_title(g_dlmgr2);
     CHECK(message(g_home_menu) == kernel::kAcquire);
     CHECK(result(g_home_menu, 0x6A) == 0);
 }
 
 void test_switch_target_exit() {
     // A background master that quits without preparing a title still needs root to recycle.
-    sched_enter();
-    {
-        ProcessScope scope(&g_returned_menu);
-        CHECK(kernel::exit_process());
-    }
-    sched_leave();
+    exit_title(g_returned_menu);
     CHECK(message(g_home_menu) == kernel::kReleaseShutdown);
     release_on_three_cores(g_home_menu);
     CHECK(message(g_root) == kernel::kAcquire);
@@ -1011,12 +979,7 @@ void test_switch_target_exit() {
     CHECK(result(g_root, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
     CHECK(message(g_root) == kernel::kRelease);
     CHECK(result(g_root, 0x28, {}, 0) == 0);
-    sched_enter();
-    {
-        ProcessScope scope(&g_home_menu);
-        CHECK(kernel::exit_process());
-    }
-    sched_leave();
+    exit_title(g_home_menu);
     CHECK(result(g_root, 0x28, {}, 1) == 0);
     CHECK(message(g_root) == kernel::kNoMessage);
     CHECK(result(g_root, 0x28, {}, 2) == 0);
@@ -1081,12 +1044,7 @@ void test_stand_in_delay() {
 
     // A game that exits meanwhile leaves the foreground to root.
     release();
-    sched_enter();
-    {
-        ProcessScope scope(&game);
-        CHECK(kernel::exit_process());
-    }
-    sched_leave();
+    exit_title(game);
     g_workers.back().join();
     CHECK(message(g_root) == kernel::kAcquire);
     CHECK(result(g_root, 0x6A) == 0);
