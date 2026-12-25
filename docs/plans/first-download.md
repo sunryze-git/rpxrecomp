@@ -25,6 +25,16 @@ people each point would stop. The ranking is a judgment, not a measurement.
 What already works: each wrong dump or firmware file gets a clear reason, steps tick only when the files pass,
 and a missing Vulkan driver gives a message.
 
+## Decisions
+
+The user approved both scopes on 2026-12-24, and decided:
+
+- The release is built as a draft. Only the user publishes it, and pushes, PRs and tags need their own yes.
+- Cafe may name the version and SHA-256 of the one firmware body it was tested with.
+- Decrypting the firmware stays out of Cafe and its docs.
+
+`v0.1.0` is a working name for the first version, to be confirmed before a tag exists.
+
 ## Done criteria
 
 Scope A, the release (this branch):
@@ -45,14 +55,16 @@ Scope A, the release (this branch):
 
 Scope B, fail early (its own branch and PR, before the release):
 
-7. An install refuses a ticket whose signature does not verify, before anything is copied (#190). Proof: Rust
-   tests with a synthetic key chain, and `nandstore_test`.
+7. An install refuses a game whose ticket has a wrong signature, before anything is copied (#190). The
+   certificates come from the console's own `cert.sys`. Updates and DLC are not refused, as nobody has seen MCP
+   refuse those. Proof: Rust tests with a synthetic key, and a count over real tickets.
 8. Cafe says so when the firmware is not the tested version, and the guide names that version (#189). It is a
    warning, since other versions were not tried. Proof: `nandstore_test`.
 9. European and Japanese dumps offer their HOME Menu and system apps, and HOME opens that HOME Menu. Proof: synthetic dumps of the
    three regions in the Rust, setup and Qt tests. A real one is **manual (user)**.
-10. Before a copy, Cafe checks for enough free space, and step 3 says that compiling takes minutes. Proof:
-    `nandstore_test`.
+10. Before a copy, Cafe checks for enough free space on ext4. Btrfs and others can share or compress blocks, so
+    a check there could refuse a copy that fits. Step 3 says that compiling takes minutes. Proof: a Rust test and
+    an install into a small file system.
 
 Before publishing, **manual (user)**:
 
@@ -65,6 +77,7 @@ Before publishing, **manual (user)**:
 - [ ] A1. Pin the Debian snapshot, compare two builds. `packaging/linux/builder`, `build.sh`
 - [ ] A2. Collect the sources. `packaging/linux/sources.sh`, `toolchain/README.md`
 - [ ] A3. Release workflow and acceptance on four distributions. `.github/workflows/release.yml`, `packaging/linux/tests`
+- [ ] A5. Bundle libXrandr. SDL crashes on X11 without it, instead of naming the missing Vulkan driver
 - [ ] A4. README Quick start, getting started, usage, issue forms, release notes template
 - [ ] B1. Ticket signatures
 - [ ] B2. Firmware version
@@ -73,15 +86,26 @@ Before publishing, **manual (user)**:
 
 ## Progress
 
+- The AppImage of 7865bb72 passed the acceptance test on Debian 13, Ubuntu 24.04 and Arch. On a minimal Fedora 43
+  it crashed while showing that Vulkan is missing. Hiding libXrandr on Arch gave the same crash.
+- Of 119 records in the tickets of one console, 111 verify and 8 do not. A second implementation agrees. One of
+  the 8 is the game that MCP is known to refuse (#29). Two are DLC. With one bit changed, none verifies.
+- The AppImage runtime has libfuse (LGPL) built in, which `SOURCES.txt` did not name.
+
 ## Friction
 
 - `podman build --output type=local` left image layers out for cached images. `podman export` of a container gave the whole system.
 - The first UI walk and image builds ran beside another thread's timed run, before the bench was on main.
+- A test run went outside the bench while a timed run was active.
 - Key presses of `CAFE_UI_KEYS` are lost when two windows open at once.
 
 ## Later
 
 - Add the tickets of games installed after the dump without a reset.
+- System apps that games open through sysapp's title IDs, the Mii database path and MCP's settings are still
+  those of an American console.
+- On the Storage page, drop "Dump:" and "Firmware:" from the texts below rows of that name. The guide needs them.
+- Find out whether MCP refuses DLC with a wrong ticket.
 - Find out whether a console keeps a ticket for a disc game.
 - Flatpak or a package repository, an update check that is off by default, delta updates.
 - Windows (#21, #191), after the Linux release.
