@@ -3,7 +3,7 @@ import Cafe.Ui
 
 Column {
     readonly property var values: Preferences.values
-    readonly property bool inWindow: values.gamepad === 0
+    readonly property bool inWindow: preview.shared
     readonly property var scalingDetails: [
         "Keeps hard pixel edges. Can look uneven at some sizes.",
         "Blends nearby pixels",
@@ -30,6 +30,7 @@ Column {
     SettingGroup { text: "GamePad screen" }
     SettingRow {
         title: "Placement"
+        detail: GameOptionList.note("gamepad").trim()
         Segmented {
             label: "GamePad screen placement"
             model: ["Main window", "Hidden", "Separate window"]
@@ -37,7 +38,7 @@ Column {
             onActivated: index => Preferences.set("gamepad", index)
         }
     }
-    ScreenPreview {}
+    ScreenPreview { id: preview }
     SettingRow {
         title: "Layout"
         detail: inWindow ? "Automatic picks the layout with the largest picture" : "Select Main window to change this"

@@ -122,8 +122,8 @@ model of another family.
 - [x] A1 `src/nand/` restore and listing commands with Rust tests
 - [x] A2 `ui/nandstore.*` list and restore job with `nandstore_test`
 - [x] A3 `ui/GameSettings.qml` list and question with `window_test`, `docs/usage.md`
-- [ ] B1 `ui/preferences.*`, `ui/cafe_ui.cpp` own values with `preferences_test`
-- [ ] B2 Options tab, the note in Settings, `docs/usage.md`
+- [x] B1 `ui/preferences.*`, `ui/cafe_ui.cpp` own values with `preferences_test`
+- [x] B2 Options tab, the note in Settings, `docs/usage.md`
 - [ ] C the six fixes
 
 ## Progress
@@ -139,6 +139,14 @@ backup path inside the folder it then removes, a tool that died was reported as 
 `SIGKILL` did not prove that it hit both sides of the exchange. Smaller ones are fixed too: wording while another job runs, old rows
 after a list that failed, a test that could wait forever. In the capture harness, the real pages with the real `rpxrecomp` restored an
 invented save and refused one while the storage was in use, in Light and Dark. Left: A10.
+**B** is written. `preferences_test`, `window_test`, `session_test` and `label_test` (1x to 2x scaling) pass. Captures of the Options tab, of a
+running game and of the notes in Settings are checked in Light and Dark, at 960 by 636 and 760 by 480. `make host` and
+`make -j4 test` passed on it before the review.
+An independent review (`gpt-6.3-astra`) found two problems with B6, both when one game starts another: a crash before the second one
+reported its ID gave a bug report with the wrong renderer settings, and the notes in Settings gave the options read at the start to
+the wrong game. The report now has what Cafe last sent, and the notes name the game that Cafe started. Fixed too: a value that is not
+in the list showed as **Shared**, the layout of a game that is in the main window by its own choice could not be changed while
+it ran, a test that could not fail, and no test for one game starting another. Left: B9.
 The outcome of a backup or restore no longer also shows as a message over the page, which is part of C1.
 
 The review of the app drove the real QML over a stand-in host with invented games, in Light and Dark, at 1280 by 720, 960 by 636 and 760 by 480,
@@ -155,7 +163,8 @@ and with controller keys. Not covered: a real GPU, a physical controller, a scre
   whose job may just have started.
 - Bench jobs waited up to 40 minutes behind timed runs, and the reviewer's were ended before they started.
 - `window_test` failed once in 13 runs of the same code, at the double click on **Reset…** in Storage, which this scope does not
-  change. It ran beside other tests then. Twelve more runs, four at a time, passed.
+  change. It ran beside other tests then. Twelve more runs, four at a time, passed. The reviewer of B had one failure like it, at
+  **Clear…** in Logs: a click 30 ms after a double click.
 
 ## Later
 
@@ -166,4 +175,5 @@ and with controller keys. Not covered: a real GPU, a physical controller, a scre
 - Button bindings and stick tuning for one game. They are kept for each controller model today
 - Remove a game from the library. Cafe cannot do it at all today, and it needs its own plan for saves, updates, mods and builds
 - Sort by last played
+- A bug report does not know renderer variables that were set by hand (`RECOMP_LATTE_RENDERER_MODE`, `RECOMP_LATTE_RENDER_SCALE`)
 - Say what to try when a game ends with an error Cafe does not know. Today it is only `The runtime exited with code 1.`

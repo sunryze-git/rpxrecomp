@@ -333,7 +333,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     // controller's button. The main window gets the focus when the GamePad's window goes until play goes on.
     bool menu_open = false, gamepad_away = false;
     const auto show_gamepad = [guest, preferences, &gamepad_view, &gamepad_away] {
-        gamepad_view.setVisible(guest->live() && preferences->integer("gamepad") == 2 && !gamepad_away);
+        gamepad_view.setVisible(guest->live() && preferences->effective("gamepad").toInt() == 2 && !gamepad_away);
     };
     QTimer refused;
     refused.setSingleShot(true);
@@ -355,7 +355,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     QObject::connect(guest, &GuestView::liveChanged, &gamepad_view, keep_awake);
     QObject::connect(preferences, &Preferences::changed, &gamepad_view, keep_awake);
     QObject::connect(&gamepad_view, &QQuickWindow::closing, preferences, [preferences, &watcher] {
-        if (!watcher.quitting) preferences->set("gamepad", 1);
+        if (!watcher.quitting) preferences->setEffective("gamepad", 1);
     });
     // The window follows the fullscreen preference, and the preference follows the window manager.
     const auto apply_fullscreen = [preferences, &view, &fullscreen] {

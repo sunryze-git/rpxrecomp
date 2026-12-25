@@ -206,8 +206,10 @@ Item {
         }
         const ids = ModStore.modsForTitle("").filter(mod => added.includes(mod.id)).flatMap(mod => mod.titleIds)
         const id = ids.length === 0 || ids.includes(selectedId) ? selectedId : ids.find(id => lookUp(id).titleId) ?? ""
-        if (id.length > 0 && lookUp(id).titleId && !lookUp(id).standalone) openGame(id)
-        else notice(ModStore.succeeded ? ModStore.status + ", for a game that is not in the library" : ModStore.status)
+        if (id.length > 0 && lookUp(id).titleId && !lookUp(id).standalone) {
+            openGame(id)
+            pages.item.section = 1 // Mods
+        } else notice(ModStore.succeeded ? ModStore.status + ", for a game that is not in the library" : ModStore.status)
         if (skipped > 0) notice("Skipped folders that are not mods")
     }
     DropArea {

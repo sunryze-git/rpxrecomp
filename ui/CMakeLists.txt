@@ -8,7 +8,7 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 REQUIRED COMPONENTS Gui Network Quick QuickControls2)
 find_package(Vulkan REQUIRED)
 
-set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+set_source_files_properties(Theme.qml GameOptionList.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 qt_policy(SET QTP0001 NEW)
 
@@ -23,7 +23,7 @@ qt_add_qml_module(cafe
     NO_PLUGIN
     OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Cafe/Ui
     QML_FILES
-        Main.qml GamePad.qml Shell.qml Library.qml Mods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Sidebar.qml GameSettings.qml PageHeader.qml FocusRing.qml CafeScrollBar.qml
+        Main.qml GamePad.qml Shell.qml Library.qml Mods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Sidebar.qml GameSettings.qml GameOptions.qml GameOptionList.qml PageHeader.qml FocusRing.qml CafeScrollBar.qml
         Theme.qml CafeButton.qml CafeDialog.qml ControlLabel.qml Icon.qml NavItem.qml Notice.qml SessionBar.qml Tabs.qml TitleCover.qml CafeSwitch.qml CafeSlider.qml CafeTextField.qml Segmented.qml SettingRow.qml SettingGroup.qml
         ValueSlider.qml NumberField.qml ResetRow.qml RestartRow.qml KeyBinder.qml ControllerBinder.qml ControllerSetup.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
         ControlsSettings.qml PerformanceOverlay.qml CompilePopup.qml SetupGuide.qml

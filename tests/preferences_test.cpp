@@ -2,6 +2,7 @@
 #include "controllers.h"
 #include "latinkey.h"
 #include "preferences.h"
+#include <QMap>
 #include <QTemporaryDir>
 #include <algorithm>
 #include <cassert>
@@ -434,5 +435,89 @@ int main() {
         assert(prefs.bind("b", kRussian, kScanE));
         assert(bindings.buttons(kRussian, latin) == display::pad::kB && prefs.integer("bind.a") == Qt::Key_X);
         assert(prefs.integer("bind.zl") == Qt::Key_E);
+    }
+    {
+        // A game's own values. Without any, the host and the environment get the shared ones.
+        QSettings("cafe", "cafe").clear();
+        const QString game = "0005000010101d00", other = "0005000010101e00";
+        static QMap<QString, double> sent;
+        static QMap<QString, QString> variables;
+        host.setting = [](void *, const char *name, double value) { sent[name] = value; };
+        const auto environment = [&](const QString &title) {
+            variables.clear();
+            if (title.isEmpty()) qunsetenv("CAFE_SESSION_TITLE");
+            else qputenv("CAFE_SESSION_TITLE", title.toUtf8());
+            Preferences::exportEnvironment([](const char *name, const char *value) { variables[name] = value; });
+            qunsetenv("CAFE_SESSION_TITLE");
+            return variables;
+        };
+        {
+            Preferences prefs;
+            const auto before = sent;
+            prefs.setStartedTitle(game);
+            prefs.setRunningTitle(game);
+            assert(sent == before && prefs.games().isEmpty() && prefs.runningOwn().isEmpty() && environment(game).isEmpty());
+            assert(!QSettings("cafe", "cafe").childGroups().contains("games"));
+            // What applies at once follows the running title, also when that changes by itself.
+            prefs.setFor(game, "rendererMode", 0);
+            prefs.setFor(game.toUpper(), "resolutionScale", 9);
+            prefs.setFor(game, "gamepad", 2);
+            prefs.setFor(other, "motion", 3);
+            assert(sent["graphics.rendererMode"] == 0 && sent["graphics.scale"] == 4 && sent["gamepad"] == 2 && sent["pad.motion"] == 0);
+            prefs.setRunningTitle(other);
+            assert(sent["graphics.rendererMode"] == 1 && sent["graphics.scale"] == 1 && sent["gamepad"] == 1 && sent["pad.motion"] == 3);
+            prefs.setRunningTitle({});
+            assert(sent == before);
+            // Changing the shared value does not reach a game with its own, also after a new runtime asks for all.
+            prefs.setRunningTitle(game);
+            prefs.set("rendererMode", 0);
+            prefs.set("rendererMode", 1);
+            prefs.resend();
+            assert(sent["graphics.rendererMode"] == 0 && prefs.integer("rendererMode") == 1);
+            // Closing the GamePad's window hides it for this game only.
+            prefs.setEffective("gamepad", 1);
+            assert(sent["gamepad"] == 0 && prefs.integer("gamepad") == 0 && prefs.effective("gamepad") == 1);
+            prefs.setRunningTitle(other);
+            prefs.setEffective("gamepad", 2);
+            assert(prefs.integer("gamepad") == 2 && !prefs.games()[other].toMap().contains("gamepad"));
+            // What is read at start reaches that game's process only, and is that of the title it started with.
+            prefs.set("safeMode", true);
+            prefs.setFor(game, "safeMode", false); // the default, but not the shared value
+            prefs.setFor(game, "exactMultiplyAdd", true);
+            assert(environment({}).keys() == QStringList("RECOMP_VK_DISABLE_OPTIONAL") && environment(other) == environment({}));
+            assert(environment(game.toUpper()).keys() == QStringList("RECOMP_LATTE_EXACT_MULADD"));
+            // A bug report has what was sent, also once the title has ended or while another's ID is not known yet.
+            prefs.setRunningTitle(game);
+            prefs.setRunningTitle({});
+            const int mode = prefs.lastSent()["rendererMode"].toInt();
+            prefs.set("rendererMode", 1 - mode);
+            prefs.set("resolutionScale", 2);
+            assert(prefs.lastSent()["rendererMode"] == mode && prefs.lastSent()["resolutionScale"] == 4);
+            prefs.set("rendererMode", 1);
+            prefs.set("resolutionScale", 1);
+            prefs.setRunningTitle(other);
+            assert(prefs.lastSent()["rendererMode"] == 1 && prefs.lastSent()["resolutionScale"] == 1 && prefs.lastSent()["motion"] == 3);
+            assert(prefs.runningOwn() == QVariantMap({{"safeMode", false}, {"exactMultiplyAdd", true}, {"motion", 3}}));
+            // Only what a game can have, and only for a game.
+            prefs.setFor(game, "volume", 0.1);
+            prefs.setFor("../audio", "motion", 1);
+            prefs.setFor({}, "motion", 1);
+            assert(!prefs.games()[game].toMap().contains("volume") && prefs.games().size() == 2);
+        }
+        {
+            Preferences prefs;
+            const QVariantMap kept{{"rendererMode", 0}, {"resolutionScale", 4.0}, {"gamepad", 1}, {"safeMode", false}, {"exactMultiplyAdd", true}};
+            assert(prefs.games()[game].toMap() == kept && prefs.games()[other].toMap() == QVariantMap({{"motion", 3}}));
+            prefs.setRunningTitle(game);
+            // Shared again, one at a time and then all. Restoring shared defaults leaves a game's alone.
+            prefs.set("resolutionScale", 2);
+            prefs.reset("graphics");
+            assert(prefs.values()["resolutionScale"] == 1 && sent["graphics.scale"] == 4 && sent["graphics.rendererMode"] == 0);
+            prefs.shareFor(game, "rendererMode");
+            assert(sent["graphics.rendererMode"] == 1 && sent["graphics.scale"] == 4);
+            prefs.shareFor(game);
+            assert(sent["graphics.scale"] == 1 && prefs.games().keys() == QStringList(other));
+        }
+        assert(QSettings("cafe", "cafe").allKeys().filter("games/") == QStringList("games/" + other + "/motion"));
     }
 }

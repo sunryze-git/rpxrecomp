@@ -7,8 +7,9 @@ Item {
     implicitHeight: 112
 
     readonly property var values: Preferences.values
-    readonly property bool shared: values.gamepad === 0
-    readonly property bool separate: values.gamepad === 2
+    // The running game can be in the window by its own choice.
+    readonly property bool shared: values.gamepad === 0 || Preferences.runningOwn.gamepad === 0
+    readonly property bool separate: !shared && values.gamepad === 2
     readonly property real scaleFactor: shared ? values.gamepadSize : 1
     readonly property bool padFirst: shared && values.swapScreens
 

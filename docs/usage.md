@@ -99,8 +99,8 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 
 - **Library** shows the games as covers or a list. The strip at the bottom has the selected game's **Play**
   and **Game settings**.
-- **Game settings** holds that game's mods, its save data and its folder. Add a mod there with **Add mod**, or drop
-  its folder on the window.
+- **Game settings** holds that game's [options](#options-for-one-game), mods, save data and folder. Add a mod there with
+  **Add mod**, or drop its folder on the window.
   A mod that gives itself an ID replaces the installed copy, stays on or off as that was, and keeps the old
   `mod.toml`, with any settings in it, as `mod.toml.previous` if the new one differs.
   The page says when a mod was made for another version of the game.
@@ -259,6 +259,19 @@ directly. The settings are stored in `~/.config/cafe`.
 | Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, whether the game pauses while the menu is open, and the menu hint at launch |
 | Console | The console's language, country, initial setup, parental controls and GamePad rumble |
 | Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+
+### Options for one game
+
+**Options** in a game's settings gives that game its own value for the renderer mode, internal resolution, Compatibility mode,
+exact multiply-add, Fast shader math, the GamePad screen or motion input. Everything else is the same for every game.
+
+- **Shared**, the first choice of each, follows Settings. **Share all** goes back to it for every option.
+- Another choice stays when Settings changes, also if both are the same at first.
+- Compatibility mode and the two shader options apply the next time the game starts, the others at once.
+- While a game with its own value runs, that setting in Settings says so.
+- If a running title starts another, as the HOME Menu does, the options that apply at once follow the new title. The others stay
+  those of the title that Cafe started.
+- For a title given on the command line, Compatibility mode and the shader options are always those of Settings.
 
 ## Performance overlay
 

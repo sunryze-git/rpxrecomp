@@ -12,7 +12,7 @@ Column {
     SettingGroup { text: "Rendering"; topPadding: Theme.s2 }
     SettingRow {
         title: "Renderer mode"
-        detail: "Performance is faster and suits most games. Try Accurate if a game's graphics look wrong."
+        detail: "Performance is faster and suits most games. Try Accurate if a game's graphics look wrong." + GameOptionList.note("rendererMode")
         Segmented {
             label: "Renderer mode"
             model: ["Accurate", "Performance"]
@@ -22,7 +22,7 @@ Column {
     }
     SettingRow {
         title: "Internal resolution"
-        detail: "Higher values look sharper and need a faster GPU"
+        detail: "Higher values look sharper and need a faster GPU." + GameOptionList.note("resolutionScale")
         Segmented {
             label: "Internal resolution"
             model: ["0.5×", "1×", "1.5×", "2×", "3×", "4×"]
@@ -150,7 +150,7 @@ Column {
     SettingGroup { text: "Accuracy" }
     SettingRow {
         title: "Exact multiply-add"
-        detail: "Round multiply-adds and dot products in shaders like the console, to the last bit. Takes 3 to 4 times the GPU time in tested games. " + (Preferences.gamesApart ? "Applies the next time a game starts." : "Needs a restart.")
+        detail: "Round multiply-adds and dot products in shaders like the console, to the last bit. Takes 3 to 4 times the GPU time in tested games. " + (Preferences.gamesApart ? "Applies the next time a game starts." : "Needs a restart.") + GameOptionList.note("exactMultiplyAdd")
         CafeSwitch {
             label: "Exact multiply-add"
             checked: values.exactMultiplyAdd
@@ -161,7 +161,7 @@ Column {
     SettingGroup { text: "Hacks (may break games)" }
     SettingRow {
         title: "Fast shader math"
-        detail: "Multiply in shaders with PC rules instead of the console's, where 0 times anything is 0. Saves a little GPU time, but can break effects in some games. " + (Preferences.gamesApart ? "Applies the next time a game starts." : "Needs a restart.")
+        detail: "Multiply in shaders with PC rules instead of the console's, where 0 times anything is 0. Saves a little GPU time, but can break effects in some games. " + (Preferences.gamesApart ? "Applies the next time a game starts." : "Needs a restart.") + GameOptionList.note("fastShaderMath")
         CafeSwitch {
             label: "Fast shader math"
             checked: values.fastShaderMath

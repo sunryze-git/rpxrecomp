@@ -1,7 +1,7 @@
 import QtQuick
 import Cafe.Ui
 
-// What belongs to one title: its mods, its saves and its files.
+// What belongs to one title: its options, its mods, its saves and its files.
 Item {
     id: page
     property string titleId
@@ -27,7 +27,7 @@ Item {
     readonly property int gutter: Theme.gutter(width)
     property int section: 0
     // Whether Save data says how the last command ended.
-    readonly property bool showsSaveResult: section === 1 && NandStore.backupId === titleId && ["backup", "restore"].includes(NandStore.lastJob)
+    readonly property bool showsSaveResult: section === 2 && NandStore.backupId === titleId && ["backup", "restore"].includes(NandStore.lastJob)
 
     function dateText(date) {
         const now = new Date()
@@ -169,16 +169,24 @@ Item {
         Tabs {
             id: tabs
             label: "Game settings section"
-            model: ["Mods", "Save data", "Files"]
+            model: ["Options", "Mods", "Save data", "Files"]
             currentIndex: page.section
             onActivated: index => page.section = index
         }
         Loader {
             width: parent.width
-            sourceComponent: [mods, saves, files][page.section]
+            sourceComponent: [options, mods, saves, files][page.section]
         }
     }
 
+    Component {
+        id: options
+        GameOptions {
+            titleId: page.titleId
+            isRunning: page.isRunning
+            onShared: page.focusFirst()
+        }
+    }
     Component {
         id: mods
         Mods {

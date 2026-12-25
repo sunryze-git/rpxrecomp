@@ -116,6 +116,18 @@ const Entry *find(const QString &name) {
     return nullptr;
 }
 
+// The settings that a game can have its own value for.
+bool perGame(const QString &name) {
+    static const QStringList names{"rendererMode", "resolutionScale", "safeMode", "exactMultiplyAdd", "fastShaderMath", "gamepad", "motion"};
+    return names.contains(name);
+}
+
+// Where a game's own values are kept, or empty for what is no title ID.
+QString gameGroup(const QString &id) {
+    static const QRegularExpression title(QRegularExpression::anchoredPattern("[0-9a-f]{16}"));
+    return title.match(id).hasMatch() ? "games/" + id : QString();
+}
+
 // The variables exportEnvironment set, which leaves out those set by hand.
 QStringList &exported() {
     static QStringList names;
@@ -181,6 +193,14 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
     for (const char *gone : {"theme", "transparentMenu", "blur"}) settings.remove(QString("appearance/") + gone);
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
+    settings.beginGroup("games");
+    for (const QString &id : settings.childGroups()) {
+        if (gameGroup(id).isEmpty()) continue;
+        for (const Entry &entry : entries())
+            if (const QString key = id + "/" + entry.name; perGame(entry.name) && settings.contains(key))
+                own[id][entry.name] = normalized(entry, settings.value(key));
+    }
+    settings.endGroup();
     if (settings.childGroups().contains("restore")) {
         // QSettings reads every value back as text.
         restored_place["tab"] = settings.value("restore/tab").toInt();
@@ -209,10 +229,16 @@ double Preferences::capHeight(const QFont &font) { return QFontMetricsF(font).ca
 
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     exported().clear();
+    const QString game = gameGroup(qEnvironmentVariable("CAFE_SESSION_TITLE").toLower());
+    const QSettings settings("cafe", "cafe");
     for (const Entry &entry : entries()) {
-        if (!entry.env || saved(entry.name) == entry.fallback) continue;
+        if (!entry.env) continue;
+        QVariant value = saved(entry.name);
+        if (const QString key = game + "/" + entry.name; !game.isEmpty() && perGame(entry.name) && settings.contains(key))
+            value = normalized(entry, settings.value(key));
+        if (value == entry.fallback) continue;
         if (!qEnvironmentVariableIsSet(entry.env)) exported() << entry.env;
-        set(entry.env, entry.env_value ? entry.env_value : saved(entry.name).toString().toUtf8().constData());
+        set(entry.env, entry.env_value ? entry.env_value : value.toString().toUtf8().constData());
     }
 }
 
@@ -238,13 +264,15 @@ void Preferences::send(const QString &name) {
     if (name == "volume" || name == "muteAll" || name == "muteWhileMenu" || name == "muteInBackground")
         return sendVolume();
     if (name == "pauseWhileMenu") return sendPaused();
+    const Entry *entry = find(name);
+    if (!running_title.isEmpty() && entry && !entry->at_start) sent[name] = effective(name);
     if (name == "gamepad") {
         // In window, hidden, separate window.
         constexpr double placement[] = {1, 0, 2};
-        return host->setting(host->user, "gamepad", placement[std::clamp(current[name].toInt(), 0, 2)]);
+        return host->setting(host->user, "gamepad", placement[std::clamp(effective(name).toInt(), 0, 2)]);
     }
-    if (const Entry *entry = find(name); entry && entry->host_key)
-        host->setting(host->user, entry->host_key, current[name].toDouble());
+    if (entry && entry->host_key)
+        host->setting(host->user, entry->host_key, effective(name).toDouble());
 }
 
 void Preferences::set(const QString &key, const QVariant &value) {
@@ -257,6 +285,67 @@ void Preferences::set(const QString &key, const QVariant &value) {
     settings.setValue(path(*entry), next);
     send(key);
     emit changed();
+}
+
+QVariantMap Preferences::games() const {
+    QVariantMap all;
+    for (const auto &[id, values] : own.asKeyValueRange()) all[id] = values;
+    return all;
+}
+
+QVariantMap Preferences::runningOwn() const {
+    QVariantMap values;
+    for (const Entry &entry : entries()) {
+        const QVariantMap game = own.value(entry.at_start ? started_title : running_title);
+        if (const auto found = game.find(entry.name); found != game.end()) values[entry.name] = *found;
+    }
+    return values;
+}
+
+QVariant Preferences::effective(const QString &key) const { return runningOwn().value(key, current.value(key)); }
+
+void Preferences::setRunningTitle(const QString &id) {
+    if (id.toLower() == running_title) return;
+    running_title = id.toLower();
+    for (const Entry &entry : entries())
+        if (perGame(entry.name)) send(entry.name);
+    emit changed();
+}
+
+void Preferences::setStartedTitle(const QString &id) {
+    if (id.toLower() == started_title) return;
+    started_title = id.toLower();
+    emit changed();
+}
+
+void Preferences::setFor(const QString &title, const QString &key, const QVariant &value) {
+    const QString id = title.toLower(), group = gameGroup(id);
+    const Entry *entry = find(key);
+    if (!entry || !perGame(key) || group.isEmpty()) return;
+    const QVariant next = normalized(*entry, value);
+    if (own.value(id).value(key) == next) return;
+    own[id][key] = next;
+    settings.setValue(group + "/" + key, next);
+    send(key);
+    emit changed();
+}
+
+void Preferences::shareFor(const QString &title, const QString &key) {
+    const QString id = title.toLower();
+    const QStringList keys = key.isEmpty() ? own.value(id).keys() : QStringList(key);
+    for (const QString &name : keys) {
+        if (!own.value(id).contains(name)) continue;
+        own[id].remove(name);
+        settings.remove(gameGroup(id) + "/" + name);
+        send(name);
+    }
+    if (own.value(id).isEmpty()) own.remove(id);
+    emit changed();
+}
+
+void Preferences::setEffective(const QString &key, const QVariant &value) {
+    if (own.value(running_title).contains(key)) setFor(running_title, key, value);
+    else set(key, value);
 }
 
 void Preferences::reload() {
