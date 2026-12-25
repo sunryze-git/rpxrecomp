@@ -81,9 +81,10 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     let staging = title::Staging::new(&destination).map_err(io_error(&destination))?;
     title::copy_title_tree(source, &staging.path).map_err(io_error(&staging.path))?;
     let mut files = BTreeMap::new();
-    for path in files_under(&staging.path).map_err(io_error(&staging.path))? {
-        let hash = sha256::file(&path).map_err(io_error(&path))?;
-        let inside = relative(&staging.path, &path)?;
+    let paths = files_under(&staging.path).map_err(io_error(&staging.path))?;
+    for (path, hash) in paths.iter().zip(sha256::files(&paths, |_| true)) {
+        let hash = hash.map_err(io_error(path))?;
+        let inside = relative(&staging.path, path)?;
         files.insert(format!("{prefix}{inside}"), hash);
     }
     let before = manifest.stage(root)?;
