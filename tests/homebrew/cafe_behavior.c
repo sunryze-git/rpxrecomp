@@ -1,7 +1,7 @@
 // Measures Cafe OS behavior a title can observe: scheduling, wake order, timers, GamePad samples, file reads.
 // It judges nothing. Each line is `CAFE <test> key=value ...` with times in nanoseconds, and
 // tests/behavior/compare.py checks a run against recorded console runs. It writes no files.
-// It reads /vol/external01/cafe-behavior/data.bin, or /vol/content/data.bin: 38 MiB or more of random bytes.
+// It reads /vol/external01/cafe-behavior/data.bin, or /vol/content/data.bin: 46 MiB or more of random bytes.
 // A failed call or a wait past its limit prints `CAFE error` and skips the tests that are left.
 #include <coreinit/alarm.h>
 #include <coreinit/core.h>
@@ -38,7 +38,10 @@ static inline uint32_t now(void) {
     __asm__ volatile("mftb %0" : "=r"(t));
     return t;
 }
-static uint32_t to_ns(uint32_t ticks) { return (uint32_t)OSTicksToNanoseconds((uint64_t)ticks); }
+static uint32_t to_ns(uint32_t ticks) {
+    const uint64_t ns = OSTicksToNanoseconds((uint64_t)ticks);
+    return ns < UINT32_MAX ? (uint32_t)ns : UINT32_MAX; // 4.3 s
+}
 static uint32_t us(uint32_t n) { return (uint32_t)OSMicrosecondsToTicks(n); }
 static void spin(uint32_t ticks) {
     for (uint32_t start = now(); now() - start < ticks;) {}
@@ -425,6 +428,79 @@ static void read_part(uint8_t *data, uint32_t size, FSFileHandle file) {
     const int got = FSReadFile(&client, &block, data, 1, size, file, 0, FS_ERROR_FLAG_ALL);
     if (got != (int)size) fail("read", got);
 }
+
+// Starts four reads without waiting for any: A and C of 256 KiB, B and D of 4 KiB, in alphabetical order. orders gives
+// the order of their callbacks in each round. overlapped counts the rounds in which A's callback came after D was
+// started. In the others the order says nothing. The times are medians from the start of A and of B to its callback.
+#define ROUNDS 8
+#define LONG_READ 0x40000
+#define SHORT_READ 0x1000
+#define ROUND_BYTES (2 * (LONG_READ + SHORT_READ))
+static FSClient second_client;
+static struct {
+    FSCmdBlock block;
+    uint32_t started, finished; // finished and result are read once done is set
+    int result;
+    atomic_bool done;
+} requests[4];
+
+static void ordered_callback(FSClient *c, FSCmdBlock *b, FSStatus status, uint32_t n) {
+    (void)c, (void)b;
+    requests[n].finished = now();
+    requests[n].result = status;
+    requests[n].done = true;
+}
+// Reads ROUNDS * ROUND_BYTES from position on. The even requests use the first client and the odd ones the second.
+static void read_order(const char *name, FSClient *const clients[2], const FSFileHandle files[2], uint8_t *data,
+                       uint32_t position) {
+    char orders[ROUNDS * 5]; // each order is followed by a comma, and the last one by the end of the string
+    int overlapped = 0;
+    uint32_t shorts[ROUNDS];
+    for (int round = 0; round < ROUNDS; round++) {
+        uint8_t *to = data;
+        for (int n = 0; n < 4; n++) {
+            const uint32_t size = n % 2 ? SHORT_READ : LONG_READ;
+            FSAsyncData async = {.callback = ordered_callback, .param = n};
+            FSInitCmdBlock(&requests[n].block);
+            requests[n].done = false;
+            requests[n].started = now();
+            const int status = FSReadFileWithPosAsync(clients[n % 2], &requests[n].block, to, 1, size, position,
+                                                      files[n % 2], 0, FS_ERROR_FLAG_ALL, &async);
+            if (status) {
+                fail("order_submit", status);
+                return;
+            }
+            to += size;
+            position += size;
+        }
+        char *const ends = orders + round * 5;
+        for (int n = 0; n < 4; n++) {
+            UNTIL(requests[n].done, "order");
+            if (failed) return;
+            const int wanted = n % 2 ? SHORT_READ : LONG_READ;
+            if (requests[n].result != wanted) {
+                fail("order_read", requests[n].result);
+                return;
+            }
+        }
+        for (int n = 0; n < 4; n++) {
+            int place = 0;
+            for (int other = 0; other < 4; other++) {
+                const int32_t later = (int32_t)(requests[n].finished - requests[other].finished);
+                place += later > 0 || (later == 0 && other < n);
+            }
+            ends[place] = 'A' + n;
+        }
+        ends[4] = round < ROUNDS - 1 ? ',' : 0;
+        overlapped += (int32_t)(requests[0].finished - requests[3].started) > 0;
+        samples[round] = requests[0].finished - requests[0].started;
+        shorts[round] = requests[1].finished - requests[1].started;
+    }
+    qsort(samples, ROUNDS, sizeof *samples, by_value);
+    qsort(shorts, ROUNDS, sizeof *shorts, by_value);
+    LOG("%s orders=%s overlapped=%d long_ns=%u short_ns=%u", name, orders, overlapped, to_ns(samples[ROUNDS / 2]),
+        to_ns(shorts[ROUNDS / 2]));
+}
 static void file_reads(void) {
     static const struct { const char *name; uint32_t size; int count; } reads[] = {
         {"read_4k", 0x1000, 64}, {"read_64k", 0x10000, 64}, {"read_1m", LARGEST, 24}};
@@ -505,6 +581,29 @@ static void file_reads(void) {
     LOG("read_async callback_after_return=%d return_ns=%u done_ns=%u", (int32_t)(read_finished - returned) > 0,
         to_ns(returned - start), to_ns(read_finished - start));
 
+    FSFileHandle second_file;
+    const int second = FSAddClient(&second_client, FS_ERROR_FLAG_NONE);
+    if (second) {
+        fail("second_client", second);
+        return;
+    }
+    const int opened = FSOpenFile(&second_client, &block, path, "r", &second_file, FS_ERROR_FLAG_ALL);
+    if (opened) {
+        fail("second_open", opened);
+        return;
+    }
+    uint32_t position = (8 + 1) * LARGEST; // the reads above
+    for (unsigned r = 0; r < sizeof reads / sizeof *reads; r++) position += reads[r].size * reads[r].count;
+    read_order("read_order_one_client", (FSClient *[]){&client, &client}, (FSFileHandle[]){file, file}, data, position);
+    if (failed) return;
+    position += ROUNDS * ROUND_BYTES;
+    read_order("read_order_two_clients", (FSClient *[]){&client, &second_client}, (FSFileHandle[]){file, second_file},
+               data, position);
+    if (failed) return;
+
+    const int second_closed = FSCloseFile(&second_client, &block, second_file, FS_ERROR_FLAG_ALL);
+    const int second_deleted = FSDelClient(&second_client, FS_ERROR_FLAG_NONE);
+    if (second_closed || second_deleted) fail("second_close", second_closed ? second_closed : second_deleted);
     const int closed = FSCloseFile(&client, &block, file, FS_ERROR_FLAG_ALL);
     const int deleted = FSDelClient(&client, FS_ERROR_FLAG_NONE);
     if (closed || deleted) fail("close", closed ? closed : deleted);
@@ -532,7 +631,7 @@ int main(void) {
     WHBLogCafeInit();
     WHBLogUdpInit();
     const bool graphics = WHBGfxInit();
-    LOG("START version=1");
+    LOG("START version=2");
     if (!graphics) fail("graphics", 0);
     for (unsigned n = 0; n < sizeof tests / sizeof *tests && !failed; n++) tests[n]();
     LOG("DONE");
