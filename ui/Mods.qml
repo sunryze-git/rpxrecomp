@@ -226,15 +226,15 @@ Column {
                     text: {
                         if (rebuildWrap.active) return "Applying code hooks and patches"
                         if (!page.needsRebuild) return NandStore.result
-                        const action = "Compile " + page.name + " again to apply changes to hooks, patches and options"
-                        if (NandStore.importBlocked) return action + ". " + NandStore.importBlocked
-                        return rebuildWrap.failed ? action + ". " + NandStore.result : action
+                        const reason = NandStore.importBlocked ? NandStore.importBlocked + "." : rebuildWrap.failed ? NandStore.result : ""
+                        return "You changed its mods, so Cafe has to compile " + page.name + " again before you can play. Undo the change to play it as before."
+                            + (reason ? "\n" + reason : "")
                     }
                     textFormat: Text.PlainText
                     color: Theme.label
                     font.pixelSize: Theme.tBody
                     wrapMode: Text.WordWrap
-                    maximumLineCount: 3
+                    maximumLineCount: 4
                     elide: Text.ElideRight
                 }
             }

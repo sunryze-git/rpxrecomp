@@ -1829,6 +1829,8 @@ int main(int argc, char **argv) {
     CHECK(mods->importMod(base + "/code"));
     settings(kFirst);
     CHECK(find("1 code hook. A change needs compiling again") && find("Needs compiling again for its mods"));
+    // The compile that was canceled above is the reason below it.
+    CHECK(find("You changed its mods, so Cafe has to compile First again before you can play. Undo the change to play it as before.\n" + nand->result()));
     QMetaObject::invokeMethod(shell, "closeGame");
     CHECK(find("Needs compiling again for its mods"));
     started.clear();
