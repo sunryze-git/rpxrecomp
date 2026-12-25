@@ -133,7 +133,9 @@ void PipelineArchive::prefetch(Device &device, uint64_t title) {
         // joins it even when device construction fails or no raster is created.
         job->contents = std::async(std::launch::async, [archive = std::move(archive)] {
             host_cores::use_all();
-            return archive.load();
+            auto contents = archive.load();
+            contents.prepared = archive.load_prepared();
+            return contents;
         });
         device.prefetch.store(std::move(job));
     } catch (const std::exception &) {

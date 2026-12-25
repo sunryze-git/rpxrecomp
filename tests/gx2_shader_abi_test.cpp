@@ -385,7 +385,8 @@ gx2::TranslatedVs build_sample_vs(bool compile = true) {
 // Build a sample PS paired with build_sample_vs():
 // R0 <- semantic 0 (perspective), R1 <- semantic 5 (flat), R2 <- semantic 42 (unmatched default (1,1,1,0)),
 // samples tex unit 0 with sampler 0 into R3, exports CB0 (Float) and CB2 (UInt) and FragDepth.
-gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool compile = true, bool use_register = false) {
+gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool compile = true, bool use_register = false,
+                                   uint32_t op = 0x10, const gx2::abi::ViewClass *views = nullptr) {
     ProgramBuilder pb;
     // CF PC 0: TEX (1 instruction)
     pb.add_cf(0, 0);
@@ -399,7 +400,7 @@ gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool com
     pb.add_cf(cf_export_lo(61, 0, 0), cf_export_hi(true, 0, 4, 4, 4));
 
     std::vector<uint32_t> tex;
-    push_tex_sample(tex, 0x10, 0, 0, 0, 3); // SAMPLE R3, R0, t0, s0
+    push_tex_sample(tex, op, 0, 0, 0, 3); // SAMPLE R3, R0, t0, s0
     uint32_t tex_qaddr = pb.append_qwords(tex);
     pb.words[0] = tex_qaddr;
     pb.words[1] = cf_tex(1, false);
@@ -434,6 +435,7 @@ gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool com
     in.size = static_cast<uint32_t>(code.size());
     in.regs = ps_regs;
     in.reg_count = 41;
+    in.texture_classes = views;
     in.vs_varyings = vs_ref.varyings;
     in.sampler_dims = dims;
     in.color_output_classes = color_classes;
@@ -488,6 +490,30 @@ void test_sample_vs_and_ps() {
     direct.emitter = gx2::abi::SpirvEmitter::Direct;
     gx2::compile_stage(sampled, direct);
     assert(sampled.error.empty());
+    // A color and a depth view share a module only when they get the same code, which all but multisampled views do.
+    unsigned compiled = 0, separate = 0;
+    for (uint32_t op = 1; op < 32; ++op)
+        for (auto dim : {gx2::abi::ViewDim::D2, gx2::abi::ViewDim::D2Array, gx2::abi::ViewDim::D3, gx2::abi::ViewDim::CubeArray})
+            for (bool msaa : {false, true}) {
+                std::array<gx2::TranslatedPs, 2> stages;
+                for (unsigned depth = 0; depth < 2; ++depth) {
+                    std::array<gx2::abi::ViewClass, 16> views{};
+                    views[0].dim = dim;
+                    views[0].msaa = msaa;
+                    views[0].aspect = depth ? gx2::abi::ViewAspect::Depth : gx2::abi::ViewAspect::Color;
+                    stages[depth] = build_sample_ps(vs.reflection, false, false, op, views.data());
+                    gx2::compile_stage(stages[depth], direct);
+                }
+                const auto &[color, depth] = stages;
+                if (!msaa) assert(color.error == depth.error);
+                if (!color.error.empty() || !depth.error.empty()) continue;
+                ++compiled;
+                const bool same = gx2::make_stage_module_digest(color, direct) == gx2::make_stage_module_digest(depth, direct);
+                assert(same || msaa);
+                assert(!same || color.spirv == depth.spirv);
+                separate += color.spirv != depth.spirv;
+            }
+    assert(compiled > 50 && separate);
     const auto with_border = gx2::make_stage_module_digest(sampled, direct);
     const auto words = sampled.spirv.size();
     direct.omit_soft_border = true;

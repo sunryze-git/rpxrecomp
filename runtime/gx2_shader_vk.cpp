@@ -1302,19 +1302,28 @@ void append_code_words(std::vector<uint32_t> &out, const std::vector<uint8_t> &c
 void append_used_textures(std::vector<uint32_t> &out, const StageSourceSnapshot &snap,
                           const std::vector<abi::TextureUseDesc> &textures, uint32_t sampler_mask = 0) {
     out.push_back(static_cast<uint32_t>(textures.size()));
+    // Only gathers read how the format filters.
+    uint32_t gathers = 0;
+    const auto view = [&](abi::ViewClass view, uint32_t unit) {
+        view.cube_linear_gather &= unit < 32 && (gathers >> unit & 1u);
+        // Only multisampled loads differ between depth and color.
+        if (!view.msaa) view.aspect = abi::ViewAspect::Color;
+        return view.pack();
+    };
+    for (const auto &t : textures) if (t.gather && t.texture_unit < 32) gathers |= 1u << t.texture_unit;
     for (const auto &t : textures) {
         if (t.texture_unit < abi::kMaxTextureUnits) sampler_mask |= 1u << t.texture_unit;
         out.push_back(t.record_index);
         out.push_back(t.texture_unit);
         out.push_back(t.sampler_unit);
-        out.push_back(t.view_class.pack());
+        out.push_back(view(t.view_class, t.texture_unit));
         out.push_back(t.comparison ? 1u : 0u);
     }
     out.push_back(sampler_mask);
     out.push_back(snap.has_texture_classes ? 2u : snap.has_sampler_dims ? 1u : 0u);
     for (uint32_t u = 0; u < abi::kMaxTextureUnits; ++u) {
         if (!(sampler_mask & (1u << u))) continue;
-        if (snap.has_texture_classes) out.push_back(snap.texture_classes[u].pack());
+        if (snap.has_texture_classes) out.push_back(view(snap.texture_classes[u], u));
         else if (snap.has_sampler_dims) out.push_back(snap.sampler_dims[u]);
     }
 }

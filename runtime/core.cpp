@@ -1383,6 +1383,25 @@ std::string title_meta_directory(uint64_t title_id) {
     return {};
 }
 
+// Where a title's program, content, update and add-ons are installed. Missing ones are skipped later.
+std::vector<std::filesystem::path> title_directories(uint64_t title_id) {
+    const char *override_root = getenv("RECOMP_NAND");
+    const std::string root = override_root ? override_root : nand_default_root();
+    std::vector<std::filesystem::path> directories;
+    const auto add = [&](const char *kind, uint32_t high) {
+        char path[64];
+        snprintf(path, sizeof path, "/mlc/%s/title/%08x/%08x", kind, high, (uint32_t)title_id);
+        directories.push_back(root + path);
+    };
+    add("sys", (uint32_t)(title_id >> 32));
+    add("usr", (uint32_t)(title_id >> 32));
+    if (title_id >> 32 == 0x00050000) {
+        add("usr", 0x0005000e);
+        add("usr", 0x0005000c);
+    }
+    return directories;
+}
+
 // The library's entries for the recompiled titles. HOME Menu is not launched as a title.
 std::vector<display::Title> installed_titles() {
     std::lock_guard guard(g_titles_mutex);
@@ -1441,15 +1460,22 @@ int main(int argc, char **argv) {
         return 0;
     }
     bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
-    if (help || argc > 2) {
+    const bool prepare = (argc == 3 || argc == 4) && !strcmp(argv[1], "--prepare-shaders");
+    const unsigned long workers = argc == 4 ? strtoul(argv[3], nullptr, 10) : std::max(1u, std::thread::hardware_concurrency() / 2);
+    if (help || (argc > 2 && !prepare) || (prepare && (workers < 1 || workers > 64))) {
         fprintf(help ? stdout : stderr, "usage: %s [--version | bundle directory or program .so]\n"
+                "       %s --prepare-shaders <bundle directory or program .so> [workers]\n"
                 "Open the title library or run the specified bundle directly.\n"
-                "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n", argv[0]);
+                "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n", argv[0], argv[0]);
         return help ? 0 : 2;
     }
     clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
 
     package::export_environment(platform::executable_path(), platform::user_directory(platform::UserDirectory::Cache));
+    if (prepare) {
+        const uint64_t title = load_program(program_path(argv[2]))->title_id;
+        return gx2::prepare_shaders(title, title_directories(title), unsigned(workers));
+    }
     crash_init();
     // Apply saved engine settings before starting the guest.
     const bool window = display::has_window();

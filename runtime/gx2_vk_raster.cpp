@@ -1,3 +1,4 @@
+#include "frame_timeline.h"
 #include "gx2_vk_raster.h"
 #include "gx2_vk_plan.h"
 #include "gx2_vk_prewarm.h"
@@ -196,7 +197,9 @@ class Compiler {
         std::mutex lock;
         std::condition_variable ready;
         std::deque<Task> queue;
+        // Jobs that wait until the queue is empty, by ticket.
         std::map<size_t,Task> prewarms;
+        size_t tickets{};
         bool stopping{};
         std::vector<std::thread> workers;
         explicit Pool(unsigned count) {
@@ -227,17 +230,26 @@ class Compiler {
             ready.notify_all();
             for (auto &w : workers) w.join();
         }
-        void post(std::function<void()> fn) {
+        void post(Task fn) {
             { std::lock_guard guard(lock); queue.emplace_back(std::move(fn)); }
             ready.notify_one();
+        }
+        size_t prewarm(Task fn) {
+            std::unique_lock guard(lock);
+            const auto id = ++tickets;
+            prewarms.emplace(id,std::move(fn));
+            guard.unlock();
+            ready.notify_one();
+            return id;
         }
     };
     // Jobs in either pool can post to the other, so both must be idle before one is destroyed.
     std::atomic<size_t> unfinished{};
     Pool bg_pool;
     Pool fast_pool;
-    size_t next_prewarm{};
 public:
+    // Draw jobs have their own workers. Idle jobs wait until no background job is queued.
+    enum class Priority { Draw, Background, Idle };
     Compiler()
         : bg_pool(std::thread::hardware_concurrency() >= 8 ? 2u : 1u),
           fast_pool(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u)) {}
@@ -245,22 +257,17 @@ public:
         for (size_t n; (n = unfinished.load()) != 0;) unfinished.wait(n);
     }
 
-    void post(std::function<void()> fn, bool background = false) {
+    void post(std::function<void()> fn, Priority priority = Priority::Draw) {
         unfinished.fetch_add(1);
-        (background ? bg_pool : fast_pool).post([this, fn = std::move(fn)] {
+        auto job = [this, fn = std::move(fn)] {
             fn();
             if (unfinished.fetch_sub(1) == 1) unfinished.notify_all();
-        });
+        };
+        if (priority == Priority::Idle) bg_pool.prewarm(std::move(job));
+        else (priority == Priority::Background ? bg_pool : fast_pool).post(std::move(job));
     }
     // Increasing tickets keep archive order and let a draw claim a queued build.
-    size_t prewarm(Task fn) {
-        std::unique_lock guard(fast_pool.lock);
-        const auto id = ++next_prewarm;
-        fast_pool.prewarms.emplace(id,std::move(fn));
-        guard.unlock();
-        fast_pool.ready.notify_one();
-        return id;
-    }
+    size_t prewarm(Task fn) { return fast_pool.prewarm(std::move(fn)); }
     void promote(size_t id) {
         std::lock_guard guard(fast_pool.lock);
         auto it = fast_pool.prewarms.find(id);
@@ -284,7 +291,7 @@ public:
         job->run();
         done.get();
     }
-    template<class F> auto schedule(F function, bool background = false) {
+    template<class F> auto schedule(F function, Priority priority) {
         using R = std::invoke_result_t<F>;
         auto promise = std::make_shared<std::promise<R>>();
         auto future = promise->get_future().share();
@@ -295,8 +302,33 @@ public:
             } catch (...) {
                 promise->set_exception(std::current_exception());
             }
-        }, background);
+        }, priority);
         return future;
+    }
+};
+
+// The jobs of an exact pipeline whose draw has a stopgap. They wait until the stopgap's stages were read, because the
+// draw needs the exact pipeline itself when they are damaged.
+class HeldJobs {
+    std::mutex lock;
+    std::optional<Compiler::Priority> priority;
+    std::vector<std::function<void()>> jobs;
+public:
+    void post(Compiler &compiler, std::function<void()> job) {
+        {
+            std::lock_guard guard(lock);
+            if (!priority) { jobs.push_back(std::move(job)); return; }
+        }
+        compiler.post(std::move(job),*priority);
+    }
+    void release(Compiler &compiler, Compiler::Priority chosen) {
+        std::vector<std::function<void()>> ready;
+        {
+            std::lock_guard guard(lock);
+            priority = chosen;
+            ready.swap(jobs);
+        }
+        for (auto &job : ready) compiler.post(std::move(job),chosen);
     }
 };
 
@@ -304,6 +336,8 @@ template<typename Stage>
 struct StageTask {
     std::mutex lock;
     bool done{};
+    // A stopgap alone does not need a stage that the prepared set lost. The task ends without one then.
+    bool needed{}, lost{};
     std::shared_future<Stage> future;
     std::vector<std::function<void()>> continuations;
 
@@ -315,6 +349,17 @@ struct StageTask {
             cbs.swap(continuations);
         }
         for (auto &cb : cbs) cb();
+    }
+    // False when the task has no stage for a caller that needs one.
+    bool request(bool need) {
+        std::lock_guard guard(lock);
+        needed |= need;
+        return !(need && lost);
+    }
+    // Whether nobody needs the stage, which ends the task.
+    bool lose() {
+        std::lock_guard guard(lock);
+        return lost = !needed;
     }
 
     void on_complete(std::function<void()> cb) {
@@ -343,6 +388,22 @@ struct PipelineChoice {
 };
 using Future = std::shared_future<std::shared_ptr<PipelineChoice>>;
 using PipelinePromise = std::promise<std::shared_ptr<PipelineChoice>>;
+bool is_ready(const Future &future) { return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }
+// What a queued draw waits for. When its stopgap fails it uses the exact pipeline, which takes the same packet.
+struct QueuedPipeline {
+    Future future, exact;
+    bool failed() const {
+        if (!exact.valid() || !is_ready(future)) return false;
+        try { future.get(); return false; }
+        catch (const std::exception &) { return true; }
+    }
+    const Future &chosen() const { return failed() ? exact : future; }
+    bool ready() const { return is_ready(future) && (!failed() || is_ready(exact)); }
+    void wait() const {
+        future.wait();
+        chosen().wait();
+    }
+};
 struct PipelineStateHash {
     size_t operator()(const PipelineState &s) const noexcept {
         uint64_t h = s.color_count;
@@ -366,6 +427,8 @@ struct PipelineSlot {
     abi::TextureBinding texture_binding{};
     bool push_registers{};
     abi::InlineBlocks vs_inline{}, ps_inline{};
+    // Of the exact pipelines that a stopgap stands in for.
+    std::shared_ptr<HeldJobs> held;
     PipelinePtr ready;
     bool settled{};
     uint64_t last_used{};
@@ -419,6 +482,9 @@ struct Program {
     std::array<StageVariant<TranslatedPs>,3> compiled_ps;
     PipelineSet generic;
     std::unique_ptr<PipelineSet> specialized;
+    // Pipelines that draw until the exact one is ready. Their stages are those of the generic set.
+    PipelineSet stopgap;
+    std::optional<std::array<StageDigest,2>> stopgap_digests;
     uint8_t clip_distances{};
     bool fragment_clip{};
     uint16_t vs_tex_mask{}, ps_tex_mask{}, ps_shadow_mask{};
@@ -601,7 +667,7 @@ class CapturePipeline {
     Device &device;
 public:
     VkPipeline handle{};
-    CapturePipeline(Device &device, const std::vector<uint32_t> &spirv) : device(device) {
+    CapturePipeline(Device &device, const std::vector<uint32_t> &spirv, VkPipelineCache cache) : device(device) {
         std::optional<Module> module;
         VkShaderModuleCreateInfo mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -617,7 +683,7 @@ public:
             module.emplace(device.logical(),spirv);
             info.stage.module = module->handle;
         }
-        check(vkCreateComputePipelines(device.logical(),device.pipeline_cache(),1,&info,nullptr,&handle),"create stream capture pipeline");
+        check(vkCreateComputePipelines(device.logical(),cache,1,&info,nullptr,&handle),"create stream capture pipeline");
     }
     ~CapturePipeline() { vkDestroyPipeline(device.logical(),handle,nullptr); }
     CapturePipeline(const CapturePipeline &) = delete;
@@ -752,6 +818,72 @@ struct StageInput {
         return (code == other.code || code->bytes == other.code->bytes) && regs == other.regs && views == other.views;
     }
 };
+// What the instructions of a stored shader say about the draws that will use it.
+struct ShaderUse {
+    std::array<abi::ViewClass, 16> views{};
+    bool writes_stream{}, integer_or{};
+};
+ShaderUse predict_use(std::string_view code, bool cube_arrays) {
+    ShaderUse use;
+    const uint32_t size = uint32_t(code.size() / 8);
+    const auto word = [&](size_t index) {
+        uint32_t v = 0;
+        if (index < size_t(size) * 2) std::memcpy(&v, code.data() + index * 4, 4);
+        return v;
+    };
+    // Per unit, the most specific view any instruction needs.
+    std::array<uint8_t, 16> rank{};
+    std::vector<uint8_t> seen(size);
+    std::vector<uint32_t> stack{0};
+    while (!stack.empty()) {
+        const uint32_t pc = stack.back();
+        stack.pop_back();
+        if (pc >= size || seen[pc]) continue;
+        seen[pc] = 1;
+        const uint32_t lo = word(size_t(pc) * 2), hi = word(size_t(pc) * 2 + 1), op = hi >> 23 & 127;
+        const bool alu = hi >> 29 & 1;
+        if (alu || (!(hi >> 21 & 1) && op != 0x14)) stack.push_back(pc + 1);
+        if (alu) {
+            const size_t first = lo & 0x3fffff, count = (hi >> 18 & 127) + 1;
+            for (size_t k = 0; k < count;) {
+                unsigned literals = 0;
+                for (bool last = false; !last && k < count; ++k) {
+                    const uint32_t a = word((first + k) * 2), b = word((first + k) * 2 + 1);
+                    const bool op3 = (b >> 13 & 31) >= 4;
+                    use.integer_or |= !op3 && (b >> 7 & 0x3ff) == 0x31;
+                    if ((a & 511) == 253) literals = std::max(literals, (a >> 10 & 3) / 2 + 1);
+                    if ((a >> 13 & 511) == 253) literals = std::max(literals, (a >> 23 & 3) / 2 + 1);
+                    last = a >> 31;
+                }
+                k += literals;
+            }
+        } else if (hi >> 28 & 1) {
+            use.writes_stream |= op >= 0x20 && op <= 0x23;
+        } else if (op >= 1 && op <= 3) {
+            const uint32_t count = ((hi >> 10 & 7) | (hi >> 16 & 8)) + 1;
+            for (uint32_t n = 0; n < count; ++n) {
+                const size_t at = (size_t(lo) + n * 2) * 2;
+                const uint32_t w0 = word(at), w1 = word(at + 1), w2 = word(at + 2), tex = w0 & 31;
+                uint32_t unit = w0 >> 8 & 255;
+                if (unit >= 160 && unit < 176) unit -= 160;
+                if (unit >= 16 || tex == 0 || tex == 7 || tex == 8 || tex == 11 || tex == 12) continue;
+                const uint32_t z = w2 >> 26 & 7, w = w2 >> 29;
+                uint8_t need = 0;
+                if (tex == 0x0e) need = 3;
+                else if (!(w1 >> 30 & 1)) need = 1;
+                else if (z == 4 || z == 7 || (tex >= 3 && tex <= 5)) need = 0;
+                else if ((w == 3 && z == 2) || w == 1) need = 3;
+                else if (z == 2 || z == 3) need = 2;
+                rank[unit] = std::max(rank[unit], need);
+            }
+        } else if (op >= 4 && op <= 0x12 && op != 5 && op != 0x0e) stack.push_back(lo);
+    }
+    for (unsigned unit = 0; unit < 16; ++unit)
+        use.views[unit].dim = std::array{abi::ViewDim::D2, abi::ViewDim::D2Array, abi::ViewDim::D3,
+                                         cube_arrays ? abi::ViewDim::CubeArray : abi::ViewDim::Cube}[rank[unit]];
+    return use;
+}
+
 struct ShaderBytes {
     struct BoundEntry {
         uint32_t size{};
@@ -1486,12 +1618,47 @@ VkRect2D draw_scissor_rect(const State &s, VkExtent2D extent, uint32_t pad = 0) 
 }
 }
 
+struct StageOptions {
+    abi::StageCompileOptions vs, ps;
+    abi::InlineBlocks vs_inline, ps_inline;
+};
+StageOptions stage_options(const Device &device, const Program &program, const PipelineSet &set, const PipelineState &state) {
+    StageOptions out;
+    // Avoid making the driver inline the software border taps only to specialize them away.
+    const auto options = [&device](const auto &stage, bool border, abi::InlineBlocks &layout) {
+        using S = std::decay_t<decltype(stage)>;
+        auto opt = compile_options(device, bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
+        opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
+        const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
+        opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
+        layout = direct ? abi::inline_blocks(stage.reflection.caps) : abi::InlineBlocks{};
+        opt.inline_blocks = layout.mask != 0;
+        if (direct && stage.reflection.caps.alu_vector_count)
+            opt.register_binding = device.push_registers ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
+        return opt;
+    };
+    out.vs = options(program.vs, state.vs_soft_border, out.vs_inline);
+    out.vs.fetch_formats = set.fetch_formats;
+    out.vs.clip_distances = program.clip_distances;
+    out.vs.fragment_clip = program.fragment_clip;
+    out.ps = options(program.ps, state.ps_textures != PsTextureMode::Normal, out.ps_inline);
+    out.ps.minor_axis = state.ps_textures == PsTextureMode::MinorAxis;
+    if (program.fragment_clip) {
+        out.ps.clip_distances = program.clip_distances;
+        out.ps.fragment_clip = true;
+    }
+    if (out.ps.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
+        out.ps.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
+    return out;
+}
+
 struct Raster::Impl {
     Device &device;
     Recorder &r;
     Resources &resources;
     PipelineFactory pipeline_factory;
     WarmArchive archive;
+    std::unique_ptr<PreparedShaders> prepared_shaders;
     std::span<const WarmPipelineRecipe> pending_prewarm;
     // Draws record without color writes, for the draw mask (gx2_vk_debug.h).
     bool mask_colors{};
@@ -1568,7 +1735,7 @@ struct Raster::Impl {
     // Counts programs erased, so pointers into a program's reflection never outlive it unnoticed.
     uint64_t program_evict_epoch{};
     const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
-    // Draw with a stopgap pipeline that can be compiled in advance until the exact one is ready.
+    // Draw with a stopgap pipeline that was compiled in advance until the exact one is ready.
     const bool generic_first = std::getenv("RECOMP_LATTE_GENERIC_FIRST") != nullptr;
     std::vector<Packet> pending;
     unsigned recorded_draws{};
@@ -1581,7 +1748,7 @@ struct Raster::Impl {
     std::vector<ImagePtr> batch_images;
     std::vector<PipelinePtr> batch_pipelines;
     std::vector<std::shared_ptr<void>> batch_owners;
-    std::vector<Future> batch_futures;
+    std::vector<QueuedPipeline> batch_futures;
     FrameArena arena;
     FlatMap<Image *,uint32_t> batch_img_seen;
     FlatSet<const void *> batch_pipe_seen, batch_owner_seen;
@@ -1921,7 +2088,8 @@ struct Raster::Impl {
         if (owner && batch_owner_seen.insert(owner.get()).second) batch_owners.push_back(owner);
     }
     Impl(Device &dev, Recorder &rec, Resources &res, uint64_t title)
-        : device(dev), r(rec), resources(res), pipeline_factory(dev), archive(dev,title),
+        : device(dev), r(rec), resources(res),
+        pipeline_factory(dev,[this](const StageDigest &digest) { return prepared_cache(digest); }), archive(dev,title),
         image_scope(dev.descriptors().capacity.images),
         image_stages(dev.descriptors().capacity.images) {
         cube_linear_gather_823 = device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -1942,9 +2110,15 @@ struct Raster::Impl {
         if (archive.file.enabled()) {
             auto prefetched = archive.file.take_prefetched(dev);
             auto loaded = prefetched ? std::move(*prefetched) : archive.file.load();
+            prepared_shaders = loaded.prepared ? std::move(loaded.prepared) : archive.file.load_prepared();
+            const auto prepared = [&](const StageDigest &digest) {
+                return prepared_shaders->state(digest) == PreparedShaders::State::Ready ? std::optional(digest) : std::nullopt;
+            };
             for (auto &saved : loaded.recipes) {
                 if (archive.recipes.size() >= PipelineArchive::limit) break;
                 if (!archive.recipe_keys.insert(saved.key).second) continue;
+                saved.vertex.prepared = prepared(saved.key.vertex);
+                saved.fragment.prepared = prepared(saved.key.fragment);
                 const auto &recipe = archive.recipes.emplace_back(std::move(saved));
                 archive.prewarmed_vs.try_emplace(recipe.key.vertex,&recipe.vertex);
                 archive.prewarmed_ps.try_emplace(recipe.key.fragment,&recipe.fragment);
@@ -1956,12 +2130,20 @@ struct Raster::Impl {
             for (auto &saved : loaded.captures) prewarm_capture(std::move(saved));
         }
     }
+    std::shared_ptr<PipelineCache> prepared_cache(const StageDigest &digest) {
+        const auto data = prepared_shaders->driver(digest);
+        return data.empty() ? nullptr : std::make_shared<PipelineCache>(device,data);
+    }
+    std::shared_ptr<CapturePipeline> build_capture(const StageDigest &digest, const std::vector<uint32_t> &spirv) {
+        const auto cache = prepared_shaders ? prepared_cache(digest) : nullptr;
+        return std::make_shared<CapturePipeline>(device,spirv,cache ? cache->handle : device.pipeline_cache());
+    }
     void prewarm_capture(std::vector<uint32_t> saved) {
         const auto digest = hash_spirv_words(saved);
         if (!archive.capture_keys.insert(digest).second) return;
         const auto &spirv = archive.captures.emplace_back(std::move(saved));
-        auto task = std::make_shared<std::packaged_task<std::shared_ptr<CapturePipeline>()>>([this,&spirv] {
-            return std::make_shared<CapturePipeline>(device,spirv);
+        auto task = std::make_shared<std::packaged_task<std::shared_ptr<CapturePipeline>()>>([this,&spirv,digest] {
+            return build_capture(digest,spirv);
         });
         auto &warm = warm_captures[digest];
         warm.pipeline = task->get_future();
@@ -1974,7 +2156,7 @@ struct Raster::Impl {
             try { return warm.mapped().pipeline.get(); }
             catch (const std::exception &) {} // Build it again here, where the draw can report an error.
         }
-        auto pipeline = std::make_shared<CapturePipeline>(device,spirv);
+        auto pipeline = build_capture(digest,spirv);
         archive.remember_capture(digest,spirv);
         return pipeline;
     }
@@ -2015,30 +2197,36 @@ struct Raster::Impl {
             std::lock_guard lock(archive.lock);
             trigger = archive.claim_save();
         }
-        if (trigger) compiler.post([this] { archive.save_snapshot(device); }, true);
+        if (trigger) compiler.post([this] { archive.save_snapshot(device); }, Compiler::Priority::Idle);
     }
 
     std::shared_ptr<PipelineChoice> build_pipeline(const PipelineState &state,
-                                                    const TranslatedVs &vs,const TranslatedPs &ps) {
+                                                    const TranslatedVs &vs,const TranslatedPs &ps, bool stopgap = false,
+                                                    const PipelineFactory::StageCache &caches = {}) {
         auto build = pipeline_factory.build(state,vs,ps,[this](auto vertex, auto fragment) {
             compiler.parallel(std::move(vertex),std::move(fragment));
-        });
+        },caches);
         auto choice = std::make_shared<PipelineChoice>();
         choice->selected = std::move(build.pipeline);
-        if (build.libraries.front())
+        // A stopgap is replaced before an optimized link of it would pay off.
+        if (build.libraries.front() && !stopgap)
             choice->optimized = compiler.schedule([this,parts=std::move(build.libraries)] {
                 return pipeline_factory.link(parts,true);
-            },true);
+            },Compiler::Priority::Idle);
         return choice;
     }
 
+    void post(const std::shared_ptr<HeldJobs> &held, std::function<void()> job) {
+        if (held) held->post(compiler,std::move(job));
+        else compiler.post(std::move(job));
+    }
     template<typename Stage,typename Cache,typename Prewarmed>
     std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, const Prewarmed &prewarmed,
                                               const abi::StageCompileOptions &options, const StageDigest &digest,
-                                              bool background = false) {
+                                              bool needed, const std::shared_ptr<HeldJobs> &held) {
         auto [it,new_module] = cache.try_emplace(digest);
         it->second.last_used = ++module_epoch;
-        if (new_module) {
+        if (new_module || !it->second.task->request(needed)) {
             const size_t cap = std::max<size_t>(4096, 2 * program_limit);
             if (cache.size() > cap) {
                 auto victim = cache.end();
@@ -2049,12 +2237,14 @@ struct Raster::Impl {
                 if (victim != cache.end()) cache.erase(victim);
             }
             auto task = std::make_shared<StageTask<Stage>>();
+            task->needed = needed;
             it->second.task = task;
             if (auto found = prewarmed.find(digest); found != prewarmed.end()) {
                 Stage merged = source;
                 merged.spirv = found->second->spirv;
                 merged.spirv_hash = found->second->spirv_hash;
                 merged.has_spirv_hash = found->second->has_spirv_hash;
+                merged.prepared = found->second->prepared;
                 merged.compile_options = options;
                 std::promise<Stage> promise;
                 promise.set_value(std::move(merged));
@@ -2062,11 +2252,23 @@ struct Raster::Impl {
                 task->done = true;
                 return task;
             }
-            ++counts.stages;
+            const bool stored = prepared_shaders && prepared_shaders->state(digest) == PreparedShaders::State::Ready;
+            counts.stages += !stored;
             auto promise = std::make_shared<std::promise<Stage>>();
             task->future = promise->get_future().share();
-            compiler.post([stage=source,options,measure=shader_times,promise,task]() mutable {
+            post(held,[this,stored,stage=source,options,digest,measure=shader_times,promise,task]() mutable {
                 try {
+                    if (stored) stage.spirv = prepared_shaders->spirv(digest);
+                    if (!stage.spirv.empty()) {
+                        stage.spirv_hash = hash_spirv_words(stage.spirv);
+                        stage.has_spirv_hash = true;
+                        stage.prepared = digest;
+                        stage.compile_options = options;
+                        promise->set_value(std::move(stage));
+                        task->complete();
+                        return;
+                    }
+                    if (stored && task->lose()) throw std::runtime_error("a prepared stage is damaged");
                     const auto start = measure ? SDL_GetTicksNS() : 0;
                     compile_stage(stage,options);
                     if (!stage.error.empty()) throw std::invalid_argument(stage.error);
@@ -2081,7 +2283,7 @@ struct Raster::Impl {
                     promise->set_exception(std::current_exception());
                 }
                 task->complete();
-            },background);
+            });
         }
         return it->second.task;
     }
@@ -2113,45 +2315,77 @@ struct Raster::Impl {
         return *fixed;
     }
 
-    // A background request leaves the vertex stage and its library to the workers that link in the background.
-    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, PipelineSlot &slot, bool background = false) {
-        slot.from_archive = false;
-        // Avoid making the driver inline the software border taps only to specialize them away.
-        const auto options = [this](const auto &stage, bool border, abi::InlineBlocks &layout) {
-            using S = std::decay_t<decltype(stage)>;
-            auto opt = compile_options(device, bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
-            opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
-            const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
-            opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
-            layout = direct ? abi::inline_blocks(stage.reflection.caps) : abi::InlineBlocks{};
-            opt.inline_blocks = layout.mask != 0;
-            return opt;
-        };
-        auto vs_opt = options(program.vs, state.vs_soft_border, slot.vs_inline);
-        vs_opt.fetch_formats = set.fetch_formats;
-        vs_opt.clip_distances = program.clip_distances;
-        vs_opt.fragment_clip = program.fragment_clip;
-        auto ps_opt = options(program.ps, state.ps_textures != PsTextureMode::Normal, slot.ps_inline);
-        ps_opt.minor_axis = state.ps_textures == PsTextureMode::MinorAxis;
-        if (program.fragment_clip) {
-            ps_opt.clip_distances = program.clip_distances;
-            ps_opt.fragment_clip = true;
+    // How the set has the stopgap's stages. One that turns out to be damaged goes missing.
+    std::array<PreparedShaders::State,2> stopgap_stages(Program &program) {
+        auto &digests = program.stopgap_digests;
+        if (!digests) {
+            const auto options = stage_options(device,program,program.stopgap,{});
+            digests = {make_stage_module_digest(program.vs,options.vs),make_stage_module_digest(program.ps,options.ps)};
         }
-        if (ps_opt.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
-            ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
+        return {prepared_shaders->state((*digests)[0]),prepared_shaders->state((*digests)[1])};
+    }
+    // Says why a draw that needs a new pipeline has no stopgap in spite of a set.
+    void log_unprepared(Program &program) {
+        const auto name = [&](PreparedShaders::State stage) {
+            switch (stage) {
+            case PreparedShaders::State::Ready: return "ready";
+            case PreparedShaders::State::TooLarge: return "too large";
+            case PreparedShaders::State::Failed: return "failed";
+            case PreparedShaders::State::Missing: break;
+            }
+            return prepared_shaders->complete() ? "not predicted" : "not done yet";
+        };
+        const auto stages = stopgap_stages(program);
+        const bool ready = stages[0] == PreparedShaders::State::Ready && stages[1] == PreparedShaders::State::Ready;
+        log_line("Latte unprepared: vertex shader %s, pixel shader %s%s",name(stages[0]),name(stages[1]),
+                 ready ? ", other draw state" : "");
+    }
+
+    // Whether the libraries of the stopgap for this draw were compiled in advance. It must match Preparation::pair.
+    bool stopgap_prepared(Program &program, const PipelineState &state) {
+        if (!prepared_shaders) return false;
+        // Values the libraries depend on. Drivers that set them while drawing leave them at their defaults here.
+        if (state.vs_soft_border || state.ps_textures != PsTextureMode::Normal || state.wireframe || state.remap_z ||
+            state.clamp_z || state.provoking_last || state.alpha_to_coverage ||
+            state.sample_shading != program.ps.reflection.caps.uses_sample_shading ||
+            (state.sample_shading && state.samples != VK_SAMPLE_COUNT_1_BIT) ||
+            topology_class(state.primitive) == VK_PRIMITIVE_TOPOLOGY_LINE_LIST) return false;
+        return stopgap_stages(program) == std::array{PreparedShaders::State::Ready,PreparedShaders::State::Ready} &&
+            check_gpl_pair_compatibility(program.vs.reflection,program.ps.reflection,device.independent_interpolation).gpl_linkable;
+    }
+
+    using OpenedCaches = std::map<StageDigest,std::shared_ptr<PipelineCache>>;
+    // Whether the set has the stage and its driver cache. A cache that is read to find out goes to opened.
+    template<class Stage> bool is_prepared(StageTask<Stage> &task, OpenedCaches &opened) {
+        try {
+            const auto &digest = task.future.get().prepared;
+            if (!digest) return false;
+            if (prepared_shaders->checked(*digest)) return true;
+            auto cache = prepared_cache(*digest);
+            return cache && opened.emplace(*digest,std::move(cache)).second;
+        } catch (const std::exception &) { return false; }
+    }
+
+    // Archived asks only for a pipeline that is there or on its way, and may get none.
+    enum class PipelineUse { Draw, Archived, Stopgap };
+    // A stopgap stays out of the archive, which holds the pipelines to build when the title starts. A request for
+    // a draw that has a stopgap passes the held jobs of that one.
+    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, PipelineSlot &slot, PipelineUse use,
+                            const std::shared_ptr<HeldJobs> &held) {
+        slot.from_archive = false;
+        const auto options = stage_options(device,program,set,state);
+        const auto &vs_opt = options.vs;
+        const auto &ps_opt = options.ps;
+        slot.vs_inline = options.vs_inline;
+        slot.ps_inline = options.ps_inline;
         slot.texture_binding = ps_opt.texture_binding;
         slot.push_registers = device.push_registers;
-        const auto registers = slot.push_registers ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
-        if (vs_opt.emitter == abi::SpirvEmitter::Direct && program.vs.reflection.caps.alu_vector_count)
-            vs_opt.register_binding = registers;
-        if (ps_opt.emitter == abi::SpirvEmitter::Direct && program.ps.reflection.caps.alu_vector_count)
-            ps_opt.register_binding = registers;
         auto &vs = set.compiled_vs[vs_opt.omit_soft_border][vs_opt.register_binding == abi::RegisterBinding::Push];
         auto &ps = program.compiled_ps[ps_opt.minor_axis ? 2 : ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
         if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
         std::optional<WarmPipelineKey> key;
-        if (archive.file.enabled()) {
+        if (archive.file.enabled() && use != PipelineUse::Stopgap) {
             key = WarmPipelineKey{*vs.digest,*ps.digest,state};
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
@@ -2163,8 +2397,10 @@ struct Raster::Impl {
                 return *future;
             }
         }
-        if (!vs.task) vs.task = compile(program.vs,vertex_modules,archive.prewarmed_vs,vs_opt,*vs.digest,background);
-        if (!ps.task) ps.task = compile(program.ps,pixel_modules,archive.prewarmed_ps,ps_opt,*ps.digest,background);
+        if (use == PipelineUse::Archived) return {};
+        const bool needed = use != PipelineUse::Stopgap;
+        if (!vs.task || !vs.task->request(needed)) vs.task = compile(program.vs,vertex_modules,archive.prewarmed_vs,vs_opt,*vs.digest,needed,held);
+        if (!ps.task || !ps.task->request(needed)) ps.task = compile(program.ps,pixel_modules,archive.prewarmed_ps,ps_opt,*ps.digest,needed,held);
         auto pipe_promise = std::make_shared<PipelinePromise>();
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
@@ -2178,14 +2414,26 @@ struct Raster::Impl {
         auto remaining = std::make_shared<std::atomic<int>>(2);
         auto vs_task = vs.task;
         auto ps_task = ps.task;
-        auto on_stage = [this,state,key,vs_task,ps_task,pipe_promise,remaining,background]() mutable {
+        // Those that wait for this stopgap.
+        std::shared_ptr<HeldJobs> waiting;
+        if (use == PipelineUse::Stopgap) waiting = slot.held = std::make_shared<HeldJobs>();
+        auto on_stage = [this,state,key,vs_task,ps_task,pipe_promise,remaining,held,waiting]() mutable {
             if (remaining->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-            compiler.post([this,state,key,vs_task=std::move(vs_task),ps_task=std::move(ps_task),
-                           pipe_promise=std::move(pipe_promise)]() mutable {
+            post(held,[this,state,key,waiting,vs_task=std::move(vs_task),ps_task=std::move(ps_task),
+                       pipe_promise=std::move(pipe_promise)]() mutable {
                 try {
+                    OpenedCaches opened;
+                    if (waiting) {
+                        const bool good = is_prepared(*vs_task,opened) && is_prepared(*ps_task,opened);
+                        waiting->release(compiler,good ? Compiler::Priority::Background : Compiler::Priority::Draw);
+                        if (!good) throw std::runtime_error("a prepared stage is damaged");
+                    }
                     const auto &vs = vs_task->future.get();
                     const auto &ps = ps_task->future.get();
-                    auto choice = build_pipeline(state,vs,ps);
+                    auto choice = build_pipeline(state,vs,ps,bool(waiting),[&](const StageDigest &digest) {
+                        const auto it = opened.find(digest);
+                        return it == opened.end() ? prepared_cache(digest) : it->second;
+                    });
                     if (key) archive.complete(*key,*pipe_promise,std::move(choice));
                     else pipe_promise->set_value(std::move(choice));
                 } catch (...) {
@@ -2195,11 +2443,11 @@ struct Raster::Impl {
                 }
                 try {
                     if (key && archive.remember(*key,vs_task->future.get(),ps_task->future.get()))
-                        compiler.post([this] { archive.save_snapshot(device); }, true);
+                        compiler.post([this] { archive.save_snapshot(device); }, Compiler::Priority::Idle);
                 } catch (const std::exception &e) {
                     log_line("Vulkan recipe cache update failed: %s",e.what());
                 }
-            },background);
+            });
         };
         vs_task->on_complete(on_stage);
         ps_task->on_complete(on_stage);
@@ -2629,7 +2877,7 @@ struct Raster::Impl {
     }
     void issue(std::span<Packet> group, const AttachmentSet &att, std::span<const DrawState> draw_states,
                std::span<const Packet::TextureUse> all_textures, std::span<const ImagePtr> images,
-               std::span<Future> futures, std::span<const OcclusionInterval> queries, uint16_t dead = 0,
+               std::span<const QueuedPipeline> futures, std::span<const OcclusionInterval> queries, uint16_t dead = 0,
                std::span<const Crop *const> resolves = {}) {
         if (!++scope) {
             std::ranges::fill(image_scope,0);
@@ -2638,8 +2886,7 @@ struct Raster::Impl {
         bool any_unready = false;
         if (!futures.empty()) {
             for (const auto &draw : group) {
-                if (draw.deferred_idx != UINT32_MAX &&
-                    futures[draw.deferred_idx].wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                if (draw.deferred_idx != UINT32_MAX && !futures[draw.deferred_idx].ready()) {
                     any_unready = true;
                     break;
                 }
@@ -2662,7 +2909,7 @@ struct Raster::Impl {
         for (auto &draw : group) {
             if (draw.deferred_idx != UINT32_MAX) {
                 try {
-                    PipelinePtr pipeline = futures[draw.deferred_idx].get()->get();
+                    PipelinePtr pipeline = futures[draw.deferred_idx].chosen().get()->get();
                     r.retain(pipeline);
                     draw.ready = pipeline->handle;
                 } catch (const std::invalid_argument &e) {
@@ -4678,21 +4925,23 @@ struct Raster::Impl {
         }
         const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
             fetch_inputs.decode(s,shader_bytes,shader_bytes.key(resources.current_batch()));
-        const auto pipeline_slot = [&](PipelineSet &set, const PipelineState &state, bool background) -> PipelineSlot & {
+        const auto pipeline_slot = [&](PipelineSet &set, const PipelineState &state, PipelineUse use,
+                                       const std::shared_ptr<HeldJobs> &held = {}) -> PipelineSlot & {
             auto &slot = set.lookup(state, device.eds3_blend);
             if (!slot.future.valid()) {
+                slot.future = request_pipeline(prog,set,state,slot,use,held);
+                if (!slot.future.valid()) return slot;
                 ++counts.pipelines;
-                slot.future = request_pipeline(prog,set,state,slot,background);
                 counts.cached += slot.from_archive;
                 if (!pending_prewarm.empty()) prewarm_next();
             }
             // A draw can retain an in-flight prewarm even after the archive drops a failed build.
-            if (slot.from_archive && slot.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            if (slot.from_archive && is_ready(slot.future)) {
                 slot.from_archive = false;
                 try {
                     slot.future.get();
                 } catch (...) {
-                    slot.future = request_pipeline(prog,set,state,slot,background);
+                    slot.future = request_pipeline(prog,set,state,slot,use,held);
                 }
             }
             return slot;
@@ -4700,20 +4949,31 @@ struct Raster::Impl {
         auto &set = pipelines_for(prog, layout, s);
         const auto ready = [&](PipelineSet &set, const PipelineState &state) {
             const auto &slot = set.lookup(state, device.eds3_blend);
-            return slot.settled || (slot.future.valid() && slot.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+            return slot.settled || (slot.future.valid() && is_ready(slot.future));
         };
         PipelineSlot *chosen{};
-        if (generic_first && !ready(set, state)) {
+        Future exact;
+        if (generic_first && !ready(set, state)) pipeline_slot(set, state, PipelineUse::Archived);
+        if (generic_first && !ready(set, state) && stopgap_prepared(prog, state)) {
             // The stopgap does not depend on the vertex layout or on whether the draw tests alpha.
             auto open = state;
             if (prog.ps.reflection.caps.uses_alpha_test) open.alpha_test |= abi::kAlphaTestEnable;
             if (&set != &prog.generic || open.alpha_test != state.alpha_test) {
                 // It goes first, so the fragment stage the two share is not left to the background.
-                chosen = &pipeline_slot(prog.generic,open,false);
-                pipeline_slot(set,state,true);
+                auto &stopgap = pipeline_slot(prog.stopgap,open,PipelineUse::Stopgap);
+                exact = pipeline_slot(set,state,PipelineUse::Draw,stopgap.held).future;
+                if (!QueuedPipeline{stopgap.future,exact}.failed()) {
+                    chosen = &stopgap;
+                    ++counts.stopgaps;
+                } else {
+                    exact = {};
+                }
             }
+        } else if (generic_first && frame_timeline::enabled && !set.lookup(state,device.eds3_blend).future.valid() &&
+                   prepared_shaders && prepared_shaders->size()) {
+            log_unprepared(prog);
         }
-        if (!chosen) chosen = &pipeline_slot(set,state,false);
+        if (!chosen) chosen = &pipeline_slot(set,state,PipelineUse::Draw);
         auto &slot = *chosen;
         constexpr size_t max_pending_draws = 1024;
         if (pending.size() >= max_pending_draws) flush();
@@ -4868,51 +5128,41 @@ struct Raster::Impl {
         }
         VkPipeline ready_pipe = VK_NULL_HANDLE;
         uint32_t deferred_idx = UINT32_MAX;
+        const auto defer = [&] {
+            deferred_idx = uint32_t(batch_futures.size());
+            batch_futures.push_back({slot.future,exact});
+        };
         if (slot.settled && slot.ready) {
             ready_pipe = slot.ready->handle;
             retain_batch_pipeline(slot.ready);
         } else {
+            const auto use_choice = [&] {
+                auto choice = slot.future.get();
+                auto ready = choice->get();
+                if (!choice->is_settled()) return defer();
+                slot.ready = std::move(ready);
+                slot.settled = true;
+                ready_pipe = slot.ready->handle;
+                retain_batch_pipeline(slot.ready);
+            };
+            const QueuedPipeline queued{slot.future,exact};
             if (sync) {
-                if (slot.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                if (!queued.ready()) {
                     const auto start = profile ? SDL_GetTicksNS() : 0;
                     SchedUnlockGuard unlock;
                     guest_clock::CompileHold hold;
-                    slot.future.wait();
+                    queued.wait();
                     if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
                 }
-                auto choice = slot.future.get();
-                auto ready = choice->get();
-                if (choice->is_settled()) {
-                    slot.ready = std::move(ready);
-                    slot.settled = true;
-                    ready_pipe = slot.ready->handle;
-                    retain_batch_pipeline(slot.ready);
-                } else {
-                    deferred_idx = uint32_t(batch_futures.size());
-                    batch_futures.push_back(slot.future);
-                }
-            } else if (slot.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                // The slot must not keep the exact pipeline, which fits only one vertex layout.
+                if (queued.failed()) defer();
+                else use_choice();
+            } else if (!queued.ready()) {
                 ++counts.deferred;
-                deferred_idx = uint32_t(batch_futures.size());
-                batch_futures.push_back(slot.future);
+                defer();
             } else {
-                try {
-                    auto choice = slot.future.get();
-                    auto ready = choice->get();
-                    if (choice->is_settled()) {
-                        slot.ready = std::move(ready);
-                        slot.settled = true;
-                        ready_pipe = slot.ready->handle;
-                        retain_batch_pipeline(slot.ready);
-                    } else {
-                        deferred_idx = uint32_t(batch_futures.size());
-                        batch_futures.push_back(slot.future);
-                    }
-                } catch (...) {
-                    // Leave future on packet so issue() reports the failure as before.
-                    deferred_idx = uint32_t(batch_futures.size());
-                    batch_futures.push_back(slot.future);
-                }
+                try { use_choice(); }
+                catch (...) { defer(); } // issue() reports the failure.
             }
         }
         const bool skip_notes = same_att && (!depth_writes || previous.depth_writes);
@@ -4990,9 +5240,7 @@ struct Raster::Impl {
         // a long submission. Don't force a wait on a pipeline that's still compiling.
         constexpr unsigned draws_per_submission = 128;
         if (++recorded_draws >= draws_per_submission) {
-            if (std::ranges::all_of(batch_futures,[](const Future &future) {
-                    return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-                })) {
+            if (std::ranges::all_of(batch_futures,&QueuedPipeline::ready)) {
                 flush();
                 r.finish(false);
                 recorded_draws = 0;
@@ -5039,5 +5287,283 @@ void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, 
     catch (const std::invalid_argument &e) {
         if (latte::count_feature(e.what()) == 1) log_line("Vulkan unsupported draw: %s",e.what());
     }
+}
+
+namespace {
+// A stored shader as draws would bind it, with the views its instructions ask for.
+struct StoredStage {
+    StageInput input;
+    ShaderUse use;
+    std::array<uint32_t,16> dims;
+    StoredStage(const Device &device, const StoredShader &shader, bool vertex) : use(predict_use(shader.code,device.enabled.imageCubeArray)) {
+        input.code = std::make_shared<ShaderBlob>();
+        input.code->bytes = shader.code;
+        input.regs = shader.regs;
+        const auto masks = input.code->usage(vertex,true);
+        if (vertex) canonicalize_vs_regs(input.regs,RingStage::None,masks.param_mask);
+        else canonicalize_ps_regs(input.regs);
+        for (unsigned i = 0; i < 16; ++i) if (masks.tex_mask & (1u << i)) input.views[i] = use.views[i];
+        dims = sampler_dims(input);
+    }
+    const uint8_t *code() const { return reinterpret_cast<const uint8_t *>(input.code->bytes.data()); }
+    uint32_t size() const { return uint32_t(input.code->bytes.size()); }
+    VsTranslateInput vertex() const {
+        VsTranslateInput out{code(),size(),input.regs.data(),52,dims.data(),input.views.data()};
+        out.vertex_id = out.register_draw = true;
+        return out;
+    }
+};
+
+class Preparation {
+    struct Item { uint32_t vs, ps; bool integer_target; };
+    static constexpr uint32_t no_pixel = UINT32_MAX;
+    enum class Outcome { Done, Stopped };
+    Device &device;
+    PipelineArchive archive;
+    std::unique_ptr<PreparedShaders> set;
+    std::vector<StoredStage> vertex, pixel;
+    std::vector<Item> items;
+    // Capture kernels for the archive: what it has or will get, those of the workers, and those being saved.
+    std::set<StageDigest> kernel_digests;
+    std::vector<std::vector<uint32_t>> kernels, unsaved_kernels;
+    std::mutex lock;
+    std::condition_variable changed, room;
+    // Stages that an item has taken on, so that others leave them alone.
+    std::set<StageDigest> taken;
+    size_t compiling_words{};
+    std::atomic<bool> stop{};
+    PrepareResult result;
+
+    Outcome too_large(const StageDigest &digest) {
+        set->skip(digest,PreparedShaders::State::TooLarge);
+        std::lock_guard guard(lock);
+        ++result.too_large;
+        return Outcome::Done;
+    }
+    template<class Build> Outcome make(const StageDigest &digest, const std::vector<uint32_t> &spirv, const Build &build) {
+        if (spirv.size() > max_prepared_words) return too_large(digest);
+        {
+            // The budget is for what the driver compiles at a time.
+            std::unique_lock guard(lock);
+            room.wait(guard,[&] { return stop || compiling_words + spirv.size() <= max_prepared_words; });
+            if (stop) return Outcome::Stopped;
+            compiling_words += spirv.size();
+        }
+        std::vector<std::byte> driver;
+        std::exception_ptr error;
+        try {
+            const auto cache = std::make_shared<PipelineCache>(device);
+            build(cache);
+            driver = cache->data();
+        } catch (...) { error = std::current_exception(); }
+        {
+            std::lock_guard guard(lock);
+            compiling_words -= spirv.size();
+        }
+        room.notify_all();
+        if (error) std::rethrow_exception(error);
+        if (driver.size() <= sizeof(VkPipelineCacheHeaderVersionOne)) throw std::runtime_error("the driver put nothing into its pipeline cache");
+        if (driver.size() > max_prepared_driver) return too_large(digest);
+        const bool added = set->add(digest,spirv,driver);
+        std::lock_guard guard(lock);
+        if (added) ++result.compiled;
+        else result.full = true;
+        return Outcome::Done;
+    }
+    // Compiles a stage with a cache of its own and adds it, unless that was done before. emit returns its SPIR-V. A full
+    // set gets no new stages, but looking up those it has keeps them from counting as unused.
+    template<class Emit, class Build> Outcome stage(const StageDigest &digest, const Emit &emit, const Build &build) {
+        bool full;
+        {
+            std::lock_guard guard(lock);
+            if (!taken.insert(digest).second) return Outcome::Done;
+            full = result.full;
+        }
+        const auto known = set->state(digest);
+        if (known == PreparedShaders::State::TooLarge) return too_large(digest);
+        if (set->intact(digest)) return Outcome::Done;
+        if (full) {
+            if (known == PreparedShaders::State::Failed) set->skip(digest,known);
+            return Outcome::Done;
+        }
+        try { return make(digest,emit(),build); }
+        catch (...) {
+            set->skip(digest,PreparedShaders::State::Failed);
+            throw;
+        }
+    }
+    Outcome capture(const Item &item) {
+        CaptureProgram program(device,vertex[item.vs].vertex());
+        if (!program.kernel.recipe.active_stream_mask) return Outcome::Done;
+        auto &spirv = program.kernel.recipe.spirv;
+        const auto digest = hash_spirv_words(spirv);
+        const auto outcome = stage(digest,[&]() -> auto & { return spirv; },
+                                   [&](const auto &cache) { CapturePipeline(device,spirv,cache->handle); });
+        if (set->state(digest) != PreparedShaders::State::Ready) return outcome;
+        std::lock_guard guard(lock);
+        if (kernel_digests.size() < PipelineArchive::capture_limit && kernel_digests.insert(digest).second) {
+            kernels.push_back(std::move(spirv));
+            ++result.kernels;
+        }
+        return outcome;
+    }
+    // Builds the stopgap libraries of one pair.
+    Outcome pair(const Item &item) {
+        const auto &ps = pixel[item.ps];
+        const bool emit_glsl = !use_direct_emitter();
+        Program program;
+        program.vs = translate_vs_glsl(vertex[item.vs].vertex(),emit_glsl);
+        std::array<abi::NumericClass,8> numeric{};
+        if (item.integer_target) numeric[0] = abi::NumericClass::UInt;
+        program.ps = translate_ps_glsl({ps.code(),ps.size(),ps.input.regs.data(),41,program.vs.reflection.varyings,ps.dims.data(),
+                                        ps.input.views.data(),numeric.data(),true,false,0},emit_glsl);
+        if (!program.vs.error.empty() || !program.ps.error.empty()) throw std::invalid_argument(program.vs.error+program.ps.error);
+        const auto compatibility = check_gpl_pair_compatibility(program.vs.reflection,program.ps.reflection,device.independent_interpolation);
+        if (!compatibility.gpl_linkable) throw std::invalid_argument(compatibility.diagnostic);
+        PipelineState state{};
+        state.color_count = program.ps.reflection.attachment_count();
+        for (unsigned i = 0; i < state.color_count; ++i)
+            state.colors[i].format = i == 0 && item.integer_target ? VK_FORMAT_R32_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+        state.sample_shading = program.ps.reflection.caps.uses_sample_shading;
+        if (program.ps.reflection.caps.uses_alpha_test) state.alpha_test = abi::kAlphaTestEnable;
+        const auto options = stage_options(device,program,program.stopgap,state);
+        const auto prepare = [&](auto &translated, const abi::StageCompileOptions &opt) {
+            const auto digest = make_stage_module_digest(translated,opt);
+            const auto emit = [&]() -> auto & {
+                compile_stage(translated,opt);
+                if (!translated.error.empty()) throw std::invalid_argument(translated.error);
+                return translated.spirv;
+            };
+            return stage(digest,emit,[&](const auto &cache) {
+                translated.prepared = digest;
+                PipelineFactory(device,[&](const StageDigest &) { return cache; })
+                    .build(state,program.vs,program.ps,[&](auto build_vertex, auto build_fragment) {
+                        if constexpr (std::is_same_v<decltype(translated),TranslatedVs &>) build_vertex();
+                        else build_fragment();
+                    });
+            });
+        };
+        const auto outcome = prepare(program.vs,options.vs);
+        return outcome == Outcome::Done ? prepare(program.ps,options.ps) : outcome;
+    }
+    void work(const Item &item) {
+        Outcome outcome = Outcome::Done;
+        std::string error;
+        try { outcome = item.ps == no_pixel ? capture(item) : pair(item); }
+        catch (const std::exception &e) { error = e.what(); }
+        std::lock_guard guard(lock);
+        if (outcome == Outcome::Stopped) return;
+        if (!error.empty()) { ++result.failed; ++result.errors[error]; }
+        ++result.done;
+    }
+    bool save(bool complete) {
+        try {
+            {
+                std::lock_guard guard(lock);
+                std::ranges::move(kernels,std::back_inserter(unsaved_kernels));
+                kernels.clear();
+            }
+            if (!unsaved_kernels.empty()) {
+                // The title builds the kernels in its archive when it starts.
+                auto saved = archive.load();
+                for (const auto &spirv : unsaved_kernels)
+                    if (saved.captures.size() < PipelineArchive::capture_limit && std::ranges::find(saved.captures,spirv) == saved.captures.end())
+                        saved.captures.push_back(spirv);
+                if (!archive.store(saved.recipes,saved.captures)) return false;
+                unsaved_kernels.clear();
+            }
+            return set->save(complete);
+        } catch (const std::exception &e) {
+            log_line("Saving the prepared shaders failed: %s",e.what());
+            return false;
+        }
+    }
+public:
+    Preparation(Device &device, uint64_t title, const ShaderFiles &files, PreparedLimits limits)
+        : device(device), archive(device,title), set(archive.load_prepared(limits)) {
+        set->open_for_writing();
+        for (const auto &spirv : archive.load().captures) kernel_digests.insert(hash_spirv_words(spirv));
+        for (const auto &shader : files.vertex) vertex.emplace_back(device,shader,true);
+        for (const auto &shader : files.pixel) pixel.emplace_back(device,shader,false);
+        // Kernels that capture streams, then pairs. Pixel shaders with an integer OR may draw to integer targets.
+        for (uint32_t i = 0; i < vertex.size(); ++i) if (vertex[i].use.writes_stream) items.push_back({i,no_pixel,false});
+        for (const auto &[v,p] : files.pairs) {
+            items.push_back({v,p,false});
+            if (pixel[p].use.integer_or) items.push_back({v,p,true});
+        }
+        result.total = items.size();
+    }
+    PrepareResult run(unsigned workers, const std::atomic<bool> &cancel, const ShaderProgress &progress,
+                      const std::function<void(const PrepareResult &)> &leave) {
+        using Clock = std::chrono::steady_clock;
+        constexpr auto save_interval = std::chrono::seconds(30), grace = std::chrono::seconds(2);
+        auto next_save = Clock::now() + save_interval;
+        // The workers only compile. This thread reports, saves and notices cancel, also while they are in the driver.
+        std::atomic<size_t> next{};
+        unsigned running = 0;
+        std::vector<std::jthread> pool;
+        pool.reserve(workers);
+        try {
+            std::unique_lock guard(lock);
+            while (pool.size() < workers) {
+                try {
+                    pool.emplace_back([&] {
+                        host_cores::use_all();
+                        for (size_t i; !stop && (i = next++) < items.size();) work(items[i]);
+                        std::lock_guard guard(lock);
+                        --running;
+                        changed.notify_one();
+                    });
+                } catch (const std::system_error &) {
+                    if (pool.empty()) throw;
+                    break;
+                }
+                ++running;
+            }
+            auto deadline = Clock::time_point::max();
+            bool cancelled = false;
+            while (running) {
+                changed.wait_for(guard,std::chrono::milliseconds(200));
+                const auto now = Clock::now();
+                if (cancel && !std::exchange(cancelled,true)) {
+                    stop = true;
+                    deadline = now + grace;
+                }
+                if (stop) room.notify_all();
+                const bool late = running && now >= deadline;
+                const uint64_t done = result.done;
+                guard.unlock();
+                if (progress) progress(done,result.total);
+                bool saved = false;
+                const bool saving = late || (!stop && now >= next_save);
+                if (saving) {
+                    saved = save(false);
+                    next_save = Clock::now() + save_interval;
+                }
+                guard.lock();
+                if (saving) result.saved = saved;
+                if (late) {
+                    leave(result);
+                    deadline = Clock::time_point::max();
+                }
+            }
+        } catch (...) {
+            // The workers may wait for room.
+            { std::lock_guard guard(lock); stop = true; }
+            room.notify_all();
+            throw;
+        }
+        result.complete = result.done == result.total;
+        result.saved = save(result.complete);
+        if (progress) progress(result.done,result.total);
+        return result;
+    }
+};
+}
+
+PrepareResult prepare_shaders(Device &device, uint64_t title, const ShaderFiles &files, unsigned workers, const std::atomic<bool> &cancel,
+                              const ShaderProgress &progress, const std::function<void(const PrepareResult &)> &leave,
+                              PreparedLimits limits) {
+    return Preparation(device,title,files,limits).run(workers,cancel,progress,leave);
 }
 }

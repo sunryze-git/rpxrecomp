@@ -1,11 +1,10 @@
 #pragma once
 #include "gx2_vk_pipeline.h"
+#include "gx2_vk_prepared.h"
 #include <filesystem>
 #include <optional>
 
 namespace gx2::vk {
-using StageDigest = std::array<uint32_t,8>;
-
 struct WarmPipelineKey {
     StageDigest vertex, fragment;
     PipelineState state;
@@ -22,6 +21,7 @@ struct ArchiveContents {
     std::vector<WarmPipelineRecipe> recipes;
     // SPIR-V of the stream-out capture kernels. Their compute pipelines need nothing else.
     std::vector<std::vector<uint32_t>> captures;
+    std::unique_ptr<PreparedShaders> prepared;
 };
 
 class PipelineArchive {
@@ -33,6 +33,7 @@ public:
     std::optional<ArchiveContents> take_prefetched(Device &) const;
     bool enabled() const { return !path.empty(); }
     ArchiveContents load() const;
+    std::unique_ptr<PreparedShaders> load_prepared(PreparedLimits limits = {}) const { return std::make_unique<PreparedShaders>(path,limits); }
     // False when the contents could not be saved.
     bool store(std::span<const WarmPipelineRecipe>, std::span<const std::vector<uint32_t>> captures = {}) const;
 };
