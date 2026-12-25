@@ -616,7 +616,7 @@ class Socket : public ios::Device {
             state->addressed = true;
         }
         int extra = host_flags(flags) & MSG_OOB;
-        // Sends what is left; 0 when all is sent or the socket takes no more, else minus the errno.
+        // Sends what is left; 0 when all is sent, else minus the errno (-EAGAIN when the socket is full).
         auto attempt = [socket, state, extra] {
             while (state->sent < state->data.size() || state->data.empty()) {
                 ssize_t sent = sendto(socket->fd, (const char *)state->data.data() + state->sent,

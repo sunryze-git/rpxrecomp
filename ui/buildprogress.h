@@ -125,7 +125,7 @@ private:
             if (phase == Phase::Preparing) haveFinish = false;
             return;
         }
-        // The link ends the job, so there is nothing left to smooth.
+        // The estimate is taken unsmoothed while linking.
         finish = haveFinish && phase != Phase::Linking ? finish + smoothing * (estimate - finish) : estimate;
         haveFinish = true;
     }

@@ -111,7 +111,7 @@ Item {
         property bool following: true
         onMovementEnded: following = atYEnd
 
-        // Up and down scroll a few lines; up at the top goes back to the toolbar/tabs, but a held key stops there.
+        // Up and down scroll a few lines; up at the top goes back to the toolbar, but a held key stops there.
         activeFocusOnTab: count > 0
         function scrollLines(lines) {
             contentY = Math.max(originY - topMargin, Math.min(contentY + lines * 28, originY + contentHeight - height + bottomMargin))

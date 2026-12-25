@@ -96,7 +96,7 @@ int main() {
     // One stage (15 s) is done, so the two left take about 15 s each.
     assert(all.stageName() == "menu" && all.percent() == 50 && all.remaining(now) == 30000);
     compile(all, 20, now, 500);
-    // The stage's own rate (20 s of objects remaining 0) then the stage left.
+    // Half plus 95% of a quarter.
     assert(all.percent() == 74);
     all.feed("rpx-progress: link", now);
     now += 4000;

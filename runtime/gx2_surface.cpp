@@ -105,7 +105,6 @@ LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level)
     return info;
 }
 
-// The guest address of a mip level.
 uint32_t level_address(const Surface &surface, uint32_t level) {
     return level == 0 ? (uint32_t)surface.image
                       : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);

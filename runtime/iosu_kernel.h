@@ -77,7 +77,7 @@ int32_t send_message(uint32_t queue, uint32_t message);
 uint32_t bridge_alloc(uint32_t size);
 void bridge_free(uint32_t address);
 
-// iosu_ipc.cpp. Each returns true and sets the result when it handles the system call.
+// iosu_ipc.cpp. ipc_syscall returns true and sets the result when it handles the system call.
 bool ipc_syscall(Lock &lock, ARMContext *c, uint32_t number, int32_t &result);
 // The kernel's client policies, set up before the processes start; `recompiled` has a bit for the
 // PID of each process the bundle has, and the host stands in for the others' services.

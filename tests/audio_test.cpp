@@ -736,7 +736,7 @@ void test_resampler(uint8_t *memory) {
     audio_set_resampler(0);
 }
 
-// The queue holds what it always held at Normal, and less or more at the other levels.
+// Normal reserves max(50, 45 + period) ms, Low less and High more.
 void test_latency() {
     audio_set_latency(1);
     for (int period : {0, 5, 10, 21, 40}) {

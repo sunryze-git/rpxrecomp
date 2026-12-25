@@ -1,4 +1,4 @@
-//! Guest operations for the experimental backend. Unknown effects force whole-function fallback.
+//! Guest operations for the LLVM backend. Unknown effects force whole-function fallback.
 use crate::analysis::Program;
 use crate::ppc::{self, Flow, Insn};
 

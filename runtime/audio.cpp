@@ -679,8 +679,7 @@ void fold_down(const OutputBus output[kDevices], int16_t *out) {
 }
 
 // Milliseconds of mixed audio to keep queued: one device read plus enough for a brief host scheduling
-// stall. At each latency, a floor and the margin over a device period; Normal is what the queue always
-// held.
+// stall. At each latency, a floor and the margin over a device period.
 int queue_reserve_ms(int period_ms) {
     constexpr struct { int floor, margin; } kReserve[] = {{25, 20}, {50, 45}, {100, 95}};
     const auto &reserve = kReserve[latency().get()];
@@ -1533,7 +1532,6 @@ HLE_UNLOCKED(AXSetVoiceVeDelta) {
     with_voice(ARG(0), [&](Voice &voice) { voice.volume.delta = (int16_t)ARG(1) / kUnity; });
 }
 
-// (voice, device, device id, mix): per channel, four buses of (volume, delta).
 // The legacy stereo records interleave left and right ramps for each bus.
 static void stereo_mix(uint32_t address, int device, uint32_t mix, int buses) {
     with_voice(address, [&](Voice &voice) {
@@ -1545,6 +1543,7 @@ static void stereo_mix(uint32_t address, int device, uint32_t mix, int buses) {
 }
 HLE_UNLOCKED(AXSetVoiceMix) { stereo_mix(ARG(0), kTv, ARG(1), 4); }
 HLE_UNLOCKED(AXSetVoiceDRCMix) { stereo_mix(ARG(0), 1, ARG(1), 2); }
+// (voice, device, device id, mix): per channel, four buses of (volume, delta).
 HLE_UNLOCKED(AXSetVoiceDeviceMix) {
     uint32_t device = ARG(1), mix = ARG(3);
     if (device >= (uint32_t)kDevices) RETURN(0);

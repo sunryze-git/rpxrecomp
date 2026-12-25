@@ -178,7 +178,7 @@ HLE_UNLOCKED(OSGetTitleID) { return_u64(c, title_id()); }
 HLE_UNLOCKED(OSIsDebuggerPresent) { RETURN(0); }
 HLE_UNLOCKED(OSIsDebuggerInitialized) { RETURN(0); }
 
-// The GHS C library locks through these. Guest threads never run concurrently, so they do nothing.
+// The GHS C library locks through these. The host does not implement the locks.
 HLE_UNLOCKED(__ghsLock) {}
 HLE_UNLOCKED(__ghsUnlock) {}
 HLE_UNLOCKED(__ghs_flock_file) {}

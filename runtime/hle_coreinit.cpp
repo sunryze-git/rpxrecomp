@@ -1,6 +1,6 @@
 // coreinit remainder: filesystem extras, FSA, input manager (auto power-down and dimming), hardware
-// registers, bsp and process control. The simulated system is a retail console with no network, no
-// USB and no Wii Remotes, whose /vol is the virtual NAND, as in fs.cpp.
+// registers, bsp and process control. The simulated system is a retail console with no USB and no
+// Wii Remotes, whose /vol is the virtual NAND, as in fs.cpp.
 #include "fs.h"
 #include "ios.h"
 #include "kernel.h"

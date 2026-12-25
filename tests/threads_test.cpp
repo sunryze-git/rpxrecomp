@@ -143,7 +143,6 @@ void steps(PPCContext *c) {
         usleep(1000);
     }
 }
-// Waits on kEvent and counts the wake-up.
 // Waits on kEvent for half a second of guest time.
 void timed_wait(PPCContext *c) {
     sched_enter();
@@ -154,6 +153,7 @@ void timed_wait(PPCContext *c) {
     g_timed_result = c->r[3];
     sched_leave();
 }
+// Waits on kEvent and counts the wake-up.
 void wait_and_count(PPCContext *c) {
     sched_enter();
     c->r[3] = kEvent;
