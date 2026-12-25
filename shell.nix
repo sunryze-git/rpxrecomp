@@ -27,6 +27,12 @@ pkgs.mkShell {
           export RUSTC_WRAPPER="sccache"
           export SCCACHE_DIR="''${SCCACHE_DIR:-$_cache_root/sccache}"
         fi
+        case "''${RUSTC_WRAPPER:-}" in
+          sccache|*/sccache)
+            # sccache cannot reuse incremental Rust compilations.
+            export CARGO_INCREMENTAL="''${CARGO_INCREMENTAL:-0}"
+            ;;
+        esac
         if command -v ccache >/dev/null 2>&1; then
           export CCACHE_DIR="''${CCACHE_DIR:-$_cache_root/ccache}"
           export CCACHE_COMPILERCHECK="''${CCACHE_COMPILERCHECK:-content}"
