@@ -3,12 +3,17 @@
 //
 // make -C tests ../build/recomp/tests/ios_test
 #include "check.h"
+#include "clock.h"
 #include "fs.h"
 #include "ios.h"
 #include "process_stubs.h"
 #include "runtime.h"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -17,11 +22,13 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 // The parts of the runtime that ios.cpp uses.
 namespace {
 std::map<std::string, ppc_func_t *> g_functions;
-std::mutex g_lock;
+std::timed_mutex g_lock;
+thread_local bool g_locked;
 std::condition_variable_any g_wake;
 
 struct GuestCall {
@@ -31,6 +38,13 @@ std::mutex g_calls_lock;
 std::condition_variable g_calls_changed;
 std::vector<GuestCall> g_calls;
 std::unique_ptr<Nand> g_nand;
+// The messages answered through coreinit's IPC driver, in order. Touched under the runtime lock.
+std::vector<uint32_t> g_answered;
+std::atomic<int> g_workers{0};
+// How often a thread gave up the lock for the host's files, and how many threads are in sched_wait.
+std::atomic<int> g_unlocks{0}, g_waits{0};
+// While set, a thread that gave up the lock stops before it uses the host's files.
+std::atomic<bool> g_hold_host{false};
 } // namespace
 
 __thread Process *tls_process;
@@ -40,11 +54,31 @@ thread_local const char *tls_host_function;
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
 void log_line(const char *, ...) {}
 namespace kernel {
-void complete_ipc(uint32_t, uint32_t) {}
+void complete_ipc(uint32_t, uint32_t message) { g_answered.push_back(message); }
 } // namespace kernel
-void sched_enter() { g_lock.lock(); }
-void sched_leave() { g_lock.unlock(); }
-void sched_wait(const void *) { g_wake.wait(g_lock); }
+void sched_enter() {
+    g_lock.lock();
+    g_locked = true;
+}
+void sched_leave() {
+    g_locked = false;
+    g_lock.unlock();
+}
+bool sched_unlock_raw() {
+    if (!g_locked) return false;
+    sched_leave();
+    g_unlocks++;
+    g_hold_host.wait(true);
+    return true;
+}
+void sched_relock_raw(bool was_locked) {
+    if (was_locked) sched_enter();
+}
+void sched_wait(const void *) {
+    g_waits++;
+    g_wake.wait(g_lock);
+    g_waits--;
+}
 void sched_notify(const void *) { g_wake.notify_all(); }
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
 uint64_t title_id() { return 0x0005000010145000ull; }
@@ -56,6 +90,15 @@ void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t
         PPCContext context{};
         body(&context);
     }).detach();
+}
+bool start_host_worker(const char *, void (*body)(Process *), void (*)(Process *)) {
+    g_workers++;
+    std::thread([body, process = tls_process] {
+        ProcessScope scope(process);
+        body(process);
+        g_workers--;
+    }).detach();
+    return true;
 }
 uint32_t guest_call(PPCContext *, uint32_t function, uint32_t a0, uint32_t a1, uint32_t, uint32_t) {
     std::lock_guard lock(g_calls_lock);
@@ -652,6 +695,360 @@ void test_fsa_containment() {
     fsys::remove_all(root);
 }
 
+// Requests to /dev/fsa as coreinit's IPC driver passes them on. A FIFO stands in for a slow disk.
+namespace fsys = std::filesystem;
+constexpr uint32_t kFsaReadFile = 0x0F, kFsaWriteFile = 0x10, kFsaGetPosFile = 0x11, kFsaCloseFile = 0x15;
+constexpr int32_t kFsaAccessError = -0x30019, kFsaInvalidFile = -0x30026;
+constexpr uint32_t kUnanswered = 0x7E7E7E7E;
+
+// Message n with a request, response, vectors and data of its own.
+struct FsaMessage {
+    uint32_t message, request, response, vectors, data;
+    explicit FsaMessage(uint32_t n)
+        : message(0x10210000 + n * 0x4000), request(message + 0x100), response(message + 0x800), vectors(message + 0xC00),
+          data(message + 0x1000) {}
+
+    // Submits the command under the runtime lock, as the system call does. Returns whether it was answered at once.
+    bool submit(uint32_t command, int32_t handle, std::initializer_list<uint32_t> args, uint32_t buffer1 = 0,
+                uint32_t buffer2 = 0) const {
+        memset(host(message), 0, 0x80);
+        st32(message, command);
+        st32(message + 4, kUnanswered);
+        st32(message + 8, handle);
+        uint32_t at = message + 0x24;
+        for (uint32_t arg : args) st32(at, arg), at += 4;
+        st32(message + 0x40, buffer1);
+        st32(message + 0x44, buffer2);
+        sched_enter();
+        const bool answered = ios::submit(message, 1);
+        if (answered) g_answered.push_back(message);
+        sched_leave();
+        return answered;
+    }
+    bool ioctl(int32_t fd, uint32_t command) const {
+        return submit(6, fd, {command, 0, 0x520, 0, 0x293}, request, response);
+    }
+    bool open(int32_t fd, const char *path, const char *mode) const {
+        memset(host(request), 0, 0x520);
+        strcpy((char *)host(request + 4), path);
+        strcpy((char *)host(request + 4 + 0x280), mode);
+        return ioctl(fd, kFsaOpenFile);
+    }
+    bool on_file(int32_t fd, uint32_t command, uint32_t file) const {
+        memset(host(request), 0, 0x520);
+        st32(request + 4, file);
+        return ioctl(fd, command);
+    }
+    bool transfer(int32_t fd, uint32_t command, uint32_t file, uint32_t count) const {
+        memset(host(request), 0, 0x520);
+        st32(request + 8, 1);
+        st32(request + 0xC, count);
+        st32(request + 0x14, file);
+        const bool write = command == kFsaWriteFile;
+        put_vector(vectors, 0, request, 0x520);
+        put_vector(vectors, 1, data, count);
+        put_vector(vectors, 2, response, 0x293);
+        for (int n = 0; n < 3; n++) st32(vectors + n * 12 + 8, ld32(vectors + n * 12));
+        return submit(7, fd, {command, write ? 2u : 1u, write ? 1u : 2u}, vectors);
+    }
+    std::string text(size_t size) const { return std::string((char *)host(data), size); }
+    // The answer, or kUnanswered after two seconds.
+    int32_t wait() const {
+        for (int i = 0; i < 2000; i++) {
+            sched_enter();
+            const bool done = std::find(g_answered.begin(), g_answered.end(), message) != g_answered.end();
+            sched_leave();
+            if (done) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return (int32_t)ld32(message + 4);
+    }
+};
+
+// Time for a thread to do what it should not.
+void linger() { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+
+template <typename Condition> bool eventually(Condition condition) {
+    for (int i = 0; i < 2000 && !condition(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return condition();
+}
+
+// A process with a NAND of its own, whose /vol/content/slow answers a read when the test sends bytes.
+struct SlowDisk {
+    fsys::path root, content;
+    int feed = -1;
+    struct TestProcess : Process {
+        TestProcess() { mem = (uint8_t *)PPC_DEFAULT_MEM_BASE; }
+    } process;
+    ProcessScope scope{&process};
+
+    SlowDisk() {
+        const char *temp = getenv("TMPDIR");
+        std::string pattern = std::string(temp ? temp : "/tmp") + "/ios-test-XXXXXX";
+        CHECK(mkdtemp(pattern.data()));
+        root = pattern;
+        content = root / "mlc/usr/title/00050000/10145000/content";
+        fsys::create_directories(content);
+        fsys::create_directories(root / "slc/config");
+        std::ofstream(content / "plain") << "0123456789";
+        for (const char *name : {"slow", "late"}) CHECK(mkfifo((content / name).c_str(), 0644) == 0);
+        std::string error;
+        g_nand = Nand::open(root.string(), error);
+        CHECK(g_nand);
+        // Open at both ends, so that neither an open nor the test's writes wait.
+        feed = ::open((content / "slow").c_str(), O_RDWR);
+        CHECK(feed >= 0);
+        sched_enter();
+        g_answered.clear();
+        sched_leave();
+    }
+    ~SlowDisk() {
+        end();
+        CHECK(eventually([] { return g_workers == 0; }));
+        ::close(feed);
+        g_nand.reset();
+        fsys::remove_all(root);
+    }
+    void send(const std::string &text) { CHECK(::write(feed, text.data(), text.size()) == (ssize_t)text.size()); }
+    uint32_t open(int32_t fd, const char *path, const char *mode = "r") {
+        const FsaMessage message(15);
+        message.open(fd, path, mode);
+        CHECK(message.wait() == 0);
+        sched_enter();
+        std::erase(g_answered, message.message);
+        sched_leave();
+        return ld32(message.response + 4);
+    }
+    // As kernel::exit_process does.
+    void exit() {
+        sched_enter();
+        process.exiting = true;
+        ios::close_process();
+        ios::end_mounts();
+        g_wake.notify_all();
+        sched_leave();
+    }
+    void end() {
+        if (!process.exiting) exit();
+    }
+    // Runs the exit on a thread of its own, and returns once it has begun.
+    std::thread start_exit(std::atomic<bool> &exited) {
+        std::thread thread([&] {
+            ProcessScope scope(&process);
+            exit();
+            exited = true;
+        });
+        CHECK(eventually([&] { return process.exiting.load(); }));
+        return thread;
+    }
+    std::string file(const char *path) {
+        std::ifstream in(root / path);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    }
+};
+
+// The call returns while the disk works, other threads get the lock, and the answers come in the order of the
+// requests, whichever client they are from, whether they need the disk or not and even if the client has closed.
+void test_fsa_answers_later() {
+    SlowDisk disk;
+    const FsaMessage a(0), b(1), c(2), d(3), e(4), f(5), g(6);
+    const int32_t fd = open_device("/dev/fsa"), other = open_device("/dev/fsa");
+    const uint32_t slow = disk.open(fd, "/vol/content/slow"), plain = disk.open(other, "/vol/content/plain");
+    // A read that waited inside the call would never get here, so the bytes come in the end regardless.
+    std::atomic<bool> submitted{false};
+    std::thread sender([&] {
+        CHECK(eventually([&] { return submitted.load(); }));
+        disk.send("1111");
+    });
+    CHECK(!a.transfer(fd, kFsaReadFile, slow, 4));
+    CHECK(!b.transfer(other, kFsaReadFile, plain, 4));
+    CHECK(!c.transfer(fd, kFsaReadFile, 0x999, 4));
+    CHECK(!d.on_file(fd, kFsaCloseFile, slow));
+    CHECK(!e.on_file(fd, kFsaGetPosFile, slow));
+    CHECK(!f.submit(2, other, {}));
+    CHECK(!g.transfer(other, kFsaReadFile, plain, 4));
+    linger();
+    const bool lock_is_free = g_lock.try_lock_for(std::chrono::seconds(1));
+    CHECK(lock_is_free);
+    if (lock_is_free) {
+        CHECK(g_answered.empty() && ld32(a.message + 4) == kUnanswered);
+        g_lock.unlock();
+    }
+    submitted = true;
+    sender.join();
+    CHECK(g.wait() == ios::kNotFound && f.wait() == 0);
+    CHECK(a.wait() == 4 && a.text(4) == "1111" && b.wait() == 4 && b.text(4) == "0123");
+    CHECK(c.wait() == kFsaInvalidFile && d.wait() == 0 && e.wait() == kFsaInvalidFile);
+    sched_enter();
+    CHECK((g_answered == std::vector{a.message, b.message, c.message, d.message, e.message, f.message,
+                                    g.message}));
+    sched_leave();
+}
+
+void test_fsa_read_error() {
+    SlowDisk disk;
+    const FsaMessage a(0), b(1);
+    const int32_t fd = open_device("/dev/fsa");
+    const uint32_t file = disk.open(fd, "/vol/storage_mlc01/new", "w");
+    CHECK(!a.transfer(fd, kFsaReadFile, file, 4) && a.wait() == kFsaAccessError);
+    memcpy(host(b.data), "text", 4);
+    CHECK(!b.transfer(fd, kFsaWriteFile, file, 4) && b.wait() == 4);
+    CHECK(disk.file("mlc/new") == "text");
+}
+
+// Submits a request and returns once the worker is at the host's files for it.
+template <typename Submit> void submit_and_reach_host(Submit submit) {
+    const int before = g_unlocks;
+    CHECK(!submit());
+    CHECK(eventually([&] { return g_unlocks > before; }));
+}
+
+// A request that cannot be kept runs in its turn: after the read before it, and before the close behind it.
+void test_fsa_synchronous_request() {
+    SlowDisk disk;
+    const FsaMessage a(0), b(1);
+    const int32_t fd = open_device("/dev/fsa");
+    const uint32_t slow = disk.open(fd, "/vol/content/slow");
+    submit_and_reach_host([&] { return a.transfer(fd, kFsaReadFile, slow, 4); });
+    const int waits = g_waits;
+    std::atomic<bool> done{false};
+    std::thread caller([&, process = tls_process] {
+        ProcessScope scope(process);
+        CHECK(fsa(fd, kFsaOpenFile, "/vol/content/plain", "r") == 0);
+        done = true;
+    });
+    CHECK(eventually([&] { return g_waits > waits; }));
+    CHECK(!done);
+    CHECK(!b.submit(2, fd, {}));
+    disk.send("abcd");
+    caller.join();
+    CHECK(a.wait() == 4 && a.text(4) == "abcd" && b.wait() == 0);
+}
+
+// The process exits during a read. The write and the close behind it still reach the disk before the exit goes on,
+// as the next process may read the file. Nothing is answered or written to the guest's memory afterwards.
+void test_fsa_exit_during_read(bool client_closing) {
+    SlowDisk disk;
+    const FsaMessage a(0), b(1), c(2);
+    const int32_t fd = open_device("/dev/fsa");
+    const uint32_t slow = disk.open(fd, "/vol/content/slow"), saved = disk.open(fd, "/vol/storage_mlc01/save", "w");
+    submit_and_reach_host([&] { return a.transfer(fd, kFsaReadFile, slow, 4); });
+    memcpy(host(b.data), "progress", 8);
+    CHECK(!b.transfer(fd, kFsaWriteFile, saved, 8));
+    // With its only client closing, the process has no open handle left.
+    if (client_closing) CHECK(!c.submit(2, fd, {}));
+    std::atomic<bool> exited{false};
+    std::thread exiter = disk.start_exit(exited);
+    linger();
+    CHECK(!exited);
+    disk.send("last");
+    exiter.join();
+    CHECK(disk.file("mlc/save") == "progress");
+    // The memory may be another process's now.
+    memset(host(a.message), 0xEE, 0xC000);
+    CHECK(eventually([] { return g_workers == 0; }));
+    linger();
+    const uint8_t *memory = (uint8_t *)host(a.message);
+    CHECK(std::all_of(memory, memory + 0xC000, [](uint8_t byte) { return byte == 0xEE; }));
+    CHECK(g_answered.empty());
+}
+
+// The process exits while an open waits for the disk: the file it gets is closed again.
+void test_fsa_exit_during_open() {
+    SlowDisk disk;
+    const FsaMessage a(0);
+    const int32_t fd = open_device("/dev/fsa");
+    submit_and_reach_host([&] { return a.open(fd, "/vol/content/late", "r"); });
+    std::atomic<bool> exited{false};
+    std::thread exiter = disk.start_exit(exited);
+    linger();
+    CHECK(!exited);
+    const int writer = ::open((disk.content / "late").c_str(), O_WRONLY);
+    exiter.join();
+    CHECK(eventually([] { return g_workers == 0; }));
+    CHECK(::write(writer, "x", 1) == -1 && errno == EPIPE);
+    ::close(writer);
+}
+
+// The process exits while a file closes, with another request for the file behind it.
+void test_fsa_exit_during_close() {
+    SlowDisk disk;
+    const FsaMessage a(0), b(1);
+    const int32_t fd = open_device("/dev/fsa");
+    const uint32_t plain = disk.open(fd, "/vol/content/plain");
+    g_hold_host = true;
+    submit_and_reach_host([&] { return a.on_file(fd, kFsaCloseFile, plain); });
+    CHECK(!b.on_file(fd, kFsaGetPosFile, plain));
+    std::atomic<bool> exited{false};
+    std::thread exiter = disk.start_exit(exited);
+    g_hold_host = false;
+    g_hold_host.notify_all();
+    exiter.join();
+    CHECK(g_answered.empty());
+}
+
+int open_descriptors() {
+    int count = 0;
+    for (int fd = 0; fd < 1024; fd++) count += fcntl(fd, F_GETFD) != -1;
+    return count;
+}
+
+// The process exits while one of its clients closes. Nothing the client had open may stay open.
+void test_fsa_exit_during_client_close() {
+    SlowDisk disk;
+    const FsaMessage a(0);
+    const int before = open_descriptors();
+    const int32_t fd = open_device("/dev/fsa");
+    disk.open(fd, "/vol/content/plain");
+    CHECK(fsa(fd, kFsaOpenDir, "/vol/content") == 0);
+    CHECK(open_descriptors() == before + 2);
+    g_hold_host = true;
+    submit_and_reach_host([&] { return a.submit(2, fd, {}); });
+    std::atomic<bool> exited{false};
+    std::thread exiter = disk.start_exit(exited);
+    g_hold_host = false;
+    g_hold_host.notify_all();
+    exiter.join();
+    CHECK(open_descriptors() == before);
+}
+
+// The host shuts down, or the console powers off: no handle is closed, but the worker finishes what was asked.
+void test_fsa_shutdown() {
+    SlowDisk disk;
+    const FsaMessage a(0), b(1);
+    const int32_t fd = open_device("/dev/fsa");
+    const uint32_t slow = disk.open(fd, "/vol/content/slow"), saved = disk.open(fd, "/vol/storage_mlc01/save", "w");
+    submit_and_reach_host([&] { return a.transfer(fd, kFsaReadFile, slow, 4); });
+    memcpy(host(b.data), "progress", 8);
+    CHECK(!b.transfer(fd, kFsaWriteFile, saved, 8));
+    sched_enter();
+    disk.process.exiting = true;
+    g_wake.notify_all();
+    sched_leave();
+    linger();
+    CHECK(g_workers == 1);
+    disk.send("last");
+    CHECK(eventually([] { return g_workers == 0; }));
+    CHECK(disk.file("mlc/save") == "progress");
+    CHECK(g_answered.empty());
+    disk.exit();
+}
+
+// The frame-locked clock must not take the wait for a file for idle time.
+void test_fsa_frame_clock() {
+    SlowDisk disk;
+    const FsaMessage a(0);
+    const int32_t fd = open_device("/dev/fsa");
+    const uint32_t slow = disk.open(fd, "/vol/content/slow");
+    guest_clock::state().enabled = true;
+    CHECK(!a.transfer(fd, kFsaReadFile, slow, 4));
+    CHECK(guest_clock::is_paused());
+    disk.send("abcd");
+    CHECK(a.wait() == 4);
+    CHECK(eventually([] { return !guest_clock::is_paused(); }));
+    guest_clock::state().enabled = false;
+}
+
 // Registrations at namespace scope run before ios.cpp's own initializers (this file links first); the
 // second replaces the first.
 ios::Device *g_early_second;
@@ -707,6 +1104,17 @@ int main() {
     test_no_devices();
     test_camera_unavailable();
     test_fsa_containment();
+    signal(SIGPIPE, SIG_IGN);
+    test_fsa_answers_later();
+    test_fsa_read_error();
+    test_fsa_synchronous_request();
+    test_fsa_exit_during_read(false);
+    test_fsa_exit_during_read(true);
+    test_fsa_exit_during_open();
+    test_fsa_exit_during_close();
+    test_fsa_exit_during_client_close();
+    test_fsa_shutdown();
+    test_fsa_frame_clock();
     test_exit_before_open_returns();
     test_slot_reused_during_open();
     test_exit_during_close();

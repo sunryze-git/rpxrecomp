@@ -118,6 +118,8 @@ public:
     virtual int32_t close(int32_t fd) { return kOk; }
     virtual int32_t ioctl(int32_t fd, const Ioctl &request) { return kInvalid; }
     virtual int32_t ioctlv(int32_t fd, const Ioctlv &request) { return kInvalid; }
+    // Answers a request on a handle that was closed. A device that keeps requests can answer it in their order.
+    virtual int32_t refuse(int32_t error) { return error; }
 };
 
 // Registers a device for every path that starts with the prefix. Static initializers may call it.

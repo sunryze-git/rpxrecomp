@@ -332,10 +332,11 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: check-ui check-latte $(BUILD)/process_test
-check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/ios_test_tsan $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/nand_test
 	$(BUILD)/mods_test
 	$(BUILD)/ios_test
+	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/ios_test_tsan
 	$(BUILD)/iosu_test
 	$(BUILD)/crypto_test
 	$(BUILD)/net_test
@@ -406,6 +407,10 @@ IOS_TEST_SOURCES := ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../runtime/ios_f
 $(BUILD)/ios_test: ios_test.cpp check.h process_stubs.h $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ios_test.cpp $(IOS_TEST_SOURCES) -lpthread
+
+$(BUILD)/ios_test_tsan: ios_test.cpp check.h process_stubs.h $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ ios_test.cpp $(IOS_TEST_SOURCES) -lpthread
 
 check: check-fsa-races
 .PHONY: check-fsa-races

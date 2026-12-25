@@ -88,8 +88,10 @@ void lock_runtime() {
     g_lock.lock();
     g_blocked--;
 }
+// A host worker sees its process exit by itself and ends in its own time.
+thread_local bool t_host_worker;
 void stop_if_exiting() {
-    if (!tls_process->exiting) return;
+    if (t_host_worker || !tls_process->exiting) return;
     g_lock.unlock();
     throw Exited{};
 }
@@ -176,6 +178,12 @@ void sched_enter() {
     stop_if_exiting();
 }
 void sched_leave() { g_lock.unlock(); }
+// Only the device calls these, and it holds the lock.
+bool sched_unlock_raw() {
+    g_lock.unlock();
+    return true;
+}
+void sched_relock_raw(bool) { lock_runtime(); }
 void sched_wait(const void *key) {
     g_waiting[key].wait(g_lock);
     stop_if_exiting();
@@ -196,6 +204,14 @@ void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t
             body(&context);
         } catch (const Exited &) {}
     });
+}
+bool start_host_worker(const char *, void (*body)(Process *), void (*)(Process *)) {
+    g_guests.at(tls_process)->threads.emplace_back([body, process = tls_process] {
+        ProcessScope scope(process);
+        t_host_worker = true;
+        body(process);
+    });
+    return true;
 }
 uint32_t guest_call(PPCContext *, uint32_t function, uint32_t result, uint32_t context, uint32_t, uint32_t) {
     CHECK(function == kCallback);
@@ -689,7 +705,8 @@ void test_exit() {
             guest.exit();
             for (uint32_t core = 0; core < kCores; core++) {
                 const std::vector<int64_t> stored = records(on_host("exit" + std::to_string(core)));
-                CHECK(stored.size() == written[core]);
+                // The exit may come between a write and its answer.
+                CHECK(stored.size() == written[core] || stored.size() == written[core] + 1);
                 for (size_t i = 0; i < stored.size(); i++) CHECK(stored[i] == (int64_t)i);
             }
         }

@@ -53,6 +53,8 @@ struct Slot {
 // The client handles of one process.
 struct HandleTable {
     std::array<Slot, kSlotCount> slots;
+    // The device each slot was last opened on.
+    std::array<Device *, kSlotCount> last{};
 };
 ProcessLocal<HandleTable> g_handles;
 // The kernel numbers handles from one counter for all processes.
@@ -71,6 +73,12 @@ Slot *find_slot(int32_t handle, int32_t &error) {
         return nullptr;
     }
     return &slot;
+}
+
+// Answers a request that find_slot has no slot for.
+int32_t refuse(int32_t handle, int32_t error) {
+    Device *device = error == kNotFound ? g_handles->last[handle & kSlotMask] : nullptr;
+    return device ? device->refuse(error) : error;
 }
 
 std::string text(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -149,6 +157,7 @@ int32_t do_open(const char *path, uint32_t mode) {
     if (slot == slots.end()) return kQuota;
     uint32_t index = slot - slots.begin();
     *slot = Slot{device, -1, index | ((g_generation++ << kGenerationShift) & kHandleMask), path};
+    g_handles->last[index] = device;
     const uint32_t handle = slot->handle;
     g_request.handle = (int32_t)handle;
     int32_t fd = device->open(path, mode);
@@ -168,7 +177,7 @@ int32_t do_open(const char *path, uint32_t mode) {
 int32_t do_close(int32_t handle) {
     int32_t error;
     Slot *slot = find_slot(handle, error);
-    if (!slot) return error;
+    if (!slot) return refuse(handle, error);
     // A synchronous close may wait while exit closes the other descriptors.
     int32_t fd = std::exchange(slot->fd, -1);
     int32_t result = slot->device->close(fd);
@@ -179,13 +188,13 @@ int32_t do_close(int32_t handle) {
 int32_t do_ioctl(int32_t handle, const Ioctl &request) {
     int32_t error;
     Slot *slot = find_slot(handle, error);
-    return slot ? slot->device->ioctl(slot->fd, request) : error;
+    return slot ? slot->device->ioctl(slot->fd, request) : refuse(handle, error);
 }
 
 int32_t do_ioctlv(int32_t handle, const Ioctlv &request) {
     int32_t error;
     Slot *slot = find_slot(handle, error);
-    return slot ? slot->device->ioctlv(slot->fd, request) : error;
+    return slot ? slot->device->ioctlv(slot->fd, request) : refuse(handle, error);
 }
 
 std::string describe(int32_t handle, const Ioctl &request) {

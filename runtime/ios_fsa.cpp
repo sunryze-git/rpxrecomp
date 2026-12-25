@@ -2,20 +2,28 @@
 // own FS client (rpxrecomp --coreinit all) reach it; the others call the FS functions in fs.cpp.
 // Each open is an FSA client with a working directory and its own open files and directories.
 //
+// A title's requests are kept and answered by a host worker of the process, one at a time in the order they
+// came, so its cores run on while the host's disk works. IOSU's requests are answered at once.
+//
 // Requests and responses have the layouts of wut's coreinit/filesystem_fsa.h: a 0x520-byte request
 // whose arguments start at +4, and a 0x293-byte response whose results start at +4. Commands that
 // move data come as ioctlvs, with the request as the first input vector, the response as the last
 // output vector and the data between them (coreinit's read setup at 0x020436CC). The others come as
 // ioctls.
+#include "clock.h"
 #include "fs.h"
 #include "ios.h"
 #include "runtime.h"
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <iterator>
+#include <list>
 #include <map>
+#include <memory>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -110,12 +118,52 @@ struct Client {
     }
 };
 
+struct Job {
+    ios::Request origin;
+    int32_t fd = 0;
+    bool closes = false; // the client, and nothing else is set
+    int32_t refusal = 0; // the answer to a request on a closed client, and nothing else is set
+    uint32_t command = 0, request = 0, response = 0;
+    ios::Buffer data;
+    // Takes the result of a request whose thread waits for it; the others are answered through `origin`. It is on
+    // that thread's stack, which an exit of the process takes away.
+    std::optional<int32_t> *reply = nullptr;
+    // The frame-locked clock would take the guest's wait for idle time.
+    guest_clock::PauseGuard clock_pause;
+};
+
+// The runtime lock guards all of it but `accessing`.
 struct Clients {
     std::unordered_map<int32_t, Client> clients;
     int32_t next_client = 1;
     uint32_t next_handle = 1;
+    // In the order they came. While `running`, the worker is at the first.
+    std::list<Job> jobs;
+    bool worker = false, running = false;
+    // The worker is using the host's files, and perhaps the guest's memory, without the runtime lock.
+    std::atomic<bool> accessing{false};
+    // The exiting process ran the rest of the jobs itself, and the worker must touch nothing more.
+    bool abandoned = false;
 };
 ProcessLocal<Clients> g_clients;
+
+thread_local bool t_worker = false;
+struct Abandoned {};
+
+// Does a request's work on the host's files, without the runtime lock on the worker. Nothing it uses may change
+// under another request. On the worker it throws Abandoned if the process exited meanwhile.
+template <typename Work> auto access_host(Work work) {
+    if (!t_worker) return work();
+    Clients &state = *g_clients;
+    state.accessing = true;
+    const bool locked = sched_unlock_raw();
+    auto result = work();
+    state.accessing = false;
+    state.accessing.notify_all();
+    sched_relock_raw(locked);
+    if (state.abandoned) throw Abandoned{};
+    return result;
+}
 
 std::string guest_path(uint32_t addr) { return guest_string(addr, kPathSize); }
 
@@ -253,15 +301,24 @@ int32_t open_file(Clients &state, Client &client, uint32_t request, uint32_t res
     snprintf(mode, sizeof mode, "%s", guest_string(request + 4 + kPathSize, sizeof mode).c_str());
     NandPath target = resolve(client, path, nand_writes(mode) ? NandIntent::Write : NandIntent::Read);
     if (target.status != NandStatus::Ok) return error_for(target.status);
-    struct stat info;
-    bool exists = stat(target.host.c_str(), &info) == 0;
-    if (exists && S_ISDIR(info.st_mode)) return kNotFile;
-    FILE *file = nand().open_file(target.host, mode);
+    bool exists = false, directory = false;
+    std::unique_ptr<FILE, int (*)(FILE *)> file(nullptr, fclose);
+    auto open = [&] {
+        struct stat info;
+        exists = stat(target.host.c_str(), &info) == 0;
+        directory = exists && S_ISDIR(info.st_mode);
+        if (!directory) file.reset(nand().open_file(target.host, mode));
+        return kOk;
+    };
+    // Opening for writing also changes the NAND's own state, which the runtime lock guards.
+    if (nand_writes(mode)) open();
+    else access_host(open);
+    if (directory) return kNotFile;
     if (!file) {
         log_line("fsa: OpenFile %s (%s) %s", path.c_str(), mode, exists ? "refused" : "not found");
         return exists ? kAccessError : kNotFound;
     }
-    client.files[state.next_handle] = {file, nand_writes(mode), target.host, nand().is_ephemeral(target.host)};
+    client.files[state.next_handle] = {file.release(), nand_writes(mode), target.host, nand().is_ephemeral(target.host)};
     st32(response + 4, state.next_handle++);
     return kOk;
 }
@@ -273,12 +330,15 @@ int32_t transfer(Client &client, uint32_t request, ios::Buffer data, bool write)
     NandFile *file = find_file(client, ld32(request + 0x14));
     if (!file) return kInvalidFileHandle;
     if (size && (uint64_t)size * count > data.len) count = data.len / size;
-    if (ld32(request + 0x18) & kWithPosition) fseek(file->file, position, SEEK_SET);
-    if (write) platform::prepare_access(MEM(data.addr), (uint64_t)size * count);
-    size_t moved = write ? fwrite(MEM(data.addr), size, count, file->file)
-                         : platform::fread_staged(MEM(data.addr), size, count, file->file);
-    if (moved == 0 && ferror(file->file)) return kAccessError;
-    return (int32_t)moved;
+    const bool seek = ld32(request + 0x18) & kWithPosition;
+    return access_host([&]() -> int32_t {
+        if (seek) fseek(file->file, position, SEEK_SET);
+        if (write) platform::prepare_access(MEM(data.addr), (uint64_t)size * count);
+        size_t moved = write ? fwrite(MEM(data.addr), size, count, file->file)
+                             : platform::fread_staged(MEM(data.addr), size, count, file->file);
+        if (moved == 0 && ferror(file->file)) return kAccessError;
+        return (int32_t)moved;
+    });
 }
 
 // Grows the file by size * count zero bytes and answers the count. ACP, the one caller seen, passes size
@@ -287,11 +347,13 @@ int32_t append(Client &client, uint32_t request) {
     uint32_t size = ld32(request + 4), count = ld32(request + 8);
     NandFile *file = find_file(client, ld32(request + 0xC));
     if (!file) return kInvalidFileHandle;
-    struct stat info;
-    if (!file->writable || fflush(file->file) != 0 || fstat(fileno(file->file), &info) != 0 ||
-        ftruncate(fileno(file->file), info.st_size + (off_t)size * count) != 0)
-        return kAccessError;
-    return (int32_t)count;
+    return access_host([&]() -> int32_t {
+        struct stat info;
+        if (!file->writable || fflush(file->file) != 0 || fstat(fileno(file->file), &info) != 0 ||
+            ftruncate(fileno(file->file), info.st_size + (off_t)size * count) != 0)
+            return kAccessError;
+        return (int32_t)count;
+    });
 }
 
 int32_t is_eof(NandFile &file) {
@@ -320,7 +382,7 @@ int32_t get_info(Client &client, uint32_t request, uint32_t response) {
     NandPath target = resolve(client, path, NandIntent::Read);
     if (target.status != NandStatus::Ok) return error_for(target.status);
     struct stat info;
-    if (stat(target.host.c_str(), &info) != 0) return kNotFound;
+    if (access_host([&] { return stat(target.host.c_str(), &info); }) != 0) return kNotFound;
     write_fs_stat(response + 4, info);
     return kOk;
 }
@@ -454,8 +516,10 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     case kAppendFile: return append(client, request);
     case kGetInfoByQuery: return get_info(client, request, response);
     case kFlushQuota:
-        for (auto &[handle, file] : client.files) file.sync();
-        return kOk;
+        return access_host([&] {
+            for (auto &[handle, file] : client.files) file.sync();
+            return kOk;
+        });
     // Host directories have no transactional quotas to roll back; MCP calls this in AOC_CloseTitle.
     case kRollbackQuota: return kOk;
     // Each write reaches the host's files as it is made.
@@ -482,18 +546,87 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     struct stat info;
     switch (command) {
     case kGetPosFile: st32(response + 4, (uint32_t)ftell(file->file)); return kOk;
-    case kSetPosFile: return fseek(file->file, ld32(request + 8), SEEK_SET) == 0 ? kOk : kAccessError;
-    case kIsEof: return is_eof(*file);
+    case kSetPosFile: {
+        const uint32_t position = ld32(request + 8);
+        return access_host([&] { return fseek(file->file, position, SEEK_SET); }) == 0 ? kOk : kAccessError;
+    }
+    case kIsEof: return access_host([&] { return is_eof(*file); });
     case kStatFile:
-        if (fstat(fileno(file->file), &info) != 0) return kAccessError;
+        if (access_host([&] { return fstat(fileno(file->file), &info); }) != 0) return kAccessError;
         write_fs_stat(response + 4, info);
         return kOk;
-    case kFlushFile: file->sync(); return kOk;
+    case kFlushFile: return access_host([&] { return file->sync(), kOk; });
     }
-    // CloseFile.
-    file->close();
-    client.files.erase(handle);
-    return kOk;
+    // CloseFile. The handle ends first: if the process exits meanwhile, the requests behind this one still run.
+    auto closing = client.files.extract(handle);
+    return access_host([&] { return closing.mapped().close(), kOk; });
+}
+
+int32_t run(Clients &state, const Job &job) {
+    if (job.refusal) return job.refusal;
+    if (!job.closes) return run(state, state.clients.at(job.fd), job.command, job.request, job.response, job.data);
+    auto closing = state.clients.extract(job.fd);
+    return access_host([&] { return closing = {}, ios::kOk; });
+}
+
+// Answers the process's jobs until it exits, and then finishes the ones left without an answer.
+void answer_jobs(Process *process) {
+    t_worker = true;
+    sched_enter();
+    Clients &state = *g_clients;
+    for (;;) {
+        while (state.jobs.empty() && !process->exiting) sched_wait(&state.jobs);
+        if (state.jobs.empty()) break;
+        state.running = true;
+        int32_t result;
+        try {
+            result = run(state, state.jobs.front());
+        } catch (const Abandoned &) {
+            break;
+        }
+        state.running = false;
+        const ios::Request origin = state.jobs.front().origin;
+        std::optional<int32_t> *const reply = state.jobs.front().reply;
+        state.jobs.pop_front();
+        if (process->exiting) continue;
+        if (reply) {
+            *reply = result;
+            sched_notify(reply);
+        } else if (result != ios::kKeep) {
+            ios::answer(origin, result);
+        }
+    }
+    sched_leave();
+}
+
+// Ends the exiting process's jobs before anything else sees its files. This holds the runtime lock, which the
+// worker needs after its access, so the rest runs here. Needs the runtime lock.
+void finish_jobs(Clients &state) {
+    if (state.abandoned) return;
+    state.abandoned = true;
+    state.accessing.wait(true);
+    if (state.running) state.jobs.pop_front();
+    for (; !state.jobs.empty(); state.jobs.pop_front()) run(state, state.jobs.front());
+}
+
+// Keeps a title's request for the worker. One that nothing can answer later runs here, or waits here for its turn.
+int32_t submit(int32_t fd, bool closes, int32_t refusal, uint32_t command, uint32_t request, uint32_t response,
+               ios::Buffer data) {
+    Clients &state = *g_clients;
+    const ios::Request origin = ios::current_request();
+    const bool waits = !origin.message && !origin.callback;
+    if (current_process().iosu || current_process().exiting || (waits && state.jobs.empty()))
+        return run(state, Job{{}, fd, closes, refusal, command, request, response, data, {}, {}});
+    if (!state.worker) {
+        state.worker = true;
+        start_host_worker("Files", answer_jobs, [](Process *process) { sched_notify(&g_clients.of(*process).jobs); });
+    }
+    std::optional<int32_t> reply;
+    state.jobs.emplace_back(origin, fd, closes, refusal, command, request, response, data, waits ? &reply : nullptr);
+    sched_notify(&state.jobs);
+    if (!waits) return ios::kKeep;
+    while (!reply && !current_process().exiting) sched_wait(&reply);
+    return reply.value_or(ios::kInvalid);
 }
 
 class Fsa : public ios::Device {
@@ -505,19 +638,18 @@ public:
         return fd;
     }
     int32_t close(int32_t fd) override {
-        g_clients->clients.erase(fd);
-        return ios::kOk;
+        if (current_process().exiting) finish_jobs(*g_clients);
+        return submit(fd, true, 0, 0, 0, 0, {});
     }
     int32_t ioctl(int32_t fd, const ios::Ioctl &request) override {
-        Clients &state = *g_clients;
-        return run(state, state.clients.at(fd), request.cmd, request.in.addr, request.out.addr, {});
+        return submit(fd, false, 0, request.cmd, request.in.addr, request.out.addr, {});
     }
     int32_t ioctlv(int32_t fd, const ios::Ioctlv &request) override {
         if (request.in.empty() || request.out.empty()) return ios::kInvalidArgument;
         ios::Buffer data = request.in.size() > 1 ? request.in[1] : request.out.size() > 1 ? request.out[0] : ios::Buffer{};
-        Clients &state = *g_clients;
-        return run(state, state.clients.at(fd), request.cmd, request.in[0].addr, request.out.back().addr, data);
+        return submit(fd, false, 0, request.cmd, request.in[0].addr, request.out.back().addr, data);
     }
+    int32_t refuse(int32_t error) override { return submit(0, false, error, 0, 0, 0, {}); }
 };
 
 // The FS process's RAM disk service. As MCP starts (0x050234e0) it passes the RAM disk's record
@@ -532,4 +664,7 @@ const ios::Registration g_ramdisk("/dev/ramdisk_svc", std::make_unique<RamdiskSe
 
 } // namespace
 
-void ios::end_mounts() { nand().unbind_volumes(title_id()); }
+void ios::end_mounts() {
+    finish_jobs(*g_clients); // a client that was closing has no handle left to end it
+    nand().unbind_volumes(title_id());
+}
