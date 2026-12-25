@@ -19,8 +19,8 @@ body:
   - type: input
     id: revision
     attributes:
-      label: rpxrecomp revision
-      description: Run git rev-parse --short HEAD and mention any local changes.
+      label: Cafe version
+      description: Cafe shows it at the bottom of each Settings section and on the first line of Logs. In a checkout, run git rev-parse --short HEAD and mention any local changes.
     validations:
       required: true
   - type: dropdown

@@ -37,31 +37,16 @@ You need:
 - the decrypted `fw.img` body from the same console
 - a decrypted dump of a game you own, whose ticket is in the system dump
 
-[Getting started](docs/getting-started.md) says which folders to copy from the console and what the firmware
-file is.
+1. Download `Cafe-x86_64.AppImage` from the [latest release](https://github.com/sunryze-git/rpxrecomp/releases/latest) into
+   a folder where it can stay.
+2. In your file manager, allow it to run as a program and open it. Accept the shortcut prompt to have Cafe in
+   the applications menu.
+3. Follow [Getting started](docs/getting-started.md). It says which folders to copy from the console and what
+   the firmware file is. Cafe asks for them in three steps, then compiles your first game, which takes several minutes.
 
-There is no download yet, so build the AppImage yourself. Install Git, Make, Podman or Docker, Python 3.12+,
-curl, zstd and binutils, then run:
-
-```sh
-git clone https://github.com/sunryze-git/rpxrecomp.git
-cd rpxrecomp
-make package
-```
-
-The result is `build/appimage/Cafe-x86_64.AppImage`. Save it where you want to keep it. In your file manager,
-allow it to run as a program and open it. Accept the shortcut prompt to launch Cafe from the
-applications menu. The AppImage includes the tools to compile games offline. If nothing opens, install your
-distribution's `fuse3` package, or run the file in a terminal with `--appimage-extract-and-run`.
-
-For development, install [Nix](https://nixos.org/download/) and run `make run` to build and open Cafe from source.
-
-Cafe asks for your files in three steps and compiles the game, which takes
-a while the first time. The [usage guide](docs/usage.md) covers the rest, such as the HOME Menu and the other
-system apps.
-
-Select a game and press Return or controller A. Escape or the controller's Guide button opens the
-menu during play.
+If nothing opens, install your distribution's `fuse3` package, or run the file in a terminal with
+`--appimage-extract-and-run`. The [usage guide](docs/usage.md) covers updates, controls, settings and
+[building Cafe yourself](docs/usage.md#build-the-appimage).
 
 ## How it works
 

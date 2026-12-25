@@ -2,7 +2,8 @@
 
 Run as a regular user on x86-64 Linux with Python 3, Bubblewrap, unprivileged
 user namespaces and enough scratch space for the extracted image and build.
-Use a trusted package and a separate minimal Debian 13 root filesystem. The
+Use a trusted package and a separate minimal root filesystem: Debian 13, or with
+`-f packaging/linux/tests/Containerfile.<name>` Ubuntu 24.04, Fedora 43 or Arch Linux. The
 following preparation uses rootless Podman and needs network access once.
 Keep the root filesystem outside the checkout. Use a fresh output directory.
 The test unpacks the image in the temporary directory, about 700 MB. Set `TMPDIR`

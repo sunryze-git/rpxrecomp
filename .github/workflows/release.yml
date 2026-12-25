@@ -1,0 +1,114 @@
+name: Release
+
+# A version tag builds the package, tests it and leaves a draft release. A person reads the draft, completes its
+# notes and publishes it. A manual run does the same without the draft.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The version is made from the tags.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc && df -h .
+      - name: Build the package and collect its sources
+        run: packaging/linux/build.sh --jobs "$(nproc)" --sources
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package
+          path: |
+            build/appimage/Cafe-x86_64.AppImage
+            build/appimage/Cafe-x86_64.AppImage.sha256
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sources
+          path: build/appimage/Cafe-x86_64-sources.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  accept:
+    name: Acceptance (${{ matrix.system }})
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Debian 13, file: Containerfile }
+          - { system: Ubuntu 24.04, file: Containerfile.ubuntu }
+          - { system: Fedora 43, file: Containerfile.fedora }
+          - { system: Arch Linux, file: Containerfile.arch }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: package
+      - name: Install Bubblewrap and allow it its namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run the acceptance test
+        env:
+          FILE: ${{ matrix.file }}
+        run: |
+          (cd package && sha256sum --check Cafe-x86_64.AppImage.sha256)
+          chmod +x package/Cafe-x86_64.AppImage
+          rootfs=$RUNNER_TEMP/rootfs
+          mkdir "$rootfs"
+          podman build -t accept -f "packaging/linux/tests/$FILE" packaging/linux/tests
+          podman export "$(podman create accept true)" | tar x -C "$rootfs" --exclude='dev/*'
+          TMPDIR=$RUNNER_TEMP python3 -B packaging/linux/tests/acceptance.py "$rootfs" package/Cafe-x86_64.AppImage
+
+  draft:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [build, accept]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+          path: package
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            package/Cafe-x86_64.AppImage
+            package/Cafe-x86_64-sources.tar
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Cafe $TAG" \
+            --notes-file .github/release-notes.md package/*

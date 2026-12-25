@@ -11,8 +11,8 @@ body:
   - type: input
     id: revision
     attributes:
-      label: Revision
-      description: Run git rev-parse --short HEAD. Mention any local changes and the last working revision if known.
+      label: Version
+      description: Cafe shows it at the bottom of each Settings section and on the first line of Logs. In a checkout, run git rev-parse --short HEAD. Mention any local changes and the last version that worked.
     validations:
       required: true
   - type: textarea

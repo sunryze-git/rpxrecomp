@@ -1,0 +1,5 @@
+FROM docker.io/library/archlinux:latest
+# Arch's packages have their headers and binutils, which the test must not find.
+RUN pacman -Syu --noconfirm xorg-server-xvfb xorg-xwininfo vulkan-swrast vulkan-icd-loader ttf-dejavu \
+        libxkbcommon-x11 xcb-util-cursor libglvnd mesa alsa-lib \
+    && rm -rf /usr/include /usr/bin/as /usr/bin/ld /usr/bin/ld.*

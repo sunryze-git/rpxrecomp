@@ -22,10 +22,10 @@ Keep the AppImage in a permanent folder. Allow execution in its file properties 
 Cafe offers to add itself to the applications menu. To update, close Cafe and replace the file.
 If you move it, open it once from its new location so the shortcut follows it.
 
-There is no download yet. [Build it](../README.md#quick-start) from a checkout. If nothing opens, install your
-distribution's `fuse3` package, or run the file in a terminal with `--appimage-extract-and-run`. The AppImage
-needs glibc 2.39 or newer. A windowed start was checked on Ubuntu 24.04 and Debian 13 with a software Vulkan
-driver, without playing a game.
+[Download it](https://github.com/sunryze-git/rpxrecomp/releases/latest), or [build it](#build-the-appimage). To check a
+download, put its `.sha256` file beside it and run `sha256sum --check Cafe-x86_64.AppImage.sha256`. If nothing
+opens, install your distribution's `fuse3` package, or run the file in a terminal with
+`--appimage-extract-and-run`. The AppImage needs glibc 2.39 or newer.
 
 The version is at the bottom of each Settings section, on the first line of Logs, and printed by `--version`.
 Give it when you report a problem.
@@ -43,6 +43,27 @@ The launcher sets `CAFE_PACKAGE_ROOT` to the bundled resources and `CAFE_BUILD_R
 writable build cache. The package takes precedence over `CAFE_REPO`. Leave these unset when
 running from source. For a scripted install or removal of the menu entry, use
 `--install-desktop` or `--remove-desktop` on the AppImage.
+
+### Controls
+
+Select a game and press Return or controller A. Escape or the controller's Guide button opens the
+menu during play.
+
+### Build the AppImage
+
+Install Git, Make, Podman or Docker, Python 3.12+, curl, zstd and binutils, then run:
+
+```sh
+git clone https://github.com/sunryze-git/rpxrecomp.git
+cd rpxrecomp
+make package
+```
+
+The result is `build/appimage/Cafe-x86_64.AppImage`. The compile happens in a container with pinned packages.
+Whoever gives the file to others also has to offer the source of the GPL and LGPL programs in it.
+`packaging/linux/build.sh --sources` writes that beside it.
+
+For development, install [Nix](https://nixos.org/download/) and run `make run` to build and open Cafe from source.
 
 ## Inputs
 

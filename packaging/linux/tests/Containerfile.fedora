@@ -1,0 +1,6 @@
+# Without the X11 libraries that a desktop brings, which Cafe has to do without.
+FROM registry.fedoraproject.org/fedora-minimal:43
+RUN microdnf install -y --setopt=install_weak_deps=0 xorg-x11-server-Xvfb xwininfo mesa-vulkan-drivers \
+        vulkan-loader dejavu-sans-fonts libxkbcommon-x11 xcb-util-cursor mesa-libGL mesa-libEGL alsa-lib \
+        findutils diffutils \
+    && rm -f /usr/bin/as /usr/bin/ld /usr/bin/ld.*
