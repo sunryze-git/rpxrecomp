@@ -677,6 +677,14 @@ void NandStore::finish(const QString &message, bool ok) {
     emit finished(outcome);
 }
 
+// A row that shows it already says what was backed up, so there it is only when.
+QString NandStore::result() const {
+    if (outcome.isEmpty() || !success || ended != "backup") return outcome;
+    const qint64 days = backed_up.date().daysTo(QDate::currentDate());
+    return "Backed up " + (days == 0 ? "today" : days == 1 ? "yesterday" : QLocale::c().toString(backed_up.date(), "MMMM d"))
+        + backed_up.toString(", HH:mm");
+}
+
 QString NandStore::canceledMessage() const {
     if (ended == "build")
         return system_built ? QString("Canceled. %1 of %2 system apps are built and kept.").arg(system_built).arg(system_total)
@@ -1044,11 +1052,14 @@ void NandStore::backupSaves(const QString &id, const QString &name) {
     unfinished = partial;
     running.clear();
     run("backup", "tar", {"-czf", partial, "-C", root + "/mlc", QDir(root + "/mlc").relativeFilePath(source)}, {},
-        "Could not back up the saves", [this, partial, file] {
+        "Could not back up the saves", [this, partial, file, id, name] {
             // Renaming replaces nothing, so an archive of the same second is kept.
             for (int n = 1; n < 100; ++n) {
                 const QString archive = file + (n == 1 ? QString() : QString(" (%1)").arg(n)) + ".tar.gz";
-                if (QFile::rename(partial, archive)) return finish("Saved to " + QFileInfo(archive).fileName(), true);
+                if (QFile::rename(partial, archive)) {
+                    backed_up = QDateTime::currentDateTime();
+                    return finish(id.isEmpty() ? "Backed up every game's saves" : "Backed up the saves of " + (name.isEmpty() ? id : name), true);
+                }
                 if (!QFile::exists(archive)) break;
             }
             QFile::remove(partial);

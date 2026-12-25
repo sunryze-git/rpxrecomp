@@ -305,6 +305,21 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     gamepad_view.resize(854, 480);
     const QStringList size = qEnvironmentVariable("CAFE_UI_SIZE", "1280x720").split('x');
     view.resize(size.value(0).toInt(), size.value(1).toInt());
+    // As it was closed, if a screen has room for it.
+    bool maximized = false;
+    if (!qEnvironmentVariableIsSet("CAFE_UI_SIZE")) {
+        const QSettings saved("cafe", "cafe");
+        const QSize last = saved.value("window/size").toSize();
+        maximized = saved.value("window/maximized").toBool();
+        for (const QScreen *screen : app.screens())
+            if (!last.isEmpty() && last.boundedTo(screen->availableSize()) == last) view.resize(last);
+        QObject::connect(&view, &QQuickWindow::closing, &view, [&view] {
+            if (view.visibility() != QWindow::Windowed && view.visibility() != QWindow::Maximized) return;
+            QSettings now("cafe", "cafe");
+            now.setValue("window/maximized", view.visibility() == QWindow::Maximized);
+            if (view.visibility() == QWindow::Windowed) now.setValue("window/size", view.size());
+        });
+    }
     // Qt.quit() only emits this signal; a QQuickView does not quit by itself.
     QObject::connect(view.engine(), &QQmlEngine::quit, &app, &QCoreApplication::quit);
     view.engine()->addImageProvider("title", new TitleIcons);
@@ -371,7 +386,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     app.setQuitOnLastWindowClosed(false);
     show_gamepad();
     apply_fullscreen();
-    if (!view.isVisible()) view.show();
+    if (!view.isVisible()) maximized ? view.showMaximized() : view.show();
     QObject::connect(&view, &QWindow::visibilityChanged, preferences, [preferences, &fullscreen](QWindow::Visibility visibility) {
         // Hidden and minimized say nothing about it.
         if (visibility == QWindow::Windowed || visibility == QWindow::Maximized || visibility == QWindow::FullScreen)
