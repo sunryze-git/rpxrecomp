@@ -4,11 +4,13 @@
 //! no program, only `content`.
 
 use super::signature;
-use super::{Manifest, StagedManifest, files_under, lock, relative, sha256, stage_file, sync_dir};
+use super::{
+    Manifest, StagedManifest, files_under, lock, relative, sha256, stage_file, sync_dir,
+    sync_file_system,
+};
 use crate::title;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Games, their updates and their add-on content.
@@ -195,17 +197,6 @@ fn replace(
         error = format!("{error}. {e}");
     }
     Err(error)
-}
-
-/// Writes out everything that was copied, before the title it replaces goes.
-fn sync_file_system(path: &Path) -> std::io::Result<()> {
-    let directory = fs::File::open(path)?;
-    // SAFETY: the descriptor stays open during the call.
-    if unsafe { libc::syncfs(directory.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 /// Where ES keeps the tickets of a title: a shard and file chosen from the title ID's SHA-1.

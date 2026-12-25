@@ -15,10 +15,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 mod install;
+mod saves;
 mod signature;
 
 pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
@@ -26,6 +28,8 @@ pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
        rpxrecomp nand migrate <bundles-dir> [<nand>]
        rpxrecomp nand verify [<nand>]
        rpxrecomp nand upgrade [--from <dumps>] [<nand>]
+       rpxrecomp nand backups <backups-dir> <title-id>
+       rpxrecomp nand restore-save <backup.tar.gz> <title-id> <new-backup.tar.gz> [<nand>]
 <nand> defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand";
 
 /// Layout 1 kept the OS title on the MLC and had no `slccmpt`.
@@ -116,6 +120,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         ("migrate", 1 | 2) => migrate(&paths[0], &root(1)?),
         ("verify", 0 | 1) => verify(&root(0)?),
         ("upgrade", 0 | 1) => upgrade(&root(0)?, from.as_deref()),
+        ("backups", 2) => saves::backups(&paths[0], &paths[1].to_string_lossy()),
+        ("restore-save", 3 | 4) => {
+            let id = paths[1].to_string_lossy();
+            saves::restore(&paths[0], &id, &paths[2], &root(3)?)
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -284,7 +293,7 @@ fn lock(root: &Path) -> Result<Lock, String> {
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     file.try_lock()
-        .map_err(|_| format!("{}: in use by another process", root.display()))?;
+        .map_err(|_| format!("{}: the storage is in use by another process", root.display()))?;
     Ok(Lock(file))
 }
 
@@ -360,6 +369,17 @@ fn create_dir_durably(path: &Path) -> io::Result<()> {
 
 fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
+}
+
+/// Writes out everything that was copied, before what it replaces goes.
+fn sync_file_system(path: &Path) -> io::Result<()> {
+    let directory = File::open(path)?;
+    // SAFETY: the descriptor stays open during the call.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Sync the complete file before publishing it and its directory entry.
