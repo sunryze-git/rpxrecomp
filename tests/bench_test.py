@@ -1,5 +1,6 @@
 """Exercise the test bench with a stand-in host. Needs no console files, GPU or display."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,8 @@ with open(env["FAKE_LOG"], "a") as log:
     for frame in range(int(env["RECOMP_GX2_SHOT"].split(",")[-1]) + 1):
         print(f"Latte frame {frame} draws=9 interval={COST} cpu={COST} gpu=1.5 gpu_batches=1 shader_wait=0", file=sys.stderr, flush=True)
         time.sleep(.01)
-    time.sleep(float(env.get("FAKE_LINGER", 0)))
+    # A run that warms the caches starts no tool.
+    while "FAKE_TOOL" in env and "warmup" not in os.getcwd() and not Path("tool-ran").exists(): time.sleep(.01)
     if "RECOMP_FRAME_CLOCK" in env:
         for screen in ("tv", "drc"): Image.new("RGB", (8, 8), (COLOR, 0, 0)).save(f"{env['RECOMP_SHOT_DIR']}/shot_{screen}.png")
     log.write(f"end {MARK} {time.time()}\\n")
@@ -114,6 +116,19 @@ class BenchTest(unittest.TestCase):
     def starts(self):
         return self.log.read_text().count("start") if self.log.exists() else 0
 
+    @contextmanager
+    def held_queue(self):
+        """Keep every other job waiting, however long the submissions take."""
+        release = self.dir / f"release-{time.time_ns()}"
+        blocker = self.start("run", "--timed", "--", "sh", "-c", f"until [ -e {release} ]; do sleep .05; done")
+        try:
+            self.until(lambda: self.load(self.current())["status"] == "running")
+            yield
+        finally:
+            release.touch()
+            blocker.wait(30)
+            blocker.stdout.close()
+
     def sleeper(self, name, seconds=.6):
         code = f"import time; f=open({str(self.log)!r},'a',1); f.write(f'start {name} {{time.time()}}\\n'); time.sleep({seconds}); f.write(f'end {name} {{time.time()}}\\n')"
         return [sys.executable, "-c", code]
@@ -141,18 +156,15 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(max(overlap), 2)
 
     def test_turns_and_reasons(self):
-        first = self.start("run", "--timed", "--", "sleep", "3")
-        self.until(lambda: "running" in self.bench("status").stdout)
         host = self.host("one")
-        many = [self.job("time", host, "--pairs", "1", "--env", f"N={i}") for i in range(3)]
-        other = self.job("time", host, "--pairs", "1", "--env", "N=other", cwd="b")
-        self.until(lambda: "behind" in self.load(other)["reason"] or "waits for" in self.load(other)["reason"])
-        text = self.bench("status").stdout
-        self.assertEqual(text.count("queued"), 4, text)
-        self.assertIn("(sleep, a)", text)
+        with self.held_queue():
+            many = [self.job("time", host, "--pairs", "1", "--env", f"N={i}") for i in range(3)]
+            other = self.job("time", host, "--pairs", "1", "--env", "N=other", cwd="b")
+            self.until(lambda: "behind" in self.load(other)["reason"] or "waits for" in self.load(other)["reason"])
+            text = self.bench("status").stdout
+            self.assertEqual(text.count("queued"), 4, text)
+            self.assertIn("(sh, a)", text)
         self.assertEqual(self.bench("wait", *many, other).returncode, 0)
-        first.wait()
-        first.stdout.close()
         order = sorted([*many, other], key=lambda j: self.load(j)["started"])
         self.assertLess(order.index(other), 2, "one owner's series held back another owner")
 
@@ -265,31 +277,29 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(self.bench("status").returncode, 0)
 
     def test_prune_keeps_what_jobs_use(self):
-        self.settings(keep_s=.5)
-        blocker = self.start("run", "--timed", "--", "sleep", "3")
-        self.current()
-        first = self.job("shots", self.host("p1"))
-        time.sleep(1)
-        second = self.job("shots", self.host("p2"))
-        self.assertEqual(self.bench("wait", first, second).returncode, 0)
-        blocker.wait()
-        blocker.stdout.close()
+        with self.held_queue():
+            job = self.job("shots", self.host("pruned"))
+            unused = self.state / "hosts/unused"
+            unused.mkdir()
+            self.settings(keep_s=0)
+            with unittest.mock.patch.object(bench, "STATE", self.state), bench.locked():
+                bench.prune()
+            self.assertFalse(unused.exists())
+            self.settings()
+        self.assertEqual(self.bench("wait", job).returncode, 0)
 
     def test_prune_keeps_images_in_use(self):
         old, new = self.host("i1"), self.host("i2")
         self.assertEqual(self.bench("wait", self.job("shots", new)).returncode, 0)
-        blocker = self.start("run", "--timed", "--", "sleep", "2")
-        self.current()
-        job = self.job("shots", new, "--base", old)
-        captures = {p.name for p in (self.state / "captures").iterdir()}
-        self.assertEqual(len(captures), 1)
-        self.settings(keep_s=.3)
-        time.sleep(1)
-        self.job("shots", self.host("i3"))
-        self.assertLessEqual(captures, {p.name for p in (self.state / "captures").iterdir()})
+        with self.held_queue():
+            job = self.job("shots", new, "--base", old)
+            captures = {p.name for p in (self.state / "captures").iterdir()}
+            self.assertEqual(len(captures), 1)
+            self.settings(keep_s=.3)
+            time.sleep(1)
+            self.job("shots", self.host("i3"))
+            self.assertLessEqual(captures, {p.name for p in (self.state / "captures").iterdir()})
         self.assertEqual(self.bench("wait", job).returncode, 0)
-        blocker.wait()
-        blocker.stdout.close()
 
     def test_limits(self):
         done = self.bench("run", "--limit", ".01", "--", "sleep", "30")
@@ -302,13 +312,10 @@ class BenchTest(unittest.TestCase):
 
     def test_unattended_job_expires(self):
         self.settings(unattended_s=1)
-        blocker = self.start("run", "--timed", "--", "sleep", "5")
-        self.until(lambda: any((self.state / "active").glob("*")))
-        job = self.job("time", self.host("nobody"))
-        self.until(lambda: self.load(job)["status"] == "failed")
+        with self.held_queue():
+            job = self.job("time", self.host("nobody"))
+            self.until(lambda: self.load(job)["status"] == "failed")
         self.assertIn("nobody waited", self.load(job)["reason"])
-        blocker.wait()
-        blocker.stdout.close()
 
     def test_cancel_and_exit_status(self):
         job = self.job("time", self.host("cancelled"), "--env", "FAKE_SLEEP=60")
@@ -324,22 +331,15 @@ class BenchTest(unittest.TestCase):
         self.assertNotEqual(self.bench("run", "--", *nested, "--timed", "--", "true").returncode, 0)
 
     def test_input_is_fixed_at_submit(self):
-        blocker = self.start("run", "--timed", "--", "sleep", "2")
-        self.until(lambda: any((self.state / "active").glob("*")))
-        host = self.host("build")
-        job = self.job("shots", host)
-        (self.dir / "build").write_text("#!/bin/false\n")
+        with self.held_queue():
+            job = self.job("shots", self.host("build"))
+            (self.dir / "build").write_text("#!/bin/false\n")
         self.assertEqual(self.bench("wait", job).returncode, 0)
-        blocker.wait()
-        blocker.stdout.close()
-        blocker = self.start("run", "--timed", "--", "sleep", "2")
-        self.until(lambda: any((self.state / "active").glob("*")))
-        job = self.job("shots", self.host("other", color=99))
-        (self.dir / "recomp/iosu/iosu.so").write_text("new")
+        with self.held_queue():
+            job = self.job("shots", self.host("other", color=99))
+            (self.dir / "recomp/iosu/iosu.so").write_text("new")
         self.assertEqual(self.bench("wait", job).returncode, 1)
         self.assertIn("changed after", self.load(job)["reason"])
-        blocker.wait()
-        blocker.stdout.close()
 
     def test_images_and_reuse(self):
         old, same, new = self.host("old"), self.host("same", color=11), self.host("new", color=200)
@@ -390,8 +390,8 @@ class BenchTest(unittest.TestCase):
         self.assertRegex(done.stdout, r"render CPU ms \| 5\.000 .*\| 8\.000 .*\| \+60\.0%, \*\*changed\*\*")
         self.assertRegex(done.stdout, r"GPU ms .*\+0\.0%, no clear change")
         self.assertEqual(self.starts(), 8)  # One warmup and three runs of each build.
-        for path in (self.state / "timings").iterdir():  # The real GPU load, which other programs change.
-            path.write_text(json.dumps([row | dict(gpu_busy=None) for row in json.loads(path.read_text())]))
+        for path in (self.state / "timings").iterdir():  # The real load of the GPU and CPU, which other programs change.
+            path.write_text(json.dumps([row | dict(gpu_busy=None, cores=None) for row in json.loads(path.read_text())]))
         done = self.submit("time", self.host("third", cost=5.0), "--base", old, "--wait")
         self.assertIn("confirmed by one new run", done.stdout)
         self.assertEqual(self.starts(), 8 + 5)
@@ -430,19 +430,21 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(self.starts(), 3)
 
     def test_tools(self):
-        job = self.job("time", self.host("tooled"), "--pairs", "1", "--wrap", "env WRAPPED=1", "--env", "FAKE_LINGER=2",
-                       "--at", "5", "cat /proc/{pid}/cmdline")
+        job = self.job("time", self.host("tooled"), "--pairs", "1", "--wrap", "env WRAPPED=1", "--env", "FAKE_TOOL=1",
+                       "--at", "5", "sh -c 'cat /proc/{pid}/cmdline; touch tool-ran'")
         self.assertEqual(self.bench("wait", job).returncode, 0)
         self.assertIn("cafe", next((self.state / "jobs" / job / "out").glob("candidate*/at.txt")).read_text())
         self.assertFalse((self.state / "timings").exists())
-        nested = f"{sys.executable} {BENCH} run -- true"
-        job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", "--at", "5", nested)
+        nested = f"{sys.executable} {BENCH} run -- touch tool-ran"
+        job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", "--env", "FAKE_TOOL=1", "--at", "5", nested)
         self.assertEqual(self.bench("wait", job).returncode, 0)
-        for frame, command, reason in (("5", "false", "ended with status 1"), ("99", "true", "was not reached")):
-            job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", "--at", frame, command)
+        for tool, reason in ((["--env", "FAKE_TOOL=1", "--at", "5", "sh -c 'touch tool-ran; false'"], "ended with status 1"),
+                             (["--at", "99", "true"], "was not reached")):
+            job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", *tool)
             self.assertEqual(self.bench("wait", job).returncode, 1)
             self.assertIn(reason, self.load(job)["reason"])
-        job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", "--at", "5", "sleep 60")
+        job = self.job("time", self.host("tooled"), "--pairs", "1", "--cold", "--env", "FAKE_TOOL=1", "--at", "5",
+                       "sh -c 'touch tool-ran; exec sleep 60'")
         self.until(lambda: self.starts() >= 5 and len(self.members(job)) == 1 and self.log.read_text().count("end") >= 5)
         self.assertEqual(self.bench("cancel", job).returncode, 0)
         self.assertEqual(self.bench("wait", job).returncode, 1)
