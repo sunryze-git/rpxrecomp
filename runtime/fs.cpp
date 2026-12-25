@@ -94,7 +94,6 @@ struct FileGate {
     std::mutex io_lock;
     uint32_t in_flight = 0;
     uint32_t waiters = 0;
-    bool closing = false;
 };
 ProcessLocal<std::unordered_map<uint32_t, std::shared_ptr<FileGate>>> g_file_gates;
 
@@ -125,7 +124,6 @@ std::shared_ptr<FileGate> pin_file(uint32_t handle, FILE *&fp) {
     if (!file || !file->file) return nullptr;
     auto &gate = (*g_file_gates)[handle];
     if (!gate) gate = std::make_shared<FileGate>();
-    if (gate->closing) return nullptr;
     gate->in_flight++;
     fp = file->file;
     return gate;
@@ -324,7 +322,6 @@ HLE(FSCloseFile) {
         gates.erase(git);
     }
     if (gate) {
-        gate->closing = true;
         gate->waiters++;
         while (gate->in_flight > 0) sched_wait(gate.get());
         gate->waiters--;

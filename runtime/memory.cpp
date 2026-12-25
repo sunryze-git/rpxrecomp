@@ -16,7 +16,6 @@ constexpr uint32_t kZeroOnAlloc = 1;
 constexpr uint32_t kUnitHeaderSize = 0x48, kUnitFreeList = 0x40, kUnitBlockSize = 0x44;
 
 struct Heap {
-    bool frame = false;
     uint32_t handle = 0, start = 0, end = 0, flags = 0;
     Arena blocks;                                         // expanded heap
     uint32_t head = 0, tail = 0;                          // frame heap
@@ -33,7 +32,6 @@ ProcessLocal<HeapTable> g_heap_table;
 
 uint32_t create_heap(bool frame, uint32_t base, uint32_t size, uint32_t flags) {
     auto heap = std::make_unique<Heap>();
-    heap->frame = frame;
     heap->handle = base;
     heap->start = base + kHeaderSize;
     heap->end = (base + size) & ~3u;
