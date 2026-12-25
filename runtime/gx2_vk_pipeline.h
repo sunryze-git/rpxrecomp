@@ -54,11 +54,24 @@ public:
     Module(const Module &) = delete;
     Module &operator=(const Module &) = delete;
 };
+using StageDigest = std::array<uint32_t,8>;
+
+// A driver cache apart from the device's, which has a small limit.
+class PipelineCache {
+    Device &device;
+public:
+    VkPipelineCache handle{};
+    explicit PipelineCache(Device &device, std::span<const std::byte> data = {});
+    ~PipelineCache();
+    PipelineCache(const PipelineCache &) = delete;
+    PipelineCache &operator=(const PipelineCache &) = delete;
+    std::vector<std::byte> data() const;
+};
 class Pipeline {
     Device &device;
 public:
     VkPipeline handle{};
-    Pipeline(Device &device, const VkGraphicsPipelineCreateInfo &);
+    Pipeline(Device &device, const VkGraphicsPipelineCreateInfo &, VkPipelineCache cache);
     ~Pipeline();
     Pipeline(const Pipeline &) = delete;
     Pipeline &operator=(const Pipeline &) = delete;
@@ -88,10 +101,18 @@ class PipelineFactory {
     uint64_t module_epoch{};
     std::shared_ptr<Module> cached_module(const std::array<uint32_t, 8> &hash, const std::vector<uint32_t> &spirv);
 public:
-    explicit PipelineFactory(Device &device) : device(device) {}
+    // The cache for the library of a stage in the prepared set, or null for the device's.
+    using StageCache = std::function<std::shared_ptr<PipelineCache>(const StageDigest &)>;
+private:
+    const StageCache stage_cache;
+public:
+    explicit PipelineFactory(Device &device, StageCache stage_cache = {}) : device(device), stage_cache(std::move(stage_cache)) {}
     struct Build { PipelinePtr pipeline; PipelineLibraries libraries; };
+    // Parallel runs both functions, which compile a stage each. When it leaves one out there is no pipeline.
+    // The caches replace those of the constructor.
     using Parallel = std::function<void(std::function<void()>, std::function<void()>)>;
-    Build build(const PipelineState &, const TranslatedVs &, const TranslatedPs &, const Parallel &parallel = {});
+    Build build(const PipelineState &, const TranslatedVs &, const TranslatedPs &, const Parallel &parallel = {},
+                const StageCache &caches = {});
     PipelinePtr link(const PipelineLibraries &, bool optimize);
 };
 

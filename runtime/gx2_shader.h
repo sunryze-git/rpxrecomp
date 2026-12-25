@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -229,6 +230,8 @@ struct TranslatedVs {
     std::vector<uint32_t> spirv;
     std::array<uint32_t, 8> spirv_hash{};
     bool has_spirv_hash = false;
+    // Names the stage's driver cache in the prepared set, when the SPIR-V came from there.
+    std::optional<std::array<uint32_t, 8>> prepared;
     std::string glsl;
     abi::VsReflection reflection{};
     abi::StageCompileOptions compile_options{};
@@ -241,6 +244,8 @@ struct TranslatedPs {
     std::vector<uint32_t> spirv;
     std::array<uint32_t, 8> spirv_hash{};
     bool has_spirv_hash = false;
+    // Names the stage's driver cache in the prepared set, when the SPIR-V came from there.
+    std::optional<std::array<uint32_t, 8>> prepared;
     std::string glsl;
     abi::PsReflection reflection{};
     // Units whose numeric class affects constants without requiring an image binding.

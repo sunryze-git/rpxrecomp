@@ -13,7 +13,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <fstream>
 #include <functional>
+#include <random>
 #include <set>
 #include <thread>
 #include "gx2_vk_raster.h"
@@ -60,6 +62,50 @@ struct PrewarmOrder {
     bool resume{};
 };
 std::optional<PrewarmOrder> prewarm_order;
+// Called before the driver compiles a pipeline or a library with shader stages.
+std::function<void(VkPipelineCache, const VkGraphicsPipelineCreateInfo &)> before_stages;
+// Compiles with a cache other than this one that found their result there, as far as the driver tells.
+VkPipelineCache device_cache{};
+// Returns whether the sync succeeds.
+std::function<bool()> before_sync;
+// Called once, before the next write to a file.
+std::function<void()> before_write;
+// The index of a prepared set: 21 words of header, then the stages.
+struct PreparedIndex {
+    static constexpr size_t header = 21, entry = 8 + sizeof(gx2::vk::PreparedShaders::Stage)/4;
+    std::filesystem::path path;
+    std::vector<uint32_t> words;
+    explicit PreparedIndex(const std::filesystem::path &path) : path(path), words(std::filesystem::file_size(path)/4) {
+        std::ifstream(path,std::ios::binary).read(reinterpret_cast<char *>(words.data()),std::streamsize(words.size()*4));
+    }
+    size_t size() const { return (words.size()-header)/entry; }
+    gx2::vk::StageDigest digest(size_t i) const {
+        gx2::vk::StageDigest out;
+        std::copy_n(words.begin()+header+i*entry,8,out.begin());
+        return out;
+    }
+    gx2::vk::PreparedShaders::Stage stage(size_t i) const {
+        gx2::vk::PreparedShaders::Stage out;
+        std::memcpy(&out,words.data()+header+i*entry+8,sizeof(out));
+        return out;
+    }
+    // Writes a stage with digests that match.
+    void write(size_t i, const gx2::vk::PreparedShaders::Stage &stage) {
+        std::memcpy(words.data()+header+i*entry+8,&stage,sizeof(stage));
+        const auto put = [&](size_t at, std::span<const uint32_t> of) { std::ranges::copy(gx2::hash_spirv_words(of),words.begin()+at); };
+        put(header-8,std::span(words).subspan(header));
+        put(0,std::span(words).subspan(8,header-8));
+        std::ofstream(path,std::ios::binary).write(reinterpret_cast<const char *>(words.data()),std::streamsize(words.size()*4));
+    }
+};
+void flip_byte(const std::filesystem::path &file, uintmax_t at) {
+    std::fstream stream(file,std::ios::in|std::ios::out|std::ios::binary);
+    stream.seekg(std::streamoff(at));
+    const char flipped = char(stream.get() ^ 1);
+    stream.seekp(std::streamoff(at));
+    stream.put(flipped);
+}
+std::atomic<unsigned> cache_hits{};
 bool hold_optimization{}, entered_optimization{};
 VkShaderStageFlags compiling_stages{};
 const void *first_stage_rendering{};
@@ -357,8 +403,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
             assert(pipeline_ready.wait_for(lock,std::chrono::seconds(15),[] { return !hold_optimization; }));
         }
     }
+    if (before_stages && info->stageCount) before_stages(cache,*info);
+    VkPipelineCreationFeedback feedback{};
+    VkPipelineCreationFeedbackCreateInfo feedback_info{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,info->pNext,&feedback,0,nullptr};
+    auto watched = *info;
+    watched.pNext = &feedback_info;
+    if (device_cache && cache != device_cache && info->stageCount) info = &watched;
     const auto start = profile_start();
     const auto result = __real_vkCreateGraphicsPipelines(device,cache,count,info,alloc,out);
+    if (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ++cache_hits;
     if (profile_conformance) printf("GX2BUILD pipeline %lld\n",profile_ns(start));
     if (optimize && result == VK_SUCCESS) {
         optimized_pipeline = out[0];
@@ -368,6 +421,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
 static thread_local VkDescriptorSet watched_set;
 static thread_local VkPipelineLayout watched_layout;
 static thread_local unsigned bindless_writes[2], graphics_pushes, push_offset, push_size;
+extern "C" size_t __real_fwrite(const void *, size_t, size_t, FILE *);
+extern "C" size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
+    if (before_write) std::exchange(before_write,{})();
+    return __real_fwrite(data,size,count,file);
+}
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd) { return before_sync && !before_sync() ? -1 : __real_fsync(fd); }
 extern "C" decltype(vkUpdateDescriptorSets) __real_vkUpdateDescriptorSets;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkUpdateDescriptorSets(VkDevice device, uint32_t count,
     const VkWriteDescriptorSet *writes, uint32_t copies, const VkCopyDescriptorSet *copy) {
@@ -3194,9 +3254,10 @@ struct AluOp { uint32_t op; float a, b; uint32_t w1 = 0; };
 struct AluRig {
     gx2::vk::Recorder rec{display::open_vulkan().device};
     gx2::vk::Resources resources{display::open_vulkan().device,rec};
-    gx2::vk::Raster raster{display::open_vulkan().device,rec,resources};
+    gx2::vk::Raster raster;
     gx2::ShaderRegisters regs{};
     gx2::State state = triangle_state(regs);
+    explicit AluRig(uint64_t title = 0) : raster(display::open_vulkan().device,rec,resources,title) {}
     // ALU constants c0..c3 (sources 256..259), which drivers cannot fold like literals.
     std::array<uint32_t,16> constants{};
 
@@ -3904,25 +3965,27 @@ void cube_view_types() {
     }
 }
 
-// Every alpha comparison, with NaN on either side, through the stopgap pipeline and the exact one.
-void alpha_compare() {
-    AluRig rig;
-    const float nan = std::numeric_limits<float>::quiet_NaN();
+// Every alpha comparison, with NaN on either side.
+const std::vector<uint32_t> &alpha_program() {
     // MOV R0, c0
-    std::vector<uint32_t> words{2,(8u << 26) | (3u << 18),0,export_rgba};
-    for (unsigned c = 0; c < 4; ++c) words.insert(words.end(),{alu_w0(256,c,248,0,c == 3),alu_op2(0x19,0,c)});
-    const auto &surface = rig.state.color_buffers[0].surface;
+    static const auto words = [] {
+        std::vector<uint32_t> out{2,(8u << 26) | (3u << 18),0,export_rgba};
+        for (unsigned c = 0; c < 4; ++c) out.insert(out.end(),{alu_w0(256,c,248,0,c == 3),alu_op2(0x19,0,c)});
+        return out;
+    }();
+    return words;
+}
+void alpha_compare(AluRig &rig) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
     const float clear[4]{-1,-1,-1,-1};
-    rig.raster.take_counts();
     for (bool enabled : {false,true}) for (uint32_t func = 0; func < 8; ++func)
-        for (float ref : {0.5f,nan}) for (float alpha : {0.25f,0.5f,0.75f,nan,-nan}) for (unsigned again = 0; again < 2; ++again) {
+        for (float ref : {0.5f,nan}) for (float alpha : {0.25f,0.5f,0.75f,nan,-nan}) {
             rig.state.alpha_test = enabled;
             rig.state.alpha_func = func;
             rig.state.alpha_ref = ref;
             rig.constants = {f(1),f(2),f(3),f(alpha)};
             rig.raster.clear_color(fixture_surface(0x40000,0x23),0,0,clear);
-            const auto pixels = rig.draw(words);
-            assert(surface.image == 0x40000);
+            const auto pixels = rig.draw(alpha_program());
             const bool passes[8]{false,alpha < ref,alpha == ref,alpha <= ref,alpha > ref,alpha != ref,alpha >= ref,true};
             float got[4];
             std::memcpy(got,pixels.data(),16);
@@ -3932,10 +3995,130 @@ void alpha_compare() {
                 assert(false);
             }
         }
-    const auto built = rig.raster.take_counts().pipelines;
-    std::printf("alpha-compare: %u pipelines\n",unsigned(built));
-    // The generic stopgap comes on top when the layout has a specialized vertex shader.
-    assert(built == 2u || (std::getenv("RECOMP_LATTE_GENERIC_FIRST") && built == 3u));
+}
+
+// Draws use a prepared stopgap until the exact pipeline is ready, then the exact one, and both test alpha alike.
+// A pair missing from the set never gets a stopgap.
+void stopgap_pipelines() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    if (!device.fast_pipeline_link) return;
+    setenv("RECOMP_LATTE_GENERIC_FIRST","1",1);
+    constexpr uint64_t title = 13;
+    const auto stored = [](uint32_t address, uint32_t size, const uint32_t *regs, unsigned count) {
+        gx2::StoredShader out{std::string(reinterpret_cast<const char *>(ram+address),size),{}};
+        std::copy_n(regs,count,out.regs.begin());
+        return out;
+    };
+    {
+        gx2::ShaderRegisters regs{};
+        triangle_state(regs);
+        write_ps(regs,alpha_program());
+        const gx2::ShaderFiles files{.vertex = {stored(vs,regs.vs_size,regs.vs,52)},.pixel = {stored(ps,regs.ps_size,regs.ps,41)},.pairs = {{0,0}}};
+        const std::atomic<bool> cancel{};
+        const auto result = prepare_shaders(device,title,files,1,cancel,{},[](const auto &) { assert(false); });
+        assert(result.complete && result.saved && result.compiled == 2 && !result.failed);
+    }
+    bool held = true;
+    std::atomic<unsigned> waiting{};
+    before_stages = [&](VkPipelineCache cache, const VkGraphicsPipelineCreateInfo &) {
+        if (cache != device.pipeline_cache()) return;
+        std::unique_lock lock(pipeline_mutex);
+        ++waiting;
+        assert(pipeline_ready.wait_for(lock,std::chrono::seconds(60),[&] { return !held; }));
+    };
+    {
+        AluRig rig(title);
+        // Nothing but the prepared libraries can be compiled while these draw.
+        alpha_compare(rig);
+        auto counts = rig.raster.take_counts();
+        assert(counts.stopgaps == 160 && waiting && !optimized_pipeline);
+        {
+            std::lock_guard lock(pipeline_mutex);
+            held = false;
+        }
+        pipeline_ready.notify_all();
+        for (bool enabled : {false,true}) {
+            rig.state.alpha_test = enabled;
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+            do {
+                assert(std::chrono::steady_clock::now() < deadline);
+                rig.draw(alpha_program());
+            } while (rig.raster.take_counts().stopgaps);
+        }
+        alpha_compare(rig);
+        counts = rig.raster.take_counts();
+        assert(!counts.stopgaps && !counts.pipelines);
+        // MOV R0, -c0 is not in the set.
+        auto other = alpha_program();
+        for (size_t i = 4; i < other.size(); i += 2) other[i] |= 1u << 12;
+        const auto links = fast_links.load();
+        rig.state.alpha_test = false;
+        rig.draw(other);
+        counts = rig.raster.take_counts();
+        assert(!counts.stopgaps && counts.pipelines == 1 && fast_links == links+1);
+    }
+    before_stages = {};
+    // A later start takes the exact pipelines from the archive as soon as they are built.
+    const auto links = fast_links.load();
+    const auto recipes = PipelineArchive(device,title).load().recipes.size();
+    AluRig rig(title);
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while (fast_links < links + recipes && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    rig.raster.take_counts();
+    alpha_compare(rig);
+    assert(recipes && !rig.raster.take_counts().stopgaps);
+
+    // With damaged stages the draws compile what they do without a set, and only the first one tries the stopgap.
+    namespace fs = std::filesystem;
+    fs::path archive;
+    for (const auto &entry : fs::directory_iterator(fs::path(std::getenv("RECOMP_LATTE_CACHE_DIR"))/"vulkan"))
+        if (entry.path().extension() == ".shaders") archive = entry.path();
+    const auto file = [&](const char *extension) { return fs::path(archive).replace_extension(extension); };
+    const auto index = archive, data = file(".shaderdata"), whole = file(".whole"), recipes_file = file(".recipes");
+    const auto compiled = [&](unsigned max_stopgaps) {
+        fs::remove(recipes_file);
+        std::atomic<unsigned> stages{};
+        before_stages = [&](VkPipelineCache, const VkGraphicsPipelineCreateInfo &) { ++stages; };
+        {
+            AluRig damaged(title);
+            alpha_compare(damaged);
+            assert(damaged.raster.take_counts().stopgaps <= max_stopgaps);
+        }
+        before_stages = {};
+        return stages.load();
+    };
+    PreparedIndex stages(index);
+    assert(stages.size() == 2);
+    fs::rename(data,whole);
+    const auto without = compiled(0);
+    fs::copy_file(whole,data);
+    fs::resize_file(data,stages.stage(0).spirv.offset + 4);
+    assert(compiled(0) == without);
+    for (size_t i = 0; i < 2; ++i)
+        for (const auto &part : {stages.stage(i).spirv,stages.stage(i).driver}) {
+            fs::copy_file(whole,data,fs::copy_options::overwrite_existing);
+            flip_byte(data,part.offset + part.packed/2);
+            const auto count = compiled(1);
+            if (count != without) std::fprintf(stderr,"stage %zu: compiled %u libraries, %u without a set\n",i,count,without);
+            assert(count == without);
+        }
+    // An index with digests that match can still give the wrong size for a part.
+    fs::copy_file(whole,data,fs::copy_options::overwrite_existing);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto good = stages.stage(i);
+        for (auto part : {&PreparedShaders::Stage::spirv,&PreparedShaders::Stage::driver})
+            for (const int by : {-4,-1,1,4}) {
+                if (part == &PreparedShaders::Stage::spirv && by%4) continue;
+                auto bad = good;
+                (bad.*part).size += uint32_t(by);
+                stages.write(i,bad);
+                assert(PreparedShaders(archive).size() == 2);
+                assert(compiled(1) == without);
+            }
+        stages.write(i,good);
+    }
+    assert(compiled(~0u) != without);
 }
 
 void dirty_draw() {
@@ -10951,6 +11134,385 @@ void prewarm_capture() {
         assert(!std::memcmp(expected.data(),ram+output,expected.size()));
     }
     assert(PipelineArchive(device,title).load().captures.size() == 1);
+}
+
+// Shaders compiled from a title's files are found by its draws. Stopped, damaged and unusable work is safe.
+void prepared_shaders() {
+    using namespace gx2::vk;
+    constexpr uint64_t title = 12;
+    constexpr uint32_t capture_vs = 0x1900;
+    std::memcpy(ram+capture_vs,ram+vs,8);
+    gpu_word(capture_vs+8,1u<<15);
+    gpu_word(capture_vs+12,(0x20u<<23) | (3<<12) | 1);
+    std::memcpy(ram+capture_vs+16,ram+vs+8,8);
+    auto &device = display::open_vulkan().device;
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    // Without an alpha test the exact fragment library is not one of the set's.
+    state.alpha_test = true;
+    state.alpha_func = 4;
+    const auto shader = [&](uint32_t address, uint32_t size, const uint32_t *words, unsigned count) {
+        gx2::StoredShader out{std::string(reinterpret_cast<const char *>(ram+address),size),{}};
+        std::copy_n(words,count,out.regs.begin());
+        return out;
+    };
+    const auto pixel_shader = [](unsigned channel) {
+        gpu_word(ps,0);
+        gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (4<<6) | (5<<9) | (1u<<(3*channel)));
+    };
+    gx2::ShaderFiles files;
+    files.vertex = {shader(vs,regs.vs_size,regs.vs,52),shader(capture_vs,24,regs.vs,52)};
+    for (unsigned channel : {0u,1u}) {
+        pixel_shader(channel);
+        files.pixel.push_back(shader(ps,regs.ps_size,regs.ps,41));
+        files.pairs.push_back({0,channel});
+    }
+    const std::atomic<bool> never{};
+    const auto prepare = [&] { return prepare_shaders(device,title,files,2,never,{},[](const auto &) { assert(false); }); };
+    // Returns how many stages it had to compile itself.
+    const auto draw = [&](unsigned channel) {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources,title);
+        pixel_shader(channel);
+        cache_hits = 0;
+        device_cache = device.pipeline_cache();
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        std::array<uint8_t,4> expected{0,0,0,255};
+        expected[channel] = 255;
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),expected);
+        return raster.take_counts().stages;
+    };
+    const auto stored = [&] { return PipelineArchive(device,title).load_prepared(); };
+    namespace fs = std::filesystem;
+    const fs::path directory = fs::path(std::getenv("RECOMP_LATTE_CACHE_DIR"))/"vulkan";
+    const auto find = [&](const char *extension) {
+        for (const auto &entry : fs::directory_iterator(directory)) if (entry.path().extension() == extension) return entry.path();
+        return fs::path{};
+    };
+    if (!device.fast_pipeline_link) return;
+    assert(!stored()->size());
+    constexpr std::array names{".shaders",".shaderdata"};
+
+    // The driver hangs in the second pair. What was done before is saved, and leave is called.
+    {
+        std::atomic<bool> cancel{};
+        std::atomic<unsigned> compiles{}, left{};
+        before_stages = [&](VkPipelineCache, const VkGraphicsPipelineCreateInfo &) {
+            if (++compiles != 3) return;
+            cancel = true;
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+            while (!left && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        const auto result = prepare_shaders(device,title,files,1,cancel,{},[&](const PrepareResult &so_far) {
+            assert(so_far.done == 2 && so_far.compiled == 3 && so_far.saved && !so_far.complete);
+            assert(stored()->size() == 3 && !stored()->complete());
+            for (const char *name : names) fs::copy_file(find(name),directory/(std::string("partial")+name+".copy"));
+            ++left;
+        });
+        before_stages = {};
+        assert(left == 1 && result.saved);
+        for (const char *name : names) fs::copy_file(directory/(std::string("partial")+name+".copy"),find(name),fs::copy_options::overwrite_existing);
+    }
+    // An incomplete set serves the pair it has.
+    fs::remove(find(".recipes"));
+    const auto prepared_stages = draw(0);
+    const unsigned hits = cache_hits;
+    std::printf("prepared-shaders: %u driver cache hits\n",hits);
+    assert(hits == 1 || device.properties.vendorID != 0x1002);
+    fs::remove(find(".recipes"));
+    assert(draw(1) == prepared_stages + 1 && !cache_hits);
+    fs::remove(find(".recipes"));
+
+    // The rest is one pixel shader.
+    auto result = prepare();
+    assert(result.complete && result.saved && result.compiled == 1 && !result.failed && stored()->size() == 4 && stored()->complete());
+    // The next start builds the stream-out kernel before a draw asks for it.
+    assert(PipelineArchive(device,title).load().captures.size() == 1);
+    // Random bytecode and register words must fail or compile, and leave the rest usable.
+    std::mt19937 random(1);
+    for (uint32_t i = 2; i <= 200; ++i) {
+        for (auto *list : {&files.vertex,&files.pixel}) {
+            auto bad = list->front();
+            bad.code.resize(8*(1 + random()%16));
+            for (auto &byte : bad.code) if (random()%3) byte = char(random());
+            for (auto &word : bad.regs) if (random()%4 == 0) word = random();
+            list->push_back(std::move(bad));
+        }
+        files.pairs.push_back({i,0});
+        files.pairs.push_back({0,i});
+    }
+    result = prepare();
+    assert(result.complete && result.saved && result.done == result.total && result.failed);
+    std::printf("prepared-shaders: %llu of %llu failed\n",(unsigned long long)result.failed,(unsigned long long)result.total);
+    assert(prepare().compiled == 0 && stored()->size() >= 4);
+
+    fs::remove(find(".recipes"));
+    assert(draw(1) == prepared_stages && cache_hits == hits);
+    // The pipelines of the archive use the set as well, so a later start is not slower than without one.
+    cache_hits = 0;
+    {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources,title);
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while (cache_hits < hits && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(cache_hits == hits);
+    }
+    fs::remove(find(".recipes"));
+
+    const auto index = find(".shaders"), data = find(".shaderdata");
+    for (const char *name : names) fs::copy_file(find(name),directory/(std::string("whole")+name+".copy"));
+    const auto restore = [&] {
+        fs::copy_file(directory/"whole.shaders.copy",index,fs::copy_options::overwrite_existing);
+        fs::copy_file(directory/"whole.shaderdata.copy",data,fs::copy_options::overwrite_existing);
+    };
+    // A damaged index is an empty set.
+    const auto count = stored()->size();
+    const auto size = fs::file_size(index);
+    for (const auto cut : {uintmax_t(0),uintmax_t(20),size/2,size-4,size+4}) {
+        fs::resize_file(index,cut);
+        assert(!stored()->size());
+        restore();
+    }
+    for (uintmax_t at = 0; at < size; at += at < 200 ? 4 : 97) {
+        flip_byte(index,at);
+        assert(!stored()->size());
+        restore();
+    }
+    // So is a stage whose place in the data makes no sense, but the others stay.
+    {
+        PreparedIndex entries(index);
+        size_t i = 0;
+        while (entries.stage(i).state != PreparedShaders::State::Ready) ++i;
+        const auto good = entries.stage(i);
+        for (auto part : {&PreparedShaders::Stage::spirv,&PreparedShaders::Stage::driver})
+            for (const auto &[field,value] : {std::pair{&PreparedShaders::Part::offset,2u},{&PreparedShaders::Part::offset,0xfffffffcu},
+                                              {&PreparedShaders::Part::packed,0u},{&PreparedShaders::Part::packed,good.spirv.packed+1},
+                                              {&PreparedShaders::Part::packed,0xfffffffcu},{&PreparedShaders::Part::size,0u},
+                                              {&PreparedShaders::Part::size,0xfffffffcu}}) {
+                auto bad = good;
+                bad.*part.*field = value;
+                entries.write(i,bad);
+                assert(stored()->size() == count-1);
+            }
+        // Enough packed data for what the index asks to unpack.
+        fs::resize_file(data,8u << 20);
+        for (const auto &[part,limit] : {std::pair{&PreparedShaders::Stage::spirv,uint32_t(max_prepared_words*4)},
+                                         {&PreparedShaders::Stage::driver,uint32_t(max_prepared_driver)}})
+            for (const uint32_t size : {limit,limit+4,0xfffffffcu}) {
+                auto large = good;
+                large.*part = {{},0,std::min(size,4194304u),size};
+                entries.write(i,large);
+                assert(stored()->size() == count - (size != limit));
+            }
+        entries.write(i,good);
+        assert(stored()->size() == count);
+        restore();
+    }
+    // Damaged data costs the stages it held, and the next preparation makes them again. A title reads nothing
+    // but the index when it starts.
+    const auto data_size = fs::file_size(data);
+    const auto readable = [&] {
+        auto set = stored();
+        assert(set->size() == count);
+        size_t good = 0;
+        const PreparedIndex entries(index);
+        for (size_t i = 0; i < entries.size(); ++i) good += !set->spirv(entries.digest(i)).empty() && !set->driver(entries.digest(i)).empty();
+        assert(set->size() == good);
+        return good;
+    };
+    assert(readable() == count);
+    for (const auto at : {uintmax_t(0),uintmax_t(100),data_size/3,data_size/2,data_size-5}) {
+        flip_byte(data,at);
+        assert(readable() == count-1);
+        result = prepare();
+        assert(result.compiled == 1 && result.complete && readable() == count);
+        restore();
+    }
+    fs::resize_file(data,data_size/2);
+    const auto left = stored()->size();
+    assert(left && left < count);
+    assert(prepare().compiled == count-left && readable() == count);
+    restore();
+    fs::resize_file(data,0);
+    assert(!stored()->size());
+    draw(1);
+    assert(!cache_hits);
+    fs::remove(find(".recipes"));
+    fs::remove(data);
+    assert(!stored()->size());
+    restore();
+    // Data that no index covers, as an ended process leaves it, is overwritten.
+    fs::resize_file(data,data_size+1000);
+    flip_byte(data,data_size+10);
+    assert(prepare().compiled == 0 && readable() == count);
+    // One process writes at a time, and a title can read meanwhile.
+    {
+        auto writer = stored();
+        writer->open_for_writing();
+        assert(readable() == count);
+        bool refused = false;
+        try { prepare(); } catch (const std::runtime_error &) { refused = true; }
+        assert(refused);
+        const StageDigest digest{1};
+        const std::array<uint32_t,5> spirv{0x07230203};
+        const std::array<std::byte,3> driver{std::byte(1),std::byte(2),std::byte(3)};
+        assert(writer->add(digest,spirv,driver) && readable() == count);
+        writer->skip({2},PreparedShaders::State::TooLarge);
+        // The data reaches the disk before the index that names it. When that fails, the old index stays.
+        unsigned syncs = 0;
+        bool synced = false;
+        before_sync = [&] {
+            ++syncs;
+            assert(stored()->state(digest) == PreparedShaders::State::Missing);
+            return synced;
+        };
+        assert(!writer->save(true) && syncs == 1 && stored()->state(digest) == PreparedShaders::State::Missing);
+        synced = true;
+        assert(writer->save(true) && syncs == 2);
+        before_sync = {};
+        auto reader = stored();
+        assert(reader->driver(digest) == std::vector(driver.begin(),driver.end()));
+        assert(reader->size() == count+1 && reader->complete() && reader->spirv(digest) == std::vector(spirv.begin(),spirv.end()));
+        assert(reader->state({2}) == PreparedShaders::State::TooLarge && reader->spirv({2}).empty());
+        assert(reader->state({3}) == PreparedShaders::State::Missing);
+    }
+    // An index does not accept another stage's data in the place of its own.
+    {
+        const fs::path other = directory/"other.recipes", other_index = directory/"other.shaders", kept = directory/"kept.copy";
+        for (uint32_t version : {1u,2u}) {
+            PreparedShaders set(other);
+            set.open_for_writing();
+            assert(!set.size() && set.add({version},std::array<uint32_t,5>{0x07230203,version},std::array<std::byte,1>{}) && set.save(true));
+            if (version == 1) fs::rename(other_index,kept);
+        }
+        PreparedShaders set(other);
+        assert(!set.spirv({2}).empty());
+        fs::rename(kept,other_index);
+        PreparedShaders mixed(other);
+        assert(mixed.size() == 1 && mixed.spirv({1}).empty() && !mixed.size());
+    }
+    // A set at a limit starts over if the last preparation left its stages unused, and otherwise stays.
+    {
+        const fs::path archive = directory/"full.recipes", full_data = directory/"full.shaderdata", full_index = directory/"full.shaders";
+        const std::array<uint32_t,5> spirv{0x07230203};
+        const std::array<std::byte,1> driver{};
+        constexpr uint32_t count = 16;
+        const auto open = [&](PreparedLimits limits) {
+            auto set = std::make_unique<PreparedShaders>(archive,limits);
+            set->open_for_writing();
+            return set;
+        };
+        const auto fill = [&](PreparedLimits limits, uint32_t stages) {
+            fs::remove(full_index);
+            const auto set = open(limits);
+            for (uint32_t i = 0; i < stages; ++i) assert(set->add({i},spirv,driver));
+            assert(set->save(true));
+        };
+        fill({},count);
+        const PreparedLimits by_stages{.stages = count}, by_bytes{.bytes = fs::file_size(full_data)};
+        for (const auto &limits : {by_stages,by_bytes}) {
+            fill(limits,count);
+            for (int run = 0; run < 3; ++run) {
+                const auto set = open(limits);
+                assert(set->size() == count);
+                for (uint32_t i = 0; i + 1 < count; ++i) assert(set->intact({i}));
+                assert(!set->add({count},spirv,driver) && set->save(true));
+            }
+            // Exactly full, with nothing refused. An unfinished preparation says nothing about what is unused.
+            assert(open(limits)->save(false));
+            assert(open(limits)->size() == count);
+            assert(open(limits)->save(true));
+            assert(PreparedShaders(archive,limits).size() == count && !open(limits)->size());
+            assert(!PreparedShaders(archive,limits).size());
+        }
+        // The same when a note takes the last place.
+        fill(by_stages,count-1);
+        {
+            const auto set = open(by_stages);
+            set->skip({count},PreparedShaders::State::Failed);
+            assert(set->save(true));
+        }
+        assert(!open(by_stages)->size());
+        // A note cannot take the last place from a stage that is being written.
+        fill(by_stages,count-1);
+        {
+            const auto set = open(by_stages);
+            std::future<void> note;
+            before_write = [&] {
+                note = std::async(std::launch::async,[&] { set->skip({count+1},PreparedShaders::State::Failed); });
+                note.wait_for(std::chrono::milliseconds(200));
+            };
+            assert(set->add({count},spirv,driver) && !before_write);
+            note.get();
+            assert(set->save(true));
+        }
+        const PreparedShaders last(archive,by_stages);
+        assert(last.size() == count && last.state({count+1}) == PreparedShaders::State::Missing);
+    }
+    // Preparations of a full set still look at all it holds, so they do not take its stages for unused ones. The new
+    // stage comes first, as one does that compiled too slowly for a place in the set.
+    {
+        const auto prepare_full = [&](uint64_t full_title, const gx2::ShaderFiles &before, const gx2::ShaderFiles &after, size_t count, size_t ready) {
+            const PreparedLimits limits{.stages = count};
+            const auto run = [&](const gx2::ShaderFiles &files) {
+                return prepare_shaders(device,full_title,files,1,never,{},[](const auto &) { assert(false); },limits);
+            };
+            auto made = run(before);
+            assert(made.complete && made.saved && !made.full && made.compiled == ready);
+            before_stages = {};
+            for (int again = 0; again < 3; ++again) {
+                made = run(after);
+                std::fprintf(stderr,"prepared-shaders: full set, run %d: %llu new stages, %llu of %llu done\n",again,
+                            (unsigned long long)made.compiled,(unsigned long long)made.done,(unsigned long long)made.total);
+                assert(!made.compiled && PipelineArchive(device,full_title).load_prepared(limits)->size() == ready);
+            }
+            assert(made.full && made.complete && made.saved && made.done == made.total);
+        };
+        gx2::ShaderFiles before, after;
+        for (uint32_t i = 0; i <= 16; ++i) {
+            gpu_word(capture_vs+8,1u<<15 | i);
+            gpu_word(capture_vs+12,(0x20u<<23) | (3<<12) | 0xfff);
+            after.vertex.push_back(shader(capture_vs,24,regs.vs,52));
+            if (i) before.vertex.push_back(after.vertex.back());
+        }
+        prepare_full(15,before,after,16,16);
+        // A pair's pixel shader when its vertex shader has no place, and a stage that failed.
+        auto other = files.vertex[0];
+        uint32_t word;
+        std::memcpy(&word,other.code.data()+12,4);
+        word = (word & ~0xfffu) | 5<<9 | 2<<6 | 1<<3;
+        std::memcpy(other.code.data()+12,&word,4);
+        const std::vector pixel(files.pixel.begin(),files.pixel.begin()+2);
+        before = {.vertex = {files.vertex[0]},.pixel = pixel,.pairs = {{0,0},{0,1}}};
+        after = {.vertex = {files.vertex[0],other},.pixel = pixel,.pairs = {{1,0},{0,1}}};
+        unsigned compiles = 0;
+        before_stages = [&](VkPipelineCache, const VkGraphicsPipelineCreateInfo &) {
+            if (++compiles == 3) throw std::runtime_error("the driver failed");
+        };
+        prepare_full(16,before,after,3,2);
+    }
+    // The archive takes 256 capture kernels, and no more are kept for it.
+    {
+        gx2::ShaderFiles captures;
+        const uint32_t kernels = PipelineArchive::capture_limit + 1;
+        for (uint32_t i = 0; i < kernels; ++i) {
+            // The export writes i words further into the stream.
+            gpu_word(capture_vs+8,1u<<15 | i);
+            gpu_word(capture_vs+12,(0x20u<<23) | (3<<12) | 0xfff);
+            captures.vertex.push_back(shader(capture_vs,24,regs.vs,52));
+        }
+        constexpr uint64_t other_title = 14;
+        for (bool again : {false,true}) {
+            const auto made = prepare_shaders(device,other_title,captures,4,never,{},[](const auto &) { assert(false); });
+            assert(made.complete && made.saved && made.compiled == (again ? 0 : kernels));
+            assert(made.kernels == (again ? 0 : PipelineArchive::capture_limit));
+        }
+        assert(PipelineArchive(device,other_title).load().captures.size() == PipelineArchive::capture_limit);
+    }
+    device_cache = {};
 }
 
 void startup_precompile(latte::Processor &cp, bool warm) {
@@ -18560,7 +19122,7 @@ int main(int argc, char **argv) {
     }
     bool async = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "async-full") ||
                              !strcmp(argv[1],"prewarm-seed") || !strcmp(argv[1],"prewarm-hit") ||
-                             !strcmp(argv[1],"prewarm-priority") || !strcmp(argv[1],"prewarm-capture") ||
+                             !strcmp(argv[1],"prewarm-priority") || !strcmp(argv[1],"prewarm-capture") || !strcmp(argv[1],"prepared-shaders") || !strcmp(argv[1],"stopgap-pipelines") ||
                              !strcmp(argv[1],"async-shader-failure") || !strcmp(argv[1],"offset-target-readback"));
     bool icon_test = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "sync-icon"));
     if (async) unsetenv("RECOMP_LATTE_SYNC_SHADERS");
@@ -18666,7 +19228,8 @@ int main(int argc, char **argv) {
             else if (name == "cube-redraw") cube_redraw(cp);
             else if (name == "cube-array") cube_array();
             else if (name == "cube-view-types") hw::cube_view_types();
-            else if (name == "alpha-compare") hw::alpha_compare();
+            else if (name == "alpha-compare") { hw::AluRig rig; hw::alpha_compare(rig); assert(rig.raster.take_counts().pipelines == 2); }
+            else if (name == "stopgap-pipelines") hw::stopgap_pipelines();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
             else if (name == "depth-array-views") {
@@ -18824,6 +19387,7 @@ int main(int argc, char **argv) {
             else if (name == "prewarm-seed" || name == "prewarm-hit") startup_precompile(cp,name == "prewarm-hit");
             else if (name == "prewarm-priority") prewarm_priority();
             else if (name == "prewarm-capture") prewarm_capture();
+            else if (name == "prepared-shaders") prepared_shaders();
             else if (name == "archive-size") check_archive_size(display::open_vulkan().device);
             else if (name == "occlusion-reset") occlusion_reset(cp);
             else if (name == "occlusion-unavailable") occlusion_unavailable(cp);

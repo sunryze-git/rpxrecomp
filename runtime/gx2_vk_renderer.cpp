@@ -528,11 +528,11 @@ public:
             const auto guest = frame_timeline::Guest::total();
             const auto process_cpu = frame_timeline::process_cpu();
             const auto present = frame_timeline::present_ns.exchange(0, std::memory_order_relaxed);
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f guest=%.3f present=%.3f vsync=%.3f wakes=%llu handovers=%llu process=%.3f", frame, draws,
+            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu stopgaps=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f guest=%.3f present=%.3f vsync=%.3f wakes=%llu handovers=%llu process=%.3f", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
                      activity.gpu_ms,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
-                     (unsigned long long)counts.stages,(unsigned long long)counts.deferred,
+                     (unsigned long long)counts.stages,(unsigned long long)counts.deferred,(unsigned long long)counts.stopgaps,
                      (unsigned long long)counts.flushes,counts.flush_ns / 1e6,
                      (unsigned long long)activity.submissions,activity.submit_ns / 1e6,activity.wait_ns / 1e6,
                      activity.readback_wait_ns / 1e6,(unsigned long long)activity.upload_bytes,

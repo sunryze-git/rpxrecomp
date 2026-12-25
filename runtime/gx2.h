@@ -7,6 +7,7 @@
 #include "latte_render.h"
 #include "runtime.h"
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace gx2 {
@@ -300,6 +301,9 @@ Backend &renderer();
 bool finish_renderer();
 // Starts loading a title's shader archive on a device that opens before the title's renderer.
 std::function<void(vk::Device &)> prefetch_shaders(uint64_t title);
+// Compiles the shaders in a title's files before it runs, with progress on stdout. A signal stops it, and
+// running it again continues. Returns the exit code.
+int prepare_shaders(uint64_t title, const std::vector<std::filesystem::path> &directories, unsigned workers);
 void release_process(Process &process);
 Backend *create_gpu_backend();
 

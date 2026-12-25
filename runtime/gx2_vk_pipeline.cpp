@@ -178,7 +178,7 @@ std::shared_ptr<Module> PipelineFactory::cached_module(const std::array<uint32_t
 }
 
 PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const TranslatedVs &vs, const TranslatedPs &ps,
-                                             const Parallel &parallel) {
+                                             const Parallel &parallel, const StageCache &caches) {
     const auto &limits = device.properties.limits;
     const auto &v = vs.reflection.caps;
     const auto &p = ps.reflection.caps;
@@ -306,12 +306,13 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         output_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
         output_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
     }
-    auto make = [&](VkGraphicsPipelineCreateInfo ci, std::span<const VkDynamicState> states) {
+    auto make = [&](VkGraphicsPipelineCreateInfo ci, std::span<const VkDynamicState> states, const std::optional<StageDigest> &prepared = {}) {
         VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         dynamic.dynamicStateCount = states.size();
         dynamic.pDynamicStates = states.data();
         ci.pDynamicState = &dynamic;
-        return std::make_shared<Pipeline>(device,ci);
+        const auto own = prepared ? (caches ? caches : stage_cache)(*prepared) : nullptr;
+        return std::make_shared<Pipeline>(device,ci,own ? own->handle : device.pipeline_cache());
     };
     const auto layout = device.descriptors().graphics;
     const auto compatibility = check_gpl_pair_compatibility(vs.reflection,ps.reflection,device.independent_interpolation);
@@ -357,13 +358,13 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     }
 
     auto library = [&](VkGraphicsPipelineCreateInfo ci, VkGraphicsPipelineLibraryFlagsEXT flags,
-                       std::span<const VkDynamicState> states) {
+                       std::span<const VkDynamicState> states, const std::optional<StageDigest> &prepared = {}) {
         VkGraphicsPipelineLibraryCreateInfoEXT subset{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
         subset.flags = flags;
         subset.pNext = ci.pNext;
         ci.pNext = &subset;
         ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
-        return make(ci,states);
+        return make(ci,states,prepared);
     };
     PipelineLibraries parts;
     const uint32_t topology = ia.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1 :
@@ -407,7 +408,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         ci.pViewportState = &viewport;
         ci.pRasterizationState = &raster;
         ci.layout = layout;
-        return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,vertex_states);
+        return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,vertex_states,vs.prepared);
     };
     const VkSampleCountFlags fragment_samples = s.sample_shading ? s.samples : 0;
     auto fragment_key = make_fragment_shader_gpl_key(ps.reflection,ps_hash,
@@ -433,7 +434,9 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         ci.pDepthStencilState = &ds;
         if (s.sample_shading) ci.pMultisampleState = &ms;
         ci.layout = layout;
-        return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,fragment_states);
+        // The prepared set holds only the variant that tests alpha.
+        const bool prepared = !ps.reflection.caps.uses_alpha_test || (s.alpha_test & abi::kAlphaTestEnable);
+        return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,fragment_states,prepared ? ps.prepared : std::nullopt);
     };
     auto fragment_words = words(fragment_key);
     if (s.sample_shading) fragment_words.push_back(s.sample_mask);
@@ -441,6 +444,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     if (bresenham) pre_words.push_back(line.lineRasterizationMode);
     parallel([&] { parts[1] = cached_library(libraries_lock,libraries[1],std::move(pre_words),vertex); },
              [&] { parts[2] = cached_library(libraries_lock,libraries[2],std::move(fragment_words),fragment); });
+    if (!parts[1] || !parts[2]) return {};
     std::array<abi::FragmentOutputAttachmentKey,abi::kMaxColorOutputs> output_attachments{};
     for (unsigned i = 0; i < s.color_count; ++i) {
         const auto &color = s.colors[i];
@@ -473,11 +477,29 @@ PipelinePtr PipelineFactory::link(const PipelineLibraries &parts, bool optimize)
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&libraries};
     ci.layout = device.descriptors().graphics;
     if (optimize) ci.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
-    return std::make_shared<Pipeline>(device,ci);
+    return std::make_shared<Pipeline>(device,ci,device.pipeline_cache());
 }
 
-Pipeline::Pipeline(Device &device, const VkGraphicsPipelineCreateInfo &ci) : device(device) {
-    check(vkCreateGraphicsPipelines(device.logical(), device.pipeline_cache(), 1, &ci, nullptr, &handle), "create GX2 raster pipeline");
+PipelineCache::PipelineCache(Device &device, std::span<const std::byte> data) : device(device) {
+    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.data();
+    check(vkCreatePipelineCache(device.logical(),&info,nullptr,&handle),"create a pipeline cache");
+}
+
+PipelineCache::~PipelineCache() { vkDestroyPipelineCache(device.logical(),handle,nullptr); }
+
+std::vector<std::byte> PipelineCache::data() const {
+    size_t size = 0;
+    check(vkGetPipelineCacheData(device.logical(),handle,&size,nullptr),"read a pipeline cache");
+    std::vector<std::byte> out(size);
+    check(vkGetPipelineCacheData(device.logical(),handle,&size,out.data()),"read a pipeline cache");
+    out.resize(size);
+    return out;
+}
+
+Pipeline::Pipeline(Device &device, const VkGraphicsPipelineCreateInfo &ci, VkPipelineCache cache) : device(device) {
+    check(vkCreateGraphicsPipelines(device.logical(), cache, 1, &ci, nullptr, &handle), "create GX2 raster pipeline");
 }
 
 Pipeline::~Pipeline() { vkDestroyPipeline(device.logical(), handle, nullptr); }
