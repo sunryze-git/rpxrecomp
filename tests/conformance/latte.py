@@ -27,8 +27,6 @@ OMOD_OFF, OMOD_M2, OMOD_M4, OMOD_D2 = range(4)
 # Opcodes the R700 runs only in the transcendental slot (Mesa r600_isa.h, r700 slots AF_S).
 TRANS_ONLY_OP2 = {0x60, *range(0x61, 0x70), *range(0x73, 0x7A)}
 TRANS_ONLY_OP3 = {0x0C}
-# Four-slot reductions that occupy x, y, z and w of one group.
-REDUCTION_OP2 = {0x50, 0x51, 0x52, 0x53}
 
 SENTINEL = 0xCDCDCDCD
 NO_BLOB = 0xFFFFFFFF

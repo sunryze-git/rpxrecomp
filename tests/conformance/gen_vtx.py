@@ -41,10 +41,7 @@ from latte import (EXPORT_PARAM, EXPORT_POS, FETCH_INSTANCE, FETCH_NO_INDEX_OFFS
 SUITE_VERSION = 1
 VERTS = 64
 SO_CONTEXT_BYTES = 64
-GX2_INVALIDATE_STREAM_OUT = 0x80 | 0x40
 GX2_INVALIDATE_ATTRIB = 0x01 | 0x40
-GX2_INVALIDATE_STREAM_OUT_ONLY = 0x80
-PA_CL_VS_OUT_CNTL = 0x2881C
 PA_CL_CLIP_CNTL = 0x28810
 
 # GX2 attribute types: name, GPU data format, bytes, natural endian swap, channel bits, float.
@@ -140,16 +137,6 @@ def gx2_fetch(streams):
 
 def be(bits, value):
     return value.to_bytes(bits // 8, "big")
-
-
-def swap_bytes(data, unit):
-    """Bytes of data with each unit-byte group reversed: what a swap mode of that unit undoes."""
-    if unit <= 1:
-        return data
-    out = bytearray(data)
-    for i in range(0, len(data) - len(data) % unit, unit):
-        out[i:i + unit] = data[i:i + unit][::-1]
-    return bytes(out)
 
 
 class Values:
@@ -293,9 +280,6 @@ def mask_name(mask):
     return "".join("xyzw01?m"[(mask >> (24 - 8 * k)) & 7] for k in range(4))
 
 
-SWAP_NAMES = {0: "none", 1: "8in16", 2: "8in32", 3: "default"}
-
-
 def format_suite(s):
     # GX2 path: every attribute type with every number format, each endian mode in one draw.
     for t, (tname, fmt, size, natural, bits, floating) in GX2_TYPES.items():
@@ -347,10 +331,6 @@ def format_suite(s):
         fetch.append(Vtx(len(fetch), 0x22, num=NUM_INT, endian=SWAP_8IN32, sel=sel, mega_count=15))
         lanes.append("".join("xyzw01?m"[c] for c in sel))
     s.capture("raw_selects", "component select", fetch, data, lanes=lanes)
-
-
-def f32x4_data(s, count=VERTS, stride=16):
-    return vertex_data(s.rng, [32] * 4, True, 16, stride, count)
 
 
 def u32x4(count, offset=0):
@@ -426,7 +406,7 @@ def layout_suite(s):
 
 def resource_case(s, name, word2, use_const=False):
     """An attribute resource with words GX2SetAttribBuffer does not set."""
-    data = f32x4_data(s)
+    data = vertex_data(s.rng, [32] * 4, True, 16, 16, VERTS)
     fetch = [int4(0, use_const=use_const), Vtx(1, 0x1A, endian=SWAP_NONE, mega_count=3, use_const=use_const)]
     s.capture(f"resource_{name}", "resource fields", fetch, data,
               pre_ops=[(OP_RESOURCE, 320, 0, 0, 16 * VERTS - 1 - 16 * 8, word2, 1, 0, 0, 0xC0000000)])
@@ -660,13 +640,13 @@ def so_case(s, name, category, *, fetch, vs, regs, buffers, ops, data=None, extr
     s.add(VtxCase(name, fetch, vs, regs, case_ops, slots, readbacks, [], (), NULL_PS), category, regions, **meta)
 
 
-def so_vs(exports, gprs=8, alu=()):
+def so_vs(exports, alu=()):
     parts = [("call_fs",)] + ([("alu", list(alu))] if alu else []) + [("export", e) for e in exports]
     return parts + [("export", Export(EXPORT_PARAM, 0)), ("export", Export(EXPORT_POS, 0, base=60))]
 
 
-def so_start(n, buf, size, stride, reset=True):
-    return [(OP_SO_BUFFER, n, buf, 0, size, stride, buf.replace("buf", "ctx"), 0), (OP_SO_CONTEXT, n, int(reset))]
+def so_start(n, buf, size, stride):
+    return [(OP_SO_BUFFER, n, buf, 0, size, stride, buf.replace("buf", "ctx"), 0), (OP_SO_CONTEXT, n, 1)]
 
 
 def stream_suite(s):

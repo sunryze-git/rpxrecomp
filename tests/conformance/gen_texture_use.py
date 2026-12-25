@@ -20,9 +20,9 @@ def composite():
     # Pack two rounded bytes and two predicate bits into an exactly representable float.
     g = l.gpr
 
-    def vec(op, dst, src, arg=None, clamp=False):
+    def vec(op, dst, src, arg=None):
         args = [] if arg is None else [arg]
-        return l.group(*(l.op2(op, dst, k, g(src, k), *args, clamp=clamp) for k in range(4)))
+        return l.group(*(l.op2(op, dst, k, g(src, k), *args) for k in range(4)))
 
     def scale(dst, src, factor):
         return l.group(*(l.op2(2, dst, k, g(src, k), l.lit(0)) for k in range(4)),
