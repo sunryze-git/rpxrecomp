@@ -14,13 +14,6 @@ VERDICTS = ["Exact match", "Equivalent", "Review", "Mismatch", "Blocked"]
 RANK = {verdict: rank for rank, verdict in enumerate(VERDICTS)}
 
 
-def _number(row, key):
-    try:
-        return int(row.get(key, 0) or 0)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid {key}: {row.get(key)!r}") from exc
-
-
 def _cell(value):
     return html.escape(str(value if value is not None else ""), quote=True)
 
@@ -70,10 +63,7 @@ def write_report(folder: Path, rows: list[dict], complete: bool, excluded=()):
     folder.mkdir(parents=True, exist_ok=True)
     normalized = []
     for source in rows:
-        row = {field: source.get(field, "") for field in FIELDS}
-        row["index"] = str(row["index"])
-        for key in ("fixed_samples", "lost_samples", "changed_misses", "new_notes"):
-            row[key] = str(_number(source, key))
+        row = {field: source[field] for field in FIELDS}
         for key in ("before", "after"):
             if row[key] not in RANK:
                 raise ValueError(f"unknown {key} verdict: {row[key]!r}")

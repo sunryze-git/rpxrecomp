@@ -468,7 +468,7 @@ def filter_suite(s):
                     if tag in ("xy", "fine") and not filt and w2 == 0x80000000 and fmt != 0x01A:
                         continue
                     smp = Sampler(UNIT, sampler_words(mag=filt, min=filt, w2=w2))
-                    s.add(f"weights {tag} {'linear' if filt else 'point'}{wname} {fname(fmt)}"[:47],
+                    s.add(f"weights {tag} {'linear' if filt else 'point'}{wname} {fname(fmt)}",
                           "filter weight precision", [sample()], [Binding(UNIT, tid)], [smp], coords=[cid],
                           note=note, **meta)
     # Coordinate precision far from the origin: texels 1000 and 1001 of a 1024x2 texture.

@@ -369,7 +369,6 @@ const ReflectedStruct *find_struct(const ReflectedSpirvModule &mod, const char *
 
 bool check_member(const ReflectedStruct *s, uint32_t idx, uint32_t expected_offset, bool require_nonwritable,
                   std::string &diag) {
-    if (!s) return true;
     if (idx >= s->members.size()) {
         diag = "struct " + s->name + " missing member " + std::to_string(idx);
         return false;
@@ -390,7 +389,7 @@ bool check_member(const ReflectedStruct *s, uint32_t idx, uint32_t expected_offs
 }
 
 bool check_stride(const ReflectedStruct *s, uint32_t expected_stride, std::string &diag) {
-    if (!s || s->runtime_array_stride == 0) return true;
+    if (s->runtime_array_stride == 0) return true;
     if (s->runtime_array_stride != expected_stride) {
         char buf[256];
         std::snprintf(buf, sizeof(buf), "ABI stride mismatch in %s: SPIR-V ArrayStride %u != sizeof %u",
