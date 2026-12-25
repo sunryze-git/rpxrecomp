@@ -107,7 +107,7 @@ private:
     };
 
     Nand() = default;
-    bool make_mii_directory(std::string &error);
+    void make_mii_directory(std::string &error);
     bool above_read_only(const std::string &host) const;
     std::string content_directory(uint64_t title_id) const;
     // The content of the add-on title that a mount named aoc<title ID> stands for.

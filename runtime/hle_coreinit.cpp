@@ -36,11 +36,6 @@ enum FsaError : int32_t {
     kFsaNotFile = -0x30028,
 };
 
-int32_t free_space(const char *, uint64_t *out) {
-    *out = kInternalFreeBytes;
-    return kFsOk;
-}
-
 // Input manager parameters, indexed by wut's IMParameter. They are the items of im_cfg, which
 // the parameters start as. Only the setters named Nv also store them (inferred from the name).
 enum ImParameter : uint32_t {
@@ -124,18 +119,14 @@ void write_register(uint32_t bank, uint32_t index, uint32_t value) {
 
 // FSGetFreeSpaceSize(client, block, path, uint64_t *size, errorMask)
 HLE(FSGetFreeSpaceSize) {
-    uint64_t size = 0;
-    int32_t status = free_space(guest_string(ARG(2)).c_str(), &size);
-    if (status == kFsOk) st64(ARG(3), size);
-    RETURN(status);
+    st64(ARG(3), kInternalFreeBytes);
+    RETURN(kFsOk);
 }
 
 // FSGetFreeSpaceSizeAsync(client, block, path, uint64_t *size, errorMask, FSAsyncData *)
 HLE(FSGetFreeSpaceSizeAsync) {
-    uint64_t size = 0;
-    int32_t status = free_space(guest_string(ARG(2)).c_str(), &size);
-    if (status == kFsOk) st64(ARG(3), size);
-    fs_complete_async(ARG(0), ARG(1), status, ARG(5));
+    st64(ARG(3), kInternalFreeBytes);
+    fs_complete_async(ARG(0), ARG(1), kFsOk, ARG(5));
     RETURN(kFsOk);
 }
 
