@@ -153,13 +153,6 @@ def group(*insts, literals=()):
     return Group(list(insts), list(literals))
 
 
-def tex_ld(dst, src, resource):
-    w0 = 0x03 | ((resource & 0xFF) << 8) | ((src & 0x7F) << 16)
-    w1 = (dst & 0x7F) | (0 << 9) | (1 << 12) | (2 << 15) | (3 << 18)
-    w2 = (0 << 20) | (1 << 23) | (2 << 26) | (3 << 29)
-    return [w0, w1, w2, 0]
-
-
 BARRIER = 1 << 31
 
 
@@ -229,7 +222,7 @@ def pixel_program(body, textures, width, height):
         tex_addr = addr + len(code) // 2
         cf[2:4] = cf_tex(tex_addr, textures)
         for t in range(textures):
-            code += tex_ld(2 + t, 1, t)
+            code += Tex(TEX_LD, 2 + t, 1, t, normalized=(0, 0, 0, 0)).words()
     cf += cf_export_done(0)
     cf += [0, 0] * (addr - cf_slots)
     return cf + code

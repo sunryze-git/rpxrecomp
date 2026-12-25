@@ -80,17 +80,8 @@ TERNARY_SET = [
 ]
 
 
-def unique(values):
-    seen, out = set(), []
-    for v in values:
-        if v not in seen:
-            seen.add(v)
-            out.append(v)
-    return out
-
-
 def fill(values, count, gen):
-    values = unique(values)
+    values = list(dict.fromkeys(values))
     while len(values) < count:
         values.append(gen())
     return values[:count]
@@ -110,7 +101,7 @@ def unary_values(rng):
     vals += [i & 0xFFFFFFFF for i in range(-300, 301)]
     vals += [f32(i / 4) for i in range(-64, 65)]
     vals += [f32(i / 256) for i in range(-512, 513)]
-    vals = unique(vals)
+    vals = list(dict.fromkeys(vals))
     while len(vals) < 4 * N:
         vals.append(rng.mixed())
     return vals[:4 * N]
@@ -150,7 +141,7 @@ def ternary(rng):
 
 
 def vectors(rng):
-    specials = unique(FLOAT_SPECIALS)
+    specials = list(dict.fromkeys(FLOAT_SPECIALS))
     one = f32(1.0)
     rows0, rows1 = [], []
     for s in specials:
