@@ -443,10 +443,6 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
     }
     root.file_name()
         .ok_or("the console storage needs a directory name")?;
-    let error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |e: io::Error| format!("{}: {e}", path.display())
-    };
     let temp = title::Staging::new(root).map_err(error(root))?;
     let staging = &temp.path;
     let mut needed = title::tree_size(&storage, true).map_err(error(&storage))?;
@@ -621,6 +617,12 @@ fn meta_number(meta: &str, name: &str) -> Option<u64> {
     u64::from_str_radix(&value[..value.find('<')?], 16).ok()
 }
 
+/// Names the path in an I/O error.
+fn error(path: &Path) -> impl Fn(io::Error) -> String + use<> {
+    let path = path.to_path_buf();
+    move |e| format!("{}: {e}", path.display())
+}
+
 /// A homebrew setup can make Health and Safety, whose program it replaces with a payload loader, the
 /// coldboot title in system.xml. The NAND boots the installed Wii U Menu, as a stock console does. A dump can
 /// have other regions' Menus without their program, so one with a program comes first.
@@ -787,10 +789,6 @@ fn upgrade(root: &Path, from: Option<&Path>) -> Result<(), String> {
         return Ok(());
     }
     let mut manifest = Manifest::load_layout(root, 1)?;
-    let error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |e: io::Error| format!("{}: {e}", path.display())
-    };
     let slccmpt = root.join("slccmpt");
     create_dir(&slccmpt).map_err(error(&slccmpt))?;
     let seed_from = PathBuf::from(&manifest.from);
@@ -880,10 +878,6 @@ fn sync_system_titles(
     if !dump.is_dir() {
         return Ok(());
     }
-    let error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |e: io::Error| format!("{}: {e}", path.display())
-    };
     let mlc = root.join("mlc");
     let target_root = mlc.join("sys/title");
     // A crash can leave the temporary file behind. Keep it outside the installed titles.
@@ -999,10 +993,6 @@ struct Candidate {
 fn migrate(bundles: &Path, root: &Path) -> Result<(), String> {
     let _lock = lock(root)?;
     let mut manifest = Manifest::load(root)?;
-    let error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |e: io::Error| format!("{}: {e}", path.display())
-    };
 
     // Saves by path under the storage, from every bundle that has a vol.
     let mut found: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
