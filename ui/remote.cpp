@@ -284,12 +284,8 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
 }
 
 Client::Client(const CafeUiHost *host) : host(host) {
-    auto *timer = new QTimer(this);
-    connect(timer, &QTimer::timeout, this, &Client::poll);
-    connect(&connection, &QLocalSocket::connected, this, [this, timer] {
-        poll();
-        timer->start(250);
-    });
+    connect(&timer, &QTimer::timeout, this, &Client::poll);
+    connect(&connection, &QLocalSocket::connected, this, &Client::begin);
     connect(&connection, &QLocalSocket::errorOccurred, this, &Channel::closed);
 }
 
@@ -297,6 +293,18 @@ void Client::connectTo(const QString &name, uint64_t id) {
     title = id;
     adopt(&connection);
     connection.connectToServer(name);
+}
+
+void Client::take(qintptr connected, uint64_t id) {
+    title = id;
+    adopt(&connection);
+    if (connection.setSocketDescriptor(connected)) begin();
+    else emit closed();
+}
+
+void Client::begin() {
+    poll();
+    timer.start(250);
 }
 
 void Client::frameReady() {

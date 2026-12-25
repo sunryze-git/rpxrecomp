@@ -180,6 +180,8 @@ public:
     int file() const { return descriptor; }
     Shared &memory() { return *shared; }
 };
+// The title's connection to its window, made before the title's process is locked, or -1.
+inline int window = -1;
 inline constexpr const char *kVariable = "CAFE_UI_SHARED";
 
 } // namespace title_link

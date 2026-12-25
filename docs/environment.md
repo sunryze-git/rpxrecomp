@@ -21,6 +21,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_BUNDLES` | directory | Look for bundles only here ([where bundles go](usage.md#where-bundles-go)) |
 | `RECOMP_ROOT` | directory | The bundle of the console's `root` program, instead of `root` beside the host program's directory |
 | `RECOMP_MODS_DIR` | directory | Mods, instead of `mods` in the virtual NAND |
+| `RECOMP_ISOLATION` | `0` | Run titles without [isolation](runtime.md#isolation), and offline |
 | `CAFE_UI` | `sdl` | A bare SDL window instead of Cafe's interface |
 
 ## Tracing, logs and reports
@@ -28,7 +29,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | Variable | Value | Effect |
 |---|---|---|
 | `RECOMP_TRACE` | `1`, or a frame | Trace imported calls and returns to stderr. A value above 1 starts tracing at that display frame |
-| `RECOMP_TRACE_DIR` | directory | Enable asynchronous import tracing to a new directory. Combine with `RECOMP_TRACE` to delay capture |
+| `RECOMP_TRACE_DIR` | directory | Enable asynchronous import tracing to a new directory. An [isolated](runtime.md#isolation) title can write to the folder it is in, so that must not be your home folder or one above it. Combine with `RECOMP_TRACE` to delay capture |
 | `RECOMP_TRACE_ASYNC` | `1` | Create a trace directory beside the crash reports. An explicit `RECOMP_TRACE_DIR` takes precedence |
 | `RECOMP_SUMMARY` | set | Print call counts per imported function at exit |
 | `RECOMP_CRASH_DIR` | directory | Directory for crash reports, the default IOSU log and screenshots. Default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs` |
@@ -98,7 +99,7 @@ See [Scripted runs](runtime.md#scripted-runs) for the format and an example.
 | `RECOMP_PRESS` | `buttons,frame` | Hold the GamePad buttons (hexadecimal `VPAD` mask, `8000` is A) for a few frames from that frame. Separate several with `;` |
 | `RECOMP_STICKS` | `frame,leftX,leftY,rightX,rightY` | Set both sticks. Each axis ranges from -1 to 1, positive right and up. The values hold until the next entry |
 | `RECOMP_MOTION` | `frame,pitch,yaw,roll` | Set GamePad motion in degrees. The first entry sets the starting pose. Later entries interpolate rotation at 60 frames per second |
-| `RECOMP_INPUT_RECORD` | file | Save every GamePad sample the program reads or calibrates with (buttons, sticks, touch and motion) to a new file |
+| `RECOMP_INPUT_RECORD` | file | Save every GamePad sample the program reads or calibrates with (buttons, sticks, touch and motion) to a new file. Its folder has the same limit as `RECOMP_TRACE_DIR`'s |
 | `RECOMP_INPUT_REPLAY` | file | Feed a recording back, one sample per read, then return to live input. Start from the same saved data as the recording. A program that seeds its random numbers from the time can still play out differently |
 
 ## Audio
@@ -137,7 +138,7 @@ See [Scripted runs](runtime.md#scripted-runs) for the format and an example.
 
 | Variable | Value | Effect |
 |---|---|---|
-| `RECOMP_NETWORK` | `1` | Let titles connect through the host's network. Off by default, and with any other value: connecting, sending, DNS lookups, listening and joining a multicast group fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. Binding succeeds on the host's loopback address, so nothing from the network arrives |
+| `RECOMP_NETWORK` | `1` | Let titles connect through the host's network. Off by default, with any other value, and for titles without [isolation](runtime.md#isolation): connecting, sending, DNS lookups, listening and joining a multicast group fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. Binding succeeds on the host's loopback address, so nothing from the network arrives |
 | `RECOMP_NETWORK_HOST` | `1` | With `RECOMP_NETWORK=1`, let titles also connect and send to the host itself and to link-local addresses. By default loopback, `0.0.0.0/8`, `169.254.0.0/16`, the host's own addresses, multicast and broadcast answer "network unreachable", except for a title's own listening TCP and bound UDP sockets and the DNS port of the host's nameserver. So a title can broadcast to a port that it has bound itself, without `SO_REUSEADDR`. On Windows other programs can share such a port, so titles cannot broadcast there without this setting. Other LAN addresses are always allowed |
 | `RECOMP_NSSL_VERIFY` | `0` | Accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
 | `RECOMP_NET_LOG` | set | Log socket commands, connections, DNS lookups and TLS handshakes |

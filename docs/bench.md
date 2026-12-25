@@ -173,7 +173,7 @@ Use disposable save data for experiments.
 - The runner enables `RECOMP_LATTE_FRAME_STATS`. First flip measures launch to the
   first frame log. The loading window starts at launch. Choose its end with
   `--loading` for the title and input sequence. Empty phases are null.
-  `--cold` uses a fresh Latte cache per run. Driver and OS caches remain intact.
+  `--cold` uses a fresh Latte cache per run. It holds the driver's cache too. The OS cache remains intact.
 - Each phase reports mean wall interval, Linux guest execution thread CPU including
   HLE, CP thread CPU, GPU time on frames with completed timestamp batches, acquire
   and present call time, vsync thread sleep time, wakes per flip, recorder waits

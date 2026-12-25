@@ -135,7 +135,10 @@ Column {
             }
             Text {
                 width: parent.width
-                text: "This mod contains native code. It runs with your full permissions, so it can read, change or delete your files. Turn it on only if you trust where it came from."
+                text: "This mod contains native code. " + (Preferences.isolates
+                      ? "Isolation keeps it from your files, but it can change the saves and console settings of all games."
+                      : "Games run without isolation, so it can read, change or delete your files.")
+                      + " Turn it on only if you trust where it came from."
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
                 wrapMode: Text.Wrap

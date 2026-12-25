@@ -113,8 +113,10 @@ Item {
         if (!running) toast.dropHint()
         else {
             session.started()
-            if (Preferences.values.showMenuHint)
-                toast.showHint((session.hasLibrary ? controllerLaunch : Preferences.controllerInput) ? "Press Guide or L3 + R3 for the menu" : "Press Esc for the menu")
+            const hint = !Preferences.values.showMenuHint ? ""
+                : (session.hasLibrary ? controllerLaunch : Preferences.controllerInput) ? "Press Guide or L3 + R3 for the menu" : "Press Esc for the menu"
+            if (!Preferences.isolates) toast.show("This game runs without isolation and has no network." + (hint && " " + hint))
+            else if (hint) toast.showHint(hint)
         }
     }
     onMenuOpenChanged: {

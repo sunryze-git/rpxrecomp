@@ -38,6 +38,8 @@ struct Library {
     std::function<std::vector<Title>()> rescan;
     // What a title's and IOSU's build ID must be for this host to load them.
     const char *build_id = "", *iosu_build_id = "";
+    // Why titles cannot be isolated on this system, or empty.
+    std::string isolation_problem;
     // The bundles the last scan found, usable or not.
     std::function<std::vector<Bundle>()> bundles;
     // Runs on the new device, which the window needs before a title asks for it.
@@ -73,6 +75,8 @@ void close();
 
 // Canonical path of the host executable captured at startup, or empty if unavailable.
 const std::string &startup_executable_path();
+// Whether SDL shows no window.
+bool offscreen();
 // Re-executes the executable at original_path when it still names an executable regular file on
 // disk (picking up a rebuild), falling back to /proc/self/exe if the path is gone or fails to exec.
 void reexec_self(const std::string &original_path, char *const *arguments);

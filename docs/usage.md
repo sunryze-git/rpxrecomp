@@ -129,8 +129,8 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
   A mod that gives itself an ID replaces the installed copy, stays on or off as that was, and keeps the old
   `mod.toml`, with any settings in it, as `mod.toml.previous` if the new one differs.
   The page says when a mod was made for another version of the game.
-  A mod with native code runs with your full permissions, so it is imported turned off, and Cafe asks before it
-  turns one on. An update of such a mod that changes any file but `mod.toml` is
+  A mod with native code can change the saves of every game, and without [isolation](runtime.md#isolation) also your
+  own files. So it is imported turned off, and Cafe asks before it turns one on. An update of such a mod that changes any file but `mod.toml` is
   turned off again.
 - **Find mods**, beside Add mod, lists the mods for this game in the
   [mod catalog](https://github.com/sunryze-git/rpxrecomp-mods) and installs or updates them. An installed mod is on.
@@ -289,7 +289,7 @@ directly. The settings are stored in `~/.config/cafe`.
 | Controls | The connected controllers with a live view, button bindings, stick and trigger tuning and vibration strength for each model, setup of unknown controllers, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
 | Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, whether the game pauses while the menu is open, and the menu hint at launch |
 | Console | The console's language, country, initial setup, parental controls and GamePad rumble |
-| Advanced | Compatibility mode, shader waiting, GPU texture conversion, the games' own internet access (off by default), traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+| Advanced | Compatibility mode, shader waiting, GPU texture conversion, the games' own internet access (off by default), running games without [isolation](runtime.md#isolation), traces for bug reports, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
 
 ### Options for one game
 

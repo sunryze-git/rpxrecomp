@@ -8,6 +8,7 @@
 #include <QLocalSocket>
 #include <QPointer>
 #include <QProcess>
+#include <QTimer>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -141,6 +142,8 @@ public:
     bool heard() const { return heard_window; }
     // Boots this title once the window has sent its settings.
     void connectTo(const QString &name, uint64_t title);
+    // The same through a connection that was made before.
+    void take(qintptr connected, uint64_t title);
     // Any thread.
     void frameReady();
     void missingTitle(uint64_t id);
@@ -155,6 +158,7 @@ private:
         bool wanted = false, stale = false;
     };
     void pump();
+    void begin();
     void poll();
     void askForMouse();
     const CafeUiHost *host;
@@ -165,6 +169,7 @@ private:
     bool heard_window = false;
     bool statistics = false, wants_mouse = false;
     QLocalSocket connection;
+    QTimer timer;
 };
 
 } // namespace remote

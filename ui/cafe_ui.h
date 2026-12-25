@@ -93,6 +93,8 @@ struct CafeUiHost {
     const char *build_id, *iosu_build_id;
     // The commit or tag Cafe was built from.
     const char *version;
+    // Why titles cannot be isolated on this system, or empty (isolation.h).
+    const char *isolation_problem;
     // The bundles found by the last rescan, with root and IOSU where they exist. Valid until the next call.
     // Null when booting directly. Main thread.
     void (*bundles)(void *user, const CafeUiBundle **list, uint32_t *count);

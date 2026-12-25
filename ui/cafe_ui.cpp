@@ -34,6 +34,8 @@
 #include <vector>
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -232,7 +234,8 @@ int run_title(const CafeUiHost *host) {
         failed = true;
         app.exit(1);
     });
-    client.connectTo(qEnvironmentVariable("CAFE_UI_WINDOW"), id);
+    if (title_link::window >= 0) client.take(title_link::window, id);
+    else client.connectTo(qEnvironmentVariable("CAFE_UI_WINDOW"), id);
     QTimer events;
     events.setTimerType(Qt::PreciseTimer);
     events.setSingleShot(true);
@@ -407,7 +410,13 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     QString failure, report, uncompiled;
     QProcess runtime;
     link.follow(&runtime);
-    runtime.setProcessChannelMode(QProcess::ForwardedOutputChannel);
+    // Passed on and not shared: a title that has the terminal can read what the user types there.
+    const auto read_output = [&runtime] {
+        const QByteArray text = runtime.readAllStandardOutput();
+        std::fwrite(text.constData(), 1, size_t(text.size()), stdout);
+        std::fflush(stdout);
+    };
+    QObject::connect(&runtime, &QProcess::readyReadStandardOutput, &view, read_output);
     const auto read_errors = [&] {
         for (QByteArray line; runtime_line(runtime, runtime.state() == QProcess::NotRunning, line);) {
             std::fwrite(line.constData(), 1, line.size(), stderr);
@@ -428,7 +437,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         const QString crashed = !error.isEmpty() && !report.isEmpty() ? crash_report_title(report) : QString();
         session->returned(error, error.isEmpty() ? QString() : report, crashed);
     };
-    QObject::connect(&runtime, &QProcess::finished, &view, [&, read_errors, restore](int code, QProcess::ExitStatus how) {
+    QObject::connect(&runtime, &QProcess::finished, &view, [&, read_output, read_errors, restore](int code, QProcess::ExitStatus how) {
+        read_output();
         read_errors();
         if (failure.isEmpty() && (code || how == QProcess::CrashExit))
             failure = how == QProcess::CrashExit ? QStringLiteral("The runtime crashed.")
@@ -477,6 +487,10 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
 #ifdef Q_OS_UNIX
         if (shared >= 0) env.insert(title_link::kVariable, QString::number(shared));
         runtime.setChildProcessModifier([shared] {
+#ifdef Q_OS_LINUX
+            // A lock does not cover what is already open, such as the terminal or log file behind this process's stderr.
+            syscall(SYS_close_range, 3, ~0u, 4 /* CLOSE_RANGE_CLOEXEC */);
+#endif
             if (shared >= 0) fcntl(shared, F_SETFD, 0);
         });
 #endif

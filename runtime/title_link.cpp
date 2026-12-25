@@ -3,10 +3,13 @@
 #include "runtime.h"
 #include <SDL3/SDL.h>
 #include <cstdlib>
+#include <cstring>
 #ifdef __linux__
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -28,6 +31,16 @@ void SDLCALL feed(void *user, SDL_AudioStream *stream, int additional, int) {
 } // namespace
 
 void attach() {
+    if (const char *name = getenv("CAFE_UI_WINDOW")) {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        const int connection = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (strlen(name) < sizeof address.sun_path && connection >= 0) {
+            strcpy(address.sun_path, name);
+            if (!connect(connection, reinterpret_cast<const sockaddr *>(&address), sizeof address)) window = connection;
+        }
+        if (window < 0) close(connection);
+    }
     const char *text = getenv(kVariable);
     if (!text) return;
     const int file = atoi(text);

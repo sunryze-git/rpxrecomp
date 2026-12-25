@@ -11,6 +11,10 @@ struct VerifiedRpx {
     std::vector<std::vector<uint8_t>> sections;
 };
 
+// The files that the recompiler recorded beside the bundle: <name>.sources, in the format of sha256sum. All of
+// them, or those with this SHA-256.
+std::vector<std::string> recorded_files(const std::string &bundle_path, const char *sha256 = nullptr);
+
 // Loads the RPX or RPL a bundle's module came from. Looks in RECOMP_DUMP_DIR and RECOMP_SYSTEM_LIBS,
 // at the paths recorded beside the bundle, in the title and the OS title of the NAND tree (if nand
 // is not empty), then beside the bundle.

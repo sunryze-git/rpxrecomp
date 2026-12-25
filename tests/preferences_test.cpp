@@ -319,6 +319,24 @@ int main() {
     prefs.set("network", true);
     Preferences::exportEnvironment(network);
     assert(online);
+    qunsetenv("RECOMP_ISOLATION");
+    // Only the user turns isolation off, and restoring other settings leaves the choice alone.
+    static bool isolated = true;
+    const auto isolation = [](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_ISOLATION")) isolated = std::strcmp(value, "0");
+    };
+    Preferences::exportEnvironment(isolation);
+    assert(isolated && Preferences::isolates());
+    prefs.set("isolation", false);
+    prefs.reset("engine");
+    Preferences::exportEnvironment(isolation);
+    assert(!isolated && !Preferences::isolates());
+    // A variable that was set by hand before Cafe started wins.
+    qputenv("RECOMP_ISOLATION", "1");
+    Preferences::exportEnvironment(isolation);
+    assert(Preferences::isolates());
+    qunsetenv("RECOMP_ISOLATION");
+    prefs.set("isolation", true);
     // Restoring the rendering defaults changes nothing else that is saved with them.
     prefs.set("safeMode", true);
     prefs.reset("engine");

@@ -67,10 +67,8 @@ std::vector<std::string> &exported_variables() {
 
 std::optional<Ui> find_ui() {
 #ifdef CAFE_WITH_QT
-    const char *choice = std::getenv("CAFE_UI"), *driver = std::getenv("SDL_VIDEO_DRIVER");
-    if (!driver) driver = std::getenv("SDL_VIDEODRIVER");
-    if ((choice && std::string_view(choice) == "sdl") || (driver && std::string_view(driver) == "offscreen"))
-        return {};
+    const char *choice = std::getenv("CAFE_UI");
+    if ((choice && std::string_view(choice) == "sdl") || display::offscreen()) return {};
     cafe_ui_environment(export_variable);
     return Ui{cafe_ui_instance_extensions, cafe_ui_run, cafe_ui_quit, cafe_ui_frame_ready,
               cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title,
@@ -91,7 +89,8 @@ struct Session {
     Device device;
     Recorder presenter{device};
     Display display{device, presenter, window.get()};
-    pad::Gamepads pads{!title_link::title_side};
+    // The lock refuses controllers to a headless run, and SDL would look for them again on every pass.
+    pad::Gamepads pads{!title_link::title_side && !offscreen()};
     // The title that runs in a process of its own, in the window's.
     std::unique_ptr<title_link::Window> title;
     pad::Router router;
@@ -360,6 +359,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.version = cafe_version;
 #endif
     host.bundle = library.bundle.c_str();
+    host.isolation_problem = library.isolation_problem.c_str();
     host.build_id = library.build_id;
     host.iosu_build_id = library.iosu_build_id;
     if (library.launch) host.launch = [](void *, uint64_t id) {
@@ -533,6 +533,12 @@ void handle(const SDL_Event &e, Session &session) {
 }
 
 bool has_window() { return window_ui().has_value(); }
+
+bool offscreen() {
+    const char *driver = std::getenv("SDL_VIDEO_DRIVER");
+    if (!driver) driver = std::getenv("SDL_VIDEODRIVER");
+    return driver && std::string_view(driver) == "offscreen";
+}
 
 void set_library(Library library) {
     std::lock_guard guard(loop.mutex);

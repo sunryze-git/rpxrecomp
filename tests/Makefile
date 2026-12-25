@@ -331,7 +331,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: check-ui check-latte $(BUILD)/process_test
-check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/isolation_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/nand_test
 	$(BUILD)/mods_test
 	$(BUILD)/ios_test
@@ -346,6 +346,7 @@ check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_tes
 	$(BUILD)/audio_test
 	$(BUILD)/title_link_test
 	$(BUILD)/isolation_test
+	$(BUILD)/title_rules_test
 	UCDB_REAL_FILES=$(UCDB_REAL_FILES) $(BUILD)/ucdb_test
 	$(BUILD)/contexts_test
 	$(BUILD)/bsp_test
@@ -613,6 +614,11 @@ $(BUILD)/title_link_test: title_link_test.cpp ../runtime/title_link.cpp ../runti
 $(BUILD)/isolation_test: isolation_test.cpp ../runtime/isolation.cpp ../runtime/isolation.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ isolation_test.cpp ../runtime/isolation.cpp -lpthread
+
+TITLE_RULES_SOURCES := ../runtime/title_rules.cpp ../runtime/isolation.cpp ../runtime/rpx_source.cpp ../runtime/logs.cpp ../runtime/platform_posix.cpp
+$(BUILD)/title_rules_test: title_rules_test.cpp $(TITLE_RULES_SOURCES) ../runtime/title_rules.h ../runtime/isolation.h ../runtime/rpx_source.h ../runtime/runtime.h ../runtime/platform.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ title_rules_test.cpp $(TITLE_RULES_SOURCES) -lcrypto -lz -lpthread -ldl
 
 $(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/audio_output.h ../runtime/title_link.h ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)

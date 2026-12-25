@@ -39,6 +39,10 @@ class Preferences : public QObject {
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     // Each game runs in a process of its own, which reads the settings when it starts.
     Q_PROPERTY(bool gamesApart READ gamesApart CONSTANT)
+    // Whether a game that starts now is isolated: a variable set by hand wins.
+    Q_PROPERTY(bool isolates READ isolates NOTIFY changed)
+    // Why this system cannot isolate games, or empty.
+    Q_PROPERTY(QString isolationProblem READ isolationProblem CONSTANT)
     // The last key or click in the main window came from a controller, so hints name its buttons.
     Q_PROPERTY(bool controllerInput READ controllerInput NOTIFY changed)
     // The mouse was used last, so the focus needs no marker.
@@ -71,6 +75,8 @@ public:
     bool capturing() const { return capture; }
     bool restartNeeded() const;
     bool gamesApart() const;
+    QString isolationProblem() const;
+    static bool isolates();
     bool controllerInput() const { return controller_input; }
     bool pointerInput() const { return pointer_input; }
     QVariantMap restored() const { return restored_place; }

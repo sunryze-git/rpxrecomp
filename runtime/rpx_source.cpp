@@ -97,17 +97,6 @@ std::string find_in_dir(const fs::path &dir, const std::string &stem) {
     return {};
 }
 
-// The files with this SHA-256 that the recompiler recorded beside the bundle: <name>.sources, in
-// the format of sha256sum.
-std::vector<std::string> recorded_files(const std::string &bundle_path, const char *sha256) {
-    std::vector<std::string> files;
-    std::ifstream in(fs::path(bundle_path).replace_extension(".sources"), std::ios::binary);
-    for (std::string line; std::getline(in, line);)
-        if (line.size() > 66 && line.compare(64, 2, "  ") == 0 && iequals(line.substr(0, 64), sha256))
-            files.push_back(line.substr(66));
-    return files;
-}
-
 std::vector<fs::path> module_directories(const std::string &bundle_path, const std::string &nand, uint64_t title_id) {
     std::vector<fs::path> dirs;
     if (!nand.empty()) {
@@ -197,6 +186,15 @@ const fs::path *program_of(const std::map<std::string, fs::path> &files) {
 }
 
 } // namespace
+
+std::vector<std::string> recorded_files(const std::string &bundle_path, const char *sha256) {
+    std::vector<std::string> files;
+    std::ifstream in(fs::path(bundle_path).replace_extension(".sources"), std::ios::binary);
+    for (std::string line; std::getline(in, line);)
+        if (line.size() > 66 && line.compare(64, 2, "  ") == 0 && (!sha256 || iequals(line.substr(0, 64), sha256)))
+            files.push_back(line.substr(66));
+    return files;
+}
 
 bool installed_program_changed(const std::string &bundle_path, const std::set<std::string> &hashes,
                                const std::string &nand, uint64_t title_id) {

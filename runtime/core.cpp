@@ -4,6 +4,7 @@
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
+#include "gx2_vk_device.h"
 #include "import_trace.h"
 #include "ios.h"
 #include "iosu.h"
@@ -13,6 +14,7 @@
 #include "runtime.h"
 #include "rpx_source.h"
 #include "title_link.h"
+#include "title_rules.h"
 #include "ucdb.h"
 #include <algorithm>
 #include <cinttypes>
@@ -339,18 +341,19 @@ const std::string &vol_root() {
     return root;
 }
 
-// RECOMP_NAND, else RECOMP_VOL, else the user's NAND when it exists, else the vol beside the program.
+// RECOMP_NAND, else the user's NAND when it exists. Empty with RECOMP_VOL, or for the vol beside the program.
+std::string nand_root() {
+    if (const char *text = getenv("RECOMP_NAND")) return text;
+    if (getenv("RECOMP_VOL")) return {};
+    struct stat info;
+    const std::string user = nand_default_root();
+    return !user.empty() && stat(user.c_str(), &info) == 0 && S_ISDIR(info.st_mode) ? user : std::string();
+}
+
 Nand &nand() {
     // Never destroyed: it holds the tree's lock until the process exits.
     static Nand *instance = [] {
-        std::string root;
-        if (const char *text = getenv("RECOMP_NAND")) {
-            root = text;
-        } else if (!getenv("RECOMP_VOL")) {
-            struct stat info;
-            std::string user = nand_default_root();
-            if (!user.empty() && stat(user.c_str(), &info) == 0 && S_ISDIR(info.st_mode)) root = user;
-        }
+        const std::string root = nand_root();
         if (root.empty()) return Nand::vol(vol_root()).release();
         std::string error;
         std::unique_ptr<Nand> opened = Nand::open(root, error);
@@ -1457,6 +1460,39 @@ display::Library make_library() {
     return library;
 }
 
+// Locks this process, before it loads anything that a title could have changed. Where that is not possible it ends,
+// unless the user allows titles to run without a lock. They then have no network.
+void isolate_title(const std::string &program, bool opens_window) {
+    const char *choice = getenv("RECOMP_ISOLATION");
+    std::string reason;
+    if (choice && !strcmp(choice, "0")) reason = "isolation is turned off";
+    else if (opens_window) reason = "CAFE_UI=sdl opens the window in the title's process";
+    if (!reason.empty()) {
+        setenv("RECOMP_NETWORK", "0", 1);
+        log_line("Titles are not isolated from this computer, and have no network: %s", reason.c_str());
+        return;
+    }
+    TitleFolders folders;
+    folders.executable = display::startup_executable_path();
+    folders.iosu = iosu_library();
+    folders.nand = nand_root();
+    folders.program = program;
+    if (program.empty()) folders.bundle_directories = bundle_directories();
+    // Cafe's cache, where a game goes that is compiled while the title runs. Access needs a folder that exists.
+    std::error_code ignored;
+    if (folders.bundle_directories.size() > 1) std::filesystem::create_directories(folders.bundle_directories.back(), ignored);
+    folders.bundles = bundle_files(folders.bundle_directories, platform::kLibrarySuffix);
+    if (program.empty()) folders.bundles.push_back(program_path(system_directory("RECOMP_ROOT", "root")));
+    if (const char *vol = getenv("RECOMP_VOL")) folders.vol = vol;
+    else if (!program.empty()) folders.vol = std::filesystem::path(program).replace_filename("vol").string();
+    folders.mods = mods::default_mods_dir(folders.nand);
+    folders.shader_cache = gx2::vk::latte_cache_directory().string();
+    const std::string error = isolation::lock(title_rules(folders));
+    if (!error.empty())
+        fatal("cannot isolate titles from this computer: %s. Turn on \"Run games without isolation\" in Cafe's advanced settings, or set "
+              "RECOMP_ISOLATION=0, to run them anyway, without the network.", error.c_str());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1478,7 +1514,9 @@ int main(int argc, char **argv) {
 
     package::export_environment(platform::executable_path(), platform::user_directory(platform::UserDirectory::Cache));
     if (prepare) {
-        const uint64_t title = load_program(program_path(argv[2]))->title_id;
+        const std::string program = program_path(argv[2]);
+        isolate_title(program, false);
+        const uint64_t title = load_program(program)->title_id;
         return gx2::prepare_shaders(title, title_directories(title), unsigned(workers));
     }
     crash_init();
@@ -1493,18 +1531,23 @@ int main(int argc, char **argv) {
               "Use its submit command, or debug --reason for a live process.\n", stderr);
         return 2;
     }
+    // Found before the lock, which does not let a title list the folder.
+    const std::string bundle = argc == 1 ? "" : program_path(argv[1]);
+    const bool has_link = getenv("CAFE_UI_WINDOW");
+    if (has_link || !window) isolate_title(bundle, !has_link && !display::offscreen());
     if (library_first) {
         find_titles(false);
         auto library = make_library();
+        library.isolation_problem = isolation::problem();
         // The library started this process for one title, which it already chose.
         if (const char *id = getenv("CAFE_SESSION_TITLE")) library.on_device = gx2::prefetch_shaders(strtoull(id, nullptr, 16));
         display::set_library(std::move(library));
         threads_run_display();
     }
-    const std::string bundle = argc == 1 ? "" : argv[1];
-    const auto program = [bundle] { return bundle.empty() ? nullptr : load_program(program_path(bundle)); };
+    const auto program = [bundle] { return bundle.empty() ? nullptr : load_program(bundle); };
     if (window) {
         display::Library library;
+        library.isolation_problem = isolation::problem();
         // The window runs the title in another process with these arguments, which starts it once it is asked to.
         if (getenv("CAFE_UI_WINDOW")) library.launch = [program](uint64_t) { start_in_background(program); };
         else library.bundle = bundle;

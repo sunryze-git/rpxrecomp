@@ -89,6 +89,7 @@ const std::vector<Entry> &entries() {
             {"fastShaderMath", "graphics", false, 0, 0, nullptr, "RECOMP_LATTE_FAST_MATH", "1", true},
             {"exactMultiplyAdd", "graphics", false, 0, 0, nullptr, "RECOMP_LATTE_EXACT_MULADD", "1", true},
             {"network", "engine", false, 0, 0, nullptr, "RECOMP_NETWORK", "1", true},
+            {"isolation", "engine", true, 0, 0, nullptr, "RECOMP_ISOLATION", "0", true},
             {"asyncTrace", "engine", false, 0, 0, nullptr, "RECOMP_TRACE_ASYNC", "1", true},
 
             {"wireframe", "debug", false, 0, 0, "graphics.wireframe"},
@@ -350,7 +351,7 @@ void Preferences::setEffective(const QString &key, const QVariant &value) {
 
 void Preferences::reset(const QString &group) {
     // Saved with the group, but not shown with it. The controllers' are in controllers.h.
-    static const QStringList apart{"network", "asyncTrace", "deadzone", "trigger", "faces", "swapSticks", "invertLeftY",
+    static const QStringList apart{"network", "isolation", "asyncTrace", "deadzone", "trigger", "faces", "swapSticks", "invertLeftY",
                                    "invertRightY"};
     for (const Entry &entry : entries())
         if (group == entry.group && !apart.contains(entry.name)) set(entry.name, entry.fallback);
@@ -386,6 +387,13 @@ bool Preferences::restartNeeded() const {
 }
 
 bool Preferences::gamesApart() const { return host->launch != nullptr; }
+
+bool Preferences::isolates() {
+    const auto env = gameEnvironment();
+    return env.contains("RECOMP_ISOLATION") ? env.value("RECOMP_ISOLATION") != "0" : saved("isolation").toBool();
+}
+
+QString Preferences::isolationProblem() const { return QString::fromUtf8(host->isolation_problem); }
 
 void Preferences::setPlace(int tab, const QString &title) {
     place_tab = tab;

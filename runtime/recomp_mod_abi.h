@@ -1,4 +1,5 @@
-// Native plugins run as trusted host code. The host table is valid through shutdown.
+// Native plugins run as host code, inside the isolation of the title's process (isolation.h). They can open the files in
+// their own folder. The host table is valid through shutdown.
 // Plugins should check host->abi_version == RECOMP_MOD_ABI_VERSION and
 // host->struct_size >= sizeof(RecompModHost) before reading fields.
 #pragma once

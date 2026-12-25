@@ -59,11 +59,26 @@ Column {
     SettingGroup { text: "Network" }
     SettingRow {
         title: "Internet access for games"
-        detail: "Let games connect through this computer's network"
+        detail: Preferences.isolates ? "Let games connect through this computer's network" : "Off, because games run without isolation"
+        enabled: Preferences.isolates
         CafeSwitch {
             label: "Internet access for games"
-            checked: values.network
+            checked: values.network && Preferences.isolates
             onToggled: Preferences.set("network", checked)
+        }
+    }
+
+    SettingGroup { text: "Isolation" }
+    SettingRow {
+        title: "Run games without isolation"
+        detail: (Preferences.isolationProblem ? "Cafe cannot isolate games here: " + Preferences.isolationProblem + ". Without isolation, a harmful game or mod can reach your files and other programs."
+              : Preferences.isolates ? "Games and mods are isolated from your files and other programs."
+              : "Games are not isolated. A harmful game or mod can reach your files and other programs.")
+            + (Preferences.isolates === values.isolation ? "" : " RECOMP_ISOLATION overrides this setting.")
+        CafeSwitch {
+            label: "Run games without isolation"
+            checked: !values.isolation
+            onToggled: Preferences.set("isolation", !checked)
         }
     }
 

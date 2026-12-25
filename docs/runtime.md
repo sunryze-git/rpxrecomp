@@ -8,6 +8,7 @@ in [Environment variables](environment.md).
 | [Virtual NAND](#virtual-nand) | One storage tree for every title, managed with `rpxrecomp nand` |
 | [Crash reports](#crash-reports) | What a fault prints and writes |
 | [Tracing intermittent bugs](#tracing-intermittent-bugs) | Recording a run's imports and frames |
+| [Isolation](#isolation) | What a title's process may reach on this computer |
 | [Window and input](#window-and-input) | Layout, keyboard, controllers, motion and the Qt interface |
 | [Storage and `/vol`](#storage-and-vol) | Where guest paths land on the host |
 | [System configuration](#system-configuration) | UC settings and their files |
@@ -254,6 +255,38 @@ receives stay in the log.
 > Normal exit drains both queues. A crash or forced exit can lose the last batch and leave a
 > partial gzip stream.
 
+## Isolation
+
+A title's process locks itself before it loads a bundle, a mod or a graphics driver (`runtime/isolation.cpp`), so a title that
+breaks out of the runtime does not get the user's permissions. It uses Landlock for files and a system call
+filter for the rest. No step can be undone, and the process ends if one fails.
+
+| A title's process can | It cannot |
+|---|---|
+| Read system files, its bundles and their recorded sources, the virtual NAND and mods | Open any other file |
+| Write saves and system settings in the NAND, logs, crash reports and shader caches | Write installed titles, `mods`, `nand.json` or bundles |
+| Use the graphics devices | Open input devices or a sound server. Its window has those |
+| Talk to its window, over a socket made before the lock | Connect to other local sockets, such as D-Bus or Wayland |
+| Use the network, if it is turned on | Start programs, or signal, trace, read or slow down other processes |
+
+`runtime/title_rules.cpp` has the whole list. Files and folders named by [variables](environment.md) such as `RECOMP_SHOT_DIR` are added to it.
+The graphics driver keeps its shader cache in `~/.cache/rpxrecomp/latte/vulkan/driver`, not in the one it shares between programs.
+
+These stay reachable:
+
+- everything in the NAND, including other titles' saves and the console's certificates
+- whether a file exists, with its size and dates
+- the kernel, through the graphics driver and the calls that are left. A flaw there is a way out
+- with the network on, other devices and services on this computer, if a title gets past the runtime's own checks
+
+It needs Linux 6.2 or newer with Landlock turned on. Elsewhere titles do not start, unless **Settings → Advanced → Run games without isolation**
+or `RECOMP_ISOLATION=0` allows it. They then have no network. That includes Windows. `CAFE_UI=sdl` runs without isolation too, since the
+process needs the desktop for its window.
+
+`cafe --prepare-shaders` locks itself in the same way.
+
+A headless run has no window to play its sound or read controllers, so it has neither.
+
 ## Window and input
 
 ### Layout
@@ -456,7 +489,7 @@ throughout its frame, so submissions never overlap.
 | Variable | Window |
 |---|---|
 | (unset) | The Qt interface |
-| `CAFE_UI=sdl` | A bare SDL window |
+| `CAFE_UI=sdl` | A bare SDL window, without [isolation](#isolation) |
 | `SDL_VIDEO_DRIVER=offscreen` | No window |
 
 #### Pausing
@@ -528,6 +561,7 @@ them all at start.
 | Wait for shaders | `RECOMP_LATTE_SYNC_SHADERS` |
 | GPU texture conversion | `RECOMP_VK_GPU_DETILE` |
 | Internet access for games | `RECOMP_NETWORK` |
+| Run games without isolation | `RECOMP_ISOLATION` |
 
 At startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for,
 and sets those not already in its environment. A variable set by hand wins.

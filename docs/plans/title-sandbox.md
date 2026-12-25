@@ -66,8 +66,9 @@ once it is built, tested, reviewed and within the delay limit. It is not merged 
 - PR 1, with at most 2 ms more delay for controllers and sound, measured before and after.
 - PR 2, once bench runs show that the Menu, Splatoon and Mario Kart 8 draw correctly under the prototype. If one does
   not, the finding goes to the user first.
-- Refusing to start titles on systems that cannot lock them, with the setting. The user is asked again before refusal
-  becomes the default, with what is known about the Steam Deck.
+- Refusing to start titles on systems that cannot lock them, with the setting. Asked again on 2026-12-25, with what is known about
+  the Steam Deck: refuse by default everywhere, Windows included.
+- On 2026-12-25: push PR 2 and open a draft PR once its checks pass. It is not merged before the user has played with it and said yes.
 - Games offline by default until PR 4, landing early. A saved choice stays.
 - PRs 3 and 4 need a go of their own.
 
@@ -88,18 +89,19 @@ compile leaves behind, and the fourth must land before online play is promoted.
 
 ### PR 2: Lock the title's process
 
-- [ ] `runtime/isolation.{h,cpp}`: the rules, for x86-64 and ARM64. Any step that fails ends the process.
+- [x] `runtime/isolation.{h,cpp}`: the rules, for x86-64 and ARM64. Any step that fails ends the process.
 - [x] `ram` in the storage is emptied in place. Today `Nand::open` deletes and recreates the folder, which needs rights on the
       whole storage.
-- [ ] Called in `main` before any thread, bundle, mod or Vulkan driver. Folders named by developer variables
+- [x] Called in `main` before any thread, bundle, mod or Vulkan driver. Folders named by developer variables
       such as `RECOMP_SHOT_DIR` are granted.
-- [ ] The driver's shader cache moves to Cafe's cache folder.
-- [ ] The refusal, the setting, and a line in Settings that says whether titles are isolated.
+- [x] The driver's shader cache moves to Cafe's cache folder.
+- [x] The refusal, the setting, and a line in Settings that says whether titles are isolated.
 
 ### PR 3: Compiles, and what Cafe reads back
 
 - [ ] Compiles run locked, with rules that let them start the compiler.
 - [ ] The window no longer loads compiled programs to list them. A locked helper does, and returns the list.
+- [ ] The window does not load the pipeline cache that titles write, since a driver reads it.
 - [ ] The window opens a crash report only if it is a plain file in the logs folder, and follows no links in
       the storage.
 
@@ -202,6 +204,53 @@ Prototype outside the repository, in `~/.local/state/rpxrecomp-sandbox`. It lock
   their logs show no refused call. The pictures differ from the unlocked ones only where the scene moves or the game picks at
   random. So PR 2 can start.
 - The first locked runs had ended with "cannot empty ram". That is why PR 2 empties `ram` in place.
+- PR 2: `isolation_test` and `title_rules_test` pass on x86-64 and on the Steam Frame (ARM64). Four broken versions of the lock fail
+  `isolation_test`. `make -C tests check` and `cargo test` passed at `e169a608`.
+- PR 2, forbidden access: a hostile native mod in the running Menu was refused all 15 attempts, twice. Without the lock 14 work, and the
+  system's own setting stops the last one. All threads of a title from the window are locked, with one socket and no input device.
+  The second round of attempts starts from the mod's frame callback, so its hook runs under the lock.
+- Criterion 5, passed: a trace of all failed calls in full bench runs of the Menu, Splatoon and Mario Kart 8 on ABI 7. The lock refused
+  only these, and each run finished:
+
+  | Refused | Why it does no harm |
+  |---|---|
+  | `clone3` | On purpose. glibc then uses `clone`, whose flags the filter can check |
+  | Listing the folder of a bundle named on the command line | It can be the user's downloads. The exact file name is tried first, so only a program whose name differs in letter case is not found there |
+  | `/dev/udmabuf` | Not opened by Cafe's own code but by some library, which went on without it |
+
+  The system itself refuses a high thread priority and a high priority for the GPU, with or without the lock.
+- PR 2, normal play: the Menu, Splatoon and Mario Kart 8 draw correctly. Their pictures differ from PR 1's only where the game picks at
+  random. With Landlock hidden, a title ends with a clear message, and runs with the setting. A crash still writes its report.
+- PR 2, headless, three pairs against PR 1: no clear change in FPS, frame times or GPU use for the three titles. CPU use rose from 0.58
+  to 0.60 cores in the Menu, 0.41 to 0.44 in Splatoon, and 0.68 to 0.72 in Mario Kart 8, where it is within the noise.
+- The rise in the Menu is all in the main thread: SDL looks for controllers on every pass, which the lock refuses. Headless runs no longer
+  look for them. With that, three pairs against PR 1 on ABI 7: 0.58 against 0.58 cores in the Menu, where the main thread went from
+  0.0057 to 0.0020, 0.41 against 0.41 in Splatoon, and 0.68 against 0.67 in Mario Kart 8.
+  No clear change in FPS, frame times or GPU use. `scripts/check.sh` passes, with three checks skipped: the Wii U toolchain, a depth
+  format this GPU lacks, and real console files.
+- PR 2 in the window, one run each on the Menu: 1.11 cores locked and 1.10 unlocked, the main thread 0.029 and 0.025. The setting and the
+  notice at the start of a game that is not isolated are readable in dark mode.
+- The first review, by another model, found two small faults in the settings page and its test, both fixed. It left out the lock itself,
+  so that got a review of its own.
+- The second review, of the lock itself by a third model, on `7a875ac3`. It found these, most by running them, and all are fixed:
+
+  | What a locked title could do | Now |
+  |---|---|
+  | Read the extended attributes of any file, such as the address a download came from | Refused |
+  | Lower the priority of the user's other programs, for the processor and the drives | Only its own calling thread's |
+  | Read all of `../code` and `../vol` beside a program named on the command line, `~/code` for one in `~/Downloads` | Only Wii U programs directly in them |
+  | Use the terminal or log file behind the window's stderr, which the window left open for it | Everything but the shared memory is closed when the title starts. Its standard output, which was the terminal itself, now goes through the window as its errors do |
+  | With the network on, ask the kernel about devices and other programs' sockets | Only about the network's interfaces |
+  | Write to the home folder, if `RECOMP_INPUT_RECORD` or `RECOMP_TRACE_DIR` named something in it | That folder is not granted |
+  | Make Cafe wait forever, with a pipe in a downloaded bundle's list of files | Only plain files are opened |
+
+  The new checks fail on the lock as it was reviewed, except the one for the open files, which no test covers.
+  Its other points: three system calls that nothing needs are refused too, and what the window reads back stays for PR 3.
+- Criterion 9, passed: the Menu, locked and crashed with a signal, wrote its report, and the Library said that it stopped and offered the details.
+- `cafe --prepare-shaders`, new on `main`, loads a bundle without starting a title. It now locks itself first.
+- `cafe` with the folder of a bundle, and not its `.so`, could not find the program once locked. It looks before the lock now. Earlier runs had
+  all named the file.
+- Not tested: NVIDIA, a Steam Deck, Windows, a real controller, a whole title on the Frame.
 
 ## Later
 
