@@ -1,5 +1,6 @@
 // Render an oversized triangle covering a 32x32 target, then flip the AVM address.
 // The two pixel shaders differ only in their export swizzle.
+#include "audio_output.h"
 #include "gx2.h"
 #include "gx2_frame_stats.h"
 #include "latte_cp.h"
@@ -18309,6 +18310,8 @@ void audio_set_device_volume(int, float) {}
 void audio_set_latency(int) {}
 void audio_set_resampler(int) {}
 void audio_set_routing(int) {}
+SDL_AudioStream *audio_open_device(const char *, SDL_AudioStreamCallback, void *) { return nullptr; }
+int audio_device_period_ms(SDL_AudioStream *) { return 0; }
 void guest_set_paused(bool) {}
 uint64_t guest_pause_generation() { return 0; }
 gx2::Backend &gx2::renderer() {

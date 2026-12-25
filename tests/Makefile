@@ -245,7 +245,7 @@ endif
 
 VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
     ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp \
-    ../runtime/logs.cpp ../runtime/mods.cpp ../runtime/platform_posix.cpp ../runtime/shader_files.cpp
+    ../runtime/logs.cpp ../runtime/mods.cpp ../runtime/platform_posix.cpp ../runtime/shader_files.cpp ../runtime/title_link.cpp
 VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
 VK_RASTER_CFLAGS = $(shell pkg-config --cflags sdl3 vulkan shaderc)
 TEXEL_OBJDIR := $(BUILD)/vk-objects
@@ -324,7 +324,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: check-ui $(BUILD)/process_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -341,6 +341,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/kernel_test
 	$(BUILD)/threads_test
 	$(BUILD)/audio_test
+	$(BUILD)/title_link_test
 	UCDB_REAL_FILES=$(UCDB_REAL_FILES) $(BUILD)/ucdb_test
 	$(BUILD)/contexts_test
 	$(BUILD)/bsp_test
@@ -586,11 +587,15 @@ $(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ gamepad_test.cpp $(shell pkg-config --cflags --libs sdl3)
 
-$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/title_link_test: title_link_test.cpp ../runtime/title_link.cpp ../runtime/title_link.h ../runtime/audio_output.h ../runtime/pad_input.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ title_link_test.cpp ../runtime/title_link.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
+
+$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/audio_output.h ../runtime/title_link.h ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
-DISPLAY_TEST_OBJECTS := $(addprefix $(BUILD)/vk-objects/,gx2_vk_host.o mods.o) $(filter-out %/gx2_vk_scan.o %/gx2_surface.o,$(VULKAN_OBJECTS))
+DISPLAY_TEST_OBJECTS := $(addprefix $(BUILD)/vk-objects/,gx2_vk_host.o mods.o title_link.o) $(filter-out %/gx2_vk_scan.o %/gx2_surface.o,$(VULKAN_OBJECTS))
 $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread

@@ -242,12 +242,13 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
     };
     host.title_id = [](void *user) -> uint64_t { return window->connected() ? window->title() : base->title_id(user); };
     host.setting = [](void *user, const char *key, double value) {
-        if (window->connected()) window->setting(key, value);
-        // The menu's controller is read here, as the title's is there.
-        if (!window->connected() || std::strncmp(key, "pad.", 4) == 0) base->setting(user, key, value);
+        // The menu's controller is read here, and the title's too where this process owns them.
+        const bool controller = std::strncmp(key, "pad.", 4) == 0;
+        if (window->connected() && !(controller && window->ownsControllers())) window->setting(key, value);
+        if (!window->connected() || controller) base->setting(user, key, value);
     };
     host.text = [](void *user, const char *key, const char *value) {
-        window->text(key, value);
+        if (!window->ownsControllers()) window->text(key, value);
         if (base->text) base->text(user, key, value);
     };
     host.stop = [](void *user) {
@@ -272,7 +273,7 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
     };
     host.wants_mouse = [](void *user) { return window->connected() ? window->wantsMouse() : base->wants_mouse(user); };
     host.aim = [](void *user, float dx, float dy) {
-        if (window->connected()) window->aim(dx, dy);
+        if (window->connected() && !window->ownsControllers()) window->aim(dx, dy);
         else base->aim(user, dx, dy);
     };
     host.pointer = [](void *user, uint32_t screens, float x, float y, float width, float height, bool pressed) {
@@ -321,6 +322,7 @@ void Client::compileTitle(uint64_t id) {
 }
 
 void Client::handle(Message type, QDataStream &in) {
+    heard_window = true;
     switch (type) {
     case Message::Setting: {
         QString key;

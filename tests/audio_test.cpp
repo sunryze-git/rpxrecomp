@@ -508,13 +508,13 @@ void test_stream_lifetime(uint8_t *memory) {
         process.locals[0] = &ax;
         start_stream(ax);
         assert(ax.stream);
-        device = SDL_GetAudioStreamDevice(ax.stream.get());
+        device = SDL_GetAudioStreamDevice(ax.stream->own.get());
         assert(SDL_GetAudioDeviceFormat(device, &format, nullptr));
         call(impl_AXQuit, {});
         assert(!ax.stream && ax.reopen && !SDL_GetAudioDeviceFormat(device, &format, nullptr));
         start_stream(ax);
         assert(ax.stream && !ax.playing && !ax.reopen);
-        device = SDL_GetAudioStreamDevice(ax.stream.get());
+        device = SDL_GetAudioStreamDevice(ax.stream->own.get());
         assert(SDL_GetAudioDeviceFormat(device, &format, nullptr));
     }
     assert(!SDL_GetAudioDeviceFormat(device, &format, nullptr));
@@ -816,8 +816,8 @@ void test_output_device() {
     assert(output_device("no such device") == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
     SDL_free(devices);
     setenv("RECOMP_AUDIO_OUTPUT", "no such device", 1);
-    std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream(open_stream(), SDL_DestroyAudioStream);
-    assert(stream);
+    auto stream = Output::open();
+    assert(stream && stream->own);
     unsetenv("RECOMP_AUDIO_OUTPUT");
     stream.reset();
     SDL_QuitSubSystem(SDL_INIT_AUDIO);

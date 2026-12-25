@@ -96,8 +96,10 @@ struct CafeUiHost {
     // The bundles found by the last rescan, with root and IOSU where they exist. Valid until the next call.
     // Null when booting directly. Main thread.
     void (*bundles)(void *user, const CafeUiBundle **list, uint32_t *count);
-    // Starts the system on a title. Null when booting directly.
+    // Starts the system on a title. Null when booting directly, where the window runs this bundle in a process of
+    // its own at once, or the whole system if it is empty, and closes with it.
     void (*launch)(void *user, uint64_t id);
+    const char *bundle;
     // Applies a preference. Keys:
     //   "volume", "volume.tv", "volume.gamepad": 0 to 1, the whole output and each device's mix.
     //   "audio.latency": 0 low, 1 normal, 2 high, how much audio waits in the output queue. RECOMP_AUDIO_LATENCY
@@ -136,6 +138,11 @@ struct CafeUiHost {
     void (*text)(void *user, const char *key, const char *value);
     // Main thread. The list stays valid until the next call.
     void (*controllers)(void *user, const CafeUiController **list, uint32_t *count);
+    // For a title about to start in a process of its own: makes the memory through which it gets the controllers and
+    // plays sound, on the device whose name contains audio_device. That process inherits its file (title_link.h),
+    // which is negative where the title opens its devices itself. False if it fails. Main thread.
+    bool (*open_title)(void *user, const char *audio_device, int *file);
+    void (*close_title)(void *user);
     // Vibrates a controller for a moment.
     void (*test_rumble)(void *user, uint32_t id);
     // Asks for a controller's layout one button at a time. Main thread. False when no setup runs, as after the

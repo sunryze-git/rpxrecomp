@@ -5,8 +5,10 @@
 // auxiliary buses of the TV and the GamePad, and the program's auxiliary (effect) callbacks process
 // those buses. The 32 kHz renderer's main buses are then upsampled to the 48 kHz output rate, as the
 // console does, for the final-mix callbacks, and the two devices are folded down to one stereo stream.
+#include "audio_output.h"
 #include "kernel.h"
 #include "runtime.h"
+#include "title_link.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <bit>
@@ -21,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 static std::atomic<float> g_master_volume{1.0f};
@@ -161,7 +164,6 @@ struct AuxRms {
 };
 
 std::mutex g_audio_lock;
-std::once_flag g_audio_setup;
 // Written by the foreground process only.
 FILE *g_dump;
 
@@ -170,6 +172,44 @@ struct Ax;
 std::mutex g_ax_list_lock;
 std::vector<Ax *> g_ax_list;
 std::atomic<bool> g_audio_paused{false};
+
+// Where the mixed sound goes: to the window's process, which has the device, or to a stream of this one's.
+struct Output {
+    std::optional<title_link::Sound> shared;
+    std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> own{nullptr, SDL_DestroyAudioStream};
+
+    Output() = default;
+    // Paused. Null without audio.
+    static std::unique_ptr<Output> open();
+    ~Output() {
+        if (shared) shared->close();
+    }
+    Output(const Output &) = delete;
+    Output &operator=(const Output &) = delete;
+    // The device's period, or 0 if unknown.
+    int period_ms() const { return shared ? int(title_link::title_side->period_ms) : audio_device_period_ms(own.get()); }
+    void put(const int16_t *samples, int bytes) {
+        if (shared) shared->put(samples, uint32_t(bytes) / (2 * sizeof(int16_t)));
+        else SDL_PutAudioStreamData(own.get(), samples, bytes);
+    }
+    // In bytes, or negative if unknown.
+    int queued() const {
+        return shared ? int(shared->queued() * 2 * sizeof(int16_t)) : SDL_GetAudioStreamQueued(own.get());
+    }
+    bool play() {
+        if (!shared) return SDL_ResumeAudioStreamDevice(own.get());
+        shared->play(true);
+        return true;
+    }
+    void pause() {
+        if (shared) shared->play(false);
+        else SDL_PauseAudioStreamDevice(own.get());
+    }
+    void clear() {
+        if (shared) shared->clear();
+        else SDL_ClearAudioStream(own.get());
+    }
+};
 
 struct Ax {
     Ax() {
@@ -212,7 +252,7 @@ struct Ax {
     std::atomic<bool> background = false;
     // Each process has its own stream; the host device mixes them.
     std::mutex stream_lock;
-    std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream{nullptr, SDL_DestroyAudioStream};
+    std::unique_ptr<Output> stream;
     bool playing = false, reopen = false;
 };
 ProcessLocal<Ax> g_ax;
@@ -703,12 +743,8 @@ void audio_thread(PPCContext *c) {
     constexpr int64_t kFrameNanos = 1000000000ll * kOutputSamples / kOutputRate;
     constexpr int64_t kMaxCatchupNanos = 4 * kFrameNanos;
     constexpr int kBytesPerMs = kOutputRate * 2 * sizeof(int16_t) / 1000;
-    SDL_AudioSpec device_spec{};
-    int device_frames = 0, period_ms = 0;
-    if (std::lock_guard lock(ax.stream_lock);
-        ax.stream && SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(ax.stream.get()), &device_spec, &device_frames) &&
-        device_spec.freq > 0 && device_frames > 0)
-        period_ms = (int)(((int64_t)device_frames * 1000 + device_spec.freq - 1) / device_spec.freq);
+    int period_ms = 0;
+    if (std::lock_guard lock(ax.stream_lock); ax.stream) period_ms = ax.stream->period_ms();
     uint8_t dirty_buses = 0;
     std::vector<uint32_t> callbacks;
     uint64_t pause_gen = guest_pause_generation();
@@ -793,17 +829,17 @@ void audio_thread(PPCContext *c) {
         // Keep the deadline independent of mixing time and gently refill or drain the queue.
         int64_t step = kFrameNanos;
         int64_t catchup = 0;
-        if (std::lock_guard lock(ax.stream_lock); SDL_AudioStream *stream = ax.stream.get()) {
-            SDL_PutAudioStreamData(stream, samples, sizeof samples);
-            int queued = SDL_GetAudioStreamQueued(stream);
+        if (std::lock_guard lock(ax.stream_lock); Output *stream = ax.stream.get()) {
+            stream->put(samples, sizeof samples);
+            int queued = stream->queued();
             if (queued >= 0 && queued < low_water) {
                 int64_t deficit = (low_water - queued) * 1000000ll / kBytesPerMs;
                 catchup = std::min(kMaxCatchupNanos, deficit);
             }
             if (!ax.playing) {
-                // SDL opens the stream paused. Prefill it at the guest's normal cadence.
+                // The stream opens paused. Prefill it at the guest's normal cadence.
                 if (queued >= low_water && !g_audio_paused.load(std::memory_order_acquire)) {
-                    ax.playing = SDL_ResumeAudioStreamDevice(stream);
+                    ax.playing = stream->play();
                     if (!ax.playing) {
                         log_line("cannot start audio playback: %s", SDL_GetError());
                         ax.stream.reset();
@@ -857,32 +893,33 @@ SDL_AudioDeviceID output_device(std::string_view wanted) {
     return found ? found : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
 }
 
-// A stream of 16-bit stereo at the output rate on the output device (RECOMP_AUDIO_OUTPUT names part of
-// its name, else the default), paused, which `feed` fills when given; null without audio.
-SDL_AudioStream *open_stream(SDL_AudioStreamCallback feed = nullptr) {
-    std::call_once(g_audio_setup, [] {
-        // RECOMP_AUDIO_DUMP=<file>: also write the foreground output as raw 16-bit stereo at 48 kHz.
+// RECOMP_AUDIO_DUMP=<file>: also write the foreground output as raw 16-bit stereo at 48 kHz.
+void open_dump() {
+    static std::once_flag once;
+    std::call_once(once, [] {
         if (const char *path = getenv("RECOMP_AUDIO_DUMP")) g_dump = fopen(path, "wb");
-        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) log_line("no audio: %s", SDL_GetError());
-        else if (int count = 0; SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count)) {
-            for (int n = 0; n < count; n++) log_line("audio output device: %s", SDL_GetAudioDeviceName(devices[n]));
-            SDL_free(devices);
-        }
     });
-    SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kOutputRate};
-    SDL_AudioStream *stream = nullptr;
-    if (SDL_WasInit(SDL_INIT_AUDIO)) {
-        const char *wanted = getenv("RECOMP_AUDIO_OUTPUT");
-        stream = SDL_OpenAudioDeviceStream(output_device(wanted ? wanted : ""), &spec, feed, nullptr);
+}
+
+// RECOMP_AUDIO_OUTPUT names part of the device's name, else the default one plays. For a title that the window
+// started, the window chose the device.
+std::unique_ptr<Output> Output::open() {
+    open_dump();
+    std::unique_ptr<Output> output(new Output);
+    if (title_link::title_side) {
+        output->shared = title_link::Sound::open(*title_link::title_side);
+        if (!output->shared) log_line("no sound: the window has no device or no stream to spare");
+        return output->shared ? std::move(output) : nullptr;
     }
-    if (!stream) log_line("no audio device: %s", SDL_GetError());
-    return stream;
+    const char *wanted = getenv("RECOMP_AUDIO_OUTPUT");
+    output->own.reset(audio_open_device(wanted ? wanted : ""));
+    return output->own ? std::move(output) : nullptr;
 }
 
 // The audio thread survives AXQuit. Reopen its paused device before the next session.
 void start_stream(Ax &ax) {
     std::lock_guard lock(ax.stream_lock);
-    ax.stream.reset(open_stream());
+    ax.stream = Output::open();
     ax.playing = ax.reopen = false;
 }
 
@@ -936,7 +973,7 @@ constexpr uint32_t kTransitionFades[kDevices] = {0x1C, 0x2C};
 constexpr uint32_t kSurroundMode = 3, kSurroundChannels = 6;
 // Under the runtime lock.
 std::array<uint8_t, kTransitionParamsSize> g_transition_params;
-SDL_AudioStream *g_transition_stream;
+Output *g_transition_stream;
 
 struct Transition {
     std::vector<int16_t> samples; // stereo
@@ -945,9 +982,11 @@ struct Transition {
     // Sample frames the fade takes; while it runs, the frames left.
     uint32_t fade_frames = 0, fading = 0;
 };
-// Shared with SDL's audio thread.
+// Shared with the thread that feeds the stream while it plays.
 std::mutex g_transition_lock;
-Transition g_transition;
+// Never destroyed: that thread may still run while the process exits.
+Transition &g_transition = *new Transition;
+bool g_transition_fed;
 
 uint32_t param_word(const uint8_t *params, uint32_t offset) {
     return (uint32_t)params[offset] << 24 | params[offset + 1] << 16 | params[offset + 2] << 8 | params[offset + 3];
@@ -967,24 +1006,37 @@ std::vector<int16_t> transition_samples(const uint8_t *params) {
     return samples;
 }
 
-void SDLCALL feed_transition(void *, SDL_AudioStream *stream, int additional, int) {
-    std::lock_guard lock(g_transition_lock);
+// Under g_transition_lock: the next samples, up to `most`, with the fade and the volume applied.
+size_t render_transition(int16_t *out, size_t most) {
     Transition &t = g_transition;
-    int16_t out[1024];
-    size_t wanted_bytes = additional > 0 ? (size_t)additional : 0;
-    size_t sent_bytes = 0;
-    while (sent_bytes < wanted_bytes && t.played < t.samples.size()) {
-        size_t count = 0;
-        while (count + 2 <= std::size(out) && sent_bytes + count * sizeof(int16_t) < wanted_bytes &&
-               t.played < t.samples.size()) {
-            for (int channel = 0; channel < 2; channel++) out[count++] = (int16_t)(t.samples[t.played++] * t.gain * g_master_volume);
-            if (!t.fading) continue;
-            t.gain *= t.fade_rate;
-            if (--t.fading == 0) t.played = t.samples.size();
+    size_t count = 0;
+    while (count + 2 <= most && t.played < t.samples.size()) {
+        for (int channel = 0; channel < 2; channel++) out[count++] = (int16_t)(t.samples[t.played++] * t.gain * g_master_volume);
+        if (!t.fading) continue;
+        t.gain *= t.fade_rate;
+        if (--t.fading == 0) t.played = t.samples.size();
+    }
+    return count;
+}
+
+// Keeps a little more than a device period queued, so that a fade starts soon after it is asked for.
+void feed_transition() {
+    constexpr int kBytesPerMs = kOutputRate * 2 * sizeof(int16_t) / 1000;
+    const int reserve = (g_transition_stream->period_ms() + 10) * kBytesPerMs;
+    for (;;) {
+        {
+            std::lock_guard lock(g_transition_lock);
+            int16_t out[1024];
+            while (g_transition_stream->queued() < reserve) {
+                const size_t count = render_transition(out, std::size(out));
+                if (!count) {
+                    g_transition_fed = false;
+                    return;
+                }
+                g_transition_stream->put(out, (int)(count * sizeof(int16_t)));
+            }
         }
-        if (!count) break;
-        SDL_PutAudioStreamData(stream, out, (int)(count * sizeof(int16_t)));
-        sent_bytes += count * sizeof(int16_t);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
     }
 }
 
@@ -1004,23 +1056,14 @@ void audio_on_pause(bool paused) {
         for (Ax *ax : g_ax_list) {
             std::lock_guard slock(ax->stream_lock);
             if (!ax->stream || !ax->playing) continue;
-            if (paused) SDL_PauseAudioStreamDevice(ax->stream.get());
-            else SDL_ResumeAudioStreamDevice(ax->stream.get());
+            if (paused) ax->stream->pause();
+            else ax->stream->play();
         }
     }
-    // Never call SDL device lock while holding g_transition_lock: feed_transition takes g_transition_lock
-    // from SDL's audio callback thread while SDL's stream/device lock is held.
-    SDL_AudioStream *transition_stream = nullptr;
-    bool resume_transition = false;
-    {
-        std::lock_guard tlock(g_transition_lock);
-        transition_stream = g_transition_stream;
-        resume_transition = !paused && g_transition.played < g_transition.samples.size();
-    }
-    if (transition_stream) {
-        if (paused) SDL_PauseAudioStreamDevice(transition_stream);
-        else if (resume_transition) SDL_ResumeAudioStreamDevice(transition_stream);
-    }
+    std::lock_guard lock(g_transition_lock);
+    if (!g_transition_stream) return;
+    if (paused) g_transition_stream->pause();
+    else g_transition_stream->play();
 }
 const int g_audio_pause_hook = (guest_on_pause(audio_on_pause, false), 0);
 
@@ -1103,6 +1146,29 @@ void init(uint32_t renderer) {
 }
 
 } // namespace
+
+SDL_AudioStream *audio_open_device(const char *wanted, SDL_AudioStreamCallback feed, void *user) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) log_line("no audio: %s", SDL_GetError());
+        else if (int count = 0; SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count)) {
+            for (int n = 0; n < count; n++) log_line("audio output device: %s", SDL_GetAudioDeviceName(devices[n]));
+            SDL_free(devices);
+        }
+    });
+    SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kOutputRate};
+    SDL_AudioStream *stream = nullptr;
+    if (SDL_WasInit(SDL_INIT_AUDIO)) stream = SDL_OpenAudioDeviceStream(output_device(wanted), &spec, feed, user);
+    if (!stream) log_line("no audio device: %s", SDL_GetError());
+    return stream;
+}
+
+int audio_device_period_ms(SDL_AudioStream *stream) {
+    SDL_AudioSpec spec{};
+    int frames = 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &spec, &frames) || spec.freq <= 0 || frames <= 0) return 0;
+    return (int)(((int64_t)frames * 1000 + spec.freq - 1) / spec.freq);
+}
 
 void audio_close_stream() {
     Ax &ax = *g_ax;
@@ -1218,24 +1284,14 @@ HLE(AXStartTransitionAudio) {
         next.fade_frames = param_word(params, fade + 4) * kOutputSamples;
         break;
     }
-    SDL_AudioStream *stream = nullptr;
-    {
-        std::lock_guard lock(g_transition_lock);
-        stream = g_transition_stream;
-    }
-    if (!stream) {
-        stream = open_stream(feed_transition);
-        std::lock_guard lock(g_transition_lock);
-        g_transition_stream = stream;
-    }
-    if (!stream || next.samples.empty()) RETURN(0);
-    {
-        std::lock_guard lock(g_transition_lock);
-        g_transition = std::move(next);
-    }
-    SDL_ClearAudioStream(stream);
+    std::lock_guard lock(g_transition_lock);
+    if (!g_transition_stream) g_transition_stream = Output::open().release();
+    if (!g_transition_stream || next.samples.empty()) RETURN(0);
+    g_transition = std::move(next);
+    g_transition_stream->clear();
+    if (!std::exchange(g_transition_fed, true)) std::thread(feed_transition).detach();
     if (g_audio_paused.load(std::memory_order_acquire)) RETURN(1);
-    RETURN(SDL_ResumeAudioStreamDevice(stream));
+    RETURN(g_transition_stream->play());
 }
 
 // (callback): returns the one it replaces.

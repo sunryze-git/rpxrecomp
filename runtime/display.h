@@ -33,6 +33,8 @@ struct Bundle {
 struct Library {
     std::vector<Title> titles;
     std::function<void(uint64_t)> launch;
+    // Without launch: what the window runs at once instead of showing a library, or empty for the system.
+    std::string bundle;
     // Loads the titles built since the library opened and returns the whole list.
     std::function<std::vector<Title>()> rescan;
     // What a title's and IOSU's build ID must be for this host to load them.
@@ -44,7 +46,7 @@ struct Library {
 };
 // Whether the host will use its Qt window.
 bool has_window();
-// Before run: the window starts with this library instead of a running title.
+// Before run: what the window offers or runs.
 void set_library(Library library);
 
 // Runs on the main thread until quit is called, then returns the exit status. It opens the window

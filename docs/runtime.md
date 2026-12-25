@@ -399,12 +399,12 @@ RECOMP_PRESS='0040,150' build/recomp/host/cafe build/recomp/bundles/example
 
 ### Where controller input goes
 
-Qt does not see SDL's events. In Qt mode, a host thread reads the controllers and asks
-`cafe_ui_input_target` where they go:
+Qt does not see SDL's events. In Qt mode, the window's process reads the controllers on its main thread, every
+4 ms while a game has them, and asks `cafe_ui_input_target` where they go:
 
 | State | Controller input goes to |
 |---|---|
-| A view of the guest has the keyboard focus | The guest, written straight into `g_input` |
+| A view of the guest has the keyboard focus | The guest, through the [memory the two processes share](#shared-memory) |
 | A window of Cafe is active and the guest does not have the focus | The menu, or the file or color picker that is open |
 | No window is active | Nowhere |
 
@@ -466,7 +466,7 @@ is open**), it also pauses the guest on the host side:
 
 - PowerPC threads park at their next runtime or interrupt check.
 - Guest time (`os_ticks`) and IOSU timers freeze.
-- SDL audio streams pause in place, so resuming continues without audio or timing jumps.
+- Audio streams pause in place, so resuming continues without audio or timing jumps.
 
 The guest is also paused while Cafe compiles a game that the running title starts, whether the menu is
 open or not. It goes on when neither needs the pause any more.
@@ -474,13 +474,17 @@ open or not. It goes on when neither needs the pause any more.
 This is a host pause, not a HOME ProcUI foreground release. It takes effect at once on every title,
 loading screens and titles that disable the HOME button included.
 
-#### Library and child process
+#### Library and title process
 
 Started without arguments in a window, the host first shows the library: the titles found in the
 bundles, with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`).
 
 Launching a title runs the whole system in a child process, so the window stays open and never
-changes. The child has no window. Over a local socket (`ui/remote.cpp`), it:
+changes. `cafe BUNDLE` and `RECOMP_COLDBOOT_TITLE` do the same without the library: the window starts that child at once with its
+own arguments, and closes with it and with its exit status. To debug such a title, attach to the child or use `CAFE_UI=sdl`,
+which keeps everything in one process.
+
+The child has no window. Over a local socket (`ui/remote.cpp`), it:
 
 - composes the picture the window asks for and sends it as pixels
 - takes the window's input and settings
@@ -490,7 +494,21 @@ changes. The child has no window. Over a local socket (`ui/remote.cpp`), it:
 | Event | From the library | Direct boot |
 |---|---|---|
 | Stop, or the window's close button while a title runs | Asks if the title has drawn, then ends the child and returns to the library | Asks if the title has drawn, then exits |
-| The child crashes | Returns to the library with an error dialog and the runtime log | |
+| The child crashes | Returns to the library with an error dialog and the runtime log | Exits with the title's status, or 1 if a signal ended it |
+
+##### Shared memory
+
+On Linux, the title's process opens no controller and no sound device. The window's process does, and shares one block of
+memory with it (`runtime/title_link.h`), which the title inherits as an open file:
+
+- **Controllers:** the window writes the GamePad's buttons, sticks and motion. The title reads them each time the guest asks. It
+  writes back whether the controllers should vibrate.
+- **Sound:** each process of the console has a ring that its audio thread fills. SDL's audio thread in the window adds them up
+  and plays them, so the ring takes the place of SDL's queue.
+
+If the block cannot be made, the title does not start. The window trusts nothing in it: it bounds every number, and the title
+cannot resize it. On Windows, and in
+the bare SDL window, the title opens its devices itself.
 
 #### Settings
 

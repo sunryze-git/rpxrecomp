@@ -12,6 +12,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "rpx_source.h"
+#include "title_link.h"
 #include "ucdb.h"
 #include <algorithm>
 #include <cinttypes>
@@ -1412,6 +1413,16 @@ std::vector<display::Title> installed_titles() {
     return titles;
 }
 
+void start_in_background(std::function<const RecompBundle *()> program) {
+    std::thread([program = std::move(program)] {
+        try {
+            start_console(program());
+        } catch (const std::exception &error) {
+            fatal("cannot start the console: %s", error.what());
+        }
+    }).detach();
+}
+
 // Standalone programs have no NAND title ID. Their keys are local to the library.
 display::Library make_library() {
     display::Library library;
@@ -1441,13 +1452,7 @@ display::Library make_library() {
         const auto found = direct.find(title);
         const auto *program = found == direct.end() ? nullptr : found->second;
         if (!program) g_coldboot_choice = title;
-        std::thread([program] {
-            try {
-                start_console(program);
-            } catch (const std::exception &error) {
-                fatal("cannot start the console: %s", error.what());
-            }
-        }).detach();
+        start_in_background([program] { return program; });
     };
     return library;
 }
@@ -1477,6 +1482,7 @@ int main(int argc, char **argv) {
         return gx2::prepare_shaders(title, title_directories(title), unsigned(workers));
     }
     crash_init();
+    title_link::attach();
     // Apply saved engine settings before starting the guest.
     const bool window = display::has_window();
     // With the application window and nothing chosen on the command line, the library comes first.
@@ -1495,6 +1501,16 @@ int main(int argc, char **argv) {
         display::set_library(std::move(library));
         threads_run_display();
     }
-    start_console(argc == 1 ? nullptr : load_program(program_path(argv[1])));
+    const std::string bundle = argc == 1 ? "" : argv[1];
+    const auto program = [bundle] { return bundle.empty() ? nullptr : load_program(program_path(bundle)); };
+    if (window) {
+        display::Library library;
+        // The window runs the title in another process with these arguments, which starts it once it is asked to.
+        if (getenv("CAFE_UI_WINDOW")) library.launch = [program](uint64_t) { start_in_background(program); };
+        else library.bundle = bundle;
+        display::set_library(std::move(library));
+        threads_run_display();
+    }
+    start_console(program());
     threads_run_display();
 }

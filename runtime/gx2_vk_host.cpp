@@ -8,11 +8,13 @@
 #include "mods.h"
 #include "platform.h"
 #include "runtime.h"
+#include "title_link.h"
 #include "../ui/cafe_ui.h"
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -89,7 +91,9 @@ struct Session {
     Device device;
     Recorder presenter{device};
     Display display{device, presenter, window.get()};
-    pad::Gamepads pads;
+    pad::Gamepads pads{!title_link::title_side};
+    // The title that runs in a process of its own, in the window's.
+    std::unique_ptr<title_link::Window> title;
     pad::Router router;
     pad::SharedTuning tuning;
     std::vector<uint8_t> captured;
@@ -121,7 +125,8 @@ struct Session {
         auto state = router.update(menu, guest, target, SDL_GetTicks(), keys);
         auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
         on_pad(state, motion);
-        pads.rumble(target == pad::Target::Guest && g_input.rumble.on());
+        if (title) title->memory().controller.write({state, motion});
+        pads.rumble(target == pad::Target::Guest && (title ? title->memory().rumble != 0 : g_input.rumble.on()));
         for (const auto &key : keys) send(key);
     }
 };
@@ -310,6 +315,9 @@ void request_quit(int status, bool user_quit) {
     if (loop.ui) loop.ui->quit();
 }
 
+// Milliseconds between two looks at the controllers for a title in another process.
+constexpr int kControllerPoll = 4;
+
 int run_ui(Session &session, const Ui &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
@@ -351,6 +359,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
 #ifdef CAFE_WITH_QT
     host.version = cafe_version;
 #endif
+    host.bundle = library.bundle.c_str();
     host.build_id = library.build_id;
     host.iosu_build_id = library.iosu_build_id;
     if (library.launch) host.launch = [](void *, uint64_t id) {
@@ -374,6 +383,14 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         *list = session.controllers_ui.data();
         *count = uint32_t(session.controllers_ui.size());
     };
+    host.open_title = [](void *user, const char *audio_device, int *file) {
+        auto &title = static_cast<Session *>(user)->title;
+        title.reset();
+        title = title_link::Window::open(audio_device);
+        *file = title ? title->file() : -1;
+        return title || !title_link::kWindowOwnsDevices;
+    };
+    host.close_title = [](void *user) { static_cast<Session *>(user)->title.reset(); };
     host.test_rumble = [](void *user, uint32_t id) { static_cast<Session *>(user)->pads.test_rumble(id); };
     host.controller_setup = [](void *user, CafeUiSetupAction action, uint32_t id, CafeUiSetup *out) {
         return setup_controller(*static_cast<Session *>(user), action, id, *out);
@@ -469,13 +486,24 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
             }
             session.pads.handle(event);
         }
+        // The window's process hands over the controllers and asks for their rumble as often.
+        if (title_link::title_side) {
+            title_link::title_side->rumble = g_input.rumble.on();
+            return kControllerPoll;
+        }
         const auto &ui = *loop.ui;
         const auto target = pad::Target(ui.input_target());
         session.route_pads(target, [&](const pad::MenuKey &key) {
             ui.key(key.key, key.down, key.repeat);
         });
+        if (session.title && target == pad::Target::Guest) return kControllerPoll;
         return session.pads.connected() || target == pad::Target::Guest ? 16 : 250;
     };
+    if (title_link::title_side) {
+        // For SIGTERM, which SDL turns into an event.
+        if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) log_line("SDL has no events: %s", SDL_GetError());
+        g_input.controller.follow([](pad::Sample &live) { title_link::title_side->controller.read(live); });
+    }
     const int status = ui.run(&host);
     on_pad({});
     return status;

@@ -65,6 +65,9 @@ public:
     void terminate();
     // Whether the user asked the title to stop since it started, so that ending it is no failure.
     bool stopped() const { return stop_requested; }
+    // Whether this process reads the title's controllers for it, while a title runs.
+    void ownControllers(bool own) { controllers = own; }
+    bool ownsControllers() const { return controllers; }
     // The title may boot: it has the window's settings.
     void start();
 
@@ -120,7 +123,7 @@ private:
     // Of the sizes asked for on this connection, in bytes. One asked for earlier can still be on its way.
     qsizetype largest_picture = 0;
     uint64_t title_id = 0;
-    bool statistics = false, stop_requested = false, wants_mouse = false;
+    bool statistics = false, stop_requested = false, wants_mouse = false, controllers = false;
     CafeUiPerformance latest{};
     static inline Link *window = nullptr;
 };
@@ -134,6 +137,8 @@ class Client : public Channel {
     Q_OBJECT
 public:
     explicit Client(const CafeUiHost *host);
+    // Whether the window has sent anything yet.
+    bool heard() const { return heard_window; }
     // Boots this title once the window has sent its settings.
     void connectTo(const QString &name, uint64_t title);
     // Any thread.
@@ -157,6 +162,7 @@ private:
     std::array<View, 4> views;
     std::atomic<bool> queued{false};
     uint64_t sent_title = 0;
+    bool heard_window = false;
     bool statistics = false, wants_mouse = false;
     QLocalSocket connection;
 };

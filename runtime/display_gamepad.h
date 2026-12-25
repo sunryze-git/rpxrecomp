@@ -419,7 +419,9 @@ private:
     }
 
 public:
-    Gamepads() {
+    // Without `wanted` it stays empty, for a title whose window's process reads the controllers.
+    explicit Gamepads(bool wanted = true) {
+        if (!wanted) return;
         if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
             SDL_Log("Controllers are unavailable: %s", SDL_GetError());
             return;

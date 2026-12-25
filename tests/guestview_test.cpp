@@ -225,8 +225,16 @@ int main(int argc, char **argv) {
         ++failures;
     };
 
+    // A title that never reaches its window can tell.
+    remote::Client lost(&host);
+    bool closed = false;
+    QObject::connect(&lost, &remote::Channel::closed, [&] { closed = true; });
+    lost.connectTo("cafe-no-such-window", 1);
+    require(QTest::qWaitFor([&] { return closed; }) && !lost.heard(), "a lost title does not notice");
+
     start(Qt::red);
     arrived(kTv);
+    require(title->heard(), "a title does not know that it has its window");
     expect(Qt::red, "the first title");
 
     // What the title opened without a compiled program reaches the window.
@@ -320,6 +328,23 @@ int main(int argc, char **argv) {
     require(QTest::qWaitFor([] { return texts.size() == 2; }), "a text setting misses the title or the menu");
     require(texts.contains("menu pad.profile.1-2=a=1;b=0") && texts.contains("title pad.profile.1-2=a=1;b=0"),
             "a text setting changes on its way");
+
+    // Where this process reads the title's controllers, only it hears how.
+    link.ownControllers(true);
+    settings.clear();
+    received.clear();
+    texts.clear();
+    static int dragged = 0;
+    here.aim = [](void *, float dx, float) { dragged += int(dx); };
+    const CafeUiHost owner = remote::through(here, link);
+    owner.setting(nullptr, "pad.faces", 0);
+    owner.text(nullptr, "pad.profile.1-2", "a=2");
+    owner.aim(nullptr, 3, 0);
+    owner.setting(nullptr, "volume", 1);
+    require(QTest::qWaitFor([] { return !received.empty(); }), "the title misses its own setting");
+    require(received == QStringList{"volume=1"} && settings == QStringList{"pad.faces=0"} &&
+            texts == QStringList{"menu pad.profile.1-2=a=2"} && dragged == 3, "a controller setting goes to the wrong process");
+    link.ownControllers(false);
 
     // The pointer hides while it rests over a game that has the focus, and is there again when it is of use.
     const auto hidden = [&] { return window.cursor().shape() == Qt::BlankCursor; };
