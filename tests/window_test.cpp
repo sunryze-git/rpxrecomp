@@ -264,7 +264,8 @@ int main(int argc, char **argv) {
     useTypeface("../ui/fonts");
     CafeUiHost host{};
     host.launch = [](void *, uint64_t) {};
-    host.title_id = [](void *) -> uint64_t { return 0; };
+    static uint64_t reported = 0; // the title that the runtime says it runs
+    host.title_id = [](void *) { return reported; };
     host.setting = [](void *, const char *, double) {};
     host.stop = [](void *) { ++stops; };
     host.text = [](void *, const char *key, const char *value) {
@@ -596,6 +597,14 @@ int main(int argc, char **argv) {
         CHECK(inSidebar());
     }
 
+    // Opens a game's settings on its Options, Mods, Save data or Files.
+    const auto settings = [&](const char *id, int part = 1) {
+        QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
+        for (QQuickItem *item = with("label", "Game settings section"); item; item = item->parentItem())
+            if (item->property("section").isValid()) { item->setProperty("section", part); break; }
+        QTest::qWait(50);
+    };
+
     // Clearing the shader cache and removing a mod ask first, with the focus on Cancel.
     const auto confirms = [&](const QString &ask, const QString &yes) {
         find(ask)->forceActiveFocus(Qt::TabFocusReason);
@@ -622,8 +631,7 @@ int main(int argc, char **argv) {
     };
     section(6);
     confirms("Clear…", "Clear cache");
-    QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(kFirst)));
-    QTest::qWait(50);
+    settings(kFirst);
     const auto modFolders = [&] { return QDir(base + "/nand/mods").entryList(QDir::Dirs | QDir::NoDotAndDotDot); };
     confirms("Remove…", "Remove");
     press(Qt::Key_Escape);
@@ -927,7 +935,7 @@ int main(int argc, char **argv) {
     };
     const auto runAs = [&](const QString &name) {
         end({});
-        session->launch(kFirst, name);
+        QMetaObject::invokeMethod(window.rootObject(), "launch", QVariant(QString(kFirst)), QVariant(name));
         started.removeLast();
         guest->show(true);
         QTest::qWait(50);
@@ -988,10 +996,6 @@ int main(int argc, char **argv) {
     runAs("First");
 
     // While it runs, mods wait and say why, for a drop too.
-    const auto settings = [&](const char *id) {
-        QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
-        QTest::qWait(50);
-    };
     const auto drop = [&](const QString &folder = "/new") {
         QMimeData data;
         data.setUrls({QUrl::fromLocalFile(base + folder)});
@@ -1024,12 +1028,7 @@ int main(int argc, char **argv) {
     // A backup of one title's saves says how it went for that title only, also while it runs.
     const auto detail = [&](const QString &row) { return find(row)->parentItem()->childItems()[1]->property("text").toString(); };
     const QString none = "This game has no saves yet", copies = "Copy this game's saves into a dated archive";
-    const auto saves = [&](const char *id) {
-        settings(id);
-        for (QQuickItem *item = find("Game settings"); item; item = item->parentItem())
-            if (item->property("section").isValid()) { item->setProperty("section", 1); break; }
-        QTest::qWait(50);
-    };
+    const auto saves = [&](const char *id) { settings(id, 2); };
     write(base + "/nand/mlc/usr/save/00050000/10000001/user/save.dat", "x");
     saves(kFirst);
     CHECK(detail("Back up saves") == copies);
@@ -1081,6 +1080,70 @@ int main(int argc, char **argv) {
     saves(kSecond);
     CHECK(!find(nand->result()));
     write(base + "/repo/target/release/rpxrecomp", builder, true);
+    // One game's options, with a controller alone. The page opens on them.
+    open(0);
+    QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(kFirst)));
+    QTest::qWait(50);
+    const auto held = [&] { return view->activeFocusItem() ? view->activeFocusItem()->property("label").toString() : QString(); };
+    CHECK(held() == "Game settings section" && find("Shared follows Settings. Any other choice is only for this game."));
+    CHECK(detail("Renderer mode") == "Performance, from Settings. Try Accurate if its graphics look wrong.");
+    window.resize(760, 480);
+    QStringList met;
+    for (int i = 0; i < 7; ++i) {
+        press(Qt::Key_Down, true);
+        met << held();
+    }
+    CHECK(met == QStringList({"Renderer mode", "Internal resolution", "Compatibility mode", "Exact multiply-add", "Fast shader math", "GamePad screen", "Motion input"}));
+    // Nothing of its own, so there is nothing to give back.
+    CHECK(preferences->games().isEmpty() && !find("Share all")->isEnabled());
+    press(Qt::Key_Right, true);
+    CHECK(preferences->games()[kFirst].toMap() == QVariantMap({{"motion", 0}}) && detail("Motion input") == "Only for this game. Settings has Auto.");
+    for (int i = 0; i < 6; ++i) press(Qt::Key_Up, true);
+    CHECK(held() == "Renderer mode");
+    press(Qt::Key_Right, true);
+    CHECK(preferences->integer("rendererMode") == 1 && detail("Renderer mode").startsWith("Only for this game. Settings has Performance."));
+    CHECK(find("2 options are only for this game"));
+    // Another game keeps the shared values.
+    settings(kSecond, 0);
+    CHECK(detail("Renderer mode").startsWith("Performance, from Settings.") && find("Every option of this game is shared"));
+    // Settings says why a change there does nothing to the running game.
+    settings(kFirst, 0);
+    runAs("First");
+    CHECK(preferences->runningTitle() == kFirst && preferences->effective("rendererMode") == 0);
+    section(1);
+    CHECK(detail("Renderer mode").endsWith(" First has its own choice: Accurate."));
+    CHECK(!detail("Internal resolution").contains("own choice"));
+    // It starts another. What applies at once is that one's, and what was read at the start stays.
+    preferences->setFor(kFirst, "safeMode", true);
+    preferences->setFor(kSecond, "safeMode", false);
+    reported = 0x0005000010000002;
+    session->refresh();
+    QTest::qWait(30);
+    CHECK(preferences->runningTitle() == kSecond && preferences->startedTitle() == kFirst && !detail("Renderer mode").contains("own choice"));
+    section(6);
+    CHECK(detail("Compatibility mode").endsWith(" First has its own choice: On."));
+    // Also when the first one is no longer in the library.
+    TitleLibrary::setTitles(titles + 1, 1);
+    QTest::qWait(30);
+    CHECK(detail("Compatibility mode").endsWith(" First has its own choice: On."));
+    TitleLibrary::setTitles(titles, 2);
+    QTest::qWait(30);
+    section(1);
+    reported = 0;
+    preferences->shareFor(kFirst, "safeMode");
+    preferences->shareFor(kSecond);
+    end({});
+    CHECK(preferences->runningTitle().isEmpty() && preferences->effective("rendererMode") == 1);
+    CHECK(!detail("Renderer mode").contains("own choice"));
+    settings(kFirst, 0);
+    press(Qt::Key_Down, true);
+    press(Qt::Key_Left, true);
+    CHECK(!preferences->games()[kFirst].toMap().contains("rendererMode") && find("1 option is only for this game"));
+    for (int i = 0; i < 12 && focused() != "Share all"; ++i) press(Qt::Key_Down, true);
+    CHECK(focused() == "Share all");
+    press(Qt::Key_Return, true);
+    CHECK(preferences->games().isEmpty() && held() == "Game settings section");
+    window.resize(1280, 720);
     settings(kSecond);
     // Back goes to the same title in the Library.
     press(Qt::Key_Back, true);
@@ -1686,17 +1749,11 @@ int main(int argc, char **argv) {
         const QString name = "<b>Name</b>";
         write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
         TitleLibrary::setTitles(renamed, 2);
-        const auto section = [&](int index) {
-            settings(kSecond);
-            for (QQuickItem *item = find("Game settings"); item; item = item->parentItem())
-                if (item->property("section").isValid()) { item->setProperty("section", index); break; }
-            QTest::qWait(50);
-        };
-        section(2);
+        settings(kSecond, 3);
         CHECK(plain("<b>Code</b>"));
         session->missing(0x0005000010000002);
         CHECK(plain(name));
-        section(0);
+        settings(kSecond);
         write(base + "/marked/mod.toml", QByteArray("[mod]\nname = \"<b>Mod</b>\"\ntitle_ids = [\"") + kSecond + "\"]\n");
         CHECK(mods->importMod(base + "/marked"));
         QTest::qWait(50);

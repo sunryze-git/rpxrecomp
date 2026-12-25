@@ -29,7 +29,7 @@ Column {
     SettingGroup { text: "Rendering"; topPadding: Theme.s3 }
     SettingRow {
         title: "Compatibility mode"
-        detail: "Turn on if games crash or show broken graphics"
+        detail: "Turn on if games crash or show broken graphics." + GameOptionList.note("safeMode")
         CafeSwitch {
             label: "Compatibility mode"
             checked: values.safeMode

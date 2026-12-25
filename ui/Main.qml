@@ -24,7 +24,7 @@ Item {
             root.pendingLaunchId = ""
             root.pendingLaunchName = ""
             if (error) {
-                runtimeError.report = session.failureReport(Preferences.values)
+                runtimeError.report = session.failureReport(Preferences.lastSent())
                 runtimeError.open()
             } else root.focusShell()
         }
@@ -72,6 +72,7 @@ Item {
     function launch(id, name) {
         if (!mayLaunch(name)) return
         launchedId = id
+        launchedName = name
         session.launch(id, name)
     }
     function mayLaunch(name) {
@@ -90,10 +91,21 @@ Item {
 
     property bool menuOpen: false
     property string launchedId
+    property string launchedName
     property string pendingLaunchId
     property string pendingLaunchName
     readonly property bool running: guest.live
     readonly property bool shellShown: !running || menuOpen
+    // From the launch on, so that the settings a title gets as it starts are its own.
+    readonly property bool occupied: running || session.starting
+    Binding { target: Preferences; property: "startedTitle"; value: root.occupied ? root.launchedId : "" }
+    Binding { target: Preferences; property: "runningTitle"; value: root.occupied ? session.titleId || root.launchedId : "" }
+    Binding { target: GameOptionList; property: "runningName"; value: shell.runningName }
+    Binding {
+        target: GameOptionList
+        property: "startedName"
+        value: session.titleId && session.titleId !== root.launchedId ? root.launchedName || root.launchedId : shell.runningName
+    }
     Binding { target: Preferences; property: "menuOpen"; value: root.running && root.shellShown }
 
     onRunningChanged: {

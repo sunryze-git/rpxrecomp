@@ -171,7 +171,7 @@ Column {
         detail: ["Use the sensors of the controller you used last, otherwise hold the right mouse button and drag",
                  "Hold the right mouse button and drag to tilt the GamePad",
                  "Use the right stick to tilt the GamePad instead of moving the stick in games",
-                 "Keep the GamePad upright and still"][values.motion]
+                 "Keep the GamePad upright and still"][values.motion] + "." + GameOptionList.note("motion")
         Segmented {
             label: "Motion input"
             model: ["Auto", "Mouse", "Stick", "Off"]

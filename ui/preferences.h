@@ -2,6 +2,7 @@
 #pragma once
 #include "cafe_ui.h"
 #include <QFont>
+#include <QMap>
 #include <QObject>
 #include <QProcessEnvironment>
 #include <QQmlEngine>
@@ -18,6 +19,15 @@ class Preferences : public QObject {
     // FrameTime, Lows, Graph, Gpu, Details, and Corner as 0 to 3 from the top left clockwise), audio, controls,
     // keyboard ("bind.a" and so on, a Qt::Key), appearance, engine and debug.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
+    // The values that single games have of their own (rendererMode, resolutionScale, safeMode, exactMultiplyAdd,
+    // fastShaderMath, gamepad and motion), by title ID in hex. What a game has none for follows values.
+    Q_PROPERTY(QVariantMap games READ games NOTIFY changed)
+    // Those that apply to the running title.
+    Q_PROPERTY(QVariantMap runningOwn READ runningOwn NOTIFY changed)
+    // The title that runs, and the one its process was started with, or empty. They differ once a title has started
+    // another. What is read at start stays that of the first.
+    Q_PROPERTY(QString runningTitle READ runningTitle WRITE setRunningTitle NOTIFY changed)
+    Q_PROPERTY(QString startedTitle READ startedTitle WRITE setStartedTitle NOTIFY changed)
     // Whether the menu covers the guest. The menu can pause or mute it.
     Q_PROPERTY(bool menuOpen READ menuOpen WRITE setMenuOpen NOTIFY changed)
     // Whether any of the application's windows has the focus.
@@ -42,7 +52,8 @@ class Preferences : public QObject {
 public:
     explicit Preferences(QObject *parent = nullptr);
     static void setHost(const CafeUiHost *host);
-    // The environment variables the saved engine settings stand for, read before anything else starts.
+    // The environment variables the saved engine settings stand for, read before anything else starts. In the
+    // process of a title (CAFE_SESSION_TITLE), its own values come first.
     static void exportEnvironment(void (*set)(const char *name, const char *value));
     // This process's environment for a game's, without what exportEnvironment added: the settings may have
     // changed since, and the game adds its own. Variables set by hand stay.
@@ -71,6 +82,22 @@ public:
     void notePointer(bool used);
 
     int integer(const QString &key) const { return current.value(key).toInt(); }
+    QVariantMap games() const;
+    QVariantMap runningOwn() const;
+    QString runningTitle() const { return running_title; }
+    QString startedTitle() const { return started_title; }
+    void setRunningTitle(const QString &id);
+    void setStartedTitle(const QString &id);
+    // What applies now: the running title's own value, or else the shared one.
+    QVariant effective(const QString &key) const;
+    // What the last title to run was sent, also after it ended.
+    Q_INVOKABLE QVariantMap lastSent() const { return sent; }
+    // Gives a game its own value, also when that equals the shared one.
+    Q_INVOKABLE void setFor(const QString &id, const QString &key, const QVariant &value);
+    // Goes back to the shared value, or to all of them without a key.
+    Q_INVOKABLE void shareFor(const QString &id, const QString &key = {});
+    // Changes the running title's own value if it has one, or else the shared one.
+    void setEffective(const QString &key, const QVariant &value);
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
     // Puts every setting of a group (display, graphics, audio, controls, keyboard, appearance, engine) back.
     Q_INVOKABLE void reset(const QString &group);
@@ -94,7 +121,9 @@ private:
     void sendVolume();
     void sendPaused();
     QSettings settings;
-    QVariantMap current, started, restored_place;
+    QVariantMap current, started, sent, restored_place;
+    QMap<QString, QVariantMap> own;
+    QString running_title, started_title;
     int place_tab = 0;
     QString place_title;
     bool menu_open = false, app_active = true, capture = false, controller_input = false, pointer_input = false, setup_dismissed = false;
