@@ -830,6 +830,13 @@ fn module_names(modules: &[Module]) -> Vec<String> {
         .collect()
 }
 
+/// The `RECOMP_ABI_VERSION` of the headers this translator was built with.
+fn source_abi() -> &'static str {
+    let header = include_str!("../runtime/recomp_abi.h");
+    let version = header.split_once("#define RECOMP_ABI_VERSION ").unwrap().1;
+    version.lines().next().unwrap()
+}
+
 fn tables<'a>(
     modules: &'a [Module<'a>],
     hooks: &BTreeSet<u32>,
@@ -837,8 +844,9 @@ fn tables<'a>(
 ) -> String {
     let main = modules[0].program.rpx;
     // This file holds the bundle's state that ppc.h declares.
-    let mut text = String::from(
-        "#define PPC_BUNDLE_STATE 1\n#include \"recomp_funcs.h\"\n#include \"recomp_abi.h\"\n\n",
+    let mut text = format!(
+        "#define PPC_BUNDLE_STATE 1\n#define RECOMP_SOURCE_ABI {}\n#include \"recomp_funcs.h\"\n#include \"recomp_abi.h\"\n\n",
+        source_abi()
     );
     let imports = || {
         modules.iter().enumerate().flat_map(|(module, m)| {
@@ -1414,6 +1422,40 @@ mod tests {
             overrides: Overrides::default(),
         });
         assert_eq!(module_names(&modules), ["mod_Main", "mod_main__1"]);
+    }
+
+    #[test]
+    fn sources_of_another_abi_do_not_compile() {
+        let rpx = Rpx::from_code(0x1000, 0x1000, &[0x4E80_0020]);
+        let modules = [Module {
+            name: "main".into(),
+            program: Program::analyze(&rpx, &BTreeSet::new()),
+            import_base: 0,
+            overrides: Overrides::default(),
+        }];
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("abi")).unwrap();
+        fs::write(scratch.path.join("recomp_funcs.h"), "#include \"ppc.h\"\nvoid fn_00001000(PPCContext *c);\n").unwrap();
+        let compile = |text: &str| {
+            fs::write(scratch.path.join("tables.c"), text).unwrap();
+            let out = std::process::Command::new("cc")
+                .current_dir(&scratch.path)
+                .args(["-std=gnu2x", "-w", "-fsyntax-only", "-I"])
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
+                .arg("tables.c")
+                .output()
+                .unwrap();
+            (out.status.success(), String::from_utf8(out.stderr).unwrap())
+        };
+        let text = tables(&modules, &BTreeSet::new(), 0);
+        let (built, errors) = compile(&text);
+        assert!(built, "{errors}");
+        let line = format!("#define RECOMP_SOURCE_ABI {}\n", source_abi());
+        assert!(text.contains(&line));
+        // Sources from before version 7 name none.
+        for other in ["", "#define RECOMP_SOURCE_ABI 6\n"] {
+            let (built, errors) = compile(&text.replace(&line, other));
+            assert!(!built && errors.contains("Translate the program again"), "{errors}");
+        }
     }
 
     #[test]
