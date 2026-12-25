@@ -444,9 +444,10 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
             .into_owned(),
         ..Manifest::default()
     };
-    for path in files_under(staging).map_err(error(staging))? {
-        let hash = sha256::file(&path).map_err(error(&path))?;
-        manifest.files.insert(relative(staging, &path)?, hash);
+    let paths = files_under(staging).map_err(error(staging))?;
+    for (path, hash) in paths.iter().zip(sha256::files(&paths, |_| true)) {
+        let hash = hash.map_err(error(path))?;
+        manifest.files.insert(relative(staging, path)?, hash);
     }
     manifest.save(staging)?;
     temp.publish(root).map_err(error(root))?;
@@ -675,17 +676,18 @@ fn verify(root: &Path) -> Result<(), String> {
         }
     }
     let (mut intact, mut changed, mut removed) = (0, 0, 0);
-    for (path, hash) in &manifest.files {
-        let current = match sha256::file(&root.join(path)) {
+    fn missing(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    }
+    let paths: Vec<PathBuf> = manifest.files.keys().map(|path| root.join(path)).collect();
+    let hashes = sha256::files(&paths, |e| !missing(e));
+    for ((path, hash), current) in manifest.files.iter().zip(hashes) {
+        let current = match current {
             Ok(current) => Some(current),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                None
-            }
+            Err(e) if missing(&e) => None,
             Err(e) => return Err(format!("{path}: {e}")),
         };
         match current {
