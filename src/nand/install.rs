@@ -5,7 +5,7 @@
 
 use super::signature;
 use super::{
-    Manifest, StagedManifest, files_under, lock, relative, sha256, stage_file, sync_dir,
+    Manifest, StagedManifest, error, files_under, lock, relative, sha256, stage_file, sync_dir,
     sync_file_system,
 };
 use crate::title;
@@ -52,18 +52,14 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     };
     let destination = title_directory(root, high, low)?;
     let titles = destination.parent().unwrap_or(root);
-    let io_error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |e: std::io::Error| format!("{}: {e}", path.display())
-    };
-    let from = fs::canonicalize(source).map_err(io_error(source))?;
+    let from = fs::canonicalize(source).map_err(error(source))?;
     if from != destination && (from.starts_with(titles) || destination.starts_with(&from)) {
         return Err(format!(
             "{}: this folder overlaps the installed games. Choose a copy outside the console storage",
             source.display()
         ));
     }
-    title::remove_abandoned(titles).map_err(io_error(titles))?;
+    title::remove_abandoned(titles).map_err(error(titles))?;
     let prefix = format!("mlc/usr/title/{high:08x}/{low:08x}/");
     let replaces = destination.exists();
     let rights = root.join("slc/rights");
@@ -80,15 +76,15 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    let staging = title::Staging::new(&destination).map_err(io_error(&destination))?;
+    let staging = title::Staging::new(&destination).map_err(error(&destination))?;
     // The installed titles can be a link to another drive.
-    let needed = title::tree_size(source, false).map_err(io_error(source))?;
+    let needed = title::tree_size(source, false).map_err(error(source))?;
     title::require_space(titles, needed)?;
-    title::copy_title_tree(source, &staging.path).map_err(io_error(&staging.path))?;
+    title::copy_title_tree(source, &staging.path).map_err(error(&staging.path))?;
     let mut files = BTreeMap::new();
-    let paths = files_under(&staging.path).map_err(io_error(&staging.path))?;
+    let paths = files_under(&staging.path).map_err(error(&staging.path))?;
     for (path, hash) in paths.iter().zip(sha256::files(&paths, |_| true)) {
-        let hash = hash.map_err(io_error(path))?;
+        let hash = hash.map_err(error(path))?;
         let inside = relative(&staging.path, path)?;
         files.insert(format!("{prefix}{inside}"), hash);
     }
@@ -100,16 +96,16 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
 
     add_to_title_list(&rights, id)?;
     if replaces {
-        if !title::same_tree(source, &staging.path).map_err(io_error(source))? {
+        if !title::same_tree(source, &staging.path).map_err(error(source))? {
             return Err(format!("{}: changed while it was copied", source.display()));
         }
-        sync_file_system(&staging.path).map_err(io_error(&staging.path))?;
+        sync_file_system(&staging.path).map_err(error(&staging.path))?;
         replace(&staging, &destination, [&before, &without, &complete])?;
     } else {
         staging
             .publish(&destination)
-            .map_err(io_error(&destination))?;
-        sync_dir(titles).map_err(io_error(titles))?;
+            .map_err(error(&destination))?;
+        sync_dir(titles).map_err(error(titles))?;
         complete.publish()?;
     }
     let done = if replaces { "replaced" } else { "installed" };
