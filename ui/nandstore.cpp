@@ -22,6 +22,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -1011,6 +1012,26 @@ void NandStore::buildParts(const QString &job, const QStringList &parts, const Q
     for (const QString &name : all)
         if (!parts.contains(name)) arguments << "--skip" << name;
     run(job, setup, arguments, done, failed, std::move(then));
+}
+
+bool NandStore::swapFolders(const QString &one, const QString &other) {
+#ifdef __linux__
+    return renameat2(AT_FDCWD, QFile::encodeName(one).constData(), AT_FDCWD, QFile::encodeName(other).constData(), RENAME_EXCHANGE) == 0;
+#else
+    return false;
+#endif
+}
+
+QString NandStore::programHash(const QString &id) {
+    // The recompiler lists the files of a build as sha256sum does, the program first.
+    const QDir bundle(output_directory() + "/bundles/" + id.toLower());
+    for (const QString &name : bundle.entryList({"*.sources"}, QDir::Files)) {
+        const QString program = bundle.filePath(name.chopped(8));
+        if (!QFileInfo::exists(program + ".so") && !QFileInfo::exists(program + ".dll")) continue;
+        QFile file(bundle.filePath(name));
+        if (file.open(QIODevice::ReadOnly)) return QString::fromLatin1(file.read(64));
+    }
+    return {};
 }
 
 void NandStore::play(const QString &id, const QString &name, bool outdated, bool held) {

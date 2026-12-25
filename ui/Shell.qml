@@ -195,13 +195,13 @@ Item {
     }
     // A mod goes to the selected game unless it names another, and the settings of the game it changes open.
     function addMods(urls) {
-        const before = ModStore.modsForTitle("").map(mod => mod.id)
+        const added = []
         let skipped = 0
         for (const url of urls) {
             if (!ModStore.isModFolder(url)) skipped += 1
-            else ModStore.importMod(url, selectedId)
+            else if (ModStore.importMod(url, selectedId)) added.push(ModStore.lastImported())
         }
-        const ids = ModStore.modsForTitle("").filter(mod => !before.includes(mod.id)).flatMap(mod => mod.titleIds)
+        const ids = ModStore.modsForTitle("").filter(mod => added.includes(mod.id)).flatMap(mod => mod.titleIds)
         const id = ids.length === 0 || ids.includes(selectedId) ? selectedId : ids.find(id => lookUp(id).titleId) ?? ""
         if (id.length > 0 && lookUp(id).titleId && !lookUp(id).standalone) openGame(id)
         else notice(ModStore.succeeded ? ModStore.status + ", for a game that is not in the library" : ModStore.status)

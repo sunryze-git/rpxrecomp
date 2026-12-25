@@ -1,4 +1,5 @@
 #include "modstore.h"
+#include "nandstore.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -189,4 +190,91 @@ int main(int argc, char **argv) {
     assert(store.importMod(presets) && store.removeMod("Presets"));
     write(presets + "/patches.txt", "[p]\nmoduleMatches=0\n0x1000 = nop ; not $fps\n");
     assert(store.importMod(presets));
+
+    // A mod with an ID replaces the installed one, whatever its folder is called, and stays off or on.
+    const auto release = [&](const QString &folder, const QByteArray &version, const QByteArray &extra) {
+        const QString path = scratch.path() + "/" + folder;
+        write(path + "/mod.toml", "[mod]\nid = \"high-fps\"\nname = \"High FPS\"\nversion = \"" + version +
+                                  "\"\ntitle_ids = [\"000500001234abcd\"]\n" + extra);
+        return path;
+    };
+    const QString first = release("first", "1.0.0", "[settings]\nhz = 60\n"), second = release("second", "1.1.0", "[settings]\nhz = 120\n");
+    write(first + "/content/old", "old");
+    write(second + "/content/new", "new");
+    const int others = store.count();
+    store.clearRebuildNeeded("");
+    assert(store.importMod(first) && store.lastImported() == "high-fps" && store.count() == others + 1);
+    assert(findMod(store, game, "high-fps")["version"] == "1.0.0" && !store.titleNeedsRebuild(game));
+    const QString installed = root + "/high-fps";
+    write(installed + "/mod.toml", read(installed + "/mod.toml").replace("hz = 60", "hz = 90"));
+    assert(store.setEnabled("high-fps", false));
+    const QByteArray mine = read(installed + "/mod.toml");
+    assert(store.importMod(second) && store.count() == others + 1 && store.lastImported() == "high-fps");
+    assert(store.status().startsWith("Replaced High FPS 1.0.0 with 1.1.0") && store.status().contains("mod.toml.previous"));
+    assert(!findMod(store, game, "high-fps")["enabled"].toBool() && findMod(store, game, "high-fps")["version"] == "1.1.0");
+    assert(!QFileInfo::exists(installed + "/content/old") && read(installed + "/content/new") == "new");
+    assert(read(installed + "/mod.toml.previous") == mine && mine.contains("hz = 90"));
+    // The same copy again keeps what was kept.
+    assert(store.importMod(second) && read(installed + "/mod.toml.previous") == mine);
+    // An older version can come back. Code that comes or goes needs a rebuild, while the mod is on.
+    assert(store.importMod(first) && findMod(store, game, "high-fps")["version"] == "1.0.0");
+    const QString code = release("code", "1.2.0", "code_hooks = [\"02001000\"]\n");
+    assert(store.importMod(code) && !store.titleNeedsRebuild(game));
+    assert(store.importMod(first) && store.setEnabled("high-fps", true));
+    store.clearRebuildNeeded("");
+    assert(store.importMod(code) && store.titleNeedsRebuild(game));
+    store.clearRebuildNeeded("");
+    assert(store.importMod(first) && store.titleNeedsRebuild(game));
+#ifdef __linux__
+    // It takes one step, so nothing can stop between two.
+    NandStore::move = [](const QString &, const QString &) { return false; };
+    assert(store.importMod(first) && read(installed + "/content/old") == "old");
+    NandStore::move = [](const QString &from, const QString &to) { return QDir().rename(from, to); };
+#endif
+    // The old copy survives a replacement that fails at either move.
+    const auto move = NandStore::move;
+    const auto exchange = NandStore::exchange;
+    NandStore::exchange = [](const QString &, const QString &) { return false; };
+    const QByteArray kept = read(installed + "/mod.toml");
+    for (int fail : {1, 2}) {
+        int moves = 0;
+        NandStore::move = [&](const QString &from, const QString &to) { return ++moves != fail && move(from, to); };
+        assert(!store.importMod(second) && !store.succeeded() && read(installed + "/mod.toml") == kept);
+        assert(read(installed + "/content/old") == "old" && QDir(root).entryList({".import-*"}, QDir::Dirs | QDir::Hidden).isEmpty());
+    }
+    // If it cannot go back either, it stays where the message says.
+    int moves = 0;
+    NandStore::move = [&](const QString &from, const QString &to) { return ++moves < 2 && move(from, to); };
+    assert(!store.importMod(second) && !QFileInfo::exists(installed));
+    NandStore::move = move;
+    NandStore::exchange = exchange;
+    const QString left = store.status().section(" is in ", 1);
+    assert(read(left + "/mod.toml") == kept && QDir().rename(left, installed));
+    // Which of two copies, or a copy outside the mods folder, to replace is for the user to say.
+    write(root + "/copy/mod.toml", kept);
+    store.refresh();
+    assert(!store.importMod(second) && store.status().startsWith("Two copies of High FPS"));
+    assert(store.removeMod("copy") && store.removeMod("high-fps") && QFile::link(first, root + "/linked"));
+    store.refresh();
+    assert(!store.importMod(second) && store.status().startsWith("High FPS is a link"));
+    assert(QFile::remove(root + "/linked"));
+
+    // A mod for other programs says so once the game was compiled.
+    const QByteArray ours(64, 'a'), theirs(64, 'b');
+    assert(store.importMod(release("other", "2.0.0", "programs = [\"" + theirs + "\"]\n")));
+    qputenv("CAFE_PACKAGE_ROOT", scratch.path().toUtf8());
+    qputenv("CAFE_BUILD_ROOT", scratch.path().toUtf8());
+    assert(!findMod(store, game, "high-fps")["otherVersion"].toBool());
+    write(scratch.path() + "/bundles/" + game + "/another.sources", theirs + "  /game.rpx\n");
+    write(scratch.path() + "/bundles/" + game + "/game.so", "");
+    write(scratch.path() + "/bundles/" + game + "/game.sources", ours + "  /game.rpx\n" + theirs + "  /library.rpl\n");
+    assert(findMod(store, game, "high-fps")["otherVersion"].toBool());
+    assert(store.importMod(release("both", "2.0.1", "programs = [\"" + theirs + "\", \"" + ours + "\"]\n")));
+    assert(!findMod(store, game, "high-fps")["otherVersion"].toBool());
+    // Its code is not compiled in, so it asks for no rebuild until it is made for this version too.
+    assert(store.removeMod("high-fps"));
+    store.clearRebuildNeeded("");
+    const QByteArray hook = "code_hooks = [\"02001000\"]\nprograms = [\"";
+    assert(store.importMod(release("hook", "2.1.0", hook + theirs + "\"]\n")) && !store.titleNeedsRebuild(game));
+    assert(store.importMod(release("hook", "2.1.1", hook + ours + "\"]\n")) && store.titleNeedsRebuild(game));
 }
