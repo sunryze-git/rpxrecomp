@@ -5,6 +5,7 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <cassert>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -136,10 +137,12 @@ int main(int argc, char **argv) {
     // What the running title goes on without. Only HOME opens Cafe's menu.
     session.missing(0x000500301001710A);
     assert(!menus && notices.takeFirst() == "Manual is not in the console storage.");
-    session.missing(0x000500301001010A);
-    assert(menus == 1 && !notices.takeFirst().isEmpty());
+    for (const uint64_t home : {0x000500301001000A, 0x000500301001010A, 0x000500301001020A}) {
+        session.missing(home);
+        assert(std::exchange(menus, 0) == 1 && !notices.takeFirst().isEmpty());
+    }
     session.missing(0);
-    assert(menus == 2 && notices.isEmpty());
+    assert(menus == 1 && notices.isEmpty());
 
     // The running title starts a game that is not compiled, and waits for the answer.
     QStringList requests;

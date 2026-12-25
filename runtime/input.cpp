@@ -154,7 +154,7 @@ HLE(VPADRead) {
         } else {
             log_line("HOME does nothing in the title: %s", kernel::system_mode() ? "the HOME Menu has no recompiled program"
                                                                                  : "it runs without the console's system");
-            display::missing_title(kernel::system_mode() ? kernel::kHomeMenuTitle : 0);
+            display::missing_title(kernel::system_mode() ? kernel::home_menu_title() : 0);
         }
     }
     g_home_held = home;

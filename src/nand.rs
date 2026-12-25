@@ -602,13 +602,24 @@ fn meta_number(meta: &str, name: &str) -> Option<u64> {
 }
 
 /// A homebrew setup can make Health and Safety, whose program it replaces with a payload loader, the
-/// coldboot title in system.xml. The NAND boots the installed Wii U Menu, as a stock console does.
+/// coldboot title in system.xml. The NAND boots the installed Wii U Menu, as a stock console does. A dump can
+/// have other regions' Menus without their program, so one with a program comes first.
 fn boot_the_menu(mlc: &Path, system: &Path) -> io::Result<()> {
     let titles = title::list(&mlc.join("sys/title/00050010")).unwrap_or_default();
-    let menu = titles.iter().find_map(|title| {
-        let low = u32::from_str_radix(&title.file_name()?.to_string_lossy(), 16).ok()?;
-        (low & !0xF00 == 0x1004_0000).then_some(low)
-    });
+    let menu = titles
+        .iter()
+        .filter_map(|title| {
+            let low = u32::from_str_radix(&title.file_name()?.to_string_lossy(), 16).ok()?;
+            let program = title::list(&title.join("code")).is_ok_and(|files| {
+                files.iter().any(|file| {
+                    file.extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("rpx"))
+                })
+            });
+            (low & !0xF00 == 0x1004_0000).then_some((!program, low))
+        })
+        .min()
+        .map(|(_, low)| low);
     match menu {
         Some(menu) => set_element(system, "default_title_id", &format!("00050010{menu:08X}")),
         None => Ok(()),
@@ -1721,6 +1732,27 @@ mod tests {
         install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
         assert!(!titles.join(".rpxrecomp-1-0.partial").exists());
         assert!(titles.join("10101d00/code/a.rpx").exists());
+    }
+
+    #[test]
+    fn the_nand_boots_a_menu_that_has_its_program() {
+        let scratch = Scratch::new("menus");
+        let boots = |low: &str| {
+            boot_the_menu(&scratch.path("mlc"), &scratch.path("system.xml")).unwrap();
+            assert_eq!(
+                scratch.read("system.xml"),
+                format!("<default_title_id type=\"hexBinary\">00050010{low}</default_title_id>")
+            );
+        };
+        scratch.write(
+            "system.xml",
+            "<default_title_id type=\"hexBinary\">0</default_title_id>",
+        );
+        let titles = "mlc/sys/title/00050010";
+        scratch.write(&format!("{titles}/10040000/meta/meta.xml"), "");
+        boots("10040000");
+        scratch.write(&format!("{titles}/10040200/code/men.RPX"), "");
+        boots("10040200");
     }
 
     #[test]

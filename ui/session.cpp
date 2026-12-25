@@ -10,7 +10,8 @@ const CafeUiHost *host;
 
 QString hex(uint64_t id) { return QStringLiteral("%1").arg(id, 16, 16, QLatin1Char('0')); }
 
-constexpr uint64_t kHomeMenu = 0x000500301001010A;
+// Every region's HOME Menu.
+bool is_home_menu(uint64_t id) { return (id & ~uint64_t(0xF00)) == 0x000500301001000A; }
 
 // Every region's Wii U Menu, or 0 when the storage names none.
 bool is_wii_u_menu(uint64_t id) { return !id || ((id >> 32) == 0x00050010 && (id >> 12 & 0xFFFFF) == 0x10040); }
@@ -95,7 +96,7 @@ void Session::returned(const QString &error, const QString &report, const QStrin
 }
 
 void Session::missing(uint64_t id) {
-    if (!id || id == kHomeMenu) emit menuRequested();
+    if (!id || is_home_menu(id)) emit menuRequested();
     if (id) emit notice(uncompiled_cause(id));
 }
 

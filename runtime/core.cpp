@@ -1385,11 +1385,10 @@ std::string title_meta_directory(uint64_t title_id) {
 
 // The library's entries for the recompiled titles. HOME Menu is not launched as a title.
 std::vector<display::Title> installed_titles() {
-    constexpr uint64_t kHomeMenu = 0x000500301001010Aull;
     std::lock_guard guard(g_titles_mutex);
     std::vector<display::Title> titles;
     for (const auto &[id, bundle] : g_titles) {
-        if (id != kHomeMenu) titles.push_back({id, title_meta_directory(id), {}});
+        if (!kernel::is_home_menu(id)) titles.push_back({id, title_meta_directory(id), {}});
     }
     return titles;
 }

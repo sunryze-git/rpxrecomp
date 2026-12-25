@@ -197,23 +197,47 @@ available() {
 system=$nand/slc/config/system.xml
 menu_pattern='<default_title_id[^>]*>[[:space:]]*00050010(10040[[:xdigit:]]00)[[:space:]]*</default_title_id>'
 bundles=()
+region=
 if [[ -f $system && $(<"$system") =~ $menu_pattern ]]; then
     menu=${BASH_REMATCH[1],,}
     ((only)) || skips menu || available "00050010/$menu" || die "configured Menu $menu is missing from $titles/00050010"
     bundles+=("menu:00050010/$menu:")
+    region=${menu:5:1}
 else
     for menu in "$titles"/00050010/10040[[:xdigit:]]00; do
         available "00050010/${menu##*/}" || continue
-        bundles+=("menu:00050010/${menu##*/}:")
+        menu=${menu##*/}
+        bundles+=("menu:00050010/$menu:")
+        region=${menu:5:1}
         break
     done
     if ((${#bundles[@]} == 0)); then
+        for menu in "$nand"/mlc/sys/title/00050010/10040[[:xdigit:]]00/code/*.[rR][pP][xX]; do
+            [[ -f $menu ]] || continue
+            menu=${menu%/code/*}
+            region=${menu: -3:1}
+            break
+        done
         echo "setup: no regional Wii U Menu found in $titles/00050010; Close Software may be unavailable" >&2
     fi
 fi
 
+# Sets title to the one of the Menu's region, or without a Menu to the first in the dump.
+regional() {
+    local found
+    [[ $title == *\?* ]] || return 0
+    if [[ -z $region ]]; then
+        for found in "$titles/${title%%\?*}"[[:xdigit:]]"${title##*\?}"; do
+            found=${found#"$titles/"}
+            ! available "$found" || { title=$found; return 0; }
+        done
+    fi
+    title=${title/\?/${region:-1}}
+}
 while IFS=: read -r name title options _; do
-    [[ -z $name || $name == \#* || $name == menu ]] || bundles+=("$name:$title:$options")
+    [[ -z $name || $name == \#* || $name == menu ]] && continue
+    regional
+    bundles+=("$name:$title:$options")
 done <"$repo/scripts/system-titles.txt"
 
 want_title() {

@@ -261,6 +261,27 @@ void system_apps() {
         both->build();
         assert(both->store.succeeded() && built().size() == 3 && built().contains(source("menu", other)));
     }
+    // The other apps are those of the Menu's region: Japan, America and Europe.
+    for (const QString region : {"0", "1", "2"}) {
+        const auto of = [&](QString title) { return title.replace('?', region); };
+        const QString own = of("00050010/10040?00"), set = of("00050010/10047?00"), home = of("00050030/10010?0a");
+        for (const QString &configured : {own, QString()}) {
+            const auto it = console(configured, {}, {own, set, home});
+            assert(it->store.systemTotal() == 3 && it->unavailable().isEmpty());
+            it->build();
+            assert(it->store.succeeded() && it->store.systemBuilt() == 3 && built().size() == 5);
+            assert(built().contains(source("set", set)) && built().contains(source("hbm", home)));
+        }
+        // Without any Menu, it is the one in the dump.
+        assert(console({}, {}, {home})->store.systemTotal() == 1);
+        if (region != "1") assert(console(own, {own}, {settings})->store.systemTotal() == 0);
+    }
+    { // Without a configured Menu or one in the dump, the installed one gives the region, for setup.sh too.
+        const QString own = "00050010/10047200";
+        const auto it = console({}, {other}, {settings, own});
+        it->build();
+        assert(it->store.succeeded() && it->store.systemBuilt() == 1 && built().contains(source("set", own)));
+    }
     { // With none configured, it is the first one with a program.
         const auto it = console({}, {}, {other});
         write(dump + "/storage_mlc01/sys/title/" + menu + "/code/app.xml", "<app/>");
@@ -287,6 +308,7 @@ void system_apps() {
     }
     for (const auto &[wanted, wrong] : {std::pair(menu, other), std::pair(other, menu)}) {
         // A usable build of another region's Menu, in the folder of the Menu, is not this one.
+        const QString settings = wanted == menu ? "00050010/10047100" : "00050010/10047200";
         const auto it = console(wanted, {menu, other, settings}, {menu, other, settings});
         const auto id = [](const QString &title) { return QString(title).remove('/').toULongLong(nullptr, 16); };
         const std::vector<Bundle> others{{CAFE_UI_BUNDLE_IOSU, "/b/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/b/root/app.so", ""},
@@ -1166,6 +1188,7 @@ int main(int argc, char **argv) {
     write(customFw, firmware("\xEF\xA2\x82\xD9", 0x804));
     setupStore.recheck();
     assert(!setupStore.hasFirmware() && setupStore.firmwareStatus().contains("0x200-byte header"));
+    // Only one version is tested. Another one works as far as Cafe can tell, so it is a warning.
     write(customFw, firmware("", 0x604));
     setupStore.recheck();
     assert(setupStore.hasFirmware() && !setupStore.firmwareWrong() && setupStore.firmwareStatus().contains("not tested"));

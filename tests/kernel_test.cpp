@@ -194,10 +194,11 @@ int g_failures = 0;
         }                                                                           \
     } while (0)
 
-constexpr uint64_t kMenuTitle = 0x0005001010040100ull, kSettingsTitle = 0x0005001010047100ull;
-using kernel::kHomeMenuTitle;
-constexpr uint64_t kDownloadManagementTitle = 0x000500301001810Aull;
-constexpr uint64_t kBrowserTitle = 0x000500301001210Aull, kMiiverseTitle = 0x000500301001610Aull;
+constexpr uint64_t kMenuTitle = 0x0005001010040200ull, kSettingsTitle = 0x0005001010047100ull;
+// The console is a European one. Without its settings, the kernel takes America's titles.
+constexpr uint64_t kHomeMenuTitle = 0x000500301001020Aull;
+constexpr uint64_t kDownloadManagementTitle = 0x000500301001820Aull;
+constexpr uint64_t kBrowserTitle = 0x000500301001220Aull, kMiiverseTitle = 0x000500301001620Aull;
 constexpr uint64_t kGameTitle = 0x00050000101ABC00ull;
 constexpr uint32_t kBrowserUpid = 8, kMiiverseUpid = 9, kDownloadManagementUpid = 12;
 
@@ -1058,7 +1059,7 @@ void test_stand_in_delay() {
     CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(90));
     CHECK(message(game) == kernel::kAcquire && message(game) == kernel::kNoMessage);
     CHECK(result(game, 0x6A) == 0);
-    CHECK(result64(game, 0x61) == 0x000500301001110Aull);
+    CHECK(result64(game, 0x61) == 0x000500301001120Aull);
 
     // Neither other wakeups nor time in which the guest is paused shorten that moment.
     using namespace std::chrono_literals;
