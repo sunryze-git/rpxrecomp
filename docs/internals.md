@@ -255,7 +255,7 @@ Device features:
 - The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running. Otherwise only sysapp requests reach it.
 - Without a HOME Menu bundle, or in a program run without the whole system, the HOME button opens Cafe's menu instead. The bare SDL window only logs it.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
-- Miiverse does not start.
+- Miiverse starts, but its online features need Nintendo Network ([title compatibility](titles.md#system-titles)).
 - With `wave.rpx` in the dump, setup builds the Nintendo eShop overlay:
   - The Wii U Menu starts it only for an account linked to a Nintendo Network ID.
   - Started directly, it tries to reach Nintendo's servers and stops at error 111-1809, "Could not display page".
