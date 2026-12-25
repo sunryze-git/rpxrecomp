@@ -114,6 +114,14 @@ Before publishing, **manual (user)**:
 - The first run on GitHub passed: the build with its sources in 12 minutes, then the acceptance test on the four
   distributions. The draft job was skipped, as it should be without a tag.
 - Scope B is merged (#231). An independent review found six faults, which were fixed first.
+- Criterion 14: the first real run failed in two ways. Cafe asked for a console dump that was gone, and after a
+  reboot the recompiler refused its own files. Both are fixed (#287). The package of d985a758, which GitHub built with
+  that fix, then compiled Cafe's root program and Splatoon in 448 seconds without a dump, over builds of an older package on
+  private copies, and started the game to its title screen. It has to be repeated with the final package.
+- An older AppImage still starts its own build of Splatoon after the new one opened the same storage.
+- Criterion 15: Find mods reaches GitHub over HTTPS in the package on the four distributions, and says so when there
+  is no connection. The catalog is still empty, so no download was tested. The images of Debian and Ubuntu
+  needed `ca-certificates`.
 
 ## Friction
 - ftp.gnu.org drops large downloads, so the sources come from a mirror.
@@ -121,6 +129,9 @@ Before publishing, **manual (user)**:
 - `podman build --output type=local` left image layers out for cached images. `podman export` of a container gave the whole system.
 - The first UI walk and image builds ran beside another thread's timed run, before the bench was on main.
 - A test run went outside the bench while a timed run was active.
+- A squash onto an `origin/main` that had moved took back other changes, noticed before the push.
+- Shared bench jobs waited up to an hour, and each step of `test-core` queued again. One slot around all of it helps.
+- Mistakes in the test script cost several bench slots: a wrong temporary folder, a game that MCP refuses.
 - Key presses of `CAFE_UI_KEYS` are lost when two windows open at once.
 
 ## Later

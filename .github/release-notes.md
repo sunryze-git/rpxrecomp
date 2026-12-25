@@ -21,7 +21,10 @@ lists. Nothing from a console is in the download.
 
 ### Updating
 
-TODO: update an installed earlier version, then say what stays and if games compile again.
+This is the first release. If you used an earlier build of Cafe, replace the file and open the new one. Your games,
+saves and settings stay. When you press Play, Cafe compiles its system files and that game once more, which takes
+several minutes for each game. It does not need your console dump for that. The HOME Menu and the other system
+apps do need it. An earlier build cannot run a game that this one has compiled.
 
 ### Files
 
