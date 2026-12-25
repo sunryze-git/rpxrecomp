@@ -343,6 +343,9 @@ int main(int, char **argv) {
   const auto moddir = root / "alpha";
   write(moddir / "mod.toml", R"([mod]
 name = "Alpha #1" # inline comment
+id = "alpha-1"
+version = "1.20.0"
+programs = ["ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"]
 title_ids = ["0x0005000012345678", "0005000012345679"]
 enabled = true
 priority = -2
@@ -368,6 +371,8 @@ code_hooks = ["0x02002000", "02001000"]
   if (!parsed)
     std::fprintf(stderr, "parse error: %s\n", error.c_str());
   CHECK(parsed);
+  const std::string program = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+  CHECK(m.package == "alpha-1" && m.version == "1.20.0" && m.programs == std::vector{program});
   CHECK(m.name == "Alpha #1" && m.id == "alpha" && m.priority == -2 &&
         m.refresh_hz == 60);
   CHECK(m.title_ids.size() == 2 &&
@@ -388,15 +393,25 @@ code_hooks = ["0x02002000", "02001000"]
   write(root / "bad" / "mod.toml", "[mod]\nplugin = \"../escape.dll\"\n");
   CHECK(!mods::parse_manifest((root / "bad/mod.toml").string(),
                               (root / "bad").string(), m, error));
-  for (const char *bad : {"patches = ../escape", "patches = /absolute",
-                          "patches = [a,,b]", "patches = [a,]", "patches = \"\"",
-                          "patches = C:\\escape", "patches = a\\..\\escape",
-                          "code_hooks = -1", "code_hooks = 100000000",
-                          "[code_hooks]\nxyz = hook", "[code_hooks]\n123 = \"\""}) {
-    write(root / "bad/mod.toml", std::string("[mod]\n") + bad);
-    CHECK(!mods::parse_manifest((root / "bad/mod.toml").string(),
-                                (root / "bad").string(), m, error));
+  // Shared with the recompiler's reader.
+  std::ifstream cases("manifests.txt");
+  int count = 0;
+  for (std::string line; std::getline(cases, line);) {
+    const bool valid = line.starts_with("ok ");
+    if (!valid && !line.starts_with("bad "))
+      continue;
+    auto text = line.substr(valid ? 3 : 4);
+    for (size_t at; (at = text.find("\\n")) != std::string::npos;)
+      text.replace(at, 2, "\n");
+    write(root / "bad/mod.toml", "[mod]\n" + text);
+    const bool accepted = mods::parse_manifest((root / "bad/mod.toml").string(),
+                                               (root / "bad").string(), m, error);
+    if (accepted != valid)
+      std::fprintf(stderr, "%s\n", line.c_str());
+    CHECK(accepted == valid);
+    ++count;
   }
+  CHECK(count > 0);
   write(root / "invalid" / "mod.toml", "[data_patches]\nxyz = nope\n");
   CHECK(!mods::parse_manifest((root / "invalid/mod.toml").string(),
                               (root / "invalid").string(), m, error));
@@ -412,8 +427,13 @@ code_hooks = ["0x02002000", "02001000"]
         all[2].id == "disabled" && !all[2].enabled &&
         all[2].content_dir == (root / "disabled/content").string() &&
         all[3].id == "gamma");
-  auto found = mods::discover_mods(root.string(), 0x0005000012345678ULL);
+  auto found = mods::discover_mods(root.string(), 0x0005000012345678ULL, program);
   CHECK(found.size() == 2 && found[0].id == "alpha" && found[1].id == "beta");
+  // Another version of the title leaves out the mod that names its program.
+  for (const char *other : {"", "00"}) {
+    found = mods::discover_mods(root.string(), 0x0005000012345678ULL, other);
+    CHECK(found.size() == 1 && found[0].id == "beta");
+  }
   CHECK(mods::default_mods_dir("/nand") == "/nand/mods");
   CHECK(mods::default_mods_dir("").empty());
   set_mods_dir("/custom/mods");

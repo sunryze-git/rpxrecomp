@@ -1,0 +1,56 @@
+# Lines of a mod.toml's [mod] section that both of its readers (src/mods.rs, runtime/mods.cpp) must accept
+# or refuse. "\n" starts another line.
+ok id = "high-fps"
+ok id = 60hz # comment
+ok version = "1.20.0"
+ok version = '0.0.1'
+ok programs = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+ok programs = [0000000000000000000000000000000000000000000000000000000000000000, "1111111111111111111111111111111111111111111111111111111111111111"]
+ok title_ids = [0x0005000012345678, "0005000012345679"]
+ok unknown = anything
+# A no-break space is no whitespace, so this key is unknown.
+ok  id = Upper
+ok patches = [a, "b/c"]
+ok code_hooks = 0x02001000
+ok refresh_hz = 0x3c
+ok [data_patches]\n0x1000 = u16:0x1234\n1002 = f32:1.0\n1006 = "3f 80 00 00"
+bad id = ""
+bad id = Upper
+bad id = -a
+bad id = a/b
+bad id = ..
+bad id = a234567890b234567890c234567890d234567890e234567890f234567890g2345
+bad version = 1.2
+bad version = 1.2.
+bad version = 1.2.3.4
+bad version = 1.02.0
+bad version = 1.2.x
+bad version = 1.2.+3
+bad version = 1.2.1234567890
+bad version = ""
+bad programs = []
+bad programs = ""
+bad programs = abcd
+bad programs = 0x00000000000000000000000000000000000000000000000000000000000000
+bad programs = [0000000000000000000000000000000000000000000000000000000000000000,]
+bad plugin = ../escape
+bad patches = ../escape
+bad patches = /absolute
+bad patches = [a,../b]
+bad patches = [a,,b]
+bad patches = [a,]
+bad patches = [a
+bad patches = ""
+bad patches = C:\escape
+bad patches = a\..\escape
+bad code_hooks = -1
+bad code_hooks = 100000000
+bad enabled = 1
+bad title_ids = 1234
+bad priority = 2147483648
+bad refresh_hz = -1
+bad [code_hooks]\nxyz = hook
+bad [code_hooks]\n123 = ""
+bad [data_patches]\n123 = u8:256
+bad [data_patches]\n123 = ABC
+bad [data_patches]\nxyz = 00

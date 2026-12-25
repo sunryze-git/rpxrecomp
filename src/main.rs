@@ -2,7 +2,7 @@
 
 use rpxrecomp::{
     analysis, bundle::Build, cache, cemu_patch, emit, iosu, mods, nand, output, overrides, package,
-    rpx, run_make, title,
+    rpx, run_make, sha256, title,
 };
 
 use overrides::Coreinit;
@@ -172,9 +172,23 @@ mod tests {
         let mut hooks = BTreeSet::from([0x1004, 0x1008]);
         let mut patches = Vec::new();
         add_patch(&mut patches, dir.join("explicit").to_str()).unwrap();
-        load_mods(std::slice::from_ref(&root), 1, &mut hooks, &mut patches).unwrap();
+        let program = root.join("game.rpx");
+        std::fs::write(&program, b"abc").unwrap();
+        for (id, programs, hook) in [
+            ("same", sha256::bytes(b"abc"), "100c"),
+            ("another", sha256::bytes(b"abd"), "1010"),
+        ] {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = format!(
+                "[mod]\ntitle_ids=0000000000000001\nprograms={programs}\ncode_hooks={hook}"
+            );
+            std::fs::write(dir.join("mod.toml"), manifest).unwrap();
+        }
+        let roots = std::slice::from_ref(&root);
+        load_mods(roots, 1, &program, &mut hooks, &mut patches).unwrap();
         std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(hooks, BTreeSet::from([0x1000, 0x1004, 0x1008]));
+        assert_eq!(hooks, BTreeSet::from([0x1000, 0x1004, 0x1008, 0x100c]));
         let mut modules = [("test".into(), rpx::Rpx::from_code(0x1000, 0x1000, &[0]))];
         let mut values = Vec::new();
         for (_, patch) in patches {
@@ -444,6 +458,7 @@ fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String>
 fn load_mods(
     roots: &[PathBuf],
     title_id: u64,
+    program: &Path,
     hooks: &mut BTreeSet<u32>,
     patches: &mut PatchFiles,
 ) -> Result<(), String> {
@@ -453,9 +468,20 @@ fn load_mods(
     }
     found.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
     let mut discovered = Vec::new();
+    let mut hash = None;
     for m in found {
         if m.patches.is_empty() && m.code_hooks.is_empty() {
             continue;
+        }
+        if !m.programs.is_empty() {
+            if hash.is_none() {
+                let sum = sha256::file(program).map_err(|e| format!("{}: {e}", program.display()))?;
+                hash = Some(sum);
+            }
+            if !m.programs.iter().any(|p| Some(p) == hash.as_ref()) {
+                println!("mod {}: skipped, made for another version of this title", m.id);
+                continue;
+            }
         }
         for file in &m.patches {
             add_patch(
@@ -758,7 +784,7 @@ fn recompile_title(
     coreinit: Option<&Coreinit>,
 ) -> Result<(), String> {
     println!("{}: title {:016x}", title.name, title.id);
-    load_mods(mods_dirs, title.id, &mut hooks, &mut patches)?;
+    load_mods(mods_dirs, title.id, &title.program, &mut hooks, &mut patches)?;
     let mut discovered = HashMap::new();
     let mut inputs = vec![title.program.clone()];
     inputs.extend(title.libraries.iter().cloned());

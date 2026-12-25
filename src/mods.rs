@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct Mod {
     pub id: String,
+    pub package: String,
+    pub version: String,
+    pub programs: Vec<String>,
     pub name: String,
     pub enabled: bool,
     pub priority: i32,
@@ -13,6 +16,11 @@ pub struct Mod {
     pub plugin_path: Option<PathBuf>,
     pub patches: Vec<PathBuf>,
     pub code_hooks: Vec<u32>,
+}
+
+/// The runtime's reader trims only what C calls whitespace.
+fn trim(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
 }
 
 fn uncomment(line: &str) -> &str {
@@ -32,7 +40,7 @@ fn uncomment(line: &str) -> &str {
 }
 
 fn unquote(s: &str) -> &str {
-    let s = s.trim();
+    let s = trim(s);
     for q in ['"', '\''] {
         if let Some(inner) = s.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
             return inner;
@@ -58,7 +66,7 @@ fn address(s: &str) -> Result<u32, String> {
 }
 
 fn unsigned(s: &str) -> Option<u32> {
-    let s = s.trim();
+    let s = trim(s);
     let digits = hex_digits(s);
     u32::from_str_radix(digits, if digits == s { 10 } else { 16 }).ok()
 }
@@ -70,7 +78,7 @@ fn valid_patch(value: &str) -> bool {
         }
     }
     if let Some(s) = value.strip_prefix("f32:") {
-        let s = s.trim();
+        let s = trim(s);
         return s.parse::<f32>().is_ok_and(|v| {
             !v.is_infinite()
                 || matches!(
@@ -89,6 +97,22 @@ fn valid_patch(value: &str) -> bool {
         count += 1;
     }
     count > 0 && count % 2 == 0
+}
+
+fn valid_package(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn valid_version(s: &str) -> bool {
+    let number = |part: &str| {
+        (1..=9).contains(&part.len())
+            && part.bytes().all(|c| c.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+    };
+    s.split('.').count() == 3 && s.split('.').all(number)
 }
 
 fn mod_path(dir: &Path, s: &str) -> Result<PathBuf, String> {
@@ -117,22 +141,22 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
     };
     let mut section = "";
     for (i, raw) in source.lines().enumerate() {
-        let line = uncomment(raw).trim();
+        let line = trim(uncomment(raw));
         if line.is_empty() {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = name.trim();
+            section = trim(name);
             continue;
         }
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| format!("invalid line {}", i + 1))?;
-        let (key, value) = (key.trim(), value.trim());
+        let (key, value) = (trim(key), trim(value));
         let invalid = || format!("invalid {key} at line {}", i + 1);
         match section {
             "code_hooks" => {
-                if unquote(value).trim().is_empty() {
+                if trim(unquote(value)).is_empty() {
                     return Err(invalid());
                 }
                 m.code_hooks.push(address(key)?);
@@ -145,11 +169,23 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
             }
             "mod" => match key {
                 "name" => m.name = unquote(value).into(),
+                "id" => {
+                    m.package = unquote(value).into();
+                    if !valid_package(&m.package) {
+                        return Err(invalid());
+                    }
+                }
+                "version" => {
+                    m.version = unquote(value).into();
+                    if !valid_version(&m.version) {
+                        return Err(invalid());
+                    }
+                }
                 "priority" => m.priority = value.parse().map_err(|_| invalid())?,
                 "enabled" => m.enabled = value.parse().map_err(|_| invalid())?,
                 "refresh_hz" => m.refresh_hz = unsigned(value).ok_or_else(invalid)?,
                 "plugin" => m.plugin_path = Some(mod_path(dir, unquote(value))?),
-                "title_ids" | "patches" | "code_hooks" => {
+                "title_ids" | "programs" | "patches" | "code_hooks" => {
                     let list = if value.starts_with('[') || value.ends_with(']') {
                         value
                             .strip_prefix('[')
@@ -169,7 +205,13 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
                         }
                     } else {
                         for item in list.split(',').map(unquote) {
-                            if key == "patches" {
+                            if key == "programs" {
+                                if item.len() != 64 || !item.bytes().all(|c| c.is_ascii_hexdigit())
+                                {
+                                    return Err(invalid());
+                                }
+                                m.programs.push(item.to_ascii_lowercase());
+                            } else if key == "patches" {
                                 m.patches.push(mod_path(dir, item)?);
                             } else {
                                 m.code_hooks.push(address(item)?);
@@ -225,6 +267,9 @@ mod tests {
             dir,
             r#"[mod]
 name="Alpha #1" # comment
+id="alpha-1"
+version="1.20.0"
+programs=["ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"]
 priority=-2
 refresh_hz=0x3c
 title_ids=["0x0005000012345678","0005000012345679"]
@@ -243,6 +288,11 @@ code_hooks="0x02002000", "02001000"
         )
         .unwrap();
         assert_eq!(m.name, "Alpha #1");
+        assert_eq!(
+            (m.package.as_str(), m.version.as_str()),
+            ("alpha-1", "1.20.0")
+        );
+        assert_eq!(m.programs, ["abcdef0123456789".repeat(4)]);
         assert_eq!(m.refresh_hz, 60);
         assert_eq!(m.priority, -2);
         assert_eq!(m.title_ids, [0x0005000012345678, 0x0005000012345679]);
@@ -255,32 +305,16 @@ code_hooks="0x02002000", "02001000"
     }
 
     #[test]
-    fn rejects_invalid_manifests() {
-        for field in [
-            "plugin=../escape",
-            "patches=/absolute",
-            "patches=[a,../b]",
-            r"patches=a\..\b",
-            r"patches=C:\escape",
-            "patches=[a,]",
-            "patches=[a,,b]",
-            "patches=''",
-            "code_hooks=-1",
-            "code_hooks=100000000",
-            "[code_hooks]\nxyz=a",
-            "[code_hooks]\n123=''",
-            "enabled=1",
-            "title_ids=1234",
-            "priority=2147483648",
-            "refresh_hz=-1",
-            "[data_patches]\n123=u8:256",
-            "[data_patches]\n123=ABC",
-            "[data_patches]\nxyz=00",
-        ] {
-            assert!(
-                parse_manifest(Path::new("mod"), &format!("[mod]\n{field}")).is_err(),
-                "{field}"
-            );
+    fn agrees_with_the_runtime_on_manifests() {
+        for line in include_str!("../tests/manifests.txt").lines() {
+            let (valid, text) = match line.split_once(' ') {
+                Some(("ok", text)) => (true, text),
+                Some(("bad", text)) => (false, text),
+                _ => continue,
+            };
+            let source = format!("[mod]\n{}", text.replace("\\n", "\n"));
+            let parsed = parse_manifest(Path::new("mod"), &source);
+            assert_eq!(parsed.is_ok(), valid, "{line}");
         }
     }
 

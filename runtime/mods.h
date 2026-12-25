@@ -12,7 +12,11 @@ struct DataPatch {
   std::vector<uint8_t> bytes;
 };
 struct Mod {
-  std::string id, name, dir, content_dir, plugin_path;
+  std::string id;       // its folder's name
+  std::string package;  // the ID its author gave it, which updates share, or empty
+  std::string version;  // like 1.2.0, or empty
+  std::vector<std::string> programs; // SHA-256 of the .rpx files it was made for, or empty for any
+  std::string name, dir, content_dir, plugin_path;
   std::vector<uint64_t> title_ids;
   bool enabled = true;
   int32_t priority = 0;
@@ -26,7 +30,8 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
 std::string default_mods_dir(const std::string &nand_root);
 std::vector<Mod> discover_all_mods(const std::string &mods_root,
                                    std::vector<std::string> *warnings = nullptr);
-std::vector<Mod> discover_mods(const std::string &mods_root, uint64_t title_id);
+std::vector<Mod> discover_mods(const std::string &mods_root, uint64_t title_id,
+                               const std::string &program_sha256);
 
 bool range_in_sections(const RecompSection *sections, uint32_t count,
                        uint32_t addr, uint32_t len);
