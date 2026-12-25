@@ -49,7 +49,7 @@ fn devkitppc_programs() {
                     .values()
                     .all(|pad| program.entries.contains(pad))
             );
-            let (_, code) = rpxrecomp::emit::emit_program(&image);
+            let (_, code, _) = rpxrecomp::emit::emit_mixed(&image, None);
             assert!(code.contains("ppc_guest_invoke(c,"));
             assert!(code.contains("ppc_guest_longjmp(c);"));
         } else {

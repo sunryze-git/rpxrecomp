@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(cave.addr, 0x2000);
         assert_eq!(cave.data, [0x38, 0x60, 0, 42, 0x4b, 0xff, 0xf0, 0]);
         assert_eq!(&r.sections[0].data[..4], &[0x48, 0, 0x10, 0]);
-        let (_, c) = emit::emit_program(&r);
+        let (_, c, _) = emit::emit_mixed(&r, None);
         assert!(c.contains("00002000") && c.contains("0x2a"), "{c}");
     }
 

@@ -790,13 +790,6 @@ fn c_string(text: &str) -> String {
     literal
 }
 
-/// Starts the assembler file of section images. It builds as ELF, or as COFF when `_WIN32` is
-/// defined, which has no hidden symbols.
-pub const IMAGE_PROLOGUE: &str = "#ifdef _WIN32\n#define HIDDEN(symbol)\n.section .rdata,\"dr\"\n#else\n\
-    #define HIDDEN(symbol) .hidden symbol\n.section .rodata\n#endif\n";
-/// Ends it: ELF objects say their stack is not executable.
-pub const IMAGE_EPILOGUE: &str =
-    "#ifndef _WIN32\n.section .note.GNU-stack,\"\",@progbits\n#endif\n";
 
 /// The bundle's file name for a program named `stem`. The generated Makefile and its recipes expand
 /// the name, so each ASCII byte that make or the shell could act on is written as `_` and two hex digits.
@@ -1158,8 +1151,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             flush(&mut chunk)?;
         }
         if options.llvm {
-            let reach = crate::ir::suspension(&module.program, &module.overrides, &emitter.jumps.setjmps, options.interrupt_tests);
-            eprintln!("{name}: LLVM {count}/{} functions, reachable [save, setjmp, host/import, indirect, poll, any without poll, any] {reach:?}", module.program.functions.len());
+            eprintln!("{name}: LLVM {count}/{} functions", module.program.functions.len());
             let direct = crate::emit_llvm::Chunk::direct_entries(&ir);
             for (n, chunk) in ir.into_iter().enumerate() {
                 let text = format!("{}{}", crate::emit_llvm::header(options.real_gx2), chunk.finish(&direct));
@@ -1215,12 +1207,8 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     Ok(stats)
 }
 
-/// Analyzes a standalone RPX image and returns its function entry addresses and emitted C bodies.
-pub fn emit_program(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
-    let (entries, c, _) = emit_mixed(rpx, None);
-    (entries, c)
-}
-
+/// Analyzes a standalone RPX image and returns its function entry addresses, emitted C bodies and the
+/// functions lowered into `llvm`.
 pub fn emit_mixed(
     rpx: &crate::rpx::Rpx,
     llvm: Option<&mut String>,

@@ -783,10 +783,6 @@ impl Builder {
         if let Some(v) = self.pending_fp.get(&offset).cloned() {
             return self.materialize(v);
         }
-        if offset >= 648 && offset < 700 {
-            let p = self.ptr(offset);
-            return self.value(format!("load {t}, ptr {p}"));
-        }
         assert_eq!(ty(offset), t);
         self.effects.inputs |= slot(offset) & !self.defined;
         *self.reads.entry(offset).or_default() += 1;
