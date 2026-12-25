@@ -32,7 +32,7 @@ struct ImageInfo {
 struct ScaledCopy;
 
 enum class ReadbackReason {
-    Export, ProcessSave, StreamAlias, StreamOut, ForegroundScan, Capture, ReadImage, UiPixels, CopyDepth, Reinterpret,
+    Export, ProcessSave, StreamAlias, StreamOut, Capture, ReadImage, UiPixels, CopyDepth, Reinterpret,
     ReloadReconciled, Internal
 };
 inline constexpr size_t readback_reason_count = size_t(ReadbackReason::Internal) + 1;
