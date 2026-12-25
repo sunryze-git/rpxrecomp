@@ -171,7 +171,7 @@ emulation. An unresolved case does not establish that emulation is necessary.
 
 - `latte.py`: R700 ALU and CF assembler, pixel fixture, suite and result file formats.
 - `gen_alu.py OUT`: writes `alu`, `alu_gaps` and `alu_hang` suites with a `.json` manifest each.
-- `gen_tex.py OUT`: writes the `tex_format`, `tex_filter`, `tex_address`, `tex_inst` and
+- `gen_tex.py OUT`: writes the `tex_format`, `tex_filter`, `tex_address`, `tex_inst`, `tex_tiling` and
   `tex_risky` suites with a `.json` manifest each (category, result type and notes per case).
 - `run_host.py BINARY SUITE_DIR OUT`: runs suites per driver and emitter into `OUT/<driver>-<emitter>/`.
 - `compare.py SUITE_DIR CONSOLE_DIR HOST_DIR REPORT`: writes a Markdown report for the ALU suites.
@@ -225,6 +225,12 @@ format override, first mip, mip count, first slice, slice count, component map),
 each texture through a linear staging surface and `GX2CopySurface` when its tile mode is not
 linear aligned.
 
+A tile mode word with bit 8 set describes a texture without data (byte count 0): the mode in bits
+0 to 7, a shift in bits 9 to 13 and bits 8 to 10 of the surface's swizzle in bits 16 to 18. Both
+sides fill the tiled surface with the byte offset of each element, shifted right, so the result
+shows where the GPU looks for each texel. `tex_tiling` uses this for volumes. The other suites tile
+and read back with the same code on the host, so they cannot show a wrong address.
+
 Result: `"GX2R"`, version, case count, CRC-32 of the suite file. Each case: status (0 ok, 2 GPU
 timeout on the console, 3 host error), width, height, then width * height RGBA words. Each pixel starts as
 `0xCDCDCDCD`, so killed or unwritten pixels keep that value.
@@ -277,7 +283,7 @@ then copy the suites to the SD card and list the ones to run:
 python3 tests/conformance/gen_alu.py SUITES
 python3 tests/conformance/gen_tex.py SUITES
 python3 tests/conformance/gen_vtx.py SUITES
-printf 'alu\nalu_gaps\ntex_format\ntex_filter\ntex_address\ntex_inst\ntex_risky\n' > SUITES/run.txt
+printf 'alu\nalu_gaps\ntex_format\ntex_filter\ntex_address\ntex_inst\ntex_tiling\ntex_risky\n' > SUITES/run.txt
 for f in SUITES/*.suite SUITES/run.txt; do cafe-debug sd put $f /vol/external01/gx2conf/${f##*/}; done
 cafe-debug run OUT/gx2_conformance.rpx --until 'GX2CONF DONE' --out LOGS --timeout 600
 for s in $(cat SUITES/run.txt); do cafe-debug sd get /vol/external01/gx2conf/$s.result RESULTS/$s.result; done

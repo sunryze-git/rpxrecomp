@@ -383,6 +383,16 @@ static uint32_t alloc_surface(GX2Surface *s) {
     return s->image ? total : 0;
 }
 
+// Stores in every element its own byte offset >> shift, little endian. The sampler then shows the tiling.
+static void fill_offsets(uint8_t *image, uint32_t total, uint32_t element, uint32_t shift) {
+    if (element == 1)
+        for (uint32_t i = 0; i < total; i++) image[i] = i >> shift;
+    else if (element == 2)
+        for (uint32_t i = 0; i < total / 2; i++) ((uint16_t *)image)[i] = __builtin_bswap16(i * 2 >> shift);
+    else
+        for (uint32_t i = 0; i < total / 4; i++) ((uint32_t *)image)[i] = __builtin_bswap32(i * 4 >> shift);
+}
+
 // Tiled textures are uploaded to a linear copy, which GX2CopySurface tiles level by level.
 static int load_texture(Reader *r, GX2Texture *t) {
     memset(t, 0, sizeof *t);
@@ -393,11 +403,30 @@ static int load_texture(Reader *r, GX2Texture *t) {
     s->height = next(r);
     s->depth = next(r);
     s->mipLevels = next(r);
-    const uint32_t tile = next(r), size = next(r);
+    const uint32_t word = next(r), size = next(r), offsets = word & 0x100;
+    const uint32_t tile = offsets ? word & 0xff : word;
     const uint8_t *data = take(r, (size + 3) & ~3u);
     if (!data || !tile || tile >= GX2_TILE_MODE_LINEAR_SPECIAL || !s->mipLevels || s->mipLevels > 14) return 0;
     s->aa = GX2_AA_MODE1X;
     s->use = GX2_SURFACE_USE_TEXTURE;
+    if (offsets) {
+        s->tileMode = tile;
+        s->swizzle = (word >> 16) << 8;
+        const uint32_t total = alloc_surface(s);
+        if (!total || size) return 0;
+        // The result would describe another mode than the suite says.
+        if (s->tileMode != tile) {
+            LOG("tile mode %u became %u", tile, s->tileMode);
+            return 0;
+        }
+        fill_offsets(s->image, total, format_bits(s->format) / 8, word >> 9 & 31);
+        DCFlushRange(s->image, total);
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, s->image, total);
+        t->viewNumMips = s->mipLevels;
+        t->viewNumSlices = 1;
+        t->compMap = 0x00010203;
+        return 1;
+    }
     s->tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
     GX2Surface linear = *s;
     const uint32_t linear_total = alloc_surface(&linear);
