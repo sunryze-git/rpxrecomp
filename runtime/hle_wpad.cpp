@@ -21,10 +21,6 @@ std::atomic<uint32_t> g_speaker_volume{0}, g_motor_enabled{0};
 struct Callbacks {
     std::atomic<uint32_t> connect[kChannels]{};
     std::atomic<uint32_t> extension[kChannels]{};
-    std::atomic<uint8_t> mpls_mode[kChannels]{};
-    std::atomic<uint64_t> last_activity[kChannels]{};
-    std::atomic<uint8_t> sleep_minutes{0};
-    std::atomic<uint32_t> sync{0};
 };
 ProcessLocal<Callbacks> g_callbacks;
 std::atomic<uint32_t> g_zero_drift_mode[kChannels]{};
@@ -68,10 +64,8 @@ HLE_UNLOCKED(WPADSetExtensionCallback) {
     if (!valid_channel(ARG(0))) RETURN(0);
     RETURN(g_callbacks->extension[ARG(0)].exchange(ARG(1)));
 }
-HLE_UNLOCKED(WPADSetAutoSleepTime) { g_callbacks->sleep_minutes = uint8_t(ARG(0)); }
-HLE_UNLOCKED(WPADResetAutoSleepTimeCount) {
-    if (valid_channel(ARG(0))) g_callbacks->last_activity[ARG(0)] = os_ticks();
-}
+HLE_UNLOCKED(WPADSetAutoSleepTime) {}
+HLE_UNLOCKED(WPADResetAutoSleepTimeCount) {}
 HLE_UNLOCKED(WPADDeleteControllerOrder) { RETURN(1); }
 HLE_UNLOCKED(WPADIsMplsIntegrated) { RETURN(0); }
 HLE_UNLOCKED(WPADIsMplsAttached) {
@@ -111,7 +105,7 @@ HLE_UNLOCKED(WPADCancelSyncDevice) {
 }
 HLE_UNLOCKED(WPADStartClearDevice) { RETURN(1); }
 HLE_UNLOCKED(WPADIsBusyForSync) { RETURN(g_sync_busy.load(std::memory_order_relaxed) ? 1 : 0); }
-HLE_UNLOCKED(WPADSetSyncDeviceCallback) { g_callbacks->sync.store(ARG(0), std::memory_order_relaxed); }
+HLE_UNLOCKED(WPADSetSyncDeviceCallback) {}
 
 // Setters change the active configuration until WPADSaveConfig.
 HLE_UNLOCKED(WPADGetDpdSensitivity) { RETURN(g_dpd_sensitivity.load(std::memory_order_relaxed)); }
@@ -158,12 +152,8 @@ HLE_UNLOCKED(KPADGetMplsZeroDriftMode) {
 // Only reached after WPADProbe succeeds. The output layout is unknown, so nothing is written.
 HLE_UNLOCKED(WPADGetCalibratedDPDObject) { RETURN(0); }
 HLE_UNLOCKED(KPADGetMplsWorkSize) { RETURN(kMplsWorkSize); }
-HLE_UNLOCKED(KPADEnableMpls) {
-    if (valid_channel(ARG(0))) g_callbacks->mpls_mode[ARG(0)] = uint8_t(ARG(1));
-}
-HLE_UNLOCKED(KPADDisableMpls) {
-    if (valid_channel(ARG(0))) g_callbacks->mpls_mode[ARG(0)] = 0;
-}
+HLE_UNLOCKED(KPADEnableMpls) {}
+HLE_UNLOCKED(KPADDisableMpls) {}
 HLE_UNLOCKED(KPADGetMplsStatus) { RETURN(0); }
 HLE_UNLOCKED(KPADIsEnableMplsDpdRevise) { c->f[1] = -1.0; }
 

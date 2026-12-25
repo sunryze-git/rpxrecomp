@@ -27,7 +27,7 @@ constexpr const char *kDrcRumble = "DRCCfg.rumble";
 constexpr uint32_t kWlWorkSize = 496;
 ProcessLocal<uint32_t> g_wl_work;
 struct DrcSettings {
-    std::atomic<uint32_t> lcd_power{1}, video_quality{0};
+    std::atomic<uint32_t> lcd_power{1};
     std::atomic<uint32_t> gyro_zero_drift{kGyroZeroDriftStandard};
     std::atomic<uint32_t> language{1};
     std::atomic<uint16_t> notification_read_count{0};
@@ -140,7 +140,6 @@ HLE_UNLOCKED(CCRSysCaffeineUpdateEx) { RETURN(-1); }
 HLE_UNLOCKED(CCRSysCaffeineUpdateAbort) { RETURN(0); } // Nothing is updating.
 HLE_UNLOCKED(CCRSysSetVideoQuality) {
     if (ARG(0) > 1) RETURN(-1);
-    g_drc.video_quality = ARG(0);
     RETURN(0);
 }
 HLE_UNLOCKED(CCRSysSetInitBootFlag) { RETURN(0); }
