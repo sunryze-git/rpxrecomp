@@ -146,6 +146,7 @@ below run from the repository root. Use `make shell` for host and graphics tests
 | PowerPC instructions or helpers | `make -C tests check-ppc-helpers check-ppc-diff check-recomp-flags` |
 | Texture hashing | `make -C tests check-hash` |
 | Image comparisons or renderer test scripts | `make -C tests check-shot-diff check-render-gate` |
+| Console behavior test or its comparison | `make -C tests check-behavior` |
 | Test bench and agent hooks | `make -C tests check-bench check-guard-tool` |
 | Vulkan renderer or shader translation | `make -C tests check-vulkan` and the [graphics tests](docs/graphics.md#tests) |
 | Runtime or UI | `make test` and a manual check of the affected behavior |
@@ -159,7 +160,7 @@ The development shell compiles C and C++ through a ccache (20 GB by default) tha
 share. Debug info in a shared object names the worktree that compiled it first. If a debugger opens
 the wrong copy of a source file, rebuild with `RECOMP_NO_CACHE=1` set before entering the shell.
 
-`make test-core` runs the first four rows.
+`make test-core` runs the first six rows.
 
 - **Before submitting code:** run `make test` if you have a Vulkan driver. This includes the host
   and graphics tests and writes a detailed log under `build/run-output/`.

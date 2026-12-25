@@ -847,8 +847,8 @@ $(BUILD)/gx2_hle_test: gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surfac
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 
-.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-bench check-guard-tool check-skip-host check-host-header check-setup check-backend check-shell
-check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-bench check-guard-tool check-skip-host check-host-header check-setup check-backend check-shell
+.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell
+check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell
 check-skip-host:
 	python3 skip_host_test.py
 check-host-header:
@@ -871,6 +871,8 @@ check-render-gate:
 	python3 conformance/functional_report_test.py
 check-compare-vtx:
 	python3 compare_vtx_test.py
+check-behavior:
+	python3 behavior/compare_test.py
 check-clean-stale:
 	python3 clean_stale_test.py
 check-harness-scorecard:
