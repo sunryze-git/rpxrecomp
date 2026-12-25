@@ -30,8 +30,9 @@ the Wii U Menu and the HOME Menu, runs the same way.
 
 You need:
 
-- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer (the AppImage requires glibc 2.39 or newer,
-  as in Ubuntu 24.04 or Debian 13, and `fusermount3`)
+- a Linux x86_64 PC with a graphics driver for Vulkan 1.3 (one for 1.2 works if it has the extensions
+  Cafe needs, and Cafe names what is missing)
+- glibc 2.39 or newer, as in Ubuntu 24.04 or Debian 13, and `fusermount3` for the AppImage
 - a dump of the system files of your own Wii U
 - the decrypted `fw.img` body from the same console
 - a decrypted dump of a game you own, whose ticket is in the system dump
