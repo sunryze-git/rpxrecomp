@@ -71,8 +71,14 @@ typedef struct {
     uint32_t addr;
 } RecompLink;
 
-// Changes whenever RecompBundle or the tables it points to change layout.
-#define RECOMP_ABI_VERSION 6
+// Changes whenever RecompBundle or the tables it points to change layout, or when older generated
+// code is no longer safe to run.
+#define RECOMP_ABI_VERSION 7
+
+// Generated sources name the version they were translated for.
+#if defined(PPC_BUNDLE_STATE) && RECOMP_SOURCE_ABI != RECOMP_ABI_VERSION
+#error "These sources come from another version of rpxrecomp. Translate the program again."
+#endif
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {
