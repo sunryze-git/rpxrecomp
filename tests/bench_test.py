@@ -199,6 +199,38 @@ class BenchTest(unittest.TestCase):
         turns = {s["id"]: s["turn"] for s in jobs} | {s["id"]: s["turn"] for (s,), _ in save.call_args_list}
         self.assertEqual(turns, dict(t1=-3, s1=-6, s2=-5, s3=-4, t2=0, t3=5))
 
+    def test_build_budget(self):
+        names = ("JOBS", "CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "VULKAN_JOBS")
+        for name in names:
+            self.env.pop(name, None)
+
+        def budget(*args):
+            done = self.bench("run", *args, "--", "env", check=True)
+            env = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+            return [env.get(name) for name in names]
+
+        self.settings(shared=2)
+        jobs = max(1, len(os.sched_getaffinity(0)) // 2)
+        self.assertEqual(budget(), [str(jobs)] * 3 + [str(min(2, jobs))])
+        self.assertEqual(budget("--timed"), [None] * 4)
+        self.env["JOBS"] = "1"
+        self.assertEqual(budget(), ["1", "1", "1", "1"])
+        self.env["JOBS"] = "16"
+        self.assertEqual(budget(), ["16", "16", "16", "2"])
+        self.env.update(zip(names, ("7", "8", "9", "10")))
+        self.assertEqual(budget(), ["7", "8", "9", "10"])
+
+    def test_shots_budget(self):
+        self.settings(shared=1000)
+        self.env["JOBS"] = "99"
+        self.env["CARGO_BUILD_JOBS"] = "7"
+        self.env["CMAKE_BUILD_PARALLEL_LEVEL"] = "8"
+        self.env["VULKAN_JOBS"] = "6"
+        job = self.job("shots", self.host("budget"), "--cold", "--env", "CMAKE_BUILD_PARALLEL_LEVEL=9",
+                       "--wrap", """sh -c 'echo "$JOBS $CARGO_BUILD_JOBS $CMAKE_BUILD_PARALLEL_LEVEL $VULKAN_JOBS" > budget; exec "$@"' sh""")
+        self.wait(job)
+        self.assertEqual((self.state / "jobs" / job / "out/candidate/budget").read_text(), "1 1 9 1\n")
+
     def test_shared_limit(self):
         self.settings(shared=2)
         jobs = [self.start("run", "--", *self.sleeper(f"s{i}", 1.5)) for i in range(4)]

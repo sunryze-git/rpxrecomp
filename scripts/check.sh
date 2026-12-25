@@ -37,7 +37,7 @@ jobs=${JOBS:-$default_jobs}
     repo=$2
     target=$3
     shift 3
-    export CARGO_BUILD_JOBS="$jobs"
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-$jobs}"
     if [[ $target == check ]]; then
         cargo test --locked --manifest-path "$repo/Cargo.toml"
     fi

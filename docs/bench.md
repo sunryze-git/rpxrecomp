@@ -61,6 +61,10 @@ job fails if an `--at` command does.
 ## How jobs take turns
 
 - A timed job runs alone. Other jobs share the machine, four at a time.
+- Shared jobs default to the available CPU count divided by `shared`, rounded down to at least one, for
+  `JOBS`, `CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL`. `VULKAN_JOBS` defaults to the smaller
+  of that number and two. Setting `JOBS` updates the other three defaults; set any of them in your
+  shell for `run`/`debug` (or pass `--env` to `submit shots`) to override. Timed jobs get no bench limits.
 - Turns rotate between worktrees. A long timed job lets others in between pairs.
 - Before a timed job, the machine has to empty, and one long shared job then keeps the other places idle. Timed
   jobs therefore follow one another. When one ends and 10 minutes have passed, the waiting shared jobs go first.

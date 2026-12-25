@@ -50,6 +50,7 @@ CORE_CHECKS := check-ppc-helpers check-recomp-flags check-hash check-shot-diff c
 	check-host-header check-bench check-guard-tool check-behavior
 CORE_RUST_CHECKS := check-ppc-diff check-ppc-diff-pgo check-setup check-backend
 .PHONY: core-build core-rust core-checks core-rust-checks
+test-core core-build core-rust: export CARGO_BUILD_JOBS ?= $(JOBS)
 test-core:
 	@$(MAKE) --no-print-directory -j$(JOBS) --output-sync=target core-rust core-checks core-rust-checks
 # Cargo schedules its own jobs, and the tests run make themselves, so neither takes this make's job options.

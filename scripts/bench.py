@@ -394,6 +394,22 @@ def supervise(job):
             raise
 
 
+def build_budget(limit, inherit=True):
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 4
+    slot = max(1, cpus // max(1, limit))
+    source = os.environ if inherit else {}
+    base = source.get("JOBS") or str(slot)
+    try:
+        vulkan_base = min(2, max(1, int(base)))
+    except ValueError:
+        vulkan_base = min(2, slot)
+    defaults = dict(JOBS=base, CARGO_BUILD_JOBS=base, CMAKE_BUILD_PARALLEL_LEVEL=base, VULKAN_JOBS=str(vulkan_base))
+    return {name: source.get(name, value) for name, value in defaults.items()}
+
+
 def hold(label, command, timed, limit_s, extra_env):
     """Run a command in the foreground inside a lane. Return its exit status."""
     inside = os.getenv(LANE)
@@ -410,8 +426,10 @@ def hold(label, command, timed, limit_s, extra_env):
             print(f"bench: {job.id} {reason}", file=sys.stderr, flush=True)
         job.enter()
         # A terminal only takes input for the session it belongs to.
-        proc = job.spawn(command, os.environ | {LANE: "timed" if timed else "shared"} | extra_env,
-                         new_session=not sys.stdin.isatty())
+        env = os.environ | {LANE: "timed" if timed else "shared"}
+        if not timed:
+            env |= build_budget(job.config["shared"])
+        proc = job.spawn(command, env | extra_env, new_session=not sys.stdin.isatty())
         code = job.watch(proc)
         code = code if code >= 0 else 128 - code  # As a shell reports a signal.
         kill_job(job.id, own=True)  # What it left running would disturb the next job.
@@ -551,6 +569,7 @@ def launch(job, spec, host, out, cache, timed):
             RECOMP_SHOT_DIR=out, RECOMP_CRASH_DIR=out, RECOMP_IOSU_LOG=out / "iosu.log",
             RECOMP_GX2_SHOT=last if timed else ",".join(map(str, title["shots"])))
         if not timed:
+            env |= build_budget(job.config["shared"], inherit=False)
             env["RECOMP_FRAME_CLOCK"] = "1"
         env |= title.get("env", {}) | spec["env"] | {JOB: job.id, LANE: "timed" if timed else "shared"}
         storages = spec["storages"]
