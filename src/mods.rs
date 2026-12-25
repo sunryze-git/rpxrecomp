@@ -80,8 +80,11 @@ fn valid_patch(value: &str) -> bool {
     }
     if let Some(s) = value.strip_prefix("f32:") {
         let s = trim(s);
+        // Like the runtime, refuse a number that is too large, or too small to be anything but zero.
+        let digits = s.split(['e', 'E']).next().unwrap_or_default();
         return s.parse::<f32>().is_ok_and(|v| {
-            !v.is_infinite()
+            (v.is_finite() && (v != 0.0 || !digits.contains(|c| matches!(c, '1'..='9'))))
+                || v.is_nan()
                 || matches!(
                     s.trim_start_matches(['+', '-'])
                         .to_ascii_lowercase()
@@ -198,7 +201,7 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
                     if key == "title_ids" {
                         for item in list.split_terminator(',') {
                             let digits = hex_digits(unquote(item));
-                            if digits.len() != 16 {
+                            if digits.len() != 16 || digits.starts_with('+') {
                                 return Err(invalid());
                             }
                             m.title_ids
