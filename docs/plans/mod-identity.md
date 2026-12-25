@@ -71,3 +71,9 @@ catalog repository, then browsing and installing in Cafe.
 - The catalog takes single Cemu packs whose license permits it and does not mirror the collection (user,
   2026-12-24).
 - Ask about a plugin copied into the mods folder by hand. It starts on, as before.
+- Mods page wording, from the Cafe UI review, to settle before the Browse view is added to that page:
+  - Invalid mods in the folder are reported on every game's page. Name the folder, say what to do, and show it
+    once or only where it applies.
+  - "No runtime or code changes" says what a mod is not.
+  - The empty state should not name `mod.toml` and `rules.txt`. The error for a wrong folder can.
+  - The buttons weigh as much as the switch, which is the main action.
