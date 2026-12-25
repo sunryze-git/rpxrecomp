@@ -146,16 +146,12 @@ $(APP): Makefile $(RUNTIME)/recomp.mk | $(APP).so
 	@$(RPX_RECORD)
 
 # The build driver forces a rebuild on slot or flag changes. Otherwise only
-# the tables need the entire module list. Keep legacy generated builds usable.
+# the tables need the entire module list.
 $(CODE:.c=.o) recomp_tables.o: private export CCACHE_EXTRAFILES := $(RUNTIME)/recomp_abi.h$(if $(CCACHE_EXTRAFILES),:$(CCACHE_EXTRAFILES))
 ifdef WINDOWS
 $(CODE:.c=.o): Makefile
 endif
-ifdef MODULE_HEADERS
 recomp_tables.o: recomp_funcs.h $(MODULE_HEADERS) Makefile
-else
-$(CODE:.c=.o) recomp_tables.o: recomp_funcs.h Makefile
-endif
 %.o: %.ll $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk
 	clang $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir -c -o $@ $<
 	@$(RPX_RECORD)
