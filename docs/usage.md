@@ -164,6 +164,7 @@ The Storage page does these:
 | Reset | Needs a complete dump, including `system/title/00050010/1000400a/code/root.rpx`. Asks first, and another button confirms. Creates and checks the new storage, then keeps the old one next to it as a dated backup |
 | Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the console storage |
 | Backing up one game's saves | Game settings, under Save data |
+| Restoring a game's saves | Game settings, under Save data, lists the backups that hold saves of that game, also those of every game. **Restore…** replaces all saves of the game, for every user. Cafe first makes a backup of the current ones, which is then in the list too. Stop the running game first. If a restore is interrupted, the game has either its old saves or the restored ones, complete |
 | Tool and dump | The release build of `rpxrecomp`, and the dump folder chosen here ([default](#inputs)) |
 | `CAFE_DUMPS` | Use a different dump directory |
 | `CAFE_REPO` | Set to the repository root if you built outside the default output tree, so Cafe can find the tool and dump |

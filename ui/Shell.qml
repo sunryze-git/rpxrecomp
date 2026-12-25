@@ -122,8 +122,11 @@ Item {
     readonly property bool showSession: running && !(nav.current === gamePage && selectedId === runningId)
     readonly property int dockHeight: visible && nav.current === libraryPage ? pages.item?.shownDockHeight ?? 0 : 0
     readonly property int contentX: visible ? sidebar.width : 0
-    // Whether the Library already says how the last command ended.
-    function showsResult() { return visible && nav.current === libraryPage && pages.item?.dockStatusMessage === NandStore.result }
+    // Whether the page already says how the last command ended.
+    function showsResult() {
+        return visible && (nav.current === libraryPage && pages.item?.dockStatusMessage === NandStore.result
+                           || nav.current === gamePage && pages.item.showsSaveResult)
+    }
     function open(page) {
         nav.current = page
         focusTab()

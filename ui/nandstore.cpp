@@ -323,6 +323,11 @@ NandStore::NandStore(QObject *parent)
 }
 
 NandStore::~NandStore() {
+    if (lister) {
+        lister->disconnect(this);
+        lister->kill();
+        lister->waitForFinished(1000);
+    }
     if (!process) return;
     // The commands' own children, such as make and cargo, go with them.
     process->disconnect(this);
@@ -667,6 +672,7 @@ void NandStore::finish(const QString &message, bool ok) {
     refresh();
     outcome = message.isEmpty() ? canceledMessage() : message;
     subject = false;
+    if (!listed_id.isEmpty() && (ended == "backup" || ended == "restore")) listBackups(listed_id);
     emit changed();
     emit finished(outcome);
 }
@@ -750,6 +756,9 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         }
         if (canceled) return finish({}, false);
         if (ok) return finish(done, true);
+        // It can have ended on either side of the exchange.
+        if (running == "restore" && exit == QProcess::CrashExit)
+            return finish("The restore was interrupted. This game has either its old saves or the restored ones, complete.", false);
         // The tools' other errors end with the reason, after the path they name.
         const QString reason = !firstError.isEmpty() ? firstError : lastLine.section(": ", -1);
         report("error: " + failed + (lastLine.isEmpty() ? QString() : ": " + (firstError.isEmpty() ? lastLine : firstError)));
@@ -778,6 +787,7 @@ void NandStore::removeUnfinished() {
             if (is_own_copy(copy, process_id)) QDir(folder + "/" + copy).removeRecursively();
     };
     if (running == "init" || running == "reset") return clear(QFileInfo(root).absolutePath());
+    if (running == "restore") return clear(QFileInfo(saveDirectory(backup_id)).absolutePath());
     if (running != "import" || !building.isEmpty()) return;
     const QString titles = root + "/mlc/usr/title";
     // Links below the NAND lead to places that are not Cafe's to clean.
@@ -948,6 +958,78 @@ bool NandStore::programAsAdded(const QString &id) const {
     return true;
 }
 
+QDateTime NandStore::savesChanged(const QString &id) const {
+    QDateTime newest;
+    if (!hasSaves(id)) return newest;
+    for (QDirIterator each(saveDirectory(id), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories); each.hasNext();) {
+        each.next();
+        newest = std::max(newest, each.fileInfo().lastModified());
+    }
+    return newest;
+}
+
+QString NandStore::backupFile(const QString &label) const {
+    QString name = label;
+    for (const QChar bad : QStringLiteral("/\\:*?\"<>|")) name.remove(bad);
+    return backupsPath() + "/" + name.simplified() + " " + stamp();
+}
+
+void NandStore::listBackups(const QString &id) {
+    if (lister) {
+        lister->disconnect(this);
+        lister->kill();
+        lister->deleteLater();
+        lister = nullptr;
+    }
+    if (id != listed_id) {
+        listed_id = id;
+        backup_list.clear();
+        backups_listed = false;
+        emit backupsChanged();
+    }
+    if (id.isEmpty() || tool.isEmpty()) return;
+    const auto show = [this](const QByteArray &output) {
+        static const QRegularExpression dated(R"(( before a restore)? (\d{4}-\d\d-\d\d \d\d-\d\d-\d\d)(?: \(\d+\))?\.tar\.gz$)");
+        backup_list.clear();
+        for (const QString &line : QString::fromUtf8(output).split('\n', Qt::SkipEmptyParts)) {
+            const QString file = line.section('\t', 1);
+            const QFileInfo info(backupsPath() + "/" + file);
+            const auto name = dated.match(file);
+            // A copied archive has another time than the backup.
+            QDateTime date = QDateTime::fromString(name.captured(2), "yyyy-MM-dd HH-mm-ss");
+            if (!date.isValid()) date = info.lastModified();
+            const QString origin = name.capturedLength(1) > 0 ? QString("restore") : line.section('\t', 0, 0);
+            backup_list << QVariantMap{{"file", file}, {"date", date}, {"size", QLocale().formattedDataSize(info.size(), 0)}, {"origin", origin}};
+        }
+        std::ranges::stable_sort(backup_list, std::ranges::greater(), [](const QVariant &backup) { return backup.toMap()["date"].toDateTime(); });
+        backups_listed = true;
+        emit backupsChanged();
+    };
+    if (!QFileInfo(backupsPath()).isDir()) return show({});
+    lister = new QProcess(this);
+    connect(lister, &QProcess::finished, this, [this, show](int code, QProcess::ExitStatus exit) {
+        QProcess *const done = std::exchange(lister, nullptr);
+        done->deleteLater();
+        for (const QByteArray &line : done->readAllStandardError().split('\n'))
+            if (!line.isEmpty()) report(QString::fromUtf8(line));
+        if (code == 0 && exit == QProcess::NormalExit) return show(done->readAllStandardOutput());
+        backup_list.clear();
+        backups_listed = false;
+        emit backupsChanged();
+    });
+    lister->start(tool, {"nand", "backups", backupsPath(), id});
+}
+
+void NandStore::restoreSaves(const QString &id, const QString &name, const QString &backup) {
+    if (process || tool.isEmpty() || id.size() != 16) return;
+    const QString kept = backupFile((name.isEmpty() ? id : name) + " before a restore") + ".tar.gz";
+    backup_id = id;
+    unfinished = kept + ".partial";
+    run("restore", tool, {"nand", "restore-save", backupsPath() + "/" + backup, id, kept, root},
+        savesChanged(id).isValid() ? "Restored. The saves from before are in a new backup." : "Restored",
+        "Your saves are unchanged. Could not restore the backup");
+}
+
 void NandStore::backupSaves(const QString &id, const QString &name) {
     if (process) return;
     const QString source = id.isEmpty() ? root + "/mlc/usr/save" : saveDirectory(id);
@@ -955,11 +1037,8 @@ void NandStore::backupSaves(const QString &id, const QString &name) {
     backup_id = id;
     if ((!id.isEmpty() && id.size() != 16) || !QFileInfo(source).isDir())
         return finish(id.isEmpty() ? "There are no saves yet" : "This game has no saves yet", false);
-    QString label = id.isEmpty() ? QString("All saves") : name.isEmpty() ? id : name;
-    for (const QChar bad : QStringLiteral("/\\:*?\"<>|")) label.remove(bad);
-    label = label.simplified();
     if (!QDir().mkpath(backupsPath())) return finish("Could not create " + backupsPath(), false);
-    const QString file = backupsPath() + "/" + label + " " + stamp();
+    const QString file = backupFile(id.isEmpty() ? QString("All saves") : name.isEmpty() ? id : name);
     // An archive has its own name only once it is complete.
     const QString partial = file + " " + unique() + ".partial";
     unfinished = partial;

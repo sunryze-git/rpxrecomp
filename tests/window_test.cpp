@@ -1019,6 +1019,36 @@ int main(int argc, char **argv) {
     CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && detail("Back up saves") == nand->result());
     saves(kFirst);
     CHECK(detail("Back up saves") == copies);
+    // With a controller alone: the question starts on Cancel, and the focus stays on the page after either answer.
+    CHECK(QTest::qWaitFor([&] { return find("No backups yet. Backups of this game appear here, and you can go back to any of them."); }, 5000));
+    const QByteArray builder = [&] {
+        QFile file(base + "/repo/target/release/rpxrecomp");
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    }();
+    write(base + "/repo/target/release/rpxrecomp",
+          "#!/bin/sh\nif [ $2 = backups ]; then echo 'game\tFirst 2020-02-03 04-05-06.tar.gz'; else sleep 0.2; echo \"$3\" >> '" + base.toUtf8() + "/restored'; fi\n", true);
+    nand->listBackups(kFirst);
+    CHECK(QTest::qWaitFor([&] { return find("February 3, 2020, 04:05"); }, 5000));
+    for (int i = 0; i < 12 && focused() != "Restore…"; ++i) press(Qt::Key_Down, true);
+    CHECK(focused() == "Restore…");
+    press(Qt::Key_Return, true);
+    CHECK(QTest::qWaitFor([&] { return focused() == "Cancel"; }, 2000));
+    CHECK(plain("This replaces all saves of First, for every user."));
+    press(Qt::Key_Return, true);
+    CHECK(QTest::qWaitFor([&] { return focused() == "Restore…"; }, 2000) && !nand->busy());
+    press(Qt::Key_Return, true);
+    CHECK(QTest::qWaitFor([&] { return focused() == "Cancel"; }, 2000));
+    press(Qt::Key_Right, true);
+    CHECK(focused() == "Back up and restore");
+    press(Qt::Key_Return, true);
+    CHECK(nand->busy() && nand->job() == "restore" && find("Restoring…"));
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && nand->succeeded() && find(nand->result()));
+    CHECK(QTest::qWaitFor([&] { return view->activeFocusItem() && view->activeFocusItem()->property("label") == "Game settings section"; }, 2000));
+    CHECK(QFile::exists(base + "/restored"));
+    // The outcome is this title's only.
+    saves(kSecond);
+    CHECK(!find(nand->result()));
+    write(base + "/repo/target/release/rpxrecomp", builder, true);
     settings(kSecond);
     // Back goes to the same title in the Library.
     press(Qt::Key_Back, true);

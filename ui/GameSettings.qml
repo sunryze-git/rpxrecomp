@@ -26,7 +26,16 @@ Item {
     readonly property bool canPlay: !host.stopping && (isRunning || !starting && !NandStore.busy && titleId.length > 0 && !(running && !compiled))
     readonly property int gutter: Theme.gutter(width)
     property int section: 0
+    // Whether Save data says how the last command ended.
+    readonly property bool showsSaveResult: section === 1 && NandStore.backupId === titleId && ["backup", "restore"].includes(NandStore.lastJob)
 
+    function dateText(date) {
+        const now = new Date()
+        const time = ", " + Qt.formatTime(date, "HH:mm")
+        const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(date.getFullYear(), date.getMonth(), date.getDate())) / 86400000)
+        return (days === 0 ? "Today" : days === 1 ? "Yesterday"
+              : Qt.formatDate(date, date.getFullYear() === now.getFullYear() ? "MMMM d" : "MMMM d, yyyy")) + time
+    }
     function focusFirst() {
         tabs.forceActiveFocus(Qt.TabFocusReason)
         return true
@@ -184,8 +193,16 @@ Item {
         Column {
             id: savePage
             // A backup, a stopped game and another title can all change the answer.
-            readonly property bool present: page.titleId.length > 0 && !NandStore.busy && !page.running && NandStore.hasSaves(page.titleId)
-                                            || page.running && NandStore.hasSaves(page.titleId)
+            readonly property bool present: {
+                void [NandStore.busy, page.running]
+                return NandStore.hasSaves(page.titleId)
+            }
+            readonly property bool ownRestore: NandStore.backupId === page.titleId
+            readonly property bool restoreEnded: ownRestore && NandStore.lastJob === "restore" && !NandStore.busy
+            readonly property bool canRestore: !page.running && !page.starting && !NandStore.busy
+            readonly property string listed: page.titleId
+            onListedChanged: NandStore.listBackups(listed)
+            Component.onCompleted: NandStore.listBackups(listed)
             SettingRow {
                 // The store keeps one outcome, which may be another game's.
                 readonly property bool own: NandStore.backupId === page.titleId
@@ -207,6 +224,112 @@ Item {
                     Accessible.name: "Show in files, save folder"
                     enabled: savePage.present
                     onClicked: NandStore.showSaves(page.titleId)
+                }
+            }
+            SettingGroup { visible: NandStore.canVerify; text: "Backups" }
+            Text {
+                visible: text.length > 0
+                width: parent.width
+                topPadding: Theme.s1
+                bottomPadding: Theme.s2
+                text: !NandStore.canVerify ? ""
+                    : savePage.ownRestore && NandStore.job === "restore" ? "Restoring…"
+                    : (page.running || page.starting) && backupList.count > 0 ? "Stop " + page.runningName + " to restore a backup"
+                    : NandStore.busy && backupList.count > 0 ? "You can restore a backup when the current task finishes"
+                    : savePage.restoreEnded ? NandStore.result
+                    : NandStore.backupsListed && backupList.count === 0 ? "No backups yet. Backups of this game appear here, and you can go back to any of them." : ""
+                textFormat: Text.PlainText
+                color: savePage.canRestore && savePage.restoreEnded && !NandStore.succeeded ? Theme.danger : Theme.muted
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.Wrap
+            }
+            Repeater {
+                id: backupList
+                model: NandStore.backupList
+                delegate: SettingRow {
+                    id: backupRow
+                    required property var modelData
+                    title: page.dateText(modelData.date)
+                    detail: modelData.size + (modelData.origin === "restore" ? ". Made before a restore"
+                                              : modelData.origin === "all" ? ". From a backup of every game" : "")
+                    CafeButton {
+                        text: "Restore…"
+                        Accessible.name: "Restore the backup from " + backupRow.title
+                        enabled: savePage.canRestore
+                        onClicked: restoreQuestion.ask(backupRow.modelData)
+                    }
+                }
+            }
+            CafeDialog {
+                id: restoreQuestion
+                property Item returnFocus
+                property string file
+                property string date
+                property string changed
+                function ask(backup) {
+                    file = backup.file
+                    date = page.dateText(backup.date)
+                    const last = NandStore.savesChanged(page.titleId)
+                    changed = isNaN(last) ? "" : page.dateText(last)
+                    open()
+                }
+                onAboutToShow: returnFocus = page.Window.window.activeFocusItem
+                onOpened: keepSaves.forceActiveFocus(Qt.TabFocusReason)
+                onClosed: if (returnFocus) returnFocus.forceActiveFocus(Qt.TabFocusReason)
+                contentItem: Column {
+                    spacing: Theme.s4
+                    Keys.onBackPressed: restoreQuestion.close()
+                    Text {
+                        width: parent.width
+                        text: "Restore this backup?"
+                        color: Theme.ink
+                        font.pixelSize: Theme.tTitle
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.Wrap
+                    }
+                    Text {
+                        width: parent.width
+                        text: (restoreQuestion.changed ? "This replaces all saves of " : "This brings back all saves of ") + page.name + ", for every user."
+                        textFormat: Text.PlainText
+                        color: Theme.ink
+                        font.pixelSize: Theme.tLabel
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.Wrap
+                    }
+                    Text {
+                        width: parent.width
+                        text: "Backup: " + restoreQuestion.date
+                            + (restoreQuestion.changed ? "\nCurrent saves: " + restoreQuestion.changed
+                                                         + "\n\nCafe backs up the current saves first, so you can go back." : "")
+                        color: Theme.muted
+                        font.pixelSize: Theme.tBody
+                        wrapMode: Text.Wrap
+                    }
+                    Row {
+                        width: parent.width
+                        spacing: Theme.s2
+                        layoutDirection: Qt.RightToLeft
+                        CafeButton {
+                            id: restoreButton
+                            text: restoreQuestion.changed ? "Back up and restore" : "Restore"
+                            danger: true
+                            enabled: savePage.canRestore
+                            KeyNavigation.left: keepSaves
+                            onClicked: {
+                                // The list is made again, and its buttons wait meanwhile.
+                                restoreQuestion.returnFocus = tabs
+                                restoreQuestion.close()
+                                NandStore.restoreSaves(page.titleId, page.name, restoreQuestion.file)
+                            }
+                        }
+                        CafeButton {
+                            id: keepSaves
+                            text: "Cancel"
+                            primary: true
+                            KeyNavigation.right: restoreButton
+                            onClicked: restoreQuestion.close()
+                        }
+                    }
                 }
             }
         }
