@@ -188,7 +188,8 @@ class BenchTest(unittest.TestCase):
             return b""
 
     def members(self, job):
-        return bench.members(job)
+        with unittest.mock.patch.object(bench, "STATE", self.state):
+            return bench.members(job)
 
     def current(self):
         self.until(lambda: any((self.state / "active").glob("*")))
@@ -228,9 +229,25 @@ class BenchTest(unittest.TestCase):
         os.close(control)
         os.close(terminal)
 
+    def test_same_job_number_in_two_benches(self):
+        tag, jobs = self.dir.name, {}
+        # A copy of the bench from before the folder was recorded leaves it out.
+        for name, state in (("mine", self.state), ("other", self.dir / "other"), ("older", None)):
+            env = {k: v for k, v in os.environ.items() if k != bench.OWNER} | {bench.TAG: tag}
+            jobs[name] = subprocess.Popen(["sleep", "61"], env=env | ({bench.OWNER: str(state.resolve())} if state else {}))
+            self.addCleanup(jobs[name].wait)
+            self.addCleanup(jobs[name].kill)
+        self.until(lambda: len(self.members(tag)) >= 2)
+        with unittest.mock.patch.object(bench, "STATE", self.state):
+            bench.kill_job(tag)
+        self.assertEqual([jobs["mine"].wait(10), jobs["older"].wait(10)], [-signal.SIGKILL] * 2)
+        self.assertIsNone(jobs["other"].poll())
+
     def test_killing_starts_nothing_new(self):
         marker, tag, kill = self.dir / "went-on", self.dir.name, os.kill
-        shell = subprocess.Popen(["sh", "-c", f"sleep 61 | (read x; touch {marker})"], env=os.environ | {bench.TAG: tag})
+        # These tests can run in a bench job themselves.
+        env = {k: v for k, v in os.environ.items() if k != bench.OWNER} | {bench.TAG: tag}
+        shell = subprocess.Popen(["sh", "-c", f"sleep 61 | (read x; touch {marker})"], env=env)
         self.until(lambda: len(self.members(tag)) >= 3)
 
         def slow_kill(pid, number):
