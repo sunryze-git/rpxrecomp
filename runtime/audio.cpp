@@ -240,16 +240,11 @@ void update_callback_mask(Ax &ax) {
 Voice *voice_at(uint32_t addr) {
     if (!addr) return nullptr;
     Ax &ax = *g_ax;
-    if (ax.voice_block) {
-        uint32_t offset = addr - ax.voice_block;
-        if (offset < kVoiceCount * kVoiceStructSize && (offset & (kVoiceStructSize - 1)) == 0) {
-            Voice &voice = ax.voices[offset >> 8];
-            if (voice.addr == addr) return &voice;
-        }
-        return nullptr;
-    }
-    for (Voice &voice : ax.voices)
+    uint32_t offset = addr - ax.voice_block;
+    if (offset < kVoiceCount * kVoiceStructSize && (offset & (kVoiceStructSize - 1)) == 0) {
+        Voice &voice = ax.voices[offset >> 8];
         if (voice.addr == addr) return &voice;
+    }
     return nullptr;
 }
 
@@ -570,11 +565,10 @@ void to_output(Ax &ax, int device, const Bus &in, OutputBus &out, int frame_samp
 
 void run_effects(Ax &ax, PPCContext *c, Bus buses[kDevices][kBuses], OutputBus output[kDevices], AuxRms *rms,
                  int frame_samples, uint8_t *dirty_buses = nullptr) {
-    const bool use_mask = ax.started;
-    const uint32_t cb_mask = use_mask ? ax.callback_mask.load(std::memory_order_acquire) : ~0u;
+    const uint32_t cb_mask = ax.callback_mask.load(std::memory_order_acquire);
     for (int device = 0; device < kDevices; device++) {
         for (int aux = 0; aux < kAuxBuses; aux++) {
-            if (use_mask && !(cb_mask & (1u << (device * kAuxBuses + aux)))) continue;
+            if (!(cb_mask & (1u << (device * kAuxBuses + aux)))) continue;
             AuxCallback callback;
             {
                 std::lock_guard lock(g_audio_lock);
@@ -603,7 +597,7 @@ void run_effects(Ax &ax, PPCContext *c, Bus buses[kDevices][kBuses], OutputBus o
             }
         }
         uint32_t final_mix = 0;
-        if (!use_mask || (cb_mask & (1u << (kDevices * kAuxBuses + device)))) {
+        if (cb_mask & (1u << (kDevices * kAuxBuses + device))) {
             std::lock_guard lock(g_audio_lock);
             final_mix = ax.final_mix[device];
         }
