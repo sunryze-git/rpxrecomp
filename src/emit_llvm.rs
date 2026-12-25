@@ -109,6 +109,43 @@ struct DirectSig {
     out_mask: u128,
 }
 
+/// The type a function returns these registers in.
+fn return_type(registers: &[u32]) -> String {
+    match registers {
+        [] => "void".to_string(),
+        [one] => ty(*one).to_string(),
+        [a, b] => format!("{{{},{}}}", ty(*a), ty(*b)),
+        _ => unreachable!(),
+    }
+}
+
+/// Writes the promoted registers in `mask` from their local slots back to the context.
+fn save_registers(out: &mut String, next: &mut u32, promoted: &BTreeSet<u32>, mask: u128) {
+    for &off in promoted.iter().filter(|&&off| mask & slot(off) != 0) {
+        *next += 1;
+        let (n, t) = (*next, ty(off));
+        writeln!(
+            out,
+            "  %v{n} = load {t}, ptr %r{off}\n  store {t} %v{n}, ptr %p{off}"
+        )
+        .unwrap();
+    }
+}
+
+/// Reads the promoted registers in `mask` from the context into their local slots.
+fn reload_registers(out: &mut String, next: &mut u32, promoted: &BTreeSet<u32>, mask: u128) {
+    for &off in promoted.iter().filter(|&&off| mask & slot(off) != 0) {
+        *next += 1;
+        let (n, t) = (*next, ty(off));
+        writeln!(
+            out,
+            "  %v{n} = {}\n  store {t} %v{n}, ptr %r{off}",
+            load(off, 'p')
+        )
+        .unwrap();
+    }
+}
+
 impl DirectSig {
     fn from_effects(effects: Effects, local_regs: u128, local_written: u128) -> Self {
         const INT_IN: [u32; 9] = [12, 16, 20, 24, 4, 28, 32, 36, 40];
@@ -160,12 +197,7 @@ impl DirectSig {
     }
 
     fn ret_ty(&self) -> String {
-        match self.out_regs.as_slice() {
-            [] => "void".to_string(),
-            [one] => ty(*one).to_string(),
-            [a, b] => format!("{{{},{}}}", ty(*a), ty(*b)),
-            _ => unreachable!(),
-        }
+        return_type(&self.out_regs)
     }
 
     fn param_types(&self) -> String {
@@ -588,20 +620,7 @@ impl Builder {
                 }
                 Boundary::Return => {
                     let out_mask = my_sig.map_or(0, |s| s.out_mask);
-                    let mask = dirty & !out_mask;
-                    for &off in &promoted {
-                        if mask & slot(off) == 0 || written_mask & slot(off) == 0 {
-                            continue;
-                        }
-                        self.next += 1;
-                        let n = self.next;
-                        let t = ty(off);
-                        writeln!(
-                            out,
-                            "  %v{n} = load {t}, ptr %r{off}\n  store {t} %v{n}, ptr %p{off}"
-                        )
-                        .unwrap();
-                    }
+                    save_registers(&mut out, &mut self.next, &promoted, dirty & written_mask & !out_mask);
                     if let Some(sig) = my_sig
                         && !sig.out_regs.is_empty()
                     {
@@ -633,19 +652,7 @@ impl Builder {
                         direct_refs.insert(t);
                         let flush_mask = dirty & sig.effects.inputs & !sig.in_mask;
                         dirty &= !flush_mask;
-                        for &off in &promoted {
-                            if flush_mask & slot(off) == 0 || written_mask & slot(off) == 0 {
-                                continue;
-                            }
-                            self.next += 1;
-                            let n = self.next;
-                            let t = ty(off);
-                            writeln!(
-                                out,
-                                "  %v{n} = load {t}, ptr %r{off}\n  store {t} %v{n}, ptr %p{off}"
-                            )
-                            .unwrap();
-                        }
+                        save_registers(&mut out, &mut self.next, &promoted, flush_mask & written_mask);
                         let mut args = String::from("ptr %c, ptr %mem");
                         for &off in &sig.in_regs {
                             let val = load_slot(&mut out, &mut self.next, &self.regs, off);
@@ -666,21 +673,8 @@ impl Builder {
                             pending_ret = Some((t, format!("%v{n}")));
                         }
                     } else {
-                        let flush_mask = dirty;
+                        save_registers(&mut out, &mut self.next, &promoted, dirty & written_mask);
                         dirty = 0;
-                        for &off in &promoted {
-                            if flush_mask & slot(off) == 0 || written_mask & slot(off) == 0 {
-                                continue;
-                            }
-                            self.next += 1;
-                            let n = self.next;
-                            let t = ty(off);
-                            writeln!(
-                                out,
-                                "  %v{n} = load {t}, ptr %r{off}\n  store {t} %v{n}, ptr %p{off}"
-                            )
-                            .unwrap();
-                        }
                         self.refs.insert(format!("fn_{t:08X}"));
                         writeln!(out, "  call void @fn_{t:08X}(ptr %c){attr}").unwrap();
                     }
@@ -689,20 +683,7 @@ impl Builder {
                     if let Some(sig) = direct.0.get(&t) {
                         let reload_mask = sig.effects.clobbers & !sig.out_mask;
                         dirty &= !reload_mask;
-                        for &off in &promoted {
-                            if reload_mask & slot(off) == 0 {
-                                continue;
-                            }
-                            self.next += 1;
-                            let n = self.next;
-                            let t = ty(off);
-                            writeln!(
-                                out,
-                                "  %v{n} = {}\n  store {t} %v{n}, ptr %r{off}",
-                                load(off, 'p')
-                            )
-                            .unwrap();
-                        }
+                        reload_registers(&mut out, &mut self.next, &promoted, reload_mask);
                         if let Some((ret_target, ret_val)) = pending_ret.take() {
                             debug_assert_eq!(ret_target, t);
                             let ret_ty = sig.ret_ty();
@@ -727,17 +708,7 @@ impl Builder {
                         }
                     } else {
                         dirty = 0;
-                        for &off in &promoted {
-                            self.next += 1;
-                            let n = self.next;
-                            let t = ty(off);
-                            writeln!(
-                                out,
-                                "  %v{n} = {}\n  store {t} %v{n}, ptr %r{off}",
-                                load(off, 'p')
-                            )
-                            .unwrap();
-                        }
+                        reload_registers(&mut out, &mut self.next, &promoted, u128::MAX);
                     }
                 }
                 Boundary::Full | Boundary::Helper(_) => {
@@ -886,6 +857,29 @@ impl Builder {
         self.sync(true);
         writeln!(self.code, "  br label %resume{pc}{tag}\nresume{pc}{tag}:").unwrap();
         self.joins = true;
+    }
+    /// Leaves for the function whose address is in CTR.
+    fn tail_indirect(&mut self, pc: u32, polls: bool) {
+        let ctr = self.read(644, "i32");
+        if polls {
+            let back = self.value(format!("icmp ule i32 {ctr}, {pc}"));
+            writeln!(
+                self.code,
+                "  br i1 {back}, label %ipoll{pc}, label %igo{pc}, !prof !0\nipoll{pc}:"
+            )
+            .unwrap();
+            self.poll_label(pc, "_i");
+            writeln!(self.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
+        }
+        self.tail = true;
+        self.effects = Effects::ALL;
+        self.sync(false);
+        let target = self.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
+        writeln!(
+            self.code,
+            "  musttail call void {target}(ptr %c) strictfp\n  ret void"
+        )
+        .unwrap();
     }
     fn tail(&mut self, name: String) {
         self.tail = true;
@@ -1417,12 +1411,7 @@ impl Builder {
         }
         callee.reset_block_facts();
         callee.code.push_str("exit:\n");
-        let ret = match leaf.live_out.as_slice() {
-            [] => "void".to_string(),
-            [one] => ty(*one).to_string(),
-            [a, b] => format!("{{{},{}}}", ty(*a), ty(*b)),
-            _ => unreachable!(),
-        };
+        let ret = return_type(&leaf.live_out);
         writeln!(
             helpers,
             "define internal fastcc {ret} @{name}({params}){attr} {{"
@@ -1760,26 +1749,7 @@ pub fn lower(
                     b.sync(true);
                     b.boundary(false, Boundary::Return);
                 } else {
-                    let ctr = b.read(644, "i32");
-                    if polls {
-                        let back = b.value(format!("icmp ule i32 {ctr}, {pc}"));
-                        writeln!(
-                            b.code,
-                            "  br i1 {back}, label %ipoll{pc}, label %igo{pc}, !prof !0\nipoll{pc}:"
-                        )
-                        .unwrap();
-                        b.poll_label(pc, "_i");
-                        writeln!(b.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
-                    }
-                    b.tail = true;
-                    b.effects = Effects::ALL;
-                    b.sync(false);
-                    let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
-                    writeln!(
-                        b.code,
-                        "  musttail call void {target}(ptr %c) strictfp\n  ret void"
-                    )
-                    .unwrap();
+                    b.tail_indirect(pc, polls);
                 }
                 fall = None;
             }
@@ -1792,26 +1762,7 @@ pub fn lower(
                     )
                     .unwrap();
                 }
-                let ctr = b.read(644, "i32");
-                if polls {
-                    let back = b.value(format!("icmp ule i32 {ctr}, {pc}"));
-                    writeln!(
-                        b.code,
-                        "  br i1 {back}, label %ipoll{pc}, label %igo{pc}, !prof !0\nipoll{pc}:"
-                    )
-                    .unwrap();
-                    b.poll_label(pc, "_i");
-                    writeln!(b.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
-                }
-                b.tail = true;
-                b.effects = Effects::ALL;
-                b.sync(false);
-                let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
-                writeln!(
-                    b.code,
-                    "  musttail call void {target}(ptr %c) strictfp\n  ret void"
-                )
-                .unwrap();
+                b.tail_indirect(pc, polls);
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
                     b.joins = true;
