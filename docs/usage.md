@@ -102,7 +102,11 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 - **Game settings** holds that game's mods, its save data and its folder. Add a mod there with **Add mod**, or drop
   its folder on the window.
   A mod that gives itself an ID replaces the installed copy, stays on or off as that was, and keeps the old
-  `mod.toml`, with any settings in it, as `mod.toml.previous` if the new one differs. The page says when a mod was made for another version of the game.
+  `mod.toml`, with any settings in it, as `mod.toml.previous` if the new one differs.
+  The page says when a mod was made for another version of the game.
+  A mod with native code runs with your full permissions, so it is imported turned off, and Cafe asks before it
+  turns one on. An update of such a mod that changes any file but `mod.toml` is
+  turned off again.
 - While a game runs, a strip under the page's name shows it with **Resume** and **Stop game**. Play on another
   game asks before it stops the running one. Mods and storage can change only after it stops.
 - While a game starts, **Cancel** beside Play stops it without a question.

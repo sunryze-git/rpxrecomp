@@ -1643,6 +1643,42 @@ int main(int argc, char **argv) {
         CHECK(mods->importMod(base + "/versioned"));
         QTest::qWait(50);
         CHECK(find("Version 1.2.0. No runtime or code changes"));
+        // A mod for another program says that it is not used.
+        const QByteArray hash(64, 'a'), foreign(64, 'b');
+        write(base + "/foreign/mod.toml", QByteArray("[mod]\nprograms = [\"") + foreign + "\"]\ntitle_ids = [\"" + kSecond + "\"]\n");
+        write(base + "/bundles/" + kSecond + "/game.so", "");
+        write(base + "/bundles/" + kSecond + "/game.sources", hash + "  /game.rpx\n");
+        qputenv("CAFE_PACKAGE_ROOT", base.toUtf8());
+        qputenv("CAFE_BUILD_ROOT", base.toUtf8());
+        CHECK(mods->importMod(base + "/foreign"));
+        QTest::qWait(50);
+        CHECK(find("Made for another version of this game, so it is not used. No runtime or code changes"));
+        qunsetenv("CAFE_PACKAGE_ROOT");
+        qunsetenv("CAFE_BUILD_ROOT");
+        CHECK(mods->removeMod("foreign"));
+        // Turning on native code asks first, and the answer at hand leaves it off.
+        write(base + "/plugged/mod.toml", QByteArray("[mod]\nname = \"Plugged\"\nplugin = \"p.so\"\ntitle_ids = [\"") + kSecond + "\"]\n");
+        write(base + "/plugged/p.so", "code");
+        CHECK(mods->importMod(base + "/plugged"));
+        const auto plugged = [&] {
+            for (const auto &item : mods->modsForTitle(kSecond))
+                if (item.toMap()["id"] == "plugged") return item.toMap()["enabled"].toBool();
+            return true;
+        };
+        for (const bool confirm : {false, true}) {
+            QTest::qWait(50);
+            with("label", "Plugged")->forceActiveFocus(Qt::TabFocusReason);
+            press(Qt::Key_Return);
+            CHECK(find("Turn on Plugged?") && focused() == "Leave off" && !plugged());
+            if (confirm) press(Qt::Key_Right);
+            press(Qt::Key_Return);
+            CHECK(!find("Turn on Plugged?") && plugged() == confirm);
+        }
+        // Turning it off does not.
+        QTest::qWait(50);
+        with("label", "Plugged")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return);
+        CHECK(!find("Turn on Plugged?") && !plugged());
         // The page and the popup name the game while it compiles.
         write(base + "/hold", "");
         write(base + "/repo/target/release/rpxrecomp",

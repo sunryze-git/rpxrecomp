@@ -18,6 +18,8 @@ catalog repository, then browsing and installing in Cafe.
 - A mod with an ID is installed in the folder of that name. Importing the same ID replaces it, whichever
   version is newer, and keeps whether it was on. Mods without an ID still get a `-2` folder.
 - Mods keep their settings in `mod.toml`, so a replaced manifest that differs stays as `mod.toml.previous`.
+- Native code that was not installed before is imported turned off, and turning it on asks first (user,
+  2026-12-24). Mods that are already on stay on. An update with another plugin file is turned off.
 - None of the keys depends on the kind of mod, so plugins can join the catalog without a format change.
 
 ## Done criteria
@@ -28,21 +30,16 @@ catalog repository, then browsing and installing in Cafe.
 3. Importing an installed ID replaces the files, keeps the switch, keeps the old manifest when it differs,
    and asks for a rebuild only when code changed. A failed replacement leaves the old copy. `modstore_test`.
 4. Cafe says on the mod's row when it was made for another version of the game. `modstore_test`, `window_test`.
-5. `make test` passes.
-6. The row reads well in Cafe. **Manual (user).**
+5. An imported plugin is off, and turning it on names its permissions and asks. `modstore_test`, `window_test`.
+6. `make test` passes.
+7. The row reads well in Cafe. **Manual (user).**
 
 ## Chunks
 
 - [x] Manifest keys and the program check: `src/mods.rs`, `src/main.rs`, `runtime/mods.*`, `runtime/core.cpp`
 - [x] Replacing and the notice in Cafe: `ui/modstore.*`, `ui/Mods.qml`, `ui/Shell.qml`
+- [x] Ask before native code runs: `ui/modstore.*`, `ui/Mods.qml`
 - [x] Docs: `docs/usage.md`
-
-## Proposed, waiting for the user
-
-- **Ask before native code runs.** An imported mod with a plugin is turned on without a word that it is native
-  code with the user's full rights (a known gap in `guest-containment.md`). Proposal: import it turned off, and
-  turning it on asks first and says so. An update to another plugin file asks again. One small commit here, or
-  else the first item after this scope.
 
 ## Progress
 
@@ -63,7 +60,7 @@ catalog repository, then browsing and installing in Cafe.
   source, a binary built by the catalog's CI from a reviewed commit, one archive per system and CPU, the
   plugin ABI version in the index, and a warning before the first start. A sandbox for the title's process
   would limit the damage.
-- Cemu presets, ahead of the other items here: many frame rate packs keep their settings in them, and
+- Cemu presets, as the scope after the catalog (user, 2026-12-24): many frame rate packs keep their settings in them, and
   `importPack` refuses code patches that need one. Shader packs are a separate, larger job.
 - Mods for controls, a HUD or graphics settings without native code: declared input mappings, HUD elements and
   settings that Cafe carries out. Sandboxed Wasm or Lua is the other way. No scripting layer now.
@@ -71,4 +68,6 @@ catalog repository, then browsing and installing in Cafe.
 - A guide for mod authors with `id`, `version` and `programs`, once the format is settled. The docs thread
   reserves the page.
 - A settings file beside `mod.toml`, so that an update can keep the user's settings.
-- Confirm with the user before the catalog scope: single Cemu packs whose license permits it, no mirroring.
+- The catalog takes single Cemu packs whose license permits it and does not mirror the collection (user,
+  2026-12-24).
+- Ask about a plugin copied into the mods folder by hand. It starts on, as before.

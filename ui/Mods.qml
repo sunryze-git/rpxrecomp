@@ -94,6 +94,64 @@ Column {
             : NandStore.busy && NandStore.job !== "rebuild" ? "You can add or change mods when the current task finishes." : ""
     }
 
+    CafeDialog {
+        id: nativeQuestion
+        property string modId
+        property string modName
+        property string pluginHash
+        property Item asker
+        function ask(mod, item) {
+            modId = mod.id
+            modName = mod.name
+            pluginHash = mod.pluginHash
+            asker = item
+            open()
+        }
+        onOpened: nativeCancel.forceActiveFocus()
+        onClosed: if (asker) asker.forceActiveFocus(Qt.TabFocusReason)
+        contentItem: Column {
+            spacing: Theme.s4
+            Keys.onBackPressed: nativeQuestion.close()
+            Text {
+                width: parent.width
+                text: "Turn on " + nativeQuestion.modName + "?"
+                textFormat: Text.PlainText
+                color: Theme.ink
+                font.pixelSize: Theme.tTitle
+                font.weight: Font.DemiBold
+                wrapMode: Text.Wrap
+            }
+            Text {
+                width: parent.width
+                text: "This mod contains native code. It runs with your full permissions, so it can read, change or delete your files. Turn it on only if you trust where it came from."
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.Wrap
+            }
+            Row {
+                width: parent.width
+                spacing: Theme.s2
+                layoutDirection: Qt.RightToLeft
+                CafeButton {
+                    id: nativeConfirm
+                    text: "Turn on"
+                    enabled: !page.locked
+                    KeyNavigation.left: nativeCancel
+                    onClicked: {
+                        ModStore.setEnabled(nativeQuestion.modId, true, nativeQuestion.pluginHash)
+                        nativeQuestion.close()
+                    }
+                }
+                CafeButton {
+                    id: nativeCancel
+                    text: "Leave off"
+                    KeyNavigation.right: nativeConfirm
+                    onClicked: nativeQuestion.close()
+                }
+            }
+        }
+    }
+
     FolderDialog {
         id: chooser
         title: "Choose a mod folder or Cemu graphic pack"
@@ -365,6 +423,11 @@ Column {
                         restoreMode: Binding.RestoreBindingOrValue
                     }
                     onToggled: {
+                        if (checked && entry.mod.hasPlugin) {
+                            checked = entry.mod.enabled
+                            nativeQuestion.ask(entry.mod, modToggle)
+                            return
+                        }
                         if (!ModStore.setEnabled(entry.mod.id, checked))
                             checked = entry.mod.enabled
                     }
