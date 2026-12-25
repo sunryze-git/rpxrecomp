@@ -12,6 +12,8 @@ class TitleLibrary : public QAbstractListModel {
     QML_ELEMENT
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
     Q_PROPERTY(int totalCount READ totalCount NOTIFY totalCountChanged)
+    // The installed games that Play compiles again.
+    Q_PROPERTY(int outdatedGames READ outdatedGames NOTIFY totalCountChanged)
 
 public:
     enum Role { NameRole = Qt::UserRole + 1, CodeRole, IdRole, IconRole, StandaloneRole, DetailRole, StateRole };
@@ -30,6 +32,7 @@ public:
     // What the model has on a title, by role name, or nothing if the library does not list it. Not filtered.
     Q_INVOKABLE QVariantMap find(const QString &titleId) const;
     int totalCount() const { return int(entries().size()); }
+    int outdatedGames() const;
 
     static void setHost(const CafeUiHost *host);
     // Reads the titles' meta.xml files. Call before the interface loads.

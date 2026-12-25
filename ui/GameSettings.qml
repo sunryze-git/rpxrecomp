@@ -148,7 +148,7 @@ Item {
                         : page.starting ? "Starting " + page.runningName + "…"
                         : page.running ? (page.runningTitle || "Another game") + " is running"
                         : page.entry.state === TitleLibrary.NotCompiled ? "Not compiled yet"
-                        : page.entry.state === TitleLibrary.Outdated ? "Outdated build"
+                        : page.entry.state === TitleLibrary.Outdated ? "Needs compiling again"
                         : page.needsRebuild ? "Rebuild needed for its mods" : "Ready to play"
                     textFormat: Text.PlainText
                     color: Theme.muted
@@ -175,7 +175,7 @@ Item {
                 CafeButton {
                     id: playButton
                     symbol: page.starting ? "" : "play"
-                    text: page.isRunning ? "Resume" : page.starting ? "Starting…" : "Play"
+                    text: page.isRunning ? "Resume" : page.starting ? "Starting…" : page.compiled || !page.entry.titleId ? "Play" : "Compile and play"
                     primary: !page.running || page.isRunning
                     KeyNavigation.left: stopButton.visible ? stopButton : null
                     enabled: page.canPlay

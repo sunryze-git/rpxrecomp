@@ -77,8 +77,9 @@ int main() {
     host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = running, *count = 2; };
     host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found, *count = 1; };
     TitleLibrary::setHost(&host);
+    assert(!model.outdatedGames());
     TitleLibrary::reload();
-    assert(model.totalCount() == 3);
+    assert(model.totalCount() == 3 && model.outdatedGames() == 1);
     const auto state = [&](const QString &name) {
         for (int row = 0; row < model.rowCount(); ++row)
             if (model.data(model.index(row, 0), TitleLibrary::NameRole).toString() == name)

@@ -133,7 +133,7 @@ Item {
         return ""
     }
     readonly property string titleStatus: currentTitle.state === TitleLibrary.NotCompiled ? "Not compiled yet"
-        : currentTitle.state === TitleLibrary.Outdated ? "Outdated build"
+        : currentTitle.state === TitleLibrary.Outdated ? "Needs compiling again"
         : currentNeedsRebuild ? "Rebuild needed for its mods" : "Ready to play"
 
     Column {
@@ -273,12 +273,14 @@ Item {
         onAccepted: NandStore.importTitle(selectedFolder.toString())
     }
 
-    // A system build that was stopped, failed or was made for an older Cafe. Games do not wait for it.
+    // Games that a Cafe update made outdated, else a system build that was stopped, failed or was made for an
+    // older Cafe. Games do not wait for that one.
     Rectangle {
         id: setupBanner
+        readonly property int games: titles.outdatedGames
         readonly property int unbuilt: NandStore.systemTotal - NandStore.systemBuilt - NandStore.systemOutdated
         visible: page.hasTitles && !page.running && !page.starting && !NandStore.busy && !Preferences.setupDismissed
-                 && NandStore.systemBuilt < NandStore.systemTotal && NandStore.systemBuilt + NandStore.systemOutdated > 0
+                 && (games > 0 || NandStore.systemBuilt < NandStore.systemTotal && NandStore.systemBuilt + NandStore.systemOutdated > 0)
         x: page.gutter
         y: header.height
         width: page.span
@@ -291,7 +293,12 @@ Item {
             x: Theme.s4
             width: bannerActions.x - 2 * Theme.s4
             anchors.verticalCenter: parent.verticalCenter
-            text: "Optional system apps: " + NandStore.systemBuilt + " of " + NandStore.systemTotal + " ready"
+            text: setupBanner.games > 0
+                ? setupBanner.games + (setupBanner.games === 1 ? " game needs" : " games need") + " compiling again"
+                  + (NandStore.playBlocked ? " before you can play. " + NandStore.playBlocked + "."
+                     : setupBanner.games === 1 ? ". It compiles when you play it. Your saves stay."
+                     : ". Each one compiles when you play it. Your saves stay.")
+                : "Optional system apps: " + NandStore.systemBuilt + " of " + NandStore.systemTotal + " ready"
                 + (NandStore.systemOutdated > 0 ? ", " + NandStore.systemOutdated + " to rebuild" : "")
                 + (setupBanner.unbuilt > 0 ? ", " + setupBanner.unbuilt + " not built yet" : "") + ". Games run without them."
             color: Theme.ink
@@ -313,7 +320,8 @@ Item {
                 }
             }
             CafeButton {
-                readonly property bool blocked: NandStore.buildBlocked.length > 0
+                readonly property bool blocked: (setupBanner.games > 0 ? NandStore.playBlocked : NandStore.buildBlocked).length > 0
+                visible: blocked || setupBanner.games === 0
                 text: blocked ? "Open Storage" : setupBanner.unbuilt > 0 ? "Resume building apps" : "Rebuild apps"
                 onClicked: blocked ? page.openStorage() : NandStore.build()
             }
@@ -583,7 +591,7 @@ Item {
             CafeButton {
                 id: playButton
                 symbol: page.starting ? "" : "play"
-                text: page.starting ? "Starting…" : "Play"
+                text: page.starting ? "Starting…" : page.needsCompile ? "Compile and play" : "Play"
                 // Starting this one ends the running one, so Resume comes first.
                 primary: !page.running
                 enabled: !page.starting && !page.host.stopping && !NandStore.busy && page.currentTitle.titleId.length > 0 && !(page.running && page.needsCompile)

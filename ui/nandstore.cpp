@@ -412,6 +412,11 @@ QString NandStore::partsBlocked(const QStringList &parts, const QString &place) 
 
 QString NandStore::buildBlocked() const { return partsBlocked(missingCore(), "above"); }
 
+QString NandStore::playBlocked() const {
+    const QStringList core = missingCore();
+    return core.isEmpty() ? QString() : partsBlocked(core);
+}
+
 QString NandStore::importBlocked() const {
     if (tool.isEmpty()) return no_recompiler();
     if (!initialized) return "Create the console storage first";
@@ -1189,7 +1194,7 @@ void NandStore::buildGame(const QString &job, const QString &id, const QString &
     building = id;
     building_name = name;
     const QStringList core = missingCore();
-    const QString blocked = core.isEmpty() ? QString() : partsBlocked(core);
+    const QString blocked = playBlocked();
     if (job == "play" && !blocked.isEmpty())
         return finish("Cafe's system files need compiling first. " + blocked + ".", false);
     if (core.isEmpty()) return buildTitleBundle(job, id, name, std::move(then));

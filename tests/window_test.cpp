@@ -2151,6 +2151,53 @@ int main(int argc, char **argv) {
         TitleLibrary::setTitles(titles, 2);
         end({});
     }
+    // Games that an update of Cafe made outdated: the Library counts them until none is left, and says first when
+    // the dump that Cafe's own files are compiled from is missing.
+    {
+        static std::vector<CafeUiBundle> found;
+        const auto bundles = host.bundles;
+        host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found.data(), *count = uint32_t(found.size()); };
+        host.rescan = [](void *, const CafeUiTitle **, uint32_t *count) { *count = 0; };
+        const CafeUiBundle first{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000001/game.so", "old"}, second{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/game.so", "old"},
+            iosu{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""}, root{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""}, oldRoot{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", "old"};
+        for (const char *low : {"10000001", "10000002"}) write(base + "/nand/mlc/usr/title/00050000/" + low + "/code/game.rpx", "rpx");
+        const auto show = [&](std::vector<CafeUiBundle> list) {
+            found = std::move(list);
+            TitleLibrary::reload();
+            nand->recheck();
+        };
+        const QString kept = nand->dumpsPath();
+        open(0);
+        show({first, second, iosu, root});
+        CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") && find("Needs compiling again")
+              && find("Compile and play") && !find("Play") && !find("Open Storage"));
+        // Without the dump, but with Cafe's own files ready, the games still compile.
+        nand->setDumpPath(base + "/no dump");
+        CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") && !find("Open Storage"));
+        show({first, iosu, oldRoot});
+        CHECK(!nand->playBlocked().isEmpty() && find("1 game needs compiling again before you can play. " + nand->playBlocked() + ".") && find("Open Storage"));
+        click(find("Open Storage"));
+        CHECK(shell->property("page").toInt() == 2);
+        nand->setDumpPath(kept);
+        show({first, iosu, root});
+        open(0);
+        CHECK(find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
+        // Not now hides it until Cafe restarts.
+        click(find("Not now"));
+        CHECK(!find("Not now") && !find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
+        preferences->setProperty("setupDismissed", false);
+        CHECK(find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
+        find("Not now")->forceActiveFocus(Qt::TabFocusReason);
+        CHECK(focused() == "Not now");
+        show({iosu, root});
+        CHECK(scrollerOf(window.contentItem())->hasActiveFocus());
+        CHECK(!find("1 game needs compiling again. It compiles when you play it. Your saves stay.") && find("Not compiled yet"));
+        host.bundles = bundles;
+        host.rescan = nullptr;
+        TitleLibrary::setTitles(titles, 2);
+        nand->recheck();
+        CHECK(find("Play") && !find("Compile and play"));
+    }
     // With nothing to lose the window closes and Cafe quits.
     CHECK(quits == 1);
     window.close();

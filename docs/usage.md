@@ -121,7 +121,7 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 
 | Action | Result |
 |---|---|
-| Select a game and press Return or controller A | Starts that game. One that is not compiled yet, has an outdated build or needs a rebuild for its mods is compiled first. A build is outdated when it was made for another version of Cafe or before the game's files changed |
+| Select a game and press Return or controller A | Starts that game. One that is not compiled yet, needs compiling again or needs a rebuild for its mods is compiled first, and its button says **Compile and play**. A game needs compiling again when its build was made for another version of Cafe or before the game's files changed |
 | Press Up or Down, or Left or Right | Goes from row to row on a page, or along the controls of one row |
 | Press Y on a controller, or the Menu key | Opens the selected game's **Game settings**, or those of a game that is starting |
 | Escape, Guide or L3 + R3 during play | Opens the menu. The game does not see L3 or R3 if both go down within 50 ms |
