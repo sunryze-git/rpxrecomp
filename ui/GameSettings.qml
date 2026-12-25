@@ -74,7 +74,8 @@ Item {
         ControlLabel {
             id: slash
             parent: header.line
-            x: backButton.x + backButton.width
+            // Clear of the focus outline, which is outside the button.
+            x: backButton.x + backButton.width + Theme.s2
             anchors.verticalCenter: parent.verticalCenter
             text: "/"
             color: Theme.muted
