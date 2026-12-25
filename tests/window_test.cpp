@@ -1215,6 +1215,9 @@ int main(int argc, char **argv) {
     end({});
     window.resize(1280, 720);
     settings(kSecond);
+    // The outline around the back link, 2 pixels wide and 2 away, does not cover what follows.
+    const QQuickItem *backLink = with("symbol", "back");
+    CHECK(find("/")->x() >= backLink->x() + backLink->width() + 4);
     // Back goes to the same title in the Library.
     press(Qt::Key_Back, true);
     CHECK(focused() == "Game settings" && shell->property("page") == 0 && shell->property("selectedId") == kSecond);
