@@ -15,11 +15,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
+#include <thread>
 
 namespace iosu {
 namespace {
@@ -784,6 +786,12 @@ constexpr uint32_t kMcpBlockSize = 0x12D8, kMcpBlockTitle = 0, kMcpBlockPartitio
 // The prepare reply embeds MCPPPrepareTitleInfo at +0x68.
 constexpr uint32_t kMcpCodegenSize = 0x68 + 0x1124, kMcpCodegenCore = 0x68 + 0x1128;
 constexpr uint32_t kMcpOverlayArena = 0x68 + 0x1130;
+// MCP starts the PowerPC side before its title scan of the MLC has finished, and until the scan
+// has reached a title, it answers the request to prepare it with kNotFound, as it does for a
+// title that is not there. Tries are counted, not time, which also passes while the guest is
+// paused. The longest wait measured for a scan under slow storage was 92 tries.
+int g_mcp_scan_tries = 1000;
+constexpr std::chrono::milliseconds kMcpScanPoll{10};
 Handle *g_ppc_mcp;
 
 // A request of the PowerPC kernel's client, made with the runtime lock held, which waits there for
@@ -907,7 +915,15 @@ int32_t launch_title(uint32_t upid, uint64_t title_id, TitleMemory &memory) {
     if (!(g_recompiled >> kMcpPid & 1)) return kOk;
     uint32_t partition = ppc_partition(upid);
     int32_t result = mcp_title_request(kMcpPartitionTitles, title_id, partition);
-    if (result >= 0) result = mcp_title_request(kMcpPrepareTitle, title_id, partition, &memory);
+    if (result >= 0) {
+        int tries = 1;
+        auto prepare = [&] { return mcp_title_request(kMcpPrepareTitle, title_id, partition, &memory); };
+        while ((result = prepare()) == kNotFound && tries++ < g_mcp_scan_tries) {
+            sched_leave();
+            std::this_thread::sleep_for(kMcpScanPoll);
+            sched_enter();
+        }
+    }
     return result < 0 ? result : mcp_title_request(kMcpLaunchTitle, title_id, partition);
 }
 
