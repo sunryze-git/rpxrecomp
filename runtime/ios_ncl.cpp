@@ -154,7 +154,8 @@ class Ncl : public ios::Device {
     // An IPv4 setting of the interface while it is up, else 0.
     static uint32_t assigned(uint32_t interface, uint32_t value) { return interface_up(interface) ? value : 0; }
 
-    int32_t command(const ios::Ioctl &request) {
+public:
+    int32_t ioctl(int32_t, const ios::Ioctl &request) override {
         uint32_t in = request.in.addr, out = request.out.addr;
         auto fits = [&](uint32_t in_size, uint32_t out_size) {
             return request.in.len >= in_size && request.out.len >= out_size;
@@ -314,9 +315,6 @@ class Ncl : public ios::Device {
         if (reported.insert(request.cmd).second) log_line("ncl: command 0x%x is not implemented", request.cmd);
         return ios::kInvalid;
     }
-
-public:
-    int32_t ioctl(int32_t, const ios::Ioctl &request) override { return command(request); }
 };
 
 const ios::Registration g_ncl("/dev/net/ifmgr/ncl", std::make_unique<Ncl>());

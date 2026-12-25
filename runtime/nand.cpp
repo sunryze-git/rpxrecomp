@@ -234,7 +234,7 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
 }
 
 // Only adds directories: what is there stays, also under names in another letter case, which guests find too.
-bool Nand::make_mii_directory(std::string &error) {
+void Nand::make_mii_directory(std::string &error) {
     std::string path = root_;
     for (const char *name : kMiiDirectories) {
         path += "/" + find_name(path, name);
@@ -242,12 +242,11 @@ bool Nand::make_mii_directory(std::string &error) {
         if (mkdir(path.c_str(), 0755) != 0) {
             const int reason = errno;
             error = "cannot create " + path + ", which games that use Miis need: " + (reason == EEXIST ? "something else has its name" : strerror(reason));
-            return false;
+            return;
         }
         changed(path);
         sync_parent(path);
     }
-    return true;
 }
 
 std::unique_ptr<Nand> Nand::vol(const std::string &dir) {

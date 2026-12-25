@@ -240,8 +240,7 @@ void host_thread_ended(Process &process) {
     sched_notify(&tables.host_threads);
 }
 
-timespec deadline_time(uint64_t ticks, uint64_t now) {
-    uint64_t wait = ticks > now ? ticks - now : 0;
+timespec deadline_time(uint64_t wait) {
     timespec at;
     clock_gettime(CLOCK_MONOTONIC, &at);
     uint64_t nanos = at.tv_nsec + (wait % kTicksPerSecond) * 1000000000ull / kTicksPerSecond;
@@ -1002,13 +1001,13 @@ void wake_threads_for_exit() {
 bool sched_wait_until(uint64_t deadline, const void *key) {
     uint64_t now = os_ticks();
     if (now >= deadline) return false;
-    timespec at = deadline_time(guest_clock::host_wait_ticks(deadline - now), 0);
+    timespec at = deadline_time(guest_clock::host_wait_ticks(deadline - now));
     wait_on(key, &at);
     return true;
 }
 
 bool sched_wait_host_ticks(uint64_t wait_ticks, const void *key) {
-    timespec at = deadline_time(wait_ticks, 0);
+    timespec at = deadline_time(wait_ticks);
     return wait_on(key, &at);
 }
 
@@ -1126,7 +1125,7 @@ void threads_run_display() {
     sched_enter();
     if (user_quit) {
         if (Process *title = kernel::request_power_off()) {
-            const timespec deadline = deadline_time(2 * kTicksPerSecond, 0);
+            const timespec deadline = deadline_time(2 * kTicksPerSecond);
             while (!title->exiting && !wait_on(title, &deadline)) {}
             if (!title->exiting) log_line("Timed out waiting for the foreground title to exit");
         }
