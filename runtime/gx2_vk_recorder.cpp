@@ -1058,19 +1058,15 @@ std::shared_ptr<PendingReadback> Recorder::readback_async(const ImagePtr &image,
 
 static void warn_readback(size_t bytes, const char *reason, uint32_t width, uint32_t height,
                           VkFormat format, uint32_t mip, uint32_t layer_index) {
-    if (bytes <= 64 * 1024) return;
-    const char *log = std::getenv("RECOMP_LATTE_LOG_READBACKS");
-    if (!log || std::strcmp(log,"1") != 0) {
-        if (bytes <= 256 * 1024) return;
-        using Key = std::tuple<std::string,uint32_t,uint32_t,VkFormat>;
-        static std::map<Key,Uint64> warnings;
-        static std::mutex mutex;
-        std::lock_guard lock(mutex);
-        const auto now = SDL_GetTicks();
-        auto [it, inserted] = warnings.try_emplace(Key{reason,width,height,format},now);
-        if (!inserted && now - it->second < 1000) return;
-        it->second = now;
-    }
+    if (bytes <= 256 * 1024) return;
+    using Key = std::tuple<std::string,uint32_t,uint32_t,VkFormat>;
+    static std::map<Key,Uint64> warnings;
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    const auto now = SDL_GetTicks();
+    auto [it, inserted] = warnings.try_emplace(Key{reason,width,height,format},now);
+    if (!inserted && now - it->second < 1000) return;
+    it->second = now;
     std::fprintf(stderr,"Vulkan warning: large CPU readback (%zu KiB) reason=%s %ux%u fmt=%d mip=%u layer=%u\n",
                  bytes / 1024,reason,width,height,int(format),mip,layer_index);
 }
