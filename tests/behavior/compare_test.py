@@ -22,6 +22,8 @@ GOOD = {
     "wake_semaphore": "order=BDCA early=0",
     "wake_mutex": "order=BDCA early=0",
     "wake_queue": "order=BDCA early=0",
+    **{f"idle_core_{how}": SPREAD.format(5000).replace("count=100", "count=200") for how in ("resume", "semaphore", "message", "event")},
+    **{f"idle_core_{how}_waker": "call_ns=3000 before_return=0" for how in ("resume", "semaphore", "message", "event")},
     "mutex_inheritance": "order=HM",
     "sleep_100us": SPREAD.format(110000),
     "sleep_1ms": SPREAD.format(1010000),
@@ -53,7 +55,7 @@ def changed(name, old, new):
     return GOOD | {name: GOOD[name].replace(old, new)}
 
 
-def log(run, start="CAFE START version=2", end="CAFE DONE"):
+def log(run, start="CAFE START version=3", end="CAFE DONE"):
     return "\n".join(["noise", start, *(f"12:00 CAFE {name} {rest}" for name, rest in run.items()), end])
 
 
@@ -85,6 +87,9 @@ class Compare(unittest.TestCase):
             ("preempt_from_alarm", "preempts=1", "preempts=1", "preempts=0"),
             ("wake_semaphore", "BDCA", "BDCA", "ABCD"),
             ("mutex_inheritance", "HM", "HM", "MH"),
+            ("idle_core_resume", "median_ns=5000", "median_ns=12000", "median_ns=12001"),
+            ("idle_core_event_waker", "call_ns=3000", "call_ns=8000", "call_ns=8001"),
+            ("idle_core_event_waker", "before_return=0", "before_return=200", None),
             ("vsync_rate", "16683333", "16683000", "16666667"),  # 60 Hz instead of 59.94
             ("sleep_1ms", "median_ns=1010000", "median_ns=1110000", "median_ns=1110001"),
             ("sleep_1ms", "min_ns=1010000", "min_ns=999000", "min_ns=998999"),
@@ -119,9 +124,9 @@ class Compare(unittest.TestCase):
             ("missing or unknown", empty),
             ("missing or unknown", log(GOOD | {"new_test": "a=1"})),
             ("did not finish", log(GOOD, end="")),
-            ("DONE is not where", log(GOOD, start="CAFE DONE", end="CAFE START version=2")),
+            ("DONE is not where", log(GOOD, start="CAFE DONE", end="CAFE START version=3")),
             ("START is not where", log(GOOD) + "\n" + log(GOOD)),
-            ("not version", log(GOOD, start="CAFE START version=1")),
+            ("not version", log(GOOD, start="CAFE START version=2")),
             ("outside the run", "CAFE pad_history samples=1\n" + log(GOOD)),
             ("appears twice", log(GOOD, end="CAFE wake_queue order=ABCD early=0\nCAFE DONE")),
             ("has the value 'oops'", log(changed("sleep_1ms", "min_ns=1010000", "min_ns=oops"))),
@@ -130,6 +135,8 @@ class Compare(unittest.TestCase):
             ("has the value 'oops'", log(changed("clocks", "bus_hz=248625000", "bus_hz=oops"))),
             ("orders has the value", log(changed("read_order_one_client", "ABCD overlapped", "ABCA overlapped"))),
             ("orders has the value", log(changed("read_order_one_client", ",ABCD overlapped", " overlapped"))),
+            ("count has the value '0'", log(changed("idle_core_event", "count=200", "count=0"))),
+            ("before_return has the value '201'", log(changed("idle_core_event_waker", "return=0", "return=201"))),
             ("overlapped has the value '9'", log(changed("read_order_one_client", "overlapped=8", "overlapped=9"))),
             ("has the value '-1'", log(changed("pad_history", "16", "-1"))),
             ("the run reported", log(GOOD | {"error": "timeout_join=1"})),

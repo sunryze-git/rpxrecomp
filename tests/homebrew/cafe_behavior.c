@@ -244,6 +244,72 @@ static void wake_order(const char *name, int kind) {
     LOG("%s order=%s early=%d", name, order, early);
 }
 
+// --- Waking a thread of an idle core from another one, which goes on running ------------------------
+
+#define WAKES 200
+enum { RESUME = QUEUE + 1 };
+static atomic_bool started;
+
+static int idle_core_thread(int argc, const char **argv) {
+    (void)argc, (void)argv;
+    OSMessage message;
+    for (int n = 0; n < WAKES; n++) {
+        switch (object) {
+        case EVENT_AUTO: OSWaitEvent(&wake); break;
+        case SEMAPHORE: OSWaitSemaphore(&semaphore); break;
+        case QUEUE: OSReceiveMessage(&queue, &message, OS_MESSAGE_FLAGS_BLOCKING); break;
+        case RESUME: OSSuspendThread(OSGetCurrentThread()); break;
+        }
+        woken = now();
+        started = true;
+    }
+    return 0;
+}
+static bool parked(void) { return object == RESUME ? OSIsThreadSuspended(&workers[0].thread) : waiting(0); }
+// The spread is of the time from just before the call to the woken thread's first look at the clock after its own call
+// returned. call_ns is the median time of the waker's call. before_return counts the wakes in which the woken thread
+// looked at the clock before the waker did after its call. An interrupt between the two can add to it.
+// Nothing of this program runs on the woken core meanwhile, but the system may. The waker stays busy for up to 10 ms.
+// A later start may mean that the thread only ran because the waker went to sleep.
+static void wake_idle_core(const char *name, int kind) {
+    static uint32_t calls[WAKES];
+    OSMessage message = {0};
+    int before_return = 0;
+    if (OSGetCoreId() == SUBJECT_CORE) {
+        fail("waker_core", SUBJECT_CORE);
+        return;
+    }
+    object = kind;
+    OSInitEvent(&wake, FALSE, OS_EVENT_MODE_AUTO);
+    OSInitSemaphore(&semaphore, 0);
+    OSInitMessageQueue(&queue, messages, 4);
+    create(0, SUBJECT_CORE, 16, idle_core_thread);
+    resume(0);
+    for (int n = 0; n < WAKES && !failed; n++) {
+        started = false;
+        UNTIL(parked(), "park");
+        sleep_us(200); // time for the core to go idle
+        const uint32_t start = now();
+        switch (kind) {
+        case EVENT_AUTO: OSSignalEvent(&wake); break;
+        case SEMAPHORE: OSSignalSemaphore(&semaphore); break;
+        case QUEUE: OSSendMessage(&queue, &message, OS_MESSAGE_FLAGS_NONE); break;
+        case RESUME: OSResumeThread(&workers[0].thread); break;
+        }
+        const uint32_t returned = now();
+        while (!started && now() - start < us(10000)) {} // keeps this core busy, as a title's own work would
+        UNTIL(started, "idle_core");
+        samples[n] = woken - start;
+        calls[n] = returned - start;
+        before_return += (int32_t)(returned - woken) > 0;
+    }
+    join(0);
+    if (failed) return;
+    report(name, WAKES);
+    qsort(calls, WAKES, sizeof *calls, by_value);
+    LOG("%s_waker call_ns=%u before_return=%d", name, to_ns(calls[WAKES / 2]), before_return);
+}
+
 // --- Priority inheritance: L (20) holds a mutex H (10) wants while M (15) is busy ------------------
 
 static atomic_bool held, released;
@@ -623,7 +689,13 @@ static void wake_orders(void) {
     static const char *const names[] = {"wake_event_auto", "wake_event_manual", "wake_semaphore", "wake_mutex", "wake_queue"};
     for (int kind = EVENT_AUTO; kind <= QUEUE && !failed; kind++) wake_order(names[kind], kind);
 }
-static void (*const tests[])(void) = {clocks, preemptions, equal_priorities, wake_orders, inheritance, sleeps,
+static void idle_core_wakes(void) {
+    wake_idle_core("idle_core_resume", RESUME);
+    if (!failed) wake_idle_core("idle_core_semaphore", SEMAPHORE);
+    if (!failed) wake_idle_core("idle_core_message", QUEUE);
+    if (!failed) wake_idle_core("idle_core_event", EVENT_AUTO);
+}
+static void (*const tests[])(void) = {clocks, preemptions, equal_priorities, wake_orders, idle_core_wakes, inheritance, sleeps,
                                       periodic_alarm, vsync, audio_frames, gamepad, file_reads};
 
 int main(void) {
@@ -631,7 +703,7 @@ int main(void) {
     WHBLogCafeInit();
     WHBLogUdpInit();
     const bool graphics = WHBGfxInit();
-    LOG("START version=2");
+    LOG("START version=3");
     if (!graphics) fail("graphics", 0);
     for (unsigned n = 0; n < sizeof tests / sizeof *tests && !failed; n++) tests[n]();
     LOG("DONE");
