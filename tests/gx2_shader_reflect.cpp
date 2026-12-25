@@ -37,7 +37,6 @@ constexpr uint32_t kMemModelGlsl450 = 1;
 constexpr uint32_t kStorageUniformConstant = 0;
 constexpr uint32_t kStorageInput = 1;
 constexpr uint32_t kStorageOutput = 3;
-constexpr uint32_t kStoragePushConstant = 9;
 constexpr uint32_t kStoragePhysicalStorageBuffer = 5349;
 
 constexpr uint32_t kExecModelVertex = 0;
@@ -104,7 +103,6 @@ struct DecInfo {
 struct MemberDecInfo {
     uint32_t offset = UINT32_MAX;
     bool non_writable = false;
-    bool is_builtin = false;
 };
 
 } // namespace
@@ -124,7 +122,6 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
     std::unordered_map<uint64_t, MemberDecInfo> member_decs;
     std::unordered_map<uint32_t, uint32_t> var_types;
     std::unordered_map<uint32_t, uint32_t> var_storage;
-    std::unordered_map<uint32_t, uint32_t> ptr_value_types;
 
     auto member_key = [](uint32_t id, uint32_t idx) -> uint64_t {
         return (uint64_t(id) << 32) | idx;
@@ -188,7 +185,6 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
                 uint32_t dec = insn[3];
                 if (dec == kDecOffset && wc >= 5) md.offset = insn[4];
                 else if (dec == kDecNonWritable) md.non_writable = true;
-                else if (dec == kDecBuiltIn) md.is_builtin = true;
             }
             break;
         case kOpTypeInt:
@@ -216,21 +212,12 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
         case kOpTypePointer:
             if (wc >= 4) {
                 types[insn[1]] = {kOpTypePointer, insn[3], insn[2], 0, 0, {}};
-                ptr_value_types[insn[1]] = insn[3];
             }
             break;
         case kOpVariable:
             if (wc >= 4) {
                 var_types[insn[2]] = insn[1];
                 var_storage[insn[2]] = insn[3];
-            }
-            break;
-        case kOpLoad:
-            if (wc >= 4) {
-                auto ptr_it = ptr_value_types.find(insn[3]);
-                // Check storage class of pointer type if recorded via result id? Wait: insn[3] is pointer value id,
-                // not its type id. Check explicit Aligned operand whenever present on PhysicalStorageBuffer ops.
-                (void)ptr_it;
             }
             break;
         default:
@@ -259,7 +246,6 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
             if (vt != value_types.end()) {
                 auto ti = types.find(vt->second);
                 if (ti != types.end() && ti->second.storage_class == kStoragePhysicalStorageBuffer) {
-                    ++mod.physical_mem_ops;
                     if (wc < 6 || !(insn[4] & kMemAccessAlignedMask)) {
                         ++mod.unaligned_physical_mem_ops;
                     } else {
@@ -274,7 +260,6 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
             if (vt != value_types.end()) {
                 auto ti = types.find(vt->second);
                 if (ti != types.end() && ti->second.storage_class == kStoragePhysicalStorageBuffer) {
-                    ++mod.physical_mem_ops;
                     if (wc < 5 || !(insn[3] & kMemAccessAlignedMask)) {
                         ++mod.unaligned_physical_mem_ops;
                     } else {
@@ -311,7 +296,6 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
         if (auto si = struct_strides.find(tid); si != struct_strides.end()) rs.runtime_array_stride = si->second;
         for (uint32_t m = 0; m < ti.members.size(); ++m) {
             ReflectedMember rm;
-            rm.index = m;
             if (auto mni = member_names.find(member_key(tid, m)); mni != member_names.end())
                 rm.name = mni->second;
             if (auto mdi = member_decs.find(member_key(tid, m)); mdi != member_decs.end()) {
@@ -339,7 +323,6 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
             auto di = decs.find(vid);
             if (di == decs.end() || !di->second.has_set || !di->second.has_binding) continue;
             ReflectedBinding rb;
-            rb.var_id = vid;
             if (auto ni = names.find(vid); ni != names.end()) rb.name = ni->second;
             rb.set = di->second.set;
             rb.binding = di->second.binding;
@@ -353,10 +336,7 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
             auto di = decs.find(vid);
             if (di == decs.end() || di->second.is_builtin || !di->second.has_location) continue;
             ReflectedIoVar io;
-            io.var_id = vid;
-            if (auto ni = names.find(vid); ni != names.end()) io.name = ni->second;
             io.is_output = (sc == kStorageOutput);
-            io.has_location = true;
             io.location = di->second.location;
             io.index = di->second.index;
             io.numeric = resolve_numeric(var_types[vid]);
@@ -371,7 +351,6 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
         }
     }
 
-    (void)kStoragePushConstant;
     return mod;
 }
 
