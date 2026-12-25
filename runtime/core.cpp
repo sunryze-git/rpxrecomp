@@ -1041,7 +1041,8 @@ Process *create_program(const RecompBundle *bundle) {
     if (bundle->title_id) {
         auto root = mods::default_mods_dir(nand().root_directory());
         if (root.empty()) return process;
-        auto enabled = mods::discover_mods(root, bundle->title_id);
+        const char *program = bundle->module_count ? bundle->modules[0].sha256 : nullptr;
+        auto enabled = mods::discover_mods(root, bundle->title_id, program ? program : "");
         if (enabled.empty()) return process;
         std::vector<std::string> overlays;
         for (const auto &mod : enabled)

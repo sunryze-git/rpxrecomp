@@ -127,6 +127,23 @@ bool patch_value(std::string s, std::vector<uint8_t> &b) {
   }
   return parse_bytes(s, b);
 }
+bool valid_package(const std::string &s) {
+  return !s.empty() && s.size() <= 64 && s.front() != '-' &&
+         std::ranges::all_of(s, [](char c) {
+           return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+         });
+}
+bool valid_version(const std::string &s) {
+  int parts = 0;
+  for (size_t at = 0; at <= s.size(); ++parts) {
+    const auto part = s.substr(at, s.find('.', at) - at);
+    if (part.empty() || part.size() > 9 || (part.size() > 1 && part[0] == '0') ||
+        !std::ranges::all_of(part, [](char c) { return c >= '0' && c <= '9'; }))
+      return false;
+    at += part.size() + 1;
+  }
+  return parts == 3;
+}
 } // namespace
 bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
                     std::string &error) {
@@ -201,7 +218,13 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
     uint64_t n = 0;
     if (key == "name")
       m.name = s;
-    else if (key == "enabled") {
+    else if (key == "id" || key == "version") {
+      if (!(key == "id" ? valid_package(s) : valid_version(s))) {
+        error = "invalid " + key;
+        return false;
+      }
+      (key == "id" ? m.package : m.version) = s;
+    } else if (key == "enabled") {
       if (val != "true" && val != "false") {
         error = "invalid enabled value";
         return false;
@@ -245,7 +268,7 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
         error = "invalid plugin path";
         return false;
       }
-    } else if (key == "patches" || key == "code_hooks") {
+    } else if (key == "programs" || key == "patches" || key == "code_hooks") {
       if (val.starts_with('[') && val.ends_with(']'))
         val = trim(val.substr(1, val.size() - 2));
       else if (val.starts_with('[') || val.ends_with(']')) {
@@ -260,7 +283,14 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
       std::string item;
       while (std::getline(items, item, ',')) {
         item = unquote(item);
-        if (key == "patches") {
+        if (key == "programs") {
+          if (item.size() != 64 || !std::ranges::all_of(item, [](unsigned char c) { return std::isxdigit(c); })) {
+            error = "invalid programs hash";
+            return false;
+          }
+          std::ranges::transform(item, item.begin(), [](unsigned char c) { return std::tolower(c); });
+          m.programs.push_back(std::move(item));
+        } else if (key == "patches") {
           std::string path;
           if (!mod_path(dir, item, path)) {
             error = "invalid patch path";
@@ -327,12 +357,19 @@ std::vector<Mod> discover_all_mods(const std::string &root,
   return out;
 }
 
-std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
+std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id,
+                               const std::string &program_sha256) {
   auto out = discover_all_mods(root);
   std::erase_if(out, [title_id](const Mod &m) {
     return !m.enabled ||
            (title_id && std::find(m.title_ids.begin(), m.title_ids.end(),
                                   title_id) == m.title_ids.end());
+  });
+  std::erase_if(out, [&](const Mod &m) {
+    if (m.programs.empty() || std::ranges::find(m.programs, program_sha256) != m.programs.end())
+      return false;
+    std::fprintf(stderr, "mods: skipping %s: made for another version of this title\n", m.id.c_str());
+    return true;
   });
   return out;
 }
