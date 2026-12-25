@@ -1,6 +1,7 @@
 // gx2::read_level and write_level over tiled and linear surfaces large enough to split across host
 // workers. Prints a digest of every level read; check-surface compares the digests with and without
 // workers. Writing a level and reading it back must give the same bytes.
+#include "console_tiling.h"
 #include "gx2.h"
 #include <bit>
 #include <cassert>
@@ -21,12 +22,6 @@ struct Case {
     bool depth_order;
 };
 
-uint64_t digest(const std::vector<uint8_t> &bytes) {
-    uint64_t hash = 0xCBF29CE484222325ull;
-    for (uint8_t byte : bytes) hash = (hash ^ byte) * 0x100000001B3ull;
-    return hash;
-}
-
 gx2::Surface make_surface(const Case &c, uint32_t address) {
     gx2::Surface s{};
     s.dim = c.dim;
@@ -45,11 +40,11 @@ gx2::Surface make_surface(const Case &c, uint32_t address) {
 
 void check_dirty_rows() {
     for (uint32_t mode : {0u,1u,2u,3u,4u,5u,6u,7u,16u})
-    for (uint32_t format : {0x1au,0x31u,0x33u,0x05u,0x11u})
+    for (uint32_t format : {0x01u,0x1au,0x31u,0x33u,0x05u,0x11u})
     for (uint32_t swizzle = 0; swizzle < 0x800; swizzle += 0x100) {
         const bool depth = format == 5 || format == 0x11;
         const bool volume = swizzle & 0x100;
-        auto s = make_surface({format,mode ? mode : 16,131,97,4,volume ? 2u : 5u,3,depth},0x100000);
+        auto s = make_surface({format,mode ? mode : 16,131,97,8,volume ? 2u : 5u,3,depth},0x100000);
         s.swizzle = swizzle;
         gx2::calc_surface(s);
         s.tile_mode = mode;
@@ -57,7 +52,7 @@ void check_dirty_rows() {
         for (uint32_t mip = 0; mip < s.mip_levels; ++mip) {
             const auto info = gx2::surface_level_info(s,mip);
             const uint32_t base = !mip ? uint32_t(s.image) : s.mipmaps + (mip == 1 ? 0u : uint32_t(s.mip_offsets[mip-1]));
-            const uint32_t slices = volume ? 4 >> mip : 4;
+            const uint32_t slices = volume ? 8 >> mip : 8;
             for (uint32_t slice = 0; slice < slices; ++slice) {
                 uint32_t width, height;
                 auto old = gx2::read_level(s,mip,slice,width,height,depth);
@@ -72,6 +67,24 @@ void check_dirty_rows() {
             }
         }
     }
+}
+
+void check_console_tiling() {
+    bool ok = true;
+    for (const auto &c : kConsoleTiling) {
+        const auto s = console_volume(c, ppc_mem, 0x100000);
+        std::vector<uint8_t> texels;
+        for (uint32_t slice = 0; slice < c.depth >> c.level; ++slice) {
+            uint32_t width, height;
+            const auto rows = gx2::read_level(s, c.level, slice, width, height);
+            texels.insert(texels.end(), rows.begin(), rows.end());
+        }
+        if (fnv1a(texels) == c.digest) continue;
+        std::fprintf(stderr, "surface_test: format %#x mode %u shift %u swizzle %#x level %u differs from the console\n",
+                     c.format, c.tile_mode, c.shift, c.swizzle, c.level);
+        ok = false;
+    }
+    assert(ok);
 }
 
 void check_cube_mips() {
@@ -179,6 +192,7 @@ int main() {
     if (map == MAP_FAILED || mprotect(map, window, PROT_READ | PROT_WRITE)) return 1;
     ppc_mem = static_cast<uint8_t *>(map);
     check_limits();
+    check_console_tiling();
     check_dirty_rows();
     check_cube_mips();
     std::mt19937_64 rng(11);
@@ -189,6 +203,8 @@ int main() {
         {0x01, 4, 2048, 1024, 1, 1, 2, false}, {0x05, 4, 1920, 1080, 1, 1, 1, false},
         {0x1f, 4, 1024, 512, 1, 1, 2, false},  {0x23, 2, 512, 512, 1, 1, 1, false},
         {0x31, 4, 2048, 2048, 1, 1, 3, false}, {0x33, 4, 1024, 1024, 1, 1, 1, false},
+        {0x1a, 3, 512, 512, 8, 5, 2, false},   {0x1a, 7, 512, 512, 8, 5, 2, true},
+        {0x31, 7, 1024, 1024, 8, 5, 2, false},  {0x23, 7, 256, 256, 4, 5, 1, false},
         {0x1a, 4, 1024, 512, 3, 5, 1, false},  {0x11, 4, 1280, 720, 1, 1, 1, true},
     };
     uint32_t address = 0x10000000;
@@ -205,7 +221,7 @@ int main() {
                 uint32_t width, height;
                 const auto bytes = gx2::read_level(s, level, slice, width, height, c.depth_order);
                 std::printf("%x %u %ux%u level %u slice %u: %016llx\n", c.format, c.tile_mode, c.width, c.height,
-                            level, slice, (unsigned long long)digest(bytes));
+                            level, slice, (unsigned long long)fnv1a(bytes));
                 std::vector<uint8_t> written(bytes.size());
                 for (auto &byte : written) byte = uint8_t(rng());
                 gx2::write_level(s, level, slice, written, c.depth_order);

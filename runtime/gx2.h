@@ -208,6 +208,12 @@ struct LevelInfo {
 bool is_block_compressed(uint32_t format);
 uint32_t format_bits(uint32_t format);
 LevelInfo surface_level_info(const Surface &surface, uint32_t level);
+// The slices whose bytes, at pitch * height elements each, hold one slice's elements. A thin slice has its own.
+// Slices of a thick tile share theirs.
+struct SliceGroup {
+    uint32_t first, count;
+};
+SliceGroup slice_group(uint32_t tile_mode, uint32_t bpp, uint32_t slice);
 // Fills in the tile mode, sizes, alignment, pitch and mip offsets of a surface.
 void calc_surface(Surface &surface);
 // Reads one slice of one mip level out of its tiled layout into rows of elements.

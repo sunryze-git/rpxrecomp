@@ -2290,7 +2290,7 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
             const auto *bytes = span.size ? mapped_memory(span.addr,span.size) : nullptr;
             const auto conversion = level ? TexelPipe::conversion(*level,image->format,aspect) : std::nullopt;
             covered = level && bytes && mip < image->info.mips && layer < image->info.layers && layer < level->slices &&
-                uint64_t(layer+1)*level->slice_bytes <= span.size && conversion &&
+                level->slice_bounds(layer).second <= span.size && conversion &&
                 (depth ? !mip : *conversion == TexelConversion::Raw || *conversion == TexelConversion::RotateA2);
             if (covered) loads.push_back({mip,layer,*level,span.addr,bytes,span.size});
         });
@@ -2337,10 +2337,11 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
         return bytes_uniform_word(slice_bytes, slice.size, word);
     };
     for (const auto &[mip,layer,level,base,bytes,size] : loads) {
-        const TextureSpan slice{base + layer*level.slice_bytes,level.slice_bytes};
+        const auto [first,end] = level.slice_bounds(layer);
+        const TextureSpan slice{uint32_t(base + first),uint32_t(end - first)};
         if (!target.owned.overlaps(slice)) {
             uint32_t uniform_word{};
-            const uint8_t *slice_bytes = bytes + size_t(layer) * level.slice_bytes;
+            const uint8_t *slice_bytes = bytes + first;
             if (find_uniform_word(slice, mip, slice_bytes, uniform_word)) {
                 if (!depth && uniform_word == 0) {
                     const VkImageSubresourceRange sub{color_aspect, mip, 1, layer, 1};

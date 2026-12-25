@@ -1,6 +1,7 @@
 // Render an oversized triangle covering a 32x32 target, then flip the AVM address.
 // The two pixel shaders differ only in their export swizzle.
 #include "audio_output.h"
+#include "console_tiling.h"
 #include "gx2.h"
 #include "gx2_frame_stats.h"
 #include "latte_cp.h"
@@ -17270,10 +17271,10 @@ void cpu_scan_after_draw(latte::Processor &cp, bool reuse) {
 }
 
 namespace tile_reference {
-// Frozen copy of the tiled element walk, read_level and write_level as of 619aa93.
-// The optimized versions must match it byte for byte.
-constexpr uint32_t kLinearGeneral = 0, kLinearAligned = 1, kMacroThin1 = 4, kMacroThin2 = 5, kMacroThin4 = 6,
-                   kLinearSpecial = 16, kMacroTileWidth = 32, kMacroTileHeight = 16;
+// A plain copy of the tiled element walk, read_level and write_level, one element at a time: 619aa93 with the
+// console's thick tiles added. The optimized versions must match it byte for byte.
+constexpr uint32_t kLinearGeneral = 0, kLinearAligned = 1, kMicroThick = 3, kMacroThin1 = 4, kMacroThin2 = 5,
+                   kMacroThin4 = 6, kMacroThick = 7, kLinearSpecial = 16, kMacroTileWidth = 32, kMacroTileHeight = 16;
 
 bool is_macro(uint32_t mode) { return mode >= kMacroThin1 && mode != kLinearSpecial; }
 uint32_t aspect_ratio(uint32_t mode) { return mode == kMacroThin2 ? 2 : mode == kMacroThin4 ? 4 : 1; }
@@ -17319,7 +17320,10 @@ template <typename Visit> void for_each_element(const gx2::Surface &surface, uin
         }
         return;
     }
-    const uint32_t micro_bytes = 64 * bytes;
+    // A thick tile holds four slices. A macro tiled one of 4 KiB is stored as two halves, each addressed on its own.
+    const uint32_t thick = info.tile_mode == kMicroThick || info.tile_mode == kMacroThick ? 4 : 1;
+    const uint32_t micro_bytes = 64 * bytes * thick, micro_slice = slice % thick * 64 * bytes;
+    const uint64_t tile_slice_offset = slice / thick * slice_bytes * thick;
     if (!is_macro(info.tile_mode)) {
         const uint64_t pitch_tiles = info.pitch / 8;
         for (uint32_t y = 0; y < height; y++) {
@@ -17327,7 +17331,7 @@ template <typename Visit> void for_each_element(const gx2::Surface &surface, uin
             const size_t row_idx = (size_t)y * width * bytes;
             for (uint32_t x = 0; x < width; x++) {
                 const uint64_t within = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes;
-                const uint64_t off = slice_offset + (uint64_t)micro_bytes * ((x >> 3) + y_tile) + within;
+                const uint64_t off = tile_slice_offset + (uint64_t)micro_bytes * ((x >> 3) + y_tile) + micro_slice + within;
                 visit(row_idx + (size_t)x * bytes, base + (uint32_t)off);
             }
         }
@@ -17337,10 +17341,11 @@ template <typename Visit> void for_each_element(const gx2::Surface &surface, uin
     constexpr uint64_t group_mask = (1u << group_bits) - 1;
     const uint32_t pipe_swizzle = (surface.swizzle >> 8) & 1, bank_swizzle = (surface.swizzle >> 9) & 3;
     const uint32_t rotation = pipes * ((banks >> 1) - 1);
-    const uint32_t swizzle_xor = pipe_swizzle + pipes * bank_swizzle + slice * rotation;
+    const uint32_t swizzle_xor = pipe_swizzle + pipes * bank_swizzle + slice / thick * rotation;
     const uint32_t ratio = aspect_ratio(info.tile_mode);
     const uint32_t tile_width = kMacroTileWidth / ratio, tile_height = kMacroTileHeight * ratio;
-    const uint64_t tile_bytes = (uint64_t)tile_width * tile_height * bytes;
+    const uint32_t halves = micro_bytes == 4096 ? 2 : 1;
+    const uint64_t tile_bytes = (uint64_t)tile_width * tile_height * bytes * thick / halves;
     const uint64_t pitch_tiles = info.pitch / tile_width;
     for (uint32_t y = 0; y < height; y++) {
         const uint32_t y3 = y >> 3, y4 = y >> 4, y5 = y >> 5;
@@ -17350,12 +17355,13 @@ template <typename Visit> void for_each_element(const gx2::Surface &surface, uin
             const uint32_t x3 = x >> 3, x4 = x >> 4;
             uint32_t pipe = (y3 ^ x3) & 1;
             uint32_t bank = ((y5 ^ x3) & 1) | (((y4 ^ x4) & 1) << 1);
-            uint32_t bank_pipe = ((pipe + pipes * bank) ^ swizzle_xor) & 7u;
+            const uint64_t in_tile = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes + micro_slice;
+            const uint64_t half = halves == 2 ? in_tile / 2048 : 0, within = in_tile - half * 2048;
+            uint32_t bank_pipe = ((pipe + pipes * bank) ^ swizzle_xor ^ (half ? 6u : 0u)) & 7u;
             pipe = bank_pipe & 1u;
             bank = bank_pipe >> 1;
-            const uint64_t within = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes;
             const uint64_t tile_offset = (x / tile_width + y_tile) * tile_bytes;
-            const uint64_t total = within + ((tile_offset + slice_offset) >> (bank_bits + pipe_bits));
+            const uint64_t total = within + ((tile_offset + (slice / thick + half) * slice_bytes * thick / halves) >> (bank_bits + pipe_bits));
             const uint64_t off = (uint64_t)bank << (pipe_bits + group_bits) | (uint64_t)pipe << group_bits |
                                  (total & group_mask) | (total & ~group_mask) << (bank_bits + pipe_bits);
             visit(row_idx + (size_t)x * bytes, base + (uint32_t)off);
@@ -17434,7 +17440,7 @@ void write_level(const gx2::Surface &surface, uint32_t level, uint32_t slice, co
 }
 }
 
-// read_level and write_level against the frozen reference: every tile mode, element size, odd size,
+// read_level and write_level against the plain reference: every tile mode, element size, odd size,
 // swizzle, slice, mip level and sample order, with short write data.
 void tiled_level_copies() {
     constexpr size_t kWindow = 12u << 20;
@@ -17464,7 +17470,7 @@ void tiled_level_copies() {
             surface.dim = mode == 3 || mode == 7 ? 2 : 1;
             surface.width = size[0] * (gx2::is_block_compressed(format) ? 4 : 1);
             surface.height = size[1] * (gx2::is_block_compressed(format) ? 4 : 1);
-            surface.depth = 4;
+            surface.depth = 8;
             surface.mip_levels = 4;
             surface.format = format;
             surface.tile_mode = mode;
@@ -17474,7 +17480,7 @@ void tiled_level_copies() {
             surface.mipmaps = kImage + ((surface.image_size + 0xFFF) & ~0xFFFu);
             const size_t extent = surface.mipmaps - kImage + surface.mipmap_size + 0x10000;
             assert(extent <= kWindow);
-            const uint32_t level = next % 4, slice = next % 4;
+            const uint32_t level = next % 4, slice = next % 7 % (surface.dim == 2 ? 8 >> level : 8);
             const bool depth_order = (next / 4) & 1;
             fill(extent);
             uint32_t width = 0, height = 0, ref_width = 0, ref_height = 0;
@@ -18425,12 +18431,12 @@ void device_capabilities() {
     }
 }
 
-// The GPU DetileToLinear kernel against the CPU read_level reference. Modes listed in
-// expected_fail are known GPU gaps; one that starts matching fails the test so the list shrinks.
+// The GPU DetileToLinear kernel against what a Wii U reads and against the CPU read_level reference. Modes listed
+// in expected_fail are known GPU gaps; one that starts matching fails the test so the list shrinks.
 void tiling_parity() {
     using namespace gx2::vk;
-    // Modes 3 and 7-15 match only because both sides lay them out as thin macro tiles; neither
-    // models thick, bank-swapped or 3D layouts yet, so parity says nothing about those.
+    // Modes 8-15 match only because both sides lay them out as thin macro tiles; neither
+    // models bank-swapped or 3D layouts, so parity says nothing about those.
     constexpr std::array<uint32_t, 0> expected_fail{};
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
@@ -18452,45 +18458,18 @@ void tiling_parity() {
           "create parity detile pipeline");
     vkDestroyShaderModule(device.logical(), module, nullptr);
     constexpr uint32_t base = 0x20000000;
-    const std::pair<uint32_t, uint32_t> formats[] = {{8, 0x01}, {16, 0x07}, {32, 0x1a}, {64, 0x1f}, {128, 0x22}};
-    const VkExtent2D sizes[] = {{64, 64}, {200, 40}};
-    const uint32_t swizzles[] = {0, 0x100, 0x600};
-    std::array<unsigned, 17> passed{}, failed{};
-    uint32_t seed = 0x9e3779b9u;
-    for (uint32_t mode = 0; mode <= 16; ++mode)
-    for (auto [bpp, format] : formats)
-    for (auto size : sizes)
-    for (uint32_t swizzle : swizzles)
-    for (bool depth_order : {false, true}) {
-        gx2::Surface s{};
-        s.image = base;
-        s.dim = 1;
-        s.mip_levels = s.depth = 1;
-        s.width = size.width;
-        s.height = size.height;
-        s.format = format;
-        // calc_surface picks its own mode for 0, so lay mode 0 out after the fact.
-        s.tile_mode = mode ? mode : 1;
-        gx2::calc_surface(s);
-        s.tile_mode = mode;
-        s.swizzle = (s.swizzle & ~0x700u) | swizzle;
-        const auto level = gx2::surface_level_info(s, 0);
-        std::vector<uint8_t> tiled(level.size);
-        for (auto &byte : tiled) {
-            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
-            byte = uint8_t(seed >> 24);
-        }
-        std::memcpy(ram + base, tiled.data(), tiled.size());
-        uint32_t width = 0, height = 0;
-        const auto expected = gx2::read_level(s, 0, 0, width, height, depth_order);
-        const uint32_t bytes = uint32_t(expected.size());
+    // One slice of a level through the kernel, in the size read_level gives.
+    auto detile = [&](const gx2::Surface &s, uint32_t mip, uint32_t slice, uint32_t width, uint32_t height, bool depth_order) {
+        const auto level = gx2::surface_level_info(s, mip);
+        const uint32_t level_address = !mip ? uint32_t(s.image) : s.mipmaps + (mip == 1 ? 0u : uint32_t(s.mip_offsets[mip - 1]));
+        const uint32_t bytes = width * height * (level.bpp / 8);
         auto output = std::make_shared<TransferBuffer>(device, (bytes + 3) & ~3u);
         VkBufferDeviceAddressInfo address_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         address_info.buffer = output->handle;
         const auto output_address = vkGetBufferDeviceAddress(device.logical(), &address_info);
-        const auto source = recorder.upload_data(std::as_bytes(std::span(tiled)), 4);
-        const auto dispatch = gx2::pack_conversion_dispatch(gx2::abi::KernelId::DetileToLinear, width, height, 0,
-            format, format, bpp | (depth_order ? 0x100u : 0u), level.pitch, width, level.tile_mode, s.swizzle,
+        const auto source = recorder.upload_data(std::as_bytes(std::span(ram + level_address, level.size)), 4);
+        const auto dispatch = gx2::pack_conversion_dispatch(gx2::abi::KernelId::DetileToLinear, width, height, slice,
+            s.format, s.format, level.bpp | (depth_order ? 0x100u : 0u), level.pitch, width, level.tile_mode, s.swizzle,
             level.height, 0, level.size, bytes, source.address, output_address);
         assert(dispatch.recipe.error.empty());
         const auto job = recorder.upload_data(std::as_bytes(std::span(&dispatch.job, 1)), alignof(gx2::abi::ConversionJobRecord));
@@ -18512,17 +18491,63 @@ void tiling_parity() {
                            offsetof(gx2::abi::PushConstants, job_records), sizeof(address), &address);
         const auto &groups = dispatch.recipe.group_count;
         vkCmdDispatch(cmd, groups[0], groups[1], groups[2]);
-        const auto actual = recorder.readback_storage({output->handle, 0, output_address}, bytes, ReadbackReason::Internal);
+        return recorder.readback_storage({output->handle, 0, output_address}, bytes, ReadbackReason::Internal);
+    };
+    bool console = true;
+    for (const auto &c : kConsoleTiling) {
+        const auto s = console_volume(c, ram, base);
+        std::vector<uint8_t> texels;
+        for (uint32_t slice = 0; slice < c.depth >> c.level; ++slice) {
+            const auto rows = detile(s, c.level, slice, c.width >> c.level, c.height >> c.level, false);
+            texels.insert(texels.end(), rows.begin(), rows.end());
+        }
+        if (fnv1a(texels) == c.digest) continue;
+        std::printf("tiling-parity: format %#x mode %u shift %u swizzle %#x level %u differs from the console\n",
+                    c.format, c.tile_mode, c.shift, c.swizzle, c.level);
+        console = false;
+    }
+    const std::pair<uint32_t, uint32_t> formats[] = {{8, 0x01}, {16, 0x07}, {32, 0x1a}, {64, 0x1f}, {128, 0x22}};
+    const VkExtent2D sizes[] = {{64, 64}, {200, 40}};
+    const uint32_t swizzles[] = {0, 0x100, 0x600};
+    std::array<unsigned, 17> passed{}, failed{};
+    uint32_t seed = 0x9e3779b9u;
+    for (uint32_t mode = 0; mode <= 16; ++mode)
+    for (auto [bpp, format] : formats)
+    for (auto size : sizes)
+    for (uint32_t swizzle : swizzles)
+    for (bool depth_order : {false, true})
+    for (uint32_t slice : {0u, 2u, 5u}) {
+        gx2::Surface s{};
+        s.image = base;
+        s.dim = 2;
+        s.mip_levels = 1;
+        s.depth = 7;
+        s.width = size.width;
+        s.height = size.height;
+        s.format = format;
+        // calc_surface picks its own mode for 0, so lay mode 0 out after the fact.
+        s.tile_mode = mode ? mode : 1;
+        gx2::calc_surface(s);
+        s.tile_mode = mode;
+        s.swizzle = (s.swizzle & ~0x700u) | swizzle;
+        const uint32_t size_bytes = gx2::surface_level_info(s, 0).size;
+        for (uint32_t i = 0; i < size_bytes; ++i) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            ram[base + i] = uint8_t(seed >> 24);
+        }
+        uint32_t width = 0, height = 0;
+        const auto expected = gx2::read_level(s, 0, slice, width, height, depth_order);
+        const auto actual = detile(s, 0, slice, width, height, depth_order);
         if (actual == expected) { ++passed[mode]; continue; }
         if (!failed[mode]++) {
             size_t first = 0;
             while (actual[first] == expected[first]) ++first;
-            std::printf("tiling-parity: mode %u bpp %u %ux%u pitch %u swizzle %#x depth_order %u differs at byte %zu\n",
-                        mode, bpp, width, height, level.pitch, swizzle, depth_order, first);
+            std::printf("tiling-parity: mode %u bpp %u %ux%u slice %u swizzle %#x depth_order %u differs at byte %zu\n",
+                        mode, bpp, width, height, slice, swizzle, depth_order, first);
         }
     }
     vkDestroyPipeline(device.logical(), pipeline, nullptr);
-    bool ok = true;
+    bool ok = console;
     for (uint32_t mode = 0; mode <= 16; ++mode) {
         const bool known = std::ranges::find(expected_fail, mode) != expected_fail.end();
         std::printf("tiling-parity: mode %u %u/%u match%s\n", mode, passed[mode], passed[mode] + failed[mode],
@@ -18569,7 +18594,7 @@ void depth_transcode_matrix() {
     const std::pair<uint32_t,uint32_t> rects[] = {{0,0},{0,64},{1032,40}};
     uint32_t cases = 0;
     for (const auto &[format,sampled] : formats)
-    for (uint32_t mode : {2u,4u})
+    for (uint32_t mode : {2u,3u,4u,7u})
     for (auto [offset,bytes] : rects)
     for (uint32_t color : sampled) {
         Resources resources(device,recorder);
@@ -18689,16 +18714,16 @@ void texel_pipe_parity() {
     const std::pair<uint32_t, VkFormat> raw[] = {{0x01, VK_FORMAT_R8_UINT}, {0x07, VK_FORMAT_R16_UINT},
         {0x1a, VK_FORMAT_R32_UINT}, {0x1f, VK_FORMAT_R32G32_UINT}, {0x22, VK_FORMAT_R32G32B32A32_UINT}};
     const VkExtent2D sizes[] = {{13, 7}, {64, 64}, {200, 40}};
-    for (uint32_t mode : {0u, 1u, 2u, 4u, 5u, 6u})
+    for (uint32_t mode : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u})
     for (auto [format, vk_format] : raw)
     for (auto size : sizes) {
-        auto s = surface(format, mode, size.width, size.height, 3, 2);
+        auto s = surface(format, mode, size.width, size.height, 6, 2);
         fill(base, s.image_size);
         if (s.mipmap_size) fill(mips_at, s.mipmap_size);
-        auto image = color_image(vk_format, size.width, size.height, 3, 2);
+        auto image = color_image(vk_format, size.width, size.height, 6, 2);
         const uint32_t bpe = gx2::format_bits(format) / 8;
         for (uint32_t mip : {0u, 1u})
-        for (uint32_t slice : {0u, 2u}) {
+        for (uint32_t slice : {0u, 2u, 5u}) {
             const auto level = TexelLevel::of(s, mip);
             assert(level && TexelPipe::conversion(*level, vk_format, VK_IMAGE_ASPECT_COLOR_BIT) == TexelConversion::Raw);
             uint32_t width, height;

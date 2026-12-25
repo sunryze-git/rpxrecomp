@@ -53,8 +53,6 @@ Other builds use the host coreinit, for example a single RPX file by default. Th
 
 - Vertex and pixel shaders can sample tiled textures and rendered mip levels.
 - Guest-memory texture uploads include the mip chain, volume textures included.
-- Volume textures in the thick tile modes 3 and 7 are read with the wrong layout
-  ([#277](https://github.com/sunryze-git/rpxrecomp/issues/277)).
 - A program that reads a drawn color image with the CPU can get the old memory. Drawn pixels stay on the GPU until the
   renderer itself needs them in guest memory, and `GX2Invalidate` and `GX2DrawDone` do not copy them back
   ([#244](https://github.com/sunryze-git/rpxrecomp/issues/244)).

@@ -35,8 +35,7 @@ uint32_t out_bytes(TexelConversion conversion, uint32_t bpp) {
 // The guest bytes a slice's elements can occupy, from the level's base. Kernels address the bytes
 // through 4-byte aligned references, so the range covers whole words.
 std::pair<VkDeviceSize, VkDeviceSize> slice_range(const TexelLevel &level, uint32_t slice) {
-    const VkDeviceSize first = VkDeviceSize(slice) * level.slice_bytes;
-    const VkDeviceSize end = first + level.slice_bytes;
+    const auto [first, end] = level.slice_bounds(slice);
     if (level.tile_mode <= 3 || level.tile_mode == 16) return {first & ~VkDeviceSize(3), align_up(end, 4)};
     return {first / kSliceGroup * kSliceGroup, align_up(end, kSliceGroup)};
 }
@@ -252,7 +251,7 @@ bool TexelPipe::loads(const TexelLevel &level, uint32_t slice, VkDeviceSize tile
         ((conversion != TexelConversion::Rgba8 && conversion != TexelConversion::Rgba32f) || level.bpp <= 16) &&
         (!depth || depth_stencil(level.format) || level.format == 5 || level.format == 0x0e ||
          (level.format == 0x13 && conversion == TexelConversion::DepthStencil && aspect == VK_IMAGE_ASPECT_COLOR_BIT)) &&
-        VkDeviceSize(slice + 1) * level.slice_bytes <= tiled_bytes && tiled_bytes <= UINT32_MAX;
+        level.slice_bounds(slice).second <= tiled_bytes && tiled_bytes <= UINT32_MAX;
 }
 
 void TexelPipe::load(const TexelLevel &level, uint32_t slice, VkDeviceAddress tiled, VkDeviceSize tiled_bytes,
@@ -336,7 +335,7 @@ bool TexelPipe::tiles(const ImagePtr &image, uint32_t mip, uint32_t layer, const
         mip < info.mips && layer < info.layers && slice < level.slices &&
         info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
         std::max(1u, image->extent.width >> mip) == level.width && std::max(1u, image->extent.height >> mip) == level.height &&
-        VkDeviceSize(slice + 1) * level.slice_bytes <= tiled_bytes && tiled_bytes <= UINT32_MAX;
+        level.slice_bounds(slice).second <= tiled_bytes && tiled_bytes <= UINT32_MAX;
 }
 
 bool TexelPipe::tile(const ImagePtr &image, uint32_t mip, uint32_t layer, const TexelLevel &level, uint32_t slice,
@@ -388,7 +387,7 @@ bool TexelPipe::tile_depth(const ImagePtr &image, uint32_t layer, const TexelLev
     if (!(info.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) || (!depth && !stencil) || layer >= info.layers ||
         slice >= level.slices || info.samples != VK_SAMPLE_COUNT_1_BIT || info.type == VK_IMAGE_VIEW_TYPE_3D ||
         !tiles_depth(image->format, base) || image->extent.width != level.width ||
-        image->extent.height != level.height || VkDeviceSize(slice + 1) * level.slice_bytes > tiled_bytes ||
+        image->extent.height != level.height || level.slice_bounds(slice).second > tiled_bytes ||
         tiled_bytes > UINT32_MAX)
         return false;
     const uint32_t pitch = uint32_t(align_up(level.width, 4));
@@ -455,7 +454,7 @@ void TexelPipe::tile_any(const ImagePtr &image, uint32_t mip, uint32_t layer, co
 bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const TexelLevel &level, uint32_t slice,
                       std::span<const Patch> patches) {
     const auto [lo, hi] = slice_range(level, slice);
-    const VkDeviceSize first = VkDeviceSize(slice) * level.slice_bytes, end = first + level.slice_bytes;
+    const auto [first, end] = level.slice_bounds(slice);
     size_t patched = 0;
     for (const auto &patch : patches) {
         if (patch.offset < first || patch.offset + VkDeviceSize(patch.bytes.size()) > end) return false;
@@ -468,7 +467,7 @@ bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const
         ? !mip && level.depth_order && tiles_depth(image->format, level.format) && layer < image->info.layers &&
           slice < level.slices && image->info.samples == VK_SAMPLE_COUNT_1_BIT &&
           image->extent.width == level.width && image->extent.height == level.height &&
-          VkDeviceSize(slice + 1) * level.slice_bytes <= hi && hi <= UINT32_MAX
+          end <= hi && hi <= UINT32_MAX
         : tiles(image, mip, layer, level, slice, hi);
     if (!tiled_ok || !conversion || !loads(level, slice, hi, *conversion, image, aspect, mip, layer)) return false;
     const auto tiled = scratch(hi - lo);
@@ -543,7 +542,7 @@ bool TexelPipe::transcode(const ImagePtr &from, const TexelLevel &from_level, ui
             ? from_level.depth_order && tiles_depth(from->format, from_level.format) &&
               from->info.samples == VK_SAMPLE_COUNT_1_BIT && from->info.type != VK_IMAGE_VIEW_TYPE_3D &&
               from->extent.width == from_level.width && from->extent.height == from_level.height &&
-              VkDeviceSize(layer + 1) * from_level.slice_bytes <= bytes && bytes <= UINT32_MAX
+              from_level.slice_bounds(layer).second <= bytes && bytes <= UINT32_MAX
             : tiles(from, 0, layer, from_level, layer, bytes);
         if (!covered) return false;
         any = true;
@@ -559,8 +558,10 @@ bool TexelPipe::transcode(const ImagePtr &from, const TexelLevel &from_level, ui
     // its padding bytes, and depth without the stencil it packs with keeps the stencil bytes.
     const bool keeps = depth && (from_level.format == 0x1c ||
         (depth_stencil(from_level.format) && !(from->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT)));
+    // A split thick tile leaves gaps between its slices.
+    const uint32_t run = std::countr_one(from_layers);
     const bool whole = !keeps && from_level.width == from_level.pitch && from_level.height == from_level.padded_height &&
-        VkDeviceSize(std::countr_one(from_layers)) * from_level.slice_bytes >= bytes;
+        VkDeviceSize(run) * from_level.slice_bytes >= bytes && from_level.slice_bounds(run - 1).second >= bytes;
     const auto tiled = whole ? scratch(bytes) : stage(guest);
     for (uint32_t layer = 0; layer < layers; ++layer)
         if (from_layers >> layer & 1) tile_any(from, 0, layer, from_level, layer, tiled.slice, bytes);

@@ -2,8 +2,9 @@
 
 [Known limits](limits.md) / [Architecture](architecture.md)
 
-What a Wii U does where the host has to imitate its timing and order, how we know it, and how our code differs. Use this
-page to check a change to file requests, timers, threads, audio or video timing against the console.
+What a Wii U does where the host has to imitate its timing, order and memory layout, how we know it, and how our code
+differs. Use this page to check a change to file requests, timers, threads, audio, video timing or texture tiling against
+the console.
 
 | Behavior | Console | Ours | Evidence |
 |---|---|---|---|
@@ -16,13 +17,15 @@ page to check a change to file requests, timers, threads, audio or video timing 
 | [GamePad samples](#gamepad-samples) | Not known | A new sample at each read | None |
 | [GPU completion](#gpu-completion) | Not known | Up to two submissions reported early | None |
 | [Free space and quotas](#free-space-and-quotas) | Not known | Fixed values | None |
+| [Volume tiling](#volume-tiling) | Four slices per tile in modes 3 and 7 | Same | Measured |
 | [IOSU threads](#iosu-threads) | By priority | By priority, switching only at system calls | Notes in our code |
 
 ## How the numbers were measured
 
-"Measured" means that `tests/homebrew/cafe_behavior.c` ran on a retail Wii U on 2026-12-25. Results are the range over
-four runs: two with log version 3 and two with version 4. The file results come only from the two with version 4, because no
-GamePad was paired and version 3 stops without one. "Not known" means that nobody has measured it.
+"Measured" means, except for [volume tiling](#volume-tiling), that `tests/homebrew/cafe_behavior.c` ran on a retail Wii
+U on 2026-12-25. Results are the range over four runs: two with log version 3 and two with version 4. The file results
+come only from the two with version 4, because no GamePad was paired and version 3 stops without one. "Not known" means
+that nobody has measured it.
 
 Our numbers are the range over three runs of version 4 on a Ryzen 7 7800X3D, with recompiled coreinit, no window and SDL's
 dummy audio device. The load average was 12 to 13 on 16 hardware threads, so an idle PC may do better.
@@ -152,6 +155,34 @@ Not known: which values titles see on a console, and what they do when a quota i
 
 Ours reports 23 GiB free for file systems (`kInternalFreeBytes` in `runtime/fs.h`), and quotas never fill. The host's
 `SAVEGetFreeSpaceSize` reports 256 MiB (`runtime/fs.cpp`).
+
+## Volume tiling
+
+Measured with the `tex_tiling` suite of `tests/conformance/gen_tex.py` in one run on a retail Wii U on 2026-12-25. Every
+element of a volume held its own byte offset, and point sampling showed where the console finds each texel.
+
+- **Thick tiles:** in tile modes 3 and 7 a tile is 8x8x4. It holds its four slices one after the other, each in the
+  order of a thin tile. The next tile of the row follows after all four.
+- **Bank rotation:** in mode 7 the banks rotate every four slices, not every slice.
+- **Split tiles:** at 128 bits per texel a mode 7 tile has 4 KiB and is split into two halves of two slices. The console
+  places the second half where the next four slices have their first. In a volume of 8 slices, slices 2 and 3 read
+  the same bytes as slices 4 and 5, and the last quarter of the allocation is never read.
+
+The suite has 30 cases: 8, 32 and 128 bits per texel, modes 2, 3, 4 and 7, volumes of 64x32 with 8 or 16 slices, three
+swizzles at 32 bits, and mip levels 0 to 2 at 32 bits.
+
+**Assumed, not measured:** ours applies the same rules to 16 and 64 bits per texel, block-compressed formats, depth
+formats, swizzles at 128 bits, 2D arrays, and to drawing into and copying to thick surfaces. Nobody has compared these with a
+console. Where slices share bytes, ours stores drawn layers in ascending order, not in the order they were drawn.
+
+**Known to be wrong:** tiled elements of 24, 48 and 96 bits. In macro tiled modes, thin ones included, an element can cross a
+256-byte group and overwrite part of another. The renderer refuses tiled textures of these formats, but a
+`GX2CopySurface` handled by the host can reach them. The console's layout for them has not been
+measured ([#296](https://github.com/sunryze-git/rpxrecomp/issues/296)).
+
+Our code: `slice_group` and `for_each_element` in `runtime/gx2_surface.cpp`, and `tiling_glsl` in
+`runtime/gx2_shader_vk.cpp`. `tests/console_tiling.h` holds a digest of the console's texels for each case, which
+`surface_test` checks for the CPU path and `gx2_vk_raster_test tiling-parity` for the GPU kernel.
 
 ## IOSU threads
 

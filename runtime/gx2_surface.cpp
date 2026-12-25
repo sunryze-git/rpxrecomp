@@ -120,7 +120,8 @@ uint32_t level_address(const Surface &surface, uint32_t level) {
 // banks over 2 KiB, and elements of 3, 6 and 12 bytes can straddle that.
 bool slice_in_window(uint32_t base, const LevelInfo &info, uint32_t slice) {
     const uint32_t bytes = info.bpp / 8;
-    uint64_t end = (uint64_t(slice) + 1) * info.pitch * info.height * bytes;
+    const auto group = slice_group(info.tile_mode, info.bpp, slice);
+    uint64_t end = (uint64_t(group.first) + group.count) * info.pitch * info.height * bytes;
     if (is_macro(info.tile_mode)) {
         constexpr uint64_t mask = 8 * kPipeInterleaveBytes - 1;
         end = ((end + mask) & ~mask) + (std::has_single_bit(bytes) ? 0 : bytes);
@@ -155,6 +156,15 @@ LevelInfo surface_level_info(const Surface &surface, uint32_t level) {
     return level_info(surface, surface.tile_mode, level);
 }
 
+// A macro tiled micro tile above 2 KiB is split. The second half lies where the next four slices have their first
+// half, so at 128 bits per element slices 2 and 3 share bytes with slices 4 and 5. A Wii U reads them this way.
+SliceGroup slice_group(uint32_t tile_mode, uint32_t bpp, uint32_t slice) {
+    const uint32_t thick = thickness(tile_mode), tile_bytes = thick * bpp * 64 / 8;
+    const uint32_t splits = is_macro(tile_mode) ? std::max(1u, tile_bytes / kSplitSize) : 1;
+    const uint32_t count = thick / splits;
+    return {(slice / thick + slice % thick / count) * count, count};
+}
+
 namespace {
 
 // Position of a pixel inside its 8x8 micro tile. The bit interleaving depends on the element size.
@@ -185,20 +195,24 @@ template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &s
     const LevelInfo info = surface_level_info(surface, level);
     auto [width, height] = level_extent(surface, level);
     const uint32_t base = level_address(surface, level);
-    const uint64_t slice_offset = slice * (uint64_t)info.pitch * info.height * Bytes;
+    const auto [group_first, group_slices] = slice_group(info.tile_mode, info.bpp, slice);
+    const uint64_t slice_offset = group_first * (uint64_t)info.pitch * info.height * Bytes;
+    // A thick micro tile holds its slices one after the other.
+    const uint32_t micro_slice = slice % group_slices * 64 * Bytes;
     uint16_t micro[64];
     for (uint32_t i = 0; i < 64; i++) micro[i] = micro_tile_index(i & 7, i >> 3, info.bpp, depth_order) * Bytes;
     height = std::min(height, end_row);
     if (!is_macro(info.tile_mode)) {
-        const uint64_t pitch_tiles = info.pitch / 8;
+        const uint64_t pitch_tiles = info.pitch / 8, micro_bytes = uint64_t(64 * Bytes) * group_slices;
         for (uint32_t y = first_row; y < height && y * (size_t)width < count; y++) {
             const size_t row_first = (size_t)y * width;
             const uint32_t row_width = (uint32_t)std::min<size_t>(width, count - row_first);
             const uint64_t y_tile = (uint64_t)(y >> 3) * pitch_tiles;
             const uint16_t *row_micro = micro + ((y & 7) << 3);
-            for (uint32_t x = 0; x < row_width; x++) {
-                const uint64_t off = slice_offset + (uint64_t)(64 * Bytes) * ((x >> 3) + y_tile) + row_micro[x & 7];
-                visit(row_first + x, base + (uint32_t)off, Bytes);
+            uint32_t tile = base + (uint32_t)(slice_offset + micro_slice + micro_bytes * y_tile);
+            for (uint32_t x_run = 0; x_run < row_width; x_run += 8, tile += (uint32_t)micro_bytes) {
+                const uint32_t run_width = std::min<uint32_t>(8, row_width - x_run);
+                for (uint32_t i = 0; i < run_width; i++) visit(row_first + x_run + i, tile + row_micro[i], Bytes);
             }
         }
         return;
@@ -207,17 +221,22 @@ template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &s
     constexpr uint64_t group_mask = (1u << group_bits) - 1;
     const uint32_t pipe_swizzle = (surface.swizzle >> 8) & 1, bank_swizzle = (surface.swizzle >> 9) & 3;
     const uint32_t rotation = pipes * ((banks >> 1) - 1);
-    const uint32_t swizzle_xor = pipe_swizzle + pipes * bank_swizzle + slice * rotation;
+    const uint32_t thick_slice = slice / thickness(info.tile_mode), split = group_first / group_slices - thick_slice;
+    const uint32_t swizzle_xor = (pipe_swizzle + pipes * bank_swizzle + thick_slice * rotation) ^
+                                 pipes * split * ((banks >> 1) + 1);
     const uint32_t ratio = aspect_ratio(info.tile_mode);
     const uint32_t tile_width = kMacroTileWidth / ratio, tile_height = kMacroTileHeight * ratio;
     const uint32_t tile_width_shift = std::countr_zero(tile_width), tile_height_shift = std::countr_zero(tile_height);
-    const uint64_t tile_bytes = (uint64_t)tile_width * tile_height * Bytes;
+    const uint64_t tile_bytes = (uint64_t)tile_width * tile_height * Bytes * group_slices;
+    // Offsets within one pipe and bank. Slices and macro tiles are multiples of all eight.
+    const uint64_t bank_slice_offset = (slice_offset >> (bank_bits + pipe_bits)) + micro_slice;
+    const uint64_t bank_tile_bytes = tile_bytes >> (bank_bits + pipe_bits);
     const uint64_t pitch_tiles = info.pitch / tile_width;
     for (uint32_t y = first_row; y < height && y * (size_t)width < count; y++) {
         const size_t row_first = (size_t)y * width;
         const uint32_t row_width = (uint32_t)std::min<size_t>(width, count - row_first);
         const uint32_t y3 = y >> 3, y4 = y >> 4, y5 = y >> 5;
-        const uint64_t y_tile = (uint64_t)(y >> tile_height_shift) * pitch_tiles;
+        const uint64_t row_total = (y >> tile_height_shift) * pitch_tiles * bank_tile_bytes + bank_slice_offset;
         const uint16_t *row_micro = micro + ((y & 7) << 3);
         // The pipe, bank and macro tile are the same for each run of 8 pixels.
         for (uint32_t x_run = 0; x_run < row_width; x_run += 8) {
@@ -227,8 +246,7 @@ template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &s
             uint32_t bank_pipe = ((pipe + pipes * bank) ^ swizzle_xor) & 7u;
             pipe = bank_pipe & 1u;
             bank = bank_pipe >> 1;
-            const uint64_t tile_offset = ((x_run >> tile_width_shift) + y_tile) * tile_bytes;
-            const uint64_t run_total = (tile_offset + slice_offset) >> (bank_bits + pipe_bits);
+            const uint64_t run_total = row_total + (x_run >> tile_width_shift) * bank_tile_bytes;
             const uint64_t run_bits = (uint64_t)bank << (pipe_bits + group_bits) | (uint64_t)pipe << group_bits;
             const uint32_t run_width = std::min<uint32_t>(8, row_width - x_run);
             // A 32-bit micro tile fits in one 256-byte pipe group. Color rows
@@ -295,8 +313,9 @@ static LevelInfo read_layout(const Surface &surface, uint32_t level) {
 LevelRows level_rows(const Surface &surface, uint32_t level, uint32_t slice, uint32_t offset, uint32_t size) {
     const auto info = read_layout(surface, level);
     const uint32_t bytes = info.bpp / 8;
-    const uint64_t stride = uint64_t(info.pitch) * bytes;
-    const uint64_t start = slice * stride * info.height;
+    const auto group = slice_group(info.tile_mode, info.bpp, slice);
+    const uint64_t stride = uint64_t(info.pitch) * bytes * group.count;
+    const uint64_t start = uint64_t(group.first) * info.pitch * bytes * info.height;
     uint64_t first = offset, end = first + size;
     uint32_t rows = 1;
     if (is_macro(info.tile_mode)) {

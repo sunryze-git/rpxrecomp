@@ -20,6 +20,11 @@ struct TexelLevel {
     uint32_t slice_bytes{}, slices{};
     bool depth_order{}, scaled_d24s8{};
     static std::optional<TexelLevel> of(const Surface &s, uint32_t mip, bool depth_order = false);
+    // The bytes of the slices that share this one's tiles, from the level's base to an end.
+    std::pair<VkDeviceSize, VkDeviceSize> slice_bounds(uint32_t slice) const {
+        const auto group = slice_group(tile_mode, bpp, slice);
+        return {VkDeviceSize(group.first) * slice_bytes, (VkDeviceSize(group.first) + group.count) * slice_bytes};
+    }
 };
 
 // How guest elements become the texels of the image they load into.

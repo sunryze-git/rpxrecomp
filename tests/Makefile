@@ -858,7 +858,7 @@ $(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ host_workers_test.cpp -lpthread
 
-SURFACE_TEST_DEPS := surface_test.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h ../runtime/host_cores.h
+SURFACE_TEST_DEPS := surface_test.cpp console_tiling.h ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h ../runtime/host_cores.h
 $(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
