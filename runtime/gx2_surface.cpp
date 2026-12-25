@@ -41,7 +41,7 @@ struct Alignments {
 };
 
 Alignments alignments(uint32_t mode, uint32_t bpp) {
-    if (mode == kLinearGeneral) return {1, bpp == 1 ? 8u : 1u, 1};
+    if (mode == kLinearGeneral) return {1, 1, 1};
     if (mode == kLinearAligned) return {kPipeInterleaveBytes, std::max(64u, 8 * kPipeInterleaveBytes / bpp), 1};
     uint32_t thick = thickness(mode);
     if (!is_macro(mode)) return {kPipeInterleaveBytes, std::max(kMicroTile, kPipeInterleaveBytes / bpp / thick), kMicroTile};
