@@ -744,12 +744,7 @@ mod tests {
         let mut code = words.to_vec();
         code.push(ppc::BCTR);
         let rpx = Rpx::from_code(0x1000, 0x1000, &code);
-        let program = Program {
-            rpx: &rpx,
-            entries: BTreeSet::new(),
-            switches: HashMap::new(),
-            functions: Vec::new(),
-        };
+        let program = unsplit(&rpx, &BTreeSet::new(), &HashMap::new());
         program.switch_bound(0x1000 + 4 * words.len() as u32, None)
     }
 
