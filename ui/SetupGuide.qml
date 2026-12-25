@@ -376,6 +376,8 @@ Column {
                                             : "It is the decrypted folder with code, content and meta inside. You can also drop it here.")
             wrong: guide.failure("import").length > 0
         }
+        // The first step says this too, but is folded by now.
+        Status { message: NandStore.hasFirmware ? NandStore.firmwareStatus : "" }
         Flow {
             width: parent.width
             spacing: Theme.s2
