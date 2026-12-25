@@ -33,7 +33,10 @@ public:
     Q_INVOKABLE void clearRebuildNeeded(const QString &titleId = {});
     Q_INVOKABLE bool setEnabled(const QString &modId, bool enabled);
     Q_INVOKABLE bool isModFolder(const QString &location) const;
+    // Replaces the installed mod with the same ID, if its manifest gives one.
     Q_INVOKABLE bool importMod(const QString &location, const QString &fallbackTitleId = {});
+    // The mod (id) that importMod installed last.
+    Q_INVOKABLE QString lastImported() const { return last_imported; }
     Q_INVOKABLE bool removeMod(const QString &modId);
     Q_INVOKABLE void openModsFolder();
     Q_INVOKABLE void openModFolder(const QString &modId);
@@ -52,7 +55,7 @@ private:
     void keepBuilt(const QStringList &titleIds);
     bool finish(const QString &message, bool ok = false);
 
-    QString root, outcome;
+    QString root, outcome, last_imported;
     QStringList problems;
     QList<QVariantMap> entries;
     QMap<QString, QString> built; // by title ID, its code mods at the last build, once they changed since

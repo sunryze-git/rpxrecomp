@@ -113,6 +113,8 @@ public:
     static std::vector<SystemTitle> systemTitles(const QString &dump = {});
     // What the console calls a system app, whether anything holds it or not, or empty for another title.
     static QString systemName(uint64_t id);
+    // SHA-256 of the program that a game (id in hex) was last compiled from, or empty.
+    static QString programHash(const QString &id);
 
     QString path() const { return root; }
     QString dumpsPath() const { return dumps; }
@@ -172,6 +174,10 @@ public:
     static inline QString program;
     // Moves a folder. Tests make it fail.
     static inline std::function<bool(const QString &, const QString &)> move = [](const QString &from, const QString &to) { return QDir().rename(from, to); };
+
+    // Swaps two folders in one step, where the system can. Tests make it fail.
+    static bool swapFolders(const QString &one, const QString &other);
+    static inline std::function<bool(const QString &, const QString &)> exchange = swapFolders;
 
     Q_INVOKABLE void showInFiles();
     Q_INVOKABLE void showBackups();

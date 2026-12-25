@@ -30,7 +30,9 @@ Column {
                                 count(mod.codeHookCount, "code hook"), count(mod.contentFiles, "content file"),
                                 count(mod.dataPatchCount, "data patch"), mod.hasPlugin ? ["Plugin"] : [])
         const others = mod.titleIds.filter(id => id.toLowerCase() !== page.titleId.toLowerCase()).map(id => titles.find(id).name).filter(name => name)
-        return (parts.length > 0 ? parts.join(", ") : "No runtime or code changes")
+        return (mod.otherVersion ? "Made for another version of this game, so it is not used. " : "")
+            + (mod.version ? "Version " + mod.version + ". " : "")
+            + (parts.length > 0 ? parts.join(", ") : "No runtime or code changes")
             + (mod.requiresRebuild ? ". Changing it needs a rebuild" : "") + (others.length > 0 ? ". Also for " + others.join(", ") : "")
     }
 

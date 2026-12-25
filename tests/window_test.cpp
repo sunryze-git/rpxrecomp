@@ -1551,9 +1551,11 @@ int main(int argc, char **argv) {
     // When not even the old storage could be put back, the guide says where it is.
     write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nmkdir -p \"$5/slc\" \"$5/mlc\" && cp -r \"$4\"/system/* \"$5/slc\" && echo '{}' > \"$5/nand.json\"\n", true);
     int moves = 0;
+    const auto move = NandStore::move;
     NandStore::move = [&](const QString &from, const QString &to) { return ++moves == 1 && QDir().rename(from, to); };
     nand->reset();
     CHECK(!nand->busy() && !nand->exists() && moves == 3 && nand->result().contains("Rename "));
+    NandStore::move = move;
     CHECK(find(nand->result()) && find("Create storage"));
 
     // Without the storage, a dropped game says what comes first, and a dropped dump is chosen.
@@ -1637,6 +1639,10 @@ int main(int argc, char **argv) {
         CHECK(mods->importMod(base + "/marked"));
         QTest::qWait(50);
         CHECK(plain("<b>Mod</b>"));
+        write(base + "/versioned/mod.toml", QByteArray("[mod]\nid = \"versioned\"\nversion = \"1.2.0\"\ntitle_ids = [\"") + kSecond + "\"]\n");
+        CHECK(mods->importMod(base + "/versioned"));
+        QTest::qWait(50);
+        CHECK(find("Version 1.2.0. No runtime or code changes"));
         // The page and the popup name the game while it compiles.
         write(base + "/hold", "");
         write(base + "/repo/target/release/rpxrecomp",
