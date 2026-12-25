@@ -257,17 +257,12 @@ void sched_leave();
 bool sched_unlock_raw();
 void sched_relock_raw(bool was_locked);
 bool sched_holds_lock();
-// Nanoseconds the calling thread has spent waiting: for the lock, in blocking calls, and asleep.
-struct WaitTimes {
-    uint64_t lock = 0, blocked = 0, asleep = 0;
-};
 struct DisplayListRecording {
     uint32_t start = 0, size = 0, used = 0;
 };
 struct FiberState : PPCFiberState {
     DisplayListRecording recording{};
     int32_t socket_error = 0;
-    WaitTimes waits{};
 };
 // Used only by non-suspending helpers. Callers spanning guest code use c->fiber.
 inline thread_local FiberState *active_fiber;
@@ -282,7 +277,6 @@ CARRIER_ACCESS inline FiberState *current_fiber() {
     __asm__ volatile("" ::: "memory");
     return active_fiber;
 }
-WaitTimes &wait_times();
 
 // Registers a host implementation of an imported function.
 struct HleFunction {

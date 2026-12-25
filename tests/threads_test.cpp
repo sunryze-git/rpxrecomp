@@ -3,6 +3,7 @@
 // ending thread, periodic alarms after a stall, and the host threads of an exited process.
 #include "runtime.h"
 #include <atomic>
+#include <chrono>
 #include <dirent.h>
 #include <latch>
 #include <sys/mman.h>
@@ -716,9 +717,9 @@ bool test_display_exit() {
     guest_set_paused(true);
     guest_set_held(true);
     g_power_off_title = &test.process;
-    static const uint64_t start = now_ns();
+    static const auto start = std::chrono::steady_clock::now();
     std::atexit([] {
-        if (!finished || !host_workers.empty() || now_ns() - start < 1000000000) _exit(1);
+        if (!finished || !host_workers.empty() || std::chrono::steady_clock::now() - start < std::chrono::seconds(1)) _exit(1);
     });
     threads_run_display();
     return false;

@@ -17602,7 +17602,6 @@ __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 InputState g_input;
 const std::vector<Process *> &processes() { return procs; }
-WaitTimes &wait_times() { static thread_local WaitTimes waits; return waits; }
 void frame_reached(uint32_t) {}
 void audio_set_volume(float) {}
 void audio_set_device_volume(int, float) {}
