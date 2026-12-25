@@ -24,6 +24,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -138,6 +139,197 @@ std::vector<uint32_t> read_spv_file(const fs::path &path) {
     in.read(reinterpret_cast<char *>(words.data()), static_cast<std::streamsize>(size));
     assert(in.good());
     return words;
+}
+
+// Calls fn(op, inst) for each instruction. A callback that returns bool stops the walk with false.
+template <typename F>
+void for_each_inst(const std::vector<uint32_t> &spirv, F fn) {
+    for (size_t pos = 5; pos < spirv.size() && spirv[pos] >> 16; pos += spirv[pos] >> 16) {
+        const uint32_t *inst = spirv.data() + pos;
+        const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+        if constexpr (std::is_void_v<decltype(fn(op, inst))>) fn(op, inst);
+        else if (!fn(op, inst)) return;
+    }
+}
+
+uint32_t find_mem(const VkPhysicalDeviceMemoryProperties &mem, uint32_t type_bits, VkMemoryPropertyFlags req) {
+    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
+        if ((type_bits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & req) == req) return i;
+    assert(false);
+    return 0u;
+}
+
+VkPipeline make_compute_pipe(VkDevice dev, VkPipelineLayout layout, const std::vector<uint32_t> &spv) {
+    VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
+    VkShaderModule sm = VK_NULL_HANDLE;
+    assert(vkCreateShaderModule(dev, &sm_ci, nullptr, &sm) == VK_SUCCESS);
+    VkPipelineShaderStageCreateInfo st_ci{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                          VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
+    VkComputePipelineCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st_ci, layout, VK_NULL_HANDLE, -1};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    assert(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &pipe) == VK_SUCCESS);
+    vkDestroyShaderModule(dev, sm, nullptr);
+    return pipe;
+}
+
+VkSampler make_nearest_sampler(VkDevice dev) {
+    VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_NEAREST, VK_FILTER_NEAREST,
+                           VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                           0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, 0.0f,
+                           VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
+    VkSampler sampler = VK_NULL_HANDLE;
+    assert(vkCreateSampler(dev, &ci, nullptr, &sampler) == VK_SUCCESS);
+    return sampler;
+}
+
+// A Vulkan 1.3 device and queue with one command buffer, and a mapped buffer that has a device address.
+struct TestGpu {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props{};
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+    uint8_t *mapped = nullptr;
+    uint64_t bda = 0;
+};
+
+// `graphics` adds dynamic rendering and bindless descriptor features to buffer device addresses.
+TestGpu create_test_gpu(VkQueueFlags queue_flags, bool graphics, VkDeviceSize buf_size) {
+    TestGpu gpu;
+    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
+    VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
+    assert(vkCreateInstance(&inst_ci, nullptr, &gpu.instance) == VK_SUCCESS);
+
+    uint32_t pd_count = 0;
+    assert(vkEnumeratePhysicalDevices(gpu.instance, &pd_count, nullptr) == VK_SUCCESS && pd_count > 0);
+    std::vector<VkPhysicalDevice> pds(pd_count);
+    assert(vkEnumeratePhysicalDevices(gpu.instance, &pd_count, pds.data()) == VK_SUCCESS);
+
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    uint32_t queue_family = UINT32_MAX;
+    for (auto pd : pds) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(pd, &props);
+        if (props.apiVersion < VK_API_VERSION_1_3) continue;
+        VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
+        VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &vk13};
+        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &vk12, {}};
+        vkGetPhysicalDeviceFeatures2(pd, &feat2);
+        if (!vk12.bufferDeviceAddress) continue;
+        if (graphics && (!vk12.runtimeDescriptorArray || !vk12.descriptorBindingPartiallyBound ||
+                         !vk12.shaderSampledImageArrayNonUniformIndexing || !vk13.dynamicRendering))
+            continue;
+        uint32_t qf_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
+        for (uint32_t i = 0; i < qf_count; ++i) {
+            if ((qfs[i].queueFlags & queue_flags) == queue_flags) { queue_family = i; break; }
+        }
+        if (queue_family == UINT32_MAX) continue;
+        phys = pd;
+        gpu.props = props;
+        break;
+    }
+    assert(phys != VK_NULL_HANDLE);
+    vkGetPhysicalDeviceMemoryProperties(phys, &gpu.mem_props);
+
+    float q_prio = 1.0f;
+    VkDeviceQueueCreateInfo q_ci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, queue_family, 1, &q_prio};
+    VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
+    VkPhysicalDeviceVulkan12Features en12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &en13};
+    en12.bufferDeviceAddress = VK_TRUE;
+    if (graphics) {
+        en13.dynamicRendering = VK_TRUE;
+        en12.runtimeDescriptorArray = VK_TRUE;
+        en12.descriptorBindingPartiallyBound = VK_TRUE;
+        en12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    }
+    VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
+    assert(vkCreateDevice(phys, &dev_ci, nullptr, &gpu.dev) == VK_SUCCESS);
+    vkGetDeviceQueue(gpu.dev, queue_family, 0, &gpu.queue);
+
+    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
+    assert(vkCreateCommandPool(gpu.dev, &pool_ci, nullptr, &gpu.cmd_pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, gpu.cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    assert(vkAllocateCommandBuffers(gpu.dev, &cmd_ai, &gpu.cmd) == VK_SUCCESS);
+
+    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, buf_size,
+                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    assert(vkCreateBuffer(gpu.dev, &buf_ci, nullptr, &gpu.buf) == VK_SUCCESS);
+    VkMemoryRequirements buf_req{};
+    vkGetBufferMemoryRequirements(gpu.dev, gpu.buf, &buf_req);
+    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+    VkMemoryAllocateInfo buf_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &alloc_flags, buf_req.size,
+                                find_mem(gpu.mem_props, buf_req.memoryTypeBits,
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    assert(vkAllocateMemory(gpu.dev, &buf_ai, nullptr, &gpu.buf_mem) == VK_SUCCESS);
+    assert(vkBindBufferMemory(gpu.dev, gpu.buf, gpu.buf_mem, 0) == VK_SUCCESS);
+    void *ptr = nullptr;
+    assert(vkMapMemory(gpu.dev, gpu.buf_mem, 0, buf_size, 0, &ptr) == VK_SUCCESS);
+    gpu.mapped = static_cast<uint8_t *>(ptr);
+    VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, gpu.buf};
+    gpu.bda = vkGetBufferDeviceAddress(gpu.dev, &bda_info);
+    return gpu;
+}
+
+void destroy_test_gpu(const TestGpu &gpu) {
+    vkUnmapMemory(gpu.dev, gpu.buf_mem);
+    vkDestroyBuffer(gpu.dev, gpu.buf, nullptr);
+    vkFreeMemory(gpu.dev, gpu.buf_mem, nullptr);
+    vkDestroyCommandPool(gpu.dev, gpu.cmd_pool, nullptr);
+    vkDestroyDevice(gpu.dev, nullptr);
+    vkDestroyInstance(gpu.instance, nullptr);
+}
+
+// What the conversion kernels bind: an empty set 0, one set 1 (source and destination) and a sampler.
+struct ConversionBindings {
+    std::array<VkDescriptorSetLayout, 2> set_layouts{};
+    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkDescriptorSet set1 = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+};
+
+ConversionBindings create_conversion_bindings(VkDevice dev) {
+    ConversionBindings b;
+    VkDescriptorSetLayoutCreateInfo set0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr};
+    std::array<VkDescriptorSetLayoutBinding, 2> set1_bindings{{
+        {gx2::abi::kConversionSourceBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {gx2::abi::kConversionDestBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    }};
+    VkDescriptorSetLayoutCreateInfo set1_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, set1_bindings.data()};
+    assert(vkCreateDescriptorSetLayout(dev, &set0_ci, nullptr, &b.set_layouts[0]) == VK_SUCCESS);
+    assert(vkCreateDescriptorSetLayout(dev, &set1_ci, nullptr, &b.set_layouts[1]) == VK_SUCCESS);
+    VkPushConstantRange pc_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, gx2::abi::kPushConstantsSize};
+    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, b.set_layouts.data(), 1, &pc_range};
+    assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &b.pipe_layout) == VK_SUCCESS);
+
+    std::array<VkDescriptorPoolSize, 2> pool_sizes{{
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+    }};
+    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, pool_sizes.data()};
+    assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &b.desc_pool) == VK_SUCCESS);
+    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, b.desc_pool, 1, &b.set_layouts[1]};
+    assert(vkAllocateDescriptorSets(dev, &ds_ai, &b.set1) == VK_SUCCESS);
+    b.sampler = make_nearest_sampler(dev);
+    return b;
+}
+
+void destroy_conversion_bindings(VkDevice dev, const ConversionBindings &b) {
+    vkDestroySampler(dev, b.sampler, nullptr);
+    vkDestroyDescriptorPool(dev, b.desc_pool, nullptr);
+    vkDestroyPipelineLayout(dev, b.pipe_layout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, b.set_layouts[1], nullptr);
+    vkDestroyDescriptorSetLayout(dev, b.set_layouts[0], nullptr);
 }
 
 // Build a sample VS that pulls 2 attributes, reads kcache block 0 + uniform reg 0,
@@ -930,149 +1122,29 @@ void test_bc_decode_execution() {
         return out;
     };
 
-    // Minimal Vulkan 1.3 compute runner for BcDecode known-answer execution tests.
-    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
-    VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
-    VkInstance instance = VK_NULL_HANDLE;
-    assert(vkCreateInstance(&inst_ci, nullptr, &instance) == VK_SUCCESS);
-
-    uint32_t pd_count = 0;
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, nullptr) == VK_SUCCESS && pd_count > 0);
-    std::vector<VkPhysicalDevice> pds(pd_count);
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, pds.data()) == VK_SUCCESS);
-
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    uint32_t queue_family = UINT32_MAX;
-    uint32_t host_mem_type = UINT32_MAX, dev_mem_type = UINT32_MAX;
-    VkPhysicalDeviceProperties chosen_props{};
-    for (auto pd : pds) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(pd, &props);
-        if (props.apiVersion < VK_API_VERSION_1_3) continue;
-        VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, nullptr, VK_FALSE, VK_FALSE, VK_FALSE};
-        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &bda_feat, {}};
-        vkGetPhysicalDeviceFeatures2(pd, &feat2);
-        if (!bda_feat.bufferDeviceAddress) continue;
-        uint32_t qf_count = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(qf_count);
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
-        for (uint32_t i = 0; i < qf_count; ++i) {
-            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { queue_family = i; break; }
-        }
-        if (queue_family == UINT32_MAX) continue;
-        phys = pd;
-        chosen_props = props;
-        break;
-    }
-    assert(phys != VK_NULL_HANDLE);
-    std::printf("gx2_shader_abi_test: executing BcDecode compute fixtures on Vulkan device: %s\n", chosen_props.deviceName);
-
-    VkPhysicalDeviceMemoryProperties mem_props{};
-    vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    auto find_mem = [&](uint32_t type_bits, VkMemoryPropertyFlags req) -> uint32_t {
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-            if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & req) == req) return i;
-        }
-        return UINT32_MAX;
-    };
-
-    float q_prio = 1.0f;
-    VkDeviceQueueCreateInfo q_ci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, queue_family, 1, &q_prio};
-    VkPhysicalDeviceBufferDeviceAddressFeatures en_bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, nullptr, VK_TRUE, VK_FALSE, VK_FALSE};
-    VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en_bda, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
-    VkDevice dev = VK_NULL_HANDLE;
-    assert(vkCreateDevice(phys, &dev_ci, nullptr, &dev) == VK_SUCCESS);
-
-    VkQueue queue = VK_NULL_HANDLE;
-    vkGetDeviceQueue(dev, queue_family, 0, &queue);
-
-    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
-    VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    assert(vkCreateCommandPool(dev, &pool_ci, nullptr, &cmd_pool) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    assert(vkAllocateCommandBuffers(dev, &cmd_ai, &cmd) == VK_SUCCESS);
-
-    // 64 KiB host-visible BDA staging buffer: [0..255]=job, [256..4095]=blocks, [4096..]=readback.
-    constexpr VkDeviceSize kBufSize = 65536;
-    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kBufSize,
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                              VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VkBuffer buf = VK_NULL_HANDLE;
-    assert(vkCreateBuffer(dev, &buf_ci, nullptr, &buf) == VK_SUCCESS);
-    VkMemoryRequirements buf_req{};
-    vkGetBufferMemoryRequirements(dev, buf, &buf_req);
-    host_mem_type = find_mem(buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    assert(host_mem_type != UINT32_MAX);
-    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-    VkMemoryAllocateInfo buf_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &alloc_flags, buf_req.size, host_mem_type};
-    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
-    assert(vkAllocateMemory(dev, &buf_ai, nullptr, &buf_mem) == VK_SUCCESS);
-    assert(vkBindBufferMemory(dev, buf, buf_mem, 0) == VK_SUCCESS);
-    void *buf_ptr = nullptr;
-    assert(vkMapMemory(dev, buf_mem, 0, kBufSize, 0, &buf_ptr) == VK_SUCCESS);
-    VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
-    uint64_t buf_bda = vkGetBufferDeviceAddress(dev, &bda_info);
-
-    // Descriptor layouts matching ABI: set 0 empty (no set 0 bindings in conversion kernels), set 1 binding 0 (sampled) + 1 (storage).
-    VkDescriptorSetLayoutCreateInfo set0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr};
-    std::array<VkDescriptorSetLayoutBinding, 2> set1_bindings{{
-        {gx2::abi::kConversionSourceBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {gx2::abi::kConversionDestBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    }};
-    VkDescriptorSetLayoutCreateInfo set1_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, set1_bindings.data()};
-    std::array<VkDescriptorSetLayout, 2> set_layouts{};
-    assert(vkCreateDescriptorSetLayout(dev, &set0_ci, nullptr, &set_layouts[0]) == VK_SUCCESS);
-    assert(vkCreateDescriptorSetLayout(dev, &set1_ci, nullptr, &set_layouts[1]) == VK_SUCCESS);
-
-    VkPushConstantRange pc_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, gx2::abi::kPushConstantsSize};
-    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, set_layouts.data(), 1, &pc_range};
-    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
-    assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &pipe_layout) == VK_SUCCESS);
-
-    std::array<VkDescriptorPoolSize, 2> pool_sizes{{
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
-    }};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, pool_sizes.data()};
-    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &desc_pool) == VK_SUCCESS);
-    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool, 1, &set_layouts[1]};
-    VkDescriptorSet set1 = VK_NULL_HANDLE;
-    assert(vkAllocateDescriptorSets(dev, &ds_ai, &set1) == VK_SUCCESS);
-
-    VkSamplerCreateInfo samp_ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_NEAREST, VK_FILTER_NEAREST,
-                                VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, 0.0f,
-                                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
-    VkSampler sampler = VK_NULL_HANDLE;
-    assert(vkCreateSampler(dev, &samp_ci, nullptr, &sampler) == VK_SUCCESS);
-
-    auto make_compute_pipe = [&](const std::vector<uint32_t> &spv) -> VkPipeline {
-        VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
-        VkShaderModule sm = VK_NULL_HANDLE;
-        assert(vkCreateShaderModule(dev, &sm_ci, nullptr, &sm) == VK_SUCCESS);
-        VkPipelineShaderStageCreateInfo st_ci{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                                              VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-        VkComputePipelineCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st_ci, pipe_layout, VK_NULL_HANDLE, -1};
-        VkPipeline pipe = VK_NULL_HANDLE;
-        assert(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &pipe) == VK_SUCCESS);
-        vkDestroyShaderModule(dev, sm, nullptr);
-        return pipe;
-    };
+    // 64 KiB buffer: [0..255]=job, [256..4095]=blocks, [4096..]=readback.
+    const TestGpu gpu = create_test_gpu(VK_QUEUE_COMPUTE_BIT, false, 65536);
+    std::printf("gx2_shader_abi_test: executing BcDecode compute fixtures on Vulkan device: %s\n", gpu.props.deviceName);
+    const ConversionBindings bind = create_conversion_bindings(gpu.dev);
+    const VkDevice dev = gpu.dev;
+    const VkQueue queue = gpu.queue;
+    const VkCommandBuffer cmd = gpu.cmd;
+    const VkBuffer buf = gpu.buf;
+    uint8_t *const buf_bytes = gpu.mapped;
+    const uint64_t buf_bda = gpu.bda;
+    const VkPipelineLayout pipe_layout = bind.pipe_layout;
+    const VkDescriptorSet set1 = bind.set1;
+    const VkSampler sampler = bind.sampler;
 
     auto bc_kernel = gx2::build_conversion_kernel(gx2::abi::KernelId::BcDecode, {}, VK_FORMAT_R8G8B8A8_UNORM);
     assert(bc_kernel.error.empty());
-    VkPipeline bc_pipe = make_compute_pipe(bc_kernel.spirv);
+    VkPipeline bc_pipe = make_compute_pipe(dev, pipe_layout, bc_kernel.spirv);
 
     gx2::abi::ViewClass srgb_sample_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, false};
     auto srgb_convert_kernel = gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert, srgb_sample_vc, VK_FORMAT_R32G32B32A32_SFLOAT);
     assert(srgb_convert_kernel.error.empty());
     run_spirv_val(srgb_convert_kernel.spirv, "bc_srgb_color_convert");
-    VkPipeline srgb_pipe = make_compute_pipe(srgb_convert_kernel.spirv);
+    VkPipeline srgb_pipe = make_compute_pipe(dev, pipe_layout, srgb_convert_kernel.spirv);
 
     struct DecodedImageResult {
         std::vector<uint8_t> rgba8;
@@ -1082,7 +1154,7 @@ void test_bc_decode_execution() {
     auto run_bc = [&](uint32_t width, uint32_t height, uint32_t img_w, uint32_t img_h, uint32_t src_format,
                       uint32_t src_pitch, const std::vector<uint8_t> &blocks, bool sample_srgb_view) -> DecodedImageResult {
         assert(256 + blocks.size() <= 4096);
-        std::memcpy(static_cast<uint8_t *>(buf_ptr) + 256, blocks.data(), blocks.size());
+        std::memcpy(buf_bytes + 256, blocks.data(), blocks.size());
 
         auto disp = gx2::pack_conversion_dispatch(
             gx2::abi::KernelId::BcDecode, width, height, 0u, src_format, 0u, 0u,
@@ -1090,7 +1162,7 @@ void test_bc_decode_execution() {
             static_cast<uint32_t>(blocks.size()), img_w * img_h * 4u,
             buf_bda + 256ull, 0ull, {}, VK_FORMAT_R8G8B8A8_UNORM);
         assert(disp.recipe.error.empty());
-        std::memcpy(buf_ptr, &disp.job, sizeof(disp.job));
+        std::memcpy(buf_bytes, &disp.job, sizeof(disp.job));
 
         std::array<VkFormat, 2> fmt_list{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
         VkImageFormatListCreateInfo fmt_list_ci{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, fmt_list.data()};
@@ -1105,9 +1177,8 @@ void test_bc_decode_execution() {
         assert(vkCreateImage(dev, &img_ci, nullptr, &img) == VK_SUCCESS);
         VkMemoryRequirements img_req{};
         vkGetImageMemoryRequirements(dev, img, &img_req);
-        dev_mem_type = find_mem(img_req.memoryTypeBits, 0);
-        assert(dev_mem_type != UINT32_MAX);
-        VkMemoryAllocateInfo img_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, img_req.size, dev_mem_type};
+        VkMemoryAllocateInfo img_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, img_req.size,
+                                    find_mem(gpu.mem_props, img_req.memoryTypeBits, 0)};
         VkDeviceMemory img_mem = VK_NULL_HANDLE;
         assert(vkAllocateMemory(dev, &img_ai, nullptr, &img_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, img, img_mem, 0) == VK_SUCCESS);
@@ -1160,7 +1231,7 @@ void test_bc_decode_execution() {
 
         DecodedImageResult res{};
         res.rgba8.resize(size_t(img_w) * img_h * 4u);
-        std::memcpy(res.rgba8.data(), static_cast<const uint8_t *>(buf_ptr) + 4096, res.rgba8.size());
+        std::memcpy(res.rgba8.data(), buf_bytes + 4096, res.rgba8.size());
 
         if (sample_srgb_view) {
             VkImageViewUsageCreateInfo srgb_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT};
@@ -1178,7 +1249,7 @@ void test_bc_decode_execution() {
             assert(vkCreateImage(dev, &lin_ci, nullptr, &lin_img) == VK_SUCCESS);
             VkMemoryRequirements lin_req{};
             vkGetImageMemoryRequirements(dev, lin_img, &lin_req);
-            VkMemoryAllocateInfo lin_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, lin_req.size, find_mem(lin_req.memoryTypeBits, 0)};
+            VkMemoryAllocateInfo lin_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, lin_req.size, find_mem(gpu.mem_props, lin_req.memoryTypeBits, 0)};
             VkDeviceMemory lin_mem = VK_NULL_HANDLE;
             assert(vkAllocateMemory(dev, &lin_ai, nullptr, &lin_mem) == VK_SUCCESS);
             assert(vkBindImageMemory(dev, lin_img, lin_mem, 0) == VK_SUCCESS);
@@ -1190,7 +1261,7 @@ void test_bc_decode_execution() {
             auto c_disp = gx2::pack_conversion_dispatch(
                 gx2::abi::KernelId::ColorConvert, width, height, 0u, 0x1Au, 0x23u, 0u,
                 img_w, img_w, 0u, 0u, height, 0u, 0u, 0u, 0ull, 0ull, srgb_sample_vc, VK_FORMAT_R32G32B32A32_SFLOAT);
-            std::memcpy(buf_ptr, &c_disp.job, sizeof(c_disp.job));
+            std::memcpy(buf_bytes, &c_disp.job, sizeof(c_disp.job));
 
             VkDescriptorImageInfo src_info{sampler, srgb_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo ldst_info{VK_NULL_HANDLE, lin_view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1225,7 +1296,7 @@ void test_bc_decode_execution() {
             assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
 
             res.srgb_sampled_rgba32f.resize(size_t(img_w) * img_h * 4u);
-            std::memcpy(res.srgb_sampled_rgba32f.data(), static_cast<const uint8_t *>(buf_ptr) + 8192,
+            std::memcpy(res.srgb_sampled_rgba32f.data(), buf_bytes + 8192,
                         res.srgb_sampled_rgba32f.size() * sizeof(float));
 
             vkDestroyImageView(dev, lin_view, nullptr);
@@ -1382,17 +1453,8 @@ void test_bc_decode_execution() {
 
     vkDestroyPipeline(dev, srgb_pipe, nullptr);
     vkDestroyPipeline(dev, bc_pipe, nullptr);
-    vkDestroySampler(dev, sampler, nullptr);
-    vkDestroyDescriptorPool(dev, desc_pool, nullptr);
-    vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
-    vkDestroyDescriptorSetLayout(dev, set_layouts[1], nullptr);
-    vkDestroyDescriptorSetLayout(dev, set_layouts[0], nullptr);
-    vkUnmapMemory(dev, buf_mem);
-    vkDestroyBuffer(dev, buf, nullptr);
-    vkFreeMemory(dev, buf_mem, nullptr);
-    vkDestroyCommandPool(dev, cmd_pool, nullptr);
-    vkDestroyDevice(dev, nullptr);
-    vkDestroyInstance(instance, nullptr);
+    destroy_conversion_bindings(dev, bind);
+    destroy_test_gpu(gpu);
     std::puts("gx2_shader_abi_test: BcDecode BC1/BC2/BC3/sRGB/bounds Vulkan compute fixtures passed");
 }
 
@@ -1431,137 +1493,24 @@ void test_conversion_kernels_execution() {
         return (total & 0xFFu) | (bp << 8u) | ((total & ~0xFFu) << 3u);
     };
 
-    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
-    VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
-    VkInstance instance = VK_NULL_HANDLE;
-    assert(vkCreateInstance(&inst_ci, nullptr, &instance) == VK_SUCCESS);
-
-    uint32_t pd_count = 0;
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, nullptr) == VK_SUCCESS && pd_count > 0);
-    std::vector<VkPhysicalDevice> pds(pd_count);
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, pds.data()) == VK_SUCCESS);
-
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    uint32_t queue_family = UINT32_MAX;
-    for (auto pd : pds) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(pd, &props);
-        if (props.apiVersion < VK_API_VERSION_1_3) continue;
-        VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, nullptr};
-        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &bda_feat, {}};
-        vkGetPhysicalDeviceFeatures2(pd, &feat2);
-        if (!bda_feat.bufferDeviceAddress) continue;
-        uint32_t qf_count = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(qf_count);
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
-        for (uint32_t i = 0; i < qf_count; ++i) {
-            if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { queue_family = i; break; }
-        }
-        if (queue_family != UINT32_MAX) { phys = pd; break; }
-    }
-    assert(phys != VK_NULL_HANDLE);
-
-    VkPhysicalDeviceMemoryProperties mem_props{};
-    vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    auto find_mem = [&](uint32_t type_bits, VkMemoryPropertyFlags req) -> uint32_t {
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-            if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & req) == req) return i;
-        }
-        return UINT32_MAX;
-    };
-
-    float q_prio = 1.0f;
-    VkDeviceQueueCreateInfo q_ci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, queue_family, 1, &q_prio};
-    VkPhysicalDeviceBufferDeviceAddressFeatures en_bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, nullptr, VK_TRUE, VK_FALSE, VK_FALSE};
-    VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en_bda, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
-    VkDevice dev = VK_NULL_HANDLE;
-    assert(vkCreateDevice(phys, &dev_ci, nullptr, &dev) == VK_SUCCESS);
-
-    VkQueue queue = VK_NULL_HANDLE;
-    vkGetDeviceQueue(dev, queue_family, 0, &queue);
-    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
-    VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    assert(vkCreateCommandPool(dev, &pool_ci, nullptr, &cmd_pool) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    assert(vkAllocateCommandBuffers(dev, &cmd_ai, &cmd) == VK_SUCCESS);
-
-    // 1 MiB shared BDA buffer: [0..255]=job, [256..262143]=src/staging, [262144..786431]=dst, [786432..]=aux.
-    constexpr VkDeviceSize kBufSize = 1u << 20;
-    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kBufSize,
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                              VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VkBuffer buf = VK_NULL_HANDLE;
-    assert(vkCreateBuffer(dev, &buf_ci, nullptr, &buf) == VK_SUCCESS);
-    VkMemoryRequirements buf_req{};
-    vkGetBufferMemoryRequirements(dev, buf, &buf_req);
-    uint32_t host_mem_type = find_mem(buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    assert(host_mem_type != UINT32_MAX);
-    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-    VkMemoryAllocateInfo buf_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &alloc_flags, buf_req.size, host_mem_type};
-    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
-    assert(vkAllocateMemory(dev, &buf_ai, nullptr, &buf_mem) == VK_SUCCESS);
-    assert(vkBindBufferMemory(dev, buf, buf_mem, 0) == VK_SUCCESS);
-    void *buf_ptr = nullptr;
-    assert(vkMapMemory(dev, buf_mem, 0, kBufSize, 0, &buf_ptr) == VK_SUCCESS);
-    uint8_t *buf_bytes = static_cast<uint8_t *>(buf_ptr);
-    VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
-    uint64_t buf_bda = vkGetBufferDeviceAddress(dev, &bda_info);
-
-    VkDescriptorSetLayoutCreateInfo set0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr};
-    std::array<VkDescriptorSetLayoutBinding, 2> set1_bindings{{
-        {gx2::abi::kConversionSourceBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {gx2::abi::kConversionDestBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    }};
-    VkDescriptorSetLayoutCreateInfo set1_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, set1_bindings.data()};
-    std::array<VkDescriptorSetLayout, 2> set_layouts{};
-    assert(vkCreateDescriptorSetLayout(dev, &set0_ci, nullptr, &set_layouts[0]) == VK_SUCCESS);
-    assert(vkCreateDescriptorSetLayout(dev, &set1_ci, nullptr, &set_layouts[1]) == VK_SUCCESS);
-    VkPushConstantRange pc_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, gx2::abi::kPushConstantsSize};
-    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, set_layouts.data(), 1, &pc_range};
-    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
-    assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &pipe_layout) == VK_SUCCESS);
-
-    std::array<VkDescriptorPoolSize, 2> pool_sizes{{
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
-    }};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 4, 2, pool_sizes.data()};
-    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &desc_pool) == VK_SUCCESS);
-    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool, 1, &set_layouts[1]};
-    VkDescriptorSet set1 = VK_NULL_HANDLE;
-    assert(vkAllocateDescriptorSets(dev, &ds_ai, &set1) == VK_SUCCESS);
-
-    VkSamplerCreateInfo samp_ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_NEAREST, VK_FILTER_NEAREST,
-                                VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, 0.0f,
-                                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
-    VkSampler sampler = VK_NULL_HANDLE;
-    assert(vkCreateSampler(dev, &samp_ci, nullptr, &sampler) == VK_SUCCESS);
-
-    auto make_compute_pipe = [&](const std::vector<uint32_t> &spv) -> VkPipeline {
-        VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
-        VkShaderModule sm = VK_NULL_HANDLE;
-        assert(vkCreateShaderModule(dev, &sm_ci, nullptr, &sm) == VK_SUCCESS);
-        VkPipelineShaderStageCreateInfo st_ci{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                                              VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-        VkComputePipelineCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st_ci, pipe_layout, VK_NULL_HANDLE, -1};
-        VkPipeline pipe = VK_NULL_HANDLE;
-        assert(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &pipe) == VK_SUCCESS);
-        vkDestroyShaderModule(dev, sm, nullptr);
-        return pipe;
-    };
+    // 1 MiB buffer: [0..255]=job, [256..262143]=src/staging, [262144..786431]=dst, [786432..]=aux.
+    const TestGpu gpu = create_test_gpu(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, false, 1u << 20);
+    const ConversionBindings bind = create_conversion_bindings(gpu.dev);
+    const VkDevice dev = gpu.dev;
+    const VkQueue queue = gpu.queue;
+    const VkCommandBuffer cmd = gpu.cmd;
+    const VkBuffer buf = gpu.buf;
+    uint8_t *const buf_bytes = gpu.mapped;
+    const uint64_t buf_bda = gpu.bda;
+    const VkPipelineLayout pipe_layout = bind.pipe_layout;
+    const VkDescriptorSet set1 = bind.set1;
+    const VkSampler sampler = bind.sampler;
 
     auto detile_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DetileToLinear);
     auto tile_k = gx2::build_conversion_kernel(gx2::abi::KernelId::TileFromLinear);
     assert(detile_k.error.empty() && tile_k.error.empty());
-    VkPipeline detile_pipe = make_compute_pipe(detile_k.spirv);
-    VkPipeline tile_pipe = make_compute_pipe(tile_k.spirv);
+    VkPipeline detile_pipe = make_compute_pipe(dev, pipe_layout, detile_k.spirv);
+    VkPipeline tile_pipe = make_compute_pipe(dev, pipe_layout, tile_k.spirv);
 
     // 1. Live DetileToLinear + TileFromLinear round-trip across bpp=8/16/32/64/128, micro & macro tile modes, slice, and depth_order.
     struct TilingCase { uint32_t bpp, tile_mode, w, h, tiled_pitch, padded_h, lin_pitch, slice, swizzle; bool depth_order; };
@@ -1602,7 +1551,7 @@ void test_conversion_kernels_execution() {
             gx2::abi::KernelId::DetileToLinear, tc.w, tc.h, tc.slice, 0x1Au, 0x1Au, flags,
             tc.tiled_pitch, tc.lin_pitch, tc.tile_mode, tc.swizzle, tc.padded_h, slice_bytes,
             tiled_bytes, linear_bytes, buf_bda + 256ull, buf_bda + 262144ull);
-        std::memcpy(buf_ptr, &detile_disp.job, sizeof(detile_disp.job));
+        std::memcpy(buf_bytes, &detile_disp.job, sizeof(detile_disp.job));
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
@@ -1630,7 +1579,7 @@ void test_conversion_kernels_execution() {
             gx2::abi::KernelId::TileFromLinear, tc.w, tc.h, tc.slice, 0x1Au, 0x1Au, flags,
             tc.lin_pitch, tc.tiled_pitch, tc.tile_mode, tc.swizzle, tc.padded_h, slice_bytes,
             linear_bytes, tiled_bytes, buf_bda + 256ull, buf_bda + 262144ull);
-        std::memcpy(buf_ptr, &tile_disp.job, sizeof(tile_disp.job));
+        std::memcpy(buf_bytes, &tile_disp.job, sizeof(tile_disp.job));
 
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tile_pipe);
@@ -1651,8 +1600,8 @@ void test_conversion_kernels_execution() {
         assert(ds_depth_k.error.empty() && ds_stencil_k.error.empty());
         run_spirv_val(ds_depth_k.spirv, "ds_convert_depth");
         run_spirv_val(ds_stencil_k.spirv, "ds_convert_stencil");
-        VkPipeline ds_depth_pipe = make_compute_pipe(ds_depth_k.spirv);
-        VkPipeline ds_stencil_pipe = make_compute_pipe(ds_stencil_k.spirv);
+        VkPipeline ds_depth_pipe = make_compute_pipe(dev, pipe_layout, ds_depth_k.spirv);
+        VkPipeline ds_stencil_pipe = make_compute_pipe(dev, pipe_layout, ds_stencil_k.spirv);
 
         constexpr uint32_t kW = 5u, kH = 3u, kPitch = 6u;
         VkImageCreateInfo ds_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
@@ -1664,7 +1613,7 @@ void test_conversion_kernels_execution() {
         assert(vkCreateImage(dev, &ds_ci, nullptr, &ds_img) == VK_SUCCESS);
         VkMemoryRequirements ds_req{};
         vkGetImageMemoryRequirements(dev, ds_img, &ds_req);
-        VkMemoryAllocateInfo ds_mem_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ds_req.size, find_mem(ds_req.memoryTypeBits, 0)};
+        VkMemoryAllocateInfo ds_mem_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ds_req.size, find_mem(gpu.mem_props, ds_req.memoryTypeBits, 0)};
         VkDeviceMemory ds_mem = VK_NULL_HANDLE;
         assert(vkAllocateMemory(dev, &ds_mem_ai, nullptr, &ds_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, ds_img, ds_mem, 0) == VK_SUCCESS);
@@ -1718,7 +1667,7 @@ void test_conversion_kernels_execution() {
                 gx2::abi::KernelId::DepthStencilConvert, kW, kH, 0u, 0u, dst_fmt, flags,
                 kW, kPitch, 0u, 0u, kH, 0u, 0u, dst_bytes, 0ull, buf_bda + 262144ull,
                 src_view == s_view ? stencil_vc : depth_vc);
-            std::memcpy(buf_ptr, &disp.job, sizeof(disp.job));
+            std::memcpy(buf_bytes, &disp.job, sizeof(disp.job));
             assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 1, 1, &set1, 0, nullptr);
@@ -1821,17 +1770,8 @@ void test_conversion_kernels_execution() {
 
     vkDestroyPipeline(dev, tile_pipe, nullptr);
     vkDestroyPipeline(dev, detile_pipe, nullptr);
-    vkDestroySampler(dev, sampler, nullptr);
-    vkDestroyDescriptorPool(dev, desc_pool, nullptr);
-    vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
-    vkDestroyDescriptorSetLayout(dev, set_layouts[1], nullptr);
-    vkDestroyDescriptorSetLayout(dev, set_layouts[0], nullptr);
-    vkUnmapMemory(dev, buf_mem);
-    vkDestroyBuffer(dev, buf, nullptr);
-    vkFreeMemory(dev, buf_mem, nullptr);
-    vkDestroyCommandPool(dev, cmd_pool, nullptr);
-    vkDestroyDevice(dev, nullptr);
-    vkDestroyInstance(instance, nullptr);
+    destroy_conversion_bindings(dev, bind);
+    destroy_test_gpu(gpu);
     std::puts("gx2_shader_abi_test: DetileToLinear, TileFromLinear, and DepthStencilConvert Vulkan execution fixtures passed");
 }
 
@@ -1882,99 +1822,14 @@ void test_fullscreen_copy_recipe() {
     }
 
     // 2. Vulkan 1.3 execution test: single-sample -> 4x MSAA fullscreen copy + per-sample fetch readback.
-    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
-    VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
-    VkInstance instance = VK_NULL_HANDLE;
-    assert(vkCreateInstance(&inst_ci, nullptr, &instance) == VK_SUCCESS);
-
-    uint32_t pd_count = 0;
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, nullptr) == VK_SUCCESS && pd_count > 0);
-    std::vector<VkPhysicalDevice> pds(pd_count);
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, pds.data()) == VK_SUCCESS);
-
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    uint32_t queue_family = UINT32_MAX;
-    VkPhysicalDeviceProperties chosen_props{};
-    for (auto pd : pds) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(pd, &props);
-        if (props.apiVersion < VK_API_VERSION_1_3) continue;
-        VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-        VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &vk13};
-        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &vk12, {}};
-        vkGetPhysicalDeviceFeatures2(pd, &feat2);
-        if (!vk12.bufferDeviceAddress || !vk12.runtimeDescriptorArray || !vk12.descriptorBindingPartiallyBound ||
-            !vk13.dynamicRendering)
-            continue;
-        uint32_t qf_count = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(qf_count);
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
-        for (uint32_t i = 0; i < qf_count; ++i) {
-            if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-                queue_family = i;
-                break;
-            }
-        }
-        if (queue_family == UINT32_MAX) continue;
-        phys = pd;
-        chosen_props = props;
-        break;
-    }
-    assert(phys != VK_NULL_HANDLE);
-    std::printf("gx2_shader_abi_test: executing FullscreenCopy 4x MSAA fixtures on Vulkan device: %s\n", chosen_props.deviceName);
-
-    VkPhysicalDeviceMemoryProperties mem_props{};
-    vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    auto find_mem = [&](uint32_t type_bits, VkMemoryPropertyFlags req) -> uint32_t {
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-            if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & req) == req) return i;
-        }
-        return UINT32_MAX;
-    };
-
-    float q_prio = 1.0f;
-    VkDeviceQueueCreateInfo q_ci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, queue_family, 1, &q_prio};
-    VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-    en13.dynamicRendering = VK_TRUE;
-    VkPhysicalDeviceVulkan12Features en12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &en13};
-    en12.bufferDeviceAddress = VK_TRUE;
-    en12.runtimeDescriptorArray = VK_TRUE;
-    en12.descriptorBindingPartiallyBound = VK_TRUE;
-    VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
-    VkDevice dev = VK_NULL_HANDLE;
-    assert(vkCreateDevice(phys, &dev_ci, nullptr, &dev) == VK_SUCCESS);
-
-    VkQueue queue = VK_NULL_HANDLE;
-    vkGetDeviceQueue(dev, queue_family, 0, &queue);
-    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
-    VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    assert(vkCreateCommandPool(dev, &pool_ci, nullptr, &cmd_pool) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    assert(vkAllocateCommandBuffers(dev, &cmd_ai, &cmd) == VK_SUCCESS);
-
-    constexpr VkDeviceSize kBufSize = 65536;
-    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kBufSize,
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                              VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VkBuffer buf = VK_NULL_HANDLE;
-    assert(vkCreateBuffer(dev, &buf_ci, nullptr, &buf) == VK_SUCCESS);
-    VkMemoryRequirements buf_req{};
-    vkGetBufferMemoryRequirements(dev, buf, &buf_req);
-    uint32_t host_mem_type = find_mem(buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    assert(host_mem_type != UINT32_MAX);
-    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-    VkMemoryAllocateInfo buf_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &alloc_flags, buf_req.size, host_mem_type};
-    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
-    assert(vkAllocateMemory(dev, &buf_ai, nullptr, &buf_mem) == VK_SUCCESS);
-    assert(vkBindBufferMemory(dev, buf, buf_mem, 0) == VK_SUCCESS);
-    void *buf_ptr = nullptr;
-    assert(vkMapMemory(dev, buf_mem, 0, kBufSize, 0, &buf_ptr) == VK_SUCCESS);
-    VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
-    uint64_t buf_bda = vkGetBufferDeviceAddress(dev, &bda_info);
+    const TestGpu gpu = create_test_gpu(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, true, 65536);
+    std::printf("gx2_shader_abi_test: executing FullscreenCopy 4x MSAA fixtures on Vulkan device: %s\n", gpu.props.deviceName);
+    const VkDevice dev = gpu.dev;
+    const VkQueue queue = gpu.queue;
+    const VkCommandBuffer cmd = gpu.cmd;
+    const VkBuffer buf = gpu.buf;
+    uint8_t *const buf_bytes = gpu.mapped;
+    const uint64_t buf_bda = gpu.bda;
 
     // Bindless set 0 layout matching ABI (binding 0: 16 sampled images, binding 1: 4 samplers, partially bound).
     std::array<VkDescriptorSetLayoutBinding, 2> set0_bindings{{
@@ -2104,8 +1959,8 @@ void test_fullscreen_copy_recipe() {
     auto run_copy_case = [&](const gx2::FullscreenCopyRecipe &rec, VkFormat fmt, const char *ms_glsl_type,
                              const char *conv_fn, uint32_t src_slot, const void *src_bytes, size_t src_size,
                              const VkClearColorValue &sentinel) -> std::vector<uint32_t> {
-        std::memcpy(buf_ptr, src_bytes, src_size);
-        std::memset(static_cast<uint8_t *>(buf_ptr) + 4096, 0xCC, 16 * 4 * 16);
+        std::memcpy(buf_bytes, src_bytes, src_size);
+        std::memset(buf_bytes + 4096, 0xCC, 16 * 4 * 16);
 
         auto create_img = [&](VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImage &img, VkDeviceMemory &mem, VkImageView &view) {
             VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt, {4, 4, 1}, 1, 1,
@@ -2113,9 +1968,8 @@ void test_fullscreen_copy_recipe() {
             assert(vkCreateImage(dev, &ici, nullptr, &img) == VK_SUCCESS);
             VkMemoryRequirements req{};
             vkGetImageMemoryRequirements(dev, img, &req);
-            uint32_t mtype = find_mem(req.memoryTypeBits, 0);
-            assert(mtype != UINT32_MAX);
-            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, mtype};
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size,
+                                     find_mem(gpu.mem_props, req.memoryTypeBits, 0)};
             assert(vkAllocateMemory(dev, &mai, nullptr, &mem) == VK_SUCCESS);
             assert(vkBindImageMemory(dev, img, mem, 0) == VK_SUCCESS);
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D,
@@ -2205,7 +2059,7 @@ void test_fullscreen_copy_recipe() {
         assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
 
         std::vector<uint32_t> got_words(16 * 4 * 4);
-        std::memcpy(got_words.data(), static_cast<const uint8_t *>(buf_ptr) + 4096, got_words.size() * 4);
+        std::memcpy(got_words.data(), buf_bytes + 4096, got_words.size() * 4);
 
         vkDestroyPipeline(dev, cs_pipe, nullptr);
         vkDestroyPipeline(dev, gfx_pipe, nullptr);
@@ -2307,12 +2161,7 @@ void test_fullscreen_copy_recipe() {
     vkDestroyDescriptorPool(dev, desc_pool, nullptr);
     vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
     vkDestroyDescriptorSetLayout(dev, set0_layout, nullptr);
-    vkUnmapMemory(dev, buf_mem);
-    vkDestroyBuffer(dev, buf, nullptr);
-    vkFreeMemory(dev, buf_mem, nullptr);
-    vkDestroyCommandPool(dev, cmd_pool, nullptr);
-    vkDestroyDevice(dev, nullptr);
-    vkDestroyInstance(instance, nullptr);
+    destroy_test_gpu(gpu);
     std::puts("gx2_shader_abi_test: FullscreenCopy Float/SInt/UInt 4x MSAA Vulkan fixtures passed");
 }
 
@@ -2526,16 +2375,14 @@ std::vector<uint8_t> clamp_floor_sources(const std::vector<uint32_t> &spirv) {
         spv::Op::OpCompositeExtract, spv::Op::OpCompositeConstruct, spv::Op::OpBitcast, spv::Op::OpCopyObject,
         spv::Op::OpExtInst};
     std::vector<uint8_t> from(spirv[3]);
-    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
-        const auto *inst = spirv.data() + i;
-        const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
-        if (!kFlow.contains(op)) continue;
+    for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
+        if (!kFlow.contains(op)) return;
         uint8_t f = 0;
         if (op == spv::Op::OpExtInst) f = (inst[4] == GLSLstd450FClamp ? 1 : 0) | (inst[4] == GLSLstd450Floor ? 2 : 0);
         for (uint32_t n = op == spv::Op::OpExtInst ? 5 : 3; n < (inst[0] >> 16); ++n)
             if (inst[n] < from.size()) f |= from[inst[n]];
         from[inst[2]] |= f;
-    }
+    });
     return from;
 }
 
@@ -2574,15 +2421,13 @@ void test_array_shadow_and_cube_index() {
             // Only the optional clamp feeds the comparison reference.
             const auto from = clamp_floor_sources(ps.spirv);
             bool implicit = false, explicit_lod = false;
-            for (size_t i = 5; i < ps.spirv.size(); i += ps.spirv[i] >> 16) {
-                const auto *inst = ps.spirv.data() + i;
-                const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+            for_each_inst(ps.spirv, [&](spv::Op op, const uint32_t *inst) {
                 if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod) {
                     assert(from[inst[5]] == 1);
                     implicit |= op == spv::Op::OpImageSampleDrefImplicitLod;
                     explicit_lod |= op == spv::Op::OpImageSampleDrefExplicitLod;
                 }
-            }
+            });
             assert(implicit && explicit_lod);
         } else {
             assert(ps.glsl.find("c.w = clamp(c.w, 0.0, 1.0);") != std::string::npos);
@@ -2591,22 +2436,27 @@ void test_array_shadow_and_cube_index() {
     }
 }
 
-// Without register draws MOVA and MOVA_INT load AR.x from the same value they write to the destination, so
-// MOVA rounds and MOVA_INT clamps as in register draws.
-void test_mova_without_register_draw() {
+// A vertex shader running one ALU clause and exporting R3.
+std::vector<uint8_t> alu_clause_vs(const std::vector<uint32_t> &alu, uint32_t slots) {
     ProgramBuilder pb;
     pb.add_cf(0, cf_call_fs());
     pb.add_cf(0, 0);
     pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(true, 0, 1, 2, 3));
+    pb.words[2] = pb.append_qwords(alu);
+    pb.words[3] = cf_alu(slots);
+    return pb.bytes();
+}
+
+// Without register draws MOVA and MOVA_INT load AR.x from the same value they write to the destination, so
+// MOVA rounds and MOVA_INT clamps as in register draws.
+void test_mova_without_register_draw() {
     const std::vector<uint32_t> alu = {
         alu_w0(1, 0, 0, 0, true), alu_op2_w1(0x15, 3, 0), // MOVA R3.x, R1.x
         alu_w0(1, 1, 0, 0, true), alu_op2_w1(0x18, 3, 1), // MOVA_INT R3.y, R1.y
     };
-    pb.words[2] = pb.append_qwords(alu);
-    pb.words[3] = cf_alu(2);
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
-    auto code = pb.bytes();
+    auto code = alu_clause_vs(alu, 2);
     gx2::VsTranslateInput in{};
     in.code = code.data();
     in.size = static_cast<uint32_t>(code.size());
@@ -2628,13 +2478,11 @@ void test_mova_without_register_draw() {
     // The old path loaded AR.x from floor(x) and skipped the AR clamp of MOVA_INT.
     std::vector<uint32_t> ext_op(vs.spirv[3]);
     bool clamped = false, floored = false;
-    for (size_t i = 5; i < vs.spirv.size(); i += vs.spirv[i] >> 16) {
-        const auto *inst = vs.spirv.data() + i;
-        const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+    for_each_inst(vs.spirv, [&](spv::Op op, const uint32_t *inst) {
         if (op == spv::Op::OpExtInst) ext_op[inst[2]] = inst[4];
         if (op == spv::Op::OpExtInst && inst[4] == GLSLstd450SClamp) clamped = true;
         if (op == spv::Op::OpConvertFToS && ext_op[inst[3]] == GLSLstd450Floor) floored = true;
-    }
+    });
     assert(clamped && !floored);
     std::puts("gx2_shader_abi_test: MOVA without register draws passed");
 }
@@ -2653,17 +2501,15 @@ struct SpvValues {
     std::set<uint32_t> no_contraction;
     std::multimap<std::string, uint32_t> stores;
     explicit SpvValues(const std::vector<uint32_t> &spirv) {
-        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
-            const auto *inst = spirv.data() + i;
-            const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+        for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
             if (op == spv::Op::OpDecorate && inst[2] == static_cast<uint32_t>(spv::Decoration::NoContraction))
                 no_contraction.insert(inst[1]);
             if (op == spv::Op::OpConstant) constant[inst[2]] = inst[3];
             if (kTraced.contains(op)) def[inst[2]] = inst;
-        }
-        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16)
-            if (static_cast<spv::Op>(spirv[i] & 0xffff) == spv::Op::OpStore)
-                stores.emplace(key(spirv[i + 1]), spirv[i + 2]);
+        });
+        for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
+            if (op == spv::Op::OpStore) stores.emplace(key(inst[1]), inst[2]);
+        });
     }
     std::string key(uint32_t pointer) const {
         const auto it = def.find(pointer);
@@ -2723,17 +2569,6 @@ struct SpvValues {
         return false;
     }
 };
-
-// A vertex shader running one ALU clause and exporting R3.
-std::vector<uint8_t> alu_clause_vs(const std::vector<uint32_t> &alu, uint32_t slots) {
-    ProgramBuilder pb;
-    pb.add_cf(0, cf_call_fs());
-    pb.add_cf(0, 0);
-    pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(true, 0, 1, 2, 3));
-    pb.words[2] = pb.append_qwords(alu);
-    pb.words[3] = cf_alu(slots);
-    return pb.bytes();
-}
 
 std::vector<uint32_t> dot4_alu(uint32_t op) {
     std::vector<uint32_t> dot;
@@ -2823,8 +2658,7 @@ void test_exact_muladd_option() {
     };
     const auto multiplies = [](const std::vector<uint32_t> &spirv) {
         size_t count = 0;
-        for (size_t pos = 5; pos < spirv.size() && spirv[pos] >> 16; pos += spirv[pos] >> 16)
-            count += static_cast<spv::Op>(spirv[pos] & 0xFFFFu) == spv::Op::OpUMulExtended;
+        for_each_inst(spirv, [&](spv::Op op, const uint32_t *) { count += op == spv::Op::OpUMulExtended; });
         return count;
     };
     uint32_t vs_regs[52]{};
@@ -2862,16 +2696,10 @@ void test_exact_muladd_option() {
 // SIN and COS reduce their turns as x - roundEven(x) of the source itself before scaling by 2 pi. The old
 // fract(x + 0.5) - 0.5 rounded x + 0.5 first, an error the Vulkan Sin and Cos precision hides in a render.
 void test_sin_cos_reduction() {
-    ProgramBuilder pb;
-    pb.add_cf(0, cf_call_fs());
-    pb.add_cf(0, 0);
-    pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(true, 0, 1, 2, 3));
-    pb.words[2] = pb.append_qwords({alu_w0(1, 0, 0, 0, true), alu_op2_w1(0x6E, 3, 0),   // SIN R3.x, R1.x
-                                    alu_w0(1, 1, 0, 0, true), alu_op2_w1(0x6F, 3, 1)}); // COS R3.y, R1.y
-    pb.words[3] = cf_alu(2);
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
-    const auto code = pb.bytes();
+    const auto code = alu_clause_vs({alu_w0(1, 0, 0, 0, true), alu_op2_w1(0x6E, 3, 0),   // SIN R3.x, R1.x
+                                     alu_w0(1, 1, 0, 0, true), alu_op2_w1(0x6F, 3, 1)}, 2); // COS R3.y, R1.y
     gx2::VsTranslateInput in{};
     in.code = code.data();
     in.size = static_cast<uint32_t>(code.size());
@@ -2909,20 +2737,14 @@ void test_sin_cos_reduction() {
 // Vertex positions are Invariant and MULADD_IEEE is never contracted, so pipelines that share a
 // vertex shader agree on depth (Z prepass followed by EQUAL tests).
 void test_vertex_depth_invariance() {
-    ProgramBuilder pb;
-    pb.add_cf(0, cf_call_fs());
-    pb.add_cf(0, 0);
-    pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(true, 0, 1, 2, 3));
     std::vector<uint32_t> alu;
     for (uint32_t c = 0; c < 4; ++c) { // R3.c = MULADD_IEEE(R1.c, R1.c, R1.x)
         alu.push_back(alu_w0(1, c, 1, c, c == 3));
         alu.push_back(alu_op3_w1(0x14, 1, 3, c));
     }
-    pb.words[2] = pb.append_qwords(alu);
-    pb.words[3] = cf_alu(4);
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
-    auto code = pb.bytes();
+    auto code = alu_clause_vs(alu, 4);
     gx2::VsTranslateInput in{};
     in.code = code.data();
     in.size = static_cast<uint32_t>(code.size());
@@ -2934,9 +2756,7 @@ void test_vertex_depth_invariance() {
         std::vector<spv::Op> result_op(spirv[3]);
         std::vector<bool> no_contraction(spirv[3]);
         std::map<uint32_t, bool> position, invariant;
-        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
-            const auto *inst = spirv.data() + i;
-            const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+        for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
             if (op == spv::Op::OpDecorate && inst[2] == static_cast<uint32_t>(spv::Decoration::NoContraction))
                 no_contraction[inst[1]] = true;
             if (op == spv::Op::OpMemberDecorate && inst[2] == 0) {
@@ -2945,7 +2765,7 @@ void test_vertex_depth_invariance() {
                 if (inst[3] == static_cast<uint32_t>(spv::Decoration::Invariant)) invariant[inst[1]] = true;
             }
             if (op == spv::Op::OpFMul || op == spv::Op::OpFAdd) result_op[inst[2]] = op;
-        }
+        });
         Decorations d;
         for (const auto &[block, _] : position) d.invariant_position |= invariant.contains(block);
         for (uint32_t id = 0; id < spirv[3]; ++id) {
@@ -2969,13 +2789,11 @@ void test_vertex_depth_invariance() {
 std::map<spv::Op, unsigned> count_texture_ops(const std::vector<uint32_t> &spirv) {
     std::map<spv::Op, unsigned> counts;
     const auto from = clamp_floor_sources(spirv);
-    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
-        const auto *inst = spirv.data() + i;
-        const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+    for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
         if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod)
             assert(from[inst[5]] == 1);
         ++counts[op];
-    }
+    });
     return counts;
 }
 
@@ -3138,11 +2956,12 @@ void test_half_texel_offsets() {
         return std::find(ps.unsupported.begin(), ps.unsupported.end(), "PS cube TEX offset") != ps.unsupported.end();
     };
     auto has_float = [](const std::vector<uint32_t> &spirv, float value) {
-        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16)
-            if ((spirv[i] & 0xffff) == uint32_t(spv::Op::OpConstant) && (spirv[i] >> 16) == 4 &&
-                spirv[i + 3] == std::bit_cast<uint32_t>(value))
-                return true;
-        return false;
+        bool found = false;
+        for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
+            found = op == spv::Op::OpConstant && (inst[0] >> 16) == 4 && inst[3] == std::bit_cast<uint32_t>(value);
+            return !found;
+        });
+        return found;
     };
     const Op ops[] = {
         {0x10, 0, 1, -1, 0, true},   // SAMPLE, +0.5 / -0.5 texel
@@ -3205,19 +3024,18 @@ void test_half_texel_offsets() {
 // The module's declarations and the functions whose names start with one of `names`.
 std::vector<uint32_t> functions_named(const std::vector<uint32_t> &spirv, std::initializer_list<std::string_view> names) {
     std::map<uint32_t, std::string> name_of;
-    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16)
-        if ((spirv[i] & 0xffff) == uint32_t(spv::Op::OpName))
-            name_of[spirv[i + 1]] = reinterpret_cast<const char *>(spirv.data() + i + 2);
+    for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
+        if (op == spv::Op::OpName) name_of[inst[1]] = reinterpret_cast<const char *>(inst + 2);
+    });
     std::vector<uint32_t> out(spirv.begin(), spirv.begin() + 5);
     bool keep = true;
-    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
-        const auto op = static_cast<spv::Op>(spirv[i] & 0xffff);
+    for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
         if (op == spv::Op::OpFunction) {
-            const std::string &name = name_of[spirv[i + 2]];
+            const std::string &name = name_of[inst[2]];
             keep = std::any_of(names.begin(), names.end(), [&](std::string_view n) { return name.starts_with(n); });
         }
-        if (keep) out.insert(out.end(), spirv.begin() + i, spirv.begin() + i + (spirv[i] >> 16));
-    }
+        if (keep) out.insert(out.end(), inst, inst + (inst[0] >> 16));
+    });
     return out;
 }
 
@@ -3493,6 +3311,14 @@ void test_msaa_color_filtered_use() {
     std::puts("gx2_shader_abi_test: filtered MSAA color use reflects a single-sample view");
 }
 
+// Appends a four word fetch from the ring buffer, `word_off` words into the element.
+void ring_fetch(std::vector<uint32_t> &q, uint32_t src_gpr, uint32_t src_chan, uint32_t dst_gpr, uint32_t word_off = 0) {
+    uint32_t w0 = (159u << 8) | (2u << 5) | (src_gpr << 16) | (src_chan << 24);
+    uint32_t w1 = dst_gpr | (0x688u << 9) | (0x23u << 22);
+    uint32_t w2 = word_off * 4u;
+    q.push_back(w0); q.push_back(w1); q.push_back(w2); q.push_back(0u);
+}
+
 void test_stream_capture_plan_and_reflection() {
     // 1. Overflow and capacity planning semantics matching gx2_gpu.cpp.
     {
@@ -3534,13 +3360,6 @@ void test_stream_capture_plan_and_reflection() {
     }
 
     // 2. StreamCaptureKernel metadata for ES, GS, Copy, and deferred compile_stage.
-    auto ring_fetch = [](std::vector<uint32_t> &q, uint32_t src_gpr, uint32_t src_chan, uint32_t dst_gpr, uint32_t word_off = 0) {
-        uint32_t w0 = (159u << 8) | (2u << 5) | (src_gpr << 16) | (src_chan << 24);
-        uint32_t w1 = dst_gpr | (0x688u << 9) | (0x23u << 22);
-        uint32_t w2 = word_off * 4u;
-        q.push_back(w0); q.push_back(w1); q.push_back(w2); q.push_back(0u);
-    };
-
     // Export shader: CALL_FS, MEM_RING (slot 0), EXPORT_DONE POS.
     ProgramBuilder es_pb;
     es_pb.add_cf(0, cf_call_fs());
@@ -3685,13 +3504,6 @@ void test_stream_capture_and_geometry_execution() {
 
     VkPhysicalDeviceMemoryProperties mem_props{};
     vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    auto find_mem = [&](uint32_t type_bits, VkMemoryPropertyFlags req) -> uint32_t {
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-            if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & req) == req) return i;
-        }
-        return UINT32_MAX;
-    };
-
     float q_prio = 1.0f;
     VkDeviceQueueCreateInfo q_ci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, queue_family, 1, &q_prio};
     VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
@@ -3728,8 +3540,7 @@ void test_stream_capture_and_geometry_execution() {
     assert(vkCreateBuffer(dev, &buf_ci, nullptr, &buf) == VK_SUCCESS);
     VkMemoryRequirements buf_req{};
     vkGetBufferMemoryRequirements(dev, buf, &buf_req);
-    uint32_t host_mem = find_mem(buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    assert(host_mem != UINT32_MAX);
+    uint32_t host_mem = find_mem(mem_props, buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     VkMemoryAllocateInfo buf_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &alloc_flags, buf_req.size, host_mem};
     VkDeviceMemory buf_mem = VK_NULL_HANDLE;
@@ -3772,19 +3583,6 @@ void test_stream_capture_and_geometry_execution() {
     VkDescriptorSet set0 = VK_NULL_HANDLE;
     assert(vkAllocateDescriptorSets(dev, &ds_ai, &set0) == VK_SUCCESS);
 
-    auto make_compute_pipe = [&](const std::vector<uint32_t> &spv) -> VkPipeline {
-        VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
-        VkShaderModule sm = VK_NULL_HANDLE;
-        assert(vkCreateShaderModule(dev, &sm_ci, nullptr, &sm) == VK_SUCCESS);
-        VkPipelineShaderStageCreateInfo st_ci{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                                              VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-        VkComputePipelineCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st_ci, pipe_layout, VK_NULL_HANDLE, -1};
-        VkPipeline pipe = VK_NULL_HANDLE;
-        assert(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &pipe) == VK_SUCCESS);
-        vkDestroyShaderModule(dev, sm, nullptr);
-        return pipe;
-    };
-
     auto dispatch_compute = [&](VkPipeline pipe, const gx2::abi::PushConstants &pc, uint32_t gx) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
@@ -3818,7 +3616,7 @@ void test_stream_capture_and_geometry_execution() {
         assert(sc.recipe.error.empty());
         run_spirv_val(sc.recipe.spirv, "plain_so_exec");
         assert((sc.attribute_semantics == std::vector<uint32_t>{0u, 1u}));
-        VkPipeline so_pipe = make_compute_pipe(sc.recipe.spirv);
+        VkPipeline so_pipe = make_compute_pipe(dev, pipe_layout, sc.recipe.spirv);
 
         std::memset(buf_bytes, 0, 65536);
         uint32_t kJobOff = 0, kFetchOff = 256, kInOff = 512, kVtxOff = 1024, kCapOff = 4096;
@@ -3927,7 +3725,7 @@ void test_stream_capture_and_geometry_execution() {
         if (!sc.recipe.error.empty()) std::fprintf(stderr, "%s: %s\n", label, sc.recipe.error.c_str());
         assert(sc.recipe.error.empty());
         run_spirv_val(sc.recipe.spirv, (std::string(label) + (direct ? "_direct" : "_shaderc")).c_str());
-        VkPipeline pipe = make_compute_pipe(sc.recipe.spirv);
+        VkPipeline pipe = make_compute_pipe(dev, pipe_layout, sc.recipe.spirv);
 
         std::memset(buf_bytes, 0, 65536);
         uint32_t kJobOff = 0, kFetchOff = 256, kInOff = 512, kVtxOff = 1024, kCapOff = 4096;
@@ -4243,7 +4041,7 @@ void test_stream_capture_and_geometry_execution() {
         assert(vkCreateImage(dev, &tex_ci, nullptr, &tex_img) == VK_SUCCESS);
         VkMemoryRequirements tex_req{};
         vkGetImageMemoryRequirements(dev, tex_img, &tex_req);
-        VkMemoryAllocateInfo tex_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tex_req.size, find_mem(tex_req.memoryTypeBits, 0)};
+        VkMemoryAllocateInfo tex_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tex_req.size, find_mem(mem_props, tex_req.memoryTypeBits, 0)};
         VkDeviceMemory tex_mem = VK_NULL_HANDLE;
         assert(vkAllocateMemory(dev, &tex_ai, nullptr, &tex_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, tex_img, tex_mem, 0) == VK_SUCCESS);
@@ -4288,13 +4086,6 @@ void test_stream_capture_and_geometry_execution() {
         }};
         vkUpdateDescriptorSets(dev, 2, dw.data(), 0, nullptr);
 
-        auto ring_fetch = [](std::vector<uint32_t> &q, uint32_t src_gpr, uint32_t src_chan, uint32_t dst_gpr, uint32_t word_off = 0) {
-            uint32_t w0 = (159u << 8) | (2u << 5) | (src_gpr << 16) | (src_chan << 24);
-            uint32_t w1 = dst_gpr | (0x688u << 9) | (0x23u << 22);
-            uint32_t w2 = word_off * 4u;
-            q.push_back(w0); q.push_back(w1); q.push_back(w2); q.push_back(0u);
-        };
-
         // ES: CALL_FS -> MEM_RING R1.xyzw (stride 4 dwords per vertex).
         ProgramBuilder es_pb;
         es_pb.add_cf(0, cf_call_fs());
@@ -4306,7 +4097,7 @@ void test_stream_capture_and_geometry_execution() {
         es_in.register_draw = true; es_in.vertex_id = true; es_in.ring_stage = gx2::RingStage::Export;
         auto es_k = gx2::translate_stream_capture_program(es_in);
         assert(es_k.recipe.error.empty());
-        VkPipeline es_pipe = make_compute_pipe(es_k.recipe.spirv);
+        VkPipeline es_pipe = make_compute_pipe(dev, pipe_layout, es_k.recipe.spirv);
 
         // GS: TEX sample t0 -> R3, then for i=0..2: ring_fetch(R0.xyw) -> R2, ALU R2.z=kcache0[0].x R2.w=R3.g, MEM_RING, EMIT/EMIT_CUT,
         // plus one extra EMIT_VERTEX (overflow past stride[1]=3), then CUT_VERTEX + eop.
@@ -4353,7 +4144,7 @@ void test_stream_capture_and_geometry_execution() {
         run_spirv_val(gs_k.recipe.spirv, "gs_exec_kernel");
         assert(gs_k.caps.block_mask == ((1u << 0) | (1u << 15)));
         assert(gs_k.caps.uses_ring_read && gs_k.recipe.uses_bindless_set0);
-        VkPipeline gs_pipe = make_compute_pipe(gs_k.recipe.spirv);
+        VkPipeline gs_pipe = make_compute_pipe(dev, pipe_layout, gs_k.recipe.spirv);
 
         // Copy shader: fetch from ring (BlockRef[15]) -> R1; MEM_STREAM0 R1.xy; EXPORT POS R1.xyzw; EXPORT PARAM0 (0, R1.w, 0, 1).
         ProgramBuilder copy_pb;
@@ -4386,7 +4177,7 @@ void test_stream_capture_and_geometry_execution() {
         assert(copy_vs.error.empty() && copy_cs.recipe.error.empty());
         run_spirv_val(copy_vs.spirv, "copy_exec_vs");
         run_spirv_val(copy_cs.recipe.spirv, "copy_exec_cs");
-        VkPipeline copy_cs_pipe = make_compute_pipe(copy_cs.recipe.spirv);
+        VkPipeline copy_cs_pipe = make_compute_pipe(dev, pipe_layout, copy_cs.recipe.spirv);
 
         ProgramBuilder ps_pb;
         ps_pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3));
@@ -4511,7 +4302,7 @@ void test_stream_capture_and_geometry_execution() {
         assert(vkCreateImage(dev, &fb_ci, nullptr, &fb_img) == VK_SUCCESS);
         VkMemoryRequirements fb_req{};
         vkGetImageMemoryRequirements(dev, fb_img, &fb_req);
-        VkMemoryAllocateInfo fb_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, fb_req.size, find_mem(fb_req.memoryTypeBits, 0)};
+        VkMemoryAllocateInfo fb_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, fb_req.size, find_mem(mem_props, fb_req.memoryTypeBits, 0)};
         VkDeviceMemory fb_mem = VK_NULL_HANDLE;
         assert(vkAllocateMemory(dev, &fb_ai, nullptr, &fb_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, fb_img, fb_mem, 0) == VK_SUCCESS);
@@ -4625,7 +4416,7 @@ void test_stream_capture_and_geometry_execution() {
             assert(vkCreateImage(dev, &cube_ci, nullptr, &cube_image) == VK_SUCCESS);
             VkMemoryRequirements cube_req{};
             vkGetImageMemoryRequirements(dev, cube_image, &cube_req);
-            VkMemoryAllocateInfo cube_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cube_req.size, find_mem(cube_req.memoryTypeBits, 0)};
+            VkMemoryAllocateInfo cube_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cube_req.size, find_mem(mem_props, cube_req.memoryTypeBits, 0)};
             VkDeviceMemory cube_memory = VK_NULL_HANDLE;
             assert(vkAllocateMemory(dev, &cube_ai, nullptr, &cube_memory) == VK_SUCCESS);
             assert(vkBindImageMemory(dev, cube_image, cube_memory, 0) == VK_SUCCESS);
@@ -4743,6 +4534,123 @@ void test_stream_capture_and_geometry_execution() {
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(instance, nullptr);
     std::puts("gx2_shader_abi_test: StreamCapture & ES/GS/Copy Vulkan execution fixtures passed");
+}
+
+// What both Direct vs Shaderc tests draw with: a 4x4 sampled texture, an RGBA8 target and the bindless set.
+struct ParityRig {
+    TestGpu gpu;
+    VkImage tex_img = VK_NULL_HANDLE, fb_img = VK_NULL_HANDLE;
+    VkDeviceMemory t_mem = VK_NULL_HANDLE, f_mem = VK_NULL_HANDLE;
+    VkImageView tex_view = VK_NULL_HANDLE, fb_view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl0 = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkDescriptorPool dp = VK_NULL_HANDLE;
+    VkDescriptorSet ds0 = VK_NULL_HANDLE;
+};
+
+ParityRig create_parity_rig(uint32_t fb_size) {
+    ParityRig rig;
+    rig.gpu = create_test_gpu(VK_QUEUE_GRAPHICS_BIT, true, 256u * 1024u);
+    const TestGpu &gpu = rig.gpu;
+    const VkDevice dev = gpu.dev;
+
+    VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                             {4, 4, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+    assert(vkCreateImage(dev, &img_ci, nullptr, &rig.tex_img) == VK_SUCCESS);
+    img_ci.extent = {fb_size, fb_size, 1};
+    img_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    assert(vkCreateImage(dev, &img_ci, nullptr, &rig.fb_img) == VK_SUCCESS);
+    VkMemoryRequirements t_req{}, f_req{};
+    vkGetImageMemoryRequirements(dev, rig.tex_img, &t_req);
+    vkGetImageMemoryRequirements(dev, rig.fb_img, &f_req);
+    VkMemoryAllocateInfo t_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, t_req.size, find_mem(gpu.mem_props, t_req.memoryTypeBits, 0)};
+    VkMemoryAllocateInfo f_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, f_req.size, find_mem(gpu.mem_props, f_req.memoryTypeBits, 0)};
+    assert(vkAllocateMemory(dev, &t_ai, nullptr, &rig.t_mem) == VK_SUCCESS);
+    assert(vkAllocateMemory(dev, &f_ai, nullptr, &rig.f_mem) == VK_SUCCESS);
+    assert(vkBindImageMemory(dev, rig.tex_img, rig.t_mem, 0) == VK_SUCCESS);
+    assert(vkBindImageMemory(dev, rig.fb_img, rig.f_mem, 0) == VK_SUCCESS);
+    VkImageViewCreateInfo iv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, rig.tex_img, VK_IMAGE_VIEW_TYPE_2D,
+                                VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    assert(vkCreateImageView(dev, &iv_ci, nullptr, &rig.tex_view) == VK_SUCCESS);
+    iv_ci.image = rig.fb_img;
+    assert(vkCreateImageView(dev, &iv_ci, nullptr, &rig.fb_view) == VK_SUCCESS);
+    rig.sampler = make_nearest_sampler(dev);
+
+    std::array<VkDescriptorSetLayoutBinding, 2> b0{{
+        {gx2::abi::kBindlessImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u, VK_SHADER_STAGE_ALL, nullptr},
+        {gx2::abi::kBindlessSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, 16u, VK_SHADER_STAGE_ALL, nullptr},
+    }};
+    VkDescriptorBindingFlags bf0[2]{
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+    };
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 2, bf0};
+    VkDescriptorSetLayoutCreateInfo dsl0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfi, 0, 2, b0.data()};
+    assert(vkCreateDescriptorSetLayout(dev, &dsl0_ci, nullptr, &rig.dsl0) == VK_SUCCESS);
+    VkPushConstantRange pcr{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gx2::abi::PushConstants)};
+    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &rig.dsl0, 1, &pcr};
+    assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &rig.pl) == VK_SUCCESS);
+    std::array<VkDescriptorPoolSize, 2> dps{{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u}, {VK_DESCRIPTOR_TYPE_SAMPLER, 16u}}};
+    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, dps.data()};
+    assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &rig.dp) == VK_SUCCESS);
+    VkDescriptorSetAllocateInfo dsa_i{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, rig.dp, 1, &rig.dsl0};
+    assert(vkAllocateDescriptorSets(dev, &dsa_i, &rig.ds0) == VK_SUCCESS);
+    VkDescriptorImageInfo d_img{VK_NULL_HANDLE, rig.tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo d_smp{rig.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    std::array<VkWriteDescriptorSet, 2> dw{{
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rig.ds0, gx2::abi::kBindlessImageBinding, 0u, 1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &d_img, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rig.ds0, gx2::abi::kBindlessSamplerBinding, 0u, 1u, VK_DESCRIPTOR_TYPE_SAMPLER, &d_smp, nullptr, nullptr},
+    }};
+    vkUpdateDescriptorSets(dev, 2, dw.data(), 0, nullptr);
+    return rig;
+}
+
+VkPipeline make_parity_pipe(const ParityRig &rig, const std::vector<uint32_t> &vs_spv, const std::vector<uint32_t> &ps_spv) {
+    VkShaderModule vm = VK_NULL_HANDLE, pm = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs_spv.size() * 4, vs_spv.data()};
+    assert(vkCreateShaderModule(rig.gpu.dev, &ci, nullptr, &vm) == VK_SUCCESS);
+    ci.codeSize = ps_spv.size() * 4; ci.pCode = ps_spv.data();
+    assert(vkCreateShaderModule(rig.gpu.dev, &ci, nullptr, &pm) == VK_SUCCESS);
+    std::array<VkPipelineShaderStageCreateInfo, 2> st{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pm, "main", nullptr},
+    }};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE,
+                                              VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
+    std::array<VkDynamicState, 2> dyn_s{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn_s.data()};
+    VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend, 0, 2, st.data(), &vi, &ia, nullptr, &vp, &rs, &ms, nullptr, &cb, &dyn, rig.pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+    VkPipeline p = VK_NULL_HANDLE;
+    assert(vkCreateGraphicsPipelines(rig.gpu.dev, VK_NULL_HANDLE, 1, &gp, nullptr, &p) == VK_SUCCESS);
+    vkDestroyShaderModule(rig.gpu.dev, pm, nullptr);
+    vkDestroyShaderModule(rig.gpu.dev, vm, nullptr);
+    return p;
+}
+
+void destroy_parity_rig(const ParityRig &rig) {
+    const VkDevice dev = rig.gpu.dev;
+    vkDestroyDescriptorPool(dev, rig.dp, nullptr);
+    vkDestroyPipelineLayout(dev, rig.pl, nullptr);
+    vkDestroyDescriptorSetLayout(dev, rig.dsl0, nullptr);
+    vkDestroySampler(dev, rig.sampler, nullptr);
+    vkDestroyImageView(dev, rig.fb_view, nullptr);
+    vkDestroyImageView(dev, rig.tex_view, nullptr);
+    vkDestroyImage(dev, rig.fb_img, nullptr);
+    vkDestroyImage(dev, rig.tex_img, nullptr);
+    vkFreeMemory(dev, rig.t_mem, nullptr);
+    vkFreeMemory(dev, rig.f_mem, nullptr);
+    destroy_test_gpu(rig.gpu);
 }
 
 void test_direct_vs_shaderc_vulkan_parity() {
@@ -4882,178 +4790,18 @@ void test_direct_vs_shaderc_vulkan_parity() {
     assert(ps_b_s.error.empty() && ps_b_d.error.empty());
     run_spirv_val(ps_b_d.spirv, "parity_ps_b_direct");
 
-    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_parity_test", 1, "test", 1, VK_API_VERSION_1_3};
-    VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
-    VkInstance instance = VK_NULL_HANDLE;
-    assert(vkCreateInstance(&inst_ci, nullptr, &instance) == VK_SUCCESS);
-    uint32_t pd_count = 0;
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, nullptr) == VK_SUCCESS && pd_count > 0);
-    std::vector<VkPhysicalDevice> pds(pd_count);
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, pds.data()) == VK_SUCCESS);
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    uint32_t qf = UINT32_MAX;
-    for (auto pd : pds) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(pd, &props);
-        if (props.apiVersion < VK_API_VERSION_1_3) continue;
-        VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-        VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &vk13};
-        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &vk12, {}};
-        vkGetPhysicalDeviceFeatures2(pd, &feat2);
-        if (!vk12.bufferDeviceAddress || !vk12.runtimeDescriptorArray || !vk12.descriptorBindingPartiallyBound || !vk13.dynamicRendering)
-            continue;
-        uint32_t n = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(n);
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, qfs.data());
-        for (uint32_t i = 0; i < n; ++i) {
-            if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { phys = pd; qf = i; break; }
-        }
-        if (phys != VK_NULL_HANDLE) break;
-    }
-    assert(phys != VK_NULL_HANDLE);
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo q_ci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qf, 1, &prio};
-    VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-    en13.dynamicRendering = VK_TRUE;
-    VkPhysicalDeviceVulkan12Features en12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &en13};
-    en12.bufferDeviceAddress = VK_TRUE;
-    en12.runtimeDescriptorArray = VK_TRUE;
-    en12.descriptorBindingPartiallyBound = VK_TRUE;
-    en12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-    VkDeviceCreateInfo d_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
-    VkDevice dev = VK_NULL_HANDLE;
-    assert(vkCreateDevice(phys, &d_ci, nullptr, &dev) == VK_SUCCESS);
-    VkQueue queue = VK_NULL_HANDLE;
-    vkGetDeviceQueue(dev, qf, 0, &queue);
-
-    VkPhysicalDeviceMemoryProperties mem_props{};
-    vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    auto find_mem = [&](uint32_t bits, VkMemoryPropertyFlags flags) {
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & flags) == flags) return i;
-        assert(false);
-        return 0u;
-    };
-
-    VkBufferCreateInfo b_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 256u * 1024u,
-                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VkBuffer buf = VK_NULL_HANDLE;
-    assert(vkCreateBuffer(dev, &b_ci, nullptr, &buf) == VK_SUCCESS);
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(dev, buf, &req);
-    VkMemoryAllocateFlagsInfo fl_i{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-    VkMemoryAllocateInfo b_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl_i, req.size,
-                              find_mem(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
-    assert(vkAllocateMemory(dev, &b_ai, nullptr, &buf_mem) == VK_SUCCESS);
-    assert(vkBindBufferMemory(dev, buf, buf_mem, 0) == VK_SUCCESS);
-    uint8_t *mapped = nullptr;
-    assert(vkMapMemory(dev, buf_mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void **>(&mapped)) == VK_SUCCESS);
-    VkBufferDeviceAddressInfo bda_i{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
-    uint64_t bda = vkGetBufferDeviceAddress(dev, &bda_i);
-
-    VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-                             {4, 4, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                             VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkImage tex_img = VK_NULL_HANDLE, fb_img = VK_NULL_HANDLE;
-    assert(vkCreateImage(dev, &img_ci, nullptr, &tex_img) == VK_SUCCESS);
-    img_ci.extent = {16, 16, 1};
-    img_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    assert(vkCreateImage(dev, &img_ci, nullptr, &fb_img) == VK_SUCCESS);
-    VkMemoryRequirements t_req{}, f_req{};
-    vkGetImageMemoryRequirements(dev, tex_img, &t_req);
-    vkGetImageMemoryRequirements(dev, fb_img, &f_req);
-    VkMemoryAllocateInfo t_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, t_req.size, find_mem(t_req.memoryTypeBits, 0)};
-    VkMemoryAllocateInfo f_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, f_req.size, find_mem(f_req.memoryTypeBits, 0)};
-    VkDeviceMemory t_mem = VK_NULL_HANDLE, f_mem = VK_NULL_HANDLE;
-    assert(vkAllocateMemory(dev, &t_ai, nullptr, &t_mem) == VK_SUCCESS);
-    assert(vkAllocateMemory(dev, &f_ai, nullptr, &f_mem) == VK_SUCCESS);
-    assert(vkBindImageMemory(dev, tex_img, t_mem, 0) == VK_SUCCESS);
-    assert(vkBindImageMemory(dev, fb_img, f_mem, 0) == VK_SUCCESS);
-    VkImageViewCreateInfo iv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, tex_img, VK_IMAGE_VIEW_TYPE_2D,
-                                VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkImageView tex_view = VK_NULL_HANDLE, fb_view = VK_NULL_HANDLE;
-    assert(vkCreateImageView(dev, &iv_ci, nullptr, &tex_view) == VK_SUCCESS);
-    iv_ci.image = fb_img;
-    assert(vkCreateImageView(dev, &iv_ci, nullptr, &fb_view) == VK_SUCCESS);
-    VkSamplerCreateInfo s_ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_NEAREST, VK_FILTER_NEAREST,
-                            VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                            0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, 0.0f,
-                            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
-    VkSampler sampler = VK_NULL_HANDLE;
-    assert(vkCreateSampler(dev, &s_ci, nullptr, &sampler) == VK_SUCCESS);
-
-    std::array<VkDescriptorSetLayoutBinding, 2> b0{{
-        {gx2::abi::kBindlessImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u, VK_SHADER_STAGE_ALL, nullptr},
-        {gx2::abi::kBindlessSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, 16u, VK_SHADER_STAGE_ALL, nullptr},
-    }};
-    VkDescriptorBindingFlags bf0[2]{
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
-    };
-    VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 2, bf0};
-    VkDescriptorSetLayoutCreateInfo dsl0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfi, 0, 2, b0.data()};
-    VkDescriptorSetLayout dsl0 = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorSetLayout(dev, &dsl0_ci, nullptr, &dsl0) == VK_SUCCESS);
-    VkPushConstantRange pcr{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gx2::abi::PushConstants)};
-    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl0, 1, &pcr};
-    VkPipelineLayout pl = VK_NULL_HANDLE;
-    assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &pl) == VK_SUCCESS);
-    std::array<VkDescriptorPoolSize, 2> dps{{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u}, {VK_DESCRIPTOR_TYPE_SAMPLER, 16u}}};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, dps.data()};
-    VkDescriptorPool dp = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &dp) == VK_SUCCESS);
-    VkDescriptorSetAllocateInfo dsa_i{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl0};
-    VkDescriptorSet ds0 = VK_NULL_HANDLE;
-    assert(vkAllocateDescriptorSets(dev, &dsa_i, &ds0) == VK_SUCCESS);
-    VkDescriptorImageInfo d_img{VK_NULL_HANDLE, tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo d_smp{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    std::array<VkWriteDescriptorSet, 2> dw{{
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds0, gx2::abi::kBindlessImageBinding, 0u, 1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &d_img, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds0, gx2::abi::kBindlessSamplerBinding, 0u, 1u, VK_DESCRIPTOR_TYPE_SAMPLER, &d_smp, nullptr, nullptr},
-    }};
-    vkUpdateDescriptorSets(dev, 2, dw.data(), 0, nullptr);
-
-    VkCommandPoolCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf};
-    VkCommandPool cp = VK_NULL_HANDLE;
-    assert(vkCreateCommandPool(dev, &cp_ci, nullptr, &cp) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cba_i{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    assert(vkAllocateCommandBuffers(dev, &cba_i, &cmd) == VK_SUCCESS);
-
-    auto make_pipe = [&](const std::vector<uint32_t> &vs_spv, const std::vector<uint32_t> &ps_spv) -> VkPipeline {
-        VkShaderModule vm = VK_NULL_HANDLE, pm = VK_NULL_HANDLE;
-        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs_spv.size() * 4, vs_spv.data()};
-        assert(vkCreateShaderModule(dev, &ci, nullptr, &vm) == VK_SUCCESS);
-        ci.codeSize = ps_spv.size() * 4; ci.pCode = ps_spv.data();
-        assert(vkCreateShaderModule(dev, &ci, nullptr, &pm) == VK_SUCCESS);
-        std::array<VkPipelineShaderStageCreateInfo, 2> st{{
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pm, "main", nullptr},
-        }};
-        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
-        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
-        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE,
-                                                  VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f};
-        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
-        VkPipelineColorBlendAttachmentState cba{};
-        cba.colorWriteMask = 0xF;
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
-        std::array<VkDynamicState, 2> dyn_s{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn_s.data()};
-        VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
-        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
-        VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend, 0, 2, st.data(), &vi, &ia, nullptr, &vp, &rs, &ms, nullptr, &cb, &dyn, pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
-        VkPipeline p = VK_NULL_HANDLE;
-        assert(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &p) == VK_SUCCESS);
-        vkDestroyShaderModule(dev, pm, nullptr);
-        vkDestroyShaderModule(dev, vm, nullptr);
-        return p;
-    };
+    const ParityRig rig = create_parity_rig(16);
+    const VkDevice dev = rig.gpu.dev;
+    const VkQueue queue = rig.gpu.queue;
+    const VkCommandBuffer cmd = rig.gpu.cmd;
+    const VkBuffer buf = rig.gpu.buf;
+    uint8_t *const mapped = rig.gpu.mapped;
+    const uint64_t bda = rig.gpu.bda;
+    const VkImage fb_img = rig.fb_img;
+    const VkImageView fb_view = rig.fb_view;
+    const VkPipelineLayout pl = rig.pl;
+    const VkDescriptorSet ds0 = rig.ds0;
+    const VkImage tex_img = rig.tex_img;
 
     float scale_v4[4] = {1.0f, 0.5f, 1.0f, 1.0f};
     std::memcpy(mapped + 0x1000, scale_v4, sizeof(scale_v4));
@@ -5099,10 +4847,10 @@ void test_direct_vs_shaderc_vulkan_parity() {
     for (int i = 0; i < 16; ++i) { texels[i * 4 + 0] = 255; texels[i * 4 + 1] = 255; texels[i * 4 + 2] = 128; texels[i * 4 + 3] = 255; }
     std::memcpy(mapped + 0x4000, texels, sizeof(texels));
 
-    VkPipeline pipe_a_s = make_pipe(vs_a_s.spirv, ps_a_s.spirv);
-    VkPipeline pipe_a_d = make_pipe(vs_a_d.spirv, ps_a_d.spirv);
-    VkPipeline pipe_b_s = make_pipe(vs_b_s.spirv, ps_b_s.spirv);
-    VkPipeline pipe_b_d = make_pipe(vs_b_d.spirv, ps_b_d.spirv);
+    VkPipeline pipe_a_s = make_parity_pipe(rig, vs_a_s.spirv, ps_a_s.spirv);
+    VkPipeline pipe_a_d = make_parity_pipe(rig, vs_a_d.spirv, ps_a_d.spirv);
+    VkPipeline pipe_b_s = make_parity_pipe(rig, vs_b_s.spirv, ps_b_s.spirv);
+    VkPipeline pipe_b_d = make_parity_pipe(rig, vs_b_d.spirv, ps_b_d.spirv);
 
     auto run_draw = [&](VkPipeline pipe, uint32_t fetch_cnt, uint32_t readback_off,
                         int32_t base_vertex = 0, uint32_t start_instance = 0, uint32_t instances = 1) {
@@ -5197,7 +4945,7 @@ void test_direct_vs_shaderc_vulkan_parity() {
         auto stage = gx2::translate_vs(vs_a_in, fixed);
         assert(stage.error.empty() && stage.spirv.size() < vs_a_d.spirv.size());
         run_spirv_val(stage.spirv, "parity_vs_fixed");
-        auto pipe = make_pipe(stage.spirv, ps_a_d.spirv);
+        auto pipe = make_parity_pipe(rig, stage.spirv, ps_a_d.spirv);
         run_draw(pipe_a_d, 2u, 0x5000u, base, start, instances);
         run_draw(pipe, 2u, 0x6000u, base, start, instances);
         assert(std::memcmp(px_as, px_ad, 16u * 16u * 4u) == 0);
@@ -5226,22 +4974,7 @@ void test_direct_vs_shaderc_vulkan_parity() {
     vkDestroyPipeline(dev, pipe_b_s, nullptr);
     vkDestroyPipeline(dev, pipe_a_d, nullptr);
     vkDestroyPipeline(dev, pipe_a_s, nullptr);
-    vkDestroyCommandPool(dev, cp, nullptr);
-    vkDestroyDescriptorPool(dev, dp, nullptr);
-    vkDestroyPipelineLayout(dev, pl, nullptr);
-    vkDestroyDescriptorSetLayout(dev, dsl0, nullptr);
-    vkDestroySampler(dev, sampler, nullptr);
-    vkDestroyImageView(dev, fb_view, nullptr);
-    vkDestroyImageView(dev, tex_view, nullptr);
-    vkDestroyImage(dev, fb_img, nullptr);
-    vkDestroyImage(dev, tex_img, nullptr);
-    vkUnmapMemory(dev, buf_mem);
-    vkDestroyBuffer(dev, buf, nullptr);
-    vkFreeMemory(dev, t_mem, nullptr);
-    vkFreeMemory(dev, f_mem, nullptr);
-    vkFreeMemory(dev, buf_mem, nullptr);
-    vkDestroyDevice(dev, nullptr);
-    vkDestroyInstance(instance, nullptr);
+    destroy_parity_rig(rig);
     std::puts("gx2_shader_abi_test: Direct vs Shaderc live Vulkan 1.3 draw parity passed");
 }
 
@@ -5287,23 +5020,20 @@ void test_direct_vs_shaderc_control_flow_parity() {
     auto has_all_loops_bounded = [](const std::vector<uint32_t> &spv) {
         std::vector<uint32_t> loop_merges;
         std::vector<uint32_t> branch_targets;
-        for (size_t pos = 5; pos < spv.size();) {
-            uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
-            uint16_t wc = static_cast<uint16_t>(spv[pos] >> 16);
-            if (wc == 0) break;
-            if (op == 246 /* OpLoopMerge */ && wc >= 3) {
-                loop_merges.push_back(spv[pos + 1]);
-            } else if (op == 249 /* OpBranch */ && wc >= 2) {
-                branch_targets.push_back(spv[pos + 1]);
-            } else if (op == 250 /* OpBranchConditional */ && wc >= 4) {
-                branch_targets.push_back(spv[pos + 2]);
-                branch_targets.push_back(spv[pos + 3]);
-            } else if (op == 251 /* OpSwitch */ && wc >= 3) {
-                branch_targets.push_back(spv[pos + 2]);
-                for (uint16_t k = 4; k < wc; k += 2) branch_targets.push_back(spv[pos + k]);
+        for_each_inst(spv, [&](spv::Op op, const uint32_t *inst) {
+            const uint32_t wc = inst[0] >> 16;
+            if (op == spv::Op::OpLoopMerge && wc >= 3) {
+                loop_merges.push_back(inst[1]);
+            } else if (op == spv::Op::OpBranch && wc >= 2) {
+                branch_targets.push_back(inst[1]);
+            } else if (op == spv::Op::OpBranchConditional && wc >= 4) {
+                branch_targets.push_back(inst[2]);
+                branch_targets.push_back(inst[3]);
+            } else if (op == spv::Op::OpSwitch && wc >= 3) {
+                branch_targets.push_back(inst[2]);
+                for (uint32_t k = 4; k < wc; k += 2) branch_targets.push_back(inst[k]);
             }
-            pos += wc;
-        }
+        });
         for (uint32_t m : loop_merges) {
             if (std::find(branch_targets.begin(), branch_targets.end(), m) == branch_targets.end())
                 return false;
@@ -5348,123 +5078,17 @@ void test_direct_vs_shaderc_control_flow_parity() {
     }
 
     // Live Vulkan 1.3 execution comparison across control-flow shaders
-    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_cf_parity", 1, "test", 1, VK_API_VERSION_1_3};
-    VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
-    VkInstance instance = VK_NULL_HANDLE;
-    assert(vkCreateInstance(&inst_ci, nullptr, &instance) == VK_SUCCESS);
-    uint32_t pd_count = 0;
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, nullptr) == VK_SUCCESS && pd_count > 0);
-    std::vector<VkPhysicalDevice> pds(pd_count);
-    assert(vkEnumeratePhysicalDevices(instance, &pd_count, pds.data()) == VK_SUCCESS);
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    uint32_t qf = UINT32_MAX;
-    for (auto pd : pds) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(pd, &props);
-        if (props.apiVersion < VK_API_VERSION_1_3) continue;
-        VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-        VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &vk13};
-        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &vk12, {}};
-        vkGetPhysicalDeviceFeatures2(pd, &feat2);
-        if (!vk12.bufferDeviceAddress || !vk12.runtimeDescriptorArray || !vk12.descriptorBindingPartiallyBound || !vk13.dynamicRendering)
-            continue;
-        uint32_t n = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(n);
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, qfs.data());
-        for (uint32_t i = 0; i < n; ++i) {
-            if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { phys = pd; qf = i; break; }
-        }
-        if (phys != VK_NULL_HANDLE) break;
-    }
-    assert(phys != VK_NULL_HANDLE);
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo q_ci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qf, 1, &prio};
-    VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-    en13.dynamicRendering = VK_TRUE;
-    VkPhysicalDeviceVulkan12Features en12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &en13};
-    en12.bufferDeviceAddress = VK_TRUE;
-    en12.runtimeDescriptorArray = VK_TRUE;
-    en12.descriptorBindingPartiallyBound = VK_TRUE;
-    en12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-    VkDeviceCreateInfo d_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
-    VkDevice dev = VK_NULL_HANDLE;
-    assert(vkCreateDevice(phys, &d_ci, nullptr, &dev) == VK_SUCCESS);
-    VkQueue queue = VK_NULL_HANDLE;
-    vkGetDeviceQueue(dev, qf, 0, &queue);
-
-    VkPhysicalDeviceMemoryProperties mem_props{};
-    vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    auto find_mem = [&](uint32_t bits, VkMemoryPropertyFlags flags) {
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & flags) == flags) return i;
-        assert(false);
-        return 0u;
-    };
-
-    VkBufferCreateInfo b_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 128u * 1024u,
-                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VkBuffer buf = VK_NULL_HANDLE;
-    assert(vkCreateBuffer(dev, &b_ci, nullptr, &buf) == VK_SUCCESS);
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(dev, buf, &req);
-    VkMemoryAllocateFlagsInfo fl_i{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-    VkMemoryAllocateInfo b_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl_i, req.size,
-                              find_mem(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
-    assert(vkAllocateMemory(dev, &b_ai, nullptr, &buf_mem) == VK_SUCCESS);
-    assert(vkBindBufferMemory(dev, buf, buf_mem, 0) == VK_SUCCESS);
-    uint8_t *mapped = nullptr;
-    assert(vkMapMemory(dev, buf_mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void **>(&mapped)) == VK_SUCCESS);
-    VkBufferDeviceAddressInfo bda_i{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
-    uint64_t bda = vkGetBufferDeviceAddress(dev, &bda_i);
-
-    VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-                             {4, 4, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                             VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkImage fb_img = VK_NULL_HANDLE;
-    assert(vkCreateImage(dev, &img_ci, nullptr, &fb_img) == VK_SUCCESS);
-    VkMemoryRequirements f_req{};
-    vkGetImageMemoryRequirements(dev, fb_img, &f_req);
-    VkMemoryAllocateInfo f_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, f_req.size, find_mem(f_req.memoryTypeBits, 0)};
-    VkDeviceMemory f_mem = VK_NULL_HANDLE;
-    assert(vkAllocateMemory(dev, &f_ai, nullptr, &f_mem) == VK_SUCCESS);
-    assert(vkBindImageMemory(dev, fb_img, f_mem, 0) == VK_SUCCESS);
-    VkImageViewCreateInfo iv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, fb_img, VK_IMAGE_VIEW_TYPE_2D,
-                                VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkImageView fb_view = VK_NULL_HANDLE;
-    assert(vkCreateImageView(dev, &iv_ci, nullptr, &fb_view) == VK_SUCCESS);
-
-    std::array<VkDescriptorSetLayoutBinding, 2> b0{{
-        {gx2::abi::kBindlessImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u, VK_SHADER_STAGE_ALL, nullptr},
-        {gx2::abi::kBindlessSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, 16u, VK_SHADER_STAGE_ALL, nullptr},
-    }};
-    VkDescriptorBindingFlags bf0[2]{
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
-    };
-    VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 2, bf0};
-    VkDescriptorSetLayoutCreateInfo dsl0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfi, 0, 2, b0.data()};
-    VkDescriptorSetLayout dsl0 = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorSetLayout(dev, &dsl0_ci, nullptr, &dsl0) == VK_SUCCESS);
-    VkPushConstantRange pcr{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gx2::abi::PushConstants)};
-    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl0, 1, &pcr};
-    VkPipelineLayout pl = VK_NULL_HANDLE;
-    assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &pl) == VK_SUCCESS);
-    std::array<VkDescriptorPoolSize, 2> dps{{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u}, {VK_DESCRIPTOR_TYPE_SAMPLER, 16u}}};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, dps.data()};
-    VkDescriptorPool dp = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &dp) == VK_SUCCESS);
-    VkDescriptorSetAllocateInfo dsa_i{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl0};
-    VkDescriptorSet ds0 = VK_NULL_HANDLE;
-    assert(vkAllocateDescriptorSets(dev, &dsa_i, &ds0) == VK_SUCCESS);
-    VkCommandPoolCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf};
-    VkCommandPool cp = VK_NULL_HANDLE;
-    assert(vkCreateCommandPool(dev, &cp_ci, nullptr, &cp) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cba_i{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    assert(vkAllocateCommandBuffers(dev, &cba_i, &cmd) == VK_SUCCESS);
+    const ParityRig rig = create_parity_rig(4);
+    const VkDevice dev = rig.gpu.dev;
+    const VkQueue queue = rig.gpu.queue;
+    const VkCommandBuffer cmd = rig.gpu.cmd;
+    const VkBuffer buf = rig.gpu.buf;
+    uint8_t *const mapped = rig.gpu.mapped;
+    const uint64_t bda = rig.gpu.bda;
+    const VkImage fb_img = rig.fb_img;
+    const VkImageView fb_view = rig.fb_view;
+    const VkPipelineLayout pl = rig.pl;
+    const VkDescriptorSet ds0 = rig.ds0;
 
     float quad_pos[6 * 4] = {
         -1.f, -1.f, 0.f, 1.f,  1.f, -1.f, 0.f, 1.f,  1.f, 1.f, 0.f, 1.f,
@@ -5485,31 +5109,7 @@ void test_direct_vs_shaderc_control_flow_parity() {
     std::memcpy(mapped + 0x0200, &ps_st, sizeof(ps_st));
 
     auto run_pair = [&](const gx2::TranslatedVs &vs, const gx2::TranslatedPs &ps, uint32_t out_off) {
-        VkShaderModule vm = VK_NULL_HANDLE, pm = VK_NULL_HANDLE;
-        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs.spirv.size() * 4, vs.spirv.data()};
-        assert(vkCreateShaderModule(dev, &ci, nullptr, &vm) == VK_SUCCESS);
-        ci.codeSize = ps.spirv.size() * 4; ci.pCode = ps.spirv.data();
-        assert(vkCreateShaderModule(dev, &ci, nullptr, &pm) == VK_SUCCESS);
-        std::array<VkPipelineShaderStageCreateInfo, 2> st{{
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pm, "main", nullptr},
-        }};
-        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
-        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
-        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE,
-                                                  VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f};
-        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
-        VkPipelineColorBlendAttachmentState cba{};
-        cba.colorWriteMask = 0xF;
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
-        std::array<VkDynamicState, 2> dyn_s{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn_s.data()};
-        VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
-        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
-        VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend, 0, 2, st.data(), &vi, &ia, nullptr, &vp, &rs, &ms, nullptr, &cb, &dyn, pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
-        VkPipeline pipe = VK_NULL_HANDLE;
-        assert(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &pipe) == VK_SUCCESS);
+        VkPipeline pipe = make_parity_pipe(rig, vs.spirv, ps.spirv);
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
@@ -5556,8 +5156,6 @@ void test_direct_vs_shaderc_control_flow_parity() {
         assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
         assert(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
         vkDestroyPipeline(dev, pipe, nullptr);
-        vkDestroyShaderModule(dev, pm, nullptr);
-        vkDestroyShaderModule(dev, vm, nullptr);
     };
 
     run_pair(vs_s, ps1_s, 0x2000u);
@@ -5765,18 +5363,7 @@ void test_direct_vs_shaderc_control_flow_parity() {
            std::abs(int(mapped[0x2902]) - 143) <= 1 && mapped[0x2903] == 255u);
     assert(std::memcmp(mapped + 0x2800, mapped + 0x2900, 4u * 4u * 4u) == 0);
 
-    vkDestroyCommandPool(dev, cp, nullptr);
-    vkDestroyDescriptorPool(dev, dp, nullptr);
-    vkDestroyPipelineLayout(dev, pl, nullptr);
-    vkDestroyDescriptorSetLayout(dev, dsl0, nullptr);
-    vkDestroyImageView(dev, fb_view, nullptr);
-    vkDestroyImage(dev, fb_img, nullptr);
-    vkUnmapMemory(dev, buf_mem);
-    vkDestroyBuffer(dev, buf, nullptr);
-    vkFreeMemory(dev, f_mem, nullptr);
-    vkFreeMemory(dev, buf_mem, nullptr);
-    vkDestroyDevice(dev, nullptr);
-    vkDestroyInstance(instance, nullptr);
+    destroy_parity_rig(rig);
     std::puts("gx2_shader_abi_test: Direct vs Shaderc control-flow GPU parity passed");
 }
 
@@ -5805,51 +5392,37 @@ PsPair translate_ps_pair(const ProgramBuilder &pb, const gx2::abi::ViewClass *vi
 
 // Number of instructions with opcode `op` that take an integer constant equal to `value` as an operand.
 size_t spv_constant_uses(const std::vector<uint32_t> &spv, uint16_t op, uint32_t value) {
-    constexpr uint16_t kOpConstant = 43;
     std::vector<uint32_t> ids;
     size_t uses = 0;
-    for (size_t pos = 5; pos < spv.size();) {
-        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
-        if (wc == 0) break;
-        if (code == kOpConstant && wc == 4 && spv[pos + 3] == value) ids.push_back(spv[pos + 2]);
-        pos += wc;
-    }
-    for (size_t pos = 5; pos < spv.size();) {
-        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
-        if (wc == 0) break;
-        if (code == op)
-            for (uint16_t k = 3; k < wc; ++k)
-                if (std::find(ids.begin(), ids.end(), spv[pos + k]) != ids.end()) {
+    for_each_inst(spv, [&](spv::Op code, const uint32_t *inst) {
+        if (code == spv::Op::OpConstant && (inst[0] >> 16) == 4 && inst[3] == value) ids.push_back(inst[2]);
+    });
+    for_each_inst(spv, [&](spv::Op code, const uint32_t *inst) {
+        if (code == static_cast<spv::Op>(op))
+            for (uint32_t k = 3; k < (inst[0] >> 16); ++k)
+                if (std::find(ids.begin(), ids.end(), inst[k]) != ids.end()) {
                     ++uses;
                     break;
                 }
-        pos += wc;
-    }
+    });
     return uses;
 }
 
 // Number of OpStore instructions to the variable that OpName calls `name`; -1 when no such variable is named once.
 int spv_stores_to_named(const std::vector<uint32_t> &spv, const char *name) {
-    constexpr uint16_t kOpName = 5, kOpStore = 62;
     uint32_t id = 0;
     int named = 0;
-    for (size_t pos = 5; pos < spv.size();) {
-        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
-        if (wc == 0) break;
-        if (code == kOpName && std::strcmp(reinterpret_cast<const char *>(&spv[pos + 2]), name) == 0) {
-            id = spv[pos + 1];
+    for_each_inst(spv, [&](spv::Op code, const uint32_t *inst) {
+        if (code == spv::Op::OpName && std::strcmp(reinterpret_cast<const char *>(inst + 2), name) == 0) {
+            id = inst[1];
             ++named;
         }
-        pos += wc;
-    }
+    });
     if (named != 1) return -1;
     int stores = 0;
-    for (size_t pos = 5; pos < spv.size();) {
-        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
-        if (wc == 0) break;
-        if (code == kOpStore && spv[pos + 1] == id) ++stores;
-        pos += wc;
-    }
+    for_each_inst(spv, [&](spv::Op code, const uint32_t *inst) {
+        if (code == spv::Op::OpStore && inst[1] == id) ++stores;
+    });
     return stores;
 }
 
@@ -6020,7 +5593,6 @@ void test_filtered_msaa_depth_sample_is_rejected() {
 void test_direct_step_rate_division_is_guarded() {
     // R0.yz of a register-draw VS hold instance_id / step_rate. SPIR-V leaves OpUDiv by zero undefined, so the
     // divisor must be forced non-zero before the division instead of selecting the result afterwards.
-    constexpr uint16_t kOpConstant = 43, kOpLoad = 61, kOpUDiv = 134;
     ProgramBuilder pb;
     pb.add_cf(cf_export_lo(60, 1, 0), cf_export_hi(true, 0, 1, 2, 3));
     uint32_t regs[52]{};
@@ -6039,24 +5611,21 @@ void test_direct_step_rate_division_is_guarded() {
     run_spirv_val(vs.spirv, "step_rate_direct");
 
     auto defining_op = [&](uint32_t id) {
-        for (size_t pos = 5; pos < vs.spirv.size();) {
-            uint16_t op = static_cast<uint16_t>(vs.spirv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(vs.spirv[pos] >> 16);
-            if (wc == 0) break;
-            if ((op == kOpConstant || op == kOpLoad || op == 169 /* OpSelect */) && wc >= 4 && vs.spirv[pos + 2] == id) return op;
-            pos += wc;
-        }
-        return uint16_t(0);
+        spv::Op found = spv::Op::OpNop;
+        for_each_inst(vs.spirv, [&](spv::Op op, const uint32_t *inst) {
+            const bool traced = op == spv::Op::OpConstant || op == spv::Op::OpLoad || op == spv::Op::OpSelect;
+            if (!traced || (inst[0] >> 16) < 4 || inst[2] != id) return true;
+            found = op;
+            return false;
+        });
+        return found;
     };
     unsigned divisions = 0;
-    for (size_t pos = 5; pos < vs.spirv.size();) {
-        uint16_t op = static_cast<uint16_t>(vs.spirv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(vs.spirv[pos] >> 16);
-        if (wc == 0) break;
-        if (op == kOpUDiv) {
-            ++divisions;
-            assert(defining_op(vs.spirv[pos + 4]) != kOpLoad);
-        }
-        pos += wc;
-    }
+    for_each_inst(vs.spirv, [&](spv::Op op, const uint32_t *inst) {
+        if (op != spv::Op::OpUDiv) return;
+        ++divisions;
+        assert(defining_op(inst[4]) != spv::Op::OpLoad);
+    });
     assert(divisions == 2);
     std::puts("gx2_shader_abi_test: Direct step-rate division guard passed");
 }
@@ -6187,24 +5756,19 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     // 2. Straight-line direct SPIR-V must not spam OpTypeStruct or per-group OpSelectionMerge inside main,
     //    and should coalesce the 8 scalar kcache0[0] reads in VS into a single vec4 block read call.
     auto scan_direct = [](const std::vector<uint32_t> &spv) {
-        constexpr uint16_t kOpEntryPoint = 15, kOpTypeStruct = 30, kOpFunction = 54,
-                           kOpFunctionEnd = 56, kOpFunctionCall = 57, kOpSelectionMerge = 247;
         uint32_t main_id = 0, cur_fn = 0;
         uint32_t structs = 0, main_merges = 0, main_calls = 0;
-        for (size_t pos = 5; pos < spv.size();) {
-            uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
-            uint16_t wc = static_cast<uint16_t>(spv[pos] >> 16);
-            if (wc == 0) break;
-            if (op == kOpEntryPoint && wc >= 4) main_id = spv[pos + 2];
-            else if (op == kOpTypeStruct) ++structs;
-            else if (op == kOpFunction && wc >= 3) cur_fn = spv[pos + 2];
-            else if (op == kOpFunctionEnd) cur_fn = 0;
+        for_each_inst(spv, [&](spv::Op op, const uint32_t *inst) {
+            const uint32_t wc = inst[0] >> 16;
+            if (op == spv::Op::OpEntryPoint && wc >= 4) main_id = inst[2];
+            else if (op == spv::Op::OpTypeStruct) ++structs;
+            else if (op == spv::Op::OpFunction && wc >= 3) cur_fn = inst[2];
+            else if (op == spv::Op::OpFunctionEnd) cur_fn = 0;
             else if (cur_fn && cur_fn == main_id) {
-                if (op == kOpSelectionMerge) ++main_merges;
-                else if (op == kOpFunctionCall) ++main_calls;
+                if (op == spv::Op::OpSelectionMerge) ++main_merges;
+                else if (op == spv::Op::OpFunctionCall) ++main_calls;
             }
-            pos += wc;
-        }
+        });
         return std::tuple{structs, main_merges, main_calls};
     };
     auto [vs_structs, vs_merges, vs_calls] = scan_direct(vs_no_glsl.spirv);
@@ -6244,18 +5808,13 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
 
 void test_direct_cube_address_folding() {
     auto has_op_name = [](const std::vector<uint32_t> &spv, const char *want) {
-        constexpr uint16_t kOpName = 5;
-        for (size_t pos = 5; pos < spv.size();) {
-            uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
-            uint16_t wc = static_cast<uint16_t>(spv[pos] >> 16);
-            if (!wc) break;
-            if (op == kOpName && wc >= 3) {
-                const char *name = reinterpret_cast<const char *>(&spv[pos + 2]);
-                if (std::strcmp(name, want) == 0) return true;
-            }
-            pos += wc;
-        }
-        return false;
+        bool found = false;
+        for_each_inst(spv, [&](spv::Op op, const uint32_t *inst) {
+            found = op == spv::Op::OpName && (inst[0] >> 16) >= 3 &&
+                    std::strcmp(reinterpret_cast<const char *>(inst + 2), want) == 0;
+            return !found;
+        });
+        return found;
     };
 
     struct CubeCase {
