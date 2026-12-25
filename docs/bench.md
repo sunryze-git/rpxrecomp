@@ -90,6 +90,10 @@ Opening the Cafe window without a title stays allowed. A headless `cafe` without
 State lives in `$XDG_STATE_HOME/rpxrecomp-bench`, or `RECOMP_BENCH_DIR`. The first job copies your NAND there. On a
 file system with reflinks, such as Btrfs, that takes almost no space. Unused files go after two weeks.
 
+Bundles record the storage that they were built from, and Cafe reads their programs there first. `submit` therefore
+uses `bwrap` to show each title its own copy at that path. Without a working `bwrap`, it refuses such bundles.
+Ubuntu 24.04 blocks `bwrap` by default. Titles started through `debug` or `run` still see the real storage.
+
 Menu is built in. Describe other titles in `titles.json` there:
 
 ```json

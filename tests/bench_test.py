@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -34,6 +35,7 @@ with open(env["FAKE_LOG"], "a") as log:
     for frame in range(int(env["RECOMP_GX2_SHOT"].split(",")[-1]) + 1):
         print(f"Latte frame {frame} draws=9 interval={COST} cpu={COST} gpu=1.5 gpu_batches=1 shader_wait=0", file=sys.stderr, flush=True)
         time.sleep(.01)
+    if "FAKE_WRITE" in env: (Path(env["FAKE_WRITE"]) / "written").touch()
     # A run that warms the caches starts no tool.
     while "FAKE_TOOL" in env and "warmup" not in os.getcwd() and not Path("tool-ran").exists(): time.sleep(.01)
     if "RECOMP_FRAME_CLOCK" in env:
@@ -341,11 +343,17 @@ class BenchTest(unittest.TestCase):
     def test_prune_keeps_what_jobs_use(self):
         with self.held_queue():
             job = self.job("shots", self.host("pruned"))
-            unused = self.state / "hosts/unused"
+            unused, older, active = (self.state / name for name in ("hosts/unused", "jobs/older", "active/older"))
             unused.mkdir()
             self.settings(keep_s=0)
             with unittest.mock.patch.object(bench, "STATE", self.state), bench.locked():
+                # Another worktree can have an older bench, whose jobs name no storages.
+                spec = json.loads((self.state / "jobs" / job / "spec.json").read_text())
+                older.mkdir()
+                (older / "spec.json").write_text(json.dumps({k: v for k, v in spec.items() if k != "storages"}))
+                active.touch()
                 bench.prune()
+                active.unlink()
             self.assertFalse(unused.exists())
             self.settings()
         self.assertEqual(self.bench("wait", job).returncode, 0)
@@ -537,6 +545,48 @@ class BenchTest(unittest.TestCase):
             first, second = (("new", "old") if bench_first else ("old", "new"))
             self.assertLessEqual(spans[first][1], spans[second][0])
 
+    def named_storage(self):
+        """Another NAND, which the bundle names through a symlink."""
+        code = self.dir / "real/mlc/usr/title"
+        code.mkdir(parents=True)
+        (self.dir / "link").symlink_to("real")
+        (self.dir / "recomp/bundles/fake/fake.sources").write_text(f"{'0' * 64}  {self.dir}/link/mlc/usr/title/fake.rpx\n")
+        return self.dir / "real"
+
+    def fake_bwrap(self, script):
+        (self.dir / "bin/bwrap").write_text(f"#!/bin/sh\n{script}\n")
+        (self.dir / "bin/bwrap").chmod(0o755)
+
+    def test_title_sees_the_copy_of_a_storage(self):
+        if subprocess.run(["sh", "-c", "bwrap --dev-bind / / true"], capture_output=True).returncode:
+            self.skipTest("bwrap does not work here, which is the default on Ubuntu 24.04")
+        real = self.named_storage()
+        for wrap in ([], ["--wrap", "sh -c '\"$0\" \"$@\"; exit $?'"]):
+            job = self.job("time", self.host("covered"), "--pairs", "1", "--cold", *wrap, "--env", f"FAKE_WRITE={self.dir}/link",
+                           "--env", "FAKE_TOOL=1", "--at", "5", "sh -c 'cat /proc/{pid}/cmdline; touch tool-ran'")
+            self.assertEqual(self.bench("wait", job).returncode, 0, self.load(job)["reason"])
+            seen = next((self.state / "jobs" / job / "out").glob("candidate*/at.txt")).read_text()
+            self.assertIn("/cafe", "".join(seen.split("\0")[:2]))
+            self.assertFalse((real / "written").exists())
+        job = self.job("time", self.host("covered"), "--pairs", "1", "--cold", "--env", "FAKE_SLEEP=60")
+        self.until(lambda: self.starts() == 3)
+        self.assertEqual(self.bench("cancel", job).returncode, 0)
+        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.assertFalse(self.members(job))
+
+    def test_title_must_not_see_the_real_storage(self):
+        self.fake_bwrap("echo no namespaces here >&2; exit 1")
+        host = self.host("uncovered")
+        self.assertEqual(self.bench("wait", self.job("time", host, "--pairs", "1")).returncode, 0)
+        self.named_storage()
+        refused = self.submit("time", host, "--pairs", "1", "--cold")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no namespaces here", refused.stderr)
+        self.fake_bwrap('while [ "$1" != -- ]; do shift; done; shift; exec "$@"')
+        job = self.job("time", host, "--pairs", "1", "--cold")
+        self.assertEqual(self.bench("wait", job).returncode, 1)
+        self.assertIn("instead of its copy", self.load(job)["reason"])
+
     def test_debug_is_logged(self):
         self.assertNotEqual(self.bench("debug", "--", "true").returncode, 0)
         self.assertEqual(self.bench("debug", "--reason", "look", "--", "sh", "-c", "test $CAFE_BENCH_JOB").returncode, 0)
@@ -545,7 +595,7 @@ class BenchTest(unittest.TestCase):
 
 
 def alone(name):
-    done = subprocess.run([sys.executable, __file__, f"BenchTest.{name}"], capture_output=True, text=True)
+    done = subprocess.run([sys.executable, __file__, f"BenchTest.{name}", "-v"], capture_output=True, text=True)
     return name, done.returncode, done.stderr
 
 
@@ -556,5 +606,6 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(alone, unittest.TestLoader().getTestCaseNames(BenchTest)))
     for name, status, output in results:
-        print(f"{name}: {'FAILED' if status else 'ok'}" + (f"\n{output}" if status else ""))
+        skipped = re.search(r"skipped '(.*)'", output)
+        print(f"{name}: {'FAILED' if status else 'ok'}" + (f"\n{output}" if status else f", skipped: {skipped[1]}" if skipped else ""))
     sys.exit(any(status for _, status, _ in results))
