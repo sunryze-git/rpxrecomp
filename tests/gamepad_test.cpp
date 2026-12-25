@@ -165,7 +165,7 @@ void test_merge() {
 
 std::vector<MenuKey> step(Router &router, PadState state, Target target, uint64_t time, PadState *guest = nullptr) {
     std::vector<MenuKey> keys;
-    PadState result = router.update(state, target, time, keys);
+    PadState result = router.update(state, state, target, time, keys);
     if (guest) *guest = result;
     return keys;
 }
@@ -505,7 +505,7 @@ void test_virtual_controller() {
             SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, true);
             SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, 32767);
             SDL_UpdateJoysticks();
-            PadState state = pads.state(Target::Guest);
+            PadState state = pads.states(Target::Guest).menu;
             CHECK(state.buttons & kA);
             CHECK(state.left_x == 1);
             pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS());
@@ -537,7 +537,7 @@ void test_virtual_controller() {
             SDL_DetachVirtualJoystick(id);
             SDL_PumpEvents();
             poll();
-            CHECK(!pads.connected() && pads.state(Target::Guest) == PadState{});
+            CHECK(!pads.connected() && pads.states(Target::Guest).menu == PadState{});
             CHECK(pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS()).gyro.length() == 0);
         }
     }

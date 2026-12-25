@@ -188,6 +188,5 @@ struct FsClientState {
     FsClientState &operator=(const FsClientState &) = delete;
     ~FsClientState() { close_all(); }
 
-    void sync_all();
     void close_all();
 };
