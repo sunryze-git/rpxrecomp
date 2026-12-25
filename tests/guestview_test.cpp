@@ -354,9 +354,7 @@ int main(int argc, char **argv) {
         return std::ranges::any_of(mice, [&](const CafeUiMouse &m) { return m.kind == uint32_t(kind) && matches(m); });
     };
     const auto any = [](const CafeUiMouse &) { return true; };
-    CafeUiHost near = host;
-    near.frame = [](void *, uint32_t, uint32_t, uint32_t, CafeUiFrame *) { return false; };
-    const CafeUiHost linked = remote::through(near, link);
+    const CafeUiHost linked = remote::through(host, link);
     GuestView::setHost(&linked);
     window.resize(400, 400);
     view.setSize(QSizeF(400, 400));
@@ -398,7 +396,6 @@ int main(int argc, char **argv) {
     end();
     require(QTest::qWaitFor([&] { return !hidden(); }), "the pointer stays hidden without a title");
 
-    end();
     hostile_title(link);
     remote::Link::setCurrent(nullptr);
     if (failures) return 1;

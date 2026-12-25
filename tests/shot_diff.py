@@ -34,8 +34,6 @@ class Tolerance:
 
 @dataclass(frozen=True)
 class DiffStats:
-    width: int
-    height: int
     total_pixels: int
     diff_pixels: int
     diff_percent: float
@@ -110,8 +108,6 @@ def compare_images(
     max_mean_shift = max(abs(a - b) for a, b in zip(ref_means, got_means))
 
     stats = DiffStats(
-        width=width,
-        height=height,
         total_pixels=total_pixels,
         diff_pixels=diff_pixels,
         diff_percent=diff_percent,

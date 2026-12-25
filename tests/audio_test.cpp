@@ -829,7 +829,6 @@ int main() {
     test_device_output();
     test_frame_order();
     memset(memory, 0, sizeof memory);
-    ppc_mem = memory;
     test_48k_renderer(memory);
     test_src_ratio(memory);
     test_drcvs_mode(memory);
@@ -839,7 +838,6 @@ int main() {
     test_adpcm_overflow(memory);
     test_voice_offsets_before_data(memory);
     test_voice_offsets_wrap();
-    ppc_mem = memory;
     test_src_clamp(memory);
     test_guest_sizes(memory);
     test_resampler(memory);

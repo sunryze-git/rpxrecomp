@@ -63,13 +63,12 @@ int main(int argc, char **argv) {
     assert(model.rowCount() == 1 && model.data(model.index(0), LogModel::TextRole) == "info: vulkan ready");
 
     // Live incoming lines while filtered and past the 2000-line cap update incrementally without modelReset.
-    int resets = 0, inserts = 0, removes = 0;
+    int resets = 0, inserts = 0;
     QObject::connect(&model, &QAbstractItemModel::modelReset, [&] { ++resets; });
     QObject::connect(&model, &QAbstractItemModel::rowsInserted, [&] { ++inserts; });
-    QObject::connect(&model, &QAbstractItemModel::rowsRemoved, [&] { ++removes; });
     model.setErrorsOnly(true);
     model.setFilter({});
-    resets = inserts = removes = 0;
+    resets = inserts = 0;
     {
         QTemporaryFile third;
         assert(third.open());
