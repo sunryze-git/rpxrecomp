@@ -424,7 +424,7 @@ void Recorder::harvest_timing(Slot &slot) {
     std::memcpy(ticks, slot.timing_results->mapped, sizeof(ticks));
     auto mask = UINT64_MAX >> (64 - device.timestamp_bits);
     const double ms = ((ticks[1] - ticks[0]) & mask) * double(device.properties.limits.timestampPeriod) / 1e6;
-    last_timing = Timing{slot.submitted, ms};
+    last_timing = ms;
     activity.gpu_ms += ms;
     ++activity.gpu_batches;
     slot.timing_recorded = false;
@@ -1139,10 +1139,6 @@ void Recorder::upload_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
     vkCmdCopyBufferToImage(commands(),upload.buffer,image->handle,dst,1,&region);
 }
 
-void Recorder::host_visible(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes) {
-    make_host_visible(device,commands(),buffer,offset,bytes);
-}
-
 void Recorder::copy_buffers_async(std::span<const BufferRead> reads, std::shared_ptr<ReadbackBuffer> &staging) {
     size_t bytes = 0;
     for (const auto &read : reads) bytes += read.size;
@@ -1154,7 +1150,7 @@ void Recorder::copy_buffers_async(std::span<const BufferRead> reads, std::shared
         vkCmdCopyBuffer(commands(),read.buffer,staging->chunk.buffer,1,&copy);
         offset += read.size;
     }
-    host_visible(staging->chunk.buffer,0,bytes);
+    make_host_visible(device,commands(),staging->chunk.buffer,0,bytes);
 }
 
 const uint8_t *Recorder::completed_copy(const ReadbackBuffer &staging, size_t bytes) {
@@ -1510,8 +1506,8 @@ VkCommandBuffer Recorder::bind_compute(std::span<const Bindings::Ref> resources)
     return bind(VK_PIPELINE_BIND_POINT_COMPUTE, device.descriptors().compute, resources);
 }
 
-void Recorder::bind_graphics(std::span<const Bindings::Ref> resources) {
-    bind(VK_PIPELINE_BIND_POINT_GRAPHICS, device.descriptors().graphics, resources);
+void Recorder::bind_graphics_bindless() {
+    bind(VK_PIPELINE_BIND_POINT_GRAPHICS, device.descriptors().graphics, {});
 }
 
 void Recorder::track_slot(uint32_t binding, uint32_t index) {
