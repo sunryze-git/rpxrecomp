@@ -4,7 +4,6 @@ REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SHELL_WRAP := $(REPO)/scripts/shell.sh
 OUT ?= $(REPO)/build/recomp
 HOST := $(OUT)/host
-RPXRECOMP := $(REPO)/target/release/rpxrecomp
 # GNU Make adds -jN to MAKEFLAGS after reading the makefile.
 parallelism = $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS)))
 JOBS ?= $(or $(parallelism),$(shell nproc))
