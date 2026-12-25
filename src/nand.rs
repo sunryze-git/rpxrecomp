@@ -665,7 +665,7 @@ fn set_element(path: &Path, name: &str, value: &str) -> io::Result<()> {
     fs::write(path, format!("{}{value}{}", &text[..start], &text[end..]))
 }
 
-/// The first-run values the runtime's built-in settings hold, for dumps without the console's own.
+/// The runtime's built-in settings, for dumps without the console's own, but with the initial setup still to run.
 fn write_defaults(prefs: &Path) -> io::Result<()> {
     // Initial setup to run, EULA accepted, English, USA; Quick Start configured.
     let files: [(&str, &[(&str, &str, u32, u32)]); 2] = [
@@ -2495,8 +2495,8 @@ mod tests {
                 Path::new("/home/user/.local/share/rpxrecomp/nand")
             );
         }
-        assert!(run(arguments(&["init"])).is_err());
-        assert!(run(arguments(&["frobnicate"])).is_err());
-        assert!(run(arguments(&["verify", "a", "b"])).is_err());
+        assert_eq!(run(arguments(&["init"])), Err(USAGE.into()));
+        assert_eq!(run(arguments(&["frobnicate"])), Err(USAGE.into()));
+        assert_eq!(run(arguments(&["verify", "a", "b"])), Err(USAGE.into()));
     }
 }
