@@ -106,11 +106,9 @@ namespace kernel { bool runs_coreinit() { return guest_scheduler; } }
 namespace kernel { std::pair<uint32_t, uint32_t> foreground_bucket(Process &) { return {}; } }
 
 #include "../runtime/latte_tcl.cpp"
+#include "process_stubs.h"
 
 namespace {
-struct Type { void *(*make)(); void (*drop)(void *); };
-std::vector<Type> &types() { static std::vector<Type> t; return t; }
-
 uint8_t ram[4096];
 std::atomic<uint64_t> ticks{10000};
 thread_local unsigned locked = 0;
@@ -141,13 +139,6 @@ __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 thread_local const char *tls_host_function;
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    types().push_back({create, destroy});
-    return types().size() - 1;
-}
-Process::Process(bool) { for (size_t i = 0; i < types().size(); i++) locals[i] = types()[i].make(); }
-Process::~Process() { for (size_t i = 0; i < types().size(); i++) types()[i].drop(locals[i]); }
-void ppc_no_process(const char *) { abort(); }
 void fatal(const char *, ...) { abort(); }
 void log_line(const char *, ...) {}
 static std::mutex scheduler;

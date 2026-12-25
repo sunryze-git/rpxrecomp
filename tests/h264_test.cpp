@@ -1,4 +1,5 @@
 // Exercise h264.rpl through the registered guest exports.
+#include "process_stubs.h"
 #include "runtime.h"
 #include <cassert>
 #include <map>
@@ -16,9 +17,6 @@ void sched_enter() {
 void sched_leave() {
     assert(locked);
     locked = false;
-}
-void ppc_no_process(const char *) {
-    abort();
 }
 void log_line(const char *, ...) {
 }
@@ -43,21 +41,6 @@ static auto &exports() {
 }
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) {
     exports().emplace(name, fn);
-}
-
-static auto &local_types() {
-    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
-    return types;
-}
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    local_types().emplace_back(create, destroy);
-    return local_types().size() - 1;
-}
-Process::Process(bool) {
-    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
-}
-Process::~Process() {
-    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
 }
 
 // One solid red 32x16 baseline frame encoded by libx264, with the SEI removed.

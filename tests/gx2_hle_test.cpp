@@ -4,6 +4,7 @@
 #include "gx2_fetch.h"
 #include "gx2_vk_raster.h"
 #include "kernel.h"
+#include "process_stubs.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -14,7 +15,6 @@
 #include <vector>
 
 __thread uint8_t *ppc_mem;
-void ppc_no_process(const char *) { abort(); }
 __thread Process *tls_process;
 thread_local const char *tls_host_function;
 
@@ -22,15 +22,6 @@ namespace {
 
 std::map<std::string, ppc_func_t *> &functions() {
     static std::map<std::string, ppc_func_t *> all;
-    return all;
-}
-
-struct Local {
-    void *(*create)();
-    void (*destroy)(void *);
-};
-std::vector<Local> &local_types() {
-    static std::vector<Local> all;
     return all;
 }
 
@@ -224,16 +215,6 @@ void fetch_shaders() {
 } // namespace
 
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    local_types().push_back({create, destroy});
-    return local_types().size() - 1;
-}
-Process::Process(bool iosu) : iosu(iosu) {
-    for (size_t i = 0; i < local_types().size(); ++i) locals[i] = local_types()[i].create();
-}
-Process::~Process() {
-    for (size_t i = 0; i < local_types().size(); ++i) local_types()[i].destroy(locals[i]);
-}
 gx2::Backend *gx2::create_gpu_backend() { return recorder = new Renderer; }
 void gx2::vk::set_sched_lock_hooks(SchedLockHooks) {}
 void sched_enter() {}

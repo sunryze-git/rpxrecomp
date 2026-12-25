@@ -1,6 +1,7 @@
 // Host test of the coreinit FS and nn_save calls (fs.cpp, services.cpp) on a virtual NAND in a
 // temporary directory, with stand-ins for the rest of the runtime.
 #include "fs.h"
+#include "process_stubs.h"
 #include "runtime.h"
 #include <chrono>
 #include <condition_variable>
@@ -51,27 +52,6 @@ __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
 thread_local const char *tls_host_function;
 
-namespace {
-std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
-    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
-    return types;
-}
-} // namespace
-
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    local_types().emplace_back(create, destroy);
-    return local_types().size() - 1;
-}
-Process::Process(bool) {
-    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
-}
-Process::~Process() {
-    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
-}
-void ppc_no_process(const char *caller) {
-    fprintf(stderr, "%s has no guest process\n", caller);
-    abort();
-}
 uint32_t Arena::alloc(uint32_t size, int32_t) {
     uint32_t addr = base;
     base += (size + 15) & ~15u;
