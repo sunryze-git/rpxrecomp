@@ -1758,6 +1758,8 @@ struct Raster::Impl {
     bool generic_first{};
     std::vector<Packet> pending;
     unsigned recorded_draws{};
+    // Whether this frame already submitted work before the guest asked for it.
+    bool submitted_early{};
     std::vector<AttachmentSet> batch_attachments;
     std::vector<DrawState> batch_draw_states;
     std::vector<Packet::TextureUse> pending_textures;
@@ -5466,12 +5468,14 @@ struct Raster::Impl {
         texture_scope.finish();
         // Start GPU work while the command processor is still recording the rest of
         // a long submission. Don't force a wait on a pipeline that's still compiling.
-        constexpr unsigned draws_per_submission = 128;
+        // The first submission of a frame comes early to get the GPU going, and later ones only keep it fed.
+        const unsigned draws_per_submission = submitted_early ? 512 : 128;
         if (++recorded_draws >= draws_per_submission) {
             if (std::ranges::all_of(batch_futures,&QueuedPipeline::ready)) {
                 flush();
                 r.finish(false);
                 recorded_draws = 0;
+                submitted_early = true;
             }
         }
     }
@@ -5496,6 +5500,7 @@ bool Raster::resolve_color(const Surface &from, const Surface &to, VkExtent2D si
     NoReadbackScope gpu_only(gpu_readbacks());
     return impl->resolve_color(from, to, size);
 }
+void Raster::next_frame() { impl->submitted_early = false; }
 void Raster::maybe_save_caches() { impl->maybe_save_caches(); }
 std::optional<uint64_t> Raster::sample_occlusion(bool begin) { return impl->sample_occlusion(begin); }
 std::optional<OcclusionSample> Raster::queue_occlusion(bool begin) { return impl->queue_occlusion(begin); }

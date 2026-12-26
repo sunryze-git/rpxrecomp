@@ -4866,6 +4866,50 @@ void reused_pipelines(bool hle) {
     rig.resources.end_batch();
 }
 
+// The draws of a frame start on the GPU after the first 128, and then after each 512.
+void submission_cadence() {
+    ReuseRig rig(false);
+    uint8_t shade = 0;
+    const auto draws_to_submission = [&] {
+        ++shade;
+        rig.color_constants(shade,uint8_t(100+shade));
+        for (unsigned n = 1; n <= 2048; ++n) {
+            rig.draw(0,{shade,uint8_t(100+shade)});
+            if (rig.rec.take_activity().submissions) return n;
+        }
+        return 0u;
+    };
+    const auto expect = [&](unsigned want, const char *what) {
+        const unsigned got = draws_to_submission();
+        if (got != want) std::fprintf(stderr,"%s: submitted after %u draws, expected %u\n",what,got,want);
+        assert(got == want);
+        assert(!rig.rec.is_recording());
+    };
+    // A pipeline that still compiles would put the submission off.
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while (rig.draw(0,{}).pipeline_lookups) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        rig.raster.flush();
+        rig.rec.finish(false);
+        rig.raster.next_frame();
+        rig.rec.take_activity();
+        expect(128,"first");
+        expect(512,"second");
+        expect(512,"third");
+        // A submission that the guest asks for restarts the count, but not the frame.
+        for (unsigned n = 0; n < 100; ++n) rig.draw(0,{shade,uint8_t(100+shade)});
+        rig.raster.flush();
+        rig.rec.finish(false);
+        rig.rec.take_activity();
+        expect(512,"after the guest's submission");
+        rig.check("cadence");
+    }
+    rig.resources.end_batch();
+}
+
 void dirty_draw() {
     using namespace gx2::vk;
     auto &dev = display::open_vulkan().device;
@@ -21166,6 +21210,7 @@ int main(int argc, char **argv) {
             else if (name == "raster-registers") raster_registers();
             else if (name == "draw-reuse") {
                 for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); hw::reused_pipelines(hle); }
+                hw::submission_cadence();
             }
             else if (name == "signed-viewport") signed_viewport(cp);
             else if (name == "shadow-lod-ops") shadow_lod_ops();
