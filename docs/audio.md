@@ -28,6 +28,7 @@ For a 32 kHz mix, the host upsamples each channel to 144 samples before playback
 4. `publish_dma` makes the two device mixes available separately. If the frame has taken 3 ms
    or more by now, the exceed callback runs.
 5. `fold_down` combines the foreground output into signed 16-bit stereo.
+   When both devices play, it averages them, so a sound that is the same on both keeps its level.
    The mixer applies master volume and queues the samples with `SDL_PutAudioStreamData`.
    A background process queues silence instead.
 

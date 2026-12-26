@@ -791,13 +791,49 @@ void test_routing() {
         output[1][0][n] = 2000;
     }
     int16_t mixed[kOutputSamples * 2];
-    const struct { int route, left; } cases[] = {{kRouteBoth, 2121}, {kRouteTv, 1000}, {kRouteDrc, 2000}};
+    const struct { int route, left; } cases[] = {{kRouteBoth, 1500}, {kRouteTv, 1000}, {kRouteDrc, 2000}};
     for (const auto &c : cases) {
         audio_set_routing(c.route);
         fold_down(output, mixed);
         assert(mixed[0] == c.left && mixed[kOutputSamples * 2 - 2] == c.left);
     }
     audio_set_routing(kRouteBoth);
+}
+
+// A sound that both devices play is as loud as on one of them, up to full scale (#294).
+void test_mirrored_routing() {
+    OutputBus output[kDevices] = {};
+    auto expect_same = [&] {
+        int16_t mixed[3][kOutputSamples * 2];
+        for (int route : {kRouteBoth, kRouteTv, kRouteDrc}) {
+            audio_set_routing(route);
+            fold_down(output, mixed[route]);
+        }
+        audio_set_routing(kRouteBoth);
+        for (int n = 0; n < kOutputSamples; n++) {
+            for (int ch = 0; ch < 2; ch++) {
+                const int16_t expected = int16_t(output[kTv][ch][n]);
+                for (const auto &samples : mixed) assert(samples[n * 2 + ch] == expected);
+            }
+        }
+    };
+    for (float level : {27734.0f, 32767.0f, -32768.0f}) {
+        for (int d = 0; d < kDevices; d++)
+            for (int n = 0; n < kOutputSamples; n++) {
+                output[d][0][n] = level;
+                output[d][1][n] = -level / 2;
+            }
+        expect_same();
+    }
+    // Two periods per frame, with the right channel a quarter period ahead.
+    for (int n = 0; n < kOutputSamples; n++) {
+        const float phase = 4 * float(M_PI) * n / kOutputSamples;
+        for (int d = 0; d < kDevices; d++) {
+            output[d][0][n] = 30000 * std::sin(phase);
+            output[d][1][n] = 30000 * std::cos(phase);
+        }
+    }
+    expect_same();
 }
 
 // A name picks the playback device whose name contains it, in any case; anything else is the default.
@@ -873,6 +909,7 @@ int main() {
     test_resampler(memory);
     test_latency();
     test_routing();
+    test_mirrored_routing();
     test_output_device();
     memset(memory, 0, sizeof memory);
     ppc_mem = memory;

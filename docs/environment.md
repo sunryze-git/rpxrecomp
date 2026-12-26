@@ -106,7 +106,7 @@ See [Scripted runs](runtime.md#scripted-runs) for the format and an example.
 
 | Variable | Value | Effect |
 |---|---|---|
-| `RECOMP_AUDIO_DEVICE` | `tv`, `drc`, `both` | Hear one device's mix, or sum them (`both`, the default). Overrides the Play setting ([audio](usage.md#audio)) |
+| `RECOMP_AUDIO_DEVICE` | `tv`, `drc`, `both` | Hear one device's mix, or the average of the two (`both`, the default). Overrides the Play setting ([audio](usage.md#audio)) |
 | `RECOMP_AUDIO_LATENCY` | `low`, `normal`, `high` | How much mixed audio waits in the output queue. Overrides the Latency setting |
 | `RECOMP_AUDIO_RESAMPLER` | `linear`, `cubic` | How voices are interpolated to the renderer's rate. Overrides the Resampling setting |
 | `RECOMP_AUDIO_OUTPUT` | name | Part of the name of the playback device to use, in any case. The host logs the names it finds when it opens audio. With no match it uses the system default |

@@ -75,7 +75,7 @@ Choice &resampler() {
     static Choice choice("RECOMP_AUDIO_RESAMPLER", {"linear", "cubic"}, 0);
     return choice;
 }
-// RECOMP_AUDIO_DEVICE: "tv" or "drc" to hear one device; both are summed by default.
+// RECOMP_AUDIO_DEVICE: "tv" or "drc" to hear one device; by default both are averaged.
 enum Routing { kRouteBoth, kRouteTv, kRouteDrc };
 Choice &routing() {
     static Choice choice("RECOMP_AUDIO_DEVICE", {"both", "tv", "drc"}, kRouteBoth);
@@ -711,8 +711,8 @@ void fold_down(const OutputBus output[kDevices], int16_t *out) {
             left += drc_volume * output[1][0][n];
             right += drc_volume * output[1][1][n];
         }
-        // Both devices playing the same sound add up, so leave headroom.
-        float scale = play_tv && play_drc ? kSide : 1.0f;
+        // Titles often play the same sound on both devices, so average them to keep its level.
+        float scale = play_tv && play_drc ? 0.5f : 1.0f;
         out[n * 2] = (int16_t)std::clamp(left * scale, -32768.0f, 32767.0f);
         out[n * 2 + 1] = (int16_t)std::clamp(right * scale, -32768.0f, 32767.0f);
     }
