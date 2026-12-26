@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -102,6 +103,7 @@ struct SpvBuilder {
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> ptr_types;
     std::map<std::vector<uint32_t>, uint32_t> fn_types;
     std::map<uint64_t, uint32_t> u32_consts, i32_consts, f32_consts;
+    std::unordered_map<uint32_t, uint32_t> f32_const_bits; // by result id
     std::map<bool, uint32_t> bool_consts;
     std::map<std::vector<uint32_t>, uint32_t> comp_consts;
     std::map<uint32_t, uint32_t> sampled_img_types;
@@ -216,8 +218,12 @@ struct SpvBuilder {
     uint32_t c_f32(float v) {
         uint32_t bits = std::bit_cast<uint32_t>(v);
         auto &id = f32_consts[bits];
-        if (!id) { uint32_t ft = t_f32(); id = fresh(); emit(globals, spv::Op::OpConstant, ft, id, bits); }
+        if (!id) { uint32_t ft = t_f32(); id = fresh(); emit(globals, spv::Op::OpConstant, ft, id, bits); f32_const_bits[id] = bits; }
         return id;
+    }
+    std::optional<uint32_t> known_f32(uint32_t id) const {
+        const auto it = f32_const_bits.find(id);
+        return it == f32_const_bits.end() ? std::nullopt : std::optional(it->second);
     }
     uint32_t c_comp(uint32_t type, const std::vector<uint32_t> &elems) {
         std::vector<uint32_t> key;
@@ -3432,6 +3438,11 @@ struct DirectSpvTranslator {
         uint32_t v = emit_source(fn, select, relative, channel, literals);
         if (!absolute && !negate) return v;
         // NEG and ABS only change the sign bit, which FNegate and FAbs may not do for NaN and subnormals.
+        if (auto known = m.known_f32(v)) {
+            if (absolute) *known &= 0x7FFFFFFFu;
+            if (negate) *known ^= 0x80000000u;
+            return m.c_f32(std::bit_cast<float>(*known));
+        }
         uint32_t u32 = m.t_u32(), bits = fn.res(u32, spv::Op::OpBitcast, v);
         if (absolute) bits = fn.res(u32, spv::Op::OpBitwiseAnd, bits, m.c_u32(0x7FFFFFFFu));
         if (negate) bits = fn.res(u32, spv::Op::OpBitwiseXor, bits, m.c_u32(0x80000000u));
@@ -3551,30 +3562,59 @@ struct DirectSpvTranslator {
                 if (!exact_muladd) return native;
                 return fn.res(f32, spv::Op::OpFunctionCall, get_fn_latte_muladd(), x, y, z, native);
             };
+            // For one instruction, NaN, infinity and the sign of zero count. Needs float_controls2.
+            auto strict = [&](uint32_t id) {
+                m.cap(spv::Capability::FloatControls2);
+                m.exts.insert("SPV_KHR_float_controls2");
+                m.decorate(id, spv::Decoration::FPFastMathMode, uint32_t(spv::FPFastMathModeMask::MaskNone));
+                return id;
+            };
             // R700 MUL, MULADD and DOT4 give +0.0 when either operand is zero or subnormal, even for inf and NaN
             // (the *_IEEE opcodes do not).
             auto mul_dx9 = [&](uint32_t x, uint32_t y, bool rounded = true) {
-                uint32_t product = rounded ? fmul(x, y) : fn.res(f32, spv::Op::OpFMul, x, y);
-                if (fast_math) return product;
+                const auto known_x = m.known_f32(x), known_y = m.known_f32(y);
+                const auto known_zero = [](std::optional<uint32_t> bits) { return bits && !(*bits & 0x7F800000u); };
+                if (!fast_math && (known_zero(known_x) || known_zero(known_y))) return m.c_f32(0.0f);
+                // Two constants need no zero test. Without its select a driver could fuse the product into an add.
+                const bool untested = !fast_math && known_x && known_y;
+                uint32_t product = rounded || untested ? fmul(x, y) : fn.res(f32, spv::Op::OpFMul, x, y);
+                if (fast_math || untested) return product;
                 // The smaller magnitude tells whether either operand is zero or subnormal. NMin skips a NaN operand,
                 // but without these decorations a driver may assume there is none. The bits then give the same answer.
+                // A constant left here is not zero, infinity and NaN included, so only the other operand is tested.
                 uint32_t either_zero;
+                const auto smaller = [&](auto magnitude, auto min) {
+                    if (known_x) return magnitude(y);
+                    if (known_y) return magnitude(x);
+                    const uint32_t mx = magnitude(x), my = magnitude(y);
+                    return min(mx, my);
+                };
                 if (float_controls2) {
-                    m.cap(spv::Capability::FloatControls2);
-                    m.exts.insert("SPV_KHR_float_controls2");
-                    auto strict = [&](uint32_t id) {
-                        m.decorate(id, spv::Decoration::FPFastMathMode, uint32_t(spv::FPFastMathModeMask::MaskNone));
-                        return id;
-                    };
                     auto magnitude = [&](uint32_t v) { return strict(fn.glsl(f32, GLSLstd450FAbs, v)); };
-                    const uint32_t least = strict(fn.glsl(f32, GLSLstd450NMin, magnitude(x), magnitude(y)));
+                    const uint32_t least = smaller(magnitude, [&](uint32_t mx, uint32_t my) {
+                        return strict(fn.glsl(f32, GLSLstd450NMin, mx, my));
+                    });
                     either_zero = strict(fn.res(b_t, spv::Op::OpFOrdLessThan, least, m.c_f32(FLT_MIN)));
                 } else {
                     auto magnitude = [&](uint32_t v) { return fn.res(u32, spv::Op::OpBitwiseAnd, to_u(v), m.c_u32(0x7FFFFFFFu)); };
-                    const uint32_t least = fn.glsl(u32, GLSLstd450UMin, magnitude(x), magnitude(y));
+                    const uint32_t least = smaller(magnitude, [&](uint32_t mx, uint32_t my) {
+                        return fn.glsl(u32, GLSLstd450UMin, mx, my);
+                    });
                     either_zero = fn.res(b_t, spv::Op::OpULessThan, least, m.c_u32(0x00800000u));
                 }
                 return fn.res(f32, spv::Op::OpSelect, either_zero, m.c_f32(0.0f), product);
+            };
+            // The addition of MULADD and DOT4. A driver may take +0.0 + x for x, which is wrong for -0.0, so a
+            // product known to be zero needs an addition that keeps the sign.
+            auto add_product = [&](uint32_t x, uint32_t y, bool both_products = false) {
+                const uint32_t zero = m.c_f32(0.0f);
+                if (fast_math || (x != zero && !(both_products && y == zero))) return fn.res(f32, spv::Op::OpFAdd, x, y);
+                if (x == y) return zero;
+                const uint32_t sum = fn.res(f32, spv::Op::OpFAdd, x, y);
+                if (float_controls2) return strict(sum);
+                const uint32_t other = x == zero ? y : x;
+                const uint32_t negative_zero = fn.res(b_t, spv::Op::OpIEqual, to_u(other), m.c_u32(0x80000000u));
+                return fn.res(f32, spv::Op::OpSelect, negative_zero, zero, sum);
             };
             // The output CLAMP bit saturates to [0, 1] on the bits: NaN and negative values, -0.0 included, give
             // +0.0 and positive subnormals stay.
@@ -3686,7 +3726,7 @@ struct DirectSpvTranslator {
                     break;
                 }
                 case 0x10: {
-                    val = muladd(a, b, c, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b, false), c));
+                    val = muladd(a, b, c, add_product(mul_dx9(a, b, false), c));
                     if (!fast_math && act_known_true && !group_guard && !slot.pred_sel && !clamp &&
                         !((w0 >> 12) & 1) && !((w0 >> 25) & 1) &&
                         is_lit_1_5(w1 & 0x1FFu, (w1 >> 9) & 1, (w1 >> 10) & 3u, (w1 >> 12) & 1, false, literals)) {
@@ -3705,7 +3745,7 @@ struct DirectSpvTranslator {
                     val = scale_output(fn, muladd(a, b, c, fadd(fmul(a, b), c)), (op & 3) << 5);
                     break;
                 case 0x11: case 0x12: case 0x13:
-                    val = muladd(a, b, c, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b, false), c));
+                    val = muladd(a, b, c, add_product(mul_dx9(a, b, false), c));
                     val = scale_output(fn, val, (op - 0x10) << 5);
                     break;
                 case 0x18: val = cnd(cnd_zero(a), b, c); break;
@@ -3798,7 +3838,7 @@ struct DirectSpvTranslator {
                         } else if (op == 0x50) {
                             // Latte accumulates from W to X, including when early terms cancel.
                             dv = mul_dx9(lv[3], rv[3], false);
-                            for (int k = 2; k >= 0; --k) dv = fn.res(f32, spv::Op::OpFAdd, dv, mul_dx9(lv[k], rv[k], false));
+                            for (int k = 2; k >= 0; --k) dv = add_product(dv, mul_dx9(lv[k], rv[k], false), true);
                         } else {
                             dv = fn.res(f32, spv::Op::OpDot, left, right);
                         }

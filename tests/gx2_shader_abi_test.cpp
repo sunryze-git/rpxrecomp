@@ -20,6 +20,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -2525,11 +2526,14 @@ struct SpvValues {
     std::map<uint32_t, const uint32_t *> def;
     std::map<uint32_t, uint32_t> constant;
     std::set<uint32_t> no_contraction;
+    std::map<uint32_t, uint32_t> fp_fast_math;
     std::multimap<std::string, uint32_t> stores;
     explicit SpvValues(const std::vector<uint32_t> &spirv) {
         for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
             if (op == spv::Op::OpDecorate && inst[2] == static_cast<uint32_t>(spv::Decoration::NoContraction))
                 no_contraction.insert(inst[1]);
+            if (op == spv::Op::OpDecorate && inst[2] == static_cast<uint32_t>(spv::Decoration::FPFastMathMode))
+                fp_fast_math[inst[1]] = inst[3];
             if (op == spv::Op::OpConstant) constant[inst[2]] = inst[3];
             if (kTraced.contains(op)) def[inst[2]] = inst;
         });
@@ -2660,12 +2664,19 @@ void test_alu_contraction() {
             auto vs = gx2::translate_vs(in, options);
             assert(vs.error.empty());
             run_spirv_val(vs.spirv, "alu_contraction");
-            return SpvValues(vs.spirv);
+            return vs.spirv;
         };
-        assert(compile(mul_add).add_of_product(true));
-        assert(compile(muladd_ieee).add_of_product(true));
+        {
+            const auto spirv = compile(mul_add);
+            assert(SpvValues(spirv).add_of_product(true));
+        }
+        {
+            const auto spirv = compile(muladd_ieee);
+            assert(SpvValues(spirv).add_of_product(true));
+        }
         for (const auto *code : {&muladd, &dot4}) {
-            const auto values = compile(*code);
+            const auto spirv = compile(*code);
+            const SpvValues values(spirv);
             assert(values.add_of_product(false) && !values.add_of_product(true));
         }
     }
@@ -2717,6 +2728,155 @@ void test_exact_muladd_option() {
     exact.serialize(exact_key);
     assert(native_key != exact_key);
     std::puts("gx2_shader_abi_test: exact MULADD option passed");
+}
+
+// A constant operand of MUL, MULADD and DOT4 needs no zero test of its own, and a zero or subnormal one makes the
+// product 0. The other operand keeps its test, also next to infinity and NaN.
+void test_constant_multiplies() {
+    struct Counts {
+        int multiplies = 0, minimums = 0, magnitudes = 0, compares = 0, selects = 0, words = 0;
+        bool operator==(const Counts &) const = default;
+    };
+    constexpr uint32_t kLit = 253, kNeg0 = 1u << 12, kNeg1 = 1u << 25, kAbs0 = 1, kAbs1 = 2;
+    uint32_t vs_regs[52]{};
+    vs_regs[16] = 1;
+    for (bool float_controls2 : {false, true}) {
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = gx2::abi::SpirvEmitter::Direct;
+        options.float_controls2 = float_controls2;
+        const auto count = [&](const std::vector<uint32_t> &alu) {
+            const auto code = alu_clause_vs(alu, uint32_t(alu.size() / 2));
+            gx2::VsTranslateInput in{};
+            in.code = code.data();
+            in.size = uint32_t(code.size());
+            in.regs = vs_regs;
+            in.reg_count = 52;
+            in.register_draw = true;
+            const auto vs = gx2::translate_vs(in, options);
+            assert(vs.error.empty());
+            run_spirv_val(vs.spirv, "constant_multiplies");
+            Counts c;
+            c.words = int(vs.spirv.size());
+            for_each_inst(vs.spirv, [&](spv::Op op, const uint32_t *inst) {
+                const uint32_t ext = op == spv::Op::OpExtInst ? inst[4] : 0;
+                c.multiplies += op == spv::Op::OpFMul;
+                c.minimums += ext == GLSLstd450NMin || ext == GLSLstd450UMin;
+                c.magnitudes += ext == GLSLstd450FAbs || op == spv::Op::OpBitwiseAnd;
+                c.compares += op == spv::Op::OpFOrdLessThan || op == spv::Op::OpULessThan;
+                c.selects += op == spv::Op::OpSelect;
+            });
+            return c;
+        };
+        // What `alu` adds to a shader that only moves R1.x.
+        const Counts move = count({alu_w0(1, 0, 0, 0, true), alu_op2_w1(0x19, 3, 0)});
+        const auto added = [&](const std::vector<uint32_t> &alu) {
+            Counts c = count(alu);
+            c.multiplies -= move.multiplies;
+            c.minimums -= move.minimums;
+            c.magnitudes -= move.magnitudes;
+            c.compares -= move.compares;
+            c.selects -= move.selects;
+            return c;
+        };
+        // `zero_sums` additions of a zero product give +0.0 for -0.0, with a select where no decoration can ask for it.
+        const auto expect = [&](const Counts &c, int multiplies, int minimums, int magnitudes, int tests, int zero_sums = 0) {
+            assert(c.multiplies == multiplies && c.minimums == minimums && c.magnitudes == magnitudes);
+            assert(c.compares == tests && c.selects == tests + (float_controls2 ? 0 : zero_sums));
+        };
+        const auto mul = [&](uint32_t w0, std::optional<uint32_t> literal = {}, uint32_t modifiers = 0) {
+            std::vector<uint32_t> alu{w0, alu_op2_w1(0x01, 3, 0) | modifiers};
+            if (literal) alu.insert(alu.end(), {*literal, 0});
+            return added(alu);
+        };
+        const auto muladd = [&](uint32_t w0, std::optional<uint32_t> literal = {}) {
+            std::vector<uint32_t> alu{w0, alu_op3_w1(0x10, 1, 3, 0)};
+            if (literal) alu.insert(alu.end(), {*literal, 0});
+            return added(alu);
+        };
+        const auto dot = [&](std::array<uint32_t, 4> sources) {
+            std::vector<uint32_t> alu;
+            for (uint32_t c = 0; c < 4; ++c)
+                alu.insert(alu.end(), {alu_w0(1, c, sources[c], c, c == 3), alu_op2_w1(0x50, 3, c)});
+            return added(alu);
+        };
+        const uint32_t right = alu_w0(1, 0, kLit, 0, true), left = alu_w0(kLit, 0, 1, 0, true);
+
+        const auto dynamic = mul(alu_w0(1, 0, 1, 1, true));
+        expect(dynamic, 1, 1, 2, 1);
+        expect(muladd(alu_w0(1, 0, 1, 1, true)), 1, 1, 2, 1);
+        // FLT_MIN, 1.0, -2.0, infinity and NaN: only the register is tested.
+        for (uint32_t literal : {0x00800000u, 0x3F800000u, 0xC0000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F812345u}) {
+            for (uint32_t w0 : {right, left}) {
+                expect(mul(w0, literal), 1, 0, 1, 1);
+                expect(muladd(w0, literal), 1, 0, 1, 1);
+                assert(mul(w0, literal).words < dynamic.words);
+            }
+            expect(mul(right | kNeg1, literal, kAbs1), 1, 0, 1, 1);
+            expect(mul(left | kNeg0, literal, kAbs0), 1, 0, 1, 1);
+        }
+        for (uint32_t literal : {0u, 0x80000000u, 1u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu}) {
+            for (uint32_t w0 : {right, left}) {
+                expect(mul(w0, literal), 0, 0, 0, 0);
+                expect(muladd(w0, literal), 0, 0, 0, 0, 1);
+            }
+            expect(mul(right | kNeg1, literal, kAbs1), 0, 0, 0, 0);
+            expect(mul(left | kNeg0, literal, kAbs0), 0, 0, 0, 0);
+        }
+        // The inline constants 0.0, 1.0, integer 1 (subnormal), integer -1 (NaN) and 0.5.
+        for (uint32_t zero : {248u, 250u}) expect(mul(alu_w0(1, 0, zero, 0, true)), 0, 0, 0, 0);
+        for (uint32_t other : {249u, 251u, 252u}) expect(mul(alu_w0(1, 0, other, 0, true)), 1, 0, 1, 1);
+        // Two constants leave one multiply that no driver may fuse with the addition of MULADD.
+        expect(mul(alu_w0(249, 0, kLit, 0, true), 0x7F800000u), 1, 0, 0, 0);
+        expect(muladd(alu_w0(249, 0, kLit, 0, true), 0x7F800000u), 1, 0, 0, 0);
+        {
+            const auto code = alu_clause_vs({alu_w0(249, 0, 252, 0, true), alu_op3_w1(0x10, 1, 3, 0)}, 1);
+            gx2::VsTranslateInput in{};
+            in.code = code.data();
+            in.size = uint32_t(code.size());
+            in.regs = vs_regs;
+            in.reg_count = 52;
+            in.register_draw = true;
+            const auto vs = gx2::translate_vs(in, options);
+            assert(vs.error.empty());
+            run_spirv_val(vs.spirv, "constant_multiplies_no_contract");
+            const SpvValues values(vs.spirv);
+            bool found_add_of_protected_mul = false;
+            for (const auto &[id, inst] : values.def) {
+                if (values.op(id) != spv::Op::OpFAdd) continue;
+                for (uint32_t operand : {inst[3], inst[4]})
+                    for (uint32_t source : values.sources(operand))
+                        if (values.op(source) == spv::Op::OpFMul && values.no_contraction.contains(source))
+                            found_add_of_protected_mul = true;
+            }
+            assert(found_add_of_protected_mul);
+        }
+        if (float_controls2) {
+            const auto code = alu_clause_vs({alu_w0(1, 0, 248, 0, true), alu_op3_w1(0x10, 1, 3, 0)}, 1);
+            gx2::VsTranslateInput in{};
+            in.code = code.data();
+            in.size = uint32_t(code.size());
+            in.regs = vs_regs;
+            in.reg_count = 52;
+            in.register_draw = true;
+            const auto vs = gx2::translate_vs(in, options);
+            assert(vs.error.empty());
+            run_spirv_val(vs.spirv, "constant_multiplies_strict_zero_add");
+            const SpvValues values(vs.spirv);
+            bool found_strict_add = false;
+            for (const auto &[id, inst] : values.def) {
+                if (values.op(id) != spv::Op::OpFAdd) continue;
+                const auto it = values.fp_fast_math.find(id);
+                if (it != values.fp_fast_math.end() && it->second == uint32_t(spv::FPFastMathModeMask::MaskNone))
+                    found_strict_add = true;
+            }
+            assert(found_strict_add);
+        }
+        // DOT4 decides per lane.
+        expect(dot({1, 1, 1, 1}), 4, 4, 8, 4);
+        expect(dot({1, 249, 252, 1}), 4, 2, 6, 4);
+        expect(dot({1, 248, 249, 250}), 2, 1, 3, 2, 2);
+    }
+    std::puts("gx2_shader_abi_test: multiplies by constants passed");
 }
 
 // SIN and COS reduce their turns as x - roundEven(x) of the source itself before scaling by 2 pi. The old
@@ -3542,6 +3702,22 @@ void test_stream_capture_and_geometry_execution() {
     enabled_features.imageCubeArray = available.imageCubeArray;
     VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
     dev_ci.pEnabledFeatures = &enabled_features;
+    uint32_t extension_count = 0;
+    assert(vkEnumerateDeviceExtensionProperties(phys, nullptr, &extension_count, nullptr) == VK_SUCCESS);
+    std::vector<VkExtensionProperties> extensions(extension_count);
+    assert(vkEnumerateDeviceExtensionProperties(phys, nullptr, &extension_count, extensions.data()) == VK_SUCCESS);
+    const char *controls2_name = VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME;
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR controls2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
+    if (std::ranges::any_of(extensions, [&](const auto &e) { return !std::strcmp(e.extensionName, controls2_name); })) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &controls2, {}};
+        vkGetPhysicalDeviceFeatures2(phys, &features);
+    }
+    const bool has_controls2 = controls2.shaderFloatControls2;
+    if (has_controls2) {
+        en13.pNext = &controls2;
+        dev_ci.enabledExtensionCount = 1;
+        dev_ci.ppEnabledExtensionNames = &controls2_name;
+    }
     VkDevice dev = VK_NULL_HANDLE;
     assert(vkCreateDevice(phys, &dev_ci, nullptr, &dev) == VK_SUCCESS);
 
@@ -3741,10 +3917,11 @@ void test_stream_capture_and_geometry_execution() {
         vin.register_draw = true; vin.vertex_id = true;
         auto sc = gx2::translate_stream_capture_glsl(vin);
         gx2::abi::StageCompileOptions options{};
-        // Emitters 2 and 3 are the direct and shaderc emitters with fast math.
-        const bool direct = emitter == 1 || emitter == 2;
+        // Emitters 2 and 3 are the direct and shaderc emitters with fast math, 4 is direct with float_controls2.
+        const bool direct = emitter == 1 || emitter == 2 || emitter == 4;
         options.emitter = direct ? gx2::abi::SpirvEmitter::Direct : gx2::abi::SpirvEmitter::Shaderc;
-        options.fast_math = emitter >= 2;
+        options.fast_math = emitter == 2 || emitter == 3;
+        options.float_controls2 = emitter == 4;
         gx2::compile_stage(sc, options);
         if (!sc.recipe.error.empty()) std::fprintf(stderr, "%s: %s\n", label, sc.recipe.error.c_str());
         assert(sc.recipe.error.empty());
@@ -3818,6 +3995,132 @@ void test_stream_capture_and_geometry_execution() {
             assert(out[c] == 0);
             assert(out[4+c] == 0x3f800000u);
             assert(std::bit_cast<float>(out[8+c]) == float(c + 3));
+        }
+    }
+
+    // Constant source modifiers (NEG/ABS) must preserve exact raw bits, including NaN payloads and signs,
+    // under both exact and fast-math translation.
+    for (int emitter : {1, 2}) {
+        constexpr std::array<uint32_t, 4> raw_lits{0x80000000u, 0x80000001u, 0x7F812345u, 0xFF812345u};
+        std::vector<uint32_t> alu;
+        for (uint32_t m = 0; m < 4; ++m) {
+            const bool negate = (m & 1) != 0;
+            const bool absolute = (m & 2) != 0;
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t w0 = alu_w0(253, c, 0, 0, c == 3) | (negate ? 1u << 12 : 0);
+                const uint32_t w1 = alu_op2_w1(0x19, 3 + m, c) | (absolute ? 1u : 0);
+                alu.insert(alu.end(), {w0, w1});
+            }
+            alu.insert(alu.end(), raw_lits.begin(), raw_lits.end());
+        }
+        const auto out = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 4, "constant_modifiers");
+        for (uint32_t m = 0; m < 4; ++m) {
+            const bool negate = (m & 1) != 0;
+            const bool absolute = (m & 2) != 0;
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t want = (absolute ? raw_lits[c] & 0x7FFFFFFFu : raw_lits[c]) ^ (negate ? 0x80000000u : 0);
+                assert(out[m * 4 + c] == want);
+            }
+        }
+    }
+
+    // Every edge value times every constant edge value, against the host and against the same multiply with both
+    // operands in registers.
+    for (int emitter : {1, 4}) {
+        if (emitter == 4 && !has_controls2) {
+            std::puts("gx2_shader_abi_test: no shaderFloatControls2, constant multiplies ran without it");
+            continue;
+        }
+        constexpr uint32_t f1 = 0x3F800000u, f3 = 0x40400000u;
+        constexpr std::array<uint32_t, 14> values{
+            0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x00800000u,
+            0x3F800000u, 0xC0000000u, 0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F812345u};
+        const auto product = [](uint32_t a, uint32_t b) {
+            return !(a & 0x7F800000u) || !(b & 0x7F800000u) ? 0.f : std::bit_cast<float>(a) * std::bit_cast<float>(b);
+        };
+        const auto check = [&](const char *op, uint32_t a, uint32_t b, uint32_t got, float want) {
+            if (std::isnan(want) ? std::isnan(std::bit_cast<float>(got)) : got == std::bit_cast<uint32_t>(want)) return;
+            std::fprintf(stderr, "%s emitter %d %08X * %08X: %08X, expected %08X\n", op, emitter, a, b, got,
+                         std::bit_cast<uint32_t>(want));
+            assert(false);
+        };
+        for (uint32_t literal : values) {
+            // c0 to c3 hold the values, c4 the constant and the addends, c5 ones.
+            std::vector<uint32_t> constants(values.begin(), values.end());
+            constants.insert(constants.end(), {f1, f1, literal, f3, 0x80000000u, 0, f1, f1, f1, f1});
+            // R3 to R6 use the literal and R7 to R10 the register. Odd registers have the constant on the left.
+            const auto run = [&](const char *op, bool negate, bool absolute, int addend) {
+                std::vector<uint32_t> alu;
+                for (uint32_t reg = 0; reg < 8; ++reg) {
+                    const uint32_t constant = reg < 4 ? 253 : 260, values_reg = 256 + reg % 4;
+                    const bool on_left = reg & 1;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const uint32_t w0 = on_left ? alu_w0(constant, 0, values_reg, c, c == 3) | (negate ? 1u << 12 : 0)
+                                                    : alu_w0(values_reg, c, constant, 0, c == 3) | (negate ? 1u << 25 : 0);
+                        const uint32_t w1 = addend ? alu_op3_w1(0x10, 260, 3 + reg, c) | (uint32_t(addend) << 10)
+                                                   : alu_op2_w1(0x01, 3 + reg, c) | (absolute ? on_left ? 1 : 2 : 0);
+                        alu.insert(alu.end(), {w0, w1});
+                    }
+                    if (reg < 4) alu.insert(alu.end(), {literal, 0});
+                }
+                const auto out = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 8, "constant_multiply", nullptr,
+                                                nullptr, constants);
+                const uint32_t b = (absolute ? literal & 0x7FFFFFFFu : literal) ^ (negate ? 0x80000000u : 0);
+                for (uint32_t k = 0; k < 32; ++k) {
+                    if (k % 16 >= values.size()) continue;
+                    float want = product(values[k % 16], b);
+                    if (addend) want += std::bit_cast<float>(constants[16 + addend]);
+                    check(op, values[k % 16], b, out[k], want);
+                }
+            };
+            for (bool negate : {false, true}) {
+                for (bool absolute : {false, true}) run("MUL", negate, absolute, 0);
+                for (int addend : {1, 2}) run("MULADD", negate, false, addend);
+            }
+
+            // (v, 1, v, 1) . (constant, n, 0, n): R3 to R6 with constants in the shader, R7 to R10 with registers.
+            // n is 1, or 0 with the constant negated: then a product that underflows to -0.0 still sums to +0.0.
+            std::vector<uint32_t> alu;
+            for (bool ones : {true, false}) {
+                alu.clear();
+                for (uint32_t k = 0; k < 32; ++k) {
+                    if (k % 16 >= values.size()) continue;
+                    const bool in_shader = k < 16;
+                    const uint32_t v = 256 + k % 16 / 4, lane = k % 4;
+                    const uint32_t zero = in_shader ? 248 : 260, n = !ones ? zero : in_shader ? 249 : 261;
+                    const uint32_t w0[4] = {alu_w0(v, lane, in_shader ? 253 : 260, 0, false) | (ones ? 0 : 1u << 25),
+                                            alu_w0(261, 1, n, 3, false), alu_w0(v, lane, zero, 3, false),
+                                            alu_w0(261, 3, n, 3, true)};
+                    for (uint32_t c = 0; c < 4; ++c)
+                        alu.insert(alu.end(), {w0[c], alu_op2_w1(0x50, 3 + k / 4, c, c == lane)});
+                    if (in_shader) alu.insert(alu.end(), {literal, 0});
+                }
+                const auto dots = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 8, "constant_dot", nullptr,
+                                                 nullptr, constants);
+                const uint32_t b = literal ^ (ones ? 0 : 0x80000000u);
+                for (uint32_t k = 0; k < 32; ++k)
+                    if (k % 16 < values.size())
+                        check("DOT4", values[k % 16], b, dots[k], product(values[k % 16], b) + (ones ? 2.f : 0.f));
+            }
+
+            // Two literals: three values per group next to `literal`, MUL in R3 to R7 and MULADD in R8 to R12.
+            alu.clear();
+            for (uint32_t k = 0; k < 30; k += 3) {
+                for (uint32_t c = 0; c < 3; ++c)
+                    alu.insert(alu.end(), {alu_w0(253, c, 253, 3, c == 2),
+                                           k < 15 ? alu_op2_w1(0x01, 3 + k / 3, c)
+                                                  : alu_op3_w1(0x10, 260, 3 + k / 3, c) | (1u << 10)});
+                for (uint32_t c = 0; c < 3; ++c) alu.push_back(values[(k % 15 + c) % values.size()]);
+                alu.push_back(literal);
+            }
+            const auto pairs = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 10, "constant_pair", nullptr, nullptr,
+                                              constants);
+            for (uint32_t k = 0; k < 30; ++k) {
+                const uint32_t a = values[k % 15 % values.size()];
+                const float want = product(a, literal);
+                check(k < 15 ? "MUL of literals" : "MULADD of literals", a, literal, pairs[k / 3 * 4 + k % 3],
+                      k < 15 ? want : want + 3.f);
+            }
         }
     }
 
@@ -6091,6 +6394,7 @@ int main(int argc, char **argv) {
     test_static_alu_registers();
     test_alu_contraction();
     test_exact_muladd_option();
+    test_constant_multiplies();
     test_sin_cos_reduction();
     test_shadow_lod_and_query_ops();
     test_half_texel_offsets();
