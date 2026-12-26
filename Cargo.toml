@@ -9,3 +9,7 @@ libc = "0.2"
 
 [profile.dev]
 opt-level = 2
+
+[[example]]
+name = "bench_kernels"
+path = "tests/bench/bench_kernels.rs"

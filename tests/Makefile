@@ -1018,3 +1018,31 @@ check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
 	$(CC) -o $(BUILD)/ppc_diff_llvm $< $(BUILD)/mixed.o $(BUILD)/mixed_ir.o -lm
 	$(BUILD)/ppc_diff_llvm
 	cargo test --quiet --manifest-path ../Cargo.toml --lib llvm_edges -- --ignored
+
+# Micro-benchmarks.
+.PHONY: bench-cpu bench-cpu-llvm
+BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -I.
+bench-cpu: $(BUILD)/bench/cpu_bench $(BUILD)/bench/bench_kernels
+bench-cpu-llvm: $(BUILD)/bench/cpu_bench_llvm
+
+$(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(PPC_DIFF_GEN_SOURCES) $(wildcard ../src/emit*.rs ../src/llvm_*.ll)
+	mkdir -p $(@D)
+	cargo build --quiet --locked --manifest-path ../Cargo.toml --example bench_kernels --message-format=json-render-diagnostics | \
+	    python3 -c 'import json, shutil, sys; shutil.copy(*[json.loads(l)["executable"] for l in sys.stdin if "\"executable\":\"" in l], sys.argv[1])' $@
+$(BUILD)/bench/kernels.c: $(BUILD)/bench/bench_kernels
+	$< $@
+$(BUILD)/bench/kernels_llvm.c: $(BUILD)/bench/bench_kernels
+	$< $@ $(BUILD)/bench/kernels_llvm.ll
+$(BUILD)/bench/%.o: $(BUILD)/bench/%.c bench/cpu_bundle.h ../runtime/ppc.h ../runtime/llvm_bridge.h ../runtime/recomp.mk
+	flags="$(FLAGS_NEW)"; \
+	test -n "$$flags" || { echo "bench: recomp.mk gave no flags (its error is above)"; exit 1; }; \
+	$(CC) $$flags -UPPC_MEM_BASE -Ibench -c -o $@ $<
+$(BUILD)/bench/kernels_ir.o: $(BUILD)/bench/kernels_llvm.c
+	clang -O2 $(filter -march=%,$(FLAGS_NEW)) -Wno-override-module -x ir -c -o $@ $(BUILD)/bench/kernels_llvm.ll
+$(BUILD)/bench/cpu_bench.o: bench/cpu_bench.cpp bench/bench.h ../runtime/ppc.h
+	mkdir -p $(@D)
+	$(CXX) $(BENCH_CXXFLAGS) -c -o $@ $<
+$(BUILD)/bench/cpu_bench: $(BUILD)/bench/cpu_bench.o $(BUILD)/bench/kernels.o
+	$(CXX) -o $@ $^ -lm
+$(BUILD)/bench/cpu_bench_llvm: $(BUILD)/bench/cpu_bench.o $(BUILD)/bench/kernels_llvm.o $(BUILD)/bench/kernels_ir.o
+	$(CXX) -o $@ $^ -lm
