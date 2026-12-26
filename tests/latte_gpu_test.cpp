@@ -13278,6 +13278,32 @@ void geometry_tracking() {
     resources.bucket_acquired(0x33000,0x4000);
     assert(!pages.range_has_flag(depth.image,1,PageKind::DepthTarget));
     assert(!pages.range_has_flag(texture.surface.image,1,PageKind::Texture));
+    if (tracked) {
+        // Writes that change nothing in two frames stop the watch. It returns after 32 frames without a change.
+        auto hashed_in_frame = [&](bool write) {
+            resources.next_frame();
+            if (write)
+                for (uint32_t p = large.address; p < large.address+large.size; p += gx2::kBlockBytes) {
+                    auto *byte = const_cast<volatile uint8_t *>(ram+p);
+                    *byte = *byte;
+                }
+            const auto start = resources.geometry_stats().hashed_bytes;
+            resources.begin_batch();
+            vertex(large);
+            return resources.geometry_stats().hashed_bytes-start;
+        };
+        // The edits above must be too old to count toward the two frames.
+        for (unsigned i = 0; i < 33; ++i) hashed_in_frame(false);
+        for (unsigned i = 0; i < 2; ++i) hashed_in_frame(true);
+        assert(!pages.range_has_armed_static(large.address,large.size));
+        for (unsigned i = 0; i < 33; ++i) {
+            assert(!pages.range_has_armed_static(large.address,large.size));
+            assert(hashed_in_frame(false) == large.size);
+        }
+        assert(pages.range_has_armed_static(large.address,large.size));
+        for (unsigned i = 0; i < 4; ++i) assert(!hashed_in_frame(false));
+        recorder.finish(true);
+    }
     const auto before_publish = pages.page_dirty_epoch(0x40000);
     resources.guest_changed(0x40000,4,0,0,true);
     assert(pages.page_dirty_epoch(0x40000) > before_publish);
@@ -15749,6 +15775,477 @@ void hot_page_disarmament() {
 
         cp.set_display_list_tracker({});
     }
+    recorder.finish(true);
+}
+
+// Faults on a protected page without changing its bytes.
+void touch_page(uint32_t addr) {
+    auto *byte = const_cast<volatile uint8_t *>(MEM(addr));
+    *byte = *byte;
+}
+
+bool static_page_armed(gx2::GuestPageTable &pages, uint32_t addr) {
+    for (auto [first,last] : pages.tracked_static_ranges())
+        if (first <= addr && addr < last) return true;
+    return false;
+}
+
+#ifdef __linux__
+// The range whose protection cooldown_ioctl refuses, or runs a writer around.
+struct CooldownIoctl {
+    uint64_t first, last;
+    bool fail, fail_clear, partial_protect;
+    uint32_t protects, clears;
+    void (*before)(), (*after)();
+} cooldown_hook;
+int cooldown_ioctl(int fd, unsigned long req, void *arg) {
+    auto &hook = cooldown_hook;
+    auto overlaps = [&](uint64_t first, uint64_t last) { return first < hook.last && hook.first < last; };
+    if (req == PAGEMAP_SCAN && hook.fail) {
+        const auto *scan = static_cast<const pm_scan_arg *>(arg);
+        if (overlaps(scan->start,scan->end)) { errno = ENOMEM; return -1; }
+    }
+    if (req == UFFDIO_WRITEPROTECT) {
+        const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+        if (overlaps(wp->range.start,wp->range.start+wp->range.len)) {
+            if (wp->mode & UFFDIO_WRITEPROTECT_MODE_WP) {
+                ++hook.protects;
+                if (hook.fail) {
+                    if (hook.partial_protect && wp->range.len > gx2::kBlockBytes) {
+                        uffdio_writeprotect head{{wp->range.start, gx2::kBlockBytes}, UFFDIO_WRITEPROTECT_MODE_WP};
+                        ::ioctl(fd, req, &head);
+                    }
+                    errno = ENOMEM;
+                    return -1;
+                }
+                if (hook.before) hook.before();
+                const int result = ::ioctl(fd,req,arg);
+                if (hook.after) hook.after();
+                return result;
+            }
+            ++hook.clears;
+            if (hook.fail_clear) { errno = ENOMEM; return -1; }
+        }
+    }
+    return ::ioctl(fd,req,arg);
+}
+#endif
+
+// Static geometry on a hot page is protected again once its bytes stay unchanged for long enough.
+void geometry_cooldown() {
+    using namespace gx2::vk;
+    using gx2::PageKind;
+    constexpr uint32_t kPage = gx2::kBlockBytes;
+    lookup_window = true;
+    struct ResetWindow { ~ResetWindow() { lookup_window = false; } } reset_window;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder,ram);
+    std::recursive_mutex lock;
+    auto binding = resources.display_list_tracker(lock).lock();
+    if (!binding || !binding->writes.is_available()) {
+        std::printf("geometry-cooldown: no write tracking\n");
+        return;
+    }
+    auto &writes = binding->writes;
+    auto &pages = resources.guest_page_table();
+    auto hashed = [&] { return resources.geometry_stats().hashed_bytes; };
+    auto hot = [&](uint32_t addr) { return writes.is_hot_disarmed(addr/kPage); };
+    auto vertex = [&](GeometryKey key) {
+        return resources.geometry_data(key,std::as_bytes(std::span(MEM(key.address),key.size)));
+    };
+    auto expect_exact = [&](GeometryKey key) {
+        const auto bytes = recorder.readback_storage(vertex(key),key.size,ReadbackReason::Internal);
+        assert(!std::memcmp(bytes.data(),MEM(key.address),key.size));
+    };
+    auto next_batch = [&] { resources.next_frame(); resources.begin_batch(); };
+    // Two frames of writes that change nothing turn every page of the keys hot.
+    auto heat = [&](std::initializer_list<GeometryKey> keys) {
+        for (int f = 0; f < 2; ++f) {
+            resources.next_frame();
+            for (auto key : keys)
+                for (uint32_t p = key.address & ~(kPage-1); p < key.address+key.size; p += kPage) touch_page(p);
+            resources.begin_batch();
+            for (auto key : keys) vertex(key);
+        }
+        for (auto key : keys)
+            for (uint32_t p = key.address & ~(kPage-1); p < key.address+key.size; p += kPage) assert(hot(p));
+    };
+    auto stay_stable = [&](std::initializer_list<GeometryKey> keys, unsigned frames) {
+        for (unsigned f = 0; f < frames; ++f) {
+            next_batch();
+            for (auto key : keys) vertex(key);
+        }
+    };
+    uint32_t arena = 0x02100000;
+    auto allocate = [&](uint32_t count) {
+        const uint32_t base = std::exchange(arena,arena+(count+1)*kPage);
+        for (uint32_t i = 0; i < count*kPage; ++i) MEM(base)[i] = uint8_t(i*7 + (i >> 8));
+        return base;
+    };
+
+    // 1. The pages are hashed in every batch while hot, and in none once they are protected again.
+    {
+        const uint32_t base = allocate(4);
+        const GeometryKey key{base+0x100,0x3D00};
+        resources.begin_batch();
+        const auto uploaded = vertex(key);
+        heat({key});
+        recorder.finish(true);
+        recorder.take_activity();
+        const auto rearms = writes.static_rearm_count();
+        const auto start = hashed();
+        for (unsigned f = 0; f < 31; ++f) {
+            resources.next_frame();
+            for (unsigned batch = 0; batch < 3; ++batch) {
+                const auto before = hashed();
+                resources.begin_batch();
+                assert(vertex(key).address == uploaded.address);
+                assert(hashed() == before+key.size);
+            }
+        }
+        const auto cooling = hashed()-start;
+        stay_stable({key},1);
+        for (uint32_t p = 0; p < 4; ++p) assert(hot(base+p*kPage) && !static_page_armed(pages,base+p*kPage));
+        assert(writes.static_rearm_count() == rearms);
+        auto before = hashed();
+        next_batch();
+        assert(vertex(key).address == uploaded.address);
+        for (uint32_t p = 0; p < 4; ++p) assert(!hot(base+p*kPage) && static_page_armed(pages,base+p*kPage));
+        assert(writes.static_rearm_count() == rearms+4 && hashed() == before+key.size);
+        before = hashed();
+        for (unsigned f = 0; f < 31; ++f) {
+            next_batch();
+            assert(vertex(key).address == uploaded.address);
+            // Without a rescan the next batch does not leave the inline lookup.
+            const auto slow = resources.geometry_stats().slow_lookups;
+            resources.bump_batch(false);
+            assert(vertex(key).address == uploaded.address && resources.geometry_stats().slow_lookups == slow);
+        }
+        assert(hashed() == before && writes.static_rearm_count() == rearms+4);
+        recorder.finish(true);
+        assert(!recorder.take_activity().upload_bytes);
+        std::printf("geometry-cooldown: 31 frames hashed %llu bytes hot, %llu protected\n",
+                    (unsigned long long)cooling,(unsigned long long)(hashed()-before));
+        MEM(base+0x2345)[0] ^= 1;
+        next_batch();
+        expect_exact(key);
+    }
+
+    // 2. A neighbor that writes every frame gets longer and longer waits: 32, 64, 128, 256, then 512 frames.
+    {
+        const uint32_t base = allocate(1);
+        const GeometryKey key{base+0x100,0x200};
+        resources.begin_batch();
+        const auto uploaded = vertex(key);
+        recorder.finish(true);
+        recorder.take_activity();
+        const auto rearms = writes.static_rearm_count(), faults = writes.sync_fault_count();
+        std::vector<unsigned> armed_at;
+        auto run = [&](unsigned first, unsigned last, bool neighbor) {
+            for (unsigned f = first; f < last; ++f) {
+                resources.next_frame();
+                if (neighbor) ++MEM(base)[0];
+                const auto count = writes.static_rearm_count();
+                resources.begin_batch();
+                assert(vertex(key).address == uploaded.address);
+                if (writes.static_rearm_count() != count) armed_at.push_back(f);
+            }
+        };
+        run(0,1600,true);
+        assert(writes.static_rearm_count() == rearms+armed_at.size() && armed_at.size() == 6);
+        for (unsigned i = 1; i < 6; ++i) {
+            const unsigned wait = std::min(32u << i,512u), gap = armed_at[i]-armed_at[i-1];
+            assert(gap >= wait && gap <= wait+2);
+        }
+        if (writes.is_sync_mode()) assert(writes.sync_fault_count() <= faults+2+armed_at.size());
+        // The page stays protected when the neighbor stops. A long quiet time restores the short wait.
+        run(1600,2700,false);
+        assert(armed_at.size() == 7 && !hot(base));
+        run(2700,2702,true);
+        assert(hot(base));
+        run(2702,2736,false);
+        assert(armed_at.size() == 8 && !hot(base));
+        recorder.finish(true);
+        assert(!recorder.take_activity().upload_bytes);
+    }
+
+    // 3. Edits around the frame that protects the pages. One key is hashed whole and the other by page.
+    enum class Edit { Before, DuringOther, DuringInvalidate, DuringGuestChanged, After, BeforeIoctl, AfterIoctl };
+    static uint32_t edit_at;
+    static std::thread writer;
+    for (auto edit : {Edit::Before,Edit::DuringOther,Edit::DuringInvalidate,Edit::DuringGuestChanged,Edit::After,
+                      Edit::BeforeIoctl,Edit::AfterIoctl}) {
+        const uint32_t base = allocate(4);
+        const GeometryKey first{base+0x100,0x1800}, second{base+0x80,0x3000};
+        // For AfterIoctl, write to page 0 outside first's range so the concurrent writer faults on the
+        // newly protected page without racing first's hash reads, while second covers the written byte.
+        edit_at = edit == Edit::AfterIoctl ? base+0x90 : base+0x1200;
+        auto change = [] { MEM(edit_at)[0] ^= 0x5A; };
+        resources.begin_batch();
+        vertex(first);
+        vertex(second);
+        heat({first,second});
+        stay_stable({first,second},32);
+        assert(hot(base) && hot(edit_at));
+        resources.next_frame();
+        if (edit == Edit::Before) change();
+#ifdef __linux__
+        static std::atomic<bool> writer_done{false};
+        if (edit == Edit::BeforeIoctl || edit == Edit::AfterIoctl) {
+            const auto page = uint64_t(MEM(edit_at & ~(kPage-1)));
+            writer_done.store(false, std::memory_order_relaxed);
+            cooldown_hook = {page,page+kPage,false,false,false,0,0,nullptr,nullptr};
+            if (edit == Edit::BeforeIoctl) cooldown_hook.before = change;
+            // The writer can block until the tracker lets the worker handle its fault.
+            else cooldown_hook.after = [] {
+                writer = std::thread([] {
+                    ram[edit_at] ^= 0x5A;
+                    writer_done.store(true, std::memory_order_release);
+                });
+            };
+            writes.set_test_ioctl(cooldown_ioctl);
+        }
+#endif
+        resources.begin_batch();
+        vertex(first);
+        assert(!hot(base) && !hot(edit_at) && static_page_armed(pages,edit_at));
+#ifdef __linux__
+        writes.set_test_ioctl(nullptr);
+        if (writer.joinable()) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!writer_done.load(std::memory_order_acquire)) {
+                assert(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+            writer.join();
+        }
+        if (edit == Edit::BeforeIoctl || edit == Edit::AfterIoctl) assert(cooldown_hook.protects == 1);
+#endif
+        if (edit == Edit::Before || edit == Edit::BeforeIoctl) expect_exact(first);
+        if (edit == Edit::DuringOther || edit == Edit::DuringInvalidate || edit == Edit::DuringGuestChanged) change();
+        if (edit == Edit::DuringInvalidate) resources.invalidate(edit_at,1);
+        if (edit == Edit::DuringGuestChanged) resources.guest_changed(edit_at,1);
+        if (edit == Edit::DuringInvalidate || edit == Edit::DuringGuestChanged) expect_exact(first);
+        expect_exact(second);
+        if (edit == Edit::After) change();
+        resources.bump_batch();
+        expect_exact(first);
+        expect_exact(second);
+        // Later edits still arrive, one of them on a page only the second key uses.
+        for (uint32_t at : {base+0x2800,edit_at}) {
+            MEM(at)[0] ^= 0x33;
+            next_batch();
+            expect_exact(second);
+            expect_exact(first);
+        }
+    }
+
+    // 4. A page that anything else uses stays hot until the other user is gone.
+    for (auto kind : {PageKind::ColorTarget,PageKind::DepthTarget,PageKind::Texture,PageKind::StreamOut,
+                      PageKind::DisplayList,PageKind::Dynamic}) {
+        const uint32_t base = allocate(1);
+        const GeometryKey key{base+0x800,0x200};
+        resources.begin_batch();
+        vertex(key);
+        heat({key});
+        if (kind == PageKind::DisplayList) pages.add_display_list_logical(base,4);
+        else pages.add_flag_range(base,4,kind);
+        const auto before = hashed();
+        stay_stable({key},40);
+        assert(hot(base) && hashed() == before+40*key.size);
+        if (kind == PageKind::DisplayList) pages.remove_display_list_logical(base,4);
+        else pages.remove_flag_range(base,4,kind);
+        stay_stable({key},1);
+        assert(!hot(base) && static_page_armed(pages,base));
+    }
+    for (bool sampled : {false,true}) {
+        const uint32_t base = allocate(2);
+        auto surface = fixture_surface(base);
+        surface.width = surface.height = 16;
+        surface.tile_mode = 0;
+        gx2::calc_surface(surface);
+        const GeometryKey key{base+0xC00,0x200};
+        assert(surface.image_size <= 0xC00);
+        resources.begin_batch();
+        if (sampled) {
+            gx2::Texture texture{};
+            texture.surface = surface;
+            texture.view_num_mips = texture.view_num_slices = 1;
+            resources.sample(texture);
+        } else {
+            resources.color(surface);
+        }
+        vertex(key);
+        for (int f = 0; f < 3; ++f) {
+            resources.next_frame();
+            touch_page(base+0xF00);
+            writes.written({base,kPage});
+            resources.begin_batch();
+            vertex(key);
+        }
+        assert(hot(base));
+        const auto rearms = writes.static_rearm_count();
+        stay_stable({key},40);
+        assert(hot(base) && writes.static_rearm_count() == rearms);
+        MEM(key.address)[3] ^= 1;
+        next_batch();
+        expect_exact(key);
+    }
+
+    // 5. Only a limited number of pages are protected in a frame.
+    {
+        const uint32_t base = allocate(100);
+        const GeometryKey key{base,100*kPage};
+        resources.begin_batch();
+        const auto uploaded = vertex(key);
+        heat({key});
+        stay_stable({key},32);
+        const auto rearms = writes.static_rearm_count();
+        next_batch();
+        vertex(key);
+        resources.begin_batch();
+        vertex(key);
+        assert(writes.static_rearm_count() == rearms+64);
+        stay_stable({key},1);
+        assert(writes.static_rearm_count() == rearms+100);
+        const auto before = hashed();
+        stay_stable({key},2);
+        assert(vertex(key).address == uploaded.address && hashed() == before);
+    }
+
+#ifdef __linux__
+    // 6. A failed protection leaves the page hot and waits longer before the next try.
+    {
+        const uint32_t base = allocate(3);
+        const GeometryKey key{base+0x40,0x2F00};
+        resources.begin_batch();
+        vertex(key);
+        heat({key});
+        stay_stable({key},32);
+        cooldown_hook = {uint64_t(MEM(base)),uint64_t(MEM(base))+3*kPage,true,false,false,0,0,nullptr,nullptr};
+        writes.set_test_ioctl(cooldown_ioctl);
+        const auto rearms = writes.static_rearm_count();
+        stay_stable({key},60);
+        assert(cooldown_hook.protects == 1 && writes.static_rearm_count() == rearms);
+        writes.set_test_ioctl(nullptr);
+        assert(hot(base) && hot(base+kPage) && hot(base+2*kPage));
+        stay_stable({key},6);
+        assert(!hot(base) && writes.static_rearm_count() == rearms+3);
+        MEM(base+0x1800)[0] ^= 1;
+        next_batch();
+        expect_exact(key);
+    }
+
+    // 7. A buffer whose watch could not be set up is hashed every time.
+    {
+        const uint32_t base = allocate(1);
+        const GeometryKey key{base+0x40,0x200};
+        cooldown_hook = {uint64_t(MEM(base)),uint64_t(MEM(base))+kPage,true,false,false,0,0,nullptr,nullptr};
+        writes.set_test_ioctl(cooldown_ioctl);
+        resources.begin_batch();
+        vertex(key);
+        writes.set_test_ioctl(nullptr);
+        assert(!pages.range_has_flag(key.address,key.size,PageKind::StaticGeom));
+        const auto rearms = writes.static_rearm_count();
+        const auto before = hashed();
+        stay_stable({key},40);
+        assert(hashed() == before+40*key.size && writes.static_rearm_count() == rearms);
+        MEM(key.address)[9] ^= 1;
+        next_batch();
+        expect_exact(key);
+    }
+
+    // 8. Partial protection plus failed rollback must keep fault resolution alive, fail Target
+    // acquisition (including after hot recovery attempts and untrack on a persistent slab), and
+    // recover cleanly once ioctls work again.
+    {
+        const uint32_t base = allocate(2);
+        const GeometryKey key{base+0x40,kPage+0x200};
+        resources.begin_batch();
+        vertex(key);
+        heat({key});
+        stay_stable({key},32);
+        assert(hot(base) && hot(base+kPage));
+        cooldown_hook = {uint64_t(MEM(base)),uint64_t(MEM(base))+2*kPage,true,true,true,0,0,nullptr,nullptr};
+        writes.set_test_ioctl(cooldown_ioctl);
+        next_batch();
+        vertex(key);
+        assert(cooldown_hook.protects == 1 && cooldown_hook.clears == 2 && hot(base) && hot(base+kPage));
+        // Exercising hot-page recovery directly must fail while clear_wp is failing in sync mode.
+        bool ok = true;
+        writes.written({base,2*kPage},nullptr,&ok);
+        if (writes.is_sync_mode()) assert(!ok);
+        // Acquiring a Target watch while protect fails must fail without clearing armed_sync_bits.
+        uint64_t target_seen = 0;
+        assert(!writes.track({base,2*kPage},&target_seen,gx2::WriteTracker::WatchKind::Target));
+        // Page 0 was actually write-protected in the partial protect; writing to it must resolve
+        // through wp_worker rather than livelocking on a cleared armed bit.
+        writes.set_test_ioctl(nullptr);
+        const auto faults_before = writes.sync_fault_count();
+        MEM(base+0x800)[0] ^= 0x11;
+        if (writes.is_sync_mode()) assert(writes.sync_fault_count() > faults_before);
+        // Re-test failed rollback followed by final untrack on a persistent slab (page 1 still unprotected).
+        writes.set_test_ioctl(cooldown_ioctl);
+        writes.untrack({base,2*kPage},gx2::WriteTracker::WatchKind::StaticGeom);
+        assert(!writes.track({base,2*kPage},&target_seen,gx2::WriteTracker::WatchKind::Target));
+        // Once ioctls succeed again, Target acquisition recovers protection and observes a real write on both pages.
+        writes.set_test_ioctl(nullptr);
+        assert(writes.track({base,2*kPage},&target_seen,gx2::WriteTracker::WatchKind::Target));
+        MEM(base+0x800)[0] ^= 0x77;
+        ok = false;
+        assert(writes.written({base,2*kPage},&target_seen,&ok) == gx2::WriteTracker::Dirty::Image && ok);
+        MEM(base+kPage+0x800)[0] ^= 0x55;
+        ok = false;
+        assert(writes.written({base,2*kPage},&target_seen,&ok) == gx2::WriteTracker::Dirty::Image && ok);
+        writes.untrack({base,2*kPage},gx2::WriteTracker::WatchKind::Target);
+        // Restore the static geometry watch that key still expects before cleanup.
+        assert(writes.track({base,2*kPage},&target_seen,gx2::WriteTracker::WatchKind::StaticGeom));
+    }
+    // 8b. A static-only page left kBrokenSyncArmed by failed protect + rollback recovers on its next cooldown retry.
+    {
+        const uint32_t base = allocate(1);
+        const GeometryKey key{base+0x40,0x200};
+        resources.begin_batch();
+        vertex(key);
+        heat({key});
+        stay_stable({key},32);
+        assert(hot(base));
+        cooldown_hook = {uint64_t(MEM(base)),uint64_t(MEM(base))+kPage,true,true,false,0,0,nullptr,nullptr};
+        writes.set_test_ioctl(cooldown_ioctl);
+        next_batch();
+        vertex(key);
+        assert(cooldown_hook.protects == 1 && cooldown_hook.clears == 1 && hot(base));
+        writes.set_test_ioctl(nullptr);
+        // No Target watch and no explicit written() call: cooldown retry alone must clear kBrokenSyncArmed and re-arm.
+        stay_stable({key},65);
+        assert(!hot(base) && static_page_armed(pages,base));
+        MEM(key.address)[4] ^= 0x22;
+        next_batch();
+        expect_exact(key);
+    }
+#endif
+    // 9. Same-batch reuse: when existing key B re-arms a shared page, newly created key A checked earlier
+    // in the same batch must re-validate against the new generation and see edits.
+    {
+        const uint32_t base = allocate(1);
+        const GeometryKey key_a{base+0x100,0x400}, key_b{base+0x200,0x400};
+        resources.begin_batch();
+        vertex(key_b);
+        heat({key_b});
+        stay_stable({key_b},32);
+        assert(hot(base));
+        next_batch();
+        // Creating overlapping key_a marks it checked in the current batch without re-arming or observing.
+        vertex(key_a);
+        assert(hot(base));
+        MEM(base+0x280)[0] ^= 0x3C;
+        expect_exact(key_b);
+        assert(!hot(base) && static_page_armed(pages,base));
+        // Same batch without bump_batch(): key_a must re-validate against the new generation and see the edit.
+        expect_exact(key_a);
+    }
+    resources.end_batch();
     recorder.finish(true);
 }
 
@@ -19922,7 +20419,7 @@ int main(int argc, char **argv) {
             else if (name == "scoped-target-coverage") hw::scoped_target_coverage_invalidation();
             else if (name == "texture-overwrite-renaming") hw::texture_overwrite_renaming();
             else if (name == "static-geometry-epoch") hw::static_geometry_epoch_fast_path();
-            else if (name == "hot-page-disarmament") hot_page_disarmament();
+            else if (name == "hot-page-disarmament") { hot_page_disarmament(); geometry_cooldown(); }
             else if (name == "staged-guest-read") staged_guest_read();
             else if (name == "tiered-sync-uffd") tiered_sync_uffd();
             else if (name == "tracked-page-ranges") tracked_page_ranges();

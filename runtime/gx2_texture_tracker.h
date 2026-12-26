@@ -267,6 +267,7 @@ struct TextureSpan {
 #if defined(__linux__) || defined(_WIN32)
 class WriteTracker {
     static constexpr size_t pages_per_group = GuestPageTable::group_pages;
+    struct PageRun { size_t first, last; };
     uint8_t *base = nullptr;
     GuestPageTable *table;
 #ifdef __linux__
@@ -312,7 +313,6 @@ class WriteTracker {
     struct TextureGroup { uint64_t epoch{}, dirty{}; };
     std::vector<TextureGroup> texture_groups;
     uint64_t texture_epoch = 1, texture_submission{}, texture_wait_epoch{};
-    struct PageRun { size_t first, last; };
     std::vector<uint8_t> page_tier;
     std::vector<uint8_t> page_wp_broken;
     std::vector<uint8_t> page_needs_sync_reg;
@@ -405,11 +405,25 @@ class WriteTracker {
     std::vector<uint16_t> target_users;
     std::vector<uint16_t> dl_users;
     std::vector<uint16_t> non_target_hash_users;
+    std::vector<uint16_t> static_users;
     std::vector<uint8_t> hot_disarmed;
     std::vector<uint64_t> group_hot_disarmed;
     static constexpr uint64_t kHotWindowFrames = 32;
     std::vector<uint64_t> fault_last_frame;
     std::vector<uint8_t> fault_frames;
+    // A hot page of static geometry is protected again after this many frames in which its bytes were
+    // looked at and had not changed. The wait doubles each time the page turns hot again, as a neighbor
+    // on the page may be the one writing. A long time without a fault starts it over.
+    static constexpr uint16_t kMinCooldownFrames = 32, kMaxCooldownFrames = 512;
+    static constexpr uint32_t kRearmsPerFrame = 64;
+    std::vector<uint16_t> cooldown_frames; // Zero until the page first turns hot.
+    std::vector<uint16_t> stable_frames;
+    std::vector<uint64_t> stable_last_frame;
+    std::vector<uint32_t> scratch_cooled_pages;
+    std::vector<PageRun> scratch_cooled_runs;
+    uint64_t rearm_frame{}, static_rearms{};
+    uint32_t rearm_budget{};
+    size_t rearm_floor{}, rearm_last{};
     std::vector<uint8_t> dl_fault_queued;
     std::vector<uint32_t> pending_dl_fault_pages;
     std::vector<uint8_t> scratch_drop_wp;
@@ -445,9 +459,13 @@ class WriteTracker {
         target_users.resize(last);
         dl_users.resize(last);
         non_target_hash_users.resize(last);
+        static_users.resize(last);
         hot_disarmed.resize(last);
         fault_last_frame.resize(last);
         fault_frames.resize(last);
+        cooldown_frames.resize(last);
+        stable_frames.resize(last);
+        stable_last_frame.resize(last);
         dl_fault_queued.resize(last);
         baseline_valid.resize(last);
         page_write.resize(last);
@@ -460,6 +478,103 @@ class WriteTracker {
         page_tier.resize(last, kTierSync);
         page_wp_broken.resize(last, kBrokenNone);
         page_needs_sync_reg.resize(last, 0);
+#endif
+    }
+
+    void clear_hot(size_t p) {
+        hot_disarmed[p] = 0;
+        group_hot_disarmed[p / pages_per_group] &= ~(uint64_t{1} << (p % pages_per_group));
+        if (table) table->set_page_hot_disarmed(uint32_t(p), false);
+    }
+
+    void restart_cooldown(size_t p) {
+        cooldown_frames[p] = std::clamp<uint16_t>(cooldown_frames[p] * 2, kMinCooldownFrames, kMaxCooldownFrames);
+        stable_frames[p] = 0;
+        stable_last_frame[p] = current_frame.load(std::memory_order_relaxed);
+    }
+
+    // Targets, textures and display lists on the page have checks of their own that rely on it staying hot.
+    bool can_rearm_static(size_t p) const {
+        return hot_disarmed[p] && stable_frames[p] >= cooldown_frames[p] &&
+               stable_last_frame[p] != current_frame.load(std::memory_order_relaxed) &&
+               static_users[p] && static_users[p] == page_users[p] &&
+               table->page_has_only(uint32_t(p), PageKind::StaticGeom);
+    }
+
+    // Protects the pages in scratch_cooled_pages and fills scratch_cooled_runs with those that are armed.
+    void protect_cooled_pages() {
+        scratch_cooled_runs.clear();
+#ifdef __linux__
+        std::lock_guard<std::mutex> vma_lock(vma_mutex);
+        if (sync_mode) absorb_worker_failures_vma_locked();
+        ++texture_epoch;
+        PendingUnregs unregs{};
+        {
+            // The worker must not see a fault on these pages before armed_sync_bits is set.
+            std::lock_guard<std::mutex> lock(fault_mutex);
+            drain_uffd_queue_locked(unregs);
+            auto registered = [&](size_t p) {
+                return !sync_mode || (page_tier[p] == kTierSync &&
+                                      (!page_wp_broken[p] || page_wp_broken[p] == kBrokenSyncArmed) &&
+                                      !page_needs_sync_reg[p] &&
+                                      !bit_test(worker_unreg_bits.get(), p) &&
+                                      !bit_test(worker_unreg_pending_bits.get(), p));
+            };
+            const int fd = sync_mode ? uffd_sync : uffd_async;
+            const uint64_t base_addr = uint64_t(guest_base());
+            for (size_t i = 0; i < scratch_cooled_pages.size();) {
+                const size_t first = scratch_cooled_pages[i++];
+                if (!registered(first)) {
+                    restart_cooldown(first);
+                    continue;
+                }
+                size_t last = first + 1;
+                while (i < scratch_cooled_pages.size() && scratch_cooled_pages[i] == last && registered(last)) ++last, ++i;
+                uffdio_writeprotect protect{{base_addr + first * kBlockBytes, (last - first) * kBlockBytes},
+                                            UFFDIO_WRITEPROTECT_MODE_WP};
+                if (do_ioctl_retry(fd, UFFDIO_WRITEPROTECT, &protect) == 0) {
+                    for (size_t p = first; p < last; ++p) {
+                        clear_hot(p);
+                        if (!sync_mode) continue;
+                        if (page_wp_broken[p] == kBrokenSyncArmed) clear_page_broken(p);
+                        bit_set(armed_sync_bits.get(), p);
+                        update_fault_around_locked(p);
+                        // An older fault is covered by the write recorded for the new baseline.
+                        clear_fault_bit_locked(p);
+                        bit_clear(unprotected_sync_bits.get(), p);
+                    }
+                    scratch_cooled_runs.push_back({first, last});
+                    continue;
+                }
+                // Part of the run may be protected. Leave the pages hot and writable. One that stays
+                // protected keeps its armed bit so the worker still resolves a fault on it, and is
+                // marked broken so later watches recover protection before trusting it.
+                for (size_t p = first; p < last; ++p) {
+                    uffdio_writeprotect clear{{base_addr + p * kBlockBytes, kBlockBytes}, 0};
+                    const bool cleared = do_ioctl_retry(fd, UFFDIO_WRITEPROTECT, &clear) == 0;
+                    if (sync_mode && !cleared) {
+                        bit_set(armed_sync_bits.get(), p);
+                        bit_clear(fault_around_ok_bits.get(), p);
+                        set_page_broken(p, kBrokenSyncArmed);
+                    }
+                    restart_cooldown(p);
+                }
+            }
+        }
+        if (unregs.count) {
+            flush_emergency_unregs_vma_locked(unregs);
+            absorb_worker_failures_vma_locked();
+        }
+#else
+        // Write watching never stops here. Taking the pages drops the writes made while they were hot.
+        for (const size_t p : scratch_cooled_pages) {
+            if (platform::take_written_pages(guest_base() + p * kBlockBytes, kBlockBytes, found)) {
+                clear_hot(p);
+                scratch_cooled_runs.push_back({p, p + 1});
+            } else {
+                restart_cooldown(p);
+            }
+        }
 #endif
     }
 
@@ -858,6 +973,32 @@ class WriteTracker {
             const uint8_t state = page_wp_broken[p];
             if (!state) continue;
             if (page_users[p] == 0 || !is_physically_armed(p)) {
+                if (state == kBrokenSyncArmed && page_tier[p] == kTierSync && !page_needs_sync_reg[p]) {
+                    bool still_armed = false;
+                    PendingUnregs unregs{};
+                    {
+                        std::lock_guard<std::mutex> lock(fault_mutex);
+                        drain_uffd_queue_locked(unregs);
+                        if (bit_test(armed_sync_bits.get(), p) &&
+                            !bit_test(worker_unreg_bits.get(), p) &&
+                            !bit_test(worker_unreg_pending_bits.get(), p)) {
+                            uffdio_writeprotect clear{{base_addr + p * kBlockBytes, kBlockBytes}, 0};
+                            if (do_ioctl_retry(uffd_sync, UFFDIO_WRITEPROTECT, &clear) == 0) {
+                                bit_clear(armed_sync_bits.get(), p);
+                                bit_clear(fault_around_ok_bits.get(), p);
+                                clear_fault_bit_locked(p);
+                                bit_clear(unprotected_sync_bits.get(), p);
+                            } else {
+                                still_armed = true;
+                            }
+                        }
+                    }
+                    if (unregs.count) flush_emergency_unregs_vma_locked(unregs);
+                    if (still_armed) {
+                        all_ok = false;
+                        continue;
+                    }
+                }
                 clear_page_broken(p);
                 continue;
             }
@@ -971,7 +1112,9 @@ class WriteTracker {
                             bit_clear(unprotected_sync_bits.get(), p);
                             armed_ok = true;
                         } else {
-                            bit_clear(armed_sync_bits.get(), p);
+                            // Keep armed_sync_bits intact if it was already set so wp_worker can
+                            // still resolve a write fault on a partially protected page, while
+                            // kBrokenSyncArmed prevents callers from trusting the watch.
                             bit_clear(fault_around_ok_bits.get(), p);
                         }
                     }
@@ -1301,6 +1444,9 @@ class WriteTracker {
         const uint64_t cur_frame = current_frame.load(std::memory_order_relaxed);
         for (size_t p = first; p < last; ++p) {
             if (fault_last_frame[p] != cur_frame) {
+                if (!hot_disarmed[p] && cur_frame > fault_last_frame[p] &&
+                    cur_frame - fault_last_frame[p] > kMaxCooldownFrames)
+                    cooldown_frames[p] = 0;
                 if (fault_last_frame[p] != 0 && cur_frame > fault_last_frame[p] &&
                     cur_frame - fault_last_frame[p] <= kHotWindowFrames) {
                     if (fault_frames[p] < 255) ++fault_frames[p];
@@ -1313,6 +1459,7 @@ class WriteTracker {
                 hot_disarmed[p] = 1;
                 group_hot_disarmed[p / pages_per_group] |= uint64_t{1} << (p % pages_per_group);
                 if (table) table->set_page_hot_disarmed(uint32_t(p), true);
+                restart_cooldown(p);
                 if (target_users[p] == 0 && dl_users[p] == 0) {
                     if (disarm_begin == last) disarm_begin = p;
                 } else {
@@ -1503,13 +1650,60 @@ public:
             if (page_users[p] || dl_users[p]) continue;
             fault_frames[p] = 0;
             fault_last_frame[p] = 0;
-            if (hot_disarmed[p]) {
-                hot_disarmed[p] = 0;
-                group_hot_disarmed[p / pages_per_group] &= ~(uint64_t{1} << (p % pages_per_group));
-                if (table) table->set_page_hot_disarmed(uint32_t(p), false);
-            }
+            cooldown_frames[p] = 0;
+            if (hot_disarmed[p]) clear_hot(p);
         }
     }
+
+    // Notes what a check of static geometry found on the hot pages in [first, last). A frame counts once,
+    // and a change anywhere in it starts the wait over.
+    void observe_static_pages(size_t first, size_t last, bool unchanged) {
+        const uint64_t cur_frame = current_frame.load(std::memory_order_relaxed);
+        for (size_t p = first; p < std::min(last, hot_disarmed.size()); ++p) {
+            if (!hot_disarmed[p]) continue;
+            if (!unchanged) stable_frames[p] = 0;
+            else if (stable_last_frame[p] != cur_frame && stable_frames[p] < kMaxCooldownFrames) ++stable_frames[p];
+            stable_last_frame[p] = cur_frame;
+        }
+    }
+
+    // Protects the cooled static pages of the span again. They count as written, so every buffer on them
+    // is checked against bytes read after this call before it is reused without a check.
+    bool rearm_static_pages(TextureSpan span) {
+        if (!table || !is_available() || !span.size) return false;
+        const uint64_t cur_frame = current_frame.load(std::memory_order_relaxed);
+        if (rearm_frame != cur_frame) {
+            rearm_frame = cur_frame;
+            rearm_floor = rearm_budget == 0 ? rearm_last : 0;
+            rearm_last = 0;
+            rearm_budget = kRearmsPerFrame;
+        }
+        const size_t first = span.addr / kBlockBytes;
+        const size_t last = std::min<size_t>((uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes,
+                                             page_users.size());
+        scratch_cooled_pages.clear();
+        for (size_t p = std::max(first, rearm_floor); p < last && rearm_budget; ++p) {
+            if (!can_rearm_static(p)) continue;
+            scratch_cooled_pages.push_back(uint32_t(p));
+            rearm_last = std::max(rearm_last, p + 1);
+            --rearm_budget;
+        }
+        if (scratch_cooled_pages.empty()) return false;
+        protect_cooled_pages();
+        if (scratch_cooled_runs.empty()) return false;
+        ++generation;
+        for (const auto &run : scratch_cooled_runs) {
+            static_rearms += run.last - run.first;
+            record_write(run.first, run.last, /*count_faults=*/false, /*observed=*/false);
+            for (size_t p = run.first; p < run.last; ++p) {
+                // One fault in the next frames turns the page hot again.
+                fault_frames[p] = 1;
+                fault_last_frame[p] = cur_frame - 1;
+            }
+        }
+        return true;
+    }
+    uint64_t static_rearm_count() const { return static_rearms; }
 
     // Starts tracking a range. Returns false when it cannot be tracked.
     bool track(TextureSpan span, uint64_t *seen = nullptr, WatchKind kind = WatchKind::Other) {
@@ -1616,6 +1810,7 @@ public:
             if (kind == WatchKind::Target) ++target_users[p];
             else if (kind == WatchKind::DisplayList) ++dl_users[p];
             else if (kind == WatchKind::StaticGeom || kind == WatchKind::Texture) ++non_target_hash_users[p];
+            if (kind == WatchKind::StaticGeom) ++static_users[p];
         }
 #ifdef __linux__
         if (sync_mode) {
@@ -1716,9 +1911,12 @@ public:
             else if (kind == WatchKind::DisplayList && dl_users[p]) --dl_users[p];
             else if ((kind == WatchKind::StaticGeom || kind == WatchKind::Texture) && non_target_hash_users[p])
                 --non_target_hash_users[p];
+            if (kind == WatchKind::StaticGeom && static_users[p]) --static_users[p];
             const bool zero_users = (--page_users[p] == 0);
             if (zero_users) {
                 baseline_valid[p] = 0;
+                stable_frames[p] = 0;
+                stable_last_frame[p] = 0;
                 fingerprints.erase(uint32_t(p));
             }
 #ifdef __linux__
@@ -1790,6 +1988,11 @@ public:
                                 // UFFDIO_UNREGISTER + UFFDIO_WAKE below strips WP and wakes any waiter.
                                 bit_clear(armed_sync_bits.get(), q);
                                 scratch_drop_wp[q - first] |= 0x40;
+                            } else {
+                                // Persistent slab or remaining non-armed user: WP clear failed so
+                                // armed_sync_bits stays set for fault resolution, and kBrokenSyncArmed
+                                // forces recovery before any future watch can trust the page.
+                                set_page_broken(q, kBrokenSyncArmed);
                             }
                         }
                     }
@@ -2377,6 +2580,9 @@ public:
     bool range_has_hot_disarmed(TextureSpan) const { return false; }
     void take_dl_fault_pages(std::vector<uint32_t> &out) { out.clear(); }
     void reset_hot_pages(TextureSpan) {}
+    void observe_static_pages(size_t, size_t, bool) {}
+    bool rearm_static_pages(TextureSpan) { return false; }
+    uint64_t static_rearm_count() const { return 0; }
     bool is_available() const { return false; }
     bool refresh_tracked_pages(std::span<const GuestPageTable::PageRange>) { return false; }
     bool sync_tracked_static_pages() { return false; }

@@ -3610,8 +3610,13 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
             synced = static_pages_synced;
         }
         if (!batch_epoch && entry->tracked) writes.written(span,nullptr,&synced);
+        bool has_hot = entry->tracked && writes.range_has_hot_disarmed(span);
+        // Before the epochs and bytes are read, so the check below covers every write made while unprotected.
+        if (has_hot && synced && writes.rearm_static_pages(span)) {
+            has_hot = writes.range_has_hot_disarmed(span);
+            if (batch_epoch) batch_epoch = next_batch_epoch++;
+        }
         const uint64_t geom_ep = page_table.static_geom_epoch();
-        const bool has_hot = entry->tracked && writes.range_has_hot_disarmed(span);
         if (!entry->tracked || !synced || has_hot ||
             page_table.range_max_dirty_epoch(key.address,key.size) > entry->validated_epoch) {
             const uint64_t prev_epoch = entry->validated_epoch;
@@ -3626,6 +3631,7 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
                     // Snapshot once so full-buffer, per-page hashes, and any re-upload describe the same bytes.
                     const uint64_t current = snapshot_and_hash(local_snap, true, page_count);
                     content_changed = std::exchange(entry->hash,current) != current;
+                    if (has_hot) writes.observe_static_pages(first_p,last_p,!content_changed);
                 } else {
                     for (size_t i = 0; i < page_count; ++i) {
                         const size_t p = first_p + i;
@@ -3634,7 +3640,9 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
                             const auto part = span.page(i);
                             geometry_hashed_bytes += part.size;
                             const uint64_t ph = hash_image(part.addr,part.size);
-                            if (std::exchange(entry->page_hashes[i],ph) != ph) content_changed = true;
+                            const bool page_changed = std::exchange(entry->page_hashes[i],ph) != ph;
+                            content_changed |= page_changed;
+                            if (has_hot) writes.observe_static_pages(p,p+1,!page_changed);
                         }
                     }
                     if (content_changed && upload_snapshot) {
@@ -3642,13 +3650,11 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
                         entry->hash = snapshot_and_hash(local_snap, true, page_count);
                     }
                 }
-            } else if (upload_snapshot) {
-                const uint64_t current = hash();
-                content_changed = std::exchange(entry->hash,current) != current;
-                if (content_changed) entry->hash = snapshot_and_hash(local_snap, false, 0);
             } else {
                 const uint64_t current = hash();
                 content_changed = std::exchange(entry->hash,current) != current;
+                if (has_hot) writes.observe_static_pages(first_p,last_p,!content_changed);
+                if (content_changed && upload_snapshot) entry->hash = snapshot_and_hash(local_snap, false, 0);
             }
             if (content_changed) {
                 const auto epoch = batch_epoch ? batch_epoch : next_batch_epoch++;

@@ -122,6 +122,15 @@ public:
         }
         return false;
     }
+    // Whether this kind is the only owner of the page.
+    bool page_has_only(uint32_t page, Kind kind) const {
+        if (page >= page_count || !blocks[page/block_pages]) return false;
+        const auto &flags = blocks[page/block_pages]->flag_bits;
+        const auto g = page%block_pages/group_pages;
+        for (uint32_t k = 0; k < kKindCount; ++k)
+            if (bool(flags[k][g] >> (page%group_pages) & 1) != (k == uint32_t(kind))) return false;
+        return true;
+    }
     void add_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,true); }
     void remove_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,false); }
     void add_display_list_logical(uint32_t addr, uint64_t size) { change_flags(addr,size,Kind::DisplayList,true,false); }
