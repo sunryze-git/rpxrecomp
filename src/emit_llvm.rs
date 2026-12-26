@@ -385,7 +385,8 @@ enum FpValue {
     // Retain the actual rounded float. Re-narrowing after a change to NI
     // could flush a denormal, and a raw lfs may still be a signaling NaN.
     Rounded { wide: String, single: String },
-    Loaded(String),
+    // wide is there when the slot needed the double too.
+    Loaded { bits: String, wide: Option<String> },
 }
 #[derive(Default)]
 struct Builder {
@@ -408,6 +409,8 @@ struct Builder {
     past_entry_block: bool,
     tail: bool,
     fp: bool,
+    pairs: bool,
+    polls: usize,
 }
 // A read of a context slot, with what every writer guarantees about the byte.
 fn load(off: u32, ptr: char) -> String {
@@ -428,8 +431,10 @@ fn ty(off: u32) -> &'static str {
 impl Builder {
     fn materialize(&mut self, v: FpValue) -> String {
         match v {
-            FpValue::Double(v) | FpValue::Rounded { wide: v, .. } => v,
-            FpValue::Loaded(bits) => self.value(format!("call double @widen(i32 {bits}) strictfp")),
+            FpValue::Double(v)
+            | FpValue::Rounded { wide: v, .. }
+            | FpValue::Loaded { wide: Some(v), .. } => v,
+            FpValue::Loaded { bits, wide: None } => self.value(format!("call double @widen(i32 {bits}) strictfp")),
         }
     }
     fn reset_block_facts(&mut self) {
@@ -443,22 +448,17 @@ impl Builder {
     // Arithmetic quiets signaling NaNs itself. Never replace the original
     // bits in pending_fp: a later stfd or lane move may still observe them.
     fn arithmetic(&mut self, off: u32) -> String {
-        if let Some(FpValue::Loaded(bits)) = self.pending_fp.get(&off) {
+        if let Some(FpValue::Loaded { bits, .. }) = self.pending_fp.get(&off) {
             let call = format!("call double @extend(i32 {bits}) strictfp");
             return self.value(call);
         }
         self.read(off, "double")
     }
-    fn single_bits(&mut self, off: u32) -> String {
-        match self.pending_fp.get(&off) {
-            Some(FpValue::Loaded(bits)) => bits.clone(),
-            Some(FpValue::Rounded { single, .. }) => {
-                self.value(format!("bitcast float {single} to i32"))
-            }
-            _ => {
-                let v = self.read(off, "double");
-                self.value(format!("call i32 @cut(double {v}) strictfp"))
-            }
+    fn single_bits(&mut self, v: FpValue) -> String {
+        match v {
+            FpValue::Loaded { bits, .. } => bits,
+            FpValue::Rounded { single, .. } => self.value(format!("bitcast float {single} to i32")),
+            FpValue::Double(v) => self.value(format!("call i32 @cut(double {v}) strictfp")),
         }
     }
     fn sync(&mut self, reload: bool) {
@@ -486,6 +486,15 @@ impl Builder {
         // Large register files create long live ranges through every exceptional
         // edge. Leave overflow slots in the context and let GVN reuse local loads.
         let mut promoted = BTreeSet::new();
+        // Two lanes share one host register, and without calls only the cold
+        // interrupt edges save them.
+        let calls = self
+            .events
+            .iter()
+            .filter(|point| !matches!(point.boundary, Boundary::Entry | Boundary::Return))
+            .count()
+            > 2 * self.polls;
+        let keep_fp = self.pairs && !calls;
         let large_fp = self.regs.keys().filter(|&&off| ty(off) == "double").count() > 8;
         for float in [false, true] {
             let mut group: Vec<_> = self
@@ -494,7 +503,7 @@ impl Builder {
                 .copied()
                 .filter(|&off| (ty(off) == "double") == float)
                 .collect();
-            if group.len() > 8 {
+            if group.len() > 8 && !(float && keep_fp) {
                 group.sort_by_key(|off| {
                     std::cmp::Reverse(self.reads.get(off).copied().unwrap_or_default())
                 });
@@ -767,20 +776,155 @@ impl Builder {
     }
     fn write(&mut self, offset: u32, t: &str, v: &str) {
         if t == "double" {
-            let value = match &self.rounded {
+            let v = match &self.rounded {
                 Some((wide, single)) if wide == v => FpValue::Rounded {
                     wide: wide.clone(),
                     single: single.clone(),
                 },
                 _ => FpValue::Double(v.into()),
             };
-            if !self.replaced(offset) {
-                self.write_slot(offset, t, v);
-            }
-            self.pending_fp.insert(offset, value);
+            self.write_fp(offset, v);
         } else {
             self.write_slot(offset, t, v)
         }
+    }
+    fn write_fp(&mut self, offset: u32, mut v: FpValue) {
+        if !self.replaced(offset) {
+            let double = self.materialize(v.clone());
+            self.write_slot(offset, "double", &double);
+            if let FpValue::Loaded { wide, .. } = &mut v {
+                *wide = Some(double);
+            }
+        }
+        self.pending_fp.insert(offset, v);
+    }
+    fn read_fp(&mut self, offset: u32) -> FpValue {
+        match self.pending_fp.get(&offset) {
+            Some(v) => v.clone(),
+            None => FpValue::Double(self.read(offset, "double")),
+        }
+    }
+    fn vector(&mut self, t: &str, lanes: [&str; 2]) -> String {
+        let low = self.value(format!("insertelement <2 x {t}> poison, {t} {}, i32 0", lanes[0]));
+        self.value(format!("insertelement <2 x {t}> {low}, {t} {}, i32 1", lanes[1]))
+    }
+    fn lanes(&mut self, t: &str, v: &str) -> [String; 2] {
+        [0, 1].map(|n| self.value(format!("extractelement <2 x {t}> {v}, i32 {n}")))
+    }
+    fn read_lanes(&mut self, reg: u32) -> [FpValue; 2] {
+        [128, 384].map(|off| self.read_fp(off + 8 * reg))
+    }
+    /// Two lanes as doubles. `helper` widens singles that only exist as bits.
+    fn doubles(&mut self, lanes: [FpValue; 2], helper: &str) -> String {
+        if let [FpValue::Loaded { bits: a, wide: None }, FpValue::Loaded { bits: b, wide: None }] = &lanes {
+            let bits = self.vector("i32", [a, b]);
+            return self.value(format!("call <2 x double> @{helper}(<2 x i32> {bits}) strictfp"));
+        }
+        let [a, b] = lanes.map(|v| self.materialize(v));
+        self.vector("double", [&a, &b])
+    }
+    fn read_pair(&mut self, reg: u32) -> String {
+        let lanes = self.read_lanes(reg);
+        self.doubles(lanes, "widen_pair")
+    }
+    /// For operands that only arithmetic reads, as in `arithmetic`.
+    fn arithmetic_pair(&mut self, reg: u32) -> String {
+        let lanes = self.read_lanes(reg);
+        self.doubles(lanes, "extend_pair")
+    }
+    /// One lane of a register in both lanes.
+    fn splat(&mut self, off: u32) -> String {
+        let v = self.arithmetic(off);
+        self.vector("double", [&v, &v])
+    }
+    fn constrained_pair(&mut self, name: &str, args: &[&str]) -> String {
+        let args: String = args.iter().map(|v| format!("<2 x double> {v}, ")).collect();
+        self.value(format!("call <2 x double> @llvm.experimental.constrained.{name}.v2f64({args}metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"))
+    }
+    fn write_pair(&mut self, reg: u32, v: &str) {
+        for (off, v) in [128, 384].into_iter().zip(self.lanes("double", v)) {
+            self.write_fp(off + 8 * reg, FpValue::Double(v));
+        }
+    }
+    fn narrow_pair(&mut self, v: &str) -> String {
+        self.value(format!("call <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double> {v}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"))
+    }
+    fn write_rounded_pair(&mut self, reg: u32, v: &str) {
+        self.pairs = true;
+        let f = self.narrow_pair(v);
+        let wide = self.value(format!("call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> {f}, metadata !\"fpexcept.ignore\") strictfp"));
+        let singles = self.lanes("float", &f);
+        let wides = self.lanes("double", &wide);
+        for (off, (wide, single)) in [128, 384].into_iter().zip(wides.into_iter().zip(singles)) {
+            self.write_fp(off + 8 * reg, FpValue::Rounded { wide, single });
+        }
+    }
+    fn psq_load(&mut self, reg: u32, ea: &str, word: u32) {
+        let bits = self.value(format!(
+            "call <2 x i32> @psq_load(ptr %c, ptr %mem, i32 {ea}, i32 {word}) strictfp"
+        ));
+        let [low, high] = [128 + 8 * reg, 384 + 8 * reg];
+        if word & 0x8000 != 0 {
+            let bits = self.value(format!("extractelement <2 x i32> {bits}, i32 0"));
+            self.write_fp(low, FpValue::Loaded { bits, wide: None });
+            let one = || "1.0".to_string();
+            self.write_fp(high, FpValue::Rounded { wide: one(), single: one() });
+            return;
+        }
+        let singles = self.lanes("i32", &bits);
+        let wide = if self.replaced(low) && self.replaced(high) {
+            [None, None]
+        } else {
+            let v = self.value(format!("call <2 x double> @widen_pair(<2 x i32> {bits}) strictfp"));
+            self.lanes("double", &v).map(Some)
+        };
+        for (off, (bits, wide)) in [low, high].into_iter().zip(singles.into_iter().zip(wide)) {
+            self.write_fp(off, FpValue::Loaded { bits, wide });
+        }
+    }
+    fn psq_store(&mut self, addr: Address, ea: &str, word: u32, update: bool) {
+        let reg = Insn(word).d();
+        let mut slow = match addr {
+            Address::StackR1(_) | Address::RegDisp(..) if !update => self.store_guard(addr, ea, None),
+            // Also when only the second single reaches the gather pipe.
+            _ => self.value(format!("icmp uge i32 {ea}, {}", 0xfc2a0000u32 - 7)),
+        };
+        let stack = matches!(addr, Address::StackR1(_));
+        let (name, t, v, bits) = if word & 0x8000 != 0 {
+            let v = self.read_fp(128 + 8 * reg);
+            let double = self.materialize(v.clone());
+            let out = if let FpValue::Double(v) = v {
+                self.value(format!("call i32 @psq_single(double {v}) strictfp"))
+            } else {
+                let bits = self.single_bits(v);
+                self.value(format!("call i32 @psq_flush(i32 {bits})"))
+            };
+            ("one", ["double", "i32"], double, out)
+        } else {
+            let lanes = self.read_lanes(reg);
+            let v = self.doubles(lanes.clone(), "widen_pair");
+            let bits = if let [FpValue::Rounded { single: a, .. }, FpValue::Rounded { single: b, .. }] = &lanes {
+                let f = self.vector("float", [a, b]);
+                self.value(format!("bitcast <2 x float> {f} to <2 x i32>"))
+            } else if lanes.iter().any(|v| matches!(v, FpValue::Double(_))) {
+                let f = self.narrow_pair(&v);
+                let loss = self.value(format!(
+                    "call i1 @inexact_pair(<2 x double> {v}, <2 x float> {f}) strictfp"
+                ));
+                slow = self.value(format!("or i1 {slow}, {loss}"));
+                self.value(format!("bitcast <2 x float> {f} to <2 x i32>"))
+            } else {
+                let [a, b] = lanes.map(|v| self.single_bits(v));
+                self.vector("i32", [&a, &b])
+            };
+            ("pair", ["<2 x double>", "<2 x i32>"], v, bits)
+        };
+        writeln!(
+            self.code,
+            "  call void @psq_store_{name}(ptr %c, ptr %mem, i32 {ea}, {} {v}, {} {bits}, i32 {word}, i1 {slow}, i1 {stack}, i1 {}) strictfp",
+            t[0], t[1], self.cold_stores
+        )
+        .unwrap();
     }
     fn write_slot(&mut self, offset: u32, t: &str, v: &str) {
         assert_eq!(ty(offset), t);
@@ -840,6 +984,7 @@ impl Builder {
     }
     fn poll_label(&mut self, pc: u32, tag: &str) {
         self.effects = Effects::ALL;
+        self.polls += 1;
         let p = self.ptr(712);
         let att = self.value(format!("load atomic i8, ptr {p} monotonic, align 1"));
         let test = self.value(format!("icmp ne i8 {att}, 0"));
@@ -1169,22 +1314,19 @@ impl Builder {
                     self.multiple(pc, addr, d, op == 47);
                 } else {
                     let raw = self.address(addr);
-                    let ea = if a == 1 {
+                    let update = op & 1 != 0;
+                    if op >= 60 {
+                        self.psq_store(addr, &raw, i.0, update);
+                    }
+                    let ea = if a == 1 || op >= 60 && !update {
                         raw.clone()
                     } else {
                         self.value(format!("call i32 @ir_core(ptr %c, i32 {raw}) strictfp"))
                     };
-                    let lanes = slot(128 + 8 * d) | slot(384 + 8 * d);
-                    let boundary = Boundary::Helper(Effects::transfer(lanes, op >= 60));
-                    self.boundary(false, boundary);
-                    writeln!(
-                        self.code,
-                        "  call void @ir_quant(ptr %c, ptr %mem, i32 {ea}, i32 {}) strictfp",
-                        i.0
-                    )
-                    .unwrap();
-                    self.boundary(true, boundary);
-                    if op & 1 != 0 {
+                    if op < 60 {
+                        self.psq_load(d, &ea, i.0);
+                    }
+                    if update {
                         self.write(4 * a, "i32", if a == 0 { &ea } else { &raw })
                     }
                 }
@@ -1235,19 +1377,65 @@ impl Builder {
                 self.write(128 + 8 * d, "double", &v);
             }
             4 if matches!(x, 528 | 560 | 592 | 624) && !i.rc() => {
-                let l = self.read(128 + 8 * a + if x & 64 != 0 { 256 } else { 0 }, "double");
-                let r = self.read(128 + 8 * b + if x & 32 != 0 { 256 } else { 0 }, "double");
-                self.write(128 + 8 * d, "double", &l);
-                self.write(384 + 8 * d, "double", &r);
+                let l = self.read_fp(128 + 8 * a + if x & 64 != 0 { 256 } else { 0 });
+                let r = self.read_fp(128 + 8 * b + if x & 32 != 0 { 256 } else { 0 });
+                self.write_fp(128 + 8 * d, l);
+                self.write_fp(384 + 8 * d, r);
             }
-            4 if matches!(x & 31, 12 | 13) && !i.rc() => {
-                let m = self.read(128 + 8 * i.c() + 256 * (x & 1), "double");
-                for off in [128, 384] {
-                    let l = self.read(off + 8 * a, "double");
-                    let v=self.value(format!("call double @llvm.experimental.constrained.fmul.f64(double {l}, double {m}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"));
-                    let v = self.round(&v);
-                    self.write(off + 8 * d, "double", &v);
+            4 if x == 72 && !i.rc() => {
+                let lanes = self.read_lanes(b);
+                for (off, v) in [128, 384].into_iter().zip(lanes) {
+                    self.write_fp(off + 8 * d, v);
                 }
+            }
+            4 if matches!(x, 40 | 136 | 264) && !i.rc() => {
+                let mut v = self.read_pair(b);
+                if x != 40 {
+                    v = self.value(format!("call <2 x double> @llvm.fabs.v2f64(<2 x double> {v})"));
+                }
+                if x != 264 {
+                    v = self.value(format!("fneg <2 x double> {v}"));
+                }
+                self.write_pair(d, &v);
+            }
+            4 if matches!(x & 31, 12..=15 | 18 | 24 | 26 | 28..=31) && !i.rc() => {
+                let v = match x & 31 {
+                    18 => {
+                        let l = self.arithmetic_pair(a);
+                        let r = self.arithmetic_pair(b);
+                        self.constrained_pair("fdiv", &[&l, &r])
+                    }
+                    kind @ (24 | 26) => {
+                        let mut r = self.arithmetic_pair(b);
+                        if kind == 26 {
+                            r = self.constrained_pair("sqrt", &[&r]);
+                        }
+                        self.constrained_pair("fdiv", &["<double 1.0, double 1.0>", &r])
+                    }
+                    kind => {
+                        let l = self.arithmetic_pair(a);
+                        let m = if kind < 16 {
+                            self.splat(128 + 8 * i.c() + 256 * (kind & 1))
+                        } else {
+                            self.arithmetic_pair(i.c())
+                        };
+                        if kind < 14 {
+                            self.constrained_pair("fmul", &[&l, &m])
+                        } else {
+                            let mut r = self.arithmetic_pair(b);
+                            if matches!(kind, 28 | 30) {
+                                r = self.value(format!("fneg <2 x double> {r}"));
+                            }
+                            let v = self.value(format!("call <2 x double> @fused_pair(<2 x double> {l}, <2 x double> {m}, <2 x double> {r}) strictfp"));
+                            if kind >= 30 {
+                                self.value(format!("fneg <2 x double> {v}"))
+                            } else {
+                                v
+                            }
+                        }
+                    }
+                };
+                self.write_rounded_pair(d, &v);
             }
             _ => return None,
         }
@@ -1286,36 +1474,44 @@ impl Builder {
                 left,
                 right,
                 single,
-                paired,
+                paired: false,
             } => {
-                for lane in 0..=u32::from(paired) {
-                    let off = 128 + lane * 256;
-                    let l = self.arithmetic(off + 8 * left);
-                    let r = self.arithmetic(off + 8 * right);
-                    let v=self.value(format!("call double @llvm.experimental.constrained.f{}.f64(double {l}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp",mnemonic(kind)));
-                    let v = if single { self.round(&v) } else { v };
-                    self.write(off + 8 * dst, "double", &v);
-                    if single && !paired {
-                        self.write(384 + 8 * dst, "double", &v)
-                    }
+                let l = self.arithmetic(128 + 8 * left);
+                let r = self.arithmetic(128 + 8 * right);
+                let v=self.value(format!("call double @llvm.experimental.constrained.f{}.f64(double {l}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp",mnemonic(kind)));
+                let v = if single { self.round(&v) } else { v };
+                self.write(128 + 8 * dst, "double", &v);
+                if single {
+                    self.write(384 + 8 * dst, "double", &v)
                 }
+            }
+            Op::Float { kind, dst, left, right, .. } => {
+                let l = self.arithmetic_pair(left);
+                let r = self.arithmetic_pair(right);
+                let v = self.constrained_pair(&format!("f{}", mnemonic(kind)), &[&l, &r]);
+                self.write_rounded_pair(dst, &v);
             }
             Op::Select {
                 dst,
                 test,
                 yes,
                 no,
-                paired,
+                paired: false,
             } => {
-                for lane in 0..=u32::from(paired) {
-                    let off = 128 + 256 * lane;
-                    let test = self.arithmetic(off + 8 * test);
-                    let yes = self.read(off + 8 * yes, "double");
-                    let no = self.read(off + 8 * no, "double");
-                    let ge = self.value(format!("fcmp oge double {test}, 0.0"));
-                    let v = self.value(format!("select i1 {ge}, double {yes}, double {no}"));
-                    self.write(off + 8 * dst, "double", &v);
-                }
+                let test = self.arithmetic(128 + 8 * test);
+                let yes = self.read(128 + 8 * yes, "double");
+                let no = self.read(128 + 8 * no, "double");
+                let ge = self.value(format!("fcmp oge double {test}, 0.0"));
+                let v = self.value(format!("select i1 {ge}, double {yes}, double {no}"));
+                self.write(128 + 8 * dst, "double", &v);
+            }
+            Op::Select { dst, test, yes, no, .. } => {
+                let test = self.arithmetic_pair(test);
+                let yes = self.read_pair(yes);
+                let no = self.read_pair(no);
+                let ge = self.value(format!("fcmp oge <2 x double> {test}, zeroinitializer"));
+                let v = self.value(format!("select <2 x i1> {ge}, <2 x double> {yes}, <2 x double> {no}"));
+                self.write_pair(dst, &v);
             }
             Op::PairSum {
                 dst,
@@ -1330,10 +1526,8 @@ impl Builder {
                 let other = 128 + 256 * (1 - sum_lane);
                 let c = self.read(other + 8 * copy, "double");
                 let sum = self.value(format!(r#"call double @llvm.experimental.constrained.fadd.f64(double {a}, double {b}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
-                let sum = self.round(&sum);
-                self.write(128 + 256 * sum_lane + 8 * dst, "double", &sum);
-                let c = self.round(&c);
-                self.write(other + 8 * dst, "double", &c);
+                let v = self.vector("double", if sum_lane == 0 { [&sum, &c] } else { [&c, &sum] });
+                self.write_rounded_pair(dst, &v);
             }
             Op::Round(d, s) | Op::Convert(d, s, _) => {
                 let v = self.read(128 + 8 * s, "double");
@@ -1487,7 +1681,8 @@ impl Builder {
         let mut bits = String::new();
         if store {
             let v = if float && width == 32 {
-                self.single_bits(off)
+                let v = self.read_fp(off);
+                self.single_bits(v)
             } else {
                 self.read(off, ty)
             };
@@ -1547,16 +1742,15 @@ impl Builder {
             .unwrap();
         } else {
             if float && width == 32 {
+                let mut v = FpValue::Loaded { bits, wide: None };
                 if !self.replaced(off) || !self.replaced(off + 256) {
-                    let v = self.materialize(FpValue::Loaded(bits.clone()));
-                    for lane in [off, off + 256] {
-                        if !self.replaced(lane) {
-                            self.write_slot(lane, "double", &v)
-                        }
+                    let double = self.materialize(v.clone());
+                    if let FpValue::Loaded { wide, .. } = &mut v {
+                        *wide = Some(double);
                     }
                 }
-                self.pending_fp.insert(off, FpValue::Loaded(bits.clone()));
-                self.pending_fp.insert(off + 256, FpValue::Loaded(bits));
+                self.write_fp(off, v.clone());
+                self.write_fp(off + 256, v);
             } else {
                 let v = match (float, width) {
                     (true, 64) => self.value(format!("bitcast i64 {bits} to double")),
@@ -1597,11 +1791,11 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
                 0
             }
             Op::Unknown => match i.op() {
-                46 | 47 | 56 | 57 | 60 | 61 => {
+                46 | 47 => {
                     later = 0;
                     0
                 }
-                4 | 59 => (1u64 << i.d()) | (1u64 << (i.d() + 32)),
+                4 | 56 | 57 | 59 => (1u64 << i.d()) | (1u64 << (i.d() + 32)),
                 63 if !matches!(i.xo(), 0 | 32) => 1u64 << i.d(),
                 _ => 0,
             },
@@ -2324,6 +2518,67 @@ mod tests {
         ir
     }
 
+    /// f1 = f2 op f3 and f4, for the operations that take whole pairs.
+    fn paired(xo: u32) -> u32 {
+        4 << 26 | 1 << 21 | 2 << 16 | 4 << 11 | 3 << 6 | xo << 1
+    }
+    const PSQ_L: u32 = 0xe0230000; // psq_l f1, 0(r3), 0, qr0
+    const PSQ_ST: u32 = 0xf0230000; // psq_st f1, 0(r3), 0, qr0
+
+    /// Each function works on one pair, with the x86-64 and ARM64 instructions that do so at once.
+    fn pairs() -> Vec<(u32, Vec<u32>, &'static [&'static str], &'static [&'static str])> {
+        const ROUND: [&str; 2] = ["vcvtpd2ps\t", "vcvtps2pd\t"];
+        let blr = 0x4e800020;
+        vec![
+            (0x30000, vec![paired(21), blr], &["vaddpd\t", ROUND[0], ROUND[1]], &["fadd\tv", "fcvtn\tv", "fcvtl\tv"]),
+            (0x31000, vec![paired(20), blr], &["vsubpd\t", ROUND[0]], &["fsub\tv", "fcvtn\tv"]),
+            (0x32000, vec![paired(25), blr], &["vmulpd\t", ROUND[0]], &["fmul\tv", "fcvtn\tv"]),
+            (0x33000, vec![paired(12), blr], &["vmulpd\t", ROUND[0]], &["fmul\tv", "fcvtn\tv"]),
+            (0x34000, vec![paired(13), blr], &["vmulpd\t", ROUND[0]], &["fmul\tv", "fcvtn\tv"]),
+            (0x35000, vec![paired(18), blr], &["vdivpd\t", ROUND[0]], &["fdiv\tv", "fcvtn\tv"]),
+            (0x36000, vec![paired(26), blr], &["vsqrtpd\t", "vdivpd\t"], &["fsqrt\tv", "fdiv\tv"]),
+            (0x37000, vec![paired(29), blr], &["vfmadd", ROUND[0]], &["fmla\tv", "fcvtn\tv"]),
+            (0x38000, vec![paired(14), blr], &["vfmadd", ROUND[0]], &["fmla\tv", "fcvtn\tv"]),
+            (0x39000, vec![paired(15), blr], &["vfmadd", ROUND[0]], &["fmla\tv", "fcvtn\tv"]),
+            (0x3a000, vec![paired(28), blr], &["vfmsub", ROUND[0]], &["fneg\tv", "fmla\tv"]),
+            // The negation of the result comes after the operation, which rounds.
+            (0x3b000, vec![paired(31), blr], &["vfmadd", "vxorp", ROUND[0]], &["fmla\tv", "fneg\tv", "fcvtn\tv"]),
+            (0x3c000, vec![paired(30), blr], &["vfmsub", "vxorp", ROUND[0]], &["fneg\tv", "fmla\tv", "fneg\tv", "fcvtn\tv"]),
+            (0x3d000, vec![paired(23), blr], &["vblendvpd\t"], &["fcmge\tv", "bsl\t"]),
+            (0x3e000, vec![0x10202050, blr], &["vxorp"], &["fneg\tv"]),
+            (0x3f000, vec![0x10202210, blr], &["vandp"], &["fabs\tv"]),
+            // psq_l f1; ps_add f1, f1, f1; psq_st f1. The store reuses the rounded singles.
+            (
+                0x40000,
+                vec![PSQ_L, 0x1021082a, PSQ_ST, blr],
+                &["vpshufb\t", ROUND[1], "vaddpd\t", ROUND[0], "vpshufb\t"],
+                &["rev32\tv", "fcvtl\tv", "fadd\tv", "fcvtn\tv", "rev32\tv"],
+            ),
+        ]
+    }
+    fn add_function(ir: &mut String, entry: u32, words: &[u32], prefix: &str) {
+        let rpx = Rpx::from_code(entry, entry, words);
+        let program = Program::analyze(&rpx, &Default::default());
+        let mut chunk = Chunk::default();
+        chunk.add(entry, lower(&program, &program.functions[0], true, prefix, |_| true).unwrap());
+        ir.push_str(&chunk.finish(&DirectEntries::default()));
+    }
+    fn function<'a>(asm: &'a str, name: &str) -> &'a str {
+        let (_, body) = asm.split_once(&format!("\n{name}:")).unwrap_or_else(|| panic!("no {name}"));
+        body.split_once(".size").unwrap().0
+    }
+    /// The instructions appear in this order, and none of `scalar` appears.
+    fn assert_paired(body: &str, instructions: &[&str], scalar: &[&str]) {
+        let mut rest = body;
+        for instruction in instructions {
+            let at = rest.find(instruction).unwrap_or_else(|| panic!("no {instruction}:\n{body}"));
+            rest = &rest[at + instruction.len()..];
+        }
+        for instruction in scalar {
+            assert!(!body.contains(instruction), "{instruction}:\n{body}");
+        }
+    }
+
     /// ARM64 code from the rule that builds bundles, which has to give the IR its ARM64 paths.
     #[test]
     #[ignore = "requires clang, run by check-ppc-diff-llvm"]
@@ -2344,11 +2599,10 @@ mod tests {
             // lwarx r4, 0, r3; stwcx. r4, 0, r3
             (0x24000, vec![0x7c801828, 0x7c80192d, 0x4e800020]),
         ] {
-            let rpx = Rpx::from_code(entry, entry, &words);
-            let program = Program::analyze(&rpx, &Default::default());
-            let mut chunk = Chunk::default();
-            chunk.add(entry, lower(&program, &program.functions[0], true, "", |_| true).unwrap());
-            ir.push_str(&chunk.finish(&DirectEntries::default()));
+            add_function(&mut ir, entry, &words, "");
+        }
+        for (entry, words, ..) in pairs() {
+            add_function(&mut ir, entry, &words, "");
         }
         std::fs::write(scratch.path.join("edges.ll"), ir).unwrap();
         let runtime = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
@@ -2364,12 +2618,9 @@ mod tests {
         let errors = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && errors.is_empty(), "{errors}");
         let asm = std::fs::read_to_string(scratch.path.join("edges.o")).unwrap();
-        let body = |name: &str| {
-            let (_, body) = asm.split_once(&format!("\n{name}:")).unwrap_or_else(|| panic!("no {name}"));
-            body.split_once(".size").unwrap().0
-        };
+        let body = |name: &str| function(&asm, name);
         // preserve_allcc: the vector registers that a C function may overwrite are saved whole.
-        for helper in ["cold_nan", "cold_cut", "cold_store32"] {
+        for helper in ["cold_nan", "cold_cut", "cold_store32", "cold_psq_store"] {
             assert!(body(helper).contains("stp\tq"), "{helper}:\n{}", body(helper));
         }
         // fnmadd rounds after the negation; keep the negation after the fused op on both fnmadd and fnmsub.
@@ -2391,9 +2642,16 @@ mod tests {
             assert!(fma < neg, "{body}");
         }
         assert!(body("fn_00022000").contains("cold_denormal"));
+        for (entry, _, _, instructions) in pairs() {
+            let body = body(&format!("fn_{entry:08X}"));
+            assert_paired(body, instructions, &["fcvt\t", "fmadd", "fmsub", "fnm", "bl\tfma", "bl\tsqrt"]);
+        }
+        // A pair with a denormal or a NaN takes the slow path.
+        let load = body("fn_00040000");
+        assert!(load.contains("cmhi\tv") && load.contains("cold_widen_pair"), "{load}");
         for (function, instructions) in [
             ("fn_00001000", &["rev\t"][..]),
-            ("fn_00010000", &["fadd\t", "fcvt\t"]),
+            ("fn_00010000", &["fadd\t", "fcvtn\t"]),
             ("fn_00023000", &["clz\t", "ror\t", "dmb\tishld"]),
             ("fn_00024000", &["ldar\t", "ldaxr\t", "stlxr\t"]),
         ] {
@@ -2408,6 +2666,9 @@ mod tests {
     fn llvm_edges() {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-edges")).unwrap();
         let mut ir = edges();
+        for (entry, words, ..) in pairs() {
+            add_function(&mut ir, entry, &words, "");
+        }
         ir.push_str(
             r#"
 define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr %out, i32 %ea) strictfp {
@@ -2470,7 +2731,12 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
             .unwrap();
         assert!(asm.status.success(), "{}", String::from_utf8_lossy(&asm.stderr));
         let asm_text = String::from_utf8(asm.stdout).unwrap();
-        for helper in ["cold_nan:", "cold_cut:", "cold_store32:", "stack_store32:"] {
+        for (entry, _, instructions, _) in pairs() {
+            let body = function(&asm_text, &format!("fn_{entry:08X}"));
+            assert_paired(body, instructions, &["addsd", "mulsd", "divsd", "sqrtsd", "sd2ss", "ss2sd", "call"]
+                [..if entry == 0x40000 { 6 } else { 7 }]);
+        }
+        for helper in ["cold_nan:", "cold_cut:", "cold_store32:", "stack_store32:", "cold_psq_store:", "cold_psq_load:"] {
             let body = asm_text
                 .split_once(helper)
                 .unwrap_or_else(|| panic!("missing {helper} in x86-64-v3 assembly"))
@@ -2482,6 +2748,345 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
                 !body.contains("vzeroupper"),
                 "{helper} emitted vzeroupper under preserve_allcc:\n{body}"
             );
+        }
+    }
+
+    /// What comes before the code of both backends in llvm_edges_paired_singles.
+    const PAIRS_TEST: &str = r##"#include <stdbool.h>
+#include <sys/mman.h>
+#define PPC_MEM_BASE 0x200000000ull
+#define PPC_GATHER_PIPE 1
+#define PPC_BUNDLE_STATE 1
+#include "llvm_bridge.h"
+
+// Compilers fold arithmetic on the 1.0 that W sets, and give a zero the sign that rounding to nearest does.
+static void psq_l_hidden(double *ps0, double *ps1, uint32_t ea, uint32_t one, uint32_t gqr) {
+    psq_l_(ps0, ps1, ea, one, gqr);
+    __asm__("" : "+m"(*ps1));
+}
+#define psq_l_ psq_l_hidden
+
+typedef struct { ppc_func_t *llvm, *c; } Pair;
+extern const Pair programs[];
+extern const unsigned count;
+extern const Pair reg_wrap, reg_ni_denorm, reg_nan_bits, reg_interrupt;
+
+static struct { uint32_t ea, value, size; } gathered[2][256];
+static unsigned gathers[2], side;
+void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
+    if (gathers[side] == 256) abort();
+    gathered[side][gathers[side]].ea = ea;
+    gathered[side][gathers[side]].size = size;
+    gathered[side][gathers[side]++].value = (uint32_t)value;
+}
+static bool interrupt_check;
+static double interrupt_seen[2];
+void ppc_interrupt(PPCContext *c, uint32_t pc) {
+    c->attention = 0;
+    if (interrupt_check) {
+        interrupt_seen[0] = c->f[1];
+        interrupt_seen[1] = c->p1[1];
+        c->f[1] = 7.5;
+        c->p1[1] = -3.25;
+    }
+}
+ppc_func_t *ppc_lookup_slow(uint32_t addr) { abort(); }
+void ppc_unwound(uintptr_t below) {}
+void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word) { abort(); }
+
+static uint32_t random_state = 1;
+static uint32_t next(void) {
+    random_state ^= random_state << 13;
+    random_state ^= random_state >> 17;
+    return random_state ^= random_state << 5;
+}
+// Integer loads would turn a NaN that may differ into a number, so their rounds start without any.
+static bool numbers;
+static uint32_t any_single(void) {
+    static const uint32_t edges[] = {0, 0x80000000, 1, 0x80000001, 0x7fffff, 0x800000, 0x80800000, 0x3f800000,
+        0xbf800000, 0x3f800001, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc01234};
+    const uint32_t kind = next() % 4;
+    // Mostly numbers of similar size, so that results are finite and round.
+    return kind == 0 ? edges[next() % 16] : kind == 1 ? next() : (next() & 0x81ffffff) | 0x3e000000;
+}
+static uint32_t single(void) {
+    uint32_t bits;
+    do bits = any_single();
+    while (numbers && (bits & 0x7fffffff) > 0x7f800000);
+    return bits;
+}
+// Which NaN arithmetic returns for two of them depends on the compiler.
+static bool same_single(uint32_t a, uint32_t b) {
+    return a == b || ((a & 0x7fffffff) > 0x7f800000 && (b & 0x7fffffff) > 0x7f800000);
+}
+static bool same_double(double a, double b) { return f64_bits(a) == f64_bits(b) || (a != a && b != b); }
+
+int main(void) {
+    enum { WINDOW = 64 };
+    // Ordinary, up to and inside the gather pipe, after it, and the per-core page.
+    static const uint32_t bases[] = {0x4000, 0x4002, 0xfc29ffdc, 0xfc2a0000, 0xfc300000, 0xfffffee0, 0xffffff20};
+    uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mem != (void *)PPC_MEM_BASE) return 1;
+    for (unsigned n = 0; n < count; n++) {
+        for (unsigned round = 0; round < 140; round++) {
+            PPCContext start = {.core = 1, .attention = round % 3 == 0, .fpscr = round % 8};
+            start.r[3] = bases[round % 7];
+            static const uint32_t types[] = {0, 4, 5, 6, 7};
+            start.gqr[2] = (next() & 0x3f003f00) | types[next() % 5] << 16 | types[next() % 5];
+            numbers = start.gqr[2] >> 16 & 4;
+            for (unsigned i = 1; i < 6; i++) {
+                const bool raw = next() % 8 == 0;
+                const double any = bits_f64((uint64_t)next() << 32 | next());
+                start.f[i] = raw && (any == any || !numbers) ? any : f32_load_(single());
+                start.p1[i] = raw ? 1.0 + 0x1p-30 : f32_load_(single());
+            }
+            uint8_t *windows[] = {mem + start.r[3] - WINDOW, mem + ppc_ea(&start, 0xffffff00)};
+            uint32_t before[WINDOW], after[2][2][WINDOW];
+            for (unsigned i = 0; i < WINDOW; i++) before[i] = __builtin_bswap32(single());
+            PPCContext end[2];
+            for (side = 0; side < 2; side++) {
+                gathers[side] = 0;
+                for (unsigned w = 0; w < 2; w++) memcpy(windows[w], before, sizeof before);
+                end[side] = start;
+                ppc_apply_rounding(start.fpscr);
+                (side ? programs[n].c : programs[n].llvm)(&end[side]);
+                ppc_apply_rounding(0);
+                for (unsigned w = 0; w < 2; w++) memcpy(after[side][w], windows[w], sizeof before);
+            }
+            bool ok = end[0].r[3] == end[1].r[3] && end[0].fpscr == end[1].fpscr && gathers[0] == gathers[1];
+            for (unsigned i = 0; i < 32; i++) {
+                ok &= same_double(end[0].f[i], end[1].f[i]) && same_double(end[0].p1[i], end[1].p1[i]);
+            }
+            for (unsigned i = 0; i < 2 * WINDOW; i++) {
+                const uint32_t a = after[0][i / WINDOW][i % WINDOW], b = after[1][i / WINDOW][i % WINDOW];
+                ok &= a == b || same_single(__builtin_bswap32(a), __builtin_bswap32(b));
+            }
+            for (unsigned i = 0; ok && i < gathers[0]; i++) {
+                ok &= gathered[0][i].ea == gathered[1][i].ea && gathered[0][i].size == gathered[1][i].size &&
+                       same_single(gathered[0][i].value, gathered[1][i].value);
+            }
+            if (!ok) {
+                fprintf(stderr, "program %u round %u differs\n", n, round);
+                for (unsigned i = 1; i < 6; i++) {
+                    fprintf(stderr, "f%u llvm %a %a c %a %a\n", i, end[0].f[i], end[0].p1[i], end[1].f[i], end[1].p1[i]);
+                }
+                for (unsigned i = 0; i < 2 * WINDOW; i++) {
+                    const uint32_t a = after[0][i / WINDOW][i % WINDOW], b = after[1][i / WINDOW][i % WINDOW];
+                    if (a != b) fprintf(stderr, "word %u llvm %08x c %08x\n", i, __builtin_bswap32(a), __builtin_bswap32(b));
+                }
+                return 1;
+            }
+        }
+    }
+    // Deterministic regressions: 4 GiB stack wrap, FPSCR.NI denormal load, exact-bit NaN moves/signs/stores,
+    // and promoted FP lane sync across an interrupt.
+    {
+        // 1. 4 GiB wrap on W=0 stack psq_st at ea = 0xfffffffc (r1 = 0xfffffef0, d = 0x10c).
+        PPCContext end[2];
+        uint32_t words[2][2];
+        for (side = 0; side < 2; side++) {
+            memset(mem + 0xfffffff8, 0, 8);
+            memset(mem, 0, 8);
+            end[side] = (PPCContext){.core = 3};
+            end[side].r[1] = 0xfffffef0u;
+            end[side].f[1] = 1.0;
+            end[side].p1[1] = 2.0;
+            (side ? reg_wrap.c : reg_wrap.llvm)(&end[side]);
+            memcpy(&words[side][0], mem + 0xfffffffc, 4);
+            memcpy(&words[side][1], mem, 4);
+        }
+        if (words[0][0] != words[1][0] || words[0][1] != words[1][1] ||
+            __builtin_bswap32(words[0][0]) != 0x3f800000u || __builtin_bswap32(words[0][1]) != 0x40000000u) {
+            fprintf(stderr, "4 GiB wrap regression failed\n");
+            return 1;
+        }
+    }
+    {
+        // 2. FPSCR.NI set: psq_l of single denormal 0x00000001 must keep 2^-149, not flush to 0.
+        PPCContext end[2];
+        for (side = 0; side < 2; side++) {
+            uint32_t raw[2] = {__builtin_bswap32(0x00000001u), __builtin_bswap32(0x80000001u)};
+            memcpy(mem + 0x4000, raw, sizeof raw);
+            end[side] = (PPCContext){.core = 1, .fpscr = 4};
+            end[side].r[3] = 0x4000;
+            ppc_apply_rounding(4);
+            (side ? reg_ni_denorm.c : reg_ni_denorm.llvm)(&end[side]);
+            ppc_apply_rounding(0);
+        }
+        if (f64_bits(end[0].f[1]) != f64_bits(end[1].f[1]) || f64_bits(end[0].p1[1]) != f64_bits(end[1].p1[1]) ||
+            end[0].f[1] != 0x1p-149 || end[0].p1[1] != -0x1p-149) {
+            fprintf(stderr, "NI denormal regression failed: %a %a vs %a %a\n",
+                    end[0].f[1], end[0].p1[1], end[1].f[1], end[1].p1[1]);
+            return 1;
+        }
+    }
+    {
+        // 3. Exact-bit NaN preservation across ps_mr, ps_neg, ps_abs, ps_nabs, ps_merge01, and psq_st.
+        PPCContext end[2];
+        uint32_t stored[2][2];
+        for (side = 0; side < 2; side++) {
+            memset(mem + 0x4000, 0, 8);
+            end[side] = (PPCContext){.core = 1};
+            end[side].r[3] = 0x4000;
+            end[side].f[1] = f32_load_(0x7fc01234u);
+            end[side].p1[1] = f32_load_(0xffc05678u);
+            (side ? reg_nan_bits.c : reg_nan_bits.llvm)(&end[side]);
+            memcpy(stored[side], mem + 0x4000, 8);
+        }
+        for (unsigned i = 1; i <= 6; i++) {
+            if (f64_bits(end[0].f[i]) != f64_bits(end[1].f[i]) ||
+                f64_bits(end[0].p1[i]) != f64_bits(end[1].p1[i])) {
+                fprintf(stderr, "exact-bit NaN f%u differs: %016llx/%016llx vs %016llx/%016llx\n", i,
+                        (unsigned long long)f64_bits(end[0].f[i]), (unsigned long long)f64_bits(end[0].p1[i]),
+                        (unsigned long long)f64_bits(end[1].f[i]), (unsigned long long)f64_bits(end[1].p1[i]));
+                return 1;
+            }
+        }
+        if (stored[0][0] != stored[1][0] || stored[0][1] != stored[1][1]) {
+            fprintf(stderr, "exact-bit NaN store differs\n");
+            return 1;
+        }
+    }
+    {
+        // 4. Promoted FP lanes must flush before ppc_interrupt and reload after it modifies them.
+        interrupt_check = true;
+        interrupt_seen[0] = interrupt_seen[1] = 0.0;
+        PPCContext ctx = {.core = 1, .attention = 1};
+        ctx.f[1] = 2.0;
+        ctx.p1[1] = 4.0;
+        ctx.f[2] = 1.5;
+        ctx.p1[2] = 0.5;
+        reg_interrupt.llvm(&ctx);
+        interrupt_check = false;
+        if (ctx.attention != 0 || interrupt_seen[0] != 3.5 || interrupt_seen[1] != 4.5 ||
+            ctx.f[1] != 9.0 || ctx.p1[1] != -2.75) {
+            fprintf(stderr, "interrupt sync regression failed: seen (%a,%a) end (%a,%a)\n",
+                    interrupt_seen[0], interrupt_seen[1], ctx.f[1], ctx.p1[1]);
+            return 1;
+        }
+    }
+    return 0;
+}
+"##;
+
+    /// Runs random paired-single code from both backends on the same registers and memory.
+    #[test]
+    #[ignore = "requires Linux and clang, run by check-ppc-diff-llvm"]
+    fn llvm_edges_paired_singles() {
+        const PROGRAMS: u32 = 240;
+        const C_CODE: u32 = 0x100_0000;
+        let mut seed = 0x9e37_79b9u32;
+        let mut below = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % n
+        };
+        let mut ir = header(true);
+        let mut c = String::from(PAIRS_TEST);
+        let mut table = String::new();
+        for n in 0..PROGRAMS {
+            // li r5, 3; mtctr r5. Half of the programs are loops.
+            let looped = n % 2 != 0;
+            let mut words = if looped { vec![0x38a00003, 0x7ca903a6] } else { vec![] };
+            let length = 2 + below(12);
+            for _ in 0..length {
+                // Few registers, so that the operands overlap.
+                let mut reg = || 1 + below(5);
+                let (d, a, b, m) = (reg(), reg(), reg(), reg());
+                let load = d << 21 | 3 << 16 | below(2) << 15 | below(2) * 2 << 12 | (below(16) * 4);
+                words.push(match below(16) {
+                    0..=2 => 56 << 26 | load,
+                    3 | 4 => 60 << 26 | load,
+                    // psq_lu and psq_stu by 8
+                    5 => (57 + 4 * below(2)) << 26 | load & !0xfff | 8,
+                    6 => (48 + 4 * below(2)) << 26 | d << 21 | 3 << 16 | (below(16) * 4),
+                    7 => 59 << 26 | d << 21 | a << 16 | b << 11 | 21 << 1,
+                    // mtfsb0 and mtfsb1 of NI and both rounding bits
+                    8 => 63 << 26 | (29 + below(3)) << 21 | [38, 70][below(2) as usize] << 1,
+                    9 | 10 => {
+                        let xo = [40, 72, 136, 264, 528, 560, 592, 624][below(8) as usize];
+                        let a = if xo < 528 { 0 } else { a };
+                        4 << 26 | d << 21 | a << 16 | b << 11 | xo << 1
+                    }
+                    _ => {
+                        let xo = [10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31][below(17) as usize];
+                        4 << 26 | d << 21 | a << 16 | b << 11 | m << 6 | xo << 1
+                    }
+                });
+            }
+            if looped {
+                words.push(0x42000000 | (length * 4).wrapping_neg() & 0xfffc);
+            }
+            words.push(0x4e800020);
+            let entry = 0x10000 + 0x100 * n;
+            add_function(&mut ir, entry, &words, ["", "gx2_"][(n / 2 % 2) as usize]);
+            let copy = entry + C_CODE;
+            let (_, code, _) = crate::emit::emit_mixed(&Rpx::from_code(copy, copy, &words), None);
+            c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
+            table.push_str(&format!("{{fn_{entry:08X}, fn_{copy:08X}}},\n"));
+        }
+        c.push_str(&format!("const Pair programs[] = {{\n{table}}};\nconst unsigned count = {PROGRAMS};\n"));
+        // Deterministic regressions: 4 GiB wrap, FPSCR.NI denormal, exact-bit NaN moves/signs/stores, interrupt sync.
+        let mut add_reg = |name: &str, entry: u32, words: &[u32]| {
+            add_function(&mut ir, entry, words, "");
+            let copy = entry + C_CODE;
+            let (_, code, _) = crate::emit::emit_mixed(&Rpx::from_code(copy, copy, words), None);
+            c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
+            c.push_str(&format!("const Pair {name} = {{fn_{entry:08X}, fn_{copy:08X}}};\n"));
+        };
+        // psq_st f1, 0x10c(r1), 0, qr0; blr
+        add_reg("reg_wrap", 0x50000, &[60 << 26 | 1 << 21 | 1 << 16 | 0x10c, 0x4e800020]);
+        // psq_l f1, 0(r3), 0, qr0; ps_mr f1, f1; blr
+        add_reg("reg_ni_denorm", 0x50100, &[56 << 26 | 1 << 21 | 3 << 16, 4 << 26 | 1 << 21 | 1 << 11 | 72 << 1, 0x4e800020]);
+        // ps_mr f2, f1; ps_neg f3, f1; ps_abs f4, f1; ps_nabs f5, f1; ps_merge01 f6, f3, f4; psq_st f6, 0(r3), 0, qr0; blr
+        add_reg("reg_nan_bits", 0x50200, &[
+            4 << 26 | 2 << 21 | 1 << 11 | 72 << 1,
+            4 << 26 | 3 << 21 | 1 << 11 | 40 << 1,
+            4 << 26 | 4 << 21 | 1 << 11 | 264 << 1,
+            4 << 26 | 5 << 21 | 1 << 11 | 136 << 1,
+            4 << 26 | 6 << 21 | 3 << 16 | 4 << 11 | 560 << 1,
+            60 << 26 | 6 << 21 | 3 << 16,
+            0x4e800020,
+        ]);
+        // li r5, 2; mtctr r5; loop: ps_add f1, f1, f2; bdnz loop; blr (attention fires on back-edge after first ps_add)
+        add_reg("reg_interrupt", 0x50300, &[0x38a00002, 0x7ca903a6, 4 << 26 | 1 << 21 | 1 << 16 | 2 << 11 | 21 << 1, 0x4200fffc, 0x4e800020]);
+        #[cfg(target_arch = "aarch64")]
+        {
+            ir = ir
+                .replacen("@arm64 = internal unnamed_addr constant i1 false", "@arm64 = internal unnamed_addr constant i1 true", 1)
+                .replace("\"target-features\"=\"-vzeroupper\"", "");
+        }
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-pairs")).unwrap();
+        let [ll, source, exe] = ["pairs.ll", "pairs.c", "pairs"].map(|name| scratch.path.join(name));
+        std::fs::write(&ll, ir).unwrap();
+        std::fs::write(&source, c).unwrap();
+        let mut cmd = Command::new("clang");
+        cmd.args(["-O2", "-w", "-frounding-math", "-ffp-contract=off", "-fno-strict-aliasing", "-Iruntime"]);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            cmd.arg("-march=x86-64-v3");
+        }
+        let built = cmd.args([&source, &ll]).arg("-lm").arg("-o").arg(&exe).status().unwrap();
+        assert!(built.success());
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        // On AVX2 hosts also verify the baseline x86-64 codegen path (libm fma fallback).
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let base_exe = scratch.path.join("pairs-base");
+            let built = Command::new("clang")
+                .args(["-O2", "-march=x86-64", "-w", "-frounding-math", "-ffp-contract=off", "-fno-strict-aliasing", "-Iruntime"])
+                .args([&source, &ll])
+                .arg("-lm")
+                .arg("-o")
+                .arg(&base_exe)
+                .status()
+                .unwrap();
+            assert!(built.success());
+            let out = Command::new(&base_exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
         }
     }
 }

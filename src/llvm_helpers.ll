@@ -294,7 +294,7 @@ done:
 }
 
 declare hidden void @ir_quant_int(ptr, i32, i32) cold
-define internal void @psq_write(ptr noalias %c, ptr %mem, i32 %ea, double %v) alwaysinline strictfp {
+define internal i32 @psq_single(double %v) alwaysinline strictfp memory(none) {
   %bits = bitcast double %v to i64
   %shift = lshr i64 %bits, 52
   %exp = and i64 %shift, 2047
@@ -302,65 +302,274 @@ define internal void @psq_write(ptr noalias %c, ptr %mem, i32 %ea, double %v) al
   %tiny = icmp ult i64 %adj, 896
   %f = call i32 @cut(double %v) strictfp
   %out = select i1 %tiny, i32 0, i32 %f
+  ret i32 %out
+}
+; The same for a value that is known to be the single %bits.
+define internal i32 @psq_flush(i32 %bits) alwaysinline memory(none) {
+  %mag = and i32 %bits, 2147483647
+  %below = sub i32 %mag, 1
+  %tiny = icmp ult i32 %below, 8388607
+  %out = select i1 %tiny, i32 0, i32 %bits
+  ret i32 %out
+}
+define internal void @psq_write(ptr noalias %c, ptr %mem, i32 %ea, double %v) alwaysinline strictfp {
+  %out = call i32 @psq_single(double %v) strictfp
   %wide = zext i32 %out to i64
   call void @ir_store(ptr %c, ptr %mem, i32 %ea, i64 %wide, i32 32, i1 true) strictfp
   ret void
 }
 
-define internal void @ir_quant(ptr noalias %c, ptr %mem, i32 %ea, i32 %word) alwaysinline strictfp {
-  %idx = lshr i32 %word, 12
-  %gqr = and i32 %idx, 7
+; Paired singles. Each lane of a value is an ordinary element, so these match the scalar helpers above lane by lane.
+declare <2 x double> @llvm.experimental.constrained.fadd.v2f64(<2 x double>,<2 x double>,metadata,metadata)
+declare <2 x double> @llvm.experimental.constrained.fsub.v2f64(<2 x double>,<2 x double>,metadata,metadata)
+declare <2 x double> @llvm.experimental.constrained.fmul.v2f64(<2 x double>,<2 x double>,metadata,metadata)
+declare <2 x double> @llvm.experimental.constrained.fdiv.v2f64(<2 x double>,<2 x double>,metadata,metadata)
+declare <2 x double> @llvm.experimental.constrained.fma.v2f64(<2 x double>,<2 x double>,<2 x double>,metadata,metadata)
+declare <2 x double> @llvm.experimental.constrained.sqrt.v2f64(<2 x double>,metadata,metadata)
+declare <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double>,metadata,metadata)
+declare <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float>,metadata)
+declare <2 x double> @llvm.arithmetic.fence.v2f64(<2 x double>)
+declare <2 x double> @llvm.fabs.v2f64(<2 x double>)
+declare <2 x i32> @llvm.bswap.v2i32(<2 x i32>)
+
+define internal i1 @either(<2 x i1> %lanes) alwaysinline memory(none) {
+  %mask = sext <2 x i1> %lanes to <2 x i32>
+  %bits = bitcast <2 x i32> %mask to i64
+  %any = icmp ne i64 %bits, 0
+  ret i1 %any
+}
+define internal preserve_allcc <2 x double> @cold_widen_pair(<2 x i32> %bits) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
+  %b0 = extractelement <2 x i32> %bits, i32 0
+  %b1 = extractelement <2 x i32> %bits, i32 1
+  %v0 = call double @widen(i32 %b0) strictfp
+  %v1 = call double @widen(i32 %b1) strictfp
+  %low = insertelement <2 x double> poison, double %v0, i32 0
+  %v = insertelement <2 x double> %low, double %v1, i32 1
+  ret <2 x double> %v
+}
+define internal <2 x i1> @denormal_pair(<2 x i32> %bits) alwaysinline memory(none) {
+  %mag = and <2 x i32> %bits, <i32 2147483647, i32 2147483647>
+  %below = sub <2 x i32> %mag, <i32 1, i32 1>
+  %lanes = icmp ult <2 x i32> %below, <i32 8388607, i32 8388607>
+  ret <2 x i1> %lanes
+}
+define internal <2 x double> @extend_pair(<2 x i32> %bits) alwaysinline strictfp memory(none) {
+  %arm64 = load i1, ptr @arm64
+  %denormal = call <2 x i1> @denormal_pair(<2 x i32> %bits)
+  %lanes = select i1 %arm64, <2 x i1> %denormal, <2 x i1> zeroinitializer
+  %special = call i1 @either(<2 x i1> %lanes)
+  br i1 %special, label %slow, label %fast, !prof !0
+slow:
+  %exact = call preserve_allcc <2 x double> @cold_widen_pair(<2 x i32> %bits) strictfp
+  ret <2 x double> %exact
+fast:
+  %f = bitcast <2 x i32> %bits to <2 x float>
+  %v = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
+  ret <2 x double> %v
+}
+; Finds a NaN in the doubles on x86-64. ARM64 needs the bits for denormals anyway.
+define internal <2 x double> @widen_pair(<2 x i32> %bits) alwaysinline strictfp memory(none) {
+  %arm64 = load i1, ptr @arm64
+  %f = bitcast <2 x i32> %bits to <2 x float>
+  %v = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
+  %nan = fcmp uno <2 x double> %v, %v
+  %mag = and <2 x i32> %bits, <i32 2147483647, i32 2147483647>
+  %nan.bits = icmp ugt <2 x i32> %mag, <i32 2139095040, i32 2139095040>
+  %denormal = call <2 x i1> @denormal_pair(<2 x i32> %bits)
+  %both = or <2 x i1> %nan.bits, %denormal
+  %lanes = select i1 %arm64, <2 x i1> %both, <2 x i1> %nan
+  %special = call i1 @either(<2 x i1> %lanes)
+  br i1 %special, label %slow, label %fast, !prof !0
+slow:
+  %exact = call preserve_allcc <2 x double> @cold_widen_pair(<2 x i32> %bits) strictfp
+  ret <2 x double> %exact
+fast:
+  ret <2 x double> %v
+}
+; Whether a lane of %v is not the single in %f, so that a store has to cut it.
+define internal i1 @inexact_pair(<2 x double> %v, <2 x float> %f) alwaysinline strictfp memory(none) {
+  %back = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
+  %lanes = fcmp une <2 x double> %back, %v
+  %loss = call i1 @either(<2 x i1> %lanes)
+  ret i1 %loss
+}
+; Keeps a negation of the result apart from the operation, as in @fused.
+define internal <2 x double> @fused_pair(<2 x double> %a, <2 x double> %b, <2 x double> %c) alwaysinline strictfp memory(none) {
+  %v = call <2 x double> @llvm.experimental.constrained.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %c, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %fenced = call <2 x double> @llvm.arithmetic.fence.v2f64(<2 x double> %v) strictfp
+  ret <2 x double> %fenced
+}
+
+; Quantized loads and stores. The instruction word is a constant wherever these are inlined.
+define internal i1 @psq_integer(ptr noalias %c, i32 %word, i32 %mask) alwaysinline {
+  %shift = lshr i32 %word, 12
+  %gqr = and i32 %shift, 7
   %base = getelementptr i8, ptr %c, i64 652
-  %qp = getelementptr i32, ptr %base, i32 %gqr
-  %q = load i32, ptr %qp
-  %store = icmp uge i32 %word, 4026531840
-  %mask = select i1 %store, i32 4, i32 262144
+  %p = getelementptr i32, ptr %base, i32 %gqr
+  %q = load i32, ptr %p
   %type = and i32 %q, %mask
   %int = icmp ne i32 %type, 0
-  br i1 %int, label %slow, label %fast, !prof !0
-slow:
-  call void @ir_quant_int(ptr %c, i32 %ea, i32 %word) strictfp
-  ret void
-fast:
-  %w = and i32 %word, 32768
-  %one = icmp ne i32 %w, 0
-  %d = lshr i32 %word, 21
-  %reg = and i32 %d, 31
+  ret i1 %int
+}
+define internal ptr @psq_register(ptr noalias %c, i32 %word) alwaysinline {
+  %shift = lshr i32 %word, 21
+  %reg = and i32 %shift, 31
   %f = getelementptr i8, ptr %c, i64 128
-  %a = getelementptr double, ptr %f, i32 %reg
+  %p = getelementptr double, ptr %f, i32 %reg
+  ret ptr %p
+}
+; A single holds every 16-bit integer times every scale exactly.
+define internal preserve_allcc <2 x i32> @cold_psq_load(ptr noalias %c, i32 %ea, i32 %word) cold noinline strictfp "target-features"="-vzeroupper" {
+  call void @ir_quant_int(ptr %c, i32 %ea, i32 %word) strictfp
+  %a = call ptr @psq_register(ptr %c, i32 %word)
   %b = getelementptr i8, ptr %a, i64 256
-  br i1 %store, label %write, label %read
-write:
   %v0 = load double, ptr %a
   %v1 = load double, ptr %b
+  %low = insertelement <2 x double> poison, double %v0, i32 0
+  %v = insertelement <2 x double> %low, double %v1, i32 1
+  %f = call <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double> %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %bits = bitcast <2 x float> %f to <2 x i32>
+  ret <2 x i32> %bits
+}
+; The singles that the lanes get. Only the first one counts when W is set.
+define internal <2 x i32> @psq_load(ptr noalias %c, ptr %mem, i32 %ea, i32 %word) alwaysinline strictfp {
+  %int = call i1 @psq_integer(ptr %c, i32 %word, i32 262144)
+  br i1 %int, label %slow, label %fast, !prof !0
+slow:
+  %converted = call preserve_allcc <2 x i32> @cold_psq_load(ptr %c, i32 %ea, i32 %word) strictfp
+  ret <2 x i32> %converted
+fast:
+  %ix = zext i32 %ea to i64
+  %p = getelementptr i8, ptr %mem, i64 %ix
+  %w = and i32 %word, 32768
+  %one = icmp ne i32 %w, 0
+  br i1 %one, label %single, label %pair
+single:
+  %raw = load i32, ptr %p, align 1
+  %be = call i32 @llvm.bswap.i32(i32 %raw)
+  %low = insertelement <2 x i32> poison, i32 %be, i32 0
+  ret <2 x i32> %low
+pair:
+  %wrap = icmp ugt i32 %ea, -8
+  br i1 %wrap, label %pair_wrap, label %pair_fast, !prof !0
+pair_wrap:
+  %r0 = call i32 @load_be32_wrap(ptr %mem, i32 %ea)
+  %ea1 = add i32 %ea, 4
+  %r1 = call i32 @load_be32_wrap(ptr %mem, i32 %ea1)
+  %w0 = insertelement <2 x i32> poison, i32 %r0, i32 0
+  %w1 = insertelement <2 x i32> %w0, i32 %r1, i32 1
+  ret <2 x i32> %w1
+pair_fast:
+  %both = load <2 x i32>, ptr %p, align 1
+  %bits = call <2 x i32> @llvm.bswap.v2i32(<2 x i32> %both)
+  ret <2 x i32> %bits
+}
+define internal i32 @load_be32_wrap(ptr %mem, i32 %ea) noinline cold {
+  %i0 = zext i32 %ea to i64
+  %p0 = getelementptr i8, ptr %mem, i64 %i0
+  %b0 = load i8, ptr %p0, align 1
+  %z0 = zext i8 %b0 to i32
+  %s0 = shl i32 %z0, 24
+  %a1 = add i32 %ea, 1
+  %i1 = zext i32 %a1 to i64
+  %p1 = getelementptr i8, ptr %mem, i64 %i1
+  %b1 = load i8, ptr %p1, align 1
+  %z1 = zext i8 %b1 to i32
+  %s1 = shl i32 %z1, 16
+  %a2 = add i32 %ea, 2
+  %i2 = zext i32 %a2 to i64
+  %p2 = getelementptr i8, ptr %mem, i64 %i2
+  %b2 = load i8, ptr %p2, align 1
+  %z2 = zext i8 %b2 to i32
+  %s2 = shl i32 %z2, 8
+  %a3 = add i32 %ea, 3
+  %i3 = zext i32 %a3 to i64
+  %p3 = getelementptr i8, ptr %mem, i64 %i3
+  %b3 = load i8, ptr %p3, align 1
+  %z3 = zext i8 %b3 to i32
+  %o0 = or i32 %s0, %s1
+  %o1 = or i32 %s2, %z3
+  %res = or i32 %o0, %o1
+  ret i32 %res
+}
+; Integers, the gather pipe, per-core addresses and values that are not singles. ir_quant_int reads the
+; register from the context, which may not hold its current value yet.
+define internal void @psq_store_any(ptr noalias %c, ptr %mem, i32 %raw, double %v0, double %v1, i32 %word, i1 %stack) alwaysinline strictfp {
+  %core = call i32 @ir_core(ptr %c, i32 %raw)
+  %ea = select i1 %stack, i32 %raw, i32 %core
+  %w = and i32 %word, 32768
+  %one = icmp ne i32 %w, 0
+  %int = call i1 @psq_integer(ptr %c, i32 %word, i32 4)
+  br i1 %int, label %convert, label %first
+convert:
+  %a = call ptr @psq_register(ptr %c, i32 %word)
+  store double %v0, ptr %a
+  br i1 %one, label %call, label %both
+both:
+  %b = getelementptr i8, ptr %a, i64 256
+  store double %v1, ptr %b
+  br label %call
+call:
+  call void @ir_quant_int(ptr %c, i32 %ea, i32 %word) strictfp
+  ret void
+first:
   call void @psq_write(ptr %c, ptr %mem, i32 %ea, double %v0) strictfp
   br i1 %one, label %done, label %second
 second:
   %next = add i32 %ea, 4
   call void @psq_write(ptr %c, ptr %mem, i32 %next, double %v1) strictfp
   ret void
-read:
+done:
+  ret void
+}
+define internal preserve_allcc void @cold_psq_store(ptr noalias %c, i32 %ea, double %v0, double %v1, i32 %word, i1 %stack) cold noinline strictfp "target-features"="-vzeroupper" {
+  %mem = load ptr, ptr @ir_mem_base
+  call void @psq_store_any(ptr %c, ptr %mem, i32 %ea, double %v0, double %v1, i32 %word, i1 %stack) strictfp
+  ret void
+}
+; %bits are the singles in %v. %slow says that they are not, or that the address may need more than a plain store.
+define internal void @psq_store_pair(ptr noalias %c, ptr %mem, i32 %ea, <2 x double> %v, <2 x i32> %bits, i32 %word, i1 %slow, i1 %stack, i1 %cold) alwaysinline strictfp {
+  %int = call i1 @psq_integer(ptr %c, i32 %word, i32 4)
+  %wrap = icmp ugt i32 %ea, -8
+  %slow_addr = or i1 %slow, %wrap
+  %any = or i1 %int, %slow_addr
+  br i1 %any, label %general, label %fast, !prof !0
+general:
+  %v0 = extractelement <2 x double> %v, i32 0
+  %v1 = extractelement <2 x double> %v, i32 1
+  br i1 %cold, label %outline, label %inline
+outline:
+  call preserve_allcc void @cold_psq_store(ptr %c, i32 %ea, double %v0, double %v1, i32 %word, i1 %stack) strictfp
+  ret void
+inline:
+  call void @psq_store_any(ptr %c, ptr %mem, i32 %ea, double %v0, double %v1, i32 %word, i1 %stack) strictfp
+  ret void
+fast:
+  %tiny = call <2 x i1> @denormal_pair(<2 x i32> %bits)
+  %out = select <2 x i1> %tiny, <2 x i32> zeroinitializer, <2 x i32> %bits
+  %be = call <2 x i32> @llvm.bswap.v2i32(<2 x i32> %out)
   %ix = zext i32 %ea to i64
   %p = getelementptr i8, ptr %mem, i64 %ix
-  br i1 %one, label %single, label %pair
-single:
-  %raw = load i32, ptr %p, align 1
-  %bits = call i32 @llvm.bswap.i32(i32 %raw)
-  %v = call double @widen(i32 %bits) strictfp
-  store double %v, ptr %a
-  store double 1.0, ptr %b
+  store <2 x i32> %be, ptr %p, align 1
   ret void
-pair:
-  %both = load i64, ptr %p, align 1
-  %be = call i64 @llvm.bswap.i64(i64 %both)
-  %hi = lshr i64 %be, 32
-  %first = trunc i64 %hi to i32
-  %last = trunc i64 %be to i32
-  %x = call double @widen(i32 %first) strictfp
-  %y = call double @widen(i32 %last) strictfp
-  store double %x, ptr %a
-  store double %y, ptr %b
+}
+; The same for W set. %out is what to store, from @psq_single or @psq_flush.
+define internal void @psq_store_one(ptr noalias %c, ptr %mem, i32 %ea, double %v, i32 %out, i32 %word, i1 %slow, i1 %stack, i1 %cold) alwaysinline strictfp {
+  %int = call i1 @psq_integer(ptr %c, i32 %word, i32 4)
+  %any = or i1 %int, %slow
+  br i1 %any, label %general, label %fast, !prof !0
+general:
+  br i1 %cold, label %outline, label %inline
+outline:
+  call preserve_allcc void @cold_psq_store(ptr %c, i32 %ea, double %v, double 0.0, i32 %word, i1 %stack) strictfp
   ret void
-done:
+inline:
+  call void @psq_store_any(ptr %c, ptr %mem, i32 %ea, double %v, double 0.0, i32 %word, i1 %stack) strictfp
+  ret void
+fast:
+  %be = call i32 @llvm.bswap.i32(i32 %out)
+  %ix = zext i32 %ea to i64
+  %p = getelementptr i8, ptr %mem, i64 %ix
+  store i32 %be, ptr %p, align 1
   ret void
 }
