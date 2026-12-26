@@ -275,6 +275,47 @@ Image::~Image() {
     if (memory) vmaDestroyImage(device.vma(), handle, memory);
 }
 
+// What a command slot does to an image.
+struct Recorder::SlotImage {
+    struct Use { Image::State state; bool changed{}, loaded{}; };
+    ImagePtr image;
+    explicit SlotImage(const ImagePtr &owner) : image(owner) { ++image->active_slots; }
+    ~SlotImage() { if (image) --image->active_slots; }
+    SlotImage(SlotImage &&) noexcept = default;
+    SlotImage(const SlotImage &) = delete;
+    SlotImage &operator=(const SlotImage &) = delete;
+    Use single{};
+    std::span<Use> states;
+    bool dirty{};
+    // The last queued read. Repeating it needs no barrier until a state is loaded again, maybe to change it.
+    struct Read {
+        VkImageSubresourceRange range{};
+        VkImageLayout layout{};
+        VkPipelineStageFlags2 stages{};
+        VkAccessFlags2 access{};
+    } settled;
+    bool repeats(const VkImageSubresourceRange &range, VkImageLayout layout, VkPipelineStageFlags2 stages,
+                 VkAccessFlags2 access) const {
+        const auto &r = settled.range;
+        return settled.access && settled.layout == layout && !(stages & ~settled.stages) &&
+            !(access & ~settled.access) && r.aspectMask == range.aspectMask &&
+            r.baseMipLevel == range.baseMipLevel && r.levelCount == range.levelCount &&
+            r.baseArrayLayer == range.baseArrayLayer && r.layerCount == range.layerCount;
+    }
+    Use &load(FrameArena &arena, size_t idx) {
+        settled.access = 0;
+        const size_t total = image->committed.size();
+        if (total > 1 && states.empty()) states = arena.span<Use>(total);
+        auto &use = total == 1 ? single : states[idx];
+        if (!use.loaded) {
+            std::lock_guard guard(image->lock);
+            use.state = image->committed[idx];
+            use.loaded = true;
+        }
+        return use;
+    }
+};
+
 struct Recorder::Slot {
     Device &device;
     VkCommandPool pool{};
@@ -284,29 +325,6 @@ struct Recorder::Slot {
     std::unique_ptr<Chunk> timing_results;
     bool timing_recorded{};
     uint64_t submitted{};
-    struct Use { Image::State state; bool changed{}, loaded{}; };
-    struct SlotImage {
-        ImagePtr image;
-        explicit SlotImage(const ImagePtr &owner) : image(owner) { ++image->active_slots; }
-        ~SlotImage() { if (image) --image->active_slots; }
-        SlotImage(SlotImage &&) noexcept = default;
-        SlotImage(const SlotImage &) = delete;
-        SlotImage &operator=(const SlotImage &) = delete;
-        Use single{};
-        std::span<Use> states;
-        bool dirty{};
-        Use &load(FrameArena &arena, size_t idx) {
-            const size_t total = image->committed.size();
-            if (total > 1 && states.empty()) states = arena.span<Use>(total);
-            auto &use = total == 1 ? single : states[idx];
-            if (!use.loaded) {
-                std::lock_guard guard(image->lock);
-                use.state = image->committed[idx];
-                use.loaded = true;
-            }
-            return use;
-        }
-    };
     FrameArena arena;
     FlatMap<Image *,SlotImage> images;
     struct ScaleBackup {
@@ -601,6 +619,7 @@ Recorder::Slot &Recorder::prepare() {
 }
 
 Recorder::Slot &Recorder::begin() {
+    if (recording && owner == std::this_thread::get_id()) [[likely]] return *frames[index];
     auto &slot = prepare();
     if (!recording) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -620,10 +639,18 @@ void Recorder::validate(const ImagePtr &image) const {
     if (!image || &image->device != &device) throw std::invalid_argument("invalid Vulkan image owner");
 }
 
-bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage,
+static constexpr VkAccessFlags2 reads = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+
+Recorder::SlotImage &Recorder::tracked(const ImagePtr &image) {
+    return begin().images.try_emplace(image.get(),image).first->second;
+}
+
+bool Recorder::transition(SlotImage &entry, VkImageLayout layout, VkPipelineStageFlags2 stage,
                           VkAccessFlags2 access, VkImageMemoryBarrier2 &barrier, uint32_t mip, uint32_t layer_index) {
     Slot &slot = begin();
-    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
+    const auto &image = entry.image;
     const size_t idx = size_t(layer_index) * image->info.mips + mip;
     auto &use = entry.load(slot.arena, idx);
     const auto clear = use.state.clear_aspects;
@@ -631,9 +658,6 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
     // On the first read after a write, make the write available and visible to the exact consumer
     // stage/access, recording avail_stage. A later read by another stage in the same layout emits a
     // layout-preserving visibility barrier chaining off avail_stage with srcAccessMask = 0.
-    constexpr VkAccessFlags2 reads = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
     auto expand_stages = [](VkPipelineStageFlags2 s) {
         if (s & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
             s |= VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
@@ -705,7 +729,7 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
 void Recorder::use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
     if (image->scaled) [[unlikely]] settle_scaled(*this, image);
     VkImageMemoryBarrier2 barrier;
-    if (!transition(image, layout, stage, access, barrier)) return;
+    if (!transition(tracked(image), layout, stage, access, barrier)) return;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = 1;
     dep.pImageMemoryBarriers = &barrier;
@@ -716,8 +740,8 @@ void Recorder::transfer_pair(const ImagePtr &from, const ImagePtr &to) {
     if (from->scaled) [[unlikely]] settle_scaled(*this, from);
     if (to->scaled) [[unlikely]] settle_scaled(*this, to);
     std::array<VkImageMemoryBarrier2, 2> barriers;
-    unsigned count = transition(from, src, transfer, VK_ACCESS_2_TRANSFER_READ_BIT, barriers[0]);
-    count += transition(to, dst, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, barriers[count]);
+    unsigned count = transition(tracked(from), src, transfer, VK_ACCESS_2_TRANSFER_READ_BIT, barriers[0]);
+    count += transition(tracked(to), dst, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, barriers[count]);
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = count;
     dep.pImageMemoryBarriers = barriers.data();
@@ -1238,7 +1262,8 @@ void Recorder::acquired_image(const ImagePtr &image, VkPipelineStageFlags2 wait_
     state.access = 0;
     state.avail_stage = 0;
     auto &entry = slot.images.try_emplace(image.get(),image).first->second;
-    entry.single = Slot::Use{state, false, true};
+    entry.single = {state, false, true};
+    entry.settled = {};
 } catch (const Error &) {
     discard();
     throw;
@@ -1376,12 +1401,14 @@ void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange
     if (image->scaled) [[unlikely]] settle_scaled(*this, image);
     validate_range(image->info, range);
     auto &slot = begin();
+    auto &entry = tracked(image);
+    if (entry.repeats(range, layout, stages, access)) return;
     const size_t start_idx = slot.pending_barriers.size();
     for (uint32_t n = 0; n < range.layerCount; ++n) {
         const size_t layer_start = slot.pending_barriers.size();
         for (uint32_t m = 0; m < range.levelCount; ++m) {
             VkImageMemoryBarrier2 barrier;
-            if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
+            if (!transition(entry, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
                 continue;
             if (slot.pending_barriers.size() > layer_start &&
                 coalesce_barrier(slot.pending_barriers.back(), barrier))
@@ -1392,6 +1419,7 @@ void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange
             coalesce_barrier(slot.pending_barriers[layer_start - 1], slot.pending_barriers.back()))
             slot.pending_barriers.pop_back();
     }
+    if (!(access & ~reads)) entry.settled = {range, layout, stages, access};
 } catch (const Error &) {
     discard();
     throw;
@@ -1425,11 +1453,12 @@ void Recorder::image_access(const ImagePtr &image, VkImageSubresourceRange range
         flush_barriers();
         return;
     }
+    auto &entry = tracked(image);
     for (uint32_t n = 0; n < range.layerCount; ++n) {
         const uint32_t layer_start = local_count;
         for (uint32_t m = 0; m < range.levelCount; ++m) {
             VkImageMemoryBarrier2 barrier;
-            if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
+            if (!transition(entry, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
                 continue;
             if (slot.pending_barriers.empty()) {
                 if (local_count > layer_start && coalesce_barrier(local[local_count - 1], barrier)) continue;

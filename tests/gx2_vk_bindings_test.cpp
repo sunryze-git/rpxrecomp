@@ -222,6 +222,41 @@ void descriptor_pressure(Device &device, Recorder &recorder) {
         throw std::runtime_error("descriptor pressure failed to flush and retire oldest batch");
 }
 
+// A read of a whole mip chain is remembered. Clearing or writing one level has to make the next read wait again.
+void repeated_reads(Device &device, Recorder &recorder) {
+    constexpr auto color = VK_IMAGE_ASPECT_COLOR_BIT;
+    constexpr auto from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ImageInfo info{{4, 4, 1}, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT};
+    info.mips = 2;
+    auto chain = std::make_shared<Image>(device, info);
+    auto level = std::make_shared<Image>(device, VkExtent2D{2, 2});
+    recorder.upload_plane(chain, color, 0, 0, std::vector<uint8_t>(4*4*4, 10));
+    recorder.upload_plane(chain, color, 1, 0, std::vector<uint8_t>(2*2*4, 20));
+    const auto copy_level = [&] {
+        for (unsigned repeat = 0; repeat < 2; ++repeat)
+            recorder.queue_image_access(chain, {color, 0, 2, 0, 1}, from, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                        VK_ACCESS_2_TRANSFER_READ_BIT);
+        recorder.queue_image_access(level, {color, 0, 1, 0, 1}, to, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        recorder.flush_barriers();
+        const VkImageCopy copy{{color, 1, 0, 1}, {}, {color, 0, 0, 1}, {}, {2, 2, 1}};
+        vkCmdCopyImage(recorder.commands(), chain->handle, from, level->handle, to, 1, &copy);
+    };
+    const auto expect = [&](uint8_t expected) {
+        if (recorder.readback(level) != std::vector<uint8_t>(2*2*4, expected))
+            throw std::runtime_error("a repeated read missed a change to one level");
+    };
+    copy_level();
+    recorder.clear_image(chain, {color, 1, 1, 0, 1}, {.color = {.float32 = {1, 1, 1, 1}}});
+    copy_level();
+    expect(255);
+    copy_level();
+    recorder.upload_plane(chain, color, 1, 0, std::vector<uint8_t>(2*2*4, 30));
+    copy_level();
+    expect(30);
+}
+
 } // namespace
 
 std::vector<uint8_t> sample_scan(Device &device, Recorder &recorder, const ImagePtr &image) {
@@ -307,6 +342,7 @@ void check_bindless(Device &device, Recorder &recorder) {
     auto source = std::make_shared<Image>(device, VkExtent2D{3, 2});
     recorder.upload(source, expected, 3);
     if (!std::ranges::equal(convert(device, recorder, source), expected)) throw std::runtime_error("conversion kernel pixel mismatch");
+    repeated_reads(device, recorder);
     descriptor_pressure(device, recorder);
     Probe probe(device);
     probe.init();

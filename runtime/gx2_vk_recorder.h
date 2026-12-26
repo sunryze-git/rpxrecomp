@@ -166,6 +166,7 @@ public:
     };
 private:
     struct Slot;
+    struct SlotImage;
     struct ImmutablePage;
     struct DepthResampler;
     std::shared_ptr<DepthResampler> depth_resampler;
@@ -207,7 +208,8 @@ private:
     std::shared_ptr<void> *retain_slot(const void *ptr);
     void discard() noexcept;
     void validate(const ImagePtr &image) const;
-    bool transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
+    SlotImage &tracked(const ImagePtr &image);
+    bool transition(SlotImage &entry, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
                     VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0);
     void transfer_pair(const ImagePtr &from, const ImagePtr &to);
     VkCommandBuffer bind(VkPipelineBindPoint point, VkPipelineLayout layout, std::span<const Bindings::Ref> refs);
