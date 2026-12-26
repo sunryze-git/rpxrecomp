@@ -1738,6 +1738,8 @@ struct Raster::Impl {
     };
     std::array<std::array<FastProg, 2>, 64> fast_programs{};
     uint8_t fast_prog_rr{};
+    // The entry of the program that the last call of program() returned, if it has one.
+    const FastProg *selected_prog{};
     bool cube_linear_gather_823{};
     template<typename Stage> struct ModuleCacheEntry {
         std::shared_ptr<StageTask<Stage>> task;
@@ -2517,6 +2519,27 @@ struct Raster::Impl {
         return uint16_t(view.pack());
     }
 
+    // Whether the textures that a stage changed since the last draw keep the view classes that chose its program.
+    bool same_views(const State &s, const Program &prog, unsigned st) const {
+        const uint64_t seen = previous.stages[st].textures;
+        if (seen == s.textures_gen[st]) return true;
+        if (!selected_prog || selected_prog->prog != &prog) return false;
+        const auto *textures = st ? s.pixel_textures : s.vertex_textures;
+        const auto *set = st ? s.pixel_texture_set : s.vertex_texture_set;
+        const auto bound_mask = st ? selected_prog->ps_bound_mask : selected_prog->vs_bound_mask;
+        const auto &views = st ? selected_prog->ps_tex_sig : selected_prog->vs_tex_sig;
+        for (uint32_t mask = st ? prog.ps_tex_mask : prog.vs_tex_mask; mask; mask &= mask - 1) {
+            const unsigned i = std::countr_zero(mask);
+            const uint64_t gen = s.texture_slot_gen[st][i];
+            if (gen && gen <= seen) continue;
+            if (set[i] != bool((bound_mask >> i) & 1u)) return false;
+            if (set[i] && (fast_prog_excluded(textures[i]) ||
+                           tex_view_pack(textures[i],st && (prog.ps_shadow_mask & (1u << i))) != views[i]))
+                return false;
+        }
+        return true;
+    }
+
     Program &program(const State &s) {
         const uint32_t dual = (s.blend_enable_mask & 1u) && uses_second_source(s.blend[0]);
         if (dual && !device.enabled.dualSrcBlend)
@@ -2540,6 +2563,8 @@ struct Raster::Impl {
         const uint32_t ps_size = regs ? regs->ps_size : ld32(s.pixel_shader + 0xa4);
         const uint64_t batch = shader_bytes.key(resources.current_batch());
         std::array<FastProg, 2> *fp_set = nullptr;
+        ++counts.program_lookups;
+        selected_prog = nullptr;
         // GX2's shader structures start with the registers.
         const uint64_t vs_regs_hash = regs ? regs->vs_regs_hash : hash_bytes_fast(MEM(s.vertex_shader),52*4) | 1;
         const uint64_t ps_regs_hash = regs ? regs->ps_regs_hash : hash_bytes_fast(MEM(s.pixel_shader),41*4) | 1;
@@ -2590,6 +2615,7 @@ struct Raster::Impl {
                 }
                 if (ok) {
                     p->last_used = ++program_epoch;
+                    selected_prog = &fp;
                     return *p;
                 }
             }
@@ -2637,6 +2663,7 @@ struct Raster::Impl {
                     ways[1].ps_regs_hash == fp.ps_regs_hash && ways[1].prog == p ? 1u
                 : !ways[0].prog ? 0u : !ways[1].prog ? 1u : (fast_prog_rr++ & 1u);
             ways[way] = fp;
+            selected_prog = &ways[way];
         };
         const auto address_key = (uint64_t(vs_addr)<<32) | ps_addr;
         if (auto it = selected.find(address_key); it != selected.end()) {
@@ -4775,7 +4802,7 @@ struct Raster::Impl {
         const bool same_program = continuous && previous.program && previous.program_gen == s.program_gen &&
             s.targets_gen && s.textures_gen[0] && s.textures_gen[1] &&
             previous.targets_gen == s.targets_gen && previous.dual == dual &&
-            previous.stages[0].textures == s.textures_gen[0] && previous.stages[1].textures == s.textures_gen[1];
+            same_views(s,*previous.program,0) && same_views(s,*previous.program,1);
         auto &prog = same_program ? *previous.program : program(s);
         if (same_program) prog.last_used = ++program_epoch;
         const bool color_write = s.color_write && !mask_colors;

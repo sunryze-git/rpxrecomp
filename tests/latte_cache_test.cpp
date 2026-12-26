@@ -71,16 +71,33 @@ struct BindingRig {
     std::array<unsigned,kTextures> bound{};
     std::vector<std::pair<unsigned,Pixel>> expected;
 
-    explicit BindingRig(gx2::vk::Device &device) : recorder(device), resources(device,recorder), raster(device,recorder,resources) {
+    // With structures the draws look like those of the GX2 host functions, which have no borders.
+    explicit BindingRig(gx2::vk::Device &device, bool structures = false) : recorder(device), resources(device,recorder), raster(device,recorder,resources) {
         regs.fs_size = 32;
         regs.vs_size = 16;
         regs.ps_size = sampling_shader(kTextures);
         regs.vs[16] = 1;
+        regs.regs_gen = 1;
         regs.ps_borders = borders;
         state.shader_regs = &regs;
         state.vertex_shader = vs;
         state.fetch_shader = fs;
         state.pixel_shader = ps;
+        if (structures) {
+            constexpr uint32_t vertex = 0x4000, pixel = 0x4100, fetch = 0x4200;
+            for (uint32_t i = 0; i < 52; ++i) st32(vertex + 4*i,regs.vs[i]);
+            for (uint32_t i = 0; i < 41; ++i) st32(pixel + 4*i,regs.ps[i]);
+            st32(vertex + 0xd0,regs.vs_size);
+            st32(vertex + 0xd4,vs);
+            st32(pixel + 0xa4,regs.ps_size);
+            st32(pixel + 0xa8,ps);
+            st32(fetch + 8,regs.fs_size);
+            st32(fetch + 12,fs);
+            state.shader_regs = nullptr;
+            state.vertex_shader = vertex;
+            state.pixel_shader = pixel;
+            state.fetch_shader = fetch;
+        }
         state.attrib_buffers[0] = {positions,24,8};
         for (unsigned i = 0; i < 2; ++i) {
             state.color_set[i] = true;
@@ -116,10 +133,7 @@ struct BindingRig {
         stage[1] = ++gen;
         slots[1][slot] = per_slot ? gen : 0;
     }
-    void texture_changed(unsigned slot) {
-        changed(state.textures_gen,state.texture_slot_gen,slot);
-        state.program_gen = gen;
-    }
+    void texture_changed(unsigned slot) { changed(state.textures_gen,state.texture_slot_gen,slot); }
     void sampler_changed(unsigned slot) { changed(state.samplers_gen,state.sampler_slot_gen,slot); }
     void texture(unsigned slot, unsigned v) {
         bound[slot] = v;
@@ -295,10 +309,93 @@ void changed_bindings(gx2::vk::Device &device, bool per_slot) {
     rig.check("submission inside a draw");
     rig.resources.end_batch();
 }
+
+// A draw looks for its program only when a texture it reads changes its view class.
+void reused_programs(gx2::vk::Device &device, bool structures) {
+    BindingRig rig(device,structures);
+    unsigned cell = 0;
+    const auto draw = [&](unsigned lookups, const BindingRig::Pixel &pixel, const char *what) {
+        rig.raster.take_counts();
+        rig.draw(cell++,pixel);
+        const auto counts = rig.raster.take_counts();
+        if (counts.program_lookups != lookups)
+            std::fprintf(stderr,"%s: %u program lookups, expected %u\n",what,unsigned(counts.program_lookups),lookups);
+        assert(counts.program_lookups == lookups);
+        return counts.programs;
+    };
+    auto &textures = rig.state.pixel_textures;
+    for (unsigned i = 0; i < rig.kTextures; ++i) {
+        rig.texture(i,8 + i);
+        draw(0,rig.sampled(),"same class");
+    }
+    // A unit that the shader does not read.
+    textures[12].surface = rgba(variant(0),0x11a);
+    rig.state.pixel_texture_set[12] = true;
+    rig.texture_changed(12);
+    draw(0,rig.sampled(),"unread unit");
+
+    // Another class, which stays while other units change, and back. The shades survive the 3D view.
+    textures[3].surface.dim = 2;
+    gx2::calc_surface(textures[3].surface);
+    rig.texture_changed(3);
+    assert(draw(1,rig.sampled(),"3D") == 1);
+    rig.texture(4,1);
+    draw(0,rig.sampled(),"next to a 3D view");
+    rig.texture(3,2);
+    assert(!draw(1,rig.sampled(),"2D again"));
+
+    // The bits of a small integer are a denormal, which the target stores as zero.
+    textures[5].surface = rgba(variant(5),0x11a);
+    rig.texture_changed(5);
+    auto pixel = rig.sampled();
+    pixel[5] = 0;
+    assert(draw(1,pixel,"integer") == 1);
+    rig.texture(5,3);
+    draw(1,rig.sampled(),"normalized again");
+
+    // An unbound unit reads zero.
+    rig.state.pixel_texture_set[6] = false;
+    rig.texture_changed(6);
+    pixel = rig.sampled();
+    pixel[6] = 0;
+    draw(1,pixel,"unbound");
+    rig.state.pixel_texture_set[6] = true;
+    rig.texture(6,4);
+    draw(1,rig.sampled(),"bound again");
+
+    // The class of a depth format depends on more than its descriptor, so such a draw always looks.
+    textures[7].surface = rgba(variant(7),0x80e);
+    rig.texture_changed(7);
+    draw(1,rig.sampled(),"depth");
+    rig.expected.pop_back();
+    rig.texture(0,5);
+    draw(1,rig.sampled(),"next to a depth format");
+    rig.expected.pop_back();
+    rig.texture(7,6);
+    draw(1,rig.sampled(),"color again");
+    rig.texture(7,7);
+    draw(0,rig.sampled(),"same class again");
+
+    // The same draw state with another texture, whether or not the stage data names the textures.
+    for (uint32_t mode : {kEdge,kBorder}) {
+        if (structures && mode == kBorder) continue;
+        rig.sampler(1,mode);
+        rig.draw(cell);
+        for (unsigned v = 9; v < 12; ++v) {
+            rig.texture(0,v);
+            rig.raster.draw(rig.state,4,3,0,0,0,1);
+            rig.expected.back().second = rig.sampled();
+        }
+        ++cell;
+    }
+    rig.check("reused programs");
+    rig.resources.end_batch();
+}
 }
 
 void check_binding_reuse(gx2::vk::Device &device) {
     resolved_uses(device);
+    for (bool structures : {false,true}) reused_programs(device,structures);
     for (bool per_slot : {true,false}) changed_bindings(device,per_slot);
 }
 

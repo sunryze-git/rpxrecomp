@@ -11176,6 +11176,7 @@ void draw_address_lookups(latte::Processor &cp) {
                0x28414/4,hw::f(0.5f),0x28810/4,32,0x28E78/4,hw::f(3),0x3C000/4,7,0xC0012D00,3,2},false);
     // A change moves the generation of its own slot. A border color moves all samplers of its stage.
     struct SlotGens { uint64_t textures[2][16], samplers[2][16]; } slots{};
+    uint64_t slot_program{};
     const auto changed_slots = [&](std::vector<uint32_t> words, uint32_t vs_tex, uint32_t ps_tex, uint32_t vs_samp, uint32_t ps_samp) {
         states.check = [&](const gx2::State &s) {
             const uint32_t want[2][2]{{vs_tex,ps_tex},{vs_samp,ps_samp}};
@@ -11185,6 +11186,9 @@ void draw_address_lookups(latte::Processor &cp) {
                     assert((s.sampler_slot_gen[st][i] > slots.samplers[st][i]) == (want[1][st] >> i & 1));
                     assert(s.texture_slot_gen[st][i] <= s.textures_gen[st] && s.sampler_slot_gen[st][i] <= s.samplers_gen[st]);
                 }
+            // The renderer finds out itself whether a new texture needs another program.
+            if (slot_program) assert(s.program_gen == slot_program);
+            slot_program = s.program_gen;
             std::memcpy(slots.textures,s.texture_slot_gen,sizeof slots.textures);
             std::memcpy(slots.samplers,s.sampler_slot_gen,sizeof slots.samplers);
         };
@@ -11205,6 +11209,7 @@ void draw_address_lookups(latte::Processor &cp) {
     }
     changed_slots({0xA400/4,hw::f(0.5f)},0,0,0,0xffff);
     changed_slots({0xA600/4,hw::f(0.5f)},0,0,0xffff,0);
+    slot_program = 0;
     // A draw that color control turns off keeps the change for the next one.
     {
         const unsigned drawn = states.draws;

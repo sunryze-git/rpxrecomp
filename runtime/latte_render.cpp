@@ -1113,7 +1113,7 @@ void render_draw(Processor &cp) {
             dirty.sampler[stage] = 0;
         }
         if (uint16_t tm = dirty.tex[stage]) {
-            if (stage < 2) s.textures_gen[st] = s.program_gen = gen;
+            if (stage < 2) s.textures_gen[st] = gen;
             auto *texs = stage == 2 ? gs->textures : stage ? s.vertex_textures : s.pixel_textures;
             auto *sets = stage == 2 ? gs->texture_set : stage ? s.vertex_texture_set : s.pixel_texture_set;
             uint16_t keep_tex = 0;
