@@ -8049,6 +8049,19 @@ void cpu_target_rebind(latte::Processor &cp) {
 void offset_target_alias(latte::Processor &cp, std::string_view mode) {
     constexpr uint32_t base = 0x18000, alias = base + 256;
     std::fill_n(MEM(base),uint32_t(fixture_surface(base).image_size)+256,uint8_t(23));
+    if (mode == "offset-target-alternating") {
+        // A read of the newer target must not hide a later draw of the other one.
+        for (unsigned round = 0; round < 2; ++round) {
+            submit_triangle(cp,true,0,base,false);
+            submit_triangle(cp,false,0,alias,false);
+            // A scan would start a new frame, which forgets the reads.
+            for (unsigned read = 0; read < 2; ++read) sample_texel(cp,alias,target);
+            submit_triangle(cp,true,0,base,false);
+            sample_texel(cp,alias,target);
+            expect_scan(fixture_surface(target),{0,255,0,255});
+        }
+        return;
+    }
     const bool reverse = mode == "offset-target-reverse";
     if (reverse) submit_triangle(cp,true,0,base,false);
     if (reverse || mode == "offset-target-latest") submit_triangle(cp,false,0,alias,false);

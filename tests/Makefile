@@ -129,6 +129,7 @@ define RASTER_CASES
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-readback
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-latest
 	RECOMP_VK_VALIDATION=1 $< offset-target-reverse
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-alternating
 	RECOMP_VK_VALIDATION=1 $< target-format-alias
 	RECOMP_VK_VALIDATION=1 $< shared-page-layers
 	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< shared-page-layers

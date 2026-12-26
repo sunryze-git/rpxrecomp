@@ -1349,6 +1349,7 @@ void Resources::claim(Target &owner, TextureSpan span) {
             previous.try_emplace(key,other);
             other.owned.remove(span);
             ++target_version_epoch;
+            bump_rt_samples();
         }
     };
     take(color_index,colors,previous_colors);
@@ -3885,6 +3886,9 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     const auto order = [](const auto &entry) { return entry.first->revision; };
     const auto latest = std::ranges::max_element(drawn,{},order);
     const bool offset_alias = latest != drawn.end() && latest->first->layout.image != s.image;
+    // A target at another address decides by its next draw whether this one is read. The color and the depth target
+    // that share an address do not.
+    const bool one_address = std::ranges::all_of(drawn,[&](const auto &entry) { return entry.first->layout.image == s.image; });
     // Producers still own bytes this texture reads.
     auto &producers = scratch_producers;
     producers.clear();
@@ -3913,8 +3917,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 if (!target.planes.contains({mip, layer})) return false;
         return true;
     };
-    if (!offset_alias && ds && ds->image &&
-        (comparison || classify(tex).aspect == abi::ViewAspect::Depth) && depth_view()) {
+    const bool wants_depth = ds && (comparison || classify(tex).aspect == abi::ViewAspect::Depth);
+    if (!offset_alias && wants_depth && ds->image && depth_view()) {
         if (queued && ds->reload) return {};
         const auto &image = ds->image;
         if (comparison) {
@@ -3932,7 +3936,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         auto bv = view_borrowed(ds->image, ds->view_memos, ds->view_memo_pos,
                                 tex, ds->image->format, VK_IMAGE_ASPECT_DEPTH_BIT, !comparison);
         bv.target_token = ds;
-        if (drawn.size() <= 1 && matches(ds->layout, s)) store_sc(&ds->layout, bv, ds);
+        if (one_address && matches(ds->layout, s)) store_sc(&ds->layout, bv, ds);
         return bv;
     }
     VkFormat format = s.format == 0x13 ? VK_FORMAT_R32G32_SFLOAT : guest_format(s.format);
@@ -4023,7 +4027,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                                tex, format, color_aspect, !comparison);
         }
         bv.target_token = rt;
-        if (drawn.size() <= 1 && matches(rt->layout, s)) store_sc(&rt->layout, bv, rt);
+        // The next draw of the depth target can complete what a depth read wants of it.
+        if (one_address && (drawn.size() == 1 || !wants_depth) && matches(rt->layout, s)) store_sc(&rt->layout, bv, rt);
         return bv;
     }
     // Pending draws can write a cube that this sample reads without a copy.
