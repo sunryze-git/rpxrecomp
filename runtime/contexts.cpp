@@ -131,7 +131,8 @@ struct Core {
     // The kernel's current context (CTX[0x58]) and FPU owner (CTX[0x5C]).
     uint32_t context = 0, fpu_owner = 0;
     Vehicle *scheduler = nullptr;
-    // Interrupt sources waiting for delivery (kSource*), and an ICI not yet seen by the idle loop.
+    // Interrupt sources waiting for delivery (kSource*), and an ICI that neither the idle loop nor a thread
+    // has taken yet.
     uint32_t pending = 0;
     bool woken = false;
     Timer timers[kTimersPerCore];
@@ -541,6 +542,8 @@ void write_context(const PPCContext &c, uint32_t context, uint32_t resume, uint3
     memcpy(base + kState, &state, 2);
 }
 
+void set_pending(Process *process, uint32_t number, uint32_t source);
+
 // Loads a context on the calling vehicle's core (system calls 6 and 8), as the loader 0xFFF07418
 // does, and runs it. Needs the lock; does not return.
 [[noreturn]] void load(PPCContext *c, uint32_t context) {
@@ -559,6 +562,9 @@ void write_context(const PPCContext &c, uint32_t context, uint32_t resume, uint3
     if (target != v) check_idle(target, number);
     read_context(target->ctx, context, !resume || target->fp_saved);
     target->ctx.core = number;
+    // An ICI can come after the scheduler picked this context. Like the console, which holds it back while
+    // interrupts are disabled, the core takes it once the context enables them (once a handler is registered).
+    if (target != v && v->scheduler && core.woken && core.ici.entry) set_pending(v->process, number, kSourceIci);
     set_attention(target, core.pending != 0);
     if (resume) {
         target->next = Vehicle::Next::Resume;
@@ -657,6 +663,8 @@ void deliver_event(Vehicle *v) {
     const Callback *callback;
     uint32_t argument = 0;
     if (source == kSourceIci) {
+        // On the scheduler, a newer ICI can be in here too: the idle loop still has to look again.
+        if (!v->scheduler) core.woken = false;
         callback = &core.ici;
     } else if (source == kSourceIpc) {
         callback = &core.ipc;
@@ -919,7 +927,16 @@ void set_exception_handler(PPCContext *c) {
         st32(out + 4, type == kExceptionIci ? core.ici.stack : 0);
         st32(out + 8, type == kExceptionIci ? core.ici.context : 0);
     }
-    if (type == kExceptionIci) core.ici = {ld32(handler), ld32(handler + 4), ld32(handler + 8)};
+    if (type == kExceptionIci) {
+        core.ici = {ld32(handler), ld32(handler + 4), ld32(handler + 8)};
+        if (core.ici.entry && core.woken && core.running && !core.running->scheduler) {
+            set_pending(&current_process(), c->core, kSourceIci);
+        } else if (!core.ici.entry && (core.pending & kSourceIci)) {
+            core.pending &= ~kSourceIci;
+            if (!core.pending) st32(core_word(c->core, kWordPending), 0);
+            if (core.running) set_attention(core.running, core.pending != 0);
+        }
+    }
     c->r[3] = 0;
 }
 
@@ -971,14 +988,15 @@ void timer_call(PPCContext *c, uint32_t number) {
 }
 
 // 0x1D00: __KernelSendICI(type, core). Type 2 asks the core to reschedule: an idle core goes back
-// to its idle loop's check, a busy one takes the ICI callback when it next enables interrupts.
+// to its idle loop's check, a busy one takes the ICI callback when it next enables interrupts. A core on
+// its scheduler goes on to one or the other (load, host_IdlePoll).
 void send_ici(PPCContext *c) {
     uint32_t type = c->r[3], number = c->r[4];
     if (type != 2) fatal("ICI type %u is not implemented", type);
     if (number >= kCores) RETURN(0);
     Core &core = g_cores->core[number];
     core.woken = true;
-    if (core.running && !core.running->scheduler) set_pending(&current_process(), number, kSourceIci);
+    if (core.running && !core.running->scheduler && core.ici.entry) set_pending(&current_process(), number, kSourceIci);
     else sched_notify(&core);
     RETURN(0);
 }
@@ -1458,6 +1476,7 @@ extern "C" void host_IdlePoll(PPCContext *c) {
         if (core.woken) {
             core.woken = false;
             core.pending &= ~kSourceIci;
+            if (!core.pending) st32(core_word(c->core, kWordPending), 0);
             break;
         }
         if (core.pending && ld32(core_word(c->core, kWordEnabled)))
