@@ -325,6 +325,8 @@ int cond_wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, const timespec
     return pthread_cond_timedwait_relative_np(cond, mutex, &wait);
 }
 
+void set_precise_timers() {}
+
 namespace {
 
 void (*g_on_fault)(const Fault &);

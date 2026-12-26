@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -130,6 +131,9 @@ void cond_init_monotonic(pthread_cond_t *cond) {
 int cond_wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, const timespec &deadline) {
     return pthread_cond_timedwait(cond, mutex, &deadline);
 }
+
+// In nanoseconds. 0 would restore the default.
+void set_precise_timers() { prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0); }
 
 namespace {
 

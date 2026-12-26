@@ -2,6 +2,7 @@
 // test makes, and is refused. The same attempts work without the lock, or the test fails. Everything runs again with only
 // what Landlock offers in Linux 6.2.
 #include "isolation.h"
+#include "platform.h"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <climits>
@@ -249,6 +250,10 @@ int use_rights(int newest) {
     sched_param none{};
     check(!sched_getaffinity(0, sizeof cores, &cores) && !sched_setaffinity(0, sizeof cores, &cores), 12);
     check(!sched_setscheduler(0, SCHED_BATCH, &none) && !setpriority(PRIO_PROCESS, 0, 19) && !syscall(SYS_ioprio_set, 1, 0, 3 << 13), 13);
+    // A slack of its own, since the test may have been started with any.
+    check(!prctl(PR_SET_TIMERSLACK, 50000, 0, 0, 0) && prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 50000, 14);
+    platform::set_precise_timers();
+    check(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 1, 15);
     return 0;
 }
 

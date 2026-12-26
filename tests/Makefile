@@ -415,7 +415,7 @@ $(BUILD)/fsa_race_test: fsa_race_test.cpp process_stubs.h $(FSA_RACE_SOURCES) ..
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ fsa_race_test.cpp $(FSA_RACE_SOURCES) -lpthread
 
-$(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/iosu_kernel.h ../runtime/clock.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
+$(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/platform_posix.cpp ../runtime/platform.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/iosu_kernel.h ../runtime/clock.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp ../runtime/platform_posix.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
@@ -635,9 +635,9 @@ $(BUILD)/title_link_test: title_link_test.cpp ../runtime/title_link.cpp ../runti
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ title_link_test.cpp ../runtime/title_link.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
-$(BUILD)/isolation_test: isolation_test.cpp ../runtime/isolation.cpp ../runtime/isolation.h
+$(BUILD)/isolation_test: isolation_test.cpp ../runtime/isolation.cpp ../runtime/isolation.h ../runtime/platform_posix.cpp ../runtime/platform.h
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ isolation_test.cpp ../runtime/isolation.cpp -lpthread
+	$(CXX) $(CXXFLAGS) -o $@ isolation_test.cpp ../runtime/isolation.cpp ../runtime/platform_posix.cpp -lpthread
 
 TITLE_RULES_SOURCES := ../runtime/title_rules.cpp ../runtime/isolation.cpp ../runtime/rpx_source.cpp ../runtime/logs.cpp ../runtime/platform_posix.cpp
 $(BUILD)/title_rules_test: title_rules_test.cpp $(TITLE_RULES_SOURCES) ../runtime/title_rules.h ../runtime/isolation.h ../runtime/rpx_source.h ../runtime/runtime.h ../runtime/platform.h

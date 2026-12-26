@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <latch>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
@@ -71,7 +72,7 @@ constexpr uint32_t kMutexA = 0x30000000, kMutexB = 0x30000100, kMutexC = 0x30000
 constexpr uint32_t kAlarm = 0x30000400;
 constexpr uint32_t kRearmOtherAlarm = 0x1030, kTimedWait = 0x1034;
 constexpr uint64_t kGuestTime = 5000000;
-std::atomic<int> g_alarm_fires, g_steps, g_woken, g_timed_result{-1};
+std::atomic<int> g_alarm_fires, g_steps, g_woken, g_timed_result{-1}, g_alarm_slack;
 std::atomic<bool> g_waited, g_stop_steps;
 
 struct FakeCoreinitCreate {
@@ -99,7 +100,10 @@ void fake_resume_thread(PPCContext *c) {
 }
 
 void get_time(PPCContext *c) { return_u64(c, kGuestTime); }
-void alarm_callback(PPCContext *) { g_alarm_fires++; }
+void alarm_callback(PPCContext *) {
+    g_alarm_slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+    g_alarm_fires++;
+}
 // Moves the other of two alarms one second away, as a callback that restarts a timeout does.
 void rearm_other_alarm(PPCContext *c) {
     g_alarm_fires++;
@@ -644,6 +648,7 @@ bool test_mutexes_of_ended_threads() {
 bool test_periodic_alarm() {
     constexpr uint64_t kPeriod = 1000, kNow = 1000000;
     TestProcess &test = *new TestProcess;
+    prctl(PR_SET_TIMERSLACK, 50000, 0, 0, 0); // The alarm thread starts with this thread's.
     g_ticks = kNow;
     test.enter();
     test.call(impl_OSCreateAlarm, kAlarm);
@@ -659,17 +664,17 @@ bool test_periodic_alarm() {
     g_ticks = first + 5 * kPeriod;
     sched_notify(&g_tables->alarms);
     test.leave();
-    usleep(50000);
+    for (int tries = 0; tries < 200 && g_alarm_fires < 1; tries++) usleep(10000);
     test.enter();
     int fires = g_alarm_fires;
     uint64_t next = g_tables->alarms[kAlarm].deadline;
     test.call(impl_OSCancelAlarm, kAlarm);
     test.leave();
-    bool aligned = first == kNow + 500, once = fires == 1, moved = next == first + 6 * kPeriod;
-    if (!aligned || !once || !moved)
-        fprintf(stderr, "periodic alarm: first %llu, fires %d, next %llu\n", (unsigned long long)first, fires,
-                (unsigned long long)next);
-    return aligned && once && moved;
+    bool aligned = first == kNow + 500, once = fires == 1, moved = next == first + 6 * kPeriod, precise = g_alarm_slack == 1;
+    if (!aligned || !once || !moved || !precise)
+        fprintf(stderr, "periodic alarm: first %llu, fires %d, next %llu, timer slack %d ns\n", (unsigned long long)first,
+                fires, (unsigned long long)next, (int)g_alarm_slack);
+    return aligned && once && moved && precise;
 }
 
 // Two alarms are due together and the first callback moves the other into the future: that one

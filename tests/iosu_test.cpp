@@ -7,6 +7,7 @@
 #include <csignal>
 #include <optional>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 
 __thread Process *tls_process;
@@ -671,6 +672,31 @@ int run_home_button_manager_refuses(uint32_t queue) {
     _exit(failures ? 1 : 0);
 }
 
+// The timer thread waits without the slack that Linux adds. Only the thread itself can read it, so a signal
+// asks it. Runs in a child process, since the thread never ends: 0 when it passes.
+int run_precise_timers(uint32_t queue) {
+    if (auto status = fork_child()) return *status;
+    alarm(15);
+    sigset_t unblocked;
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &unblocked, nullptr);
+    static std::atomic<bool> answered{false};
+    static std::atomic<long> slack{-1};
+    signal(SIGUSR1, [](int) {
+        slack.store(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0), std::memory_order_relaxed);
+        answered.store(true, std::memory_order_release);
+    });
+    prctl(PR_SET_TIMERSLACK, 50000, 0, 0, 0); // The timer thread starts with this thread's.
+    std::thread timers(iosu::timer_thread);
+    CHECK((int32_t)call(0x13, {1, 0, queue, 42}) >= 0);
+    CHECK(call(0x10, {queue, kReceived, 0}) == 0 && ild32(kReceived) == 42); // It got past its start.
+    CHECK(pthread_kill(timers.native_handle(), SIGUSR1) == 0);
+    while (!answered.load(std::memory_order_acquire)) std::this_thread::yield();
+    CHECK(slack.load(std::memory_order_relaxed) == 1);
+    _exit(failures ? 1 : 0);
+}
+
 void test_clock_stops_and_never_goes_back() {
     using namespace std::chrono_literals;
     iosu::iosu_on_pause(true);
@@ -722,6 +748,10 @@ int main() {
     test_calendar();
     test_clock_stops_and_never_goes_back();
     test_ppc_range();
+    if (int result = run_precise_timers(queue)) {
+        fprintf(stderr, "precise timers: %d\n", result);
+        failures++;
+    }
     if (int result = run_bridge_async(queue)) {
         fprintf(stderr, "bridge async ioctlv: %d\n", result);
         failures++;

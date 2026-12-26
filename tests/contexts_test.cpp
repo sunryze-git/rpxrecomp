@@ -8,6 +8,7 @@
 #include <execinfo.h>
 #endif
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
@@ -163,8 +164,10 @@ void test_event_interrupt(Process &process) {
     running.event = 4;
     g_timer_started = true;
     std::thread timer([] {
+        prctl(PR_SET_TIMERSLACK, 50000, 0, 0, 0);
         try { timer_main(nullptr); }
         catch (StopTimer) { sched_leave(); }
+        assert(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 1);
     });
     kernel::wait_event(&running.ctx, &process, kTicksPerSecond / 1000);
     assert(delivered == 4 && !core.pending && guest_clock::ticks() == 0);

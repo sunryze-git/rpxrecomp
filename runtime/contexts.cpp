@@ -718,6 +718,7 @@ void deliver_event(Vehicle *v) {
 }
 
 void *timer_main(void *) {
+    platform::set_precise_timers();
     sched_mark_pausable();
     sched_enter();
     for (;;) {

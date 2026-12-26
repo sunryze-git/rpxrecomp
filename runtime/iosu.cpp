@@ -439,6 +439,7 @@ int32_t create_timer(uint32_t pid, uint32_t delay, uint32_t period, uint32_t que
 }
 
 [[noreturn]] void timer_thread() {
+    platform::set_precise_timers();
     Lock lock(g_kernel);
     for (;;) {
         if (g_uptime.held()) {

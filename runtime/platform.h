@@ -134,6 +134,9 @@ void sync_directory(const std::string &path);
 // A condition variable whose timed waits take CLOCK_MONOTONIC deadlines.
 void cond_init_monotonic(pthread_cond_t *cond);
 int cond_wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, const timespec &deadline);
+// Ends the calling thread's timed waits as close to their deadlines as the system can. Linux otherwise
+// lets them run 50 us over to group wake-ups. Threads it starts later inherit this. Does nothing on Windows.
+void set_precise_timers();
 
 // Crash handling. A fault calls the handler on the faulting thread, which must not return.
 struct Fault {

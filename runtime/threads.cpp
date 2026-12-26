@@ -475,6 +475,7 @@ void *alarm_main(void *arg) {
     tls_thread = thread;
     ProcessScope scope(thread->process);
     crash_thread_init();
+    platform::set_precise_timers();
     jmp_buf stop;
     if (_setjmp(stop)) return nullptr;
     tls_stop = &stop;
