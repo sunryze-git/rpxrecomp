@@ -238,10 +238,13 @@ int main(int argc, char **argv) {
     expect(Qt::red, "the first title");
 
     // What the title opened without a compiled program reaches the window.
-    quint64 missing = 0;
-    QObject::connect(&link, &remote::Link::titleMissing, [&](quint64 id) { missing = id; });
-    title->missingTitle(0x000500301001010A);
-    require(QTest::qWaitFor([&] { return missing == 0x000500301001010A; }), "a missing title is not reported");
+    std::vector<std::pair<quint64, bool>> missing;
+    QObject::connect(&link, &remote::Link::titleMissing, [&](quint64 id, bool home_pressed) { missing.push_back({id, home_pressed}); });
+    title->missingTitle(0x000500301001010A, true);
+    title->missingTitle(0x000500301001010A, false);
+    require(QTest::qWaitFor([&] { return missing.size() == 2; }), "a missing title is not reported");
+    require(missing == std::vector<std::pair<quint64, bool>>{{0x000500301001010A, true}, {0x000500301001010A, false}},
+            "a missing title loses its ID or who asked for it");
 
     // So does a game it starts without one, and the answer goes back through the window's host.
     quint64 wanted = 0;

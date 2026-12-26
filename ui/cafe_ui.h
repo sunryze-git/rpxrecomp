@@ -195,9 +195,9 @@ int cafe_ui_run(const CafeUiHost *host);
 void cafe_ui_quit();
 // Any thread. A guest frame is ready to show.
 void cafe_ui_frame_ready();
-// Any thread. The running title opened one that has no recompiled program. The HOME Menu's ID also opens
-// the menu, and 0 does only that.
-void cafe_ui_missing_title(uint64_t id);
+// Any thread. A title that has no recompiled program was to open. home_pressed: the player pressed HOME for
+// it, which opens the menu. Otherwise the running title asked for it. An id of 0 names none.
+void cafe_ui_missing_title(uint64_t id, bool home_pressed);
 // Any thread. Asks the window to compile a title that the running one starts, which CafeUiHost::compiled
 // answers. False when no window can: the title runs in the window's own process.
 bool cafe_ui_compile_title(uint64_t id);

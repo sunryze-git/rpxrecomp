@@ -548,12 +548,12 @@ extern "C" void cafe_ui_frame_ready() {
     else GuestView::frameReady();
 }
 
-extern "C" void cafe_ui_missing_title(uint64_t id) {
+extern "C" void cafe_ui_missing_title(uint64_t id, bool home_pressed) {
     std::lock_guard guard(app_lock);
-    if (title_client) return title_client->missingTitle(id);
+    if (title_client) return title_client->missingTitle(id, home_pressed);
     if (!running_app) return;
-    QMetaObject::invokeMethod(running_app, [id] {
-        if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id);
+    QMetaObject::invokeMethod(running_app, [id, home_pressed] {
+        if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id, home_pressed);
     }, Qt::QueuedConnection);
 }
 

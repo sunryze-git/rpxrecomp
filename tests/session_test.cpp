@@ -127,14 +127,21 @@ int main(int argc, char **argv) {
     session.returned(cannot("0005001010040200"));
     assert(session.failedTitleId() == "0005000010000005" && !session.failedUncompiled() && errors.last().isEmpty());
     assert(notices.takeFirst() == "Wii U Menu is not compiled. Build it on the Storage page.");
-    // What the running title goes on without. Only HOME opens Cafe's menu.
-    session.missing(0x000500301001710A);
+    // What the running title goes on without. Only the player's press of HOME opens Cafe's menu.
+    session.missing(0x000500301001710A, false);
     assert(!menus && notices.takeFirst() == "Manual is not in the console storage.");
     for (const uint64_t home : {0x000500301001000A, 0x000500301001010A, 0x000500301001020A}) {
-        session.missing(home);
+        session.missing(home, true);
         assert(std::exchange(menus, 0) == 1 && !notices.takeFirst().isEmpty());
+        session.missing(home, false);
+        assert(!menus && notices.takeFirst().startsWith("Opening this needs HOME Menu. "));
     }
-    session.missing(0);
+    install("00050030/1001010a");
+    session.missing(0x000500301001010A, true);
+    assert(std::exchange(menus, 0) == 1 && notices.takeFirst() == "HOME Menu is not compiled. Build it on the Storage page.");
+    session.missing(0x000500301001010A, false);
+    assert(!menus && notices.takeFirst() == "Opening this needs HOME Menu. HOME Menu is not compiled. Build it on the Storage page.");
+    session.missing(0, true);
     assert(menus == 1 && notices.isEmpty());
 
     // The running title starts a game that is not compiled, and waits for the answer.

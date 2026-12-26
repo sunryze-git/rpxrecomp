@@ -466,16 +466,17 @@ void test_waits() {
 }
 
 // The whole system's loader, for the titles that have a program in these tests.
-bool g_menu_available = true, g_game_available = false;
+bool g_menu_available = true, g_game_available = false, g_home_menu_available = true;
 bool has_title(uint64_t title) {
     if (title == kGameTitle) return g_game_available;
     if (title == kMenuTitle) return g_menu_available;
-    return title == kSettingsTitle || title == kHomeMenuTitle || title == kDownloadManagementTitle || title == kBrowserTitle;
+    if (title == kHomeMenuTitle) return g_home_menu_available;
+    return title == kSettingsTitle || title == kDownloadManagementTitle || title == kBrowserTitle;
 }
 Process *load(uint64_t title) {
     if (title == kMenuTitle) return &g_returned_menu;
     if (title == kSettingsTitle || title == kGameTitle) return &g_settings;
-    if (title == kHomeMenuTitle) return &g_home_menu;
+    if (title == kHomeMenuTitle) return g_home_menu_available ? &g_home_menu : nullptr;
     if (title == kBrowserTitle) return &g_browser;
     if (title == kDownloadManagementTitle) return g_dlmgr_loads++ == 0 ? &g_applet : &g_dlmgr2;
     return nullptr;
@@ -727,6 +728,20 @@ void test_launch() {
     }
 }
 
+// The title asks for a HOME Menu that has no program. The interface hears of it, and the title goes on.
+void test_home_menu_missing() {
+    g_home_menu_available = false;
+    CHECK(!kernel::has_home_menu() && g_missing.empty());
+    CHECK(result(g_settings, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(g_missing == std::vector<uint64_t>{kHomeMenuTitle});
+    CHECK(message(g_settings) == kernel::kRelease);
+    release_on_three_cores(g_settings);
+    g_workers.back().join();
+    CHECK(message(g_settings) == kernel::kAcquire && message(g_settings) == kernel::kNoMessage);
+    CHECK(result(g_settings, 0x6A) == 0);
+    CHECK(!g_settings.exiting && !g_leaves);
+}
+
 // A sysapp launch from the master (B-root 11.3): the master switches to the HOME Menu, which the
 // kernel creates as UPID 5 and which relaunches the default title. The master exits in the
 // background; the foreground then goes from the HOME Menu to root, which recycles. A title the
@@ -739,6 +754,7 @@ void test_home_menu() {
     CHECK(started(g_settings));
     CHECK(message(g_settings) == kernel::kNoMessage);
     apart(test_compile_crossed);
+    apart(test_home_menu_missing);
 
     constexpr uint32_t kArgs = 0x10100200, kBuffer = 0x10100300;
     {

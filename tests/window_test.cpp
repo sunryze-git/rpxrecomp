@@ -1259,12 +1259,22 @@ int main(int argc, char **argv) {
     press(Qt::Key_Escape);
     CHECK(!find("Resume") && !find("Press Guide or L3 + R3 for the menu"));
 
-    // HOME without a HOME Menu opens Cafe's menu and says why. An app that is missing leaves the title alone.
-    session->missing(0x000500301001010A);
+    // HOME without a HOME Menu opens Cafe's menu and says why, or only opens it when no title is named.
+    session->missing(0x000500301001010A, true);
     CHECK(focused() == "Resume" && find("000500301001010a is not in the console storage."));
     press(Qt::Key_Escape);
-    session->missing(0x000500301001710A);
+    session->missing(0, true);
+    CHECK(focused() == "Resume");
+    press(Qt::Key_Escape);
+    // What the title itself opens leaves it in front, HOME Menu of any region included.
+    session->missing(0x000500301001710A, false);
+    QTest::qWait(50);
     CHECK(!find("Resume") && find("000500301001710a is not in the console storage."));
+    for (const uint64_t id : {0x000500301001010Aull, 0x000500301001020Aull}) {
+        session->missing(id, false);
+        QTest::qWait(50);
+        CHECK(!find("Resume") && find(qPrintable(QString("Opening this needs HOME Menu. %1 is not in the console storage.").arg(id, 16, 16, QChar('0')))));
+    }
 
     // The running title starts a game that is not compiled. It is compiled at once, over the held picture, and
     // the running title hears how that went. No new run starts.
@@ -2083,7 +2093,7 @@ int main(int argc, char **argv) {
         TitleLibrary::setTitles(renamed, 2);
         settings(kSecond, 3);
         CHECK(plain("<b>Code</b>"));
-        session->missing(0x0005000010000002);
+        session->missing(0x0005000010000002, false);
         CHECK(plain(name));
         settings(kSecond);
         write(base + "/marked/mod.toml", QByteArray("[mod]\nname = \"<b>Mod</b>\"\ntitle_ids = [\"") + kSecond + "\"]\n");

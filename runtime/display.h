@@ -97,9 +97,10 @@ Frame flip(Process *process);
 // running, the game's own while a HOME Menu or applet is over it.
 void set_owner(Process *process, uint64_t title);
 
-// Tells the interface that the running title opened one without a recompiled program. The HOME Menu's ID
-// also opens the interface's own menu, and 0 does only that. Any thread.
-void missing_title(uint64_t title);
+// Tells the interface that a title without a recompiled program was to open. home_pressed says that the
+// player pressed HOME for it, which opens the interface's own menu, and not that the running title asked.
+// Title 0 names none. Any thread.
+void missing_title(uint64_t title, bool home_pressed);
 // Asks the interface to compile a title that the running one starts, and waits for how that ended or for the
 // end of the run. Any thread, without the runtime lock.
 kernel::Compiled compile_title(uint64_t title);

@@ -212,8 +212,9 @@ void Link::handle(Message type, QDataStream &in) {
     }
     case Message::Missing: {
         quint64 id = 0;
-        in >> id;
-        emit titleMissing(id);
+        bool home_pressed = false;
+        in >> id >> home_pressed;
+        emit titleMissing(id, home_pressed);
         break;
     }
     case Message::Compile: {
@@ -317,9 +318,9 @@ void Client::frameReady() {
     }, Qt::QueuedConnection);
 }
 
-void Client::missingTitle(uint64_t id) {
-    QMetaObject::invokeMethod(this, [this, id] {
-        send(Message::Missing, [id](QDataStream &out) { out << quint64(id); });
+void Client::missingTitle(uint64_t id, bool home_pressed) {
+    QMetaObject::invokeMethod(this, [this, id, home_pressed] {
+        send(Message::Missing, [&](QDataStream &out) { out << quint64(id) << home_pressed; });
     }, Qt::QueuedConnection);
 }
 

@@ -48,7 +48,7 @@ struct Ui {
     void (*frame_ready)();
     int (*input_target)();
     void (*key)(int, bool, bool);
-    void (*missing_title)(uint64_t);
+    void (*missing_title)(uint64_t, bool);
     bool (*compile_title)(uint64_t);
 };
 
@@ -662,9 +662,9 @@ void close() {
 void quit(int status) { request_quit(status, false); }
 void leave() { request_quit(0, true); }
 
-void missing_title(uint64_t title) {
+void missing_title(uint64_t title, bool home_pressed) {
     std::lock_guard guard(loop.mutex);
-    if (loop.ui) loop.ui->missing_title(title);
+    if (loop.ui) loop.ui->missing_title(title, home_pressed);
 }
 
 kernel::Compiled compile_title(uint64_t title) {

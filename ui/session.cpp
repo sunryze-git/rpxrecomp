@@ -95,9 +95,12 @@ void Session::returned(const QString &error, const QString &report, const QStrin
     emit returnedToLibrary(error);
 }
 
-void Session::missing(uint64_t id) {
-    if (!id || is_home_menu(id)) emit menuRequested();
-    if (id) emit notice(uncompiled_cause(id));
+void Session::missing(uint64_t id, bool homePressed) {
+    if (homePressed) emit menuRequested();
+    if (!id) return;
+    // The Wii U Menu asks for HOME Menu first when the player opens some apps. Which app is not known here.
+    const bool wanted_by_title = !homePressed && is_home_menu(id);
+    emit notice((wanted_by_title ? QStringLiteral("Opening this needs HOME Menu. ") : QString()) + uncompiled_cause(id));
 }
 
 void Session::compile(uint64_t id) {

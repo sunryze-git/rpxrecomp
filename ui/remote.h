@@ -100,7 +100,7 @@ signals:
     // The runtime reported the title it now shows, as when HOME Menu starts a game.
     void titleArrived();
     // cafe_ui_missing_title in the title's process.
-    void titleMissing(quint64 id);
+    void titleMissing(quint64 id, bool home_pressed);
     // cafe_ui_compile_title there.
     void titleWanted(quint64 id);
 
@@ -146,7 +146,7 @@ public:
     void take(qintptr connected, uint64_t title);
     // Any thread.
     void frameReady();
-    void missingTitle(uint64_t id);
+    void missingTitle(uint64_t id, bool home_pressed);
     void compileTitle(uint64_t id);
 
 protected:

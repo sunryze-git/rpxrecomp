@@ -152,6 +152,7 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 | Escape, Guide or L3 + R3 during play | Opens the menu. The game does not see L3 or R3 if both go down within 50 ms |
 | HOME during play | Opens the console's HOME Menu. When it is not compiled, opens Cafe's menu and says so |
 | A game opens an app that is not compiled, such as the Internet Browser from the HOME Menu | Cafe names the app, and the game goes on |
+| The Wii U Menu or a game opens something that needs the HOME Menu, which is not compiled | Cafe says so without opening its menu, and the Wii U Menu or game goes on |
 | A game starts a game that is not compiled, such as from the Wii U Menu | The running game waits while Cafe compiles the game, which then starts. When that is canceled or fails, the Wii U Menu starts instead, or the run ends without one |
 | A game starts another that Cafe cannot compile that way | The run ends, and a dialog names it |
 | Close Software in the HOME Menu, when the Wii U Menu is not compiled | Returns to the library |

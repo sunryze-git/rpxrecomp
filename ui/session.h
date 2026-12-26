@@ -59,8 +59,8 @@ public:
     // crashed is the title the report file names, which is exact where the shown title can lag a switch.
     void returned(const QString &error, const QString &report = {}, const QString &crashed = {});
     Q_INVOKABLE void stop();
-    // The running title opened one that is not compiled (cafe_ui_missing_title), and goes on without it.
-    void missing(uint64_t id);
+    // A title that is not compiled was to open (cafe_ui_missing_title). The running one goes on without it.
+    void missing(uint64_t id, bool homePressed);
     // The running title starts one that is not compiled and waits for it (cafe_ui_compile_title).
     void compile(uint64_t id);
     // How compiling it ended. The running title goes on. Nothing when none waits.
