@@ -1020,11 +1020,15 @@ check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
 	cargo test --quiet --manifest-path ../Cargo.toml --lib llvm_edges -- --ignored
 
 # Micro-benchmarks.
-.PHONY: bench-cpu bench-cpu-llvm bench-sched
+.PHONY: check-microbench-gpu bench-cpu bench-cpu-llvm bench-sched bench-gpu
 BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -I.
+check-vulkan: check-microbench-gpu
+check-microbench-gpu: bench-gpu
+	$(BUILD)/bench/gpu_bench --quick
 bench-cpu: $(BUILD)/bench/cpu_bench $(BUILD)/bench/bench_kernels
 bench-cpu-llvm: $(BUILD)/bench/cpu_bench_llvm
 bench-sched: $(BUILD)/bench/sched_bench
+bench-gpu: $(BUILD)/bench/gpu_bench
 
 $(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(PPC_DIFF_GEN_SOURCES) $(wildcard ../src/emit*.rs ../src/llvm_*.ll)
 	mkdir -p $(@D)
@@ -1050,3 +1054,16 @@ $(BUILD)/bench/cpu_bench_llvm: $(BUILD)/bench/cpu_bench.o $(BUILD)/bench/kernels
 $(BUILD)/bench/sched_bench: bench/sched_bench.cpp bench/bench.h process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/clock.h ../runtime/ppc.h
 	mkdir -p $(@D)
 	$(CXX) $(BENCH_CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< ../runtime/platform_posix.cpp -lpthread
+
+# The renderer as host.mk optimizes it, not as the tests do.
+BENCH_VK_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/bench/vk/%.o,$(VULKAN_RENDERER_SOURCES))
+$(BUILD)/bench/vk/%.o: ../runtime/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(BENCH_CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/bench/vk/gx2_vk_prewarm.o: VK_RASTER_CFLAGS += -DGX2_EMITTER_ID='"bench"'
+$(BUILD)/bench/gpu_bench.o: bench/gpu_bench.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(BENCH_CXXFLAGS) -Wno-unused-function -Wno-unused-variable $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_CPPFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/bench/gpu_bench: $(BUILD)/bench/gpu_bench.o $(BENCH_VK_OBJECTS)
+	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+-include $(BENCH_VK_OBJECTS:.o=.d) $(BUILD)/bench/gpu_bench.d

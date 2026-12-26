@@ -1,0 +1,288 @@
+// The renderer's CPU cost per draw, the plan that orders a submission, and texture tiling and upload. It takes the
+// guest state, shaders and helpers of latte_gpu_test. That file only compiles with its hooks around Vulkan calls, so
+// each draw also pays for a few counters.
+#define main latte_gpu_test_main
+#include "../latte_gpu_test.cpp"
+#undef main
+#include "bench.h"
+#include "gx2_vk_plan.h"
+
+// Only the pipeline cache tests that main would start need these.
+void check_pipeline_archive(gx2::vk::Device &) { std::abort(); }
+void check_archive_size(gx2::vk::Device &) { std::abort(); }
+
+namespace {
+int samples_wanted;
+
+// Times work() after two passes to warm up. prepare and verify are not timed. verify returns what the pass left
+// behind, and one pass that differs from expected stays in the report.
+template <class Prepare, class Work, class Verify>
+void measure(const char *name, const char *operation, double operations, const std::string &expected,
+             Prepare prepare, Work work, Verify verify) {
+    std::vector<double> samples;
+    std::string check = expected;
+    for (int n = -2; n < samples_wanted; n++) {
+        prepare();
+        const uint64_t start = bench::now_ns();
+        work();
+        const uint64_t took = bench::now_ns() - start;
+        if (n >= 0) samples.push_back(double(took) / operations);
+        if (const std::string result = verify(); result != expected) check = result;
+    }
+    bench::report(name, operation, samples, check, expected);
+}
+
+// Draws that each add 1/255 to the red of the target they cover, so a target counts its draws.
+void draws(const char *name, unsigned targets) {
+    using namespace gx2::vk;
+    constexpr unsigned count = 240;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    Raster raster(device,recorder,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    // MOV R0, C0 and export it, as blend_switch does.
+    gpu_word(ps,2); gpu_word(ps+4,(8u<<26) | (3<<18));
+    gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+    for (uint32_t i = 0; i < 4; ++i) {
+        gpu_word(ps+16+8*i,256 | (i<<10) | (i == 3 ? 1u<<31 : 0));
+        gpu_word(ps+20+8*i,(0x19<<7) | (1<<4) | (i<<29));
+    }
+    regs.ps_size = 48;
+    uint32_t pixel[1024]{std::bit_cast<uint32_t>(1/255.f)};
+    regs.ps_constants = pixel;
+    ++regs.ps_alu_gen;
+    state.blend[0] = {.color_src = 1,.color_dst = 1,.color_op = 0};
+    state.blend_enable_mask = 1;
+    std::vector<gx2::Surface> surfaces;
+    for (unsigned i = 0; i < targets; ++i) surfaces.push_back(fixture_surface(target + 0x4000*i));
+    std::string expected;
+    for (unsigned i = 0; i < targets; ++i) expected += std::to_string(count/targets) + "/";
+    measure(name,"draw",count,expected,[&] {
+        for (const auto &surface : surfaces) recorder.clear(resources.color(surface).image,{0,0,0,0});
+        recorder.finish(true);
+    },[&] {
+        resources.begin_batch();
+        for (unsigned i = 0; i < count; ++i) {
+            state.color_buffers[0].surface = surfaces[i%targets];
+            raster.draw(state,4,3,0,0,0,1);
+        }
+        raster.flush();
+        resources.end_batch();
+    },[&] {
+        std::string drawn;
+        for (const auto &surface : surfaces) {
+            const auto pixels = recorder.readback(resources.drawn_color(surface));
+            bool same = pixels.size() == 32*32*4;
+            for (size_t i = 0; i < pixels.size(); ++i) same &= pixels[i] == (i%4 ? 0 : pixels[0]);
+            drawn += (same ? std::to_string(pixels[0]) : "uneven") + "/";
+        }
+        return drawn;
+    });
+}
+
+// Checks step contents, draw boundaries and crop order outside the timed loop.
+std::string check_plan(const gx2::vk::Plan &plan, unsigned draw_count, unsigned crop_count, bool independent) {
+    using Kind = gx2::vk::PlanStep::Kind;
+    if (plan.crop_order.size() != crop_count || plan.boundary.size() != crop_count) return "bad crop arrays";
+    for (unsigned i = 0; i < crop_count; ++i) {
+        if (plan.crop_order[i] != i) return "bad crop order at " + std::to_string(i);
+        const size_t want_boundary = independent ? 0 : 4 * i + 4;
+        if (plan.boundary[i] != want_boundary) return "bad boundary at " + std::to_string(i);
+    }
+    if (independent) {
+        if (plan.steps.size() != 2) return "bad step count " + std::to_string(plan.steps.size());
+        const auto &crops_step = plan.steps[0], &draws_step = plan.steps[1];
+        if (crops_step.kind != Kind::Crops || crops_step.first != 0 || crops_step.count != crop_count)
+            return "bad crops step";
+        if (draws_step.kind != Kind::Draws || draws_step.first != 0 || draws_step.count != draw_count ||
+            draws_step.attachment_idx != 0)
+            return "bad draws step";
+    } else {
+        if (plan.steps.size() != 2 * crop_count) return "bad step count " + std::to_string(plan.steps.size());
+        for (unsigned i = 0; i < crop_count; ++i) {
+            const auto &draws_step = plan.steps[2 * i], &crop_step = plan.steps[2 * i + 1];
+            if (draws_step.kind != Kind::Draws || draws_step.first != 4 * i || draws_step.count != 4 ||
+                draws_step.attachment_idx != 0)
+                return "bad draws step at " + std::to_string(i);
+            if (crop_step.kind != Kind::Crops || crop_step.first != i || crop_step.count != 1)
+                return "bad crop step at " + std::to_string(i);
+        }
+    }
+    return "";
+}
+
+// 256 draws to one target with a copy after every fourth. Independent copies all move to the front, and copies of
+// what was just drawn all stay.
+void plans(const char *name, bool independent) {
+    using namespace gx2::vk;
+    constexpr unsigned draw_count = 256, crop_count = 64, repeats = 100;
+    static int images[2 + crop_count];
+    const PlanAccess target_image[] = {&images[0]}, texture[] = {&images[1]};
+    const std::vector<PlanDraw> planned(draw_count,{0,target_image,texture});
+    std::vector<PlanCrop> crops;
+    for (unsigned i = 0; i < crop_count; ++i)
+        crops.push_back({4*i + 4,independent ? texture[0] : target_image[0],&images[2+i]});
+    Plan plan;
+    uint64_t steps = 0;
+    measure(name,"plan of 256 draws",repeats,std::to_string((independent ? 2 : 2*crop_count)*repeats) + " steps",
+            [&] { steps = 0; },
+            [&] { for (unsigned i = 0; i < repeats; ++i) { plan_submission(planned,crops,plan); steps += plan.steps.size(); } },
+            [&] {
+                if (const std::string bad = check_plan(plan, draw_count, crop_count, independent); !bad.empty())
+                    return bad;
+                return std::to_string(steps) + " steps";
+            });
+}
+
+gx2::Surface volume(uint32_t mode) {
+    // RGBA8, 4 MiB.
+    return console_volume({0x1a,mode,256,256,16,1,0,0x300,0,0},ram,0x20000000);
+}
+
+// The tiled bytes read as the console does, one element at a time.
+std::string console_digests(uint32_t mode) {
+    unsigned right = 0, cases = 0;
+    for (const auto &c : kConsoleTiling) {
+        if (c.tile_mode != mode) continue;
+        const auto s = console_volume(c,ram,0x20000000);
+        std::vector<uint8_t> texels;
+        for (uint32_t slice = 0; slice < c.depth >> c.level; ++slice) {
+            uint32_t width, height;
+            const auto rows = gx2::read_level(s,c.level,slice,width,height);
+            texels.insert(texels.end(),rows.begin(),rows.end());
+        }
+        ++cases;
+        right += fnv1a(texels) == c.digest;
+    }
+    return right == cases && cases ? "console layout" : "not the console's layout";
+}
+
+std::vector<uint8_t> all_slices(const gx2::Surface &s) {
+    std::vector<uint8_t> texels;
+    texels.reserve(s.image_size);
+    for (uint32_t slice = 0; slice < s.depth; ++slice) {
+        uint32_t width, height;
+        const auto rows = gx2::read_level(s,0,slice,width,height);
+        texels.insert(texels.end(),rows.begin(),rows.end());
+    }
+    return texels;
+}
+
+void volumes(uint32_t mode) {
+    const std::string layout = console_digests(mode), suffix = std::to_string(mode);
+    auto s = volume(mode);
+    const double mib = double(s.width)*s.height*s.depth*4/(1 << 20);
+    // Texels that differ from each other, stored tiled.
+    std::vector<std::vector<uint8_t>> slices;
+    uint32_t value = 0;
+    for (uint32_t slice = 0; slice < s.depth; ++slice) {
+        std::vector<uint8_t> rows(s.width*s.height*4);
+        for (size_t i = 0; i < rows.size(); i += 4) { value = value*0x19660D + 0x3C6EF35F; std::memcpy(&rows[i],&value,4); }
+        slices.push_back(std::move(rows));
+    }
+    std::vector<uint8_t> linear;
+    for (const auto &rows : slices) linear.insert(linear.end(),rows.begin(),rows.end());
+    const std::string expected = "console layout " + bench::hex(fnv1a(linear));
+    const auto clear = [&] { std::memset(ram+s.image,0,s.image_size); };
+    measure(("gpu.tile_cpu_mode" + suffix).c_str(),"MiB",mib,expected,clear,
+            [&] { for (uint32_t slice = 0; slice < s.depth; ++slice) gx2::write_level(s,0,slice,slices[slice]); },
+            [&] { return layout + " " + bench::hex(fnv1a(all_slices(s))); });
+    std::vector<uint8_t> read;
+    measure(("gpu.detile_cpu_mode" + suffix).c_str(),"MiB",mib,expected,[] {},[&] { read = all_slices(s); },
+            [&] { return layout + " " + bench::hex(fnv1a(read)); });
+
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    gx2::Texture texture{};
+    texture.surface = s;
+    texture.view_num_mips = texture.view_num_slices = 1;
+    ImagePtr image;
+    // Slices of a volume are read back through a plane of their own.
+    const auto plane = std::make_shared<Image>(device,VkExtent2D{s.width,s.height});
+    const auto read_slice = [&](uint32_t slice) {
+        constexpr auto color = VK_IMAGE_ASPECT_COLOR_BIT;
+        constexpr auto from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        recorder.image_access(image,{color,0,1,0,1},from,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+        recorder.image_access(plane,{color,0,1,0,1},to,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkImageCopy copy{{color,0,0,1},{0,0,int32_t(slice)},{color,0,0,1},{},{s.width,s.height,1}};
+        vkCmdCopyImage(recorder.commands(),image->handle,from,plane->handle,to,1,&copy);
+        return recorder.readback(plane);
+    };
+    uint8_t flip = 0;
+    std::string uploaded;
+    // Each pass changes the first byte, or the texture would still be up to date.
+    measure(("gpu.upload_mode" + suffix).c_str(),"MiB",mib,"every texel",[&] {
+        slices[0][0] = ++flip;
+        gx2::write_level(s,0,0,slices[0]);
+    },[&] {
+        resources.invalidate(s.image,s.image_size);
+        image = resources.sample(texture).image;
+        recorder.finish(true);
+    },[&] {
+        for (uint32_t slice = 0; slice < s.depth; ++slice)
+            if (read_slice(slice) != slices[slice])
+                return "slice " + std::to_string(slice) + " differs";
+        return std::string("every texel");
+    });
+}
+
+bool has_device() {
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.pApplicationInfo = &app;
+    VkInstance instance{};
+    if (vkCreateInstance(&info,nullptr,&instance) != VK_SUCCESS) return false;
+    uint32_t count = 0;
+    vkEnumeratePhysicalDevices(instance,&count,nullptr);
+    vkDestroyInstance(instance,nullptr);
+    return count;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    if (!has_device()) {
+        std::fputs("gpu_bench: no Vulkan device\n",stderr);
+        return 77;
+    }
+    samples_wanted = bench::quick(argc,argv) ? 3 : 40;
+    setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
+    setenv("RECOMP_LATTE_CACHE_DIR","",1);
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"offscreen");
+    ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0));
+    if (ram == MAP_FAILED) return 1;
+    Process process;
+    process.mem = ram;
+    procs.push_back(&process);
+    std::thread render([&] {
+        ProcessScope scope(&process);
+        // The vertex and fetch shader and the triangle that latte_gpu_test's main sets up.
+        gpu_word(vs+4,0x13u<<23);
+        gpu_word(vs+8,60 | 1<<13 | 1<<15);
+        gpu_word(vs+12,(0x28u<<23) | (1u<<21) | 1<<3 | 4<<6 | 5<<9);
+        gpu_word(fs,2);
+        gpu_word(fs+4,(2u<<23) | (1u<<21));
+        gpu_word(fs+16,160<<8);
+        gpu_word(fs+20,(0x1Eu<<22) | 1<<12 | 4<<15 | 5<<18);
+        gpu_word(fs+24,2u<<16);
+        unsigned n = 0;
+        for (float pos : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions + 4*n++,std::bit_cast<uint32_t>(pos));
+        draws("gpu.draw",1);
+        draws("gpu.draw_target_switch",2);
+        plans("gpu.plan_independent",true);
+        plans("gpu.plan_dependent",false);
+        for (uint32_t mode : {3u,4u,7u}) volumes(mode);
+        display::quit(0);
+    });
+    const int status = display::run();
+    render.join();
+    gx2::shutdown_renderer(gpu);
+    display::close();
+    const bool validation_ok = display::validation_results().clean();
+    if (!validation_ok) fprintf(stderr, "gpu_bench: Vulkan validation reported errors\n");
+    return status || bench::failed || !validation_ok;
+}
