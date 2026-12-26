@@ -23,5 +23,7 @@ public:
     void reset_occlusion();
     bool has_open_queries() const;
     Counts take_counts();
+    // Pipeline lookups of the programs now kept, for tests.
+    uint64_t pipeline_lookups() const;
 };
 }

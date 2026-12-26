@@ -4018,6 +4018,22 @@ struct EnvGuard {
     }
 };
 
+// Compiles the stopgap of alpha_program() in advance.
+void prepare_alpha_program(gx2::vk::Device &device, uint64_t title) {
+    const auto stored = [](uint32_t address, uint32_t size, const uint32_t *regs, unsigned count) {
+        gx2::StoredShader out{std::string(reinterpret_cast<const char *>(ram+address),size),{}};
+        std::copy_n(regs,count,out.regs.begin());
+        return out;
+    };
+    gx2::ShaderRegisters regs{};
+    triangle_state(regs);
+    write_ps(regs,alpha_program());
+    const gx2::ShaderFiles files{.vertex = {stored(vs,regs.vs_size,regs.vs,52)},.pixel = {stored(ps,regs.ps_size,regs.ps,41)},.pairs = {{0,0}}};
+    const std::atomic<bool> cancel{};
+    const auto result = gx2::vk::prepare_shaders(device,title,files,1,cancel,{},[](const auto &) { assert(false); });
+    assert(result.complete && result.saved && result.compiled == 2 && !result.failed);
+}
+
 // Draws use a prepared stopgap until the exact pipeline is ready, then the exact one, and both test alpha alike.
 // A pair missing from the set never gets a stopgap.
 void stopgap_pipelines() {
@@ -4029,20 +4045,7 @@ void stopgap_pipelines() {
     unsetenv("RECOMP_LATTE_GENERIC_FIRST");
     unsetenv("RECOMP_LATTE_SYNC_SHADERS");
     constexpr uint64_t title = 13;
-    const auto stored = [](uint32_t address, uint32_t size, const uint32_t *regs, unsigned count) {
-        gx2::StoredShader out{std::string(reinterpret_cast<const char *>(ram+address),size),{}};
-        std::copy_n(regs,count,out.regs.begin());
-        return out;
-    };
-    {
-        gx2::ShaderRegisters regs{};
-        triangle_state(regs);
-        write_ps(regs,alpha_program());
-        const gx2::ShaderFiles files{.vertex = {stored(vs,regs.vs_size,regs.vs,52)},.pixel = {stored(ps,regs.ps_size,regs.ps,41)},.pairs = {{0,0}}};
-        const std::atomic<bool> cancel{};
-        const auto result = prepare_shaders(device,title,files,1,cancel,{},[](const auto &) { assert(false); });
-        assert(result.complete && result.saved && result.compiled == 2 && !result.failed);
-    }
+    prepare_alpha_program(device,title);
     bool held = true;
     std::atomic<unsigned> waiting{};
     before_stages = [&](VkPipelineCache cache, const VkGraphicsPipelineCreateInfo &) {
@@ -4164,6 +4167,123 @@ void stopgap_pipelines() {
     assert(!draws_stopgaps());
     unsetenv("RECOMP_LATTE_SYNC_SHADERS");
     assert(draws_stopgaps());
+}
+
+// A draw looks its pipeline up once, plus once for a stopgap, however the exact pipeline is obtained.
+void pipeline_lookups() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    if (!device.fast_pipeline_link) return;
+    EnvGuard generic_env("RECOMP_LATTE_GENERIC_FIRST");
+    EnvGuard sync_env("RECOMP_LATTE_SYNC_SHADERS");
+    unsetenv("RECOMP_LATTE_GENERIC_FIRST");
+    unsetenv("RECOMP_LATTE_SYNC_SHADERS");
+    constexpr uint64_t title = 14;
+    prepare_alpha_program(device,title);
+
+    // Holds only the exact vertex stage, which was not prepared, leaving another worker free for the stopgap.
+    bool held{}, fail{};
+    unsigned exact_stages{};
+    before_stages = [&](VkPipelineCache cache, const VkGraphicsPipelineCreateInfo &info) {
+        if (cache != device.pipeline_cache() || info.stageCount != 1 ||
+            info.pStages[0].stage != VK_SHADER_STAGE_VERTEX_BIT)
+            return;
+        std::unique_lock lock(pipeline_mutex);
+        ++exact_stages;
+        pipeline_ready.notify_all();
+        assert(pipeline_ready.wait_for(lock,std::chrono::seconds(60),[&] { return !held; }));
+        if (std::exchange(fail,false)) throw PrewarmFailure{};
+    };
+    const auto hold = [&](bool failing) {
+        std::lock_guard lock(pipeline_mutex);
+        held = true;
+        fail = failing;
+        exact_stages = 0;
+    };
+    const auto release = [&] {
+        {
+            std::lock_guard lock(pipeline_mutex);
+            held = false;
+        }
+        pipeline_ready.notify_all();
+    };
+    const auto wait_for_stages = [&](unsigned count) {
+        std::unique_lock lock(pipeline_mutex);
+        assert(pipeline_ready.wait_for(lock,std::chrono::seconds(15),[&] { return exact_stages >= count; }));
+    };
+    const auto draw = [&](AluRig &rig) {
+        const auto before = rig.raster.pipeline_lookups();
+        rig.constants = {f(1),f(2),f(3),f(4)};
+        const auto pixels = rig.draw(alpha_program());
+        const float want[4]{1,2,3,4};
+        assert(!std::memcmp(pixels.data(),want,sizeof(want)));
+        const auto counts = rig.raster.take_counts();
+        const auto lookups = rig.raster.pipeline_lookups() - before;
+        if (lookups != 1 + counts.stopgaps)
+            std::fprintf(stderr,"a draw with %llu stopgaps made %llu pipeline lookups\n",
+                         (unsigned long long)counts.stopgaps,(unsigned long long)lookups);
+        assert(lookups == 1 + counts.stopgaps);
+        return counts;
+    };
+    const auto settle = [&](AluRig &rig) {
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while (draw(rig).stopgaps) assert(std::chrono::steady_clock::now() < deadline);
+        while (true) {
+            const auto binds = optimized_binds.load();
+            const auto counts = draw(rig);
+            assert(!counts.stopgaps);
+            if (optimized_binds > binds) break;
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto binds = optimized_binds.load();
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto counts = draw(rig);
+            assert(!counts.stopgaps && !counts.pipelines);
+        }
+        assert(optimized_binds == binds + 8);
+    };
+    {
+        // Nothing is archived yet.
+        optimized_pipeline = VK_NULL_HANDLE;
+        hold(false);
+        AluRig rig(title);
+        auto counts = draw(rig);
+        assert(counts.stopgaps == 1 && counts.pipelines == 2 && !counts.cached);
+        wait_for_stages(1);
+        counts = draw(rig);
+        assert(counts.stopgaps == 1 && !counts.pipelines);
+        release();
+        settle(rig);
+    }
+    {
+        // The archive has the pipeline before the first draw.
+        optimized_pipeline = VK_NULL_HANDLE;
+        const auto links = fast_links.load();
+        AluRig rig(title);
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while (fast_links == links) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto counts = draw(rig);
+        assert(counts.pipelines == 1 + counts.stopgaps && counts.cached == 1);
+        settle(rig);
+    }
+    {
+        // The first draw takes a pipeline from the archive that then fails, so a later one builds it again.
+        optimized_pipeline = VK_NULL_HANDLE;
+        hold(true);
+        AluRig rig(title);
+        wait_for_stages(1);
+        const auto counts = draw(rig);
+        assert(counts.stopgaps == 1 && counts.pipelines == 2 && counts.cached == 1);
+        release();
+        settle(rig);
+        // Only the vertex stage failed and is compiled again.
+        assert(!fail && exact_stages == 2);
+    }
+    before_stages = {};
 }
 
 void dirty_draw() {
@@ -20237,6 +20357,7 @@ int main(int argc, char **argv) {
     bool async = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "async-full") ||
                              !strcmp(argv[1],"prewarm-seed") || !strcmp(argv[1],"prewarm-hit") ||
                              !strcmp(argv[1],"prewarm-priority") || !strcmp(argv[1],"prewarm-capture") || !strcmp(argv[1],"prepared-shaders") || !strcmp(argv[1],"stopgap-pipelines") ||
+                             !strcmp(argv[1],"pipeline-lookups") ||
                              !strcmp(argv[1],"async-shader-failure") || !strcmp(argv[1],"offset-target-readback"));
     bool icon_test = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "sync-icon"));
     if (async) unsetenv("RECOMP_LATTE_SYNC_SHADERS");
@@ -20349,6 +20470,7 @@ int main(int argc, char **argv) {
             else if (name == "cube-view-types") hw::cube_view_types();
             else if (name == "alpha-compare") { hw::AluRig rig; hw::alpha_compare(rig); assert(rig.raster.take_counts().pipelines == 2); }
             else if (name == "stopgap-pipelines") hw::stopgap_pipelines();
+            else if (name == "pipeline-lookups") hw::pipeline_lookups();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
             else if (name == "depth-array-views") {

@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
     run("prewarm-priority", dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir,
                                  RECOMP_VK_VALIDATION="1", RECOMP_VK_DISABLE_OPTIONAL="1"))
 
-for mode in ("prewarm-capture", "archive-size", "prepared-shaders", "stopgap-pipelines"):
+for mode in ("prewarm-capture", "archive-size", "prepared-shaders", "stopgap-pipelines", "pipeline-lookups"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         run(mode, dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1"))
 
