@@ -2,6 +2,7 @@
 #include "gx2_page_table.h"
 #include "host_cores.h"
 #include "host_workers.h"
+#include "render_lock.h"
 #include "runtime.h"
 #include <algorithm>
 #include <array>
@@ -2628,7 +2629,7 @@ inline void WriteTracker::publish(TextureSpan span) {
 struct DisplayListTracker {
     GuestPageTable &pages;
     WriteTracker &writes;
-    std::recursive_mutex &lock;
+    RenderLock &lock;
     // A lookup can hold the binding across renderer teardown.
     std::shared_ptr<GuestPageTable> owner{};
     std::atomic<bool> detached{};

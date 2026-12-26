@@ -6,6 +6,7 @@
 #include "import_trace.h"
 #include "gx2_vk_scan.h"
 #include "gx2_vk_scale.h"
+#include "render_lock.h"
 #include "latte_stats.h"
 #include "pad_script.h"
 #include <bit>
@@ -76,10 +77,10 @@ std::deque<uint32_t> capture_frames() {
 
 class Renderer final : public Backend {
     struct RenderGuard {
-        std::recursive_mutex &lock;
+        RenderLock &lock;
         guest_clock::PauseGuard clock_pause;
         bool locked = false;
-        explicit RenderGuard(std::recursive_mutex &m) : lock(m) {
+        explicit RenderGuard(RenderLock &m) : lock(m) {
             if (!lock.try_lock()) {
                 auto hooks = sched_lock_hooks();
                 bool had = hooks.unlock_raw ? hooks.unlock_raw() : false;
@@ -99,7 +100,7 @@ class Renderer final : public Backend {
         RenderGuard(const RenderGuard &) = delete;
         RenderGuard &operator=(const RenderGuard &) = delete;
     };
-    std::recursive_mutex render_lock;
+    RenderLock render_lock;
     static display::Graphics open_graphics() {
         if (!tls_process || !tls_process->bundle) return display::open_vulkan();
         return display::open_vulkan([title = tls_process->bundle->title_id](Device &device) {
@@ -235,6 +236,10 @@ public:
     void prepare_startup() override {
         RenderGuard guard(render_lock);
         context();
+    }
+    void run_batch(const std::function<void()> &commands) override {
+        RenderGuard guard(render_lock);
+        commands();
     }
     std::weak_ptr<DisplayListTracker> display_list_tracker() override {
         RenderGuard guard(render_lock);

@@ -8,6 +8,7 @@
 #include "runtime.h"
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <vector>
 
 namespace gx2 {
@@ -260,6 +261,8 @@ struct Backend {
     virtual void prepare_shutdown() {}
     virtual void prepare_startup() {}
     virtual std::weak_ptr<DisplayListTracker> display_list_tracker() { return {}; }
+    // Runs commands without letting another thread's renderer calls in between. They must not wait for the guest.
+    virtual void run_batch(const std::function<void()> &commands) { commands(); }
     virtual void draw(const State &state, uint32_t mode, uint32_t count, uint32_t index_type, uint32_t indices,
                       uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate = {}) = 0;
     virtual void clear_color(uint32_t buffer, const float rgba[4]) = 0;

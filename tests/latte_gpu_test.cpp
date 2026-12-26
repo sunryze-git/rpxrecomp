@@ -6133,7 +6133,7 @@ void static_geometry_epoch_fast_path() {
     auto &dev = display::open_vulkan().device;
     Recorder rec(dev);
     Resources resources(dev, rec, ram);
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     auto binding = resources.display_list_tracker(lock).lock();
     const bool tracked = binding && binding->writes.is_available();
     constexpr uint32_t vb_addr = 0x22000;
@@ -14524,7 +14524,7 @@ void geometry_tracking() {
     const auto before_publish = pages.page_dirty_epoch(0x40000);
     resources.guest_changed(0x40000,4,0,0,true);
     assert(pages.page_dirty_epoch(0x40000) > before_publish);
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     latte::Processor cp(mapped_memory,[] { return uint64_t(0); });
     cp.set_display_list_tracker(resources.display_list_tracker(lock));
     st32(0x40000,0xC0012D00);
@@ -16246,7 +16246,7 @@ void tracked_arena() {
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder,ram);
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     auto binding = resources.display_list_tracker(lock).lock();
     assert(binding && binding->writes.track(left));
     {
@@ -16308,7 +16308,7 @@ void ordered_texture_watches() {
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder,ram);
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     auto binding = resources.display_list_tracker(lock).lock();
     std::array<gx2::Texture,4> textures{};
     for (unsigned i = 0; i < textures.size(); ++i) {
@@ -16515,7 +16515,7 @@ void lazy_uniform_invalidation() {
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder,ram);
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     auto binding = resources.display_list_tracker(lock).lock();
     const bool tracked = binding && binding->writes.is_available();
 
@@ -16673,7 +16673,7 @@ void hot_page_disarmament() {
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder,ram);
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     auto binding = resources.display_list_tracker(lock).lock();
     const bool tracked = binding && binding->writes.is_available();
     auto &pages = resources.guest_page_table();
@@ -17070,7 +17070,7 @@ void geometry_cooldown() {
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder,ram);
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     auto binding = resources.display_list_tracker(lock).lock();
     if (!binding || !binding->writes.is_available()) {
         std::printf("geometry-cooldown: no write tracking\n");
@@ -17875,7 +17875,7 @@ void tiered_sync_uffd() {
         auto &device = display::open_vulkan().device;
         Recorder recorder(device);
         Resources resources(device, recorder, ram);
-        std::recursive_mutex lock;
+        gx2::RenderLock lock;
         auto binding = resources.display_list_tracker(lock).lock();
         assert(binding && binding->writes.is_sync_mode());
 

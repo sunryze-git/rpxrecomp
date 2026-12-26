@@ -735,7 +735,7 @@ public:
                      bool allow_swizzle = true);
     ~Resources();
     void detach_watches();
-    std::weak_ptr<DisplayListTracker> display_list_tracker(std::recursive_mutex &lock) {
+    std::weak_ptr<DisplayListTracker> display_list_tracker(RenderLock &lock) {
         if (!display_lists && writes.is_available())
             display_lists = std::make_shared<DisplayListTracker>(page_table,writes,lock,pages);
         return display_lists;

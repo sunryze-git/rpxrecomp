@@ -5,6 +5,7 @@
 #include "gx2_vk_raster.h"
 #include "kernel.h"
 #include "process_stubs.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -27,11 +28,21 @@ std::map<std::string, ppc_func_t *> &functions() {
 
 struct Renderer : gx2::Backend {
     unsigned draws = 0, copies = 0, batches = 0;
+    // Command batches that run now, and what the last draw got.
+    unsigned nested = 0, draw_nested = 0;
+    std::vector<uint32_t> draw_args;
     gx2::State last;
     bool color_set = false, depth_set = false, texture_set = false, depth_test = false;
-    void draw(const gx2::State &s, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-              std::span<const uint8_t>) override {
+    void run_batch(const std::function<void()> &commands) override {
+        ++nested;
+        commands();
+        --nested;
+    }
+    void draw(const gx2::State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t indices, uint32_t offset,
+              uint32_t instances, std::span<const uint8_t>) override {
         ++draws;
+        draw_nested = nested;
+        draw_args = {mode, count, type, indices, offset, instances};
         last = s;
         depth_test = s.depth_test;
         color_set = s.color_set[0];
@@ -49,10 +60,19 @@ struct Renderer : gx2::Backend {
 };
 Renderer *recorder;
 
-uint32_t call(const char *name, std::initializer_list<uint32_t> args) {
+uint32_t call(const char *name, std::initializer_list<uint32_t> args, std::initializer_list<double> floats = {}) {
     PPCContext c{};
-    unsigned n = 3;
-    for (uint32_t arg : args) c.r[n++] = arg;
+    // The arguments after the eighth are on the stack.
+    constexpr uint32_t stack = 0x18000;
+    c.r[1] = stack;
+    unsigned n = 0;
+    for (uint32_t arg : args) {
+        if (n < 8) c.r[3 + n] = arg;
+        else st32(stack + 8 + 4 * (n - 8), arg);
+        ++n;
+    }
+    n = 1;
+    for (double arg : floats) c.f[n++] = arg;
     functions().at(name)(&c);
     return c.r[3];
 }
@@ -184,6 +204,65 @@ void display_lists() {
         size = record(list + kListBytes, [&] { call("GX2CallDisplayList", {list, size}); });
         list += kListBytes;
     }
+}
+
+// A command does the same at once, from a list and from a list that a list calls. Recording it does nothing.
+void command_arguments() {
+    constexpr uint32_t values = 0x16000, outer = kList + 0x1000;
+    for (uint32_t n = 0; n < 8; ++n) st32(values + 4 * n, 0x11111111 * (n + 1));
+    std::memset(MEM(kTexture), 0, sizeof(gx2::Texture));
+    surface(kTexture, kSource);
+    const auto commands = [&] {
+        call("GX2SetVertexUniformReg", {8, 4, values});
+        call("GX2SetPixelUniformReg", {1016, 8, values});
+        call("GX2SetPixelTexture", {kTexture, 5});
+        call("GX2SetAlphaTest", {1, 4}, {0.25});
+        // Stencil and depth, then the back operations, of which five are on the stack.
+        call("GX2SetDepthStencilControl", {1, 0, 3, 1, 1, 2, 3, 4, 5, 6, 7, 1, 2});
+        call("GX2DrawIndexedEx", {4, 6, 9, kSource, 7, 2});
+    };
+    const auto check = [&](unsigned nested) {
+        const auto &s = recorder->last;
+        for (uint32_t n = 0; n < 8; ++n) {
+            if (n < 4) assert(std::memcmp(&s.vertex_uniforms[8 + n], MEM(values + 4 * n), 4) == 0);
+            assert(std::memcmp(&s.pixel_uniforms[1016 + n], MEM(values + 4 * n), 4) == 0);
+        }
+        assert(s.pixel_texture_set[5] && s.pixel_textures[5].surface.image == kSource);
+        assert(s.alpha_test && s.alpha_func == 4 && s.alpha_ref == 0.25f);
+        assert(s.depth_test && !s.depth_write && s.stencil_test && s.back_stencil && s.depth_func == 3);
+        const uint32_t front[]{2, 3, 4, 5}, back[]{6, 7, 1, 2};
+        assert(std::ranges::equal(s.stencil_front, front) && std::ranges::equal(s.stencil_back, back));
+        assert((recorder->draw_args == std::vector<uint32_t>{4, 6, 9, kSource, 7, 2}));
+        assert(recorder->draw_nested == nested && !recorder->nested);
+    };
+    // Each way starts from other values.
+    const auto reset = [] {
+        call("GX2SetDefaultState", {});
+        call("GX2SetPixelTexture", {0, 5});
+        std::memset(MEM(kList + 0x2000), 0, 32);
+        call("GX2SetVertexUniformReg", {8, 4, kList + 0x2000});
+        call("GX2SetPixelUniformReg", {1016, 8, kList + 0x2000});
+        call("GX2DrawEx", {0, 0, 0, 0});
+        assert(!recorder->last.pixel_texture_set[5] && !recorder->last.alpha_test && !recorder->last.pixel_uniforms[1016]);
+    };
+    reset();
+    commands();
+    check(0);
+    reset();
+    unsigned before = recorder->draws;
+    call("GX2BeginDisplayListEx", {kList, 0x800, 0});
+    commands();
+    const uint32_t size = call("GX2EndDisplayList", {kList});
+    assert(recorder->draws == before);
+    call("GX2CallDisplayList", {kList, size});
+    check(1);
+    reset();
+    before = recorder->draws;
+    const uint32_t outer_size = record(outer, [&] { call("GX2DirectCallDisplayList", {kList, size}); });
+    assert(recorder->draws == before);
+    call("GX2CallDisplayList", {outer, outer_size});
+    assert(recorder->draws == before + 1);
+    check(2);
 }
 
 void fetch_shaders() {
@@ -367,6 +446,7 @@ int main() {
     bound_surfaces();
     context_setup();
     display_lists();
+    command_arguments();
     fetch_shaders();
     generations();
     batches();

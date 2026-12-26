@@ -103,7 +103,7 @@ void submit(latte::Processor &cp, std::initializer_list<uint32_t> words) {
 struct ListFixture {
     gx2::GuestPageTable pages;
     gx2::WriteTracker writes{ram,&pages};
-    std::recursive_mutex lock;
+    gx2::RenderLock lock;
     std::shared_ptr<gx2::DisplayListTracker> tracker = std::make_shared<gx2::DisplayListTracker>(pages,writes,lock);
     bool watched(uint32_t addr) const { return pages.range_has_flag(addr,1,gx2::PageKind::DisplayList); }
 };

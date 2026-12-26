@@ -330,12 +330,23 @@ void submit(PPCContext *c, uint32_t id, const uint8_t *data = nullptr, uint32_t 
     list.used += words * 4;
 }
 
+// submit() for a command whose function is known here, which most calls can run at once.
+template <void (*run)(const Args &), uint32_t ints, uint32_t floats>
+void submit_command(PPCContext *c, uint32_t id, const uint8_t *data = nullptr, uint32_t data_words = 0) {
+    if (g_log || recording().start) [[unlikely]] return submit(c, id, data, data_words);
+    Args args{};
+    for (uint32_t n = 0; n < ints; n++) args.i[n] = n < 8 ? c->r[3 + n] : ld32(c->r[1] + 8 + 4 * (n - 8));
+    for (uint32_t n = 0; n < floats; n++) args.f[n] = (float)c->f[1 + n];
+    args.data = data;
+    backend();
+    run(args);
+}
+
 // As deep as the command processor follows indirect buffers. A list can call itself.
 constexpr uint32_t kMaxListDepth = 8;
 
 void replay(uint32_t list, uint32_t size, uint32_t depth) {
     if (depth >= kMaxListDepth) return;
-    backend();
     if (g_log_lists) {
         std::string words;
         char text[16];
@@ -345,22 +356,24 @@ void replay(uint32_t list, uint32_t size, uint32_t depth) {
         }
         log_line("list %08X size %X:%s", list, size, words.c_str());
     }
-    for (uint32_t offset = 0; offset + 4 <= size;) {
-        uint32_t header = ld32(list + offset);
-        uint32_t id = header >> 16, words = header & 0xFFFF;
-        if (id == 0 || id >= commands().size() || words == 0) {
-            offset += 4;
-            continue;
+    backend().run_batch([&] {
+        for (uint32_t offset = 0; offset + 4 <= size;) {
+            uint32_t header = ld32(list + offset);
+            uint32_t id = header >> 16, words = header & 0xFFFF;
+            if (id == 0 || id >= commands().size() || words == 0) {
+                offset += 4;
+                continue;
+            }
+            const Command &command = commands()[id];
+            Args args{};
+            args.depth = depth + 1;
+            for (uint32_t n = 0; n < command.ints; n++) args.i[n] = ld32(list + offset + 4 + 4 * n);
+            memcpy(args.f, MEM(list + offset + 4 + 4 * command.ints), 4 * command.floats);
+            args.data = MEM(list + offset + 4 + 4 * (command.ints + command.floats));
+            run_command(id, args);
+            offset += words * 4;
         }
-        const Command &command = commands()[id];
-        Args args{};
-        args.depth = depth + 1;
-        for (uint32_t n = 0; n < command.ints; n++) args.i[n] = ld32(list + offset + 4 + 4 * n);
-        memcpy(args.f, MEM(list + offset + 4 + 4 * command.ints), 4 * command.floats);
-        args.data = MEM(list + offset + 4 + 4 * (command.ints + command.floats));
-        run_command(id, args);
-        offset += words * 4;
-    }
+    });
 }
 
 void set_blend_reg(uint32_t target, uint32_t reg) {
@@ -414,7 +427,7 @@ void gx2::release_process(Process &process) {
 #define GX2_COMMAND(name, ints, floats)                                              \
     static void run_##name(const Args &a);                                           \
     static const uint32_t id_##name = add_command(#name, ints, floats, run_##name);  \
-    HLE(name) { submit(c, id_##name); }                                              \
+    HLE(name) { submit_command<run_##name, ints, floats>(c, id_##name); }            \
     static void run_##name([[maybe_unused]] const Args &a)
 
 // Commands that take a structure carry a copy of it, so a display list does not depend on the
@@ -422,7 +435,10 @@ void gx2::release_process(Process &process) {
 #define GX2_STRUCT_COMMAND(name, ints, type)                                             \
     static void run_##name(const Args &a);                                               \
     static const uint32_t id_##name = add_command(#name, ints, 0, run_##name);           \
-    HLE(name) { submit(c, id_##name, ARG(0) ? MEM(ARG(0)) : nullptr, ARG(0) ? sizeof(type) / 4 : 0); } \
+    HLE(name) {                                                                          \
+        submit_command<run_##name, ints, 0>(c, id_##name, ARG(0) ? MEM(ARG(0)) : nullptr, \
+                                            ARG(0) ? sizeof(type) / 4 : 0);              \
+    }                                                                                    \
     static void run_##name([[maybe_unused]] const Args &a)
 
 // The register structures of the *Reg calls, as the program fills them in.
@@ -706,10 +722,10 @@ static void run_pixel_uniforms(const Args &a) { set_uniforms(1, a); }
 static const uint32_t id_vertex_uniforms = add_command("GX2SetVertexUniformReg", 2, 0, run_vertex_uniforms);
 static const uint32_t id_pixel_uniforms = add_command("GX2SetPixelUniformReg", 2, 0, run_pixel_uniforms);
 HLE(GX2SetVertexUniformReg) {
-    if (uniforms_fit(ARG(0), ARG(1))) submit(c, id_vertex_uniforms, MEM(ARG(2)), ARG(1));
+    if (uniforms_fit(ARG(0), ARG(1))) submit_command<run_vertex_uniforms, 2, 0>(c, id_vertex_uniforms, MEM(ARG(2)), ARG(1));
 }
 HLE(GX2SetPixelUniformReg) {
-    if (uniforms_fit(ARG(0), ARG(1))) submit(c, id_pixel_uniforms, MEM(ARG(2)), ARG(1));
+    if (uniforms_fit(ARG(0), ARG(1))) submit_command<run_pixel_uniforms, 2, 0>(c, id_pixel_uniforms, MEM(ARG(2)), ARG(1));
 }
 
 HLE(GX2BeginDisplayListEx) {

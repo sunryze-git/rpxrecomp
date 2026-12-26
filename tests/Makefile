@@ -668,7 +668,7 @@ $(BUILD)/ucdb_test: ucdb_test.cpp check.h files.h ../runtime/ucdb.cpp ../runtime
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
 
-$(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
+$(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h ../runtime/render_lock.h \
     ../runtime/gx2_page_table.h ../runtime/host_workers.h ../runtime/host_cores.h
 
 $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../runtime/performance.h
@@ -901,8 +901,10 @@ $(BUILD)/gx2_page_table_test: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h 
 
 .PHONY: check-surface
 check: check-surface
-check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan $(BUILD)/gx2_hle_test
+check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan $(BUILD)/gx2_hle_test $(BUILD)/render_lock_test $(BUILD)/render_lock_test_tsan
 	$(BUILD)/gx2_hle_test
+	$(BUILD)/render_lock_test
+	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/render_lock_test_tsan
 	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test > $(BUILD)/surface_serial.txt
 	RECOMP_HOST_WORKERS=4 $(BUILD)/surface_test > $(BUILD)/surface_workers.txt
 	cmp $(BUILD)/surface_serial.txt $(BUILD)/surface_workers.txt
@@ -928,6 +930,12 @@ $(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
 $(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
+$(BUILD)/render_lock_test: render_lock_test.cpp ../runtime/render_lock.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ render_lock_test.cpp -lpthread
+$(BUILD)/render_lock_test_tsan: render_lock_test.cpp ../runtime/render_lock.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ render_lock_test.cpp -lpthread
 $(BUILD)/gx2_hle_test: gx2_hle_test.cpp process_stubs.h ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/gx2_fetch.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
@@ -972,7 +980,7 @@ check-bench:
 check-guard-tool:
 	python3 guard_tool_test.py
 
-$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h ../runtime/host_cores.h
+$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/render_lock.h ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread
 
