@@ -42,6 +42,8 @@ The host renders with Vulkan.
 - Direct shaders normally read register addresses from push constants, even without push
   descriptors.
 - Packed slots occupy those addresses, so both stages then read them from stage data instead.
+- A draw that differs from the last one only in its register constants repeats that draw's packet. Anything else
+  that changes takes the whole path.
 
 ### Texture uploads
 

@@ -494,6 +494,8 @@ struct Program {
     uint8_t ps_output_mask{};
     // Whether any texture use compares depth. Such uses may need a soft border whatever the sampler says.
     bool vs_has_comparison{true}, ps_has_comparison{true};
+    // Whether the fragment shader reads texture records even when it gets its slots another way.
+    bool ps_reads_records{true};
     uint64_t last_used{};
 };
 
@@ -1881,6 +1883,15 @@ struct Raster::Impl {
         kUseKeepsBinding = 2,
         kUseDepthFeedback = 4,
         kUseSoftBorder = 8,
+        // The sampler registers and the view's format alone chose the sampler.
+        kUsePlainSampler = 16,
+    };
+    // The sampler of the last draw's use, for a use whose sampler registers did not change.
+    struct KeptSampler {
+        VkSampler handle;
+        uint32_t slot;
+        VkFormat format;
+        uint64_t graphics;
     };
     struct DrawIndices {
         Recorder::BufferSlice slice;
@@ -1920,6 +1931,10 @@ struct Raster::Impl {
         int32_t base_vertex{};
         abi::DeviceAddressWords fetch_records{};
         uint32_t fetch_count{};
+        std::array<uint32_t,7> pushed_textures{};
+        const ShaderRegisters *regs{};
+        // Whether repeat_draw() can take everything but the ALU constants from this draw's packet.
+        bool repeatable{};
     } previous;
     std::vector<uint8_t> capture_uses;
     std::array<uint32_t, 1024> converted_alu{};
@@ -2823,6 +2838,12 @@ struct Raster::Impl {
                 out.ps_shadow_mask = ps_masks.shadow_mask;
                 out.vs_has_comparison = std::ranges::any_of(out.vs.reflection.textures, &abi::TextureUseDesc::comparison);
                 out.ps_has_comparison = std::ranges::any_of(out.ps.reflection.textures, &abi::TextureUseDesc::comparison);
+                // General comparisons need the component map and the depth reference mode.
+                out.ps_reads_records = std::ranges::any_of(out.ps.reflection.textures, [](const auto &use) {
+                    return (use.comparison && !use.view_class.unorm_shadow_rrrr) ||
+                           use.gather || use.half_offset || use.size_query || use.lod_query ||
+                           use.view_class.snorm_rgb10() || use.view_class.dim == abi::ViewDim::D2Array ||
+                           use.explicit_volume_lod || (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3); });
                 for (const auto &u : out.vs.reflection.textures)
                     if (u.texture_unit < 16) out.vs_tex_mask |= uint16_t(1u << u.texture_unit);
                 out.ps_tex_mask |= out.ps.typed_constant_mask;
@@ -3010,6 +3031,7 @@ struct Raster::Impl {
         VkImageAspectFlags ds_writes = 0;
         std::array<const Packet::TextureUse *,abi::kPushTextureCount> pushed{};
         issue_tex_indices.clear();
+        uint32_t prev_tex_first = UINT32_MAX, prev_tex_count = 0;
         for (auto &draw : group) {
             if (draw.deferred_idx != UINT32_MAX) {
                 try {
@@ -3024,6 +3046,9 @@ struct Raster::Impl {
             if (!draw.ready) continue;
             active = true;
             if (att.depth.image) ds_writes |= depth_stencil_writes(draw_states[draw.dynamic_idx]);
+            if (!draw.tex_count || (draw.tex_first == prev_tex_first && draw.tex_count == prev_tex_count)) continue;
+            prev_tex_first = draw.tex_first;
+            prev_tex_count = draw.tex_count;
             // Each descriptor slot identifies a particular image view and layout.
             for (uint32_t ti = draw.tex_first, te = draw.tex_first + draw.tex_count; ti < te; ++ti) {
                 const auto &t = all_textures[ti];
@@ -3605,7 +3630,8 @@ struct Raster::Impl {
                          std::vector<Packet::TextureUse> &tex_out,
                          bool push_descriptors = false,
                          std::vector<ImagePtr> *extra_images = nullptr,
-                         bool depth_writes = false, bool allow_depth_feedback = false) {
+                         bool depth_writes = false, bool allow_depth_feedback = false,
+                         const std::optional<KeptSampler> &kept = {}) {
         for (size_t n = 0; n < uses.size(); ++n) {
             const auto &use = uses[n];
             auto &found = flags[n];
@@ -3759,6 +3785,16 @@ struct Raster::Impl {
             }
             if (use.view_class.snorm_rgb10()) found |= kUseSoftBorder;
             if (use.samplerless()) continue;
+            // sampler_words() depends on the texture only by whether it is 1D.
+            const bool planar = bound && texture.surface.dim != 0;
+            if (kept && planar && kept->format == v_fmt && kept->graphics == r.graphics_state_epoch()) {
+                tex_out.back().sampler = kept->handle;
+                rec.sampler_slot = kept->slot;
+                if (!push_descriptors) r.reuse_slot(abi::kBindlessSamplerBinding,kept->slot);
+                found |= kUsePlainSampler;
+                continue;
+            }
+            ++counts.sampler_lookups;
             auto sampler = sampler_words((vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit],
                                          bound && texture.surface.dim == 0, use.texel_axes);
             // RGBA cube gathers filter at level zero independently of the guest sampler.
@@ -3827,6 +3863,10 @@ struct Raster::Impl {
             Resources::SamplerResolution resolved{};
             if ((w0 & 7u) <= max_fast_wrap && ((w0 >> 3) & 7u) <= max_fast_wrap && ((w0 >> 6) & 7u) <= max_fast_wrap) {
                 resolved.key = Resources::plain_sampler_key(words, linear, use.comparison, is_int);
+                // The other uses also put sampler fields into their record.
+                if (planar && use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa && !use.view_class.snorm_rgb10() &&
+                    !use.comparison && !use.gather && !use.half_offset && !use.lod_query && !use.explicit_volume_lod && !minor)
+                    found |= kUsePlainSampler;
             } else {
                 const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim <= 1 &&
                     use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
@@ -3867,18 +3907,23 @@ struct Raster::Impl {
             }
         }
     }
-    static void push_textures(abi::PushConstants &push, std::span<const abi::TextureRecord> textures) {
-        uint32_t images[4]{}, samplers[3]{};
+    // Four words of image slots, then three of sampler slots.
+    using PushedTextures = std::array<uint32_t,7>;
+    static PushedTextures pack_textures(std::span<const abi::TextureRecord> textures) {
+        PushedTextures words{};
         constexpr uint32_t mask = (1u << abi::kPushSamplerBits)-1;
         for (size_t i = 0; i < textures.size(); ++i) {
-            images[i/2] |= textures[i].image_slot << (16*(i%2));
-            samplers[i/3] |= (textures[i].sampler_slot & mask) << (abi::kPushSamplerBits*(i%3));
+            words[i/2] |= textures[i].image_slot << (16*(i%2));
+            words[4 + i/3] |= (textures[i].sampler_slot & mask) << (abi::kPushSamplerBits*(i%3));
         }
-        push.compute_stage = {images[0],images[1]};
-        push.job_records = {images[2],images[3]};
-        push.copy_image_slot = samplers[0];
-        push.reserved[0] = samplers[1];
-        push.reserved[1] = samplers[2];
+        return words;
+    }
+    static void push_textures(abi::PushConstants &push, const PushedTextures &words) {
+        push.compute_stage = {words[0],words[1]};
+        push.job_records = {words[2],words[3]};
+        push.copy_image_slot = words[4];
+        push.reserved[0] = words[5];
+        push.reserved[1] = words[6];
     }
     static void copy_inline_blocks(std::byte *dest, const Binding *blocks, const abi::StageCapabilities &caps, uint32_t mask) {
         for (; mask; mask &= mask-1) {
@@ -3958,6 +4003,27 @@ struct Raster::Impl {
         ac.count = uint32_t(words.size());
         ac.bda = address;
         std::ranges::copy(words,ac.words.begin());
+    }
+    // Brings the ALU constants of the last draw's stage up to date, if its stage data can stay.
+    bool move_alu(const State &s, const PipelineSlot &slot, unsigned st, const abi::StageCapabilities &caps) {
+        auto &last = previous.stages[st];
+        if (!caps.alu_vector_count) return true;
+        const uint64_t gen = alu_generation(s,st);
+        if (gen && gen == last.alu_gen) return true;
+        if (!slot.alu_pushed[st]) return false;
+        const uint32_t words = std::min(caps.alu_vector_count,256u) * 4;
+        auto alu = find_alu(s,st,words);
+        if (!alu.staged) {
+            const auto upload = r.reserve_stage(words * sizeof(uint32_t));
+            // The last stage data belongs to the command buffer that this one replaced.
+            if (r.graphics_state_epoch() != staged_cb_epoch) return false;
+            std::memcpy(upload.bytes,alu.words.data(),alu.words.size_bytes());
+            alu.staged = upload.address;
+            keep_alu(st,alu,upload.address);
+        }
+        last.alu = abi::make_bda(alu.staged);
+        last.alu_gen = gen;
+        return true;
     }
     abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps,
                                   abi::StageData &data, std::span<const abi::TextureRecord> textures,
@@ -4792,11 +4858,102 @@ struct Raster::Impl {
         }
     }
 
+    struct IndexSource {
+        GeometryKey key;
+        bool provoking_last, rotate_last, restart;
+    };
+    IndexSource index_source(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
+                             uint32_t offset, bool immediate) const {
+        const auto *regs = s.shader_regs;
+        const bool last = regs && regs->provoking_last;
+        // Fans and quads choose their provoking vertex while expanding to triangles.
+        const bool provoking_last = last && device.provoking_last && mode != 5 && mode != 0x13 && mode != 0x14;
+        const bool rotate_last = last && !provoking_last && (!regs->rectangle || regs->vs[16]);
+        const bool rectangle = regs && regs->rectangle, points = regs && regs->points;
+        const bool guest_indices = address && !rectangle;
+        const bool restart = (guest_indices || immediate) && s.primitive_restart_enable;
+        return {{guest_indices ? address : 0,guest_indices ? count * ((type & 1) ? 4u : 2u) : 0,
+                 count,mode,type,offset,uint32_t(rectangle) | (uint32_t(points)<<1) |
+                 (uint32_t(rotate_last)<<2) | (uint32_t(restart)<<3) |
+                 (uint32_t(provoking_last)<<4),
+                 restart ? s.primitive_restart : 0},provoking_last,rotate_last,restart};
+    }
+    static constexpr size_t max_pending_draws = 1024;
+    // Tells the resources what a draw writes. Queue the surfaces too unless the last draw already did.
+    void note_writes(const State &s, const Program &prog, bool depth_writes, bool queue) {
+        for (const auto &output : prog.ps.reflection.outputs) {
+            if (output.index || !resolved.att.colors[output.location].image) continue;
+            const auto &buffer = s.color_buffers[output.guest_cb_slot];
+            resources.written_fast(resolved.color_tokens[output.location], buffer.surface,
+                                   buffer.view_mip.raw ? uint32_t(buffer.view_mip) : 0u,
+                                   buffer.view_first_slice.raw ? uint32_t(buffer.view_first_slice) : 0u, false);
+            if (queue) note_pending_write(buffer.surface);
+        }
+        if (depth_writes) {
+            const auto &buffer = s.depth_buffer;
+            resources.written_fast(resolved.depth_token, buffer.surface, 0u,
+                                   buffer.view_first_slice.raw ? uint32_t(buffer.view_first_slice) : 0u, true);
+            if (queue) note_pending_write(buffer.surface);
+        }
+    }
+    // Start GPU work while the command processor is still recording the rest of
+    // a long submission. Don't force a wait on a pipeline that's still compiling.
+    // The first submission of a frame comes early to get the GPU going, and later ones only keep it fed.
+    void submit_recorded() {
+        const unsigned draws_per_submission = submitted_early ? 512 : 128;
+        if (++recorded_draws < draws_per_submission || !std::ranges::all_of(batch_futures,&QueuedPipeline::ready)) return;
+        flush();
+        r.finish(false);
+        recorded_draws = 0;
+        submitted_early = true;
+    }
+    // Queues the last draw again with the current ALU constants. False when anything else may have changed, which
+    // leaves the last draw as it was for draw() to compare in detail.
+    bool repeat_draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
+                     uint32_t offset, uint32_t instances) {
+        const auto &last = previous;
+        const auto *regs = s.shader_regs;
+        if (last.source != &s || !last.repeatable || last.regs != regs || open_queries ||
+            pending.empty() || pending.size() >= max_pending_draws) return false;
+        if (last.program_gen != s.program_gen || last.targets_gen != s.targets_gen ||
+            last.draw_state_gen != s.draw_state_gen || last.vbs_gen != s.vbs_gen) return false;
+        for (unsigned st = 0; st < 2; ++st)
+            if (last.stages[st].textures != s.textures_gen[st] || last.stages[st].samplers != s.samplers_gen[st]) return false;
+        if (last.batch != resources.current_batch() || last.retain != batch_retain_epoch ||
+            last.graphics != r.graphics_state_epoch() || last.targets != resources.target_version() ||
+            last.samples != resources.sample_version() || last.stream != resources.stream_out_epoch() ||
+            resources.has_stream_outputs() || last.shader_inval != shader_inval_epoch || last.dedup != stage_dedup_epoch ||
+            last.fetch_layout != fetch_inputs.fast_prog_epoch || last.index_upload != r.upload_epoch() ||
+            last.index_evict != resources.geometry_evict_version()) return false;
+        if (last.masked != mask_colors || last.wire != wireframe() || last.scale != render_scale() ||
+            last.aniso != anisotropy() || last.border_headroom != resources.has_custom_border_headroom()) return false;
+        if (last.instances != instances || last.index_key != index_source(s,mode,count,type,address,offset,false).key) return false;
+        if (regs && (regs->geometry || regs->stream_out ||
+                     last.base_vertex != std::bit_cast<int32_t>(regs->base_vertex) ||
+                     last.start_instance != regs->start_instance || last.stages[0].bools != regs->vs_bools ||
+                     last.stages[1].bools != regs->ps_bools ||
+                     !std::ranges::equal(last.stages[0].step_rates,regs->step_rates))) return false;
+        const auto &prog = *last.program;
+        const auto &slot = *last.pipeline;
+        if (!move_alu(s,slot,0,prog.vs.reflection.caps) || !move_alu(s,slot,1,prog.ps.reflection.caps)) return false;
+        auto &pkt = pending.emplace_back(pending.back());
+        pkt.query = UINT16_MAX;
+        if (slot.push_registers) {
+            pkt.push.vs_alu_constants = last.stages[0].alu;
+            pkt.push.ps_alu_constants = last.stages[1].alu;
+        }
+        note_writes(s,prog,last.depth_writes,false);
+        ++counts.repeated;
+        submit_recorded();
+        return true;
+    }
+
     void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
               uint32_t offset, uint32_t instances, const Recorder::ImmutableSlice &ring = {},
               std::span<const uint8_t> immediate = {}) {
         if (!count || !instances || !s.vertex_shader) return;
         process_host_invalidations();
+        if (immediate.empty() && !ring.owner && repeat_draw(s,mode,count,type,address,offset,instances)) return;
         if (open_queries) reserve_occlusion();
         auto regs = s.shader_regs;
         if (regs && (regs->geometry || regs->stream_out)) {
@@ -4842,19 +4999,9 @@ struct Raster::Impl {
         const bool color_write = s.color_write && !mask_colors;
         if (!prog.vs.error.empty() || !prog.ps.error.empty())
             throw std::invalid_argument(prog.vs.error + prog.ps.error);
-        const bool last = regs && regs->provoking_last;
-        // Fans and quads choose their provoking vertex while expanding to triangles.
-        const bool provoking_last = last && device.provoking_last && mode != 5 && mode != 0x13 && mode != 0x14;
-        const bool rotate_last = last && !provoking_last && (!regs->rectangle || regs->vs[16]);
         if (count > UINT32_MAX / 24) throw std::invalid_argument("GX2 index count");
-        const bool rectangle = regs && regs->rectangle, points = regs && regs->points;
-        const bool guest_indices = address && !rectangle;
-        const bool restart = (guest_indices || !immediate.empty()) && s.primitive_restart_enable;
-        GeometryKey index_key{guest_indices ? address : 0,guest_indices ? count * ((type & 1) ? 4u : 2u) : 0,
-                              count,mode,type,offset,uint32_t(rectangle) | (uint32_t(points)<<1) |
-                              (uint32_t(rotate_last)<<2) | (uint32_t(restart)<<3) |
-                              (uint32_t(provoking_last)<<4),
-                              restart ? s.primitive_restart : 0};
+        const auto [index_key,provoking_last,rotate_last,restart] =
+            index_source(s,mode,count,type,address,offset,!immediate.empty());
         auto assemble = [&](std::span<const uint8_t> snapshot = {}) -> const ConvertedIndices & {
             return indices_for(converted,index_scratch,regs,mode,count,type,address,immediate,offset,rotate_last,
                                restart ? std::optional(s.primitive_restart) : std::nullopt,provoking_last,snapshot);
@@ -5106,7 +5253,6 @@ struct Raster::Impl {
             if (chosen == &own) request(set,state,own,PipelineUse::Draw);
         }
         auto &slot = *chosen;
-        constexpr size_t max_pending_draws = 1024;
         if (pending.size() >= max_pending_draws) flush();
         (void)r.commands();
         sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
@@ -5159,11 +5305,14 @@ struct Raster::Impl {
                 bool valid = uses_valid(st);
                 // Slots take their generations from the counter of their stage.
                 const auto older = [](uint64_t slot, uint64_t stage) { return slot && slot <= stage; };
+                const auto same_sampler = [&](size_t i) {
+                    return older(s.sampler_slot_gen[st][uses[i].sampler_unit], cached.samplers);
+                };
                 const auto unchanged = [&](size_t i) {
                     const auto &use = uses[i];
                     return valid && (flags[i] & kUseKeepsBinding) &&
                         older(s.texture_slot_gen[st][use.texture_unit], cached.textures) &&
-                        (use.samplerless() || older(s.sampler_slot_gen[st][use.sampler_unit], cached.samplers));
+                        (use.samplerless() || same_sampler(i));
                 };
                 for (size_t i = 0; i < uses.size();) {
                     if (unchanged(i)) {
@@ -5174,8 +5323,13 @@ struct Raster::Impl {
                     }
                     size_t end = i + 1;
                     while (end < uses.size() && !unchanged(end)) ++end;
+                    std::optional<KeptSampler> kept;
+                    if (end == i + 1 && valid && (flags[i] & kUsePlainSampler) && same_sampler(i)) {
+                        const auto &use = pending_textures[first + i];
+                        kept = {use.sampler, records[uses[i].record_index].sampler_slot, use.view.format, r.graphics_state_epoch()};
+                    }
                     texture_records(s, st == 0, all.subspan(i, end - i), flags.subspan(i, end - i), att, records,
-                                    pending_textures, descriptors, nullptr, depth_writes, true);
+                                    pending_textures, descriptors, nullptr, depth_writes, true, kept);
                     // A lookup can submit the last draw or replace a texture that another use shares.
                     i = end;
                     valid = valid && i < uses.size() && uses_valid(st);
@@ -5295,22 +5449,7 @@ struct Raster::Impl {
                 (st && previous.attachment_scale != att.scale)) return false;
             if (regs && (last.bools != (st ? regs->ps_bools : regs->vs_bools) ||
                          (!st && !std::ranges::equal(last.step_rates,regs->step_rates)))) return false;
-            const uint32_t words = std::min(caps.alu_vector_count,256u) * 4;
-            const uint64_t gen = alu_generation(s,st);
-            if (words && (!gen || gen != last.alu_gen)) {
-                if (!slot.alu_pushed[st]) return false;
-                auto alu = find_alu(s,st,words);
-                if (!alu.staged) {
-                    const auto upload = r.reserve_stage(words * sizeof(uint32_t));
-                    // The last stage data belongs to the command buffer that this one replaced.
-                    if (r.graphics_state_epoch() != staged_cb_epoch) return false;
-                    std::memcpy(upload.bytes,alu.words.data(),alu.words.size_bytes());
-                    alu.staged = upload.address;
-                    keep_alu(st,alu,upload.address);
-                }
-                last.alu = abi::make_bda(alu.staged);
-                last.alu_gen = gen;
-            }
+            if (!move_alu(s,slot,st,caps)) return false;
             data.alu_constants = last.alu;
             return true;
         };
@@ -5336,15 +5475,12 @@ struct Raster::Impl {
                                        std::span(planes).first(4*clips));
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
-            if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);
-            // General comparisons still need the component map and the depth reference mode.
-            const auto &uses = prog.ps.reflection.textures;
-            if (std::none_of(uses.begin(),uses.end(),[](const auto &use) {
-                    return (use.comparison && !use.view_class.unorm_shadow_rrrr) ||
-                           use.gather || use.half_offset || use.size_query || use.lod_query ||
-                           use.view_class.snorm_rgb10() || use.view_class.dim == abi::ViewDim::D2Array ||
-                           use.explicit_volume_lod || (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3); }))
-                ps_textures = {};
+            if (slot.texture_binding == abi::TextureBinding::PackedSlots) {
+                if (!kept_records[1] || previous.texture_binding != abi::TextureBinding::PackedSlots)
+                    previous.pushed_textures = pack_textures(ps_textures);
+                push_textures(push,previous.pushed_textures);
+            }
+            if (!prog.ps_reads_records) ps_textures = {};
         }
         push.fragment_stage = stage_data(1,prog.ps.reflection.caps,ps,ps_textures,ps_soft,slot.ps_inline,{});
         if (slot.push_registers) {
@@ -5392,64 +5528,65 @@ struct Raster::Impl {
             }
         }
         const bool skip_notes = same_att && (!depth_writes || previous.depth_writes);
-        for (const auto &output : prog.ps.reflection.outputs) {
-            if (output.index || !att.colors[output.location].image) continue;
-            const auto &buffer = s.color_buffers[output.guest_cb_slot];
-            resources.written_fast(resolved.color_tokens[output.location], buffer.surface,
-                                   buffer.view_mip.raw ? uint32_t(buffer.view_mip) : 0u,
-                                   buffer.view_first_slice.raw ? uint32_t(buffer.view_first_slice) : 0u, false);
-            if (!skip_notes) note_pending_write(buffer.surface);
-        }
-        if (depth_writes) {
-            const auto &buffer = s.depth_buffer;
-            resources.written_fast(resolved.depth_token, buffer.surface, 0u,
-                                   buffer.view_first_slice.raw ? uint32_t(buffer.view_first_slice) : 0u, true);
-            if (!skip_notes) note_pending_write(buffer.surface);
-        }
+        note_writes(s,prog,depth_writes,!skip_notes);
         // Publish only a complete draw. Rejected draws and submissions during collection
         // must not leave reusable pointers or indices into the old packet arrays.
         if (tracked && draw_batch_epoch == batch_retain_epoch && graphics_epoch == r.graphics_state_epoch() &&
             att_ver == resources.target_version() && sample_epoch == resources.sample_version() &&
             stream_epoch == resources.stream_out_epoch() && batch == resources.current_batch()) {
             previous.source = &s;
-            previous.program = &prog;
-            previous.pipeline = exact.valid() ? nullptr : &slot;
-            previous.batch = batch;
-            previous.retain = batch_retain_epoch;
-            previous.graphics = graphics_epoch;
-            previous.targets = att_ver;
-            previous.samples = sample_epoch;
-            previous.stream = stream_epoch;
+            // These were compared to reuse all of the last draw's state.
+            if (!same_pipeline || !same_att || !share_range) {
+                previous.program = &prog;
+                previous.pipeline = exact.valid() ? nullptr : &slot;
+                previous.batch = batch;
+                previous.retain = batch_retain_epoch;
+                previous.graphics = graphics_epoch;
+                previous.targets = att_ver;
+                previous.samples = sample_epoch;
+                previous.stream = stream_epoch;
+                previous.targets_gen = s.targets_gen;
+                previous.draw_state_gen = s.draw_state_gen;
+                previous.mode = mode;
+                previous.masked = mask_colors;
+                previous.wire = wire;
+                previous.scale = scale;
+                previous.aniso = aniso;
+                previous.depth_writes = depth_writes;
+                previous.push_descriptors = push_descriptors;
+                previous.border_headroom = hw_border_headroom;
+                previous.dual = dual;
+                previous.vbs_gen = s.vbs_gen;
+                previous.layout = layout;
+                previous.fetch_layout = fetch_inputs.fast_prog_epoch;
+                previous.shader_inval = shader_inval_epoch;
+                previous.texture_binding = slot.texture_binding;
+                previous.attachment_scale = att.scale;
+            }
             previous.program_gen = s.program_gen;
-            previous.targets_gen = s.targets_gen;
-            previous.draw_state_gen = s.draw_state_gen;
-            previous.mode = mode;
-            previous.masked = mask_colors;
-            previous.wire = wire;
-            previous.scale = scale;
-            previous.aniso = aniso;
-            previous.depth_writes = depth_writes;
-            previous.push_descriptors = push_descriptors;
-            previous.border_headroom = hw_border_headroom;
-            previous.dual = dual;
-            previous.vbs_gen = s.vbs_gen;
-            previous.layout = layout;
-            previous.fetch_layout = fetch_inputs.fast_prog_epoch;
+            previous.regs = regs;
             previous.dedup = stage_dedup_epoch;
-            previous.shader_inval = shader_inval_epoch;
             previous.max_vertex = index.max_vertex;
             previous.instances = instances;
             previous.base_vertex = push.base_vertex;
             previous.start_instance = push.start_instance;
             previous.fetch_records = push.fetch_records;
             previous.fetch_count = push.fetch_record_count;
-            previous.index_key = index_key;
+            if (!same_index) previous.index_key = index_key;
             previous.index = index;
             previous.index_upload = index_epoch;
             previous.index_evict = index_evict;
             previous.has_index = immediate.empty() && index_evict == resources.geometry_evict_version();
-            previous.texture_binding = slot.texture_binding;
-            previous.attachment_scale = att.scale;
+            // Uniform blocks, loop constants and clip planes have no generation that tells whether they changed.
+            const auto keeps_stage = [&](unsigned st, const abi::StageCapabilities &caps) {
+                const auto &last = previous.stages[st];
+                return last.staged && last.reusable && s.textures_gen[st] && s.samplers_gen[st] &&
+                    !caps.block_mask && !caps.uses_flow_constants && !caps.uses_ring_read;
+            };
+            previous.repeatable = ready_pipe && previous.pipeline && previous.has_index && !ring.owner &&
+                s.targets_gen && s.draw_state_gen && s.vbs_gen && (!layout || layout->code) && att.scale == 1 &&
+                back_dyn_idx == UINT16_MAX && !prog.clip_distances && !(depth_writes && batch_attachments[att_idx].depth_feedback) &&
+                keeps_stage(0,prog.vs.reflection.caps) && keeps_stage(1,prog.ps.reflection.caps);
         }
         auto &pkt = pending.emplace_back();
         pkt.ready = ready_pipe;
@@ -5470,18 +5607,7 @@ struct Raster::Impl {
             occlusion_drawn = true;
         }
         texture_scope.finish();
-        // Start GPU work while the command processor is still recording the rest of
-        // a long submission. Don't force a wait on a pipeline that's still compiling.
-        // The first submission of a frame comes early to get the GPU going, and later ones only keep it fed.
-        const unsigned draws_per_submission = submitted_early ? 512 : 128;
-        if (++recorded_draws >= draws_per_submission) {
-            if (std::ranges::all_of(batch_futures,&QueuedPipeline::ready)) {
-                flush();
-                r.finish(false);
-                recorded_draws = 0;
-                submitted_early = true;
-            }
-        }
+        submit_recorded();
     }
 };
 

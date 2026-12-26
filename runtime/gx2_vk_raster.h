@@ -8,7 +8,9 @@ class Raster {
 public:
     struct Counts { uint64_t programs{}, pipelines{}, stages{}, deferred{}, stopgaps{}, flushes{}, flush_ns{}, cached{}, shader_wait_ns{};
         // Searches that a draw skips when the last one already had the answer.
-        uint64_t program_lookups{}, stage_lookups{}, index_lookups{}, pipeline_lookups{}; };
+        uint64_t program_lookups{}, stage_lookups{}, index_lookups{}, pipeline_lookups{}, sampler_lookups{};
+        // Draws that only needed new ALU constants.
+        uint64_t repeated{}; };
     Raster(Device &, Recorder &, Resources &, uint64_t title = 0);
     ~Raster();
     void draw(const State &, uint32_t mode, uint32_t count, uint32_t type, uint32_t indices,

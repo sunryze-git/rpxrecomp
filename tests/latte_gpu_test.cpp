@@ -1997,7 +1997,8 @@ struct ReuseRig {
     const bool pushed = device.push_registers && direct;
     uint32_t vertex[256*4]{}, pixel[256*4]{};
     uint64_t gen = 1;
-    uint32_t mode = 4, count = 3, address = 0, offset = 0;
+    uint32_t mode = 4, count = 3, type = 0, address = 0, offset = 0, instances = 1;
+    bool masked = false;
     std::vector<uint8_t> immediate;
     std::array<Color,32> columns{};
 
@@ -2099,7 +2100,7 @@ struct ReuseRig {
     }
     gx2::vk::Raster::Counts draw(unsigned first, Color color) {
         raster.take_counts();
-        raster.draw(state,mode,count,0,address,offset,1,false,immediate);
+        raster.draw(state,mode,count,type,address,offset,instances,masked,immediate);
         std::fill(columns.begin() + first,columns.end(),color);
         return raster.take_counts();
     }
@@ -4863,6 +4864,386 @@ void reused_pipelines(bool hle) {
     draw(16,{91,0},1,"new draw batch");
     draw(16,{91,0},0,"the same draw batch");
     rig.check("batches");
+    rig.resources.end_batch();
+}
+
+// Draws that only change ALU constants repeat the last packet. Anything else that changes must go through the whole
+// draw, so each case below changes one thing after such a draw, and then changes it back.
+void repeated_draws(bool hle) {
+    constexpr uint32_t swapped_ps = 0x3600, instance_vs = 0x3700, instance_fs = 0x3a00;
+    constexpr uint32_t index_data = 0x6200, far_vertices = 0x6300, shift_data = 0x6400, depth = 0x50000;
+    ReuseRig rig(hle);
+    auto &state = rig.state;
+    uint8_t shade = 0;
+    ReuseRig::Color color{};
+    const auto next = [&] {
+        color = {uint8_t(++shade),uint8_t(255-shade)};
+        rig.color_constants(color[0],color[1]);
+    };
+    const auto draw = [&](unsigned first, bool repeated, const char *what) {
+        const auto counts = rig.draw(first,color);
+        if (counts.repeated != repeated)
+            std::fprintf(stderr,"%s, %s: %s\n",hle ? "structures" : "registers",what,repeated ? "not repeated" : "repeated");
+        assert(counts.repeated == repeated);
+    };
+    // Draws until a draw repeats the one before it, in a new command buffer so that no submission falls into a case.
+    const auto ready = [&](unsigned first, const char *what) {
+        rig.raster.flush();
+        rig.rec.finish(false);
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while (!rig.draw(first,color).repeated) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr,"%s, %s: never repeated\n",hle ? "structures" : "registers",what);
+                assert(false);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto drawn = [&] { state.draw_state_gen = ++rig.gen; };
+    // The columns from `before` on take the color of a draw before the change, and those from `after` on the color
+    // of one after it.
+    const auto expect = [&](const char *what, unsigned before, unsigned after, const std::function<void()> &change,
+                            const std::function<void()> &restore) {
+        next();
+        ready(before,what);
+        next();
+        draw(before,rig.pushed,what);
+        next();
+        change();
+        draw(after,false,what);
+        rig.check(what);
+        next();
+        ready(after,what);
+        next();
+        restore();
+        draw(before,false,what);
+        rig.check(what);
+    };
+    const auto value = [&](const char *what, unsigned before, unsigned after, auto &field, auto changed) {
+        const auto old = field;
+        expect(what,before,after,[&] { field = changed; },[&] { field = old; });
+    };
+
+    // Every repeated draw has its own position and color.
+    next();
+    ready(0,"constants");
+    for (unsigned i = 0; i < 32; ++i) {
+        next();
+        rig.shift(i);
+        draw(i,rig.pushed,"constants");
+        draw(i,true,"nothing");
+    }
+    rig.check("constants");
+    rig.shift(0);
+
+    // Three indices at the bottom edge cover nothing. The next three cover the target.
+    const auto indices = reinterpret_cast<uint16_t *>(ram+index_data);
+    std::ranges::copy(std::array<uint16_t,6>{3,0,1,0,1,2},indices);
+    std::ranges::copy(std::array<uint16_t,6>{0,0,1,0,2,0},indices+8);
+    value("address",0,32,rig.address,index_data);
+    value("offset",0,16,rig.offset,3u);
+    rig.address = index_data;
+    value("count",32,0,rig.count,6u);
+    rig.address += 16;
+    value("index type",32,0,rig.type,1u);
+    rig.address = index_data + 32;
+    rig.count = 4;
+    std::ranges::copy(std::array<uint16_t,4>{3,0,1,2},indices+16);
+    value("mode",32,0,rig.mode,6u);
+    rig.address = 0;
+    rig.count = 3;
+    // A masked draw without depth writes adds nothing to the batch, not even something to repeat.
+    next();
+    ready(0,"color mask");
+    rig.masked = true;
+    next();
+    rig.draw(32,color);
+    rig.draw(32,color);
+    rig.check("color mask");
+    rig.masked = false;
+    next();
+    draw(0,false,"color mask back");
+
+    expect("alpha reference",0,32,[&] { state.alpha_ref = 0.5f; drawn(); },[&] { state.alpha_ref = 2; drawn(); });
+    expect("viewport",0,16,[&] { state.viewport[0] = 16; drawn(); },[&] { state.viewport[0] = 0; drawn(); });
+    expect("scissor",0,16,[&] { state.scissor[0] = 16; drawn(); },[&] { state.scissor[0] = 0; drawn(); });
+    const auto buffer = state.attrib_buffers[0];
+    expect("vertex buffer",0,16,[&] { state.attrib_buffers[0] = {rig.vertices+24,24,8}; state.vbs_gen = ++rig.gen; },
+           [&] { state.attrib_buffers[0] = buffer; state.vbs_gen = ++rig.gen; });
+    // The same stage constants with red and green exchanged.
+    rig.words(swapped_ps,{2,(8u<<26) | (1<<18),0,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9),
+                          257,(0x19<<7) | (1<<4),(1u<<31) | 256,(0x19<<7) | (1<<4) | (1<<29)});
+    next();
+    ready(0,"program");
+    next();
+    rig.program(vs,32,swapped_ps,32);
+    std::swap(color[0],color[1]);
+    draw(0,false,"program");
+    rig.check("program");
+    rig.program(vs,32,ps,32);
+
+    // The first target keeps its pixels while another takes the draws.
+    const auto first_target = state.color_buffers[0].surface;
+    const auto retarget = [&](const gx2::Surface &surface) {
+        state.color_buffers[0].surface = surface;
+        state.targets_gen = ++rig.gen;
+    };
+    next();
+    ready(0,"target");
+    const auto kept = rig.columns;
+    next();
+    retarget(fixture_surface(target+0x4000));
+    draw(0,false,"target");
+    rig.check("target");
+    retarget(first_target);
+    rig.columns = kept;
+    rig.check("first target");
+
+    // Textures and samplers count for a stage even when its shader reads none.
+    for (unsigned st = 0; st < 2; ++st) {
+        const auto bump = [&](auto &gens) { return [&] { gens[st] = ++rig.gen; }; };
+        expect("texture generation",0,0,bump(state.textures_gen),bump(state.textures_gen));
+        expect("sampler generation",0,0,bump(state.samplers_gen),bump(state.samplers_gen));
+    }
+
+    if (!hle) {
+        value("vertex bools",0,0,rig.regs.vs_bools,rig.regs.vs_bools+1);
+        value("pixel bools",0,0,rig.regs.ps_bools,rig.regs.ps_bools+1);
+        value("base vertex",0,16,rig.regs.base_vertex,3u);
+        // Instance data moves the triangle by 16 columns for element 0 and not at all for element 1.
+        std::memcpy(ram+instance_fs,ram+fs,32);
+        gpu_word(instance_fs+4,(2u<<23) | (1u<<21) | (1u<<10));
+        rig.words(instance_fs+32,{(161u<<8) | (1u<<5) | (1u<<24),(0xEu<<22) | (2u<<28) | 1 | (4<<12) | (4<<15) | (5<<18),2u<<16,0});
+        write_floats(shift_data,{1,0});
+        state.attrib_buffers[1] = {shift_data,8,4};
+        state.vbs_gen = ++rig.gen;
+        std::memcpy(ram+instance_vs,ram+vs,8);
+        rig.words(instance_vs+8,{3,(8u<<26) | (1<<18),60 | (1<<13) | (1<<15),(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9),
+                                 (1u<<31) | 1 | (256<<13),(1<<4) | (1<<21),(1u<<31) | 1 | (2<<13),(1<<4) | (1<<21)});
+        rig.regs.vs[16] = 2;
+        rig.regs.vs[18] = 1;
+        rig.regs.fs_size = 48;
+        rig.regs.step_rates[0] = 2;
+        state.fetch_shader = instance_fs;
+        rig.program(instance_vs,40,ps,32);
+        value("start instance",16,0,rig.regs.start_instance,1u);
+        rig.instances = 2;
+        value("step rate",16,0,rig.regs.step_rates[0],1u);
+        rig.regs.step_rates[0] = 1;
+        rig.instances = 1;
+        value("instances",16,0,rig.instances,2u);
+        rig.regs.vs[16] = 1;
+        rig.regs.vs[18] = 0;
+        rig.regs.fs_size = 32;
+        state.fetch_shader = fs;
+        state.vbs_gen = ++rig.gen;
+        rig.program(vs,32,ps,32);
+    }
+
+    // The pixels have depth 0, so once a draw writes it the next one fails.
+    state.depth_set = state.depth_test = true;
+    state.depth_func = 1;
+    state.depth_buffer.surface = fixture_surface(depth,0x80e);
+    state.depth_buffer.surface.use = 5;
+    gx2::calc_surface(state.depth_buffer.surface);
+    state.targets_gen = ++rig.gen;
+    drawn();
+    rig.raster.clear_depth(state.depth_buffer.surface,0,1,0,3);
+    next();
+    ready(0,"no depth writes");
+    next();
+    draw(0,rig.pushed,"no depth writes");
+    state.depth_write = true;
+    drawn();
+    next();
+    draw(0,false,"depth writes");
+    next();
+    ready(32,"behind the last draw");
+    next();
+    draw(32,rig.pushed,"behind the last draw");
+    rig.check("depth writes");
+    // The clear waits in the batch, between two draws with the same state.
+    next();
+    ready(32,"depth clear");
+    rig.raster.clear_depth(state.depth_buffer.surface,0,1,0,3);
+    next();
+    rig.draw(0,color);
+    next();
+    rig.draw(32,color);
+    rig.check("depth clear");
+    state.depth_set = state.depth_test = state.depth_write = false;
+    state.targets_gen = ++rig.gen;
+    drawn();
+
+    // Every edge of this triangle lies outside the target.
+    write_floats(far_vertices,{-3,-3, 9,-3, -3,9});
+    state.attrib_buffers[0] = {far_vertices,24,8};
+    state.vbs_gen = ++rig.gen;
+    if (rig.device.enabled.fillModeNonSolid)
+        expect("wireframe",0,32,[] { gx2::vk::set_wireframe(1); },[] { gx2::vk::set_wireframe(0); });
+    state.attrib_buffers[0] = buffer;
+    state.vbs_gen = ++rig.gen;
+    expect("anisotropy",0,0,[] { gx2::vk::set_anisotropy(4); },[] { gx2::vk::set_anisotropy(1); });
+    // Scaled draws never repeat.
+    next();
+    ready(0,"render scale");
+    gx2::vk::set_render_scale(2);
+    for (unsigned i = 0; i < 3; ++i) {
+        next();
+        rig.shift(8*i);
+        draw(8*i,false,"render scale");
+    }
+    gx2::vk::set_render_scale(1);
+    next();
+    rig.shift(24);
+    draw(24,false,"native scale");
+    rig.check("render scale");
+    rig.shift(0);
+
+    // New vertices at the same address.
+    next();
+    ready(0,"invalidated vertices");
+    write_floats(rig.vertices,{0,-1, 4,-1, 0,3});
+    rig.resources.invalidate(rig.vertices,24);
+    next();
+    draw(16,false,"invalidated vertices");
+    rig.check("invalidated vertices");
+    write_floats(rig.vertices,{-1,-1, 3,-1, -1,3});
+    rig.resources.invalidate(rig.vertices,24);
+    expect("flush",0,0,[&] { rig.raster.flush(); },[&] { rig.raster.flush(); });
+    expect("command buffer",0,0,[&] { rig.rec.flush_descriptors(); },[&] { rig.rec.flush_descriptors(); });
+    expect("batch",0,0,[&] { rig.resources.bump_batch(); },[&] { rig.resources.bump_batch(); });
+
+    // Only the draws inside the query count. None of them repeats, but the next one can repeat the last of them.
+    if (rig.device.enabled.occlusionQueryPrecise) {
+        next();
+        ready(0,"before the query");
+        draw(0,true,"before the query");
+        const auto begin = rig.raster.queue_occlusion(true);
+        for (unsigned i = 0; i < 3; ++i) {
+            next();
+            draw(0,false,"query");
+        }
+        const auto end = rig.raster.queue_occlusion(false);
+        next();
+        draw(0,rig.pushed,"after the query");
+        rig.check("query");
+        rig.rec.finish(true);
+        const auto samples = [](const gx2::OcclusionSample &sample) {
+            return sample.resolve ? sample.resolve(sample.state) : sample.samples;
+        };
+        const auto from = samples(*begin);
+        assert(samples(*end)-from == 3*32*32);
+    }
+
+    // A texture read of the target sees the last repeated draw, also when it saw an earlier one before.
+    const auto words = tex_at(0x10,0.5f,0.5f);
+    for (size_t i = 0; i < words.size(); ++i) gpu_word(swapped_ps+0x100+4*uint32_t(i),words[i]);
+    auto &tex = state.pixel_textures[0];
+    tex.surface = first_target;
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    state.textures_gen[1] = state.texture_slot_gen[1][0] = ++rig.gen;
+    for (unsigned i = 0; i < 3; ++i) {
+        next();
+        ready(0,"sampled target");
+        next();
+        draw(0,rig.pushed,"sampled target");
+        const auto expected = rig.columns;
+        retarget(fixture_surface(target+0x4000));
+        rig.program(vs,32,swapped_ps+0x100,uint32_t(words.size()*4));
+        draw(0,false,"target read");
+        rig.check("target read");
+        assert(rig.columns == expected);
+        retarget(first_target);
+        rig.program(vs,32,ps,32);
+    }
+    rig.resources.end_batch();
+}
+
+// A draw that only changes the texture of a use keeps its sampler, unless the sampler depends on the texture.
+void reused_samplers(bool hle) {
+    constexpr uint32_t texture_ps = 0x3600, texels = 0x30000;
+    ReuseRig rig(hle);
+    auto &state = rig.state;
+    const auto words = tex_at(0x10,-1.5f,-1.5f);
+    for (size_t i = 0; i < words.size(); ++i) gpu_word(texture_ps+4*uint32_t(i),words[i]);
+    // Texture n holds red 40+n, green 80+n and blue 120+n.
+    for (unsigned n = 0; n < 4; ++n)
+        for (unsigned i = 0; i < fixture_surface(0).image_size; i += 4)
+            gpu_word(texels+n*0x4000+i,0xff000000 | (120+n)<<16 | (80+n)<<8 | (40+n));
+    auto &tex = state.pixel_textures[0];
+    const auto bind = [&](unsigned n, uint32_t format = 0x1a, uint32_t map = 0x00010203, bool one_dimensional = false) {
+        tex.surface = fixture_surface(texels+n*0x4000,format);
+        if (one_dimensional) {
+            tex.surface.dim = 0;
+            tex.surface.height = 1;
+            gx2::calc_surface(tex.surface);
+        }
+        tex.view_num_mips = tex.view_num_slices = 1;
+        tex.component_map = map;
+        state.textures_gen[1] = state.texture_slot_gen[1][0] = ++rig.gen;
+    };
+    const auto sampler = [&](uint32_t word) {
+        state.pixel_samplers[0][0] = word;
+        state.samplers_gen[1] = state.sampler_slot_gen[1][0] = ++rig.gen;
+    };
+    unsigned first = 0;
+    const auto expect = [&](ReuseRig::Color color, unsigned lookups, const char *what) {
+        rig.shift(++first);
+        const auto counts = rig.draw(first,color);
+        if (counts.sampler_lookups != lookups)
+            std::fprintf(stderr,"%s, %s: %u sampler lookups\n",hle ? "structures" : "registers",what,unsigned(counts.sampler_lookups));
+        assert(counts.sampler_lookups == lookups);
+    };
+    state.pixel_texture_set[0] = true;
+    bind(0);
+    rig.program(vs,32,texture_ps,uint32_t(words.size()*4));
+    rig.settle(0,{40,80});
+    bind(1);
+    expect({41,81},0,"texture");
+    bind(2);
+    expect({42,82},0,"another texture");
+    // The view swizzles blue into red. The sampler has no border to swizzle.
+    bind(3,0x1a,0x02010003);
+    expect({123,83},0,"swizzle");
+    bind(1);
+    expect({41,81},0,"swizzle back");
+    // Integer views cannot filter, and other formats can need another border.
+    bind(1,0x01,0x00040405);
+    expect({41,0},1,"format");
+    bind(2);
+    expect({42,82},1,"format back");
+    bind(3,0x1a,0x00010203,true);
+    expect({43,83},1,"1D");
+    bind(1,0x1a,0x00010203,true);
+    expect({41,81},1,"another 1D");
+    bind(2);
+    expect({42,82},1,"2D");
+    bind(1);
+    expect({41,81},0,"another 2D");
+    // A new sampler with the new texture. The border is white.
+    constexpr uint32_t white = 6 | (6<<3) | (2u<<22);
+    bind(2);
+    sampler(white);
+    expect({255,255},1,"border");
+    bind(3);
+    expect({255,255},1,"texture with a border");
+    bind(1);
+    sampler(0);
+    expect({41,81},1,"no border");
+    bind(2);
+    expect({42,82},0,"texture without a border");
+    sampler(white);
+    expect({255,255},1,"border alone");
+    sampler(0);
+    expect({42,82},1,"no border alone");
+    // Slots of another command buffer are not taken over.
+    rig.rec.flush_descriptors();
+    bind(3);
+    expect({43,83},1,"new command buffer");
+    rig.check("samplers");
     rig.resources.end_batch();
 }
 
@@ -21254,7 +21635,8 @@ int main(int argc, char **argv) {
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();
             else if (name == "draw-reuse") {
-                for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); hw::reused_pipelines(hle); }
+                for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); hw::reused_pipelines(hle);
+                                               hw::repeated_draws(hle); hw::reused_samplers(hle); }
                 hw::reused_texture_slots();
                 hw::submission_cadence();
             }
