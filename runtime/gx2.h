@@ -136,6 +136,10 @@ struct ShaderRegisters {
 struct State {
     // Zero leaves standalone and HLE draws uncached. Texture stages are VS, PS.
     uint64_t targets_gen{}, program_gen{}, draw_state_gen{}, textures_gen[2]{}, samplers_gen[2]{}, vbs_gen{};
+    // The value of textures_gen or samplers_gen that last set each slot, so a draw can tell which bindings of a changed
+    // stage are new. These only grow.
+    // A border color change counts for every sampler of its stage. Zero leaves the binding uncached.
+    uint64_t texture_slot_gen[2][16]{}, sampler_slot_gen[2][16]{};
     const ShaderRegisters *shader_regs = nullptr;
     // Buffers, textures and samplers are copied when they are set: programs pass temporaries.
     ColorBuffer color_buffers[8] = {};

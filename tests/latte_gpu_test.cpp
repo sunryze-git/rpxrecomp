@@ -37,6 +37,7 @@
 #endif
 void check_pipeline_archive(gx2::vk::Device &);
 void check_archive_size(gx2::vk::Device &);
+void check_binding_reuse(gx2::vk::Device &);
 namespace {
 using ProfileClock = std::chrono::steady_clock;
 const bool profile_conformance = std::getenv("RECOMP_CONFORMANCE_PROFILE") != nullptr;
@@ -11053,6 +11054,47 @@ void draw_address_lookups(latte::Processor &cp) {
     };
     submit(cp,{0x28818/4,15,0x2843C/4,hw::f(8),0x28814/4,2,0x28808/4,0x00CC0100,
                0x28414/4,hw::f(0.5f),0x28810/4,32,0x28E78/4,hw::f(3),0x3C000/4,7,0xC0012D00,3,2},false);
+    // A change moves the generation of its own slot. A border color moves all samplers of its stage.
+    struct SlotGens { uint64_t textures[2][16], samplers[2][16]; } slots{};
+    const auto changed_slots = [&](std::vector<uint32_t> words, uint32_t vs_tex, uint32_t ps_tex, uint32_t vs_samp, uint32_t ps_samp) {
+        states.check = [&](const gx2::State &s) {
+            const uint32_t want[2][2]{{vs_tex,ps_tex},{vs_samp,ps_samp}};
+            for (unsigned st = 0; st < 2; ++st)
+                for (unsigned i = 0; i < 16; ++i) {
+                    assert((s.texture_slot_gen[st][i] > slots.textures[st][i]) == (want[0][st] >> i & 1));
+                    assert((s.sampler_slot_gen[st][i] > slots.samplers[st][i]) == (want[1][st] >> i & 1));
+                    assert(s.texture_slot_gen[st][i] <= s.textures_gen[st] && s.sampler_slot_gen[st][i] <= s.samplers_gen[st]);
+                }
+            std::memcpy(slots.textures,s.texture_slot_gen,sizeof slots.textures);
+            std::memcpy(slots.samplers,s.sampler_slot_gen,sizeof slots.samplers);
+        };
+        const unsigned drawn = states.draws;
+        words.insert(words.end(),{0xC0012D00,3,2});
+        submit(cp,words,false);
+        assert(states.draws == drawn + 1);
+    };
+    const unsigned draws_before = states.draws;
+    const auto texture_reg = [](unsigned slot, unsigned word) { return (0x38000 + 28*slot + 4*word)/4; };
+    changed_slots({},0xffff,0xffff,0xffff,0xffff);
+    changed_slots({},0,0,0,0);
+    for (unsigned i : {0u,3u,15u}) {
+        changed_slots({texture_reg(i,2),(image + 0x1000*(i+1)) >> 8},0,1u << i,0,0);
+        changed_slots({texture_reg(160+i,2),(image + 0x1000*(i+1)) >> 8},1u << i,0,0,0);
+        changed_slots({(0x3C000 + 12*i)/4,1 + i},0,0,0,1u << i);
+        changed_slots({(0x3C000 + 12*(18+i))/4,1 + i},0,0,1u << i,0);
+    }
+    changed_slots({0xA400/4,hw::f(0.5f)},0,0,0,0xffff);
+    changed_slots({0xA600/4,hw::f(0.5f)},0,0,0xffff,0);
+    // A draw that color control turns off keeps the change for the next one.
+    {
+        const unsigned drawn = states.draws;
+        submit(cp,{texture_reg(3,2),(image + 0x9000) >> 8,(0x3C000 + 12*5)/4,9,0x28808/4,0x00CC0040,0xC0012D00,3,2},false);
+        assert(states.draws == drawn);
+        changed_slots({0x28808/4,0x00CC0100},0,1u << 3,0,1u << 5);
+    }
+    states.check = [](const gx2::State &) {};
+    submit(cp,{texture_reg(0,2),image >> 8,0x3C000/4,7,0xC0012D00,3,2},false);
+    states.draws = draws_before;
     unsigned slice = 0;
     states.check = [&](const gx2::State &s) {
         assert(s.pixel_texture_set[0] && s.pixel_textures[0].view_first_slice == slice);
@@ -20466,6 +20508,7 @@ int main(int argc, char **argv) {
             else if (name == "prewarm-capture") prewarm_capture();
             else if (name == "prepared-shaders") prepared_shaders();
             else if (name == "archive-size") check_archive_size(display::open_vulkan().device);
+            else if (name == "binding-reuse") check_binding_reuse(display::open_vulkan().device);
             else if (name == "occlusion-reset") occlusion_reset(cp);
             else if (name == "occlusion-unavailable") occlusion_unavailable(cp);
             else if (name == "pending-shutdown-write" || name == "shutdown-owner") pending_shutdown_write();

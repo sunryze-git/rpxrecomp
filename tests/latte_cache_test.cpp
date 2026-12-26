@@ -1,5 +1,306 @@
 #include "gx2_vk_prewarm.h"
+#include "gx2_vk_raster.h"
 #include <cassert>
+#include <functional>
+#include <random>
+
+namespace {
+// The vertex and fetch shader and the triangle that main() of latte_gpu_test sets up.
+constexpr uint32_t vs = 0x1000, ps = 0x1200, fs = 0x1400, positions = 0x2000;
+constexpr uint32_t target = 0x10000, texels = 0x20000;
+// A linear 32x32 surface has a pitch of 64.
+constexpr uint32_t kSurfaceBytes = 0x2000;
+constexpr unsigned kVariants = 24;
+constexpr uint32_t kWrap = 0, kEdge = 2 | (2 << 3), kBorder = 6 | (6 << 3) | (3 << 22);
+
+void word(uint32_t address, uint32_t value) { std::memcpy(current_process().mem + address,&value,4); }
+uint32_t bits(float v) { return std::bit_cast<uint32_t>(v); }
+
+gx2::Surface rgba(uint32_t address, uint32_t format = 0x1a) {
+    gx2::Surface s{};
+    s.image = address;
+    s.dim = s.mip_levels = s.depth = s.tile_mode = 1;
+    s.width = s.height = 32;
+    s.format = format;
+    gx2::calc_surface(s);
+    return s;
+}
+
+// Red is value in the left half and value + 1 in the right one.
+void fill(uint32_t address, uint8_t value) {
+    const auto s = rgba(address);
+    for (uint32_t i = 0; i < s.image_size/4; ++i) word(address + 4*i,value + (i % s.pitch >= 16));
+}
+uint32_t variant(unsigned i) { return texels + kSurfaceBytes*i; }
+uint8_t shade(unsigned i) { return uint8_t(10 + 10*i); }
+
+// Samples textures 0 to count-1 left of the image, so that wrapping reads the right half and clamping the left one.
+// The red of texture i goes to channel i%4 of color i/4. The last texture shares its sampler with the one before.
+uint32_t sampling_shader(unsigned count) {
+    const unsigned colors = (count + 3)/4;
+    std::vector<uint32_t> words{4,(8u<<26) | (2u<<18), 8,(1u<<23) | ((count-1)<<10)};
+    for (unsigned i = 0; i < colors; ++i)
+        words.insert(words.end(),{i | ((2+i)<<15),((i+1 == colors ? 0x28u : 0x27u)<<23) | (i+1 == colors ? 1u<<21 : 0) | 0x688u});
+    words.resize(8);
+    // MOV R1.xy, -0.25
+    words.insert(words.end(),{253u | (248u<<13),(0x19u<<7) | (1u<<4) | (1u<<21),
+                              253u | (248u<<13) | (1u<<31),(0x19u<<7) | (1u<<4) | (1u<<21) | (1u<<29),bits(-0.25f),0});
+    words.resize(16);
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t select = (0xfffu & ~(7u << 3*(i%4))) << 9, sampler = std::min(i,count-2);
+        words.insert(words.end(),{0x10u | (i<<8) | (1u<<16),(2+i/4) | select | (0xfu<<28),
+                                  (sampler<<15) | (1u<<23) | (4u<<26) | (4u<<29),0});
+    }
+    for (unsigned i = 0; i < words.size(); ++i) word(ps + 4*i,words[i]);
+    return uint32_t(words.size()*4);
+}
+
+struct BindingRig {
+    static constexpr unsigned kTextures = 8, kCells = 64;
+    using Pixel = std::array<uint8_t,kTextures>;
+    gx2::vk::Recorder recorder;
+    gx2::vk::Resources resources;
+    gx2::vk::Raster raster;
+    gx2::ShaderRegisters regs{};
+    gx2::State state;
+    uint32_t borders[64]{};
+    uint64_t gen = 1;
+    bool per_slot = true;
+    // What each texture reads, unless a case overrides it.
+    std::array<uint8_t,kVariants> shades{};
+    std::array<unsigned,kTextures> bound{};
+    std::vector<std::pair<unsigned,Pixel>> expected;
+
+    explicit BindingRig(gx2::vk::Device &device) : recorder(device), resources(device,recorder), raster(device,recorder,resources) {
+        regs.fs_size = 32;
+        regs.vs_size = 16;
+        regs.ps_size = sampling_shader(kTextures);
+        regs.vs[16] = 1;
+        regs.ps_borders = borders;
+        state.shader_regs = &regs;
+        state.vertex_shader = vs;
+        state.fetch_shader = fs;
+        state.pixel_shader = ps;
+        state.attrib_buffers[0] = {positions,24,8};
+        for (unsigned i = 0; i < 2; ++i) {
+            state.color_set[i] = true;
+            state.color_buffers[i].surface = rgba(target + kSurfaceBytes*i);
+            state.textures_gen[i] = state.samplers_gen[i] = gen;
+            std::ranges::fill(state.texture_slot_gen[i],gen);
+            std::ranges::fill(state.sampler_slot_gen[i],gen);
+        }
+        state.viewport[2] = state.viewport[3] = 32;
+        state.targets_gen = state.program_gen = state.draw_state_gen = state.vbs_gen = gen;
+        for (unsigned i = 0; i < kVariants; ++i) {
+            shades[i] = shade(i);
+            fill(variant(i),shades[i]);
+        }
+        for (unsigned i = 0; i < kTextures; ++i) {
+            auto &t = state.pixel_textures[i];
+            t.view_num_mips = t.view_num_slices = 1;
+            t.component_map = 0x00010203;
+            state.pixel_texture_set[i] = true;
+            state.pixel_samplers[i][0] = kEdge;
+        }
+        resources.begin_batch();
+        // A first upload ends reuse, so sample every variant once.
+        for (unsigned first = 0; first < kVariants; first += kTextures) {
+            for (unsigned i = 0; i < kTextures; ++i) texture(i,first + i);
+            draw(0);
+        }
+        for (unsigned i = 0; i < kTextures; ++i) texture(i,i);
+        draw(0);
+        draw(0);
+    }
+    void changed(uint64_t (&stage)[2], uint64_t (&slots)[2][16], unsigned slot) {
+        stage[1] = ++gen;
+        slots[1][slot] = per_slot ? gen : 0;
+    }
+    void texture_changed(unsigned slot) {
+        changed(state.textures_gen,state.texture_slot_gen,slot);
+        state.program_gen = gen;
+    }
+    void sampler_changed(unsigned slot) { changed(state.samplers_gen,state.sampler_slot_gen,slot); }
+    void texture(unsigned slot, unsigned v) {
+        bound[slot] = v;
+        state.pixel_textures[slot].surface = rgba(variant(v));
+        texture_changed(slot);
+    }
+    void sampler(unsigned slot, uint32_t mode) {
+        state.pixel_samplers[slot][0] = mode;
+        sampler_changed(slot);
+    }
+    void border(unsigned slot, uint8_t red) {
+        borders[4*slot] = bits(red/255.f);
+        for (unsigned i = 0; i < 16; ++i) sampler_changed(i);
+    }
+    Pixel sampled() const {
+        Pixel out{};
+        for (unsigned i = 0; i < kTextures; ++i) {
+            const unsigned s = std::min(i,kTextures-2);
+            const uint32_t mode = state.pixel_samplers[s][0];
+            out[i] = mode == kBorder ? uint8_t(std::lround(std::bit_cast<float>(borders[4*s])*255)) :
+                uint8_t(shades[bound[i]] + (mode == kWrap));
+        }
+        return out;
+    }
+    void draw(unsigned cell, const Pixel &pixel) {
+        state.scissor[0] = cell%8*4;
+        state.scissor[1] = cell/8*4;
+        state.scissor[2] = state.scissor[3] = 4;
+        state.draw_state_gen = ++gen;
+        raster.draw(state,4,3,0,0,0,1);
+        std::erase_if(expected,[&](const auto &e) { return e.first == cell; });
+        expected.emplace_back(cell,pixel);
+    }
+    void draw(unsigned cell) { draw(cell,sampled()); }
+    std::vector<std::vector<uint8_t>> read() {
+        raster.flush();
+        std::vector<std::vector<uint8_t>> out;
+        for (unsigned i = 0; i < 2; ++i) out.push_back(recorder.readback(resources.color(state.color_buffers[i].surface).image));
+        return out;
+    }
+    void check(const char *what) {
+        const auto pixels = read();
+        for (const auto &[cell,want] : expected)
+            for (unsigned y = 0; y < 4; ++y)
+                for (unsigned x = 0; x < 4; ++x)
+                    for (unsigned i = 0; i < kTextures; ++i) {
+                        const uint8_t got = pixels[i/4][4*((cell/8*4 + y)*32 + cell%8*4 + x) + i%4];
+                        if (got == want[i]) continue;
+                        std::fprintf(stderr,"%s: cell %u texture %u read %u, expected %u\n",what,cell,i,got,want[i]);
+                        assert(false);
+                    }
+        expected.clear();
+        resources.end_batch();
+        resources.begin_batch();
+    }
+};
+
+// Moves every binding but reports only some of them. The textures that follow are the ones the draw looked up.
+void resolved_uses(gx2::vk::Device &device) {
+    BindingRig rig(device);
+    const auto count = [&](const std::function<void()> &report, bool samplers) {
+        for (unsigned i = 0; i < rig.kTextures; ++i) {
+            rig.texture(i,i);
+            rig.sampler(i,kEdge);
+        }
+        rig.draw(0);
+        rig.draw(0);
+        for (unsigned i = 0; i < rig.kTextures; ++i) {
+            if (samplers) rig.state.pixel_samplers[i][0] = kWrap;
+            else rig.state.pixel_textures[i].surface.image = variant(i + rig.kTextures);
+        }
+        report();
+        rig.raster.draw(rig.state,4,3,0,0,0,1);
+        const auto pixels = rig.read();
+        uint32_t fresh = 0;
+        for (unsigned i = 0; i < rig.kTextures; ++i) {
+            const uint8_t got = pixels[i/4][i%4], old = shade(i), next = samplers ? old + 1 : shade(i + rig.kTextures);
+            assert(got == old || got == next);
+            fresh |= uint32_t(got == next) << i;
+        }
+        rig.expected.clear();
+        return fresh;
+    };
+    for (unsigned i = 0; i < rig.kTextures; ++i) assert(count([&] { rig.texture_changed(i); },false) == 1u << i);
+    assert(count([&] { rig.sampler_changed(3); },true) == 1u << 3);
+    assert(count([&] { rig.sampler_changed(6); },true) == 3u << 6);
+    // Without slot generations a changed stage looks up all of its textures.
+    rig.per_slot = false;
+    assert(count([&] { rig.texture_changed(3); },false) == 0xff);
+    assert(count([&] { rig.sampler_changed(3); },true) == 0xff);
+    rig.resources.end_batch();
+}
+
+void changed_bindings(gx2::vk::Device &device, bool per_slot) {
+    BindingRig rig(device);
+    rig.per_slot = per_slot;
+    if (!per_slot) {
+        std::ranges::fill(rig.state.texture_slot_gen[1],0);
+        std::ranges::fill(rig.state.sampler_slot_gen[1],0);
+    }
+    rig.sampler(2,kBorder);
+    for (unsigned i = 0; i < 4; ++i) {
+        rig.border(2,uint8_t(200 + i));
+        rig.draw(i);
+        rig.texture(i,8 + i);
+        rig.draw(4 + i);
+    }
+    rig.sampler(6,kWrap);
+    rig.draw(8);
+    rig.sampler(6,kBorder);
+    rig.border(6,99);
+    rig.draw(9);
+    rig.check("samplers");
+
+    std::mt19937 random(83);
+    for (unsigned round = 0; round < 8; ++round) {
+        for (unsigned cell = 0; cell < rig.kCells; ++cell) {
+            const unsigned slot = random()%rig.kTextures, op = random()%16;
+            if (op < 9) rig.texture(slot,random()%kVariants);
+            if (op == 9 || op == 10) rig.sampler(slot,std::array{kWrap,kEdge,kBorder}[random()%3]);
+            if (op == 11) rig.border(slot,uint8_t(random()%256));
+            if (op == 12) rig.recorder.flush_descriptors();
+            if (op == 13) {
+                // New texels under a binding that did not change.
+                const unsigned v = rig.bound[slot];
+                const auto s = rig.state.pixel_textures[slot].surface;
+                rig.shades[v] = uint8_t(10 + (rig.shades[v] + 7)%240);
+                fill(s.image,rig.shades[v]);
+                rig.resources.invalidate(s.image,s.image_size);
+            }
+            if (op == 14) rig.texture(random()%rig.kTextures,random()%kVariants);
+            rig.draw(cell);
+        }
+        rig.check("random bindings");
+    }
+
+    // Texture 5 reads the first texel of the color that the draws write, which is what texture 0 last left there.
+    // A snapshot only has to hold the texels around the scissor, so these draws stay in that cell.
+    for (unsigned i = 0; i < rig.kTextures; ++i) rig.sampler(i,kEdge);
+    rig.texture(0,0);
+    rig.draw(0);
+    rig.state.pixel_textures[5].surface = rig.state.color_buffers[0].surface;
+    rig.texture_changed(5);
+    uint8_t first = rig.shades[0];
+    for (unsigned i = 1; i < 16; ++i) {
+        rig.texture(0,i);
+        for (unsigned n = 0; n <= i%3; ++n) {
+            if (n) rig.texture(3,i + n);
+            auto pixel = rig.sampled();
+            pixel[5] = first;
+            rig.draw(0,pixel);
+            first = pixel[0];
+        }
+        rig.check("feedback");
+    }
+
+    // Reading the target as RG16 converts it, which submits the queued draws while the draw is being built.
+    rig.texture(5,5);
+    for (unsigned i = 1; i < 8; ++i) {
+        rig.texture(0,i);
+        rig.texture(1,i);
+        rig.draw(0);
+        rig.draw(2*i);
+        rig.raster.take_counts();
+        rig.state.pixel_textures[4].surface = rgba(target,0x0f);
+        rig.texture_changed(4);
+        auto pixel = rig.sampled();
+        pixel[4] = rig.shades[i];
+        rig.draw(2*i + 1,pixel);
+        assert(rig.raster.take_counts().flushes);
+        rig.texture(4,i);
+    }
+    rig.check("submission inside a draw");
+    rig.resources.end_batch();
+}
+}
+
+void check_binding_reuse(gx2::vk::Device &device) {
+    resolved_uses(device);
+    for (bool per_slot : {true,false}) changed_bindings(device,per_slot);
+}
 
 void check_pipeline_archive(gx2::vk::Device &device) {
     using namespace gx2::vk;

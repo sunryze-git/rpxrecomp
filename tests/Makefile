@@ -147,6 +147,7 @@ define RASTER_CASES
 	RECOMP_VK_VALIDATION=1 $< retained-target-pages
 	RECOMP_VK_VALIDATION=1 $< render-to-mip
 	RECOMP_VK_VALIDATION=1 $< cube-mips
+	RECOMP_VK_VALIDATION=1 $< binding-reuse
 	RECOMP_VK_VALIDATION=1 $< cube-map-reuse
 	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< cube-map-reuse
 	RECOMP_VK_VALIDATION=1 $< cube-redraw

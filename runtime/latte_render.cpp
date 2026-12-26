@@ -1092,6 +1092,7 @@ void render_draw(Processor &cp) {
         const unsigned st = stage ^ 1;
         if (stage < 2 && (dirty.sampler[stage] || sf.border_gen[st] != dirty.border_gen[st])) {
             s.samplers_gen[st] = gen;
+            if (sf.border_gen[st] != dirty.border_gen[st]) std::ranges::fill(s.sampler_slot_gen[st], gen);
             sf.border_gen[st] = dirty.border_gen[st];
         }
         if (uint16_t sm = dirty.sampler[stage]) {
@@ -1100,6 +1101,7 @@ void render_draw(Processor &cp) {
                 const unsigned i = std::countr_zero(sm);
                 std::copy_n(cp.sampler(i + stage * 18u), 3, samplers[i]);
                 if (stage < 2) {
+                    s.sampler_slot_gen[st][i] = gen;
                     const uint16_t bit = uint16_t(1u << i);
                     const uint32_t w0 = samplers[i][0];
                     auto assign = [&](uint16_t &mask, bool on) { mask = on ? uint16_t(mask | bit) : uint16_t(mask & ~bit); };
@@ -1117,6 +1119,7 @@ void render_draw(Processor &cp) {
             uint16_t keep_tex = 0;
             for (; tm; tm &= uint16_t(tm - 1)) {
                 const unsigned i = std::countr_zero(tm);
+                if (stage < 2) s.texture_slot_gen[st][i] = gen;
                 if (update_tex_slot(stage, i, texs[i], sets[i]))
                     keep_tex |= uint16_t(1u << i);
             }

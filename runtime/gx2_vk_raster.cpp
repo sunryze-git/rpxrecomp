@@ -1854,6 +1854,14 @@ struct Raster::Impl {
         float viewport[4]{}, alpha[4]{};
         bool depth_writes{};
     } prepared;
+    // What a lookup found for one texture use.
+    enum TextureUseFlags : uint8_t {
+        kUseReusable = 1,
+        // Reusable, and not a render target. What a target holds and how a draw may read it depend on more than the binding.
+        kUseKeepsBinding = 2,
+        kUseDepthFeedback = 4,
+        kUseSoftBorder = 8,
+    };
     struct LastDraw {
         const State *source{};
         Program *program{};
@@ -1863,6 +1871,7 @@ struct Raster::Impl {
         struct Stage {
             uint64_t textures{}, samplers{};
             bool feedback{}, reusable{}, soft{};
+            std::vector<uint8_t> uses; // TextureUseFlags
         } stages[2];
         uint32_t mode{}, aniso{};
         float scale{};
@@ -1873,6 +1882,7 @@ struct Raster::Impl {
         abi::DeviceAddressWords fetch_records{};
         uint32_t fetch_count{};
     } previous;
+    std::vector<uint8_t> capture_uses;
     std::array<uint32_t, 1024> converted_alu{};
     std::vector<uint8_t> wrapped_ring;
     // stage() scratch. Each call clears the entries it uses.
@@ -3516,17 +3526,17 @@ struct Raster::Impl {
         default: return texture;
         }
     }
-    bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
-                         const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
+    // Fills the records and flags of these uses, which can be part of a stage. The caller sizes records for all of it.
+    void texture_records(const State &s, bool vertex, std::span<const abi::TextureUseDesc> uses,
+                         std::span<uint8_t> flags, const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
                          std::vector<Packet::TextureUse> &tex_out,
                          bool push_descriptors = false,
                          std::vector<ImagePtr> *extra_images = nullptr,
-                         bool depth_writes = false, bool *depth_feedback = nullptr,
-                         bool *reusable = nullptr) {
-        if (uses.empty()) { records.clear(); return false; }
-        records.resize(uses.size());
-        bool any_soft_border = false;
-        for (const auto &use : uses) {
+                         bool depth_writes = false, bool allow_depth_feedback = false) {
+        for (size_t n = 0; n < uses.size(); ++n) {
+            const auto &use = uses[n];
+            auto &found = flags[n];
+            const size_t crops = pending_crops.size();
             const auto unit = use.texture_unit;
             std::optional<Texture> view;
             const auto &source = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
@@ -3564,7 +3574,8 @@ struct Raster::Impl {
                 filtered.surface.aa = 0;
                 bview = sample_texture(filtered, use);
             } else bview = sample_texture(texture, use);
-            if (reusable && bound && !bview.reusable) *reusable = false;
+            found = (bound && !bview.reusable) || pending_crops.size() != crops ? 0
+                  : bview.target_token ? kUseReusable : kUseReusable | kUseKeepsBinding;
             Image *v_img = bview.image();
             auto *slots = bview.slots;
             VkImageView v_handle = bview.view;
@@ -3592,10 +3603,10 @@ struct Raster::Impl {
                     !(v_range.aspectMask & ~depth.aspectMask) &&
                     v_range.baseMipLevel == depth.baseMipLevel && v_range.levelCount == depth.levelCount &&
                     v_range.baseArrayLayer == depth.baseArrayLayer && v_range.layerCount == depth.layerCount &&
-                    depth_feedback;
+                    allow_depth_feedback;
                 if (use_depth_feedback) {
                     // The pass only tests depth and stencil, so it can bind and sample them at once.
-                    *depth_feedback = true;
+                    found |= kUseDepthFeedback;
                     tex_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                 } else if (overlaps_depth || overlaps_color) {
                     if (samples_pending(texture.surface)) flush_queued_draws();
@@ -3608,7 +3619,7 @@ struct Raster::Impl {
                         owned_snap = resources.view(copy, texture, v_fmt, v_range.aspectMask, !use.comparison);
                 }
                 if (owned_snap.image) {
-                    if (reusable) *reusable = false;
+                    found &= ~kUseReusable;
                     v_img = owned_snap.image.get();
                     slots = owned_snap.slots;
                     v_handle = owned_snap.view;
@@ -3649,13 +3660,13 @@ struct Raster::Impl {
             // The slots do not determine this map, so the records are cached by content as with soft borders.
             if (use.comparison) {
                 if (base_format != 0x0eu && base_format != 0x12u && base_format != 0x1cu) rec.map[2] |= abi::kTexMapClampDref;
-                any_soft_border = true;
+                found |= kUseSoftBorder;
             }
             if (use.size_query && bound && (texture.surface.dim == 0 || texture.surface.dim == 4)) {
                 rec.map[2] |= abi::kTexMap1D;
                 if (texture.surface.dim == 4)
                     rec.map[2] |= uint32_t(texture.view_num_slices) << abi::kTexMap1DSlicesShift;
-                any_soft_border = true;
+                found |= kUseSoftBorder;
             }
             // On multichannel color views GATHER4 returns a bilinear sample at level 0 regardless of
             // the sampler filter, or the nearest texel for integer formats.
@@ -3671,9 +3682,9 @@ struct Raster::Impl {
                     mode = abi::kTexGatherAverage;
                 }
                 rec.map[3] |= mode << abi::kTexMapGatherShift;
-                any_soft_border = true;
+                found |= kUseSoftBorder;
             }
-            if (use.view_class.snorm_rgb10()) any_soft_border = true;
+            if (use.view_class.snorm_rgb10()) found |= kUseSoftBorder;
             if (use.samplerless()) continue;
             auto sampler = sampler_words((vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit],
                                          bound && texture.surface.dim == 0, use.texel_axes);
@@ -3688,13 +3699,13 @@ struct Raster::Impl {
             const bool minor = use.implicit_lod_2d && bound && (words[0] & (1u << 31));
             if (minor) {
                 rec.map[2] |= abi::kTexMapMinorAxis;
-                any_soft_border = true;
+                found |= kUseSoftBorder;
             }
             if (use.lod_query || minor)
                 rec.map[3] |= (words[1] & 0xfff00000u) | (((words[0] >> 17) & 3u) << abi::kTexMapMipShift);
             if (use.half_offset || use.lod_query || use.explicit_volume_lod) {
                 rec.map[1] |= lod_limits << abi::kTexMapLodLimitsShift;
-                any_soft_border = true;
+                found |= kUseSoftBorder;
             }
             const bool linear = (device.optimal_features(v_fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
             const bool is_int = use.view_class.numeric != abi::NumericClass::Float;
@@ -3728,14 +3739,14 @@ struct Raster::Impl {
                     if (point & (1u << axis)) sampler[0] = (sampler[0] & ~(7u << shift)) | (2u << shift);
                     else rec.map[3] |= 1u << (abi::kTexMapVolumeClampShift + axis);
                 }
-                any_soft_border = true;
+                found |= kUseSoftBorder;
             }
             const uint32_t w0 = words[0];
             if (use.view_class.dim == abi::ViewDim::D2Array && !use.view_class.msaa) {
                 rec.map[3] |= ((w0 >> 6) & 7u) << abi::kTexMapLayerWrapShift;
                 const auto border = sampler_border(s, vertex, use, bound, view_swizzle);
                 std::memcpy(rec.border, border.data(), sizeof rec.border);
-                any_soft_border = true;
+                found |= kUseSoftBorder;
             }
             if (use.view_class.snorm_rgb10() && !(w0 & ((1u << 9) | (1u << 12) | (2u << 17))))
                 rec.map[3] |= abi::kTexMapPoint;
@@ -3773,7 +3784,7 @@ struct Raster::Impl {
             if (soft_compare || (use.comparison && use.view_class.dim == abi::ViewDim::D2Array))
                 rec.map[2] |= ((words[0] >> 26 & 7u) + 1u) << abi::kTexMapCompareShift;
             if (resolved.soft_border || soft_compare) {
-                any_soft_border = true;
+                found |= kUseSoftBorder;
                 const auto mode = words[0], x = mode & 7, y = mode >> 3 & 7;
                 // Bit 6 holds the magnification filter and bit 9 the minification one, which the shader swaps in above LOD 0.
                 rec.map[0] |= (x | (y<<3) | ((mode>>9 & 1)<<6) | ((mode>>17 & 3)<<7) | ((mode>>12 & 1)<<9)) << 8;
@@ -3782,7 +3793,6 @@ struct Raster::Impl {
                 std::memcpy(rec.border, border.data(), sizeof rec.border);
             }
         }
-        return any_soft_border;
     }
     static void push_textures(abi::PushConstants &push, std::span<const abi::TextureRecord> textures) {
         uint32_t images[4]{}, samplers[3]{};
@@ -4254,7 +4264,10 @@ struct Raster::Impl {
             capture_images.clear();
             (void)r.commands();
             sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
-            const bool cap_soft = texture_records(s,true,kernel.recipe.textures,empty_att,vs_tex_records,capture_textures,false,&capture_images);
+            vs_tex_records.resize(kernel.recipe.textures.size());
+            capture_uses.resize(kernel.recipe.textures.size());
+            texture_records(s,true,kernel.recipe.textures,capture_uses,empty_att,vs_tex_records,capture_textures,false,&capture_images);
+            const bool cap_soft = std::ranges::any_of(capture_uses,[](uint8_t found) { return found & kUseSoftBorder; });
             abi::PushConstants push{};
             abi::StageData cap_stage{};
             push.base_vertex = std::bit_cast<int32_t>(regs.base_vertex);
@@ -4893,10 +4906,10 @@ struct Raster::Impl {
         }
         const bool depth_writes = prepared.depth_writes;
         const bool hw_border_headroom = resources.has_custom_border_headroom();
+        const bool same_sampling = reuse_targets && previous.aniso == aniso && previous.border_headroom == hw_border_headroom;
         const auto same_stage = [&](unsigned st) {
-            return reuse_targets && s.textures_gen[st] && s.samplers_gen[st] &&
-                previous.stages[st].textures == s.textures_gen[st] && previous.stages[st].samplers == s.samplers_gen[st] &&
-                previous.aniso == aniso && previous.border_headroom == hw_border_headroom;
+            return same_sampling && s.textures_gen[st] && s.samplers_gen[st] &&
+                previous.stages[st].textures == s.textures_gen[st] && previous.stages[st].samplers == s.samplers_gen[st];
         };
         if (!reuse_draw || !same_stage(0) || !same_stage(1)) {
             const uint32_t border_min = device.sampler_mirror_clamp ? 4u : 3u;
@@ -5010,11 +5023,15 @@ struct Raster::Impl {
         const uint64_t stream_epoch = resources.stream_out_epoch();
         const bool push_descriptors = slot.texture_binding == abi::TextureBinding::PushDescriptors;
         Recorder::TextureScope texture_scope(r);
-        auto can_reuse = [&](unsigned st) {
-            return same_stage(st) && previous.stages[st].reusable && previous.depth_writes == depth_writes &&
+        // The last draw's texture uses still stand, apart from bindings that changed since.
+        auto uses_valid = [&](unsigned st) {
+            return same_sampling && previous.depth_writes == depth_writes &&
                 (!st || previous.push_descriptors == push_descriptors) && previous.retain == batch_retain_epoch &&
                 previous.graphics == r.graphics_state_epoch() && previous.samples == resources.sample_version() &&
                 previous.stream == resources.stream_out_epoch() && previous.targets == resources.target_version();
+        };
+        auto can_reuse = [&](unsigned st) {
+            return same_stage(st) && previous.stages[st].reusable && uses_valid(st);
         };
         // Keep the old contiguous packet range on a full hit. On a partial hit append the
         // reused stage so a pressure flush can carry the unfinished packet into the next batch.
@@ -5023,22 +5040,55 @@ struct Raster::Impl {
         auto textures = [&](unsigned st, const auto &uses, auto &records) {
             auto &cached = previous.stages[st];
             const bool descriptors = st && push_descriptors;
+            const uint32_t first = old_first + (st ? uint32_t(vs_tex_records.size()) : 0);
+            const auto pin = [&](const abi::TextureRecord &record) {
+                if (descriptors) return;
+                r.reuse_slot(abi::kBindlessImageBinding, record.image_slot);
+                if (record.sampler_slot != abi::kSamplerlessSlot)
+                    r.reuse_slot(abi::kBindlessSamplerBinding, record.sampler_slot);
+            };
             if (can_reuse(st)) {
-                const uint32_t first = old_first + (st ? uint32_t(vs_tex_records.size()) : 0);
                 for (uint32_t i = 0; i < records.size(); ++i) {
                     if (!share_range) pending_textures.push_back(pending_textures[first + i]);
-                    if (descriptors) continue;
-                    r.reuse_slot(abi::kBindlessImageBinding, records[i].image_slot);
-                    if (records[i].sampler_slot != abi::kSamplerlessSlot)
-                        r.reuse_slot(abi::kBindlessSamplerBinding, records[i].sampler_slot);
+                    pin(records[i]);
                 }
             } else {
-                const size_t crops = pending_crops.size();
-                cached.feedback = false;
-                cached.reusable = true;
-                cached.soft = texture_records(s, st == 0, uses, att, records, pending_textures,
-                    descriptors, nullptr, depth_writes, &cached.feedback, &cached.reusable);
-                cached.reusable &= pending_crops.size() == crops;
+                records.resize(uses.size());
+                cached.uses.resize(uses.size());
+                const std::span<const abi::TextureUseDesc> all(uses);
+                const std::span flags(cached.uses);
+                bool valid = uses_valid(st);
+                // Slots take their generations from the counter of their stage.
+                const auto older = [](uint64_t slot, uint64_t stage) { return slot && slot <= stage; };
+                const auto unchanged = [&](size_t i) {
+                    const auto &use = uses[i];
+                    return valid && (flags[i] & kUseKeepsBinding) &&
+                        older(s.texture_slot_gen[st][use.texture_unit], cached.textures) &&
+                        (use.samplerless() || older(s.sampler_slot_gen[st][use.sampler_unit], cached.samplers));
+                };
+                for (size_t i = 0; i < uses.size();) {
+                    if (unchanged(i)) {
+                        pending_textures.push_back(pending_textures[first + i]);
+                        pin(records[uses[i].record_index]);
+                        ++i;
+                        continue;
+                    }
+                    size_t end = i + 1;
+                    while (end < uses.size() && !unchanged(end)) ++end;
+                    texture_records(s, st == 0, all.subspan(i, end - i), flags.subspan(i, end - i), att, records,
+                                    pending_textures, descriptors, nullptr, depth_writes, true);
+                    // A lookup can submit the last draw or replace a texture that another use shares.
+                    i = end;
+                    valid = valid && i < uses.size() && uses_valid(st);
+                }
+                uint8_t any = 0, all_of = kUseReusable;
+                for (const uint8_t found : flags) {
+                    any |= found;
+                    all_of &= found;
+                }
+                cached.feedback = any & kUseDepthFeedback;
+                cached.reusable = all_of;
+                cached.soft = any & kUseSoftBorder;
             }
             cached.textures = s.textures_gen[st];
             cached.samplers = s.samplers_gen[st];
