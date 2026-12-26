@@ -1752,6 +1752,41 @@ void staged_constant_dedup() {
         expect_rgba(rec.readback(images[i]),i & 1 ? std::array<uint8_t,4>{128,64,0,255} : std::array<uint8_t,4>{64,191,0,255});
 }
 
+// Writes a 128-byte pixel shader that samples a cube in direction c0.xyz at level c0.w.
+void write_cube_shader(uint32_t address) {
+    // PS: CUBE R1 from direction c0.xyz, RCP_e R2.x = 1/|R1.z|;
+    //     MULADD R3.x = R1.y*R2.x + 1.5, R3.y = R1.x*R2.x + 1.5, MOV R3.z = R1.w, MOV R3.w = c0.w;
+    //     SAMPLE_L R0 = tex0(R3); EXP R0.
+    auto put = [&](uint32_t off, uint32_t w) { gpu_word(address + off, w); };
+    put(0, 3u); put(4, (8u << 26) | (9u << 18));  // CF_ALU at q3, 10 qwords (q3..q12)
+    put(8, 14u); put(12, (1u << 23));             // CF_TEX at q14, 1 inst
+    put(16, 0u); put(20, (0x28u << 23) | (1u << 21) | 0u | (1u << 3) | (2u << 6) | (3u << 9));
+    auto aw0 = [](uint32_t s0, uint32_t c0, uint32_t s1, uint32_t c1, bool last) {
+        return (s0 & 0x1FFu) | ((c0 & 3u) << 10) | ((s1 & 0x1FFu) << 13) | ((c1 & 3u) << 23) | (last ? (1u << 31) : 0u);
+    };
+    auto aw1_op2 = [](uint32_t op, uint32_t dst, uint32_t ch) {
+        return ((op & 0x7FFu) << 7) | (1u << 4) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
+    };
+    auto aw1_op3 = [](uint32_t op, uint32_t s2, uint32_t dst, uint32_t ch) {
+        return (s2 & 0x1FFu) | ((op & 31u) << 13) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
+    };
+    put(24, aw0(256, 2, 256, 1, false)); put(28, aw1_op2(0x52, 1, 0));
+    put(32, aw0(256, 2, 256, 0, false)); put(36, aw1_op2(0x52, 1, 1));
+    put(40, aw0(256, 0, 0, 0, false)); put(44, aw1_op2(0x52, 1, 2));
+    put(48, aw0(256, 1, 256, 2, true)); put(52, aw1_op2(0x52, 1, 3));
+    put(56, aw0(1, 2, 0, 0, true));    put(60, aw1_op2(0x65, 2, 0) | 1u);
+    put(64, aw0(1, 1, 2, 0, false));   put(68, aw1_op3(0x10, 253, 3, 0));
+    put(72, aw0(1, 0, 2, 0, false));   put(76, aw1_op3(0x10, 253, 3, 1));
+    put(80, aw0(1, 3, 0, 0, false));   put(84, aw1_op2(0x19, 3, 2));
+    put(88, aw0(256, 3, 0, 0, true));  put(92, aw1_op2(0x19, 3, 3));
+    put(96, 0x3FC00000u);              put(100, 0u);
+    put(104, 0u);                      put(108, 0u);
+    put(112, 0x11u | (3u << 16));
+    put(116, 0u | (0u << 9) | (1u << 12) | (2u << 15) | (3u << 18) | (0xFu << 28));
+    put(120, (0u << 20) | (1u << 23) | (2u << 26) | (3u << 29));
+    put(124, 0u);
+}
+
 void cube_address_fold() {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -1782,39 +1817,9 @@ void cube_address_fold() {
     state.pixel_texture_set[0] = true;
     state.pixel_samplers[0][0] = 2u | (2u << 3);
 
-    // PS: CUBE R1 from direction c0.xyz, RCP_e R2.x = 1/|R1.z|;
-    //     MULADD R3.x = R1.y*R2.x + 1.5, R3.y = R1.x*R2.x + 1.5, MOV R3.z = R1.w, MOV R3.w = 0;
-    //     SAMPLE_L R0 = tex0(R3); EXP R0.
     const uint32_t cube_ps = 0x1C00;
     state.pixel_shader = cube_ps;
-    auto put = [&](uint32_t off, uint32_t w) { gpu_word(cube_ps + off, w); };
-    put(0, 3u); put(4, (8u << 26) | (9u << 18));  // CF_ALU at q3, 10 qwords (q3..q12)
-    put(8, 14u); put(12, (1u << 23));             // CF_TEX at q14, 1 inst
-    put(16, 0u); put(20, (0x28u << 23) | (1u << 21) | 0u | (1u << 3) | (2u << 6) | (3u << 9));
-    auto aw0 = [](uint32_t s0, uint32_t c0, uint32_t s1, uint32_t c1, bool last) {
-        return (s0 & 0x1FFu) | ((c0 & 3u) << 10) | ((s1 & 0x1FFu) << 13) | ((c1 & 3u) << 23) | (last ? (1u << 31) : 0u);
-    };
-    auto aw1_op2 = [](uint32_t op, uint32_t dst, uint32_t ch) {
-        return ((op & 0x7FFu) << 7) | (1u << 4) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
-    };
-    auto aw1_op3 = [](uint32_t op, uint32_t s2, uint32_t dst, uint32_t ch) {
-        return (s2 & 0x1FFu) | ((op & 31u) << 13) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
-    };
-    put(24, aw0(256, 2, 256, 1, false)); put(28, aw1_op2(0x52, 1, 0));
-    put(32, aw0(256, 2, 256, 0, false)); put(36, aw1_op2(0x52, 1, 1));
-    put(40, aw0(256, 0, 0, 0, false)); put(44, aw1_op2(0x52, 1, 2));
-    put(48, aw0(256, 1, 256, 2, true)); put(52, aw1_op2(0x52, 1, 3));
-    put(56, aw0(1, 2, 0, 0, true));    put(60, aw1_op2(0x65, 2, 0) | 1u);
-    put(64, aw0(1, 1, 2, 0, false));   put(68, aw1_op3(0x10, 253, 3, 0));
-    put(72, aw0(1, 0, 2, 0, false));   put(76, aw1_op3(0x10, 253, 3, 1));
-    put(80, aw0(1, 3, 0, 0, false));   put(84, aw1_op2(0x19, 3, 2));
-    put(88, aw0(248, 0, 0, 0, true));  put(92, aw1_op2(0x19, 3, 3));
-    put(96, 0x3FC00000u);              put(100, 0u);
-    put(104, 0u);                      put(108, 0u);
-    put(112, 0x11u | (3u << 16));
-    put(116, 0u | (0u << 9) | (1u << 12) | (2u << 15) | (3u << 18) | (0xFu << 28));
-    put(120, (0u << 20) | (1u << 23) | (2u << 26) | (3u << 29));
-    put(124, 0u);
+    write_cube_shader(cube_ps);
     regs.ps_size = 128;
 
     struct DirCase { float x, y, z; uint32_t face; };
@@ -7667,6 +7672,481 @@ void cube_map_reuse() {
         }
     }
     gx2::vk::set_renderer_mode(previous);
+}
+
+// A cube whose levels are drawn into and sampled over several frames. Each level is one array target with six
+// layers, as the command processor binds faces, or six targets of one face each.
+struct DrawnCube {
+    enum class Faces { Layers, Separate, SeparateUnrotated };
+    static constexpr uint32_t kFrames = 64; // More than a target stays out of a cube after the CPU changed it.
+    gx2::vk::Recorder recorder;
+    gx2::vk::Resources resources;
+    gx2::Texture tex{};
+    Faces faces;
+    std::array<std::array<uint8_t,6>,3> want{};
+    struct Work { unsigned copies; uint64_t readback; };
+
+    DrawnCube(gx2::vk::Device &device, Faces faces, uint32_t levels, uint32_t size = 32, uint32_t tile_mode = 4,
+              uint32_t address = 0x20000)
+        : recorder(device), resources(device,recorder), faces(faces) {
+        auto &s = tex.surface;
+        s = fixture_surface(address);
+        s.dim = 3;
+        s.width = s.height = size;
+        s.depth = tex.view_num_slices = 6;
+        s.mip_levels = tex.view_num_mips = levels;
+        s.tile_mode = tile_mode;
+        gx2::calc_surface(s);
+        if (levels > 1) s.mipmaps = s.image + s.mip_offsets[0];
+    }
+    ~DrawnCube() { recorder.finish(true); }
+    uint32_t levels() const { return tex.surface.mip_levels; }
+    gx2::Surface level(uint32_t mip) const {
+        const auto &s = tex.surface;
+        auto t = fixture_surface(!mip ? uint32_t(s.image) : s.mipmaps + (mip == 1 ? 0u : uint32_t(s.mip_offsets[mip-1])));
+        t.dim = 5;
+        t.depth = 6;
+        t.width = t.height = uint32_t(s.width) >> mip;
+        t.tile_mode = gx2::surface_level_info(s,mip).tile_mode;
+        gx2::calc_surface(t);
+        return t;
+    }
+    // The target a draw to a face binds, and its layer there.
+    std::pair<gx2::Surface,uint32_t> target(uint32_t mip, uint32_t face) const {
+        auto t = level(mip);
+        if (faces == Faces::Layers) return {t,face};
+        t.image = t.image + face*(t.image_size/6);
+        t.dim = t.depth = 1;
+        gx2::calc_surface(t);
+        // Macro tiling moves each slice of an array to other banks. A face on its own needs that as a swizzle.
+        if (t.tile_mode >= 4 && faces == Faces::Separate) t.swizzle = t.swizzle | (face*2 & 7) << 8;
+        return {t,0};
+    }
+    std::vector<uint8_t> pixels(uint32_t mip, uint8_t value) const {
+        const uint32_t edge = uint32_t(tex.surface.width) >> mip;
+        return std::vector<uint8_t>(edge*edge*4,value);
+    }
+    void fill(const gx2::vk::BorrowedView &view, uint32_t mip, uint8_t value) {
+        recorder.upload_plane(*view.owner,VK_IMAGE_ASPECT_COLOR_BIT,view.range.baseMipLevel,view.range.baseArrayLayer,
+                              pixels(mip,value));
+    }
+    void draw(uint32_t mip, uint32_t face, uint8_t value) {
+        const auto [t,layer] = target(mip,face);
+        const auto view = resources.color_fast(t,0,layer);
+        fill(view,mip,value);
+        resources.written_fast(view.target_token,t,0,layer);
+        want[mip][face] = value;
+    }
+    void draw_all(uint8_t first) {
+        for (uint32_t mip = 0; mip < levels(); ++mip)
+            for (uint32_t face = 0; face < 6; ++face) draw(mip,face,uint8_t(first+mip*6+face));
+    }
+    void cpu_write(uint32_t mip, uint32_t face, uint8_t value) {
+        gx2::write_level(tex.surface,mip,face,pixels(mip,value));
+        want[mip][face] = value;
+    }
+    void check(const gx2::vk::TextureView &view) {
+        for (uint32_t mip = 0; mip < levels(); ++mip)
+            for (uint32_t face = 0; face < 6; ++face) {
+                const auto got = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,view.range.baseMipLevel+mip,
+                                                         view.range.baseArrayLayer+face,4);
+                if (!std::ranges::all_of(got,[&](uint8_t v) { return v == want[mip][face]; })) {
+                    std::fprintf(stderr,"drawn cube level %u face %u: got %u, expected %u\n",mip,face,got[0],want[mip][face]);
+                    assert(false);
+                }
+            }
+    }
+    // Samples the cube, checks every pixel and returns what the sample cost.
+    Work sample() {
+        recorder.take_activity();
+        const auto before = copies();
+        const auto view = resources.sample(tex);
+        const Work work{copies()-before,recorder.take_activity().readback_bytes};
+        check(view);
+        return work;
+    }
+    // One frame that draws every face and samples the cube.
+    Work frame(uint8_t first) {
+        resources.next_frame();
+        const auto before = copies();
+        draw_all(first);
+        const auto drawing = copies()-before;
+        auto work = sample();
+        work.copies += drawing;
+        return work;
+    }
+    static unsigned copies() {
+#ifdef GX2_TEST_WRAP_PIPELINE
+        return image_copies;
+#else
+        return 0;
+#endif
+    }
+};
+
+// From the second frame on, draws go straight to the sampled cube.
+void cube_direct_faces() {
+    using Faces = DrawnCube::Faces;
+    auto &device = display::open_vulkan().device;
+    const auto idle = [](DrawnCube::Work work) { return !work.copies && !work.readback; };
+    struct Shape { uint32_t levels, size, tile_mode; };
+    // Macro tiled, macro tiled with a micro tiled second level, micro tiled and linear.
+    for (const auto [levels,size,tile_mode] : {Shape{1,32,4},Shape{2,64,4},Shape{2,32,4},Shape{3,64,2},Shape{1,64,1}})
+        for (const auto faces : {Faces::Layers,Faces::Separate}) {
+            DrawnCube cube(device,faces,levels,size,tile_mode);
+            const auto first = cube.frame(1);
+            const auto second = cube.frame(40), third = cube.frame(80);
+            std::fprintf(stderr,"cube-direct %s levels=%u size=%u mode=%u: copies %u %u %u, readback %llu %llu %llu\n",
+                faces == Faces::Layers ? "layers" : "separate",levels,size,tile_mode,first.copies,second.copies,third.copies,
+                (unsigned long long)first.readback,(unsigned long long)second.readback,(unsigned long long)third.readback);
+#ifdef GX2_TEST_WRAP_PIPELINE
+            // An array with one level is a cube already.
+            assert(first.copies == (faces == Faces::Separate ? 6*levels : levels > 1 ? levels : 0));
+#endif
+            assert(!first.readback && idle(second) && idle(third));
+            // Sampling after each face costs nothing either, and a repeated sample still sees the last draw.
+            for (uint32_t mip = 0; mip < levels; ++mip)
+                for (uint32_t face = 0; face < 6; ++face) {
+                    cube.draw(mip,face,uint8_t(120+mip*6+face));
+                    assert(idle(cube.sample()) && idle(cube.sample()));
+                }
+            // A texture cache flush without a CPU write changes nothing.
+            cube.resources.invalidate_textures_only();
+            assert(idle(cube.frame(150)));
+        }
+    // Faces without the bank swizzle of their slice hold other texels of the cube, so they convert through memory.
+    {
+        DrawnCube cube(device,Faces::SeparateUnrotated,1,64);
+        for (uint8_t round = 0; round < 3; ++round) {
+            cube.resources.next_frame();
+            for (uint32_t face = 0; face < 6; ++face) {
+                const auto [t,layer] = cube.target(0,face);
+                auto rows = cube.pixels(0,0);
+                for (size_t i = 0; i < rows.size(); ++i) rows[i] = uint8_t(i/4/64*3+face+round);
+                const auto view = cube.resources.color_fast(t,0,layer);
+                cube.recorder.upload_plane(*view.owner,VK_IMAGE_ASPECT_COLOR_BIT,0,0,rows);
+                cube.resources.written(t,0,layer);
+            }
+            const auto view = cube.resources.sample(cube.tex);
+            for (uint32_t face = 0; face < 6; ++face) {
+                uint32_t width, height;
+                const auto got = cube.recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,face,4);
+                assert(got == gx2::read_level(cube.tex.surface,0,face,width,height));
+            }
+        }
+    }
+    for (const auto faces : {Faces::Layers,Faces::Separate})
+        for (const uint32_t mip : {0u,1u})
+            for (const bool announced : {false,true}) {
+                // The CPU replaces one face. The others keep their drawn pixels, on shared pages too.
+                DrawnCube cube(device,faces,2,32,announced ? 2 : 4);
+                cube.frame(1);
+                assert(idle(cube.frame(20)));
+                cube.cpu_write(mip,2,200);
+                const auto t = cube.level(mip);
+                const uint32_t bytes = t.image_size/6;
+                if (announced) cube.resources.guest_changed(t.image+2*bytes,bytes);
+                cube.draw(mip,4,201);
+                cube.sample();
+                // Redrawn faces replace what the CPU wrote, and leave the CPU's pixels elsewhere.
+                cube.draw(mip,5,202);
+                cube.sample();
+                cube.draw(mip,2,203);
+                cube.sample();
+                // Surviving targets stay off the cube during the backoff window rather than thrashing.
+                for (uint32_t n = 0; n < 10; ++n) cube.resources.next_frame();
+                const auto backoff1 = cube.frame(40);
+                const auto backoff2 = cube.frame(50);
+                const auto backoff3 = cube.frame(55);
+#ifdef GX2_TEST_WRAP_PIPELINE
+                assert(backoff1.copies > 0 && backoff2.copies > 0 && backoff3.copies == backoff2.copies);
+#else
+                (void)backoff1; (void)backoff2; (void)backoff3;
+#endif
+                for (uint32_t n = 0; n < DrawnCube::kFrames; ++n) cube.resources.next_frame();
+                cube.frame(60);
+                assert(idle(cube.frame(100)));
+            }
+    // Another array ends on the cube's first page and the CPU rewrites it every frame.
+    {
+        DrawnCube cube(device,Faces::Layers,2,32,4,0x20800);
+        auto older = cube.level(0);
+        older.image = 0x20000;
+        older.depth = 2;
+        older.height = 16;
+        older.tile_mode = 2;
+        gx2::calc_surface(older);
+        assert(older.image_size == 0x1000);
+        for (uint32_t layer : {0u,1u}) {
+            const auto view = cube.resources.color_fast(older,0,layer);
+            cube.recorder.upload_plane(*view.owner,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,std::vector<uint8_t>(0x800,9));
+            cube.resources.written(older,0,layer);
+        }
+        cube.frame(1);
+        for (uint8_t round = 0; round < 4; ++round) {
+            std::memset(MEM(uint32_t(older.image)),200+round,0x800);
+            assert(idle(cube.frame(uint8_t(20*round+20))));
+        }
+        cube.cpu_write(0,0,99);
+        cube.draw(0,1,98);
+        cube.sample();
+        assert(std::ranges::all_of(std::span(MEM(uint32_t(older.image)),0x800),[](uint8_t v) { return v == 203; }));
+    }
+    for (const auto faces : {Faces::Layers,Faces::Separate}) {
+        // A draw that bound its target before the sample moved it keeps its pixels.
+        {
+            DrawnCube cube(device,faces,2);
+            cube.draw_all(1);
+            const auto [t,layer] = cube.target(1,3);
+            const auto view = cube.resources.color_fast(t,0,layer);
+            cube.sample();
+            cube.fill(view,1,77);
+            cube.resources.written_fast(view.target_token,t,0,layer);
+            cube.want[1][3] = 77;
+            cube.sample();
+            cube.frame(20);
+            assert(idle(cube.frame(40)));
+        }
+        // Every other reader of a target finds what was drawn to the cube.
+        {
+            DrawnCube cube(device,faces,2);
+            cube.frame(1);
+            cube.frame(30);
+            for (uint32_t mip : {0u,1u}) {
+                const auto [t,layer] = cube.target(mip,3);
+                gx2::Texture slice{};
+                slice.surface = t;
+                slice.view_num_mips = 1;
+                slice.view_first_slice = layer;
+                slice.view_num_slices = 1;
+                const auto want = [&](const std::vector<uint8_t> &got) {
+                    return std::ranges::all_of(got,[&](uint8_t v) { return v == cube.want[mip][3]; });
+                };
+                cube.draw(mip,3,uint8_t(210+mip));
+                slice.surface.dim = slice.surface.depth = 1;
+                gx2::calc_surface(slice.surface);
+                auto view = cube.resources.sample(slice);
+                if (faces == Faces::Layers) view = [&] {
+                    slice.surface = t;
+                    return cube.resources.sample(slice);
+                }();
+                assert(want(cube.recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,view.range.baseMipLevel,
+                                                         view.range.baseArrayLayer,4)));
+                cube.draw(mip,3,uint8_t(220+mip));
+                assert(want(cube.recorder.readback_plane(cube.resources.drawn_color(t),VK_IMAGE_ASPECT_COLOR_BIT,0,layer,4)));
+                cube.draw(mip,3,uint8_t(230+mip));
+                cube.resources.store_surface(t);
+                uint32_t width, height;
+                assert(want(gx2::read_level(cube.tex.surface,mip,3,width,height)));
+                // Callers of color() address the target's own image.
+                cube.draw(mip,3,uint8_t(240+mip));
+                const auto own = cube.resources.color(t,0,layer);
+                assert(want(cube.recorder.readback_plane(own.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,4)));
+                cube.sample();
+            }
+        }
+        // A discarded recording takes its draws and copies with it.
+        for (const unsigned frames : {1u,2u,3u}) {
+            DrawnCube cube(device,faces,2);
+            for (unsigned n = 0; n < frames; ++n) {
+                cube.frame(uint8_t(1+20*n));
+                cube.recorder.finish(true);
+            }
+            const auto kept = cube.want;
+            cube.draw(0,1,150);
+            cube.draw(1,2,151);
+            cube.resources.sample(cube.tex);
+            cube.draw(1,2,152);
+#ifdef GX2_TEST_WRAP_PIPELINE
+            fail_staging = true;
+            try { cube.recorder.reserve_stage(2u<<20); assert(false); }
+            catch (const gx2::vk::Error &err) { assert(err.result == VK_ERROR_OUT_OF_DEVICE_MEMORY); }
+            cube.want = kept;
+#endif
+            cube.sample();
+            cube.frame(100);
+            cube.frame(120);
+            assert(idle(cube.frame(140)));
+        }
+        // Draws leave the cube at another render scale and come back.
+        {
+            DrawnCube cube(device,faces,2);
+            cube.frame(1);
+            assert(idle(cube.frame(20)));
+            gx2::vk::set_render_scale(2);
+            cube.frame(40);
+            cube.frame(60);
+            gx2::vk::set_render_scale(1);
+            for (uint32_t n = 0; n < DrawnCube::kFrames; ++n) cube.resources.next_frame();
+            cube.frame(80);
+            assert(idle(cube.frame(100)));
+        }
+        // A nonresident stream export overlapping a homed cube face must leave the home before reloading.
+        {
+            DrawnCube cube(device,faces,2);
+            cube.frame(1);
+            assert(idle(cube.frame(20)));
+            const auto [t,layer] = cube.target(0,2);
+            const auto bytes = faces == Faces::Layers ? t.image_size / 6 : t.image_size;
+            const gx2::TextureSpan span{t.image + layer * bytes, bytes};
+            cube.resources.materialize_stream(std::span(&span,1));
+            std::memset(MEM(span.addr), 177, span.size);
+            cube.resources.reload_stream(std::span(&span,1));
+            cube.want[0][2] = 177;
+            cube.sample();
+            // Subsequent drawn_color() sync must not overwrite the reloaded pixels with stale cube contents.
+            const auto got = cube.recorder.readback_plane(cube.resources.drawn_color(t),
+                                                          VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 4);
+            assert(std::ranges::all_of(got,[](uint8_t v) { return v == 177; }));
+        }
+    }
+}
+
+// Real draws and queued clears to every face of a mipmapped cube, and a shader that samples each of them.
+void cube_direct_draws() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    for (const auto faces : {DrawnCube::Faces::Layers,DrawnCube::Faces::Separate})
+        for (const bool cleared : {false,true}) {
+            DrawnCube cube(device,faces,2,32,2);
+            auto &resources = cube.resources;
+            Raster raster(device,cube.recorder,resources);
+            gx2::ShaderRegisters regs{};
+            auto state = triangle_state(regs);
+            uint32_t alu[4]{};
+            regs.ps_constants = alu;
+            regs.ps_size = 128;
+            const uint32_t color_ps = 0x1D00, cube_ps = 0x1C00;
+            write_cube_shader(cube_ps);
+            // MOV R0 = c0; EXP R0.
+            gpu_word(color_ps,2); gpu_word(color_ps+4,(8u << 26) | (3u << 18));
+            gpu_word(color_ps+8,0); gpu_word(color_ps+12,(0x28u << 23) | (1u << 21) | (1u << 3) | (2u << 6) | (3u << 9));
+            for (uint32_t k = 0; k < 4; ++k) {
+                gpu_word(color_ps+16+8*k,256u | k << 10 | (k == 3 ? 1u << 31 : 0u));
+                gpu_word(color_ps+20+8*k,(0x19u << 7) | (1u << 4) | (k << 29));
+            }
+            state.pixel_samplers[0][0] = 2u | (2u << 3) | (1u << 17);
+            state.pixel_samplers[0][1] = 1023u << 10;
+            auto &out = state.color_buffers[0];
+            const auto draw = [&](uint32_t shader, std::array<float,4> constants) {
+                for (unsigned k = 0; k < 4; ++k) alu[k] = std::bit_cast<uint32_t>(constants[k]);
+                ++regs.ps_alu_gen;
+                state.pixel_shader = shader;
+                raster.draw(state,4,3,0,0,0,1);
+            };
+            const auto color = [](uint32_t frame, uint32_t mip, uint32_t face) {
+                return std::array<uint8_t,4>{uint8_t(10*frame+5),uint8_t(100+50*mip),uint8_t(30*face+15),255};
+            };
+            constexpr float directions[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+            for (uint32_t frame = 0; frame < 4; ++frame) {
+                resources.next_frame();
+                resources.begin_batch();
+                const auto before = DrawnCube::copies();
+                cube.recorder.take_activity();
+                state.pixel_texture_set[0] = false;
+                for (uint32_t mip = 0; mip < 2; ++mip)
+                    for (uint32_t face = 0; face < 6; ++face) {
+                        const auto [t,layer] = cube.target(mip,face);
+                        const auto want = color(frame,mip,face);
+                        std::array<float,4> rgba;
+                        for (unsigned k = 0; k < 4; ++k) rgba[k] = want[k]/255.f;
+                        if (cleared) raster.clear_color(t,0,layer,rgba.data());
+                        out = {};
+                        out.surface = t;
+                        out.view_first_slice = layer;
+                        out.view_num_slices = 1;
+                        // A clear alone supplies the odd faces.
+                        if (!cleared || !(face & 1)) draw(color_ps,rgba);
+                    }
+                state.pixel_textures[0] = cube.tex;
+                state.pixel_textures[0].component_map = 0x00010203;
+                state.pixel_texture_set[0] = true;
+                std::vector<gx2::Surface> results;
+                for (uint32_t mip = 0; mip < 2; ++mip)
+                    for (uint32_t face = 0; face < 6; ++face) {
+                        out = {};
+                        out.surface = fixture_surface(0x40000+uint32_t(results.size())*0x1000u);
+                        results.push_back(out.surface);
+                        draw(cube_ps,{directions[face][0],directions[face][1],directions[face][2],float(mip)});
+                    }
+                raster.flush();
+                [[maybe_unused]] const auto copies = DrawnCube::copies()-before;
+                const auto readback = cube.recorder.take_activity().readback_bytes;
+                std::fprintf(stderr,"cube-direct draws %s%s frame %u: copies %u, readback %llu\n",
+                    faces == DrawnCube::Faces::Layers ? "layers" : "separate",cleared ? " cleared" : "",frame,copies,
+                    (unsigned long long)readback);
+                for (uint32_t n = 0; n < results.size(); ++n)
+                    expect_rgba(cube.recorder.readback(resources.drawn_color(results[n])),color(frame,n/6,n%6));
+                assert(!readback);
+#ifdef GX2_TEST_WRAP_PIPELINE
+                assert(!frame || !copies);
+#endif
+                resources.end_batch();
+            }
+            // Disjoint mip sampling: draw into mip 1 while sampling mip 0 of the homed cube.
+            {
+                resources.begin_batch();
+                const auto [t1,layer1] = cube.target(1,0);
+                out = {};
+                out.surface = t1;
+                out.view_first_slice = layer1;
+                out.view_num_slices = 1;
+                state.pixel_textures[0] = cube.tex;
+                state.pixel_textures[0].view_first_mip = 0;
+                state.pixel_textures[0].view_num_mips = 1;
+                state.pixel_textures[0].component_map = 0x00010203;
+                state.pixel_texture_set[0] = true;
+                draw(cube_ps,{directions[3][0],directions[3][1],directions[3][2],0.f});
+                // Feedback: draw into mip 0 face 0 while sampling mip 0 face 2 of the same homed cube.
+                state.pixel_textures[0] = cube.tex;
+                state.pixel_textures[0].component_map = 0x00010203;
+                const auto [t0,layer0] = cube.target(0,0);
+                out = {};
+                out.surface = t0;
+                out.view_first_slice = layer0;
+                out.view_num_slices = 1;
+                draw(cube_ps,{directions[2][0],directions[2][1],directions[2][2],0.f});
+                raster.flush();
+                const auto got1 = cube.recorder.readback_plane(resources.drawn_color(t1),VK_IMAGE_ASPECT_COLOR_BIT,0,layer1,4);
+                const auto want1 = color(3,0,3);
+                assert(got1.size() == 16*16*4);
+                for (size_t i = 0; i < got1.size(); i += 4)
+                    for (size_t c = 0; c < 4; ++c) assert(got1[i+c] == want1[c]);
+                expect_rgba(cube.recorder.readback_plane(resources.drawn_color(t0),VK_IMAGE_ASPECT_COLOR_BIT,0,layer0,4),
+                            color(3,0,2));
+                resources.end_batch();
+            }
+            // Real raster-draw scale switch: changing scale must invalidate cached attachments and leave the cube home.
+            {
+                struct RestoreScale { ~RestoreScale() { set_render_scale(1); } } restore;
+                resources.begin_batch();
+                const auto [t,layer] = cube.target(0,1);
+                out = {};
+                out.surface = t;
+                out.view_first_slice = layer;
+                out.view_num_slices = 1;
+                state.pixel_texture_set[0] = false;
+                const std::array<uint8_t,4> c1{11,22,33,255}, c2{99,88,77,255};
+                draw(color_ps,{c1[0]/255.f,c1[1]/255.f,c1[2]/255.f,1.f});
+                // Switch to 2x with the exact same surface still cached in Raster::last_color_att.
+                set_render_scale(2);
+                draw(color_ps,{c2[0]/255.f,c2[1]/255.f,c2[2]/255.f,1.f});
+                raster.flush();
+                const auto drawn = resources.drawn_color(t);
+                assert(drawn && drawn->scaled && drawn->scaled->scale == 2.f);
+                expect_rgba(cube.recorder.readback_plane(drawn,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,4),c2);
+                // Sampling the cube must also see the 2x-drawn face rather than stale homed pixels.
+                state.pixel_textures[0] = cube.tex;
+                state.pixel_textures[0].component_map = 0x00010203;
+                state.pixel_texture_set[0] = true;
+                out = {};
+                out.surface = fixture_surface(0x58000);
+                draw(cube_ps,{directions[1][0],directions[1][1],directions[1][2],0.f});
+                raster.flush();
+                expect_rgba(cube.recorder.readback(resources.drawn_color(out.surface)),c2);
+                resources.end_batch();
+            }
+        }
 }
 
 // Command buffers redraw every face of a cube that its target owns after the CPU reused the memory. A
@@ -19318,7 +19798,12 @@ int main(int argc, char **argv) {
                 replaced_target_mips(name == "remapped-target-mips");
             else if (name == "retained-target-pages") retained_target_pages();
             else if (name == "render-to-mip") { render_to_mip(); replaced_mip_level(false); replaced_mip_level(true); }
-            else if (name == "cube-mips") { cube_mips(false); cube_mips(true); }
+            else if (name == "cube-mips") {
+                cube_mips(false);
+                cube_mips(true);
+                cube_direct_faces();
+                cube_direct_draws();
+            }
             else if (name == "cube-map-reuse") cube_map_reuse();
             else if (name == "cube-redraw") cube_redraw(cp);
             else if (name == "cube-array") cube_array();

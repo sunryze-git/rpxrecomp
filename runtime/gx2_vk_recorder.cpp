@@ -143,7 +143,7 @@ Image::Image(Device &device, const ImageInfo &desc)
     ci.samples = info.samples;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = info.usage;
-    if (info.type == VK_IMAGE_VIEW_TYPE_CUBE || info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+    if (info.type == VK_IMAGE_VIEW_TYPE_CUBE || info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || info.cube_target())
         ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     std::array<VkFormat,3> formats{format};
     VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};

@@ -394,9 +394,11 @@ games. It is off by default and applies the next time a game starts. See
 ## Cube map reuse
 
 Splatoon and Mario Kart 8 draw their reflection cube maps one face at a time and sample the cube
-between faces. The first samples write the drawn faces back to guest memory. Later samples copy all
-six faces from the render target on the GPU, in both renderer modes, instead of reading the target
-back and uploading the whole cube with all its mips again.
+between faces. The first samples write the drawn faces back to guest memory or copy them into the
+sampled cube on the GPU. Once a native-size face target has been copied into the sampled cube, later
+frames draw straight into that face and mip of the cube image with no extra copies or readbacks. A
+CPU write, non-1x render scale, or incompatible use moves the target back to its own image for a
+cooldown window before it can re-enter the cube.
 
 A face that was written back is reused only while guest memory still holds the bytes the renderer
 stored:

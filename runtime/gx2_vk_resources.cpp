@@ -182,6 +182,17 @@ LevelInfo level_addressing(const Surface &s, uint32_t mip) {
     return info;
 }
 
+// Whether a target of one face has the bytes and tiling of that face in a cube's level.
+bool draws_face(const Surface &cube, const LevelInfo &level, uint32_t face, const Surface &target) {
+    const uint64_t bytes = uint64_t(level.pitch) * level.height * (level.bpp / 8);
+    const auto drawn = level_addressing(target,0);
+    if (target.depth != 1 || thin_layer_bytes(target) != bytes || drawn.tile_mode != level.tile_mode ||
+        drawn.pitch != level.pitch || drawn.height != level.height || drawn.bpp != level.bpp) return false;
+    if (level.tile_mode < 4 || level.tile_mode == 16) return true;
+    // Macro tiling rotates each slice by one bank and swizzles pipe and bank by bits 8 to 10.
+    return !(bytes % 2048) && (((cube.swizzle >> 8) + 2 * face) & 7) == ((target.swizzle >> 8) & 7);
+}
+
 // A scratch guest address space. Plane writes cover whole tiled levels, padding included, so stores tile
 // into it and copy only the owned bytes to guest memory, where CPU threads run concurrently.
 std::shared_ptr<uint8_t> map_shadow() {
@@ -568,23 +579,71 @@ bool Resources::has_plane(const Surface &s, uint32_t mip, uint32_t layer) {
     return mip < info.mips && layer < (info.type == VK_IMAGE_VIEW_TYPE_3D ? info.extent.depth : info.layers);
 }
 
+void Resources::sync_image(Target &t) {
+    if (!t.home.image || t.image_revision == t.revision) return;
+    const auto &[from,mip,layer] = t.home;
+    if (before_texture_overwrite && (!image_written_in_pending || image_written_in_pending(from.get())))
+        before_texture_overwrite();
+    previous_colors.try_emplace(t.layout.image,t);
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const uint32_t layers = t.image->info.layers;
+    recorder.queue_image_access(from,{color_aspect,mip,1,layer,layers},src,VK_PIPELINE_STAGE_2_COPY_BIT,
+                                VK_ACCESS_2_TRANSFER_READ_BIT);
+    recorder.image_access(t.image,{color_aspect,0,1,0,layers},dst,VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const VkImageCopy region{{color_aspect,mip,layer,layers},{},{color_aspect,0,0,layers},{},t.image->info.extent};
+    vkCmdCopyImage(recorder.commands(),from->handle,src,t.image->handle,dst,1,&region);
+    t.image_revision = t.revision;
+}
+
+void Resources::leave_home(Target &t) {
+    sync_image(t);
+    previous_colors.try_emplace(t.layout.image,t);
+    t.home = t.offer = {};
+    t.offer_frame = frame + kHomeRestFrames;
+    bump_rt_samples();
+    ++target_version_epoch;
+}
+
+BorrowedView Resources::bind_color(Target &t, const Surface &s, uint32_t mip, uint32_t layer) {
+    if (!t.image || t.reload || !(matches(t.layout, s) || (layer < s.depth && array_prefix(t.layout, s))) ||
+        mip >= t.image->info.mips || layer >= t.image->info.layers) return {};
+    const VkFormat format = (s.format.raw == t.cached_fmt_raw && t.cached_fmt_vk != VK_FORMAT_UNDEFINED)
+        ? t.cached_fmt_vk : guest_format(s.format);
+    const auto req_samples = s.aa.raw ? VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u)) : VK_SAMPLE_COUNT_1_BIT;
+    if (t.image->info.samples != req_samples || (t.image->format != format && t.image->info.alternate != format)) return {};
+    if (t.offer.image) [[unlikely]] {
+        if (t.offer_revision == t.revision && render_scale() == 1) {
+            previous_colors.try_emplace(t.layout.image,t);
+            // The sample copied from the pixels this target drew last, wherever they were.
+            if (!t.home.image) t.image_revision = t.revision;
+            t.home = std::move(t.offer);
+            t.home_memos = {};
+            bump_rt_samples();
+        }
+        t.offer = {};
+    }
+    t.cached_fmt_raw = s.format.raw;
+    t.cached_fmt_vk = format;
+    if (t.home.image) {
+        // Cubes keep their native size.
+        if (render_scale() != 1) return {};
+        const VkImageSubresourceRange sub{color_aspect, t.home.mip, 1, t.home.layer + layer, 1};
+        return {&t.home.image, resolve_view(t.home.image, t.home_memos, t.home_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
+    }
+    const VkImageSubresourceRange sub{color_aspect, mip, 1, layer, 1};
+    return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
+}
+
 BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
     if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
     auto &mru = color_mru[(s.image.raw * 0x9E3779B1u) >> 29];
     if (mru.target && mru.addr_raw == s.image.raw) {
-        Target &t = *mru.target;
-        if (t.image && !t.reload && (matches(t.layout, s) || (layer < s.depth && array_prefix(t.layout, s))) &&
-            mip < t.image->info.mips && layer < t.image->info.layers) {
-            const VkFormat format = (s.format.raw == t.cached_fmt_raw && t.cached_fmt_vk != VK_FORMAT_UNDEFINED)
-                ? t.cached_fmt_vk : guest_format(s.format);
-            const auto req_samples = s.aa.raw ? VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u)) : VK_SAMPLE_COUNT_1_BIT;
-            if (t.image->info.samples == req_samples &&
-                (t.image->format == format || t.image->info.alternate == format)) {
-                t.cached_fmt_raw = s.format.raw;
-                t.cached_fmt_vk = format;
-                const VkImageSubresourceRange sub{color_aspect, mip, 1, layer, 1};
-                return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
-            }
+        if (const auto bound = bind_color(*mru.target,s,mip,layer); bound.owner) return bound;
+    } else if (auto *found = colors.get(s.image); found && (found->home.image || found->offer.image)) {
+        if (const auto bound = bind_color(*found,s,mip,layer); bound.owner) {
+            mru = {s.image.raw,found};
+            return bound;
         }
     }
     if (!has_plane(s, mip, layer)) throw std::invalid_argument("GX2 color view outside its surface");
@@ -596,6 +655,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         throw std::invalid_argument("GX2 unsupported normalized color attachment");
     auto info = info_for(s, format, sampled | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, color_aspect);
     auto &t = colors[s.image];
+    if (t.home.image) leave_home(t);
     if (info.type == VK_IMAGE_VIEW_TYPE_3D) {
         info.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         info.layers = std::exchange(info.extent.depth,1);
@@ -685,11 +745,13 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         }
         auto owned = compatible ? std::move(t.owned) : Intervals{};
         const uint64_t prev_drawn = compatible ? t.drawn : 0, pending = compatible ? t.reload : 0;
+        const uint64_t prev_offer_frame = t.offer_frame;
         t = {s,std::move(image),compatible ? t.revision : 0,std::move(watch),
              compatible ? std::move(t.planes) : PlaneSet{},{}};
         t.owned = std::move(owned);
         t.drawn = prev_drawn;
         t.reload = pending;
+        t.offer_frame = prev_offer_frame;
     } else if (!prefix && !matches(t.layout,s)) {
         previous_colors.try_emplace(s.image,t);
         if (!same_coverage(t.layout,s)) {
@@ -733,6 +795,10 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
 }
 
 TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, const std::function<void()> &consume, bool discard_reload) {
+    if (auto *t = discard_reload ? nullptr : colors.get(s.image)) {
+        if (t->home.image) leave_home(*t);
+        t->offer = {};
+    }
     auto b = color_fast(s, mip, layer, consume ? +[](void *p) { (*static_cast<const std::function<void()> *>(p))(); } : nullptr,
                         const_cast<std::function<void()> *>(&consume), discard_reload);
     return {*b.owner, b.view, b.range, b.format};
@@ -1409,7 +1475,10 @@ bool Resources::faces_current(Target &target, TextureSpan faces) {
 ImagePtr Resources::drawn_color(const Surface &s) {
     auto *it = colors.get(s.image);
     if (!it || !it->revision) return nullptr;
-    if (!it->reload) return it->image;
+    if (!it->reload) {
+        sync_image(*it);
+        return it->image;
+    }
     store_target(*it,it->layout,false,false,{},"drawn_color_reload");
     return nullptr;
 }
@@ -1450,14 +1519,14 @@ bool Resources::copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t sr
     return true;
 }
 
-void Resources::copy_texels(const ImagePtr &from, uint32_t src_mip, const ImagePtr &to, uint32_t dst_mip,
-                            uint32_t layers, VkExtent2D size) {
+void Resources::copy_texels(const ImagePtr &from, uint32_t src_mip, uint32_t src_layer, const ImagePtr &to,
+                            uint32_t dst_mip, uint32_t dst_layer, uint32_t layers, VkExtent2D size) {
     constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    recorder.queue_image_access(from,{color_aspect,src_mip,1,0,layers},src,VK_PIPELINE_STAGE_2_COPY_BIT,
+    recorder.queue_image_access(from,{color_aspect,src_mip,1,src_layer,layers},src,VK_PIPELINE_STAGE_2_COPY_BIT,
                                 VK_ACCESS_2_TRANSFER_READ_BIT);
-    recorder.image_access(to,{color_aspect,dst_mip,1,0,layers},dst,VK_PIPELINE_STAGE_2_COPY_BIT,
+    recorder.image_access(to,{color_aspect,dst_mip,1,dst_layer,layers},dst,VK_PIPELINE_STAGE_2_COPY_BIT,
                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    const VkImageSubresourceLayers a{color_aspect,src_mip,0,layers}, b{color_aspect,dst_mip,0,layers};
+    const VkImageSubresourceLayers a{color_aspect,src_mip,src_layer,layers}, b{color_aspect,dst_mip,dst_layer,layers};
     const VkImageCopy region{a,{},b,{},{size.width,size.height,1}};
     vkCmdCopyImage(recorder.commands(),from->handle,src,to->handle,dst,1,&region);
 }
@@ -1681,6 +1750,11 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         for (uint32_t layer = 0; keeps && layer < to.depth; ++layer)
             if (layer != dst_layer || !full) kept &= ready(layer);
         if (kept) {
+            // The copies below address the target's own image.
+            if (auto *t = colors.get(to.image)) {
+                if (t->home.image) leave_home(*t);
+                t->offer = {};
+            }
             auto dest = color(to,0,dst_layer,{},full && to.depth == 1);
             if (format == 5 && !d16) {
                 recorder.queue_image_access(image,{image->info.aspects,0,1,src_layer,1},VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1819,6 +1893,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
     const auto &planes = stored.planes;
     if (planes.empty()) return true;
     if (!storable(target,s,depth)) return false;
+    sync_image(target);
     const auto &source = target.image;
     if (!shadow) shadow = map_shadow();
     uint8_t *const shadow_base = shadow.get();
@@ -2845,6 +2920,7 @@ void Resources::reload_stream(std::span<const TextureSpan> ranges) {
             })) aliased.push_back(target);
         std::ranges::sort(aliased,{},[](const Target *target) { return uint32_t(target->layout.image); });
         for (auto *target : aliased) {
+            if (!depth && (target->home.image || target->offer.image)) leave_home(*target);
             (depth ? previous_depths : previous_colors).try_emplace(target->layout.image,*target);
             reload_target(*target,depth);
             // Like a draw, the reload makes the target the owner of its planes again.
@@ -3038,6 +3114,8 @@ void Resources::finish_recording(bool submitted) {
             }
         };
         restore(colors,previous_colors,color_index);
+        // The copy behind an offer is gone with the recording.
+        for (auto &[address,target] : colors) target->offer = {};
         restore(depths,previous_depths,depth_index);
         for (auto span : cpu_claims)
             for (auto *targets : {&colors,&depths})
@@ -3720,7 +3798,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
             (!sc.rt_target || !sc.rt_target->reload) &&
             (!sc.cached_tex || (sc.cached_tex->generation == sc.cached_tex_gen && !sc.cached_tex->invalidated)) &&
-            (!sc.mip_epoch || (!queued && sc.mips_current(target_version_epoch)))) {
+            (!sc.mip_epoch || ((!queued || sc.rt_target) && sc.mips_current(target_version_epoch)))) {
             if (sc.cached_tex && sc.cached_tex->tex_inval_ack != global_tex_inval_epoch &&
                 !try_ack_global_inval(*sc.cached_tex)) {
                 failed_ack = sc.cached_tex;
@@ -3917,16 +3995,35 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     return view_borrowed(extra.image, extra.view_memos, extra.view_memo_pos, tex, format, color_aspect, !comparison);
         }
     }
-    if (color_pixels && (type == rt->image->info.type || array_slice_2d) &&
+    // At another scale the cube keeps its copy, which has the native size.
+    const bool cube_view = type == VK_IMAGE_VIEW_TYPE_CUBE && rendered && rt->image->info.cube_target() &&
+        render_scale() == 1 && !rt->image->scaled;
+    if (color_pixels && (type == rt->image->info.type || array_slice_2d || cube_view) &&
         rt->image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa),3u)) &&
         s.width == rt->layout.width && s.height == rt->layout.height &&
         (s.depth <= rt->image->info.layers || type == VK_IMAGE_VIEW_TYPE_3D)) {
-        auto bv = view_borrowed(rt->image, rt->view_memos, rt->view_memo_pos,
-                                tex, format, color_aspect, !comparison);
+        BorrowedView bv;
+        if (rt->home.image) {
+            auto range = view_range(rt->image->info, tex, type, color_aspect);
+            range.baseMipLevel += rt->home.mip;
+            range.baseArrayLayer += rt->home.layer;
+            bv = {&rt->home.image, {}, range, format};
+            bv.view = resolve_view(rt->home.image, rt->home_memos, rt->home_memo_pos, format,
+                                   sample_view_type(s, device.enabled.imageCubeArray), range,
+                                   comparison ? 0x00010203u : component_swizzle(s.format, tex.component_map), &bv.slots);
+        } else {
+            bv = view_borrowed(rt->image, rt->view_memos, rt->view_memo_pos,
+                               tex, format, color_aspect, !comparison);
+        }
         bv.target_token = rt;
         if (drawn.size() <= 1 && matches(rt->layout, s)) store_sc(&rt->layout, bv, rt);
         return bv;
     }
+    // Pending draws can write a cube that this sample reads without a copy.
+    const bool in_place = queued && !comparison && type == VK_IMAGE_VIEW_TYPE_CUBE && !color_pixels &&
+        std::ranges::any_of(producers,[](const auto &producer) { return bool(producer.first->home.image); });
+    if (in_place) queued = nullptr;
+    if (rendered && (color_pixels || is_block_compressed(s.format))) sync_image(*rt);
     float scale = 1;
     ImagePtr crop;
     if (queued || scaled_crop) {
@@ -3992,6 +4089,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         }
     }
     if (!slot) {
+        if (in_place) return {};
         if (!bucket.primary.image) {
             slot = &bucket.primary;
         } else if (bucket.extra.size() < 4) {
@@ -4012,7 +4110,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         (1u << first_mip);
     // Render to mip: a level whose only owner was drawn as its own target at the level's address,
     // with the level's addressing, is copied on the GPU. Levels without an owner come from guest memory.
-    std::array<const Target *, 16> level_targets{};
+    std::array<Target *, 16> level_targets{};
+    // Levels that six targets of one face each drew, and those targets. A level's revision is their newest.
+    std::array<std::array<Target *, 6>, 16> level_faces;
+    std::array<uint64_t, 16> source_revisions{};
+    uint32_t split_levels = 0;
     std::array<uint32_t,16> source_mips{};
     uint32_t gpu_levels = 0;
     const bool cube = type == VK_IMAGE_VIEW_TYPE_CUBE && s.depth == 6;
@@ -4047,13 +4149,14 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             ++owners;
         }
         if (owners == 1 && level && !cube && !owner->second) {
-            const auto *target = owner->first;
+            auto *target = owner->first;
             auto as_drawn = s;
             as_drawn.format = target->layout.format;
             const bool alias = !matches(target->layout,s) && matches(target->layout,as_drawn) && raw_alias(*target);
             if (!target->reload && target->layout.image == s.image && (alias || matches(target->layout,s)) &&
                 target->planes.contains({level,0}) && target->owned.contains(span)) {
                 level_targets[level] = target;
+                source_revisions[level] = target->revision;
                 source_mips[level] = level;
                 gpu_levels |= 1u << level;
                 if (alias) alias_levels |= 1u << level;
@@ -4065,6 +4168,33 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if (!owners || (!cube && level && std::ranges::none_of(producers,[&](const auto &producer) {
                 return producer.first->layout.image == span.addr && producer.first->owned.overlaps(span);
             }))) {
+            gpu_levels |= 1u << level;
+            continue;
+        }
+        if (cube && owners == 6) {
+            const uint32_t bytes = span.size / 6;
+            auto &faces = level_faces[level];
+            faces = {};
+            uint64_t newest = 0;
+            for (const auto &[target,depth] : producers) {
+                if (!target->owned.overlaps(span)) continue;
+                const uint32_t at = target->layout.image - span.addr, face = at / bytes;
+                const auto &info = target->image->info;
+                if (depth || target->reload || at % bytes || face >= 6 || !draws_face(s,want,face,target->layout) ||
+                    info.type != VK_IMAGE_VIEW_TYPE_2D || info.mips != 1 || info.samples != VK_SAMPLE_COUNT_1_BIT ||
+                    (info.format != format && info.alternate != format) || !target->planes.contains({0,0}) ||
+                    !target->owned.contains({span.addr + face*bytes,bytes}) ||
+                    info.extent.width < std::max(1u,uint32_t(s.width) >> level) ||
+                    info.extent.height < std::max(1u,uint32_t(s.height) >> level)) break;
+                faces[face] = target;
+                newest = std::max(newest,target->revision);
+            }
+            if (std::ranges::find(faces,nullptr) != faces.end()) continue;
+            // As below, a current copy needs no check until a draw or an invalidate.
+            if ((cached_invalidated || cached.level_revisions[level] != newest) && cpu_wrote(span)) continue;
+            level_targets[level] = faces[0];
+            source_revisions[level] = newest;
+            split_levels |= 1u << level;
             gpu_levels |= 1u << level;
             continue;
         }
@@ -4092,6 +4222,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         const bool copied = !cached_invalidated && cached.level_revisions[level] == target->revision;
         if (cube && !(copied && target->owned.contains(span)) && !faces_current(*target,span)) continue;
         level_targets[level] = target;
+        source_revisions[level] = target->revision;
         gpu_levels |= 1u << level;
         if (alias) alias_levels |= 1u << level;
     }
@@ -4101,6 +4232,25 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if ((alias_levels >> level & 1) && cpu_wrote(level_span(s,level)))
             gpu_levels &= ~(1u << level);
     const bool by_level = per_level && !(view_levels & ~gpu_levels);
+    // Calls visit(target, first layer) for each target that supplies a level.
+    const auto each_source = [&](uint32_t level, auto &&visit) {
+        if (!level_targets[level]) return;
+        if (!(split_levels >> level & 1)) return visit(*level_targets[level],0u);
+        for (uint32_t face = 0; face < 6; ++face) visit(*level_faces[level][face],face);
+    };
+    const auto homed = [&](const Target &target, uint32_t level, uint32_t layer) {
+        const auto &home = target.home;
+        return home.image && home.image == cached.image && home.mip == level && home.layer == layer;
+    };
+    // Levels in view whose targets draw straight to the cached image.
+    uint32_t home_levels = 0;
+    for (uint32_t level = 0; cube && by_level && level < mips; ++level) {
+        if (!(view_levels >> level & 1) || !level_targets[level]) continue;
+        bool all = true;
+        each_source(level,[&](const Target &target, uint32_t layer) { all &= homed(target,level,layer); });
+        home_levels |= uint32_t(all) << level;
+    }
+    if (in_place && home_levels != view_levels) return {};
     // A level that this image copied from a target comes from guest memory once no target supplies it.
     for (uint32_t level = 0; level < cached.level_revisions.size(); ++level)
         changed |= cached.level_revisions[level] &&
@@ -4109,7 +4259,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     // into the guest bytes it would store, which load as this texture reads them, with no readback.
     // A cached result stays while its source, revision, conversion and aspect match.
     struct Transcode {
-        const Target *target;
+        Target *target;
         TexelLevel from, to;
         TexelConversion conversion;
         uint64_t layers;
@@ -4160,6 +4310,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         // leaves the guest's.
         std::ranges::sort(producers,{},order);
         // One submission reads all single-sample color planes, as a cube can be drawn as dozens of targets.
+        for (const auto &[target,depth] : producers) if (!depth) sync_image(*target);
         std::vector<PlanePixels> pixels(producers.size());
         std::vector<Recorder::PlaneRead> reads;
         std::vector<std::vector<uint8_t> *> results;
@@ -4253,6 +4404,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 info.extent = {extent.width, extent.height, 1};
             }
         }
+        // Targets that draw the levels can then move into the cube.
+        const bool attachable = cube && by_level && render_scale() == 1 && !alias_levels &&
+            (device.optimal_features(info.format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+            std::ranges::any_of(level_targets,[](const Target *target) { return target != nullptr; });
+        if (attachable) info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         const bool allow_host_copy = !comparison && !bc_alias && !color_pixels && !transcode &&
             !decode_bc && !by_level &&
             info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
@@ -4260,13 +4416,30 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             device.host_transfer_supported(info.format) &&
             (info.alternate == VK_FORMAT_UNDEFINED || device.host_transfer_supported(info.alternate));
         if (allow_host_copy) info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
-        const bool reuse_image = cached.image && same_image_info(cached.image->info, info);
+        // Other pixels must not replace those of a target that draws to this image. It keeps the image and
+        // the cube gets a new one.
+        bool home_lost = false, has_home = false;
+        for (const auto &[target,depth] : drawn) {
+            if (depth || !cached.image) continue;
+            if (target->offer.image == cached.image) target->offer = {};
+            if (target->home.image != cached.image) continue;
+            has_home = true;
+            const uint32_t level = target->home.mip;
+            bool supplies = by_level && !(view_levels >> level & 1);
+            if (by_level) each_source(level,[&](const Target &source, uint32_t) { supplies |= &source == target; });
+            home_lost |= !supplies;
+        }
+        const bool reuse_image = cached.image && !home_lost && same_image_info(cached.image->info, info);
+        if (has_home && !reuse_image)
+            for (const auto &[target,depth] : drawn)
+                if (!depth && target->home.image == cached.image) target->offer_frame = frame + kHomeRestFrames;
         // Immediate GPU copies must run after any pending draws that write their source target.
         auto flush_if_source_written = [&](const Image *src) {
             if (queued || !before_texture_overwrite) return;
             if (!image_written_in_pending || image_written_in_pending(src)) before_texture_overwrite();
         };
         if (transcode) {
+            sync_image(*transcode->target);
             flush_if_source_written(transcode->target->image.get());
         } else if (bc_alias) {
             flush_if_source_written(rt->image.get());
@@ -4274,20 +4447,28 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             flush_if_source_written((crop ? crop : rt->image).get());
         } else if (by_level) {
             for (uint32_t mip = 0; mip < info.mips; ++mip) {
-                if ((view_levels >> mip & 1) && level_targets[mip])
-                    flush_if_source_written(level_targets[mip]->image.get());
+                if (!(view_levels >> mip & 1) || (home_levels >> mip & 1)) continue;
+                each_source(mip,[&](Target &source, uint32_t) {
+                    if (!cube) sync_image(source);
+                    flush_if_source_written((source.home.image ? source.home.image : source.image).get());
+                });
             }
         }
         const auto prev_resident = reuse_image && refresh_guest ? cached.guest_levels : 0u;
         bool renamed = false;
         bool newly_allocated = false;
         ImagePtr image;
-        if (reuse_image) {
+        // Draws already wrote every level in view.
+        const bool complete = reuse_image && home_levels == view_levels;
+        if (complete) {
+            image = cached.image;
+            cached.guest_levels &= ~guest_dirty;
+        } else if (reuse_image) {
             const bool in_pending = image_in_pending ? image_in_pending(cached.image.get())
                                                      : bool(before_texture_overwrite);
             if (in_pending) {
                 bool can_rename = false;
-                if (image_in_pending) {
+                if (image_in_pending && !has_home) {
                     if (transcode || bc_alias || queued || color_pixels) {
                         can_rename = true;
                     } else if (!by_level) {
@@ -4297,7 +4478,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                         for (uint32_t mip = 0; mip < info.mips; ++mip) {
                             if (!(view_levels >> mip & 1)) continue;
                             if (level_targets[mip]) {
-                                if (cached.level_revisions[mip] == level_targets[mip]->revision) {
+                                if (cached.level_revisions[mip] == source_revisions[mip]) {
                                     can_rename = false;
                                     break;
                                 }
@@ -4393,16 +4574,26 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 if (by_level && !(view_levels >> mip & 1)) continue;
                 if (by_level && level_targets[mip]) {
                     // Targets in drawn/level_targets have revision >= 1, and every non-target write clears level_revisions[mip].
-                    if (reused_contents && cached.level_revisions[mip] == level_targets[mip]->revision)
+                    if (reused_contents && ((home_levels >> mip & 1) || cached.level_revisions[mip] == source_revisions[mip])) {
+                        cached.level_revisions[mip] = source_revisions[mip];
                         continue;
-                    if (cube || (alias_levels >> mip & 1)) {
-                        copy_texels(level_targets[mip]->image,source_mips[mip],image,mip,info.layers,{width,height});
+                    }
+                    if (cube) {
+                        each_source(mip,[&](const Target &source, uint32_t layer) {
+                            if (reused_contents && homed(source,mip,layer)) return;
+                            const auto own = CubePlane{source.image};
+                            const auto &from = source.home.image ? source.home : own;
+                            copy_texels(from.image,from.mip,from.layer,image,mip,layer,
+                                        split_levels >> mip & 1 ? 1u : info.layers,{width,height});
+                        });
+                    } else if (alias_levels >> mip & 1) {
+                        copy_texels(level_targets[mip]->image,source_mips[mip],0,image,mip,0,info.layers,{width,height});
                     } else {
                         for (uint32_t layer = 0; layer < info.layers; ++layer)
                             if (!copy_color(level_targets[mip]->image,image,source_mips[mip],layer,mip,layer,{width,height}))
                                 throw std::invalid_argument("render target mip copy");
                     }
-                    cached.level_revisions[mip] = level_targets[mip]->revision;
+                    cached.level_revisions[mip] = source_revisions[mip];
                     cached.guest_levels &= ~(1u << mip);
                     continue;
                 }
@@ -4552,6 +4743,24 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             }
         }
         cached.image = std::move(image);
+        if (attachable) {
+            bool offered = false;
+            for (uint32_t level = 0; level < info.mips; ++level) {
+                if (!(view_levels >> level & 1)) continue;
+                each_source(level,[&](Target &target, uint32_t layer) {
+                    const auto &own = target.image->info;
+                    if (homed(target,level,layer) || frame < target.offer_frame || target.image->scaled ||
+                        own.format != info.format || own.alternate != info.alternate || own.mips != 1 ||
+                        own.extent.width != std::max(1u,info.extent.width >> level) ||
+                        own.extent.height != std::max(1u,info.extent.height >> level)) return;
+                    target.offer = {cached.image,level,layer};
+                    target.offer_revision = target.revision;
+                    offered = true;
+                });
+            }
+            // Attachments bound before now are looked up again.
+            if (offered) ++target_version_epoch;
+        }
         cached.scale = scale;
         if (!same_coverage(cached.layout,s)) {
             texture_index.erase(cached.layout);
@@ -4572,12 +4781,16 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     cached.invalidated = false;
     cached.tex_inval_ack = global_tex_inval_epoch;
     auto bv = view_borrowed(cached.image, cached.view_memos, cached.view_memo_pos, tex, format, aspect, !comparison);
+    // A draw can bind one level of the cube and sample another, or the same one.
+    if (cube)
+        for (const auto &[target,depth] : drawn)
+            if (!depth && target->home.image == cached.image) bv.target_token = target;
     if (slot == &bucket.primary && cached.no_overlap_epoch == target_coverage_epoch) {
         store_sc(&cached.layout, bv, nullptr, &cached, static_tiling);
     } else if (slot == &bucket.primary && by_level && !queued && !changed &&
                drawn.size() <= sc->mip_sources.size()) {
         // A draw can make any overlapping target the newest writer, even if it owns no levels now.
-        store_sc(&cached.layout, bv, nullptr, &cached);
+        store_sc(&cached.layout, bv, static_cast<Target *>(bv.target_token), &cached);
         bv.reusable = false;
         sc->mip_epoch = target_version_epoch;
         for (size_t i = 0; i < drawn.size(); ++i)

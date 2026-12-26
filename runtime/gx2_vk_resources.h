@@ -3,6 +3,7 @@
 #include "gx2_frame_arena.h"
 #include "gx2_vk_bc.h"
 #include "gx2_texture_tracker.h"
+#include "gx2_vk_scale.h"
 #include "gx2_vk_texel.h"
 #include <bit>
 #include <optional>
@@ -261,6 +262,8 @@ class Resources {
                    mip == m && mips == mc && layer == l && layers == lc && swizzle == s;
         }
     };
+    // Where a target's layers start in the image of a sampled cube.
+    struct CubePlane { ImagePtr image; uint32_t mip{}, layer{}; };
     struct Target {
         Surface layout{};
         ImagePtr image;
@@ -288,6 +291,15 @@ class Resources {
         uint32_t cached_fmt_raw{};
         VkFormat cached_fmt_vk = VK_FORMAT_UNDEFINED;
         uint64_t fast_written_epoch{};
+        // While home has an image, draws go there and `image` holds the pixels of image_revision. A sample
+        // only offers a home, as a draw in progress may have bound `image`. The next bind moves there if
+        // nothing drew since.
+        CubePlane home, offer;
+        uint64_t offer_revision{}, image_revision{};
+        // The first frame that may offer a home again after the target left one.
+        uint64_t offer_frame{};
+        std::array<ViewMemo, 2> home_memos{};
+        uint8_t home_memo_pos{};
     };
     struct DepthClear {
         uint32_t size, word;
@@ -459,6 +471,13 @@ private:
     FlatMap<uint32_t,RecentWatch> recent_watches;
     SurfaceIndex color_index{page_table,PageKind::ColorTarget}, depth_index{page_table,PageKind::DepthTarget};
     SurfaceIndex texture_index{page_table,PageKind::Texture};
+    // How long a target draws to its own image after the CPU or another use took it out of a cube.
+    static constexpr uint64_t kHomeRestFrames = 60;
+    // Copies a color target's pixels from its cube to its own image, for everything but draws and samples.
+    void sync_image(Target &);
+    void leave_home(Target &);
+    // The view a draw binds without changing the target, or none.
+    BorrowedView bind_color(Target &, const Surface &, uint32_t mip, uint32_t layer);
     std::vector<uint32_t> changed_colors, changed_depths, changed_textures;
     struct Changed { uint32_t base; Target *target; bool depth; };
     std::vector<Changed> changed_targets;
@@ -512,7 +531,8 @@ private:
     std::vector<uint32_t> scratch_keys;
     std::vector<uint8_t> texture_rows, converted_rows;
     uint64_t target_coverage_epoch = 1;
-    uint64_t target_version_epoch = 1;
+    mutable uint64_t target_version_epoch = 1;
+    mutable float target_version_scale = render_scale();
     // sample_cache entries are live while their epoch matches: static entries (tiled textures no target
     // overlaps) follow static_sample_epoch, which only moves when a texture bucket or target coverage changes;
     // every other entry follows rt_sample_epoch, which also moves on each target update and frame. The version
@@ -671,9 +691,9 @@ private:
     void expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_layer, uint32_t dst_layer, VkExtent2D);
     bool copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_mip, uint32_t src_layer,
                     uint32_t dst_mip, uint32_t dst_layer, VkExtent2D size);
-    // The raw texels of the first layers of single-sample color images with the same texel size.
-    void copy_texels(const ImagePtr &from, uint32_t src_mip, const ImagePtr &to, uint32_t dst_mip,
-                     uint32_t layers, VkExtent2D size);
+    // The raw texels of some layers of single-sample color images with the same texel size.
+    void copy_texels(const ImagePtr &from, uint32_t src_mip, uint32_t src_layer, const ImagePtr &to,
+                     uint32_t dst_mip, uint32_t dst_layer, uint32_t layers, VkExtent2D size);
     std::shared_ptr<TransferBuffer> aspect_scratch;
     // Copies 32-bit, or R16 and D16, texels between a depth and a color aspect through a scratch buffer.
     void copy_aspect(const ImagePtr &from, VkImageAspectFlagBits from_aspect, uint32_t src_layer,
@@ -725,6 +745,8 @@ public:
     static bool has_depth_plane(const Surface &s, uint32_t layer) {
         return view_type(s) != VK_IMAGE_VIEW_TYPE_3D && has_plane(s, 0, layer);
     }
+    // Callers address the image by guest level and layer. With discard_reload they use the view's range
+    // instead, which can select a plane of a sampled cube, as with color_fast.
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
     BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr, bool discard_reload = false);
     TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
@@ -741,7 +763,14 @@ public:
         written(s, mip, layer, depth);
     }
     uint64_t sample_version() const noexcept { return sample_version_epoch; }
-    uint64_t target_version() const noexcept { return target_version_epoch; }
+    uint64_t target_version() const noexcept {
+        const float scale = render_scale();
+        if (scale != target_version_scale) [[unlikely]] {
+            target_version_scale = scale;
+            ++target_version_epoch;
+        }
+        return target_version_epoch;
+    }
     uint64_t static_sample_version() const noexcept { return static_sample_epoch; }
     uint64_t target_coverage_version() const noexcept { return target_coverage_epoch; }
     // Null for a target the CPU claimed bytes of. Its remaining pixels are stored first.

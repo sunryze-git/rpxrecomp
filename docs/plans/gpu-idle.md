@@ -64,5 +64,4 @@ from splitting render passes, and run the render thread on a fast core. No title
 - Ran the raster suite outside the project shell once: the build and every case fail there.
 
 ## Later
-- Small cube faces are drawn to separate targets and copied into the sampled cube every frame.
 - Guest shader constants are read through buffer addresses; uniform buffers may be cheaper on some GPUs.

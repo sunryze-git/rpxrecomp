@@ -27,6 +27,11 @@ struct ImageInfo {
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
     VkFormat alternate = VK_FORMAT_UNDEFINED;
     VkFormat block_view = VK_FORMAT_UNDEFINED;
+    // Color targets with six square layers can be sampled as a cube.
+    bool cube_target() const {
+        return type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && layers == 6 && extent.width == extent.height &&
+               samples == VK_SAMPLE_COUNT_1_BIT && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    }
 };
 
 struct ScaledCopy;
