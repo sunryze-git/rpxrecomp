@@ -16,16 +16,36 @@ CMAKE_LINKER_TYPE ?= MOLD
 endif
 endif
 
+# The best level that this CPU, by the features Linux lists, and the compiler both have. Set MARCH to build
+# for another machine: cafe does not check its own level.
 ifeq ($(origin MARCH),undefined)
 MARCH :=
-ifeq ($(findstring aarch64,$(TARGET_MACHINE))$(WINDOWS),aarch64)
-LSE_PROBE := $(shell p=$$(mktemp) && printf '#include <sys/auxv.h>\nint main(void){return !(getauxval(AT_HWCAP) & (1ul << 8));}\n' | \
-	$(CXX) -x c++ -o $$p - 2>/dev/null && $$p 2>/dev/null && echo y; rm -f $$p)
-MARCH := $(if $(LSE_PROBE),-march=armv8-a+lse)
+HOST_OS := $(shell uname -s 2>/dev/null)
+HOST_ARCH := $(shell uname -m 2>/dev/null)
+ifneq ($(findstring linux,$(TARGET_MACHINE)),)
+ifeq ($(HOST_OS),Linux)
+# $(call MARCH_IF,level,features)
+MARCH_IF = $(if $(filter-out $(CPU_FEATURES),$(2)),,$(shell $(CXX) -march=$(1) -E -o - -x c++ /dev/null >/dev/null 2>&1 && echo -march=$(1)))
+ifneq ($(filter aarch64-%,$(TARGET_MACHINE)),)
+ifeq ($(HOST_ARCH),aarch64)
+CPU_FEATURES := $(shell grep -m1 -E '^(flags|Features)' /proc/cpuinfo 2>/dev/null)
+# Linux calls LSE atomics. With LRCPC, an acquire load does not wait for earlier release stores.
+MARCH := $(or $(call MARCH_IF,armv8-a+lse+rcpc,atomics lrcpc),$(call MARCH_IF,armv8-a+lse,atomics))
+endif
+else ifneq ($(filter x86_64-%,$(TARGET_MACHINE)),)
+ifeq ($(HOST_ARCH),x86_64)
+CPU_FEATURES := $(shell grep -m1 -E '^(flags|Features)' /proc/cpuinfo 2>/dev/null)
+X86_64_V2 := cx16 lahf_lm pni popcnt sse4_1 sse4_2 ssse3
+X86_64_V3 := $(X86_64_V2) abm avx avx2 bmi1 bmi2 f16c fma movbe xsave
+MARCH := $(or $(call MARCH_IF,x86-64-v3,$(X86_64_V3)),$(call MARCH_IF,x86-64-v2,$(X86_64_V2)),-march=x86-64)
+endif
+endif
+endif
 endif
 endif
 
-CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -I$(RUNTIME) $(shell pkg-config --cflags $(RUNTIME_PACKAGES))
+# -ffp-contract=off: GCC would use fma where MARCH has it, and results would then depend on the build machine.
+CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -ffp-contract=off -I$(RUNTIME) $(shell pkg-config --cflags $(RUNTIME_PACKAGES))
 CXXFLAGS += $(MARCH)
 
 RUNTIME_SOURCES := $(wildcard $(RUNTIME)/*.cpp)
@@ -52,7 +72,7 @@ host: $(OBJECTS)
 
 # The .d file names its object as $(HOST)/name.o, which make expands. ccache would shorten the real path, and make
 # would then not see that a header changed. It also lets worktrees share the object.
-$(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
+$(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk $(HOST)/cxxflags.stamp
 	@mkdir -p $(call shell_quote,$(HOST))
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -MT '$$(HOST)/$*.o' -c -o $(call shell_quote,$@) $(call shell_quote,$<)
 
@@ -71,7 +91,7 @@ VERSION_LINE := extern const char cafe_version[]; const char cafe_version[] = "$
 $(HOST)/version.cpp: version
 	@mkdir -p $(call shell_quote,$(HOST))
 	@echo '$(VERSION_LINE)' | cmp -s - $(call shell_quote,$@) || echo '$(VERSION_LINE)' >$(call shell_quote,$@)
-$(HOST)/version.o: $(HOST)/version.cpp
+$(HOST)/version.o: $(HOST)/version.cpp $(HOST)/cxxflags.stamp
 	$(CXX) $(CXXFLAGS) -c -o $(call shell_quote,$@) $(call shell_quote,$<)
 
 # Guest arithmetic, with the rules recomp.mk gives recompiled code.
@@ -87,5 +107,17 @@ $(HOST)/iosu.o: CPPFLAGS += -DIOSU_BUILD_ID='"$(shell sha256sum $(IOSU_ABI_SOURC
 
 TEXEL_OBJDIR := $(HOST)
 include $(RUNTIME)/texel-shaders.mk
+
+# Rebuild objects when MARCH, CXX, or global flags change in a persistent HOST directory.
+# Kept after texel-shaders.mk so shell_quote is defined, and marked phony only when the flags differ
+# so dry runs (`make -n`) do not report unchanged objects as out of date.
+HOST_FLAGS_LINE := $(CXX) $(TARGET_MACHINE) $(CPPFLAGS) $(CXXFLAGS)
+.PHONY: cxxflags-changed
+ifeq ($(shell printf '%s\n' $(call shell_quote,$(HOST_FLAGS_LINE)) | cmp -s - $(call shell_quote,$(HOST)/cxxflags.stamp) 2>/dev/null || echo y),y)
+$(HOST)/cxxflags.stamp: cxxflags-changed
+endif
+$(HOST)/cxxflags.stamp:
+	@mkdir -p $(call shell_quote,$(HOST))
+	@printf '%s\n' $(call shell_quote,$(HOST_FLAGS_LINE)) >$(call shell_quote,$@)
 
 -include $(OBJECTS:.o=.d)

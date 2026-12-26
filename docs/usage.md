@@ -486,14 +486,15 @@ The generated code is built for the highest x86-64 level the building CPU runs:
 | Baseline | |
 
 - Every level gives the same results.
-- To build bundles for another machine, set `MARCH`, for example `MARCH=-march=x86-64 make system`
+- `cafe` is built for the same level and does not run on a CPU that lacks it.
+- To build `cafe` and bundles for another machine, set `MARCH`, for example `MARCH=-march=x86-64 make system`
   for any x86-64 CPU.
 - The host refuses to load a program built for a level its CPU lacks.
 
 On arm64 Linux, including the Steam Frame:
 
 - The host and bundles use `-march=armv8-a+lse` when the build CPU supports Large System Extensions
-  (LSE).
+  (LSE). The host adds `+rcpc` when the CPU also supports LRCPC, which has faster acquire loads.
 - Otherwise bundles use `-march=armv8-a` and the host uses the compiler default.
 - For machines without LSE, build both from scratch with `MARCH=-march=armv8-a`.
 - Set `MARCH=` to use compiler defaults for both.

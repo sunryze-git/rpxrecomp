@@ -49,7 +49,8 @@ compile() {
     echo "== rpxrecomp"
     cargo build --release --locked -j "$JOBS" --manifest-path $src/Cargo.toml --target-dir /work/target
     echo "== cafe"
-    make -f $src/runtime/host.mk HOST=/work/host JOBS="$JOBS" CAFE_VERSION="$VERSION" -j"$JOBS"
+    # For every x86-64 CPU, not only those like the one that builds it.
+    make -f $src/runtime/host.mk HOST=/work/host MARCH=-march=x86-64 JOBS="$JOBS" CAFE_VERSION="$VERSION" -j"$JOBS"
     echo "== desktop integration"
     rsvg-convert -w 128 -h 128 -o /work/cafe.png $here/appdir/cafe.svg
     cmake -S $here/desktop -B /work/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release -DICON=/work/cafe.png
