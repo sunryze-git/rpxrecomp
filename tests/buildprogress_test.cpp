@@ -132,4 +132,19 @@ int main() {
     assert(BuildProgress::describe(90000) == "2 minutes" && BuildProgress::describe(5 * 60000) == "5 minutes");
     assert(BuildProgress::describe(3600000) == "1 hour" && BuildProgress::describe(3600000 + 5 * 60000) == "1 hour 5 minutes");
     assert(BuildProgress::describe(2 * 3600000 + 60000) == "2 hours 1 minute");
+    // Preparing shaders: reading the files, then compiling. Its other lines are not progress.
+    BuildProgress shaders;
+    shaders.reset(now = 0);
+    for (const char *line : {"read", "read 1", "read 5/4", "read 0/0", "read x/4", "compile /4", "files 4/4", "files 3, unreadable 0", "complete: 4 of 4 done"})
+        assert(!shaders.feedShaders(line, now));
+    assert(shaders.indeterminate() && !shaders.feed("read 1/4", now));
+    assert(shaders.feedShaders("read 1/2", now) && shaders.currentPhase() == Phase::ReadingShaders && shaders.percent() == 5);
+    assert(shaders.feedShaders("read 2/2", now) && shaders.percent() == 10 && shaders.remaining(now) == -1);
+    // What an earlier run did says nothing about the speed: 10 in 10 s leaves 40 s for 40.
+    assert(shaders.feedShaders("compile 50/100", now) && shaders.currentPhase() == Phase::CompilingShaders && shaders.remaining(now) == -1);
+    // Regressing phases or counts are ignored.
+    assert(!shaders.feedShaders("read 1/2", now) && shaders.currentPhase() == Phase::CompilingShaders && shaders.percent() == 55);
+    assert(!shaders.feedShaders("compile 40/100", now) && shaders.objectsDone() == 50 && shaders.percent() == 55);
+    assert(shaders.feedShaders("compile 60/100", now += 10000) && shaders.objectsDone() == 60 && near(shaders.remaining(now), 40000));
+    assert(shaders.feedShaders("compile 100/100", now) && shaders.percent() == 99);
 }

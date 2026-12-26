@@ -5,6 +5,7 @@ Column {
     id: page
     property bool running: false
     property bool confirming: false
+    property bool preparingShaders: NandStore.preparingShaders
     function endClear() {
         confirming = false
         clearButton.forceActiveFocus(Qt.TabFocusReason)
@@ -14,6 +15,10 @@ Column {
     // Games fill the cache in their own process.
     Component.onCompleted: ShaderCache.refresh()
     onRunningChanged: ShaderCache.refresh()
+    onPreparingShadersChanged: {
+        if (preparingShaders) confirming = false
+        else ShaderCache.refresh()
+    }
 
     Text {
         width: parent.width
@@ -43,6 +48,15 @@ Column {
             label: "Wait for shaders"
             checked: values.syncShaders
             onToggled: Preferences.set("syncShaders", checked)
+        }
+    }
+    SettingRow {
+        title: "Prepare shaders"
+        detail: "Compile a game's shaders together with its code. Compiling takes longer, and the first run stutters less."
+        CafeSwitch {
+            label: "Prepare shaders"
+            checked: values.prepareShaders
+            onToggled: Preferences.set("prepareShaders", checked)
         }
     }
     SettingRow {
@@ -178,7 +192,7 @@ Column {
                 visible: !page.confirming
                 text: "Clear…"
                 danger: true
-                enabled: !page.running && !ShaderCache.custom
+                enabled: !page.running && !NandStore.preparingShaders && !ShaderCache.custom
                 onClicked: {
                     page.confirming = true
                     keepButton.forceActiveFocus(Qt.TabFocusReason)

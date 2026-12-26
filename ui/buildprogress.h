@@ -4,6 +4,9 @@
 //   rpx-progress: build <objects>                make starts compiling <objects> object files
 //   rpx-progress: object                         one object file is compiled
 //   rpx-progress: link                           make links the program
+// and of preparing a title's shaders, from the lines that cafe --prepare-shaders prints:
+//   read <done>/<total>                          game files searched for shaders
+//   compile <done>/<total>                       shaders compiled, or found done from an earlier run
 // Times are milliseconds from any steady clock, so that tests can supply their own.
 #pragma once
 #include <algorithm>
@@ -12,10 +15,11 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
 
 class BuildProgress {
 public:
-    enum class Phase { Preparing, Compiling, Linking };
+    enum class Phase { Preparing, Compiling, Linking, ReadingShaders, CompilingShaders };
 
     static constexpr std::string_view prefix = "rpx-progress: ";
     // A smoothed finish time moves this far toward each new estimate.
@@ -25,6 +29,8 @@ public:
     // Part of a program's bar that compiling covers, then linking, before it is done.
     static constexpr double compileShare = 0.95;
     static constexpr double linkShare = 0.99;
+    // Part of the shader bar that reading the files covers. Compiling has the rest.
+    static constexpr double readShare = 0.1;
 
     void reset(int64_t now) {
         *this = BuildProgress{};
@@ -75,6 +81,28 @@ public:
         return true;
     }
 
+    // The same for a line of cafe --prepare-shaders.
+    bool feedShaders(std::string_view line, int64_t now) {
+        const size_t space = line.find(' '), slash = line.find('/');
+        if (space == line.npos || slash == line.npos || slash < space) return false;
+        const std::string_view word = line.substr(0, space);
+        if (word != "read" && word != "compile") return false;
+        const int count = number(line.substr(space + 1, slash - space - 1)), total = number(line.substr(slash + 1));
+        if (count < 0 || total < 1 || count > total) return false;
+        const Phase next = word == "read" ? Phase::ReadingShaders : Phase::CompilingShaders;
+        if (phase == Phase::CompilingShaders && next == Phase::ReadingShaders) return false;
+        if (phase == next && count < done) return false;
+        if (std::exchange(phase, next) != next) {
+            compileStarted = now;
+            before = count;
+        }
+        objects = total;
+        done = count;
+        lastDone = now;
+        update(now);
+        return true;
+    }
+
     Phase currentPhase() const { return phase; }
     int stageIndex() const { return stage; }
     int stageCount() const { return stages; }
@@ -89,6 +117,8 @@ public:
         double part = 0;
         if (phase == Phase::Compiling && objects > 0) part = compileShare * done / objects;
         else if (phase == Phase::Linking) part = linkShare;
+        else if (phase == Phase::ReadingShaders) part = readShare * done / objects;
+        else if (phase == Phase::CompilingShaders) part = readShare + (linkShare - readShare) * done / objects;
         if (stages == 0) return part;
         return std::min((stage - 1 + part) / stages, linkShare);
     }
@@ -133,8 +163,9 @@ private:
     // When the current stage ends, or -1 if it is not known.
     double stageFinish(int64_t now) const {
         if (phase == Phase::Linking) return double(now);
-        if (phase == Phase::Compiling && done >= minimumSamples && lastDone > compileStarted) {
-            const double rate = double(done) / double(lastDone - compileStarted);
+        const bool counting = phase == Phase::Compiling || phase == Phase::CompilingShaders;
+        if (counting && done - before >= minimumSamples && lastDone > compileStarted) {
+            const double rate = double(done - before) / double(lastDone - compileStarted);
             return double(lastDone) + (objects - done) / rate;
         }
         return -1;
@@ -152,6 +183,7 @@ private:
 
     Phase phase = Phase::Preparing;
     int stage = 0, stages = 0, objects = 0, done = 0, finishedStages = 0;
+    int before = 0; // the shaders that were done at the first count
     std::string name;
     int64_t stageStarted = 0, compileStarted = 0, lastDone = 0, finishedTime = 0;
     double finish = 0;

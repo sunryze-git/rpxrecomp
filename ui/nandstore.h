@@ -14,6 +14,7 @@
 #include <QVariantList>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class NandStore : public QObject {
@@ -95,10 +96,12 @@ class NandStore : public QObject {
     Q_PROPERTY(bool progressHidden READ progressHidden NOTIFY changed)
     // cancel() was called and the command has not ended yet.
     Q_PROPERTY(bool canceling READ canceling NOTIFY changed)
+    // The game is compiled, and the running command prepares its shaders.
+    Q_PROPERTY(bool preparingShaders READ preparingShaders NOTIFY changed)
     Q_PROPERTY(QString progressTitle READ progressTitle NOTIFY progressChanged)
     Q_PROPERTY(QString progressDetail READ progressDetail NOTIFY progressChanged)
-    // "Step 3 of 17" for a build of several titles, "Part 1 of 2: system files" for a game that needs them,
-    // or empty.
+    // "Step 3 of 17" for a build of several titles, "Part 1 of 3: system files" for a game that needs more than
+    // its own code compiled, or empty.
     Q_PROPERTY(QString progressStep READ progressStep NOTIFY progressChanged)
     Q_PROPERTY(int progressPercent READ progressPercent NOTIFY progressChanged)
     Q_PROPERTY(bool progressIndeterminate READ progressIndeterminate NOTIFY progressChanged)
@@ -175,6 +178,7 @@ public:
     bool held() const { return for_running && (running.isEmpty() ? ended : running) == "play"; }
     bool progressHidden() const { return hidden; }
     bool canceling() const { return canceled && process; }
+    bool preparingShaders() const { return preparing && process; }
     QString progressTitle() const;
     QString progressDetail() const;
     QString progressStep() const;
@@ -187,6 +191,10 @@ public:
     static inline std::function<bool(const QString &)> isReady;
     // A title's name from the library or its meta.xml, or empty. Set by the interface.
     static inline std::function<QString(const QString &)> nameOf;
+    // The environment to prepare a game's shaders in (id in hex), or nothing to leave them out. Set by the interface.
+    static inline std::function<std::optional<QProcessEnvironment>(const QString &)> shaderEnvironment;
+    // Whether a title (id in hex) runs now. Set by the interface.
+    static inline std::function<bool(const QString &)> isRunning;
     // The running Cafe program. Tests replace it.
     static inline QString program;
     // Moves a folder. Tests make it fail.
@@ -271,16 +279,21 @@ private:
     QString canceledMessage() const;
     // `then` runs after a command that succeeded, in place of ending the job. `failed` says what did not
     // work, and the reason is added to it. `environment` holds NAME=value entries added to the command's
-    // environment, and `step` is what the job shows meanwhile.
+    // environment, which is otherwise `base`, and `step` is what the job shows meanwhile.
     void run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
              const QString &failed, std::function<void()> then = {}, const QStringList &environment = {},
-             const QString &step = {});
+             const QString &step = {}, const QProcessEnvironment &base = QProcessEnvironment::systemEnvironment());
     // `how` is what rpxrecomp did: installed, replaced or already installed.
     void buildInstalled(const QString &id, const QString &name, const QString &how);
     // Builds IOSU and root first if they cannot run, then the title. `then` follows both.
     // `compiled` says that the title itself can stay as it is.
     void buildGame(const QString &job, const QString &id, const QString &name, bool compiled, std::function<void()> then);
     void buildTitleBundle(const QString &job, const QString &id, const QString &name, std::function<void()> then);
+    // What to prepare the shaders of a game in, or nothing when they are left out.
+    std::optional<QProcessEnvironment> shadersFor(const QString &id) const;
+    // Compiles the shaders of the game that was just built. `then` follows also when that fails: the game runs
+    // without them.
+    void prepareShaders(const QString &job, const QString &id, std::function<void()> then);
     // Runs setup.sh for the parts named in `parts` (iosu, root or a system title's name).
     void buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,
                     std::function<void()> then);
@@ -325,7 +338,8 @@ private:
     bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,
          firmware_ready = false, firmware_wrong = false, copy_differs = false, needs_restart = false,
          success = false, canceled = false, hidden = false, for_running = false,
-         subject = false; // the title itself is compiling, not what it needs
+         subject = false, // the title itself is compiling, not what it needs
+         preparing = false; // and now its shaders
     QByteArray program_identity, verified_state; // the storage when the last verify started
     QFile started_program;
     std::unique_ptr<QFile> checked_program;

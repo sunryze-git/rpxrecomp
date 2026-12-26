@@ -5,7 +5,8 @@
 Compile a title's shaders from its installed files, so that a first run never waits more than 8 ms for a shader.
 
 Stages: (1) draw every cube as a cube array and keep the alpha test on in the stopgap pipelines, (2) a command
-that prepares a title's shaders, (3) use the set by default when a title has one. Stage 3 is on by default, but its
+that prepares a title's shaders, (3) use the set by default when a title has one, (3b) prepare it when Cafe's window
+compiles a game. Stage 3 is on by default, but its
 cold runs (criterion 5) are not done.
 
 ## Done criteria
@@ -115,6 +116,20 @@ One run each with the option on, before it was the default, on the same machine.
   the exact pipeline at each draw.
 - No title was measured with the new default yet.
 
+## Stage 3b
+
+- Cafe's window runs the command after it compiled a game (add, rebuild or play). **Settings → Advanced → Prepare
+  shaders** turns that off. It is on by default.
+- The window shows it as a part of its own, from the `read` and `compile` lines.
+- The command gets the settings the game will run with, also its own, because some are part of the set's name. Under
+  Compatibility mode it is skipped: the title then has no fast pipeline linking and cannot use the set.
+- A failure is logged and the game is ready all the same. That covers drivers without fast pipeline linking and a disk
+  cache that is off.
+- Cancel sends SIGTERM, so the command saves what is done. The game stays compiled, but it does not start. Closing Cafe
+  does the same and waits up to 5 s. Windows has no such signal, so there only the regular saves are kept.
+- It is skipped for a title that is running, because both would write the title's pipeline archive.
+- Tests use a script in place of the command. The window was not yet run with a real game and GPU.
+
 ## Friction
 
 - Overlapping shared locks starved timed runs, and later runs waited up to an hour or more for their turn.
@@ -127,7 +142,7 @@ One run each with the option on, before it was the default, on the same machine.
 
 ## Later
 
-- Show the preparation in Cafe's window.
+- Prepare the shaders of games that were compiled before Cafe did it by itself, or whose preparation was canceled, without compiling them again.
 - A title and a preparation that save at the same time can lose each other's changes to the title's pipeline archive.
 - Find the shaders that are not in the scanned files.
 - Queueing the stage jobs of about 95 new programs took 22 ms of the drawing thread. Find out why.

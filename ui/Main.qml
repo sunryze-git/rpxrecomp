@@ -171,9 +171,10 @@ Item {
         id: quitQuestion
         property Item returnFocus
         readonly property bool copying: NandStore.job === "import" && !NandStore.rebuildingName
-        readonly property bool compiling: NandStore.compiling && !copying
+        readonly property bool compiling: NandStore.compiling && !copying && !NandStore.preparingShaders
         readonly property string loss: compiling ? (NandStore.job !== "build" && NandStore.rebuildingName || "A system app")
                                                    + " is still compiling. If you quit, it starts over next time. Finished builds are kept."
+            : NandStore.preparingShaders ? "The shaders of " + NandStore.rebuildingName + " are still being prepared. If you quit, the game stays compiled, and finished shaders are kept."
             : copying ? "Your game is still being copied. If you quit, it is not added."
             : NandStore.job === "init" ? "The console storage is still being created. If you quit, you have to create it again."
             : NandStore.job === "reset" ? "The new storage is still being created. If you quit, you keep the storage you have."

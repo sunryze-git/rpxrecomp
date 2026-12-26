@@ -227,7 +227,7 @@ Column {
                 Text {
                     width: parent.width
                     text: {
-                        if (rebuildWrap.active) return "Applying code hooks and patches"
+                        if (rebuildWrap.active) return NandStore.preparingShaders ? "Preparing shaders" : "Applying code hooks and patches"
                         if (!page.needsRebuild) return NandStore.result
                         const reason = NandStore.importBlocked ? NandStore.importBlocked + "." : rebuildWrap.failed ? NandStore.result : ""
                         return "You changed its mods, so Cafe has to compile " + page.name + " again before you can play. Undo the change to play it as before."

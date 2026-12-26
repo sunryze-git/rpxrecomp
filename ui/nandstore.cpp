@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -354,7 +355,8 @@ NandStore::~NandStore() {
     process->disconnect(this);
     if (process->waitForStarted(3000)) stop(process);
     else process->kill();
-    process->waitForFinished(3000);
+    // Preparing shaders saves what is done, after at most two seconds for the driver.
+    process->waitForFinished(preparing ? 5000 : 3000);
     removeUnfinished();
 }
 
@@ -372,8 +374,11 @@ QString NandStore::progressDetail() const {
     switch (progress.currentPhase()) {
     case Phase::Compiling: return QString("Compiling code, %1 of %2").arg(progress.objectsDone()).arg(progress.objectsTotal());
     case Phase::Linking: return "Linking";
+    case Phase::ReadingShaders: return QString("Reading shaders, %1 of %2").arg(progress.objectsDone()).arg(progress.objectsTotal());
+    case Phase::CompilingShaders: return QString("Preparing shaders, %1 of %2").arg(progress.objectsDone()).arg(progress.objectsTotal());
     case Phase::Preparing: break;
     }
+    if (preparing) return status;
     if (progress.stageName() == "host") return "Building the runtime";
     // IOSU compiles without saying how far it is.
     if (progress.stageName() == "iosu") return "Compiling the console's system files";
@@ -382,7 +387,7 @@ QString NandStore::progressDetail() const {
 }
 
 QString NandStore::progressStep() const {
-    if (parts > 1) return QString("Part %1 of %2: %3").arg(part).arg(parts).arg(part == 1 ? "system files" : "the game");
+    if (parts > 1) return QString("Part %1 of %2: %3").arg(part).arg(parts).arg(preparing ? "shaders" : subject ? "the game" : "system files");
     if (progress.stageCount() == 0) return {};
     // setup.sh names what it builds in the line before.
     return QString("Step %1 of %2").arg(progress.stageIndex()).arg(progress.stageCount()) + (status.isEmpty() ? "" : ": " + status);
@@ -746,7 +751,7 @@ void NandStore::finish(const QString &message, bool ok) {
     if (compiled && onTitlesBuilt) onTitlesBuilt();
     refresh();
     outcome = message.isEmpty() ? canceledMessage() : message;
-    subject = false;
+    subject = preparing = false;
     if (!listed_id.isEmpty() && (ended == "backup" || ended == "restore")) listBackups(listed_id);
     emit changed();
     emit finished(outcome);
@@ -761,6 +766,8 @@ QString NandStore::result() const {
 }
 
 QString NandStore::canceledMessage() const {
+    if (preparing) return held() ? "Canceled. " + building_name + " is compiled, but it did not start."
+                                 : "Canceled. " + building_name + " is compiled, and its finished shaders are kept.";
     if (ended == "build")
         return system_built ? QString("Canceled. %1 of %2 system apps are built and kept.").arg(system_built).arg(system_total)
                             : QString("Canceled. No system apps are built yet. Games run without them.");
@@ -784,16 +791,16 @@ void NandStore::forgetTarget() {
 
 void NandStore::run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
                     const QString &failed, std::function<void()> then, const QStringList &environment,
-                    const QString &step) {
+                    const QString &step, const QProcessEnvironment &base) {
     if (process) return;
     running = name;
-    if (compiling() && sourceChanged())
+    if (compiling() && !preparing && sourceChanged())
         return finish(package_root().isEmpty() ? QString("The source tree is newer than this Cafe. Run make, then restart Cafe.")
                                                : "Cafe's own files do not fit together. " + repair() + ".", false);
     process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
     // Makes the builds print the lines that progress follows.
-    QProcessEnvironment values = QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment values = base;
     values.insert("RPX_PROGRESS", "1");
     // Titles are built for the Cafe that is open. Replacing it would make the user restart it.
     values.insert("RPX_SKIP_HOST", "1");
@@ -801,12 +808,18 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     process->setProcessEnvironment(values);
     // In a process group of their own, so that cancel reaches everything they start.
 #ifndef Q_OS_WIN
-    process->setChildProcessModifier([] { setpgid(0, 0); });
+    process->setChildProcessModifier([isolated = preparing] {
+        setpgid(0, 0);
+#ifdef Q_OS_LINUX
+        // It loads the game's code, and its lock does not cover what is already open.
+        if (isolated) syscall(SYS_close_range, 3, ~0u, 4 /* CLOSE_RANGE_CLOEXEC */);
+#endif
+    });
 #endif
     connect(process, &QProcess::readyRead, this, [this] {
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
-            if (progress.feed(line.toStdString(), clock.elapsed())) {
+            if (preparing ? progress.feedShaders(line.toStdString(), clock.elapsed()) : progress.feed(line.toStdString(), clock.elapsed())) {
                 emit progressChanged();
                 continue;
             }
@@ -821,8 +834,14 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
             }
         }
     });
-    connect(process, &QProcess::errorOccurred, this, [this, failed](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) finish(failed + ": " + process->errorString(), false);
+    connect(process, &QProcess::errorOccurred, this, [this, failed, then](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart) return;
+        const QString message = failed + ": " + process->errorString();
+        if (!preparing || canceled) return finish(canceled ? QString() : message, false);
+        report(message);
+        process->deleteLater();
+        process = nullptr;
+        then();
     });
     connect(process, &QProcess::finished, this, [this, done, failed, then](int code, QProcess::ExitStatus exit) {
         if (const QString rest = QString::fromUtf8(process->readAll()).trimmed(); !rest.isEmpty()) {
@@ -832,12 +851,14 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         const bool ok = code == 0 && exit == QProcess::NormalExit;
         if (!ok || canceled) removeUnfinished();
         unfinished.clear();
-        if (ok && !canceled && then) {
+        if (preparing && !ok && !canceled) report(failed);
+        if ((ok || preparing) && !canceled && then) {
             process->deleteLater();
             process = nullptr;
             return then();
         }
-        if (canceled) return finish({}, false);
+        // Without its shaders the game is still ready. One that a running title waits for does not start.
+        if (canceled) return finish({}, preparing && !held());
         if (ok) return finish(done, true);
         // It can have ended on either side of the exchange.
         if (running == "restore" && exit == QProcess::CrashExit)
@@ -1281,7 +1302,7 @@ void NandStore::buildGame(const QString &job, const QString &id, const QString &
             finish("Added " + name + ". To play it, " + blocked.left(1).toLower() + blocked.mid(1) + ".", true);
         });
     }
-    parts = compiled ? 1 : 2;
+    parts = compiled ? 1 : shadersFor(id) ? 3 : 2;
     part = 1;
     buildParts(job, core, {}, "Could not build Cafe's system files", [this, job, id, name, compiled, then] {
         if (compiled) return then();
@@ -1360,8 +1381,30 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     QStringList arguments{directory, "-o", output_directory() + "/bundles/" + id, "--nand", "--coreinit", "all", "--gx2", "real"};
     const QString modsDir = QString::fromStdString(mods::default_mods_dir(root.toStdString()));
     if (QFileInfo(modsDir).isDir()) arguments << "--mods-dir" << modsDir;
+    // After the system files this is already the second part.
+    if (part == 0 && shadersFor(id)) {
+        part = 1;
+        parts = 2;
+    }
     // The generated build needs the compiler of the dev shell.
     if (!shell.isEmpty()) arguments.prepend(tool);
-    run(job, shell.isEmpty() ? tool : shell, arguments, {}, failed, std::move(then),
+    run(job, shell.isEmpty() ? tool : shell, arguments, {}, failed,
+        [this, job, id, then = std::move(then)] { prepareShaders(job, id, then); },
         {"HOST=" + (package_root().isEmpty() ? QCoreApplication::applicationDirPath() : package_root() + "/bin")}, "Compiling " + name);
+}
+
+std::optional<QProcessEnvironment> NandStore::shadersFor(const QString &id) const {
+    // A running title saves its shaders itself, and either could lose what the other saved.
+    if (!shaderEnvironment || (isRunning && isRunning(id))) return {};
+    return shaderEnvironment(id);
+}
+
+void NandStore::prepareShaders(const QString &job, const QString &id, std::function<void()> then) {
+    const auto environment = shadersFor(id);
+    if (!environment) return then();
+    preparing = true;
+    part = parts;
+    run(job, program, {"--prepare-shaders", output_directory() + "/bundles/" + id}, {},
+        "The shaders were not prepared, so " + building_name + " compiles them as it runs", std::move(then), {"RECOMP_NAND=" + root},
+        "Preparing shaders", *environment);
 }

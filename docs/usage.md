@@ -140,6 +140,9 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 - While a game runs, a strip under the page's name shows it with **Resume** and **Stop game**. Play on another
   game asks before it stops the running one. Mods and storage can change only after it stops.
 - While a game starts, **Cancel** beside Play stops it without a question.
+- After compiling a game, Cafe also prepares its shaders, so that the first run stutters less. **Cancel** then keeps the
+  compiled game and the finished shaders. Adding or compiling the game again continues them. Turn this off with
+  **Settings → Advanced → Prepare shaders**. It needs a graphics driver with fast pipeline linking, and is skipped without one.
 - Choosing a dump, firmware, a game or a mod opens a file dialog in your home folder. The AppImage uses your
   desktop's own dialog where there is one. If it returns a folder inside the dump, or `code`, `content` or
   `meta` inside the game, Cafe takes the folder around it.

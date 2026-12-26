@@ -84,6 +84,7 @@ const std::vector<Entry> &entries() {
             {"firmwarePath", "console", QString()},
 
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1", true},
+            {"prepareShaders", "engine", true},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0", true},
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1", true},
             {"fastShaderMath", "graphics", false, 0, 0, nullptr, "RECOMP_LATTE_FAST_MATH", "1", true},
@@ -161,6 +162,19 @@ QVariant normalized(const Entry &entry, const QVariant &value) {
     default: return std::clamp(value.toDouble(), entry.min, entry.max);
     }
 }
+
+// A setting as saved: the value the game of this group has of its own, or else the shared one.
+QVariant savedFor(const QString &game, const Entry &entry) {
+    const QSettings settings("cafe", "cafe");
+    if (const QString key = game + "/" + entry.name; !game.isEmpty() && perGame(entry.name) && settings.contains(key))
+        return normalized(entry, settings.value(key));
+    return normalized(entry, settings.value(path(entry), entry.fallback));
+}
+
+// What a variable is set to for a value that is not the default.
+QByteArray variable(const Entry &entry, const QVariant &value) {
+    return entry.env_value ? QByteArray(entry.env_value) : value.toString().toUtf8();
+}
 } // namespace
 
 void Preferences::setHost(const CafeUiHost *value) { host = value; }
@@ -231,21 +245,33 @@ double Preferences::capHeight(const QFont &font) { return QFontMetricsF(font).ca
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     exported().clear();
     const QString game = gameGroup(qEnvironmentVariable("CAFE_SESSION_TITLE").toLower());
-    const QSettings settings("cafe", "cafe");
     for (const Entry &entry : entries()) {
         if (!entry.env) continue;
-        QVariant value = saved(entry.name);
-        if (const QString key = game + "/" + entry.name; !game.isEmpty() && perGame(entry.name) && settings.contains(key))
-            value = normalized(entry, settings.value(key));
+        const QVariant value = savedFor(game, entry);
         if (value == entry.fallback) continue;
         if (!qEnvironmentVariableIsSet(entry.env)) exported() << entry.env;
-        set(entry.env, entry.env_value ? entry.env_value : value.toString().toUtf8().constData());
+        set(entry.env, variable(entry, value).constData());
     }
 }
 
 QProcessEnvironment Preferences::gameEnvironment() {
     auto env = QProcessEnvironment::systemEnvironment();
     for (const QString &name : exported()) env.remove(name);
+    return env;
+}
+
+std::optional<QProcessEnvironment> Preferences::shaderEnvironment(const QString &id) {
+    if (!saved("prepareShaders").toBool()) return {};
+    auto env = gameEnvironment();
+    const QString game = gameGroup(id.toLower());
+    for (const Entry &entry : entries()) {
+        if (!entry.env || env.contains(entry.env)) continue;
+        if (const QVariant value = savedFor(game, entry); value != entry.fallback) env.insert(entry.env, QString::fromUtf8(variable(entry, value)));
+    }
+    // Compatibility mode turns off what the prepared shaders need.
+    if (env.value("RECOMP_VK_DISABLE_OPTIONAL") == "1") return {};
+    // Only a running game needs the network.
+    env.insert("RECOMP_NETWORK", "0");
     return env;
 }
 

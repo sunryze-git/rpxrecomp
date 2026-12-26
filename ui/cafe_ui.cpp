@@ -290,6 +290,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     NandStore::isReady = [](const QString &id) { return TitleLibrary::ready(id.toULongLong(nullptr, 16)); };
     NandStore::nameOf = [](const QString &id) { return TitleLibrary::name(id.toULongLong(nullptr, 16)); };
 
+    NandStore::shaderEnvironment = Preferences::shaderEnvironment;
+    NandStore::isRunning = [&window_host](const QString &id) { return window_host.title_id(window_host.user) == id.toULongLong(nullptr, 16); };
+
     ScreenAwake awake;
     TeardownHold teardown;
     QQuickView view;

@@ -563,6 +563,10 @@ them all at start.
 | Internet access for games | `RECOMP_NETWORK` |
 | Run games without isolation | `RECOMP_ISOLATION` |
 
+**Prepare shaders**, also there, has no variable. When it is on, Cafe runs `cafe --prepare-shaders` on a game after compiling
+it, with the settings that the game will run with. A failure is only logged. It is skipped for a running game and in
+Compatibility mode, which cannot use the result.
+
 At startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for,
 and sets those not already in its environment. A variable set by hand wins.
 

@@ -10,6 +10,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QUrl>
 #include <cassert>
 #ifndef Q_OS_WIN
@@ -128,6 +129,148 @@ void added_program() {
     assert(!unchanged());
     write(nand + "/nand.json", "not JSON");
     assert(!unchanged());
+}
+
+// A game's shaders are prepared after its code, by a script in the place of Cafe. That never costs the game.
+void shaders() {
+    QTemporaryDir scratch;
+    const QString base = scratch.path(), nand = base + "/nand", log = base + "/log", saved = base + "/saved", id = "0005000010101d00";
+    qputenv("RECOMP_NAND", nand.toUtf8());
+    qputenv("CAFE_REPO", (base + "/repo").toUtf8());
+    write(nand + "/nand.json", "{}");
+    QDir().mkpath(nand + "/mlc/usr/title/00050000/10101d00");
+    const auto script = [](const QString &path, const QByteArray &text) {
+        write(path, "#!/bin/sh\n" + text);
+        QFile::setPermissions(path, QFile::permissions(path) | QFile::ExeUser);
+    };
+    script(base + "/repo/target/release/rpxrecomp", "echo compiled >> '" + log.toUtf8() + "'\n");
+    const QString program = std::exchange(NandStore::program, base + "/cafe");
+    const auto cafe = [&](const QByteArray &text) {
+        script(NandStore::program, "echo \"$@|$RECOMP_NAND|$SHADERS\" >> '" + log.toUtf8() + "'\necho 'read 2/4'\necho 'files 4, unreadable 0'\n" + text);
+    };
+    cafe("echo 'compile 1/4'\necho 'compile 4/4'\n");
+    bundles = {{CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/root/app.so", ""}};
+    QString asked;
+    NandStore::shaderEnvironment = [&](const QString &title) {
+        asked = title;
+        QProcessEnvironment environment;
+        environment.insert("PATH", qEnvironmentVariable("PATH"));
+        environment.insert("SHADERS", "own");
+        return std::optional(environment);
+    };
+    bool compiled = false;
+    NandStore::isReady = [&](const QString &) { return compiled; };
+    NandStore::onTitlesBuilt = [&] { compiled = QFile::exists(log); };
+
+    NandStore store;
+    QString message;
+    QStringList launched, seen;
+    bool done = false;
+    QEventLoop waiting;
+    QObject::connect(&store, &NandStore::finished, [&](const QString &text) {
+        message = text;
+        done = true;
+        waiting.quit();
+    });
+    const auto wait_finished = [&] {
+        if (!done) {
+            QTimer limit;
+            limit.setSingleShot(true);
+            QObject::connect(&limit, &QTimer::timeout, &waiting, &QEventLoop::quit);
+            limit.start(10000);
+            waiting.exec();
+        }
+        assert(done);
+        done = false;
+    };
+    QObject::connect(&store, &NandStore::launchReady, [&](const QString &title) { launched << title; });
+    QObject::connect(&store, &NandStore::progressChanged, [&] {
+        seen << store.progressStep() + "|" + store.progressDetail() + "|" + QString::number(store.progressPercent()) + (store.preparingShaders() ? "|shaders" : "");
+    });
+    const auto ran = [&] {
+        const QStringList lines = QString::fromUtf8(contents(log)).split('\n', Qt::SkipEmptyParts);
+        QFile::remove(log);
+        return lines;
+    };
+    const QString prepared = "--prepare-shaders " + QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..") + "/bundles/" + id + "|" + nand + "|own";
+    store.rebuildTitle(id, "Kart");
+    assert(store.progressStep() == "Part 1 of 2: the game" && !store.preparingShaders());
+    wait_finished();
+    assert(store.succeeded() && message == "Compiled Kart." && ran() == QStringList({"compiled", prepared}) && asked == id);
+    for (const char *step : {"Reading shaders, 2 of 4|5", "Preparing shaders, 1 of 4|32", "Preparing shaders, 4 of 4|99"})
+        assert(seen.contains(QString("Part 2 of 2: shaders|") + step + "|shaders"));
+    assert(!store.preparingShaders() && store.progressStep().isEmpty());
+
+    // A driver that cannot use them, a crash and a Cafe that does not start leave a game that is ready.
+    const auto play = [&] {
+        launched.clear();
+        store.play(id, "Kart");
+        wait_finished();
+        return store.succeeded() && message == "Kart is ready to play." && launched == QStringList(id);
+    };
+    for (const char *end : {"echo 'Shaders were not prepared: no fast linking' >&2\nexit 1\n", "exit 130\n", "kill -9 $$\n"}) {
+        cafe(end);
+        assert(play() && ran() == QStringList({"compiled", prepared}));
+    }
+    QFile::setPermissions(NandStore::program, QFile::ReadOwner | QFile::WriteOwner);
+    assert(play() && ran() == QStringList("compiled"));
+    // A build that fails has nothing to prepare.
+    cafe({});
+    script(base + "/repo/target/release/rpxrecomp", "exit 1\n");
+    store.rebuildTitle(id, "Kart");
+    wait_finished();
+    assert(!store.succeeded() && ran().isEmpty());
+    script(base + "/repo/target/release/rpxrecomp", "echo compiled >> '" + log.toUtf8() + "'\n");
+
+    // Cancel lets the command save, and keeps the game. Play does not start it, nor does a title that waits.
+    cafe("trap 'echo saved > " + saved.toUtf8() + "; exit 130' TERM\necho 'compile 1/4'\nwhile :; do sleep 0.02; done\n");
+    const auto until_preparing = [&](NandStore &each) {
+        for (QDeadlineTimer limit(10000); !each.progressDetail().startsWith("Preparing shaders, 1") && !limit.hasExpired();)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        assert(each.preparingShaders());
+    };
+    for (const bool held : {false, true}) {
+        launched.clear();
+        QFile::remove(log);
+        QFile::remove(saved);
+        store.play(id, "Kart", false, held);
+        until_preparing(store);
+        store.cancel();
+        store.cancel(); // repeated cancel is safe
+        assert(store.canceling());
+        wait_finished();
+        assert(contents(saved) == "saved\n" && launched.isEmpty() && !store.busy() && store.succeeded() == !held);
+        assert(message == (held ? "Canceled. Kart is compiled, but it did not start." : "Canceled. Kart is compiled, and its finished shaders are kept."));
+    }
+    // So does closing Cafe.
+    QFile::remove(saved);
+    {
+        NandStore closing;
+        closing.rebuildTitle(id, "Kart");
+        until_preparing(closing);
+    }
+    assert(contents(saved) == "saved\n");
+    ran();
+
+    // Not for the title that runs, and not when the user turned it off.
+    cafe({});
+    NandStore::isRunning = [&](const QString &title) { return title == id; };
+    store.rebuildTitle(id, "Kart");
+    assert(store.progressStep().isEmpty());
+    wait_finished();
+    assert(store.succeeded() && ran() == QStringList("compiled"));
+    NandStore::isRunning = [](const QString &) { return false; };
+    store.rebuildTitle(id, "Kart");
+    wait_finished();
+    assert(store.succeeded() && ran() == QStringList({"compiled", prepared}));
+    NandStore::shaderEnvironment = [](const QString &) { return std::optional<QProcessEnvironment>(); };
+    assert(play() && ran() == QStringList("compiled"));
+
+    NandStore::shaderEnvironment = {};
+    NandStore::isRunning = {};
+    NandStore::isReady = {};
+    NandStore::onTitlesBuilt = {};
+    NandStore::program = program;
 }
 
 // The list of a game's backups, and restoring one. tests/nand_saves.rs checks what rpxrecomp does for both.
@@ -1422,4 +1565,5 @@ int main(int argc, char **argv) {
     packaged();
     added_program();
     restoring();
+    shaders();
 }

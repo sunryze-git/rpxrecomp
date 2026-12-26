@@ -514,6 +514,17 @@ int main() {
             prefs.setFor(game, "exactMultiplyAdd", true);
             assert(environment({}).keys() == QStringList("RECOMP_VK_DISABLE_OPTIONAL") && environment(other) == environment({}));
             assert(environment(game.toUpper()).keys() == QStringList("RECOMP_LATTE_EXACT_MULADD"));
+            // Its shaders are prepared with the same values, unless Compatibility mode or the user leaves them out.
+            qunsetenv("RECOMP_LATTE_EXACT_MULADD");
+            assert(!Preferences::shaderEnvironment(other));
+            prefs.set("network", true);
+            const auto shaders = Preferences::shaderEnvironment(game.toUpper());
+            assert(shaders && shaders->value("RECOMP_LATTE_EXACT_MULADD") == "1" && !shaders->contains("RECOMP_VK_DISABLE_OPTIONAL"));
+            assert(shaders->value("RECOMP_NETWORK") == "0");
+            prefs.set("network", false);
+            prefs.set("prepareShaders", false);
+            assert(!Preferences::shaderEnvironment(game));
+            prefs.set("prepareShaders", true);
             // A bug report has what was sent, also once the title has ended or while another's ID is not known yet.
             prefs.setRunningTitle(game);
             prefs.setRunningTitle({});

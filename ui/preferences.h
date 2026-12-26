@@ -8,6 +8,7 @@
 #include <QQmlEngine>
 #include <QSettings>
 #include <QVariantMap>
+#include <optional>
 
 class Preferences : public QObject {
     Q_OBJECT
@@ -62,6 +63,9 @@ public:
     // This process's environment for a game's, without what exportEnvironment added: the settings may have
     // changed since, and the game adds its own. Variables set by hand stay.
     static QProcessEnvironment gameEnvironment();
+    // The environment to prepare a game's shaders in (id in hex), with the settings it will run with, or nothing
+    // when they are not to be prepared.
+    static std::optional<QProcessEnvironment> shaderEnvironment(const QString &id);
     // A setting as saved, for what is read before the interface loads.
     static QVariant saved(const QString &name);
     // Its default.

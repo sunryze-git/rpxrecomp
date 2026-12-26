@@ -1390,6 +1390,41 @@ int main(int argc, char **argv) {
     hold_build(false);
     answered(CAFE_UI_COMPILED);
     back_in_guest();
+    // Its shaders follow its code, unless the user turned that off. Canceling keeps the game.
+    const auto shaders_run = [&] { return QFile::exists(base + "/prepared"); };
+    QFile::remove(NandStore::program); // the running one stays open
+    write(NandStore::program, ("#!/bin/sh\ntouch " + base + "/prepared\ntrap 'exit 130' TERM\necho 'compile 1/4'\nwhile [ -e " + base + "/shaders ]; do sleep 0.02; done\n").toUtf8(), true);
+    nand->programReplaced();
+    NandStore::shaderEnvironment = Preferences::shaderEnvironment;
+    preferences->set("prepareShaders", false);
+    hold_build(true);
+    request();
+    hold_build(false);
+    answered(CAFE_UI_COMPILED);
+    CHECK(!shaders_run());
+    preferences->set("prepareShaders", true);
+    hold_build(true);
+    request();
+    hold_build(false);
+    answered(CAFE_UI_COMPILED);
+    CHECK(shaders_run());
+    write(base + "/shaders", "");
+    hold_build(true);
+    request();
+    hold_build(false);
+    CHECK(QTest::qWaitFor([&] { return nand->progressPercent() == 32; }, 5000));
+    CHECK(find("Part 2 of 2: shaders") && find("Preparing shaders, 1 of 4") && find("32%"));
+    CHECK(find("The game starts when this is done. You can hide this meanwhile. If you cancel, the game stays compiled."));
+    press(Qt::Key_Left);
+    CHECK(focused() == "Cancel");
+    press(Qt::Key_Return);
+    answered(CAFE_UI_NOT_COMPILED);
+    back_in_guest();
+    CHECK(find("Canceled. Second is compiled, but it did not start."));
+    QFile::remove(base + "/shaders");
+    NandStore::shaderEnvironment = {};
+    link("cafe");
+    nand->programReplaced();
     // While Cafe builds something else, the game cannot be compiled.
     hold_build(true);
     nand->rebuildTitle(kFirst, "First");
@@ -1829,6 +1864,35 @@ int main(int argc, char **argv) {
     asked("Stop and quit?", "Your game is still being copied. If you quit, it is not added.", "Keep going");
     // The same for a compile.
     write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
+    // Once its code is done, only shaders are left. Clearing the shader cache is disabled until preparation ends.
+    const QString cafe = std::exchange(NandStore::program, base + "/repo/target/release/rpxrecomp");
+    const QString cacheFile = base + "/XDG_CACHE_HOME/rpxrecomp/latte/vulkan/prepared.shaders";
+    QFile::remove(cacheFile);
+    section(6);
+    CHECK(find("Empty") && find("Clear…")->isEnabled());
+    write(base + "/hold-shaders", "");
+    write(NandStore::program, ("#!/bin/sh\nif [ \"$1\" = --prepare-shaders ]; then\n"
+                               "trap 'exit 130' TERM\n"
+                               "while [ -e '" + base + "/hold-shaders' ]; do sleep 0.02; done\n"
+                               "mkdir -p '" + base + "/XDG_CACHE_HOME/rpxrecomp/latte/vulkan'\n"
+                               "dd if=/dev/zero of='" + cacheFile + "' bs=1024 count=4 2>/dev/null\n"
+                               "fi\n").toUtf8(), true);
+    NandStore::shaderEnvironment = Preferences::shaderEnvironment;
+    nand->rebuildTitle(kFirst, "First");
+    CHECK(QTest::qWaitFor([&] { return nand->preparingShaders(); }, 5000));
+    CHECK(!find("Clear…")->isEnabled());
+    QFile::remove(base + "/hold-shaders");
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000));
+    CHECK(nand->succeeded() && find("Clear…")->isEnabled() && !find("Empty"));
+    press(Qt::Key_Escape);
+    write(NandStore::program, "#!/bin/sh\n[ \"$1\" != --prepare-shaders ] || exec sleep 30\n", true);
+    nand->rebuildTitle(kFirst, "First");
+    CHECK(QTest::qWaitFor([&] { return nand->preparingShaders(); }, 5000));
+    asked("Stop and quit?", "The shaders of First are still being prepared. If you quit, the game stays compiled, and finished shaders are kept.", "Keep going");
+    CHECK(nand->succeeded() && find("Canceled. First is compiled, and its finished shaders are kept."));
+    NandStore::shaderEnvironment = {};
+    NandStore::program = cafe;
+    write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nsleep 30\n", true);
     nand->rebuildTitle(kFirst, "First");
     asked("Stop compiling and quit?", "First is still compiling. If you quit, it starts over next time. Finished builds are kept.", "Keep compiling");
     TitleLibrary::setTitles(titles, 2);
