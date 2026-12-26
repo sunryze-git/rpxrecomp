@@ -2,6 +2,7 @@
 // Dead attachment stores and inline resolves follow from what runs after each scope.
 #include "gx2_vk_plan.h"
 #include <cstdio>
+#include <random>
 
 using namespace gx2::vk;
 using Kind = PlanStep::Kind;
@@ -26,7 +27,67 @@ static bool step(const Plan &plan, size_t i, Kind kind, size_t first, size_t cou
            plan.steps[i].count == count;
 }
 
+// The rule for a boundary, checked against every earlier crop and draw.
+static size_t expected_boundary(std::span<const PlanDraw> draws, std::span<const PlanCrop> crops, const Plan &plan, size_t i) {
+    size_t lowest = 0;
+    for (size_t p = 0; p < i; ++p)
+        if (plan_detail::after(crops[p], crops[i])) lowest = std::max(lowest, plan.boundary[p]);
+    size_t at = std::min(crops[i].before_draw, draws.size());
+    while (at > lowest && !plan_detail::after(draws[at - 1], crops[i])) --at;
+    return at;
+}
+
+// Random batches, from a few images that depend on each other a lot to more images than the planner tells apart.
+static void random_batches() {
+    static int pool[2000];
+    std::mt19937 random(1);
+    const auto below = [&](unsigned n) { return unsigned(random() % n); };
+    size_t moved = 0, pinned = 0;
+    for (unsigned round = 0; round < 3000; ++round) {
+        const unsigned count = std::array{3u, 12u, 60u, 2000u}[round % 4];
+        const auto access = [&]() -> PlanAccess {
+            if (!below(12)) return nullptr;
+            const void *image = &pool[below(count)];
+            if (below(2)) return image;
+            return {image, 1u << below(3), below(4), below(3), 1 + below(3), 1 + below(2)};
+        };
+        std::vector<PlanAccess> accesses(400);
+        for (auto &a : accesses) a = access();
+        const auto some = [&](unsigned most) {
+            const unsigned n = below(most + 1);
+            return std::span<const PlanAccess>(accesses).subspan(below(unsigned(accesses.size()) - n), n);
+        };
+        std::vector<PlanDraw> draws(below(40));
+        for (size_t d = 0; d < draws.size(); ++d) {
+            const bool same = d && below(2);
+            draws[d] = {uint16_t(below(3)), same ? draws[d-1].writes : some(3), same && below(2) ? draws[d-1].reads : some(5)};
+        }
+        std::vector<PlanCrop> crops(below(20));
+        for (auto &op : crops) {
+            // One past the last draw is clamped to it.
+            op = {below(unsigned(draws.size()) + 2), access(), access(), Op(below(4)), {}, {}};
+            if (!below(3)) op.reads = some(3);
+            if (!below(3)) op.writes = some(3);
+        }
+        std::ranges::stable_sort(crops, {}, &PlanCrop::before_draw);
+        Plan plan;
+        plan_submission(draws, crops, plan);
+        std::vector<size_t> order(crops.size());
+        for (size_t i = 0; i < crops.size(); ++i) {
+            order[i] = i;
+            const size_t want = expected_boundary(draws, crops, plan, i);
+            CHECK(plan.boundary[i] == want);
+            ++(want < std::min(crops[i].before_draw, draws.size()) ? moved : pinned);
+        }
+        std::ranges::stable_sort(order, {}, [&](size_t i) { return plan.boundary[i]; });
+        CHECK(plan.crop_order == order);
+        if (failures) return;
+    }
+    CHECK(moved > 1000 && pinned > 1000);
+}
+
 int main() {
+    random_batches();
     Plan plan;
 
     // An independent dispatch runs before both draws. Any input/output can pin it in place.

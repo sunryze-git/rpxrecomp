@@ -4,6 +4,7 @@
 // rendering scope. The plan also tells which attachment stores are dead and which resolves can run as
 // resolve attachments of the scope before them.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -85,6 +86,78 @@ inline bool after(const PlanDraw &earlier, const PlanCrop &op) {
 inline bool after(const PlanCrop &earlier, const PlanCrop &op) {
     return touches(op, earlier.to) || writes(op, earlier.from) || after({0, earlier.writes, earlier.reads}, op);
 }
+
+// The latest position that wrote or read each image. Images can share an entry and subresources always do,
+// so an entry only bounds where a dependency can be.
+class LastUses {
+    std::array<uint32_t, 256> written{}, read{};
+    static size_t entry(const PlanAccess &a) {
+        return size_t(uint64_t(reinterpret_cast<uintptr_t>(a.image)) * 0x9E3779B97F4A7C15ull >> 56);
+    }
+    static void note(std::array<uint32_t, 256> &uses, const PlanAccess &a, size_t position) {
+        if (a.image) uses[entry(a)] = std::max(uses[entry(a)], uint32_t(position));
+    }
+public:
+    void note_writes(std::span<const PlanAccess> images, size_t position) {
+        for (const auto &a : images) note(written, a, position);
+    }
+    void note_reads(std::span<const PlanAccess> images, size_t position) {
+        for (const auto &a : images) note(read, a, position);
+    }
+    void add(const PlanCrop &op, size_t position) {
+        note(written, op.to, position);
+        note(read, op.from, position);
+        note_writes(op.writes, position);
+        note_reads(op.reads, position);
+    }
+    // No use after this position can order op.
+    size_t bound(const PlanCrop &op) const {
+        uint32_t last = 0;
+        const auto reads = [&](const PlanAccess &a) { if (a.image) last = std::max(last, written[entry(a)]); };
+        const auto writes = [&](const PlanAccess &a) { if (a.image) last = std::max({last, written[entry(a)], read[entry(a)]}); };
+        reads(op.from);
+        writes(op.to);
+        std::ranges::for_each(op.reads, reads);
+        std::ranges::for_each(op.writes, writes);
+        return last;
+    }
+};
+
+inline bool same_span(std::span<const PlanAccess> a, std::span<const PlanAccess> b) {
+    return a.data() == b.data() && a.size() == b.size();
+}
+
+// The boundary of each crop: right after the last draw it depends on, but not before an earlier crop it
+// depends on.
+inline void place_crops(std::span<const PlanDraw> draws, std::span<const PlanCrop> crops, Plan &plan) {
+    LastUses draw_uses, crop_uses;
+    size_t noted = 0;
+    for (size_t i = 0; i < crops.size(); ++i) {
+        const auto &crop = crops[i];
+        const size_t end = std::min(crop.before_draw, draws.size());
+        size_t at = end;
+        if (at && !after(draws[at - 1], crop)) {
+            // Draws often share their spans. Only the last of a run counts.
+            for (; noted < end; ++noted) {
+                const auto &draw = draws[noted];
+                const bool last = noted + 1 == end;
+                if (last || !same_span(draw.writes, draws[noted + 1].writes)) draw_uses.note_writes(draw.writes, noted + 1);
+                if (last || !same_span(draw.reads, draws[noted + 1].reads)) draw_uses.note_reads(draw.reads, noted + 1);
+            }
+            at = std::min(at - 1, draw_uses.bound(crop));
+            while (at && !after(draws[at - 1], crop)) --at;
+        }
+        const size_t latest = crop_uses.bound(crop);
+        for (size_t p = i; p-- && at < latest;)
+            if (plan.boundary[p] > at && after(crops[p], crop)) at = plan.boundary[p];
+        plan.boundary[i] = at;
+        crop_uses.add(crop, at);
+        // Insertion keeps recording order among crops at one boundary.
+        auto pos = plan.crop_order.end();
+        while (pos != plan.crop_order.begin() && plan.boundary[*(pos - 1)] > at) --pos;
+        plan.crop_order.insert(pos, i);
+    }
+}
 } // namespace plan_detail
 
 // Crops must come in recording order, with before_draw not decreasing. can_inline(attachment_idx, crop)
@@ -98,19 +171,7 @@ void plan_submission(std::span<const PlanDraw> draws, std::span<const PlanCrop> 
     plan.boundary.resize(crops.size());
     plan.inlined.resize(crops.size());
     std::ranges::fill(plan.inlined, 0);
-    for (size_t i = 0; i < crops.size(); ++i) {
-        const auto &crop = crops[i];
-        size_t lowest = 0;
-        for (size_t p = 0; p < i; ++p)
-            if (after(crops[p], crop)) lowest = std::max(lowest, plan.boundary[p]);
-        size_t at = std::min(crop.before_draw, draws.size());
-        while (at > lowest && !after(draws[at - 1], crop)) --at;
-        plan.boundary[i] = at;
-        // Insertion keeps recording order among crops at one boundary.
-        auto pos = plan.crop_order.end();
-        while (pos != plan.crop_order.begin() && plan.boundary[*(pos - 1)] > at) --pos;
-        plan.crop_order.insert(pos, i);
-    }
+    if (!crops.empty()) place_crops(draws, crops, plan);
     size_t next_crop = 0;
     for (size_t draw = 0; draw <= draws.size(); ++draw) {
         const size_t first = next_crop;
