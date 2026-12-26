@@ -1,7 +1,7 @@
 # File timing
 
-**Status:** the user approved step 1 as a trial on its own branch on 2026-12-25, to be merged only if its checks pass and
-after the user has seen the results. Step 2 and the extra Wii U test are not approved.
+**Status:** step 1 is built, its checks pass ([results](#results-of-step-1)) and its merge is approved. Step 2 and the
+extra Wii U test are not approved.
 
 **Goal:** fewer hangs and stalls in games that rely on how the console answers file requests, without making games load
 slower than they do now.
@@ -102,6 +102,29 @@ Step 1 is done when all of these hold:
 
 If check 4 fails, small reads that the host already has in memory could be answered at once. That gives up part of the
 match with the console, so it comes back as a question.
+
+## Results of step 1
+
+Measured on 2026-12-25 and 2026-12-26 on a Ryzen 7 7800X3D, main at `ed80bc24` against the same with the worker. After the
+rebase on `f2828db2`, the tests ran again and The Wind Waker HD and Splatoon started. Times were not measured again.
+
+| Check | Result |
+|---|---|
+| 1, 2: order and callbacks | Pass, one run with the recompiled coreinit. The callback comes after the return, and answers keep their order |
+| 3: exits, pauses, errors | Pass. The tests catch 16 of 16 deliberate mistakes. Game switches and pauses with slowed reads also passed |
+| 4: loading time | Pass. -0.2% to +0.2% in The Wind Waker HD, Mario Kart 8 and Splatoon, on all CPUs and on 3 |
+| 5: slow files | Pass. No new long frame. The Wind Waker HD reaches frame 700 2.5% sooner with 1 ms added and 12.5% with 5 ms |
+| 6: starts under load | Pass. Splatoon hung in 24 of 45 starts on main and 22 of 45 with the worker. Pikmin 3's movie stalled in 8 of 19 and 2 of 21 |
+| 7: `make test`, review | Pass. Three tests are skipped for lack of tools or files |
+
+- **It does not fix Splatoon's launch hang (#250) or Pikmin 3's movie (#169).** The movie seems to stall less often.
+- **A small read costs more:** 4 KiB took 26 us instead of 5, and an open 27 us instead of 8, in one run on a busy PC.
+- **The 200 ms frame:** main waits while 116 to 177 file operations run one after another, in the loading screen or in the
+  new scene. The worker does them beside the frames. The change in #260 was not run again, so this is its likely cause.
+- **Mario Kart 8 crashes when shaders compile slowly (#291),** on both builds. With pauses or game switches added it
+  crashed in 18 of 24 starts on main and 24 of 24 with the worker, so the worker may make it more likely in such extremes.
+- **Known limit:** a request on a closed handle can be answered before older ones if another device has taken the
+  handle's slot. Its answer is an error in any case.
 
 ## Questions for the user
 
