@@ -406,6 +406,15 @@ $(BUILD)/ios_test: ios_test.cpp check.h process_stubs.h $(IOS_TEST_SOURCES) ../r
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ios_test.cpp $(IOS_TEST_SOURCES) -lpthread
 
+check: check-fsa-races
+.PHONY: check-fsa-races
+check-fsa-races: $(BUILD)/fsa_race_test
+	$<
+FSA_RACE_SOURCES := ../runtime/ios.cpp ../runtime/ios_fsa.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp
+$(BUILD)/fsa_race_test: fsa_race_test.cpp process_stubs.h $(FSA_RACE_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ fsa_race_test.cpp $(FSA_RACE_SOURCES) -lpthread
+
 $(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/iosu_kernel.h ../runtime/clock.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp ../runtime/platform_posix.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
@@ -427,7 +436,7 @@ check: check-threads
 .PHONY: check-threads
 check-threads: $(BUILD)/threads_test
 	$<
-$(BUILD)/threads_test: threads_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/threads_test: threads_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp -lpthread
 
@@ -439,7 +448,7 @@ check: check-contexts
 .PHONY: check-contexts
 check-contexts: $(BUILD)/contexts_test
 	$<
-$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/platform_posix.cpp -lpthread
 

@@ -27,6 +27,7 @@ TESTS.update({
     "tests/gx2_zero_alloc_test.cpp": "check-vulkan-zero-alloc",
     "tests/gx2_vk_prewarm_test.py": "check-vulkan-raster",
     "tests/gx2_vk_validation_test.py": "check-vulkan",
+    "tests/fsa_race_test.cpp": "check-fsa-races",
     "tests/sched_race_test.cpp": "check-sched-races",
 })
 for target, names in {

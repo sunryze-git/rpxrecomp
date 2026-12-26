@@ -27,6 +27,7 @@ class Selection(unittest.TestCase):
             "check-sched-races": ["tests/sched_race_test.cpp"],
             "check-contexts": ["tests/contexts_test.cpp"],
             "check-threads": ["tests/threads_test.cpp"],
+            "check-fsa-races": ["tests/fsa_race_test.cpp"],
         }.items():
             for path in paths:
                 with self.subTest(path=path):
