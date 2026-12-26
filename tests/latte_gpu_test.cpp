@@ -5247,6 +5247,208 @@ void reused_samplers(bool hle) {
     rig.resources.end_batch();
 }
 
+// Red from texture 0 and green from texture 1, both at (-1.5, -1.5).
+std::vector<uint32_t> two_textures() {
+    auto words = tex_at(0x10,-1.5f,-1.5f);
+    words[3] |= 1u << 10;
+    const std::array<uint32_t,4> second{0x10 | (1u<<8) | (1u<<16),(7u<<9) | (1u<<12) | (7u<<15) | (7u<<18) | (0xfu<<28),
+                                        words[14] | (1u<<15),0};
+    words.insert(words.end(),second.begin(),second.end());
+    return words;
+}
+
+// A draw that only brings other pixel textures repeats the last packet with their slots. A texture that needs more
+// than that goes through the whole draw.
+void replaced_textures(bool hle) {
+    constexpr uint32_t texture_ps = 0x3600, texels = 0x30000, shared = 0x54000, mip_shared = 0x58000;
+    ReuseRig rig(hle);
+    auto &state = rig.state;
+    const auto words = two_textures();
+    for (size_t i = 0; i < words.size(); ++i) gpu_word(texture_ps+4*uint32_t(i),words[i]);
+    // Texture n holds red 40+n, green 80+n and blue 120+n.
+    const auto fill = [&](unsigned n, unsigned value) {
+        for (unsigned i = 0; i < fixture_surface(0).image_size; i += 4)
+            gpu_word(texels+n*0x4000+i,0xff000000 | (120+value)<<16 | (80+value)<<8 | (40+value));
+    };
+    for (unsigned n = 0; n < 7; ++n) fill(n,n);
+    const auto changed = [&](unsigned unit) { state.textures_gen[1] = state.texture_slot_gen[1][unit] = ++rig.gen; };
+    const auto bind_surface = [&](unsigned unit, const gx2::Surface &surface, uint32_t map = 0x00010203) {
+        auto &tex = state.pixel_textures[unit];
+        tex.surface = surface;
+        tex.view_num_mips = tex.view_num_slices = 1;
+        tex.component_map = map;
+        state.pixel_texture_set[unit] = true;
+        changed(unit);
+    };
+    const auto bind = [&](unsigned unit, unsigned n, uint32_t format = 0x1a, uint32_t map = 0x00010203) {
+        bind_surface(unit,fixture_surface(texels+n*0x4000,format),map);
+    };
+    ReuseRig::Color last{};
+    // Draws until a draw repeats the one before it, in a new command buffer.
+    const auto ready = [&](const char *what) {
+        rig.raster.flush();
+        rig.rec.finish(false);
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while (!rig.draw(0,last).repeated) {
+            if (std::chrono::steady_clock::now() >= deadline) std::fprintf(stderr,"%s: never repeated\n",what);
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto draw = [&](ReuseRig::Color color, bool repeated, const char *what) {
+        last = color;
+        const auto counts = rig.draw(0,color);
+        if (counts.repeated != repeated)
+            std::fprintf(stderr,"%s, %s: %s\n",hle ? "structures" : "registers",what,repeated ? "not repeated" : "repeated");
+        assert(counts.repeated == repeated);
+    };
+    // Makes one change after a draw that can be repeated. The pixels are those of the draw after the change.
+    const auto expect = [&](const char *what, ReuseRig::Color color, bool repeated, const std::function<void()> &change) {
+        ready(what);
+        change();
+        draw(color,repeated,what);
+        rig.check(what);
+    };
+    // The other emitter reads the slots from the stage data.
+    const bool slots = rig.direct;
+    rig.program(vs,32,texture_ps,uint32_t(words.size()*4));
+    auto line = fixture_surface(texels+6*0x4000);
+    line.dim = 0;
+    line.height = 1;
+    gx2::calc_surface(line);
+    // Every texture gets its slots first, so a draw never fails to repeat for the lack of one.
+    bind(1,0);
+    for (const auto &change : std::to_array<std::function<void()>>({[&] { bind(0,4,0x01,0x04000405); }, [&] { bind(0,5,0x11a); },
+                                                                    [&] { bind_surface(0,line); }})) {
+        change();
+        rig.draw(0,{});
+    }
+    for (unsigned n = 0; n < 4; ++n) {
+        bind(0,n);
+        bind(1,n);
+        last = {uint8_t(40+n),uint8_t(80+n)};
+        ready("slots");
+    }
+    expect("first texture",{40,83},slots,[&] { bind(0,0); });
+    expect("second texture",{40,81},slots,[&] { bind(1,1); });
+    expect("both textures",{42,83},slots,[&] { bind(0,2); bind(1,3); });
+    expect("the same texture again",{42,83},slots,[&] { changed(0); });
+    expect("a texture that no use reads",{42,83},slots,[&] { changed(7); });
+    // Queued together, so each draw needs a texture range of its own.
+    ready("constants and textures");
+    for (unsigned i = 0; i < 32; ++i) {
+        bind(i & 1,i/2 % 4);
+        rig.shift(i);
+        last = {uint8_t(40+i/2 % 4),uint8_t(80+(i ? (i-1)/2 % 4 : 3))};
+        assert(rig.draw(i,last).repeated == (slots && rig.pushed));
+    }
+    rig.check("constants and textures");
+    rig.shift(0);
+
+    // The whole draw takes over what the repeated ones bound.
+    ready("scissor");
+    bind(0,1);
+    draw({41,83},slots,"before a scissor");
+    state.scissor[0] = 16;
+    state.draw_state_gen = ++rig.gen;
+    assert(!rig.draw(16,{41,83}).repeated);
+    rig.check("scissor");
+    state.scissor[0] = 0;
+    state.draw_state_gen = ++rig.gen;
+    ready("one use");
+    bind(0,2);
+    draw({42,83},slots,"before one use changes");
+    bind(1,4,0x01,0x04000405);
+    draw({42,44},false,"another format");
+    rig.check("one use");
+    expect("next to another format",{43,44},slots,[&] { bind(0,3); });
+    expect("format back",{43,81},false,[&] { bind(1,1); });
+
+    // The view swizzles blue into red. A new view has no slot yet, and a pushed one needs none.
+    expect("a new view",{122,81},slots && rig.device.cmd_push_descriptor_set,[&] { bind(0,2,0x1a,0x02010003); });
+    expect("the old view",{42,81},slots,[&] { bind(0,2); });
+    expect("the new view again",{122,81},slots,[&] { bind(0,2,0x1a,0x02010003); });
+    expect("swizzle back",{41,81},slots,[&] { bind(0,1); });
+    // The shader for an integer view exports the bits of a tiny float.
+    expect("view class",{0,81},false,[&] { bind(0,5,0x11a); });
+    expect("view class back",{41,81},false,[&] { bind(0,1); });
+    expect("1D",{46,81},false,[&] { bind_surface(0,line); });
+    expect("2D",{42,81},false,[&] { bind(0,2); });
+    expect("no texture",{0,81},false,[&] { state.pixel_texture_set[0] = false; changed(0); });
+    expect("a texture again",{41,81},false,[&] { bind(0,1); });
+
+    // A new sampler comes with the new texture. The border is white.
+    const auto sampler = [&](uint32_t word) {
+        state.pixel_samplers[0][0] = word;
+        state.samplers_gen[1] = state.sampler_slot_gen[1][0] = ++rig.gen;
+    };
+    expect("border",{255,81},false,[&] { bind(0,2); sampler(6 | (6<<3) | (2u<<22)); });
+    // A border can depend on the texture.
+    expect("texture with a border",{255,81},false,[&] { bind(0,3); });
+    expect("no border",{41,81},false,[&] { bind(0,1); sampler(0); });
+
+    // The CPU replaces a texture that has its slot.
+    expect("new texels",{49,81},false,[&] {
+        fill(2,9);
+        rig.resources.invalidate(texels+2*0x4000,fixture_surface(0).image_size);
+        bind(0,2);
+    });
+    expect("new command buffer",{41,81},false,[&] { rig.rec.flush_descriptors(); bind(0,1); });
+    expect("new batch",{43,81},false,[&] { rig.resources.bump_batch(); bind(0,3); });
+    // A scaled draw never repeats.
+    expect("render scale",{41,81},false,[&] { gx2::vk::set_render_scale(2); bind(0,1); });
+    gx2::vk::set_render_scale(1);
+
+    // Texture 1 becomes a render target that shares its address with an older depth target.
+    const auto main = state.color_buffers[0].surface;
+    const auto render = [&](const gx2::Surface &surface, uint8_t green) {
+        const auto columns = rig.columns;
+        state.color_buffers[0].surface = surface;
+        state.targets_gen = ++rig.gen;
+        rig.program(vs,32,ps,32);
+        rig.color_constants(0,green);
+        rig.draw(0,{});
+        state.color_buffers[0].surface = main;
+        state.targets_gen = ++rig.gen;
+        rig.program(vs,32,texture_ps,uint32_t(words.size()*4));
+        rig.columns = columns;
+    };
+    auto depth = fixture_surface(shared,0x80e);
+    depth.use = 5;
+    gx2::calc_surface(depth);
+    rig.raster.clear_depth(depth,0,1,0,3);
+    const auto rendered = fixture_surface(shared);
+    render(rendered,200);
+    expect("render target",{41,200},false,[&] { bind_surface(1,rendered); });
+    expect("next to a render target",{43,200},slots,[&] { bind(0,3); });
+    expect("render target drawn again",{43,201},false,[&] { render(rendered,201); });
+    expect("render target replaced",{43,81},false,[&] { bind(1,1); });
+    expect("render target back",{43,201},false,[&] { bind_surface(1,rendered); });
+    // A same-address depth redraw steals base ownership from a mipmapped color target.
+    auto mip_depth = fixture_surface(mip_shared,0x80e);
+    mip_depth.use = 5;
+    gx2::calc_surface(mip_depth);
+    rig.raster.clear_depth(mip_depth,0,1.f,0,3);
+    auto mip_color = fixture_surface(mip_shared);
+    mip_color.mip_levels = 2;
+    gx2::calc_surface(mip_color);
+    mip_color.mipmaps = mip_shared + 0x4000;
+    render(mip_color,180);
+    expect("mipmapped render target",{43,180},false,[&] { bind_surface(1,mip_color); });
+    rig.raster.clear_depth(mip_depth,0,0.5f,0,3);
+    assert(!rig.draw(0,{43,0}).repeated);
+    rig.check("mipmapped target overwritten by depth");
+    // Reading the attachment takes a copy for every draw.
+    bind(1,1);
+    last = {43,81};
+    ready("attachment");
+    bind_surface(0,main);
+    draw({43,81},false,"attachment");
+    draw({43,81},false,"attachment again");
+    rig.check("attachment");
+    rig.resources.end_batch();
+}
+
 // The draws of a frame start on the GPU after the first 128, and then after each 512.
 void submission_cadence() {
     ReuseRig rig(false);
@@ -5288,6 +5490,46 @@ void submission_cadence() {
         expect(512,"after the guest's submission");
         rig.check("cadence");
     }
+    rig.resources.end_batch();
+}
+
+// Every second draw goes back to the texture before the new one, whose slot a small heap can have given away.
+void replaced_texture_slots() {
+    constexpr uint32_t texture_ps = 0x3600, texels = 0x40000;
+    constexpr unsigned count = 140;
+    ReuseRig rig(false);
+    auto &state = rig.state;
+    const auto words = tex_at(0x10,0.5f,0.5f);
+    for (size_t i = 0; i < words.size(); ++i) gpu_word(texture_ps+4*uint32_t(i),words[i]);
+    // Each draw adds 1/255 to red or green, so a slot that went to another texture changes both sums.
+    state.blend[0] = {.color_src = 1,.color_dst = 1,.color_op = 0};
+    state.blend_enable_mask = 1;
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    rig.program(vs,32,texture_ps,uint32_t(words.size()*4));
+    const auto draw = [&](unsigned n) {
+        tex.surface = fixture_surface(texels+n*0x2000);
+        state.textures_gen[1] = state.texture_slot_gen[1][0] = ++rig.gen;
+        return rig.draw(0,{}).repeated;
+    };
+    for (unsigned n = 0; n < count; ++n)
+        for (uint32_t offset = 0; offset < 0x2000; offset += 4) gpu_word(texels+n*0x2000+offset,0xff000000 | (n & 1 ? 0x100 : 1));
+    for (unsigned n = 0; n < 2; ++n) draw(n);
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while (rig.direct && !draw(1)) assert(std::chrono::steady_clock::now() < deadline);
+    rig.raster.flush();
+    rig.rec.clear(rig.resources.color(state.color_buffers[0].surface).image,{0,0,0,1});
+    unsigned repeated = 0;
+    for (unsigned n = 1; n < count; ++n) {
+        draw(n);
+        repeated += draw(n-1);
+    }
+    std::printf("replaced texture slots: %u of %u draws repeated\n",repeated,count-1);
+    if (rig.direct) assert(repeated > count/2);
+    rig.columns.fill({count-1,count-1});
+    rig.check("replaced texture slots");
     rig.resources.end_batch();
 }
 
@@ -21649,8 +21891,10 @@ int main(int argc, char **argv) {
             else if (name == "raster-registers") raster_registers();
             else if (name == "draw-reuse") {
                 for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); hw::reused_pipelines(hle);
-                                               hw::repeated_draws(hle); hw::reused_samplers(hle); }
+                                               hw::repeated_draws(hle); hw::reused_samplers(hle);
+                                               hw::replaced_textures(hle); }
                 hw::reused_texture_slots();
+                hw::replaced_texture_slots();
                 hw::submission_cadence();
             }
             else if (name == "signed-viewport") signed_viewport(cp);

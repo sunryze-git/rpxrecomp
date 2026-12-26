@@ -1893,6 +1893,12 @@ struct Raster::Impl {
         VkFormat format;
         uint64_t graphics;
     };
+    // A pixel texture that repeat_draw() binds in place of the last one of the use, which has the same format.
+    struct NewTexture {
+        uint32_t use, image_slot, batch_idx;
+        BorrowedView view;
+    };
+    std::vector<NewTexture> new_textures;
     struct DrawIndices {
         Recorder::BufferSlice slice;
         VkPrimitiveTopology primitive;
@@ -1933,7 +1939,7 @@ struct Raster::Impl {
         uint32_t fetch_count{};
         std::array<uint32_t,7> pushed_textures{};
         const ShaderRegisters *regs{};
-        // Whether repeat_draw() can take everything but the ALU constants from this draw's packet.
+        // Whether repeat_draw() can take everything but the ALU constants and pixel textures from this draw's packet.
         bool repeatable{};
     } previous;
     std::vector<uint8_t> capture_uses;
@@ -3624,6 +3630,22 @@ struct Raster::Impl {
         default: return texture;
         }
     }
+    // The texture without the levels that the sampler never selects. `texture` can be the one in `view`.
+    static const Texture &visible_levels(const Texture &texture, const abi::TextureUseDesc &use,
+                                         const uint32_t (*samplers)[3], std::optional<Texture> &view) {
+        if (texture.view_num_mips <= 1 || texture.surface.mip_levels <= 1 ||
+            use.samplerless() || use.size_query || use.lod_query || use.explicit_volume_lod)
+            return texture;
+        const auto *sw = samplers[use.sampler_unit];
+        // The console adds the LOD bias to SAMPLE_LZ too, so a positive one can select a smaller level.
+        const bool base_level = use.level_zero_only && int32_t(sw[1]) >> 20 <= 0;
+        if ((sw[1] & 1023u) == 0 && (base_level || ((sw[0] >> 17) & 3u) == 0 || ((sw[1] >> 10) & 1023u) == 0)) {
+            if (!view) view = texture;
+            view->view_num_mips = 1;
+            return *view;
+        }
+        return texture;
+    }
     // Fills the records and flags of these uses, which can be part of a stage. The caller sizes records for all of it.
     void texture_records(const State &s, bool vertex, std::span<const abi::TextureUseDesc> uses,
                          std::span<uint8_t> flags, const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
@@ -3641,20 +3663,8 @@ struct Raster::Impl {
             const auto &source = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
             const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[unit];
             const auto &base_tex = sampling_view(source, use, view);
-            const auto &texture = [&]() -> const Texture & {
-                if (!bound || base_tex.view_num_mips <= 1 || base_tex.surface.mip_levels <= 1 ||
-                    use.samplerless() || use.size_query || use.lod_query || use.explicit_volume_lod)
-                    return base_tex;
-                const auto *sw = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
-                // The console adds the LOD bias to SAMPLE_LZ too, so a positive one can select a smaller level.
-                const bool base_level = use.level_zero_only && int32_t(sw[1]) >> 20 <= 0;
-                if ((sw[1] & 1023u) == 0 && (base_level || ((sw[0] >> 17) & 3u) == 0 || ((sw[1] >> 10) & 1023u) == 0)) {
-                    if (!view) view = base_tex;
-                    view->view_num_mips = 1;
-                    return *view;
-                }
-                return base_tex;
-            }();
+            const auto &texture = bound ? visible_levels(base_tex, use, vertex ? s.vertex_samplers : s.pixel_samplers, view)
+                                        : base_tex;
             BorrowedView bview{};
             TextureView owned_snap{};
             const uint32_t base_format = uint32_t(texture.surface.format) & 63u;
@@ -4907,8 +4917,68 @@ struct Raster::Impl {
         recorded_draws = 0;
         submitted_early = true;
     }
-    // Queues the last draw again with the current ALU constants. False when anything else may have changed, which
-    // leaves the last draw as it was for draw() to compare in detail.
+    // Whether the open batch and what the last draw looked up still stand.
+    bool last_draw_stands() const {
+        const auto &last = previous;
+        return last.batch == resources.current_batch() && last.retain == batch_retain_epoch &&
+            last.graphics == r.graphics_state_epoch() && last.targets == resources.target_version() &&
+            last.samples == resources.sample_version() && last.stream == resources.stream_out_epoch();
+    }
+    // Puts the pixel textures that changed since the last draw into new_textures. False unless each can replace the
+    // last one of its use with nothing but another image: the same view class, format and sampler, no render target,
+    // and a slot that it already has.
+    bool find_new_textures(const State &s, const Program &prog, const PipelineSlot &slot) {
+        new_textures.clear();
+        const auto &last = previous.stages[1];
+        if (slot.texture_binding == abi::TextureBinding::Records || prog.ps_reads_records || !same_views(s,prog,1)) return false;
+        constexpr uint8_t plain = kUseReusable | kUseKeepsBinding | kUsePlainSampler;
+        const auto &uses = prog.ps.reflection.textures;
+        for (uint32_t i = 0; i < uses.size(); ++i) {
+            const auto &use = uses[i];
+            const uint64_t gen = s.texture_slot_gen[1][use.texture_unit];
+            if (gen && gen <= last.textures) continue;
+            const auto &source = s.pixel_textures[use.texture_unit];
+            if (last.uses[i] != plain || !s.pixel_texture_set[use.texture_unit] || source.surface.dim.raw != kDim1Raw ||
+                samples_pending(source.surface)) return false;
+            std::optional<Texture> levels;
+            const auto view = resources.sample_fast(visible_levels(source,use,s.pixel_samplers,levels),false,
+                                                    !use.native_texels && previous.scale != 1);
+            // The lookup can have uploaded the texture, which may submit the last draw.
+            if (!last_draw_stands() || !view.reusable || view.target_token) return false;
+            const auto &old = pending_textures[pending.back().tex_first + vs_tex_records.size() + i];
+            if (view.format != old.view.format) return false;
+            uint32_t image_slot = old.image_slot;
+            if (slot.texture_binding == abi::TextureBinding::PackedSlots) {
+                image_slot = r.use_slot(abi::kBindlessImageBinding,view.slots->for_layout(old.layout));
+                if (image_slot == Bindings::kInvalidSlot) return false;
+            }
+            new_textures.push_back({i,image_slot,retain_batch_image(*view.owner),view});
+        }
+        return true;
+    }
+    // Gives the packet, a copy of the last one, its own texture range with the new textures in it.
+    void bind_new_textures(Packet &pkt, const Program &prog, const PipelineSlot &slot) {
+        if (new_textures.empty()) return;
+        const uint32_t from = std::exchange(pkt.tex_first,uint32_t(pending_textures.size()));
+        for (uint32_t i = 0; i < pkt.tex_count; ++i) pending_textures.push_back(pending_textures[from + i]);
+        for (const auto &[use,image_slot,batch_idx,view] : new_textures) {
+            auto &binding = pending_textures[pkt.tex_first + vs_tex_records.size() + use];
+            binding.view.image = view.image();
+            binding.view.view = view.view;
+            binding.view.range = view.range;
+            binding.view.batch_idx = batch_idx;
+            binding.image_slot = image_slot;
+            if (slot.texture_binding != abi::TextureBinding::PackedSlots) continue;
+            // The shader reads nothing else of the record.
+            const uint32_t index = prog.ps.reflection.textures[use].record_index, shift = 16*(index%2);
+            ps_tex_records[index].image_slot = image_slot;
+            auto &word = previous.pushed_textures[index/2];
+            word = (word & ~(0xffffu << shift)) | image_slot << shift;
+        }
+        if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(pkt.push.base,previous.pushed_textures);
+    }
+    // Queues the last draw again with the current ALU constants and pixel textures. False when anything else may have
+    // changed, which leaves the last draw as it was for draw() to compare in detail.
     bool repeat_draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
                      uint32_t offset, uint32_t instances) {
         const auto &last = previous;
@@ -4917,12 +4987,10 @@ struct Raster::Impl {
             pending.empty() || pending.size() >= max_pending_draws) return false;
         if (last.program_gen != s.program_gen || last.targets_gen != s.targets_gen ||
             last.draw_state_gen != s.draw_state_gen || last.vbs_gen != s.vbs_gen) return false;
-        for (unsigned st = 0; st < 2; ++st)
-            if (last.stages[st].textures != s.textures_gen[st] || last.stages[st].samplers != s.samplers_gen[st]) return false;
-        if (last.batch != resources.current_batch() || last.retain != batch_retain_epoch ||
-            last.graphics != r.graphics_state_epoch() || last.targets != resources.target_version() ||
-            last.samples != resources.sample_version() || last.stream != resources.stream_out_epoch() ||
-            resources.has_stream_outputs() || last.shader_inval != shader_inval_epoch || last.dedup != stage_dedup_epoch ||
+        if (last.stages[0].textures != s.textures_gen[0] || last.stages[0].samplers != s.samplers_gen[0] ||
+            !s.textures_gen[1] || last.stages[1].samplers != s.samplers_gen[1]) return false;
+        if (!last_draw_stands() || resources.has_stream_outputs() ||
+            last.shader_inval != shader_inval_epoch || last.dedup != stage_dedup_epoch ||
             last.fetch_layout != fetch_inputs.fast_prog_epoch || last.index_upload != r.upload_epoch() ||
             last.index_evict != resources.geometry_evict_version()) return false;
         if (last.masked != mask_colors || last.wire != wireframe() || last.scale != render_scale() ||
@@ -4935,8 +5003,14 @@ struct Raster::Impl {
                      !std::ranges::equal(last.stages[0].step_rates,regs->step_rates))) return false;
         const auto &prog = *last.program;
         const auto &slot = *last.pipeline;
+        const bool same_textures = last.stages[1].textures == s.textures_gen[1];
+        if (!same_textures && !find_new_textures(s,prog,slot)) return false;
         if (!move_alu(s,slot,0,prog.vs.reflection.caps) || !move_alu(s,slot,1,prog.ps.reflection.caps)) return false;
         auto &pkt = pending.emplace_back(pending.back());
+        if (!same_textures) {
+            bind_new_textures(pkt,prog,slot);
+            previous.stages[1].textures = s.textures_gen[1];
+        }
         pkt.query = UINT16_MAX;
         if (slot.push_registers) {
             pkt.push.vs_alu_constants = last.stages[0].alu;
