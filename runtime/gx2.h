@@ -140,6 +140,9 @@ struct State {
     // stage are new. These only grow.
     // A border color change counts for every sampler of its stage. Zero leaves the binding uncached.
     uint64_t texture_slot_gen[2][16]{}, sampler_slot_gen[2][16]{};
+    // For vertex_uniforms and pixel_uniforms. Zero compares the values. Command processor draws have vs_alu_gen and
+    // ps_alu_gen instead.
+    uint64_t uniforms_gen[2]{};
     const ShaderRegisters *shader_regs = nullptr;
     // Buffers, textures and samplers are copied when they are set: programs pass temporaries.
     ColorBuffer color_buffers[8] = {};

@@ -1973,6 +1973,443 @@ void raster_registers() {
     expect_rgba(rec.readback(above),{255,0,0,255});
 }
 
+// Draws in one batch that differ in one thing each. A draw covers the columns from its shift to the right edge, so an
+// image keeps the color of every draw, and the counts tell what the draw could take from the one before.
+struct ReuseRig {
+    static constexpr uint32_t block_ps = 0x3100, indexed_ps = 0x3200, relative_ps = 0x3300, texture_vs = 0x3400;
+    static constexpr uint32_t vertices = 0x6000, indices = 0x6100, shifts = 0x28000;
+    static constexpr uint32_t vertex_struct = 0x4000, pixel_struct = 0x4100, fetch_struct = 0x4200;
+    using Color = std::array<uint8_t,2>;
+    gx2::vk::Device &device = display::open_vulkan().device;
+    gx2::vk::Recorder rec{device};
+    gx2::vk::Resources resources{device,rec};
+    gx2::vk::Raster raster{device,rec,resources};
+    gx2::ShaderRegisters regs{};
+    gx2::State state = triangle_state(regs);
+    const bool hle;
+    const bool direct = !std::getenv("RECOMP_SHADER_EMITTER") ||
+                        std::string_view(std::getenv("RECOMP_SHADER_EMITTER")) != "shaderc";
+    // Whether a stage can take new ALU constants without new stage data.
+    const bool pushed = device.push_registers && direct;
+    uint32_t vertex[256*4]{}, pixel[256*4]{};
+    uint64_t gen = 1;
+    uint32_t mode = 4, count = 3, address = 0, offset = 0;
+    std::vector<uint8_t> immediate;
+    std::array<Color,32> columns{};
+
+    explicit ReuseRig(bool hle) : hle(hle) {
+        translate_vertex_x(regs,vertex);
+        regs.ps_constants = pixel;
+        regs.regs_gen = 1;
+        const uint32_t color = (0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9);
+        // Red and green from C0.x and C1.x.
+        words(ps,{2,(8u<<26) | (1<<18),0,color,256,(0x19<<7) | (1<<4),(1u<<31) | 257,(0x19<<7) | (1<<4) | (1<<29)});
+        // Red from bank 2, green from bank 5.
+        words(block_ps,{2 | (2u<<22) | (5u<<26) | (1u<<30),(8u<<26) | (1<<18) | 1,0,color,
+                        128,(0x19<<7) | (1<<4),(1u<<31) | 160,(0x19<<7) | (1<<4) | (1<<29)});
+        // Red from C255.x, green from C[AR.x+2].y with AR.x from C0.x.
+        words(relative_ps,{2,(8u<<26) | (2<<18),0,color,(1u<<31) | 256,0x15<<7,511,(0x19<<7) | (1<<4),
+                           (1u<<31) | 258 | (1<<9) | (1<<10),(0x19<<7) | (1<<4) | (1<<29)});
+        // Red from bank 2, green from bank 19 at one vector past the one that bank 5 picks.
+        words(indexed_ps,{3 | (2u<<22) | (5u<<26) | (1u<<30),(8u<<26) | (1<<18) | 1,5,1<<23,0,color,
+                          128,(0x19<<7) | (1<<4),(1u<<31) | 160,(0x19<<7) | (1<<4) | (1<<29),
+                          (2<<5) | (131<<8) | (1<<24),(7<<9) | (7<<15) | (7<<18),16,0});
+        // The position moves right by C0.x and by the red of texture 0.
+        std::memcpy(ram+texture_vs,ram+vs,8);
+        words(texture_vs+8,{6,1u<<23,4,(8u<<26) | (1<<18),60 | (1<<13) | (1<<15),color,
+                            (1u<<31) | 1 | (256<<13),(1<<4) | (1<<21),(1u<<31) | 1 | (2<<13),(1<<4) | (1<<21),
+                            0x11 | (1<<16),2 | (0x688<<9) | (0xfu<<28),(4<<20) | (4<<23) | (4<<26) | (4u<<29),0});
+        // The vertices from 3 on are the same triangle half a target to the right.
+        const float corners[]{-1,-1, 3,-1, -1,3, 0,-1, 4,-1, 0,3};
+        for (unsigned i = 0; i < std::size(corners); ++i) st32(vertices+4*i,std::bit_cast<uint32_t>(corners[i]));
+        state.attrib_buffers[0] = {vertices,sizeof corners,8};
+        for (unsigned i = 0; i < fixture_surface(0).image_size; i += 4) {
+            gpu_word(shifts+i,0);
+            gpu_word(shifts+0x4000+i,255);
+        }
+        auto &t = state.vertex_textures[0];
+        t.surface = fixture_surface(shifts);
+        t.view_num_mips = t.view_num_slices = 1;
+        t.component_map = 0x00010203;
+        state.vertex_texture_set[0] = true;
+        // Alpha is 1, so the test passes.
+        state.alpha_test = true;
+        state.alpha_func = 1;
+        state.alpha_ref = 2;
+        state.targets_gen = state.vbs_gen = 1;
+        for (unsigned i = 0; i < 2; ++i) {
+            state.textures_gen[i] = state.samplers_gen[i] = 1;
+            std::ranges::fill(state.texture_slot_gen[i],1);
+            std::ranges::fill(state.sampler_slot_gen[i],1);
+        }
+        if (hle) {
+            state.shader_regs = nullptr;
+            for (uint32_t i = 0; i < 52; ++i) st32(vertex_struct+4*i,regs.vs[i]);
+            for (uint32_t i = 0; i < 41; ++i) st32(pixel_struct+4*i,regs.ps[i]);
+            st32(fetch_struct+8,regs.fs_size); st32(fetch_struct+12,fs);
+            state.fetch_shader = fetch_struct;
+        }
+        program(vs,32,ps,32);
+        color_constants(0,0);
+        shift(0);
+        resources.begin_batch();
+        settle();
+    }
+    static void words(uint32_t address, std::initializer_list<uint32_t> values) {
+        for (uint32_t value : values) gpu_word(std::exchange(address,address+4),value);
+    }
+    void program(uint32_t vertex_shader, uint32_t vs_size, uint32_t pixel_shader, uint32_t ps_size) {
+        if (hle) {
+            st32(vertex_struct+0xd0,vs_size); st32(vertex_struct+0xd4,vertex_shader);
+            st32(pixel_struct+0xa4,ps_size); st32(pixel_struct+0xa8,pixel_shader);
+            state.vertex_shader = vertex_struct;
+            state.pixel_shader = pixel_struct;
+        } else {
+            regs.vs_size = vs_size;
+            regs.ps_size = ps_size;
+            state.vertex_shader = vertex_shader;
+            state.pixel_shader = pixel_shader;
+        }
+        state.program_gen = ++gen;
+        state.draw_state_gen = ++gen;
+    }
+    void constants(unsigned stage) {
+        ++gen;
+        if (hle) {
+            const auto *from = stage ? pixel : vertex;
+            for (unsigned i = 0; i < 256*4; ++i) (stage ? state.pixel_uniforms : state.vertex_uniforms)[i] = __builtin_bswap32(from[i]);
+            state.uniforms_gen[stage] = gen;
+        } else {
+            (stage ? regs.ps_alu_gen : regs.vs_alu_gen) = gen;
+        }
+    }
+    void shift(unsigned column) {
+        vertex[0] = std::bit_cast<uint32_t>(column/16.f);
+        constants(0);
+    }
+    static uint32_t unorm(uint8_t v) { return std::bit_cast<uint32_t>(v/255.f); }
+    void color_constants(uint8_t red, uint8_t green) {
+        pixel[0] = unorm(red);
+        pixel[4] = unorm(green);
+        constants(1);
+    }
+    gx2::vk::Raster::Counts draw(unsigned first, Color color) {
+        raster.take_counts();
+        raster.draw(state,mode,count,0,address,offset,1,false,immediate);
+        std::fill(columns.begin() + first,columns.end(),color);
+        return raster.take_counts();
+    }
+    // Shaders, pipelines and texture uploads can end reuse once.
+    void settle(unsigned first = 0, Color color = {}) {
+        draw(first,color);
+        draw(first,color);
+    }
+    void expect(const gx2::vk::Raster::Counts &counts, unsigned stages, unsigned indices, unsigned programs, const char *what) const {
+        if (counts.stage_lookups == stages && counts.index_lookups == indices && counts.program_lookups == programs) return;
+        std::fprintf(stderr,"%s, %s: %u stages, %u indices, %u programs, expected %u, %u, %u\n",hle ? "structures" : "registers",
+                     what,unsigned(counts.stage_lookups),unsigned(counts.index_lookups),unsigned(counts.program_lookups),
+                     stages,indices,programs);
+        assert(false);
+    }
+    void check(const char *what) {
+        raster.flush();
+        const auto pixels = rec.readback(resources.color(state.color_buffers[0].surface).image);
+        for (unsigned i = 0; i < 32*32; ++i) {
+            const auto &want = columns[i%32];
+            if (pixels[4*i] == want[0] && pixels[4*i+1] == want[1]) continue;
+            std::fprintf(stderr,"%s, %s: column %u is %u,%u, expected %u,%u\n",hle ? "structures" : "registers",what,i%32,
+                         pixels[4*i],pixels[4*i+1],want[0],want[1]);
+            assert(false);
+        }
+        resources.end_batch();
+        resources.begin_batch();
+        // Opened during a draw, the next command buffer would make that draw bind its indices twice.
+        rec.commands();
+    }
+};
+
+void reused_stages(bool hle) {
+    ReuseRig rig(hle);
+    auto &state = rig.state;
+    const unsigned alone = rig.pushed ? 0 : 1;
+    rig.expect(rig.draw(0,{0,0}),0,0,0,"the same draw");
+    rig.shift(2);
+    rig.expect(rig.draw(2,{0,0}),alone,0,0,"vertex constants");
+    rig.color_constants(10,20);
+    rig.expect(rig.draw(2,{10,20}),alone,0,0,"pixel constants");
+    rig.shift(4);
+    rig.color_constants(30,40);
+    rig.expect(rig.draw(4,{30,40}),2*alone,0,0,"both constants");
+    // Constants that return to staged values.
+    rig.color_constants(10,20);
+    rig.shift(6);
+    rig.draw(6,{10,20});
+    rig.expect(rig.draw(6,{10,20}),0,0,0,"unchanged constants");
+    // Values without a generation are compared, never assumed.
+    if (hle) state.uniforms_gen[1] = 0;
+    else rig.regs.ps_alu_gen = 0;
+    rig.draw(6,{10,20});
+    rig.pixel[0] = rig.unorm(50);
+    if (hle) state.pixel_uniforms[0] = __builtin_bswap32(rig.pixel[0]);
+    rig.expect(rig.draw(6,{50,20}),alone,0,0,"constants without a generation");
+    rig.check("constants");
+
+    rig.color_constants(60,70);
+    rig.shift(8);
+    rig.settle(8,{60,70});
+    // An alpha reference below the pixels' alpha discards them.
+    state.alpha_ref = 0.5f;
+    state.draw_state_gen = ++rig.gen;
+    rig.color_constants(1,1);
+    rig.expect(rig.draw(32,{}),2,0,0,"alpha reference");
+    state.alpha_ref = 2;
+    state.draw_state_gen = ++rig.gen;
+    rig.shift(10);
+    rig.expect(rig.draw(10,{1,1}),2,0,0,"alpha reference back");
+    state.viewport[0] = 2;
+    state.draw_state_gen = ++rig.gen;
+    rig.color_constants(80,90);
+    rig.expect(rig.draw(12,{80,90}),2,0,0,"viewport");
+    rig.check("viewport");
+    state.viewport[0] = 0;
+    state.draw_state_gen = ++rig.gen;
+    rig.settle(10,{80,90});
+    if (!hle) {
+        // The command processor reports neither with a generation.
+        ++rig.regs.ps_bools;
+        rig.expect(rig.draw(10,{80,90}),1,0,0,"pixel bools");
+        ++rig.regs.vs_bools;
+        rig.expect(rig.draw(10,{80,90}),1,0,0,"vertex bools");
+        ++rig.regs.step_rates[1];
+        assert(rig.draw(10,{80,90}).stage_lookups == 1);
+        rig.expect(rig.draw(10,{80,90}),0,0,0,"settled bools");
+        // A plane that keeps everything, then one that keeps nothing.
+        rig.regs.clip_planes = 1;
+        rig.regs.ucp[0][3] = 1;
+        state.program_gen = state.draw_state_gen = ++rig.gen;
+        rig.color_constants(100,110);
+        rig.settle(10,{100,110});
+        rig.expect(rig.draw(10,{100,110}),1,0,0,"clip plane");
+        rig.regs.ucp[0][3] = -1;
+        rig.color_constants(2,2);
+        rig.draw(32,{});
+        rig.check("clip plane");
+        rig.regs.clip_planes = 0;
+        state.program_gen = state.draw_state_gen = ++rig.gen;
+        rig.settle(10,{2,2});
+    }
+    // Stage data does not outlive its command buffer or batch.
+    rig.shift(14);
+    rig.color_constants(120,130);
+    rig.rec.flush_descriptors();
+    rig.expect(rig.draw(14,{120,130}),2,1,1,"new command buffer");
+    rig.resources.bump_batch();
+    rig.shift(16);
+    rig.expect(rig.draw(16,{120,130}),2,1,1,"new batch");
+    rig.check("draw state");
+
+    // A relative read finds the constants through the stage data, so they cannot move alone.
+    rig.program(vs,32,rig.relative_ps,40);
+    rig.shift(0);
+    rig.pixel[255*4] = rig.unorm(11);
+    rig.pixel[2*4+1] = rig.unorm(22);
+    rig.pixel[3*4+1] = rig.unorm(33);
+    rig.pixel[0] = 0;
+    rig.constants(1);
+    rig.settle(0,{11,22});
+    rig.shift(4);
+    rig.pixel[0] = std::bit_cast<uint32_t>(1.f);
+    rig.constants(1);
+    rig.expect(rig.draw(4,{11,33}),1 + alone,0,0,"relative constants");
+    rig.shift(8);
+    rig.pixel[3*4+1] = rig.unorm(44);
+    rig.pixel[255*4] = rig.unorm(55);
+    rig.constants(1);
+    rig.draw(8,{55,44});
+    rig.check("relative constants");
+
+    // The guest can write a block between two draws. An inline block follows at once, others once it is flushed.
+    const auto blocks = [&](uint8_t red, uint8_t green) {
+        gpu_word(0x7000,rig.unorm(red));
+        gpu_word(0x7200,rig.unorm(green));
+    };
+    blocks(12,13);
+    state.pixel_blocks[2] = {0x7000,16};
+    state.pixel_blocks[5] = {0x7200,16};
+    rig.program(vs,32,rig.block_ps,32);
+    rig.shift(0);
+    rig.settle(0,{12,13});
+    blocks(14,15);
+    if (!rig.direct) rig.resources.invalidate_host_range(0x7000,0x210);
+    rig.shift(4);
+    rig.expect(rig.draw(4,{14,15}),1 + alone,0,0,"inline block contents");
+    gpu_word(0x7300,rig.unorm(16));
+    state.pixel_blocks[2] = {0x7300,16};
+    rig.shift(8);
+    rig.draw(8,{16,15});
+    rig.check("inline blocks");
+
+    // An indexed block stays in its cache until a flush names it, which leaves the batch open. Only the registers
+    // have banks above 15.
+    if (!hle) {
+        gpu_word(0x7200,1);
+        gpu_word(0x7420,rig.unorm(17));
+        state.pixel_blocks[19] = {0x7400,48};
+        rig.program(vs,32,rig.indexed_ps,56);
+        rig.shift(0);
+        rig.settle(0,{16,17});
+        const auto batch = rig.resources.current_batch();
+        gpu_word(0x7420,rig.unorm(19));
+        rig.resources.invalidate_host_range(0x7420,4);
+        assert(rig.resources.current_batch() == batch);
+        rig.shift(4);
+        rig.draw(4,{16,19});
+        rig.check("indexed blocks");
+    }
+
+    // A vertex texture moves the triangle by 16 columns.
+    rig.program(rig.texture_vs,72,ps,32);
+    rig.color_constants(21,22);
+    rig.shift(0);
+    auto &t = state.vertex_textures[0].surface;
+    const auto texture = [&](uint32_t address) {
+        t.image = address;
+        state.textures_gen[0] = state.texture_slot_gen[0][0] = ++rig.gen;
+    };
+    texture(rig.shifts+0x4000);
+    rig.settle(16,{21,22});
+    texture(rig.shifts);
+    rig.settle(0,{21,22});
+    rig.expect(rig.draw(0,{21,22}),0,0,0,"the same vertex texture");
+    texture(rig.shifts+0x4000);
+    rig.color_constants(23,24);
+    rig.expect(rig.draw(16,{23,24}),1 + alone,0,0,"vertex texture");
+    texture(rig.shifts);
+    rig.shift(4);
+    rig.color_constants(25,26);
+    rig.draw(4,{25,26});
+    rig.check("vertex texture");
+    rig.resources.end_batch();
+}
+
+void reused_indices(bool hle) {
+    ReuseRig rig(hle);
+    auto &state = rig.state;
+    const auto indices = [&](std::initializer_list<uint16_t> values) {
+        std::ranges::copy(values,reinterpret_cast<uint16_t *>(ram+rig.indices));
+    };
+    uint8_t shade = 10;
+    // Draws a new color and expects as many index lookups.
+    const auto draw = [&](unsigned first, unsigned lookups, const char *what) {
+        rig.color_constants(++shade,0);
+        const auto counts = rig.draw(first,{shade,0});
+        if (counts.index_lookups != lookups) std::fprintf(stderr,"%s: %u lookups\n",what,unsigned(counts.index_lookups));
+        assert(counts.index_lookups == lookups);
+    };
+    indices({0,1,2,3,4,5});
+    rig.address = rig.indices;
+    draw(0,1,"guest indices");
+    draw(0,0,"the same indices");
+    rig.offset = 3;
+    draw(16,1,"offset");
+    draw(16,0,"the same offset");
+    rig.offset = 0;
+    rig.address += 6;
+    draw(16,1,"address");
+    rig.address -= 6;
+    draw(0,1,"address back");
+    rig.address += 6;
+    rig.count = 2;
+    draw(32,1,"count");
+    rig.count = 3;
+    draw(16,1,"count back");
+    rig.mode = 6;
+    draw(16,1,"strip");
+    rig.mode = 4;
+    draw(16,1,"list");
+    // Bytes in the packet have no address to go by. The low half of a word is the first index.
+    const auto packet = [&](uint32_t first) {
+        rig.immediate.resize(8);
+        st32(0x7000,(first+1) << 16 | first);
+        st32(0x7004,first+2);
+        std::memcpy(rig.immediate.data(),ram+0x7000,8);
+    };
+    rig.address = 0;
+    packet(0);
+    draw(0,0,"packet");
+    rig.check("packet");
+    packet(3);
+    draw(16,0,"other packet");
+    packet(0);
+    draw(0,0,"first packet again");
+    packet(3);
+    draw(16,0,"other packet again");
+    rig.check("packets");
+    rig.immediate.clear();
+    draw(0,1,"no indices");
+    draw(0,0,"no indices again");
+    rig.check("index keys");
+
+    // Without a restart 0, 3 and 4 are on one line.
+    indices({0,3,4,5});
+    rig.resources.invalidate(rig.indices,8);
+    rig.address = rig.indices;
+    rig.count = 4;
+    draw(32,1,"restart index out of reach");
+    state.primitive_restart = 0;
+    draw(16,1,"restart index");
+    draw(16,0,"the same restart index");
+    state.primitive_restart_enable = false;
+    draw(32,1,"no restart");
+    state.primitive_restart_enable = true;
+    state.primitive_restart = 0xffffffff;
+    rig.check("restart");
+
+    rig.count = 3;
+    indices({0,1,2});
+    rig.resources.invalidate(rig.indices,6);
+    draw(0,1,"first contents");
+    draw(0,0,"the same contents");
+    indices({3,4,5});
+    rig.resources.invalidate(rig.indices,6);
+    draw(16,1,"written indices");
+    rig.check("written indices");
+    draw(16,1,"prime flushed indices");
+    draw(16,0,"cached before host flush");
+    indices({0,1,2});
+    rig.resources.invalidate_host_range(rig.indices,6);
+    draw(0,1,"flushed indices");
+    draw(0,0,"flushed indices again");
+    rig.rec.flush_descriptors();
+    draw(0,1,"new command buffer");
+    rig.raster.flush();
+    draw(0,1,"new draw batch");
+    rig.check("flushed indices");
+
+    // A mid-draw geometry cache eviction drops the index buffer's page watch, so the next draw must not reuse it.
+    constexpr uint32_t evict_indices = 0x34000, evict_vertices = 0x36000;
+    std::memcpy(ram+evict_vertices,ram+rig.vertices,48);
+    state.attrib_buffers[0] = {evict_vertices,48,8};
+    state.vbs_gen = ++rig.gen;
+    const uint16_t first_tri[]{0,1,2}, second_tri[]{3,4,5};
+    std::memcpy(ram+evict_indices,first_tri,sizeof first_tri);
+    rig.address = evict_indices;
+    rig.count = 3;
+    const std::byte filler[4]{};
+    uint32_t pad = 1;
+    while (rig.resources.geometry_stats().entries < 16383)
+        rig.resources.geometry_data(gx2::vk::GeometryKey{0,0,pad++,0,0,0,0,0},filler);
+    draw(0,1,"pre-eviction indices");
+    assert(rig.resources.geometry_stats().entries == 1);
+    const uint64_t batch_before = rig.resources.current_batch();
+    std::memcpy(ram+evict_indices,second_tri,sizeof second_tri);
+    rig.resources.invalidate(evict_indices,sizeof second_tri);
+    assert(rig.resources.current_batch() == batch_before);
+    draw(16,1,"post-eviction indices");
+    rig.check("evicted indices");
+    rig.resources.end_batch();
+}
+
 // Signed viewport scales move a quadrant triangle, and facing follows the mirrored window winding.
 void signed_viewport(latte::Processor &cp) {
     constexpr uint32_t export_done = (0x28u << 23) | (1u << 21);
@@ -13811,7 +14248,18 @@ void scaled_aa_filter() {
     words[15] = 0;
     ++regs.ps_alu_gen;
     draw(0x30000,1);
+    // Only a draw of three vertices is a filter pass, so the next one must not reuse its corrected constants. Without
+    // a gather the stage data may hold no texture records, whose change would hide the mistake.
+    cf(6,0x10 | (1<<8),1 | (0x688u<<9));
+    words[15] = words[14];
+    ++regs.ps_alu_gen;
+    state.targets_gen = state.program_gen = state.draw_state_gen = state.vbs_gen = 1;
+    for (unsigned i = 0; i < 2; ++i) state.textures_gen[i] = state.samplers_gen[i] = 1;
+    resources.begin_batch();
+    for (unsigned i = 0; i < 3; ++i) draw(0x34000,1);
+    raster.draw(state,4,4,0,0,0,1);
     raster.flush();
+    resources.end_batch();
     auto check = [&](uint32_t address, uint8_t red) {
         expect_rgba(rec.readback(resources.drawn_color(fixture_surface(address))),{red,0,0,255});
     };
@@ -13819,6 +14267,7 @@ void scaled_aa_filter() {
     check(0x28000,uint8_t(std::lround(255.f*0.375f/std::max(scale,1.f))));
     check(0x2c000,96);
     check(0x30000,96);
+    check(0x34000,96);
     assert(words[12] == std::bit_cast<uint32_t>(0.5f/32));
 }
 
@@ -20572,6 +21021,7 @@ int main(int argc, char **argv) {
             else if (name == "inline-uniform-blocks") { inline_uniform_blocks(); ubo_range_invalidation(); staged_constant_dedup(); }
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();
+            else if (name == "draw-reuse") for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); }
             else if (name == "signed-viewport") signed_viewport(cp);
             else if (name == "shadow-lod-ops") shadow_lod_ops();
             else if (name == "hardware-measurements") hardware_measurements(cp);

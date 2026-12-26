@@ -226,6 +226,7 @@ std::vector<uint64_t> draw_generations() {
         all.insert(all.end(), std::begin(s.texture_slot_gen[stage]), std::end(s.texture_slot_gen[stage]));
         all.insert(all.end(), std::begin(s.sampler_slot_gen[stage]), std::end(s.sampler_slot_gen[stage]));
     }
+    all.insert(all.end(), std::begin(s.uniforms_gen), std::end(s.uniforms_gen));
     return all;
 }
 
@@ -239,7 +240,8 @@ void generations() {
     enum { kTargets, kProgram, kDrawState, kVertexBuffers, kTextures, kSamplers = kTextures + 1, kSlots,
            kStage = 2 + std::extent_v<decltype(gx2::State::texture_slot_gen), 1> +
                         std::extent_v<decltype(gx2::State::sampler_slot_gen), 1>,
-           kSamplerSlots = kSlots + std::extent_v<decltype(gx2::State::texture_slot_gen), 1> };
+           kSamplerSlots = kSlots + std::extent_v<decltype(gx2::State::texture_slot_gen), 1>,
+           kUniforms = kTextures + 2 * kStage };
     // Exactly the named generations grow.
     const auto changes = [&](const char *name, std::initializer_list<uint32_t> args, std::vector<size_t> expected) {
         const auto before = draw_generations();
@@ -286,7 +288,11 @@ void generations() {
     for (const char *name : {"GX2SetBlendControlReg", "GX2SetDepthStencilControlReg", "GX2SetPolygonControlReg",
                              "GX2SetPolygonOffsetReg", "GX2SetAlphaTestReg", "GX2SetBlendConstantColorReg"})
         changes(name, {kList}, {kDrawState});
-    // Every draw reads the uniforms.
+    changes("GX2SetVertexUniformReg", {4, 4, kList}, {kUniforms});
+    changes("GX2SetPixelUniformReg", {1020, 4, kList}, {kUniforms + 1});
+    // Past the registers.
+    changes("GX2SetPixelUniformReg", {1021, 4, kList}, {});
+    // Every draw reads the uniform blocks.
     changes("GX2SetVertexUniformBlock", {1, 256, kSource}, {});
 
     // A context brings back other state, so nothing of the last draw may be reused.

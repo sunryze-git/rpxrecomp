@@ -3521,6 +3521,7 @@ uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
 }
 
 void Resources::release_geometry(const GeometryKey &key, Geometry &entry) {
+    ++geometry_evict_epoch;
     auto &slot = geom_cache[GeometryHash{}(key) & 4095u];
     if (slot.ptr == &entry) slot.ptr = nullptr;
     if (entry.tracked) {

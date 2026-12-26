@@ -427,6 +427,8 @@ struct PipelineSlot {
     bool from_archive{};
     abi::TextureBinding texture_binding{};
     bool push_registers{};
+    // Per stage (VS, PS), whether its shader takes the ALU constants from the push constants alone.
+    std::array<bool,2> alu_pushed{};
     abi::InlineBlocks vs_inline{}, ps_inline{};
     // Of the exact pipelines that a stopgap stands in for.
     std::shared_ptr<HeldJobs> held;
@@ -1878,6 +1880,11 @@ struct Raster::Impl {
         kUseDepthFeedback = 4,
         kUseSoftBorder = 8,
     };
+    struct DrawIndices {
+        Recorder::BufferSlice slice;
+        VkPrimitiveTopology primitive;
+        uint32_t count, max_vertex;
+    };
     struct LastDraw {
         const State *source{};
         Program *program{};
@@ -1888,7 +1895,19 @@ struct Raster::Impl {
             uint64_t textures{}, samplers{};
             bool feedback{}, reusable{}, soft{};
             std::vector<uint8_t> uses; // TextureUseFlags
+            // The stage data, unless the draw changed the constants or added clip planes.
+            bool staged{};
+            abi::DeviceAddressWords data{}, alu{};
+            uint64_t alu_gen{};
+            uint32_t bools{};
+            std::array<uint32_t,2> step_rates{};
         } stages[2];
+        GeometryKey index_key{};
+        DrawIndices index{};
+        uint64_t index_upload{}, index_evict{};
+        bool has_index{};
+        abi::TextureBinding texture_binding{};
+        float attachment_scale{};
         uint32_t mode{}, aniso{};
         float scale{};
         bool masked{}, wire{}, depth_writes{}, push_descriptors{}, border_headroom{};
@@ -2427,6 +2446,11 @@ struct Raster::Impl {
         slot.ps_inline = options.ps_inline;
         slot.texture_binding = ps_opt.texture_binding;
         slot.push_registers = device.push_registers;
+        // A relative read goes through the stage data, and its shader reflects all 256 vectors.
+        const auto alu_pushed = [](const abi::StageCompileOptions &options, const abi::StageCapabilities &caps) {
+            return options.register_binding == abi::RegisterBinding::Push && caps.alu_vector_count < 256;
+        };
+        slot.alu_pushed = {alu_pushed(vs_opt,program.vs.reflection.caps),alu_pushed(ps_opt,program.ps.reflection.caps)};
         auto &vs = set.compiled_vs[vs_opt.omit_soft_border][vs_opt.register_binding == abi::RegisterBinding::Push];
         auto &ps = program.compiled_ps[ps_opt.minor_axis ? 2 : ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
@@ -3865,6 +3889,72 @@ struct Raster::Impl {
             dest += size;
         }
     }
+    auto &pick_way(auto &set, uint64_t epoch) {
+        if (set[0].epoch != epoch) return set[0];
+        if (set[1].epoch != epoch) return set[1];
+        return set[cache_rr++ & 1u];
+    }
+    struct AluWords {
+        std::span<const uint32_t> words; // Unset when the generation alone found the address.
+        uint64_t gen{}, hash{};
+        VkDeviceAddress staged{};
+    };
+    // Stages are numbered VS, PS. Zero when only the words can tell whether the constants changed.
+    static uint64_t alu_generation(const State &s, unsigned st) {
+        const auto *regs = s.shader_regs;
+        return regs ? (st ? regs->ps_alu_gen : regs->vs_alu_gen) : s.uniforms_gen[st];
+    }
+    // A stage's ALU constants, and where this command buffer already has them.
+    AluWords find_alu(const State &s, unsigned st, uint32_t word_count) {
+        AluWords alu;
+        alu.gen = alu_generation(s,st);
+        const bool comparable = last_alu_bda[st] && last_alu_count[st] == word_count;
+        if (alu.gen && comparable && last_alu_gen[st] == alu.gen) {
+            alu.staged = last_alu_bda[st];
+            return alu;
+        }
+        const auto *regs = s.shader_regs;
+        const auto *words = regs ? (st ? regs->ps_constants : regs->vs_constants) : nullptr;
+        if (!words) {
+            const auto *raw = st ? s.pixel_uniforms : s.vertex_uniforms;
+            for (unsigned i = 0; i < word_count; ++i) converted_alu[i] = __builtin_bswap32(raw[i]);
+            words = converted_alu.data();
+        }
+        alu.words = {words,word_count};
+        if (word_count > 64) {
+            if (comparable && std::memcmp(last_alu_words[st].data(), words, word_count * sizeof(uint32_t)) == 0) {
+                last_alu_gen[st] = alu.gen;
+                alu.staged = last_alu_bda[st];
+            }
+            return alu;
+        }
+        alu.hash = word_count == 4 ? hash_u64_2(words) : hash_bytes_fast(words, word_count * sizeof(uint32_t));
+        for (const auto &ac : alu_cache[st][alu.hash & 255u]) {
+            if (ac.epoch != stage_dedup_epoch || ac.hash != alu.hash || ac.count != word_count ||
+                !same_u32_slice(ac.words.data(), words, word_count)) continue;
+            alu.staged = last_alu_bda[st] = ac.bda;
+            last_alu_count[st] = word_count;
+            last_alu_gen[st] = alu.gen;
+            break;
+        }
+        return alu;
+    }
+    void keep_alu(unsigned st, const AluWords &alu, VkDeviceAddress address) {
+        const auto &words = alu.words;
+        last_alu_bda[st] = address;
+        last_alu_count[st] = uint32_t(words.size());
+        last_alu_gen[st] = alu.gen;
+        if (words.size() > 64) {
+            std::ranges::copy(words,last_alu_words[st].begin());
+            return;
+        }
+        auto &ac = pick_way(alu_cache[st][alu.hash & 255u], stage_dedup_epoch);
+        ac.epoch = stage_dedup_epoch;
+        ac.hash = alu.hash;
+        ac.count = uint32_t(words.size());
+        ac.bda = address;
+        std::ranges::copy(words,ac.words.begin());
+    }
     abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps,
                                   abi::StageData &data, std::span<const abi::TextureRecord> textures,
                                   bool tex_soft_border = false, VkDeviceAddress ring_address = 0,
@@ -3894,63 +3984,18 @@ struct Raster::Impl {
         const auto *regs = s.shader_regs;
         const unsigned stage_idx = vertex ? 0u : 1u;
         int alu_part_idx = -1;
-        int alu_cache_slot = -1;
-        uint64_t alu_cache_hash = 0;
-        const uint32_t *alu_src_words = nullptr;
-        uint32_t alu_wc = 0;
+        AluWords alu;
         data.alu_vector_count = std::min(caps.alu_vector_count,256u);
         if (!adjusted_alu.empty()) {
             // Derived constants must not enter the guest register generation cache.
             add(data.alu_constants,adjusted_alu);
         } else if (data.alu_vector_count) {
-            const uint32_t word_count = data.alu_vector_count * 4;
-            alu_wc = word_count;
-            const auto *words = regs ? (vertex ? regs->vs_constants : regs->ps_constants) : nullptr;
-            const uint64_t cur_gen = regs ? (vertex ? regs->vs_alu_gen : regs->ps_alu_gen) : 0;
-            if (!words) {
-                auto raw = vertex ? s.vertex_uniforms : s.pixel_uniforms;
-                for (unsigned i = 0; i < word_count; ++i) converted_alu[i] = __builtin_bswap32(raw[i]);
-                words = converted_alu.data();
-            }
-            alu_src_words = words;
-            if (cur_gen && last_alu_bda[stage_idx] && last_alu_count[stage_idx] == word_count &&
-                last_alu_gen[stage_idx] == cur_gen) {
-                data.alu_constants = abi::make_bda(last_alu_bda[stage_idx]);
-            } else if (word_count > 64 && last_alu_bda[stage_idx] && last_alu_count[stage_idx] == word_count &&
-                       std::memcmp(last_alu_words[stage_idx].data(), words, word_count * sizeof(uint32_t)) == 0) {
-                last_alu_gen[stage_idx] = cur_gen;
-                data.alu_constants = abi::make_bda(last_alu_bda[stage_idx]);
+            alu = find_alu(s,stage_idx,data.alu_vector_count * 4);
+            if (alu.staged) {
+                data.alu_constants = abi::make_bda(alu.staged);
             } else {
-                bool hit = false;
-                if (word_count <= 64) {
-                    const uint64_t ah = word_count == 4 ? hash_u64_2(words) : hash_bytes_fast(words, word_count * sizeof(uint32_t));
-                    auto &set = alu_cache[stage_idx][ah & 255u];
-                    for (unsigned w = 0; w < 2u; ++w) {
-                        auto &ac = set[w];
-                        if (ac.epoch == stage_dedup_epoch && ac.hash == ah && ac.count == word_count &&
-                            same_u32_slice(ac.words.data(), words, word_count)) {
-                            data.alu_constants = abi::make_bda(ac.bda);
-                            last_alu_bda[stage_idx] = ac.bda;
-                            last_alu_count[stage_idx] = word_count;
-                            last_alu_gen[stage_idx] = cur_gen;
-                            hit = true;
-                            break;
-                        }
-                    }
-                    if (!hit) {
-                        alu_cache_slot = int(ah & 255u);
-                        alu_cache_hash = ah;
-                    }
-                }
-                if (!hit) {
-                    alu_part_idx = int(count);
-                    last_alu_bda[stage_idx] = 0;
-                    if (word_count > 64)
-                        std::memcpy(last_alu_words[stage_idx].data(), words, word_count * sizeof(uint32_t));
-                    last_alu_count[stage_idx] = word_count;
-                    last_alu_gen[stage_idx] = cur_gen;
-                    add(data.alu_constants,std::span(words,word_count));
-                }
+                alu_part_idx = int(count);
+                add(data.alu_constants,alu.words);
             }
         }
         int blk_part_idx = -1;
@@ -4089,11 +4134,6 @@ struct Raster::Impl {
                 add(data.textures,textures);
             }
         }
-        auto pick_way = [&](auto &set, uint64_t cur_ep) -> auto & {
-            if (set[0].epoch != cur_ep) return set[0];
-            if (set[1].epoch != cur_ep) return set[1];
-            return set[cache_rr++ & 1u];
-        };
         if (count == 0 && !layout.mask) {
             const uint64_t sh = hash_stage_data(data);
             auto &sset = stage_data_cache[stage_idx][sh & 255u];
@@ -4131,17 +4171,7 @@ struct Raster::Impl {
                 ubo_range_lo = std::min<uint64_t>(ubo_range_lo,part.ubo_key >> 32);
                 ubo_range_hi = std::max<uint64_t>(ubo_range_hi,(part.ubo_key >> 32) + uint32_t(part.ubo_key));
             }
-            if (int(pi) == alu_part_idx) {
-                last_alu_bda[stage_idx] = addr;
-                if (alu_cache_slot >= 0 && alu_wc <= 64) {
-                    auto &ac = pick_way(alu_cache[stage_idx][size_t(alu_cache_slot)], stage_dedup_epoch);
-                    ac.epoch = stage_dedup_epoch;
-                    ac.hash = alu_cache_hash;
-                    ac.count = alu_wc;
-                    ac.bda = addr;
-                    std::memcpy(ac.words.data(), alu_src_words, alu_wc * sizeof(uint32_t));
-                }
-            }
+            if (int(pi) == alu_part_idx) keep_alu(stage_idx,alu,addr);
             if (int(pi) == blk_part_idx && blk_cache_slot >= 0 && blk_count <= 16) {
                 auto &bc = pick_way(block_ref_cache[size_t(blk_cache_slot)], stage_dedup_epoch);
                 bc.epoch = stage_dedup_epoch;
@@ -4825,13 +4855,9 @@ struct Raster::Impl {
             return indices_for(converted,index_scratch,regs,mode,count,type,address,immediate,offset,rotate_last,
                                restart ? std::optional(s.primitive_restart) : std::nullopt,provoking_last,snapshot);
         };
-        struct DrawIndices {
-            Recorder::BufferSlice slice;
-            VkPrimitiveTopology primitive;
-            uint32_t count, max_vertex;
-        };
         auto bind_indices = [&]() -> DrawIndices {
             if (immediate.empty()) {
+                ++counts.index_lookups;
                 const auto &binding = resources.index_data(index_key,assemble);
                 retain_batch_owner(binding.owner);
                 return {binding.slice,binding.primitive,binding.count,binding.max_vertex};
@@ -4842,9 +4868,14 @@ struct Raster::Impl {
             return {r.upload_data(std::as_bytes(std::span(indices.data)),4),indices.primitive,
                     uint32_t(indices.data.size()),indices.max_vertex};
         };
-        auto index = bind_indices();
+        // A batch checks the guest's indices once, and the open one already holds the owner of the last binding.
+        const bool same_index = continuous && immediate.empty() && previous.has_index &&
+            previous.index_key == index_key && previous.index_upload == r.upload_epoch() &&
+            previous.index_evict == resources.geometry_evict_version();
+        auto index = same_index ? previous.index : bind_indices();
         const auto index_batch = batch_retain_epoch;
-        const auto index_epoch = r.upload_epoch();
+        auto index_epoch = r.upload_epoch();
+        auto index_evict = resources.geometry_evict_version();
         if (!index.count) return;
         const float scale = render_scale();
         const bool wire = wireframe();
@@ -5084,6 +5115,7 @@ struct Raster::Impl {
         // reused stage so a pressure flush can carry the unfinished packet into the next batch.
         const bool share_range = can_reuse(0) && can_reuse(1) && !resources.has_stream_outputs();
         const uint32_t old_first = reuse_targets && previous.retain == batch_retain_epoch ? pending.back().tex_first : 0;
+        std::array<bool,2> kept_records{};
         auto textures = [&](unsigned st, const auto &uses, auto &records) {
             auto &cached = previous.stages[st];
             const bool descriptors = st && push_descriptors;
@@ -5095,6 +5127,7 @@ struct Raster::Impl {
                     r.reuse_slot(abi::kBindlessSamplerBinding, record.sampler_slot);
             };
             if (can_reuse(st)) {
+                kept_records[st] = true;
                 for (uint32_t i = 0; i < records.size(); ++i) {
                     if (!share_range) pending_textures.push_back(pending_textures[first + i]);
                     pin(records[i]);
@@ -5172,7 +5205,11 @@ struct Raster::Impl {
                               return slice;
                           });
         }
-        if (index_batch != batch_retain_epoch || index_epoch != r.upload_epoch()) index = bind_indices();
+        if (index_batch != batch_retain_epoch || index_epoch != r.upload_epoch()) {
+            index = bind_indices();
+            index_epoch = r.upload_epoch();
+            index_evict = resources.geometry_evict_version();
+        }
         const bool same_feedback = att.depth_feedback == depth_feedback;
         att.depth_feedback = depth_feedback;
         att.depth_writes = depth_writes;
@@ -5229,8 +5266,57 @@ struct Raster::Impl {
                                        regs->ps_constants,aa_constants);
         std::array<float,4*abi::kMaxClipDistances> planes;
         const uint32_t clips = prog.clip_distances ? clip_planes(regs,&planes) : 0;
-        push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,
-                                  ring.slice.address,slot.vs_inline,{},std::span(planes).first(4*clips));
+        // Finds what the last draw staged, or stages again. The ALU constants may move alone if the shader finds
+        // them through the push constants.
+        const auto last_stage = [&](unsigned st, const abi::StageCapabilities &caps, abi::StageData &data, bool records) {
+            auto &last = previous.stages[st];
+            // Blocks and loops have no generation: the guest can write a block between two draws of a batch.
+            if (!reuse_draw || !last.staged || caps.block_mask || caps.uses_flow_constants ||
+                (records && !kept_records[st]) || previous.texture_binding != slot.texture_binding ||
+                previous.retain != batch_retain_epoch || previous.graphics != r.graphics_state_epoch() ||
+                previous.dedup != stage_dedup_epoch || batch != resources.current_batch() ||
+                (st && previous.attachment_scale != att.scale)) return false;
+            if (regs && (last.bools != (st ? regs->ps_bools : regs->vs_bools) ||
+                         (!st && !std::ranges::equal(last.step_rates,regs->step_rates)))) return false;
+            const uint32_t words = std::min(caps.alu_vector_count,256u) * 4;
+            const uint64_t gen = alu_generation(s,st);
+            if (words && (!gen || gen != last.alu_gen)) {
+                if (!slot.alu_pushed[st]) return false;
+                auto alu = find_alu(s,st,words);
+                if (!alu.staged) {
+                    const auto upload = r.reserve_stage(words * sizeof(uint32_t));
+                    // The last stage data belongs to the command buffer that this one replaced.
+                    if (r.graphics_state_epoch() != staged_cb_epoch) return false;
+                    std::memcpy(upload.bytes,alu.words.data(),alu.words.size_bytes());
+                    alu.staged = upload.address;
+                    keep_alu(st,alu,upload.address);
+                }
+                last.alu = abi::make_bda(alu.staged);
+                last.alu_gen = gen;
+            }
+            data.alu_constants = last.alu;
+            return true;
+        };
+        const auto stage_data = [&](unsigned st, const abi::StageCapabilities &caps, abi::StageData &data,
+                                    std::span<const abi::TextureRecord> records, bool soft, abi::InlineBlocks blocks,
+                                    std::span<const float> clip_values) {
+            auto &last = previous.stages[st];
+            const auto constants = st ? adjusted : std::span<const uint32_t>{};
+            const bool plain = constants.empty() && clip_values.empty();
+            if (plain && last_stage(st,caps,data,!records.empty())) return last.data;
+            ++counts.stage_lookups;
+            last.data = stage(s,!st,caps,data,records,soft,st ? 0 : ring.slice.address,blocks,constants,clip_values);
+            last.staged = plain;
+            last.alu = data.alu_constants;
+            last.alu_gen = alu_generation(s,st);
+            if (regs) {
+                last.bools = data.bool_mask;
+                std::ranges::copy(regs->step_rates,last.step_rates.begin());
+            }
+            return last.data;
+        };
+        push.vertex_stage = stage_data(0,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,slot.vs_inline,
+                                       std::span(planes).first(4*clips));
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);
@@ -5243,7 +5329,7 @@ struct Raster::Impl {
                            use.explicit_volume_lod || (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3); }))
                 ps_textures = {};
         }
-        push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
+        push.fragment_stage = stage_data(1,prog.ps.reflection.caps,ps,ps_textures,ps_soft,slot.ps_inline,{});
         if (slot.push_registers) {
             graphics_push.vs_alu_constants = vs.alu_constants;
             graphics_push.ps_alu_constants = ps.alu_constants;
@@ -5338,6 +5424,13 @@ struct Raster::Impl {
             previous.start_instance = push.start_instance;
             previous.fetch_records = push.fetch_records;
             previous.fetch_count = push.fetch_record_count;
+            previous.index_key = index_key;
+            previous.index = index;
+            previous.index_upload = index_epoch;
+            previous.index_evict = index_evict;
+            previous.has_index = immediate.empty() && index_evict == resources.geometry_evict_version();
+            previous.texture_binding = slot.texture_binding;
+            previous.attachment_scale = att.scale;
         }
         auto &pkt = pending.emplace_back();
         pkt.ready = ready_pipe;

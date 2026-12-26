@@ -628,6 +628,7 @@ private:
     struct StreamSlot { GeometryKey key{}; Geometry data; };
     std::array<StreamSlot,64> streamed_geometry{};
     size_t geometry_bytes{}, untracked_geometry{};
+    uint64_t geometry_evict_epoch{};
     uint64_t geometry_hashed_bytes{}, geometry_slow_lookups{};
     bool static_pages_synced{};
     bool static_pages_attempted{};
@@ -857,6 +858,7 @@ public:
         }
     }
     uint64_t current_batch() const { return batch_epoch; }
+    uint64_t geometry_evict_version() const { return geometry_evict_epoch; }
     Recorder::BufferSlice geometry_data(const GeometryKey &, std::span<const std::byte> encoded,
                                         bool *stream_read = nullptr);
     template <typename Assemble>

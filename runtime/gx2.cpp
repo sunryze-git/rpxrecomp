@@ -234,7 +234,7 @@ State &context_state(uint32_t context) {
 }
 
 // The generations that tell the renderer which state changed since the last draw. Never zero, which
-// leaves a draw uncached. Uniforms have none: every draw reads them.
+// leaves a draw uncached. Uniform blocks have none: every draw reads them.
 uint64_t next_generation() {
     static uint64_t last;
     return ++last;
@@ -247,7 +247,7 @@ void all_changed(State &s) {
     const uint64_t gen = next_generation();
     s.targets_gen = s.program_gen = s.draw_state_gen = s.vbs_gen = gen;
     for (unsigned stage = 0; stage < 2; stage++) {
-        s.textures_gen[stage] = s.samplers_gen[stage] = gen;
+        s.textures_gen[stage] = s.samplers_gen[stage] = s.uniforms_gen[stage] = gen;
         std::ranges::fill(s.texture_slot_gen[stage], gen);
         std::ranges::fill(s.sampler_slot_gen[stage], gen);
     }
@@ -695,11 +695,14 @@ GX2_COMMAND(GX2SetGeometrySamplerBorderColor, 1, 4) {}
 static bool uniforms_fit(uint32_t offset, uint32_t count) {
     return (uint64_t)offset + count <= 256 * 4;
 }
-static void set_uniforms(uint32_t *registers, const Args &a) {
-    if (uniforms_fit(a.i[0], a.i[1])) memcpy(registers + a.i[0], a.data, 4 * a.i[1]);
+static void set_uniforms(unsigned stage, const Args &a) {
+    if (!uniforms_fit(a.i[0], a.i[1])) return;
+    State &s = g_gx2->registers;
+    memcpy((stage ? s.pixel_uniforms : s.vertex_uniforms) + a.i[0], a.data, 4 * a.i[1]);
+    s.uniforms_gen[stage] = next_generation();
 }
-static void run_vertex_uniforms(const Args &a) { set_uniforms(g_gx2->registers.vertex_uniforms, a); }
-static void run_pixel_uniforms(const Args &a) { set_uniforms(g_gx2->registers.pixel_uniforms, a); }
+static void run_vertex_uniforms(const Args &a) { set_uniforms(0, a); }
+static void run_pixel_uniforms(const Args &a) { set_uniforms(1, a); }
 static const uint32_t id_vertex_uniforms = add_command("GX2SetVertexUniformReg", 2, 0, run_vertex_uniforms);
 static const uint32_t id_pixel_uniforms = add_command("GX2SetPixelUniformReg", 2, 0, run_pixel_uniforms);
 HLE(GX2SetVertexUniformReg) {
