@@ -174,6 +174,26 @@ inline bool same_draw_state(const DrawState &a, const DrawState &b) noexcept {
     return true;
 }
 
+inline bool float_color(VkFormat format) noexcept {
+    switch (format) {
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return true;
+    default: return false;
+    }
+}
+
+// Whether the written channels get the same value with blending off. Enabled blending makes some drivers give up
+// early depth optimizations even then. Float targets keep it, because adding ZERO * destination turns -0 into +0.
+inline bool blend_is_noop(const VkColorBlendEquationEXT &eq, VkFormat format, uint32_t mask) noexcept {
+    if (float_color(format)) return false;
+    const auto copies = [](VkBlendFactor src, VkBlendFactor dst, VkBlendOp op) {
+        return src == VK_BLEND_FACTOR_ONE && dst == VK_BLEND_FACTOR_ZERO && op == VK_BLEND_OP_ADD;
+    };
+    return (!(mask & 7u) || copies(eq.srcColorBlendFactor, eq.dstColorBlendFactor, eq.colorBlendOp)) &&
+           (!(mask & 8u) || copies(eq.srcAlphaBlendFactor, eq.dstAlphaBlendFactor, eq.alphaBlendOp));
+}
+
 inline bool same_pipeline_state(const PipelineState &a, const PipelineState &b, bool eds3_blend) noexcept {
     if (a.color_count != b.color_count || a.depth != b.depth || a.stencil != b.stencil ||
         a.samples != b.samples || a.primitive != b.primitive || a.logic != b.logic ||
@@ -5150,10 +5170,16 @@ struct Raster::Impl {
                     if (slot && c.blend_enable && uses_second_source(b))
                         throw std::invalid_argument("GX2 dual-source blending outside CB0");
                     if (c.blend_enable) {
-                        c.blend = {b.color_src,b.color_dst,b.color_op,b.separate_alpha ? b.alpha_src : b.color_src,
-                                   b.separate_alpha ? b.alpha_dst : b.color_dst,b.separate_alpha ? b.alpha_op : b.color_op};
-                        dyn.color_blend_enable[i] = VK_TRUE;
-                        dyn.color_blend_equation[i] = make_blend_equation(c.blend);
+                        const std::array<uint32_t, 6> blend{
+                            b.color_src,b.color_dst,b.color_op,b.separate_alpha ? b.alpha_src : b.color_src,
+                            b.separate_alpha ? b.alpha_dst : b.color_dst,b.separate_alpha ? b.alpha_op : b.color_op};
+                        const auto equation = make_blend_equation(blend);
+                        c.blend_enable = !blend_is_noop(equation,c.format,c.mask);
+                        if (c.blend_enable) {
+                            c.blend = blend;
+                            dyn.color_blend_enable[i] = VK_TRUE;
+                            dyn.color_blend_equation[i] = equation;
+                        }
                     }
                 }
             }

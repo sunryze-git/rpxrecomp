@@ -114,6 +114,8 @@ VkShaderStageFlags compiling_stages{};
 const void *first_stage_rendering{};
 std::atomic<unsigned> libraries_created{}, fast_links{}, optimized_binds{};
 std::atomic<unsigned> base_pipelines_created{}, compute_pipelines_created{};
+// Pipelines created with static blending on, and commands that turn blending on.
+std::atomic<unsigned> blend_enables{};
 std::atomic<unsigned> fixture_stage_compiles{}, fixture_compute_compiles{};
 std::atomic<unsigned> compute_dispatches{};
 std::atomic<VkPipeline> optimized_pipeline{};
@@ -359,6 +361,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
     }
     if (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ++libraries_created;
     else if (!optimize) ++base_pipelines_created;
+    if (const auto *blend = info->pColorBlendState; blend && blend->pAttachments)
+        for (uint32_t i = 0; i < blend->attachmentCount; ++i) blend_enables += blend->pAttachments[i].blendEnable;
     for (auto *next = static_cast<const VkBaseInStructure *>(info->pNext); next; next = next->pNext)
         if (!optimize && next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) ++fast_links;
     const void *raster_next = info->pRasterizationState ? info->pRasterizationState->pNext : nullptr;
@@ -1909,6 +1913,123 @@ void blend_switch() {
         }
     }
 }
+
+#ifdef GX2_TEST_WRAP_PIPELINE
+// Blending that cannot change the result stays off in the pipeline or, with EDS3, in the commands.
+void noop_blend() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    static const auto set_enable = device.cmd_set_color_blend_enable;
+    if (set_enable) device.cmd_set_color_blend_enable = +[](VkCommandBuffer cmd, uint32_t first, uint32_t n,
+                                                            const VkBool32 *on) {
+        for (uint32_t i = 0; i < n; ++i) blend_enables += on[i];
+        set_enable(cmd,first,n,on);
+    };
+    {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources);
+        gx2::ShaderRegisters regs{};
+        auto state = triangle_state(regs);
+        // MOV R0, C0 and export it.
+        gpu_word(ps,2); gpu_word(ps+4,(8u<<26) | (3<<18));
+        gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+        for (uint32_t i = 0; i < 4; ++i) {
+            gpu_word(ps+16+8*i,256 | (i<<10) | (i == 3 ? 1u<<31 : 0));
+            gpu_word(ps+20+8*i,(0x19<<7) | (1<<4) | (i<<29));
+        }
+        regs.ps_size = 48;
+        uint32_t pixel[1024]{};
+        regs.ps_constants = pixel;
+        state.depth_set = state.depth_test = true;
+        state.depth_func = 7;
+        state.depth_buffer.surface = fixture_surface(0x30000,0x0e);
+        const auto depth = resources.depth(state.depth_buffer.surface).image;
+        const auto read_depth = [&] {
+            const auto plane = rec.readback_plane(depth,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_texel_bytes(depth->format));
+            std::vector<float> z;
+            for (size_t i = 0; i < plane.size(); i += depth_texel_bytes(depth->format))
+                z.push_back(depth_value(depth->format,&plane[i]));
+            return z;
+        };
+        const auto draw = [&](const std::array<float,4> &color) {
+            std::ranges::transform(color,pixel,[](float v) { return std::bit_cast<uint32_t>(v); });
+            ++regs.ps_alu_gen;
+            raster.draw(state,4,3,0,0,0,1);
+        };
+        const auto f = [](uint8_t v) { return v / 255.f; };
+        const std::array<float,4> base{f(64),f(32),f(16),f(8)};
+        // GX2 factors: 0 ZERO, 1 ONE, 4 SRC_ALPHA, 5 ONE_MINUS_SRC_ALPHA. Operations: 0 ADD, 4 REVERSE_SUBTRACT.
+        constexpr gx2::Blend copy{.color_src = 1,.color_dst = 0,.color_op = 0};
+        constexpr gx2::Blend over{.color_src = 4,.color_dst = 5,.color_op = 0};
+        constexpr gx2::Blend copy_rgb{.color_src = 1,.color_dst = 0,.color_op = 0,
+                                      .alpha_src = 1,.alpha_dst = 1,.alpha_op = 0,.separate_alpha = true};
+        constexpr gx2::Blend copy_alpha{.color_src = 1,.color_dst = 1,.color_op = 0,
+                                        .alpha_src = 1,.alpha_dst = 0,.alpha_op = 0,.separate_alpha = true};
+        constexpr gx2::Blend reverse{.color_src = 1,.color_dst = 0,.color_op = 4};
+        const struct {
+            const char *name;
+            uint32_t mask;
+            gx2::Blend blend;
+            std::array<float,4> color;
+            std::array<uint8_t,4> expected;
+            bool enabled;
+        } cases[] = {
+            {"nothing written",0,over,{1,1,1,1},{64,32,16,8},false},
+            {"copy",15,copy,{f(200),f(10),-0.5f,2},{200,10,0,255},false},
+            {"copy RGB, alpha masked",7,copy_rgb,{f(200),f(10),f(5),f(100)},{200,10,5,8},false},
+            {"copy alpha, RGB masked",8,copy_alpha,{f(200),f(10),f(5),f(100)},{64,32,16,100},false},
+            {"copy RGB, alpha adds",15,copy_rgb,{f(200),f(10),f(5),f(100)},{200,10,5,108},true},
+            {"RGB adds, copy alpha",15,copy_alpha,{f(100),f(10),f(5),f(100)},{164,42,21,100},true},
+            {"reverse subtract",15,reverse,{1,1,1,1},{0,0,0,0},true},
+            {"source alpha",15,over,{1,0,1,1},{255,0,255,255},true},
+        };
+        for (const auto &c : cases) {
+            state.color_buffers[0].surface = fixture_surface(target);
+            state.channel_masks[0] = 15;
+            state.blend_enable_mask = 0;
+            state.depth_write = false;
+            raster.clear_depth(state.depth_buffer.surface,0,0.25f,0,3);
+            draw(base);
+            const auto image = resources.drawn_color(state.color_buffers[0].surface);
+            raster.flush();
+            const auto before = blend_enables.load();
+            state.channel_masks[0] = c.mask;
+            state.blend[0] = c.blend;
+            state.blend_enable_mask = 1;
+            state.depth_write = true;
+            draw(c.color);
+            raster.flush();
+            const bool enabled = blend_enables != before;
+            if (enabled != c.enabled) std::fprintf(stderr,"%s: blending is %s\n",c.name,enabled ? "on" : "off");
+            assert(enabled == c.enabled);
+            expect_rgba(rec.readback(image),c.expected);
+            const auto z = read_depth();
+            assert(z.size() == 32*32 && z[0] != 0.25f && std::ranges::count(z,z[0]) == 32*32);
+        }
+        // Adding ZERO * destination can turn -0 into +0, so a float target keeps its blending.
+        state.color_buffers[0].surface = fixture_surface(0x20000,0x820);
+        state.channel_masks[0] = 15;
+        state.blend[0] = copy;
+        state.blend_enable_mask = 0;
+        draw({1,1,1,1});
+        raster.flush();
+        const auto before = blend_enables.load();
+        state.blend_enable_mask = 1;
+        draw({0.5f,-0.f,2,-1});
+        const auto image = resources.drawn_color(state.color_buffers[0].surface);
+        raster.flush();
+        assert(blend_enables != before);
+        assert(image->format == VK_FORMAT_R16G16B16A16_SFLOAT);
+        const auto bytes = rec.readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,8);
+        std::array<uint16_t,4> half;
+        std::memcpy(half.data(),bytes.data(),sizeof half);
+        // Drivers may drop the zero term themselves, so either sign of zero is right.
+        assert(half[0] == 0x3800 && !(half[1] & 0x7fff) && half[2] == 0x4000 && half[3] == 0xbc00);
+    }
+    device.cmd_set_color_blend_enable = set_enable;
+}
+#endif
 
 void translate_vertex_x(gx2::ShaderRegisters &regs, const uint32_t *vertex) {
     regs.vs_constants = vertex;
@@ -21994,7 +22115,12 @@ int main(int argc, char **argv) {
             }
             else if (name == "long-draw-batch") long_draw_batch();
             else if (name == "fragment-texture-slots") fragment_texture_slots();
-            else if (name == "blend-switch") blend_switch();
+            else if (name == "blend-switch") {
+                blend_switch();
+#ifdef GX2_TEST_WRAP_PIPELINE
+                noop_blend();
+#endif
+            }
             else if (name == "initial-color-clear") initial_color_clear();
             else if (name == "tbdr-render-passes") tbdr_render_passes();
             else if (name == "tbdr-extended") tbdr_extended();
