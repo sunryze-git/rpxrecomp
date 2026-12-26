@@ -1,4 +1,4 @@
-//! Textual LLVM backend for x86-64 Linux. Reject an entire function before publishing any IR.
+//! Textual LLVM backend for x86-64 and ARM64 Linux, which get the same IR (@arm64 in llvm_helpers.ll). Reject an entire function before publishing any IR.
 use crate::analysis::{Function, Program};
 use crate::ir::{Address, Binary, Instruction, Leaf, Op, Operand};
 use crate::ppc::{self, Flow, Insn};
@@ -444,8 +444,8 @@ impl Builder {
     // bits in pending_fp: a later stfd or lane move may still observe them.
     fn arithmetic(&mut self, off: u32) -> String {
         if let Some(FpValue::Loaded(bits)) = self.pending_fp.get(&off) {
-            let f = self.value(format!("bitcast i32 {bits} to float"));
-            return self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {f}, metadata !\"fpexcept.ignore\") strictfp"));
+            let call = format!("call double @extend(i32 {bits}) strictfp");
+            return self.value(call);
         }
         self.read(off, "double")
     }
@@ -1219,7 +1219,9 @@ impl Builder {
                     if x & 1 == 0 {
                         r = self.value(format!("fneg double {r}"))
                     }
-                    let v=self.value(format!("call double @llvm.experimental.constrained.fma.f64(double {l}, double {m}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"));
+                    let v = self.value(format!(
+                        "call double @fused(double {l}, double {m}, double {r}) strictfp"
+                    ));
                     if x & 2 != 0 {
                         self.value(format!("fneg double {v}"))
                     } else {
@@ -2190,10 +2192,8 @@ mod tests {
         assert!(assembly(ARM, "ir", &ir).contains("dmb\tishld\n"));
     }
 
-    #[test]
-    #[ignore = "requires Linux x86-64 and clang, run by check-ppc-diff-llvm"]
-    fn llvm_edges() {
-        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-edges")).unwrap();
+    /// The functions that tests/llvm_edges.c calls.
+    fn edges() -> String {
         let mut ir = header(true);
         let blr = 0x4e800020;
         for (entry, words) in [
@@ -2321,6 +2321,93 @@ mod tests {
         }
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         ir.push_str(&chunk.finish(&direct));
+        ir
+    }
+
+    /// ARM64 code from the rule that builds bundles, which has to give the IR its ARM64 paths.
+    #[test]
+    #[ignore = "requires clang, run by check-ppc-diff-llvm"]
+    fn llvm_edges_arm64() {
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-arm64")).unwrap();
+        let mut ir = edges();
+        for (entry, words) in [
+            // fmadd f1, f2, f3, f4; fneg f5, f1
+            (0x20000, vec![0xfc2220fa, 0xfca00850, 0x4e800020]),
+            // fnmadd f1, f2, f3, f4
+            (0x21000, vec![0xfc2220fe, 0x4e800020]),
+            // fnmsub f1, f2, f3, f4
+            (0x25000, vec![0xfc2220fc, 0x4e800020]),
+            // lfs f1, 0(r3); fadds f1, f1, f2
+            (0x22000, vec![0xc0230000, 0xec21102a, 0x4e800020]),
+            // cntlzw r3, r3; rotlwi r4, r4, 5; isync
+            (0x23000, vec![0x7c630034, 0x5484283e, 0x4c00012c, 0x4e800020]),
+            // lwarx r4, 0, r3; stwcx. r4, 0, r3
+            (0x24000, vec![0x7c801828, 0x7c80192d, 0x4e800020]),
+        ] {
+            let rpx = Rpx::from_code(entry, entry, &words);
+            let program = Program::analyze(&rpx, &Default::default());
+            let mut chunk = Chunk::default();
+            chunk.add(entry, lower(&program, &program.functions[0], true, "", |_| true).unwrap());
+            ir.push_str(&chunk.finish(&DirectEntries::default()));
+        }
+        std::fs::write(scratch.path.join("edges.ll"), ir).unwrap();
+        let runtime = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
+        let out = Command::new("make")
+            .current_dir(&scratch.path)
+            .env_remove("MAKEFLAGS")
+            .args(["-s", "-f", &format!("{runtime}/recomp.mk"), &format!("RUNTIME={runtime}")])
+            // With -S, clang has no use for the rule's -c.
+            .arg("OPT=-O2 -S -Wno-unused-command-line-argument")
+            .args(["TARGET_MACHINE=aarch64-linux-gnu", "MARCH=-march=armv8-a", "RPX_INNER=1", "edges.o"])
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && errors.is_empty(), "{errors}");
+        let asm = std::fs::read_to_string(scratch.path.join("edges.o")).unwrap();
+        let body = |name: &str| {
+            let (_, body) = asm.split_once(&format!("\n{name}:")).unwrap_or_else(|| panic!("no {name}"));
+            body.split_once(".size").unwrap().0
+        };
+        // preserve_allcc: the vector registers that a C function may overwrite are saved whole.
+        for helper in ["cold_nan", "cold_cut", "cold_store32"] {
+            assert!(body(helper).contains("stp\tq"), "{helper}:\n{}", body(helper));
+        }
+        // fnmadd rounds after the negation; keep the negation after the fused op on both fnmadd and fnmsub.
+        for function in ["fn_00020000", "fn_00021000"] {
+            let body = body(function);
+            let fma = body.find("fmadd\t").unwrap_or_else(|| panic!("no fmadd:\n{body}"));
+            let neg = body.find("fneg\t").unwrap_or_else(|| panic!("no fneg:\n{body}"));
+            assert!(fma < neg, "{body}");
+            assert!(!body.contains("fnmadd"), "{body}");
+        }
+        {
+            let body = body("fn_00025000");
+            // AArch64 fnmsub computes a*b - c, then fneg negates after rounding.
+            let fma = body
+                .find("fnmsub\t")
+                .or_else(|| body.find("fmsub\t"))
+                .unwrap_or_else(|| panic!("no fused sub:\n{body}"));
+            let neg = body.find("fneg\t").unwrap_or_else(|| panic!("no fneg:\n{body}"));
+            assert!(fma < neg, "{body}");
+        }
+        assert!(body("fn_00022000").contains("cold_denormal"));
+        for (function, instructions) in [
+            ("fn_00001000", &["rev\t"][..]),
+            ("fn_00010000", &["fadd\t", "fcvt\t"]),
+            ("fn_00023000", &["clz\t", "ror\t", "dmb\tishld"]),
+            ("fn_00024000", &["ldar\t", "ldaxr\t", "stlxr\t"]),
+        ] {
+            for instruction in instructions {
+                assert!(body(function).contains(instruction), "{instruction}:\n{}", body(function));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 and clang, run by check-ppc-diff-llvm"]
+    fn llvm_edges() {
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-edges")).unwrap();
+        let mut ir = edges();
         ir.push_str(
             r#"
 define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr %out, i32 %ea) strictfp {

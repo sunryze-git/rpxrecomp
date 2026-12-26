@@ -1004,7 +1004,7 @@ check-conformance:
 
 .PHONY: check-ppc-diff-llvm check-recompiler-extra
 check-recompiler-extra: check-ppc-interpreter
-ifeq ($(shell uname -s)-$(PPC_TEST_ARCH),Linux-x86_64)
+ifneq ($(filter Linux-x86_64 Linux-aarch64,$(shell uname -s)-$(PPC_TEST_ARCH)),)
 ifneq ($(shell command -v clang 2>/dev/null),)
 check: check-ppc-diff-llvm
 check-recompiler-extra: check-ppc-diff-llvm
@@ -1013,7 +1013,12 @@ endif
 check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
 	mkdir -p $(BUILD)
 	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $(BUILD)/mixed.c $(BUILD)/mixed.ll
+ifeq ($(PPC_TEST_ARCH),aarch64)
+	sed -e '/^@arm64 = /s/false/true/' -e 's/"target-features"="-vzeroupper"//' $(BUILD)/mixed.ll | \
+		clang -O2 $(filter -march=%,$(FLAGS_NEW)) -Wno-override-module -x ir -c - -o $(BUILD)/mixed_ir.o
+else
 	clang -O2 $(filter -march=%,$(FLAGS_NEW)) -Wno-override-module -x ir -c $(BUILD)/mixed.ll -o $(BUILD)/mixed_ir.o
+endif
 	$(CC) $(FLAGS_NEW) -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c $(BUILD)/mixed.c -o $(BUILD)/mixed.o
 	$(CC) -o $(BUILD)/ppc_diff_llvm $< $(BUILD)/mixed.o $(BUILD)/mixed_ir.o -lm
 	$(BUILD)/ppc_diff_llvm

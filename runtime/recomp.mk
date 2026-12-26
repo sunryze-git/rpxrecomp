@@ -75,8 +75,8 @@ endif
 
 # Also when every function was left to C: the build still records Clang's version.
 ifdef RPX_LLVM
-ifneq ($(findstring x86_64,$(TARGET_MACHINE))$(findstring linux,$(TARGET_MACHINE)),x86_64linux)
-$(error The LLVM backend builds x86-64 Linux bundles only. Recompile with --backend c)
+ifeq ($(and $(findstring linux,$(TARGET_MACHINE)),$(filter x86_64-% aarch64-%,$(TARGET_MACHINE))),)
+$(error The LLVM backend builds x86-64 and ARM64 Linux bundles only. Recompile with --backend c)
 endif
 ifdef PGO
 $(error PGO needs the C backend. Recompile with --backend c)
@@ -152,8 +152,15 @@ ifdef WINDOWS
 $(CODE:.c=.o): Makefile
 endif
 recomp_tables.o: recomp_funcs.h $(MODULE_HEADERS) Makefile
+# The generated IR is the same for both targets. ARM64 takes the paths behind @arm64 (llvm_helpers.ll) and
+# has no vzeroupper to turn off.
 %.o: %.ll $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk
-	clang $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir -c -o $@ $<
+ifneq ($(filter aarch64-%,$(TARGET_MACHINE)),)
+	sed -e '/^@arm64 = /s/false/true/' -e 's/"target-features"="-vzeroupper"//' $< | \
+		clang --target=$(TARGET_MACHINE) $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir -c -o $@ -
+else
+	clang --target=$(TARGET_MACHINE) $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir -c -o $@ $<
+endif
 	@$(RPX_RECORD)
 	$(call RPX_PROGRESS_LINE,object)
 

@@ -8,7 +8,7 @@ pkgs.mkShell {
   ] ++
     lib.optionals stdenv.hostPlatform.isLinux [ mold weston xwayland openbox xauth xprop ] ++
     # Compiles the LLVM backend's IR. Unwrapped, so that it adds no flags and leaves cc alone.
-    lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [ llvmPackages_latest.clang-unwrapped ];
+    lib.optionals (stdenv.hostPlatform.isLinux && (stdenv.hostPlatform.isx86_64 || stdenv.hostPlatform.isAarch64)) [ llvmPackages_latest.clang-unwrapped ];
   buildInputs = with pkgs; [
     sdl3
     qt6.qtbase qt6.qtdeclarative qt6.qtshadertools qt6.qtwayland

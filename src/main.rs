@@ -20,7 +20,7 @@ options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--backen
        rpxrecomp checksum <module.rpx|.rpl> ...
        rpxrecomp program <title-dir>
        rpxrecomp mod <mod-dir>
-Defaults: --backend llvm on x86-64 Linux, c elsewhere; titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
+Defaults: --backend llvm on x86-64 and ARM64 Linux, c elsewhere; titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
 --nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated C and objects in the output.";
 
@@ -539,8 +539,8 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut options = emit::Options {
         runtime: package::runtime(),
         trace_pc: false,
-        // The LLVM backend builds only x86-64 Linux programs.
-        llvm: cfg!(all(target_arch = "x86_64", target_os = "linux")),
+        // The LLVM backend builds only Linux programs, for these two.
+        llvm: cfg!(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_os = "linux")),
         title_id: 0,
         app: "app".into(),
         slot: None,

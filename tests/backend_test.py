@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as scratch:
         build = next((scratch / name).rglob("Makefile")).parent
         return build, bool(list(build.glob("*.ll")))
 
-    here = sys.platform == "linux" and platform.machine() == "x86_64"
+    here = sys.platform == "linux" and platform.machine() in ("x86_64", "aarch64")
     assert generate("default")[1] == here
     llvm, ir = generate("llvm", "--backend", "llvm")
     assert ir
@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as scratch:
     tools.mkdir()
     for tool in ("sh", "make", "cut", "sha256sum", "mktemp", "rm"):
         (tools / tool).symlink_to(shutil.which(tool))
-    for target in ("x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-w64-mingw32"):
+    for target in ("x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-gnu", "x86_64-w64-mingw32"):
         # PGO asks the preprocessor for GCC.
         (tools / target).write_text(f'#!/bin/sh\ncase "$*" in *-E*) echo gcc ;; *) echo {target} ;; esac\n')
         (tools / target).chmod(0o755)
@@ -58,11 +58,18 @@ with tempfile.TemporaryDirectory() as scratch:
     rules = (left / "Makefile").read_text()
     (left / "Makefile").write_text("export RPX_LLVM := 1\n" + rules)
     for build in (llvm, left):
-        for arguments, reason in (((), "needs clang on PATH"), (("aarch64-linux-gnu",), "x86-64 Linux bundles only"),
-                                  (("x86_64-w64-mingw32",), "x86-64 Linux bundles only"),
+        for arguments, reason in (((), "needs clang on PATH"), (("aarch64-linux-gnu",), "needs clang on PATH"),
+                                  (("riscv64-linux-gnu",), "x86-64 and ARM64 Linux bundles only"),
+                                  (("x86_64-w64-mingw32",), "x86-64 and ARM64 Linux bundles only"),
                                   (("x86_64-linux-gnu", "PGO=generate"), "PGO needs the C backend")):
             status, output = make(build, *arguments)
             assert status and reason in output and "ecompile with --backend c" in output, output
+    # One IR for both: only the ARM64 build turns on its ARM64 paths.
+    (tools / "clang").symlink_to(shutil.which("true"))
+    for target, changed in (("x86_64-linux-gnu", False), ("aarch64-linux-gnu", True)):
+        status, output = make(llvm, target)
+        assert status == 0 and "clang" in output and ("@arm64" in output) == changed, output
+        assert f"--target={target}" in output, output
     status, output = make(plain)
     assert status == 0, output
 print("backend: ok")

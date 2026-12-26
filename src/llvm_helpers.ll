@@ -16,6 +16,27 @@ declare double @llvm.experimental.constrained.fpext.f64.f32(float,metadata)
 !1 = !{i8 0, i8 2}
 !2 = !{i8 0, i8 16}
 
+; recomp.mk makes this true when it compiles for ARM64.
+@arm64 = internal unnamed_addr constant i1 false
+
+; Single to double without keeping a signaling NaN, for a value that only arithmetic reads. FPCR.FZ flushes
+; denormal inputs too, so ARM64 widens them with integers (f32_load_ in ppc.h).
+define internal double @extend(i32 %bits) alwaysinline strictfp memory(none) {
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %check, label %fast
+check:
+  %mag = and i32 %bits, 2147483647
+  %below = sub i32 %mag, 1
+  %denormal = icmp ult i32 %below, 8388607
+  br i1 %denormal, label %slow, label %fast, !prof !0
+slow:
+  %exact = call preserve_allcc double @cold_denormal(i32 %bits) strictfp
+  ret double %exact
+fast:
+  %f = bitcast i32 %bits to float
+  %v = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
+  ret double %v
+}
 define internal double @widen(i32 %bits) alwaysinline strictfp memory(none) {
   %mag = and i32 %bits, 2147483647
   %nan = icmp ugt i32 %mag, 2139095040
@@ -24,8 +45,7 @@ slow:
   %exact = call preserve_allcc double @cold_nan(i32 %bits) strictfp
   ret double %exact
 fast:
-  %f = bitcast i32 %bits to float
-  %v = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
+  %v = call double @extend(i32 %bits) strictfp
   ret double %v
 }
 define internal i32 @cut(double %v) alwaysinline strictfp memory(none) {
@@ -69,13 +89,28 @@ declare {i32,i1} @llvm.sadd.with.overflow.i32(i32,i32)
 declare {i32,i1} @llvm.ssub.with.overflow.i32(i32,i32)
 declare {i32,i1} @llvm.smul.with.overflow.i32(i32,i32)
 declare double @llvm.experimental.constrained.fma.f64(double,double,double,metadata,metadata)
+declare double @llvm.experimental.constrained.uitofp.f64.i32(i32,metadata,metadata)
+declare double @llvm.arithmetic.fence.f64(double)
 declare double @llvm.fabs.f64(double)
+; LLVM merges a negation of the result into ARM64's fnmadd, which rounds after negating: wrong when FPSCR
+; rounds up or down. The fence keeps them apart and costs no instruction.
+define internal double @fused(double %a, double %b, double %c) alwaysinline strictfp memory(none) {
+  %v = call double @llvm.experimental.constrained.fma.f64(double %a, double %b, double %c, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %fence, label %done
+fence:
+  %fenced = call double @llvm.arithmetic.fence.f64(double %v) strictfp
+  ret double %fenced
+done:
+  ret double %v
+}
 declare i32 @llvm.ctlz.i32(i32,i1)
 declare hidden void @ir_multiple(ptr, i32, i32, i32) cold
 declare hidden void @ir_spin() cold
 
 ; Save live caller registers only when the exceptional path is actually taken.
-; Disable vzeroupper so LLVM does not wipe upper ymm lanes before ret under preserve_allcc.
+; Disable vzeroupper so LLVM does not wipe upper ymm lanes before ret under preserve_allcc. recomp.mk
+; drops the attribute for ARM64, which has no such feature.
 define internal preserve_allcc double @cold_nan(i32 %bits) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
   %v = call double @ir_nan(i32 %bits) strictfp
   ret double %v
@@ -83,6 +118,18 @@ define internal preserve_allcc double @cold_nan(i32 %bits) cold noinline strictf
 define internal preserve_allcc i32 @cold_cut(double %v) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
   %bits = call i32 @ir_cut(double %v) strictfp
   ret i32 %bits
+}
+define internal preserve_allcc double @cold_denormal(i32 %bits) cold noinline strictfp memory(none) {
+  %fraction = and i32 %bits, 8388607
+  %n = call double @llvm.experimental.constrained.uitofp.f64.i32(i32 %fraction, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %v = call double @llvm.experimental.constrained.fmul.f64(double %n, double 0x36A0000000000000, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %magnitude = bitcast double %v to i64
+  %sign = and i32 %bits, -2147483648
+  %wide = zext i32 %sign to i64
+  %high = shl i64 %wide, 32
+  %out = or i64 %magnitude, %high
+  %exact = bitcast i64 %out to double
+  ret double %exact
 }
 ; ppc_core_ea in ppc.h. The core is 0 to 3, so the remap is a single add.
 define internal i32 @ir_core(ptr noalias %c, i32 %ea) alwaysinline memory(argmem: read) {
