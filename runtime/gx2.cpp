@@ -11,6 +11,7 @@
 #include <memory>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace gx2;
@@ -31,6 +32,8 @@ struct Gx2 {
     State registers;
     std::unordered_map<uint32_t, State> contexts;
     uint32_t active_context = 0;
+    // The renderer may assume that guest memory a draw read stays the same until the batch ends.
+    bool batch_open = false;
     // The thread or fiber that first used the renderer, which draws the process's frames.
     std::thread::id render_thread;
     const void *render_fiber = nullptr;
@@ -43,6 +46,7 @@ struct Gx2 {
 };
 ProcessLocal<Gx2> g_gx2;
 Backend &backend();
+void end_batch();
 
 // OSInitMutex (0x0201B920) fills it through +0x23; decaf's OSMutex is 0x2C bytes.
 constexpr uint32_t kMutexSize = 0x2C;
@@ -137,6 +141,7 @@ HLE(GX2CalcDepthBufferHiZInfo) {
 }
 
 HLE(GX2DrawDone) {
+    end_batch();
     if (g_gx2->render_thread != std::thread::id()) backend().submit_work(true);
     RETURN(1);
 }
@@ -228,10 +233,34 @@ State &context_state(uint32_t context) {
     return contexts[context];
 }
 
+// The generations that tell the renderer which state changed since the last draw. Never zero, which
+// leaves a draw uncached. Uniforms have none: every draw reads them.
+uint64_t next_generation() {
+    static uint64_t last;
+    return ++last;
+}
+void draw_state_changed(State &s) { s.draw_state_gen = next_generation(); }
+void program_changed(State &s) { s.program_gen = next_generation(); }
+void targets_changed(State &s) { s.targets_gen = s.draw_state_gen = s.program_gen = next_generation(); }
+void fetch_changed(State &s) { s.program_gen = s.vbs_gen = next_generation(); }
+void all_changed(State &s) {
+    const uint64_t gen = next_generation();
+    s.targets_gen = s.program_gen = s.draw_state_gen = s.vbs_gen = gen;
+    for (unsigned stage = 0; stage < 2; stage++) {
+        s.textures_gen[stage] = s.samplers_gen[stage] = gen;
+        std::ranges::fill(s.texture_slot_gen[stage], gen);
+        std::ranges::fill(s.sampler_slot_gen[stage], gen);
+    }
+}
+
 void switch_context(uint32_t context) {
     Gx2 &gx2 = *g_gx2;
     if (gx2.active_context) context_state(gx2.active_context) = gx2.registers;
-    if (context) gx2.registers = context_state(context);
+    if (context) {
+        gx2.registers = context_state(context);
+        // Its generations are older than the ones the renderer last drew with.
+        all_changed(gx2.registers);
+    }
     gx2.active_context = context;
 }
 std::unique_ptr<Backend> g_backend;
@@ -256,6 +285,15 @@ bool on_render_thread() {
     if (const void *fiber = current_fiber()) return gx2.render_fiber == fiber;
     return !gx2.render_fiber && gx2.render_thread == std::this_thread::get_id();
 }
+
+// The registers for a draw, in a batch.
+const State &draw_registers() {
+    Gx2 &gx2 = *g_gx2;
+    if (!gx2.registers.program_gen) all_changed(gx2.registers);
+    if (!std::exchange(gx2.batch_open, true)) backend().begin_batch();
+    return gx2.registers;
+}
+void end_batch() { g_gx2->batch_open = false; }
 
 void run_command(uint32_t id, const Args &args) {
     if (g_log) {
@@ -326,7 +364,8 @@ void replay(uint32_t list, uint32_t size, uint32_t depth) {
 }
 
 void set_blend_reg(uint32_t target, uint32_t reg) {
-    Blend &blend = g_gx2->registers.blend[target & 7];
+    State &s = g_gx2->registers;
+    Blend &blend = s.blend[target & 7];
     blend.color_src = reg & 31;
     blend.color_op = (reg >> 5) & 7;
     blend.color_dst = (reg >> 8) & 31;
@@ -334,6 +373,7 @@ void set_blend_reg(uint32_t target, uint32_t reg) {
     blend.alpha_op = (reg >> 21) & 7;
     blend.alpha_dst = (reg >> 24) & 31;
     blend.separate_alpha = (reg >> 29) & 1;
+    draw_state_changed(s);
 }
 
 void set_depth_stencil_reg(uint32_t reg) {
@@ -347,6 +387,7 @@ void set_depth_stencil_reg(uint32_t reg) {
     uint32_t back[4] = {(reg >> 20) & 7, (reg >> 26) & 7, (reg >> 29) & 7, (reg >> 23) & 7};
     memcpy(s.stencil_front, front, sizeof front);
     memcpy(s.stencil_back, back, sizeof back);
+    draw_state_changed(s);
 }
 
 void set_polygon_reg(uint32_t reg) {
@@ -356,6 +397,7 @@ void set_polygon_reg(uint32_t reg) {
     s.front_face_cw = (reg >> 2) & 1;
     s.polygon_offset_front = (reg >> 11) & 1;
     s.polygon_offset_back = (reg >> 12) & 1;
+    draw_state_changed(s);
 }
 
 } // namespace
@@ -401,7 +443,10 @@ static State default_state() {
     fresh.depth_set = registers.depth_set;
     return fresh;
 }
-GX2_COMMAND(GX2SetDefaultState, 0, 0) { g_gx2->registers = default_state(); }
+GX2_COMMAND(GX2SetDefaultState, 0, 0) {
+    g_gx2->registers = default_state();
+    all_changed(g_gx2->registers);
+}
 HLE(GX2SetupContextStateEx) {
     // The context starts from the default state and becomes active. Leaving the active one first keeps
     // the switch from saving the old registers over it.
@@ -410,8 +455,8 @@ HLE(GX2SetupContextStateEx) {
     switch_context(ARG(0));
 }
 
-GX2_COMMAND(GX2DrawEx, 4, 0) { backend().draw(g_gx2->registers, a.i[0], a.i[1], 0, 0, a.i[2], a.i[3]); }
-GX2_COMMAND(GX2DrawIndexedEx, 6, 0) { backend().draw(g_gx2->registers, a.i[0], a.i[1], a.i[2], a.i[3], a.i[4], a.i[5]); }
+GX2_COMMAND(GX2DrawEx, 4, 0) { backend().draw(draw_registers(), a.i[0], a.i[1], 0, 0, a.i[2], a.i[3]); }
+GX2_COMMAND(GX2DrawIndexedEx, 6, 0) { backend().draw(draw_registers(), a.i[0], a.i[1], a.i[2], a.i[3], a.i[4], a.i[5]); }
 GX2_COMMAND(GX2ClearColor, 1, 4) { backend().clear_color(a.i[0], a.f); }
 GX2_COMMAND(GX2ClearDepthStencilEx, 3, 1) { backend().clear_depth(a.i[0], a.f[0], a.i[1], a.i[2]); }
 GX2_COMMAND(GX2ClearBuffersEx, 4, 5) {
@@ -455,47 +500,76 @@ GX2_COMMAND(GX2DirectCallDisplayList, 2, 0) { replay(a.i[0], a.i[1], a.depth); }
 GX2_COMMAND(GX2QueryBeginConditionalRender, 4, 0) {}
 GX2_COMMAND(GX2QueryEndConditionalRender, 0, 0) {}
 
-// A surface past the limits stays unbound, so no draw sizes an image from it.
+// Returns whether the binding changed. A surface past the limits stays unbound, so no draw sizes an
+// image from it.
+template <typename T> static bool update_binding(T &bound, bool &set, const Args &a) {
+    const bool changed = a.i[0] && memcmp(&bound, a.data, sizeof bound);
+    if (changed) memcpy(&bound, a.data, sizeof bound);
+    const bool was_set = std::exchange(set, a.i[0] && in_limits(bound));
+    return changed || was_set != set;
+}
 GX2_STRUCT_COMMAND(GX2SetColorBuffer, 2, ColorBuffer) {
-    ColorBuffer &buffer = g_gx2->registers.color_buffers[a.i[1] & 7];
-    if (a.i[0]) memcpy(&buffer, a.data, sizeof buffer);
-    g_gx2->registers.color_set[a.i[1] & 7] = a.i[0] && in_limits(buffer);
+    State &s = g_gx2->registers;
+    const uint32_t slot = a.i[1] & 7;
+    if (update_binding(s.color_buffers[slot], s.color_set[slot], a)) targets_changed(s);
 }
 GX2_STRUCT_COMMAND(GX2SetDepthBuffer, 1, DepthBuffer) {
-    DepthBuffer &buffer = g_gx2->registers.depth_buffer;
-    if (a.i[0]) memcpy(&buffer, a.data, sizeof buffer);
-    g_gx2->registers.depth_set = a.i[0] && in_limits(buffer);
+    State &s = g_gx2->registers;
+    if (update_binding(s.depth_buffer, s.depth_set, a)) targets_changed(s);
 }
-GX2_COMMAND(GX2SetViewport, 0, 6) { memcpy(g_gx2->registers.viewport, a.f, sizeof g_gx2->registers.viewport); }
-GX2_COMMAND(GX2SetScissor, 4, 0) { memcpy(g_gx2->registers.scissor, a.i, sizeof g_gx2->registers.scissor); }
-GX2_COMMAND(GX2SetLineWidth, 0, 1) { g_gx2->registers.line_width = a.f[0]; }
-GX2_COMMAND(GX2SetPrimitiveRestartIndex, 1, 0) { g_gx2->registers.primitive_restart = a.i[0]; }
+GX2_COMMAND(GX2SetViewport, 0, 6) {
+    memcpy(g_gx2->registers.viewport, a.f, sizeof g_gx2->registers.viewport);
+    draw_state_changed(g_gx2->registers);
+}
+GX2_COMMAND(GX2SetScissor, 4, 0) {
+    memcpy(g_gx2->registers.scissor, a.i, sizeof g_gx2->registers.scissor);
+    draw_state_changed(g_gx2->registers);
+}
+GX2_COMMAND(GX2SetLineWidth, 0, 1) {
+    g_gx2->registers.line_width = a.f[0];
+    draw_state_changed(g_gx2->registers);
+}
+GX2_COMMAND(GX2SetPrimitiveRestartIndex, 1, 0) {
+    g_gx2->registers.primitive_restart = a.i[0];
+    draw_state_changed(g_gx2->registers);
+}
 GX2_COMMAND(GX2SetRasterizerClipControl, 2, 0) {}
 GX2_COMMAND(GX2SetShaderModeEx, 7, 0) {}
-GX2_COMMAND(GX2SetTargetChannelMasks, 8, 0) { memcpy(g_gx2->registers.channel_masks, a.i, sizeof g_gx2->registers.channel_masks); }
+GX2_COMMAND(GX2SetTargetChannelMasks, 8, 0) {
+    memcpy(g_gx2->registers.channel_masks, a.i, sizeof g_gx2->registers.channel_masks);
+    targets_changed(g_gx2->registers);
+}
 
 GX2_COMMAND(GX2SetAlphaTest, 2, 1) {
     g_gx2->registers.alpha_test = a.i[0];
     g_gx2->registers.alpha_func = a.i[1];
     g_gx2->registers.alpha_ref = a.f[0];
+    draw_state_changed(g_gx2->registers);
 }
 GX2_STRUCT_COMMAND(GX2SetAlphaTestReg, 1, Words2) {
     const Words2 &reg = *(const Words2 *)a.data;
     g_gx2->registers.alpha_func = reg.w[0] & 7;
     g_gx2->registers.alpha_test = (reg.w[0] >> 3) & 1;
     g_gx2->registers.alpha_ref = word_float(reg.w[1]);
+    draw_state_changed(g_gx2->registers);
 }
 GX2_COMMAND(GX2SetAlphaToMask, 2, 0) {
     // DB_ALPHA_TO_MASK offsets of NON_DITHERED and DITHER_0, 90, 180 and 270.
     static constexpr uint8_t offsets[5] = {0xAA, 0x78, 0xC6, 0x2D, 0x93};
     g_gx2->registers.alpha_to_mask = (a.i[0] ? 1u : 0u) | uint32_t(offsets[a.i[1] < 5 ? a.i[1] : 0]) << 8;
+    draw_state_changed(g_gx2->registers);
 }
-GX2_COMMAND(GX2SetBlendConstantColor, 0, 4) { memcpy(g_gx2->registers.blend_constant, a.f, sizeof g_gx2->registers.blend_constant); }
+GX2_COMMAND(GX2SetBlendConstantColor, 0, 4) {
+    memcpy(g_gx2->registers.blend_constant, a.f, sizeof g_gx2->registers.blend_constant);
+    draw_state_changed(g_gx2->registers);
+}
 GX2_STRUCT_COMMAND(GX2SetBlendConstantColorReg, 1, Words4) {
     for (int n = 0; n < 4; n++) g_gx2->registers.blend_constant[n] = word_float(((const Words4 *)a.data)->w[n]);
+    draw_state_changed(g_gx2->registers);
 }
 GX2_COMMAND(GX2SetBlendControl, 8, 0) {
     g_gx2->registers.blend[a.i[0] & 7] = Blend{a.i[1], a.i[2], a.i[3], a.i[5], a.i[6], a.i[7], a.i[4] != 0};
+    draw_state_changed(g_gx2->registers);
 }
 GX2_STRUCT_COMMAND(GX2SetBlendControlReg, 1, Words2) {
     const Words2 &reg = *(const Words2 *)a.data;
@@ -505,17 +579,20 @@ GX2_COMMAND(GX2SetColorControl, 4, 0) {
     g_gx2->registers.logic_op = a.i[0];
     g_gx2->registers.blend_enable_mask = a.i[1];
     g_gx2->registers.color_write = a.i[3];
+    targets_changed(g_gx2->registers);
 }
 GX2_STRUCT_COMMAND(GX2SetColorControlReg, 1, Words1) {
     uint32_t reg = ((const Words1 *)a.data)->w[0];
     g_gx2->registers.blend_enable_mask = (reg >> 8) & 0xFF;
     g_gx2->registers.logic_op = (reg >> 16) & 0xFF;
     g_gx2->registers.color_write = ((reg >> 4) & 7) != 1;
+    targets_changed(g_gx2->registers);
 }
 GX2_COMMAND(GX2SetDepthOnlyControl, 3, 0) {
     g_gx2->registers.depth_test = a.i[0];
     g_gx2->registers.depth_write = a.i[1];
     g_gx2->registers.depth_func = a.i[2];
+    draw_state_changed(g_gx2->registers);
 }
 GX2_COMMAND(GX2SetDepthStencilControl, 13, 0) {
     State &s = g_gx2->registers;
@@ -526,11 +603,13 @@ GX2_COMMAND(GX2SetDepthStencilControl, 13, 0) {
     s.back_stencil = a.i[4];
     memcpy(s.stencil_front, &a.i[5], sizeof s.stencil_front);
     memcpy(s.stencil_back, &a.i[9], sizeof s.stencil_back);
+    draw_state_changed(g_gx2->registers);
 }
 GX2_STRUCT_COMMAND(GX2SetDepthStencilControlReg, 1, Words1) { set_depth_stencil_reg(((const Words1 *)a.data)->w[0]); }
 GX2_COMMAND(GX2SetStencilMask, 6, 0) {
     memcpy(g_gx2->registers.stencil_front_mask, &a.i[0], sizeof g_gx2->registers.stencil_front_mask);
     memcpy(g_gx2->registers.stencil_back_mask, &a.i[3], sizeof g_gx2->registers.stencil_back_mask);
+    draw_state_changed(g_gx2->registers);
 }
 GX2_COMMAND(GX2SetPolygonControl, 9, 0) {
     State &s = g_gx2->registers;
@@ -539,48 +618,74 @@ GX2_COMMAND(GX2SetPolygonControl, 9, 0) {
     s.cull_back = a.i[2];
     s.polygon_offset_front = a.i[6];
     s.polygon_offset_back = a.i[7];
+    draw_state_changed(g_gx2->registers);
 }
 GX2_STRUCT_COMMAND(GX2SetPolygonControlReg, 1, Words1) { set_polygon_reg(((const Words1 *)a.data)->w[0]); }
 GX2_COMMAND(GX2SetCullOnlyControl, 3, 0) {
     g_gx2->registers.front_face_cw = a.i[0];
     g_gx2->registers.cull_front = a.i[1];
     g_gx2->registers.cull_back = a.i[2];
+    draw_state_changed(g_gx2->registers);
 }
 GX2_STRUCT_COMMAND(GX2SetPolygonOffsetReg, 1, Words5) {
     for (int n = 0; n < 5; n++) g_gx2->registers.polygon_offset[n] = word_float(((const Words5 *)a.data)->w[n]);
+    draw_state_changed(g_gx2->registers);
 }
 
-GX2_COMMAND(GX2SetFetchShader, 1, 0) { g_gx2->registers.fetch_shader = a.i[0]; }
-GX2_COMMAND(GX2SetVertexShader, 1, 0) { g_gx2->registers.vertex_shader = a.i[0]; }
-GX2_COMMAND(GX2SetPixelShader, 1, 0) { g_gx2->registers.pixel_shader = a.i[0]; }
-GX2_COMMAND(GX2SetGeometryShader, 1, 0) { g_gx2->registers.geometry_shader = a.i[0]; }
+GX2_COMMAND(GX2SetFetchShader, 1, 0) {
+    g_gx2->registers.fetch_shader = a.i[0];
+    fetch_changed(g_gx2->registers);
+}
+GX2_COMMAND(GX2SetVertexShader, 1, 0) {
+    g_gx2->registers.vertex_shader = a.i[0];
+    program_changed(g_gx2->registers);
+}
+GX2_COMMAND(GX2SetPixelShader, 1, 0) {
+    g_gx2->registers.pixel_shader = a.i[0];
+    program_changed(g_gx2->registers);
+}
+GX2_COMMAND(GX2SetGeometryShader, 1, 0) {
+    g_gx2->registers.geometry_shader = a.i[0];
+    program_changed(g_gx2->registers);
+}
 GX2_COMMAND(GX2SetGeometryShaderInputRingBuffer, 2, 0) {}
 GX2_COMMAND(GX2SetGeometryShaderOutputRingBuffer, 2, 0) {}
-GX2_COMMAND(GX2SetAttribBuffer, 4, 0) { g_gx2->registers.attrib_buffers[a.i[0] & 15] = {a.i[3], a.i[1], a.i[2]}; }
+GX2_COMMAND(GX2SetAttribBuffer, 4, 0) {
+    g_gx2->registers.attrib_buffers[a.i[0] & 15] = {a.i[3], a.i[1], a.i[2]};
+    g_gx2->registers.vbs_gen = next_generation();
+}
 GX2_COMMAND(GX2SetVertexUniformBlock, 3, 0) { g_gx2->registers.vertex_blocks[a.i[0] & 15] = {a.i[2], a.i[1], 0}; }
 GX2_COMMAND(GX2SetPixelUniformBlock, 3, 0) { g_gx2->registers.pixel_blocks[a.i[0] & 15] = {a.i[2], a.i[1], 0}; }
 GX2_COMMAND(GX2SetGeometryUniformBlock, 3, 0) {}
-static void set_texture(Texture (&textures)[16], bool (&set)[16], const Args &a) {
-    Texture &texture = textures[a.i[1] & 15];
-    if (a.i[0]) memcpy(&texture, a.data, sizeof texture);
-    set[a.i[1] & 15] = a.i[0] && in_limits(texture);
+// The renderer numbers the stages VS, PS.
+static void set_texture(unsigned stage, const Args &a) {
+    State &s = g_gx2->registers;
+    const uint32_t slot = a.i[1] & 15;
+    auto &textures = stage ? s.pixel_textures : s.vertex_textures;
+    auto &set = stage ? s.pixel_texture_set : s.vertex_texture_set;
+    if (update_binding(textures[slot], set[slot], a))
+        s.texture_slot_gen[stage][slot] = s.textures_gen[stage] = next_generation();
 }
-GX2_STRUCT_COMMAND(GX2SetPixelTexture, 2, Texture) {
-    set_texture(g_gx2->registers.pixel_textures, g_gx2->registers.pixel_texture_set, a);
-}
-GX2_STRUCT_COMMAND(GX2SetVertexTexture, 2, Texture) {
-    set_texture(g_gx2->registers.vertex_textures, g_gx2->registers.vertex_texture_set, a);
-}
+GX2_STRUCT_COMMAND(GX2SetPixelTexture, 2, Texture) { set_texture(1, a); }
+GX2_STRUCT_COMMAND(GX2SetVertexTexture, 2, Texture) { set_texture(0, a); }
 GX2_COMMAND(GX2SetGeometryTexture, 2, 0) {}
 struct SamplerWords {
     be32 words[3];
 };
-static void set_sampler(uint32_t (&words)[3], const Args &a) {
+static void set_sampler(unsigned stage, const Args &a) {
+    State &s = g_gx2->registers;
+    const uint32_t slot = a.i[1] & 15;
     const SamplerWords *sampler = (const SamplerWords *)a.data;
-    for (int n = 0; n < 3; n++) words[n] = a.i[0] ? (uint32_t)sampler->words[n] : 0;
+    auto &words = (stage ? s.pixel_samplers : s.vertex_samplers)[slot];
+    bool changed = false;
+    for (int n = 0; n < 3; n++) {
+        const uint32_t word = a.i[0] ? (uint32_t)sampler->words[n] : 0;
+        changed |= std::exchange(words[n], word) != word;
+    }
+    if (changed) s.sampler_slot_gen[stage][slot] = s.samplers_gen[stage] = next_generation();
 }
-GX2_STRUCT_COMMAND(GX2SetPixelSampler, 2, SamplerWords) { set_sampler(g_gx2->registers.pixel_samplers[a.i[1] & 15], a); }
-GX2_STRUCT_COMMAND(GX2SetVertexSampler, 2, SamplerWords) { set_sampler(g_gx2->registers.vertex_samplers[a.i[1] & 15], a); }
+GX2_STRUCT_COMMAND(GX2SetPixelSampler, 2, SamplerWords) { set_sampler(1, a); }
+GX2_STRUCT_COMMAND(GX2SetVertexSampler, 2, SamplerWords) { set_sampler(0, a); }
 GX2_COMMAND(GX2SetGeometrySampler, 2, 0) {}
 GX2_COMMAND(GX2SetPixelSamplerBorderColor, 1, 4) {}
 GX2_COMMAND(GX2SetVertexSamplerBorderColor, 1, 4) {}
@@ -635,6 +740,7 @@ HLE(GX2SwapScanBuffers) {
     const uint64_t period = vblank_period();
     while (gx2.last_flip && gx2.swap_interval &&
            hle_wait_until(c, previous_vblank + period * gx2.swap_interval)) {}
+    end_batch();
     backend().swap();
     gx2.last_flip = os_ticks();
     gx2.flip_count++;
@@ -644,8 +750,13 @@ HLE(GX2SwapScanBuffers) {
     current_process().notify_vblank();
     sched_enter();
 }
-HLE(GX2Invalidate) { backend().invalidate(ARG(0), ARG(1), ARG(2)); }
-HLE(GX2Flush) {}
+HLE(GX2Invalidate) {
+    // Flushing only the color and depth buffers leaves what a draw reads alone.
+    constexpr uint32_t kTargets = 0x30;
+    if (ARG(0) & ~kTargets) end_batch();
+    backend().invalidate(ARG(0), ARG(1), ARG(2));
+}
+HLE(GX2Flush) { end_batch(); }
 HLE(GX2SetSwapInterval) {
     g_gx2->swap_interval = ARG(0);
     sched_notify();

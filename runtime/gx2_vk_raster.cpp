@@ -1237,6 +1237,8 @@ struct FetchInputs {
     };
     SlabMap<uint32_t,Layout> layouts;
     Layout hle;
+    uint32_t hle_shader{};
+    uint64_t hle_batch{}, hle_gen{};
     std::array<DecodeSlot, 32> decode_cache{};
     uint64_t fast_prog_epoch{1};
     std::array<FastFetchEntry, 64> fast_cache{};
@@ -1247,8 +1249,20 @@ struct FetchInputs {
         bool unsupported = false;
         const auto *regs = s.shader_regs;
         if (!regs) {
+            if (batch && s.program_gen && hle.code && hle_batch == batch &&
+                hle_shader == s.fetch_shader && hle_gen == s.program_gen)
+                return &hle;
+            const uint32_t size = ld32(s.fetch_shader + 0x08), address = ld32(s.fetch_shader + 0x0C);
             hle.streams = read_streams(s,unsupported);
             hle.rebuild_index();
+            // The blob only marks the layout as cacheable.
+            static const auto supported = std::make_shared<ShaderBlob>();
+            hle.code = unsupported ? nullptr : supported;
+            bytes.note(address,size);
+            hle_shader = s.fetch_shader;
+            hle_batch = batch;
+            hle_gen = s.program_gen;
+            ++fast_prog_epoch;
             return &hle;
         }
         const std::array rates{regs->step_rates[0],regs->step_rates[1]};
@@ -2526,15 +2540,19 @@ struct Raster::Impl {
         const uint32_t ps_size = regs ? regs->ps_size : ld32(s.pixel_shader + 0xa4);
         const uint64_t batch = shader_bytes.key(resources.current_batch());
         std::array<FastProg, 2> *fp_set = nullptr;
-        const bool hashed = regs && regs->vs_regs_hash && regs->ps_regs_hash;
-        if (regs && regs->regs_gen && batch) {
+        // GX2's shader structures start with the registers.
+        const uint64_t vs_regs_hash = regs ? regs->vs_regs_hash : hash_bytes_fast(MEM(s.vertex_shader),52*4) | 1;
+        const uint64_t ps_regs_hash = regs ? regs->ps_regs_hash : hash_bytes_fast(MEM(s.pixel_shader),41*4) | 1;
+        const uint64_t regs_gen = regs ? regs->regs_gen : 0;
+        const bool hashed = vs_regs_hash && ps_regs_hash;
+        if ((!regs || regs_gen) && batch) {
             const uint32_t fh = ((vs_addr >> 4) * 0x9E3779B1u) ^ ((ps_addr >> 4) * 0x85EBCA6Bu) ^ flags;
             fp_set = &fast_programs[(fh ^ (fh >> 16)) & 63u];
             const auto same_key = [&](const FastProg &fp) {
                 return fp.prog && fp.vs_addr == vs_addr && fp.ps_addr == ps_addr &&
                     fp.vs_size == vs_size && fp.ps_size == ps_size && fp.flags == flags && fp.batch == batch &&
-                    (hashed ? fp.vs_regs_hash == regs->vs_regs_hash && fp.ps_regs_hash == regs->ps_regs_hash
-                            : !fp.vs_regs_hash && fp.regs_gen == regs->regs_gen);
+                    (hashed ? fp.vs_regs_hash == vs_regs_hash && fp.ps_regs_hash == ps_regs_hash
+                            : !fp.vs_regs_hash && fp.regs_gen == regs_gen);
             };
             for (const auto &fp : *fp_set) {
                 if (!same_key(fp)) continue;
@@ -2581,8 +2599,8 @@ struct Raster::Impl {
             FastProg fp{};
             fp.vs_addr = vs_addr; fp.ps_addr = ps_addr;
             fp.vs_size = vs_size; fp.ps_size = ps_size;
-            fp.flags = flags; fp.regs_gen = regs->regs_gen; fp.batch = batch;
-            if (hashed) { fp.vs_regs_hash = regs->vs_regs_hash; fp.ps_regs_hash = regs->ps_regs_hash; }
+            fp.flags = flags; fp.regs_gen = regs_gen; fp.batch = batch;
+            if (hashed) { fp.vs_regs_hash = vs_regs_hash; fp.ps_regs_hash = ps_regs_hash; }
             for (uint32_t om = p->ps_output_mask; om; om &= om - 1) {
                 const unsigned i = std::countr_zero(om);
                 if (s.color_set[i]) {
@@ -4747,7 +4765,7 @@ struct Raster::Impl {
         }
         if (!s.pixel_shader) return;
         const auto batch = resources.current_batch();
-        const bool tracked = batch && s.program_gen && regs && !regs->geometry && !regs->stream_out;
+        const bool tracked = batch && s.program_gen && (!regs || (!regs->geometry && !regs->stream_out));
         const bool continuous = std::exchange(previous.source, nullptr) == &s && tracked &&
             previous.batch == batch && previous.shader_inval == shader_inval_epoch &&
             previous.retain == batch_retain_epoch && !pending.empty() &&

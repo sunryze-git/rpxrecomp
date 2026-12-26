@@ -26,16 +26,19 @@ std::map<std::string, ppc_func_t *> &functions() {
 }
 
 struct Renderer : gx2::Backend {
-    unsigned draws = 0, copies = 0;
+    unsigned draws = 0, copies = 0, batches = 0;
+    gx2::State last;
     bool color_set = false, depth_set = false, texture_set = false, depth_test = false;
     void draw(const gx2::State &s, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
               std::span<const uint8_t>) override {
         ++draws;
+        last = s;
         depth_test = s.depth_test;
         color_set = s.color_set[0];
         depth_set = s.depth_set;
         texture_set = s.pixel_texture_set[0];
     }
+    void begin_batch(bool) override { ++batches; }
     void clear_color(uint32_t, const float[4]) override {}
     void clear_depth(uint32_t, float, uint32_t, uint32_t) override {}
     void copy_to_scan(uint32_t, uint32_t) override {}
@@ -54,7 +57,7 @@ uint32_t call(const char *name, std::initializer_list<uint32_t> args) {
     return c.r[3];
 }
 
-constexpr uint32_t kFrom = 0x10000, kTo = 0x11000, kColor = 0x12000, kDepth = 0x13000, kTexture = 0x14000;
+constexpr uint32_t kFrom = 0x10000, kTo = 0x11000, kColor = 0x12000, kDepth = 0x13000, kTexture = 0x14000, kContext = 0x15000;
 constexpr uint32_t kList = 0x20000, kListBytes = 0x100;
 constexpr uint32_t kSource = 0x100000, kDest = 0x200000;
 
@@ -212,6 +215,104 @@ void fetch_shaders() {
     assert(gx2::read_streams(state, unsupported).empty());
 }
 
+// Every generation of the state a draw gets.
+std::vector<uint64_t> draw_generations() {
+    call("GX2DrawEx", {4, 3, 0, 1});
+    const gx2::State &s = recorder->last;
+    std::vector<uint64_t> all{s.targets_gen, s.program_gen, s.draw_state_gen, s.vbs_gen};
+    for (unsigned stage = 0; stage < 2; stage++) {
+        all.push_back(s.textures_gen[stage]);
+        all.push_back(s.samplers_gen[stage]);
+        all.insert(all.end(), std::begin(s.texture_slot_gen[stage]), std::end(s.texture_slot_gen[stage]));
+        all.insert(all.end(), std::begin(s.sampler_slot_gen[stage]), std::end(s.sampler_slot_gen[stage]));
+    }
+    return all;
+}
+
+// The renderer reuses what it knows of the last draw as long as these numbers stay the same.
+void generations() {
+    call("GX2SetDefaultState", {});
+    const auto first = draw_generations();
+    for (uint64_t gen : first) assert(gen);
+    assert(draw_generations() == first);
+
+    enum { kTargets, kProgram, kDrawState, kVertexBuffers, kTextures, kSamplers = kTextures + 1, kSlots,
+           kStage = 2 + std::extent_v<decltype(gx2::State::texture_slot_gen), 1> +
+                        std::extent_v<decltype(gx2::State::sampler_slot_gen), 1>,
+           kSamplerSlots = kSlots + std::extent_v<decltype(gx2::State::texture_slot_gen), 1> };
+    // Exactly the named generations grow.
+    const auto changes = [&](const char *name, std::initializer_list<uint32_t> args, std::vector<size_t> expected) {
+        const auto before = draw_generations();
+        call(name, args);
+        const auto after = draw_generations();
+        std::vector<size_t> changed;
+        for (size_t i = 0; i < after.size(); i++) {
+            assert(after[i] >= before[i]);
+            if (after[i] != before[i]) changed.push_back(i);
+        }
+        if (changed != expected) {
+            std::fprintf(stderr, "%s changed the wrong generations:", name);
+            for (size_t i : changed) std::fprintf(stderr, " %zu", i);
+            fatal("\n");
+        }
+    };
+    std::memset(MEM(kColor), 0, sizeof(gx2::ColorBuffer));
+    std::memset(MEM(kTexture), 0, sizeof(gx2::Texture));
+    surface(kColor, kSource);
+    surface(kTexture, kSource);
+    // The default state keeps the targets.
+    call("GX2SetColorBuffer", {0, 0});
+    changes("GX2SetColorBuffer", {kColor, 0}, {kTargets, kProgram, kDrawState});
+    changes("GX2SetColorBuffer", {kColor, 0}, {});
+    changes("GX2SetPixelTexture", {kTexture, 3}, {kTextures + kStage, kSlots + kStage + 3});
+    changes("GX2SetPixelTexture", {kTexture, 3}, {});
+    host<gx2::Surface>(kTexture)->image = kDest;
+    changes("GX2SetPixelTexture", {kTexture, 3}, {kTextures + kStage, kSlots + kStage + 3});
+    changes("GX2SetVertexTexture", {kTexture, 1}, {kTextures, kSlots + 1});
+    st32(kList, 1);
+    changes("GX2SetPixelSampler", {kList, 2}, {kSamplers + kStage, kSamplerSlots + kStage + 2});
+    changes("GX2SetPixelSampler", {kList, 2}, {});
+    changes("GX2SetVertexSampler", {kList, 0}, {kSamplers, kSamplerSlots});
+    changes("GX2SetFetchShader", {kFrom}, {kProgram, kVertexBuffers});
+    changes("GX2SetVertexShader", {kFrom}, {kProgram});
+    changes("GX2SetPixelShader", {kFrom}, {kProgram});
+    changes("GX2SetAttribBuffer", {0, 64, 16, kSource}, {kVertexBuffers});
+    changes("GX2SetColorControl", {0xCC, 1, 0, 1}, {kTargets, kProgram, kDrawState});
+    changes("GX2SetTargetChannelMasks", {15, 0, 0, 0, 0, 0, 0, 0}, {kTargets, kProgram, kDrawState});
+    for (const char *name : {"GX2SetScissor", "GX2SetBlendControl", "GX2SetDepthOnlyControl", "GX2SetCullOnlyControl",
+                             "GX2SetPolygonControl", "GX2SetStencilMask", "GX2SetDepthStencilControl", "GX2SetAlphaToMask",
+                             "GX2SetPrimitiveRestartIndex", "GX2SetViewport", "GX2SetAlphaTest", "GX2SetBlendConstantColor"})
+        changes(name, {0, 0, 16, 16}, {kDrawState});
+    for (const char *name : {"GX2SetBlendControlReg", "GX2SetDepthStencilControlReg", "GX2SetPolygonControlReg",
+                             "GX2SetPolygonOffsetReg", "GX2SetAlphaTestReg", "GX2SetBlendConstantColorReg"})
+        changes(name, {kList}, {kDrawState});
+    // Every draw reads the uniforms.
+    changes("GX2SetVertexUniformBlock", {1, 256, kSource}, {});
+
+    // A context brings back other state, so nothing of the last draw may be reused.
+    const auto before = draw_generations();
+    call("GX2SetContextState", {kContext});
+    const auto after = draw_generations();
+    for (size_t i = 0; i < after.size(); i++) assert(after[i] > before[i]);
+}
+
+// A batch ends where a guest may have changed memory that a draw read.
+void batches() {
+    const auto opens = [](const char *name, std::initializer_list<uint32_t> args) {
+        call("GX2DrawEx", {4, 3, 0, 1});
+        const unsigned before = recorder->batches;
+        call(name, args);
+        call("GX2DrawEx", {4, 3, 0, 1});
+        return recorder->batches - before;
+    };
+    assert(opens("GX2SetPixelShader", {kFrom}) == 0);
+    assert(opens("GX2Invalidate", {0x10, kSource, 0x1000}) == 0);
+    assert(opens("GX2Invalidate", {0x40, kSource, 0x1000}) == 1);
+    assert(opens("GX2Flush", {}) == 1);
+    assert(opens("GX2DrawDone", {}) == 1);
+    assert(opens("GX2SwapScanBuffers", {}) == 1);
+}
+
 } // namespace
 
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
@@ -261,5 +362,7 @@ int main() {
     context_setup();
     display_lists();
     fetch_shaders();
+    generations();
+    batches();
     std::puts("gx2_hle_test: ok");
 }
