@@ -9,8 +9,8 @@ GRAPHICS = {"check-vulkan", "check-surface", "check-hash", "check-latte", "check
 TESTS = {
     f"tests/{name}_test.{extension}": "check-" + name.replace("_", "-")
     for extension, names in {
-        "cpp": "fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
-               "package platform ppc_interpreter rpx_source shader_files surface",
+        "cpp": "contexts fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
+               "package platform ppc_interpreter rpx_source shader_files surface threads",
         "py": "backend bench clean_stale compare_vtx guard_tool host_header render_gate setup shell "
               "shot_diff skip_host spike",
     }.items()

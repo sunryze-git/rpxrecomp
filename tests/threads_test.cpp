@@ -393,25 +393,6 @@ bool test_suspend() {
     return held_in_wait && resumed && held_at_entry && running;
 }
 
-// OSSignalEventAll wakes every thread waiting on an auto-reset event, not only the first.
-bool test_signal_all_auto_reset() {
-    TestProcess &test = *new TestProcess;
-    test.enter();
-    test.main.ctx.r[4] = 0;
-    test.main.ctx.r[5] = 1;
-    test.call(impl_OSInitEvent, kEvent);
-    test.start(0x30001000, kWaitAndCount);
-    test.start(0x30002000, kWaitAndCount);
-    test.leave();
-    usleep(50000);
-    test.enter();
-    test.call(impl_OSSignalEventAll, kEvent);
-    test.leave();
-    for (int tries = 0; tries < 200 && g_woken < 2; tries++) usleep(10000);
-    if (g_woken != 2) fprintf(stderr, "signal all: %d of 2 waiters woke\n", (int)g_woken);
-    return g_woken == 2;
-}
-
 // Starts threads that wait on an event of the given kind and returns how many queued up.
 uint32_t queue_waiters(TestProcess &test, uint32_t automatic, uint32_t threads) {
     test.enter();
@@ -428,6 +409,19 @@ uint32_t queue_waiters(TestProcess &test, uint32_t automatic, uint32_t threads) 
         test.leave();
     }
     return waiting;
+}
+
+// OSSignalEventAll wakes every thread waiting on an auto-reset event, not only the first.
+bool test_signal_all_auto_reset() {
+    TestProcess &test = *new TestProcess;
+    const uint32_t waiting = queue_waiters(test, 1, 2);
+    test.enter();
+    test.call(impl_OSSignalEventAll, kEvent);
+    test.leave();
+    for (int tries = 0; tries < 200 && g_woken < 2; tries++) usleep(10000);
+    if (waiting != 2 || g_woken != 2)
+        fprintf(stderr, "signal all: %u waiting, %d of 2 waiters woke\n", waiting, (int)g_woken);
+    return waiting == 2 && g_woken == 2;
 }
 
 // Two threads wait on an event of the given kind, then signal() runs before either can wake.
@@ -531,7 +525,21 @@ bool test_timed_out_wait() {
         test.main.priority = 0; // ahead of the other waiter
         test.main.ctx.r[5] = 0;
         test.main.ctx.r[6] = 20000000;
-        std::thread clock([] { usleep(50000); g_ticks = kTicksPerSecond; });
+        std::thread clock([&] {
+            ProcessScope scope(&test.process);
+            for (;;) {
+                sched_enter();
+                auto &event = g_tables->events[kEvent];
+                const bool queued = event.waits.size() >= 2;
+                if (queued) {
+                    g_ticks = kTicksPerSecond;
+                    sched_notify(&event);
+                }
+                sched_leave();
+                if (queued) return;
+                usleep(1000);
+            }
+        });
         const uint32_t got = test.call(impl_OSWaitEventWithTimeout, kEvent);
         clock.join();
         if (got) g_woken += 100;
@@ -917,7 +925,10 @@ bool test_queue_capacity() {
 bool run(bool (*test)()) {
     fflush(stderr);
     pid_t child = fork();
-    if (!child) _exit(test() ? 0 : 1);
+    if (!child) {
+        alarm(15);
+        _exit(test() ? 0 : 1);
+    }
     int status = 0;
     waitpid(child, &status, 0);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;

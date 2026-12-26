@@ -47,7 +47,7 @@ package:
 # Checks that run the recompiler wait for its build, so that they do not hold a job while Cargo has its lock.
 # That chain takes the longest, so the other checks give way to it.
 CORE_CHECKS := check-ppc-helpers check-recomp-flags check-hash check-shot-diff check-render-gate check-clean-stale check-spike check-skip-host \
-	check-host-header check-bench check-guard-tool check-behavior check-changed-select check-sched-races
+	check-host-header check-bench check-guard-tool check-behavior check-changed-select check-sched-races check-contexts check-threads
 CORE_RUST_CHECKS := check-ppc-diff check-ppc-diff-pgo check-setup check-backend
 .PHONY: core-build core-rust core-checks core-rust-checks
 test-core core-build core-rust: export CARGO_BUILD_JOBS ?= $(JOBS)

@@ -331,7 +331,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: check-ui check-latte $(BUILD)/process_test
-check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/nand_test
 	$(BUILD)/mods_test
 	$(BUILD)/ios_test
@@ -342,13 +342,11 @@ check: $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_tes
 	$(BUILD)/net_test default
 	$(BUILD)/net_test policy
 	$(BUILD)/kernel_test
-	$(BUILD)/threads_test
 	$(BUILD)/audio_test
 	$(BUILD)/title_link_test
 	$(BUILD)/isolation_test
 	$(BUILD)/title_rules_test
 	UCDB_REAL_FILES=$(UCDB_REAL_FILES) $(BUILD)/ucdb_test
-	$(BUILD)/contexts_test
 	$(BUILD)/bsp_test
 	$(BUILD)/logs_test
 	$(BUILD)/clock_test
@@ -425,6 +423,10 @@ $(BUILD)/kernel_test: kernel_test.cpp check.h process_stubs.h ../runtime/kernel.
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ kernel_test.cpp ../runtime/kernel.cpp -lpthread
 
+check: check-threads
+.PHONY: check-threads
+check-threads: $(BUILD)/threads_test
+	$<
 $(BUILD)/threads_test: threads_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp -lpthread
@@ -433,6 +435,10 @@ $(BUILD)/fiber_bundle.o: fiber_bundle.c ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CC) -O2 -fPIC -I../runtime -c -o $@ $<
 
+check: check-contexts
+.PHONY: check-contexts
+check-contexts: $(BUILD)/contexts_test
+	$<
 $(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/platform_posix.cpp -lpthread
