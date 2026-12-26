@@ -1831,6 +1831,22 @@ struct Raster::Impl {
         const ImagePtr *depth_owner{};
         void *depth_token{};
         VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+        // Only the first color_count colors are ever set.
+        void reset() {
+            for (unsigned i = 0; i < att.color_count; ++i) {
+                att.colors[i] = {};
+                color_owners[i] = nullptr;
+                color_tokens[i] = nullptr;
+            }
+            att.depth = {};
+            att.extent = {UINT32_MAX, UINT32_MAX};
+            att.color_count = 0;
+            att.depth_feedback = att.depth_writes = false;
+            att.scale = 1;
+            depth_owner = nullptr;
+            depth_token = nullptr;
+            samples = VK_SAMPLE_COUNT_1_BIT;
+        }
     } resolved;
     struct PreparedDraw {
         PipelineState pipeline;
@@ -1859,6 +1875,8 @@ struct Raster::Impl {
     } previous;
     std::array<uint32_t, 1024> converted_alu{};
     std::vector<uint8_t> wrapped_ring;
+    // stage() scratch. Each call clears the entries it uses.
+    std::array<abi::BlockRef,32> block_refs{};
     std::array<std::array<uint32_t,1024>,2> last_alu_words{};
     std::array<uint32_t,2> last_alu_count{};
     std::array<VkDeviceAddress,2> last_alu_bda{};
@@ -2973,10 +2991,10 @@ struct Raster::Impl {
             return {copy, copy->subview(v.format, VK_IMAGE_VIEW_TYPE_2D, v.range)};
         };
         rendering.layerCount = 1;
-        std::array<VkRenderingAttachmentInfo,8> colors{};
+        std::array<VkRenderingAttachmentInfo,8> colors;
         for (unsigned i = 0; i < att.color_count; ++i) {
             auto &color = colors[i];
-            color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             color.storeOp = dead & (1u << i) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
             const auto &v = att.colors[i];
             if (!v.image) continue;
@@ -3169,13 +3187,17 @@ struct Raster::Impl {
             plan_draws.push_back({0, since(first), {}});
         }
         const size_t att_count = plan_att_count = plan_draws.size();
+        const Packet *previous_draw = nullptr;
         for (const auto &draw : group) {
             const size_t first = plan_images.size();
-            for (uint32_t t = draw.tex_first; t < draw.tex_first + draw.tex_count; ++t) {
-                const auto &view = textures[t].view;
-                add(view);
-            }
-            plan_draws.push_back({draw.attachment_idx, plan_draws[draw.attachment_idx].writes, since(first)});
+            // Draws that reuse a texture range share the span too.
+            const bool same = previous_draw && previous_draw->tex_first == draw.tex_first &&
+                              previous_draw->tex_count == draw.tex_count;
+            if (!same)
+                for (uint32_t t = draw.tex_first; t < draw.tex_first + draw.tex_count; ++t) add(textures[t].view);
+            plan_draws.push_back({draw.attachment_idx, plan_draws[draw.attachment_idx].writes,
+                                  same ? plan_draws.back().reads : since(first)});
+            previous_draw = &draw;
         }
         assert(plan_images.capacity() == plan_images_cap);
         plan_submission(std::span(plan_draws).subspan(att_count), plan_crops, plan,
@@ -3813,7 +3835,7 @@ struct Raster::Impl {
             parts[count++] = {span.data(),span.size_bytes(),size,&field,ubo_key};
             size += (span.size_bytes()+15) & ~size_t(15);
         };
-        std::array<abi::BlockRef,32> blocks;
+        auto &blocks = block_refs;
         const auto *regs = s.shader_regs;
         const unsigned stage_idx = vertex ? 0u : 1u;
         int alu_part_idx = -1;
@@ -4596,7 +4618,7 @@ struct Raster::Impl {
     }
     void resolve_targets(const State &s, const Program &prog, bool color_write) {
         const auto *regs = s.shader_regs;
-        resolved = {};
+        resolved.reset();
         auto &att = resolved.att;
         att.color_count = prog.ps.reflection.attachment_count();
         auto aa = regs ? regs->sample_log2 : 0u;
