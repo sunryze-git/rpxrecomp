@@ -4834,7 +4834,7 @@ void reused_pipelines(bool hle) {
     tex.surface.image = texels+0x4000;
     state.textures_gen[1] = state.texture_slot_gen[1][0] = ++rig.gen;
     rig.shift(4);
-    draw(4,{91,0},1,"texture");
+    draw(4,{91,0},0,"texture");
     draw(4,{91,0},0,"the same texture");
     const auto sampler = [&](uint32_t word) {
         state.pixel_samplers[0][0] = word;
@@ -4843,15 +4843,15 @@ void reused_pipelines(bool hle) {
     // With registers, each of these two samplers changes how the shader reads the texture. Structures use the sampler alone.
     sampler(7 | (7<<3) | (2u<<22));
     rig.shift(8);
-    assert(draw(8,{255,255},1,"border").pipelines == !hle);
+    assert(draw(8,{255,255},!hle,"border").pipelines == !hle);
     settle(8,{255,255});
     sampler(1u<<31);
     rig.shift(12);
-    assert(draw(12,{91,0},1,"minor axis").pipelines == !hle);
+    assert(draw(12,{91,0},!hle,"minor axis").pipelines == !hle);
     settle(12,{91,0});
     sampler(0);
     rig.shift(16);
-    assert(!draw(16,{91,0},1,"neither").pipelines);
+    assert(!draw(16,{91,0},!hle,"neither").pipelines);
     draw(16,{91,0},0,"still neither");
     rig.check("texture modes");
 

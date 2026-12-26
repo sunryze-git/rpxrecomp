@@ -5138,6 +5138,9 @@ struct Raster::Impl {
             return same_sampling && s.textures_gen[st] && s.samplers_gen[st] &&
                 previous.stages[st].textures == s.textures_gen[st] && previous.stages[st].samplers == s.samplers_gen[st];
         };
+        // Another texture or sampler keeps the pipeline unless the shader has to read it in another way.
+        const auto old_ps_textures = state.ps_textures;
+        const bool old_vs_soft_border = state.vs_soft_border;
         if (!reuse_draw || !same_stage(0) || !same_stage(1)) {
             const uint32_t border_min = device.sampler_mirror_clamp ? 4u : 3u;
             auto stage_needs_soft_border = [&](bool vertex, const std::vector<abi::TextureUseDesc> &uses) {
@@ -5219,7 +5222,8 @@ struct Raster::Impl {
         };
         const bool same_layout = previous.program == &prog && s.vbs_gen && previous.vbs_gen == s.vbs_gen &&
             previous.layout == layout && (!layout || layout->code) && previous.fetch_layout == fetch_inputs.fast_prog_epoch;
-        const bool same_pipeline = reuse_draw && same_stage(0) && same_stage(1) && same_layout &&
+        const bool same_pipeline = reuse_draw && same_layout &&
+            state.ps_textures == old_ps_textures && state.vs_soft_border == old_vs_soft_border &&
             previous.pipeline && previous.pipeline->settled;
         auto *chosen = same_pipeline ? previous.pipeline : nullptr;
         Future exact;
