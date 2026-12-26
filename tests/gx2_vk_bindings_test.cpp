@@ -3,8 +3,10 @@
 #include "gx2_shader.h"
 #include <shaderc/shaderc.hpp>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <thread>
 
 using namespace gx2::vk;
 
@@ -257,6 +259,50 @@ void repeated_reads(Device &device, Recorder &recorder) {
     expect(30);
 }
 
+void completion_tracking() {
+    Diagnostics diagnostics;
+    {
+        Device device(nullptr, Options{true}, diagnostics);
+        Probe probe(device);
+        probe.init();
+        const auto expect = [](bool ok, const char *message) { if (!ok) throw std::runtime_error(message); };
+        const auto known = [&](uint64_t value) {
+            const auto before = device.timeline_queries();
+            for (unsigned i = 0; i < 3; ++i) {
+                if (device.completed() != value) return false;
+                device.wait(value);
+            }
+            return device.timeline_queries() == before;
+        };
+        expect(known(0) && device.timeline_queries() == 0, "idle device queried its timeline before any work");
+        const auto first = device.submit({});
+        device.wait(first);
+        expect(known(first), "timeline queried again after a wait");
+
+        const auto second = device.submit({}, probe.gate, {}, 1);
+        const auto before = device.timeline_queries();
+        expect(device.completed() == first && device.completed() == first && device.timeline_queries() == before + 2,
+               "pending work was not queried");
+        device.wait(first);
+        expect(device.timeline_queries() == before + 2, "waited for work already known to be done");
+        probe.release();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (device.completed() < second) {
+            expect(std::chrono::steady_clock::now() < deadline, "timed out waiting for released submission");
+            std::this_thread::yield();
+        }
+        expect(known(second), "timeline queried again after a query saw all work done");
+
+        const auto third = device.submit({});
+        check(device.idle(), "idle completion probe");
+        expect(known(third), "timeline queried again after the device went idle");
+    }
+    if (!diagnostics.clean()) {
+        diagnostics.print();
+        throw std::runtime_error("Vulkan validation diagnostics during completion tracking");
+    }
+}
+
 } // namespace
 
 std::vector<uint8_t> sample_scan(Device &device, Recorder &recorder, const ImagePtr &image) {
@@ -337,6 +383,7 @@ void check_graphics_layout(Device &device) {
 }
 
 void check_bindless(Device &device, Recorder &recorder) {
+    completion_tracking();
     std::array<uint8_t, 24> expected;
     for (unsigned i = 0; i < expected.size(); ++i) expected[i] = 11 + 7 * i;
     auto source = std::make_shared<Image>(device, VkExtent2D{3, 2});

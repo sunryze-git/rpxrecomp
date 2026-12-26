@@ -1042,16 +1042,27 @@ VkResult Device::present(const VkPresentInfoKHR &info) {
 
 VkResult Device::idle() noexcept {
     std::lock_guard lock(queue_lock);
-    return vkDeviceWaitIdle(handle);
+    const VkResult result = vkDeviceWaitIdle(handle);
+    // The queue lock keeps new submissions out, so everything submitted so far is done.
+    if (result == VK_SUCCESS) advance_completed(submitted.load(std::memory_order_relaxed));
+    return result;
+}
+
+void Device::advance_completed(uint64_t value) const noexcept {
+    uint64_t known = known_completed.load(std::memory_order_relaxed);
+    while (known < value && !known_completed.compare_exchange_weak(known, value, std::memory_order_release,
+                                                                   std::memory_order_relaxed)) {}
 }
 
 void Device::wait(uint64_t value) const {
-    if (!value) return;
+    if (known_completed.load(std::memory_order_acquire) >= value) return;
     VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &timeline;
     wait.pValues = &value;
+    timeline_calls.fetch_add(1, std::memory_order_relaxed);
     check(vkWaitSemaphores(handle, &wait, UINT64_MAX), "wait for queue timeline");
+    advance_completed(value);
 }
 
 std::unique_ptr<latte::WorkWait> Device::make_work_wait() const {
@@ -1088,9 +1099,14 @@ std::unique_ptr<latte::WorkWait> Device::make_work_wait() const {
 }
 
 uint64_t Device::completed() const {
+    const uint64_t target = submitted.load(std::memory_order_acquire);
+    const uint64_t done = known_completed.load(std::memory_order_acquire);
+    if (done >= target) return done;
     uint64_t value;
+    timeline_calls.fetch_add(1, std::memory_order_relaxed);
     check(vkGetSemaphoreCounterValue(handle, timeline, &value), "read queue timeline");
-    return value;
+    advance_completed(value);
+    return std::max(done, value);
 }
 
 std::filesystem::path latte_cache_directory() {

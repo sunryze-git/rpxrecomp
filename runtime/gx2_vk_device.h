@@ -82,6 +82,10 @@ class Device {
     Device() = default;
     std::mutex queue_lock;
     std::atomic<uint64_t> submitted{0};
+    // The highest timeline value seen complete. It can trail the GPU but never passes it.
+    mutable std::atomic<uint64_t> known_completed{0};
+    mutable std::atomic<uint64_t> timeline_calls{0};
+    void advance_completed(uint64_t value) const noexcept;
     VkDebugUtilsMessengerEXT messenger{};
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger{};
     VkSemaphore timeline{};
@@ -260,6 +264,8 @@ public:
     void wait(uint64_t value) const;
     std::unique_ptr<latte::WorkWait> make_work_wait() const;
     uint64_t completed() const;
+    // How often completed() and wait() had to ask the driver.
+    uint64_t timeline_queries() const { return timeline_calls.load(std::memory_order_relaxed); }
     uint64_t last_submitted() const { return submitted.load(std::memory_order_acquire); }
     VkResult idle() noexcept;
 };

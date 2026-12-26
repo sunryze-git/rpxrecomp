@@ -137,6 +137,7 @@ std::optional<TexelConversion> TexelPipe::conversion(const TexelLevel &level, Vk
 }
 
 void TexelPipe::retire() {
+    if (live.empty()) return;
     const uint64_t done = device.completed();
     size_t first = 0;
     while (first < live.size()) {
