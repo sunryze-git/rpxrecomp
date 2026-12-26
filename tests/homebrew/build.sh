@@ -23,3 +23,5 @@ powerpc-eabi-gcc "${flags[@]}" -O2 -Wall -Wextra gx2_conformance.c -lwut -o "$ou
 elf2rpl "$out/gx2_conformance.elf" "$out/gx2_conformance.rpx"
 powerpc-eabi-gcc "${flags[@]}" -O2 -Wall -Wextra cafe_behavior.c -lwut -o "$out/cafe_behavior.elf"
 elf2rpl "$out/cafe_behavior.elf" "$out/cafe_behavior.rpx"
+powerpc-eabi-gcc "${flags[@]}" -O2 -Wall -Wextra gx2_bench.c -lwut -o "$out/gx2_bench.elf"
+elf2rpl "$out/gx2_bench.elf" "$out/gx2_bench.rpx"
