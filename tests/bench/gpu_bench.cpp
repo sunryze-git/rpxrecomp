@@ -10,6 +10,7 @@
 // Only the pipeline cache tests that main would start need these.
 void check_pipeline_archive(gx2::vk::Device &) { std::abort(); }
 void check_archive_size(gx2::vk::Device &) { std::abort(); }
+void check_binding_reuse(gx2::vk::Device &) { std::abort(); }
 
 namespace {
 int samples_wanted;
