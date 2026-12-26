@@ -1973,6 +1973,10 @@ void raster_registers() {
     expect_rgba(rec.readback(above),{255,0,0,255});
 }
 
+void write_floats(uint32_t address, std::initializer_list<float> values) {
+    for (float value : values) st32(std::exchange(address,address+4),std::bit_cast<uint32_t>(value));
+}
+
 // Draws in one batch that differ in one thing each. A draw covers the columns from its shift to the right edge, so an
 // image keeps the color of every draw, and the counts tell what the draw could take from the one before.
 struct ReuseRig {
@@ -4649,13 +4653,12 @@ void pipeline_lookups() {
         assert(pipeline_ready.wait_for(lock,std::chrono::seconds(15),[&] { return exact_stages >= count; }));
     };
     const auto draw = [&](AluRig &rig) {
-        const auto before = rig.raster.pipeline_lookups();
         rig.constants = {f(1),f(2),f(3),f(4)};
         const auto pixels = rig.draw(alpha_program());
         const float want[4]{1,2,3,4};
         assert(!std::memcmp(pixels.data(),want,sizeof(want)));
         const auto counts = rig.raster.take_counts();
-        const auto lookups = rig.raster.pipeline_lookups() - before;
+        const auto lookups = counts.pipeline_lookups;
         if (lookups != 1 + counts.stopgaps)
             std::fprintf(stderr,"a draw with %llu stopgaps made %llu pipeline lookups\n",
                          (unsigned long long)counts.stopgaps,(unsigned long long)lookups);
@@ -4721,6 +4724,146 @@ void pipeline_lookups() {
         assert(!fail && exact_stages == 2);
     }
     before_stages = {};
+}
+
+void reused_pipelines(bool hle) {
+    constexpr uint32_t swapped_fs = 0x3500, texture_ps = 0x3600, texels = 0x30000;
+    ReuseRig rig(hle);
+    auto &state = rig.state;
+    // Draws until the optimized pipeline is there, then twice in a new command buffer, far from the next submission.
+    const auto settle = [&](unsigned first, ReuseRig::Color color) {
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while (rig.draw(first,color).pipeline_lookups) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        rig.raster.flush();
+        rig.rec.finish(false);
+        rig.settle(first,color);
+    };
+    const auto draw = [&](unsigned first, ReuseRig::Color color, unsigned lookups, const char *what) {
+        const auto counts = rig.draw(first,color);
+        if (counts.pipeline_lookups != lookups)
+            std::fprintf(stderr,"%s, %s: %u pipeline lookups\n",hle ? "structures" : "registers",what,unsigned(counts.pipeline_lookups));
+        assert(counts.pipeline_lookups == lookups);
+        return counts;
+    };
+    rig.color_constants(10,20);
+    settle(0,{10,20});
+    draw(0,{10,20},0,"the same draw");
+    rig.shift(2);
+    rig.color_constants(30,40);
+    draw(2,{30,40},0,"constants");
+    rig.check("the same pipeline");
+
+    // Only red is written, so green stays.
+    settle(2,{30,40});
+    state.channel_masks[0] = 1;
+    state.draw_state_gen = ++rig.gen;
+    rig.shift(4);
+    rig.color_constants(50,60);
+    draw(4,{50,40},1,"channel mask");
+    settle(4,{50,40});
+    state.channel_masks[0] = 15;
+    state.draw_state_gen = ++rig.gen;
+    rig.shift(6);
+    draw(6,{50,60},1,"channel mask back");
+    draw(6,{50,60},0,"the same channel mask");
+    rig.mode = 6;
+    draw(6,{50,60},1,"strip");
+    rig.mode = 4;
+    draw(6,{50,60},1,"list");
+    rig.check("draw state");
+
+    // The right half of the target, with 16 bytes to a vertex.
+    rig.shift(0);
+    rig.color_constants(70,80);
+    settle(0,{70,80});
+    constexpr uint32_t wide = 0x6200, swapped = 0x6300;
+    write_floats(wide,{0,-1,0,0, 4,-1,0,0, 0,3,0,0});
+    const auto buffer = state.attrib_buffers[0];
+    state.attrib_buffers[0] = {wide,48,16};
+    state.vbs_gen = ++rig.gen;
+    rig.color_constants(71,81);
+    draw(16,{71,81},1,"vertex stride");
+    draw(16,{71,81},0,"the same vertex stride");
+    rig.check("vertex stride");
+    // Only the fetch shader changes: the draw state and the vertex buffer keep their generations. It exchanges X and Y,
+    // so the triangle covers the right half with it and the lower half without, where the color stays the same.
+    write_floats(swapped,{-1,0, -1,4, 3,0});
+    state.attrib_buffers[0] = buffer;
+    state.vbs_gen = ++rig.gen;
+    rig.color_constants(72,82);
+    settle(0,{72,82});
+    state.attrib_buffers[0] = {swapped,24,8};
+    state.vbs_gen = ++rig.gen;
+    draw(0,{72,82},1,"vertex buffer");
+    std::memcpy(ram+swapped_fs,ram+fs,32);
+    gpu_word(swapped_fs+20,(0x1Eu<<22) | 1<<9 | 4<<15 | 5<<18);
+    const auto fetch = [&](uint32_t address) {
+        if (hle) st32(rig.fetch_struct+12,address);
+        else state.fetch_shader = address;
+        state.program_gen = ++rig.gen;
+    };
+    fetch(swapped_fs);
+    rig.color_constants(73,83);
+    draw(16,{73,83},1,"vertex layout");
+    settle(16,{73,83});
+    draw(16,{73,83},0,"the same vertex layout");
+    rig.check("vertex layout");
+    state.attrib_buffers[0] = buffer;
+    state.vbs_gen = ++rig.gen;
+    fetch(fs);
+
+    // Outside the texture and its mirror image.
+    const auto words = tex_at(0x10,-1.5f,-1.5f);
+    for (size_t i = 0; i < words.size(); ++i) gpu_word(texture_ps+4*uint32_t(i),words[i]);
+    for (unsigned i = 0; i < fixture_surface(0).image_size; i += 4) {
+        gpu_word(texels+i,0xff00005a);
+        gpu_word(texels+0x4000+i,0xff00005b);
+    }
+    auto &tex = state.pixel_textures[0];
+    tex.surface = fixture_surface(texels);
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    rig.program(vs,32,texture_ps,uint32_t(words.size()*4));
+    draw(0,{90,0},1,"program");
+    settle(0,{90,0});
+    tex.surface.image = texels+0x4000;
+    state.textures_gen[1] = state.texture_slot_gen[1][0] = ++rig.gen;
+    rig.shift(4);
+    draw(4,{91,0},1,"texture");
+    draw(4,{91,0},0,"the same texture");
+    const auto sampler = [&](uint32_t word) {
+        state.pixel_samplers[0][0] = word;
+        state.samplers_gen[1] = state.sampler_slot_gen[1][0] = ++rig.gen;
+    };
+    // With registers, each of these two samplers changes how the shader reads the texture. Structures use the sampler alone.
+    sampler(7 | (7<<3) | (2u<<22));
+    rig.shift(8);
+    assert(draw(8,{255,255},1,"border").pipelines == !hle);
+    settle(8,{255,255});
+    sampler(1u<<31);
+    rig.shift(12);
+    assert(draw(12,{91,0},1,"minor axis").pipelines == !hle);
+    settle(12,{91,0});
+    sampler(0);
+    rig.shift(16);
+    assert(!draw(16,{91,0},1,"neither").pipelines);
+    draw(16,{91,0},0,"still neither");
+    rig.check("texture modes");
+
+    settle(16,{91,0});
+    rig.rec.flush_descriptors();
+    draw(16,{91,0},1,"new command buffer");
+    rig.resources.bump_batch();
+    draw(16,{91,0},1,"new batch");
+    rig.raster.flush();
+    draw(16,{91,0},1,"new draw batch");
+    draw(16,{91,0},0,"the same draw batch");
+    rig.check("batches");
+    rig.resources.end_batch();
 }
 
 void dirty_draw() {
@@ -20843,7 +20986,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
                      !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"hot-page-disarmament") || !strcmp(argv[1],"staged-guest-read") || !strcmp(argv[1],"tiered-sync-uffd") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
-                     !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"conformance"))) {
+                     !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"draw-reuse") || !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
     }
@@ -21021,7 +21164,9 @@ int main(int argc, char **argv) {
             else if (name == "inline-uniform-blocks") { inline_uniform_blocks(); ubo_range_invalidation(); staged_constant_dedup(); }
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();
-            else if (name == "draw-reuse") for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); }
+            else if (name == "draw-reuse") {
+                for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); hw::reused_pipelines(hle); }
+            }
             else if (name == "signed-viewport") signed_viewport(cp);
             else if (name == "shadow-lod-ops") shadow_lod_ops();
             else if (name == "hardware-measurements") hardware_measurements(cp);

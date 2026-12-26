@@ -1889,6 +1889,8 @@ struct Raster::Impl {
         const State *source{};
         Program *program{};
         const FetchInputs::Layout *layout{};
+        // The exact pipeline. Only a later draw's lookup can evict it, and that draw ends the reuse first.
+        PipelineSlot *pipeline{};
         uint64_t batch{}, retain{}, graphics{}, targets{}, samples{}, stream{}, fetch_layout{}, dedup{}, shader_inval{};
         uint64_t program_gen{}, targets_gen{}, draw_state_gen{}, vbs_gen{};
         struct Stage {
@@ -5062,34 +5064,45 @@ struct Raster::Impl {
             return slot.settled || (slot.future.valid() && is_ready(slot.future));
         };
         // Only a lookup in the same set can evict a slot, so look up each set at most once per draw.
-        auto &set = pipelines_for(prog, layout, s);
-        auto &own = set.lookup(state, device.eds3_blend);
-        auto *chosen = &own;
+        const auto lookup = [&](PipelineSet &set, const PipelineState &state) -> PipelineSlot & {
+            ++counts.pipeline_lookups;
+            return set.lookup(state, device.eds3_blend);
+        };
+        const bool same_layout = previous.program == &prog && s.vbs_gen && previous.vbs_gen == s.vbs_gen &&
+            previous.layout == layout && (!layout || layout->code) && previous.fetch_layout == fetch_inputs.fast_prog_epoch;
+        const bool same_pipeline = reuse_draw && same_stage(0) && same_stage(1) && same_layout &&
+            previous.pipeline && previous.pipeline->settled;
+        auto *chosen = same_pipeline ? previous.pipeline : nullptr;
         Future exact;
-        if (generic_first && !ready(own) && prepared_shaders->size()) {
-            request(set,state,own,PipelineUse::Archived);
-            if (!ready(own)) {
-                if (stopgap_prepared(prog, state)) {
-                    // The stopgap does not depend on the vertex layout or on whether the draw tests alpha.
-                    auto open = state;
-                    if (prog.ps.reflection.caps.uses_alpha_test) open.alpha_test |= abi::kAlphaTestEnable;
-                    if (&set != &prog.generic || open.alpha_test != state.alpha_test) {
-                        // It goes first, so the fragment stage the two share is not left to the background.
-                        auto &stopgap = prog.stopgap.lookup(open, device.eds3_blend);
-                        request(prog.stopgap,open,stopgap,PipelineUse::Stopgap);
-                        request(set,state,own,PipelineUse::Draw,stopgap.held);
-                        if (!QueuedPipeline{stopgap.future,own.future}.failed()) {
-                            exact = own.future;
-                            chosen = &stopgap;
-                            ++counts.stopgaps;
+        if (!chosen) {
+            auto &set = pipelines_for(prog, layout, s);
+            auto &own = lookup(set, state);
+            chosen = &own;
+            if (generic_first && !ready(own) && prepared_shaders->size()) {
+                request(set,state,own,PipelineUse::Archived);
+                if (!ready(own)) {
+                    if (stopgap_prepared(prog, state)) {
+                        // The stopgap does not depend on the vertex layout or on whether the draw tests alpha.
+                        auto open = state;
+                        if (prog.ps.reflection.caps.uses_alpha_test) open.alpha_test |= abi::kAlphaTestEnable;
+                        if (&set != &prog.generic || open.alpha_test != state.alpha_test) {
+                            // It goes first, so the fragment stage the two share is not left to the background.
+                            auto &stopgap = lookup(prog.stopgap, open);
+                            request(prog.stopgap,open,stopgap,PipelineUse::Stopgap);
+                            request(set,state,own,PipelineUse::Draw,stopgap.held);
+                            if (!QueuedPipeline{stopgap.future,own.future}.failed()) {
+                                exact = own.future;
+                                chosen = &stopgap;
+                                ++counts.stopgaps;
+                            }
                         }
+                    } else if (frame_timeline::enabled && !own.future.valid()) {
+                        log_unprepared(prog);
                     }
-                } else if (frame_timeline::enabled && !own.future.valid()) {
-                    log_unprepared(prog);
                 }
             }
+            if (chosen == &own) request(set,state,own,PipelineUse::Draw);
         }
-        if (chosen == &own) request(set,state,own,PipelineUse::Draw);
         auto &slot = *chosen;
         constexpr size_t max_pending_draws = 1024;
         if (pending.size() >= max_pending_draws) flush();
@@ -5184,9 +5197,7 @@ struct Raster::Impl {
         // Sampling or a partial StreamOut fetch may submit the previous command slot.
         (void)r.commands();
         sync_cb_caches(r.graphics_state_epoch(),resources.current_batch());
-        if (continuous && previous.program == &prog && s.vbs_gen && previous.vbs_gen == s.vbs_gen &&
-            previous.layout == layout && (!layout || layout->code) &&
-            previous.fetch_layout == fetch_inputs.fast_prog_epoch && previous.dedup == stage_dedup_epoch &&
+        if (continuous && same_layout && previous.dedup == stage_dedup_epoch &&
             previous.stream == resources.stream_out_epoch() && previous.retain == batch_retain_epoch &&
             previous.max_vertex == index.max_vertex && previous.instances == instances &&
             previous.base_vertex == push.base_vertex && previous.start_instance == push.start_instance) {
@@ -5342,7 +5353,8 @@ struct Raster::Impl {
         };
         if (slot.settled && slot.ready) {
             ready_pipe = slot.ready->handle;
-            retain_batch_pipeline(slot.ready);
+            // The open batch already holds the last draw's pipeline.
+            if (!same_pipeline || previous.retain != batch_retain_epoch) retain_batch_pipeline(slot.ready);
         } else {
             const auto use_choice = [&] {
                 auto choice = slot.future.get();
@@ -5395,6 +5407,7 @@ struct Raster::Impl {
             stream_epoch == resources.stream_out_epoch() && batch == resources.current_batch()) {
             previous.source = &s;
             previous.program = &prog;
+            previous.pipeline = exact.valid() ? nullptr : &slot;
             previous.batch = batch;
             previous.retain = batch_retain_epoch;
             previous.graphics = graphics_epoch;
@@ -5489,14 +5502,6 @@ std::optional<OcclusionSample> Raster::queue_occlusion(bool begin) { return impl
 void Raster::reset_occlusion() { impl->reset_occlusion(); }
 bool Raster::has_open_queries() const { return impl->open_queries != 0; }
 Raster::Counts Raster::take_counts() { return std::exchange(impl->counts,{}); }
-uint64_t Raster::pipeline_lookups() const {
-    uint64_t total = 0;
-    for (const auto &[key,program] : impl->programs) {
-        total += program.generic.pipeline_epoch + program.stopgap.pipeline_epoch;
-        if (program.specialized) total += program.specialized->pipeline_epoch;
-    }
-    return total;
-}
 void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset, uint32_t instances,
                   bool mask_colors, std::span<const uint8_t> immediate) {
     NoReadbackScope gpu_only(gpu_readbacks());
