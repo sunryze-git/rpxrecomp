@@ -4910,6 +4910,51 @@ void submission_cadence() {
     rig.resources.end_batch();
 }
 
+// One stage keeps its texture while the other takes a new one for every second draw. With a small heap that submits
+// in the middle of draws, which must not free the slots that the draw took over from the last one.
+void reused_texture_slots() {
+    constexpr uint32_t texture_ps = 0x3600, texels = 0x40000;
+    constexpr unsigned count = 140;
+    ReuseRig rig(false);
+    auto &state = rig.state;
+    state.vertex_textures[0].surface.image = rig.shifts+0x4000;
+    state.textures_gen[0] = state.texture_slot_gen[0][0] = ++rig.gen;
+    const auto words = tex_at(0x10,0.5f,0.5f);
+    for (size_t i = 0; i < words.size(); ++i) gpu_word(texture_ps+4*uint32_t(i),words[i]);
+    // Each draw adds 1/255 to red or green, so a slot that went to another texture changes both sums.
+    state.blend[0] = {.color_src = 1,.color_dst = 1,.color_op = 0};
+    state.blend_enable_mask = 1;
+    auto &tex = state.pixel_textures[0];
+    tex.surface = fixture_surface(texels);
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    rig.program(rig.texture_vs,72,texture_ps,uint32_t(words.size()*4));
+    const auto submissions = [&] { return rig.rec.take_activity().submissions; };
+    rig.raster.flush();
+    rig.rec.clear(rig.resources.color(state.color_buffers[0].surface).image,{0,0,0,1});
+    submissions();
+    unsigned shared = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        tex.surface = fixture_surface(texels+i*0x1000);
+        for (uint32_t offset = 0; offset < tex.surface.image_size; offset += 4)
+            gpu_word(tex.surface.image+offset,0xff000000 | (i & 1 ? 0x100 : 1));
+        state.textures_gen[1] = state.texture_slot_gen[1][0] = ++rig.gen;
+        rig.draw(0,{});
+        shared += !rig.draw(0,{}).stage_lookups;
+    }
+    assert(shared > count/2);
+    const auto submitted = submissions();
+    std::printf("reused texture slots: %u draws in %llu early submissions\n",2*count,(unsigned long long)submitted);
+    // Without pressure only the first 128 draws are submitted early.
+    if (gx2::vk::hidden_by_environment("largeBindlessHeap")) assert(submitted > 1);
+    else assert(submitted == 1);
+    std::fill(rig.columns.begin(),rig.columns.begin()+16,ReuseRig::Color{0,0});
+    std::fill(rig.columns.begin()+16,rig.columns.end(),ReuseRig::Color{count,count});
+    rig.check("reused texture slots");
+    rig.resources.end_batch();
+}
+
 void dirty_draw() {
     using namespace gx2::vk;
     auto &dev = display::open_vulkan().device;
@@ -21210,6 +21255,7 @@ int main(int argc, char **argv) {
             else if (name == "raster-registers") raster_registers();
             else if (name == "draw-reuse") {
                 for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); hw::reused_pipelines(hle); }
+                hw::reused_texture_slots();
                 hw::submission_cadence();
             }
             else if (name == "signed-viewport") signed_viewport(cp);

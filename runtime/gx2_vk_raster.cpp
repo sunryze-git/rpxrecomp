@@ -5115,7 +5115,6 @@ struct Raster::Impl {
         const uint64_t sample_epoch = resources.sample_version();
         const uint64_t stream_epoch = resources.stream_out_epoch();
         const bool push_descriptors = slot.texture_binding == abi::TextureBinding::PushDescriptors;
-        Recorder::TextureScope texture_scope(r);
         // The last draw's texture uses still stand, apart from bindings that changed since.
         auto uses_valid = [&](unsigned st) {
             return same_sampling && previous.depth_writes == depth_writes &&
@@ -5129,10 +5128,15 @@ struct Raster::Impl {
         // Keep the old contiguous packet range on a full hit. On a partial hit append the
         // reused stage so a pressure flush can carry the unfinished packet into the next batch.
         const bool share_range = can_reuse(0) && can_reuse(1) && !resources.has_stream_outputs();
+        Recorder::TextureScope texture_scope(r,share_range);
         const uint32_t old_first = reuse_targets && previous.retain == batch_retain_epoch ? pending.back().tex_first : 0;
         std::array<bool,2> kept_records{};
         auto textures = [&](unsigned st, const auto &uses, auto &records) {
             auto &cached = previous.stages[st];
+            if (share_range) {
+                kept_records[st] = true;
+                return cached.soft;
+            }
             const bool descriptors = st && push_descriptors;
             const uint32_t first = old_first + (st ? uint32_t(vs_tex_records.size()) : 0);
             const auto pin = [&](const abi::TextureRecord &record) {
@@ -5144,7 +5148,7 @@ struct Raster::Impl {
             if (can_reuse(st)) {
                 kept_records[st] = true;
                 for (uint32_t i = 0; i < records.size(); ++i) {
-                    if (!share_range) pending_textures.push_back(pending_textures[first + i]);
+                    pending_textures.push_back(pending_textures[first + i]);
                     pin(records[i]);
                 }
             } else {

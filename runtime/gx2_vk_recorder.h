@@ -309,7 +309,11 @@ public:
     // Pressure can submit earlier draws while the current draw is still resolving textures.
     struct TextureScope {
         Recorder &rec;
-        explicit TextureScope(Recorder &r) : rec(r) { ++rec.draw_serial; rec.collecting_slots = true; }
+        // A draw with exactly the slots of the last one keeps its serial, which already marks them.
+        explicit TextureScope(Recorder &r, bool same_slots = false) : rec(r) {
+            if (!same_slots) ++rec.draw_serial;
+            rec.collecting_slots = true;
+        }
         void finish() { rec.collecting_slots = false; }
         ~TextureScope() { finish(); }
     };
