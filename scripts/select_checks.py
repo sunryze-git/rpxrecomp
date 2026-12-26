@@ -29,6 +29,7 @@ TESTS.update({
     "tests/gx2_vk_validation_test.py": "check-vulkan",
     "tests/fsa_race_test.cpp": "check-fsa-races",
     "tests/sched_race_test.cpp": "check-sched-races",
+    "tests/switch_race_test.cpp": "check-switch-races",
 })
 for target, names in {
     "check-ui": "buildprogress consolestore crashreport discord guestview label nandstore preferences "

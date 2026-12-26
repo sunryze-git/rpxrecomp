@@ -460,6 +460,15 @@ $(BUILD)/sched_race_test: sched_race_test.cpp process_stubs.h ../runtime/threads
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ sched_race_test.cpp ../runtime/platform_posix.cpp -lpthread
 
+check: check-switch-races
+.PHONY: check-switch-races
+check-switch-races: $(BUILD)/switch_race_test
+	$<
+$(BUILD)/switch_race_test: switch_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.cpp ../runtime/platform_posix.cpp ../runtime/avm.h ../runtime/frame_timeline.h ../runtime/gx2.h ../runtime/ios.h ../runtime/iosu.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -MMD -MP -o $@ switch_race_test.cpp ../runtime/platform_posix.cpp -lpthread
+-include $(BUILD)/switch_race_test.d
+
 $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
