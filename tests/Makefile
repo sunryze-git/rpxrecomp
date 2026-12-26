@@ -1032,7 +1032,7 @@ endif
 
 # Micro-benchmarks (bench/run_microbench.py). run_microbench.py skips gpu if no Vulkan device is present (exit 77);
 # check-microbench-gpu is part of check-vulkan, where a Vulkan device is mandatory and exit 77 fails.
-.PHONY: check-microbench check-microbench-gpu bench-cpu bench-cpu-llvm bench-sched bench-gpu
+.PHONY: check-microbench check-microbench-gpu bench-cpu bench-cpu-llvm bench-sched bench-gpu bench-vk-native
 BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -ffp-contract=off -I.
 check: check-microbench
 check-microbench: bench-cpu bench-sched
@@ -1044,6 +1044,7 @@ bench-cpu: $(BUILD)/bench/cpu_bench $(BUILD)/bench/bench_kernels
 bench-cpu-llvm: $(BUILD)/bench/cpu_bench_llvm
 bench-sched: $(BUILD)/bench/sched_bench
 bench-gpu: $(BUILD)/bench/gpu_bench
+bench-vk-native: $(BUILD)/bench/vk_native_bench
 
 $(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(wildcard ../src/*.rs ../src/*/*.rs ../src/cemu_patch/encodings.txt ../src/llvm_*.ll) ../Cargo.toml ../Cargo.lock
 	mkdir -p $(@D)
@@ -1081,4 +1082,10 @@ $(BUILD)/bench/gpu_bench.o: bench/gpu_bench.cpp
 	$(CXX) $(BENCH_CXXFLAGS) -Wno-unused-function -Wno-unused-variable $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_CPPFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/bench/gpu_bench: $(BUILD)/bench/gpu_bench.o $(BENCH_VK_OBJECTS)
 	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
--include $(BENCH_VK_OBJECTS:.o=.d) $(BUILD)/bench/gpu_bench.d
+# The frames of homebrew/gx2_bench.c in plain Vulkan.
+$(BUILD)/bench/vk_native_bench.o: bench/vk_native_bench.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(BENCH_CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/bench/vk_native_bench: $(BUILD)/bench/vk_native_bench.o $(patsubst ../runtime/%.cpp,$(BUILD)/bench/vk/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
+	$(CXX) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+-include $(BENCH_VK_OBJECTS:.o=.d) $(BUILD)/bench/gpu_bench.d $(BUILD)/bench/vk_native_bench.d
