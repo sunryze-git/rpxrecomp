@@ -29,6 +29,8 @@ class Selection(unittest.TestCase):
             "check-threads": ["tests/threads_test.cpp"],
             "check-fsa-races": ["tests/fsa_race_test.cpp"],
             "check-switch-races": ["tests/switch_race_test.cpp"],
+            "check-microbench": ["tests/bench/cpu_bench.cpp", "tests/bench/run_microbench.py"],
+            "check-microbench-gpu": ["tests/bench/gpu_bench.cpp"],
         }.items():
             for path in paths:
                 with self.subTest(path=path):
@@ -39,6 +41,7 @@ class Selection(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(select([path]), {"test-core", "check-recompiler-extra"})
         self.assertEqual(select(["ui/cafe_ui.h"]), {"check-ui", "check-vulkan-hle"})
+        self.assertEqual(select(["tests/bench/bench.h"]), {"check-microbench", "check-microbench-gpu"})
 
     def test_graphics(self):
         for path in ["runtime/gx2_vk_device.cpp", "runtime/latte_cp.h", "runtime/shader_files.cpp"]:
@@ -65,6 +68,7 @@ class Selection(unittest.TestCase):
         defined = set(re.findall(r"^([A-Za-z0-9_.-]+)\s*:", makefile, re.MULTILINE))
         referenced = set(TESTS.values()) | GRAPHICS | {
             "check", "check-ui", "check-vulkan-hle", "check-bench", "check-shell", "check-recompiler-extra",
+            "check-microbench", "check-microbench-gpu",
         }
         missing = sorted(referenced - defined)
         self.assertEqual(missing, [], f"missing targets in tests/Makefile: {missing}")

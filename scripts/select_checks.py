@@ -56,6 +56,12 @@ def checks_for(path):
         return {"check"}
     if path.startswith(("runtime/gx2", "runtime/latte", "runtime/shader")):
         return GRAPHICS
+    if path == "tests/bench/bench.h":
+        return {"check-microbench", "check-microbench-gpu"}
+    if path == "tests/bench/gpu_bench.cpp":
+        return {"check-microbench-gpu"}
+    if path.startswith("tests/bench/"):
+        return {"check-microbench"}
     if path == "scripts/bench.py":
         return {"check-bench"}
     if path == "scripts/shell.sh":

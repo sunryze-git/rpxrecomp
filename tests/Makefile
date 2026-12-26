@@ -1019,9 +1019,13 @@ check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
 	$(BUILD)/ppc_diff_llvm
 	cargo test --quiet --manifest-path ../Cargo.toml --lib llvm_edges -- --ignored
 
-# Micro-benchmarks.
-.PHONY: check-microbench-gpu bench-cpu bench-cpu-llvm bench-sched bench-gpu
-BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -I.
+# Micro-benchmarks (bench/run_microbench.py). run_microbench.py skips gpu if no Vulkan device is present (exit 77);
+# check-microbench-gpu is part of check-vulkan, where a Vulkan device is mandatory and exit 77 fails.
+.PHONY: check-microbench check-microbench-gpu bench-cpu bench-cpu-llvm bench-sched bench-gpu
+BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -ffp-contract=off -I.
+check: check-microbench
+check-microbench: bench-cpu bench-sched
+	python3 bench/microbench_test.py $(BUILD)/bench
 check-vulkan: check-microbench-gpu
 check-microbench-gpu: bench-gpu
 	$(BUILD)/bench/gpu_bench --quick
@@ -1030,7 +1034,7 @@ bench-cpu-llvm: $(BUILD)/bench/cpu_bench_llvm
 bench-sched: $(BUILD)/bench/sched_bench
 bench-gpu: $(BUILD)/bench/gpu_bench
 
-$(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(PPC_DIFF_GEN_SOURCES) $(wildcard ../src/emit*.rs ../src/llvm_*.ll)
+$(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(wildcard ../src/*.rs ../src/*/*.rs ../src/cemu_patch/encodings.txt ../src/llvm_*.ll) ../Cargo.toml ../Cargo.lock
 	mkdir -p $(@D)
 	cargo build --quiet --locked --manifest-path ../Cargo.toml --example bench_kernels --message-format=json-render-diagnostics | \
 	    python3 -c 'import json, shutil, sys; shutil.copy(*[json.loads(l)["executable"] for l in sys.stdin if "\"executable\":\"" in l], sys.argv[1])' $@
