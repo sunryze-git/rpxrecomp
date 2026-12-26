@@ -612,6 +612,54 @@ fn int_loop_locals_words() -> Vec<u32> {
     ]
 }
 
+/// `op` computes r8 from r6 and r7. Runs it for each pair of operands with the carry clear and set, and stores
+/// the result, the carry and CR each time. The operands come from memory in loops, so that no compiler folds them.
+fn grid_words(op: u32, left: &[u32], right: &[u32]) -> Vec<u32> {
+    // Offsets from r3 of the tables. addic turns the last one into the carry.
+    let tables = [left, right, &[0, u32::MAX]];
+    let start = |n: usize| 0x100 + 4 * tables[..n].iter().map(|t| t.len() as u32).sum::<u32>();
+    let mut words = Vec::new();
+    for (i, &value) in tables.iter().copied().flatten().enumerate() {
+        words.extend([
+            d_form(15, 9, 0, value >> 16),        // lis r9, high
+            d_form(24, 9, 9, value),              // ori r9, r9, low
+            d_form(36, 9, 3, 0x100 + 4 * i as u32), // stw r9, table(r3)
+        ]);
+    }
+    words.push(d_form(14, 15, 3, 0x1FC)); // addi r15, r3, results - 4
+    let mut loops = [0; 3];
+    for (n, value) in [6, 7, 9].into_iter().enumerate() {
+        let pointer = 11 + n as u32;
+        words.push(d_form(14, pointer, 3, start(n) - 4)); // addi pointer, r3, table - 4
+        loops[n] = words.len();
+        words.push(d_form(33, value, pointer, 4)); // lwzu value, 4(pointer)
+    }
+    let store = d_form(37, 9, 15, 4); // stwu r9, 4(r15)
+    words.extend([
+        d_form(12, 9, 9, 1), // addic r9, r9, 1
+        op,
+        d_form(37, 8, 15, 4),            // stwu r8, 4(r15)
+        d_form(14, 9, 0, 0),             // li r9, 0
+        xo_form(31, 9, 9, 9, 0, 138, 0), // adde r9, r9, r9
+        store,
+        x_form(31, 9, 0, 0, 19, 0), // mfcr r9
+        store,
+    ]);
+    for n in (0..3).rev() {
+        words.push(d_form(14, 16, 3, start(n + 1) - 4)); // addi r16, r3, last
+        words.push(x_form(31, 7 << 2, 11 + n as u32, 16, 0, 0)); // cmpw cr7, pointer, r16
+        let back = (loops[n] as i32 - words.len() as i32) * 4;
+        words.push(bc_rel(4, 30, back, 0)); // bne cr7
+    }
+    words.push(BLR);
+    words
+}
+
+/// Cache hints and flushes, which change no register or memory.
+fn is_cache_hint(word: u32) -> bool {
+    word >> 26 == 31 && matches!(word >> 1 & 0x3FF, 54 | 86 | 246 | 278 | 470 | 982)
+}
+
 fn build_all_cases() -> Builder {
     let mut b = Builder::new();
 
@@ -998,6 +1046,70 @@ fn build_all_cases() -> Builder {
         ];
         b.add(name, "patch", words, FLAG_NONE);
     }
+    // ---- 11. Operand grids, CR transfers, and the forms that have no base or write it ----
+    const EDGES: &[u32] = &[0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+    for (name, xo) in [
+        ("subfc", 8),
+        ("addc", 10),
+        ("subfe", 136),
+        ("adde", 138),
+        ("subfze", 200),
+        ("addze", 202),
+        ("subfme", 232),
+        ("addme", 234),
+    ] {
+        for rc in 0..2 {
+            let op = xo_form(31, 8, 6, if xo < 200 { 7 } else { 0 }, 0, xo, rc);
+            b.add(format!("{name}_grid_rc{rc}"), "grid", grid_words(op, EDGES, EDGES), FLAG_MEM);
+        }
+    }
+    for (name, xo) in [("nor", 124), ("eqv", 284), ("orc", 412), ("nand", 476)] {
+        for rc in 0..2 {
+            let words = grid_words(x_form(31, 6, 8, 7, xo, rc), EDGES, EDGES);
+            b.add(format!("{name}_grid_rc{rc}"), "grid", words, FLAG_MEM);
+        }
+    }
+    for rc in 0..2 {
+        let values = [0, 1, 2, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFFE, 0xFFFF_FFFF];
+        let words = grid_words(x_form(31, 6, 8, 7, 792, rc), &values, &[0, 1, 15, 31, 32, 33, 63, 64]);
+        b.add(format!("sraw_grid_rc{rc}"), "grid", words, FLAG_MEM);
+    }
+    for mask in 0..=0xFF {
+        let words = vec![mtcrf(mask, 4), x_form(31, 5, 0, 0, 19, 0), BLR];
+        b.add(format!("mtcrf_{mask:02x}_mfcr"), "cr", words, FLAG_NONE);
+    }
+    for xo in [33, 129, 193, 225, 257, 289, 417, 449] {
+        // Operands in other fields, all the same, and each the same as the result.
+        for (d, l, r) in [(0, 31, 1), (6, 6, 6), (9, 9, 10), (23, 21, 23), (28, 3, 3)] {
+            b.single(format!("cr_{xo}_{d}_{l}_{r}"), "cr", x_form(19, d, l, r, xo, 0), FLAG_NONE);
+        }
+    }
+    for (to, from) in [(0, 7), (7, 0), (3, 3)] {
+        b.single(format!("mcrf_{to}_{from}"), "cr", x_form(19, to << 2, from << 2, 0, 0, 0), FLAG_NONE);
+    }
+    b.single("mfctr", "cr", spr_insn(5, 9, 339), FLAG_NONE);
+    b.add("mtctr_mfctr", "cr", vec![spr_insn(4, 9, 467), spr_insn(5, 9, 339), BLR], FLAG_NONE);
+    b.single("lhau_ra0", "forms", d_form(43, 6, 0, 0x1006), FLAG_MEM);
+    b.single("lhau_same_reg", "forms", d_form(43, 3, 3, 6), FLAG_MEM);
+    b.single("lhau_stack", "forms", d_form(43, 6, 1, 0xFFF0), FLAG_MEM);
+    b.single("lhaux_same_reg", "forms", x_form(31, 3, 3, 4, 375, 0), FLAG_MEM);
+    for (name, xo) in
+        [("lhax", 343), ("lhaux", 375), ("lwbrx", 534), ("lhbrx", 790), ("stwbrx", 662), ("sthbrx", 918)]
+    {
+        b.single(format!("{name}_ra0"), "forms", x_form(31, 6, 0, 3, xo, 0), FLAG_MEM);
+        b.single(format!("{name}_stack"), "forms", x_form(31, 6, 1, 4, xo, 0), FLAG_MEM);
+    }
+    b.single("fnabs_same_reg", "forms", x_form(63, 1, 0, 1, 136, 0), FLAG_FP_EXACT);
+    let words = vec![d_form(48, 1, 3, 8), x_form(63, 2, 0, 1, 136, 0), d_form(54, 2, 3, 16), BLR];
+    b.add("lfs_fnabs_stfd", "forms", words, FLAG_FP_EXACT | FLAG_MEM);
+    for (name, xo) in [("dcbst", 54), ("dcbf", 86), ("dcbtst", 246), ("dcbt", 278), ("dcbi", 470), ("icbi", 982)] {
+        b.single(name, "forms", x_form(31, 0, 3, 4, xo, 0), FLAG_MEM);
+    }
+    for (name, xo) in [("sync", 598), ("eieio", 854)] {
+        let words = vec![d_form(36, 5, 3, 8), x_form(31, 0, 0, 0, xo, 0), d_form(32, 6, 3, 8), BLR];
+        b.add(name, "forms", words, FLAG_MEM);
+    }
+
     // The shared code is in a group of its own, and an absolute branch goes each way.
     b.patched(
         "patch_absolute_branches",
@@ -1117,10 +1229,12 @@ fn generate(mut llvm: Option<&mut String>) -> String {
 
     for (idx, case) in builder.cases.iter().enumerate() {
         write!(out, "static const uint32_t case_words_{idx}[] = {{").unwrap();
-        for (i, w) in case.words.iter().enumerate() {
+        for (i, &w) in case.words.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
+            // The reference has no caches.
+            let w = if is_cache_hint(w) { 0x6000_0000 } else { w };
             write!(out, "0x{w:08X}u").unwrap();
         }
         out.push_str("};\n");

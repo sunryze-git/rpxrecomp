@@ -80,6 +80,14 @@ enum Boundary {
     Direct(u32),
 }
 
+/// How a loaded or stored integer differs from a plain big-endian one.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    Plain,
+    Signed,
+    Reversed,
+}
+
 struct SyncPoint {
     at: usize,
     reload: bool,
@@ -949,6 +957,11 @@ impl Builder {
         let v = self.value(format!("or i8 {v}, {so}"));
         self.write(700 + field, "i8", &v);
     }
+    fn cr_bit(&mut self, bit: u32) -> String {
+        let cr = self.read(700 + bit / 4, "i8");
+        let v = self.value(format!("lshr i8 {cr}, {}", 3 - bit % 4));
+        self.value(format!("and i8 {v}, 1"))
+    }
     fn cond(&mut self, i: Insn) -> Option<String> {
         if i.op() == 18 {
             return None;
@@ -1147,12 +1160,64 @@ impl Builder {
                 }
             }
             19 if x == 150 => self.code.push_str("  fence acquire\n"),
+            19 if x == 0 => {
+                let v = self.read(700 + a / 4, "i8");
+                self.write(700 + d / 4, "i8", &v);
+            }
             19 if x == 193 && a == b => {
                 let off = 700 + d / 4;
                 let cr = self.read(off, "i8");
                 let v = self.value(format!("and i8 {cr}, {}", 15 ^ (8 >> (d % 4))));
                 self.write(off, "i8", &v);
             }
+            19 if matches!(x, 33 | 129 | 193 | 225 | 257 | 289 | 417 | 449) => {
+                let l = self.cr_bit(a);
+                let mut r = self.cr_bit(b);
+                if matches!(x, 129 | 417) {
+                    r = self.value(format!("xor i8 {r}, 1"));
+                }
+                let kind = match x {
+                    129 | 225 | 257 => "and",
+                    193 | 289 => "xor",
+                    _ => "or",
+                };
+                let mut v = self.value(format!("{kind} i8 {l}, {r}"));
+                if matches!(x, 33 | 225 | 289) {
+                    v = self.value(format!("xor i8 {v}, 1"));
+                }
+                let bit = self.value(format!("shl i8 {v}, {}", 3 - d % 4));
+                let off = 700 + d / 4;
+                let cr = self.read(off, "i8");
+                let rest = self.value(format!("and i8 {cr}, {}", 15 ^ (8 >> (d % 4))));
+                let v = self.value(format!("or i8 {rest}, {bit}"));
+                self.write(off, "i8", &v);
+            }
+            31 if x == 19 => {
+                let mut v = "0".to_string();
+                for field in 0..8 {
+                    let cr = self.read(700 + field, "i8");
+                    let cr = self.value(format!("zext i8 {cr} to i32"));
+                    let cr = self.value(format!("shl i32 {cr}, {}", 28 - 4 * field));
+                    v = self.value(format!("or i32 {v}, {cr}"));
+                }
+                self.write(4 * d, "i32", &v);
+            }
+            31 if x == 144 => {
+                for field in (0..8).filter(|field| (i.0 >> 12) & (0x80 >> field) != 0) {
+                    let v = g(self, d);
+                    let v = self.value(format!("lshr i32 {v}, {}", 28 - 4 * field));
+                    let v = self.value(format!("trunc i32 {v} to i8"));
+                    let v = self.value(format!("and i8 {v}, 15"));
+                    self.write(700 + field, "i8", &v);
+                }
+            }
+            31 if x == 339 && i.spr() == 9 => {
+                let v = self.read(644, "i32");
+                self.write(4 * d, "i32", &v);
+            }
+            // Cache hints and flushes: the host keeps guest memory coherent.
+            31 if matches!(x, 54 | 86 | 246 | 278 | 470 | 982) => {}
+            31 if matches!(x, 598 | 854) => self.code.push_str("  fence seq_cst\n"),
             20 | 21 | 23 | 28 | 29 => {
                 let l = g(self, d);
                 let mut v = if op >= 28 {
@@ -1174,17 +1239,27 @@ impl Builder {
                     self.compare(0, &v, "0", true)
                 }
             }
-            31 if matches!(x, 87 | 119 | 215 | 247 | 279 | 311 | 407 | 439) => {
+            31 if matches!(x, 87 | 119 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439 | 534 | 662 | 790 | 918) => {
+                let form = match x {
+                    343 | 375 => Form::Signed,
+                    534 | 662 | 790 | 918 => Form::Reversed,
+                    _ => Form::Plain,
+                };
                 self.memory(
                     pc,
                     Op::Memory {
                         addr: Address::Indexed(a, b),
                         reg: d,
-                        store: matches!(x, 215 | 247 | 407 | 439),
-                        width: if x < 256 { 8 } else { 16 },
+                        store: matches!(x, 215 | 247 | 407 | 439 | 662 | 918),
+                        width: match x {
+                            87 | 119 | 215 | 247 => 8,
+                            534 | 662 => 32,
+                            _ => 16,
+                        },
                         float: false,
-                        update: (x & 32 != 0).then_some(a),
+                        update: matches!(x, 119 | 247 | 311 | 375 | 439).then_some(a),
                     },
+                    form,
                 );
             }
             31 if x == 983 => {
@@ -1235,7 +1310,47 @@ impl Builder {
                     self.compare(0, &v, "0", true)
                 }
             }
-            31 if matches!(x, 24 | 26 | 28 | 60 | 316 | 444 | 536 | 824 | 922 | 954) => {
+            // Without the overflow forms, whose opcodes are 512 higher.
+            31 if matches!(x, 8 | 10 | 136 | 138 | 200 | 202 | 232 | 234) => {
+                let mut l = g(self, a);
+                let r = match x {
+                    200 | 202 => "0".to_string(),
+                    232 | 234 => "-1".to_string(),
+                    _ => g(self, b),
+                };
+                let (v, ca) = match x {
+                    8 => (
+                        self.value(format!("sub i32 {r}, {l}")),
+                        self.value(format!("icmp uge i32 {r}, {l}")),
+                    ),
+                    10 => {
+                        let v = self.value(format!("add i32 {l}, {r}"));
+                        let ca = self.value(format!("icmp ult i32 {v}, {l}"));
+                        (v, ca)
+                    }
+                    _ => {
+                        if matches!(x, 136 | 200 | 232) {
+                            l = self.value(format!("xor i32 {l}, -1"));
+                        }
+                        let l = self.value(format!("zext i32 {l} to i64"));
+                        let r = self.value(format!("zext i32 {r} to i64"));
+                        let ca = self.read(710, "i8");
+                        let ca = self.value(format!("zext i8 {ca} to i64"));
+                        let sum = self.value(format!("add i64 {l}, {r}"));
+                        let sum = self.value(format!("add i64 {sum}, {ca}"));
+                        let v = self.value(format!("trunc i64 {sum} to i32"));
+                        let ca = self.value(format!("icmp ugt i64 {sum}, 4294967295"));
+                        (v, ca)
+                    }
+                };
+                let ca = self.value(format!("zext i1 {ca} to i8"));
+                self.write(710, "i8", &ca);
+                self.write(4 * d, "i32", &v);
+                if i.rc() {
+                    self.compare(0, &v, "0", true)
+                }
+            }
+            31 if matches!(x, 24 | 26 | 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 536 | 792 | 824 | 922 | 954) => {
                 let l = g(self, d);
                 let v = match x {
                     26 => self.value(format!("call i32 @llvm.ctlz.i32(i32 {l}, i1 false)")),
@@ -1255,6 +1370,23 @@ impl Builder {
                         ));
                         self.value(format!("trunc i64 {v} to i32"))
                     }
+                    792 => {
+                        // The low half keeps the bits shifted out. From 32 on, it also gets copies of the sign.
+                        let r = g(self, b);
+                        let n = self.value(format!("and i32 {r}, 63"));
+                        let n = self.value(format!("zext i32 {n} to i64"));
+                        let wide = self.value(format!("zext i32 {l} to i64"));
+                        let wide = self.value(format!("shl i64 {wide}, 32"));
+                        let wide = self.value(format!("ashr i64 {wide}, {n}"));
+                        let low = self.value(format!("trunc i64 {wide} to i32"));
+                        let bits = self.value(format!("icmp ne i32 {low}, 0"));
+                        let neg = self.value(format!("icmp slt i32 {l}, 0"));
+                        let ca = self.value(format!("and i1 {neg}, {bits}"));
+                        let ca = self.value(format!("zext i1 {ca} to i8"));
+                        self.write(710, "i8", &ca);
+                        let v = self.value(format!("lshr i64 {wide}, 32"));
+                        self.value(format!("trunc i64 {v} to i32"))
+                    }
                     824 => {
                         let neg = self.value(format!("icmp slt i32 {l}, 0"));
                         let low = self.value(format!("and i32 {l}, {}", (1u32 << b) - 1));
@@ -1266,15 +1398,20 @@ impl Builder {
                     }
                     _ => {
                         let mut r = g(self, b);
-                        if x == 60 {
+                        if matches!(x, 60 | 412) {
                             r = self.value(format!("xor i32 {r}, -1"))
                         }
                         let kind = match x {
-                            28 | 60 => "and",
-                            316 => "xor",
+                            28 | 60 | 476 => "and",
+                            284 | 316 => "xor",
                             _ => "or",
                         };
-                        self.value(format!("{kind} i32 {l}, {r}"))
+                        let v = self.value(format!("{kind} i32 {l}, {r}"));
+                        if matches!(x, 124 | 284 | 476) {
+                            self.value(format!("xor i32 {v}, -1"))
+                        } else {
+                            v
+                        }
                     }
                 };
                 self.write(4 * a, "i32", &v);
@@ -1282,7 +1419,7 @@ impl Builder {
                     self.compare(0, &v, "0", true)
                 }
             }
-            42 | 46 | 47 | 56 | 57 | 60 | 61 => {
+            42 | 43 | 46 | 47 | 56 | 57 | 60 | 61 => {
                 let disp = if op >= 56 {
                     ((i.0 << 20) as i32 >> 20) as u32
                 } else {
@@ -1303,13 +1440,10 @@ impl Builder {
                             store: false,
                             width: 16,
                             float: false,
-                            update: None,
+                            update: (op == 43).then_some(a),
                         },
+                        Form::Signed,
                     );
-                    let v = g(self, d);
-                    let v = self.value(format!("trunc i32 {v} to i16"));
-                    let v = self.value(format!("sext i16 {v} to i32"));
-                    self.write(4 * d, "i32", &v);
                 } else if op < 48 {
                     self.multiple(pc, addr, d, op == 47);
                 } else {
@@ -1340,13 +1474,14 @@ impl Builder {
                 let v = self.value(format!("trunc i32 {v} to i8"));
                 self.write(700 + i.crf(), "i8", &v);
             }
-            63 if matches!(x, 40 | 72 | 264) && !i.rc() => {
-                let v = fp(self, b);
-                let v = match x {
-                    40 => self.value(format!("fneg double {v}")),
-                    264 => self.value(format!("call double @llvm.fabs.f64(double {v})")),
-                    _ => v,
-                };
+            63 if matches!(x, 40 | 72 | 136 | 264) && !i.rc() => {
+                let mut v = fp(self, b);
+                if matches!(x, 136 | 264) {
+                    v = self.value(format!("call double @llvm.fabs.f64(double {v})"));
+                }
+                if matches!(x, 40 | 136) {
+                    v = self.value(format!("fneg double {v}"));
+                }
                 self.write(128 + 8 * d, "double", &v);
             }
             59 | 63 if matches!(x & 31, 18 | 28..=31) && !i.rc() => {
@@ -1462,7 +1597,7 @@ impl Builder {
                 let v = self.value(format!("and i32 {v}, {mask}"));
                 self.write(dst * 4, "i32", &v);
             }
-            Op::Memory { .. } => self.memory(pc, op),
+            Op::Memory { .. } => self.memory(pc, op, Form::Plain),
             _ => unreachable!(),
         }
     }
@@ -1662,7 +1797,7 @@ impl Builder {
         self.guards.insert(base, test.clone());
         test
     }
-    fn memory(&mut self, pc: u32, op: Op) {
+    fn memory(&mut self, pc: u32, op: Op, form: Form) {
         let Op::Memory {
             addr,
             reg,
@@ -1691,6 +1826,9 @@ impl Builder {
                 (false, 8 | 16) => self.value(format!("trunc i32 {v} to i{width}")),
                 _ => v,
             };
+            if form == Form::Reversed {
+                bits = self.value(format!("call i{width} @llvm.bswap.i{width}(i{width} {bits})"));
+            }
         }
         let mapped = if store {
             let high = self.store_guard(addr, &ea, update);
@@ -1729,7 +1867,8 @@ impl Builder {
         if !store {
             bits = self.value(format!("load i{width}, ptr {p}, align 1"))
         }
-        if width != 8 {
+        // A reversed load is already in host order.
+        if width != 8 && (store || form != Form::Reversed) {
             bits = self.value(format!(
                 "call i{width} @llvm.bswap.i{width}(i{width} {bits})"
             ))
@@ -1754,13 +1893,22 @@ impl Builder {
             } else {
                 let v = match (float, width) {
                     (true, 64) => self.value(format!("bitcast i64 {bits} to double")),
-                    (false, 8 | 16) => self.value(format!("zext i{width} {bits} to i32")),
+                    (false, 8 | 16) => {
+                        let extend = if form == Form::Signed { "sext" } else { "zext" };
+                        self.value(format!("{extend} i{width} {bits} to i32"))
+                    }
                     _ => bits,
                 };
                 self.write(off, ty, &v);
             }
         }
         if let Some(a) = update {
+            // Without a base register, C maps the constant before it writes it back.
+            let ea = if matches!(addr, Address::AbsCore(_)) {
+                self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"))
+            } else {
+                ea
+            };
             self.write(a * 4, "i32", &ea)
         }
     }
@@ -2343,6 +2491,80 @@ mod tests {
         assert!(ttext.contains("musttail call void "));
     }
 
+    /// Whether a function with only this instruction and a return stays out of C.
+    fn lowers(word: u32) -> bool {
+        let rpx = Rpx::from_code(0x1000, 0x1000, &[word, 0x4e800020]);
+        let program = Program::analyze(&rpx, &Default::default());
+        lower(&program, &program.functions[0], true, "", |_| true).is_some()
+    }
+    fn x_form(op: u32, d: u32, a: u32, b: u32, xo: u32) -> u32 {
+        op << 26 | d << 21 | a << 16 | b << 11 | xo << 1
+    }
+    const LOGIC: [u32; 4] = [124, 284, 412, 476]; // nor, eqv, orc, nand
+    const CARRY: [u32; 8] = [8, 10, 136, 138, 200, 202, 232, 234];
+    const CR_LOGIC: [u32; 8] = [33, 129, 193, 225, 257, 289, 417, 449];
+    // lhax, lhaux, lwbrx, lhbrx, stwbrx, sthbrx
+    const INDEXED: [u32; 6] = [343, 375, 534, 790, 662, 918];
+
+    #[test]
+    fn common_instructions_do_not_fall_back_to_c() {
+        for xo in LOGIC.into_iter().chain(CARRY).chain([792]) {
+            for record in [0, 1] {
+                assert!(lowers(x_form(31, 3, 4, 5, xo) | record), "{xo}, record {record}");
+            }
+        }
+        for xo in CR_LOGIC.into_iter().chain([0]) {
+            assert!(lowers(x_form(19, 9, 14, 27, xo)), "CR {xo}");
+        }
+        // The cache hints, sync, eieio and mfcr
+        for xo in INDEXED.into_iter().chain([54, 86, 246, 278, 470, 982, 598, 854, 19]) {
+            assert!(lowers(x_form(31, 6, 3, 4, xo)), "{xo}");
+        }
+        for mask in 0..256 {
+            assert!(lowers(x_form(31, 3, 0, 0, 144) | mask << 12), "mtcrf {mask:#x}");
+        }
+        assert!(lowers(0xacc30006)); // lhau r6, 6(r3)
+        assert!(lowers(0x7ca902a6)); // mfctr r5
+        assert!(lowers(x_form(63, 1, 0, 2, 136))); // fnabs f1, f2
+        // The overflow forms, and the record form that copies FPSCR, stay in C.
+        for xo in CARRY {
+            assert!(!lowers(x_form(31, 3, 4, 5, xo + 512)), "{xo}");
+        }
+        assert!(!lowers(x_form(63, 1, 0, 2, 136) | 1));
+    }
+
+    #[test]
+    fn function_that_saves_cr_keeps_register_arguments() {
+        let words = [
+            0x48000009, // bl 0x1008
+            0x4e800020, // blr
+            0x9421fff0, // stwu r1, -16(r1)
+            0x7d800026, // mfcr r12
+            0x91810008, // stw r12, 8(r1)
+            0x7c843014, // addc r4, r4, r6
+            0x7c632914, // adde r3, r3, r5
+            0x7c6318f8, // not r3, r3
+            0x2d030000, // cmpwi cr2, r3, 0
+            0x40880008, // bge cr2, 0x102c
+            0x7c8420f8, // not r4, r4
+            0x60000000, // nop
+            0x81810008, // lwz r12, 8(r1)
+            0x7d820120, // mtcrf 0x20, r12
+            0x38210010, // addi r1, r1, 16
+            0x4e800020, // blr
+        ];
+        let rpx = Rpx::from_code(0x1000, 0x1000, &words);
+        let program = Program::analyze(&rpx, &Default::default());
+        let mut chunk = Chunk::default();
+        for f in &program.functions {
+            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+        }
+        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+        let sig = &direct.0[&0x1008];
+        assert!(sig.in_regs.starts_with(&[12, 16, 20, 24]) && sig.out_regs == [12, 16]);
+        assert!(chunk.finish(&direct).contains("call fastcc {i32,i32} @direct_00001008("));
+    }
+
     /// Both backends' barriers must reach the machine code, on x86-64 and on ARM64.
     #[test]
     #[ignore = "requires clang, run by check-ppc-diff-llvm"]
@@ -2376,14 +2598,19 @@ mod tests {
             assert!(x86.contains("mfence") || x86.contains("lock"), "{x86}");
         }
 
-        let rpx = Rpx::from_code(0x1000, 0x1000, &[isync, 0x4e800020]);
-        let program = Program::analyze(&rpx, &Default::default());
-        let mut chunk = Chunk::default();
-        let body = lower(&program, &program.functions[0], true, "", |_| true).unwrap();
-        chunk.add(0x1000, body);
-        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
-        let ir = header(true) + &chunk.finish(&direct);
-        assert!(assembly(ARM, "ir", &ir).contains("dmb\tishld\n"));
+        let llvm = |word| {
+            let mut ir = header(true);
+            add_function(&mut ir, 0x1000, &[word, 0x4e800020], "");
+            ir
+        };
+        let arm = |word| function(&assembly(ARM, "ir", &llvm(word)), "fn_00001000").to_string();
+        assert!(arm(isync).contains("dmb\tishld\n"));
+        for word in [sync, eieio] {
+            assert!(arm(word).contains("dmb\tish\n"));
+            let x86 = assembly(X86, "ir", &llvm(word));
+            let x86 = function(&x86, "fn_00001000");
+            assert!(x86.contains("mfence") || x86.contains("lock"), "{x86}");
+        }
     }
 
     /// The functions that tests/llvm_edges.c calls.
@@ -3088,5 +3315,193 @@ int main(void) {
             let out = Command::new(&base_exe).output().unwrap();
             assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    /// What comes before the code of both backends in llvm_edges_integer.
+    const INTEGER_TEST: &str = r##"#include <stdbool.h>
+#include <sys/mman.h>
+#define PPC_MEM_BASE 0x200000000ull
+#define PPC_GATHER_PIPE 1
+#define PPC_BUNDLE_STATE 1
+#include "llvm_bridge.h"
+
+typedef struct { ppc_func_t *llvm, *c; } Pair;
+extern const Pair programs[];
+extern const unsigned count;
+
+typedef struct {
+    PPCContext c;
+    uint8_t near[1024], core[1024];
+    struct { uint32_t ea, value, size; } gathered[64];
+    unsigned gathers;
+} State;
+static State states[2], *state;
+void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
+    if (state->gathers == 64) abort();
+    state->gathered[state->gathers].ea = ea;
+    state->gathered[state->gathers].size = size;
+    state->gathered[state->gathers++].value = size == 2 ? (uint16_t)value : (uint32_t)value;
+}
+// Only the LLVM code tests for interrupts. It loads its registers again after one, which shows any it did not store.
+void ppc_interrupt(PPCContext *c, uint32_t pc) { c->attention = 0; }
+ppc_func_t *ppc_lookup_slow(uint32_t addr) { abort(); }
+void ppc_unwound(uintptr_t below) {}
+void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word) { abort(); }
+
+static uint32_t random_state = 1;
+static uint32_t next(void) {
+    random_state ^= random_state << 13;
+    random_state ^= random_state >> 17;
+    return random_state ^= random_state << 5;
+}
+static uint32_t word(void) {
+    static const uint32_t edges[] = {0, 1, 15, 31, 32, 33, 63, 64, 0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff};
+    return next() % 2 ? edges[next() % 12] : next();
+}
+
+int main(void) {
+    // Ordinary, up to and inside the gather pipe, after it, and up to and inside the per-core page.
+    static const uint32_t bases[] = {0x4000, 0xfc29ffe0, 0xfc2a0000, 0xfc2fffe0, 0xfc300000, 0xfffffee0, 0xffffff20};
+    uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mem != (void *)PPC_MEM_BASE) return 1;
+    for (unsigned n = 0; n < count; n++) {
+        for (unsigned round = 0; round < 280; round++) {
+            PPCContext start;
+            memset(&start, 0, sizeof start);
+            start.core = round % 4;
+            start.attention = round % 3 == 0;
+            start.so = next() & 1;
+            start.ca = next() & 1;
+            for (unsigned i = 0; i < 32; i++) start.r[i] = word();
+            for (unsigned i = 0; i < 8; i++) start.cr[i] = next() & 15;
+            for (unsigned i = 1; i < 6; i++) start.f[i] = bits_f64((uint64_t)word() << 32 | word());
+            start.ctr = word();
+            start.r[3] = bases[round % 7];
+            start.r[10] = 4 * (next() % 3);
+            // Random programs move r3 up, and past the end of the address space it starts again at 0.
+            const uint32_t near = start.r[3] - 256;
+            uint8_t before[2048];
+            for (unsigned i = 0; i < sizeof before; i++) before[i] = next();
+            memset(states, 0, sizeof states);
+            for (unsigned side = 0; side < 2; side++) {
+                state = &states[side];
+                memcpy(&state->c, &start, sizeof start);
+                for (unsigned i = 0; i < 1024; i++) mem[(uint32_t)(near + i)] = before[i];
+                memcpy(mem + PPC_CORE_AREA, before + 1024, 1024);
+                (side ? programs[n].c : programs[n].llvm)(&state->c);
+                state->c.attention = 0;
+                for (unsigned i = 0; i < 1024; i++) state->near[i] = mem[(uint32_t)(near + i)];
+                memcpy(state->core, mem + PPC_CORE_AREA, 1024);
+            }
+            if (memcmp(&states[0], &states[1], sizeof states[0])) {
+                fprintf(stderr, "program %u round %u differs\n", n, round);
+                for (unsigned i = 0; i < sizeof states[0] / 4; i++) {
+                    uint32_t a, b;
+                    memcpy(&a, (const uint8_t *)&states[0] + 4 * i, 4);
+                    memcpy(&b, (const uint8_t *)&states[1] + 4 * i, 4);
+                    if (a != b) fprintf(stderr, "offset %u llvm %08x c %08x\n", 4 * i, a, b);
+                }
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+"##;
+
+    /// Runs random integer, CR and load and store code from both backends on the same registers and memory.
+    #[test]
+    #[ignore = "requires Linux and clang, run by check-ppc-diff-llvm"]
+    fn llvm_edges_integer() {
+        const C_CODE: u32 = 0x100_0000;
+        let mut seed = 0x9e37_79b9u32;
+        let mut below = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % n
+        };
+        let (load, store) = (|xo| x_form(31, 6, 3, 10, xo), |xo| x_form(31, 5, 3, 10, xo));
+        let blr = 0x4e800020;
+        // One of each memory access by itself, then forms that write the base or have none.
+        let mut programs: Vec<Vec<u32>> = INDEXED[..4].iter().map(|&xo| vec![load(xo), blr]).collect();
+        programs.extend(INDEXED[4..].iter().map(|&xo| vec![store(xo), blr]));
+        programs.extend([
+            vec![0xacc30006, blr],                  // lhau r6, 6(r3)
+            vec![0xac630006, blr],                  // lhau r3, 6(r3)
+            vec![0xacc0ff40, blr],                  // lhau r6, -192(0)
+            vec![0xacc04010, blr],                  // lhau r6, 0x4010(0)
+            vec![x_form(31, 3, 3, 10, 375), blr],   // lhaux r3, r3, r10
+            vec![x_form(31, 6, 0, 3, 375), blr],    // lhaux r6, 0, r3
+            vec![x_form(31, 3, 0, 3, 534), blr],    // lwbrx r3, 0, r3
+            vec![x_form(31, 5, 0, 3, 662), blr],    // stwbrx r5, 0, r3
+        ]);
+        for n in 0..240 {
+            // li r11, 3; mtctr r11. Half of the programs are loops.
+            let looped = n % 2 != 0;
+            let mut words = if looped { vec![0x39600003, 0x7d6903a6] } else { vec![] };
+            let length = 2 + below(12);
+            for _ in 0..length {
+                // Few registers, so that the operands overlap.
+                let mut reg = || 4 + below(5);
+                let (d, a, b) = (reg(), reg(), reg());
+                let record = below(2);
+                words.push(match below(12) {
+                    0..=2 => x_form(31, d, a, b, CARRY[below(8) as usize]) | record,
+                    3 => x_form(31, d, a, b, LOGIC[below(4) as usize]) | record,
+                    4 => x_form(31, d, a, b, 792) | record,
+                    5 | 6 => x_form(19, below(32), below(32), below(32), CR_LOGIC[below(8) as usize]),
+                    7 => x_form(19, 4 * below(8), 4 * below(8), 0, 0),
+                    8 => x_form(31, d, 0, 0, 144) | below(256) << 12,
+                    9 => [x_form(31, d, 0, 0, 19), 0x7c0902a6 | d << 21][below(2) as usize],
+                    10 => x_form(31, d, 3, 10, INDEXED[below(6) as usize]),
+                    _ => [
+                        43 << 26 | d << 21 | 3 << 16 | 2 * below(4),
+                        x_form(63, 1 + below(5), 0, 1 + below(5), 136),
+                        x_form(31, 0, 3, 10, 54),
+                        x_form(31, 0, 0, 0, 598),
+                    ][below(4) as usize],
+                });
+            }
+            if looped {
+                words.push(0x42000000 | (length * 4).wrapping_neg() & 0xfffc);
+            }
+            words.push(blr);
+            programs.push(words);
+        }
+        let mut ir = header(true);
+        let mut c = String::from(INTEGER_TEST);
+        let mut table = String::new();
+        for (n, words) in programs.iter().enumerate() {
+            let entry = 0x10000 + 0x100 * n as u32;
+            add_function(&mut ir, entry, words, ["", "gx2_"][n / 2 % 2]);
+            let copy = entry + C_CODE;
+            let (_, code, _) = crate::emit::emit_mixed(&Rpx::from_code(copy, copy, words), None);
+            c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
+            table.push_str(&format!("{{fn_{entry:08X}, fn_{copy:08X}}},\n"));
+        }
+        c.push_str(&format!("const Pair programs[] = {{\n{table}}};\nconst unsigned count = {};\n", programs.len()));
+        #[cfg(target_arch = "aarch64")]
+        {
+            ir = ir
+                .replacen("@arm64 = internal unnamed_addr constant i1 false", "@arm64 = internal unnamed_addr constant i1 true", 1)
+                .replace("\"target-features\"=\"-vzeroupper\"", "");
+        }
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-integer")).unwrap();
+        let [ll, source, exe] = ["integer.ll", "integer.c", "integer"].map(|name| scratch.path.join(name));
+        std::fs::write(&ll, ir).unwrap();
+        std::fs::write(&source, c).unwrap();
+        let built = Command::new("clang")
+            .args(["-O2", "-w", "-frounding-math", "-ffp-contract=off", "-fno-strict-aliasing", "-Iruntime"])
+            .args([&source, &ll])
+            .arg("-lm")
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
     }
 }
