@@ -1020,10 +1020,11 @@ check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
 	cargo test --quiet --manifest-path ../Cargo.toml --lib llvm_edges -- --ignored
 
 # Micro-benchmarks.
-.PHONY: bench-cpu bench-cpu-llvm
+.PHONY: bench-cpu bench-cpu-llvm bench-sched
 BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -I.
 bench-cpu: $(BUILD)/bench/cpu_bench $(BUILD)/bench/bench_kernels
 bench-cpu-llvm: $(BUILD)/bench/cpu_bench_llvm
+bench-sched: $(BUILD)/bench/sched_bench
 
 $(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(PPC_DIFF_GEN_SOURCES) $(wildcard ../src/emit*.rs ../src/llvm_*.ll)
 	mkdir -p $(@D)
@@ -1046,3 +1047,6 @@ $(BUILD)/bench/cpu_bench: $(BUILD)/bench/cpu_bench.o $(BUILD)/bench/kernels.o
 	$(CXX) -o $@ $^ -lm
 $(BUILD)/bench/cpu_bench_llvm: $(BUILD)/bench/cpu_bench.o $(BUILD)/bench/kernels_llvm.o $(BUILD)/bench/kernels_ir.o
 	$(CXX) -o $@ $^ -lm
+$(BUILD)/bench/sched_bench: bench/sched_bench.cpp bench/bench.h process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/clock.h ../runtime/ppc.h
+	mkdir -p $(@D)
+	$(CXX) $(BENCH_CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< ../runtime/platform_posix.cpp -lpthread
