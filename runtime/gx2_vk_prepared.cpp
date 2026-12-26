@@ -34,6 +34,7 @@ std::vector<uint32_t> pack(std::span<const std::byte> from) {
 
 void PreparedShaders::load() {
     stages.clear();
+    ready_stages.store(0,std::memory_order_relaxed);
     end = 0;
     finished = start_over = false;
     std::ifstream file(index_path,std::ios::binary);
@@ -54,13 +55,15 @@ void PreparedShaders::load() {
             part.size/1032 <= part.packed && part.packed <= 2*uint64_t(part.size) + 64 &&
             uint64_t(part.offset) + part.packed <= std::min<uint64_t>(data_size,limits.bytes);
     };
+    size_t ready = 0;
     for (const auto &[digest,stage] : table) {
         if (stage.state == State::Ready) {
             if (!valid(stage.spirv,max_prepared_words*4) || !valid(stage.driver,max_prepared_driver) || stage.spirv.size%4) continue;
             end = std::max({end,stage.spirv.offset + stage.spirv.packed,stage.driver.offset + stage.driver.packed});
         }
-        stages.emplace(digest,Known{stage});
+        if (stages.emplace(digest,Known{stage}).second && stage.state == State::Ready) ++ready;
     }
+    ready_stages.store(ready,std::memory_order_relaxed);
     finished = header.complete;
     start_over = header.start_over;
 }
@@ -92,16 +95,12 @@ void PreparedShaders::open_for_writing() {
         empty = std::exchange(start_over,false);
         if (empty) {
             stages.clear();
+            ready_stages.store(0,std::memory_order_relaxed);
             end = 0;
             finished = false;
         }
     }
     if (empty && !save(false)) throw std::runtime_error("cannot write "+index_path.string());
-}
-
-size_t PreparedShaders::size() const {
-    std::lock_guard guard(lock);
-    return size_t(std::ranges::count_if(stages,[](const auto &entry) { return entry.second.stage.state == State::Ready; }));
 }
 
 PreparedShaders::State PreparedShaders::state(const StageDigest &digest) const {
@@ -131,7 +130,10 @@ template<class T> bool PreparedShaders::read(const Part &part, std::vector<T> &o
 
 void PreparedShaders::forget(const StageDigest &digest) {
     std::lock_guard guard(lock);
-    stages.erase(digest);
+    if (const auto it = stages.find(digest); it != stages.end()) {
+        if (it->second.stage.state == State::Ready) ready_stages.fetch_sub(1,std::memory_order_relaxed);
+        stages.erase(it);
+    }
 }
 
 bool PreparedShaders::checked(const StageDigest &digest) const {
@@ -186,15 +188,25 @@ bool PreparedShaders::add(const StageDigest &digest, std::span<const uint32_t> s
         if (fwrite(words->data(),4,words->size(),data.get()) != words->size()) throw std::runtime_error("writing a prepared stage failed");
     end = stage.driver.offset + stage.driver.packed;
     std::lock_guard guard(lock);
+    const auto it = stages.find(digest);
+    const bool was_ready = it != stages.end() && it->second.stage.state == State::Ready;
     stages.insert_or_assign(digest,Known{stage,true});
+    if (!was_ready) ready_stages.fetch_add(1,std::memory_order_relaxed);
     return true;
 }
 
 void PreparedShaders::skip(const StageDigest &digest, State reason) {
     // Not while add writes the data of a stage that it has found room for.
     std::scoped_lock guard(file_lock,lock);
-    if (stages.size() < limits.stages || stages.contains(digest)) stages.insert_or_assign(digest,Known{{reason,{},{}},true});
-    else refused = true;
+    const auto it = stages.find(digest);
+    if (stages.size() < limits.stages || it != stages.end()) {
+        const bool was_ready = it != stages.end() && it->second.stage.state == State::Ready;
+        stages.insert_or_assign(digest,Known{{reason,{},{}},true});
+        if (was_ready && reason != State::Ready) ready_stages.fetch_sub(1,std::memory_order_relaxed);
+        else if (!was_ready && reason == State::Ready) ready_stages.fetch_add(1,std::memory_order_relaxed);
+    } else {
+        refused = true;
+    }
 }
 
 bool PreparedShaders::save(bool complete) {

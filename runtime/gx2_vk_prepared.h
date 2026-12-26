@@ -29,7 +29,7 @@ public:
     // Must come before add, skip and save. Throws when another process is writing the set. A set at a limit starts
     // over when its last preparation left many stages unused, because the title may not have those any more.
     void open_for_writing();
-    size_t size() const;
+    size_t size() const { return ready_stages.load(std::memory_order_relaxed); }
     // False while the preparation has work left.
     bool complete() const { return finished; }
     State state(const StageDigest &digest) const;
@@ -59,6 +59,7 @@ private:
     std::filesystem::path index_path, data_path;
     std::unique_ptr<FILE,Close> data;
     std::map<StageDigest,Known> stages;
+    std::atomic<size_t> ready_stages{};
     uint32_t end{};
     // Whether something did not fit, and whether the next preparation starts over.
     bool refused{}, start_over{};

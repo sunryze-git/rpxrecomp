@@ -5,7 +5,8 @@
 Compile a title's shaders from its installed files, so that a first run never waits more than 8 ms for a shader.
 
 Stages: (1) draw every cube as a cube array and keep the alpha test on in the stopgap pipelines, (2) a command
-that prepares a title's shaders, (3) use the set by default when a title has one. Stage 3 is not started.
+that prepares a title's shaders, (3) use the set by default when a title has one. Stage 3 is on by default, but its
+cold runs (criterion 5) are not done.
 
 ## Done criteria
 
@@ -92,7 +93,7 @@ Measured on an AMD RX 9070 XT with RADV and 6 workers, beside other jobs:
 - Capture kernels go into the title's pipeline archive, which builds them as the title starts. Without a set they
   are translated and compiled on the drawing thread at their first use.
 
-One run each with the option on, on the same machine. FPS is at the titles' caps of 30 and 60:
+One run each with the option on, before it was the default, on the same machine. FPS is at the titles' caps of 30 and 60:
 
 | | Total wait | Longest wait in a frame | Frames over 8 ms |
 |---|---|---|---|
@@ -105,6 +106,14 @@ One run each with the option on, on the same machine. FPS is at the titles' caps
   It took 114 ms before them. After a rebase onto 630f5c40 it took 110 ms, with 14 ms as the longest wait.
   Preparing the title again took 81 s on a busier machine, with 0.9 GB.
 - The frame that loads a race costs about 210 ms of render CPU with or without a set, and uploads 80 MB.
+
+## Stage 3
+
+- Stopgaps are on when the title's set has at least one usable stage as the title starts.
+  `RECOMP_LATTE_GENERIC_FIRST=0` turns them off. A title without a set skips the extra archive lookup.
+- `RECOMP_LATTE_SYNC_SHADERS=1` turns them off as well, also with `RECOMP_LATTE_GENERIC_FIRST=1`. It is for waiting for
+  the exact pipeline at each draw.
+- No title was measured with the new default yet.
 
 ## Friction
 

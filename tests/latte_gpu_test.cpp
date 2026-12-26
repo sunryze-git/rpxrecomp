@@ -4000,13 +4000,28 @@ void alpha_compare(AluRig &rig) {
         }
 }
 
+struct EnvGuard {
+    const char *name;
+    std::optional<std::string> previous;
+    explicit EnvGuard(const char *name) : name(name) {
+        if (const char *value = std::getenv(name)) previous = value;
+    }
+    ~EnvGuard() {
+        if (previous) setenv(name,previous->c_str(),1);
+        else unsetenv(name);
+    }
+};
+
 // Draws use a prepared stopgap until the exact pipeline is ready, then the exact one, and both test alpha alike.
 // A pair missing from the set never gets a stopgap.
 void stopgap_pipelines() {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
     if (!device.fast_pipeline_link) return;
-    setenv("RECOMP_LATTE_GENERIC_FIRST","1",1);
+    EnvGuard generic_env("RECOMP_LATTE_GENERIC_FIRST");
+    EnvGuard sync_env("RECOMP_LATTE_SYNC_SHADERS");
+    unsetenv("RECOMP_LATTE_GENERIC_FIRST");
+    unsetenv("RECOMP_LATTE_SYNC_SHADERS");
     constexpr uint64_t title = 13;
     const auto stored = [](uint32_t address, uint32_t size, const uint32_t *regs, unsigned count) {
         gx2::StoredShader out{std::string(reinterpret_cast<const char *>(ram+address),size),{}};
@@ -4122,6 +4137,27 @@ void stopgap_pipelines() {
         stages.write(i,good);
     }
     assert(compiled(~0u) != without);
+
+    // The first draw without an archived pipeline takes a stopgap, unless they are off or draws wait for their shaders.
+    const auto draws_stopgaps = [&] {
+        fs::remove(recipes_file);
+        AluRig rig(title);
+        alpha_compare(rig);
+        return rig.raster.take_counts().stopgaps != 0;
+    };
+    assert(draws_stopgaps());
+    setenv("RECOMP_LATTE_GENERIC_FIRST","0",1);
+    assert(!draws_stopgaps());
+    setenv("RECOMP_LATTE_GENERIC_FIRST","",1);
+    assert(draws_stopgaps());
+    setenv("RECOMP_LATTE_GENERIC_FIRST","1",1);
+    assert(draws_stopgaps());
+    setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
+    assert(!draws_stopgaps());
+    unsetenv("RECOMP_LATTE_GENERIC_FIRST");
+    assert(!draws_stopgaps());
+    unsetenv("RECOMP_LATTE_SYNC_SHADERS");
+    assert(draws_stopgaps());
 }
 
 void dirty_draw() {
@@ -11195,6 +11231,9 @@ void prepared_shaders() {
         return fs::path{};
     };
     if (!device.fast_pipeline_link) return;
+    // This counts what the exact pipelines take from the set.
+    hw::EnvGuard generic_env("RECOMP_LATTE_GENERIC_FIRST");
+    setenv("RECOMP_LATTE_GENERIC_FIRST","0",1);
     assert(!stored()->size());
     constexpr std::array names{".shaders",".shaderdata"};
 

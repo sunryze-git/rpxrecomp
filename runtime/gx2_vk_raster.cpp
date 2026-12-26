@@ -1736,8 +1736,8 @@ struct Raster::Impl {
     // Counts programs erased, so pointers into a program's reflection never outlive it unnoticed.
     uint64_t program_evict_epoch{};
     const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
-    // Draw with a stopgap pipeline that was compiled in advance until the exact one is ready.
-    const bool generic_first = std::getenv("RECOMP_LATTE_GENERIC_FIRST") != nullptr;
+    // Draw with a stopgap pipeline that was compiled in advance until the exact one is ready. Only with a prepared set.
+    bool generic_first{};
     std::vector<Packet> pending;
     unsigned recorded_draws{};
     std::vector<AttachmentSet> batch_attachments;
@@ -2112,6 +2112,9 @@ struct Raster::Impl {
             auto prefetched = archive.file.take_prefetched(dev);
             auto loaded = prefetched ? std::move(*prefetched) : archive.file.load();
             prepared_shaders = loaded.prepared ? std::move(loaded.prepared) : archive.file.load_prepared();
+            const char *stopgaps = std::getenv("RECOMP_LATTE_GENERIC_FIRST");
+            // A draw that waits for its shaders waits for the exact pipeline.
+            generic_first = !sync && (!stopgaps || std::string_view(stopgaps) != "0") && prepared_shaders->size();
             const auto prepared = [&](const StageDigest &digest) {
                 return prepared_shaders->state(digest) == PreparedShaders::State::Ready ? std::optional(digest) : std::nullopt;
             };
@@ -2344,7 +2347,6 @@ struct Raster::Impl {
 
     // Whether the libraries of the stopgap for this draw were compiled in advance. It must match Preparation::pair.
     bool stopgap_prepared(Program &program, const PipelineState &state) {
-        if (!prepared_shaders) return false;
         // Values the libraries depend on. Drivers that set them while drawing leave them at their defaults here.
         if (state.vs_soft_border || state.ps_textures != PsTextureMode::Normal || state.wireframe || state.remap_z ||
             state.clamp_z || state.provoking_last || state.alpha_to_coverage ||
@@ -4954,8 +4956,9 @@ struct Raster::Impl {
         };
         PipelineSlot *chosen{};
         Future exact;
-        if (generic_first && !ready(set, state)) pipeline_slot(set, state, PipelineUse::Archived);
-        if (generic_first && !ready(set, state) && stopgap_prepared(prog, state)) {
+        const bool use_stopgaps = generic_first && prepared_shaders->size();
+        if (use_stopgaps && !ready(set, state)) pipeline_slot(set, state, PipelineUse::Archived);
+        if (use_stopgaps && !ready(set, state) && stopgap_prepared(prog, state)) {
             // The stopgap does not depend on the vertex layout or on whether the draw tests alpha.
             auto open = state;
             if (prog.ps.reflection.caps.uses_alpha_test) open.alpha_test |= abi::kAlphaTestEnable;
@@ -4970,8 +4973,7 @@ struct Raster::Impl {
                     exact = {};
                 }
             }
-        } else if (generic_first && frame_timeline::enabled && !set.lookup(state,device.eds3_blend).future.valid() &&
-                   prepared_shaders && prepared_shaders->size()) {
+        } else if (use_stopgaps && frame_timeline::enabled && !set.lookup(state,device.eds3_blend).future.valid()) {
             log_unprepared(prog);
         }
         if (!chosen) chosen = &pipeline_slot(set,state,PipelineUse::Draw);
