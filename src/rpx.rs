@@ -751,7 +751,7 @@ impl Rpx {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1255,6 +1255,38 @@ mod tests {
             file[at..at + 2].copy_from_slice(&value.to_be_bytes());
         }
         file
+    }
+
+    /// A single return instruction and the export tables needed to exercise a title build.
+    pub(crate) fn module_with_exports(exports: &[Export]) -> Vec<u8> {
+        let table = |functions| {
+            let entries: Vec<_> = exports.iter().filter(|e| e.is_func == functions).collect();
+            let mut data = vec![0; 8 + 8 * entries.len()];
+            data[..4].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+            for (i, export) in entries.into_iter().enumerate() {
+                let at = 8 + 8 * i;
+                let name = data.len() as u32;
+                data[at..at + 4].copy_from_slice(&export.addr.to_be_bytes());
+                data[at + 4..at + 8].copy_from_slice(&name.to_be_bytes());
+                data.extend(export.name.as_bytes());
+                data.push(0);
+            }
+            data
+        };
+        elf_with_sections(&[
+            (0, 0, 0, 0, &[]),
+            (
+                1,
+                SHT_PROGBITS,
+                6,
+                0x0200_0000,
+                &0x4e80_0020u32.to_be_bytes(),
+            ),
+            (0, SHT_RPL_FILEINFO, 0, 0, &[0; 0x60]),
+            (7, SHT_RPL_EXPORTS, 0, 0, &table(true)),
+            (17, SHT_RPL_EXPORTS, 0, 0, &table(false)),
+            (0, SHT_STRTAB, 0, 0, b"\0.text\0.fexports\0.dexports\0"),
+        ])
     }
 
     #[test]

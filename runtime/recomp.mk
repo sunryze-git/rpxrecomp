@@ -4,7 +4,7 @@
 CC ?= cc
 # Use OPT=-O1 for faster rebuilds at the cost of slower guest execution.
 OPT ?= -O2
-HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
+HOST ?= $(if $(value CAFE_BUILD_ROOT),$(value CAFE_BUILD_ROOT)/host,$(abspath $(RUNTIME)/../build/recomp/host))
 # HOST can name the output directory: the shell and the submake take it as it is.
 shell_quote = '$(subst ','\'',$(1))'
 HOST_ARG = $(call shell_quote,HOST=$(subst $$,$$$$,$(HOST)))

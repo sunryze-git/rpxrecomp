@@ -69,6 +69,7 @@ impl Console {
         }
         let compiler = PowerPc {
             storage: Some(storage),
+            build_root: Some(self.output.clone()),
             mods_dirs: self
                 .mods
                 .is_dir()
@@ -81,5 +82,63 @@ impl Console {
             ..PowerPc::default()
         };
         compiler.title(&title, Some(self.output.join(format!("bundles/{id:016x}"))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overrides::tests::{all_coreinit_exports, tcl_exports};
+    use crate::rpx::tests::module_with_exports;
+    use std::fs;
+
+    #[test]
+    fn build_an_installed_game_with_its_update_into_a_separate_build_root() {
+        let scratch = title::Staging::new(&env::temp_dir().join("console")).unwrap();
+        let console = Console {
+            nand: scratch.path.join("nand"),
+            output: scratch.path.join("build tree"),
+            mods: scratch.path.join("mods"),
+        };
+        let games = console.nand.join("mlc/usr/title");
+        let base = games.join("00050000/12345678/code");
+        let update = games.join("0005000e/12345678/code");
+        let system = console.nand.join("slc/title/00050010/1000400a/code");
+        for folder in [&base, &update, &system] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let program = module_with_exports(&[]);
+        fs::write(base.join("game.rpx"), b"superseded").unwrap();
+        fs::write(update.join("game.rpx"), &program).unwrap();
+        fs::write(system.join("gx2.rpl"), &program).unwrap();
+        for (name, module) in [("coreinit", all_coreinit_exports()), ("tcl", tcl_exports())] {
+            fs::write(
+                system.join(format!("{name}.rpl")),
+                module_with_exports(&module.exports),
+            )
+            .unwrap();
+        }
+
+        console.build_game(0x0005_0000_1234_5678).unwrap();
+        let bundle = console.output.join("bundles/0005000012345678");
+        assert!(
+            fs::read(bundle.join("game.so"))
+                .unwrap()
+                .starts_with(b"\x7fELF")
+        );
+        let sources = fs::read_to_string(bundle.join("game.sources")).unwrap();
+        assert!(
+            sources
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("0005000e/12345678/code/game.rpx")
+        );
+        for name in ["gx2.rpl", "tcl.rpl", "coreinit.rpl"] {
+            assert!(sources.lines().any(|line| line.ends_with(name)));
+        }
+        let launcher = fs::read_to_string(bundle.join("game")).unwrap();
+        assert!(launcher.contains(console.output.join("host/cafe").to_str().unwrap()));
+        assert!(!console.output.join("host").exists() && !bundle.join("vol").exists());
     }
 }

@@ -1,7 +1,7 @@
 //! Compile and publish a PowerPC program, installed title or IOSU image without a frontend.
 use crate::{
     analysis, bundle::Build, cache, cemu_patch, emit, iosu, mods, output, overrides, package, rpx,
-    run_make, sha256, title,
+    sha256, title,
 };
 use overrides::Coreinit;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -204,6 +204,8 @@ pub struct PowerPc {
     pub build: bool,
     pub keep: bool,
     pub skip_host: bool,
+    /// Where to find the host for the generated launcher, independently of the bundle's location.
+    pub build_root: Option<PathBuf>,
 }
 
 impl Default for PowerPc {
@@ -228,6 +230,7 @@ impl Default for PowerPc {
             build: true,
             keep: false,
             skip_host: true,
+            build_root: None,
         }
     }
 }
@@ -362,7 +365,14 @@ impl PowerPc {
             println!("build with: make -C {} -f Makefile -j", sources.display());
             return Ok(());
         }
-        finish(target, "build", &name, &inputs, self.skip_host)?;
+        finish(
+            target,
+            "build",
+            &name,
+            &inputs,
+            self.skip_host,
+            self.build_root.as_deref(),
+        )?;
         println!("run with: {}", output.join(&name).display());
         Ok(())
     }
@@ -408,7 +418,14 @@ impl PowerPc {
             println!("build with: make -C {} -f Makefile -j", output.display());
             return Ok(());
         }
-        finish(target, "", &options.app, &inputs, self.skip_host)?;
+        finish(
+            target,
+            "",
+            &options.app,
+            &inputs,
+            self.skip_host,
+            self.build_root.as_deref(),
+        )?;
         println!("run with: {}", output.join(&options.app).display());
         Ok(())
     }
@@ -473,7 +490,7 @@ pub fn iosu(
         return Ok(());
     }
     // The MinGW rules can still build the import library when the host has not been built yet.
-    finish(target, "", "iosu", &inputs, false)
+    finish(target, "", "iosu", &inputs, false, None)
 }
 
 fn new_build(output: &Path, keep: bool) -> Result<Build, String> {
@@ -491,6 +508,7 @@ fn finish(
     name: &str,
     inputs: &[PathBuf],
     skip_host: bool,
+    build_root: Option<&Path>,
 ) -> Result<(), String> {
     let sources_dir = target.dir.join(sources);
     // A host that does not build must not cost the finished bundle. IOSU's Makefile has no host.
@@ -499,9 +517,9 @@ fn finish(
         && std::env::var_os("RPX_SKIP_HOST").is_none()
         && package::root().is_none()
     {
-        run_make(&sources_dir, "host")?;
+        crate::make_bundle(&sources_dir, "host", false, build_root)?;
     }
-    crate::make_bundle(&sources_dir, "all", skip_host)?;
+    crate::make_bundle(&sources_dir, "all", skip_host, build_root)?;
     let output = target.output().to_owned();
     target
         .publish(name, !sources.is_empty(), inputs)

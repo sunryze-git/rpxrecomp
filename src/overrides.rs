@@ -392,7 +392,7 @@ impl Overrides {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rpx::Export;
 
@@ -435,8 +435,7 @@ mod tests {
         assert_eq!(sound.links.len(), 2);
     }
 
-    #[test]
-    fn tcl_overrides_hardware_and_preserves_addrlib() {
+    pub(crate) fn tcl_exports() -> Rpx {
         let mut rpx = Rpx::from_code(0x0300_0000, 0x0300_01C0, &[0x4E80_0020; 3]);
         for (addr, name) in [
             (0x0300_1FE4, "AddrComputeSurfaceInfo"),
@@ -450,6 +449,12 @@ mod tests {
                 is_func: true,
             });
         }
+        rpx
+    }
+
+    #[test]
+    fn tcl_overrides_hardware_and_preserves_addrlib() {
+        let mut rpx = tcl_exports();
         let overrides = Overrides::tcl(&rpx).unwrap();
         assert_eq!(overrides.functions[&rpx.entry], "TCLEntry");
         assert_eq!(overrides.functions[&0x0300_D070], "TCLSubmitToRing");
@@ -477,8 +482,7 @@ mod tests {
         assert!(overrides.save_points.is_empty());
     }
 
-    #[test]
-    fn all_of_coreinit_keeps_only_the_loader_and_logging_on_the_host() {
+    pub(crate) fn all_coreinit_exports() -> Rpx {
         let mut rpx = coreinit_exports(0x0080_0000, 0x0010_0000);
         let names = ALL_HOST_EXPORTS
             .iter()
@@ -493,6 +497,12 @@ mod tests {
                 });
             }
         }
+        rpx
+    }
+
+    #[test]
+    fn all_of_coreinit_keeps_only_the_loader_and_logging_on_the_host() {
+        let rpx = all_coreinit_exports();
         let save_context = rpx
             .exports
             .iter()

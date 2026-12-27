@@ -86,12 +86,22 @@ fn build_jobs() -> usize {
 }
 
 pub fn run_make(dir: &Path, target: &str) -> Result<(), String> {
-    make_bundle(dir, target, false)
+    make_bundle(dir, target, false, None)
 }
 
-fn make_bundle(dir: &Path, target: &str, skip_host: bool) -> Result<(), String> {
+fn make_bundle(
+    dir: &Path,
+    target: &str,
+    skip_host: bool,
+    build_root: Option<&Path>,
+) -> Result<(), String> {
     let jobs = build_jobs();
     let mut command = Command::new("make");
+    if let Some(root) = build_root {
+        // Make changes directory before resolving the host path for the launcher.
+        let root = std::path::absolute(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        command.env("CAFE_BUILD_ROOT", root);
+    }
     if skip_host {
         command.env("RPX_SKIP_HOST", "1");
     }
