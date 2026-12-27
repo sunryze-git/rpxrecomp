@@ -3991,6 +3991,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     auto *ds = depths.get(s.image);
     // The descriptor reads only levels and layers the depth target drew, in a shape its image can view.
     const auto depth_view = [&] {
+        // A tiled color-order view needs the depth bytes retiled even at the target's full size.
+        if (!(s.use & 4) && s.tile_mode > 1 && s.tile_mode != 16) return false;
         const auto &target = *ds;
         const auto &info = target.image->info;
         const auto type = view_type(s);

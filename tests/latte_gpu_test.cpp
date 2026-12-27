@@ -10314,16 +10314,16 @@ void depth_as_r16() {
     assert(recorder.readback_plane(cpu.image,VK_IMAGE_ASPECT_COLOR_BIT,0,1,2) == zero);
 }
 
-// A texture smaller than the padded depth target it reads converts the target's bytes in the element
-// order its descriptor names.
-void cropped_depth_order() {
+// Both a cropped view and a full-size view read the target in the descriptor's tile order.
+void sampled_depth_order() {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     std::vector<float> z(64*64);
     for (uint32_t i = 0; i < z.size(); ++i) z[i] = float(i) / 4096;
     for (uint32_t format : {5u, 0x0eu})
-    for (uint32_t layers : {1u, 2u}) {
+    for (uint32_t layers : {1u, 2u})
+    for (bool cropped : {true,false}) {
         Resources resources(device,recorder);
         auto from = fixture_surface(0x30000,format);
         from.width = from.height = 64;
@@ -10344,8 +10344,10 @@ void cropped_depth_order() {
         }
         gx2::Texture tex{};
         tex.surface = from;
-        tex.surface.width = 56;
-        tex.surface.height = 60;
+        if (cropped) {
+            tex.surface.width = 56;
+            tex.surface.height = 60;
+        }
         gx2::calc_surface(tex.surface);
         assert(tex.surface.pitch == from.pitch && tex.surface.image_size == from.image_size);
         tex.view_num_mips = 1;
@@ -10356,8 +10358,17 @@ void cropped_depth_order() {
         for (bool depth_order : orders) {
             tex.surface.use = depth_order ? 4 : 1;
             const auto view = resources.sample(tex);
+            const auto aspect = VkImageAspectFlagBits(view.range.aspectMask);
+            if (cropped) assert(aspect == VK_IMAGE_ASPECT_COLOR_BIT);
+            if (!cropped && format == 0x0e && depth_order) assert(aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
             for (uint32_t layer = 0; layer < layers; ++layer)
-                texels.push_back(recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,bytes));
+                texels.push_back(recorder.readback_plane(view.image,aspect,0,layer,bytes));
+            if (!cropped && format == 0x0e) {
+                const auto shadow = resources.sample(tex,true);
+                for (uint32_t layer = 0; layer < layers; ++layer)
+                    assert(recorder.readback_plane(shadow.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,bytes) ==
+                           texels[texels.size()-layers+layer]);
+            }
         }
         resources.store_surface(from);
         for (size_t n = 0; n < texels.size(); ++n) {
@@ -10367,8 +10378,8 @@ void cropped_depth_order() {
         if (format == 0x0e)
             for (uint32_t layer = 0; layer < layers; ++layer) {
                 const auto expected = drawn(layer);
-                for (uint32_t y = 0; y < 60; ++y)
-                    assert(!std::memcmp(texels[layer].data() + y*56*4,&expected[y*64],56*4));
+                for (uint32_t y = 0; y < tex.surface.height; ++y)
+                    assert(!std::memcmp(texels[layer].data() + y*tex.surface.width*4,&expected[y*64],tex.surface.width*4));
             }
         recorder.finish(true);
     }
@@ -21804,7 +21815,7 @@ int main(int argc, char **argv) {
                 shadow_border_colors();
                 swizzled_border_kinds();
                 depth_as_r16();
-                cropped_depth_order();
+                sampled_depth_order();
             }
             else if (name == "color-array-views") { target_array_views(false); texel_reinterpret_gpu(); mip_texel_reinterpret_gpu(); depth_sampled_as_color(); }
             else if (name == "sparse-color-exports") sparse_color_exports(cp);
