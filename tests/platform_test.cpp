@@ -48,9 +48,12 @@ void test_datagrams() {
     };
     // The start of a datagram that is too long, with its sender. The rest is dropped.
     send("datagram");
+    CHECK(net::queued_bytes(receiver, true) == 8);
     CHECK(receive(4, MSG_PEEK) == 4 && memcmp(data, "data----", 8) == 0);
+    CHECK(net::queued_bytes(receiver, true) == 8);
     CHECK(receive(4, 0) == 4 && memcmp(data, "data----", 8) == 0);
     CHECK(length == sizeof address && address.sin_port == from.sin_port);
+    CHECK(net::queued_bytes(receiver, true) == 0);
     CHECK(receive(4, 0) == -1 && net::socket_errno() == EAGAIN);
     send("datagram");
     CHECK(receive(0, 0) == 0);
@@ -82,7 +85,11 @@ void test_out_of_band() {
 
     CHECK(send(client, "text", 4, 0) == 4);
     CHECK(ready(server, POLLIN | POLLPRI, 5000) == POLLIN);
-    CHECK(net::receive_from(server, data, sizeof data, MSG_DONTWAIT, nullptr, nullptr) == 4);
+    CHECK(net::queued_bytes(server, true) == 4);
+    CHECK(net::receive_from(server, data, 1, MSG_DONTWAIT, nullptr, nullptr) == 1 && data[0] == 't');
+    CHECK(net::queued_bytes(server, true) == 3);
+    CHECK(net::receive_from(server, data, sizeof data, MSG_DONTWAIT, nullptr, nullptr) == 3 && !memcmp(data, "ext", 3));
+    CHECK(net::queued_bytes(server, true) == 0);
     net::close_socket(client);
     net::close_socket(server);
     net::close_socket(listener);
@@ -101,7 +108,12 @@ void test_linger() {
     CHECK(set(1, 5).l_onoff && set(1, 5).l_linger == 5);
     CHECK(set(1, 0).l_onoff && set(1, 0).l_linger == 0);
     // A time of 0 would reset the connection on close.
-    CHECK(set(1, 0x10000).l_linger >= 0xFFFF);
+    CHECK(set(1, 0xFFFF).l_linger == 0xFFFF);
+#ifdef _WIN32
+    CHECK(set(1, 0x10000).l_linger == 0xFFFF);
+#else
+    CHECK(set(1, 0x10000).l_linger == 0x10000);
+#endif
     CHECK(set(0x10000, 5).l_onoff);
     CHECK(!set(0, 0).l_onoff);
     net::close_socket(fd);
@@ -118,8 +130,12 @@ void test_close() {
     const linger option = net::linger_option(1, 5);
     CHECK(setsockopt(client, SOL_SOCKET, SO_LINGER, (const char *)&option, sizeof option) == 0);
     static char data[1 << 16];
-    for (int i = 0; i < 4096 && send(client, data, sizeof data, 0) > 0; i++) {}
-    CHECK(net::socket_errno() == EAGAIN);
+    int sent = 0;
+    for (int i = 0; i < 4096; i++) {
+        sent = send(client, data, sizeof data, 0);
+        if (sent <= 0) break;
+    }
+    CHECK(sent == -1 && net::socket_errno() == EAGAIN);
     net::close_socket(client);
     int type;
     socklen_t length = sizeof type;
