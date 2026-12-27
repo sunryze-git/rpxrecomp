@@ -33,7 +33,9 @@ a title without starting Cafe. The [command line](usage.md#using-the-platform-wi
 For example, when you add an update, the installer reports the base game that needs compiling, if
 one is present. The [console service](../src/platform.rs) selects its installed code, overlay, system
 libraries, enabled mods and output directory. Cafe can show progress and offer to cancel. Neither
-frontend needs to select the libraries or infer an ID from a log message.
+frontend needs to select the libraries or infer an ID from a log message. On Linux the compiler
+records the selected code mods in the bundle's build report. Both clients can tell when the
+patches, hooks or presets have changed since the last successful build.
 
 The Rust library builds a bundle without building a frontend by default. The command line also
 supports the original combined build for raw RPX files and title directories. The C++ management

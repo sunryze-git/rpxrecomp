@@ -19,6 +19,8 @@ pub struct Options {
     pub llvm: bool,
     /// What `OSGetTitleID` returns unless `RECOMP_TITLE_ID` overrides it.
     pub title_id: u64,
+    /// Hashes of the code mods compiled into this title, in application order.
+    pub code_mods: Vec<[u8; 32]>,
     /// The executable's path, relative to the output directory.
     pub app: String,
     /// The guest process the program runs as; root for root.rpx and the master otherwise.
@@ -1107,6 +1109,16 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     let mut hooks = BTreeSet::new();
     let mut header = String::from("#pragma once\n");
     let mut rules = String::from(".DEFAULT_GOAL := all\n");
+    if options.title_id != 0 {
+        rules.push_str("export RPX_CODE_MODS :=");
+        for hash in &options.code_mods {
+            rules.push(' ');
+            for byte in hash {
+                write!(rules, "{byte:02x}").unwrap();
+            }
+        }
+        rules.push('\n');
+    }
     let slot = options
         .slot
         .unwrap_or(if modules[0].name.eq_ignore_ascii_case("root") {

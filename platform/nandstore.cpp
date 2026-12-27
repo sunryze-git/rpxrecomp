@@ -1218,16 +1218,33 @@ bool NandStore::swapFolders(const QString &one, const QString &other) {
 #endif
 }
 
-QString NandStore::programHash(const QString &id) {
-    // The recompiler lists the files of a build as sha256sum does, the program first.
-    const QDir bundle(output_directory() + "/bundles/" + id.toLower());
+QDir NandStore::bundles() { return QDir(output_directory() + "/bundles"); }
+
+namespace {
+QString game_program(const QString &id) {
+    const QDir bundle(NandStore::bundles().filePath(id.toLower()));
     for (const QString &name : bundle.entryList({"*.sources"}, QDir::Files)) {
         const QString program = bundle.filePath(name.chopped(8));
-        if (!QFileInfo::exists(program + ".so") && !QFileInfo::exists(program + ".dll")) continue;
-        QFile file(bundle.filePath(name));
-        if (file.open(QIODevice::ReadOnly)) return QString::fromLatin1(file.read(64));
+        if (QFileInfo::exists(program + ".so") || QFileInfo::exists(program + ".dll")) return program;
     }
     return {};
+}
+} // namespace
+
+QString NandStore::programHash(const QString &id) {
+    // The recompiler lists the files of a build as sha256sum does, the program first.
+    const QString program = game_program(id);
+    if (program.isEmpty()) return {};
+    return QString::fromLatin1(head(program + ".sources", 64));
+}
+
+std::optional<QString> NandStore::compiledMods(const QString &id) {
+    const QString program = game_program(id);
+    if (program.isEmpty()) return {};
+    const auto record = QJsonDocument::fromJson(contents(program + ".so.build.json")).object();
+    const auto mods = record.value("code_mods");
+    if (!mods.isString()) return {};
+    return mods.toString();
 }
 
 void NandStore::play(const QString &id, const QString &name, bool outdated, bool held) {

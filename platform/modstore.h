@@ -60,6 +60,6 @@ private:
     QString root, outcome, last_imported;
     QStringList problems;
     QList<QVariantMap> entries;
-    QMap<QString, QString> built; // by title ID, its code mods at the last build, once they changed since
+    QMap<QString, QString> built; // fallback for bundles without a record of their code mods
     bool success = false;
 };

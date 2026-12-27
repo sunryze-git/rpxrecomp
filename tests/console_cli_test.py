@@ -8,6 +8,9 @@ import tarfile
 import tempfile
 
 repo = Path(__file__).resolve().parents[1]
+sys.path.append(str(repo / "packaging/linux/tests"))
+from fixtures import rpx
+
 helper = Path(sys.argv[1]).resolve()
 cargo = subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "rpxrecomp", "--message-format=json",
                         "--manifest-path", repo / "Cargo.toml"], check=True, text=True, stdout=subprocess.PIPE)
@@ -19,7 +22,8 @@ with tempfile.TemporaryDirectory() as scratch:
     (build / "host").mkdir(parents=True)
     (build / "host/rpx-services").symlink_to(helper)
     env = {key: value for key, value in os.environ.items() if key not in
-           ("DISPLAY", "WAYLAND_DISPLAY", "RECOMP_MODS_DIR", "RECOMP_LATTE_CACHE_DIR", "CAFE_PACKAGE_ROOT", "FW_BODY")}
+           ("DISPLAY", "WAYLAND_DISPLAY", "RECOMP_MODS_DIR", "RECOMP_LATTE_CACHE_DIR", "CAFE_PACKAGE_ROOT", "FW_BODY",
+            "MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"),
                CAFE_REPO=str(repo), CAFE_DUMPS=str(home / "dump"), RECOMP_NAND=str(nand), CAFE_BUILD_ROOT=str(build))
 
@@ -83,6 +87,36 @@ with tempfile.TemporaryDirectory() as scratch:
     assert not console("mods", "list")["mods"][0]["enabled"]
     console("mods", "remove", "example")
     assert not console("mods", "list")["mods"]
+
+    # A separate compiler process can rebuild the game without a Cafe window to acknowledge it.
+    code = home / "Game Folder/code"
+    code.mkdir(parents=True)
+    (code / "app.xml").write_text(f"<app><title_id>{game}</title_id></app>")
+    (code / "test.rpx").write_bytes(rpx())
+    bundle = build / "bundles" / game
+    compile_game = [tool, code.parent, "--nand", "--no-host", "--backend", "c", "--mods-dir", nand / "mods", "-o", bundle]
+    (mod / "mod.toml").write_text(f'[mod]\ntitle_ids="{game}"\ncode_hooks=["02000000"]\npatches=["patch.txt"]\n[presets]\n$fps=60\n')
+    (mod / "patch.txt").write_text("[test]\nmoduleMatches=0\n0x02000000=.uint 1\n")
+    console("mods", "import", mod)
+    assert console("mods", "list")["rebuild"] == [game]
+    subprocess.run(compile_game, check=True, env=env, stdout=subprocess.PIPE, timeout=60)
+    assert console("mods", "list")["rebuild"] == []
+    # Editing a patch outside either frontend is visible even with no per-user rebuild history.
+    patch = nand / "mods/example/patch.txt"
+    patch.write_text(patch.read_text().replace(".uint 1", ".uint 2"))
+    assert console("mods", "list", XDG_CONFIG_HOME=str(home / "fresh"))["rebuild"] == [game]
+    patch.write_bytes((mod / "patch.txt").read_bytes())
+    assert console("mods", "list")["rebuild"] == []
+    console("mods", "disable", "example")
+    assert console("mods", "list")["rebuild"] == [game]
+    (code / "test.rpx").write_bytes(b"broken")
+    assert subprocess.run(compile_game, env=env, capture_output=True, timeout=15).returncode
+    assert console("mods", "list")["rebuild"] == [game]
+    (code / "test.rpx").write_bytes(rpx())
+    subprocess.run(compile_game, check=True, env=env, stdout=subprocess.PIPE, timeout=60)
+    assert console("mods", "list")["rebuild"] == []
+    console("mods", "enable", "example")
+    assert console("mods", "list")["rebuild"] == [game]
 
     cache = home / "cache/rpxrecomp/latte/vulkan"
     cache.mkdir(parents=True)

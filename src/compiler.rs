@@ -108,28 +108,33 @@ impl Placed {
 /// Patches, with the name of the file or the mod they come from.
 pub type PatchFiles = Vec<(String, cemu_patch::Patch)>;
 
+fn patch_source(file: &str) -> Result<String, String> {
+    std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))
+}
+
 /// `presets` are for the names that the file itself gives no value.
 pub fn read_patch(
     file: &str,
     presets: &BTreeMap<String, String>,
 ) -> Result<cemu_patch::Patch, String> {
-    let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-    cemu_patch::Patch::parse(file, &source, presets)
+    cemu_patch::Patch::parse(file, &patch_source(file)?, presets)
 }
 
+/// Return the code hashes in application order. Match codeHash in platform/modstore.cpp.
 fn load_mods(
     roots: &[PathBuf],
     title_id: u64,
     program: &Path,
     hooks: &mut BTreeSet<u32>,
     patches: &mut PatchFiles,
-) -> Result<(), String> {
+) -> Result<Vec<[u8; 32]>, String> {
     let mut found = Vec::new();
     for root in roots {
         found.extend(mods::discover_for_title(root, title_id));
     }
     found.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
     let mut discovered = Vec::new();
+    let mut hashes = Vec::new();
     let mut hash = None;
     for m in found {
         if m.patches.is_empty() && m.code_hooks.is_empty() {
@@ -150,10 +155,20 @@ fn load_mods(
             }
         }
         let mut patch = cemu_patch::Patch::default();
+        let mut code = Vec::new();
         for file in &m.patches {
             let file = file.to_str().ok_or("non-UTF-8 mod patch path")?;
-            patch.join(read_patch(file, &m.presets)?);
+            let source = patch_source(file)?;
+            patch.join(cemu_patch::Patch::parse(file, &source, &m.presets)?);
+            code.extend(sha256::digest(source.as_bytes()));
         }
+        for hook in &m.code_hooks {
+            code.extend(format!("{hook} ").as_bytes());
+        }
+        for (name, value) in &m.presets {
+            code.extend(format!("{name} {value}\n").as_bytes());
+        }
+        hashes.push(sha256::digest(&code));
         if !m.patches.is_empty() {
             discovered.push((format!("mod {}", m.id), patch));
         }
@@ -166,7 +181,7 @@ fn load_mods(
         hooks.extend(m.code_hooks);
     }
     patches.splice(..0, discovered);
-    Ok(())
+    Ok(hashes)
 }
 
 /// Inputs and translation policy shared by title and standalone builds.
@@ -265,7 +280,7 @@ impl PowerPc {
         let mut hooks = self.hooks;
         let mut patches = self.patches;
         println!("{}: title {:016x}", title.name, title.id);
-        load_mods(
+        options.code_mods = load_mods(
             &self.mods_dirs,
             title.id,
             &title.program,

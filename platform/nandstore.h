@@ -126,8 +126,11 @@ public:
     static QByteArray testedFirmware;
     // What the console calls a system app, whether anything holds it or not, or empty for another title.
     static QString systemName(uint64_t id);
+    static QDir bundles();
     // SHA-256 of the program that a game (id in hex) was last compiled from, or empty.
     static QString programHash(const QString &id);
+    // An empty string means no code mods. Older builds did not record the selection.
+    static std::optional<QString> compiledMods(const QString &id);
 
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;

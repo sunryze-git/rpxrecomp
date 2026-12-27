@@ -35,6 +35,7 @@ QStringList titleIds(const mods::Mod &mod) {
 
 const QString built_key = "mods/built";
 
+// Match the compiler's record of the patches, hooks and presets it actually used.
 QString codeHash(const mods::Mod &mod) {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     for (const auto &path : mod.patches) {
@@ -369,12 +370,16 @@ int ModStore::titleEnabledModCount(const QString &titleId) const {
 }
 
 bool ModStore::titleNeedsRebuild(const QString &titleId) const {
+    if (const auto compiled = NandStore::compiledMods(titleId)) return *compiled != codeMods(titleId);
     const auto last = built.constFind(titleId.toLower());
     return last != built.cend() && *last != codeMods(titleId);
 }
 
 QStringList ModStore::titlesNeedingRebuild() const {
     QStringList ids = built.keys();
+    ids += NandStore::bundles().entryList({"00050000????????"}, QDir::Dirs);
+    ids.removeDuplicates();
+    ids.sort();
     ids.removeIf([this](const QString &id) { return !titleNeedsRebuild(id); });
     return ids;
 }

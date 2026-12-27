@@ -44,6 +44,8 @@ def main():
         return
     config.update(wall_s=round(elapsed, 4), max_child_rss_kib=usage.ru_maxrss,
                   bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    if "RPX_CODE_MODS" in os.environ:
+        config["code_mods"] = os.environ["RPX_CODE_MODS"]
     try:
         sections = subprocess.check_output(["size", "-A", target], text=True)
         match = re.search(r"^\.text\s+(\d+)", sections, re.M)
