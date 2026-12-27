@@ -571,7 +571,6 @@ public:
         draws = 0;
         draw_ns = 0;
         c.resources.next_frame();
-        c.raster.next_frame();
         if (((frame + 1) % 120) == 0) c.raster.maybe_save_caches();
         const uint32_t next_frame = ++frame;
         script_input();

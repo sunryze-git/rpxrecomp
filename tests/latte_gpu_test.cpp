@@ -5449,14 +5449,14 @@ void replaced_textures(bool hle) {
     rig.resources.end_batch();
 }
 
-// The draws of a frame start on the GPU after the first 128, and then after each 512.
+// Keep submitting every 128 draws so tile/mobile GPUs stay overlapped with CPU recording.
 void submission_cadence() {
     ReuseRig rig(false);
     uint8_t shade = 0;
     const auto draws_to_submission = [&] {
         ++shade;
         rig.color_constants(shade,uint8_t(100+shade));
-        for (unsigned n = 1; n <= 2048; ++n) {
+        for (unsigned n = 1; n <= 512; ++n) {
             rig.draw(0,{shade,uint8_t(100+shade)});
             if (rig.rec.take_activity().submissions) return n;
         }
@@ -5474,22 +5474,18 @@ void submission_cadence() {
         assert(std::chrono::steady_clock::now() < deadline);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    for (unsigned frame = 0; frame < 2; ++frame) {
-        rig.raster.flush();
-        rig.rec.finish(false);
-        rig.raster.next_frame();
-        rig.rec.take_activity();
-        expect(128,"first");
-        expect(512,"second");
-        expect(512,"third");
-        // A submission that the guest asks for restarts the count, but not the frame.
-        for (unsigned n = 0; n < 100; ++n) rig.draw(0,{shade,uint8_t(100+shade)});
-        rig.raster.flush();
-        rig.rec.finish(false);
-        rig.rec.take_activity();
-        expect(512,"after the guest's submission");
-        rig.check("cadence");
-    }
+    rig.raster.flush();
+    rig.rec.finish(false);
+    rig.rec.take_activity();
+    expect(128,"first");
+    expect(128,"second");
+    // A submission that the guest asks for restarts the count.
+    for (unsigned n = 0; n < 100; ++n) rig.draw(0,{shade,uint8_t(100+shade)});
+    rig.raster.flush();
+    rig.rec.finish(false);
+    rig.rec.take_activity();
+    expect(128,"after the guest's submission");
+    rig.check("cadence");
     rig.resources.end_batch();
 }
 
@@ -5537,7 +5533,7 @@ void replaced_texture_slots() {
 // in the middle of draws, which must not free the slots that the draw took over from the last one.
 void reused_texture_slots() {
     constexpr uint32_t texture_ps = 0x3600, texels = 0x40000;
-    constexpr unsigned count = 140;
+    constexpr unsigned count = 190;
     ReuseRig rig(false);
     auto &state = rig.state;
     state.vertex_textures[0].surface.image = rig.shifts+0x4000;
@@ -5552,16 +5548,25 @@ void reused_texture_slots() {
     tex.view_num_mips = tex.view_num_slices = 1;
     tex.component_map = 0x00010203;
     state.pixel_texture_set[0] = true;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto surface = fixture_surface(texels+i*0x2000);
+        for (uint32_t offset = 0; offset < surface.image_size; offset += 4)
+            gpu_word(surface.image+offset,0xff000000 | (i & 1 ? 0x100 : 1));
+    }
     rig.program(rig.texture_vs,72,texture_ps,uint32_t(words.size()*4));
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while (rig.draw(0,{}).pipeline_lookups) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const auto submissions = [&] { return rig.rec.take_activity().submissions; };
     rig.raster.flush();
+    rig.rec.finish(false);
     rig.rec.clear(rig.resources.color(state.color_buffers[0].surface).image,{0,0,0,1});
     submissions();
     unsigned shared = 0;
     for (unsigned i = 0; i < count; ++i) {
-        tex.surface = fixture_surface(texels+i*0x1000);
-        for (uint32_t offset = 0; offset < tex.surface.image_size; offset += 4)
-            gpu_word(tex.surface.image+offset,0xff000000 | (i & 1 ? 0x100 : 1));
+        tex.surface = fixture_surface(texels+i*0x2000);
         state.textures_gen[1] = state.texture_slot_gen[1][0] = ++rig.gen;
         rig.draw(0,{});
         shared += !rig.draw(0,{}).stage_lookups;
@@ -5569,9 +5574,9 @@ void reused_texture_slots() {
     assert(shared > count/2);
     const auto submitted = submissions();
     std::printf("reused texture slots: %u draws in %llu early submissions\n",2*count,(unsigned long long)submitted);
-    // Without pressure only the first 128 draws are submitted early.
-    if (gx2::vk::hidden_by_environment("largeBindlessHeap")) assert(submitted > 1);
-    else assert(submitted == 1);
+    // Without pressure only the 128-draw cadence submits early (2 times in 380 draws).
+    if (gx2::vk::hidden_by_environment("largeBindlessHeap")) assert(submitted > 2);
+    else assert(submitted == 2);
     std::fill(rig.columns.begin(),rig.columns.begin()+16,ReuseRig::Color{0,0});
     std::fill(rig.columns.begin()+16,rig.columns.end(),ReuseRig::Color{count,count});
     rig.check("reused texture slots");

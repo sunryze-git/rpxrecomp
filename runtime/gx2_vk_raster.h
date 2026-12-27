@@ -16,7 +16,6 @@ public:
     void draw(const State &, uint32_t mode, uint32_t count, uint32_t type, uint32_t indices,
               uint32_t offset, uint32_t instances, bool mask_colors = false, std::span<const uint8_t> immediate = {});
     void flush();
-    void next_frame();
     // Clears and resolves wait in the draw batch when they can, so the scopes around them can load the
     // clear, drop stores nobody reads and resolve as they end.
     void clear_color(const Surface &, uint32_t mip, uint32_t layer, const float rgba[4]);
