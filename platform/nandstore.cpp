@@ -1,5 +1,6 @@
 #include "nandstore.h"
 #include "titlecatalog.h"
+#include "../runtime/platform.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -24,7 +25,6 @@
 #else
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -191,11 +191,12 @@ QString first_names(const QStringList &names) {
 // The lock a running host holds on its NAND.
 bool lock_exclusive(QFile &file) {
 #ifdef Q_OS_WIN
+    // The runtime can retry after a restart. A UI status check must return immediately.
     OVERLAPPED at{};
     return LockFileEx(HANDLE(_get_osfhandle(file.handle())), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
                       &at);
 #else
-    return flock(file.handle(), LOCK_EX | LOCK_NB) == 0;
+    return platform::try_lock_file(file.handle());
 #endif
 }
 
