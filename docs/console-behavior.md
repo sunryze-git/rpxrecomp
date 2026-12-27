@@ -140,8 +140,8 @@ here. Our code: `timer_main` in `runtime/contexts.cpp`.
 Not known: how often the console has a new sample, and how many a late reader gets. Without a paired GamePad, `VPADRead`
 reports `VPAD_READ_INVALID_CONTROLLER` on every read.
 
-Ours returns one new sample at each `VPADRead` of the program in the foreground, however fast it reads
-(`runtime/input.cpp`).
+Ours buffers up to 16 reports in a newest-first ring (`VPADRead` returns `0` with `-1` when no new sample is ready) and
+approximates held live input at 5 ms intervals (`runtime/input.cpp`).
 
 ## GPU completion
 

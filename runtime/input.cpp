@@ -6,6 +6,8 @@
 #include "runtime.h"
 #include "input_recording.h"
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -42,31 +44,43 @@ struct MotionReference {
 };
 ProcessLocal<MotionReference> g_motion;
 
-// Repeated corrections drift off a rotation. vpad.rpl (0x0200829C) also re-orthonormalizes after each.
-Direction orthonormal(const Direction &d) {
-    Vec3 x = d.x * (1 / d.x.length());
-    Vec3 z = x.cross(d.y);
-    z = z * (1 / z.length());
-    return {x, z.cross(x), z};
+// vpad.rpl 0x0200829C adjusts all three axes together. Bound the loop for invalid guest matrices.
+Direction orthonormal(Direction d) {
+    for (int i = 0; i < 16; ++i) {
+        auto unit = [](Vec3 v) { return v.length() > 0 ? v * (1 / v.length()) : Vec3{}; };
+        Vec3 x = unit(d.x), y = unit(d.y), z = unit(d.z);
+        Vec3 a = y.cross(z), b = z.cross(x), c = x.cross(y);
+        if (!(a.length() > 0 && b.length() > 0 && c.length() > 0)) return d;
+        d = {(x + unit(a)) * 0.5f, (y + unit(b)) * 0.5f, (z + unit(c)) * 0.5f};
+        if (a.length() + b.length() + c.length() >= 2.999f) break;
+    }
+    return d;
 }
 
-void write_motion(uint32_t out, const display::pad::Motion &sample) {
-    auto vector = [](uint32_t addr, Vec3 v) {
-        stf32(addr, v.x);
-        stf32(addr + 4, v.y);
-        stf32(addr + 8, v.z);
-    };
+constexpr uint32_t kStatusSize = 0xAC, kTouchOffset = 0x52;
+struct Status {
+    be32 words[kStatusSize / 4]{};
+    void scalar(uint32_t offset, float value) { words[offset / 4] = f32_store_(value); }
+    void vector(uint32_t offset, Vec3 v) {
+        scalar(offset, v.x);
+        scalar(offset + 4, v.y);
+        scalar(offset + 8, v.z);
+    }
+};
+static_assert(sizeof(Status) == kStatusSize);
+
+void write_motion(Status &out, const display::pad::Motion &sample) {
     auto &ref = *g_motion;
     Vec3 acc = sample.acc;
     float magnitude = acc.length();
-    vector(out + 0x1C, acc);
-    stf32(out + 0x28, magnitude);
-    stf32(out + 0x2C, (acc - ref.previous_acc).length());
+    out.vector(0x1C, acc);
+    out.scalar(0x28, magnitude);
+    out.scalar(0x2C, (acc - ref.previous_acc).length());
     ref.previous_acc = acc;
-    stf32(out + 0x30, magnitude ? std::hypot(acc.x, acc.y) / magnitude : 1);
-    stf32(out + 0x34, magnitude ? -acc.z / magnitude : 0);
-    vector(out + 0x38, sample.gyro);
-    vector(out + 0x44, sample.angle + ref.angle_offset);
+    out.scalar(0x30, magnitude ? std::hypot(acc.x, acc.y) / magnitude : 1);
+    out.scalar(0x34, magnitude ? -acc.z / magnitude : 0);
+    out.vector(0x38, sample.gyro);
+    out.vector(0x44, sample.angle + ref.angle_offset);
     Direction dir = ref.base * sample.dir;
     // vpad.rpl 0x02002A88 uses acceleration near 1 g to bring the vertical back to world down.
     ref.correction = 0;
@@ -74,17 +88,22 @@ void write_motion(uint32_t out, const display::pad::Motion &sample) {
         Vec3 down = dir.transform(acc) * (1 / magnitude);
         Vec3 axis = down.cross({0, -1, 0});
         float scale = 1 - std::abs(magnitude - 1) / ref.tolerance;
-        if (axis.length() > 1e-6f) {
-            ref.correction = ref.weight * scale * scale;
+        float k = ref.weight * scale * scale;
+        Vec3 target = down * (1 - k) + Vec3{0, -k, 0};
+        if (target.length() > 0) ref.correction = (down - target * (1 / target.length())).length();
+        float sine = axis.length();
+        if (sine > 0) {
+            float angle = std::atan2(k * sine, 1 - k - k * down.y);
             Direction correction;
-            correction.rotate(axis * (ref.correction / (2 * std::numbers::pi_v<float>)));
-            ref.base = orthonormal(correction * ref.base);
-            dir = ref.base * sample.dir;
+            correction.rotate(axis * (angle / (sine * 2 * std::numbers::pi_v<float>)));
+            dir = correction * dir;
         }
+        dir = orthonormal(dir);
+        ref.base = dir * sample.dir.transpose();
     }
-    vector(out + 0x6C, dir.x);
-    vector(out + 0x78, dir.y);
-    vector(out + 0x84, dir.z);
+    out.vector(0x6C, dir.x);
+    out.vector(0x78, dir.y);
+    out.vector(0x84, dir.z);
 }
 
 struct Accelerometer {
@@ -108,12 +127,86 @@ void write_calibration(uint32_t out, const Calibration &param) {
     stf32(out + 8, param.scale_y);
 }
 
-// The part of the controller status this runtime fills in. The structure is 0xAC bytes.
-constexpr uint32_t kStatusSize = 0xAC, kTouchOffset = 0x52;
+// vpad.rpl 0x02007094 works in panel space. Keep the last point through release while the
+// limited position catches up and the second filter continues along the stroke.
+struct TouchFilter {
+    Vec3 cur, prev, older, limited, smooth, second, velocity;
+    int count = 0;
+    bool touched = false;
+    float radius = 0, next_radius = 0, jitter = 0, speed = 0, blend = 0;
+
+    void update(Status &out, const input_recording::Sample &pad) {
+        TouchData points[3]{};
+        auto &raw = points[0];
+        raw.touched = pad.touched;
+        raw.validity = pad.touched ? 0 : kTouchInvalid;
+        speed *= 0.98f;
+        constexpr float kPanelScale = 4095.f / 1280.f;
+        if (pad.touched) {
+            raw.x = pad.touch_x;
+            raw.y = pad.touch_y;
+            Vec3 point{raw.x * kPanelScale, (720.f - raw.y) * kPanelScale, 0};
+            radius = next_radius;
+            jitter *= 0.98f;
+            if (count < 0) {
+                if (count >= -2) jitter += 0.6f;
+                count = 1;
+            } else {
+                count = std::min(count + 1, 4);
+                speed += ((point - cur).length() - speed) * 0.2f;
+                Vec3 a = prev - older, b = point - cur;
+                if (count >= 4 && a.length() > 10 && b.length() > 10 &&
+                    a.dot(b) < 0.98f * a.length() * b.length()) jitter += 0.6f;
+            }
+            older = prev;
+            prev = cur;
+            cur = point;
+        } else {
+            radius = std::max(radius - 8.9f, 0.f);
+            if (count > 0) {
+                if (count <= 2) jitter += 0.6f;
+                count = -1;
+            } else count = std::max(count - 1, -3);
+        }
+        jitter = std::min(jitter, 10.f);
+        float t = jitter < 0.01f ? 0 : std::min(jitter, 1.f);
+        next_radius = 89 * t;
+        Vec3 step{};
+        if (!touched && count > 0) {
+            older = prev = limited = smooth = second = cur;
+            speed = 0;
+            velocity = {};
+            touched = true;
+        } else {
+            Vec3 delta = limited - cur;
+            if (delta.length() > radius) limited = cur + delta * (radius / delta.length());
+            Vec3 d = (limited - smooth) * (1 - 0.6f * t);
+            smooth = smooth + d;
+            velocity = velocity + (d - velocity) * 0.3f;
+            touched = count > 0 || (touched && d.dot(d) >= 0.01f);
+            if (touched && velocity.length() > 0) step = velocity * (speed / velocity.length());
+        }
+        if (count > 0) {
+            blend = std::min(blend + 0.1f, 1.f);
+            second = second + (smooth - second) * blend;
+        } else {
+            blend = 0;
+            second = second + step;
+        }
+        auto filtered = [&](TouchData &point, Vec3 v) {
+            point.x = uint16_t(std::clamp(std::lround(v.x / kPanelScale), 0L, 65535L));
+            point.y = uint16_t(std::clamp(std::lround(720.f - v.y / kPanelScale), 0L, 65535L));
+            point.touched = touched;
+            point.validity = touched ? 0 : kTouchInvalid;
+        };
+        filtered(points[1], smooth);
+        filtered(points[2], second);
+        memcpy(reinterpret_cast<uint8_t *>(&out) + kTouchOffset, points, sizeof points);
+    }
+};
+
 constexpr int32_t kReadNoSamples = -1;
 constexpr uint32_t kButtonHome = 0x0002;
-// The buttons the program's last VPADRead reported.
-ProcessLocal<uint32_t> g_previous_buttons;
 // HOME as the last VPADRead of any process saw it.
 bool g_home_held = false;
 
@@ -132,20 +225,79 @@ input_recording::Sample read_controller() {
     return sample;
 }
 
+struct Reports {
+    using Clock = std::chrono::steady_clock;
+    // SDL and headless input expose snapshots without report timestamps. Approximate a held
+    // pad at 5 ms intervals, sampling the latest snapshot at the end of each batch.
+    static constexpr auto period = std::chrono::milliseconds(5);
+    Clock::time_point next{};
+    input_recording::Sample last;
+    TouchFilter filter;
+    std::array<Status, 16> ring;
+    uint32_t write = 0, available = 0, previous = 0;
+
+    void push(const input_recording::Sample &pad) {
+        auto &out = ring[write];
+        write = (write + 1) % ring.size();
+        if (available < ring.size()) ++available;
+        out.words[0] = pad.buttons;
+        out.words[1] = pad.buttons & ~previous;
+        out.words[2] = ~pad.buttons & previous;
+        previous = pad.buttons;
+        auto &origin = *g_origin;
+        out.scalar(0x0C, std::clamp(pad.left_x - origin.lx, -1.f, 1.f));
+        out.scalar(0x10, std::clamp(pad.left_y - origin.ly, -1.f, 1.f));
+        out.scalar(0x14, std::clamp(pad.right_x - origin.rx, -1.f, 1.f));
+        out.scalar(0x18, std::clamp(pad.right_y - origin.ry, -1.f, 1.f));
+        write_motion(out, pad.motion);
+        filter.update(out, pad);
+    }
+
+    uint32_t sample(Clock::time_point now) {
+        // CAFEPAD1 stores one sample per read, including calibration reads, with no timing data.
+        bool recorded = recording().active();
+        auto pad = read_controller();
+        if (!recorded && now < next && !memcmp(&pad, &last, sizeof pad)) return 0;
+        uint32_t callback = 0;
+        if (!recorded && next != Clock::time_point{} && now >= next) {
+            auto missed = (now - next) / period;
+            if (missed < int64_t(ring.size())) {
+                for (int64_t i = 0; i < missed; ++i) {
+                    push(last);
+                    if (auto fn = calibration_sample()) callback = fn;
+                }
+            }
+            next = now + period - (now - next) % period;
+        } else {
+            next = now + period;
+        }
+        last = pad;
+        push(pad);
+        if (auto fn = calibration_sample()) callback = fn;
+        return callback;
+    }
+};
+ProcessLocal<Reports> g_reports;
+
 } // namespace
 
 HLE(VPADRead) {
-    uint32_t status = ARG(1), error = ARG(3);
-    if (!kernel::in_foreground()) {
-        if (error) st32(error, (uint32_t)kReadNoSamples);
+    uint32_t chan = ARG(0), status = ARG(1), count = ARG(2), error = ARG(3);
+    if (chan != 0 || !kernel::in_foreground() || !count) {
+        if (error) st32(error, uint32_t(kReadNoSamples));
         RETURN(0);
     }
-    if (error) st32(error, 0);
-    if (!ARG(2)) RETURN(0);
-    memset(MEM(status), 0, kStatusSize);
-    const auto pad = read_controller();
-    const uint32_t buttons = pad.buttons;
-    uint32_t &previous = *g_previous_buttons;
+    auto &reports = *g_reports;
+    uint32_t callback = reports.sample(Reports::Clock::now());
+    count = std::min(count, reports.available);
+    if (error) st32(error, count ? 0 : uint32_t(kReadNoSamples));
+    if (!count) RETURN(0);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto index = (reports.write + reports.ring.size() - 1 - i) % reports.ring.size();
+        memcpy(MEM(status + i * kStatusSize), &reports.ring[index], kStatusSize);
+    }
+    reports.available = 0;
+    const uint32_t buttons = reports.previous;
     // One press reaches one process: the HOME Menu it opens must not see it again.
     bool home = buttons & kButtonHome;
     if (home && !g_home_held) {
@@ -158,31 +310,12 @@ HLE(VPADRead) {
         }
     }
     g_home_held = home;
-    st32(status + 0, buttons);
-    st32(status + 4, buttons & ~previous);
-    st32(status + 8, ~buttons & previous);
-    auto &origin = *g_origin;
-    stf32(status + 0x0C, std::clamp(pad.left_x - origin.lx, -1.f, 1.f));
-    stf32(status + 0x10, std::clamp(pad.left_y - origin.ly, -1.f, 1.f));
-    stf32(status + 0x14, std::clamp(pad.right_x - origin.rx, -1.f, 1.f));
-    stf32(status + 0x18, std::clamp(pad.right_y - origin.ry, -1.f, 1.f));
-    write_motion(status, pad.motion);
-    previous = buttons;
-    // The same sample goes into the raw and both filtered touch entries.
-    TouchData touch{};
-    touch.touched = (uint16_t)pad.touched;
-    // vpad.rpl 0x02006AE8 reports invalid coordinates while nothing touches the screen. Programs can take
-    // a valid sample for stylus input and ignore the buttons.
-    touch.validity = touch.touched ? 0 : kTouchInvalid;
-    touch.x = (uint16_t)pad.touch_x;
-    touch.y = (uint16_t)pad.touch_y;
-    for (uint32_t n = 0; n < 3; n++) memcpy(MEM(status + kTouchOffset + 8 * n), &touch, sizeof touch);
-    if (uint32_t callback = calibration_sample()) {
+    if (callback) {
         sched_leave();
         guest_call(c, callback, 1);
         sched_enter();
     }
-    RETURN(1);
+    RETURN(count);
 }
 
 static std::optional<Calibration> touch_calibration(PPCContext *c, bool eeprom) {

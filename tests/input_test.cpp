@@ -78,12 +78,12 @@ void check_calibration_replay(uint8_t *memory) {
         process.mem = memory;
         ProcessScope scope(&process);
         g_input.controller.update(live);
-        call(impl_VPADRead, {0, out, 1, 0});
+        assert(call(impl_VPADRead, {0, out, 1, 0}) == 1);
         for (int i = 0; i < 9; ++i) stf32(320 + i * 4, i % 4 == 0);
         call(impl_VPADSetStickOrigin, {0});
         call(impl_VPADSetGyroAngle, {0});
         call(impl_VPADSetGyroDirection, {0, 320});
-        call(impl_VPADRead, {0, out, 1, 0});
+        assert(call(impl_VPADRead, {0, out, 1, 0}) == 1);
         return std::vector<uint8_t>(memory + out, memory + out + kStatus);
     };
     display::pad::Sample held;
@@ -98,7 +98,123 @@ void check_calibration_replay(uint8_t *memory) {
     std::filesystem::remove(path);
 }
 
+void check_reports() {
+    Process process;
+    uint8_t memory[4096]{};
+    process.mem = memory;
+    ProcessScope scope(&process);
+    constexpr uint32_t out = 128, error = 64;
+    auto read = [&](uint32_t n) { return call(impl_VPADRead, {0, out, n, error}); };
+    auto &reports = *g_reports;
+    reports.next = Reports::Clock::time_point::max();
+    auto push = [&](uint32_t n) {
+        input_recording::Sample pad;
+        pad.buttons = n << 8;
+        reports.push(pad);
+    };
+    for (uint32_t i = 1; i <= 20; ++i) push(i);
+    assert(!read(0) && ld32(error) == UINT32_MAX);
+    assert(read(20) == 16 && !ld32(error));
+    for (uint32_t i = 0; i < 16; ++i) {
+        assert(ld32(out + i * kStatusSize) == (20 - i) << 8);
+        assert(ld32(out + i * kStatusSize + 4) == (((20 - i) & ~(19 - i)) << 8));
+    }
+    push(21);
+    push(22);
+    push(23);
+    assert(read(2) == 2 && ld32(out) == 23 << 8 && ld32(out + kStatusSize) == 22 << 8);
+    assert(!read(1) && ld32(error) == UINT32_MAX && ld32(out) == 23 << 8);
+    auto now = Reports::Clock::now();
+    reports.next = now;
+    g_input.buttons = 0x8000;
+    reports.sample(now + 2 * Reports::period);
+    reports.next = Reports::Clock::time_point::max();
+    assert(read(16) == 3 && ld32(out) == 0x8000 && ld32(out + 4) == 0x8000);
+    assert(ld32(out + kStatusSize) == 0 && ld32(out + 2 * kStatusSize) == 0);
+    g_input.buttons = 0;
+    assert(read(16) == 1 && ld32(out + 8) == 0x8000);
+    // Reading an unconnected channel must not consume channel 0's buffered sample.
+    push(24);
+    assert(!call(impl_VPADRead, {1, out, 1, error}) && ld32(error) == UINT32_MAX);
+    assert(read(1) == 1 && ld32(out) == 24 << 8);
+}
+
+void check_touch() {
+    TouchFilter filter;
+    Status status;
+    input_recording::Sample pad;
+    pad.touch_y = 320;
+    TouchData points[3];
+    auto stroke = [&](uint32_t x, bool down = true) {
+        pad.touch_x = x;
+        pad.touched = down;
+        filter.update(status, pad);
+        memcpy(points, reinterpret_cast<uint8_t *>(&status) + kTouchOffset, sizeof points);
+        assert(points[1].touched == points[2].touched && points[1].validity == points[2].validity);
+    };
+    stroke(100);
+    stroke(200);
+    assert(points[1].x == 200 && points[2].x == 120 && points[2].y == 320);
+    stroke(300);
+    stroke(100);
+    assert(points[1].x == 172 && points[2].x == 173);
+    stroke(100, false);
+    assert(!points[0].x && !points[0].y && !points[0].touched && points[0].validity == 3);
+    assert(points[1].touched && !points[1].validity && points[1].x < 172 && points[2].x < 173);
+    float speed = filter.speed;
+    stroke(600);
+    assert(speed > 0 && filter.speed == speed * 0.98f);
+    assert(points[1].x < 600 && points[2].x < points[1].x);
+    for (int i = 0; i < 30; ++i) stroke(600, false);
+    assert(!points[1].touched && points[1].validity == 3);
+    // Panel-space filtering must be isotropic: a vertical reversal trails by the same pixels as a horizontal one.
+    TouchFilter vertical;
+    input_recording::Sample vpad;
+    vpad.touch_x = 400;
+    auto vstroke = [&](uint32_t y) {
+        vpad.touch_y = y;
+        vpad.touched = true;
+        vertical.update(status, vpad);
+        memcpy(points, reinterpret_cast<uint8_t *>(&status) + kTouchOffset, sizeof points);
+    };
+    vstroke(100);
+    vstroke(200);
+    vstroke(300);
+    vstroke(100);
+    assert(points[1].y == 172 && points[2].y == 173);
+    vstroke(300);
+    // Radius is 89 * 0.6 = 53.4 panel units (~17 px), not 53-95 px in raw screen pixels.
+    assert(points[1].y > 240 && points[1].y < 260);
+}
+
+void check_gravity() {
+    Process process;
+    uint8_t memory[512]{};
+    process.mem = memory;
+    ProcessScope scope(&process);
+    display::pad::Sample pad;
+    pad.motion.dir = {};
+    pad.motion.acc = {1, 0, 0};
+    g_input.controller.update(pad);
+    PPCContext cpu{};
+    cpu.f[1] = 0.5;
+    cpu.f[2] = 0.4;
+    impl_VPADSetGyroAccReviseParam(&cpu);
+    assert(call(impl_VPADRead, {0, 128, 1, 0}) == 1);
+    assert(std::abs(ldf32(128 + 0x6C) - std::sqrt(0.5)) < 1e-6);
+    assert(std::abs(ldf32(128 + 0x70) + std::sqrt(0.5)) < 1e-6);
+    impl_VPADIsEnableGyroAccRevise(&cpu);
+    assert(std::abs(cpu.f[1] - std::sqrt(2 - std::sqrt(2.0))) < 1e-6);
+    auto d = orthonormal({{1, 0, 0}, {0.6f, 0.8f, 0}, {0, 0, 1}});
+    assert(std::abs(d.x.y + std::sqrt(0.1)) < 1e-6 && std::abs(d.y.x - std::sqrt(0.1)) < 1e-6);
+    assert(std::abs(d.x.dot(d.y)) < 1e-6 && std::abs(d.x.length() - 1) < 1e-6);
+    g_input.controller.update({});
+}
+
 int main() {
+    check_reports();
+    check_touch();
+    check_gravity();
     check_recording();
     Process process;
     tls_process = &process;
@@ -148,7 +264,11 @@ int main() {
     impl_VPADIsEnableGyroAccRevise(&gyro);
     assert(gyro.f[1] == 0);
     constexpr uint32_t out = 512;
-    auto read = [&] { assert(call(impl_VPADRead, {0, out, 1, 0}) == 1); };
+    assert(!call(impl_VPADRead, {0, out, 0, 32}) && ld32(32) == UINT32_MAX);
+    auto read = [&] {
+        g_reports->next = {};
+        assert(call(impl_VPADRead, {0, out, 1, 0}) == 1);
+    };
     read();
     assert(ldf32(out + 0x20) < 0 && ldf32(out + 0x24) < 0);
     assert(std::abs(ldf32(out + 0x28) - 1) < 1e-6 && ldf32(out + 0x2C) == 0);

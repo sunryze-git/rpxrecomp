@@ -45,6 +45,8 @@ public:
             else if (fwrite(kMagic, sizeof kMagic, 1, out.get()) != 1) out.reset();
         }
     }
+    bool active() const { return in || out; }
+
     // Replaces the live sample while the replay lasts, then saves what the program will see.
     void apply(Sample &sample) {
         if (in) {
