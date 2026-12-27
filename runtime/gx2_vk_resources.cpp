@@ -1970,30 +1970,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
     }
     if (!write_slices.empty()) {
         const auto written_pages = written_pages_set.parts();
-        // Scan all tracked pages overlapping written_pages so pre-existing faults are visible before snapshotting.
         Intervals tracked_pages;
-        auto gather_tracked = [&](SurfaceIndex &index, auto &targets) {
-            for (auto page_span : written_pages) {
-                index.find(page_span,scratch_keys);
-                for (auto key : scratch_keys) {
-                    const auto &guest = targets.at(key).guest;
-                    if (!guest) continue;
-                    for (const auto &plane : guest->planes) {
-                        if (!plane.tracked) continue;
-                        const auto hit = intersect(plane.guest,page_span);
-                        if (!hit.size) continue;
-                        const uint32_t p_start = hit.addr & ~(kBlockBytes-1u);
-                        const uint64_t p_end = (uint64_t(hit.addr)+hit.size+kBlockBytes-1u) & ~uint64_t(kBlockBytes-1u);
-                        tracked_pages.add({p_start,uint32_t(p_end-p_start)});
-                    }
-                }
-            }
-        };
-        gather_tracked(color_index,colors);
-        gather_tracked(depth_index,depths);
-        const auto tracked_spans = tracked_pages.parts();
-        for (auto span : tracked_spans) writes.written(span);
-
         auto hash_spans = [](const std::vector<TextureSpan> &spans, bool &ok) {
             uint64_t h = 0;
             for (auto u : spans) {
@@ -2028,14 +2005,19 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
                             const uint32_t page = part.addr & ~(kBlockBytes-1u);
                             const auto *part_bytes = mapped_memory(part.addr,part.size);
                             if (!part_bytes) continue;
-                            bool clean = false;
-                            if (plane.tracked) {
-                                clean = plane.pages[i].epoch >= writes.page_epoch(page);
-                            } else {
-                                uint64_t ignored{};
-                                clean = writes.hash_page(part,part_bytes,false,ignored) == plane.pages[i].hash;
+                            if (!plane.tracked) {
+                                // Predict the hash from one clean snapshot. A CPU write can even
+                                // restore the old hash after the store has changed a byte.
+                                std::array<uint8_t,kBlockBytes> expected;
+                                std::memcpy(expected.data(),part_bytes,part.size);
+                                auto &hash = plane.pages[i].hash;
+                                if (hash_bytes(expected.data(),part.size) != hash) continue;
+                                for (auto w : written_intervals.parts(part))
+                                    std::memcpy(expected.data()+(w.addr-part.addr),shadow_base+w.addr,w.size);
+                                hash = hash_bytes(expected.data(),part.size);
+                                continue;
                             }
-                            if (!clean) continue;
+                            tracked_pages.add({page,kBlockBytes});
                             Intervals rem;
                             rem.add(part);
                             for (auto w : written_intervals.parts(part)) rem.remove(w);
@@ -2051,6 +2033,20 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         snapshot_clean(color_index,colors);
         snapshot_clean(depth_index,depths);
 
+        // Scan after hashing the untouched bytes, while writes still fault. A CPU write
+        // included in the snapshot must keep the page dirty through our own copy.
+        const auto tracked_spans = tracked_pages.parts();
+        Intervals failed;
+        for (auto span : tracked_spans) {
+            bool scanned;
+            writes.written(span,nullptr,&scanned);
+            if (!scanned) failed.add(span);
+        }
+        std::erase_if(clean_pages,[&](const CleanWatchPage &entry) {
+            return failed.overlaps({entry.page,kBlockBytes}) ||
+                   entry.plane->pages[entry.index].epoch < writes.page_epoch(entry.page);
+        });
+
         // The copy would fault once per page. The scan below reports these pages, copied to or not.
         for (auto span : tracked_spans) writes.unprotect(span);
         for (const auto &[owned,before] : write_slices)
@@ -2060,23 +2056,12 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         // either by the check (if before scan) or by a subsequent WP fault (if after scan).
         for (auto span : tracked_spans) writes.written(span);
         for (const auto &entry : clean_pages) {
-            // The page's new state comes first, so that a CPU write after the check still differs from it.
-            auto state = entry.plane->pages[entry.index];
-            if (entry.plane->tracked) {
-                state.epoch = writes.page_epoch(entry.page);
-            } else {
-                const auto part = entry.plane->page(entry.index);
-                if (const auto *part_bytes = mapped_memory(part.addr,part.size)) {
-                    uint64_t ignored{};
-                    state.hash = writes.hash_page(part,part_bytes,false,ignored);
-                }
-            }
             if (std::ranges::any_of(written_intervals.parts({entry.page,kBlockBytes}),[&](TextureSpan stored) {
                     return std::memcmp(MEM(stored.addr),shadow_base+stored.addr,stored.size) != 0;
                 })) continue;
             bool ok = true;
             if (hash_spans(entry.untouched,ok) != entry.untouched_hash || !ok) continue;
-            entry.plane->pages[entry.index] = state;
+            entry.plane->pages[entry.index].epoch = writes.page_epoch(entry.page);
         }
     }
     if (const uint32_t bytes = face_bytes(target.layout); bytes && !depth && matches(target.layout,s) &&

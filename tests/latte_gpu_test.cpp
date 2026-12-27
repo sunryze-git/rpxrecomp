@@ -490,6 +490,7 @@ namespace {
 std::unique_ptr<gx2::Backend> gpu;
 bool shutdown_owner_teardown{};
 std::atomic<unsigned> mapped_calls{};
+thread_local std::function<void(uint32_t,uint32_t)> on_mapping;
 bool lookup_window{}, mem1_alias{}, depth_window{}, conformance_window{};
 constexpr uint32_t target = 0x10000, vs = 0x1000, ps = 0x1200, fs = 0x1400, positions = 0x2000;
 alignas(4096) uint8_t low_ram[0x50000];
@@ -11134,6 +11135,64 @@ void per_layer_reload() {
     recorder.finish(true);
 }
 
+// Sample the second half of a page. Inject a write when the store checks the untouched
+// half, or restore the page's original contents as soon as the copied byte is visible.
+void store_watch_races() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    bool ok = true;
+    for (bool restore : {false,true}) {
+        Recorder recorder(device);
+        Resources resources(device,recorder);
+        if (restore) resources.detach_watches();
+        auto s = fixture_surface(0x18000);
+        s.width = 64;
+        gx2::calc_surface(s);
+        std::fill_n(MEM(s.image),uint32_t(s.image_size),uint8_t(0));
+        std::vector<uint8_t> pixels(s.image_size);
+        pixels[0] = pixels[0x800] = pixels[0x1000] = 1;
+        recorder.upload_plane(resources.color(s).image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,pixels);
+        resources.written(s);
+        gx2::Texture tex{};
+        tex.surface = s;
+        tex.surface.image = s.image+0x800;
+        tex.surface.height = 8;
+        gx2::calc_surface(tex.surface);
+        assert(tex.surface.image_size == 0x800);
+        tex.view_num_mips = tex.view_num_slices = 1;
+        // A hash-only watch checks the whole page together.
+        const uint32_t check_size = resources.take_invalidations().watch_bytes ? 0x1000 : 0x800;
+        bool injected = false;
+        on_mapping = [&](uint32_t address, uint32_t size) {
+            if (injected) return;
+            if (restore) {
+                if (MEM(s.image)[0x800] != 1) return;
+                MEM(s.image)[0x800] = 0;
+            } else {
+                if (address != s.image || size != check_size) return;
+                MEM(s.image)[0] = 77;
+            }
+            injected = true;
+        };
+        resources.sample(tex);
+        resources.guest_changed(s.image,s.image_size);
+        on_mapping = {};
+        assert(injected);
+        const auto actual = recorder.readback(resources.color(s).image);
+        resources.store_surface(s);
+        const uint32_t offset = restore ? 0x800 : 0;
+        const uint8_t expected = restore ? 0 : 77;
+        if (actual[offset] != expected || MEM(s.image)[offset] != expected) {
+            std::fprintf(stderr,"store race restore=%d: image %u, guest %u, expected %u\n",
+                         restore,actual[offset],MEM(s.image)[offset],expected);
+            ok = false;
+        }
+        assert(actual[0x1000] == 1 && MEM(s.image)[0x1000] == 1);
+        recorder.finish(true);
+    }
+    assert(ok);
+}
+
 // The CPU writes bytes while sampling part of a target copies the target into guest memory, after the
 // store last looked for CPU writes. Those bytes always win, the bytes next to them get the drawn pixels,
 // and the target, a neighbor on its last page and the texture all see these writes in their next check.
@@ -20891,6 +20950,7 @@ bool avm::scan_buffers(avm::ScanBuffer (&out)[2]) {
 }
 uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
     ++mapped_calls;
+    if (on_mapping) on_mapping(ea,size);
     if (depth_window && ea >= 0x100000 && uint64_t(ea)+size <= 0x3a4000) return ram + ea;
     if (conformance_window && ea >= 0x100000 && uint64_t(ea)+size <= conformance::input_end) return ram + ea;
     if (lookup_window && ea >= 0x02000000 && uint64_t(ea)+size <= 0x02200000) return ram + ea;
@@ -21862,7 +21922,7 @@ int main(int argc, char **argv) {
                 color_discard_reloads();
                 reinterpret_reads_together();
             }
-            else if (name == "store-races-cpu-writes") store_races_cpu_writes();
+            else if (name == "store-races-cpu-writes") { store_watch_races(); store_races_cpu_writes(); }
             else if (name == "depth-clear-replaced-target") depth_clear_replaced_target(cp);
             else if (name == "foreground-surfaces") foreground_surfaces();
             else if (name == "foreground-msaa-raw-depth") foreground_msaa_raw_depth();
