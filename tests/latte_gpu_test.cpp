@@ -6777,6 +6777,7 @@ void border_formats() {
     struct Case { uint32_t format; std::array<uint32_t,4> want; };
     const Case cases[] = {
         {0x08,{f(8/31.f),f(32/63.f),f(23/31.f),f(8/31.f)}},
+        {0x0a,{f(8/31.f),f(16/31.f),f(23/31.f),f(1)}},
         {0x0c,{0,f(16/31.f),f(23/31.f),f(1)}},
         {0x07,{f(64/255.f),f(1),f(64/255.f),f(1)}},
         {0x11a,{64,128,191,255}},

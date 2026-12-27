@@ -504,13 +504,18 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         query_format(VK_FORMAT_A4B4G4R4_UNORM_PACK16, a4b4g4r4_features, a4b4g4r4_features2);
     if (extension(selected.extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME))
         query_format(VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, a1b5g5r5_features, a1b5g5r5_features2);
+    // On the UHD 630 (ANV Mesa 26.1.8), RGB565 and RGB5A1 texel fetches and custom borders
+    // both go through UNORM8. Use the RGBA32F texture fallback to preserve the 5- and 6-bit ratios.
+    const bool packed_unorm8 = selected.limits.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA &&
+                               selected.props.properties.deviceID == 0x3e92;
     // RECOMP_VK_HIDE takes the formats that hold guest formats natively by name.
     if (hidden_by_environment("VK_FORMAT_D24_UNORM_S8_UINT"))
         optimal_formats[VK_FORMAT_D24_UNORM_S8_UINT] = 0, optimal_formats2[VK_FORMAT_D24_UNORM_S8_UINT] = 0;
-    if (hidden_by_environment("VK_FORMAT_B5G6R5_UNORM_PACK16"))
+    if (packed_unorm8 || hidden_by_environment("VK_FORMAT_B5G6R5_UNORM_PACK16"))
         optimal_formats[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0, optimal_formats2[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0;
     if (hidden_by_environment("VK_FORMAT_A4B4G4R4_UNORM_PACK16")) a4b4g4r4_features = 0, a4b4g4r4_features2 = 0;
-    if (hidden_by_environment("VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR")) a1b5g5r5_features = 0, a1b5g5r5_features2 = 0;
+    if (packed_unorm8 || hidden_by_environment("VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR"))
+        a1b5g5r5_features = 0, a1b5g5r5_features2 = 0;
     properties = selected.props.properties;
     fragment_quad_ops = !hidden_by_environment("fragmentQuadOperations") &&
         (selected.subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
