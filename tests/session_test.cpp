@@ -147,6 +147,11 @@ int main(int argc, char **argv) {
     assert(!menus && notices.takeFirst() == "Opening this needs HOME Menu. HOME Menu is not compiled. Build it on the Storage page.");
     session.missing(0, true);
     assert(menus == 1 && notices.isEmpty());
+    const QString code = data.path() + "/nand/mlc/sys/title/00050030/1001010a/code/";
+    assert(QFile::remove(code + "app.rpx"));
+    write(code + "cos.xml", "<app><argstr type=\"string\">app.rpx</argstr></app>");
+    session.missing(0x000500301001010A, false);
+    assert(notices.takeFirst().contains("mlc/sys/title/00050030/1001010a/code/app.rpx"));
 
     // The running title starts a game that is not compiled, and waits for the answer.
     QStringList requests;

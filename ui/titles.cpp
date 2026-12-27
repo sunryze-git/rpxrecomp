@@ -120,7 +120,7 @@ void TitleLibrary::reload() {
         add(game.id, game.directory, outdated.contains(game.id) ? State::Outdated : State::NotCompiled);
     // HOME Menu is not started from the library.
     for (const auto &title : NandStore::systemTitles())
-        if (outdated.contains(title.name) && title.name != "hbm")
+        if (title.installed && outdated.contains(title.name) && title.name != "hbm")
             add(title.id, mlc + "/sys/title/" + title.id.left(8) + "/" + title.id.mid(8), State::Outdated);
     replace(std::move(list));
 }

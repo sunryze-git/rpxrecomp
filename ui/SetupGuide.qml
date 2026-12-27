@@ -231,7 +231,7 @@ Column {
         number: 1
         title: "Console files"
         purpose: "Cafe runs your own console's software. Choose your Wii U dump and its decrypted firmware. Cafe keeps its own copy of the "
-            + "firmware in the console storage. Keep the dump, because an update of Cafe can need it again."
+            + "firmware in the console storage. Keep the dump if you want to reset the storage later."
         canRevisit: true
 
         Status {

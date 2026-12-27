@@ -13,6 +13,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
+#include <algorithm>
 #include <cassert>
 #ifndef Q_OS_WIN
 #include <sys/stat.h>
@@ -454,7 +455,9 @@ void system_apps() {
         }
     };
     const auto scan = NandStore::onTitlesBuilt;
-    NandStore::isReady = [&](const QString &id) { return !built().filter(id + " ").isEmpty(); };
+    NandStore::isReady = [&](const QString &id) {
+        return std::ranges::any_of(bundles, [&](const Bundle &bundle) { return bundle.id == id.toULongLong(nullptr, 16) && bundle.problem.isEmpty(); });
+    };
     const auto source = [&](const QString &name, const QString &title) { return name + " " + dump + "/storage_mlc01/sys/title/" + title; };
 
     { // Only in the dump: they are built, and setup.sh installs them.
@@ -464,48 +467,67 @@ void system_apps() {
         assert(it->store.succeeded() && message == "System apps are ready." && it->store.systemBuilt() == 2);
         assert(built().size() == 4 && built().contains(source("menu", menu)) && built().contains(source("set", settings)));
     }
-    { // Only in the NAND: nothing can build them, and nothing says that they are ready.
-        const auto it = console(menu, {menu, settings}, {});
-        assert(it->store.systemTotal() == 0 && it->unavailable() == "Wii U Menu, System Settings");
+    const auto stored = [&](const QString &name, const QString &title) { return name + " " + nand + "/mlc/sys/title/" + title; };
+    { // With the dump gone, an outdated HOME Menu still counts and the Library can rebuild it.
+        const QString home = "00050030/1001010a";
+        const auto it = console(menu, {menu, settings, home}, {});
+        assert(QDir(dump).removeRecursively());
+        write(nand + "/slc/title/00050010/1000400a/code/root.rpx", "rpx");
+        NandStore::onTitlesBuilt = [&] { bundles = {{CAFE_UI_BUNDLE_TITLE, "/b/hbm/hbm.so", "old"}}; };
+        it->store.recheck();
+        assert(!it->store.hasDump() && it->store.buildBlocked().isEmpty() && it->store.systemTotal() == 3);
+        assert(it->store.systemOutdated() == 1 && it->store.staleName() == "HOME Menu" && it->unavailable().isEmpty());
+        NandStore::onTitlesBuilt = scan;
         it->build();
-        assert(it->store.succeeded() && built().size() == 2 && !message.contains("apps are ready") && message.contains("no system apps"));
-        it->build();
-        assert(!it->store.succeeded() && built().size() == 2 && message.contains("no system apps to build"));
+        assert(it->store.succeeded() && it->store.systemBuilt() == 3 && built().size() == 5);
+        assert(built().contains(stored("hbm", home)) && lines(log).filter("--slot hbm").size() == 1);
+        assert(built().contains(stored("menu", menu)) && built().contains(stored("set", settings)));
     }
     { // The Menu only in the NAND, Settings in the dump.
         const auto it = console(menu, {menu}, {settings});
-        assert(it->store.systemTotal() == 1 && it->unavailable() == "Wii U Menu");
+        assert(it->store.systemTotal() == 2 && it->unavailable().isEmpty());
         it->build();
-        assert(it->store.succeeded() && built().size() == 3 && built().contains(source("set", settings)));
-        assert(message.contains("Not in it: Wii U Menu") && it->store.systemBuilt() == 1);
+        assert(it->store.succeeded() && built().size() == 4 && built().contains(source("set", settings)));
+        assert(built().contains(stored("menu", menu)) && it->store.systemBuilt() == 2);
         // What was built from another dump still counts while it is installed.
         assert(QDir(dump + "/storage_mlc01/sys/title/00050010").removeRecursively());
         it->store.recheck();
-        assert(it->store.systemBuilt() == 1 && it->store.systemTotal() == 1);
+        assert(it->store.systemBuilt() == 2 && it->store.systemTotal() == 2);
     }
     { // The extension can be in any letter case.
         const auto it = console(menu, {menu, settings}, {menu});
         for (const QString &code : {nand + "/mlc/sys/title/" + menu, nand + "/mlc/sys/title/" + settings, dump + "/storage_mlc01/sys/title/" + menu})
             assert(QFile::rename(code + "/code/app.rpx", code + "/code/APP.RPX"));
         it->store.recheck();
-        assert(it->store.systemTotal() == 1 && it->unavailable() == "System Settings");
+        assert(it->store.systemTotal() == 2 && it->unavailable().isEmpty());
         it->build();
-        assert(it->store.succeeded() && built().size() == 3 && built().contains(source("menu", menu)) && it->store.systemBuilt() == 1);
+        assert(it->store.succeeded() && built().size() == 4 && built().contains(source("menu", menu)) && it->store.systemBuilt() == 2);
+        assert(built().contains(stored("set", settings)));
     }
-    { // The other way around.
-        const auto it = console(menu, {settings}, {menu});
-        assert(it->store.systemTotal() == 1 && it->unavailable() == "System Settings");
-        it->build();
-        assert(it->store.succeeded() && built().size() == 3 && built().contains(source("menu", menu)) && message.contains("Not in it: System Settings"));
-        // An app that only the NAND has cannot be compiled for the library either.
+    { // Compile and play one installed app, without a dump or a rebuild of the other apps.
+        const auto it = console(menu, {menu, settings}, {});
+        assert(QDir(dump).removeRecursively());
+        write(nand + "/slc/title/00050010/1000400a/code/root.rpx", "rpx");
         it->store.play("0005001010047100", "System Settings");
-        assert(!it->store.busy() && !it->store.succeeded() && message.contains("dump does not have it") && launched.isEmpty());
+        if (it->store.busy()) it->waiting.exec();
+        assert(it->store.succeeded() && launched == QStringList{"0005001010047100"});
+        assert(built().size() == 3 && built().contains(stored("set", settings)));
+        // An app missing in both places cannot launch. Name its recorded program.
+        const QString file = "mlc/sys/title/00050030/1001010a/code/hbm.rpx";
+        write(nand + "/nand.json", R"({"seed":{"files":{"mlc/sys/title/00050030/1001010a/code/hbm.rpx":"0"}}})");
+        write(nand + "/mlc/sys/title/00050030/1001010a/code/app.xml", "<app/>");
+        it->store.play("000500301001010a", "HOME Menu");
+        assert(!it->store.busy() && !it->store.succeeded() && message.contains(file) && launched.size() == 1);
+        assert(it->unavailable().contains(file));
+        it->store.play("000500301001210a", "Internet Browser");
+        assert(!it->store.busy() && !it->store.succeeded() && message.contains("mlc/sys/title/00050030/1001210a/code/*.rpx"));
+        assert(message.contains("dump") && launched.size() == 1);
     }
     { // The Menu the NAND starts is the one that counts, not another region's.
         const auto it = console(other, {other}, {menu});
-        assert(it->store.systemTotal() == 0 && it->unavailable() == "Wii U Menu");
+        assert(it->store.systemTotal() == 1 && it->unavailable().isEmpty());
         it->build();
-        assert(it->store.succeeded() && built().size() == 2);
+        assert(it->store.succeeded() && built().size() == 3 && built().contains(stored("menu", other)));
         const auto both = console(other, {menu, other}, {menu, other});
         assert(both->store.systemTotal() == 1);
         both->build();
@@ -524,13 +546,13 @@ void system_apps() {
         }
         // Without any Menu, it is the one in the dump.
         assert(console({}, {}, {home})->store.systemTotal() == 1);
-        if (region != "1") assert(console(own, {own}, {settings})->store.systemTotal() == 0);
+        if (region != "1") assert(console(own, {own}, {settings})->store.systemTotal() == 1);
     }
     { // Without a configured Menu or one in the dump, the installed one gives the region, for setup.sh too.
         const QString own = "00050010/10047200";
         const auto it = console({}, {other}, {settings, own});
         it->build();
-        assert(it->store.succeeded() && it->store.systemBuilt() == 1 && built().contains(source("set", own)));
+        assert(it->store.succeeded() && it->store.systemBuilt() == 2 && built().contains(source("set", own)));
     }
     { // With none configured, it is the first one with a program.
         const auto it = console({}, {}, {other});
@@ -797,6 +819,7 @@ int main(int argc, char **argv) {
     assert(NandStore::describeStep("   Compiling rpxrecomp v0.1.0").isEmpty());
     assert(NandStore::describeError("/a/b.c:12:3: error: unknown type name 'x'") == "unknown type name 'x'");
     assert(NandStore::describeError("error: could not compile `rpxrecomp`") == "could not compile `rpxrecomp`");
+    assert(NandStore::describeError("/code/coreinit.rpl: not found") == "/code/coreinit.rpl: not found");
     // As CMake prints them before "-- Configuring incomplete, errors occurred!".
     assert(NandStore::describeError("CMake Error: The current CMakeCache.txt directory /a is different than the directory /b") ==
            "The current CMakeCache.txt directory /a is different than the directory /b");

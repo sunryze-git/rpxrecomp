@@ -257,6 +257,8 @@ QString NandStore::describePhase(const QString &word) {
 }
 
 QString NandStore::describeError(const QString &line) {
+    // Keep the module path when the recompiler ends its message with just "not found".
+    if (line.endsWith(".rpl: not found", Qt::CaseInsensitive) || line.endsWith(".rpx: not found", Qt::CaseInsensitive)) return line;
     // The compiler's and cargo's own errors, before anything a later step prints about them.
     static const QRegularExpression error(R"((?:^|\s)(?:fatal error|error|CMake Error): (.+)$)");
     if (const auto match = error.match(line); match.hasMatch()) return match.captured(1);
@@ -278,19 +280,39 @@ std::vector<NandStore::SystemTitle> NandStore::systemTitles(const QString &dump)
             const bool menu = fields[0] == "menu";
             const QRegularExpression pattern(QRegularExpression::anchoredPattern(QString(low).replace('?', "[0-9a-fA-F]")));
             low = menu ? configured_menu(location()) : region.isEmpty() ? QString() : low.replace(digit, 1, region);
-            // Without a configured Menu, setup.sh takes the first in the dump.
+            // A directory without a program can explain a missing app, but cannot set the region.
+            QString incomplete;
             for (const QString &place : {source, nand}) {
                 if (!low.isEmpty() || place.isEmpty()) continue;
-                for (const QString &found : QDir(place + "/" + group).entryList(QDir::Dirs, QDir::Name).filter(pattern))
-                    if (low.isEmpty() && has_program(place, group + found)) low = found;
+                for (const QString &found : QDir(place + "/" + group).entryList(QDir::Dirs, QDir::Name).filter(pattern)) {
+                    if (has_program(place, group + found)) {
+                        low = found;
+                        break;
+                    }
+                    if (place == nand && incomplete.isEmpty()) incomplete = found;
+                }
             }
-            if (low.isEmpty()) continue;
             if (menu) region = low.mid(digit, 1);
+            if (low.isEmpty()) low = incomplete;
+            if (low.isEmpty()) continue;
         }
-        const bool installed = has_program(nand, group + low), buildable = !source.isEmpty() && has_program(source, group + low);
-        if (installed || buildable) titles.push_back({fields[0], fields[1].section('/', 0, 0) + low, fields[3], installed, buildable});
+        const bool installed = has_program(nand, group + low);
+        const bool buildable = installed || (!source.isEmpty() && has_program(source, group + low));
+        if (buildable || QFileInfo(nand + "/" + group + low).isDir())
+            titles.push_back({fields[0], fields[1].section('/', 0, 0) + low, fields[3], installed, buildable});
     }
     return titles;
+}
+
+QString NandStore::missingSystemProgram(const QString &id) {
+    const QString code = "mlc/sys/title/" + id.left(8).toLower() + "/" + id.mid(8).toLower() + "/code/";
+    static const QRegularExpression program(R"(<argstr[^>]*>\s*([^/<>]+\.rpx)\s*</argstr>)", QRegularExpression::CaseInsensitiveOption);
+    const auto match = program.match(QString::fromUtf8(contents(location() + "/" + code + "cos.xml")));
+    if (match.hasMatch()) return code + match.captured(1);
+    const auto files = QJsonDocument::fromJson(contents(location() + "/nand.json"))["seed"]["files"].toObject();
+    for (auto it = files.begin(); it != files.end(); ++it)
+        if (it.key().startsWith(code) && it.key().endsWith(".rpx", Qt::CaseInsensitive)) return it.key();
+    return code + "*.rpx";
 }
 
 QString NandStore::systemName(uint64_t id) {
@@ -430,9 +452,7 @@ QStringList NandStore::missingCore() const {
 
 QString NandStore::partsBlocked(const QStringList &parts, const QString &place) const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
-    const bool stored = QFileInfo(root + "/slc/" + root_program).isFile();
-    const auto from_dump = [&](const QString &part) { return part != "iosu" && !(part == "root" && stored); };
-    if (!dump_builds && std::ranges::any_of(parts, from_dump))
+    if (parts.contains("root") && !dump_builds && !QFileInfo(root + "/slc/" + root_program).isFile())
         return QFileInfo(dumps + "/storage_mlc01/sys/title").isDir()
             ? QString("Copy system/") + root_program + " from your console into the dump, then recheck it " + place
             : "Choose your console dump " + place;
@@ -440,8 +460,7 @@ QString NandStore::partsBlocked(const QStringList &parts, const QString &place) 
     return {};
 }
 
-// The apps are only in the dump.
-QString NandStore::buildBlocked() const { return partsBlocked(missingCore() << "apps", "above"); }
+QString NandStore::buildBlocked() const { return partsBlocked(missingCore(), "above"); }
 
 QString NandStore::playBlocked() const {
     const QStringList core = missingCore();
@@ -647,8 +666,8 @@ void NandStore::readBundles() {
     QStringList unavailable;
     for (const SystemTitle &title : apps) {
         const bool runs = usable(title);
-        if (!runs && !title.buildable) {
-            unavailable << title.label;
+        if (!title.buildable) {
+            unavailable << title.label + " (" + missingSystemProgram(title.id) + ")";
             continue;
         }
         ++system_total;
@@ -1172,7 +1191,7 @@ void NandStore::build() {
     }
     if (parts.isEmpty()) {
         parts = QStringList{"iosu", "root"} + apps;
-        const QString blocked = apps.isEmpty() ? QString("Your console dump has no system apps to build. Games run without them")
+        const QString blocked = apps.isEmpty() ? QString("No system apps to build in the console storage or dump. Games run without them")
                                                : partsBlocked(parts);
         if (!blocked.isEmpty()) {
             running = "build";
@@ -1196,9 +1215,9 @@ void NandStore::finishApps(const QStringList &parts) {
             && std::ranges::none_of(titles, [&](const SystemTitle &title) { return title.name == fields[0] && usable(title); }))
             missing << fields[3];
     if (!missing.isEmpty()) return finish("Some system apps were not built: " + first_names(missing) + ". Open Logs for details.", false);
-    if (system_total == 0) return finish("Cafe's system files are ready. Your console dump has no system apps to build.", true);
-    finish(system_unavailable.isEmpty() ? QString("System apps are ready.")
-                                        : "The system apps in your dump are ready. Not in it: " + system_unavailable + ".", true);
+    if (!system_unavailable.isEmpty()) return finish("Built the available system files. Missing programs: " + system_unavailable + ".", true);
+    if (system_total == 0) return finish("Cafe's system files are ready. No system apps were found in the console storage or dump.", true);
+    finish("System apps are ready.", true);
 }
 
 void NandStore::buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,
@@ -1275,13 +1294,14 @@ void NandStore::play(const QString &id, const QString &name, bool outdated, bool
     if (id.startsWith("00050000")) return buildGame("play", id, name, ready && isReady, launch);
     QStringList needed = missingCore();
     const QString failed = "Could not get " + name + " ready";
-    if (const QString blocked = partsBlocked(ready ? needed : needed + QStringList{id}); !blocked.isEmpty()) return finish(failed + ". " + blocked + ".", false);
     if (!ready) {
         const auto titles = systemTitles(dumps);
         const auto title = std::ranges::find_if(titles, [&](const SystemTitle &each) { return each.id.compare(id, Qt::CaseInsensitive) == 0 && each.buildable; });
-        if (title == titles.end()) return finish(failed + ". Your console dump does not have it.", false);
+        if (title == titles.end())
+            return finish(failed + ". Missing " + missingSystemProgram(id) + " in console storage and no program in the dump.", false);
         needed << title->name;
     }
+    if (const QString blocked = partsBlocked(needed); !blocked.isEmpty()) return finish(failed + ". " + blocked + ".", false);
     buildParts("play", needed, {}, failed, launch);
 }
 

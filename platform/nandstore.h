@@ -52,7 +52,7 @@ class NandStore : public QObject {
     Q_PROPERTY(int systemTotal READ systemTotal NOTIFY changed)
     Q_PROPERTY(int systemBuilt READ systemBuilt NOTIFY changed)
     Q_PROPERTY(int systemOutdated READ systemOutdated NOTIFY changed)
-    // The names of the first apps that are in the NAND but cannot run or be built, because the dump lacks them.
+    // Incomplete system apps whose program is missing from both the storage and dump.
     Q_PROPERTY(QString systemUnavailable READ systemUnavailable NOTIFY changed)
     // The Cafe program on disk is another build than the running one, so titles would start with a runtime
     // this window does not match. Cafe's own builds leave it alone.
@@ -114,13 +114,13 @@ public:
     static QString describeStep(const QString &line);
     // Why a command failed, from a line of its output, or empty for one that does not say.
     static QString describeError(const QString &line);
-    // A system app from scripts/system-titles.txt that the NAND or the dump holds. Titles run from the NAND,
-    // and setup.sh builds them from the dump.
+    // A system app from scripts/system-titles.txt. Titles run from the NAND and build from either source.
     struct SystemTitle {
         QString name, id, label; // setup.sh's name, the title ID in hex, and what the console calls it
         bool installed, buildable;
     };
     static std::vector<SystemTitle> systemTitles(const QString &dump = {});
+    static QString missingSystemProgram(const QString &id);
     // The SHA-256 of the one firmware body that Cafe was tested with, that of system version 5.5.6. Tests set it.
     static QByteArray testedFirmware;
     // What the console calls a system app, whether anything holds it or not, or empty for another title.
@@ -232,8 +232,7 @@ public:
     // Pulls a fresh dump from the console agent (console: its address, or empty to find it), then
     // brings the NAND up to date with it.
     Q_INVOKABLE void pull(const QString &console);
-    // Builds the runtime and the system apps from the dump next to the running Cafe: those that cannot
-    // run yet, or all of them when all can.
+    // Builds missing system files and apps, or all of them when all can run.
     Q_INVOKABLE void build();
     // Starts a title (id in hex) with launchReady, after compiling what it lacks, or also a game whose build
     // is outdated for its mods. held is for a game that a running title starts and waits for: finished says how

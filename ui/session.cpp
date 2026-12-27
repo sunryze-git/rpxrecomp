@@ -27,8 +27,11 @@ QString name_of(uint64_t id) {
 QString uncompiled_cause(uint64_t id) {
     const QString name = name_of(id);
     if (!TitleLibrary::installed(id)) return name + QStringLiteral(" is not in the console storage.");
-    for (const auto &title : NandStore::systemTitles())
-        if (title.id.toULongLong(nullptr, 16) == id) return name + QStringLiteral(" is not compiled. Build it on the Storage page.");
+    for (const auto &title : NandStore::systemTitles()) {
+        if (title.id.toULongLong(nullptr, 16) != id) continue;
+        if (!title.installed) return name + " is missing " + NandStore::missingSystemProgram(title.id) + ".";
+        return name + QStringLiteral(" is not compiled. Build it on the Storage page.");
+    }
     return QStringLiteral("Cafe cannot run %1.").arg(name);
 }
 } // namespace

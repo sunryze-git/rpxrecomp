@@ -42,6 +42,11 @@ with tempfile.TemporaryDirectory() as scratch:
     original = '<cafe type="complex"><language type="unsignedInt" length="4">1</language></cafe>'
     language.write_text(original)
     assert console("status")["initialized"] and not console("status")["complete"]
+    system = nand / "mlc/sys/title/00050030/1001010a/code"
+    system.mkdir(parents=True)
+    (system / "hbm.rpx").write_bytes(rpx())
+    assert console("status")["systemTitles"] == [
+        {"id": "000500301001010a", "name": "hbm", "label": "HOME Menu", "installed": True, "buildable": True}]
     assert console("settings")["language"] == 1
     assert console("settings", "language", "2")["language"] == 2
     assert console("settings")["language"] == 2
@@ -62,7 +67,8 @@ with tempfile.TemporaryDirectory() as scratch:
     del portable["CAFE_REPO"]
     status = subprocess.check_output([package / "bin/rpx-services", "status"], cwd=home, env=portable, timeout=10)
     assert json.loads(status)["systemTitles"] == [
-        {"id": "0005001010047100", "name": "set", "label": "System Settings", "installed": True, "buildable": False}]
+        {"id": "0005001010047100", "name": "set", "label": "System Settings", "installed": True, "buildable": True},
+        {"id": "000500301001010a", "name": "hbm", "label": "HOME Menu", "installed": True, "buildable": True}]
 
     game = "0005000012345678"
     def titles(*args):

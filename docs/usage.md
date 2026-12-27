@@ -190,9 +190,10 @@ An empty library shows three steps:
 3. **Your first game:** copies a game into the console storage and compiles it, with the system files that every
    game needs (IOSU and root).
 
-The HOME Menu and the other system apps are optional, but HOME opens Cafe's menu without them. Build them on the Storage page, where a build that was
-stopped continues with the ones that are missing. They are built from the dump, so Cafe names the installed
-ones that the dump lacks. Of the Wii U Menus, only the one that the console storage starts is built.
+The HOME Menu and the other system apps are optional. Without the HOME Menu, HOME opens Cafe's menu.
+Build them on the Storage page or use **Rebuild apps** in the library after an update. Cafe looks for
+each program in the dump first, then in the console storage. It builds only the Wii U Menu that the
+storage starts and chooses the other apps for that region. A stopped build resumes with the missing apps.
 
 [Getting started](getting-started.md) lists what a complete dump holds, what the firmware body is and which
 games can be added.
@@ -287,6 +288,7 @@ setting.
 | Build only some titles, or keep the sources and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
 | Compile PowerPC programs from C, for example without Clang | `--backend c` |
 | Build exactly the named parts, repeating the option as needed | `--part <name>` for `iosu`, `root` or a system app. Use it on its own, without `--title`, `--only` or `--skip` |
+| Rebuild the installed HOME Menu without a dump | `scripts/setup.sh --part hbm` |
 | Leave a part as it is (`iosu`, `root`, `menu` or another title) | `--skip <name>` |
 
 After each part it checks that a usable build is there, new or kept from before, and stops if not.
@@ -553,9 +555,9 @@ It looks in this order:
 3. the NAND: the title's update, the title, then the OS title
 4. `vol/code` and `code` in the bundle or its parent directory, then the bundle itself
 
-So installed titles run without the dump. Keep it anyway: Cafe compiles `root` and the system apps
-from it, and an update of Cafe can need that again. If no file matches, the program stops and
-names the module. The library still opens.
+Installed titles run without the dump. Cafe can also recompile `root` from `slc/title` and system apps
+from `mlc/sys/title` in the NAND. If no file matches at launch, the program stops and names the module.
+The library still opens.
 
 `iosu.so` needs the decrypted `fw.img` body in the same way, from `RECOMP_FW_IMG`, `RECOMP_DUMP_DIR`,
 `iosu.sources` or `fw-body.bin` beside it. The system titles in the NAND have only the encrypted `fw.img`. Cafe
