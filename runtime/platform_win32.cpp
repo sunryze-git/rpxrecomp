@@ -146,6 +146,29 @@ std::string library_error() {
     return length ? std::string(text, length) : "error " + std::to_string(error);
 }
 
+// Cafe exports runtime calls for bundles. Match an export to the frame's unwind entry so a
+// private function is never reported under the name of an unrelated earlier export.
+static void locate_export(const void *address, Location &out) {
+    auto *image = static_cast<const uint8_t *>(out.base);
+    const auto *dos = (const IMAGE_DOS_HEADER *)image;
+    const auto *headers = (const IMAGE_NT_HEADERS *)(image + dos->e_lfanew);
+    const auto &directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!directory.VirtualAddress) return;
+    const auto *exports = (const IMAGE_EXPORT_DIRECTORY *)(image + directory.VirtualAddress);
+    const auto *functions = (const DWORD *)(image + exports->AddressOfFunctions);
+    const auto *names = (const DWORD *)(image + exports->AddressOfNames);
+    const auto *ordinals = (const WORD *)(image + exports->AddressOfNameOrdinals);
+    DWORD64 base;
+    const auto *entry = RtlLookupFunctionEntry((DWORD64)address, &base, nullptr);
+    const auto start = entry ? entry->BeginAddress : (DWORD)((const uint8_t *)address - image);
+    for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
+        if (functions[ordinals[i]] != start) continue;
+        out.symbol = (const char *)(image + names[i]);
+        out.symbol_address = (void *)(image + start);
+        return;
+    }
+}
+
 bool locate(const void *address, Location &out) {
     HMODULE module;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -169,6 +192,7 @@ bool locate(const void *address, Location &out) {
             if (*c == '\\') *c = '/';
     }
     out = {name->file, (void *)module, nullptr, nullptr};
+    if (module == GetModuleHandleW(nullptr)) locate_export(address, out);
     return true;
 }
 

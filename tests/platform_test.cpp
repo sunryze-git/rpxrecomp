@@ -7,6 +7,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef _WIN32
+extern "C" __declspec(dllexport) bool exported_frame(platform::Location *location) {
+    return platform::locate((const char *)&exported_frame + 1, *location);
+}
+#endif
+
 namespace {
 
 // Binds a socket to a free loopback port, whose address it returns.
@@ -172,6 +178,12 @@ int main() {
     test_linger();
 #ifdef _WIN32
     test_close();
+    platform::Location location;
+    CHECK(exported_frame(&location));
+    CHECK(location.symbol && !strcmp(location.symbol, "exported_frame"));
+    CHECK(location.symbol_address == (void *)&exported_frame);
+    CHECK(platform::locate((void *)&WSAStartup, location));
+    CHECK(!location.symbol && !location.symbol_address);
 #endif
     test_untouched_pages();
     if (g_failures) return 1;

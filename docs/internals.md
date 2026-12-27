@@ -224,7 +224,7 @@ On aarch64 Linux:
 | Texture write tracking | `userfaultfd` | `GetWriteWatch` |
 | Reading memory that may be unmapped (crash reports) | `process_vm_readv` | `ReadProcessMemory` |
 | Bundles and IOSU | `dlopen` of `.so`, symbols from the executable | `LoadLibrary` of `.dll`, linked against `cafe.exe`'s import library |
-| Naming a host address | `dladdr` | module of the address, from `GetModuleHandleEx` |
+| Naming a host address | `dladdr` | module from `GetModuleHandleEx`, executable exports matched by unwind entry |
 | Executable path | `/proc/self/exe` | `GetModuleFileName` |
 | File times | `st_mtim` (ns) | `st_mtime` (s) |
 | Replacing a file | `rename` | `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING` |
@@ -251,9 +251,13 @@ A bad guest access is a host fault that ends the program. The handlers only writ
   - `SO_RCVLOWAT` and `SO_SNDLOWAT` do not exist. Setting `SO_RCVLOWAT` or reading either fails with "no such option".
   - Bytes waiting to be sent are counted only in the extended TCP statistics, which take administrator rights to turn on, so `SO_TXDATA` reads as 0.
   - `SO_LINGER` holds at most 65535 seconds. A longer time becomes that, and reads back as that. Closing never waits: when Winsock would have to linger, unsent data goes out in the background with no time limit.
+- **Frame CPU.** With `RECOMP_LATTE_FRAME_STATS=1`, `cycles=` is the change in
+  [`QueryThreadCycleTime`](https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-querythreadcycletime)
+  between successive swaps on the same thread. Cycle frequency can vary. The separate `cpu=` field
+  remains the thread CPU clock in milliseconds.
 
 ### Not ported yet
 
 - Cafe's Storage page runs `rpxrecomp` and `scripts/setup.sh`, which are not built for Windows. Canceling a command there ends only the command, not the processes it started.
-- Crash reports name host frames in a DLL by recompiled function and others only by module and offset.
+- Crash reports name recompiled functions in bundles and exported functions in Cafe. Other frames, including private functions, show only the module and offset.
 - `src/lib.rs` and `scripts/setup.sh` read `/proc/meminfo` to size build jobs. The recompiler and setup still run on Linux.

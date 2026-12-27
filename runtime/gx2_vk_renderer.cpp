@@ -16,6 +16,10 @@
 #include <ctime>
 #include <deque>
 #include <mutex>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace gx2::vk {
 namespace {
@@ -122,6 +126,9 @@ class Renderer final : public Backend {
     uint64_t last_guest_cpu{}, last_process_cpu{};
     uint64_t draw_ns{}, last_swap_cpu{};
     std::thread::id last_swap_tid{};
+#ifdef _WIN32
+    ULONG64 last_swap_cycles{};
+#endif
     static uint64_t thread_time() {
         timespec t{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
@@ -518,6 +525,22 @@ public:
         const auto cur_tid = std::this_thread::get_id();
         const bool measure = stats || g_import_trace || frame_stats.enabled.load(std::memory_order_relaxed);
         uint64_t frame_cpu_ns = 0;
+#ifdef _WIN32
+        // A CPU's cycle counter need not run at a fixed frequency. Keep it separate from cpu= (ms).
+        char cycle_stats[40]{};
+        if (stats) {
+            ULONG64 cycles;
+            if (QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+                if (last_swap_cycles && cur_tid == last_swap_tid && cycles >= last_swap_cycles)
+                    snprintf(cycle_stats, sizeof cycle_stats, " cycles=%llu", cycles - last_swap_cycles);
+                last_swap_cycles = cycles;
+            } else {
+                last_swap_cycles = 0;
+            }
+        }
+#else
+        constexpr const char *cycle_stats = "";
+#endif
         if (measure) {
             const uint64_t cpu_now = thread_time();
             if (last_swap_cpu && cur_tid == last_swap_tid) frame_cpu_ns = cpu_now - last_swap_cpu;
@@ -551,7 +574,7 @@ public:
             const auto guest = frame_timeline::Guest::total();
             const auto process_cpu = frame_timeline::process_cpu();
             const auto present = frame_timeline::present_ns.exchange(0, std::memory_order_relaxed);
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu stopgaps=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f guest=%.3f present=%.3f vsync=%.3f wakes=%llu handovers=%llu process=%.3f", frame, draws,
+            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu stopgaps=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f guest=%.3f present=%.3f vsync=%.3f wakes=%llu handovers=%llu process=%.3f%s", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
                      activity.gpu_ms,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
@@ -568,7 +591,7 @@ public:
                      frame_timeline::vsync_ns.exchange(0, std::memory_order_relaxed) / 1e6,
                      (unsigned long long)frame_timeline::wakes.exchange(0, std::memory_order_relaxed),
                      (unsigned long long)frame_timeline::handovers.exchange(0, std::memory_order_relaxed),
-                     (process_cpu - last_process_cpu) / 1e6);
+                     (process_cpu - last_process_cpu) / 1e6, cycle_stats);
             last_process_cpu = process_cpu;
             last_guest_cpu = guest;
         }
