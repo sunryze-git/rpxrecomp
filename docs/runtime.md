@@ -509,8 +509,9 @@ loading screens and titles that disable the HOME button included.
 
 #### Library and title process
 
-Started without arguments in a window, the host first shows the library: the titles found in the
-bundles, with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`).
+Started without arguments, Cafe lists loadable bundles and installed games that still need compiling.
+The [title catalog](../platform/titlecatalog.cpp) reads names from `meta.xml`. The
+[desktop model](../ui/titles.cpp) decodes `meta/iconTex.tga` icons and filters the list.
 
 Launching a title runs the whole system in a child process, so the window stays open and never
 changes. `cafe BUNDLE` and `RECOMP_COLDBOOT_TITLE` do the same without the library: the window starts that child at once with its
@@ -545,7 +546,7 @@ the bare SDL window, the title opens its devices itself.
 
 #### Settings
 
-The UI reaches the host through the `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`,
+The UI reaches the host through the `CafeUiHost` table in [`runtime/frontend.h`](../runtime/frontend.h) (`launch`, `stop`,
 `restart`, `setting`, `text`, `controllers`, `controller_setup`, `compiled`).
 
 **Live settings** take effect immediately. The `setting` keys, all listed in the header, cover

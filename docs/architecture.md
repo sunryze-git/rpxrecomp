@@ -5,7 +5,7 @@ the software on the ARM processor, for services such as opening files and launch
 other titles.
 
 rpxrecomp translates the title, its libraries and selected IOSU processes into LLVM IR and C.
-The host program `cafe` loads the compiled code and implements both kernels. For example,
+The runtime loads the compiled code and implements both kernels. For example,
 the console's own management process (MCP) handles title launches, while host code
 handles filesystem requests.
 
@@ -16,6 +16,35 @@ data or build steps.
 
 [System boot](system.md#booting-the-whole-system) · [Process memory](memory.md) ·
 [Guest threads](threading.md) · [IOSU and IPC](iosu.md) · [AX audio](audio.md)
+
+## Frontends and shared services
+
+Cafe is the official desktop frontend. A second frontend should be able to install, compile and run
+a title without starting Cafe. The [command line](usage.md#using-the-platform-without-cafe) does this today.
+
+| Component | Responsibility | Entry point |
+|---|---|---|
+| Rust compiler | Translate PowerPC and IOSU programs and publish native bundles | [`compiler::PowerPc` and `compiler::iosu`](../src/compiler.rs) |
+| Console services | Manage persistent storage, installs, build policy, saves, settings, mods and shader caches | [Rust console operations](../src/platform.rs), [NAND](../src/nand.rs) and [Qt Core services](../platform/) |
+| Runtime | Load bundles, run guest code, implement the kernels and devices, and render frames | [`runtime_main`](../runtime/core.cpp) |
+| Desktop frontend | Present the library and guest screens, take input, ask for decisions and integrate with the desktop | [Cafe](../ui/) |
+| Command line | Parse options, invoke the same operations and report results | [`rpxrecomp`](../src/main.rs) |
+
+For example, when you add an update, the installer reports the base game that needs compiling, if
+one is present. The [console service](../src/platform.rs) selects its installed code, overlay, system
+libraries, enabled mods and output directory. Cafe can show progress and offer to cancel. Neither
+frontend needs to select the libraries or infer an ID from a log message.
+
+The Rust library builds a bundle without building a frontend by default. The command line also
+supports the original combined build for raw RPX files and title directories. The C++ management
+library uses Qt Core and Network. Only the desktop client registers its services with QML and opens
+folders in the file manager.
+
+The runtime accepts a [frontend callback table](../runtime/frontend.h) for the window, input and
+event loop. Cafe supplies it at startup. With a null table the runtime uses SDL3 and has no Qt
+dependency. [Title and bundle information](../runtime/title_source.h) is available separately from
+graphics. Both hosts export the runtime functions that compiled bundles call. The callback headers
+are built together with the clients in this repository.
 
 ## Build time
 

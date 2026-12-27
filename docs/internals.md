@@ -53,6 +53,10 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 
 | Path | Does |
 |---|---|
+| `src/main.rs`, `src/commands.rs` | Parse the command line and start the selected operation |
+| `src/compiler.rs` | Build PowerPC title directories, standalone programs and IOSU bundles from Rust |
+| `src/platform.rs` | Choose installed games, update overlays, mods and build destinations |
+| `platform/` | Share the title catalog, settings, storage jobs, mod management and shader cache between clients |
 | `src/rpx.rs` | Loads the RPX: inflates sections, reads imports, applies relocations |
 | `src/analysis.rs` | Finds functions and jump tables |
 | `src/ppc.rs` | Decodes instructions and translates them to C statements |
@@ -66,6 +70,8 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 
 | Path | Does |
 |---|---|
+| `runtime/frontend.h`, `runtime/title_source.h` | Describe the callbacks between a frontend and the runtime, and the inventory of titles and bundles |
+| `runtime/sdl/main.cpp` | Start the runtime with its built-in SDL event loop |
 | `runtime/ppc.h` | Guest CPU state and the helpers the generated code calls |
 | `runtime/arm.h` | The same for IOSU code |
 | `runtime/iosu_abi.h` | Describes the IOSU bundle's tables |

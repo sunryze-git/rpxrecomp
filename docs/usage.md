@@ -8,6 +8,7 @@ first time, start with [Getting started](getting-started.md).
 | [Linux AppImage](#linux-appimage) | Installing and updating the packaged Cafe, and where it keeps files |
 | [Inputs](#inputs) | The dumps and the console storage a build needs, and the host's build requirements |
 | [Make targets](#make-targets) | Building and running from `make`, the Cafe interface, the Storage page and adding a game |
+| [Using the platform without Cafe](#using-the-platform-without-cafe) | Setup, titles, console services and the SDL runtime |
 | [Settings](#settings) | The seven sections of the Settings page |
 | [Performance overlay](#performance-overlay) | FPS, frame time and GPU time while a game runs |
 | [Audio](#audio) | Latency, resampling, play mix and output device |
@@ -26,6 +27,9 @@ No prebuilt release binary is published yet; [build the AppImage](#build-the-app
 are published, you can verify a download with `sha256sum --check Cafe-x86_64.AppImage.sha256`. If nothing
 opens, install your distribution's `fuse3` package, or run the file in a terminal with
 `--appimage-extract-and-run`. The AppImage needs glibc 2.39 or newer.
+
+Pass `--cli` to run any `rpxrecomp` command from the same package, for example
+`./Cafe-x86_64.AppImage --cli console status`. This skips the desktop shortcut prompt.
 
 The version is at the bottom of each Settings section, on the first line of Logs, and printed by `--version`.
 Give it when you report a problem.
@@ -108,6 +112,11 @@ build/recomp/host/cafe build/recomp/bundles/menu
 
 # Build the host and the recompiler used by the Storage page
 make
+
+# Build the individual Linux components without the desktop
+make recompiler             # Rust compiler and command line
+make services               # Console management, Qt Core and Network
+make runtime                # SDL3 and Vulkan, no Qt
 
 # Rust, C++ and Vulkan tests
 make test
@@ -276,6 +285,7 @@ setting.
 | Name the console, if it needs an address | `--console <address>` |
 | Build only some titles, or keep the sources and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
 | Compile PowerPC programs from C, for example without Clang | `--backend c` |
+| Build exactly the named parts, repeating the option as needed | `--part <name>` for `iosu`, `root` or a system app. Use it on its own, without `--title`, `--only` or `--skip` |
 | Leave a part as it is (`iosu`, `root`, `menu` or another title) | `--skip <name>` |
 
 After each part it checks that a usable build is there, new or kept from before, and stops if not.
@@ -399,6 +409,70 @@ Cafe connects to the local Discord desktop client and retries if it is closed.
 | The game ends | "Browsing the library" |
 | **Share activity** turned off | Disconnects immediately |
 
+## Using the platform without Cafe
+
+On Linux, `make services runtime` builds the command line and both helpers without Qt Quick,
+a window system or a desktop session. The runtime still needs the graphics, audio and media
+libraries listed under [Inputs](#inputs). Use `make recompiler` alone for compilation with
+`--no-host`. A source build puts the command in `target/release/rpxrecomp`. The AppImage bundles
+both helpers and its compiler.
+
+Run the following from a checkout with your own [inputs](#inputs). For other locations, pass
+`--dumps` and `--fw` to `setup`. Set `RECOMP_NAND` to use another console across commands.
+
+```sh
+tool=target/release/rpxrecomp
+"$tool" setup
+"$tool" title import "/path/to/Game Folder"
+"$tool" title list --json
+"$tool" console status
+```
+
+`setup` uses the [setup script](#scriptssetupsh) and keeps the installed host. `title import`
+installs a game, update or DLC. It builds the game when one is available and leaves an update
+waiting if its game is missing. A failed build leaves the installed copy in place. To retry,
+use the 16-digit game ID from `title list`, for example `0005000012345678`.
+
+```sh
+"$tool" title build 0005000012345678
+"$tool" console backup 0005000012345678 "My game"
+"$tool" console mods list 0005000012345678
+"$tool" run build/recomp/bundles/0005000012345678
+```
+
+`title build` uses the installed update and enabled code mods. `--out` on `setup`, `title import`
+and `title build` names the build root, which holds `iosu`, `root` and `bundles`. It differs from
+`-o` on a raw RPX build, which names one bundle. The source build defaults to `build/recomp`.
+For a custom source build, use `make OUT=/path/to/build services runtime` and set
+`CAFE_BUILD_ROOT=/path/to/build` for the CLI and Cafe to use the same helpers and bundles.
+`title list` prints one ID per line. With `--json` it includes names, product codes, update
+versions and DLC presence.
+
+`run` boots the system when given no bundle. It uses SDL3 and skips the library. In a window
+it runs the title in the same process, without [isolation](runtime.md#isolation) or guest network
+access. Set `SDL_VIDEO_DRIVER=offscreen` for a windowless run. To prepare shaders separately,
+use `run --prepare-shaders <bundle> [workers]`.
+
+### Console commands
+
+`rpxrecomp console --help` lists commands. Successful queries and changes write JSON to standard
+output. Errors go to standard error and return a nonzero status.
+
+| Command after `console` | Operation |
+|---|---|
+| `status` | Check storage and firmware, and list installed and buildable system apps |
+| `settings [key value]` | Read settings or set one integer value. Keys are `language`, `country`, `setupDone`, `parental` and `rumble` |
+| `backup [title-id [label]]` | Archive one title's saves or all saves. Use `rpxrecomp nand backups` and `nand restore-save` to inspect and restore archives |
+| `mods list [title-id]` | Inspect mods, warnings, presets and games that need recompilation |
+| `mods import <folder> [title-id]` | Install a local mod or graphic pack |
+| `mods enable <id>`, `mods disable <id>`, `mods remove <id>` | Change the installed mod by ID. Enabling a native plugin requires explicit consent with `--agree-plugin <pluginHash>` from the listing |
+| `mods choose <id> [option preset]` | Choose a preset using the option and preset numbers, or omit both to restore defaults |
+| `cache [clear]` | Measure or clear the default shader cache. A custom cache is left alone |
+
+For installation alone, `rpxrecomp nand install <folder> [<nand>] --json` returns a version 1
+report with `id`, `name` and `action` (`installed`, `replaced` or `unchanged`). The optional `game`
+field names the game to compile. IDs are lowercase hexadecimal strings with 16 digits.
+
 ## Using `rpxrecomp` by hand
 
 Run it inside `scripts/shell.sh` (or `make shell`).
@@ -437,8 +511,9 @@ target/release/rpxrecomp mod path/to/mod
 | `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
 | `build` | A list of the files the recompiler made, so it never replaces others. With `--keep-build`, also the generated LLVM IR and C, objects and Makefile |
 
-The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
-(or `HOST=...`). It takes a bundle directory or a `.so`.
+The desktop and SDL hosts share the runtime built by `runtime/host.mk` in `build/recomp/host`
+(or `HOST=...`). Both take a bundle directory or a `.so`. When a build skips the host and only
+the SDL host is installed, the launcher uses it.
 
 ### Where bundles go
 
@@ -638,6 +713,7 @@ rpxrecomp set.rpx erreula.rpl -o out
 |---|---|
 | `--nand` | Leave out `vol`. The title runs on the virtual NAND |
 | `--keep-build` | Compile in the output and keep the generated sources and objects. Needs `-o` |
+| `--no-host` | Build a PowerPC bundle without building the desktop host |
 | `--no-build` | Generate the sources and stop before `make`. Needs `-o` |
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |

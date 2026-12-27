@@ -2,7 +2,7 @@
 
 # rpxrecomp
 
-Experimental static recompiler for Wii U games and system software on Linux.
+Experimental Wii U execution platform for Linux, built around static recompilation.
 
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 ![Platform: Linux](https://img.shields.io/badge/PC-Linux%20x86__64-informational)
@@ -20,9 +20,11 @@ Experimental static recompiler for Wii U games and system software on Linux.
 </div>
 
 rpxrecomp translates Wii U PowerPC executables (`RPX`/`RPL`) and IOSU ARM firmware into native libraries before you
-run them. Its launcher, **Cafe**, imports your console dump, compiles your titles and runs them with a host runtime
-and Vulkan renderer. The console's own software, such as the Wii U Menu and the HOME Menu, compiles and runs the same
-way.
+run them. The same runtime runs games, the Wii U Menu and the HOME Menu.
+
+**Cafe** is the official desktop frontend. Use its game library and setup guide, or use the
+[`rpxrecomp` command line](docs/usage.md#using-the-platform-without-cafe) to set up a console, install and compile
+titles, manage saves and mods, and run bundles. Both use the same console storage and compiled programs.
 
 > [!NOTE]
 > rpxrecomp is early and experimental. Out of seven commercial games tried so far, three reach gameplay (a tutorial,
@@ -66,8 +68,8 @@ Blue is the console's own software, recompiled. Orange is code written for this 
 
 - **Compile.** rpxrecomp discovers functions in the console's binaries and emits LLVM IR (default on x86-64 and ARM64
   Linux) and C, which Clang/GCC compile into native shared libraries.
-- **Play.** Cafe loads the compiled libraries next to its host runtime, which implements the console's kernel,
-  file/storage, audio, input and Vulkan graphics layers.
+- **Play.** The host runtime loads the compiled libraries and implements both kernels, storage, audio, input
+  and Vulkan graphics. Cafe supplies the desktop interface. The command line can run the same code with SDL3.
 
 See [Architecture](docs/architecture.md) for the full breakdown of each component.
 
