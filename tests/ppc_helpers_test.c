@@ -379,6 +379,21 @@ static void check_f32_load_mode(uint32_t fpscr) {
 }
 
 static void test_rounding(void) {
+#if defined(__aarch64__)
+    // A host thread can enter guest code with default-NaN mode enabled.
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr | (1ull << 25) | 3ull) : "memory");
+#endif
+    ppc_apply_rounding(0);
+    volatile double nan = bits_f64(0xFFF8000000001234ull);
+    if (f64_bits(nan + 1.0) != 0xFFF8000000001234ull) FAIL("guest arithmetic lost a NaN payload");
+    volatile double tiny = bits_f64(1);
+    if (tiny * 0x1p1023 != 0x1p-51) FAIL("guest arithmetic flushed a denormal input with NI clear");
+    if (f64_bits(fctiw_(nan)) != 0xFFF8000080000000ull ||
+        f64_bits(fctiwz_(INFINITY)) != 0xFFF800007FFFFFFFull ||
+        f64_bits(fctiw_(-INFINITY)) != 0xFFF8000080000000ull) FAIL("fctiw saturation");
+
     for (uint32_t from = 0; from < 8; from++)
         for (uint32_t to = 0; to < 8; to++) {
             uint32_t upper = (uint32_t)rng() & ~7u;
@@ -391,6 +406,13 @@ static void test_rounding(void) {
                 FAIL("mtfpscr_ from %u to %u left mode %x, fpscr %08x", from, to, fegetround(), c.fpscr);
             check_underflow(to);
             check_f32_load_mode(to);
+            volatile double one = 1.0, half_ulp = 0x1p-53;
+            double negated = -fma(one, one, half_ulp);
+            if (negated != ((to & 3) == 2 ? -0x1.0000000000001p0 : -1.0))
+                FAIL("FPSCR %u: negated fused result %a", to, negated);
+            if ((uint32_t)f64_bits(fctiw_(tiny)) != ((to & 3) == 2) ||
+                (uint32_t)f64_bits(fctiw_(-tiny)) != ((to & 3) == 3 ? UINT32_MAX : 0))
+                FAIL("FPSCR %u: fctiw flushed a denormal before rounding", to);
         }
     ppc_apply_rounding(0);
 }

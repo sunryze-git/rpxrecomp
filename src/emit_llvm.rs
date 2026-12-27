@@ -2762,6 +2762,8 @@ mod tests {
             (0x2000, vec![0x38630001, 0x4200fffc, blr]),
             (0x3000, vec![0x48000009, blr, 0x38630007, blr]),
             (0x4000, vec![0x4e800421, blr]),
+            // fctiw f1, f2
+            (0x17000, vec![0xfc20101c, blr]),
             // Both sides of the diamond feed a two-result specialized call.
             (
                 0x5000,
@@ -3147,14 +3149,29 @@ mod tests {
         }
     }
 
+    // Use the same ARM64 paths as recomp.mk when linking a native test executable.
+    fn native_ir(ir: String) -> String {
+        if cfg!(target_arch = "aarch64") {
+            ir.replacen(
+                "@arm64 = internal unnamed_addr constant i1 false",
+                "@arm64 = internal unnamed_addr constant i1 true",
+                1,
+            )
+            .replace("\"target-features\"=\"-vzeroupper\"", "")
+        } else {
+            ir
+        }
+    }
+
     #[test]
-    #[ignore = "requires Linux x86-64 and clang, run by check-ppc-diff-llvm"]
+    #[ignore = "requires Linux and clang, run by check-ppc-diff-llvm"]
     fn llvm_edges() {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-edges")).unwrap();
         let mut ir = edges();
         for (entry, words, ..) in pairs() {
             add_function(&mut ir, entry, &words, "");
         }
+        #[cfg(target_arch = "x86_64")]
         ir.push_str(
             r#"
 define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr %out, i32 %ea) strictfp {
@@ -3176,7 +3193,7 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
         );
         let ll = scratch.path.join("edges.ll");
         let exe = scratch.path.join("edges");
-        std::fs::write(&ll, ir).unwrap();
+        std::fs::write(&ll, native_ir(ir)).unwrap();
         let mut cmd = Command::new("clang");
         cmd.args([
             "-O2",
@@ -3200,6 +3217,12 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
                 .success()
         );
         assert!(Command::new(exe).status().unwrap().success());
+        #[cfg(target_arch = "x86_64")]
+        check_x86_assembly(&ll);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_x86_assembly(ll: &std::path::Path) {
         let asm = Command::new("clang")
             .args([
                 "-O2",
@@ -3212,7 +3235,7 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
                 "-o",
                 "-",
             ])
-            .arg(&ll)
+            .arg(ll)
             .output()
             .unwrap();
         assert!(
@@ -3591,20 +3614,10 @@ int main(void) {
                 0x4e800020,
             ],
         );
-        #[cfg(target_arch = "aarch64")]
-        {
-            ir = ir
-                .replacen(
-                    "@arm64 = internal unnamed_addr constant i1 false",
-                    "@arm64 = internal unnamed_addr constant i1 true",
-                    1,
-                )
-                .replace("\"target-features\"=\"-vzeroupper\"", "");
-        }
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-pairs")).unwrap();
         let [ll, source, exe] =
             ["pairs.ll", "pairs.c", "pairs"].map(|name| scratch.path.join(name));
-        std::fs::write(&ll, ir).unwrap();
+        std::fs::write(&ll, native_ir(ir)).unwrap();
         std::fs::write(&source, c).unwrap();
         let mut cmd = Command::new("clang");
         cmd.args([
@@ -3844,21 +3857,11 @@ int main(void) {
             "const Pair programs[] = {{\n{table}}};\nconst unsigned count = {};\n",
             programs.len()
         ));
-        #[cfg(target_arch = "aarch64")]
-        {
-            ir = ir
-                .replacen(
-                    "@arm64 = internal unnamed_addr constant i1 false",
-                    "@arm64 = internal unnamed_addr constant i1 true",
-                    1,
-                )
-                .replace("\"target-features\"=\"-vzeroupper\"", "");
-        }
         let scratch =
             crate::title::Staging::new(&std::env::temp_dir().join("llvm-integer")).unwrap();
         let [ll, source, exe] =
             ["integer.ll", "integer.c", "integer"].map(|name| scratch.path.join(name));
-        std::fs::write(&ll, ir).unwrap();
+        std::fs::write(&ll, native_ir(ir)).unwrap();
         std::fs::write(&source, c).unwrap();
         let built = Command::new("clang")
             .args([

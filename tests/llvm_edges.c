@@ -60,7 +60,7 @@ void fn_00013000(PPCContext *);
 void fn_00014000(PPCContext *);
 void fn_00015000(PPCContext *);
 void fn_00016000(PPCContext *);
-uint32_t check_preserve_all_ymm(PPCContext *, uint8_t *, const double *, double *, uint32_t);
+void fn_00017000(PPCContext *);
 void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
     uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
@@ -189,6 +189,12 @@ int main(void) {
     c.r[3] = 256;
     for (unsigned mode = 0; mode < 8; mode++) {
         ppc_apply_rounding(mode);
+        c.f[2] = bits_f64(1);
+        fn_00017000(&c);
+        assert(f64_bits(c.f[1]) == (0xfff8000000000000ull | ((mode & 3) == 2)));
+        c.f[2] = bits_f64(0x8000000000000001ull);
+        fn_00017000(&c);
+        assert(f64_bits(c.f[1]) == ((mode & 3) == 3 ? 0xfff80000ffffffffull : 0xfff8000000000000ull));
         c.f[2] = -0.0; c.p1[2] = NAN;
         c.p1[1] = f32_load_(0x7f800001);
         c.f[3] = -0.0; c.p1[3] = 15;
@@ -236,9 +242,12 @@ int main(void) {
     fn_0000E000(&c);
     assert(ld32(ppc_ea(&c, 0xfffffff8)) == c.r[4] && ld32(ppc_ea(&c, 0xfffffffc)) == c.r[5]);
     assert(ld32(0) == c.r[4]);
+#if defined(__x86_64__)
+    extern uint32_t check_preserve_all_ymm(PPCContext *, uint8_t *, const double *, double *, uint32_t);
     _Alignas(32) const double ymm_in[4] = {1.25, 2.5, 3.75, 5.5};
     _Alignas(32) double ymm_out[4] = {0, 0, 0, 0};
     (void)check_preserve_all_ymm(&c, mem, ymm_in, ymm_out, 0x3008);
     assert(ymm_out[0] == 1.25 && ymm_out[1] == 2.5 && ymm_out[2] == 3.75 && ymm_out[3] == 5.5);
     assert(ld32(0x3008) == 0xdeadbeefu);
+#endif
 }

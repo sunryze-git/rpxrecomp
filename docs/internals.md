@@ -103,7 +103,7 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 - `mtfsf`, `mtfsfi`, `mtfsb0`, `mtfsb1` and `mcrfs` go through `mtfpscr_`:
   - It keeps FEX and VX as summaries of the exception and enable bits.
   - It applies FPSCR[RN] as the host rounding mode.
-  - FPSCR[NI] enables SSE flush-to-zero for underflowing results. Denormal inputs remain readable.
+  - FPSCR[NI] enables flush-to-zero for underflowing results. On x86-64, SSE leaves denormal inputs readable.
 - A write that can change RN or NI is a call boundary: registers are saved before it and reloaded after it. The C compiler reuses floating-point results across mode changes even with `-frounding-math`.
 
 ### Single-precision loads and stores
@@ -201,7 +201,9 @@ Linux is the primary host. Windows x86-64 builds with MinGW-w64, and under Wine 
 
 ### CPU levels
 
-Bundles export `recomp_x86_level` or `recomp_arm64_level` so the host can check the CPU before running generated code.
+On Linux, Cafe checks the ELF machine type of program and IOSU bundles before loading them.
+Rebuild a bundle on the destination architecture if it differs. Program bundles also export
+`recomp_x86_level` or `recomp_arm64_level` so the host can check the CPU before running generated code.
 
 | Level | Targets |
 |---|---|
@@ -212,7 +214,12 @@ On aarch64 Linux:
 
 - The `NI` bit of FPSCR sets `FPCR.FZ` where x86 sets flush-to-zero.
 - `FZ` also flushes denormal inputs, so `f32_load_` in `runtime/ppc.h` widens a denormal single by integer arithmetic.
-- Other operations on denormal doubles may differ from x86 and are not audited.
+- For `fctiw`, a nonzero denormal is promoted to a tiny normal of the same sign before rounding.
+  Otherwise `FZ` would turn it into zero even when rounding toward positive or negative infinity.
+- Guest rounding setup clears default-NaN mode so a single NaN operand keeps its payload.
+  Invalid operations such as the square root of a negative number can still produce a different
+  NaN sign on the two CPUs. Operations with multiple NaNs can select different payloads.
+- Other arithmetic on denormal doubles can differ from x86 when `NI` is set.
 
 ### OS interface
 

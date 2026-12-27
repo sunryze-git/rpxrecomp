@@ -187,7 +187,17 @@ define internal double @ir_convert(double %v, i32 %truncate) alwaysinline strict
   %trunc = icmp ne i32 %truncate, 0
   br i1 %trunc, label %convert, label %round
 round:
-  %rounded = call double @llvm.experimental.constrained.nearbyint.f64(double %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ; As in fctiw_, keep FPCR.FZ from flushing a denormal before directed rounding.
+  %arm64 = load i1, ptr @arm64
+  %raw.bits = bitcast double %v to i64
+  %mag = and i64 %raw.bits, 9223372036854775807
+  %below = sub i64 %mag, 1
+  %tiny = icmp ult i64 %below, 4503599627370495
+  %promote = and i1 %arm64, %tiny
+  %normal.bits = or i64 %raw.bits, 4503599627370496
+  %normal = bitcast i64 %normal.bits to double
+  %input = select i1 %promote, double %normal, double %v
+  %rounded = call double @llvm.experimental.constrained.nearbyint.f64(double %input, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
   br label %convert
 convert:
   %x = phi double [ %v, %0 ], [ %rounded, %round ]

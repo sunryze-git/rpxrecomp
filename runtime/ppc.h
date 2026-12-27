@@ -408,18 +408,18 @@ static inline void dcbz_(uint32_t ea) { memset(MEM(ea & ~31u), 0, 32); }
 #define FPSCR_NI 4u
 
 // Restore both modes on a context switch. NI flushes underflowing results to signed zero.
-// Leave denormal inputs alone so loads and widening conversions keep their bits.
 static inline void ppc_apply_rounding(uint32_t fpscr) {
 #if defined(__x86_64__)
     static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
     fesetround(modes[fpscr & 3]);
     _MM_SET_FLUSH_ZERO_MODE((fpscr & FPSCR_NI) ? _MM_FLUSH_ZERO_ON : _MM_FLUSH_ZERO_OFF);
 #elif defined(__aarch64__)
-    // FPCR.RMode (23:22) and FZ (24). Unlike x86 FTZ, FZ also flushes denormal inputs.
+    // Set RMode and FZ. Clear DN so arithmetic propagates NaN payloads, and AH/FIZ
+    // so the caller cannot change how FZ treats denormal inputs on newer cores.
     static const uint64_t rmode[4] = {0ull << 22, 3ull << 22, 1ull << 22, 2ull << 22};
     uint64_t fpcr;
     __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    uint64_t next = (fpcr & ~(7ull << 22)) | rmode[fpscr & 3] | ((fpscr & FPSCR_NI) ? 1ull << 24 : 0);
+    uint64_t next = (fpcr & ~((15ull << 22) | 3ull)) | rmode[fpscr & 3] | ((fpscr & FPSCR_NI) ? 1ull << 24 : 0);
     if (next != fpcr) __asm__ volatile("msr fpcr, %0" : : "r"(next) : "memory");
 #else
 #error "ppc_apply_rounding needs a flush-to-zero path for this architecture"
@@ -471,7 +471,16 @@ static inline double fcti_(double v, int truncate) {
     else r = (int32_t)(truncate ? v : nearbyint(v));
     return bits_f64(0xFFF8000000000000ull | (uint32_t)r);
 }
-static inline double fctiw_(double v) { return fcti_(v, 0); }
+static inline double fctiw_(double v) {
+#if defined(__aarch64__)
+    // FZ would turn a nonzero denormal into zero before nearbyint can round it
+    // up to 1 or down to -1. A tiny normal of the same sign rounds identically.
+    uint64_t bits = f64_bits(v);
+    if (__builtin_expect((bits & 0x7FFFFFFFFFFFFFFFull) - 1 < 0x000FFFFFFFFFFFFFull, 0))
+        v = bits_f64(bits | (1ull << 52));
+#endif
+    return fcti_(v, 0);
+}
 static inline double fctiwz_(double v) { return fcti_(v, 1); }
 
 // Quantized loads and stores. The GQR selects the element type and a power-of-two scale.
