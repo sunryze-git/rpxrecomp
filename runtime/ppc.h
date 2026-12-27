@@ -55,7 +55,7 @@ typedef struct PPCContext {
     // Set by the kernel stand-in, from other host threads, while an interrupt is pending on the
     // core this context runs on (rpxrecomp --coreinit all).
     uint8_t attention;
-    // The granule's store-conditional count when lwarx_ took the reservation. It sits in what was
+    // The granule's version when lwarx_ took the reservation. It sits in what was
     // tail padding, so the size and every other offset stay as they were.
     uint32_t reserve_version;
     PPCFiberState *fiber;
@@ -198,9 +198,15 @@ static inline void ppc_guest_return(PPCContext *c, uint32_t lr, uint32_t r1) {
     if (__builtin_expect(c->lr != lr || c->r[1] != r1, 0)) ppc_guest_longjmp(c);
 }
 
-// Store-conditional counts per 32-byte reservation granule, hashed (lwarx_ and stwcx_).
+#endif
+
+// Per-bundle versions of 32-byte reservation granules, hashed (lwarx_ and stwcx_).
 #define PPC_RESERVE_SLOTS 4096u
+#ifdef __cplusplus
+uint32_t *ppc_reservation_table(void);
+#else
 extern __attribute__((visibility("hidden"))) uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+static inline uint32_t *ppc_reservation_table(void) { return ppc_reserve_versions; }
 #endif
 
 static inline uint8_t ld8(uint32_t ea) { return *MEM(ea); }
@@ -368,12 +374,9 @@ static inline void stswi_(PPCContext *c, uint32_t reg, uint32_t ea, uint32_t cou
         if ((i & 3) == 3) reg = (reg + 1) & 31;
     }
 }
-#ifndef __cplusplus
-// A reservation holds while the word keeps the value lwarx read and no store conditional to its
-// granule has claimed the granule since. Another core's store conditional cancels it as on the 750CL,
-// so lock-free A-B-A sequences fail; another core's plain store is seen only through the value.
+// Host atomics and conditional stores share the version. Plain stores are seen only through the value.
 static inline uint32_t *reserve_slot_(uint32_t ea) {
-    return &ppc_reserve_versions[(ea >> 5) & (PPC_RESERVE_SLOTS - 1)];
+    return &ppc_reservation_table()[(ea >> 5) & (PPC_RESERVE_SLOTS - 1)];
 }
 static inline uint32_t lwarx_(PPCContext *c, uint32_t ea) {
     c->reserve_addr = ea;
@@ -381,23 +384,22 @@ static inline uint32_t lwarx_(PPCContext *c, uint32_t ea) {
     c->reserve_value = __atomic_load_n((uint32_t *)MEM(ea), __ATOMIC_ACQUIRE);
     return __builtin_bswap32(c->reserve_value);
 }
-// Returns whether the store happened. Read the granule version before touching MEM(ea) so
-// cancelled reservations bail out without stealing the word's cache line, and advance the version
-// only when the store succeeds (avoiding an odd-version claim CAS that livelocks contended ARM64
-// spinlocks).
+// An odd version excludes other writers between validating the reservation and changing the word.
+// Do not contend for a stale slot or keep polling a descheduled owner on a busy spin lock.
 static inline int stwcx_(PPCContext *c, uint32_t ea, uint32_t v) {
     uint32_t version = c->reserve_version, expected = c->reserve_value;
+    uint32_t *slot = reserve_slot_(ea);
     int stored = 0;
     if (c->reserve_addr == ea && !(version & 1) &&
-        __atomic_load_n(reserve_slot_(ea), __ATOMIC_ACQUIRE) == version) {
+        __atomic_load_n(slot, __ATOMIC_RELAXED) == version &&
+        __atomic_compare_exchange_n(slot, &version, version + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         stored = __atomic_compare_exchange_n((uint32_t *)MEM(ea), &expected, __builtin_bswap32(v), 0,
                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        if (stored) __atomic_fetch_add(reserve_slot_(ea), 2, __ATOMIC_RELEASE);
-    }
+        __atomic_store_n(slot, version + 2u * stored, __ATOMIC_RELEASE);
+    } else if (version & 1) ppc_spin_wait();
     c->reserve_addr = 0xFFFFFFFFu;
     return stored;
 }
-#endif
 static inline void dcbz_(uint32_t ea) { memset(MEM(ea & ~31u), 0, 32); }
 
 // FPSCR exception bits (FX, OX, UX, ZX, XX and the VX causes) and the invalid-operation causes VX

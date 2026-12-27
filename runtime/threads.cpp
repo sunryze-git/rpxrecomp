@@ -1478,28 +1478,39 @@ HLE(OSCancelAlarm) {
 
 HLE_UNLOCKED(OSCompareAndSwapAtomic) {
     uint32_t expected = __builtin_bswap32(ARG(1));
-    RETURN(__atomic_compare_exchange_n(host<uint32_t>(ARG(0)), &expected, __builtin_bswap32(ARG(2)), false,
-                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    RETURN(atomic_write(ARG(0), [&] {
+        return __atomic_compare_exchange_n(host<uint32_t>(ARG(0)), &expected, __builtin_bswap32(ARG(2)), false,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }));
 }
 HLE_UNLOCKED(OSCompareAndSwapAtomicEx) {
     uint32_t expected = __builtin_bswap32(ARG(1));
-    bool swapped = __atomic_compare_exchange_n(host<uint32_t>(ARG(0)), &expected, __builtin_bswap32(ARG(2)), false,
-                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    bool swapped = atomic_write(ARG(0), [&] {
+        return __atomic_compare_exchange_n(host<uint32_t>(ARG(0)), &expected, __builtin_bswap32(ARG(2)), false,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    });
     st32(ARG(3), __builtin_bswap32(expected));
     RETURN(swapped);
 }
 HLE_UNLOCKED(OSAddAtomic) {
     uint32_t *ptr = host<uint32_t>(ARG(0));
     uint32_t delta = ARG(1);
-    uint32_t old_be = __atomic_load_n(ptr, __ATOMIC_RELAXED);
-    for (;;) {
-        uint32_t old_val = __builtin_bswap32(old_be);
-        uint32_t new_be = __builtin_bswap32(old_val + delta);
-        if (__atomic_compare_exchange_n(ptr, &old_be, new_be, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-            RETURN(old_val);
-    }
+    uint32_t old_be;
+    atomic_write(ARG(0), [&] {
+        old_be = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+        for (;;) {
+            uint32_t new_be = __builtin_bswap32(__builtin_bswap32(old_be) + delta);
+            if (__atomic_compare_exchange_n(ptr, &old_be, new_be, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                return true;
+        }
+    });
+    RETURN(__builtin_bswap32(old_be));
 }
 HLE_UNLOCKED(OSSwapAtomic) {
-    uint32_t old_be = __atomic_exchange_n(host<uint32_t>(ARG(0)), __builtin_bswap32(ARG(1)), __ATOMIC_SEQ_CST);
+    uint32_t old_be;
+    atomic_write(ARG(0), [&] {
+        old_be = __atomic_exchange_n(host<uint32_t>(ARG(0)), __builtin_bswap32(ARG(1)), __ATOMIC_SEQ_CST);
+        return true;
+    });
     RETURN(__builtin_bswap32(old_be));
 }

@@ -119,8 +119,11 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 ### Reservations
 
 - `lwarx` reads a version from a table of 4096 counters indexed by the 32-byte reservation granule.
-- `stwcx.` succeeds only if the version and the word are both unchanged.
-- A `stwcx.` from another thread to the granule therefore cancels the reservation even when it restores the old word.
+- `stwcx.` claims the version before comparing and exchanging the word. Host atomics and spin lock
+  ownership changes use the same table. An odd version means a writer has claimed the granule.
+- A successful atomic write cancels earlier reservations even when it restores the old word.
+  Ordinary stores still count only through the value of the reserved word. Two ordinary stores
+  that restore the value can go undetected.
 
 ### Division and link register
 
@@ -138,8 +141,7 @@ interpreter in [ppc_interpreter.cpp](../runtime/ppc_interpreter.cpp).
 - A jump out of the area is interpreted until it reaches the caller's return address, or a copy of the
   caller's code from there to its `blr` in the caller's own stack frame. WebKit leaves through such a copy when no handler catches an
   exception. Any other return past the caller stops the program.
-- Paired singles, `lwarx`, `stwcx.` and the GQRs are not covered, and stop the program with the
-  instruction's address.
+- Paired singles and the GQRs stop the program with the instruction's address.
 - The interpreter reads the instructions each time, so a title that rewrites them needs no cache flush.
 - The area is always writable and executable. The mode `OSSwitchSecCodeGenMode` sets is only recorded.
 

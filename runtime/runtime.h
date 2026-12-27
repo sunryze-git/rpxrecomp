@@ -218,6 +218,25 @@ inline Process &current_process(const char *caller = __builtin_FUNCTION()) {
 inline const RecompBundle &current_bundle(const char *caller = __builtin_FUNCTION()) {
     return *current_process(caller).bundle;
 }
+inline uint32_t *ppc_reservation_table() { return current_bundle().reserve_versions; }
+
+// No guest calls or scheduler waits while a granule is claimed. A failed compare leaves
+// outstanding reservations valid.
+template <class Write> bool atomic_write(uint32_t ea, Write write) {
+    uint32_t *slot = reserve_slot_(ea);
+    for (;;) {
+        uint32_t version = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        if (version & 1) {
+            ppc_spin_wait();
+            continue;
+        }
+        if (!__atomic_compare_exchange_n(slot, &version, version + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            continue;
+        const bool stored = write();
+        __atomic_store_n(slot, version + 2u * stored, __ATOMIC_RELEASE);
+        return stored;
+    }
+}
 // A function address rpxrecomp --coreinit named for the host, in the current process's program.
 uint32_t bundle_link(const char *name);
 // As bundle_link, but 0 when the program has no such address.

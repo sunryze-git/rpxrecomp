@@ -1082,6 +1082,7 @@ fn tables<'a>(modules: &'a [Module<'a>], hooks: &BTreeSet<u32>, title_id: u64) -
         ("code_base", "&ppc_code_base".into()),
         ("code_size", "&ppc_code_size".into()),
         ("forget_jumps", "ppc_forget_jumps".into()),
+        ("reserve_versions", "ppc_reserve_versions".into()),
     ];
     text.push_str("RECOMP_EXPORT const RecompBundle recomp_bundle = {\n");
     for (field, value) in fields {

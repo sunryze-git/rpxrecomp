@@ -827,11 +827,78 @@ static bool test_load_of_running_context(uint32_t context) {
     return false;
 }
 
+extern "C" uint32_t bundle_reserve(PPCContext *, uint32_t);
+extern "C" int bundle_conditional(PPCContext *, uint32_t, uint32_t);
+extern "C" uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+
+// The C helper resolves MEM only after checking the version. Try a competing
+// same-value store at that exact point, before the first core exchanges the word.
+static PPCContext *contender;
+extern "C" uintptr_t bundle_mem_base() {
+    if (auto *other = std::exchange(contender, nullptr))
+        assert(!bundle_conditional(other, other->reserve_addr, __builtin_bswap32(other->reserve_value)));
+    return (uintptr_t)ppc_mem;
+}
+
+static void test_host_atomics(Process &process) {
+    RecompBundle bundle{.reserve_versions = ppc_reserve_versions};
+    process.bundle = &bundle;
+    constexpr uint32_t word = 0x1000;
+    PPCContext reader{}, writer{};
+    writer.core = 1;
+    st32(word, 0);
+    assert(bundle_reserve(&reader, word) == 0);
+    writer.r[3] = word;
+    writer.r[4] = 1;
+    impl_OSSwapAtomic(&writer);
+    assert(writer.r[3] == 0);
+    writer.r[3] = word;
+    writer.r[4] = 0;
+    impl_OSSwapAtomic(&writer);
+    assert(writer.r[3] == 1);
+    assert(!bundle_conditional(&reader, word, 2) && ld32(word) == 0);
+
+    // Another word on the same line also cancels the reservation.
+    assert(bundle_reserve(&reader, word) == 0);
+    writer.r[3] = word + 4;
+    writer.r[4] = 1;
+    impl_OSAddAtomic(&writer);
+    assert(writer.r[3] == 0 && ld32(word + 4) == 1);
+    assert(!bundle_conditional(&reader, word, 2));
+
+    // A failed compare makes no store. A successful one counts even if it stores the same value.
+    assert(bundle_reserve(&reader, word) == 0);
+    writer.r[3] = word;
+    writer.r[4] = 1;
+    writer.r[5] = 3;
+    writer.r[6] = word + 32;
+    impl_OSCompareAndSwapAtomicEx(&writer);
+    assert(!writer.r[3] && ld32(word + 32) == 0 && bundle_conditional(&reader, word, 2));
+    assert(bundle_reserve(&reader, word) == 2);
+    writer.r[3] = word;
+    writer.r[4] = writer.r[5] = 2;
+    impl_OSCompareAndSwapAtomic(&writer);
+    assert(writer.r[3] && !bundle_conditional(&reader, word, 3) && ld32(word) == 2);
+
+    // Stop the writer after claiming the line and before changing the value.
+    assert(bundle_reserve(&reader, word) == 2);
+    atomic_write(word, [&] {
+        assert(!bundle_conditional(&reader, word, 3));
+        st32(word, 4);
+        return true;
+    });
+    assert(bundle_reserve(&reader, word) == 4 && bundle_reserve(&writer, word) == 4);
+    contender = &writer;
+    assert(bundle_conditional(&reader, word, 5) && !contender && ld32(word) == 5);
+    process.bundle = nullptr;
+}
+
 int main() {
     Process process;
     process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                                   -1, 0);
     ProcessScope scope(&process);
+    test_host_atomics(process);
     // Sanitizer runtimes start a helper thread on the first pthread_create, which would count as a leak.
     std::thread([] {}).join();
     int before = task_count();

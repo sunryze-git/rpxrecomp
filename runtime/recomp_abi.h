@@ -73,7 +73,7 @@ typedef struct {
 
 // Changes whenever RecompBundle or the tables it points to change layout, or when older generated
 // code is no longer safe to run.
-#define RECOMP_ABI_VERSION 7
+#define RECOMP_ABI_VERSION 8
 
 // Generated sources name the version they were translated for.
 #if defined(PPC_BUNDLE_STATE) && RECOMP_SOURCE_ABI != RECOMP_ABI_VERSION
@@ -115,6 +115,8 @@ typedef struct {
     // Drops the guest setjmps of the calling thread or `c`'s fiber in the host frames below
     // `below`, which the runtime popped without returning through them.
     void (*forget_jumps)(PPCContext *c, uintptr_t below);
+    // The bundle and host atomics must claim the same reservation granules.
+    uint32_t *reserve_versions;
 } RecompBundle;
 
 void hle_dispatch(PPCContext *c, uint32_t import);

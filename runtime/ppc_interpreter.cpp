@@ -3,7 +3,7 @@
 // function to look up. Everything it calls outside the area is still the recompiled function.
 //
 // Covers the user-mode integer, floating-point, load/store and branch instructions, with the
-// results of src/ppc.rs. Paired singles, reservations and the GQRs stop with ppc_unsupported.
+// results of src/ppc.rs. Paired singles and the GQRs stop with ppc_unsupported.
 #include "runtime.h"
 
 namespace {
@@ -143,6 +143,7 @@ bool extended_op(PPCContext *c, Insn i, uint32_t pc) {
     case 4: if (tw_(i.d(), a, b)) ppc_trap(c, pc); return true;
     case 11: return store(d, uint32_t(uint64_t(a) * b >> 32));
     case 19: d = mfcr_(c->cr[0], c->cr[1], c->cr[2], c->cr[3], c->cr[4], c->cr[5], c->cr[6], c->cr[7]); return true;
+    case 20: d = lwarx_(c, ppc_ea(c, address)); return true;
     case 23: return memory(32);
     case 24: return store(a, slw_(s, b));
     case 26: return store(a, cntlzw_(s));
@@ -159,6 +160,7 @@ bool extended_op(PPCContext *c, Insn i, uint32_t pc) {
         for (uint32_t field = 0; field < 8; field++)
             if (i.word >> 12 & 0x80 >> field) c->cr[field] = s >> (28 - 4 * field) & 15;
         return true;
+    case 150: c->cr[0] = (stwcx_(c, ppc_ea(c, address), s) ? 2 : 0) | c->so; return true;
     case 151: return memory(36);
     case 183: return memory(37);
     case 215: return memory(38);

@@ -781,7 +781,7 @@ check-ppc-interpreter: $(BUILD)/ppc_interpreter_test
 $(BUILD)/ppc_interpreter_diff.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Makefile
 	mkdir -p $(BUILD)
 	$(CC) -O1 $(DEBUG_FLAGS) -std=gnu2x -ffp-contract=off -frounding-math -w -DDIFF_INTERPRET -I../runtime -I. -c -o $@ $<
-$(BUILD)/ppc_interpreter_test: ppc_interpreter_test.cpp ../runtime/ppc_interpreter.cpp ../runtime/runtime.h $(BUILD)/ppc_interpreter_diff.o $(BUILD)/ppc_diff_cases.o
+$(BUILD)/ppc_interpreter_test: ppc_interpreter_test.cpp process_stubs.h ../runtime/ppc_interpreter.cpp ../runtime/runtime.h $(BUILD)/ppc_interpreter_diff.o $(BUILD)/ppc_diff_cases.o
 	$(CXX) $(CXXFLAGS) -O2 -ffp-contract=off -fno-math-errno -frounding-math -I. -o $@ $< $(filter %.o,$^) -lm
 
 # The differential cases compiled with $(2), linked as recomp.mk links a PGO=$(1) bundle, then run.

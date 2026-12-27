@@ -279,13 +279,22 @@ entry:
   %odd = and i32 %seq, 1
   %valid = icmp eq i32 %odd, 0
   %same = icmp eq i32 %ea, %saved
-  %ok = and i1 %valid, %same
-  br i1 %ok, label %check, label %done
+  br i1 %valid, label %address, label %busy
+address:
+  br i1 %same, label %check, label %done
+busy:
+  call void @ir_spin() strictfp
+  br label %done
 check:
   %slot = call ptr @slot(i32 %ea)
-  %current = load atomic i32, ptr %slot acquire, align 4
+  %current = load atomic i32, ptr %slot monotonic, align 4
   %match = icmp eq i32 %seq, %current
-  br i1 %match, label %try, label %done
+  br i1 %match, label %claim, label %done
+claim:
+  %locked = add i32 %seq, 1
+  %take = cmpxchg ptr %slot, i32 %seq, i32 %locked acquire monotonic, align 4
+  %claimed = extractvalue {i32,i1} %take, 1
+  br i1 %claimed, label %try, label %done
 try:
   %prev = load i32, ptr %value
   %offset = zext i32 %ea to i64
@@ -293,12 +302,13 @@ try:
   %be = call i32 @llvm.bswap.i32(i32 %v)
   %pair = cmpxchg ptr %p, i32 %prev, i32 %be acq_rel monotonic, align 4
   %success = extractvalue {i32,i1} %pair, 1
-  br i1 %success, label %advance, label %done
-advance:
-  %old = atomicrmw add ptr %slot, i32 2 release, align 4
+  %step = select i1 %success, i32 2, i32 0
+  %new = add i32 %seq, %step
+  store atomic i32 %new, ptr %slot release, align 4
+  %result = trunc i32 %step to i8
   br label %done
 done:
-  %eq = phi i8 [ 0, %entry ], [ 0, %check ], [ 0, %try ], [ 2, %advance ]
+  %eq = phi i8 [ 0, %address ], [ 0, %busy ], [ 0, %check ], [ 0, %claim ], [ %result, %try ]
   store i32 -1, ptr %addr
   ret i8 %eq
 }

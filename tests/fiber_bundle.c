@@ -1,6 +1,12 @@
-// Build the jump helpers as generated bundles do, separately from the C++ host.
+// Build the guest helpers as generated bundles do, separately from the C++ host.
+#include <stdint.h>
+extern uintptr_t bundle_mem_base(void);
+#define PPC_MEM_BASE bundle_mem_base()
 #define PPC_BUNDLE_STATE 1
 #include "ppc.h"
+
+uint32_t bundle_reserve(PPCContext *c, uint32_t ea) { return lwarx_(c, ea); }
+int bundle_conditional(PPCContext *c, uint32_t ea, uint32_t value) { return stwcx_(c, ea, value); }
 
 #ifdef PPC_FIBERS
 // Keep an explicit guest setjmp live inside an exception landing pad. Both

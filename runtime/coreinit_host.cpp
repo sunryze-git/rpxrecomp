@@ -87,8 +87,10 @@ extern "C" void host_OSUninterruptibleSpinLock_Acquire(PPCContext *c) {
         RETURN(1);
     }
     uint32_t *owner = (uint32_t *)MEM(lock), expected = 0;
-    while (!__atomic_compare_exchange_n(owner, &expected, __builtin_bswap32(self), false, __ATOMIC_ACQUIRE,
-                                        __ATOMIC_RELAXED)) {
+    while (!atomic_write(lock, [&] {
+        return __atomic_compare_exchange_n(owner, &expected, __builtin_bswap32(self), false, __ATOMIC_ACQUIRE,
+                                           __ATOMIC_RELAXED);
+    })) {
         expected = 0;
         yield(c);
     }
@@ -108,7 +110,10 @@ extern "C" void host_OSUninterruptibleSpinLock_Release(PPCContext *c) {
         RETURN(1);
     }
     c->r[3] = ld32(lock + 0xC);
-    __atomic_store_n((uint32_t *)MEM(lock), 0, __ATOMIC_RELEASE);
+    atomic_write(lock, [&] {
+        __atomic_store_n((uint32_t *)MEM(lock), 0, __ATOMIC_RELEASE);
+        return true;
+    });
     restore(c);
     RETURN(1);
 }

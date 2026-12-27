@@ -1280,13 +1280,12 @@ static void init_context(PPCContext *c, uint32_t iter, uint32_t flags) {
 #define INTERPRET_BASE 0x8000u
 void diff_interpret(PPCContext *c, uint32_t area, uint32_t size);
 
-// What the interpreter for generated code leaves out: paired singles, reservations and the GQRs.
+// What the interpreter for generated code leaves out: paired singles and the GQRs.
 static int interpreted(const DiffCase *dc) {
     for (uint32_t i = 0; i < dc->word_count; i++) {
         uint32_t word = dc->words[i], op = word >> 26, xo = (word >> 1) & 0x3FFu;
         uint32_t spr = ((word >> 16) & 31u) | ((word >> 6) & 0x3E0u);
         if (op == 4 || op == 56 || op == 57 || op == 60 || op == 61) return 0;
-        if (op == 31 && (xo == 20 || xo == 150)) return 0;
         if (op == 31 && (xo == 339 || xo == 467) && spr != 1 && spr != 8 && spr != 9) return 0;
     }
     return 1;
@@ -1417,7 +1416,13 @@ static void step_pair_op(PPCContext *rc, RefCpu *ref_cpu, RefCpu **peers, unsign
     ref_cpu->ctx.so = so;
     ref_cpu->ctx.lr = SENTINEL_LR;
 
+#ifdef DIFF_INTERPRET
+    ref_w32(g_recomp_mem, INTERPRET_BASE, words[0]);
+    ref_w32(g_recomp_mem, INTERPRET_BASE + 4, words[1]);
+    diff_interpret(rc, INTERPRET_BASE, 8);
+#else
     fn(rc);
+#endif
     ref_run_program(ref_cpu, peers, peer_count, g_ref_mem, entry, entry, words, 2u);
 }
 
@@ -1511,7 +1516,7 @@ static unsigned long run_reservation_interleaving(void) {
 int main(void) {
     unsigned long std_checks = run_standard_cases();
 #ifdef DIFF_INTERPRET
-    printf("ppc_interpreter_test: PASS (%lu checks)\n", std_checks);
+    printf("ppc_interpreter_test: PASS (%lu checks)\n", std_checks + run_reservation_interleaving());
     return 0;
 #endif
     unsigned long jmp_checks = run_setjmp_cases();
