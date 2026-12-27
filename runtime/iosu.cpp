@@ -9,6 +9,7 @@
 //
 // RECOMP_IOSU_TRACE logs every system call.
 #include "iosu.h"
+#include "bundle_status.h"
 #include "clock.h"
 #include "iosu_abi.h"
 #include "iosu_kernel.h"
@@ -993,6 +994,8 @@ const char *build_id() {
 namespace {
 // The bundle in an iosu.so and its library, or null with the reason this host cannot use it.
 const IosuBundle *open_bundle(const std::string &path, void *&library, std::string &error) {
+    error = bundle_architecture_error(path);
+    if (!error.empty()) return nullptr;
     library = platform::library_open(path);
     if (!library) {
         error = "cannot load " + path + ": " + platform::library_error() + ". Rebuild this bundle.";

@@ -948,8 +948,12 @@ check-host-header:
 	python3 host_header_test.py
 check-setup:
 	python3 setup_test.py
-check-backend:
+check-backend: $(BUILD)/bundle_status_test
+	$<
 	python3 backend_test.py
+$(BUILD)/bundle_status_test: bundle_status_test.cpp check.h ../runtime/bundle_status.h ../runtime/recomp_abi.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ $<
 check-shell:
 	python3 shell_test.py
 .PHONY: check-windows
