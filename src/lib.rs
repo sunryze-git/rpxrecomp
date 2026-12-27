@@ -5,6 +5,7 @@ pub mod arm;
 pub mod bundle;
 pub mod cache;
 pub mod cemu_patch;
+pub mod compiler;
 pub mod emit;
 pub mod emit_llvm;
 mod exception;
@@ -84,8 +85,15 @@ fn build_jobs() -> usize {
 }
 
 pub fn run_make(dir: &Path, target: &str) -> Result<(), String> {
+    make_bundle(dir, target, false)
+}
+
+fn make_bundle(dir: &Path, target: &str, skip_host: bool) -> Result<(), String> {
     let jobs = build_jobs();
     let mut command = Command::new("make");
+    if skip_host {
+        command.env("RPX_SKIP_HOST", "1");
+    }
     if let Some(root) = package::root() {
         // A package brings its own compiler and has no sources for the host.
         let path = package::tools_path(&root, std::env::var_os("PATH"));

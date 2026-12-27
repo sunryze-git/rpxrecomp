@@ -1,12 +1,11 @@
-//! Static recompiler for Wii U RPX/RPL executables (C and LLVM IR) and IOSU ARM firmware.
-
+//! Command-line frontend for the recompiler and console tools.
 use rpxrecomp::{
-    analysis, bundle::Build, cache, cemu_patch, emit, iosu, mods, nand, output, overrides, package,
-    rpx, run_make, sha256, title,
+    compiler::{self, PatchFiles, PowerPc, read_patch},
+    emit, mods, nand,
+    overrides::Coreinit,
+    package, rpx, title,
 };
-
-use overrides::Coreinit;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,180 +23,9 @@ Defaults: --backend llvm on x86-64 and ARM64 Linux, c elsewhere; titles with an 
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
 --nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated C and objects in the output.";
 
-const DEFAULT_IOSU_PROCESSES: [&str; 4] = ["MCP", "ACP", "FPD", "AUXIL"];
-
-/// Place each module once. Bind imported data after all the exports have final addresses.
-fn load(
-    inputs: &[PathBuf],
-    coreinit: Option<&Coreinit>,
-    mut discovered: HashMap<PathBuf, rpx::Rpx>,
-) -> Result<Vec<(String, rpx::Rpx)>, String> {
-    let mut modules: Vec<(String, rpx::Rpx)> = Vec::new();
-    let mut placed = Placed::default();
-    let mut shifts = Vec::new();
-    let mut data_exports = rpx::DataExports::new();
-    let mut tls_modules = 0;
-    for (index, input) in inputs.iter().enumerate() {
-        let mut module = match discovered.remove(input) {
-            Some(module) => module,
-            None => rpx::Rpx::read(input)?,
-        };
-        let name = title::stem(input);
-        let shift = if let Some((_, main)) = modules.first() {
-            // All guest threads start with the main executable's r13 and r2.
-            module.sda_base = main.sda_base;
-            module.sda2_base = main.sda2_base;
-            placed.shift_for(&module, index)?
-        } else {
-            rpx::Shift::default()
-        };
-        shifts.push(
-            module
-                .place(shift)
-                .map_err(|e| format!("{}: {e}", input.display()))?,
-        );
-        placed.add(&module);
-        module.tls_index = tls_modules;
-        tls_modules += module.has_tls() as u32;
-        let bound = |export: &rpx::Export| match coreinit {
-            Some(coreinit) if is_coreinit(&name) => coreinit.binds(&export.name),
-            _ => true,
-        };
-        for export in module.exports.iter().filter(|e| !e.is_func && bound(e)) {
-            data_exports.insert((name.to_lowercase(), export.name.clone()), export.addr);
-        }
-        modules.push((name, module));
-    }
-    for ((input, (_, module)), shifts) in inputs.iter().zip(&mut modules).zip(shifts) {
-        module
-            .link(&shifts, &data_exports)
-            .map_err(|e| format!("{}: {e}", input.display()))?;
-    }
-    Ok(modules)
-}
-
-fn is_coreinit(module: &str) -> bool {
-    module.eq_ignore_ascii_case("coreinit")
-}
-
-/// The highest code and data addresses the modules placed so far occupy.
-#[derive(Default)]
-struct Placed {
-    code_end: u32,
-    data_end: u32,
-}
-
-impl Placed {
-    fn add(&mut self, module: &rpx::Rpx) {
-        // A module without sections of a kind reports the extent (u32::MAX, 0).
-        for (code, end) in [(true, &mut self.code_end), (false, &mut self.data_end)] {
-            *end = (*end).max(module.extent(code).1);
-        }
-    }
-
-    /// The shift that puts a module's code and data after those placed so far. A kind of section
-    /// that no module has yet stays at its link address, as the first module's does.
-    fn shift_for(&self, linked: &rpx::Rpx, index: usize) -> Result<rpx::Shift, String> {
-        let (code_start, code_end) = linked.extent(true);
-        let (data_start, data_end) = linked.extent(false);
-        let after = |end: u32, align: u32, start: u32, mod_end: u32| -> Result<u32, String> {
-            if end == 0 || mod_end == 0 {
-                return Ok(0);
-            }
-            let aligned = end
-                .checked_next_multiple_of(align)
-                .ok_or_else(|| format!("placed address {end:#x} overflows alignment {align:#x}"))?;
-            let span = mod_end.saturating_sub(start);
-            aligned.checked_add(span).ok_or_else(|| {
-                format!("placed module end overflows 32 bits at {aligned:#x} + {span:#x}")
-            })?;
-            Ok(aligned.wrapping_sub(start))
-        };
-        Ok(rpx::Shift {
-            code: after(self.code_end, 0x10_0000, code_start, code_end)?,
-            data: after(self.data_end, 0x1_0000, data_start, data_end)?,
-            // Import tables of up to 63 libraries fit below the runtime's host addresses at 0xC8000000.
-            tables: index as u32 * 0x0020_0000,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn modules_with_thread_local_variables_are_numbered_in_input_order() {
-        // The size of each module's thread-local section. An empty one does not count.
-        let modules = [None, Some(8), Some(0), None, Some(4), Some(8)];
-        let inputs: Vec<PathBuf> = (0..modules.len())
-            .map(|n| format!("m{n}.rpl").into())
-            .collect();
-        let mut discovered = HashMap::new();
-        for (input, tls) in inputs.iter().zip(modules) {
-            let mut module = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0]);
-            if let Some(size) = tls {
-                let section = &mut module.sections[0];
-                section.flags = 0x0400_0003;
-                section.size = size;
-                section.data = vec![0; size as usize];
-            }
-            discovered.insert(input.clone(), module);
-        }
-        let loaded = load(&inputs, None, discovered).unwrap();
-        let numbers: Vec<_> = loaded
-            .iter()
-            .map(|(_, module)| module.has_tls().then_some(module.tls_index))
-            .collect();
-        assert_eq!(numbers, [None, Some(0), None, None, Some(1), Some(2)]);
-    }
-
-    #[test]
-    fn mod_hooks_merge_and_mod_patches_precede_explicit_files() {
-        let root = std::env::temp_dir().join(format!("rpx-cli-mods-{}", std::process::id()));
-        let dir = root.join("pack");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("mod.toml"),
-            "[mod]\ntitle_ids=0000000000000001\npatches=['a','b']\ncode_hooks=[1000,1004]",
-        )
-        .unwrap();
-        for (name, value) in [("a", 1), ("b", 2), ("explicit", 3)] {
-            std::fs::write(
-                dir.join(name),
-                format!("[g]\nmoduleMatches=0\n0x1000=.uint {value}"),
-            )
-            .unwrap();
-        }
-        let mut hooks = BTreeSet::from([0x1004, 0x1008]);
-        let mut patches = Vec::new();
-        add_patch(&mut patches, dir.join("explicit").to_str()).unwrap();
-        let program = root.join("game.rpx");
-        std::fs::write(&program, b"abc").unwrap();
-        for (id, programs, hook) in [
-            ("same", sha256::bytes(b"abc"), "100c"),
-            ("another", sha256::bytes(b"abd"), "1010"),
-        ] {
-            let dir = root.join(id);
-            std::fs::create_dir_all(&dir).unwrap();
-            let manifest = format!(
-                "[mod]\ntitle_ids=0000000000000001\nprograms={programs}\ncode_hooks={hook}"
-            );
-            std::fs::write(dir.join("mod.toml"), manifest).unwrap();
-        }
-        let roots = std::slice::from_ref(&root);
-        load_mods(roots, 1, &program, &mut hooks, &mut patches).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(hooks, BTreeSet::from([0x1000, 0x1004, 0x1008, 0x100c]));
-        let mut modules = [("test".into(), rpx::Rpx::from_code(0x1000, 0x1000, &[0]))];
-        let mut values = Vec::new();
-        for (_, patch) in patches {
-            patch.apply(&mut modules).unwrap();
-            values.push(modules[0].1.sections[0].data[3]);
-        }
-        // The two files of the mod are one patch.
-        assert_eq!(values, [2, 3]);
-    }
 
     #[test]
     fn title_cli_reports_a_missing_discovered_patch() {
@@ -284,6 +112,31 @@ mod tests {
     }
 
     #[test]
+    fn library_builds_a_native_program_without_a_host_makefile() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("rpx-library-{}", std::process::id()));
+        let runtime = root.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        for file in ["ppc.h", "recomp_abi.h", "recomp.mk", "bundle_build.py"] {
+            fs::copy(package::runtime().join(file), runtime.join(file)).unwrap();
+        }
+        let input = root.join("test.rpx");
+        fs::write(&input, minimal_rpx()).unwrap();
+        let output = root.join("bundle");
+        PowerPc {
+            llvm: false,
+            runtime,
+            ..Default::default()
+        }
+        .program(vec![input], Some(output.clone()))
+        .unwrap();
+        assert_eq!(&fs::read(output.join("app.so")).unwrap()[..4], b"\x7fELF");
+        assert!(output.join("app.sources").is_file());
+        assert!(!output.join("Makefile").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_program_file_name_adds_no_make_or_shell_text() {
         let root = std::env::temp_dir().join(format!("rpx-program-name-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -334,30 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_rejects_unsupported_instructions_and_shift_rejects_overflow() {
-        let placed = Placed {
-            code_end: 0xFFFF_F800,
-            data_end: 0,
-        };
-        let dummy = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        let err = placed
-            .shift_for(&dummy, 1)
-            .err()
-            .expect("expected overflow");
-        assert!(err.contains("overflows"), "{err}");
-
-        let near_end = Placed {
-            code_end: 0xFFE0_0000,
-            data_end: 0,
-        };
-        let mut huge_span = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        huge_span.sections[0].size = 0x0030_0000;
-        let err = near_end
-            .shift_for(&huge_span, 1)
-            .err()
-            .expect("expected module end overflow");
-        assert!(err.contains("placed module end overflows"), "{err}");
-
+    fn strict_rejects_unsupported_instructions() {
         // Replace the blr word in minimal_rpx() with an invalid opcode word (0x0000_0000).
         let mut bad_rpx = minimal_rpx();
         let blr = 0x4E80_0020u32.to_be_bytes();
@@ -527,52 +357,7 @@ mod tests {
             assert!(add_hooks(&mut hooks, "--hook", bad).is_err());
         }
     }
-
-    #[test]
-    fn a_module_without_a_kind_of_section_keeps_the_earlier_ends() {
-        let mut code_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020; 0x100]);
-        code_only.add_data(0x1000_0000, &[0; 0x4000]);
-        let mut data_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        data_only.sections.remove(0);
-        data_only.add_data(0x1001_0000, &[0; 4]);
-        let mut placed = Placed::default();
-        placed.add(&code_only);
-        placed.add(&data_only);
-        let next = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        let shift = placed.shift_for(&next, 2).unwrap();
-        // Code ends at 0x02000400 in the first module, which the data-only one leaves alone.
-        assert_eq!(shift.code, 0x0210_0000 - 0x0200_0000);
-        assert_eq!(shift.tables, 0x0040_0000);
-        let mut with_data = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        with_data.add_data(0x1000_0000, &[0; 4]);
-        // Data ends at 0x10010004 in the second one.
-        assert_eq!(
-            placed.shift_for(&with_data, 2).unwrap().data,
-            0x1002_0000 - 0x1000_0000
-        );
-    }
-
-    #[test]
-    fn a_kind_no_earlier_module_has_stays_at_its_link_address() {
-        let mut next = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        next.add_data(0x1000_0000, &[0; 4]);
-        let code_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        let mut placed = Placed::default();
-        placed.add(&code_only);
-        let shift = placed.shift_for(&next, 1).unwrap();
-        assert_eq!(shift.code, 0x0210_0000 - 0x0200_0000);
-        assert_eq!(shift.data, 0);
-        let mut data_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        data_only.sections.remove(0);
-        data_only.add_data(0x1000_0000, &[0; 4]);
-        let mut placed = Placed::default();
-        placed.add(&data_only);
-        let shift = placed.shift_for(&next, 1).unwrap();
-        assert_eq!(shift.code, 0);
-        assert_eq!(shift.data, 0x1001_0000 - 0x1000_0000);
-    }
 }
-
 fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), String> {
     let mut insert = |text: &str| {
         hooks.insert(mods::address(text)?);
@@ -591,100 +376,18 @@ fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), S
     Ok(())
 }
 
-/// Patches, with the name of the file or the mod they come from.
-type PatchFiles = Vec<(String, cemu_patch::Patch)>;
-
-/// `presets` are for the names that the file itself gives no value.
-fn read_patch(file: &str, presets: &BTreeMap<String, String>) -> Result<cemu_patch::Patch, String> {
-    let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-    cemu_patch::Patch::parse(file, &source, presets)
-}
-
 fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String> {
     let file = file.ok_or("--patch requires a file")?;
     patches.push((file.into(), read_patch(file, &BTreeMap::new())?));
     Ok(())
 }
 
-fn load_mods(
-    roots: &[PathBuf],
-    title_id: u64,
-    program: &Path,
-    hooks: &mut BTreeSet<u32>,
-    patches: &mut PatchFiles,
-) -> Result<(), String> {
-    let mut found = Vec::new();
-    for root in roots {
-        found.extend(mods::discover_for_title(root, title_id));
-    }
-    found.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
-    let mut discovered = Vec::new();
-    let mut hash = None;
-    for m in found {
-        if m.patches.is_empty() && m.code_hooks.is_empty() {
-            continue;
-        }
-        if !m.programs.is_empty() {
-            if hash.is_none() {
-                let sum =
-                    sha256::file(program).map_err(|e| format!("{}: {e}", program.display()))?;
-                hash = Some(sum);
-            }
-            if !m.programs.iter().any(|p| Some(p) == hash.as_ref()) {
-                println!(
-                    "mod {}: skipped, made for another version of this title",
-                    m.id
-                );
-                continue;
-            }
-        }
-        let mut patch = cemu_patch::Patch::default();
-        for file in &m.patches {
-            let file = file.to_str().ok_or("non-UTF-8 mod patch path")?;
-            patch.join(read_patch(file, &m.presets)?);
-        }
-        if !m.patches.is_empty() {
-            discovered.push((format!("mod {}", m.id), patch));
-        }
-        println!(
-            "mod {}: {} hooks, {} patch files",
-            m.id,
-            m.code_hooks.len(),
-            m.patches.len()
-        );
-        hooks.extend(m.code_hooks);
-    }
-    patches.splice(..0, discovered);
-    Ok(())
-}
-
 fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut patches = Vec::new();
-    let mut hooks = BTreeSet::new();
-    let mut mods_dirs = Vec::new();
     let mut inputs = Vec::new();
     let mut output = None;
-    let mut storage = None;
-    let mut system_libraries = None;
-    let mut build = true;
-    let mut keep = false;
-    let mut use_nand = false;
-    let mut coreinit_arg: Option<Option<Coreinit>> = None;
-    let mut gx2_arg: Option<bool> = None;
-    let mut options = emit::Options {
-        runtime: package::runtime(),
-        trace_pc: false,
-        // The LLVM backend builds only Linux programs, for these two.
-        llvm: cfg!(all(
-            any(target_arch = "x86_64", target_arch = "aarch64"),
-            target_os = "linux"
-        )),
-        title_id: 0,
-        app: "app".into(),
-        slot: None,
-        interrupt_tests: false,
-        real_gx2: false,
-        strict: false,
+    let mut options = PowerPc {
+        skip_host: false,
+        ..Default::default()
     };
     let mut args = args.peekable();
     if args.next_if(|arg| arg == "nand").is_some() {
@@ -714,13 +417,15 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--runtime" => options.runtime = PathBuf::from(args.next().ok_or(USAGE)?),
-            "--mods-dir" => mods_dirs.push(PathBuf::from(
+            "--mods-dir" => options.mods_dirs.push(PathBuf::from(
                 args.next()
                     .filter(|s| !s.is_empty() && !s.starts_with('-'))
                     .ok_or("--mods-dir requires a directory")?,
             )),
-            "--patch" => add_patch(&mut patches, args.next().as_deref())?,
-            "--hook" | "--hooks" => add_hooks(&mut hooks, &arg, &args.next().ok_or(USAGE)?)?,
+            "--patch" => add_patch(&mut options.patches, args.next().as_deref())?,
+            "--hook" | "--hooks" => {
+                add_hooks(&mut options.hooks, &arg, &args.next().ok_or(USAGE)?)?
+            }
             "--backend" => {
                 options.llvm = match args.next().as_deref() {
                     Some("c") => false,
@@ -738,13 +443,15 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 let name = args.next().ok_or(USAGE)?;
                 options.slot = Some(emit::Slot::parse(&name).ok_or(USAGE)?);
             }
-            "--storage" => storage = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--system-libs" => system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--no-build" => build = false,
-            "--keep-build" => keep = true,
-            "--nand" => use_nand = true,
+            "--storage" => options.storage = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--system-libs" => {
+                options.system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?))
+            }
+            "--no-build" => options.build = false,
+            "--keep-build" => options.keep = true,
+            "--nand" => options.use_nand = true,
             "--gx2" => {
-                gx2_arg = Some(match args.next().as_deref() {
+                options.real_gx2 = Some(match args.next().as_deref() {
                     Some("hle") => false,
                     Some("real") => true,
                     _ => return Err("--gx2 expects hle or real".into()),
@@ -752,7 +459,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--coreinit" => {
                 let value = args.next().ok_or(USAGE)?;
-                coreinit_arg = Some(if value == "none" {
+                options.coreinit = Some(if value == "none" {
                     None
                 } else {
                     Some(Coreinit::parse(&value))
@@ -762,90 +469,11 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    // Only C records the addresses.
-    options.llvm &= !options.trace_pc;
-    keep |= !build;
-    if keep && output.is_none() {
-        return Err("--no-build and --keep-build need -o <output-dir>".into());
-    }
+
     match inputs.as_slice() {
         [] => Err(USAGE.into()),
-        [dir] if dir.is_dir() => {
-            let title = title::Title::open(dir)?;
-            // The cache may be deleted at any time, so no vol with saves goes there.
-            use_nand |= output.is_none();
-            let output = output.map_or_else(|| cache::title_dir(title.id), Ok)?;
-            let storage = storage.or_else(|| title::storage_of(dir));
-            let system_libraries = system_libraries
-                .or_else(|| storage.as_deref().and_then(title::system_libraries_of));
-            let has_real_gx2 = system_libraries
-                .as_deref()
-                .is_some_and(|d| d.join("gx2.rpl").is_file() && d.join("tcl.rpl").is_file());
-            options.real_gx2 = gx2_arg.unwrap_or(has_real_gx2);
-            let coreinit = match coreinit_arg {
-                Some(explicit) => explicit,
-                None if options.real_gx2
-                    && system_libraries
-                        .as_deref()
-                        .is_some_and(|d| d.join("coreinit.rpl").is_file()) =>
-                {
-                    Some(Coreinit::All)
-                }
-                None => None,
-            };
-            options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
-            recompile_title(
-                &title,
-                storage.as_deref(),
-                system_libraries.as_deref(),
-                &output,
-                options,
-                build,
-                keep,
-                use_nand,
-                &mods_dirs,
-                hooks,
-                patches,
-                coreinit.as_ref(),
-            )
-        }
-        _ if !mods_dirs.is_empty() => Err("--mods-dir requires a title directory".into()),
-        _ => {
-            let output = output.map_or_else(|| cache::program_dir(&inputs[0]), Ok)?;
-            options.real_gx2 = gx2_arg.unwrap_or(false);
-            let coreinit = coreinit_arg.flatten();
-            options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
-            if coreinit.is_some() || options.real_gx2 {
-                let dir = system_libraries
-                    .or_else(|| inputs[0].parent().map(Path::to_path_buf))
-                    .unwrap_or_default();
-                if options.real_gx2 {
-                    title::add_graphics(&mut inputs, &dir)?;
-                }
-                if coreinit.is_some() {
-                    inputs.push(title::coreinit(&dir)?);
-                }
-            }
-            let target = new_build(&output, keep)?;
-            check(&target, &options.app, false, &inputs)?;
-            recompile(
-                &inputs,
-                &target.dir,
-                &options,
-                coreinit.as_ref(),
-                &hooks,
-                &patches,
-                HashMap::new(),
-                inputs.len(),
-            )?;
-            if !build {
-                println!("build with: make -C {} -f Makefile -j", output.display());
-                return Ok(());
-            }
-            finish(target, "", &options.app, &inputs)?;
-            println!("run with: {}", output.join(&options.app).display());
-            Ok(())
-        }
+        [dir] if dir.is_dir() => options.title(&title::Title::open(dir)?, output),
+        _ => options.program(inputs, output),
     }
 }
 
@@ -926,282 +554,17 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
         }
     }
     let input = input.ok_or(USAGE)?;
-    if names.is_empty() {
-        names = DEFAULT_IOSU_PROCESSES.iter().map(|s| (*s).into()).collect();
-    }
-    let file = std::fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
-    let image = iosu::Image::parse(&file).map_err(|e| format!("{}: {e}", input.display()))?;
-    let mut pids = std::collections::BTreeSet::new();
-    for name in &names {
-        pids.insert(
-            image
-                .pid_of(name)
-                .ok_or_else(|| format!("no IOSU process {name}"))?,
-        );
-    }
-    if let Some(path) = listing {
-        let text = iosu::listing(&image, &pids);
-        return std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()));
-    }
-    let output = output.ok_or(USAGE)?;
-    let inputs = [input];
-    let target = new_build(&output, keep || !build)?;
-    check(&target, "iosu", false, &inputs)?;
-    let files = output::Output::new(&target.dir, &inputs).map_err(|e| e.to_string())?;
-    let stats = iosu::write(&image, &pids, files, &runtime).map_err(|e| e.to_string())?;
-    write_sources(
-        &target.dir.join("iosu"),
-        [image.fw_sha256.as_str()].into_iter().zip(&inputs),
-    )?;
-    println!(
-        "{} functions, {} instructions, {} jump tables, {} unsupported instructions, {} bad branches",
-        stats.functions, stats.instructions, stats.switches, stats.unsupported, stats.bad_branches
-    );
-    if !build {
-        println!("build with: make -C {} -f Makefile -j", output.display());
-        return Ok(());
-    }
-    finish(target, "", "iosu", &inputs)
+
+    let destination = match listing {
+        Some(path) => compiler::IosuOutput::Listing(path),
+        None => compiler::IosuOutput::Bundle {
+            output: output.ok_or(USAGE)?,
+            build,
+            keep,
+        },
+    };
+    compiler::iosu(input, &runtime, names, destination)
 }
-
-fn new_build(output: &Path, keep: bool) -> Result<Build, String> {
-    Build::new(output.to_owned(), keep).map_err(|e| format!("{}: {e}", output.display()))
-}
-
-fn check(target: &Build, name: &str, title: bool, inputs: &[PathBuf]) -> Result<(), String> {
-    target.check(name, title, inputs).map_err(|e| e.to_string())
-}
-
-/// Compiles the sources generated in `sources` below the build and publishes the bundle.
-fn finish(target: Build, sources: &str, name: &str, inputs: &[PathBuf]) -> Result<(), String> {
-    let sources_dir = target.dir.join(sources);
-    // A host that does not build must not cost the finished bundle. IOSU's Makefile has no host.
-    if name != "iosu" && std::env::var_os("RPX_SKIP_HOST").is_none() && package::root().is_none() {
-        run_make(&sources_dir, "host")?;
-    }
-    run_make(&sources_dir, "all")?;
-    let output = target.output().to_owned();
-    target
-        .publish(name, !sources.is_empty(), inputs)
-        .map_err(|e| format!("{}: {e}", output.display()))
-}
-
-/// Recompiles a title into `output/build`, builds `output/<name>` and gives it a `vol` directory.
-#[allow(clippy::too_many_arguments)]
-fn recompile_title(
-    title: &title::Title,
-    storage: Option<&Path>,
-    system_libraries: Option<&Path>,
-    output: &Path,
-    mut options: emit::Options,
-    build: bool,
-    keep: bool,
-    use_nand: bool,
-    mods_dirs: &[PathBuf],
-    mut hooks: BTreeSet<u32>,
-    mut patches: PatchFiles,
-    coreinit: Option<&Coreinit>,
-) -> Result<(), String> {
-    println!("{}: title {:016x}", title.name, title.id);
-    load_mods(
-        mods_dirs,
-        title.id,
-        &title.program,
-        &mut hooks,
-        &mut patches,
-    )?;
-    let mut discovered = HashMap::new();
-    let mut inputs = vec![title.program.clone()];
-    inputs.extend(title.libraries.iter().cloned());
-    let first_system_module = inputs.len();
-    match system_libraries {
-        Some(dir) => {
-            let all_of_coreinit = matches!(coreinit, Some(Coreinit::All));
-            inputs.extend(title::system_libraries(
-                dir,
-                title,
-                all_of_coreinit,
-                &mut discovered,
-            )?);
-            if options.real_gx2 {
-                title::add_graphics(&mut inputs, dir)?;
-            }
-            if coreinit.is_some() {
-                inputs.push(title::coreinit(dir)?);
-            }
-        }
-        None if options.real_gx2 => {
-            return Err("--gx2 real needs the OS title or --system-libs".into());
-        }
-        None if coreinit.is_some() => {
-            return Err("--coreinit needs the OS title or --system-libs".into());
-        }
-        None => {
-            println!("warning: no OS title found, so its system libraries will not be recompiled")
-        }
-    }
-    if storage.is_none() && !use_nand {
-        println!("warning: no console storage found, so vol will hold only the title's content");
-    }
-    options.title_id = title.id;
-    let name = emit::bundle_name(&title.name);
-    options.app = format!("../{name}");
-    let target = new_build(output, keep)?;
-    check(&target, &name, true, &inputs)?;
-    let sources = target.dir.join("build");
-    recompile(
-        &inputs,
-        &sources,
-        &options,
-        coreinit,
-        &hooks,
-        &patches,
-        discovered,
-        first_system_module,
-    )?;
-
-    if use_nand {
-        println!("no vol: run with RECOMP_NAND, or with the NAND made by rpxrecomp nand init");
-    } else {
-        let vol = output.join("vol");
-        let created =
-            title::make_vol(title, storage, &vol).map_err(|e| format!("{}: {e}", vol.display()))?;
-        println!(
-            "{} {}",
-            if created {
-                "wrote"
-            } else {
-                "kept the existing"
-            },
-            vol.display()
-        );
-    }
-
-    if !build {
-        println!("build with: make -C {} -f Makefile -j", sources.display());
-        return Ok(());
-    }
-    finish(target, "build", &name, &inputs)?;
-    println!("run with: {}", output.join(&name).display());
-    Ok(())
-}
-
-/// Records where a bundle's original files are, in the format of sha256sum, as `<bundle>.sources`.
-/// The bundle holds only their hashes, and the runtime reads their data when the program starts.
-fn write_sources<'a>(
-    bundle: &Path,
-    files: impl Iterator<Item = (&'a str, &'a PathBuf)>,
-) -> Result<(), String> {
-    let mut text = Vec::new();
-    for (hash, file) in files {
-        let path = std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        text.extend_from_slice(format!("{hash}  ").as_bytes());
-        text.extend_from_slice(path.as_os_str().as_encoded_bytes());
-        text.push(b'\n');
-    }
-    // The name may hold dots, so the extension is added to it.
-    let mut path = bundle.as_os_str().to_owned();
-    path.push(".sources");
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", Path::new(&path).display()))
-}
-
-/// Recompiles the modules. With `coreinit`, the module named coreinit gets its host overrides and
-/// imports bind only to the exports of it that `coreinit` names.
-#[allow(clippy::too_many_arguments)]
-fn recompile(
-    inputs: &[PathBuf],
-    output: &Path,
-    options: &emit::Options,
-    coreinit: Option<&Coreinit>,
-    hooks: &BTreeSet<u32>,
-    patches: &[(String, cemu_patch::Patch)],
-    discovered: HashMap<PathBuf, rpx::Rpx>,
-    first_system_module: usize,
-) -> Result<(), String> {
-    if inputs.len() > 64 {
-        return Err("at most 64 modules".into());
-    }
-
-    let mut loaded = load(inputs, coreinit, discovered)?;
-    for (file, patch) in patches {
-        let applied = patch.apply(&mut loaded)?;
-        if applied.is_empty() {
-            println!("warning: {file}: no patch groups matched any loaded module");
-        } else {
-            for (module, group) in applied {
-                println!("patched {module} [{group}]");
-            }
-        }
-    }
-    let mut modules = Vec::new();
-    let mut import_base = 0;
-    let mut skipped_relocs = 0usize;
-    for (index, (name, rpx)) in loaded.iter().enumerate() {
-        let mut overrides = match coreinit {
-            _ if index >= first_system_module && name.eq_ignore_ascii_case("snd_core") => {
-                overrides::Overrides::snd_core(rpx)?
-            }
-            _ if options.real_gx2 && name.eq_ignore_ascii_case("tcl") => {
-                overrides::Overrides::tcl(rpx)?
-            }
-            Some(coreinit) if is_coreinit(name) => overrides::Overrides::coreinit(rpx, coreinit)?,
-            _ => overrides::Overrides::default(),
-        };
-        if index == 0 {
-            overrides.hooks.extend(hooks);
-        }
-        let program = analysis::Program::analyze(rpx, &overrides.entries());
-        for &addr in &overrides.hooks {
-            if overrides.functions.contains_key(&addr) {
-                println!("warning: {name}: --hook {addr:#010x} ignored (host-overridden function)");
-            } else if !program.functions.iter().any(|f| f.entry == addr) {
-                println!(
-                    "warning: {name}: --hook {addr:#010x} ignored (not an emitted guest function)"
-                );
-            }
-        }
-        println!(
-            "{name}: {} functions, {} jump tables, {} imports, {} exports",
-            program.functions.len(),
-            program.switches.len(),
-            rpx.imports.len(),
-            rpx.exports.len()
-        );
-        for (kind, count) in &rpx.skipped_relocs {
-            println!("warning: {name}: skipped {count} relocations of type {kind}");
-        }
-        skipped_relocs += rpx.skipped_relocs.values().sum::<usize>();
-        modules.push(emit::Module {
-            name: name.clone(),
-            program,
-            import_base,
-            overrides,
-        });
-        import_base += rpx.imports.len();
-    }
-    if options.strict && skipped_relocs != 0 {
-        return Err(format!(
-            "--strict: incomplete translation ({skipped_relocs} skipped relocations, 0 bad branches, 0 unsupported instructions)"
-        ));
-    }
-    let files = output::Output::new(output, inputs).map_err(|e| e.to_string())?;
-    let stats = emit::write(&modules, files, options).map_err(|e| e.to_string())?;
-    let hashes = loaded.iter().map(|(_, rpx)| rpx.sha256.as_str());
-    write_sources(&output.join(&options.app), hashes.zip(inputs))?;
-
-    println!("{} instructions", stats.instructions);
-    if stats.bad_branches != 0 {
-        println!(
-            "warning: {} branches leave the known code",
-            stats.bad_branches
-        );
-    }
-    for ((op, extended), count) in &stats.unsupported {
-        println!("warning: {count} unsupported instructions with opcode {op}/{extended}");
-    }
-    Ok(())
-}
-
 fn main() -> ExitCode {
     match run(std::env::args().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
