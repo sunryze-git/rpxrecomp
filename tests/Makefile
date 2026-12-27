@@ -536,16 +536,25 @@ $(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp ../runtime/ppc_interpreter.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
-$(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
+UI_MOC := $(foreach name,preferences controllers session logs stores titles guestview remote,$(BUILD)/moc_$(name).cpp)
+PLATFORM_MOC := $(foreach name,modcatalog modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp)
+$(UI_MOC): $(BUILD)/moc_%.cpp: ../ui/%.h
+$(PLATFORM_MOC): $(BUILD)/moc_%.cpp: ../platform/%.h
+$(foreach name,preferences controllers session guestview remote,$(BUILD)/moc_$(name).cpp): ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
+$(BUILD)/moc_titles.cpp: ../runtime/title_source.h
+$(BUILD)/window_test.moc: window_test.cpp
+
+$(UI_MOC): private MOC_MODULES := Qt6Qml
+$(PLATFORM_MOC): private MOC_MODULES := Qt6Core
+$(BUILD)/moc_modcatalog.cpp: private MOC_MODULES := Qt6Core Qt6Network
+$(BUILD)/moc_titles.cpp $(BUILD)/window_test.moc: private MOC_MODULES := Qt6Quick
+$(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp: private MOC_MODULES := Qt6Quick Qt6Network
+$(UI_MOC) $(PLATFORM_MOC) $(BUILD)/window_test.moc:
 	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I $(MOC_MODULES)) $< -o $@
 
 $(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp ../ui/controllers.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/moc_controllers.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan sdl3)
-
-$(BUILD)/moc_controllers.cpp: ../ui/controllers.h ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/moc_nandstore.cpp: ../platform/nandstore.h ../platform/buildprogress.h ../runtime/title_source.h
 	mkdir -p $(BUILD)
@@ -562,14 +571,6 @@ check-modstore: $(BUILD)/modstore_test
 check-modcatalog: $(BUILD)/modcatalog_test
 	$<
 
-$(BUILD)/moc_modcatalog.cpp: ../platform/modcatalog.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Core Qt6Network) $< -o $@
-
-$(BUILD)/moc_modstore.cpp: ../platform/modstore.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Core) $< -o $@
-
 $(BUILD)/modstore_test: modstore_test.cpp qt_write.h ../platform/modstore.cpp ../platform/cemurules.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
 $(BUILD)/modcatalog_test: modcatalog_test.cpp catalog_server.h qt_write.h ../platform/modcatalog.cpp $(BUILD)/moc_modcatalog.cpp ../platform/modstore.cpp ../platform/cemurules.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
 $(BUILD)/nandstore_test: nandstore_test.cpp $(NANDSTORE_SOURCES)
@@ -578,20 +579,8 @@ $(BUILD)/consolestore_test: consolestore_test.cpp qt_write.h ../platform/console
 $(BUILD)/modstore_test $(BUILD)/modcatalog_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS) ../platform/cemurules.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core Qt6Network) -lpthread -ldl
 
-$(BUILD)/moc_titles.cpp: ../ui/titles.h ../runtime/title_source.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick) $< -o $@
-
 $(BUILD)/titles_test: titles_test.cpp qt_write.h ../ui/titles.cpp $(CATALOG_SOURCES) $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick vulkan) -lpthread -ldl
-
-$(BUILD)/moc_consolestore.cpp: ../platform/consolestore.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Core) $< -o $@
-
-$(BUILD)/moc_logs.cpp: ../ui/logs.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/ui_logs_test: ui_logs_test.cpp ../ui/logs.cpp $(BUILD)/moc_logs.cpp
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml)
@@ -600,20 +589,8 @@ $(BUILD)/crashreport_test: crashreport_test.cpp ../ui/crashreport.cpp ../ui/cras
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core)
 
-$(BUILD)/moc_session.cpp: ../ui/session.h ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
-
 $(BUILD)/session_test: session_test.cpp qt_write.h ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(CATALOG_SOURCES) $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan) -lpthread -ldl
-
-$(BUILD)/moc_shadercache.cpp: ../platform/shadercache.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Core) $< -o $@
-
-$(BUILD)/moc_stores.cpp: ../ui/stores.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 .PHONY: check-console-cli
 check-console-cli: $(BUILD)/rpx-services
@@ -621,10 +598,6 @@ check-console-cli: $(BUILD)/rpx-services
 
 $(BUILD)/rpx-services: ../platform/cli.cpp $(CATALOG_SOURCES) ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/shadercache.cpp ../platform/consolestore.cpp ../runtime/ucdb.cpp $(foreach name,modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) ../platform/cemurules.h
 	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core) -lpthread -ldl
-
-$(BUILD)/window_test.moc: window_test.cpp
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick) $< -o $@
 
 # The window's scene as a module that loads from its source files.
 $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
@@ -639,10 +612,6 @@ $(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h ../ui/st
 
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Test vulkan)
-
-$(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp: $(BUILD)/moc_%.cpp: ../ui/%.h ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick Qt6Network) $< -o $@
 
 $(BUILD)/guestview_test: guestview_test.cpp ../ui/guestview.cpp ../ui/mousecapture.cpp ../ui/mousecapture.h ../ui/remote.cpp $(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp ../runtime/performance.h
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network Qt6Test vulkan)
