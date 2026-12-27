@@ -109,7 +109,7 @@ See [Scripted runs](runtime.md#scripted-runs) for the format and an example.
 |---|---|---|
 | `RECOMP_AUDIO_DEVICE` | `tv`, `drc`, `both` | Hear one device's mix, or the average of the two (`both`, the default). Overrides the Play setting ([audio](usage.md#audio)) |
 | `RECOMP_AUDIO_LATENCY` | `low`, `normal`, `high` | How much mixed audio waits in the output queue. Overrides the Latency setting |
-| `RECOMP_AUDIO_RESAMPLER` | `linear`, `cubic` | How voices are interpolated to the renderer's rate. Overrides the Resampling setting |
+| `RECOMP_AUDIO_RESAMPLER` | `console`, `linear`, `cubic` | How voices without an explicit AX SRC type are interpolated (`console`, the default, uses the first four-tap filter bank). Overrides the Resampling setting |
 | `RECOMP_AUDIO_OUTPUT` | name | Part of the name of the playback device to use, in any case. The host logs the names it finds when it opens audio. With no match it uses the system default |
 | `RECOMP_AUDIO_DUMP` | file | Also write the mixed audio to this file (raw 16-bit stereo, 48 kHz) |
 | `RECOMP_AUDIO_AUX_RMS` | set | Log the foreground title's aux return RMS and the RMS change made by its callbacks, both after return gain and in 16-bit PCM units |

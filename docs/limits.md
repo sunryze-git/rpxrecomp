@@ -88,7 +88,8 @@ Device features:
 - Each 3 ms AX frame passes signed 32-bit samples to each registered aux callback, 96 per channel with the 32 kHz renderer or 144 with the 48 kHz one, and mixes its output back at the aux return volume.
 - The runtime upsamples to 48 kHz and runs the final-mix callbacks, in the order the title selects, then folds both devices to stereo.
 - The Wii Remote speakers, interaural delay and the GamePad's virtual surround do nothing.
-- Resampling is linear unless `RECOMP_AUDIO_RESAMPLER=cubic` (or the Resampling setting) selects cubic, where the console uses a 4-tap filter.
+- Explicit AX voice types select direct playback, linear interpolation or one of three four-tap filters. For voices without an explicit type, the Resampling setting or `RECOMP_AUDIO_RESAMPLER` selects console four-tap (the default), linear or cubic interpolation.
+- Both device upsampler modes use linear interpolation from 32 to 48 kHz. The default FIR filter's tap order is unknown.
 
 ## HOME Menu and overlay applets
 

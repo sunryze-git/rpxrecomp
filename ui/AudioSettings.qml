@@ -73,10 +73,10 @@ Column {
     }
     SettingRow {
         title: "Resampling"
-        detail: "How sounds played at a different rate are interpolated. Cubic costs a little more CPU."
+        detail: "How voices without an explicit AX type are interpolated. Console uses the Wii U four-tap filter."
         Segmented {
             label: "Resampling"
-            model: ["Linear", "Cubic"]
+            model: ["Console", "Linear", "Cubic"]
             currentIndex: values.resampler
             onActivated: index => Preferences.set("resampler", index)
         }

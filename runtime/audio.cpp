@@ -70,9 +70,9 @@ Choice &latency() {
     static Choice choice("RECOMP_AUDIO_LATENCY", {"low", "normal", "high"}, 1);
     return choice;
 }
-// RECOMP_AUDIO_RESAMPLER: "linear" or "cubic", how voices are interpolated to the renderer's rate.
+// RECOMP_AUDIO_RESAMPLER: "console", "linear" or "cubic", used only until a voice selects its own SRC type.
 Choice &resampler() {
-    static Choice choice("RECOMP_AUDIO_RESAMPLER", {"linear", "cubic"}, 0);
+    static Choice choice("RECOMP_AUDIO_RESAMPLER", {"console", "linear", "cubic"}, 0);
     return choice;
 }
 // RECOMP_AUDIO_DEVICE: "tv" or "drc" to hear one device; by default both are averaged.
@@ -131,11 +131,10 @@ struct Voice {
     bool loop = false, streaming = false;
     // Offsets count samples, or nibbles for ADPCM, from `data`. The end offset is the last valid one.
     uint32_t loop_offset = 0, end_offset = 0, current = 0, data = 0, loop_count = 0;
-    double ratio = 1.0, fraction = 1.0;
-    bool interpolate = true;
-    // The latest four source samples, oldest first: linear output is between the last two, cubic
-    // output between the middle two.
-    int16_t older[2] = {}, previous = 0, next = 0;
+    uint32_t ratio = 0x10000;
+    uint16_t fraction = 0;
+    int src_type = -1; // No AXSetVoiceSrcType yet.
+    std::array<int16_t, 4> src_history{}; // Oldest first.
 
     int16_t coefficients[16] = {};
     uint16_t pred_scale = 0, loop_pred_scale = 0;
@@ -149,8 +148,9 @@ struct Voice {
     bool mix_mask_valid = false;
 
     bool lowpass = false, biquad = false;
-    float lowpass_a = 1.0f, lowpass_b = 0.0f, lowpass_state = 0.0f;
-    float biquad_b[3] = {1.0f, 0.0f, 0.0f}, biquad_a[2] = {}, biquad_x[2] = {}, biquad_y[2] = {};
+    float lowpass_a = 1.0f, lowpass_b = 0.0f;
+    float biquad_b[3] = {1.0f, 0.0f, 0.0f}, biquad_a[2] = {};
+    int16_t lowpass_state = 0, biquad_x[2] = {}, biquad_y[2] = {};
 };
 
 struct AuxCallback {
@@ -310,8 +310,95 @@ inline int16_t read_be16(const uint8_t *p) {
     return (int16_t)__builtin_bswap16(v);
 }
 
-// Linear and Cubic are the resampler setting's values.
-enum class Resampler { Linear, Cubic, Nearest };
+// AX PPC SRC coefficients (sndcore2 0x10009890, snd_core 0x1000a230).
+// Phase 127-p reverses the taps of phase p.
+constexpr auto kSrcBanks = [] {
+    using Taps = std::array<int16_t, 4>;
+    std::array<std::array<Taps, 128>, 3> banks{};
+    constexpr Taps first_half[3][64] = {
+        {
+            {6600, 19426, 6722, 3}, {6479, 19424, 6845, 9}, {6359, 19419, 6968, 15},
+            {6239, 19412, 7093, 22}, {6121, 19403, 7219, 28}, {6004, 19391, 7345, 34},
+            {5888, 19377, 7472, 41}, {5773, 19361, 7600, 48}, {5659, 19342, 7728, 55},
+            {5546, 19321, 7857, 62}, {5434, 19298, 7987, 69}, {5323, 19273, 8118, 77},
+            {5213, 19245, 8249, 84}, {5104, 19215, 8381, 92}, {4997, 19183, 8513, 101},
+            {4890, 19148, 8646, 109}, {4785, 19112, 8780, 118}, {4681, 19073, 8914, 127},
+            {4579, 19031, 9048, 137}, {4477, 18988, 9183, 147}, {4377, 18942, 9318, 157},
+            {4277, 18895, 9454, 168}, {4179, 18845, 9590, 179}, {4083, 18793, 9726, 190},
+            {3987, 18738, 9863, 202}, {3893, 18682, 10000, 215}, {3800, 18624, 10137, 228},
+            {3709, 18563, 10274, 241}, {3618, 18500, 10411, 255}, {3529, 18436, 10549, 270},
+            {3441, 18369, 10687, 285}, {3355, 18300, 10824, 300}, {3269, 18230, 10962, 317},
+            {3186, 18157, 11100, 334}, {3103, 18082, 11238, 351}, {3022, 18006, 11375, 369},
+            {2942, 17927, 11513, 388}, {2863, 17847, 11650, 408}, {2785, 17765, 11788, 428},
+            {2709, 17681, 11925, 449}, {2635, 17595, 12062, 471}, {2561, 17507, 12198, 494},
+            {2489, 17418, 12334, 517}, {2418, 17327, 12470, 541}, {2348, 17234, 12606, 566},
+            {2280, 17140, 12741, 592}, {2213, 17044, 12876, 619}, {2147, 16946, 13010, 647},
+            {2083, 16846, 13144, 675}, {2020, 16745, 13277, 704}, {1958, 16643, 13409, 735},
+            {1897, 16539, 13541, 766}, {1838, 16434, 13673, 798}, {1780, 16327, 13803, 832},
+            {1723, 16218, 13933, 866}, {1667, 16109, 14062, 901}, {1613, 15998, 14191, 937},
+            {1560, 15885, 14318, 975}, {1508, 15772, 14445, 1013}, {1457, 15657, 14571, 1052},
+            {1407, 15540, 14695, 1093}, {1359, 15423, 14819, 1134}, {1312, 15304, 14942, 1177},
+            {1266, 15185, 15064, 1221},
+        },
+        {
+            {3195, 26287, 3329, -32}, {3064, 26281, 3467, -34}, {2936, 26270, 3608, -38},
+            {2811, 26253, 3751, -42}, {2688, 26230, 3897, -46}, {2568, 26202, 4046, -50},
+            {2451, 26169, 4199, -54}, {2338, 26130, 4354, -58}, {2227, 26085, 4512, -63},
+            {2120, 26035, 4673, -67}, {2015, 25980, 4837, -72}, {1912, 25919, 5004, -76},
+            {1813, 25852, 5174, -81}, {1716, 25780, 5347, -87}, {1622, 25704, 5522, -92},
+            {1531, 25621, 5701, -98}, {1442, 25533, 5882, -103}, {1357, 25440, 6066, -109},
+            {1274, 25342, 6253, -115}, {1193, 25239, 6442, -121}, {1115, 25131, 6635, -127},
+            {1040, 25018, 6830, -133}, {967, 24899, 7027, -140}, {897, 24776, 7227, -146},
+            {829, 24648, 7430, -153}, {764, 24516, 7635, -159}, {701, 24379, 7842, -166},
+            {641, 24237, 8052, -174}, {583, 24091, 8264, -181}, {526, 23940, 8478, -187},
+            {472, 23785, 8695, -194}, {420, 23626, 8914, -202}, {371, 23462, 9135, -209},
+            {324, 23295, 9358, -215}, {279, 23123, 9583, -222}, {236, 22948, 9809, -230},
+            {194, 22769, 10038, -237}, {154, 22586, 10269, -243}, {117, 22399, 10501, -250},
+            {81, 22208, 10735, -258}, {47, 22015, 10970, -265}, {15, 21818, 11206, -271},
+            {-16, 21618, 11444, -277}, {-44, 21415, 11684, -283}, {-71, 21208, 11924, -290},
+            {-97, 20999, 12166, -296}, {-121, 20786, 12409, -302}, {-143, 20571, 12653, -306},
+            {-163, 20354, 12898, -311}, {-183, 20134, 13143, -316}, {-201, 19911, 13389, -321},
+            {-218, 19686, 13635, -325}, {-234, 19459, 13882, -328}, {-248, 19230, 14130, -332},
+            {-261, 18998, 14377, -335}, {-273, 18765, 14625, -337}, {-284, 18531, 14873, -339},
+            {-294, 18295, 15121, -341}, {-302, 18057, 15369, -341}, {-310, 17817, 15617, -341},
+            {-317, 17577, 15864, -340}, {-323, 17335, 16111, -340}, {-328, 17092, 16357, -338},
+            {-332, 16848, 16603, -336},
+        },
+        {
+            {-68, 32639, 69, -5}, {-200, 32630, 212, -15}, {-328, 32613, 359, -26},
+            {-450, 32586, 512, -36}, {-568, 32551, 669, -47}, {-680, 32507, 832, -58},
+            {-788, 32454, 1000, -69}, {-891, 32393, 1174, -80}, {-990, 32323, 1352, -92},
+            {-1084, 32244, 1536, -103}, {-1173, 32157, 1724, -115}, {-1258, 32061, 1919, -128},
+            {-1338, 31956, 2118, -140}, {-1414, 31844, 2322, -153}, {-1486, 31723, 2532, -167},
+            {-1554, 31593, 2747, -180}, {-1617, 31456, 2967, -194}, {-1676, 31310, 3192, -209},
+            {-1732, 31157, 3422, -224}, {-1783, 30995, 3657, -240}, {-1830, 30826, 3897, -256},
+            {-1874, 30649, 4143, -272}, {-1914, 30464, 4393, -289}, {-1951, 30272, 4648, -307},
+            {-1984, 30072, 4908, -325}, {-2014, 29866, 5172, -343}, {-2040, 29652, 5442, -362},
+            {-2063, 29431, 5716, -382}, {-2083, 29203, 5994, -403}, {-2100, 28968, 6277, -424},
+            {-2114, 28727, 6565, -445}, {-2125, 28480, 6857, -468}, {-2133, 28226, 7153, -490},
+            {-2139, 27966, 7453, -514}, {-2142, 27700, 7758, -538}, {-2142, 27428, 8066, -563},
+            {-2141, 27151, 8378, -588}, {-2136, 26867, 8694, -614}, {-2130, 26579, 9013, -641},
+            {-2121, 26285, 9336, -668}, {-2111, 25987, 9663, -696}, {-2098, 25683, 9993, -724},
+            {-2084, 25375, 10326, -753}, {-2067, 25063, 10662, -783}, {-2049, 24746, 11000, -813},
+            {-2030, 24425, 11342, -844}, {-2009, 24100, 11686, -875}, {-1986, 23771, 12033, -907},
+            {-1962, 23438, 12382, -939}, {-1937, 23103, 12733, -972}, {-1911, 22764, 13086, -1005},
+            {-1883, 22422, 13441, -1039}, {-1855, 22077, 13798, -1072}, {-1825, 21729, 14156, -1107},
+            {-1795, 21380, 14516, -1141}, {-1764, 21027, 14877, -1176}, {-1732, 20673, 15239, -1211},
+            {-1700, 20317, 15602, -1246}, {-1667, 19959, 15965, -1282}, {-1633, 19600, 16329, -1317},
+            {-1599, 19239, 16694, -1353}, {-1564, 18878, 17058, -1388}, {-1530, 18515, 17423, -1424},
+            {-1495, 18151, 17787, -1459},
+        },
+    };
+    for (int b = 0; b < 3; ++b) {
+        for (int p = 0; p < 64; ++p) {
+            banks[b][p] = first_half[b][p];
+            std::reverse_copy(first_half[b][p].begin(), first_half[b][p].end(), banks[b][127 - p].begin());
+        }
+    }
+    return banks;
+}();
+
+enum class Resampler { Copy, Linear, FourTap, Cubic };
 
 // Catmull-Rom between the middle two of four samples. It passes through them, so a voice played at its
 // own rate is only delayed.
@@ -319,7 +406,7 @@ inline float cubic(float a, float b, float c, float d, float t) {
     return b + 0.5f * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
 }
 
-// One frame of a voice: resampled, filtered and scaled by its volume. Returns the sample count.
+// Decode and resample up to one frame, stopping at the end of a non-looping voice.
 template <uint16_t Format, Resampler Mode>
 int render_samples(Voice &voice, float *out, int samples) {
     // The offsets are the guest's: every address wraps within guest memory.
@@ -332,13 +419,9 @@ int render_samples(Voice &voice, float *out, int samples) {
     // An *Ex call can point into a stream buffer before voice.data.
     const int32_t loop_offset = voice.loop_offset;
     const int32_t end_offset = voice.end_offset;
-    const double ratio = voice.ratio;
-
     int64_t current = int32_t(voice.current);
-    double fraction = voice.fraction;
-    int16_t older0 = voice.older[0], older1 = voice.older[1];
-    int16_t previous = voice.previous;
-    int16_t next = voice.next;
+    uint16_t fraction = voice.fraction;
+    auto h = voice.src_history;
     uint32_t loop_count = voice.loop_count;
 
     uint16_t pred_scale = voice.pred_scale;
@@ -369,23 +452,12 @@ int render_samples(Voice &voice, float *out, int samples) {
 
     int count = 0;
     for (; count < samples; count++) {
-        while (fraction >= 1.0) {
+        const uint64_t phase = Mode == Resampler::Copy ? 0x10000 : uint64_t(fraction) + voice.ratio;
+        for (uint32_t n = phase >> 16; n; --n) {
             if (!streaming_loop && current > end_offset) {
                 if (!loop) {
-                    voice.current = current;
-                    voice.fraction = fraction;
-                    voice.older[0] = older0;
-                    voice.older[1] = older1;
-                    voice.previous = previous;
-                    voice.next = next;
-                    voice.loop_count = loop_count;
-                    if constexpr (Format == kFormatAdpcm) {
-                        voice.pred_scale = pred_scale;
-                        voice.history[0] = hist0;
-                        voice.history[1] = hist1;
-                    }
                     set_running(voice, false);
-                    return count;
+                    goto finished;
                 }
                 do_loop();
             }
@@ -413,24 +485,29 @@ int render_samples(Voice &voice, float *out, int samples) {
             } else {
                 current++;
             }
-            older0 = older1;
-            older1 = previous;
-            previous = next;
-            next = (int16_t)sample;
-            fraction -= 1.0;
+            if constexpr (Mode == Resampler::Copy) out[count] = float(sample);
+            else h = {h[1], h[2], h[3], int16_t(sample)};
         }
-        if constexpr (Mode == Resampler::Cubic) out[count] = cubic(older0, older1, previous, next, (float)fraction);
-        else if constexpr (Mode == Resampler::Linear) out[count] = previous + (next - previous) * (float)fraction;
-        else out[count] = (float)next;
-        fraction += ratio;
+        if constexpr (Mode != Resampler::Copy) fraction = uint16_t(phase);
+        if constexpr (Mode == Resampler::FourTap) {
+            const auto &taps = kSrcBanks[voice.src_type < 0 ? 0 : voice.src_type - 2][fraction >> 9];
+            int sum = 0;
+            // Division truncates each signed product toward zero. AX uses eight extra fractional bits.
+            for (int i = 0; i < 4; ++i) sum += h[i] * taps[i] / 128;
+            out[count] = std::clamp(sum, -0x800000, 0x7fff00) / 256.0f;
+        } else if constexpr (Mode == Resampler::Linear) {
+            int left = (h[0] * (65536 - fraction)) >> 7;
+            int right = (h[1] * fraction) >> 7;
+            out[count] = ((left + right) >> 1) / 256.0f;
+        } else if constexpr (Mode == Resampler::Cubic) {
+            out[count] = cubic(h[0], h[1], h[2], h[3], fraction / 65536.0f);
+        }
     }
 
+finished:
     voice.current = current;
     voice.fraction = fraction;
-    voice.older[0] = older0;
-    voice.older[1] = older1;
-    voice.previous = previous;
-    voice.next = next;
+    voice.src_history = h;
     voice.loop_count = loop_count;
     if constexpr (Format == kFormatAdpcm) {
         voice.pred_scale = pred_scale;
@@ -440,12 +517,14 @@ int render_samples(Voice &voice, float *out, int samples) {
     return count;
 }
 
-// A voice's own source type 0 stays nearest whatever the setting.
+// Explicit AX selections win. Without a host preference, new voices use four taps (bank 0).
 template <uint16_t Format>
 int render_format(Voice &voice, float *out, int samples) {
-    if (!voice.interpolate) return render_samples<Format, Resampler::Nearest>(voice, out, samples);
-    return resampler().get() == int(Resampler::Cubic) ? render_samples<Format, Resampler::Cubic>(voice, out, samples)
-                                                      : render_samples<Format, Resampler::Linear>(voice, out, samples);
+    if (voice.src_type == 0) return render_samples<Format, Resampler::Copy>(voice, out, samples);
+    int setting = voice.src_type < 0 ? resampler().get() : 0;
+    if (voice.src_type == 1 || setting == 1) return render_samples<Format, Resampler::Linear>(voice, out, samples);
+    if (setting == 2) return render_samples<Format, Resampler::Cubic>(voice, out, samples);
+    return render_samples<Format, Resampler::FourTap>(voice, out, samples);
 }
 
 int render(Voice &voice, float *out, int samples) {
@@ -455,34 +534,6 @@ int render(Voice &voice, float *out, int samples) {
     else count = render_format<kFormatAdpcm>(voice, out, samples);
     if (count == 0) return 0;
 
-    if (voice.lowpass) {
-        const float a = voice.lowpass_a, b = voice.lowpass_b;
-        float state = voice.lowpass_state;
-        for (int i = 0; i < count; i++) {
-            state = a * out[i] + b * state;
-            out[i] = state;
-        }
-        voice.lowpass_state = state;
-    }
-    if (voice.biquad) {
-        const float b0 = voice.biquad_b[0], b1 = voice.biquad_b[1], b2 = voice.biquad_b[2];
-        const float a0 = voice.biquad_a[0], a1 = voice.biquad_a[1];
-        float x0 = voice.biquad_x[0], x1 = voice.biquad_x[1];
-        float y0 = voice.biquad_y[0], y1 = voice.biquad_y[1];
-        for (int i = 0; i < count; i++) {
-            float s = out[i];
-            float r = b0 * s + b1 * x0 + b2 * x1 + a0 * y0 + a1 * y1;
-            x1 = x0;
-            x0 = s;
-            y1 = y0;
-            y0 = r;
-            out[i] = r;
-        }
-        voice.biquad_x[0] = x0;
-        voice.biquad_x[1] = x1;
-        voice.biquad_y[0] = y0;
-        voice.biquad_y[1] = y1;
-    }
     if (voice.volume.delta == 0.0f) {
         const float v = voice.volume.value;
         if (v != 1.0f) {
@@ -496,6 +547,33 @@ int render(Voice &voice, float *out, int samples) {
             voice.volume.value = std::clamp(end, 0.0f, kMaxGain);
         } else {
             for (int i = 0; i < count; i++) out[i] *= voice.volume.step();
+        }
+    }
+    // The PPC renderer (sndcore2 0x020074e0) filters the envelope output. Only
+    // the delay registers are quantized, so the next stage sees the full result.
+    auto state = [](float x) { return int16_t(std::clamp(x, -32768.0f, 32767.0f)); };
+    if (voice.biquad) {
+        auto &x = voice.biquad_x;
+        auto &y = voice.biquad_y;
+        const auto &b = voice.biquad_b;
+        const auto &a = voice.biquad_a;
+        for (int i = 0; i < count; ++i) {
+            float r = b[0] * out[i];
+            r = std::fma(b[1], float(x[0]), r);
+            r = std::fma(b[2], float(x[1]), r);
+            r = std::fma(a[0], float(y[0]), r);
+            r = std::fma(a[1], float(y[1]), r);
+            x[1] = x[0];
+            x[0] = state(out[i]);
+            y[1] = y[0];
+            y[0] = state(r);
+            out[i] = r;
+        }
+    }
+    if (voice.lowpass) {
+        for (int i = 0; i < count; ++i) {
+            out[i] = std::fma(voice.lowpass_a, out[i], voice.lowpass_b * voice.lowpass_state);
+            voice.lowpass_state = state(out[i]);
         }
     }
     return count;
@@ -572,31 +650,31 @@ void from_guest(const Ax &ax, int device, Bus &bus, int samples) {
         for (int n = 0; n < samples; n++) bus[channel][n] = (float)(int32_t)ld32(ax.bus_samples[device][channel] + 4 * n);
 }
 
-// Linear interpolation from 96 to 144 samples (2:3). Each channel continues from the previous
-// frame's last sample.
-void upsample(Ax &ax, int device, const Bus &in, OutputBus &out) {
-    static_assert(kFrameSamples == 96 && kOutputSamples == 144);
-    constexpr float kOneThird = 1.0f / 3.0f, kTwoThirds = 2.0f / 3.0f;
-    auto &last = ax.last;
+// sndcore2 0x02007b2c. Before final mix AX carries eight fractional bits. After
+// the callback it takes integer samples. Keep the previous sample in bus units.
+void upsample(Ax &ax, int device, const Bus &in, OutputBus &out, bool late) {
+    static_assert(kFrameSamples * 3 == kOutputSamples * 2);
+    constexpr float kOneThird = std::bit_cast<float>(0x3eaaaaaau), kTwoThirds = 2.0f / 3.0f;
+    const float scale = late ? 1.0f : 256.0f;
+    auto convert = [scale](float x) { return std::floor(std::trunc(x) / scale); };
     for (int channel = 0; channel < kChannels[device]; channel++) {
-        const float *src = in[channel];
-        float *dst = out[channel];
-        float prev = last[device][channel];
-        for (int k = 0; k < 48; k++) {
-            float s0 = src[2 * k];
-            float s1 = src[2 * k + 1];
-            dst[3 * k] = prev + (s0 - prev) * kTwoThirds;
-            dst[3 * k + 1] = s0 + (s1 - s0) * kOneThird;
-            dst[3 * k + 2] = s1;
-            prev = s1;
+        float prev = ax.last[device][channel] * scale;
+        for (int k = 0; k < kFrameSamples / 2; ++k) {
+            float a = std::trunc(in[channel][2 * k] * scale);
+            float b = std::trunc(in[channel][2 * k + 1] * scale);
+            float q = a * kOneThird;
+            out[channel][3 * k] = convert(std::fma(prev, kTwoThirds, q));
+            out[channel][3 * k + 1] = convert(a);
+            out[channel][3 * k + 2] = convert(std::fma(b, kTwoThirds, q));
+            prev = b;
         }
-        last[device][channel] = prev;
+        ax.last[device][channel] = prev / scale;
     }
 }
 
 // The main bus at the output rate: the 48 kHz renderer's as it is.
 void to_output(Ax &ax, int device, const Bus &in, OutputBus &out, int frame_samples) {
-    if (frame_samples != kOutputSamples) return upsample(ax, device, in, out);
+    if (frame_samples != kOutputSamples) return upsample(ax, device, in, out, false);
     for (int channel = 0; channel < kChannels[device]; channel++) {
         memcpy(out[channel], in[channel], sizeof out[channel]);
         ax.last[device][channel] = in[channel][kOutputSamples - 1];
@@ -657,7 +735,7 @@ void run_effects(Ax &ax, PPCContext *c, Bus buses[kDevices][kBuses], OutputBus o
         from_guest(ax, device, bus, count);
         if (late) {
             if (dirty_buses) *dirty_buses |= 1u << (device * kBuses);
-            to_output(ax, device, bus, output[device], frame_samples);
+            upsample(ax, device, bus, output[device], true);
         }
     }
     if (cb_mask & (kFrameCallbackBit << 1)) {
@@ -1131,10 +1209,8 @@ template <typename Change> void with_voice(uint32_t addr, Change change) {
 }
 
 void set_lowpass(Voice &voice, uint16_t a0, uint16_t b0) {
-    float a = a0 / kUnity, b = b0 / kUnity;
-    voice.lowpass_a = a;
-    // The filter has unity gain at DC, which fixes the sign the feedback term is stored with.
-    voice.lowpass_b = std::fabs(a + b - 1.0f) <= std::fabs(a - b - 1.0f) ? b : -b;
+    voice.lowpass_a = int16_t(a0) / kUnity;
+    voice.lowpass_b = int16_t(b0) / kUnity;
 }
 
 // The renderer is chosen before the audio thread starts, or for its next frame after AXQuit.
@@ -1265,6 +1341,7 @@ HLE_UNLOCKED(AXSetDefaultMixerSelect) {
     g_ax->default_mixer = ARG(0);
     RETURN(0);
 }
+// Both modes use linear until the default FIR tap and phase order are known.
 HLE_UNLOCKED(AXSetDeviceLinearUpsampler) { RETURN(0); }
 HLE_UNLOCKED(AXSetDeviceCompressor) { RETURN(0); }
 HLE_UNLOCKED(AXPrepareEfxData) {}
@@ -1448,8 +1525,8 @@ void set_offsets(PPCContext *c, uint32_t base) {
         voice.loop_offset = (uint32_t)(ld32(offsets + 4) + shift);
         voice.end_offset = (uint32_t)(ld32(offsets + 8) + shift);
         voice.current = (uint32_t)(ld32(offsets + 0x0C) + shift);
-        voice.fraction = 1.0;
-        voice.older[0] = voice.older[1] = voice.previous = voice.next = 0;
+        voice.fraction = 0;
+        voice.src_history = {};
         voice.loop_count = 0;
     });
 }
@@ -1565,20 +1642,19 @@ HLE_UNLOCKED(AXSetVoiceSrcRatio) {
         ratio = 0.0;
         result = kRatioNegative;
     }
-    with_voice(ARG(0), [&](Voice &voice) { voice.ratio = ratio; });
+    with_voice(ARG(0), [&](Voice &voice) { voice.ratio = uint32_t(ratio * 65536.0); });
     RETURN((uint32_t)result);
 }
-// Source structure: ratio in 16.16 fixed point, then the fractional position. The ratio is limited
-// as in AXSetVoiceSrcRatio; what snd_core's AXSetVoiceSrc does with a larger one is not known.
+// Unlike AXSetVoiceSrcRatio, the parameter block supplies the full 16.16 step.
 HLE_UNLOCKED(AXSetVoiceSrc) {
     with_voice(ARG(0), [&](Voice &voice) {
-        voice.ratio = std::min(ld32(ARG(1)) / 65536.0, kMaxRatio);
-        voice.fraction = 1.0 + ld16(ARG(1) + 4) / 65536.0;
+        voice.ratio = ld32(ARG(1));
+        voice.fraction = ld16(ARG(1) + 4);
+        for (int i = 0; i < 4; ++i) voice.src_history[i] = int16_t(ld16(ARG(1) + 6 + 2 * i));
     });
 }
-// Type 0 plays samples without interpolation.
 HLE_UNLOCKED(AXSetVoiceSrcType) {
-    with_voice(ARG(0), [&](Voice &voice) { voice.interpolate = ARG(1) != 0; });
+    if (ARG(1) <= 4) with_voice(ARG(0), [&](Voice &voice) { voice.src_type = ARG(1); });
 }
 
 HLE_UNLOCKED(AXSetVoiceVe) {
@@ -1634,7 +1710,7 @@ HLE_UNLOCKED(AXSetVoiceAdpcmLoop) {
 // One-pole low-pass. Structure: on, previous output, a0, b0.
 HLE_UNLOCKED(AXSetVoiceLpf) {
     with_voice(ARG(0), [&](Voice &voice) {
-        voice.lowpass = ld16(ARG(1)) != 0;
+        voice.lowpass = ld16(ARG(1)) == 1;
         voice.lowpass_state = (int16_t)ld16(ARG(1) + 2);
         set_lowpass(voice, ld16(ARG(1) + 4), ld16(ARG(1) + 6));
     });
@@ -1645,10 +1721,10 @@ HLE_UNLOCKED(AXSetVoiceLpfCoefs) {
 // (cutoff frequency, a0 out, b0 out), at the renderer's rate.
 HLE_UNLOCKED(AXComputeLpfCoefs) {
     const int rate = sample_rate(g_ax->frame_samples);
-    double c0 = 2.0 - std::cos(2.0 * M_PI * std::min<uint32_t>(ARG(0), rate / 2) / rate);
-    double feedback = c0 - std::sqrt(c0 * c0 - 1.0);
-    st16(ARG(1), (uint16_t)std::lround((1.0 - feedback) * kUnity));
-    st16(ARG(2), (uint16_t)std::lround(feedback * kUnity));
+    float c0 = 2.0f - std::cos(2.0f * float(M_PI) * ARG(0) / rate);
+    uint16_t b0 = uint16_t((c0 - std::sqrt(c0 * c0 - 1.0f)) * kUnity);
+    st16(ARG(1), 0x7fff - b0);
+    st16(ARG(2), b0);
 }
 
 // Biquad. Structure: on, two previous inputs, two previous outputs, b0, b1, b2, a1, a2 with
@@ -1657,7 +1733,7 @@ HLE_UNLOCKED(AXSetVoiceBiquad) {
     constexpr float kOne = 16384.0f;
     with_voice(ARG(0), [&](Voice &voice) {
         uint32_t data = ARG(1);
-        voice.biquad = ld16(data) != 0;
+        voice.biquad = ld16(data) == 2;
         for (int n = 0; n < 2; n++) voice.biquad_x[n] = (int16_t)ld16(data + 2 + 2 * n);
         for (int n = 0; n < 2; n++) voice.biquad_y[n] = (int16_t)ld16(data + 6 + 2 * n);
         for (int n = 0; n < 3; n++) voice.biquad_b[n] = (int16_t)ld16(data + 10 + 2 * n) / kOne;

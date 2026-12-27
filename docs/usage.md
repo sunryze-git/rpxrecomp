@@ -363,7 +363,7 @@ choices:
 | Setting | Effect |
 |---|---|
 | Latency | How much mixed audio waits in the output queue. See the table below. Applies at once |
-| Resampling | How a voice played at a different rate is interpolated. Linear is the default. Cubic follows the samples' curve more closely and delays the voice by one source sample. A voice a title sets to no interpolation stays unfiltered. Applies at once |
+| Resampling | How a voice without an explicit AX SRC type is interpolated. Console (the default) uses the Wii U's first four-tap filter bank; Linear and Cubic override untyped voices. Voices that call `AXSetVoiceSrcType` always use the requested AX mode. Applies at once |
 | Play audio on | The TV's mix, the GamePad's mix or the average of both (the default). With both, a sound that only one device plays comes out at half its level. Applies at once |
 | Output device | Part of a playback device's name, in any case. Empty uses the system default, as does a name that matches nothing. The log lists the names the host finds when it opens audio. Applies the next time a game starts |
 

@@ -56,7 +56,7 @@ const std::vector<Entry> &entries() {
             {"muteWhileMenu", "audio", false},
             {"muteInBackground", "audio", false},
             {"audioLatency", "audio", 1, 0, 2, "audio.latency"},
-            {"resampler", "audio", 0, 0, 1, "audio.resampler"},
+            {"resampler", "audio", 0, 0, 2, "audio.resampler"},
             {"routing", "audio", 0, 0, 2, "audio.routing"},
             {"outputDevice", "audio", QString(), 0, 0, nullptr, "RECOMP_AUDIO_OUTPUT", nullptr, true},
 

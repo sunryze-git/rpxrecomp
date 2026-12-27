@@ -165,16 +165,17 @@ void test_48k_renderer(uint8_t *memory) {
     constexpr uint32_t kData = 3600, kSourceSamples = 200;
     for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, (uint16_t)(n * 10));
     Voice &voice = ax.voices[0];
-    voice.addr = 4000;
+    voice.addr = ax.voice_block = 4000;
     voice.acquired = voice.running = true;
+    call(impl_AXSetVoiceSrcType, {voice.addr, 1});
     voice.data = kData;
     voice.end_offset = kSourceSamples - 1;
     voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
     Bus buses[kDevices][kBuses] = {};
     mix_voices(ax, buses, kOutputSamples);
     assert(voice.current == kOutputSamples);
-    // The output trails the source by the one sample it interpolates from.
-    for (int n = 1; n < kOutputSamples; n++) assert(buses[kTv][0][0][n] == (n - 1) * 10.0f);
+    // Linear SRC reads the oldest sample in the four-sample window.
+    for (int n = 3; n < kOutputSamples; n++) assert(buses[kTv][0][0][n] == (n - 3) * 10.0f);
 
     ax.callback_data = 16;
     ax.bus_pointers[kTv] = 32;
@@ -212,15 +213,15 @@ void test_src_ratio(uint8_t *memory) {
     Voice &voice = ax.voices[0];
     voice.addr = ax.voice_block = 4000;
     assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 2.0) == 0);
-    assert(voice.ratio == 2.0);
+    assert(voice.ratio == 0x20000);
     assert((int32_t)call(impl_AXSetVoiceSrcRatio, {voice.addr}, -0.5) == -1);
-    assert(voice.ratio == 0.0);
+    assert(voice.ratio == 0);
     assert((int32_t)call(impl_AXSetVoiceSrcRatio, {voice.addr}, 9.0) == -2);
-    assert(voice.ratio == 8.0);
+    assert(voice.ratio == 0x80000);
     assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 0.0) == 0);
-    assert(voice.ratio == 0.0);
+    assert(voice.ratio == 0);
     assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 8.0) == 0);
-    assert(voice.ratio == 8.0);
+    assert(voice.ratio == 0x80000);
 }
 
 void test_drcvs_mode(uint8_t *memory) {
@@ -372,9 +373,8 @@ void test_stolen_voice_reset_by_quit(uint8_t *memory) {
     assert(ax.voices[0].acquired && ax.voices[0].context == 0xB000 && ax.voices[0].priority == 1);
 }
 
-// A source ratio is limited to 8 like AXSetVoiceSrcRatio: a corrupt 16.16 word would otherwise
-// make the next frame step the source up to 65535 times per output sample.
-void test_src_clamp(uint8_t *memory) {
+// AXSetVoiceSrc accepts a full 16.16 ratio, unlike the floating-point setter.
+void test_src_block(uint8_t *memory) {
     Process process;
     process.mem = memory;
     Ax ax;
@@ -385,10 +385,10 @@ void test_src_clamp(uint8_t *memory) {
     st32(100, 0xFFFF0000);
     st16(104, 0);
     call(impl_AXSetVoiceSrc, {voice.addr, 100});
-    assert(voice.ratio == 8.0);
+    assert(voice.ratio == 0xFFFF0000);
     st32(100, 0x00018000);
     call(impl_AXSetVoiceSrc, {voice.addr, 100});
-    assert(voice.ratio == 1.5);
+    assert(voice.ratio == 0x18000);
 }
 
 // The ADPCM predictor sum exceeds 32 bits with extreme coefficients and history and must clamp.
@@ -409,7 +409,7 @@ void test_adpcm_overflow(uint8_t *memory) {
     voice.format = kFormatAdpcm;
     voice.end_offset = 15;
     voice.current = 2;
-    voice.interpolate = false;
+    voice.src_type = 0;
     voice.pred_scale = 0x0F;
     voice.coefficients[0] = voice.coefficients[1] = -32768;
     voice.history[0] = voice.history[1] = -32768;
@@ -428,7 +428,7 @@ void test_voice_offsets_before_data(uint8_t *memory) {
     Voice &voice = ax.voices[0];
     voice.addr = ax.voice_block = 4000;
     voice.acquired = voice.running = true;
-    voice.interpolate = false;
+    voice.src_type = 0;
     constexpr uint32_t data = 3600, earlier = data - 8;
     voice.data = data;
     voice.format = kFormatAdpcm;
@@ -481,7 +481,7 @@ void test_voice_offsets_wrap() {
             Voice voice{};
             voice.addr = 0x4000;
             voice.acquired = voice.running = true;
-            voice.interpolate = false;
+            voice.src_type = 0;
             voice.data = 0x100;
             voice.format = format;
             voice.current = uint32_t(-0x410);
@@ -598,6 +598,7 @@ void test_frame_order() {
     Voice &voice = ax.voices[0];
     voice.addr = ax.voice_block = 15000;
     voice.acquired = true;
+    voice.src_type = 0;
     voice.data = kData;
     voice.end_offset = kSourceSamples - 1;
     voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
@@ -711,24 +712,6 @@ void test_decode() {
     assert(call(impl_AXCheckVoiceOffsets, {hdr}));
 }
 
-// Source samples 10 * k^2 from the data address, in a voice at `ratio` that has not played.
-void play_quadratic(Voice &voice, double ratio) {
-    constexpr uint32_t data = 3600;
-    for (int k = 0; k < 16; k++) st16(data + 2 * k, 10 * k * k);
-    voice.acquired = voice.running = voice.interpolate = true;
-    voice.format = kFormatPcm16;
-    voice.loop = false;
-    voice.data = data;
-    voice.current = 0;
-    voice.end_offset = 15;
-    voice.ratio = ratio;
-    voice.fraction = 1.0;
-    voice.older[0] = voice.older[1] = voice.previous = voice.next = 0;
-}
-
-// The resampler setting changes how a voice at half rate is interpolated: linear takes the midpoints
-// of the samples, and cubic follows their curve (here from the fourth sample, once its window is
-// full), one source sample later.
 void test_resampler(uint8_t *memory) {
     Process process;
     process.mem = memory;
@@ -736,31 +719,134 @@ void test_resampler(uint8_t *memory) {
     process.locals[0] = &ax;
     ProcessScope scope(&process);
     Voice &voice = ax.voices[0];
-    auto source = [](int k) { return k < 0 ? 0.0f : 10.0f * k * k; };
-    float out[12];
+    voice.addr = ax.voice_block = 4000;
+    voice.data = 3600;
+    voice.end_offset = 1;
+    st16(3600, -7777);
+    st16(3602, 18333);
+    st32(100, 0x8000);
+    st16(104, 511);
+    const int16_t history[] = {-12345, 22222, -1111, 3210};
+    for (int i = 0; i < 4; ++i) st16(106 + 2 * i, history[i]);
+    float out[4];
 
+    // The host preference applies only before a guest selects a type; 0 (console) uses four-tap bank 0.
+    call(impl_AXSetVoiceSrc, {voice.addr, 100});
     audio_set_resampler(0);
-    play_quadratic(voice, 0.5);
-    assert(render(voice, out, 12) == 12);
-    for (int j = 0; j < 6; j++) {
-        assert(out[2 * j] == source(j - 1));
-        assert(out[2 * j + 1] == (source(j - 1) + source(j)) / 2);
-    }
-
+    assert(render(voice, out, 1) == 1 && out[0] * 256 == 2397439);
+    call(impl_AXSetVoiceSrc, {voice.addr, 100});
     audio_set_resampler(1);
-    play_quadratic(voice, 0.5);
-    assert(render(voice, out, 12) == 12);
-    for (int j = 3; j < 6; j++) {
-        assert(out[2 * j] == source(j - 2));
-        assert(std::fabs(out[2 * j + 1] - 10.0f * (j - 1.5f) * (j - 1.5f)) < 1e-3f);
+    assert(render(voice, out, 1) == 1 && out[0] == 1333254 / 256.0f);
+    audio_set_resampler(2);
+    voice.fraction = 0;
+    assert(render(voice, out, 1) == 1 && out[0] == 12445.875f);
+
+    // AX PPC outputs in units of 1/256 sample. At half rate the phase indices
+    // alternate between 64 and 0, one unit below the next row.
+    constexpr int expected[][4] = {
+        {1333254, 5642256, 2655632, -275792},
+        {2397439, 1145603, 385119, 21897},
+        {2760281, 411948, 240247, 424652},
+        {3033666, -293068, 138344, 814206},
+    };
+    for (uint32_t type = 1; type <= 4; ++type) {
+        voice.current = 0;
+        call(impl_AXSetVoiceSrcType, {voice.addr, type});
+        call(impl_AXSetVoiceSrc, {voice.addr, 100});
+        assert(render(voice, out, 1) == 1 && voice.current == 0 && voice.fraction == 33279);
+        assert(render(voice, out + 1, 3) == 3 && voice.current == 2 && voice.fraction == 511);
+        for (int i = 0; i < 4; ++i) assert(out[i] * 256 == expected[type - 1][i]);
+        assert((voice.src_history == std::array<int16_t, 4>{-1111, 3210, -7777, 18333}));
     }
 
-    // A voice that asks for no interpolation is not touched by the setting.
-    play_quadratic(voice, 0.5);
-    voice.interpolate = false;
-    assert(render(voice, out, 4) == 4);
-    assert(out[0] == source(0) && out[1] == source(0) && out[2] == source(1) && out[3] == source(1));
+    voice.current = 0;
+    call(impl_AXSetVoiceSrcType, {voice.addr, 0});
+    auto saved = voice.src_history;
+    assert(render(voice, out, 2) == 2 && out[0] == -7777 && out[1] == 18333);
+    assert(voice.current == 2 && voice.src_history == saved && voice.fraction == 511);
+
+    call(impl_AXSetVoiceSrcType, {voice.addr, 4});
+    voice.ratio = 0;
+    voice.fraction = 0x8000;
+    for (int value : {-32768, 32767}) {
+        voice.src_history.fill(value);
+        assert(render(voice, out, 1) == 1 && out[0] == value);
+    }
     audio_set_resampler(0);
+}
+
+void test_filters(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    voice.addr = ax.voice_block = 4000;
+    voice.data = 3600;
+    voice.end_offset = 1;
+    voice.src_type = 0;
+    st16(3600, 11);
+    st16(3602, -7);
+    const int16_t biquad[] = {1, 4, -2, 6, -4, 8192, 4096, -8192, 8192, -4096};
+    const int16_t lowpass[] = {2, 3, -16384, 8192};
+    for (int i = 0; i < 10; ++i) st16(100 + 2 * i, biquad[i]);
+    for (int i = 0; i < 4; ++i) st16(120 + 2 * i, lowpass[i]);
+    call(impl_AXSetVoiceBiquad, {voice.addr, 100});
+    call(impl_AXSetVoiceLpf, {voice.addr, 120});
+    float out[2];
+    assert(render(voice, out, 2) == 2 && out[0] == 11 && out[1] == -7);
+
+    st16(100, 2);
+    st16(120, 1);
+    call(impl_AXSetVoiceBiquad, {voice.addr, 100});
+    call(impl_AXSetVoiceLpf, {voice.addr, 120});
+    voice.current = 0;
+    voice.volume = {0.5f, 0.25f};
+    assert(render(voice, out, 2) == 2);
+    // Envelope 5.5, -5.25. Biquad 8.75, -0.875. Lowpass feeds back -3.
+    assert(out[0] == -3.625f && out[1] == -0.3125f);
+    assert(voice.biquad_x[0] == -5 && voice.biquad_x[1] == 5);
+    assert(voice.biquad_y[0] == 0 && voice.biquad_y[1] == 8 && voice.lowpass_state == 0);
+    assert(voice.volume.value == 1);
+
+    voice.current = 0;
+    voice.volume = {1, 0};
+    st16(3600, 30000);
+    st16(3602, 0);
+    call(impl_AXSetVoiceBiquadCoefs, {voice.addr, 24576, 0, 0, 8192, 0});
+    call(impl_AXSetVoiceLpfCoefs, {voice.addr, 0x8000, 0xc000});
+    assert(render(voice, out, 2) == 2);
+    assert(out[0] == -45000 && voice.biquad_y[1] == 32767);
+    assert(out[1] == 0.5f); // -32767/2 - (-32768)/2
+    call(impl_AXComputeLpfCoefs, {1000, 140, 142});
+    assert(ld16(140) == 5824 && ld16(142) == 26943);
+    call(impl_AXComputeLpfCoefs, {0, 140, 142});
+    assert(ld16(140) == 0xffff && ld16(142) == 0x8000);
+}
+
+void test_upsampler() {
+    Ax ax;
+    Bus in{};
+    OutputBus out{};
+    in[0][0] = 300;
+    in[0][1] = -150;
+    in[0][95] = 600;
+    upsample(ax, kTv, in, out, false);
+    // AX uses the float just below 1/3, so the first output truncates below 100.
+    assert(out[0][0] == 99 && out[0][1] == 300 && out[0][2] == 0);
+    assert(out[0][3] == -100 && out[0][143] == 400);
+    in[0][0] = 0;
+    upsample(ax, kTv, in, out, false);
+    assert(out[0][0] == 400);
+    in[0][0] = -2;
+    upsample(ax, 1, in, out, false);
+    assert(out[0][0] == -1);
+    in[0][95] = 0;
+    upsample(ax, 1, in, out, true);
+    assert(out[0][0] == 399);
+    upsample(ax, 1, in, out, true);
+    assert(out[0][0] == 0);
 }
 
 // Normal reserves max(50, 45 + period) ms, Low less and High more.
@@ -904,9 +990,11 @@ int main() {
     test_adpcm_overflow(memory);
     test_voice_offsets_before_data(memory);
     test_voice_offsets_wrap();
-    test_src_clamp(memory);
+    test_src_block(memory);
     test_guest_sizes(memory);
     test_resampler(memory);
+    test_filters(memory);
+    test_upsampler();
     test_latency();
     test_routing();
     test_mirrored_routing();
@@ -942,7 +1030,7 @@ int main() {
     for (int channel = 0; channel < 6; channel++) {
         for (int sample = 0; sample < 96; sample++)
             assert(buses[kTv][0][channel][sample] == 50 + (200 + 20 * channel + sample) * 0.5f);
-        assert(output[kTv][channel][143] == buses[kTv][0][channel][95]);
+        assert(output[kTv][channel][142] == buses[kTv][0][channel][94]);
     }
     puts("audio_test: ok");
 }
