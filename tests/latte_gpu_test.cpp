@@ -1,14 +1,13 @@
 // Render an oversized triangle covering a 32x32 target, then flip the AVM address.
 // The two pixel shaders differ only in their export swizzle.
-#include "audio_output.h"
 #include "console_tiling.h"
+#include "gpu_host_stubs.h"
 #include "gx2.h"
 #include "gx2_frame_stats.h"
 #include "latte_cp.h"
 #include "latte_formats.h"
 #include "latte_indices.h"
 #include "latte_render.h"
-#include "process_stubs.h"
 #include "latte_stats.h"
 #include "avm.h"
 #include <SDL3/SDL_hints.h>
@@ -16,7 +15,6 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
-#include <cstdarg>
 #include <fstream>
 #include <functional>
 #include <random>
@@ -489,7 +487,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDispatch(VkCommandBuffer cmd,u
 #endif
 
 namespace {
-std::vector<Process *> procs;
 std::unique_ptr<gx2::Backend> gpu;
 bool shutdown_owner_teardown{};
 std::atomic<unsigned> mapped_calls{};
@@ -20867,20 +20864,7 @@ void rectangle(latte::Processor &cp) {
 }
 }
 
-__thread uint8_t *ppc_mem;
-__thread Process *tls_process;
-InputState g_input;
-const std::vector<Process *> &processes() { return procs; }
 void frame_reached(uint32_t) {}
-void audio_set_volume(float) {}
-void audio_set_device_volume(int, float) {}
-void audio_set_latency(int) {}
-void audio_set_resampler(int) {}
-void audio_set_routing(int) {}
-SDL_AudioStream *audio_open_device(const char *, SDL_AudioStreamCallback, void *) { return nullptr; }
-int audio_device_period_ms(SDL_AudioStream *) { return 0; }
-void guest_set_paused(bool) {}
-uint64_t guest_pause_generation() { return 0; }
 gx2::Backend &gx2::renderer() {
     if (!gpu) {
         assert(!shutdown_owner_teardown);
@@ -20892,12 +20876,6 @@ bool avm::scan_buffers(avm::ScanBuffer (&out)[2]) {
     out[0] = {scan_address, 32, 32, 128, 0, frame};
     out[1] = {};
     return true;
-}
-void fatal(const char *fmt, ...) {
-    va_list args; va_start(args, fmt); vfprintf(stderr, fmt, args); va_end(args); abort();
-}
-void log_line(const char *fmt, ...) {
-    va_list args; va_start(args, fmt); vfprintf(stderr, fmt, args); va_end(args); fputc('\n', stderr);
 }
 uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
     ++mapped_calls;

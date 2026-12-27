@@ -1,19 +1,17 @@
 // Synthetic PM4 frames through the real CP, renderer and both offscreen scan outputs.
-#include "audio_output.h"
 #include "avm.h"
+#include "gpu_host_stubs.h"
 #include "gx2.h"
 #include "gx2_frame_stats.h"
 #include "gx2_texture_tracker.h"
 #include "gx2_vk_recorder.h"
 #include "latte_cp.h"
 #include "latte_render.h"
-#include "process_stubs.h"
 #include <SDL3/SDL_hints.h>
 #include <bit>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
-#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -146,7 +144,6 @@ void operator delete(void *p, std::align_val_t, const std::nothrow_t &) noexcept
 void operator delete[](void *p, std::align_val_t, const std::nothrow_t &) noexcept { release_aligned(p); }
 
 namespace {
-std::vector<Process *> procs;
 std::unique_ptr<gx2::Backend> gpu;
 alignas(4096) uint8_t ram[0x80000];
 uint64_t frame;
@@ -518,20 +515,7 @@ void exercise() {
 }
 }
 
-__thread uint8_t *ppc_mem;
-__thread Process *tls_process;
-InputState g_input;
-const std::vector<Process *> &processes() { return procs; }
 void frame_reached(uint32_t) {}
-void audio_set_volume(float) {}
-void audio_set_device_volume(int,float) {}
-void audio_set_latency(int) {}
-void audio_set_resampler(int) {}
-void audio_set_routing(int) {}
-SDL_AudioStream *audio_open_device(const char *, SDL_AudioStreamCallback, void *) { return nullptr; }
-int audio_device_period_ms(SDL_AudioStream *) { return 0; }
-void guest_set_paused(bool) {}
-uint64_t guest_pause_generation() { return 0; }
 gx2::Backend &gx2::renderer() {
     if (!gpu) gpu.reset(gx2::create_gpu_backend());
     return *gpu;
@@ -540,12 +524,6 @@ bool avm::scan_buffers(avm::ScanBuffer (&out)[2]) {
     out[0] = {tv,32,32,128,0,frame};
     out[1] = {drc,32,32,128,0,frame};
     return true;
-}
-void fatal(const char *fmt, ...) {
-    va_list args; va_start(args,fmt); std::vfprintf(stderr,fmt,args); va_end(args); std::abort();
-}
-void log_line(const char *fmt, ...) {
-    va_list args; va_start(args,fmt); std::vfprintf(stderr,fmt,args); va_end(args); std::fputc('\n',stderr);
 }
 uint8_t *mapped_memory(uint32_t address, uint32_t size) {
     return address && uint64_t(address)+size <= sizeof ram ? ram+address : nullptr;

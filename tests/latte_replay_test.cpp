@@ -1,20 +1,18 @@
 // Record synthetic PM4 frames from the live command processor thread, then replay the file through
 // the real renderer in a second process.
 #include "avm.h"
+#include "gpu_host_stubs.h"
 #include "gx2.h"
 #include "gx2_vk_device.h"
 #include "latte_capture.h"
 #include "latte_cp.h"
 #include "latte_render.h"
 #include "latte_replay.h"
-#include "process_stubs.h"
-#include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_hints.h>
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
-#include <cstdarg>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -33,7 +31,6 @@ constexpr uint32_t fence = 0x30000, clock_word = 0x30010, gate = 0x30020, seen =
 constexpr uint32_t kFrames = 4;
 constexpr uint32_t kDraws[kFrames] = {6,5,5,6};
 
-std::vector<Process *> procs;
 std::unique_ptr<gx2::Backend> gpu;
 std::atomic<uint64_t> flips{}, shown{}, ticks{1000};
 std::vector<std::array<uint64_t,2>> live_images;
@@ -291,26 +288,13 @@ void exercise(Process &recorded, Process &replayed) {
 }
 }
 
-__thread uint8_t *ppc_mem;
-__thread Process *tls_process;
 thread_local const char *tls_host_function;
-InputState g_input;
-const std::vector<Process *> &processes() { return procs; }
 // Runs on the renderer's thread after each swap.
 void frame_reached(uint32_t) {
     if (!live) return;
     live_images.push_back(latte::shown_images());
     ++shown;
 }
-void audio_set_volume(float) {}
-void audio_set_device_volume(int,float) {}
-void audio_set_latency(int) {}
-void audio_set_resampler(int) {}
-void audio_set_routing(int) {}
-SDL_AudioStream *audio_open_device(const char *, SDL_AudioStreamCallback, void *) { return nullptr; }
-int audio_device_period_ms(SDL_AudioStream *) { return 0; }
-void guest_set_paused(bool) {}
-uint64_t guest_pause_generation() { return 0; }
 gx2::Backend &gx2::renderer() {
     if (!gpu) gpu.reset(gx2::create_gpu_backend());
     return *gpu;
@@ -329,12 +313,6 @@ bool avm::scan_buffers(avm::ScanBuffer (&out)[2]) {
     return true;
 }
 void avm::set_flip_wake(void (*)()) {}
-void fatal(const char *fmt, ...) {
-    va_list args; va_start(args,fmt); std::vfprintf(stderr,fmt,args); va_end(args); std::abort();
-}
-void log_line(const char *fmt, ...) {
-    va_list args; va_start(args,fmt); std::vfprintf(stderr,fmt,args); va_end(args); std::fputc('\n',stderr);
-}
 uint8_t *mapped_memory(uint32_t address, uint32_t size) {
     return address && uint64_t(address)+size <= kMemory ? MEM(address) : nullptr;
 }
