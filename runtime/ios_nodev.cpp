@@ -16,21 +16,17 @@ public:
     int32_t open(const char *, uint32_t) override { return current_process().iosu ? ios::kOk : ios::kNotFound; }
 };
 
-// The Menu's disc drive shim (men.rpx, fn_026341E8 and its callers) sends commands 4
-// (checkDriveState, fn_02634004), 5, 7 and 0xB with 0x14 input bytes and 0x20 output bytes at
-// +0x80 of the same buffer. Every command succeeds with zero output. Drive state 0 is one of the
-// raw values the Menu maps to 0 (the table at 0x100D72FD). What the console's drive reports with no
-// disc is not known.
+// The Menu polls the drive state with command 4. An empty drive reports NO_DISC.
 class Odm : public ios::Device {
 public:
     int32_t ioctl(int32_t, const ios::Ioctl &request) override {
         switch (request.cmd) {
         case 4:
-        case 5:
-        case 7:
-        case 0xB:
-            if (request.out.addr) memset(host(request.out.addr), 0, request.out.len);
+            if (request.out.addr && request.out.len >= 4) st32(request.out.addr, 10);
             return ios::kOk;
+        case 5: return ios::kOk;
+        case 7:
+        case 0xB: return int32_t(0xFFF1EFFF);
         default: return ios::kInvalid;
         }
     }

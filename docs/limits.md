@@ -117,7 +117,7 @@ Device features:
 - They reach the internet through the host's sockets and OpenSSL, on the recompiled `nsysnet` and `nlibcurl` only.
 - Nintendo Network servers are gone and need a client certificate the runtime cannot present, so online features of system titles still fail.
 - IPv6 and raw sockets are not supported.
-- NSSL does not read a connection's options: it always checks the server's certificate chain, and its name when the title gives one, unless `RECOMP_NSSL_VERIFY=0`.
+- NSSL checks the server certificate chain for any nonzero connection options. Bit 1 checks the supplied host name and bit 2 checks certificate dates. Options 0 or `RECOMP_NSSL_VERIFY=0` disable verification.
 - The titles that pass constant options (`mintU`, `wave`) ask for 3, and `NSSLGetCipherInfo` has no caller in the system titles.
 
 ## Wii U Menu saves

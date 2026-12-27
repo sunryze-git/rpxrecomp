@@ -250,8 +250,6 @@ int32_t remove_entry(Client &client, uint32_t request) {
     return errno == ENOTEMPTY || errno == EEXIST ? kNotEmpty : kAccessError;
 }
 
-// (old path, new path). The new name replaces a file of that name, as the NAND's rename does;
-// what the console answers then is not known.
 int32_t rename_entry(Client &client, uint32_t request) {
     NandPath from = resolve(client, guest_path(request + 4), NandIntent::Write);
     if (from.status != NandStatus::Ok) return error_for(from.status);
@@ -259,6 +257,12 @@ int32_t rename_entry(Client &client, uint32_t request) {
     if (to.status != NandStatus::Ok) return error_for(to.status);
     struct stat info;
     if (stat(from.host.c_str(), &info) != 0) return kNotFound;
+    if (from.host == to.host) return kOk;
+    // ISFS replaces files on the same ISFS volume. WFS, FAT and cross-volume renames refuse an existing destination.
+    const int from_isfs = nand().isfs_volume(from.host);
+    const bool same_isfs = from_isfs != 0 && from_isfs == nand().isfs_volume(to.host);
+    if (!same_isfs && stat(to.host.c_str(), &info) == 0)
+        return kAlreadyExists;
     if (nand().rename(from.host, to.host)) return kOk;
     return errno == EPERM ? kPermissionError : kAccessError;
 }

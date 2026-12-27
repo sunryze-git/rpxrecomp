@@ -485,14 +485,14 @@ struct TestCert {
     X509 *cert = nullptr;
     std::vector<uint8_t> der;
 };
-TestCert make_cert() {
+TestCert make_cert(bool expired = false) {
     TestCert made;
     made.key = EVP_EC_gen("P-256");
     made.cert = X509_new();
     X509_set_version(made.cert, 2);
     ASN1_INTEGER_set(X509_get_serialNumber(made.cert), 1);
     X509_gmtime_adj(X509_getm_notBefore(made.cert), -3600);
-    X509_gmtime_adj(X509_getm_notAfter(made.cert), 3600);
+    X509_gmtime_adj(X509_getm_notAfter(made.cert), expired ? -60 : 3600);
     X509_set_pubkey(made.cert, made.key);
     X509_NAME *name = X509_get_subject_name(made.cert);
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"localhost", -1, -1, 0);
@@ -600,14 +600,33 @@ void test_nssl(int32_t handle) {
     TestCert test = make_cert();
     write_store(test);
     SSL_CTX *server_context = SSL_CTX_new(TLS_server_method());
-    SSL_CTX_use_certificate(server_context, test.cert);
-    SSL_CTX_use_PrivateKey(server_context, test.key);
-
     int32_t nssl = open_device("/dev/nsec/nssl");
     CHECK(nssl >= 0);
     test_nssl_export(nssl, test);
-    // Each round: a context that trusts the test certificate (or not), a connection, a handshake and an echo.
-    for (int round = 0; round < 3; round++) {
+    TestCert expired = make_cert(true);
+    enum Trust { External, Group, None };
+    struct Case {
+        Trust trust;
+        uint32_t options;
+        const char *name;
+        bool expired, success;
+    };
+    const Case cases[] = {
+        {External, 7, "localhost", false, true},
+        {Group, 7, "localhost", false, true},
+        {None, 2, "localhost", false, false},
+        {None, 0, "localhost", false, true},
+        {External, 1, "wrong.test", false, true},
+        {External, 3, "wrong.test", false, false},
+        {External, 3, "localhost", true, true},
+        {External, 7, "localhost", true, false},
+    };
+    const char *setting = getenv("RECOMP_NSSL_VERIFY");
+    bool override_verify = setting && !strcmp(setting, "0");
+    for (auto [trust, options, name, use_expired, success] : cases) {
+        const TestCert &cert = use_expired ? expired : test;
+        SSL_CTX_use_certificate(server_context, cert.cert);
+        SSL_CTX_use_PrivateKey(server_context, cert.key);
         uint16_t port;
         int listener = host_listener(port);
         std::thread server([&, listener] {
@@ -628,13 +647,13 @@ void test_nssl(int32_t handle) {
         put_words(kBlock, {0});
         int32_t context = ioctl(nssl, 1, kBlock, 4);
         CHECK(context > 0);
-        if (round == 0) {
+        if (trust == External) {
             // NSSLAddServerPKIExternal: the certificate, then {context, type}.
-            memcpy(host(kCert), test.der.data(), test.der.size());
+            memcpy(host(kCert), cert.der.data(), cert.der.size());
             put_words(kBlock, {(uint32_t)context, 0});
-            put_vectors({{kCert, (uint32_t)test.der.size()}, {kBlock, 8}});
+            put_vectors({{kCert, (uint32_t)cert.der.size()}, {kBlock, 8}});
             CHECK(ioctlv(nssl, 7, 2, 0) == 0);
-        } else if (round == 1) {
+        } else if (trust == Group) {
             // NSSLAddServerPKIGroups answers how many certificates loaded.
             put_words(kBlock, {(uint32_t)context, 1, 0xFF, 0xFF});
             CHECK(ioctl(nssl, 6, kBlock, 0x10, kBlock, 0x10) == 0);
@@ -645,20 +664,19 @@ void test_nssl(int32_t handle) {
 
         int32_t fd = guest_socket(handle, 1);
         CHECK(guest_connect(handle, fd, port) == 0);
-        strcpy((char *)host(kName), "localhost");
-        put_words(kBlock, {(uint32_t)context, 7, (uint32_t)fd, 0});
-        put_vectors({{kName, 9}, {kBlock, 0x10}});
+        strcpy((char *)host(kName), name);
+        put_words(kBlock, {(uint32_t)context, options, (uint32_t)fd, 0});
+        put_vectors({{kName, uint32_t(strlen(name))}, {kBlock, 0x10}});
         int32_t connection = ioctlv(nssl, 8, 2, 0);
         CHECK(connection > 0);
         int32_t result = handshake(nssl, connection);
-        if (round == 2) {
-            // No certificate trusted: the console's TLS refuses the server.
+        if (!success && !override_verify) {
             CHECK(result == kNsslHandshakeError);
         } else {
             CHECK(result == 0);
             // NSSLGetPeerCertSize answers the size of the server's certificate.
             put_words(kAnswer, {(uint32_t)connection, 0});
-            CHECK(ioctl(nssl, 17, kAnswer, 8, kAnswer, 8) == 0 && ld32(kAnswer + 4) == test.der.size());
+            CHECK(ioctl(nssl, 17, kAnswer, 8, kAnswer, 8) == 0 && ld32(kAnswer + 4) == cert.der.size());
             // NSSLWrite: {connection} and the data, answered with the count written.
             memcpy(host(kData2), "echo", 4);
             put_words(kAnswer, {(uint32_t)connection});
@@ -680,6 +698,10 @@ void test_nssl(int32_t handle) {
         CHECK(guest_close(handle, fd) == 0);
         server.join();
     }
+    SSL_CTX_use_certificate(server_context, test.cert);
+    SSL_CTX_use_PrivateKey(server_context, test.key);
+    X509_free(expired.cert);
+    EVP_PKEY_free(expired.key);
     // Writing on after the server closed fails; it must not end the process with SIGPIPE.
     {
         uint16_t port;
@@ -719,7 +741,7 @@ void test_nssl(int32_t handle) {
         CHECK(ioctl(nssl, 9, kAnswer, 4) == 0);
         CHECK(guest_close(handle, fd) == 0);
     }
-    // A connection without a server name checks the chain only, which the log says.
+    // Warn when the title requested a name check without giving a name.
     {
         uint16_t port;
         int listener = host_listener(port);
@@ -732,7 +754,7 @@ void test_nssl(int32_t handle) {
         g_logged.clear();
         int32_t connection = ioctlv(nssl, 8, 2, 0);
         CHECK(connection > 0);
-        CHECK(g_logged.find("without a server name") != std::string::npos);
+        CHECK((g_logged.find("without a server name") != std::string::npos) == !override_verify);
         put_words(kAnswer, {(uint32_t)connection});
         CHECK(ioctl(nssl, 9, kAnswer, 4) == 0);
         CHECK(guest_close(handle, fd) == 0);

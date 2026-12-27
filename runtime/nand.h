@@ -62,6 +62,8 @@ public:
     bool read_only(const std::string &host) const;
     // Whether a host path lies on the ephemeral RAM volume (system_ram), which skips fsync.
     bool is_ephemeral(const std::string &host) const;
+    // Identifies the ISFS volume a host path lies on: 1 for SLC, 2 for vWii SLC (compat_slc), 0 otherwise.
+    int isfs_volume(const std::string &host) const;
     // The directory, a guest path, that ACP mounts at /vol/save for a title. Without one it is the
     // title's usr/save/<high>/<low>/user on the MLC.
     void set_save_directory(uint64_t title_id, const std::string &guest);

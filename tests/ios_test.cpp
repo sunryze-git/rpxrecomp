@@ -513,8 +513,11 @@ void test_no_devices() {
     constexpr uint32_t kBuffer = 0x10006000;
     for (uint32_t cmd : {4u, 5u, 7u, 0xBu}) {
         memset(host(kBuffer), 0xFF, 0xA0);
-        CHECK(call("IOS_Ioctl", {(uint32_t)odm, cmd, kBuffer, 0x14, kBuffer + 0x80, 0x20}) == 0);
-        CHECK(ld32(kBuffer + 0x80) == 0 && ld32(kBuffer + 0x9C) == 0 && ld32(kBuffer + 0x7C) == 0xFFFFFFFF);
+        st32(kBuffer, 1);
+        int32_t expected = cmd == 4 || cmd == 5 ? 0 : int32_t(0xFFF1EFFF);
+        CHECK(call("IOS_Ioctl", {(uint32_t)odm, cmd, kBuffer, 0x14, kBuffer + 0x80, 0x20}) == expected);
+        CHECK(ld32(kBuffer + 0x80) == (cmd == 4 ? 10u : UINT32_MAX));
+        for (uint32_t i = 0x84; i < 0xA0; i += 4) CHECK(ld32(kBuffer + i) == UINT32_MAX);
     }
     CHECK(call("IOS_Ioctl", {(uint32_t)odm, 6, kBuffer, 0x14, kBuffer + 0x80, 0x20}) == ios::kInvalid);
     CHECK(call("IOS_Close", {(uint32_t)odm}) == 0);
@@ -658,6 +661,20 @@ void test_fsa_containment() {
 
     int32_t title = open_device("/dev/fsa");
     CHECK(title >= 0);
+    touch("mlc/usr/save/a", "source");
+    touch("mlc/usr/save/b", "target");
+    const char *a = "/vol/storage_mlc01/usr/save/a", *b = "/vol/storage_mlc01/usr/save/b";
+    CHECK(fsa(title, kFsaRename, a, b) == -0x30016);
+    CHECK(slurp("mlc/usr/save/a") == "source" && slurp("mlc/usr/save/b") == "target");
+    CHECK(fsa(title, kFsaRename, a, a) == 0);
+    CHECK(fsa(title, kFsaRename, "/vol/storage_mlc01/usr/save/missing", b) == -0x30017);
+    touch("slc/config/a", "source");
+    touch("slc/config/b", "target");
+    // Cross-volume SLC source onto an existing MLC target must still fail without overwriting MLC.
+    CHECK(fsa(title, kFsaRename, "/vol/storage_slc01/config/a", b) == -0x30016);
+    CHECK(slurp("slc/config/a") == "source" && slurp("mlc/usr/save/b") == "target");
+    CHECK(fsa(title, kFsaRename, "/vol/storage_slc01/config/a", "/vol/storage_slc01/config/b") == 0);
+    CHECK(!fsys::exists(root / "slc/config/a") && slurp("slc/config/b") == "source");
     // Listing the directory that both have builds the merged one.
     CHECK(fsa(title, kFsaOpenDir, "/vol/content/dir") == 0);
     CHECK(fsys::is_symlink(root / "ram/content-merge/1/b"));
@@ -668,6 +685,10 @@ void test_fsa_containment() {
     CHECK(fsa(title, kFsaOpenDir, volume) != 0);
     tls_process->iosu = true;
     int32_t server = open_device("/dev/fsa");
+    touch("slccmpt/title/a", "vwii-src");
+    touch("slccmpt/title/b", "vwii-dst");
+    CHECK(fsa(server, kFsaRename, "/vol/compat_slc/title/a", "/vol/compat_slc/title/b") == 0);
+    CHECK(!fsys::exists(root / "slccmpt/title/a") && slurp("slccmpt/title/b") == "vwii-src");
     CHECK(fsa(server, kFsaMountWithProcess, "/vol/system_ram", volume) == 0);
     tls_process->iosu = false;
     CHECK(fsa(title, kFsaUnmountWithProcess, volume) == kFsaDenied);

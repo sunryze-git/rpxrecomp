@@ -298,7 +298,6 @@ class Nssl : public ios::Device {
 #endif
         SSL_CTX *context = SSL_CTX_new(TLS_client_method());
         if (!context) return kOutOfMemory;
-        SSL_CTX_set_verify(context, verify_servers() ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
         SSL_CTX_set_mode(context, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         // A server that closes without close_notify, as many HTTP servers do, ends the stream.
         SSL_CTX_set_options(context, SSL_OP_IGNORE_UNEXPECTED_EOF);
@@ -346,15 +345,17 @@ class Nssl : public ios::Device {
             return kOutOfMemory;
         }
         SSL_set_connect_state(ssl);
-        // A title may give no name, and then any certificate of a trusted issuer passes.
-        if (host_name.empty() && verify_servers())
-            log_line("nssl: a connection without a server name checks the certificate chain only");
+        const bool verify = options && verify_servers();
+        SSL_set_verify(ssl, verify ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        if (verify && !(options & 4)) X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_NO_CHECK_TIME);
+        if (verify && (options & 2) && host_name.empty())
+            log_line("nssl: a connection without a server name cannot check the certificate name");
         if (!host_name.empty()) {
             in_addr address;
             bool literal = inet_pton(AF_INET, host_name.c_str(), &address) == 1;
             if (!literal) SSL_set_tlsext_host_name(ssl, host_name.c_str());
-            if (verify_servers()) {
-                X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+            if (verify && (options & 2)) {
                 literal ? X509_VERIFY_PARAM_set1_ip_asc(param, host_name.c_str())
                         : X509_VERIFY_PARAM_set1_host(param, host_name.c_str(), 0);
             }

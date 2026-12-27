@@ -719,6 +719,24 @@ bool Nand::is_ephemeral(const std::string &host) const {
            (host.size() == n + 4 || host[n + 4] == '/');
 }
 
+int Nand::isfs_volume(const std::string &host) const {
+    const bool vol = root_.empty();
+    const std::string &base = vol ? vol_ : root_;
+    if (base.empty() || host.compare(0, base.size(), base) != 0 ||
+        (host.size() > base.size() && host[base.size()] != '/'))
+        return 0;
+    TreeNames names;
+    names.scan(std::string_view(host.data() + base.size(), host.size() - base.size()));
+    if (!vol) {
+        if (names.is(0, "slc")) return 1;
+        if (names.is(0, "slccmpt")) return 2;
+        return 0;
+    }
+    if (names.is(0, "storage_slc01") || names.is(0, "system") || names.is(0, "system_slc")) return 1;
+    if (names.is(0, "compat_slc")) return 2;
+    return 0;
+}
+
 // The name in the directory that matches ignoring case, or the name as given. The listing is kept
 // until the directory's modification time changes or this class changes the directory.
 std::string Nand::find_name(const std::string &directory, std::string_view name) {
