@@ -89,17 +89,12 @@ CafeDialog {
         spacing: Theme.s4
         Keys.onBackPressed: popup.close()
 
-        Text {
-            width: parent.width
+        DialogHeading {
             text: !popup.done ? NandStore.progressTitle
                 : popup.playable ? popup.builtName + " is ready to play"
                 : popup.outcomeOk ? "Finished"
                 : popup.builtName ? "Could not get " + popup.builtName + " ready"
                 : NandStore.lastJob === "import" ? "Nothing was added" : "Build failed"
-            color: Theme.ink
-            font.pixelSize: Theme.tTitle
-            font.weight: Font.DemiBold
-            wrapMode: Text.Wrap
             maximumLineCount: 3
             elide: Text.ElideRight
             textFormat: Text.PlainText

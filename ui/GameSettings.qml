@@ -320,13 +320,8 @@ Item {
                 contentItem: Column {
                     spacing: Theme.s4
                     Keys.onBackPressed: restoreQuestion.close()
-                    Text {
-                        width: parent.width
+                    DialogHeading {
                         text: "Restore this backup?"
-                        color: Theme.ink
-                        font.pixelSize: Theme.tTitle
-                        font.weight: Font.DemiBold
-                        wrapMode: Text.Wrap
                     }
                     Text {
                         width: parent.width

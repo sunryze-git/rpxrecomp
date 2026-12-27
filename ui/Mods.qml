@@ -124,14 +124,9 @@ Column {
         contentItem: Column {
             spacing: Theme.s4
             Keys.onBackPressed: nativeQuestion.close()
-            Text {
-                width: parent.width
+            DialogHeading {
                 text: "Turn on " + nativeQuestion.modName + "?"
                 textFormat: Text.PlainText
-                color: Theme.ink
-                font.pixelSize: Theme.tTitle
-                font.weight: Font.DemiBold
-                wrapMode: Text.Wrap
             }
             Text {
                 width: parent.width

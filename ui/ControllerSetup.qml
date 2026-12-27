@@ -28,13 +28,8 @@ CafeDialog {
 
     contentItem: Column {
         spacing: Theme.s4
-        Text {
-            width: parent.width
+        DialogHeading {
             text: dialog.prompt
-            color: Theme.ink
-            font.pixelSize: Theme.tTitle
-            font.weight: Font.DemiBold
-            wrapMode: Text.Wrap
         }
         Text {
             width: parent.width

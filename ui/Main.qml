@@ -193,13 +193,8 @@ Item {
                 target: NandStore
                 function onFinished() { quitQuestion.close() }
             }
-            Text {
-                width: parent.width
+            DialogHeading {
                 text: quitQuestion.compiling ? "Stop compiling and quit?" : "Stop and quit?"
-                color: Theme.ink
-                font.pixelSize: Theme.tTitle
-                font.weight: Font.DemiBold
-                wrapMode: Text.Wrap
             }
             Text {
                 width: parent.width
@@ -315,16 +310,11 @@ Item {
                         id: switchText
                         width: parent.width - Theme.s3
                         spacing: Theme.s4
-                        Text {
-                            width: parent.width
+                        DialogHeading {
                             text: gameQuestion.switching ? "Play " + gameQuestion.name + "?"
                                 : gameQuestion.compiling ? "Compile " + gameQuestion.name + "?"
                                 : gameQuestion.action === "quit" ? "Quit Cafe?" : "Stop " + shell.runningName + "?"
                             textFormat: Text.PlainText
-                            color: Theme.ink
-                            font.pixelSize: Theme.tTitle
-                            font.weight: Font.DemiBold
-                            wrapMode: Text.Wrap
                         }
                         Text {
                             visible: gameQuestion.action !== "stop"
@@ -474,13 +464,8 @@ Item {
         contentItem: Column {
             spacing: Theme.s4
             Keys.onBackPressed: runtimeError.close()
-            Text {
-                width: parent.width
+            DialogHeading {
                 text: (session.failedTitle || "The game") + (session.failedToStart ? " could not start" : " stopped")
-                color: Theme.ink
-                font.pixelSize: Theme.tTitle
-                font.weight: Font.DemiBold
-                wrapMode: Text.Wrap
                 maximumLineCount: 3
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
@@ -590,12 +575,9 @@ Item {
         contentItem: Column {
             spacing: Theme.s4
             Keys.onBackPressed: updateNotice.close()
-            Text {
-                width: parent.width
+            DialogHeading {
                 text: "Restart Cafe to play"
-                color: Theme.ink
-                font.pixelSize: Theme.tTitle
-                font.weight: Font.DemiBold
+                wrapMode: Text.NoWrap
             }
             Text {
                 width: parent.width
