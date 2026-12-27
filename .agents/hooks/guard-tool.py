@@ -302,10 +302,18 @@ def wraps(words: list[str], i: int) -> bool:
             or name == "perf" and words[i + 1 : i + 2] in (["record"], ["stat"], ["trace"]))
 
 
-def is_tracked(path: str) -> bool:
+def known_script(path: str) -> bool:
     folder, name = os.path.split(path)
-    return in_hook_repo(folder) and subprocess.run(
-        ["git", "-C", folder, "ls-files", "--error-unmatch", name], capture_output=True).returncode == 0
+    if in_hook_repo(folder):
+        return subprocess.run(
+            ["git", "-C", folder, "ls-files", "--error-unmatch", name], capture_output=True).returncode == 0
+    # A separate clone's index cannot vouch for its runner. Compare with this hook's committed bench.
+    if name != "bench.py" or os.path.realpath(path) != os.path.join(git_root(folder), "scripts/bench.py"):
+        return False
+    tracked = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "show", "HEAD:scripts/bench.py"],
+                             capture_output=True)
+    with open(path, "rb") as file:
+        return tracked.returncode == 0 and file.read() == tracked.stdout
 
 
 def starts_runtime(name: str, args: list[str]) -> bool:
@@ -394,7 +402,7 @@ def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
                     elif option in ("-m", "-c") or option == "-n" and not name.startswith("python"):
                         rest = []
                 path = resolve_dir(rest[0], cwd) if rest else ""
-                if os.path.isfile(path) and os.path.getsize(path) < 1 << 18 and not is_tracked(path):
+                if os.path.isfile(path) and os.path.getsize(path) < 1 << 18 and not known_script(path):
                     with open(path, errors="replace") as file:
                         if script_launch(file.read(), "python3" if path.endswith(".py") else "sh", cwd, depth):
                             return rest[0]

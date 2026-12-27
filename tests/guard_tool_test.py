@@ -128,6 +128,18 @@ class GuardToolTest(unittest.TestCase):
             with self.subTest(line):
                 self.assertIsNone(guard.title_launch(line, str(self.dir)))
 
+    def test_bench_in_another_clone(self):
+        clone = self.dir / "clone"
+        bench = clone / "scripts/bench.py"
+        bench.parent.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", clone], check=True)
+        bench.write_bytes((REPO / "scripts/bench.py").read_bytes())
+        subprocess.run(["git", "-C", clone, "add", "scripts/bench.py"], check=True)
+        command = "scripts/bench.py run -- make -C tests check-modcatalog"
+        self.assertIsNone(guard.title_launch(command, str(clone)))
+        bench.write_text(RUNNER)
+        self.assertEqual(guard.title_launch(command, str(clone)), "scripts/bench.py")
+
     def test_message(self):
         for payload in (dict(tool_name="Bash", tool_input=dict(command="host/cafe x.so")),
                         dict(toolCall=dict(name="run_command", args=dict(CommandLine="host/cafe x.so")))):
