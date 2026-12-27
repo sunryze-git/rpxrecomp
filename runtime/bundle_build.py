@@ -25,19 +25,38 @@ def main():
     previous = {}
     if manifest.exists():
         previous = json.loads(manifest.read_text())
+    start = time.monotonic()
+    dry_run = "n" in os.environ.get("MAKEFLAGS", "").partition(" ")[0]
+    cache = None
+    if os.getenv("RPX_OBJECT_BUILD") and not dry_run:
+        try:
+            import object_cache
+        except ImportError as e:
+            print(f"object cache unavailable: {e}", file=sys.stderr)
+        else:
+            cache = object_cache.prepare(runtime, config)
     command = [make, "-f", "Makefile", "RPX_INNER=1", target]
-    if (any(previous.get(k) != v for k, v in config.items())
+    if cache is not None:
+        # This is a new private directory. Only verified objects exist in it.
+        command.append(f"MARCH={march}")
+    elif (any(previous.get(k) != v for k, v in config.items())
             or previous.get("llvm_compiler") != config.get("llvm_compiler")):
         command.append("-B")
-    start = time.monotonic()
     with subprocess.Popen(command, close_fds=False) as proc:
         _, status, usage = os.wait4(proc.pid, 0)
         proc.returncode = os.waitstatus_to_exitcode(status)
         if proc.returncode:
             sys.exit(proc.returncode)
     # GNU make executes recursive recipes even in dry-run mode.
-    if "n" in os.environ.get("MAKEFLAGS", "").partition(" ")[0]:
+    if dry_run:
         return
+    if cache is not None:
+        root, pending, hits = cache
+        config["objects_reused"] = hits
+        try:
+            object_cache.save(root, pending)
+        except OSError as e:
+            print(f"could not save compiled objects: {e}", file=sys.stderr)
     elapsed = time.monotonic() - start
     stat = bundle.stat()
     if previous.get("mtime_ns") == stat.st_mtime_ns:

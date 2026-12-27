@@ -328,6 +328,7 @@ impl PowerPc {
             );
         }
         options.title_id = title.id;
+        options.cache_objects = self.build && !self.keep && title.id >> 32 == 0x0005_0000;
         let name = emit::bundle_name(&title.name);
         options.app = format!("../{name}");
         let target = new_build(&output, self.keep || !self.build)?;

@@ -1,5 +1,4 @@
-"""Which backend rpxrecomp picks for a small made-up program, and what make says where it cannot build it. Make
-only prints its commands, so no Clang is needed."""
+"""Check backend selection, private rebuilds and the diagnostics for unsupported targets."""
 import json
 import os
 import pathlib
@@ -28,6 +27,8 @@ with tempfile.TemporaryDirectory() as scratch:
         return build, bool(list(build.glob("*.ll")))
 
     here = sys.platform == "linux" and platform.machine() in ("x86_64", "aarch64")
+    if here:
+        subprocess.run([sys.executable, REPO / "tests/object_cache_test.py", RPXRECOMP], check=True)
     assert generate("default")[1] == here
     llvm, ir = generate("llvm", "--backend", "llvm")
     assert ir

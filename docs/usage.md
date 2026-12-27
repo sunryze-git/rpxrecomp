@@ -526,8 +526,17 @@ Cafe lists the bundles in `bundles` beside its own folder, then the ones in the 
 - A title in both places runs its newer build.
 - `RECOMP_BUNDLES` replaces both places.
 
-Generated code is compiled in a private directory inside the output and removed when the build ends,
-fails or is interrupted. The bundle there changes only when a build succeeds.
+Generated sources are compiled in a private directory inside the output and removed when the build
+ends, fails or is interrupted. The bundle there changes only when a build succeeds.
+
+For a Linux game build, Cafe and the CLI keep up to 1 GiB of compiled objects in
+`$XDG_CACHE_HOME/rpxrecomp/objects` (or `~/.cache/rpxrecomp/objects`), shared across builds of
+the same game. They regenerate the sources with the current updates and mods, verify each matching
+object against its checksum and link a fresh bundle. The build record (`*.so.build.json`) reports
+`objects_reused` when the cache was used. A new recompiler, ABI, compiler or build flags can force
+a full rebuild. Set `RECOMP_NO_CACHE=1` to skip reuse. The cache is disposable and contains compiled
+game code. Keep it private. PGO, Windows and `--keep-build` builds use their existing build directories
+without this cache.
 
 Cafe skips a bundle that was built for another version of the runtime, and one it cannot load. The log
 says why, and the Storage page offers a rebuild.

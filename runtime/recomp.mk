@@ -95,6 +95,7 @@ endif
 endif
 RECOMP_BUILD_ID := $(shell sha256sum $(RUNTIME)/recomp_abi.h $(RUNTIME)/ppc.h | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)
 CFLAGS += -DRECOMP_BUILD_ID='"$(RECOMP_BUILD_ID)"'
+LLVM_FLAGS := --target=$(TARGET_MACHINE) $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir
 
 OBJECTS := $(LLVM_CODE:.ll=.o) $(CODE:.c=.o) recomp_tables.o
 
@@ -132,6 +133,16 @@ host:
 endif
 
 ifeq ($(RPX_INNER),)
+# Only the recompiler's private game Makefile opts in. Custom recipes and
+# profile builds may depend on inputs beyond the generated sources.
+unexport RPX_OBJECT_BUILD
+ifeq ($(origin RPX_CACHE_BUILD) $(origin CFLAGS) $(origin LLVM_FLAGS),file file file)
+ifeq ($(strip $(PGO)$(CCACHE)),)
+$(APP).so: private export RPX_OBJECT_BUILD := $(RPX_CACHE_BUILD)
+$(APP).so: private export RPX_OBJECT_CFLAGS := $(CFLAGS)
+$(APP).so: private export RPX_OBJECT_LLVM_FLAGS := $(LLVM_FLAGS)
+endif
+endif
 $(APP).so: FORCE
 	+@python3 "$(RUNTIME)/bundle_build.py" "$(MAKE)" "$@" "$(RUNTIME)" "$(CC)" "$(OPT)" "$(MARCH)" "$(MEM_BASE)" "$(PGO)"
 	@if test -e "$@.build.json"; then stamp=$$($(call RPX_STAMP,$@.build.json)) && { grep -Fqx -- "$$stamp" .rpxrecomp-files 2>/dev/null || printf '%s\n' "$$stamp" >> .rpxrecomp-files; }; fi
@@ -165,9 +176,9 @@ recomp_tables.o: recomp_funcs.h $(MODULE_HEADERS) Makefile
 %.o: %.ll $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk
 ifneq ($(filter aarch64-%,$(TARGET_MACHINE)),)
 	sed -e '/^@arm64 = /s/false/true/' -e 's/"target-features"="-vzeroupper"//' $< | \
-		clang --target=$(TARGET_MACHINE) $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir -c -o $@ -
+		clang $(LLVM_FLAGS) -c -o $@ -
 else
-	clang --target=$(TARGET_MACHINE) $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir -c -o $@ $<
+	clang $(LLVM_FLAGS) -c -o $@ $<
 endif
 	@$(RPX_RECORD)
 	$(call RPX_PROGRESS_LINE,object)

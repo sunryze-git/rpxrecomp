@@ -22,6 +22,8 @@ pub struct Options {
     pub llvm: bool,
     /// What `OSGetTitleID` returns unless `RECOMP_TITLE_ID` overrides it.
     pub title_id: u64,
+    /// Only for a freshly generated, private game build.
+    pub cache_objects: bool,
     /// Hashes of the code mods compiled into this title, in application order.
     pub code_mods: Vec<[u8; 32]>,
     /// The executable's path, relative to the output directory.
@@ -1112,6 +1114,16 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     let mut hooks = BTreeSet::new();
     let mut header = String::from("#pragma once\n");
     let mut rules = String::from(".DEFAULT_GOAL := all\n");
+    if options.cache_objects
+        && let Ok(version) = crate::sha256::file(std::path::Path::new("/proc/self/exe"))
+    {
+        writeln!(
+            rules,
+            "RPX_CACHE_BUILD := {:016x}-{version}",
+            options.title_id
+        )
+        .unwrap();
+    }
     if options.title_id != 0 {
         rules.push_str("export RPX_CODE_MODS :=");
         for hash in &options.code_mods {
