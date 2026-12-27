@@ -120,8 +120,9 @@ uint32_t thin_layer_bytes(const Surface &s) {
     if ((s.dim != 1 && s.dim != 5) || s.mip_levels != 1 || s.aa || !s.depth ||
         s.tile_mode == 3 || s.tile_mode == 7 || (s.tile_mode > 7 && s.tile_mode != 16) || !s.tile_mode) return 0;
     const auto info = surface_level_info(s,0);
-    if (s.tile_mode == 1 && s.pitch >= s.width) {
-        const uint64_t stride = uint64_t(s.pitch)*info.height*(info.bpp/8);
+    const uint32_t min_pitch = info.element_bpp < info.bpp ? 3 * uint32_t(s.width) : uint32_t(s.width);
+    if (s.tile_mode == 1 && s.pitch >= min_pitch) {
+        const uint64_t stride = uint64_t(s.pitch)*info.height*(info.element_bpp/8);
         if (stride <= UINT32_MAX && stride*s.depth == s.image_size) return uint32_t(stride);
     }
     if (info.pitch != s.pitch || info.depth != s.depth || info.size != s.image_size) return 0;
@@ -176,15 +177,16 @@ TextureSpan cleared_span(const Surface &s, uint32_t mip, uint32_t layer) {
 // How read_level addresses one level's elements.
 LevelInfo level_addressing(const Surface &s, uint32_t mip) {
     auto info = surface_level_info(s,mip);
-    if (!mip && info.tile_mode == 1 && s.pitch >= s.width &&
-        uint64_t(s.pitch)*info.height*info.depth*(info.bpp/8) <= s.image_size)
+    const uint32_t min_pitch = info.element_bpp < info.bpp ? 3 * uint32_t(s.width) : uint32_t(s.width);
+    if (!mip && info.tile_mode == 1 && s.pitch >= min_pitch &&
+        uint64_t(s.pitch)*info.height*info.depth*(info.element_bpp/8) <= s.image_size)
         info.pitch = s.pitch;
     return info;
 }
 
 // Whether a target of one face has the bytes and tiling of that face in a cube's level.
 bool draws_face(const Surface &cube, const LevelInfo &level, uint32_t face, const Surface &target) {
-    const uint64_t bytes = uint64_t(level.pitch) * level.height * (level.bpp / 8);
+    const uint64_t bytes = uint64_t(level.pitch) * level.height * (level.element_bpp / 8);
     const auto drawn = level_addressing(target,0);
     if (target.depth != 1 || thin_layer_bytes(target) != bytes || drawn.tile_mode != level.tile_mode ||
         drawn.pitch != level.pitch || drawn.height != level.height || drawn.bpp != level.bpp) return false;

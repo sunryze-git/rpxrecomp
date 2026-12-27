@@ -19804,13 +19804,28 @@ void cpu_scan_after_draw(latte::Processor &cp, bool reuse) {
 }
 
 namespace tile_reference {
-// A plain copy of the tiled element walk, read_level and write_level, one element at a time: 619aa93 with the
-// console's thick tiles added. The optimized versions must match it byte for byte.
+// A plain copy of the tiled element walk, read_level and write_level, one element at a time:
+// matches AddrLib component addressing, thick tiles, bank rotation and bank swapping.
 constexpr uint32_t kLinearGeneral = 0, kLinearAligned = 1, kMicroThick = 3, kMacroThin1 = 4, kMacroThin2 = 5,
                    kMacroThin4 = 6, kMacroThick = 7, kLinearSpecial = 16, kMacroTileWidth = 32, kMacroTileHeight = 16;
 
 bool is_macro(uint32_t mode) { return mode >= kMacroThin1 && mode != kLinearSpecial; }
-uint32_t aspect_ratio(uint32_t mode) { return mode == kMacroThin2 ? 2 : mode == kMacroThin4 ? 4 : 1; }
+bool is_expanded(uint32_t bpp) { return bpp == 24 || bpp == 48 || bpp == 96; }
+uint32_t thickness(uint32_t mode) {
+    return mode == kMicroThick || mode == kMacroThick || mode == 11 || mode == 13 || mode == 15 ? 4 : 1;
+}
+uint32_t aspect_ratio(uint32_t mode) {
+    if (mode == kMacroThin2 || mode == 9) return 2;
+    if (mode == kMacroThin4 || mode == 10) return 4;
+    return 1;
+}
+
+uint32_t bank_swap_width(uint32_t mode, uint32_t bpp, uint32_t pitch) {
+    if (!(mode >= 8 && mode <= 11) && mode != 14 && mode != 15) return 0;
+    uint32_t width = std::min(4096u, 8192u / aspect_ratio(mode) / thickness(mode)) / bpp;
+    while (width >= 2 * pitch && width > 1) width >>= 1;
+    return width;
+}
 
 uint32_t micro_tile_index(uint32_t x, uint32_t y, uint32_t bpp, bool depth_order) {
     uint32_t x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1;
@@ -19831,14 +19846,17 @@ template <typename Visit> void for_each_element(const gx2::Surface &surface, uin
     gx2::LevelInfo info = gx2::surface_level_info(surface, level);
     width = std::max<uint32_t>(surface.width >> level, 1);
     height = std::max<uint32_t>(surface.height >> level, 1);
+    const bool triple = is_expanded(info.bpp);
+    const uint32_t elem_bpp = triple ? info.bpp / 3 : info.bpp;
+    const uint32_t elem_width = triple ? 3 * width : (gx2::is_block_compressed(surface.format) ? (width + 3) / 4 : width);
     if (gx2::is_block_compressed(surface.format)) {
         width = (width + 3) / 4;
         height = (height + 3) / 4;
     }
     uint32_t base = level == 0 ? (uint32_t)surface.image
                                : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
-    bytes = info.bpp / 8;
-    if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+    bytes = elem_bpp / 8;
+    if (!level && info.tile_mode == kLinearAligned && surface.pitch >= elem_width &&
         uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
         info.pitch = surface.pitch;
     const uint64_t slice_bytes = (uint64_t)info.pitch * info.height * bytes;
@@ -19847,23 +19865,23 @@ template <typename Visit> void for_each_element(const gx2::Surface &surface, uin
         const uint64_t row_stride = (uint64_t)info.pitch * bytes;
         for (uint32_t y = 0; y < height; y++) {
             const uint32_t row_addr = base + (uint32_t)(slice_offset + (uint64_t)y * row_stride);
-            const size_t row_idx = (size_t)y * width * bytes;
-            for (uint32_t x = 0; x < width; x++)
+            const size_t row_idx = (size_t)y * elem_width * bytes;
+            for (uint32_t x = 0; x < elem_width; x++)
                 visit(row_idx + (size_t)x * bytes, row_addr + x * bytes);
         }
         return;
     }
     // A thick tile holds four slices. A macro tiled one of 4 KiB is stored as two halves, each addressed on its own.
-    const uint32_t thick = info.tile_mode == kMicroThick || info.tile_mode == kMacroThick ? 4 : 1;
+    const uint32_t thick = thickness(info.tile_mode);
     const uint32_t micro_bytes = 64 * bytes * thick, micro_slice = slice % thick * 64 * bytes;
     const uint64_t tile_slice_offset = slice / thick * slice_bytes * thick;
     if (!is_macro(info.tile_mode)) {
         const uint64_t pitch_tiles = info.pitch / 8;
         for (uint32_t y = 0; y < height; y++) {
             const uint64_t y_tile = (uint64_t)(y >> 3) * pitch_tiles;
-            const size_t row_idx = (size_t)y * width * bytes;
-            for (uint32_t x = 0; x < width; x++) {
-                const uint64_t within = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes;
+            const size_t row_idx = (size_t)y * elem_width * bytes;
+            for (uint32_t x = 0; x < elem_width; x++) {
+                const uint64_t within = (uint64_t)micro_tile_index(x, y, elem_bpp, depth_order) * bytes;
                 const uint64_t off = tile_slice_offset + (uint64_t)micro_bytes * ((x >> 3) + y_tile) + micro_slice + within;
                 visit(row_idx + (size_t)x * bytes, base + (uint32_t)off);
             }
@@ -19873,26 +19891,31 @@ template <typename Visit> void for_each_element(const gx2::Surface &surface, uin
     constexpr uint32_t pipes = 2, banks = 4, group_bits = 8, pipe_bits = 1, bank_bits = 2;
     constexpr uint64_t group_mask = (1u << group_bits) - 1;
     const uint32_t pipe_swizzle = (surface.swizzle >> 8) & 1, bank_swizzle = (surface.swizzle >> 9) & 3;
-    const uint32_t rotation = pipes * ((banks >> 1) - 1);
+    const uint32_t rotation = info.tile_mode >= 12 ? 1 : pipes * ((banks >> 1) - 1);
+    const uint32_t swap_width = bank_swap_width(info.tile_mode, elem_bpp, info.pitch);
     const uint32_t swizzle_xor = pipe_swizzle + pipes * bank_swizzle + slice / thick * rotation;
     const uint32_t ratio = aspect_ratio(info.tile_mode);
     const uint32_t tile_width = kMacroTileWidth / ratio, tile_height = kMacroTileHeight * ratio;
-    const uint32_t halves = micro_bytes == 4096 ? 2 : 1;
+    const uint32_t halves = info.tile_mode == kMacroThick && micro_bytes == 4096 ? 2 : 1;
     const uint64_t tile_bytes = (uint64_t)tile_width * tile_height * bytes * thick / halves;
     const uint64_t pitch_tiles = info.pitch / tile_width;
     for (uint32_t y = 0; y < height; y++) {
         const uint32_t y3 = y >> 3, y4 = y >> 4, y5 = y >> 5;
         const uint64_t y_tile = (uint64_t)(y / tile_height) * pitch_tiles;
-        const size_t row_idx = (size_t)y * width * bytes;
-        for (uint32_t x = 0; x < width; x++) {
+        const size_t row_idx = (size_t)y * elem_width * bytes;
+        for (uint32_t x = 0; x < elem_width; x++) {
             const uint32_t x3 = x >> 3, x4 = x >> 4;
             uint32_t pipe = (y3 ^ x3) & 1;
             uint32_t bank = ((y5 ^ x3) & 1) | (((y4 ^ x4) & 1) << 1);
-            const uint64_t in_tile = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes + micro_slice;
+            const uint64_t in_tile = (uint64_t)micro_tile_index(x, y, elem_bpp, depth_order) * bytes + micro_slice;
             const uint64_t half = halves == 2 ? in_tile / 2048 : 0, within = in_tile - half * 2048;
             uint32_t bank_pipe = ((pipe + pipes * bank) ^ swizzle_xor ^ (half ? 6u : 0u)) & 7u;
             pipe = bank_pipe & 1u;
             bank = bank_pipe >> 1;
+            if (swap_width) {
+                constexpr uint32_t swap[] = {0, 1, 3, 2};
+                bank ^= swap[((x & ~(tile_width - 1)) / swap_width) & 3];
+            }
             const uint64_t tile_offset = (x / tile_width + y_tile) * tile_bytes;
             const uint64_t total = within + ((tile_offset + (slice / thick + half) * slice_bytes * thick / halves) >> (bank_bits + pipe_bits));
             const uint64_t off = (uint64_t)bank << (pipe_bits + group_bits) | (uint64_t)pipe << group_bits |
@@ -19906,22 +19929,25 @@ std::vector<uint8_t> read_level(const gx2::Surface &surface, uint32_t level, uin
     gx2::LevelInfo info = gx2::surface_level_info(surface, level);
     width = std::max<uint32_t>(surface.width >> level, 1);
     height = std::max<uint32_t>(surface.height >> level, 1);
+    const bool triple = is_expanded(info.bpp);
+    const uint32_t elem_bpp = triple ? info.bpp / 3 : info.bpp;
+    const uint32_t elem_width = triple ? 3 * width : (gx2::is_block_compressed(surface.format) ? (width + 3) / 4 : width);
     if (gx2::is_block_compressed(surface.format)) {
         width = (width + 3) / 4;
         height = (height + 3) / 4;
     }
-    uint32_t bytes = info.bpp / 8;
-    std::vector<uint8_t> out((size_t)width * height * bytes);
+    uint32_t bytes = elem_bpp / 8;
+    std::vector<uint8_t> out((size_t)elem_width * height * bytes);
     if (out.empty()) return out;
     if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
-        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= elem_width &&
             uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
             info.pitch = surface.pitch;
         const uint32_t base = level == 0 ? (uint32_t)surface.image
                                          : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
         const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
         const uint64_t row_stride = (uint64_t)info.pitch * bytes;
-        const size_t row_bytes = (size_t)width * bytes;
+        const size_t row_bytes = (size_t)elem_width * bytes;
         const uint8_t *mem = MEM(0);
         for (uint32_t y = 0; y < height; y++)
             memcpy(out.data() + (size_t)y * row_bytes, mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), row_bytes);
@@ -19939,20 +19965,23 @@ void write_level(const gx2::Surface &surface, uint32_t level, uint32_t slice, co
     gx2::LevelInfo info = gx2::surface_level_info(surface, level);
     uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
     uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
+    const bool triple = is_expanded(info.bpp);
+    const uint32_t elem_bpp = triple ? info.bpp / 3 : info.bpp;
+    const uint32_t elem_width = triple ? 3 * width : (gx2::is_block_compressed(surface.format) ? (width + 3) / 4 : width);
     if (gx2::is_block_compressed(surface.format)) {
         width = (width + 3) / 4;
         height = (height + 3) / 4;
     }
-    const uint32_t bytes = info.bpp / 8;
+    const uint32_t bytes = elem_bpp / 8;
     if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
-        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= elem_width &&
             uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
             info.pitch = surface.pitch;
         const uint32_t base = level == 0 ? (uint32_t)surface.image
                                          : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
         const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
         const uint64_t row_stride = (uint64_t)info.pitch * bytes;
-        const size_t row_bytes = (size_t)width * bytes;
+        const size_t row_bytes = (size_t)elem_width * bytes;
         uint8_t *mem = MEM(0);
         for (uint32_t y = 0; y < height; y++) {
             const size_t src_off = (size_t)y * row_bytes;

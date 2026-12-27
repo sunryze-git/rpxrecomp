@@ -208,8 +208,8 @@ constexpr uint32_t kOwnFetchShader = 0x52454350;
 
 // Layout of one mip level in guest memory, as the console's GPU address rules define it.
 struct LevelInfo {
-    uint32_t tile_mode, bpp;
-    // Pitch and height are in elements: pixels, or 4x4 blocks for block-compressed formats.
+    uint32_t tile_mode, bpp, element_bpp;
+    // Pitch and height are in elements: pixels, RGB components or 4x4 blocks for block-compressed formats.
     uint32_t pitch, height, depth, size;
     uint32_t base_align, pitch_align, height_align;
 };

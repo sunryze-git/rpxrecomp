@@ -487,7 +487,10 @@ GX2_COMMAND(GX2CopySurface, 6, 0) {
     if (!load_surface(a.i[0], from) || !load_surface(a.i[3], to)) return;
     // The console only queues this command, so a surface without an image never faults the CPU.
     if (!from.image || !to.image) return;
-    if (format_bits(from.format) == format_bits(to.format)) {
+    const uint32_t bpp = format_bits(from.format);
+    const bool triple = bpp == 24 || bpp == 48 || bpp == 96;
+    const bool skip_cpu = triple && (from.tile_mode == 16 || to.tile_mode == 16);
+    if (bpp == format_bits(to.format) && !skip_cpu) {
         uint32_t width, height;
         write_level(to, a.i[4], a.i[5], read_level(from, a.i[1], a.i[2], width, height));
     }

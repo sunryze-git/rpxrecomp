@@ -117,7 +117,7 @@ uint32_t effective_address(uint32_t address, uint32_t size) {
 }
 
 bool surface(gx2::Surface &s, uint32_t addr, uint32_t width, uint32_t height,
-             uint32_t pitch, uint32_t mode, uint32_t format, uint32_t dim = 1, uint32_t depth = 1) {
+             uint32_t pitch, uint32_t mode, uint32_t format, uint32_t dim = 1, uint32_t depth = 1, uint32_t aa = 0) {
     if (!addr || !width || !height || width > 8192 || height > 8192 || mode > 7 ||
         !depth || depth > 2048) return false;
     s.dim = dim;
@@ -126,15 +126,17 @@ bool surface(gx2::Surface &s, uint32_t addr, uint32_t width, uint32_t height,
     s.depth = depth;
     s.mip_levels = 1;
     s.format = format;
+    s.aa = aa;
     s.tile_mode = mode ? mode : 16; // The descriptor's zero is explicit linear layout.
     s.swizzle = mode >= 4 ? addr & 0x700 : 0;
     auto info = gx2::surface_level_info(s, 0);
+    const uint32_t min_pitch = info.element_bpp < info.bpp ? 3 * width : width;
     if (mode == 1 && !gx2::is_block_compressed(format)) {
         // A linear descriptor supplies its row pitch even when GX2CalcSurface would choose another.
-        if (pitch < width) return false;
+        if (pitch < min_pitch) return false;
         info.pitch = pitch;
     } else if (pitch != ((info.pitch + 7) & ~7u)) return false;
-    uint64_t bytes = uint64_t(info.pitch) * info.height * info.depth * (info.bpp / 8);
+    uint64_t bytes = uint64_t(info.pitch) * info.height * info.depth * (info.element_bpp / 8);
     if (!bytes || bytes > UINT32_MAX) return false;
     info.size = uint32_t(bytes);
     s.image = effective_address(addr ^ uint32_t(s.swizzle), info.size);
@@ -208,12 +210,11 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
     uint32_t pitch = (((w0 >> 8) & 0x7FF) + 1) * 8;
     if (gx2::is_block_compressed(format)) pitch = ((pitch / 4 + 7) & ~7u);
     if (!surface(t.surface, cp.reg(base + 8) << 8, width, height, pitch, (w0 >> 3) & 15,
-                 format, dim, depth)) return false;
+                 format, dim, depth, multisample ? (w5 & 15) : 0u)) return false;
     // TILE_TYPE: the texels are in depth buffer element order.
     t.surface.use = w0 & (1u << 7) ? 5 : 1;
     t.view_first_slice = first_slice;
     t.view_num_slices = last_slice - first_slice + 1;
-    if (multisample) t.surface.aa = w5 & 15;
     t.view_num_mips = 1;
     uint32_t mip = cp.reg(base + 12) << 8;
     if (!multisample && (w5 & 15) && mip && mip != (cp.reg(base + 8) << 8)) {
@@ -471,12 +472,12 @@ void render_draw(Processor &cp) {
                         layers = std::max(layers, ((cp.reg(0x28080 + 4*j) >> 13) & 0x7FF) + 1);
                     }
                 }
+                const uint32_t cb_aa = (((cp.reg(0x280A0 + 4*i) >> 18) & 3) == 2) ? aa : 0u;
                 if (first != last || !surface(color.surface, t.address, t.pitch, t.height, t.pitch, t.array_mode,
-                                              format, layers > 1 ? 5 : 1, layers)) {
+                                              format, layers > 1 ? 5 : 1, layers, cb_aa)) {
                     dirty.cb |= uint8_t(1u << i);
                     return unsupported("color layout", cp.reg(0x280A0 + 4*i));
                 }
-                if (((cp.reg(0x280A0 + 4*i) >> 18) & 3) == 2) color.surface.aa = aa;
                 sf.targets[t.address] = color.surface;
                 if (t.address < 0x02000000u && color.surface.image == (t.address ^ uint32_t(color.surface.swizzle)))
                     keep_cb_dirty |= uint8_t(1u << i);
@@ -531,13 +532,12 @@ void render_draw(Processor &cp) {
             uint32_t raw_db_addr = cp.reg(0x2800C) << 8;
             s.depth_buffer = {};
             if (((view >> 13) & 2047) != slice || !surface(s.depth_buffer.surface, raw_db_addr, pitch,
-                                        height, pitch, (info >> 15) & 15, formats[info & 7], slice ? 5 : 1, slice + 1)) {
+                                        height, pitch, (info >> 15) & 15, formats[info & 7], slice ? 5 : 1, slice + 1, aa)) {
                 dirty.db = true;
                 return unsupported("depth layout", info);
             }
             s.depth_buffer.view_first_slice = slice;
             s.depth_set = true;
-            s.depth_buffer.surface.aa = aa;
             if (aa) sf.multisample_depth.insert(raw_db_addr);
             sf.cached_db_width = pitch;
             sf.cached_db_height = height;

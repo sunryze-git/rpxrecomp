@@ -38,6 +38,109 @@ gx2::Surface make_surface(const Case &c, uint32_t address) {
     return s;
 }
 
+void check_expanded_formats() {
+    struct Sample {
+        uint32_t format, mode, x, bytes, offsets[3];
+    };
+    for (auto c : {Sample{0x2c, 2, 3, 1, {65, 66, 67}}, Sample{0x2d, 4, 3, 2, {770, 772, 774}},
+                   Sample{0x2e, 4, 3, 2, {770, 772, 774}}, Sample{0x2f, 4, 2, 4, {40, 44, 768}},
+                   Sample{0x30, 4, 2, 4, {40, 44, 768}}}) {
+        auto s = make_surface({c.format, c.mode, 50, 40, 1, 1, 2, false}, 0x100000);
+        s.swizzle = 0;
+        auto linear = make_surface({c.format, 16, 50, 40, 1, 1, 2, false}, 0x200000);
+        for (uint32_t level : {0u, 1u}) {
+            uint32_t w, h;
+            std::vector<uint8_t> src((50 >> level) * (40 >> level) * 3 * c.bytes);
+            for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 37 + 1);
+            gx2::write_level(linear, level, 0, src);
+            gx2::write_level(s, level, 0, gx2::read_level(linear, level, 0, w, h));
+            if (!level) {
+                for (unsigned i = 0; i < 3; ++i)
+                    assert(!std::memcmp(ppc_mem + s.image + c.offsets[i], src.data() + (3 * c.x + i) * c.bytes, c.bytes));
+            }
+            assert(gx2::read_level(s, level, 0, w, h) == src);
+            assert(w == (50u >> level) && h == (40u >> level));
+        }
+    }
+}
+
+void check_bank_rotation() {
+    // Single-sample AddrLib offsets at (173, 45, 5), swizzle 0x300, pitch 256.
+    constexpr uint32_t offsets[] = {372660, 382900, 371636, 437172, 370868, 437428, 371380, 436916};
+    for (uint32_t mode = 8; mode <= 15; ++mode) {
+        auto s = make_surface({0x1a, mode, 256, 64, 8, 2, 1, false}, 0x100000);
+        std::memset(ppc_mem + s.image, 0, s.image_size);
+        ppc_mem[s.image + offsets[mode - 8]] = 0x5a;
+        uint32_t w, h;
+        auto data = gx2::read_level(s, 0, 5, w, h);
+        assert(data[(45 * 256 + 173) * 4] == 0x5a);
+    }
+}
+
+void check_layout() {
+    auto s = make_surface({0x30, 4, 100, 50, 1, 1, 1, false}, 0);
+    assert(s.pitch == 320 && s.image_size == 81920 && s.alignment == 2048);
+    s.tile_mode = 1;
+    gx2::calc_surface(s);
+    assert(s.pitch == 384);
+    s = make_surface({0x2c, 1, 2, 1, 1, 1, 1, false}, 0);
+    assert(s.image_size == 768);
+    s = make_surface({0x1a, 0, 256, 1, 1, 0, 0, false}, 0);
+    assert(s.tile_mode == 1 && s.image_size == 1024 && s.alignment == 256 && s.mip_levels == 1);
+    s = make_surface({0x1a, 0, 16, 16, 1, 1, 9, false}, 0);
+    assert(s.mip_levels == 5);
+    s = make_surface({0x31, 0, 32, 32, 1, 1, 1, false}, 0);
+    assert(s.tile_mode == 4 && s.image_size == 4096);
+    s.tile_mode = 0x20;
+    gx2::calc_surface(s);
+    assert(s.tile_mode == 2 && s.image_size == 512);
+    for (uint32_t format : {0x22u, 0x32u, 0x33u, 0x35u}) {
+        s = make_surface({format, 0, 64, 64, 8, 2, 1, false}, 0);
+        assert(s.tile_mode == 4 && s.alignment == 8192);
+    }
+    s = make_surface({0x22, 7, 64, 64, 6, 5, 1, false}, 0);
+    assert(s.tile_mode == 7 && s.image_size == 393216 && s.alignment == 8192);
+    for (uint32_t mode : {3u, 7u}) {
+        s = make_surface({0x1a, mode, 64, 64, 6, 5, 1, false}, 0);
+        s.use = 4;
+        gx2::calc_surface(s);
+        assert(s.tile_mode == mode && s.image_size == 98304);
+        assert(gx2::surface_level_info(s, 0).tile_mode == (mode == 3 ? 2u : 4u));
+    }
+    s.dim = 2;
+    s.tile_mode = 0;
+    s.use = 2;
+    gx2::calc_surface(s);
+    assert(s.tile_mode == 4 && s.alignment == 2048);
+    s = make_surface({0x1a, 4, 1280, 720, 1, 6, 1, false}, 0);
+    s.aa = 2;
+    gx2::calc_surface(s);
+    assert(s.image_size == 14745600 && s.alignment == 8192);
+    s = make_surface({0x81, 1, 1280, 720, 1, 1, 1, false}, 0);
+    assert(s.image_size == 1382400 && s.mip_offsets[0] == 921600);
+    // MSAA pitch alignment matches between guest allocation and single-sample renderer lookup.
+    for (uint32_t fmt : {0x07u, 0x05u}) {
+        s = make_surface({fmt, 4, 854, 480, 1, 1, 1, false}, 0);
+        s.aa = 1;
+        gx2::calc_surface(s);
+        const auto info = gx2::surface_level_info(s, 0);
+        assert(s.pitch == 864 && info.pitch == 864);
+    }
+    // 24/48/96 bpp level info reports texel bpp for format checks and component element_bpp for byte sizes.
+    s = make_surface({0x2c, 16, 100, 50, 1, 1, 1, false}, 0);
+    {
+        const auto info = gx2::surface_level_info(s, 0);
+        assert(info.bpp == 24 && info.element_bpp == 8 && info.pitch == 300 && info.size == 15000);
+    }
+    // Bank-swapped modes pad pitch to at least swap width; 128-bit thick modes 11, 13, 15 lower to thin.
+    s = make_surface({0x1a, 9, 193, 64, 1, 1, 1, false}, 0);
+    assert(s.pitch == 256);
+    for (uint32_t mode : {11u, 13u, 15u}) {
+        s = make_surface({0x33, mode, 512, 512, 1, 2, 1, false}, 0);
+        assert(s.image_size == 262144);
+    }
+}
+
 void check_dirty_rows() {
     for (uint32_t mode : {0u,1u,2u,3u,4u,5u,6u,7u,16u})
     for (uint32_t format : {0x01u,0x1au,0x31u,0x33u,0x05u,0x11u})
@@ -173,7 +276,7 @@ void check_limits() {
         assert(gx2::read_level(s, 0, 0, width, height) == data);
         std::memset(ppc_mem + uint32_t(s.image), 0, s.image_size);
     }
-    // A row of 3-byte elements can end inside a tile, past the size of the level.
+    // A three-component row ending inside a tile still fits at the end of the window.
     for (uint32_t past = 0; past < 192; past++) {
         auto s = make_surface({0x2c, 2, 20, 8, 1, 1, 1, false}, 0);
         s.image = 0u - uint32_t(s.image_size) - past;
@@ -192,6 +295,9 @@ int main() {
     if (map == MAP_FAILED || mprotect(map, window, PROT_READ | PROT_WRITE)) return 1;
     ppc_mem = static_cast<uint8_t *>(map);
     check_limits();
+    check_expanded_formats();
+    check_layout();
+    check_bank_rotation();
     check_console_tiling();
     check_dirty_rows();
     check_cube_mips();

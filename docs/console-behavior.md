@@ -173,14 +173,21 @@ element of a volume held its own byte offset, and point sampling showed where th
 The suite has 30 cases: 8, 32 and 128 bits per texel, modes 2, 3, 4 and 7, volumes of 64x32 with 8 or 16 slices, three
 swizzles at 32 bits, and mip levels 0 to 2 at 32 bits.
 
-**Assumed, not measured:** ours applies the same rules to 16 and 64 bits per texel, block-compressed formats, depth
-formats, swizzles at 128 bits, 2D arrays, and to drawing into and copying to thick surfaces. Nobody has compared these with a
-console. Where slices share bytes, ours stores drawn layers in ascending order, not in the order they were drawn.
+**Checked in emulation.** The original GX2 and AddrLib code confirms the address rules for 16 and 64 bits,
+BC blocks, depth order and array slices. Modes 8 through 11 and 14 through 15 swap banks and align pitch to
+at least the bank-swap width. Modes 12 through 15 rotate by one bank/pipe position per slice group. GX2 sizes
+depth surfaces as thin and lowers macro thick modes (7, 11, 13, 15) to thin for 128-bit elements, including
+BC2, BC3 and BC5. An explicit mode stays in the descriptor. For mode 7 texture reads at 128 bits we follow the
+console's split tiles even though AddrLib computes a contiguous tile.
 
-**Known to be wrong:** tiled elements of 24, 48 and 96 bits. In macro tiled modes, thin ones included, an element can cross a
-256-byte group and overwrite part of another. The renderer refuses tiled textures of these formats, but a
-`GX2CopySurface` handled by the host can reach them. The console's layout for them has not been
-measured ([#296](https://github.com/sunryze-git/rpxrecomp/issues/296)).
+**Three-component formats** ([#296](https://github.com/sunryze-git/rpxrecomp/issues/296)). AddrLib sizes 24, 48
+and 96-bit texels as three 8, 16 or 32-bit elements. Pitch counts components. The host addresses component
+`c` at `3*x + c`, so a texel can span tiles without overwriting its neighbors. This is inferred from the allocation.
+Matching the emulated GX2 CPU path, `GX2CopySurface` skips CPU copies for 24, 48 and 96-bit formats when either
+surface is linear special; GPU sampling and the console blitter's behavior still need hardware tests.
+
+**Still unmeasured on hardware.** The cases outside the console suite include drawing and copying to thick surfaces.
+Where slices share bytes, the host stores drawn layers in ascending slice order.
 
 Our code: `slice_group` and `for_each_element` in `runtime/gx2_surface.cpp`, and `tiling_glsl` in
 `runtime/gx2_shader_vk.cpp`. `tests/console_tiling.h` holds a digest of the console's texels for each case, which
