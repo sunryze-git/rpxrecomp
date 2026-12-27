@@ -565,7 +565,7 @@ void system_apps() {
                                          {CAFE_UI_BUNDLE_TITLE, "/b/menu/men.so", "", id(wrong)}, {CAFE_UI_BUNDLE_TITLE, "/b/set/set.so", "", id(settings)}};
         NandStore::onTitlesBuilt = [&] { bundles = others; };
         it->store.recheck();
-        assert(it->store.systemTotal() == 2 && it->store.systemBuilt() == 1 && it->store.systemMissing() == "Wii U Menu");
+        assert(it->store.systemTotal() == 2 && it->store.systemBuilt() == 1);
         // So it is the one part to build, and a build after which the host still has the wrong one is not well.
         it->build();
         assert(lines(log).filter("/bundles/").size() == 1 && built() == QStringList{source("menu", wanted)});
@@ -578,7 +578,9 @@ void system_apps() {
         // The same for every other app, whatever its folder is called.
         bundles[3].id = id(wrong);
         it->store.recheck();
-        assert(it->store.systemBuilt() == 1 && it->store.systemMissing() == "System Settings");
+        assert(it->store.systemBuilt() == 1);
+        it->build();
+        assert(!it->store.succeeded() && message.contains("not built: System Settings.") && built().contains(source("set", settings)));
         // Titles in folders named after the system files are not those.
         bundles = {{CAFE_UI_BUNDLE_TITLE, "/b/iosu/x.so", "", id(menu)}, {CAFE_UI_BUNDLE_TITLE, "/b/root/x.so", "", id(other)}};
         it->store.recheck();
@@ -1268,7 +1270,7 @@ int main(int argc, char **argv) {
     });
     QObject::connect(&builder, &NandStore::launchReady, [&](const QString &id, const QString &) { launched << id; });
     // HOME Menu has no program in this dump, so it does not count.
-    assert(builder.systemTotal() == 2 && builder.systemBuilt() == 0 && builder.systemMissing() == "Wii U Menu, System Settings");
+    assert(builder.systemTotal() == 2 && builder.systemBuilt() == 0);
     logged.readAll();
     bundles = {core[1]};
     NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
@@ -1292,7 +1294,7 @@ int main(int argc, char **argv) {
     bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "old"});
     NandStore::onTitlesBuilt = {};
     builder.recheck();
-    assert(builder.systemBuilt() == 1 && builder.systemOutdated() == 1 && builder.systemMissing() == "System Settings");
+    assert(builder.systemBuilt() == 1 && builder.systemOutdated() == 1);
     NandStore::onTitlesBuilt = [&] { bundles.back().problem.clear(), bundles.back().id = 0x0005001010047100; };
     builder.build();
     waiting.exec();
@@ -1308,6 +1310,12 @@ int main(int argc, char **argv) {
     waiting.exec();
     assert(!builder.succeeded() && message == "Could not build the system apps: broken");
     qunsetenv("FAKE_FAIL");
+    // Even a successful command must leave the requested apps usable.
+    bundles = core;
+    builder.recheck();
+    builder.build();
+    waiting.exec();
+    assert(!builder.succeeded() && message.contains("not built: Wii U Menu, System Settings."));
     bundles.clear();
 
     // Reset creates the new storage before it moves the current one, which stays when that fails.

@@ -641,7 +641,7 @@ void NandStore::readBundles() {
         stale_bundle = problem;
     }
     system_total = system_built = system_outdated = 0;
-    QStringList missing, unavailable;
+    QStringList unavailable;
     for (const SystemTitle &title : apps) {
         const bool runs = usable(title);
         if (!runs && !title.buildable) {
@@ -654,9 +654,7 @@ void NandStore::readBundles() {
             continue;
         }
         if (outdated.contains(title.name)) ++system_outdated;
-        missing << title.label;
     }
-    system_missing = first_names(missing);
     system_unavailable = first_names(unavailable);
 }
 

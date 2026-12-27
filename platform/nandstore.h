@@ -48,11 +48,10 @@ class NandStore : public QObject {
     // What the NAND lacks because its dump was incomplete, or empty.
     Q_PROPERTY(QString nandProblem READ nandProblem NOTIFY changed)
     // The system apps (HOME Menu, the Wii U Menu and others) that can run or be built, how many of them can
-    // run, how many only need rebuilding, and the names of the first that cannot run.
+    // run, and how many only need rebuilding.
     Q_PROPERTY(int systemTotal READ systemTotal NOTIFY changed)
     Q_PROPERTY(int systemBuilt READ systemBuilt NOTIFY changed)
     Q_PROPERTY(int systemOutdated READ systemOutdated NOTIFY changed)
-    Q_PROPERTY(QString systemMissing READ systemMissing NOTIFY changed)
     // The names of the first apps that are in the NAND but cannot run or be built, because the dump lacks them.
     Q_PROPERTY(QString systemUnavailable READ systemUnavailable NOTIFY changed)
     // The Cafe program on disk is another build than the running one, so titles would start with a runtime
@@ -155,7 +154,6 @@ public:
     int systemTotal() const { return system_total; }
     int systemBuilt() const { return system_built; }
     int systemOutdated() const { return system_outdated; }
-    QString systemMissing() const { return system_missing; }
     QString systemUnavailable() const { return system_unavailable; }
     bool hasFirmware() const { return firmware_ready; }
     int titles() const { return installed; }
@@ -327,7 +325,7 @@ private:
     QString storage_dump;
     // firmware is the chosen one, or Cafe's copy while that is gone.
     QByteArray firmware_identity, firmware_hash, compared_copy;
-    QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_missing, system_unavailable;
+    QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_unavailable;
     // Which of iosu and root can run, and the IDs of the titles that can.
     QStringList ready_parts;
     QList<quint64> ready_titles;
