@@ -14,6 +14,7 @@
 #include <ctime>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace guest_clock {
 
@@ -121,9 +122,10 @@ template <int64_t (*Raw)()>
 class HeldClock {
     std::mutex lock;
     uint32_t holds = 0;
+    std::vector<int64_t> limits;
     // Even while the values below are stable, odd while a holder changes them.
     std::atomic<uint32_t> seq{0};
-    std::atomic<int64_t> offset{0}, held_at{-1};
+    std::atomic<int64_t> offset{0}, stop_at{INT64_MAX};
 
     // Reads Raw() once readers can no longer accept a later time under the old values.
     template <class Change>
@@ -131,7 +133,13 @@ class HeldClock {
         const uint32_t s = seq.load(std::memory_order_relaxed);
         seq.store(s + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        change(Raw());
+        const int64_t raw = Raw();
+        const int64_t now = std::min(stop_at.load(std::memory_order_relaxed),
+                                     std::max<int64_t>(0, raw - offset.load(std::memory_order_relaxed)));
+        offset.store(raw - now, std::memory_order_relaxed);
+        change(now);
+        const int64_t limit = limits.empty() ? INT64_MAX : *std::min_element(limits.begin(), limits.end());
+        stop_at.store(holds ? now : limit, std::memory_order_relaxed);
         seq.store(s + 2, std::memory_order_release);
     }
 
@@ -139,28 +147,44 @@ public:
     void hold() {
         std::lock_guard guard(lock);
         if (holds++) return;
-        update([&](int64_t raw) {
-            held_at.store(std::max<int64_t>(0, raw - offset.load(std::memory_order_relaxed)), std::memory_order_relaxed);
-        });
+        update([](int64_t) {});
     }
     void release() {
         std::lock_guard guard(lock);
         if (--holds) return;
-        update([&](int64_t raw) {
-            offset.store(raw - held_at.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            held_at.store(-1, std::memory_order_relaxed);
-        });
+        update([](int64_t) {});
     }
-    bool held() const { return held_at.load(std::memory_order_acquire) >= 0; }
+    // Concurrent recorders can finish in either order. Only the earliest live limit stops time.
+    class Limit {
+        HeldClock &clock;
+        int64_t until;
+    public:
+        Limit(HeldClock &clock, int64_t budget) : clock(clock) {
+            std::lock_guard guard(clock.lock);
+            clock.limits.emplace_back();
+            clock.update([&](int64_t now) { clock.limits.back() = until = now + budget; });
+        }
+        ~Limit() {
+            std::lock_guard guard(clock.lock);
+            clock.limits.erase(std::find(clock.limits.begin(), clock.limits.end(), until));
+            clock.update([](int64_t) {});
+        }
+        Limit(const Limit &) = delete;
+        Limit &operator=(const Limit &) = delete;
+    };
+    bool held() const {
+        const int64_t limit = stop_at.load(std::memory_order_acquire);
+        return limit != INT64_MAX && now() >= limit;
+    }
     int64_t now() const {
         for (;;) {
             const uint32_t s = seq.load(std::memory_order_acquire);
             if (s & 1) continue;
-            const int64_t at = held_at.load(std::memory_order_relaxed);
+            const int64_t at = stop_at.load(std::memory_order_relaxed);
             const int64_t skipped = offset.load(std::memory_order_relaxed);
-            const int64_t raw = at >= 0 ? 0 : Raw();
+            const int64_t raw = Raw();
             std::atomic_thread_fence(std::memory_order_acquire);
-            if (seq.load(std::memory_order_relaxed) == s) return at >= 0 ? at : std::max<int64_t>(0, raw - skipped);
+            if (seq.load(std::memory_order_relaxed) == s) return std::min(at, std::max<int64_t>(0, raw - skipped));
         }
     }
 };

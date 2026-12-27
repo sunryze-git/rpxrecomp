@@ -893,6 +893,13 @@ int main() {
             assert(std::chrono::steady_clock::now() < deadline);
             std::this_thread::yield();
         }
+        // A driver can compile inside an ordinary draw, outside an explicit shader wait.
+        // Guest timers must not run several refreshes ahead of that draw.
+        auto &clock = guest_clock::held_clock;
+        const auto at_draw = clock.now();
+        const auto refresh = std::chrono::nanoseconds(guest_clock::vsync_period_ns());
+        std::this_thread::sleep_for(2 * refresh);
+        assert(clock.held() && clock.now() - at_draw <= refresh.count());
         assert(call(host_TCLWaitTimestamp, {1, 0, 0, next, 0, 0}) == 22);
         assert(call(host_TCLWaitTimestamp, {1, 0, 0, next, 0, kTicksPerSecond}) == 0);
         assert(call(host_TCLWaitTimestamp, {1, 0, 0, next + 1, 0, 5}) == 22);

@@ -402,6 +402,11 @@ template <bool Capturing> void cp_worker(Process *process) {
             const uint64_t before = cp.retired;
             bool drained = drain();
             d.begin_recording();
+            // Drivers can compile internally even for clears and copies. Let ordinary recording
+            // run in real time, but don't let guest timers race a stalled burst by many refreshes.
+            std::optional<decltype(guest_clock::held_clock)::Limit> limit;
+            if (render && !guest_clock::enabled())
+                limit.emplace(guest_clock::held_clock, guest_clock::vsync_period_ns());
             auto state = latte::Result::Idle;
             for (unsigned bursts = 0; bursts < 64; ++bursts) {
                 if (process->exiting.load(std::memory_order_acquire)) break;

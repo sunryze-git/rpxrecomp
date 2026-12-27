@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -41,6 +42,29 @@ void overlapping_holds() {
     clock.release();
     raw_ns = 410;
     assert(clock.now() == 150);
+}
+
+void recording_limits() {
+    using Clock = guest_clock::HeldClock<raw>;
+    Clock clock;
+    raw_ns = 100;
+    std::optional<Clock::Limit> first(std::in_place, clock, 20);
+    raw_ns = 110;
+    assert(!clock.held() && clock.now() == 110);
+    clock.hold();
+    raw_ns = 300;
+    Clock::Limit second(clock, 20);
+    clock.release();
+    raw_ns = 315;
+    assert(clock.held() && clock.now() == 120);
+    first.reset();
+    assert(!clock.held() && clock.now() == 120);
+    raw_ns = 330;
+    assert(clock.held() && clock.now() == 130);
+    clock.hold();
+    raw_ns = 350;
+    clock.release();
+    assert(clock.held() && clock.now() == 130);
 }
 
 void held_clock_never_goes_back() {
@@ -87,6 +111,7 @@ void compile_hold() {
 
 int main() {
     overlapping_holds();
+    recording_limits();
     held_clock_never_goes_back();
     compile_hold();
 
