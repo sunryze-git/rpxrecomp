@@ -51,7 +51,10 @@ mod tests {
     #[test]
     fn a_program_entry_name_holds_no_shell_text() {
         let name = program_name(Path::new("/a/x$(id);`id`&|<>\n.rpx"));
-        assert!(!name.contains(['$', '`', ';', '&', '|', '<', '>', '\n']), "{name}");
+        assert!(
+            !name.contains(['$', '`', ';', '&', '|', '<', '>', '\n']),
+            "{name}"
+        );
         assert!(program_name(Path::new("/a/My Game (1).v2.rpx")).starts_with("My Game (1).v2-"));
     }
 
@@ -61,7 +64,10 @@ mod tests {
             programs_dir(xdg.map(Into::into), home.map(Into::into))
         };
         let home = Ok("/home/a/.cache/rpxrecomp/programs".into());
-        assert_eq!(dir(Some("/c"), Some("/home/a")), Ok("/c/rpxrecomp/programs".into()));
+        assert_eq!(
+            dir(Some("/c"), Some("/home/a")),
+            Ok("/c/rpxrecomp/programs".into())
+        );
         assert_eq!(dir(Some("c"), Some("/home/a")), home);
         assert_eq!(dir(Some(""), Some("/home/a")), home);
         assert!(dir(None, Some("home")).is_err() && dir(None, None).is_err());

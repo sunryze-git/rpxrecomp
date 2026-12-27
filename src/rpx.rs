@@ -270,7 +270,9 @@ impl Rpx {
             let flags = be32(file, h + 8);
             if kind == SHT_RPL_IMPORTS && flags & SHF_RPL_TLS != 0 {
                 // It would count as a thread-local block of this module's own.
-                return Err(format!("section {i}: importing thread-local variables is not supported"));
+                return Err(format!(
+                    "section {i}: importing thread-local variables is not supported"
+                ));
             }
             let offset = be32(file, h + 16) as usize;
             let size = be32(file, h + 20);
@@ -485,7 +487,8 @@ impl Rpx {
                 value,
                 import,
                 undefined,
-                thread_local: kind == STT_TLS && self.sections.get(shndx).is_some_and(Section::is_tls),
+                thread_local: kind == STT_TLS
+                    && self.sections.get(shndx).is_some_and(Section::is_tls),
             });
         }
         self.imports = imports;
@@ -740,7 +743,10 @@ mod tests {
     }
 
     fn relocation(kind: u8, offset: u32) -> Vec<u8> {
-        [offset, kind as u32, 0].iter().flat_map(|w| w.to_be_bytes()).collect()
+        [offset, kind as u32, 0]
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .collect()
     }
 
     fn relocated_word(kind: u8, value: u32, base: u32, base2: u32) -> Result<u32, String> {
@@ -786,7 +792,12 @@ mod tests {
             relocations[at] = 1;
         }
         for (name, kind, flags, data) in [
-            (".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_RPL_TLS, vec![0; 0x24]),
+            (
+                ".tdata",
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_RPL_TLS,
+                vec![0; 0x24],
+            ),
             (".symtab", SHT_SYMTAB, 0, symbols),
             (".rela", SHT_RELA, 0, relocations),
         ] {
@@ -832,7 +843,13 @@ mod tests {
                     (".symtab", SHT_SYMTAB, 0, 3, symbols),
                     (".strtab", 3, 0, 0, b"\0item\0".to_vec()),
                     (".rela", SHT_RELA, 0, 0, relocations),
-                    (".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_RPL_TLS, 0, vec![0; 8]),
+                    (
+                        ".tdata",
+                        SHT_PROGBITS,
+                        SHF_ALLOC | SHF_RPL_TLS,
+                        0,
+                        vec![0; 8],
+                    ),
                 ] {
                     rpx.sections.push(Section {
                         name: name.into(),
@@ -852,7 +869,10 @@ mod tests {
                     exports.insert(("other".into(), "item".into()), 0x1000_0000);
                 }
                 let error = rpx.link(&[0; 6], &exports).unwrap_err();
-                assert!(error.contains("thread-local reference at 02000000"), "{error}");
+                assert!(
+                    error.contains("thread-local reference at 02000000"),
+                    "{error}"
+                );
             }
         }
     }
@@ -1006,8 +1026,8 @@ mod tests {
                     size: 8,
                     data: Vec::new(),
                     raw_data: Vec::new(),
-            file_section_index: None,
-            link: 0,
+                    file_section_index: None,
+                    link: 0,
                     info: 0,
                 });
                 1
@@ -1022,13 +1042,16 @@ mod tests {
                 size: 12,
                 data: relocation(R_PPC_ADDR32, offset),
                 raw_data: Vec::new(),
-            file_section_index: None,
-            link: 0,
+                file_section_index: None,
+                link: 0,
                 info: target,
             });
             let shifts = vec![0; rpx.sections.len()];
             let error = rpx.relocate(&symbols, &shifts, false).err();
-            assert!(error.is_some_and(|e| e.contains("relocation at")), "section kind {kind}");
+            assert!(
+                error.is_some_and(|e| e.contains("relocation at")),
+                "section kind {kind}"
+            );
         }
     }
 
@@ -1143,8 +1166,8 @@ mod tests {
                 size: 8,
                 data: Vec::new(),
                 raw_data: Vec::new(),
-            file_section_index: None,
-            link: 0,
+                file_section_index: None,
+                link: 0,
                 info: 0,
             });
             rpx.sections.push(Section {
@@ -1155,8 +1178,8 @@ mod tests {
                 size: 12,
                 data: relocation(kind, 0x2004),
                 raw_data: Vec::new(),
-            file_section_index: None,
-            link: 0,
+                file_section_index: None,
+                link: 0,
                 info: 1,
             });
             assert!(

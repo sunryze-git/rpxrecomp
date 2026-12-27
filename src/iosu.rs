@@ -83,7 +83,9 @@ fn not_a_body(file: &[u8]) -> &'static str {
 
 impl Image {
     pub fn parse(file: &[u8]) -> Result<Image, String> {
-        let elf = file.get(ELF_OFFSET..).ok_or("too short for an fw.img body")?;
+        let elf = file
+            .get(ELF_OFFSET..)
+            .ok_or("too short for an fw.img body")?;
         if !is_arm_elf(elf) {
             return Err(not_a_body(file).into());
         }
@@ -99,8 +101,14 @@ impl Image {
         for n in 0..phnum {
             let at = phoff + n * phentsize;
             let field = |i: usize| be32(elf, at + 4 * i).ok_or_else(bad);
-            let (kind, offset, vaddr, filesz, memsz, flags) =
-                (field(0)?, field(1)? as usize, field(2)?, field(4)? as usize, field(5)?, field(6)?);
+            let (kind, offset, vaddr, filesz, memsz, flags) = (
+                field(0)?,
+                field(1)? as usize,
+                field(2)?,
+                field(4)? as usize,
+                field(5)?,
+                field(6)?,
+            );
             let data = elf.get(offset..offset + filesz).ok_or_else(bad)?;
             match kind {
                 1 => image.segments.push(Segment {
@@ -127,7 +135,10 @@ impl Image {
     }
 
     pub fn pid_of(&self, name: &str) -> Option<u32> {
-        PROCESS_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|p| p as u32)
+        PROCESS_NAMES
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .map(|p| p as u32)
     }
 }
 
@@ -144,7 +155,10 @@ fn launch_records(note: &[u8]) -> Vec<Launch> {
     let mut at = 12;
     while let (Some(key), Some(value)) = (be32(note, at), be32(note, at + 4)) {
         match (key, out.last_mut()) {
-            (0x0B, _) => out.push(Launch { pid: value, ..Launch::default() }),
+            (0x0B, _) => out.push(Launch {
+                pid: value,
+                ..Launch::default()
+            }),
             (0x09, Some(l)) => l.entry = value,
             (0x7D, Some(l)) => l.priority = value,
             (0x7E, Some(l)) => l.stack_size = value,
@@ -184,9 +198,8 @@ fn thumb_bit(key: u32) -> u32 {
 fn arm_clobbers_flags(w: u32) -> bool {
     let extra_ldst = (w >> 25) & 7 == 0 && w & 0x90 == 0x90 && w & 0x60 != 0;
     let dp_sets = !extra_ldst && (w >> 26) & 3 == 0 && (w >> 20) & 1 != 0;
-    let call = w & 0x0F00_0000 == 0x0B00_0000
-        || w & 0x0FFF_FFF0 == 0x012F_FF30
-        || w >> 25 == 0b1111_101;
+    let call =
+        w & 0x0F00_0000 == 0x0B00_0000 || w & 0x0FFF_FFF0 == 0x012F_FF30 || w >> 25 == 0b1111_101;
     dp_sets || call
 }
 
@@ -203,7 +216,11 @@ fn thumb_preserves_flags(h: u32) -> bool {
 }
 
 pub fn function_name(key: u32) -> String {
-    if key & 1 != 0 { format!("t_{:08X}", key & !1) } else { format!("a_{key:08X}") }
+    if key & 1 != 0 {
+        format!("t_{:08X}", key & !1)
+    } else {
+        format!("a_{key:08X}")
+    }
 }
 
 impl<'a> Program<'a> {
@@ -215,8 +232,12 @@ impl<'a> Program<'a> {
             entries: BTreeSet::new(),
             functions: Vec::new(),
         };
-        let mut entries: BTreeSet<u32> =
-            image.launches.iter().filter(|l| pids.contains(&l.pid)).map(|l| l.entry).collect();
+        let mut entries: BTreeSet<u32> = image
+            .launches
+            .iter()
+            .filter(|l| pids.contains(&l.pid))
+            .map(|l| l.entry)
+            .collect();
         entries.extend(program.data_pointers());
         entries.retain(|&e| program.decode(e).is_some());
         let mut pending = entries.clone();
@@ -269,9 +290,13 @@ impl<'a> Program<'a> {
         let insn = if !self.in_code(addr) {
             None
         } else if key & 1 != 0 {
-            self.image.half(addr).map(|half| arm::thumb(half, self.image.half(addr + 2), addr, self.image))
+            self.image
+                .half(addr)
+                .map(|half| arm::thumb(half, self.image.half(addr + 2), addr, self.image))
         } else if addr & 3 == 0 {
-            self.image.code_word(addr).map(|word| arm::arm(word, addr, self.image))
+            self.image
+                .code_word(addr)
+                .map(|word| arm::arm(word, addr, self.image))
         } else {
             None
         }
@@ -287,7 +312,10 @@ impl<'a> Program<'a> {
         for n in 0..4 {
             match self.decode(at) {
                 Some(insn) if insn.mnemonic != "unsupported" && (n > 0 || insn.cond.is_none()) => {
-                    if matches!(insn.flow, Flow::Return | Flow::Jump(_) | Flow::Indirect { .. }) {
+                    if matches!(
+                        insn.flow,
+                        Flow::Return | Flow::Jump(_) | Flow::Indirect { .. }
+                    ) {
                         return true;
                     }
                     at += insn.len;
@@ -301,7 +329,12 @@ impl<'a> Program<'a> {
     /// Words in the processes' data that point into their code: Thumb with bit 0 set, ARM aligned.
     fn data_pointers(&self) -> BTreeSet<u32> {
         let mut out = BTreeSet::new();
-        for s in self.image.segments.iter().filter(|s| !s.is_code() && self.pids.contains(&s.pid())) {
+        for s in self
+            .image
+            .segments
+            .iter()
+            .filter(|s| !s.is_code() && self.pids.contains(&s.pid()))
+        {
             for at in (0..s.data.len().saturating_sub(3)).step_by(4) {
                 let value = be32(&s.data, at).unwrap();
                 if self.in_code(value & !1)
@@ -389,14 +422,19 @@ impl<'a> Program<'a> {
             return None;
         }
         let (a, b) = (load >> 3 & 7, load >> 6 & 7);
-        let earlier: Vec<u32> = (2..=12).map_while(|back| self.image.half(addr - 2 * back)).collect();
+        let earlier: Vec<u32> = (2..=12)
+            .map_while(|back| self.image.half(addr - 2 * back))
+            .collect();
         let (base, table) = earlier.iter().enumerate().find_map(|(n, &h)| {
             let reg = h >> 8 & 7;
             let at = ((addr - 2 * (n as u32 + 2) + 4) & !3) + (h & 0xFF) * 4;
-            (h & 0xF800 == 0x4800 && (reg == a || reg == b)).then(|| (reg, self.image.code_word(at)))
+            (h & 0xF800 == 0x4800 && (reg == a || reg == b))
+                .then(|| (reg, self.image.code_word(at)))
         })?;
         let scaled = if base == a { b } else { a };
-        let index = earlier.iter().find_map(|&h| (h & 0xFFC0 == 0x0080 && h & 7 == scaled).then_some(h >> 3 & 7))?;
+        let index = earlier
+            .iter()
+            .find_map(|&h| (h & 0xFFC0 == 0x0080 && h & 7 == scaled).then_some(h >> 3 & 7))?;
         let count = (2..=12).find_map(|back| {
             let at = addr.checked_sub(2 * back)?;
             let h = self.image.half(at)?;
@@ -406,7 +444,9 @@ impl<'a> Program<'a> {
             self.thumb_switch_guard(at, addr, h & 0xFF)
         })?;
         let table = table?;
-        (0..count).map(|n| self.word(table + 4 * n).map(|case| case | 1)).collect()
+        (0..count)
+            .map(|n| self.word(table + 4 * n).map(|case| case | 1))
+            .collect()
     }
 
     /// Case count from a Thumb `cmp` at `cmp_addr` if a bounds branch (`bhi`/`bls`/`bhs`/`blo`)
@@ -456,14 +496,15 @@ impl<'a> Program<'a> {
         };
         let mut pending = vec![entry & !1];
         // Where control continues inside the function; other targets are tail calls.
-        let follow = |target: u32, f: &mut Function, pending: &mut Vec<u32>, found: &mut BTreeSet<u32>| {
-            if thumb_bit(target) == mode && (target == entry || !entries.contains(&target)) {
-                f.labels.insert(target & !1);
-                pending.push(target & !1);
-            } else {
-                found.insert(target);
-            }
-        };
+        let follow =
+            |target: u32, f: &mut Function, pending: &mut Vec<u32>, found: &mut BTreeSet<u32>| {
+                if thumb_bit(target) == mode && (target == entry || !entries.contains(&target)) {
+                    f.labels.insert(target & !1);
+                    pending.push(target & !1);
+                } else {
+                    found.insert(target);
+                }
+            };
         while let Some(start) = pending.pop() {
             let mut addr = start;
             loop {
@@ -502,7 +543,11 @@ impl<'a> Program<'a> {
                         if let Some(target) = literal {
                             found.insert(target);
                         }
-                        let cases = if mode == 0 { self.arm_switch(addr) } else { self.thumb_switch(addr) };
+                        let cases = if mode == 0 {
+                            self.arm_switch(addr)
+                        } else {
+                            self.thumb_switch(addr)
+                        };
                         if let Some(cases) = cases {
                             for &case in &cases {
                                 follow(case, &mut f, &mut pending, found);
@@ -595,7 +640,10 @@ struct Emitter<'a> {
 
 impl Emitter<'_> {
     fn transfer(&mut self, f: &Function, addr: u32, target: u32) -> String {
-        if thumb_bit(target) == thumb_bit(f.entry) && f.labels.contains(&(target & !1)) && (target == f.entry || !self.program.entries.contains(&target)) {
+        if thumb_bit(target) == thumb_bit(f.entry)
+            && f.labels.contains(&(target & !1))
+            && (target == f.entry || !self.program.entries.contains(&target))
+        {
             format!("goto L_{:08X};", target & !1)
         } else if self.program.entries.contains(&target) {
             format!(
@@ -610,7 +658,10 @@ impl Emitter<'_> {
 
     fn call(&mut self, addr: u32, target: u32, ret: u32) -> String {
         if self.program.entries.contains(&target) {
-            format!("c->r[14] = {ret:#x}u; {}(c); if (c->r[15] != {ret:#x}u) return;", function_name(target))
+            format!(
+                "c->r[14] = {ret:#x}u; {}(c); if (c->r[15] != {ret:#x}u) return;",
+                function_name(target)
+            )
         } else {
             self.bad_branches += 1;
             format!("arm_bad_branch(c, {addr:#x}, {target:#x});")
@@ -622,29 +673,43 @@ impl Emitter<'_> {
         let name = function_name(f.entry);
         // A split block shares the original return address even after BL has changed LR.
         writeln!(out, "void {name}_body(ARMContext *restrict c, uint32_t return_address) {{\n    uint32_t t; (void)t;").unwrap();
-        if f.lines.contains_key(&(f.entry & !1)) && f.entry & !1 != *f.lines.keys().next().unwrap() {
+        if f.lines.contains_key(&(f.entry & !1)) && f.entry & !1 != *f.lines.keys().next().unwrap()
+        {
             writeln!(out, "    goto L_{:08X};", f.entry & !1).unwrap();
         }
         for (&addr, insn) in &f.lines {
-            if f.labels.contains(&addr) || (addr == f.entry & !1 && f.entry & !1 != *f.lines.keys().next().unwrap()) {
+            if f.labels.contains(&addr)
+                || (addr == f.entry & !1 && f.entry & !1 != *f.lines.keys().next().unwrap())
+            {
                 writeln!(out, "L_{addr:08X}:;").unwrap();
             }
             let ret = (addr + insn.len) | mode;
             // Without interworking, a write to PC stays in the current state.
-            let indirect = |interworks: bool| if interworks { "t" } else if mode != 0 { "t | 1" } else { "t & ~3u" };
+            let indirect = |interworks: bool| {
+                if interworks {
+                    "t"
+                } else if mode != 0 {
+                    "t | 1"
+                } else {
+                    "t & ~3u"
+                }
+            };
             let action = match &insn.flow {
                 Flow::Next | Flow::Stop => String::new(),
                 Flow::Jump(t) | Flow::CondJump(t) => self.transfer(f, addr, *t),
                 Flow::Call(t) | Flow::CondCall(t) => self.call(addr, *t, ret),
                 Flow::Return | Flow::CondReturn => "c->r[15] = t; return;".into(),
                 Flow::IndirectCall | Flow::CondIndirectCall => {
-                    format!("c->r[14] = {ret:#x}u; arm_call(c, t); if (c->r[15] != {ret:#x}u) return;")
+                    format!(
+                        "c->r[14] = {ret:#x}u; arm_call(c, t); if (c->r[15] != {ret:#x}u) return;"
+                    )
                 }
                 Flow::Indirect { interworks } | Flow::CondIndirect { interworks } => {
                     if let Some(cases) = f.switches.get(&addr) {
                         let mut text = format!("switch ({}) {{", indirect(*interworks));
                         for case in cases.iter().collect::<BTreeSet<_>>() {
-                            write!(text, " case {case:#x}u: {}", self.transfer(f, addr, *case)).unwrap();
+                            write!(text, " case {case:#x}u: {}", self.transfer(f, addr, *case))
+                                .unwrap();
                         }
                         write!(text, " default: arm_bad_branch(c, {addr:#x}, t); }}").unwrap();
                         text
@@ -662,7 +727,16 @@ impl Emitter<'_> {
                     }
                 }
             };
-            let body = format!("{}{}{}", insn.text, if insn.text.is_empty() || action.is_empty() { "" } else { " " }, action);
+            let body = format!(
+                "{}{}{}",
+                insn.text,
+                if insn.text.is_empty() || action.is_empty() {
+                    ""
+                } else {
+                    " "
+                },
+                action
+            );
             let line = arm::guarded(insn, &body);
             if !line.is_empty() {
                 writeln!(out, "    {line}").unwrap();
@@ -711,8 +785,13 @@ pub fn write(
 ) -> std::io::Result<Stats> {
     output.check("iosu.so")?;
     let program = Program::analyze(image, pids);
-    let mut emitter = Emitter { program: &program, bad_branches: 0 };
-    let mut decls = String::from("#pragma once\n#include \"arm.h\"\n#define HIDDEN __attribute__((visibility(\"hidden\")))\n");
+    let mut emitter = Emitter {
+        program: &program,
+        bad_branches: 0,
+    };
+    let mut decls = String::from(
+        "#pragma once\n#include \"arm.h\"\n#define HIDDEN __attribute__((visibility(\"hidden\")))\n",
+    );
     for &entry in &program.entries {
         writeln!(
             decls,
@@ -730,11 +809,21 @@ pub fn write(
     output.write("decls.h", decls.as_bytes())?;
     let mut chunk = String::new();
     let header = "#include \"decls.h\"\n\n";
-    let mut stats = Stats { functions: program.functions.len(), instructions: 0, switches: 0, bad_branches: 0, unsupported: 0 };
+    let mut stats = Stats {
+        functions: program.functions.len(),
+        instructions: 0,
+        switches: 0,
+        bad_branches: 0,
+        unsupported: 0,
+    };
     for f in &program.functions {
         stats.instructions += f.lines.len();
         stats.switches += f.switches.len();
-        stats.unsupported += f.lines.values().filter(|i| i.mnemonic == "unsupported").count();
+        stats.unsupported += f
+            .lines
+            .values()
+            .filter(|i| i.mnemonic == "unsupported")
+            .count();
         emitter.function(f, &mut chunk);
         if chunk.len() >= CHUNK_BYTES {
             output.chunk(format!("{header}{chunk}").as_bytes())?;
@@ -757,10 +846,23 @@ pub fn write(
         .collect();
     tables.push_str("\nstatic const IosuSegment segments[] = {\n");
     for (_, s) in &segments {
-        writeln!(tables, "    {{{:#x}, {:#x}, {:#x}, {:#x}, {:#x}}},", s.vaddr, s.memsz, s.flags, s.data.len(), s.file_offset).unwrap();
+        writeln!(
+            tables,
+            "    {{{:#x}, {:#x}, {:#x}, {:#x}, {:#x}}},",
+            s.vaddr,
+            s.memsz,
+            s.flags,
+            s.data.len(),
+            s.file_offset
+        )
+        .unwrap();
     }
     tables.push_str("};\n\nstatic const IosuProcess processes[] = {\n");
-    let launches: Vec<&Launch> = image.launches.iter().filter(|l| pids.contains(&l.pid)).collect();
+    let launches: Vec<&Launch> = image
+        .launches
+        .iter()
+        .filter(|l| pids.contains(&l.pid))
+        .collect();
     for l in &launches {
         writeln!(
             tables,
@@ -836,14 +938,24 @@ mod tests {
     #[test]
     fn launch_records_follow_their_pid() {
         let mut note = vec![0u8; 12];
-        for (key, value) in [(0x0Bu32, 10u32), (0x09, 0xE500_D720), (0x7D, 70), (0x7E, 0x4000), (0x7F, 0xE506_A900), (0x80, 0)] {
+        for (key, value) in [
+            (0x0Bu32, 10u32),
+            (0x09, 0xE500_D720),
+            (0x7D, 70),
+            (0x7E, 0x4000),
+            (0x7F, 0xE506_A900),
+            (0x80, 0),
+        ] {
             note.extend(key.to_be_bytes());
             note.extend(value.to_be_bytes());
         }
         let records = launch_records(&note);
         assert_eq!(records.len(), 1);
         let l = records[0];
-        assert_eq!((l.pid, l.entry, l.priority, l.stack_size, l.stack_bottom), (10, 0xE500_D720, 70, 0x4000, 0xE506_A900));
+        assert_eq!(
+            (l.pid, l.entry, l.priority, l.stack_size, l.stack_bottom),
+            (10, 0xE500_D720, 70, 0x4000, 0xE506_A900)
+        );
     }
 
     fn image(code: &[u32], thumb: &[u16]) -> Image {
@@ -851,8 +963,20 @@ mod tests {
         data.extend(thumb.iter().flat_map(|h| h.to_be_bytes()));
         Image {
             fw_sha256: String::new(),
-            segments: vec![Segment { vaddr: 0x1000, memsz: data.len() as u32, flags: 0xA0_0005, file_offset: 0, data }],
-            launches: vec![Launch { pid: 10, entry: 0x1000, priority: 70, stack_size: 0x1000, stack_bottom: 0x8000 }],
+            segments: vec![Segment {
+                vaddr: 0x1000,
+                memsz: data.len() as u32,
+                flags: 0xA0_0005,
+                file_offset: 0,
+                data,
+            }],
+            launches: vec![Launch {
+                pid: 10,
+                entry: 0x1000,
+                priority: 70,
+                stack_size: 0x1000,
+                stack_bottom: 0x8000,
+            }],
         }
     }
 
@@ -862,10 +986,15 @@ mod tests {
         // 0x1012: pad. 0x1014: veneer `bx pc; nop` into ARM at 0x1018: syscall stub.
         let img = image(
             &[0xFA00_0001, 0xE12F_FF1E, 0xE1A0_0000],
-            &[0xF000, 0xF802, 0x4770, 0x46C0, 0x4778, 0x46C0, 0xE7F0, 0x33F0, 0xE12F, 0xFF1E],
+            &[
+                0xF000, 0xF802, 0x4770, 0x46C0, 0x4778, 0x46C0, 0xE7F0, 0x33F0, 0xE12F, 0xFF1E,
+            ],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.entries, BTreeSet::from([0x1000, 0x100D, 0x1015, 0x1018]));
+        assert_eq!(
+            program.entries,
+            BTreeSet::from([0x1000, 0x100D, 0x1015, 0x1018])
+        );
     }
 
     #[test]
@@ -924,13 +1053,23 @@ mod tests {
     fn add_pc_tables_become_switches() {
         // cmp r0, #1; addls pc, pc, r0, lsl #2; b default; b case0; b case1; case0/1/default: bx lr
         let img = image(
-            &[0xE350_0001, 0x908F_F100, 0xEA00_0001, 0xEA00_0000, 0xEAFF_FFFF, 0xE12F_FF1E],
+            &[
+                0xE350_0001,
+                0x908F_F100,
+                0xEA00_0001,
+                0xEA00_0000,
+                0xEAFF_FFFF,
+                0xE12F_FF1E,
+            ],
             &[],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
         let f = &program.functions[0];
         assert_eq!(f.switches[&0x1004], vec![0x100C, 0x1010]);
-        let mut emitter = Emitter { program: &program, bad_branches: 0 };
+        let mut emitter = Emitter {
+            program: &program,
+            bad_branches: 0,
+        };
         let mut out = String::new();
         emitter.function(f, &mut out);
         assert!(out.contains("switch (t & ~3u) { case 0x100cu: goto L_0000100C; case 0x1010u: goto L_00001010; default:"), "{out}");
@@ -955,7 +1094,10 @@ mod tests {
             &[],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.arm_switch(0x1010), Some(vec![0x1018, 0x101C, 0x1020]));
+        assert_eq!(
+            program.arm_switch(0x1010),
+            Some(vec![0x1018, 0x101C, 0x1020])
+        );
 
         // Unrelated movhi after cmp r0, #0 is not a branch or dispatch, so it must not bound the switch.
         let img = image(
@@ -973,7 +1115,10 @@ mod tests {
             &[],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.arm_switch(0x1010), Some(vec![0x1018, 0x101C, 0x1020]));
+        assert_eq!(
+            program.arm_switch(0x1010),
+            Some(vec![0x1018, 0x101C, 0x1020])
+        );
 
         // Intervening flag-preserving nop between cmp and bhi.
         let img = image(
@@ -990,7 +1135,10 @@ mod tests {
             &[],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.arm_switch(0x100C), Some(vec![0x1014, 0x1018, 0x101C]));
+        assert_eq!(
+            program.arm_switch(0x100C),
+            Some(vec![0x1014, 0x1018, 0x101C])
+        );
 
         // Exclusive ARM bounds: cmp r0, #3; bhs default (3 cases) and cmp r0, #3; addlo pc, pc, r0, lsl #2.
         let img = image(
@@ -1006,7 +1154,10 @@ mod tests {
             &[],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.arm_switch(0x1008), Some(vec![0x1010, 0x1014, 0x1018]));
+        assert_eq!(
+            program.arm_switch(0x1008),
+            Some(vec![0x1010, 0x1014, 0x1018])
+        );
 
         let img = image(
             &[
@@ -1020,7 +1171,10 @@ mod tests {
             &[],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.arm_switch(0x1004), Some(vec![0x100C, 0x1010, 0x1014]));
+        assert_eq!(
+            program.arm_switch(0x1004),
+            Some(vec![0x100C, 0x1010, 0x1014])
+        );
 
         // Thumb: cmp r0, #2; bhi; cmp r0, #0; beq; lsl r1, r0, #2; ldr r2, =table; ldr r3, [r1, r2]; mov pc, r3
         let img = image(
@@ -1031,7 +1185,10 @@ mod tests {
             ],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.thumb_switch(0x100E), Some(vec![0x1021, 0x1023, 0x1025]));
+        assert_eq!(
+            program.thumb_switch(0x100E),
+            Some(vec![0x1021, 0x1023, 0x1025])
+        );
 
         // An ldrh, which keeps the flags, between cmp and bhi.
         let img = image(
@@ -1048,7 +1205,10 @@ mod tests {
             &[],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.arm_switch(0x100C), Some(vec![0x1014, 0x1018, 0x101C]));
+        assert_eq!(
+            program.arm_switch(0x100C),
+            Some(vec![0x1014, 0x1018, 0x101C])
+        );
 
         // Thumb exclusive bound with intervening flag-preserving add r4, sp, #0: cmp r0, #3; add r4, sp, #0; bhs default
         let img = image(
@@ -1059,7 +1219,10 @@ mod tests {
             ],
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        assert_eq!(program.thumb_switch(0x100C), Some(vec![0x1021, 0x1023, 0x1025]));
+        assert_eq!(
+            program.thumb_switch(0x100C),
+            Some(vec![0x1021, 0x1023, 0x1025])
+        );
     }
 
     #[test]
@@ -1068,7 +1231,10 @@ mod tests {
         for (load, target) in [(0xE59F_1004, Some(0x2000)), (0x159F_1004, None)] {
             let img = image(&[load, 0xE12F_FF11, 0xE1A0_0000, 0x2000], &[]);
             let program = Program::analyze(&img, &BTreeSet::from([10]));
-            assert_eq!(program.functions[0].lines[&0x1004].literal, target, "load {load:08X}");
+            assert_eq!(
+                program.functions[0].lines[&0x1004].literal, target,
+                "load {load:08X}"
+            );
         }
     }
 
@@ -1162,7 +1328,10 @@ int main(void) {{
         assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1004, 0x1008]));
         for f in &program.functions {
             for (&addr, insn) in &f.lines {
-                assert!(Rc::ptr_eq(insn, &program.decode(addr).unwrap()), "{addr:#x}");
+                assert!(
+                    Rc::ptr_eq(insn, &program.decode(addr).unwrap()),
+                    "{addr:#x}"
+                );
             }
         }
         let split = &program.functions[1].lines[&0x1004];
@@ -1251,10 +1420,7 @@ int main(void) {
     #[test]
     fn a_linked_bx_stays_a_call_when_its_register_was_popped_or_copied_from_lr() {
         // ldr r3, =callee; push {r3}; pop {r3}, then mov r3, lr.
-        for define in [
-            &[0xE59F_3014, 0xE92D_0008, 0xE8BD_0008][..],
-            &[0xE1A0_300E],
-        ] {
+        for define in [&[0xE59F_3014, 0xE92D_0008, 0xE8BD_0008][..], &[0xE1A0_300E]] {
             let img = linked_bx(define);
             let program = Program::analyze(&img, &BTreeSet::from([10]));
             let f = &program.functions[0];

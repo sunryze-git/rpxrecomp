@@ -2,6 +2,10 @@
 name = "rpxrecomp"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+license = "GPL-2.0-or-later"
+description = "Experimental static recompiler for Wii U RPX/RPL executables and IOSU firmware"
+repository = "https://github.com/sunryze-git/rpxrecomp"
 
 [dependencies]
 flate2 = "1"

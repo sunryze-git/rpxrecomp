@@ -82,8 +82,11 @@ impl<'a> Program<'a> {
         };
         // Without shared labels no code is shared: falling into a function's code from above
         // means a branch reaches it too, at a label.
-        let mut functions: BTreeMap<u32, (BTreeSet<u32>, BTreeSet<u32>)> =
-            self.entries.iter().map(|&entry| (entry, Default::default())).collect();
+        let mut functions: BTreeMap<u32, (BTreeSet<u32>, BTreeSet<u32>)> = self
+            .entries
+            .iter()
+            .map(|&entry| (entry, Default::default()))
+            .collect();
         for (&addr, owner) in &reach.owners {
             functions.get_mut(&owner.unwrap()).unwrap().0.insert(addr);
         }
@@ -95,7 +98,11 @@ impl<'a> Program<'a> {
         }
         self.functions = functions
             .into_iter()
-            .map(|(entry, (body, labels))| Function { entry, body, labels })
+            .map(|(entry, (body, labels))| Function {
+                entry,
+                body,
+                labels,
+            })
             .collect();
     }
 
@@ -264,8 +271,22 @@ impl<'a> Program<'a> {
                 // Indexed, string, or cache stores can alias any stack slot.
                 31 => matches!(
                     word >> 1 & 0x3FF,
-                    150 | 151 | 183 | 215 | 247 | 407 | 439 | 661 | 662 | 663 | 695 | 725 | 727
-                        | 759 | 918 | 983 | 1014
+                    150 | 151
+                        | 183
+                        | 215
+                        | 247
+                        | 407
+                        | 439
+                        | 661
+                        | 662
+                        | 663
+                        | 695
+                        | 725
+                        | 727
+                        | 759
+                        | 918
+                        | 983
+                        | 1014
                 ),
                 4 => matches!(word >> 1 & 63, 7 | 39),
                 _ => false,
@@ -597,7 +618,12 @@ impl<'a> Program<'a> {
                 true
             }
             Flow::IndirectJump => {
-                self.switches.get(&addr).into_iter().flatten().copied().for_each(jump);
+                self.switches
+                    .get(&addr)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .for_each(jump);
                 false
             }
             Flow::Return => false,
@@ -963,22 +989,26 @@ mod tests {
                     MTCTR_R12,
                 ]
             }),
-            ("spilled across a non-overlapping stack store", 0x0200_8020, |t| {
-                let addi = d_form(14, 12, 12, low(t));
-                let lis = d_form(15, 12, 0, ha(t));
-                vec![
-                    CMPLWI_R3_2,
-                    BGT,
-                    lis,
-                    addi,
-                    0x9181_0008, // stw r12, 8(r1)
-                    0x9081_000C, // stw r4, 12(r1)
-                    SLWI_R0_R3_2,
-                    0x8181_0008, // lwz r12, 8(r1)
-                    ADD_R12_R12_R0,
-                    MTCTR_R12,
-                ]
-            }),
+            (
+                "spilled across a non-overlapping stack store",
+                0x0200_8020,
+                |t| {
+                    let addi = d_form(14, 12, 12, low(t));
+                    let lis = d_form(15, 12, 0, ha(t));
+                    vec![
+                        CMPLWI_R3_2,
+                        BGT,
+                        lis,
+                        addi,
+                        0x9181_0008, // stw r12, 8(r1)
+                        0x9081_000C, // stw r4, 12(r1)
+                        SLWI_R0_R3_2,
+                        0x8181_0008, // lwz r12, 8(r1)
+                        ADD_R12_R12_R0,
+                        MTCTR_R12,
+                    ]
+                },
+            ),
             ("lis far before the bctr", 0x0200_8020, |t| {
                 let mut code = vec![d_form(15, 12, 0, ha(t))];
                 code.extend((0..20).map(|n| d_form(14, 4, 0, n)));
@@ -1143,7 +1173,11 @@ mod tests {
         rpx.functions.push(0x1008);
         let program = Program::analyze(&rpx, &BTreeSet::new());
         assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1008, 0x1010]));
-        let shared = program.functions.iter().find(|f| f.entry == 0x1010).unwrap();
+        let shared = program
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x1010)
+            .unwrap();
         assert!(shared.body.contains(&0x101C));
     }
 
@@ -1207,8 +1241,14 @@ mod tests {
     #[test]
     fn a_later_branch_that_is_no_guard_does_not_hide_the_guard() {
         // cmplwi r3, 2; bgt; cmplwi r4, 1; bltlr; cmplwi r4, 10; blelr
-        assert_eq!(bound(&[0x2803_0002, 0x4181_0010, 0x2804_0001, 0x4D80_0020]), Some(3));
-        assert_eq!(bound(&[0x2803_0002, 0x4181_0010, 0x2804_000A, 0x4C81_0020]), Some(3));
+        assert_eq!(
+            bound(&[0x2803_0002, 0x4181_0010, 0x2804_0001, 0x4D80_0020]),
+            Some(3)
+        );
+        assert_eq!(
+            bound(&[0x2803_0002, 0x4181_0010, 0x2804_000A, 0x4C81_0020]),
+            Some(3)
+        );
     }
 
     #[test]
@@ -1289,48 +1329,60 @@ mod tests {
                     MTCTR_R12,
                 ]
             }),
-            ("copy into compared register keeps guard", 0x0200_8020, |t| {
-                let lis = d_form(15, 12, 0, ha(t));
-                let addi = d_form(14, 12, 12, low(t));
-                vec![
-                    0x7C64_1B78, // mr r4, r3
-                    0x2804_0002, // cmplwi r4, 2
-                    BGT,
-                    SLWI_R0_R3_2,
-                    lis,
-                    addi,
-                    ADD_R12_R12_R0,
-                    MTCTR_R12,
-                ]
-            }),
-            ("copy into compared register with hoisted in-place scale", 0x0200_8020, |t| {
-                let lis = d_form(15, 12, 0, ha(t));
-                let addi = d_form(14, 12, 12, low(t));
-                vec![
-                    0x7C64_1B78, // mr r4, r3
-                    SLWI_R3_R3_2,
-                    0x2804_0002, // cmplwi r4, 2
-                    BGT,
-                    lis,
-                    addi,
-                    0x7D8C_1A14, // add r12, r12, r3
-                    MTCTR_R12,
-                ]
-            }),
-            ("overwritten index ignores earlier guard", 0x0200_8020, |t| {
-                let lis = d_form(15, 0, 0, ha(t));
-                let addic = d_form(12, 0, 0, low(t));
-                vec![
-                    0x2803_0000, // cmplwi r3, 0
-                    BGT,
-                    0x8065_0000, // lwz r3, 0(r5)
-                    lis,
-                    SLWI_R3_R3_2,
-                    addic,
-                    ADD_R0_R3_R0,
-                    MTCTR_R0,
-                ]
-            }),
+            (
+                "copy into compared register keeps guard",
+                0x0200_8020,
+                |t| {
+                    let lis = d_form(15, 12, 0, ha(t));
+                    let addi = d_form(14, 12, 12, low(t));
+                    vec![
+                        0x7C64_1B78, // mr r4, r3
+                        0x2804_0002, // cmplwi r4, 2
+                        BGT,
+                        SLWI_R0_R3_2,
+                        lis,
+                        addi,
+                        ADD_R12_R12_R0,
+                        MTCTR_R12,
+                    ]
+                },
+            ),
+            (
+                "copy into compared register with hoisted in-place scale",
+                0x0200_8020,
+                |t| {
+                    let lis = d_form(15, 12, 0, ha(t));
+                    let addi = d_form(14, 12, 12, low(t));
+                    vec![
+                        0x7C64_1B78, // mr r4, r3
+                        SLWI_R3_R3_2,
+                        0x2804_0002, // cmplwi r4, 2
+                        BGT,
+                        lis,
+                        addi,
+                        0x7D8C_1A14, // add r12, r12, r3
+                        MTCTR_R12,
+                    ]
+                },
+            ),
+            (
+                "overwritten index ignores earlier guard",
+                0x0200_8020,
+                |t| {
+                    let lis = d_form(15, 0, 0, ha(t));
+                    let addic = d_form(12, 0, 0, low(t));
+                    vec![
+                        0x2803_0000, // cmplwi r3, 0
+                        BGT,
+                        0x8065_0000, // lwz r3, 0(r5)
+                        lis,
+                        SLWI_R3_R3_2,
+                        addic,
+                        ADD_R0_R3_R0,
+                        MTCTR_R0,
+                    ]
+                },
+            ),
         ];
         for (name, table, words) in forms {
             let (base, mut code) = switch_code(table, words);
@@ -1408,7 +1460,9 @@ mod tests {
             if shared.is_empty() {
                 return (functions, rounds);
             }
-            program.entries.extend(if entered.is_empty() { shared } else { entered });
+            program
+                .entries
+                .extend(if entered.is_empty() { shared } else { entered });
         }
     }
 
@@ -1416,7 +1470,9 @@ mod tests {
         let (mut body, mut labels) = (BTreeSet::new(), BTreeSet::new());
         let mut pending = vec![entry];
         while let Some(addr) = pending.pop() {
-            let Some(word) = program.word(addr) else { continue };
+            let Some(word) = program.word(addr) else {
+                continue;
+            };
             if addr != entry && program.entries.contains(&addr) || !body.insert(addr) {
                 continue;
             }
@@ -1450,7 +1506,11 @@ mod tests {
         }
     }
 
-    fn unsplit<'a>(rpx: &'a Rpx, entries: &BTreeSet<u32>, switches: &HashMap<u32, Vec<u32>>) -> Program<'a> {
+    fn unsplit<'a>(
+        rpx: &'a Rpx,
+        entries: &BTreeSet<u32>,
+        switches: &HashMap<u32, Vec<u32>>,
+    ) -> Program<'a> {
         Program {
             rpx,
             entries: entries.clone(),
@@ -1493,26 +1553,28 @@ mod tests {
                 words.push(match random(16) {
                     0..=2 => branch(addr, to),
                     3..=6 => 0x4182_0000 | to.wrapping_sub(addr) & 0xFFFC, // beq
-                    7 => 0x4E80_0020,                                     // blr
-                    8 => 0x4D82_0020,                                     // beqlr
+                    7 => 0x4E80_0020,                                      // blr
+                    8 => 0x4D82_0020,                                      // beqlr
                     9 => {
                         if random(4) != 0 {
                             switches.insert(addr, vec![to, case, to]);
                         }
                         ppc::BCTR
                     }
-                    10 => 0,                       // not an instruction
-                    11 => branch(addr, to) | 1,    // bl
-                    _ => 0x3863_0001,              // addi r3,r3,1
+                    10 => 0,                    // not an instruction
+                    11 => branch(addr, to) | 1, // bl
+                    _ => 0x3863_0001,           // addi r3,r3,1
                 });
                 // Only direct branches carry the relocations that import a function.
                 if matches!(words[n as usize] >> 26, 16 | 18) && random(12) == 0 {
                     imported.push(addr);
                 }
             }
-            let entries: BTreeSet<u32> = (0..1 + random(8)).map(|_| BASE + 4 * random(len)).collect();
+            let entries: BTreeSet<u32> =
+                (0..1 + random(8)).map(|_| BASE + 4 * random(len)).collect();
             let mut rpx = Rpx::from_code(BASE, BASE, &words);
-            rpx.import_branches.extend(imported.into_iter().map(|addr| (addr, 0)));
+            rpx.import_branches
+                .extend(imported.into_iter().map(|addr| (addr, 0)));
 
             let mut expected = unsplit(&rpx, &entries, &switches);
             let (functions, rounds) = split_by_tracing(&mut expected);
@@ -1527,10 +1589,17 @@ mod tests {
             assert_eq!(actual, functions, "seed {seed}");
             split += usize::from(rounds > 1);
             repeated += usize::from(rounds > 2);
-            kept += usize::from(functions.iter().any(|(entry, _, labels)| labels.contains(entry)));
+            kept += usize::from(
+                functions
+                    .iter()
+                    .any(|(entry, _, labels)| labels.contains(entry)),
+            );
         }
         // The generator reaches the interesting cases.
-        assert!(split > 1000 && repeated > 100 && kept > 100, "{split} {repeated} {kept}");
+        assert!(
+            split > 1000 && repeated > 100 && kept > 100,
+            "{split} {repeated} {kept}"
+        );
     }
 
     /// 1,024 functions of one branch each to the same 1,024 instructions.
@@ -1570,8 +1639,11 @@ mod tests {
         rpx.functions.push(0x1008);
         let program = Program::analyze(&rpx, &BTreeSet::new());
         assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1008, 0x1010]));
-        let bodies: Vec<Vec<u32>> =
-            program.functions.iter().map(|f| f.body.iter().copied().collect()).collect();
+        let bodies: Vec<Vec<u32>> = program
+            .functions
+            .iter()
+            .map(|f| f.body.iter().copied().collect())
+            .collect();
         assert_eq!(bodies[0], [0x1000]);
         assert_eq!(bodies[1], [0x1008, 0x100C]);
         assert_eq!(bodies[2], [0x1010, 0x1014, 0x1018, 0x101C]);

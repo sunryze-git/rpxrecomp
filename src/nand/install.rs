@@ -102,9 +102,7 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
         sync_file_system(&staging.path).map_err(error(&staging.path))?;
         replace(&staging, &destination, [&before, &without, &complete])?;
     } else {
-        staging
-            .publish(&destination)
-            .map_err(error(&destination))?;
+        staging.publish(&destination).map_err(error(&destination))?;
         sync_dir(titles).map_err(error(titles))?;
         complete.publish()?;
     }

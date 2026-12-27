@@ -936,7 +936,10 @@ mod tests {
         .enumerate()
         {
             let word = (63 << 26) | (fm << 17) | (4 << 11) | (711 << 1) | rc;
-            let emitted = translate(word, 0).unwrap().replace(SAVE, "").replace(LOAD, "");
+            let emitted = translate(word, 0)
+                .unwrap()
+                .replace(SAVE, "")
+                .replace(LOAD, "");
             writeln!(body, "c->fpscr = 0x12345678u; cr1 = 7;\n{emitted}\nif (c->fpscr != {expected}u || cr1 != {cr}) return {};", n + 1).unwrap();
         }
         run_c("mtfsf", &body);
@@ -1163,7 +1166,12 @@ mod tests {
         for xo in recording {
             let text = translate(x_form(4, 1, 2, 3, xo) | 1, 0).unwrap();
             assert!(text.ends_with("cr1 = c->fpscr >> 28;"), "xo {xo}: {text}");
-            assert!(!translate(x_form(4, 1, 2, 3, xo), 0).unwrap().contains("cr1"), "xo {xo}");
+            assert!(
+                !translate(x_form(4, 1, 2, 3, xo), 0)
+                    .unwrap()
+                    .contains("cr1"),
+                "xo {xo}"
+            );
         }
         for xo in [0, 32, 64, 96, 6, 7, 38, 39, 1014] {
             let text = translate(x_form(4, 1, 2, 3, xo) | 1, 0).unwrap();
@@ -1199,7 +1207,7 @@ mod tests {
         let load = translate(0x8066_0000, 0).unwrap(); // lwz r3,0(r6)
         let program = |barrier: String| {
             format!(
-            r#"
+                r#"
 #include <pthread.h>
 #include <stdint.h>
 static uint8_t mem[256];

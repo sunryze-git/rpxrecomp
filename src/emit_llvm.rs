@@ -326,7 +326,9 @@ impl Chunk {
         let mut external = BTreeSet::new();
         for (entry, body) in self.bodies {
             let my_sig = direct.0.get(&entry);
-            let body = body.builder.finish(body.helpers, body.promoted, direct, my_sig);
+            let body = body
+                .builder
+                .finish(body.helpers, body.promoted, direct, my_sig);
             defs.insert(format!("fn_{entry:08X}"));
             refs.extend(body.refs);
             external.extend(body.direct_refs);
@@ -341,9 +343,17 @@ impl Chunk {
                 }
                 let ret_ty = sig.ret_ty();
                 if sig.out_regs.is_empty() {
-                    writeln!(code, "  tail call fastcc void @direct_{entry:08X}({args}){attr}\n  ret void\n}}").unwrap();
+                    writeln!(
+                        code,
+                        "  tail call fastcc void @direct_{entry:08X}({args}){attr}\n  ret void\n}}"
+                    )
+                    .unwrap();
                 } else {
-                    writeln!(code, "  %wret = call fastcc {ret_ty} @direct_{entry:08X}({args}){attr}").unwrap();
+                    writeln!(
+                        code,
+                        "  %wret = call fastcc {ret_ty} @direct_{entry:08X}({args}){attr}"
+                    )
+                    .unwrap();
                     for (k, &off) in sig.out_regs.iter().enumerate() {
                         let t = ty(off);
                         let val = if sig.out_regs.len() == 1 {
@@ -442,7 +452,9 @@ impl Builder {
             FpValue::Double(v)
             | FpValue::Rounded { wide: v, .. }
             | FpValue::Loaded { wide: Some(v), .. } => v,
-            FpValue::Loaded { bits, wide: None } => self.value(format!("call double @widen(i32 {bits}) strictfp")),
+            FpValue::Loaded { bits, wide: None } => {
+                self.value(format!("call double @widen(i32 {bits}) strictfp"))
+            }
         }
     }
     fn reset_block_facts(&mut self) {
@@ -589,10 +601,10 @@ impl Builder {
                     *next += 1;
                     let p = *next;
                     writeln!(
-                        out,
-                        "  %v{p} = getelementptr i8, ptr %c, i64 {off}\n  store {t} {val}, ptr %v{p}"
-                    )
-                    .unwrap();
+                    out,
+                    "  %v{p} = getelementptr i8, ptr %c, i64 {off}\n  store {t} {val}, ptr %v{p}"
+                )
+                .unwrap();
                 }
             };
         let mut prev = 0;
@@ -630,14 +642,25 @@ impl Builder {
                     if let Some(sig) = my_sig {
                         for &off in &sig.in_regs {
                             if !promoted.contains(&off) {
-                                store_slot(&mut out, &mut self.next, &self.regs, off, &format!("%in{off}"));
+                                store_slot(
+                                    &mut out,
+                                    &mut self.next,
+                                    &self.regs,
+                                    off,
+                                    &format!("%in{off}"),
+                                );
                             }
                         }
                     }
                 }
                 Boundary::Return => {
                     let out_mask = my_sig.map_or(0, |s| s.out_mask);
-                    save_registers(&mut out, &mut self.next, &promoted, dirty & written_mask & !out_mask);
+                    save_registers(
+                        &mut out,
+                        &mut self.next,
+                        &promoted,
+                        dirty & written_mask & !out_mask,
+                    );
                     if let Some(sig) = my_sig
                         && !sig.out_regs.is_empty()
                     {
@@ -669,7 +692,12 @@ impl Builder {
                         direct_refs.insert(t);
                         let flush_mask = dirty & sig.effects.inputs & !sig.in_mask;
                         dirty &= !flush_mask;
-                        save_registers(&mut out, &mut self.next, &promoted, flush_mask & written_mask);
+                        save_registers(
+                            &mut out,
+                            &mut self.next,
+                            &promoted,
+                            flush_mask & written_mask,
+                        );
                         let mut args = String::from("ptr %c, ptr %mem");
                         for &off in &sig.in_regs {
                             let val = load_slot(&mut out, &mut self.next, &self.regs, off);
@@ -710,11 +738,8 @@ impl Builder {
                                 } else {
                                     self.next += 1;
                                     let n = self.next;
-                                    writeln!(
-                                        out,
-                                        "  %v{n} = extractvalue {ret_ty} {ret_val}, {k}"
-                                    )
-                                    .unwrap();
+                                    writeln!(out, "  %v{n} = extractvalue {ret_ty} {ret_val}, {k}")
+                                        .unwrap();
                                     format!("%v{n}")
                                 };
                                 store_slot(&mut out, &mut self.next, &self.regs, off, &val);
@@ -813,8 +838,14 @@ impl Builder {
         }
     }
     fn vector(&mut self, t: &str, lanes: [&str; 2]) -> String {
-        let low = self.value(format!("insertelement <2 x {t}> poison, {t} {}, i32 0", lanes[0]));
-        self.value(format!("insertelement <2 x {t}> {low}, {t} {}, i32 1", lanes[1]))
+        let low = self.value(format!(
+            "insertelement <2 x {t}> poison, {t} {}, i32 0",
+            lanes[0]
+        ));
+        self.value(format!(
+            "insertelement <2 x {t}> {low}, {t} {}, i32 1",
+            lanes[1]
+        ))
     }
     fn lanes(&mut self, t: &str, v: &str) -> [String; 2] {
         [0, 1].map(|n| self.value(format!("extractelement <2 x {t}> {v}, i32 {n}")))
@@ -824,9 +855,21 @@ impl Builder {
     }
     /// Two lanes as doubles. `helper` widens singles that only exist as bits.
     fn doubles(&mut self, lanes: [FpValue; 2], helper: &str) -> String {
-        if let [FpValue::Loaded { bits: a, wide: None }, FpValue::Loaded { bits: b, wide: None }] = &lanes {
+        if let [
+            FpValue::Loaded {
+                bits: a,
+                wide: None,
+            },
+            FpValue::Loaded {
+                bits: b,
+                wide: None,
+            },
+        ] = &lanes
+        {
             let bits = self.vector("i32", [a, b]);
-            return self.value(format!("call <2 x double> @{helper}(<2 x i32> {bits}) strictfp"));
+            return self.value(format!(
+                "call <2 x double> @{helper}(<2 x i32> {bits}) strictfp"
+            ));
         }
         let [a, b] = lanes.map(|v| self.materialize(v));
         self.vector("double", [&a, &b])
@@ -876,14 +919,22 @@ impl Builder {
             let bits = self.value(format!("extractelement <2 x i32> {bits}, i32 0"));
             self.write_fp(low, FpValue::Loaded { bits, wide: None });
             let one = || "1.0".to_string();
-            self.write_fp(high, FpValue::Rounded { wide: one(), single: one() });
+            self.write_fp(
+                high,
+                FpValue::Rounded {
+                    wide: one(),
+                    single: one(),
+                },
+            );
             return;
         }
         let singles = self.lanes("i32", &bits);
         let wide = if self.replaced(low) && self.replaced(high) {
             [None, None]
         } else {
-            let v = self.value(format!("call <2 x double> @widen_pair(<2 x i32> {bits}) strictfp"));
+            let v = self.value(format!(
+                "call <2 x double> @widen_pair(<2 x i32> {bits}) strictfp"
+            ));
             self.lanes("double", &v).map(Some)
         };
         for (off, (bits, wide)) in [low, high].into_iter().zip(singles.into_iter().zip(wide)) {
@@ -893,7 +944,9 @@ impl Builder {
     fn psq_store(&mut self, addr: Address, ea: &str, word: u32, update: bool) {
         let reg = Insn(word).d();
         let mut slow = match addr {
-            Address::StackR1(_) | Address::RegDisp(..) if !update => self.store_guard(addr, ea, None),
+            Address::StackR1(_) | Address::RegDisp(..) if !update => {
+                self.store_guard(addr, ea, None)
+            }
             // Also when only the second single reaches the gather pipe.
             _ => self.value(format!("icmp uge i32 {ea}, {}", 0xfc2a0000u32 - 7)),
         };
@@ -911,7 +964,11 @@ impl Builder {
         } else {
             let lanes = self.read_lanes(reg);
             let v = self.doubles(lanes.clone(), "widen_pair");
-            let bits = if let [FpValue::Rounded { single: a, .. }, FpValue::Rounded { single: b, .. }] = &lanes {
+            let bits = if let [
+                FpValue::Rounded { single: a, .. },
+                FpValue::Rounded { single: b, .. },
+            ] = &lanes
+            {
                 let f = self.vector("float", [a, b]);
                 self.value(format!("bitcast <2 x float> {f} to <2 x i32>"))
             } else if lanes.iter().any(|v| matches!(v, FpValue::Double(_))) {
@@ -1239,7 +1296,11 @@ impl Builder {
                     self.compare(0, &v, "0", true)
                 }
             }
-            31 if matches!(x, 87 | 119 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439 | 534 | 662 | 790 | 918) => {
+            31 if matches!(
+                x,
+                87 | 119 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439 | 534 | 662 | 790 | 918
+            ) =>
+            {
                 let form = match x {
                     343 | 375 => Form::Signed,
                     534 | 662 | 790 | 918 => Form::Reversed,
@@ -1350,7 +1411,11 @@ impl Builder {
                     self.compare(0, &v, "0", true)
                 }
             }
-            31 if matches!(x, 24 | 26 | 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 536 | 792 | 824 | 922 | 954) => {
+            31 if matches!(
+                x,
+                24 | 26 | 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 536 | 792 | 824 | 922 | 954
+            ) =>
+            {
                 let l = g(self, d);
                 let v = match x {
                     26 => self.value(format!("call i32 @llvm.ctlz.i32(i32 {l}, i1 false)")),
@@ -1526,7 +1591,9 @@ impl Builder {
             4 if matches!(x, 40 | 136 | 264) && !i.rc() => {
                 let mut v = self.read_pair(b);
                 if x != 40 {
-                    v = self.value(format!("call <2 x double> @llvm.fabs.v2f64(<2 x double> {v})"));
+                    v = self.value(format!(
+                        "call <2 x double> @llvm.fabs.v2f64(<2 x double> {v})"
+                    ));
                 }
                 if x != 264 {
                     v = self.value(format!("fneg <2 x double> {v}"));
@@ -1620,7 +1687,13 @@ impl Builder {
                     self.write(384 + 8 * dst, "double", &v)
                 }
             }
-            Op::Float { kind, dst, left, right, .. } => {
+            Op::Float {
+                kind,
+                dst,
+                left,
+                right,
+                ..
+            } => {
                 let l = self.arithmetic_pair(left);
                 let r = self.arithmetic_pair(right);
                 let v = self.constrained_pair(&format!("f{}", mnemonic(kind)), &[&l, &r]);
@@ -1640,12 +1713,16 @@ impl Builder {
                 let v = self.value(format!("select i1 {ge}, double {yes}, double {no}"));
                 self.write(128 + 8 * dst, "double", &v);
             }
-            Op::Select { dst, test, yes, no, .. } => {
+            Op::Select {
+                dst, test, yes, no, ..
+            } => {
                 let test = self.arithmetic_pair(test);
                 let yes = self.read_pair(yes);
                 let no = self.read_pair(no);
                 let ge = self.value(format!("fcmp oge <2 x double> {test}, zeroinitializer"));
-                let v = self.value(format!("select <2 x i1> {ge}, <2 x double> {yes}, <2 x double> {no}"));
+                let v = self.value(format!(
+                    "select <2 x i1> {ge}, <2 x double> {yes}, <2 x double> {no}"
+                ));
                 self.write_pair(dst, &v);
             }
             Op::PairSum {
@@ -1661,7 +1738,14 @@ impl Builder {
                 let other = 128 + 256 * (1 - sum_lane);
                 let c = self.read(other + 8 * copy, "double");
                 let sum = self.value(format!(r#"call double @llvm.experimental.constrained.fadd.f64(double {a}, double {b}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
-                let v = self.vector("double", if sum_lane == 0 { [&sum, &c] } else { [&c, &sum] });
+                let v = self.vector(
+                    "double",
+                    if sum_lane == 0 {
+                        [&sum, &c]
+                    } else {
+                        [&c, &sum]
+                    },
+                );
                 self.write_rounded_pair(dst, &v);
             }
             Op::Round(d, s) | Op::Convert(d, s, _) => {
@@ -1827,7 +1911,9 @@ impl Builder {
                 _ => v,
             };
             if form == Form::Reversed {
-                bits = self.value(format!("call i{width} @llvm.bswap.i{width}(i{width} {bits})"));
+                bits = self.value(format!(
+                    "call i{width} @llvm.bswap.i{width}(i{width} {bits})"
+                ));
             }
         }
         let mapped = if store {
@@ -1972,7 +2058,8 @@ pub fn lower(
         return None;
     }
     let mut b = Builder::default();
-    b.cold_stores = !prefix.eq_ignore_ascii_case("mod_gx2_") && !prefix.eq_ignore_ascii_case("gx2_");
+    b.cold_stores =
+        !prefix.eq_ignore_ascii_case("mod_gx2_") && !prefix.eq_ignore_ascii_case("gx2_");
     let mut helpers = String::new();
     b.boundary(true, Boundary::Entry);
     writeln!(b.code, "  br label %L{entry}").unwrap();
@@ -2361,7 +2448,10 @@ mod tests {
         assert_ne!(middle.effects.inputs & slot(12), 0);
         assert_ne!(middle.effects.inputs & slot(16), 0);
         assert_ne!(middle.effects.clobbers & slot(16), 0);
-        assert_eq!((middle.effects.inputs | middle.effects.clobbers) & slot(28), 0);
+        assert_eq!(
+            (middle.effects.inputs | middle.effects.clobbers) & slot(28),
+            0
+        );
         assert_eq!(middle.in_regs, vec![12, 16, 20]);
         assert_eq!(middle.out_regs, vec![16]);
         // Omitting the innermost definition simulates a C fallback.
@@ -2428,7 +2518,11 @@ mod tests {
         ];
         let rpx = Rpx::from_code(0x15000, 0x15000, &words);
         let program = Program::analyze(&rpx, &Default::default());
-        let f = program.functions.iter().find(|f| f.entry == 0x15014).unwrap();
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x15014)
+            .unwrap();
         assert_eq!(f.body.first(), Some(&0x1500c));
         assert!(!f.labels.contains(&f.entry));
         let mut chunk = Chunk::default();
@@ -2441,7 +2535,10 @@ mod tests {
         let (_, body) = text.split_once("@direct_00015014(ptr noalias %c").unwrap();
         let (_, entry) = body.split_once(&format!("\nL{}:\n", 0x15014)).unwrap();
         let (before_call, _) = entry.split_once("call void @fn_00015028").unwrap();
-        assert!(before_call.contains(", ptr %p12\n"), "r3 not stored:\n{before_call}");
+        assert!(
+            before_call.contains(", ptr %p12\n"),
+            "r3 not stored:\n{before_call}"
+        );
     }
 
     #[test]
@@ -2465,7 +2562,11 @@ mod tests {
         let program = Program::analyze(&rpx, &Default::default());
         assert_eq!(program.switches[&0x101c], [0x1020, 0x1024]);
         let mut chunk = Chunk::default();
-        let f = program.functions.iter().find(|f| f.entry == 0x1000).unwrap();
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x1000)
+            .unwrap();
         let body = lower(&program, f, true, "", |_| true).unwrap();
         assert!(!body.builder.tail);
         chunk.add(f.entry, body);
@@ -2510,18 +2611,27 @@ mod tests {
     fn common_instructions_do_not_fall_back_to_c() {
         for xo in LOGIC.into_iter().chain(CARRY).chain([792]) {
             for record in [0, 1] {
-                assert!(lowers(x_form(31, 3, 4, 5, xo) | record), "{xo}, record {record}");
+                assert!(
+                    lowers(x_form(31, 3, 4, 5, xo) | record),
+                    "{xo}, record {record}"
+                );
             }
         }
         for xo in CR_LOGIC.into_iter().chain([0]) {
             assert!(lowers(x_form(19, 9, 14, 27, xo)), "CR {xo}");
         }
         // The cache hints, sync, eieio and mfcr
-        for xo in INDEXED.into_iter().chain([54, 86, 246, 278, 470, 982, 598, 854, 19]) {
+        for xo in INDEXED
+            .into_iter()
+            .chain([54, 86, 246, 278, 470, 982, 598, 854, 19])
+        {
             assert!(lowers(x_form(31, 6, 3, 4, xo)), "{xo}");
         }
         for mask in 0..256 {
-            assert!(lowers(x_form(31, 3, 0, 0, 144) | mask << 12), "mtcrf {mask:#x}");
+            assert!(
+                lowers(x_form(31, 3, 0, 0, 144) | mask << 12),
+                "mtcrf {mask:#x}"
+            );
         }
         assert!(lowers(0xacc30006)); // lhau r6, 6(r3)
         assert!(lowers(0x7ca902a6)); // mfctr r5
@@ -2562,7 +2672,11 @@ mod tests {
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         let sig = &direct.0[&0x1008];
         assert!(sig.in_regs.starts_with(&[12, 16, 20, 24]) && sig.out_regs == [12, 16]);
-        assert!(chunk.finish(&direct).contains("call fastcc {i32,i32} @direct_00001008("));
+        assert!(
+            chunk
+                .finish(&direct)
+                .contains("call fastcc {i32,i32} @direct_00001008(")
+        );
     }
 
     /// Both backends' barriers must reach the machine code, on x86-64 and on ARM64.
@@ -2574,11 +2688,24 @@ mod tests {
             let file = scratch.path.join("source");
             std::fs::write(&file, source).unwrap();
             let out = Command::new("clang")
-                .args([target, "-O2", "-Wno-override-module", "-S", "-o", "-", "-x", language])
+                .args([
+                    target,
+                    "-O2",
+                    "-Wno-override-module",
+                    "-S",
+                    "-o",
+                    "-",
+                    "-x",
+                    language,
+                ])
                 .arg(&file)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             String::from_utf8(out.stdout).unwrap()
         };
         const ARM: &str = "--target=aarch64-linux-gnu";
@@ -2586,10 +2713,19 @@ mod tests {
         let (sync, eieio, isync) = (0x7c0004ac, 0x7c0006ac, 0x4c00012c);
         let helpers: String = include_str!("../runtime/ppc.h")
             .lines()
-            .filter(|line| ["sync", "eieio", "isync"].iter().any(|n| line.contains(&format!("void ppc_{n}("))))
+            .filter(|line| {
+                ["sync", "eieio", "isync"]
+                    .iter()
+                    .any(|n| line.contains(&format!("void ppc_{n}(")))
+            })
             .map(|line| format!("{line}\n"))
             .collect();
-        let c = |word| format!("{helpers}void f(void) {{ {} }}\n", ppc::translate(word, 0).unwrap());
+        let c = |word| {
+            format!(
+                "{helpers}void f(void) {{ {} }}\n",
+                ppc::translate(word, 0).unwrap()
+            )
+        };
         assert!(assembly(ARM, "c", &c(sync)).contains("dmb\tish\n"));
         assert!(assembly(ARM, "c", &c(eieio)).contains("dmb\tish\n"));
         assert!(assembly(ARM, "c", &c(isync)).contains("dmb\tishld\n"));
@@ -2676,7 +2812,10 @@ mod tests {
                 ],
             ),
             // The same stores through r1.
-            (0x14000, vec![0x98810000, 0xb0810002, 0x90810004, 0xd8410008, blr]),
+            (
+                0x14000,
+                vec![0x98810000, 0xb0810002, 0x90810004, 0xd8410008, blr],
+            ),
             // stbu r4, sthu r4 and stfdu f2, each to -16(r1).
             (0x16000, vec![0x9c81fff0, 0xb481fff0, 0xdc41fff0, blr]),
             // cmpwi r3, 0; r4 = 1, 2 or 3 for less, equal or greater; r5 = 1 if bso.
@@ -2753,25 +2892,100 @@ mod tests {
     const PSQ_ST: u32 = 0xf0230000; // psq_st f1, 0(r3), 0, qr0
 
     /// Each function works on one pair, with the x86-64 and ARM64 instructions that do so at once.
-    fn pairs() -> Vec<(u32, Vec<u32>, &'static [&'static str], &'static [&'static str])> {
+    fn pairs() -> Vec<(
+        u32,
+        Vec<u32>,
+        &'static [&'static str],
+        &'static [&'static str],
+    )> {
         const ROUND: [&str; 2] = ["vcvtpd2ps\t", "vcvtps2pd\t"];
         let blr = 0x4e800020;
         vec![
-            (0x30000, vec![paired(21), blr], &["vaddpd\t", ROUND[0], ROUND[1]], &["fadd\tv", "fcvtn\tv", "fcvtl\tv"]),
-            (0x31000, vec![paired(20), blr], &["vsubpd\t", ROUND[0]], &["fsub\tv", "fcvtn\tv"]),
-            (0x32000, vec![paired(25), blr], &["vmulpd\t", ROUND[0]], &["fmul\tv", "fcvtn\tv"]),
-            (0x33000, vec![paired(12), blr], &["vmulpd\t", ROUND[0]], &["fmul\tv", "fcvtn\tv"]),
-            (0x34000, vec![paired(13), blr], &["vmulpd\t", ROUND[0]], &["fmul\tv", "fcvtn\tv"]),
-            (0x35000, vec![paired(18), blr], &["vdivpd\t", ROUND[0]], &["fdiv\tv", "fcvtn\tv"]),
-            (0x36000, vec![paired(26), blr], &["vsqrtpd\t", "vdivpd\t"], &["fsqrt\tv", "fdiv\tv"]),
-            (0x37000, vec![paired(29), blr], &["vfmadd", ROUND[0]], &["fmla\tv", "fcvtn\tv"]),
-            (0x38000, vec![paired(14), blr], &["vfmadd", ROUND[0]], &["fmla\tv", "fcvtn\tv"]),
-            (0x39000, vec![paired(15), blr], &["vfmadd", ROUND[0]], &["fmla\tv", "fcvtn\tv"]),
-            (0x3a000, vec![paired(28), blr], &["vfmsub", ROUND[0]], &["fneg\tv", "fmla\tv"]),
+            (
+                0x30000,
+                vec![paired(21), blr],
+                &["vaddpd\t", ROUND[0], ROUND[1]],
+                &["fadd\tv", "fcvtn\tv", "fcvtl\tv"],
+            ),
+            (
+                0x31000,
+                vec![paired(20), blr],
+                &["vsubpd\t", ROUND[0]],
+                &["fsub\tv", "fcvtn\tv"],
+            ),
+            (
+                0x32000,
+                vec![paired(25), blr],
+                &["vmulpd\t", ROUND[0]],
+                &["fmul\tv", "fcvtn\tv"],
+            ),
+            (
+                0x33000,
+                vec![paired(12), blr],
+                &["vmulpd\t", ROUND[0]],
+                &["fmul\tv", "fcvtn\tv"],
+            ),
+            (
+                0x34000,
+                vec![paired(13), blr],
+                &["vmulpd\t", ROUND[0]],
+                &["fmul\tv", "fcvtn\tv"],
+            ),
+            (
+                0x35000,
+                vec![paired(18), blr],
+                &["vdivpd\t", ROUND[0]],
+                &["fdiv\tv", "fcvtn\tv"],
+            ),
+            (
+                0x36000,
+                vec![paired(26), blr],
+                &["vsqrtpd\t", "vdivpd\t"],
+                &["fsqrt\tv", "fdiv\tv"],
+            ),
+            (
+                0x37000,
+                vec![paired(29), blr],
+                &["vfmadd", ROUND[0]],
+                &["fmla\tv", "fcvtn\tv"],
+            ),
+            (
+                0x38000,
+                vec![paired(14), blr],
+                &["vfmadd", ROUND[0]],
+                &["fmla\tv", "fcvtn\tv"],
+            ),
+            (
+                0x39000,
+                vec![paired(15), blr],
+                &["vfmadd", ROUND[0]],
+                &["fmla\tv", "fcvtn\tv"],
+            ),
+            (
+                0x3a000,
+                vec![paired(28), blr],
+                &["vfmsub", ROUND[0]],
+                &["fneg\tv", "fmla\tv"],
+            ),
             // The negation of the result comes after the operation, which rounds.
-            (0x3b000, vec![paired(31), blr], &["vfmadd", "vxorp", ROUND[0]], &["fmla\tv", "fneg\tv", "fcvtn\tv"]),
-            (0x3c000, vec![paired(30), blr], &["vfmsub", "vxorp", ROUND[0]], &["fneg\tv", "fmla\tv", "fneg\tv", "fcvtn\tv"]),
-            (0x3d000, vec![paired(23), blr], &["vblendvpd\t"], &["fcmge\tv", "bsl\t"]),
+            (
+                0x3b000,
+                vec![paired(31), blr],
+                &["vfmadd", "vxorp", ROUND[0]],
+                &["fmla\tv", "fneg\tv", "fcvtn\tv"],
+            ),
+            (
+                0x3c000,
+                vec![paired(30), blr],
+                &["vfmsub", "vxorp", ROUND[0]],
+                &["fneg\tv", "fmla\tv", "fneg\tv", "fcvtn\tv"],
+            ),
+            (
+                0x3d000,
+                vec![paired(23), blr],
+                &["vblendvpd\t"],
+                &["fcmge\tv", "bsl\t"],
+            ),
             (0x3e000, vec![0x10202050, blr], &["vxorp"], &["fneg\tv"]),
             (0x3f000, vec![0x10202210, blr], &["vandp"], &["fabs\tv"]),
             // psq_l f1; ps_add f1, f1, f1; psq_st f1. The store reuses the rounded singles.
@@ -2787,18 +3001,25 @@ mod tests {
         let rpx = Rpx::from_code(entry, entry, words);
         let program = Program::analyze(&rpx, &Default::default());
         let mut chunk = Chunk::default();
-        chunk.add(entry, lower(&program, &program.functions[0], true, prefix, |_| true).unwrap());
+        chunk.add(
+            entry,
+            lower(&program, &program.functions[0], true, prefix, |_| true).unwrap(),
+        );
         ir.push_str(&chunk.finish(&DirectEntries::default()));
     }
     fn function<'a>(asm: &'a str, name: &str) -> &'a str {
-        let (_, body) = asm.split_once(&format!("\n{name}:")).unwrap_or_else(|| panic!("no {name}"));
+        let (_, body) = asm
+            .split_once(&format!("\n{name}:"))
+            .unwrap_or_else(|| panic!("no {name}"));
         body.split_once(".size").unwrap().0
     }
     /// The instructions appear in this order, and none of `scalar` appears.
     fn assert_paired(body: &str, instructions: &[&str], scalar: &[&str]) {
         let mut rest = body;
         for instruction in instructions {
-            let at = rest.find(instruction).unwrap_or_else(|| panic!("no {instruction}:\n{body}"));
+            let at = rest
+                .find(instruction)
+                .unwrap_or_else(|| panic!("no {instruction}:\n{body}"));
             rest = &rest[at + instruction.len()..];
         }
         for instruction in scalar {
@@ -2822,7 +3043,10 @@ mod tests {
             // lfs f1, 0(r3); fadds f1, f1, f2
             (0x22000, vec![0xc0230000, 0xec21102a, 0x4e800020]),
             // cntlzw r3, r3; rotlwi r4, r4, 5; isync
-            (0x23000, vec![0x7c630034, 0x5484283e, 0x4c00012c, 0x4e800020]),
+            (
+                0x23000,
+                vec![0x7c630034, 0x5484283e, 0x4c00012c, 0x4e800020],
+            ),
             // lwarx r4, 0, r3; stwcx. r4, 0, r3
             (0x24000, vec![0x7c801828, 0x7c80192d, 0x4e800020]),
         ] {
@@ -2836,10 +3060,20 @@ mod tests {
         let out = Command::new("make")
             .current_dir(&scratch.path)
             .env_remove("MAKEFLAGS")
-            .args(["-s", "-f", &format!("{runtime}/recomp.mk"), &format!("RUNTIME={runtime}")])
+            .args([
+                "-s",
+                "-f",
+                &format!("{runtime}/recomp.mk"),
+                &format!("RUNTIME={runtime}"),
+            ])
             // With -S, clang has no use for the rule's -c.
             .arg("OPT=-O2 -S -Wno-unused-command-line-argument")
-            .args(["TARGET_MACHINE=aarch64-linux-gnu", "MARCH=-march=armv8-a", "RPX_INNER=1", "edges.o"])
+            .args([
+                "TARGET_MACHINE=aarch64-linux-gnu",
+                "MARCH=-march=armv8-a",
+                "RPX_INNER=1",
+                "edges.o",
+            ])
             .output()
             .unwrap();
         let errors = String::from_utf8_lossy(&out.stderr);
@@ -2848,13 +3082,21 @@ mod tests {
         let body = |name: &str| function(&asm, name);
         // preserve_allcc: the vector registers that a C function may overwrite are saved whole.
         for helper in ["cold_nan", "cold_cut", "cold_store32", "cold_psq_store"] {
-            assert!(body(helper).contains("stp\tq"), "{helper}:\n{}", body(helper));
+            assert!(
+                body(helper).contains("stp\tq"),
+                "{helper}:\n{}",
+                body(helper)
+            );
         }
         // fnmadd rounds after the negation; keep the negation after the fused op on both fnmadd and fnmsub.
         for function in ["fn_00020000", "fn_00021000"] {
             let body = body(function);
-            let fma = body.find("fmadd\t").unwrap_or_else(|| panic!("no fmadd:\n{body}"));
-            let neg = body.find("fneg\t").unwrap_or_else(|| panic!("no fneg:\n{body}"));
+            let fma = body
+                .find("fmadd\t")
+                .unwrap_or_else(|| panic!("no fmadd:\n{body}"));
+            let neg = body
+                .find("fneg\t")
+                .unwrap_or_else(|| panic!("no fneg:\n{body}"));
             assert!(fma < neg, "{body}");
             assert!(!body.contains("fnmadd"), "{body}");
         }
@@ -2865,17 +3107,26 @@ mod tests {
                 .find("fnmsub\t")
                 .or_else(|| body.find("fmsub\t"))
                 .unwrap_or_else(|| panic!("no fused sub:\n{body}"));
-            let neg = body.find("fneg\t").unwrap_or_else(|| panic!("no fneg:\n{body}"));
+            let neg = body
+                .find("fneg\t")
+                .unwrap_or_else(|| panic!("no fneg:\n{body}"));
             assert!(fma < neg, "{body}");
         }
         assert!(body("fn_00022000").contains("cold_denormal"));
         for (entry, _, _, instructions) in pairs() {
             let body = body(&format!("fn_{entry:08X}"));
-            assert_paired(body, instructions, &["fcvt\t", "fmadd", "fmsub", "fnm", "bl\tfma", "bl\tsqrt"]);
+            assert_paired(
+                body,
+                instructions,
+                &["fcvt\t", "fmadd", "fmsub", "fnm", "bl\tfma", "bl\tsqrt"],
+            );
         }
         // A pair with a denormal or a NaN takes the slow path.
         let load = body("fn_00040000");
-        assert!(load.contains("cmhi\tv") && load.contains("cold_widen_pair"), "{load}");
+        assert!(
+            load.contains("cmhi\tv") && load.contains("cold_widen_pair"),
+            "{load}"
+        );
         for (function, instructions) in [
             ("fn_00001000", &["rev\t"][..]),
             ("fn_00010000", &["fadd\t", "fcvtn\t"]),
@@ -2883,7 +3134,11 @@ mod tests {
             ("fn_00024000", &["ldar\t", "ldaxr\t", "stlxr\t"]),
         ] {
             for instruction in instructions {
-                assert!(body(function).contains(instruction), "{instruction}:\n{}", body(function));
+                assert!(
+                    body(function).contains(instruction),
+                    "{instruction}:\n{}",
+                    body(function)
+                );
             }
         }
     }
@@ -2956,14 +3211,30 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
             .arg(&ll)
             .output()
             .unwrap();
-        assert!(asm.status.success(), "{}", String::from_utf8_lossy(&asm.stderr));
+        assert!(
+            asm.status.success(),
+            "{}",
+            String::from_utf8_lossy(&asm.stderr)
+        );
         let asm_text = String::from_utf8(asm.stdout).unwrap();
         for (entry, _, instructions, _) in pairs() {
             let body = function(&asm_text, &format!("fn_{entry:08X}"));
-            assert_paired(body, instructions, &["addsd", "mulsd", "divsd", "sqrtsd", "sd2ss", "ss2sd", "call"]
-                [..if entry == 0x40000 { 6 } else { 7 }]);
+            assert_paired(
+                body,
+                instructions,
+                &[
+                    "addsd", "mulsd", "divsd", "sqrtsd", "sd2ss", "ss2sd", "call",
+                ][..if entry == 0x40000 { 6 } else { 7 }],
+            );
         }
-        for helper in ["cold_nan:", "cold_cut:", "cold_store32:", "stack_store32:", "cold_psq_store:", "cold_psq_load:"] {
+        for helper in [
+            "cold_nan:",
+            "cold_cut:",
+            "cold_store32:",
+            "stack_store32:",
+            "cold_psq_store:",
+            "cold_psq_load:",
+        ] {
             let body = asm_text
                 .split_once(helper)
                 .unwrap_or_else(|| panic!("missing {helper} in x86-64-v3 assembly"))
@@ -3216,13 +3487,18 @@ int main(void) {
         for n in 0..PROGRAMS {
             // li r5, 3; mtctr r5. Half of the programs are loops.
             let looped = n % 2 != 0;
-            let mut words = if looped { vec![0x38a00003, 0x7ca903a6] } else { vec![] };
+            let mut words = if looped {
+                vec![0x38a00003, 0x7ca903a6]
+            } else {
+                vec![]
+            };
             let length = 2 + below(12);
             for _ in 0..length {
                 // Few registers, so that the operands overlap.
                 let mut reg = || 1 + below(5);
                 let (d, a, b, m) = (reg(), reg(), reg(), reg());
-                let load = d << 21 | 3 << 16 | below(2) << 15 | below(2) * 2 << 12 | (below(16) * 4);
+                let load =
+                    d << 21 | 3 << 16 | below(2) << 15 | below(2) * 2 << 12 | (below(16) * 4);
                 words.push(match below(16) {
                     0..=2 => 56 << 26 | load,
                     3 | 4 => 60 << 26 | load,
@@ -3238,7 +3514,9 @@ int main(void) {
                         4 << 26 | d << 21 | a << 16 | b << 11 | xo << 1
                     }
                     _ => {
-                        let xo = [10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31][below(17) as usize];
+                        let xo = [
+                            10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31,
+                        ][below(17) as usize];
                         4 << 26 | d << 21 | a << 16 | b << 11 | m << 6 | xo << 1
                     }
                 });
@@ -3254,57 +3532,118 @@ int main(void) {
             c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
             table.push_str(&format!("{{fn_{entry:08X}, fn_{copy:08X}}},\n"));
         }
-        c.push_str(&format!("const Pair programs[] = {{\n{table}}};\nconst unsigned count = {PROGRAMS};\n"));
+        c.push_str(&format!(
+            "const Pair programs[] = {{\n{table}}};\nconst unsigned count = {PROGRAMS};\n"
+        ));
         // Deterministic regressions: 4 GiB wrap, FPSCR.NI denormal, exact-bit NaN moves/signs/stores, interrupt sync.
         let mut add_reg = |name: &str, entry: u32, words: &[u32]| {
             add_function(&mut ir, entry, words, "");
             let copy = entry + C_CODE;
             let (_, code, _) = crate::emit::emit_mixed(&Rpx::from_code(copy, copy, words), None);
             c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
-            c.push_str(&format!("const Pair {name} = {{fn_{entry:08X}, fn_{copy:08X}}};\n"));
+            c.push_str(&format!(
+                "const Pair {name} = {{fn_{entry:08X}, fn_{copy:08X}}};\n"
+            ));
         };
         // psq_st f1, 0x10c(r1), 0, qr0; blr
-        add_reg("reg_wrap", 0x50000, &[60 << 26 | 1 << 21 | 1 << 16 | 0x10c, 0x4e800020]);
+        add_reg(
+            "reg_wrap",
+            0x50000,
+            &[60 << 26 | 1 << 21 | 1 << 16 | 0x10c, 0x4e800020],
+        );
         // psq_l f1, 0(r3), 0, qr0; ps_mr f1, f1; blr
-        add_reg("reg_ni_denorm", 0x50100, &[56 << 26 | 1 << 21 | 3 << 16, 4 << 26 | 1 << 21 | 1 << 11 | 72 << 1, 0x4e800020]);
+        add_reg(
+            "reg_ni_denorm",
+            0x50100,
+            &[
+                56 << 26 | 1 << 21 | 3 << 16,
+                4 << 26 | 1 << 21 | 1 << 11 | 72 << 1,
+                0x4e800020,
+            ],
+        );
         // ps_mr f2, f1; ps_neg f3, f1; ps_abs f4, f1; ps_nabs f5, f1; ps_merge01 f6, f3, f4; psq_st f6, 0(r3), 0, qr0; blr
-        add_reg("reg_nan_bits", 0x50200, &[
-            4 << 26 | 2 << 21 | 1 << 11 | 72 << 1,
-            4 << 26 | 3 << 21 | 1 << 11 | 40 << 1,
-            4 << 26 | 4 << 21 | 1 << 11 | 264 << 1,
-            4 << 26 | 5 << 21 | 1 << 11 | 136 << 1,
-            4 << 26 | 6 << 21 | 3 << 16 | 4 << 11 | 560 << 1,
-            60 << 26 | 6 << 21 | 3 << 16,
-            0x4e800020,
-        ]);
+        add_reg(
+            "reg_nan_bits",
+            0x50200,
+            &[
+                4 << 26 | 2 << 21 | 1 << 11 | 72 << 1,
+                4 << 26 | 3 << 21 | 1 << 11 | 40 << 1,
+                4 << 26 | 4 << 21 | 1 << 11 | 264 << 1,
+                4 << 26 | 5 << 21 | 1 << 11 | 136 << 1,
+                4 << 26 | 6 << 21 | 3 << 16 | 4 << 11 | 560 << 1,
+                60 << 26 | 6 << 21 | 3 << 16,
+                0x4e800020,
+            ],
+        );
         // li r5, 2; mtctr r5; loop: ps_add f1, f1, f2; bdnz loop; blr (attention fires on back-edge after first ps_add)
-        add_reg("reg_interrupt", 0x50300, &[0x38a00002, 0x7ca903a6, 4 << 26 | 1 << 21 | 1 << 16 | 2 << 11 | 21 << 1, 0x4200fffc, 0x4e800020]);
+        add_reg(
+            "reg_interrupt",
+            0x50300,
+            &[
+                0x38a00002,
+                0x7ca903a6,
+                4 << 26 | 1 << 21 | 1 << 16 | 2 << 11 | 21 << 1,
+                0x4200fffc,
+                0x4e800020,
+            ],
+        );
         #[cfg(target_arch = "aarch64")]
         {
             ir = ir
-                .replacen("@arm64 = internal unnamed_addr constant i1 false", "@arm64 = internal unnamed_addr constant i1 true", 1)
+                .replacen(
+                    "@arm64 = internal unnamed_addr constant i1 false",
+                    "@arm64 = internal unnamed_addr constant i1 true",
+                    1,
+                )
                 .replace("\"target-features\"=\"-vzeroupper\"", "");
         }
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-pairs")).unwrap();
-        let [ll, source, exe] = ["pairs.ll", "pairs.c", "pairs"].map(|name| scratch.path.join(name));
+        let [ll, source, exe] =
+            ["pairs.ll", "pairs.c", "pairs"].map(|name| scratch.path.join(name));
         std::fs::write(&ll, ir).unwrap();
         std::fs::write(&source, c).unwrap();
         let mut cmd = Command::new("clang");
-        cmd.args(["-O2", "-w", "-frounding-math", "-ffp-contract=off", "-fno-strict-aliasing", "-Iruntime"]);
+        cmd.args([
+            "-O2",
+            "-w",
+            "-frounding-math",
+            "-ffp-contract=off",
+            "-fno-strict-aliasing",
+            "-Iruntime",
+        ]);
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             cmd.arg("-march=x86-64-v3");
         }
-        let built = cmd.args([&source, &ll]).arg("-lm").arg("-o").arg(&exe).status().unwrap();
+        let built = cmd
+            .args([&source, &ll])
+            .arg("-lm")
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
         assert!(built.success());
         let out = Command::new(&exe).output().unwrap();
-        assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         // On AVX2 hosts also verify the baseline x86-64 codegen path (libm fma fallback).
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             let base_exe = scratch.path.join("pairs-base");
             let built = Command::new("clang")
-                .args(["-O2", "-march=x86-64", "-w", "-frounding-math", "-ffp-contract=off", "-fno-strict-aliasing", "-Iruntime"])
+                .args([
+                    "-O2",
+                    "-march=x86-64",
+                    "-w",
+                    "-frounding-math",
+                    "-ffp-contract=off",
+                    "-fno-strict-aliasing",
+                    "-Iruntime",
+                ])
                 .args([&source, &ll])
                 .arg("-lm")
                 .arg("-o")
@@ -3313,7 +3652,12 @@ int main(void) {
                 .unwrap();
             assert!(built.success());
             let out = Command::new(&base_exe).output().unwrap();
-            assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
 
@@ -3425,22 +3769,27 @@ int main(void) {
         let (load, store) = (|xo| x_form(31, 6, 3, 10, xo), |xo| x_form(31, 5, 3, 10, xo));
         let blr = 0x4e800020;
         // One of each memory access by itself, then forms that write the base or have none.
-        let mut programs: Vec<Vec<u32>> = INDEXED[..4].iter().map(|&xo| vec![load(xo), blr]).collect();
+        let mut programs: Vec<Vec<u32>> =
+            INDEXED[..4].iter().map(|&xo| vec![load(xo), blr]).collect();
         programs.extend(INDEXED[4..].iter().map(|&xo| vec![store(xo), blr]));
         programs.extend([
-            vec![0xacc30006, blr],                  // lhau r6, 6(r3)
-            vec![0xac630006, blr],                  // lhau r3, 6(r3)
-            vec![0xacc0ff40, blr],                  // lhau r6, -192(0)
-            vec![0xacc04010, blr],                  // lhau r6, 0x4010(0)
-            vec![x_form(31, 3, 3, 10, 375), blr],   // lhaux r3, r3, r10
-            vec![x_form(31, 6, 0, 3, 375), blr],    // lhaux r6, 0, r3
-            vec![x_form(31, 3, 0, 3, 534), blr],    // lwbrx r3, 0, r3
-            vec![x_form(31, 5, 0, 3, 662), blr],    // stwbrx r5, 0, r3
+            vec![0xacc30006, blr],                // lhau r6, 6(r3)
+            vec![0xac630006, blr],                // lhau r3, 6(r3)
+            vec![0xacc0ff40, blr],                // lhau r6, -192(0)
+            vec![0xacc04010, blr],                // lhau r6, 0x4010(0)
+            vec![x_form(31, 3, 3, 10, 375), blr], // lhaux r3, r3, r10
+            vec![x_form(31, 6, 0, 3, 375), blr],  // lhaux r6, 0, r3
+            vec![x_form(31, 3, 0, 3, 534), blr],  // lwbrx r3, 0, r3
+            vec![x_form(31, 5, 0, 3, 662), blr],  // stwbrx r5, 0, r3
         ]);
         for n in 0..240 {
             // li r11, 3; mtctr r11. Half of the programs are loops.
             let looped = n % 2 != 0;
-            let mut words = if looped { vec![0x39600003, 0x7d6903a6] } else { vec![] };
+            let mut words = if looped {
+                vec![0x39600003, 0x7d6903a6]
+            } else {
+                vec![]
+            };
             let length = 2 + below(12);
             for _ in 0..length {
                 // Few registers, so that the operands overlap.
@@ -3451,7 +3800,13 @@ int main(void) {
                     0..=2 => x_form(31, d, a, b, CARRY[below(8) as usize]) | record,
                     3 => x_form(31, d, a, b, LOGIC[below(4) as usize]) | record,
                     4 => x_form(31, d, a, b, 792) | record,
-                    5 | 6 => x_form(19, below(32), below(32), below(32), CR_LOGIC[below(8) as usize]),
+                    5 | 6 => x_form(
+                        19,
+                        below(32),
+                        below(32),
+                        below(32),
+                        CR_LOGIC[below(8) as usize],
+                    ),
                     7 => x_form(19, 4 * below(8), 4 * below(8), 0, 0),
                     8 => x_form(31, d, 0, 0, 144) | below(256) << 12,
                     9 => [x_form(31, d, 0, 0, 19), 0x7c0902a6 | d << 21][below(2) as usize],
@@ -3481,19 +3836,35 @@ int main(void) {
             c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
             table.push_str(&format!("{{fn_{entry:08X}, fn_{copy:08X}}},\n"));
         }
-        c.push_str(&format!("const Pair programs[] = {{\n{table}}};\nconst unsigned count = {};\n", programs.len()));
+        c.push_str(&format!(
+            "const Pair programs[] = {{\n{table}}};\nconst unsigned count = {};\n",
+            programs.len()
+        ));
         #[cfg(target_arch = "aarch64")]
         {
             ir = ir
-                .replacen("@arm64 = internal unnamed_addr constant i1 false", "@arm64 = internal unnamed_addr constant i1 true", 1)
+                .replacen(
+                    "@arm64 = internal unnamed_addr constant i1 false",
+                    "@arm64 = internal unnamed_addr constant i1 true",
+                    1,
+                )
                 .replace("\"target-features\"=\"-vzeroupper\"", "");
         }
-        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-integer")).unwrap();
-        let [ll, source, exe] = ["integer.ll", "integer.c", "integer"].map(|name| scratch.path.join(name));
+        let scratch =
+            crate::title::Staging::new(&std::env::temp_dir().join("llvm-integer")).unwrap();
+        let [ll, source, exe] =
+            ["integer.ll", "integer.c", "integer"].map(|name| scratch.path.join(name));
         std::fs::write(&ll, ir).unwrap();
         std::fs::write(&source, c).unwrap();
         let built = Command::new("clang")
-            .args(["-O2", "-w", "-frounding-math", "-ffp-contract=off", "-fno-strict-aliasing", "-Iruntime"])
+            .args([
+                "-O2",
+                "-w",
+                "-frounding-math",
+                "-ffp-contract=off",
+                "-fno-strict-aliasing",
+                "-Iruntime",
+            ])
             .args([&source, &ll])
             .arg("-lm")
             .arg("-o")
@@ -3502,6 +3873,11 @@ int main(void) {
             .unwrap();
         assert!(built.success());
         let out = Command::new(&exe).output().unwrap();
-        assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

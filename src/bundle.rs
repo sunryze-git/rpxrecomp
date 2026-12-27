@@ -139,8 +139,14 @@ mod tests {
         let scratch = scratch();
         for contents in ["first", "second"] {
             finish(&scratch.path, contents).unwrap();
-            assert_eq!(names(&scratch.path), ["build", "demo", "demo.so", "demo.sources"]);
-            assert_eq!(fs::read_to_string(scratch.path.join("demo.so")).unwrap(), contents);
+            assert_eq!(
+                names(&scratch.path),
+                ["build", "demo", "demo.so", "demo.sources"]
+            );
+            assert_eq!(
+                fs::read_to_string(scratch.path.join("demo.so")).unwrap(),
+                contents
+            );
         }
     }
 
@@ -153,8 +159,14 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         fs::write(build.dir.join("demo.so"), "partial").unwrap();
         drop(build);
-        assert_eq!(names(&scratch.path), ["build", "demo", "demo.so", "demo.sources"]);
-        assert_eq!(fs::read_to_string(scratch.path.join("demo.so")).unwrap(), "first");
+        assert_eq!(
+            names(&scratch.path),
+            ["build", "demo", "demo.so", "demo.sources"]
+        );
+        assert_eq!(
+            fs::read_to_string(scratch.path.join("demo.so")).unwrap(),
+            "first"
+        );
     }
 
     #[test]
@@ -177,7 +189,10 @@ mod tests {
         let build = Build::new(scratch.path.clone(), false).unwrap();
         assert!(build.check("demo", true, &[]).is_err());
         drop(build);
-        assert_eq!(fs::read_to_string(scratch.path.join("demo.so")).unwrap(), "handwritten");
+        assert_eq!(
+            fs::read_to_string(scratch.path.join("demo.so")).unwrap(),
+            "handwritten"
+        );
         assert_eq!(names(&scratch.path), ["build", "demo.so"]);
     }
 

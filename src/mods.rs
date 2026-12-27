@@ -126,10 +126,7 @@ fn valid_version(s: &str) -> bool {
 fn valid_preset(name: &str, value: &str) -> bool {
     let digits = value.split(['e', 'E']).next().unwrap_or_default();
     name.strip_prefix('$').is_some_and(|name| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     }) && value.starts_with(|c: char| c == '-' || c.is_ascii_digit())
         && value
             .bytes()
@@ -193,8 +190,7 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
                 m.data_patches.push(address(key)?);
             }
             "presets" => {
-                if !valid_preset(key, value)
-                    || m.presets.insert(key.into(), value.into()).is_some()
+                if !valid_preset(key, value) || m.presets.insert(key.into(), value.into()).is_some()
                 {
                     return Err(invalid());
                 }

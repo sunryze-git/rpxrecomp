@@ -292,8 +292,12 @@ fn lock(root: &Path) -> Result<Lock, String> {
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.try_lock()
-        .map_err(|_| format!("{}: the storage is in use by another process", root.display()))?;
+    file.try_lock().map_err(|_| {
+        format!(
+            "{}: the storage is in use by another process",
+            root.display()
+        )
+    })?;
     Ok(Lock(file))
 }
 
@@ -1609,7 +1613,11 @@ mod tests {
         // What a stopped installation left is no source, and choosing it does not remove it.
         let stopped = title.with_file_name(".rpxrecomp-1-0.partial");
         title::copy_tree(&game, &stopped).unwrap();
-        assert!(install_game(&stopped, &nand).unwrap_err().contains("overlaps"));
+        assert!(
+            install_game(&stopped, &nand)
+                .unwrap_err()
+                .contains("overlaps")
+        );
         assert!(stopped.exists());
     }
 

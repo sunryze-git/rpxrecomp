@@ -163,7 +163,10 @@ impl<'a> Output<'a> {
         }
         let staged = self.staging.path.join(RUNTIME_LINK);
         std::os::unix::fs::symlink(&runtime, &staged)?;
-        self.owned.insert(RUNTIME_LINK.to_owned(), identity(&staged.symlink_metadata()?));
+        self.owned.insert(
+            RUNTIME_LINK.to_owned(),
+            identity(&staged.symlink_metadata()?),
+        );
         self.pending.push(RUNTIME_LINK.to_owned());
         Ok(RUNTIME_LINK.to_owned())
     }
@@ -198,7 +201,9 @@ pub(crate) fn publish(from: &Path, to: &Path, records: &Path, files: &[String]) 
         let path = records.join(file);
         let path = file.strip_prefix("../").map_or(path, |name| to.join(name));
         if !targets.contains(&path)
-            && path.symlink_metadata().is_ok_and(|meta| identity(&meta) == *stamp)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|meta| identity(&meta) == *stamp)
         {
             fs::remove_file(&path)?;
         }
@@ -250,9 +255,14 @@ mod tests {
             // The next build follows a runtime that moved, without a change to its Makefile.
             let mut out = Output::new(&output, &[]).unwrap();
             let name = out.runtime(&runtime).unwrap();
-            out.makefile(&format!("RUNTIME := {name}\n"), "test").unwrap();
+            out.makefile(&format!("RUNTIME := {name}\n"), "test")
+                .unwrap();
             crate::run_make(&output, "all").unwrap();
-            assert!(fs::read_to_string(output.join("copy")).unwrap().contains(place));
+            assert!(
+                fs::read_to_string(output.join("copy"))
+                    .unwrap()
+                    .contains(place)
+            );
         }
         let mut out = Output::new(&output, &[]).unwrap();
         assert_eq!(out.runtime(Path::new("/")).unwrap(), "/");
@@ -277,7 +287,11 @@ mod tests {
             let output = scratch.path.join(name);
             let mut out = Output::new(&output, &[]).unwrap();
             let runtime = out.runtime(&runtime).unwrap();
-            out.makefile(&format!("RUNTIME := {runtime}\nMEM_BASE := 0x1\n"), "recomp").unwrap();
+            out.makefile(
+                &format!("RUNTIME := {runtime}\nMEM_BASE := 0x1\n"),
+                "recomp",
+            )
+            .unwrap();
             crate::run_make(&output, "host").unwrap();
             assert!(output.join("built").exists(), "{name}");
             assert!(!output.join("made").exists() && !output.join("expanded").exists());
@@ -325,18 +339,35 @@ echo '#!/bin/sh' >"$2" && chmod +x "$2""##;
             let output = scratch.path.join(name);
             let mut out = Output::new(&output, &[]).unwrap();
             let runtime = out.runtime(&runtime).unwrap();
-            out.makefile(&format!("RUNTIME := {runtime}\nMEM_BASE := 0x1\n"), "recomp").unwrap();
+            out.makefile(
+                &format!("RUNTIME := {runtime}\nMEM_BASE := 0x1\n"),
+                "recomp",
+            )
+            .unwrap();
             let make = |arguments: &[&str]| {
                 let mut command = std::process::Command::new("make");
-                command.arg("-C").arg(&output).args(["-f", "Makefile", "CXX=compiler"]).args(arguments);
-                assert!(command.env("PATH", &path).status().unwrap().success(), "{name}: {arguments:?}");
+                command
+                    .arg("-C")
+                    .arg(&output)
+                    .args(["-f", "Makefile", "CXX=compiler"])
+                    .args(arguments);
+                assert!(
+                    command.env("PATH", &path).status().unwrap().success(),
+                    "{name}: {arguments:?}"
+                );
             };
             make(&["host"]);
             assert!(output.join("linked").exists(), "{name}");
-            assert!(output.join("build/recomp/host/gx2_texel_spv.inc").exists(), "{name}");
+            assert!(
+                output.join("build/recomp/host/gx2_texel_spv.inc").exists(),
+                "{name}"
+            );
             script(&output.join("build/recomp/host/cafe"), "touch ran");
             make(&["-o", "app.so", "app"]);
-            let run = std::process::Command::new("./app").current_dir(&output).status().unwrap();
+            let run = std::process::Command::new("./app")
+                .current_dir(&output)
+                .status()
+                .unwrap();
             assert!(run.success() && output.join("ran").exists(), "{name}");
             assert!(!output.join("made").exists(), "{name}");
         }
@@ -364,13 +395,7 @@ echo '#!/bin/sh' >"$2" && chmod +x "$2""##;
 
     #[test]
     fn handwritten_outputs_and_legacy_makefiles_are_never_claimed() {
-        for name in [
-            "Makefile",
-            "code_000.c",
-            "code_000.o",
-            "iosu.so",
-            MANIFEST,
-        ] {
+        for name in ["Makefile", "code_000.c", "code_000.o", "iosu.so", MANIFEST] {
             let scratch = Staging::new(&std::env::temp_dir().join("output")).unwrap();
             let path = scratch.path.join(name);
             fs::write(&path, "handwritten").unwrap();
@@ -427,7 +452,11 @@ echo '#!/bin/sh' >"$2" && chmod +x "$2""##;
             .collect();
         fs::write(&manifest, format!("{header}\n{records}")).unwrap();
         let copy = scratch.path.join("copy");
-        let copied = std::process::Command::new("cp").arg("-a").arg(&first).arg(&copy).status();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&first)
+            .arg(&copy)
+            .status();
         assert!(copied.unwrap().success());
         for dir in [&first, &copy] {
             generate(dir, b"another").unwrap();
@@ -458,7 +487,10 @@ echo '#!/bin/sh' >"$2" && chmod +x "$2""##;
                 "no record" => {
                     let manifest = dir.join(MANIFEST);
                     let text = fs::read_to_string(&manifest).unwrap();
-                    let others: Vec<_> = text.lines().filter(|line| !line.ends_with("\tcode_000.c")).collect();
+                    let others: Vec<_> = text
+                        .lines()
+                        .filter(|line| !line.ends_with("\tcode_000.c"))
+                        .collect();
                     assert_eq!(others.len() + 1, text.lines().count());
                     fs::write(&manifest, others.join("\n") + "\n").unwrap();
                 }

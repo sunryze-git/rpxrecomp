@@ -11,7 +11,14 @@ fn write(path: &Path, bytes: &[u8]) {
 }
 
 fn run(arguments: &[&Path]) {
-    assert!(Command::new(PROGRAM).arg("nand").args(arguments).status().unwrap().success());
+    assert!(
+        Command::new(PROGRAM)
+            .arg("nand")
+            .args(arguments)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 /// A console storage with a ticket for the game, and the game's dump without its program.

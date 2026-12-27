@@ -112,7 +112,9 @@ impl GuestJumps {
                 )
             });
             let stored: BTreeSet<u32> = code().filter_map(|(_, w)| ppc::stores_to_r3(w)).collect();
-            let link = code().filter_map(|(_, w)| ppc::mflr(w)).any(|r| stored.contains(&r));
+            let link = code()
+                .filter_map(|(_, w)| ppc::mflr(w))
+                .any(|r| stored.contains(&r));
             if leaf && link && stored.contains(&1) {
                 jumps.setjmps.insert(function.entry);
             }
@@ -445,11 +447,19 @@ impl Emitter<'_> {
         {
             return None;
         }
-        crate::emit_llvm::lower(self.program, f, self.options.interrupt_tests, self.import_prefix, |target| {
-            !hooks.contains(&target) && !self.host_functions.contains_key(&target)
-                && !self.save_points.contains(&target) && !self.jumps.setjmps.contains(&target)
-                && !self.jumps.longjmps.contains(&target)
-        })
+        crate::emit_llvm::lower(
+            self.program,
+            f,
+            self.options.interrupt_tests,
+            self.import_prefix,
+            |target| {
+                !hooks.contains(&target)
+                    && !self.host_functions.contains_key(&target)
+                    && !self.save_points.contains(&target)
+                    && !self.jumps.setjmps.contains(&target)
+                    && !self.jumps.longjmps.contains(&target)
+            },
+        )
     }
 
     /// Writes the function. The registers it uses in loops live in locals, loaded at entry and
@@ -545,7 +555,11 @@ impl Emitter<'_> {
         let has_buffer = |line: &&Line| {
             line.text.contains("ppc_save_point") || line.text.contains("ppc_guest_setjmp")
         };
-        let buffers: Vec<u32> = lines.iter().filter(has_buffer).map(|line| line.addr).collect();
+        let buffers: Vec<u32> = lines
+            .iter()
+            .filter(has_buffer)
+            .map(|line| line.addr)
+            .collect();
         if !buffers.is_empty() {
             writeln!(
                 out,
@@ -791,7 +805,6 @@ fn c_string(text: &str) -> String {
     literal
 }
 
-
 /// The bundle's file name for a program named `stem`. The generated Makefile and its recipes expand
 /// the name, so each ASCII byte that make or the shell could act on is written as `_` and two hex digits.
 pub fn bundle_name(stem: &str) -> String {
@@ -838,11 +851,7 @@ fn source_abi() -> &'static str {
     version.lines().next().unwrap()
 }
 
-fn tables<'a>(
-    modules: &'a [Module<'a>],
-    hooks: &BTreeSet<u32>,
-    title_id: u64,
-) -> String {
+fn tables<'a>(modules: &'a [Module<'a>], hooks: &BTreeSet<u32>, title_id: u64) -> String {
     let main = modules[0].program.rpx;
     // This file holds the bundle's state that ppc.h declares.
     let mut text = format!(
@@ -953,13 +962,7 @@ fn tables<'a>(
     let mut fixup_bytes: Vec<u8> = Vec::new();
     let mut count = 0u32;
     for (module_index, module) in modules.iter().enumerate() {
-        for section in module
-            .program
-            .rpx
-            .sections
-            .iter()
-            .filter(|s| s.is_loaded())
-        {
+        for section in module.program.rpx.sections.iter().filter(|s| s.is_loaded()) {
             let file_idx = section.file_section_index.map_or(-1i32, |i| i as i32);
             let mut i = 0;
             while i < section.data.len() {
@@ -1090,7 +1093,10 @@ fn tables<'a>(
 pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> io::Result<Stats> {
     let name = options.app.strip_prefix("../").unwrap_or(&options.app);
     if bundle_name(name) != name {
-        return Err(io::Error::other(format!("{:?}: not a bundle name", options.app)));
+        return Err(io::Error::other(format!(
+            "{:?}: not a bundle name",
+            options.app
+        )));
     }
     output.check(&options.app)?;
     output.check(&format!("{}.so", options.app))?;
@@ -1107,8 +1113,15 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             Slot::Master
         });
     if options.llvm {
-        let gather = if options.real_gx2 { "#define PPC_GATHER_PIPE 1\n" } else { "" };
-        output.named_chunk("llvm_bridge", format!("{gather}#include \"llvm_bridge.h\"\n").as_bytes())?;
+        let gather = if options.real_gx2 {
+            "#define PPC_GATHER_PIPE 1\n"
+        } else {
+            ""
+        };
+        output.named_chunk(
+            "llvm_bridge",
+            format!("{gather}#include \"llvm_bridge.h\"\n").as_bytes(),
+        )?;
         rules.push_str("export RPX_LLVM := 1\nllvm_bridge.o: $(RUNTIME)/llvm_bridge.h\n");
     }
     let mut headers = Vec::new();
@@ -1142,7 +1155,10 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             if hooked {
                 hooks.insert(addr);
             }
-            if options.llvm && !hooked && let Some(body) = emitter.llvm(function, &module.overrides.hooks) {
+            if options.llvm
+                && !hooked
+                && let Some(body) = emitter.llvm(function, &module.overrides.hooks)
+            {
                 if ir.last().is_none_or(|chunk| chunk.bytes >= 4 * CHUNK_BYTES) {
                     ir.push(Default::default());
                 }
@@ -1160,10 +1176,17 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             flush(&mut chunk)?;
         }
         if options.llvm {
-            eprintln!("{name}: LLVM {count}/{} functions", module.program.functions.len());
+            eprintln!(
+                "{name}: LLVM {count}/{} functions",
+                module.program.functions.len()
+            );
             let direct = crate::emit_llvm::Chunk::direct_entries(&ir);
             for (n, chunk) in ir.into_iter().enumerate() {
-                let text = format!("{}{}", crate::emit_llvm::header(options.real_gx2), chunk.finish(&direct));
+                let text = format!(
+                    "{}{}",
+                    crate::emit_llvm::header(options.real_gx2),
+                    chunk.finish(&direct)
+                );
                 let stem = format!("{name}_ir_{n:03}");
                 output.check(&format!("{stem}.o"))?;
                 output.write(&format!("{stem}.ll"), text.as_bytes())?;
@@ -1260,8 +1283,8 @@ pub fn emit_mixed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use crate::rpx::Rpx;
+    use std::fs;
 
     fn emit_all(rpx: &Rpx) -> String {
         emit_with(rpx, &BTreeMap::new(), &BTreeSet::new(), false)
@@ -1331,9 +1354,16 @@ mod tests {
                 .args(["-j2", "app.so"])
                 .output()
                 .unwrap();
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
             assert!(scratch.path.join("app.so.build.json").is_file());
-            fs::metadata(scratch.path.join("mod_gx2_000.o")).unwrap().modified().unwrap()
+            fs::metadata(scratch.path.join("mod_gx2_000.o"))
+                .unwrap()
+                .modified()
+                .unwrap()
         };
         let before = build(&main);
         main.imports.push(import());
@@ -1344,7 +1374,11 @@ mod tests {
                 .args(["-j2", "app"])
                 .output()
                 .unwrap();
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
             fs::read_to_string(scratch.path.join(".rpxrecomp-files")).unwrap()
         };
         let manifest_once = run_make();
@@ -1358,7 +1392,10 @@ mod tests {
         // A backslash before a newline splices the lines of a C file.
         let text = "x\\\n\"\r\t??/ */ \u{1}7\u{7f}é\u{2028}";
         let literal = c_string(text);
-        assert!(literal.bytes().all(|byte| (b' '..=b'~').contains(&byte)), "{literal}");
+        assert!(
+            literal.bytes().all(|byte| (b' '..=b'~').contains(&byte)),
+            "{literal}"
+        );
         let bytes: Vec<String> = text.bytes().map(|byte| byte.to_string()).collect();
         crate::tests::run_c(&format!(
             "#include <string.h>\nstatic const unsigned char bytes[] = {{{}, 0}};\n\
@@ -1410,7 +1447,11 @@ mod tests {
             overrides: Overrides::default(),
         }];
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("abi")).unwrap();
-        fs::write(scratch.path.join("recomp_funcs.h"), "#include \"ppc.h\"\nvoid fn_00001000(PPCContext *c);\n").unwrap();
+        fs::write(
+            scratch.path.join("recomp_funcs.h"),
+            "#include \"ppc.h\"\nvoid fn_00001000(PPCContext *c);\n",
+        )
+        .unwrap();
         let compile = |text: &str| {
             fs::write(scratch.path.join("tables.c"), text).unwrap();
             let out = std::process::Command::new("cc")
@@ -1430,7 +1471,10 @@ mod tests {
         // Sources from before version 7 name none.
         for other in ["", "#define RECOMP_SOURCE_ABI 6\n"] {
             let (built, errors) = compile(&text.replace(&line, other));
-            assert!(!built && errors.contains("Translate the program again"), "{errors}");
+            assert!(
+                !built && errors.contains("Translate the program again"),
+                "{errors}"
+            );
         }
     }
 
@@ -1472,12 +1516,7 @@ mod tests {
                 .current_dir(&scratch.path)
                 .args(["-std=gnu2x", "-O1", "-w", "-shared", "-fPIC", "-I"])
                 .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
-                .args([
-                    "mod_main_000.c",
-                    "recomp_tables.c",
-                    "-o",
-                    "hooks.so",
-                ])
+                .args(["mod_main_000.c", "recomp_tables.c", "-o", "hooks.so",])
                 .status()
                 .unwrap()
                 .success()
@@ -1598,7 +1637,11 @@ mod tests {
     fn each_call_to_a_save_point_has_its_own_jump_buffer() {
         // 0x1000 (entry): bl 0x100C; 0x1004: bl 0x100C; 0x1008: b 0x100C; 0x100C: blr
         let out = emit_with(
-            &Rpx::from_code(0x1000, 0x1000, &[0x4800_000D, 0x4800_0009, 0x4800_0004, 0x4E80_0020]),
+            &Rpx::from_code(
+                0x1000,
+                0x1000,
+                &[0x4800_000D, 0x4800_0009, 0x4800_0004, 0x4E80_0020],
+            ),
             &BTreeMap::new(),
             &BTreeSet::from([0x100C]),
             false,
@@ -1606,7 +1649,10 @@ mod tests {
         let entry =
             &out[out.find("void fn_00001000").unwrap()..out.find("void fn_0000100C").unwrap()];
         for site in ["00001000", "00001004"] {
-            assert!(entry.contains(&format!("jmp_buf ppc_jb_{site};")), "{entry}");
+            assert!(
+                entry.contains(&format!("jmp_buf ppc_jb_{site};")),
+                "{entry}"
+            );
             assert!(entry.contains(&format!(
                 "if (!ppc_setjmp(c, ppc_jb_{site})) {{ ppc_save_point(c, &ppc_jb_{site}, ppc_scope.frame);"
             )));
@@ -1867,7 +1913,10 @@ int main(void) {{
                 0x4E80_0020,
             ],
         );
-        rpx.add_data(0x1000_0000, &[0xF000_1034, 0xF000_102C, 0xF000_1034, 0xF000_102C, 0]);
+        rpx.add_data(
+            0x1000_0000,
+            &[0xF000_1034, 0xF000_102C, 0xF000_1034, 0xF000_102C, 0],
+        );
         let out = emit_all(&rpx);
         assert!(out.contains(
             "switch (c->ctr) { case 0x102c: goto L_0000102C; case 0x1034: goto L_00001034; default:"
@@ -1974,7 +2023,13 @@ int main(void) {{
         let out = emit_all(&Rpx::from_code(
             0x1000,
             0x1000,
-            &[0x4182_0011, 0x4C82_0421, 0x4C82_0021, 0x4E80_0020, 0x4E80_0020],
+            &[
+                0x4182_0011,
+                0x4C82_0421,
+                0x4C82_0021,
+                0x4E80_0020,
+                0x4E80_0020,
+            ],
         ));
         assert!(out.contains("c->lr = 0x1004; if ((c->cr[0] & 2)) { fn_00001010(c);  }"));
         assert!(out.contains("c->lr = 0x1008; if (!(c->cr[0] & 2)) { ppc_lookup(c->ctr)(c);  }"));
@@ -1999,12 +2054,24 @@ int main(void) {{
         words.extend([0x3860_0100, 0x4800_0035, 0x3860_0063]);
         words.extend(epilogue);
         words.extend([0x6000_0000, 0x6000_0000]);
-        words.extend([0x7C08_02A6, 0x9003_0000, 0x9023_0004, 0x3860_0000, 0x4E80_0020]);
+        words.extend([
+            0x7C08_02A6,
+            0x9003_0000,
+            0x9023_0004,
+            0x3860_0000,
+            0x4E80_0020,
+        ]);
         words.extend(prologue);
         words.extend([0x3880_0007, 0x4800_001D, 0x3860_0037]);
         words.extend(epilogue);
         words.push(0x6000_0000);
-        words.extend([0x8003_0000, 0x7C08_03A6, 0x8023_0004, 0x7C83_2378, 0x4E80_0020]);
+        words.extend([
+            0x8003_0000,
+            0x7C08_03A6,
+            0x8023_0004,
+            0x7C83_2378,
+            0x4E80_0020,
+        ]);
         Rpx::from_code(0x1000, 0x1000, &words)
     }
 
@@ -2084,8 +2151,20 @@ int main(void) {{
         };
         let functions = [
             framed(0x1000, 0x1040, Some(0x100)),
-            vec![0x7C08_02A6, 0x9003_0000, 0x9023_0004, 0x3860_0000, 0x4E80_0020],
-            vec![0x8003_0000, 0x7C08_03A6, 0x8023_0004, 0x3860_0001, 0x4E80_0020],
+            vec![
+                0x7C08_02A6,
+                0x9003_0000,
+                0x9023_0004,
+                0x3860_0000,
+                0x4E80_0020,
+            ],
+            vec![
+                0x8003_0000,
+                0x7C08_03A6,
+                0x8023_0004,
+                0x3860_0001,
+                0x4E80_0020,
+            ],
             framed(0x10C0, 0x1100, None),
             framed(0x1100, 0x1080, Some(0x100)),
         ];

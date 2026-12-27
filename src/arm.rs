@@ -17,8 +17,12 @@ pub enum Flow {
     Return,
     CondReturn,
     /// Continues at the address in `t`, with its mode in bit 0 when `interworks`.
-    Indirect { interworks: bool },
-    CondIndirect { interworks: bool },
+    Indirect {
+        interworks: bool,
+    },
+    CondIndirect {
+        interworks: bool,
+    },
     /// Calls the address in `t` (BLX register), returning to the next instruction.
     IndirectCall,
     CondIndirectCall,
@@ -87,18 +91,37 @@ fn reg(n: u32, pc: u32) -> String {
 
 /// The C lvalue a load of register `r` writes; a load of PC goes to `t`.
 fn load_target(r: u32) -> String {
-    if r == 15 { "t".to_string() } else { format!("c->r[{r}]") }
+    if r == 15 {
+        "t".to_string()
+    } else {
+        format!("c->r[{r}]")
+    }
 }
 
 /// The address setup of a single load or store, and the base writeback that follows the access.
-fn address(rn: u32, pc: u32, pre: bool, up: bool, offset: &str, writeback: bool) -> (String, String) {
+fn address(
+    rn: u32,
+    pc: u32,
+    pre: bool,
+    up: bool,
+    offset: &str,
+    writeback: bool,
+) -> (String, String) {
     let sign = if up { "+" } else { "-" };
     let head = format!(
         "uint32_t b = {}; uint32_t a = {}; ",
         reg(rn, pc),
-        if pre { format!("b {sign} {offset}") } else { "b".into() }
+        if pre {
+            format!("b {sign} {offset}")
+        } else {
+            "b".into()
+        }
     );
-    let update = if writeback && rn != 15 { format!("c->r[{rn}] = b {sign} {offset}; ") } else { String::new() };
+    let update = if writeback && rn != 15 {
+        format!("c->r[{rn}] = b {sign} {offset}; ")
+    } else {
+        String::new()
+    };
     (head, update)
 }
 
@@ -272,7 +295,10 @@ fn data_processing(word: u32, addr: u32) -> Insn {
             return b.text("t = c->r[14];").flow(Flow::Return).done();
         }
         text.push_str(&format!("t = {plain};"));
-        return b.text(text).flow(Flow::Indirect { interworks: false }).done();
+        return b
+            .text(text)
+            .flow(Flow::Indirect { interworks: false })
+            .done();
     }
     if op == 0xD && !immediate && word & 0xFFF == 0xF && rd == 14 && !set {
         b.insn.links_next = true;
@@ -291,12 +317,18 @@ fn multiply(word: u32) -> Insn {
         let accumulate = word >> 21 & 1 != 0;
         let mut text = format!(
             "c->r[{rd}] = c->r[{rm}] * c->r[{rs}]{};",
-            if accumulate { format!(" + c->r[{rn}]") } else { String::new() }
+            if accumulate {
+                format!(" + c->r[{rn}]")
+            } else {
+                String::new()
+            }
         );
         if set {
             text.push_str(&format!(" arm_nz(c, c->r[{rd}]);"));
         }
-        return Builder::new(4, if accumulate { "mla" } else { "mul" }).text(text).done();
+        return Builder::new(4, if accumulate { "mla" } else { "mul" })
+            .text(text)
+            .done();
     }
     let signed = word >> 22 & 1 != 0;
     let accumulate = word >> 21 & 1 != 0;
@@ -308,7 +340,11 @@ fn multiply(word: u32) -> Insn {
     };
     let mut text = format!(
         "uint64_t p = {product}{}; c->r[{lo}] = (uint32_t)p; c->r[{hi}] = (uint32_t)(p >> 32);",
-        if accumulate { format!(" + ((uint64_t)c->r[{hi}] << 32 | c->r[{lo}])") } else { String::new() }
+        if accumulate {
+            format!(" + ((uint64_t)c->r[{hi}] << 32 | c->r[{lo}])")
+        } else {
+            String::new()
+        }
     );
     if set {
         text.push_str(" c->n = (uint32_t)(p >> 63); c->z = p == 0;");
@@ -374,7 +410,10 @@ fn extra_load_store(word: u32, addr: u32) -> Insn {
             if rd & 1 != 0 || rd == 14 {
                 return unsupported(4, addr, word);
             }
-            text.push_str(&format!("ist32(a, c->r[{rd}]); ist32(a + 4, c->r[{}]); ", rd + 1));
+            text.push_str(&format!(
+                "ist32(a, c->r[{rd}]); ist32(a + 4, c->r[{}]); ",
+                rd + 1
+            ));
             text.push_str(&update);
         }
         _ => return unsupported(4, addr, word),
@@ -400,13 +439,20 @@ fn load_store(word: u32, addr: u32, code: &dyn Code) -> Insn {
     };
     // A literal load from read-only code is a constant.
     if !register && rn == 15 && pre && !writeback && load && !byte {
-        let at = if up { pc.wrapping_add(word & 0xFFF) } else { pc.wrapping_sub(word & 0xFFF) };
+        let at = if up {
+            pc.wrapping_add(word & 0xFFF)
+        } else {
+            pc.wrapping_sub(word & 0xFFF)
+        };
         if let Some(value) = code.code_word(at) {
             let mut b = Builder::new(4, name);
             b.insn.literal = Some(value);
             b.insn.literal_reg = Some(rd);
             if rd == 15 {
-                return b.text(format!("t = {value:#x}u;")).flow(Flow::Indirect { interworks: true }).done();
+                return b
+                    .text(format!("t = {value:#x}u;"))
+                    .flow(Flow::Indirect { interworks: true })
+                    .done();
             }
             return b.text(format!("c->r[{rd}] = {value:#x}u;")).done();
         }
@@ -422,13 +468,20 @@ fn load_store(word: u32, addr: u32, code: &dyn Code) -> Insn {
     };
     let (mut text, update) = address(rn, pc, pre, up, &offset, writeback);
     if load {
-        text.push_str(&format!("uint32_t v = {}; ", if byte { "ild8(a)" } else { "ild32(a)" }));
+        text.push_str(&format!(
+            "uint32_t v = {}; ",
+            if byte { "ild8(a)" } else { "ild32(a)" }
+        ));
         text.push_str(&update);
         if rd == 15 {
             text.push_str("t = v;");
             // `ldr pc, [sp], #4` pops the return address.
             let pops = rn == 13 && !pre && up && !register && word & 0xFFF == 4;
-            let flow = if pops { Flow::Return } else { Flow::Indirect { interworks: true } };
+            let flow = if pops {
+                Flow::Return
+            } else {
+                Flow::Indirect { interworks: true }
+            };
             return Builder::new(4, name).text(text).flow(flow).done();
         }
         text.push_str(&format!("c->r[{rd}] = v;"));
@@ -439,7 +492,10 @@ fn load_store(word: u32, addr: u32, code: &dyn Code) -> Insn {
         return b.done();
     }
     let value = reg(rd, addr.wrapping_add(12));
-    text.push_str(&format!("{}(a, {value}); ", if byte { "ist8" } else { "ist32" }));
+    text.push_str(&format!(
+        "{}(a, {value}); ",
+        if byte { "ist8" } else { "ist32" }
+    ));
     text.push_str(&update);
     Builder::new(4, name).text(text.trim_end()).done()
 }
@@ -462,7 +518,11 @@ fn block_transfer(word: u32, addr: u32) -> Insn {
         (false, false) => format!("b - {}", 4 * count - 4),
         (true, false) => format!("b - {}", 4 * count),
     };
-    let end = if up { format!("b + {}", 4 * count) } else { format!("b - {}", 4 * count) };
+    let end = if up {
+        format!("b + {}", 4 * count)
+    } else {
+        format!("b - {}", 4 * count)
+    };
     let mut text = format!("uint32_t b = c->r[{rn}]; uint32_t a = {start}; ");
     let name;
     let mut flow = Flow::Next;
@@ -477,12 +537,20 @@ fn block_transfer(word: u32, addr: u32) -> Insn {
         // A pop, or an APCS frame epilogue (`ldmdb fp, {.., sp, pc}`), which restores sp with pc.
         if mask & 0x8000 != 0 {
             let returns = rn == 13 && writeback && up && !pre || mask & 0x2000 != 0;
-            flow = if returns { Flow::Return } else { Flow::Indirect { interworks: true } };
+            flow = if returns {
+                Flow::Return
+            } else {
+                Flow::Indirect { interworks: true }
+            };
         }
     } else {
         name = "stm";
         for (n, r) in list(mask).enumerate() {
-            text.push_str(&format!("ist32(a + {}, {}); ", 4 * n, reg(r, addr.wrapping_add(12))));
+            text.push_str(&format!(
+                "ist32(a + {}, {}); ",
+                4 * n,
+                reg(r, addr.wrapping_add(12))
+            ));
         }
         if writeback {
             text.push_str(&format!("c->r[{rn}] = {end}; "));
@@ -514,12 +582,18 @@ fn dsp_multiply(word: u32) -> Insn {
             Builder::new(4, "smla").text(text).done()
         }
         1 => {
-            let product = format!("(int32_t)(((int64_t)(int32_t)c->r[{rm}] * {}) >> 16)", half(rs, y));
+            let product = format!(
+                "(int32_t)(((int64_t)(int32_t)c->r[{rm}] * {}) >> 16)",
+                half(rs, y)
+            );
             if x == 0 {
-                let text = format!("c->r[{rd}] = arm_qadd_flag(c, {product}, (int32_t)c->r[{rn}]);");
+                let text =
+                    format!("c->r[{rd}] = arm_qadd_flag(c, {product}, (int32_t)c->r[{rn}]);");
                 Builder::new(4, "smlaw").text(text).done()
             } else {
-                Builder::new(4, "smulw").text(format!("c->r[{rd}] = (uint32_t){product};")).done()
+                Builder::new(4, "smulw")
+                    .text(format!("c->r[{rd}] = (uint32_t){product};"))
+                    .done()
             }
         }
         2 => {
@@ -532,7 +606,11 @@ fn dsp_multiply(word: u32) -> Insn {
             Builder::new(4, "smlal").text(text).done()
         }
         _ => {
-            let text = format!("c->r[{rd}] = (uint32_t)({} * {});", half(rm, x), half(rs, y));
+            let text = format!(
+                "c->r[{rd}] = (uint32_t)({} * {});",
+                half(rm, x),
+                half(rs, y)
+            );
             Builder::new(4, "smul").text(text).done()
         }
     }
@@ -545,14 +623,22 @@ fn misc(word: u32, addr: u32) -> Option<Insn> {
         if word >> 22 & 1 != 0 {
             return Some(unsupported(4, addr, word));
         }
-        return Some(Builder::new(4, "mrs").text(format!("c->r[{rd}] = arm_cpsr(c);")).done());
+        return Some(
+            Builder::new(4, "mrs")
+                .text(format!("c->r[{rd}] = arm_cpsr(c);"))
+                .done(),
+        );
     }
     if word & 0x0FB0_FFF0 == 0x0120_F000 {
         if word >> 22 & 1 != 0 {
             return Some(unsupported(4, addr, word));
         }
         let fields = word >> 16 & 0xF;
-        let text = if fields & 8 != 0 { format!("arm_set_flags(c, c->r[{}]);", word & 0xF) } else { String::new() };
+        let text = if fields & 8 != 0 {
+            format!("arm_set_flags(c, c->r[{}]);", word & 0xF)
+        } else {
+            String::new()
+        };
         return Some(Builder::new(4, "msr").text(text).done());
     }
     if word & 0x0FFF_FFF0 == 0x012F_FF10 {
@@ -562,7 +648,9 @@ fn misc(word: u32, addr: u32) -> Option<Insn> {
         return Some(if rm == 14 {
             b.text("t = c->r[14];").flow(Flow::Return).done()
         } else {
-            b.text(format!("t = {};", reg(rm, addr.wrapping_add(8)))).flow(Flow::Indirect { interworks: true }).done()
+            b.text(format!("t = {};", reg(rm, addr.wrapping_add(8))))
+                .flow(Flow::Indirect { interworks: true })
+                .done()
         });
     }
     if word & 0x0FFF_FFF0 == 0x012F_FF30 {
@@ -575,20 +663,32 @@ fn misc(word: u32, addr: u32) -> Option<Insn> {
         );
     }
     if word & 0x0FFF_0FF0 == 0x016F_0F10 {
-        let text = format!("c->r[{}] = arm_clz(c->r[{}]);", word >> 12 & 0xF, word & 0xF);
+        let text = format!(
+            "c->r[{}] = arm_clz(c->r[{}]);",
+            word >> 12 & 0xF,
+            word & 0xF
+        );
         return Some(Builder::new(4, "clz").text(text).done());
     }
     if word & 0x0F90_00F0 == 0x0100_0050 {
         let (rd, rn, rm) = (word >> 12 & 0xF, word >> 16 & 0xF, word & 0xF);
         let op = word >> 21 & 3;
-        let doubled = if op >= 2 { format!("arm_qadd_sat(c, (int32_t)c->r[{rn}], (int32_t)c->r[{rn}])") } else { format!("(int32_t)c->r[{rn}]") };
+        let doubled = if op >= 2 {
+            format!("arm_qadd_sat(c, (int32_t)c->r[{rn}], (int32_t)c->r[{rn}])")
+        } else {
+            format!("(int32_t)c->r[{rn}]")
+        };
         let expr = if op & 1 == 0 {
             format!("arm_qadd_sat(c, (int32_t)c->r[{rm}], {doubled})")
         } else {
             format!("arm_qsub_sat(c, (int32_t)c->r[{rm}], {doubled})")
         };
         let name = ["qadd", "qsub", "qdadd", "qdsub"][op as usize];
-        return Some(Builder::new(4, name).text(format!("c->r[{rd}] = (uint32_t){expr};")).done());
+        return Some(
+            Builder::new(4, name)
+                .text(format!("c->r[{rd}] = (uint32_t){expr};"))
+                .done(),
+        );
     }
     if word & 0x0F90_0090 == 0x0100_0080 {
         return Some(dsp_multiply(word));
@@ -602,7 +702,10 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
     if cond == 0xF {
         // Unconditional space: BLX (immediate) and PLD.
         if word >> 25 & 7 == 5 {
-            let target = addr.wrapping_add(8).wrapping_add(sext(word & 0xFF_FFFF, 24) << 2).wrapping_add(word >> 23 & 2);
+            let target = addr
+                .wrapping_add(8)
+                .wrapping_add(sext(word & 0xFF_FFFF, 24) << 2)
+                .wrapping_add(word >> 23 & 2);
             return Builder::new(4, "blx").flow(Flow::Call(target | 1)).done();
         }
         if word & 0x0D70_F000 == 0x0550_F000 {
@@ -613,7 +716,9 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
     // IOSU's syscalls are permanently undefined instructions with the number in bits 8-15.
     if word & 0xFFF0_00FF == 0xE7F0_00F0 {
         let number = word >> 8 & 0xFFF;
-        return Builder::new(4, "udf").text(format!("ios_syscall(c, {number:#x});")).done();
+        return Builder::new(4, "udf")
+            .text(format!("ios_syscall(c, {number:#x});"))
+            .done();
     }
     let mut insn = match word >> 25 & 7 {
         0 => {
@@ -622,9 +727,17 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
             } else if word & 0x0FB0_0FF0 == 0x0100_0090 {
                 let byte = word >> 22 & 1 != 0;
                 let (rn, rd, rm) = (word >> 16 & 0xF, word >> 12 & 0xF, word & 0xF);
-                let (load, store) = if byte { ("ild8", "ist8") } else { ("ild32", "ist32") };
-                let text = format!("uint32_t a = c->r[{rn}], v = {load}(a); {store}(a, c->r[{rm}]); c->r[{rd}] = v;");
-                Builder::new(4, if byte { "swpb" } else { "swp" }).text(text).done()
+                let (load, store) = if byte {
+                    ("ild8", "ist8")
+                } else {
+                    ("ild32", "ist32")
+                };
+                let text = format!(
+                    "uint32_t a = c->r[{rn}], v = {load}(a); {store}(a, c->r[{rm}]); c->r[{rd}] = v;"
+                );
+                Builder::new(4, if byte { "swpb" } else { "swp" })
+                    .text(text)
+                    .done()
             } else if word & 0x90 == 0x90 && word & 0x60 != 0 {
                 extra_load_store(word, addr)
             } else if word & 0x0190_0000 == 0x0100_0000 {
@@ -638,7 +751,11 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
                 if word & 0x0FB0_F000 == 0x0320_F000 {
                     let fields = word >> 16 & 0xF;
                     let value = (word & 0xFF).rotate_right((word >> 8 & 0xF) * 2);
-                    let text = if fields & 8 != 0 && word >> 22 & 1 == 0 { format!("arm_set_flags(c, {value:#x}u);") } else { String::new() };
+                    let text = if fields & 8 != 0 && word >> 22 & 1 == 0 {
+                        format!("arm_set_flags(c, {value:#x}u);")
+                    } else {
+                        String::new()
+                    };
                     Builder::new(4, "msr").text(text).done()
                 } else {
                     unsupported(4, addr, word)
@@ -650,7 +767,9 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
         2 | 3 => load_store(word, addr, code),
         4 => block_transfer(word, addr),
         5 => {
-            let target = addr.wrapping_add(8).wrapping_add(sext(word & 0xFF_FFFF, 24) << 2);
+            let target = addr
+                .wrapping_add(8)
+                .wrapping_add(sext(word & 0xFF_FFFF, 24) << 2);
             if word >> 24 & 1 != 0 {
                 Builder::new(4, "bl").flow(Flow::Call(target)).done()
             } else {
@@ -684,12 +803,32 @@ fn thumb_alu(op: u32, rd: u32, rm: u32) -> Insn {
     let (name, text) = match op {
         0x0 => ("and", format!("{d} = {d} & {m}; arm_nz(c, {d});")),
         0x1 => ("eor", format!("{d} = {d} ^ {m}; arm_nz(c, {d});")),
-        0x2 => ("lsl", format!("uint32_t cy = c->c; {d} = arm_lsl_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});")),
-        0x3 => ("lsr", format!("uint32_t cy = c->c; {d} = arm_lsr_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});")),
-        0x4 => ("asr", format!("uint32_t cy = c->c; {d} = arm_asr_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});")),
+        0x2 => (
+            "lsl",
+            format!(
+                "uint32_t cy = c->c; {d} = arm_lsl_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
+            ),
+        ),
+        0x3 => (
+            "lsr",
+            format!(
+                "uint32_t cy = c->c; {d} = arm_lsr_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
+            ),
+        ),
+        0x4 => (
+            "asr",
+            format!(
+                "uint32_t cy = c->c; {d} = arm_asr_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
+            ),
+        ),
         0x5 => ("adc", format!("{d} = arm_add(c, {d}, {m}, c->c);")),
         0x6 => ("sbc", format!("{d} = arm_add(c, {d}, ~{m}, c->c);")),
-        0x7 => ("ror", format!("uint32_t cy = c->c; {d} = arm_ror_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});")),
+        0x7 => (
+            "ror",
+            format!(
+                "uint32_t cy = c->c; {d} = arm_ror_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
+            ),
+        ),
         0x8 => ("tst", format!("arm_nz(c, {d} & {m});")),
         0x9 => ("rsb", format!("{d} = arm_add(c, 0, ~{m}, 1);")),
         0xA => ("cmp", format!("arm_add(c, {d}, ~{m}, 1);")),
@@ -718,16 +857,28 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
                 (1, _) => ("lsr", format!("arm_lsr_c({m}, {wide}, &cy)")),
                 (_, _) => ("asr", format!("arm_asr_c({m}, {wide}, &cy)")),
             };
-            let text = format!("uint32_t cy = c->c; c->r[{rd}] = {expr}; c->c = cy; arm_nz(c, c->r[{rd}]);");
+            let text = format!(
+                "uint32_t cy = c->c; c->r[{rd}] = {expr}; c->c = cy; arm_nz(c, c->r[{rd}]);"
+            );
             Builder::new(2, name).text(text).done()
         }
         0x03 => {
             let (rd, rn) = (lo(0), lo(3));
-            let operand = if half >> 10 & 1 != 0 { format!("{}u", half >> 6 & 7) } else { format!("c->r[{}]", half >> 6 & 7) };
-            let (name, text) = if half >> 9 & 1 != 0 {
-                ("sub", format!("c->r[{rd}] = arm_add(c, c->r[{rn}], ~{operand}, 1);"))
+            let operand = if half >> 10 & 1 != 0 {
+                format!("{}u", half >> 6 & 7)
             } else {
-                ("add", format!("c->r[{rd}] = arm_add(c, c->r[{rn}], {operand}, 0);"))
+                format!("c->r[{}]", half >> 6 & 7)
+            };
+            let (name, text) = if half >> 9 & 1 != 0 {
+                (
+                    "sub",
+                    format!("c->r[{rd}] = arm_add(c, c->r[{rn}], ~{operand}, 1);"),
+                )
+            } else {
+                (
+                    "add",
+                    format!("c->r[{rd}] = arm_add(c, c->r[{rn}], {operand}, 0);"),
+                )
             };
             Builder::new(2, name).text(text).done()
         }
@@ -736,8 +887,14 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             let (name, text) = match half >> 11 & 3 {
                 0 => ("mov", format!("c->r[{rd}] = {imm}u; arm_nz(c, {imm}u);")),
                 1 => ("cmp", format!("arm_add(c, c->r[{rd}], ~{imm}u, 1);")),
-                2 => ("add", format!("c->r[{rd}] = arm_add(c, c->r[{rd}], {imm}u, 0);")),
-                _ => ("sub", format!("c->r[{rd}] = arm_add(c, c->r[{rd}], ~{imm}u, 1);")),
+                2 => (
+                    "add",
+                    format!("c->r[{rd}] = arm_add(c, c->r[{rd}], {imm}u, 0);"),
+                ),
+                _ => (
+                    "sub",
+                    format!("c->r[{rd}] = arm_add(c, c->r[{rd}], ~{imm}u, 1);"),
+                ),
             };
             Builder::new(2, name).text(text).done()
         }
@@ -753,17 +910,30 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             match op {
                 0 => {
                     if rd == 15 {
-                        return Builder::new(2, "add").text(format!("t = {pc:#x}u + {m};")).flow(Flow::Indirect { interworks: false }).done();
+                        return Builder::new(2, "add")
+                            .text(format!("t = {pc:#x}u + {m};"))
+                            .flow(Flow::Indirect { interworks: false })
+                            .done();
                     }
-                    Builder::new(2, "add").text(format!("c->r[{rd}] = {} + {m};", reg(rd, pc))).done()
+                    Builder::new(2, "add")
+                        .text(format!("c->r[{rd}] = {} + {m};", reg(rd, pc)))
+                        .done()
                 }
-                1 => Builder::new(2, "cmp").text(format!("arm_add(c, {}, ~{m}, 1);", reg(rd, pc))).done(),
+                1 => Builder::new(2, "cmp")
+                    .text(format!("arm_add(c, {}, ~{m}, 1);", reg(rd, pc)))
+                    .done(),
                 2 => {
                     if rd == 15 {
                         return if rm == 14 {
-                            Builder::new(2, "mov").text("t = c->r[14] | 1;").flow(Flow::Return).done()
+                            Builder::new(2, "mov")
+                                .text("t = c->r[14] | 1;")
+                                .flow(Flow::Return)
+                                .done()
                         } else {
-                            Builder::new(2, "mov").text(format!("t = {m};")).flow(Flow::Indirect { interworks: false }).done()
+                            Builder::new(2, "mov")
+                                .text(format!("t = {m};"))
+                                .flow(Flow::Indirect { interworks: false })
+                                .done()
                         };
                     }
                     let mut b = Builder::new(2, "mov").text(format!("c->r[{rd}] = {m};"));
@@ -772,16 +942,24 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
                 }
                 _ => {
                     if half >> 7 & 1 != 0 {
-                        return Builder::new(2, "blx").text(format!("t = {m};")).flow(Flow::IndirectCall).done();
+                        return Builder::new(2, "blx")
+                            .text(format!("t = {m};"))
+                            .flow(Flow::IndirectCall)
+                            .done();
                     }
                     if rm == 14 {
-                        return Builder::new(2, "bx").text("t = c->r[14];").flow(Flow::Return).done();
+                        return Builder::new(2, "bx")
+                            .text("t = c->r[14];")
+                            .flow(Flow::Return)
+                            .done();
                     }
                     if rm == 15 {
                         // `bx pc` continues in ARM state at the next word: an interworking veneer.
                         return Builder::new(2, "bx").flow(Flow::Jump(pc & !3)).done();
                     }
-                    let mut b = Builder::new(2, "bx").text(format!("t = {m};")).flow(Flow::Indirect { interworks: true });
+                    let mut b = Builder::new(2, "bx")
+                        .text(format!("t = {m};"))
+                        .flow(Flow::Indirect { interworks: true });
                     b.insn.branch_reg = Some(rm);
                     b.done()
                 }
@@ -807,69 +985,111 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
                 0 => ("str", format!("ist32(a, c->r[{rd}]);")),
                 1 => ("strh", format!("ist16(a, c->r[{rd}]);")),
                 2 => ("strb", format!("ist8(a, c->r[{rd}]);")),
-                3 => ("ldrsb", format!("c->r[{rd}] = (uint32_t)(int32_t)(int8_t)ild8(a);")),
+                3 => (
+                    "ldrsb",
+                    format!("c->r[{rd}] = (uint32_t)(int32_t)(int8_t)ild8(a);"),
+                ),
                 4 => ("ldr", format!("c->r[{rd}] = ild32(a);")),
                 5 => ("ldrh", format!("c->r[{rd}] = ild16(a);")),
                 6 => ("ldrb", format!("c->r[{rd}] = ild8(a);")),
-                _ => ("ldrsh", format!("c->r[{rd}] = (uint32_t)(int32_t)(int16_t)ild16(a);")),
+                _ => (
+                    "ldrsh",
+                    format!("c->r[{rd}] = (uint32_t)(int32_t)(int16_t)ild16(a);"),
+                ),
             };
             Builder::new(2, name).text(format!("{a}{text}")).done()
         }
         0x0C..=0x11 => {
             let (rd, rn, imm) = (lo(0), lo(3), half >> 6 & 0x1F);
             let (name, text) = match half >> 11 {
-                0x0C => ("str", format!("ist32(c->r[{rn}] + {}u, c->r[{rd}]);", imm * 4)),
-                0x0D => ("ldr", format!("c->r[{rd}] = ild32(c->r[{rn}] + {}u);", imm * 4)),
+                0x0C => (
+                    "str",
+                    format!("ist32(c->r[{rn}] + {}u, c->r[{rd}]);", imm * 4),
+                ),
+                0x0D => (
+                    "ldr",
+                    format!("c->r[{rd}] = ild32(c->r[{rn}] + {}u);", imm * 4),
+                ),
                 0x0E => ("strb", format!("ist8(c->r[{rn}] + {imm}u, c->r[{rd}]);")),
                 0x0F => ("ldrb", format!("c->r[{rd}] = ild8(c->r[{rn}] + {imm}u);")),
-                0x10 => ("strh", format!("ist16(c->r[{rn}] + {}u, c->r[{rd}]);", imm * 2)),
-                _ => ("ldrh", format!("c->r[{rd}] = ild16(c->r[{rn}] + {}u);", imm * 2)),
+                0x10 => (
+                    "strh",
+                    format!("ist16(c->r[{rn}] + {}u, c->r[{rd}]);", imm * 2),
+                ),
+                _ => (
+                    "ldrh",
+                    format!("c->r[{rd}] = ild16(c->r[{rn}] + {}u);", imm * 2),
+                ),
             };
             Builder::new(2, name).text(text).done()
         }
         0x12 | 0x13 => {
             let (rd, imm) = (lo(8), (half & 0xFF) * 4);
             if half >> 11 & 1 != 0 {
-                Builder::new(2, "ldr").text(format!("c->r[{rd}] = ild32(c->r[13] + {imm}u);")).done()
+                Builder::new(2, "ldr")
+                    .text(format!("c->r[{rd}] = ild32(c->r[13] + {imm}u);"))
+                    .done()
             } else {
-                Builder::new(2, "str").text(format!("ist32(c->r[13] + {imm}u, c->r[{rd}]);")).done()
+                Builder::new(2, "str")
+                    .text(format!("ist32(c->r[13] + {imm}u, c->r[{rd}]);"))
+                    .done()
             }
         }
-        0x14 => Builder::new(2, "add").text(format!("c->r[{}] = {:#x}u;", lo(8), (pc & !3).wrapping_add((half & 0xFF) * 4))).done(),
-        0x15 => Builder::new(2, "add").text(format!("c->r[{}] = c->r[13] + {}u;", lo(8), (half & 0xFF) * 4)).done(),
-        0x16 | 0x17 => {
-            match half >> 8 & 0xF {
-                0x0 => {
-                    let imm = (half & 0x7F) * 4;
-                    let (name, sign) = if half >> 7 & 1 != 0 { ("sub", "-") } else { ("add", "+") };
-                    Builder::new(2, name).text(format!("c->r[13] = c->r[13] {sign} {imm}u;")).done()
-                }
-                0x4 | 0x5 => {
-                    let mask = (half & 0xFF) | (half >> 8 & 1) << 14;
-                    let count = mask.count_ones();
-                    let mut text = format!("uint32_t a = c->r[13] - {}u; ", 4 * count);
-                    for (n, r) in list(mask).enumerate() {
-                        text.push_str(&format!("ist32(a + {}u, c->r[{r}]); ", 4 * n));
-                    }
-                    text.push_str("c->r[13] = a;");
-                    Builder::new(2, "push").text(text).done()
-                }
-                0xC | 0xD => {
-                    let mask = (half & 0xFF) | (half >> 8 & 1) << 15;
-                    let count = mask.count_ones();
-                    let mut text = String::from("uint32_t a = c->r[13]; ");
-                    for (n, r) in list(mask).enumerate() {
-                        text.push_str(&format!("{} = ild32(a + {}u); ", load_target(r), 4 * n));
-                    }
-                    text.push_str(&format!("c->r[13] = a + {}u;", 4 * count));
-                    let flow = if mask & 0x8000 != 0 { Flow::Return } else { Flow::Next };
-                    let mut b = Builder::new(2, "pop").text(text).flow(flow);
-                    b.insn.popped = mask & 0x7FFF;
-                    b.done()
-                }
-                _ => unsupported(2, addr, half),
+        0x14 => Builder::new(2, "add")
+            .text(format!(
+                "c->r[{}] = {:#x}u;",
+                lo(8),
+                (pc & !3).wrapping_add((half & 0xFF) * 4)
+            ))
+            .done(),
+        0x15 => Builder::new(2, "add")
+            .text(format!(
+                "c->r[{}] = c->r[13] + {}u;",
+                lo(8),
+                (half & 0xFF) * 4
+            ))
+            .done(),
+        0x16 | 0x17 => match half >> 8 & 0xF {
+            0x0 => {
+                let imm = (half & 0x7F) * 4;
+                let (name, sign) = if half >> 7 & 1 != 0 {
+                    ("sub", "-")
+                } else {
+                    ("add", "+")
+                };
+                Builder::new(2, name)
+                    .text(format!("c->r[13] = c->r[13] {sign} {imm}u;"))
+                    .done()
             }
-        }
+            0x4 | 0x5 => {
+                let mask = (half & 0xFF) | (half >> 8 & 1) << 14;
+                let count = mask.count_ones();
+                let mut text = format!("uint32_t a = c->r[13] - {}u; ", 4 * count);
+                for (n, r) in list(mask).enumerate() {
+                    text.push_str(&format!("ist32(a + {}u, c->r[{r}]); ", 4 * n));
+                }
+                text.push_str("c->r[13] = a;");
+                Builder::new(2, "push").text(text).done()
+            }
+            0xC | 0xD => {
+                let mask = (half & 0xFF) | (half >> 8 & 1) << 15;
+                let count = mask.count_ones();
+                let mut text = String::from("uint32_t a = c->r[13]; ");
+                for (n, r) in list(mask).enumerate() {
+                    text.push_str(&format!("{} = ild32(a + {}u); ", load_target(r), 4 * n));
+                }
+                text.push_str(&format!("c->r[13] = a + {}u;", 4 * count));
+                let flow = if mask & 0x8000 != 0 {
+                    Flow::Return
+                } else {
+                    Flow::Next
+                };
+                let mut b = Builder::new(2, "pop").text(text).flow(flow);
+                b.insn.popped = mask & 0x7FFF;
+                b.done()
+            }
+            _ => unsupported(2, addr, half),
+        },
         0x18 | 0x19 => {
             let (rn, mask) = (lo(8), half & 0xFF);
             if mask == 0 {
@@ -887,7 +1107,9 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             if !load || mask >> rn & 1 == 0 {
                 text.push_str(&format!("c->r[{rn}] = a + {}u;", 4 * mask.count_ones()));
             }
-            Builder::new(2, if load { "ldm" } else { "stm" }).text(text.trim_end()).done()
+            Builder::new(2, if load { "ldm" } else { "stm" })
+                .text(text.trim_end())
+                .done()
         }
         0x1A | 0x1B => {
             let cond = half >> 8 & 0xF;
@@ -904,7 +1126,9 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             insn.cond = CONDS[cond as usize];
             insn
         }
-        0x1C => Builder::new(2, "b").flow(Flow::Jump(pc.wrapping_add(sext(half & 0x7FF, 11) << 1) | 1)).done(),
+        0x1C => Builder::new(2, "b")
+            .flow(Flow::Jump(pc.wrapping_add(sext(half & 0x7FF, 11) << 1) | 1))
+            .done(),
         0x1E => {
             let Some(second) = next.filter(|n| n >> 11 == 0x1F || n >> 11 == 0x1D) else {
                 return unsupported(2, addr, half);
@@ -954,10 +1178,19 @@ mod tests {
         assert_eq!(arm(0xEB00_03FE, 0x1000, &NoCode).flow, Flow::Call(0x2000));
         assert_eq!(arm(0xFB00_03FE, 0x1000, &NoCode).flow, Flow::Call(0x2003));
         // Thumb bl and blx pairs: target 0x1004 + 0x1000.
-        assert_eq!(thumb(0xF001, Some(0xF800), 0x1000, &NoCode).flow, Flow::Call(0x2005));
-        assert_eq!(thumb(0xF001, Some(0xE800), 0x1000, &NoCode).flow, Flow::Call(0x2004));
+        assert_eq!(
+            thumb(0xF001, Some(0xF800), 0x1000, &NoCode).flow,
+            Flow::Call(0x2005)
+        );
+        assert_eq!(
+            thumb(0xF001, Some(0xE800), 0x1000, &NoCode).flow,
+            Flow::Call(0x2004)
+        );
         // bx pc in a veneer at 0x1002 continues in ARM at 0x1004.
-        assert_eq!(thumb(0x4778, None, 0x1002, &NoCode).flow, Flow::Jump(0x1004));
+        assert_eq!(
+            thumb(0x4778, None, 0x1002, &NoCode).flow,
+            Flow::Jump(0x1004)
+        );
     }
 
     #[test]
@@ -976,7 +1209,10 @@ mod tests {
         assert_eq!(thumb(0xDFAB, None, 0, &NoCode).text, "");
         assert_eq!(thumb(0xDFAB, None, 0, &NoCode).flow, Flow::Next);
         // ldm r0, {r4, pc}
-        assert_eq!(arm(0xE890_8010, 0, &NoCode).flow, Flow::Indirect { interworks: true });
+        assert_eq!(
+            arm(0xE890_8010, 0, &NoCode).flow,
+            Flow::Indirect { interworks: true }
+        );
     }
 
     #[test]
@@ -989,7 +1225,13 @@ mod tests {
         }
         // ldr r0, [pc, #8] at 0x1000 (ARM, pc = 0x1008) and ldr r1, [pc, #12] at 0x1002 (Thumb).
         let insn = arm(0xE59F_0008, 0x1000, &Literal);
-        assert_eq!((insn.text.as_str(), insn.literal), ("c->r[0] = 0xe5000001u;", Some(0xE500_0001)));
-        assert_eq!(thumb(0x4903, None, 0x1002, &Literal).text, "c->r[1] = 0xe5000001u;");
+        assert_eq!(
+            (insn.text.as_str(), insn.literal),
+            ("c->r[0] = 0xe5000001u;", Some(0xE500_0001))
+        );
+        assert_eq!(
+            thumb(0x4903, None, 0x1002, &Literal).text,
+            "c->r[1] = 0xe5000001u;"
+        );
     }
 }

@@ -85,7 +85,9 @@ fn is_staging_name(name: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(".partial"))
         .and_then(|rest| rest.split_once('-'));
     numbers.is_some_and(|(process, count)| {
-        process.parse::<u32>().is_ok_and(|n| n.to_string() == process)
+        process
+            .parse::<u32>()
+            .is_ok_and(|n| n.to_string() == process)
             && count.parse::<u64>().is_ok_and(|n| n.to_string() == count)
     })
 }
@@ -730,7 +732,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rpxrecomp-gx2-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut inputs = vec![PathBuf::from("title.rpx"), PathBuf::from("local/GX2.rpl")];
-        assert!(add_graphics(&mut inputs, &dir).unwrap_err().contains("tcl.rpl"));
+        assert!(
+            add_graphics(&mut inputs, &dir)
+                .unwrap_err()
+                .contains("tcl.rpl")
+        );
         fs::write(dir.join("tcl.rpl"), []).unwrap();
         add_graphics(&mut inputs, &dir).unwrap();
         add_graphics(&mut inputs, &dir).unwrap();
@@ -848,7 +854,10 @@ mod tests {
         symlink(&dir, scratch.path.join("by link")).unwrap();
         let vol = scratch.path.join("vol");
         make_vol(&title(&scratch.path.join("by link")), None, &vol).unwrap();
-        assert_eq!(fs::read_to_string(vol.join("content/file")).unwrap(), "data");
+        assert_eq!(
+            fs::read_to_string(vol.join("content/file")).unwrap(),
+            "data"
+        );
     }
 
     #[test]

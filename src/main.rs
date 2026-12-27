@@ -121,7 +121,9 @@ mod tests {
     fn modules_with_thread_local_variables_are_numbered_in_input_order() {
         // The size of each module's thread-local section. An empty one does not count.
         let modules = [None, Some(8), Some(0), None, Some(4), Some(8)];
-        let inputs: Vec<PathBuf> = (0..modules.len()).map(|n| format!("m{n}.rpl").into()).collect();
+        let inputs: Vec<PathBuf> = (0..modules.len())
+            .map(|n| format!("m{n}.rpl").into())
+            .collect();
         let mut discovered = HashMap::new();
         for (input, tls) in inputs.iter().zip(modules) {
             let mut module = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0]);
@@ -242,9 +244,24 @@ mod tests {
         file[0x18..0x1C].copy_from_slice(&0x0200_0000u32.to_be_bytes());
         let mut table = Vec::new();
         for (name, kind, flags, addr, data) in sections {
-            let offset = if data.is_empty() { 0 } else { file.len() as u32 };
+            let offset = if data.is_empty() {
+                0
+            } else {
+                file.len() as u32
+            };
             file.extend_from_slice(data);
-            for word in [name, kind, flags, addr, offset, data.len() as u32, 0, 0, 4, 0] {
+            for word in [
+                name,
+                kind,
+                flags,
+                addr,
+                offset,
+                data.len() as u32,
+                0,
+                0,
+                4,
+                0,
+            ] {
                 table.extend(word.to_be_bytes());
             }
         }
@@ -264,8 +281,14 @@ mod tests {
         let runtime = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
         for (n, (name, app)) in [
             ("Plain_game-1.v2+@,é", "Plain_game-1.v2+@,é"),
-            ("g$(shell touch made);`id`", "g_24_28shell_20touch_20made_29_3b_60id_60"),
-            ("My Game (it's)#:&=%", "My_20Game_20_28it_27s_29_23_3a_26_3d_25"),
+            (
+                "g$(shell touch made);`id`",
+                "g_24_28shell_20touch_20made_29_3b_60id_60",
+            ),
+            (
+                "My Game (it's)#:&=%",
+                "My_20Game_20_28it_27s_29_23_3a_26_3d_25",
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -273,7 +296,11 @@ mod tests {
             let title = root.join(format!("title{n}"));
             let out = root.join(format!("out{n}"));
             std::fs::create_dir_all(title.join("code")).unwrap();
-            std::fs::write(title.join("code/app.xml"), "<title_id>0000000000000001</title_id>").unwrap();
+            std::fs::write(
+                title.join("code/app.xml"),
+                "<title_id>0000000000000001</title_id>",
+            )
+            .unwrap();
             std::fs::write(title.join(format!("code/{name}.rpx")), minimal_rpx()).unwrap();
             let args = [
                 title.to_str().unwrap(),
@@ -288,7 +315,10 @@ mod tests {
             ];
             run(args.into_iter().map(String::from)).unwrap();
             let makefile = std::fs::read_to_string(out.join("build/Makefile")).unwrap();
-            assert!(makefile.contains(&format!("\nAPP := ../{app}\n")), "{makefile}");
+            assert!(
+                makefile.contains(&format!("\nAPP := ../{app}\n")),
+                "{makefile}"
+            );
             assert!(out.join(format!("build/../{app}.sources")).is_file());
         }
         std::fs::remove_dir_all(&root).unwrap();
@@ -321,7 +351,11 @@ mod tests {
         );
         assert_eq!(text.unwrap(), expected);
         assert!(bad_patch.unwrap_err().contains("missing moduleMatches"));
-        assert!(bad_manifest.unwrap_err().ends_with("mod.toml: invalid id at line 2"));
+        assert!(
+            bad_manifest
+                .unwrap_err()
+                .ends_with("mod.toml: invalid id at line 2")
+        );
     }
 
     #[test]
@@ -415,7 +449,10 @@ mod tests {
         let mut with_data = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
         with_data.add_data(0x1000_0000, &[0; 4]);
         // Data ends at 0x10010004 in the second one.
-        assert_eq!(placed.shift_for(&with_data, 2).data, 0x1002_0000 - 0x1000_0000);
+        assert_eq!(
+            placed.shift_for(&with_data, 2).data,
+            0x1002_0000 - 0x1000_0000
+        );
     }
 
     #[test]
@@ -461,10 +498,7 @@ fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), S
 type PatchFiles = Vec<(String, cemu_patch::Patch)>;
 
 /// `presets` are for the names that the file itself gives no value.
-fn read_patch(
-    file: &str,
-    presets: &BTreeMap<String, String>,
-) -> Result<cemu_patch::Patch, String> {
+fn read_patch(file: &str, presets: &BTreeMap<String, String>) -> Result<cemu_patch::Patch, String> {
     let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     cemu_patch::Patch::parse(file, &source, presets)
 }
@@ -495,11 +529,15 @@ fn load_mods(
         }
         if !m.programs.is_empty() {
             if hash.is_none() {
-                let sum = sha256::file(program).map_err(|e| format!("{}: {e}", program.display()))?;
+                let sum =
+                    sha256::file(program).map_err(|e| format!("{}: {e}", program.display()))?;
                 hash = Some(sum);
             }
             if !m.programs.iter().any(|p| Some(p) == hash.as_ref()) {
-                println!("mod {}: skipped, made for another version of this title", m.id);
+                println!(
+                    "mod {}: skipped, made for another version of this title",
+                    m.id
+                );
                 continue;
             }
         }
@@ -540,7 +578,10 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         runtime: package::runtime(),
         trace_pc: false,
         // The LLVM backend builds only Linux programs, for these two.
-        llvm: cfg!(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_os = "linux")),
+        llvm: cfg!(all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_os = "linux"
+        )),
         title_id: 0,
         app: "app".into(),
         slot: None,
@@ -582,11 +623,13 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             )),
             "--patch" => add_patch(&mut patches, args.next().as_deref())?,
             "--hook" | "--hooks" => add_hooks(&mut hooks, &arg, &args.next().ok_or(USAGE)?)?,
-            "--backend" => options.llvm = match args.next().as_deref() {
-                Some("c") => false,
-                Some("llvm") => true,
-                _ => return Err("--backend requires c or llvm".into()),
-            },
+            "--backend" => {
+                options.llvm = match args.next().as_deref() {
+                    Some("c") => false,
+                    Some("llvm") => true,
+                    _ => return Err("--backend requires c or llvm".into()),
+                }
+            }
             "--trace-pc" => options.trace_pc = true,
             "--slot" => {
                 let name = args.next().ok_or(USAGE)?;
@@ -715,17 +758,36 @@ fn describe_mod(dir: &Path) -> Result<String, String> {
         ("priority", m.priority.to_string()),
         ("refresh_hz", m.refresh_hz.to_string()),
     ];
-    lines.extend(m.title_ids.iter().map(|id| ("title_id", format!("{id:016x}"))));
+    lines.extend(
+        m.title_ids
+            .iter()
+            .map(|id| ("title_id", format!("{id:016x}"))),
+    );
     lines.extend(m.programs.into_iter().map(|hash| ("program", hash)));
     lines.extend(m.plugin_path.iter().map(|path| ("plugin", inside(path))));
     for path in &m.patches {
         read_patch(path.to_str().ok_or("non-UTF-8 mod patch path")?, &m.presets)?;
         lines.push(("patch", inside(path)));
     }
-    lines.extend(m.code_hooks.iter().map(|addr| ("code_hook", format!("{addr:08x}"))));
-    lines.extend(m.data_patches.iter().map(|addr| ("data_patch", format!("{addr:08x}"))));
-    lines.extend(m.presets.iter().map(|(name, value)| ("preset", format!("{name} {value}"))));
-    Ok(lines.iter().map(|(key, value)| format!("{key}\t{value}\n")).collect())
+    lines.extend(
+        m.code_hooks
+            .iter()
+            .map(|addr| ("code_hook", format!("{addr:08x}"))),
+    );
+    lines.extend(
+        m.data_patches
+            .iter()
+            .map(|addr| ("data_patch", format!("{addr:08x}"))),
+    );
+    lines.extend(
+        m.presets
+            .iter()
+            .map(|(name, value)| ("preset", format!("{name} {value}"))),
+    );
+    Ok(lines
+        .iter()
+        .map(|(key, value)| format!("{key}\t{value}\n"))
+        .collect())
 }
 
 /// Prints the checksum Cemu's graphic packs name in `moduleMatches`, for each module.
@@ -768,7 +830,11 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
     let image = iosu::Image::parse(&file).map_err(|e| format!("{}: {e}", input.display()))?;
     let mut pids = std::collections::BTreeSet::new();
     for name in &names {
-        pids.insert(image.pid_of(name).ok_or_else(|| format!("no IOSU process {name}"))?);
+        pids.insert(
+            image
+                .pid_of(name)
+                .ok_or_else(|| format!("no IOSU process {name}"))?,
+        );
     }
     if let Some(path) = listing {
         let text = iosu::listing(&image, &pids);
@@ -780,7 +846,10 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
     check(&target, "iosu", false, &inputs)?;
     let files = output::Output::new(&target.dir, &inputs).map_err(|e| e.to_string())?;
     let stats = iosu::write(&image, &pids, files, &runtime).map_err(|e| e.to_string())?;
-    write_sources(&target.dir.join("iosu"), [image.fw_sha256.as_str()].into_iter().zip(&inputs))?;
+    write_sources(
+        &target.dir.join("iosu"),
+        [image.fw_sha256.as_str()].into_iter().zip(&inputs),
+    )?;
     println!(
         "{} functions, {} instructions, {} jump tables, {} unsupported instructions, {} bad branches",
         stats.functions, stats.instructions, stats.switches, stats.unsupported, stats.bad_branches
@@ -804,10 +873,7 @@ fn check(target: &Build, name: &str, title: bool, inputs: &[PathBuf]) -> Result<
 fn finish(target: Build, sources: &str, name: &str, inputs: &[PathBuf]) -> Result<(), String> {
     let sources_dir = target.dir.join(sources);
     // A host that does not build must not cost the finished bundle. IOSU's Makefile has no host.
-    if name != "iosu"
-        && std::env::var_os("RPX_SKIP_HOST").is_none()
-        && package::root().is_none()
-    {
+    if name != "iosu" && std::env::var_os("RPX_SKIP_HOST").is_none() && package::root().is_none() {
         run_make(&sources_dir, "host")?;
     }
     run_make(&sources_dir, "all")?;
@@ -834,7 +900,13 @@ fn recompile_title(
     coreinit: Option<&Coreinit>,
 ) -> Result<(), String> {
     println!("{}: title {:016x}", title.name, title.id);
-    load_mods(mods_dirs, title.id, &title.program, &mut hooks, &mut patches)?;
+    load_mods(
+        mods_dirs,
+        title.id,
+        &title.program,
+        &mut hooks,
+        &mut patches,
+    )?;
     let mut discovered = HashMap::new();
     let mut inputs = vec![title.program.clone()];
     inputs.extend(title.libraries.iter().cloned());
@@ -979,7 +1051,9 @@ fn recompile(
             if overrides.functions.contains_key(&addr) {
                 println!("warning: {name}: --hook {addr:#010x} ignored (host-overridden function)");
             } else if !program.functions.iter().any(|f| f.entry == addr) {
-                println!("warning: {name}: --hook {addr:#010x} ignored (not an emitted guest function)");
+                println!(
+                    "warning: {name}: --hook {addr:#010x} ignored (not an emitted guest function)"
+                );
             }
         }
         println!(
