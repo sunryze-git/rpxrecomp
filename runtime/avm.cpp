@@ -111,9 +111,10 @@ void scan_flip(int output, uint32_t addr) {
     if (auto wake = g_flip_wake.load(std::memory_order_acquire)) wake();
 }
 
-// Runs the vsync callbacks of both outputs 60 times a second, as the display interrupt would.
+// Runs the vsync callbacks of both outputs at the display rate, as the display interrupt would.
 void vsync_thread(PPCContext *c) {
     auto next = std::chrono::steady_clock::now();
+    guest_clock::VsyncPeriod periods;
     uint64_t pause_gen = guest_pause_generation();
     for (;;) {
         using Clock = std::chrono::steady_clock;
@@ -122,7 +123,7 @@ void vsync_thread(PPCContext *c) {
             system_thread_sleep(c, std::chrono::nanoseconds(guest_clock::vsync_sleep_ns()));
         } else {
             auto now = std::chrono::steady_clock::now();
-            auto period = std::chrono::nanoseconds(guest_clock::vsync_period_ns());
+            auto period = std::chrono::nanoseconds(periods.next_ns());
             next = std::max(next + period, now);
             system_thread_sleep(c, next - now);
         }

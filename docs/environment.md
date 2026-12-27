@@ -123,8 +123,8 @@ See [Scripted runs](runtime.md#scripted-runs) for the format and an example.
 |---|---|---|
 | `RECOMP_SYSCONFIG` | `name=b0,b1,...[;name=...]` | The bytes a system configuration item reads as, in stored order, for this run only. Nothing of it is saved, and a write by the program replaces it. Applies to `runtime/ucdb.cpp`, not to AUXIL's `/dev/usr_cfg` |
 | `RECOMP_COLD_BOOT` | `1` | Tell root the console was powered on (cold boot) rather than restarted (warm boot, the default). Root draws its splash either way |
-| `RECOMP_FRAME_CLOCK` | `1`, or a Unix time `>= 946684800` | Start guest calendar time at a fixed RTC epoch (`2026-01-01 12:00:00 UTC` by default) and advance guest time from the rendered frame count instead of wall time, at 60 frames per second unless `RECOMP_REFRESH_HZ` says otherwise. Slower boots and shader compiles then reach each capture frame at the same guest time |
-| `RECOMP_REFRESH_HZ` | `1` to `1000` | Display refresh rate the program sees, in Hz. Default `60`. A mod can ask for another rate |
+| `RECOMP_FRAME_CLOCK` | `1`, or a Unix time `>= 946684800` | Start guest calendar time at a fixed RTC epoch (`2026-01-01 12:00:00 UTC` by default) and advance guest time from the rendered frame count instead of wall time, at 60000/1001 frames per second unless overridden. Slower boots and shader compiles then reach each capture frame at the same guest time |
+| `RECOMP_REFRESH_HZ` | `1` to `1000` | Display refresh rate the program sees, in Hz. Defaults to [60000/1001 Hz](console-behavior.md#display-rate), or 60 Hz for live play on a 60.00 Hz screen. Set `60` for the old capture timestamps. A mod can ask for another rate |
 | `RECOMP_FIBERS` | `0`, `1` | Run recompiled-coreinit guest contexts as stackful SysV continuations on three permanent carrier threads on Linux x86-64 (default on; disabled automatically when a hardware shadow stack is active). Set `0` to fall back to one host pthread per context vehicle |
 
 ## IOSU

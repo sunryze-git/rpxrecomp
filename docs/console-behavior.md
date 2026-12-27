@@ -11,7 +11,7 @@ the console.
 | [File requests](#file-requests) | A read takes milliseconds and leaves the core free | Dispatched on a host worker thread; completes in tens of microseconds | Measured, SD card only |
 | [Thread order](#thread-order) | By priority, then first come first served | Same | Measured |
 | [Thread wake-up](#thread-wake-up) | 4 to 5 us on an idle core | 8 to 16 us, milliseconds on a loaded PC | Measured |
-| [Display rate](#display-rate) | 59.94 Hz | 60 Hz by default | Measured |
+| [Display rate](#display-rate) | 59.94 Hz | 60000/1001 Hz by default | Console measured |
 | [Audio frames](#audio-frames) | 3 ms | 3 ms, adjusted by up to 10% | Measured |
 | [Sleeps and alarms](#sleeps-and-alarms) | About 3 us late | About 70 us late | Measured |
 | [GamePad samples](#gamepad-samples) | Not known | A new sample at each read | None |
@@ -104,12 +104,15 @@ A thread on one core wakes a thread that waits on another, idle core, then keeps
 
 ## Display rate
 
-| | Console | Ours |
-|---|---|---|
-| Mean time between vsyncs | 16.6833 ms (59.94 Hz) | 16.6667 ms (60.00 Hz) |
+Over 600 vsyncs the console averaged 16.683326 ms on each of four runs. Its TV mode was not recorded.
+The old host average was 16.666658 ms ([#279](https://github.com/sunryze-git/rpxrecomp/issues/279)).
 
-Ours is 0.1% fast, which is 3.6 seconds in an hour. 60 Hz is the default, and `RECOMP_REFRESH_HZ` takes other whole
-numbers. Our code: `vsync_thread` in `runtime/avm.cpp`.
+AVM now schedules both outputs at 60000/1001 Hz. It carries fractional nanoseconds between deadlines.
+On a screen that reports 60.00 Hz, live play uses 60 Hz to avoid repeating a frame about every 17 seconds.
+That makes a frame-counted game run 0.1% fast there. The audio mixer keeps its own 3 ms deadlines.
+
+The frame clock ignores the monitor. A capture at frame 60,000 now lands at 1,001 seconds.
+Set `RECOMP_REFRESH_HZ=60` for the old timestamps. Whole-Hz overrides also apply to live play.
 
 ## Audio frames
 

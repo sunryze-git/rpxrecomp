@@ -112,18 +112,25 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     assert(guest_clock::ticks() == 0);
 
-    // Frame count advances ticks deterministically at 60 Hz.
-    guest_clock::on_frame(1);
-    assert(guest_clock::ticks() == guest_clock::frame_target_ticks(1));
-    guest_clock::on_frame(60);
-    assert(guest_clock::ticks() == guest_clock::kTicksPerSecond);
+    // The retail console measured 16,683,326 ns over 600 vsyncs (#279).
+    st.configure_refresh_hz(nullptr);
+    assert(guest_clock::vsync_period_ns() == 16'683'333);
+    assert(guest_clock::frame_target_ticks(60'000) == 1001 * guest_clock::kTicksPerSecond);
+    assert(guest_clock::frame_target_ticks(UINT32_MAX) == 4'453'766'999'846'226ull);
+    for (uint32_t frame = 1; frame <= 60; ++frame) {
+        const auto slept = guest_clock::vsync_sleep_ns() * guest_clock::kTicksPerSecond / 1'000'000'000ull;
+        assert(guest_clock::ticks() + slept == guest_clock::frame_target_ticks(frame));
+        guest_clock::on_frame(frame);
+    }
+    const uint64_t after60 = guest_clock::kTicksPerSecond * 1001 / 1000;
+    assert(guest_clock::ticks() == after60);
     assert(guest_clock::fixed_os_time() ==
-           (uint64_t)(guest_clock::kDefaultFixedEpoch - guest_clock::kEpochOffset + 1) * guest_clock::kTicksPerSecond);
+           (uint64_t)(guest_clock::kDefaultFixedEpoch - guest_clock::kEpochOffset) * guest_clock::kTicksPerSecond + after60);
 
     // Monotonicity: if ticks are ahead of frame_target_ticks, on_frame steps by 1/4 frame and
     // converges back onto frame_target_ticks without ever moving backwards.
     guest_clock::on_frame(10);
-    assert(guest_clock::ticks() == guest_clock::kTicksPerSecond + guest_clock::kTicksPerFrame / 4);
+    assert(guest_clock::ticks() == after60 + guest_clock::ticks_per_frame() / 4);
     guest_clock::on_frame(61);
     assert(guest_clock::ticks() == guest_clock::frame_target_ticks(61));
 
@@ -139,7 +146,7 @@ int main() {
     // While frames were recently swapped (< 20 ms ago), large timers wait for on_frame(), while
     // 1-tick poll sleeps may advance by 1 tick (16 ns) and get absorbed by the next frame.
     uint64_t base = guest_clock::ticks();
-    assert(!guest_clock::maybe_advance_idle(base + guest_clock::kTicksPerFrame));
+    assert(!guest_clock::maybe_advance_idle(base + guest_clock::ticks_per_frame()));
     assert(guest_clock::ticks() == base);
     assert(guest_clock::maybe_advance_idle(base + 1));
     assert(guest_clock::ticks() == base + 1);
@@ -158,23 +165,23 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     assert(guest_clock::maybe_advance_idle(long_alarm));
     uint64_t stepped = guest_clock::ticks();
-    assert(stepped > 0 && stepped <= guest_clock::kTicksPerFrame);
-    // Frame 2 == 33.33 ms: exact convergence.
+    assert(stepped > 0 && stepped <= guest_clock::ticks_per_frame());
+    // Frame 2 == 33.37 ms: exact convergence.
     guest_clock::on_frame(2);
     assert(guest_clock::ticks() == guest_clock::frame_target_ticks(2));
-    guest_clock::on_frame(120);
-    assert(guest_clock::ticks() == 2 * guest_clock::kTicksPerSecond);
+    guest_clock::on_frame(240);
+    assert(guest_clock::ticks() == 4 * guest_clock::kTicksPerSecond * 1001 / 1000);
 
     // ticks_to_us avoids overflow on large calendar timestamps.
     uint64_t us = guest_clock::ticks_to_us(guest_clock::fixed_os_time());
-    assert(us == (uint64_t)(1700000000 - guest_clock::kEpochOffset + 2) * 1000000ull);
+    assert(us == (uint64_t)(1700000000 - guest_clock::kEpochOffset + 4) * 1000000ull + 4000);
 
-    // Very long idle pauses (> 300 s) must cap to kTicksPerFrame without 64-bit overflow.
+    // Very long idle pauses (> 300 s) must cap to one frame without 64-bit overflow.
     st.last_frame_host_ns.store(0, std::memory_order_release);
     st.last_idle_ns.store(1, std::memory_order_release);
     uint64_t before_long = guest_clock::ticks();
     assert(guest_clock::maybe_advance_idle(long_alarm));
-    assert(guest_clock::ticks() == before_long + guest_clock::kTicksPerFrame);
+    assert(guest_clock::ticks() == before_long + guest_clock::ticks_per_frame());
 
     // A concurrent/newer frame timestamp must not underflow the quiescence check.
     st.last_frame_host_ns.store(UINT64_MAX - 10, std::memory_order_release);
@@ -182,13 +189,30 @@ int main() {
     assert(!guest_clock::maybe_advance_idle(long_alarm));
     assert(guest_clock::ticks() == frozen);
 
-    // Configurable refresh rate: defaults to 60 Hz, supports 120/144 Hz, rejects invalid values.
-    assert(guest_clock::refresh_hz() == 60);
-    assert(guest_clock::ticks_per_frame() == guest_clock::kTicksPerFrame);
-    assert(guest_clock::vsync_period_ns() == 1'000'000'000ull / 60);
+    // After 180,000 frames the clock agrees exactly with 1,001,000 nominal AX blocks.
+    assert(guest_clock::frame_target_ticks(180'000) == 1'001'000ull * 144 * guest_clock::kTicksPerSecond / 48'000);
+
+    // Only live play follows a 60.00 Hz screen.
+    guest_clock::VsyncPeriod periods;
+    auto elapsed = [&](unsigned frames) {
+        uint64_t ns = 0;
+        for (unsigned i = 0; i < frames; ++i) ns += periods.next_ns();
+        return ns;
+    };
+    guest_clock::set_screen_rate(60);
+    assert(elapsed(60'000) == 1'001'000'000'000ull);
+    st.configure(nullptr);
+    assert(elapsed(60'000) == 1'000'000'000'000ull);
+    for (double hz : {59.94, 120., 144., 0.}) {
+        guest_clock::set_screen_rate(hz);
+        assert(elapsed(60'000) == 1'001'000'000'000ull);
+    }
+    st.configure_refresh_hz("60");
+    assert(guest_clock::frame_target_ticks(60) == guest_clock::kTicksPerSecond);
+    assert(elapsed(60) == 1'000'000'000ull);
 
     st.configure_refresh_hz("120");
-    assert(guest_clock::refresh_hz() == 120);
+    assert(guest_clock::refresh_override_hz() == 120);
     assert(guest_clock::refresh_hz_from_env());
     assert(guest_clock::ticks_per_frame() == guest_clock::kTicksPerSecond / 120);
     assert(guest_clock::vsync_period_ns() == 1'000'000'000ull / 120);
@@ -203,19 +227,20 @@ int main() {
     }
 
     guest_clock::set_refresh_hz(144);
-    assert(guest_clock::refresh_hz() == 144);
+    assert(guest_clock::refresh_override_hz() == 144);
     assert(guest_clock::frame_target_ticks(144) == guest_clock::kTicksPerSecond);
+    assert(elapsed(144) == 1'000'000'000ull);
 
     // Clamping and invalid inputs.
     guest_clock::set_refresh_hz(0);
-    assert(guest_clock::refresh_hz() == 60);
+    assert(guest_clock::refresh_override_hz() == 0);
     guest_clock::set_refresh_hz(5000);
-    assert(guest_clock::refresh_hz() == guest_clock::kMaxRefreshHz);
+    assert(guest_clock::refresh_override_hz() == guest_clock::kMaxRefreshHz);
     st.configure_refresh_hz("not-a-number");
-    assert(guest_clock::refresh_hz() == 60);
+    assert(guest_clock::refresh_override_hz() == 0);
     assert(!guest_clock::refresh_hz_from_env());
     st.configure_refresh_hz("-30");
-    assert(guest_clock::refresh_hz() == 60);
+    assert(guest_clock::refresh_override_hz() == 0);
     assert(!guest_clock::refresh_hz_from_env());
 
     // The calendar has the host's offset, and a clock that a program set is there in the next run.

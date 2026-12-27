@@ -62,8 +62,12 @@ struct AppScope {
 class AnimationClock : public QAnimationDriver {
     QTimer timer;
     QMetaObject::Connection rateChanged;
+    remote::Link &link;
+    qreal rate = 0;
 
     void setRate(qreal hz) {
+        rate = hz;
+        if (link.connected()) link.setting("screen.hz", hz);
         timer.setInterval(hz > 0 ? qMax(1, qRound(1000 / hz)) : 16);
     }
 
@@ -74,7 +78,8 @@ class AnimationClock : public QAnimationDriver {
     }
 
 public:
-    explicit AnimationClock(QWindow &window) {
+    AnimationClock(QWindow &window, remote::Link &link) : link(link) {
+        connect(&link, &remote::Link::ready, this, [this] { this->link.setting("screen.hz", rate); });
         timer.setTimerType(Qt::PreciseTimer);
         followScreen(window.screen());
         connect(&window, &QWindow::screenChanged, this, &AnimationClock::followScreen);
@@ -296,7 +301,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     ScreenAwake awake;
     TeardownHold teardown;
     QQuickView view;
-    AnimationClock clock(view);
+    AnimationClock clock(view, link);
 #ifdef CAFE_QML_DIR
     view.engine()->addImportPath(QStringLiteral(CAFE_QML_DIR));
 #endif

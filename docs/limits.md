@@ -45,7 +45,7 @@ Other builds use the host coreinit, for example a single RPX file by default. Th
 
 - [File requests](console-behavior.md#file-requests) finish in microseconds. From the console's SD card they take
   milliseconds, and a title can depend on that ([#169](https://github.com/sunryze-git/rpxrecomp/issues/169)).
-- The [display](console-behavior.md#display-rate) runs at 60 Hz by default instead of 59.94 Hz.
+- The [display](console-behavior.md#display-rate) runs at 60 Hz on screens that report 60.00 Hz, 0.1% faster than the console.
 - [Sleeps](console-behavior.md#sleeps-and-alarms) end about 70 us late instead of 3 us.
 - [Audio frames](console-behavior.md#audio-frames) are aimed up to 10% early or late to keep the host's audio queue filled.
 

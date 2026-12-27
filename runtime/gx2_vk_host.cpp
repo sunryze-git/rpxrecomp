@@ -41,6 +41,11 @@ Window open_window() {
     return create_window(size.x, size.y);
 }
 
+void follow_screen(SDL_Window *window) {
+    const auto *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+    guest_clock::set_screen_rate(mode ? mode->refresh_rate : 0);
+}
+
 // The variables set from the user's saved engine settings, which a restart takes back out so that a
 // setting turned off since does not linger in the inherited environment.
 std::vector<std::string> &exported_variables() {
@@ -73,7 +78,9 @@ struct Session {
 
     Session(Diagnostics &diagnostics, const CafeFrontend *ui, Options opts)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
-          device(window.get(), std::move(opts), diagnostics) {}
+          device(window.get(), std::move(opts), diagnostics) {
+        if (window) follow_screen(window.get());
+    }
     static Options options(const CafeFrontend *ui) {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
@@ -195,6 +202,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "audio.latency") audio_set_latency(int(value));
     else if (name == "audio.resampler") audio_set_resampler(int(value));
     else if (name == "audio.routing") audio_set_routing(int(value));
+    else if (name == "screen.hz") guest_clock::set_screen_rate(value);
     else if (name == "paused") guest_set_paused(value == 1);
     else if (name == "gamepad") display.show_gamepad(value == 1);
     else if (name == "arrangement") display.set_arrangement(Arrangement(int(value)));
@@ -495,6 +503,10 @@ void handle(const SDL_Event &e, Session &session) {
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (session.window && e.button.button == SDL_BUTTON_LEFT)
             on_mouse(session.window.get(), session.display.layout, e.button.x, e.button.y, e.button.down);
+        break;
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+        if (session.window) follow_screen(session.window.get());
         break;
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: frame_ready(); break;

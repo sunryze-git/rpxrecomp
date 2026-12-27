@@ -84,6 +84,7 @@ struct CafeUiHost {
     //   "audio.resampler": 0 console (four-tap bank 0), 1 linear, 2 cubic, for untyped voices. RECOMP_AUDIO_RESAMPLER overrides it.
     //   "audio.routing": 0 the TV and the GamePad together, 1 the TV alone, 2 the GamePad alone.
     //     RECOMP_AUDIO_DEVICE overrides it.
+    //   "screen.hz": the main window's display rate, 0 if unknown.
     //   "paused": 1 pauses the guest threads, clock and audio, 0 resumes them.
     //   "gamepad": 0 hidden, 1 in the window with the TV and 2 in a window of its own (a view of the
     //     GamePad alone shows it whatever this says).

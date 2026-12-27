@@ -416,7 +416,7 @@ int main() {
     for (int n = 0; n < 64; ++n) {
         Process *title = create_program(&bundles[n % 2]);
         assert(title && title->instance != previous);
-        assert(guest_clock::refresh_hz() == (n % 2 ? 60u : 120u));
+        assert(guest_clock::refresh_override_hz() == (n % 2 ? 0u : 120u));
         assert(item() == (n % 2 ? base : overlay) + "/item");
         {
             ProcessScope guest(title);
@@ -442,7 +442,7 @@ int main() {
         }
         previous = title->instance;
         title->exiting = true;
-        assert(guest_clock::refresh_hz() == 60);
+        assert(guest_clock::refresh_override_hz() == 0);
         assert(item() == base + "/item");
         if (!n) {
             interrupt_wait = true;

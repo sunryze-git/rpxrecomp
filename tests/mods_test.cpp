@@ -298,35 +298,35 @@ static void test_session(const fs::path &plugin) {
   high.refresh_hz = 120;
   mods::Session first, second;
   first.activate_for_bundle(bundle, mem, nullptr, 0, 0, {low, high});
-  CHECK(guest_clock::refresh_hz() == 120);
+  CHECK(guest_clock::refresh_override_hz() == 120);
   high.plugin_path = plugin.string();
   ppc_func_t *table[] = {[](PPCContext *c) { c->r[3] = 77; }, nullptr};
   mem[16] = 0;
   second.activate_for_bundle(bundle, mem, table, 256, 8, {high});
-  CHECK(mem[17] == 42 && guest_clock::refresh_hz() == 144);
+  CHECK(mem[17] == 42 && guest_clock::refresh_override_hz() == 144);
   second.on_vblank(37);
   CHECK(mem[18] == 37);
   second.shutdown();
   second.on_vblank(38);
-  CHECK(mem[18] == 37 && mem[19] == 99 && guest_clock::refresh_hz() == 120);
+  CHECK(mem[18] == 37 && mem[19] == 99 && guest_clock::refresh_override_hz() == 120);
   first.shutdown();
-  CHECK(guest_clock::refresh_hz() == 60);
+  CHECK(guest_clock::refresh_override_hz() == 0);
   guest_clock::state().configure_refresh_hz("75");
   first.activate_for_bundle(bundle, mem, nullptr, 0, 0, {low});
-  CHECK(guest_clock::refresh_hz() == 75);
+  CHECK(guest_clock::refresh_override_hz() == 75);
   second.activate_for_bundle(bundle, mem, table, 256, 8, {high});
-  CHECK(guest_clock::refresh_hz() == 144);
+  CHECK(guest_clock::refresh_override_hz() == 144);
   second.shutdown();
-  CHECK(guest_clock::refresh_hz() == 75);
+  CHECK(guest_clock::refresh_override_hz() == 75);
   bundle.title_id = 456;
   mem[18] = mem[19] = 0;
   second.activate_for_bundle(bundle, mem, table, 256, 8, {high});
   second.on_vblank(39);
-  CHECK(guest_clock::refresh_hz() == 75 && !mem[18]);
+  CHECK(guest_clock::refresh_override_hz() == 75 && !mem[18]);
   second.shutdown();
   CHECK(!mem[19]);
   first.shutdown();
-  CHECK(guest_clock::refresh_hz() == 75);
+  CHECK(guest_clock::refresh_override_hz() == 75);
 }
 
 int main(int, char **argv) {

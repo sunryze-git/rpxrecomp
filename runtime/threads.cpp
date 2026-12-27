@@ -738,8 +738,8 @@ void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration) {
         if (guest_clock::enabled()) {
             static int system_sleep_key;
             uint64_t ns = (uint64_t)duration.count();
-            const uint64_t frame_ticks = guest_clock::ticks_per_frame();
-            uint64_t ticks = ns >= guest_clock::vsync_period_ns()
+            const uint64_t frame_ticks = guest_clock::max_frame_ticks();
+            uint64_t ticks = ns >= 1'000'000'000ull
                                  ? frame_ticks
                                  : std::max<uint64_t>(1, ns * kTicksPerSecond / 1'000'000'000ull);
             sched_enter();

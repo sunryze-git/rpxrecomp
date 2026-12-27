@@ -1,6 +1,6 @@
 // Optional frame-locked guest clock (RECOMP_FRAME_CLOCK) for deterministic title captures.
 // When enabled, guest timebase and calendar time start from a fixed RTC epoch and advance from
-// the rendered frame count (the refresh rate defaults to 60 Hz) instead of host wall time, so
+// the rendered frame count (at the console rate unless overridden) instead of host wall time, so
 // slower boots and shader compiles reach each capture frame at the same guest timestamp.
 // Without it, guest time is host time less the spans in which it was held.
 #pragma once
@@ -19,17 +19,28 @@ namespace guest_clock {
 
 inline constexpr int64_t kEpochOffset = 946684800;        // 2000-01-01 00:00:00 UTC
 inline constexpr int64_t kDefaultFixedEpoch = 1767268800; // 2026-01-01 12:00:00 UTC
-inline constexpr uint32_t kDefaultRefreshHz = 60;
 inline constexpr uint32_t kMaxRefreshHz = 1000;
 inline constexpr uint64_t kTicksPerSecond = 248625000 / 4;
-inline constexpr uint64_t kTicksPerFrame = kTicksPerSecond / kDefaultRefreshHz;
+
+struct RefreshRate {
+    uint32_t numerator, denominator;
+
+    uint64_t ticks(uint32_t frames) const {
+        // Divide before scaling so even UINT32_MAX frames fit.
+        const uint64_t scale = kTicksPerSecond * denominator;
+        return frames / numerator * scale + frames % numerator * scale / numerator;
+    }
+    uint64_t period_ns() const { return 1'000'000'000ull * denominator / numerator; }
+};
+inline constexpr RefreshRate kConsoleRate{60'000, 1001};
 inline constexpr uint64_t kIdleQuiescenceNs = 20'000'000ull;
 
 struct State {
     bool enabled = false;
     bool refresh_hz_env_override = false;
     int64_t start_epoch = kDefaultFixedEpoch;
-    std::atomic<uint32_t> refresh_hz{kDefaultRefreshHz};
+    std::atomic<uint32_t> refresh_hz{0}; // zero follows the display
+    std::atomic<bool> screen_60hz{false};
     std::atomic<uint64_t> ticks{0};
     std::atomic<uint32_t> frame{0};
     std::atomic<uint32_t> paused{0};
@@ -48,7 +59,7 @@ struct State {
 
     void configure_refresh_hz(const char *env) {
         refresh_hz_env_override = false;
-        refresh_hz.store(kDefaultRefreshHz, std::memory_order_release);
+        refresh_hz.store(0, std::memory_order_release);
         if (!env || !*env) return;
         char *end = nullptr;
         long long val = strtoll(env, &end, 10);
@@ -209,17 +220,47 @@ inline int64_t adjustment_us() {
 }
 inline int64_t fixed_epoch() { return state().start_epoch; }
 
-inline uint32_t refresh_hz() { return state().refresh_hz.load(std::memory_order_acquire); }
+inline uint32_t refresh_override_hz() { return state().refresh_hz.load(std::memory_order_acquire); }
 inline bool refresh_hz_from_env() { return state().refresh_hz_env_override; }
 
 inline void set_refresh_hz(uint32_t hz) {
-    uint32_t clamped = hz == 0 ? kDefaultRefreshHz : std::min(hz, kMaxRefreshHz);
-    state().refresh_hz.store(clamped, std::memory_order_release);
+    state().refresh_hz.store(std::min(hz, kMaxRefreshHz), std::memory_order_release);
 }
 
-inline uint64_t ticks_per_frame() { return kTicksPerSecond / refresh_hz(); }
+// On a 60.00 Hz screen, matching the scanout avoids one repeated frame every 1000 frames.
+// Captures must have the same timestamps on every monitor.
+inline void set_screen_rate(double hz) { state().screen_60hz = hz >= 59.995 && hz < 60.005; }
+
+inline RefreshRate refresh_rate() {
+    if (uint32_t hz = refresh_override_hz()) return {hz, 1};
+    if (!enabled() && state().screen_60hz) return {60, 1};
+    return kConsoleRate;
+}
+
+// Each vsync thread carries the fractional nanoseconds into its next deadline.
+class VsyncPeriod {
+    uint32_t divisor = 0, remainder = 0;
+
+public:
+    uint64_t next_ns() {
+        const auto rate = refresh_rate();
+        if (divisor != rate.numerator) {
+            divisor = rate.numerator;
+            remainder = 0;
+        }
+        const uint64_t ns = 1'000'000'000ull * rate.denominator + remainder;
+        remainder = ns % divisor;
+        return ns / divisor;
+    }
+};
+
+inline uint64_t ticks_per_frame() { return refresh_rate().ticks(1); }
+inline uint64_t max_frame_ticks() {
+    const auto rate = refresh_rate();
+    return (kTicksPerSecond * rate.denominator + rate.numerator - 1) / rate.numerator;
+}
 inline uint64_t catchup_step_ticks() { return std::max<uint64_t>(1, ticks_per_frame() / 4); }
-inline uint64_t vsync_period_ns() { return 1'000'000'000ull / refresh_hz(); }
+inline uint64_t vsync_period_ns() { return refresh_rate().period_ns(); }
 
 inline uint64_t ticks() {
     if (!enabled()) return host_ticks();
@@ -227,7 +268,7 @@ inline uint64_t ticks() {
 }
 
 inline uint64_t frame_target_ticks(uint32_t frame) {
-    return (uint64_t)frame * kTicksPerSecond / refresh_hz();
+    return refresh_rate().ticks(frame);
 }
 
 inline uint64_t advance_to(uint64_t target) {
@@ -261,7 +302,7 @@ inline uint64_t vsync_sleep_ns() {
     uint64_t cur = s.ticks.load(std::memory_order_acquire);
     uint64_t next_target = frame_target_ticks(frame + 1);
     uint64_t step =
-        next_target > cur ? std::min(next_target - cur, ticks_per_frame()) : catchup_step_ticks();
+        next_target > cur ? std::min(next_target - cur, max_frame_ticks()) : catchup_step_ticks();
     // Sleep converts back with floor division. Preserve even a one-tick remainder.
     return (step * 1'000'000'000ull + kTicksPerSecond - 1) / kTicksPerSecond;
 }

@@ -441,7 +441,7 @@ void refresh(const Session *session, bool active, uint32_t hz = 0) {
     if (!active)
       return;
     original_hz = guest_clock::refresh_hz_from_env()
-                      ? guest_clock::refresh_hz() : guest_clock::kDefaultRefreshHz;
+                      ? guest_clock::refresh_override_hz() : 0;
   }
   std::erase_if(requests, [session](auto &r) { return r.first == session; });
   if (active)
