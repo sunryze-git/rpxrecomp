@@ -312,16 +312,23 @@ HLE_UNLOCKED(AVMSetDCWiiCompat) { RETURN(0); }
 HLE_UNLOCKED(AVMSetHDCPEnable) { RETURN(0); }
 HLE_UNLOCKED(TVEDisableVideoOut) { scan_set_enabled(kTv, false); }
 
-// (port, resolution)
+// The host applies settings immediately. Complete the {context, callback} request inline.
+static void complete_tv_setting(PPCContext *c, uint32_t async) {
+    if (!async || !mapped_memory(async, 8)) return;
+    uint32_t callback = ld32(async + 4);
+    if (callback) guest_call(c, callback, 0, ld32(async));
+}
+
 HLE_UNLOCKED(AVMSetTVOutPortAsync) {
     g_tv.port = ARG(0);
     g_tv.resolution = ARG(1);
-    RETURN(1);
+    complete_tv_setting(c, ARG(2));
+    RETURN(0);
 }
-// (resolution, unknown, port)
 HLE_UNLOCKED(AVMSetTVScanResolutionAsync) {
     g_tv.resolution = ARG(0);
-    RETURN(1);
+    complete_tv_setting(c, ARG(1));
+    RETURN(0);
 }
 HLE_UNLOCKED(AVMSetDefaultSystemConfig) {
     g_tv = TvSettings{};

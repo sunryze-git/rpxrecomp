@@ -72,6 +72,10 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return uint64_t(addr) + size <= sizeof g_memory ? g_memory + addr : nullptr;
 }
 void log_line(const char *, ...) {}
+HleData::HleData(const char *, void (*)(uint32_t)) {}
+uint64_t os_ticks() { return 0; }
+#include "../runtime/hle_misc.cpp"
+#include "../runtime/hle_mcp.cpp"
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
 void sched_enter() { g_lock.lock(); }
 void sched_leave() { g_lock.unlock(); }
@@ -143,6 +147,43 @@ int32_t call(const char *name, std::initializer_list<uint32_t> args, uint32_t st
 uint32_t text(uint32_t addr, const char *value) {
     strcpy((char *)MEM(addr), value);
     return addr;
+}
+
+void test_services() {
+    memset(MEM(kOut), 0xAA, 0x24);
+    CHECK(call("CMPTAcctGetProfile", {kOut}) == 0);
+    CHECK(ld32(kOut) == 0x00570069 && ld32(kOut + 4) == 0x00690000);
+    CHECK(ld16(kOut + 0x16) == 0xAAAA && ld32(kOut + 0x18) == 0 && ld32(kOut + 0x1C) == 1);
+    CHECK(ld32(kOut + 0x20) == 0xAAAAAAAA);
+    memset(MEM(kOut), 0xAA, 16);
+    CHECK(call("CMPTAcctGetPcConf", {kOut}) == 0 && ld32(kOut) == 18);
+    CHECK(ld64(kOut + 4) == 0 && ld32(kOut + 12) == 0xAAAAAAAA);
+    CHECK(call("CMPTAcctGetPcConf", {0}) == -1 && call("CMPTAcctGetProfile", {0}) == -1);
+    CHECK(call("CMPTGetDataSize", {kOut}) == 0 && ld32(kOut) == 0xC00000);
+    CHECK(call("SYSGetStandardResult", {kOut, 0, 0}) == 1 && !ld32(kOut));
+    CHECK(call("SYSGetStandardResult", {0, 0, 0}) == -100000);
+
+    for (auto name : {"MCP_GetSystemVersion", "MCP_GetSysProdSettings", "MCP_GetTitleId",
+                      "MCP_GetOwnTitleInfo", "MCP_GetEcoSettings"})
+        CHECK(call(name, {1, 0}) == int32_t(0xFFFBFFFB));
+    CHECK(call("MCP_GetSysProdSettings", {1, kOut + 4}) == int32_t(0xFFFBFFFB));
+    for (auto name : {"MCP_DeviceList", "MCP_FullDeviceList"}) {
+        CHECK(call(name, {1, kOut, 0, 0x31B}) == int32_t(0xFFFBFFFB));
+        CHECK(call(name, {1, kOut, kBuffer, 0x31A}) == -29);
+        CHECK(call(name, {1, kOut, kBuffer, 0x31B}) == 0 && ld32(kOut) == 1);
+    }
+    CHECK(call("MCP_TitleList", {1, kOut, 0, 0}) == 0 && ld32(kOut) == 1);
+    CHECK(call("MCP_TitleListByAppType", {1, 0x9000000B, kOut, kBuffer, 0x61}) == 0 && !ld32(kOut));
+    CHECK(call("MCP_GetTitleInfo", {1, 0, 0, 1, kOut}) == int32_t(0xFFFBFFFE));
+    CHECK(call("MCP_GetTitleInfoByTitleAndDevice", {1, 0, 0, 1, 0, 0}) == int32_t(0xFFFBFBFB));
+    CHECK(call("MCP_GetTitleInfoByTitleAndDevice", {1, 0, 0, 1, 0, kOut}) == int32_t(0xFFFBFFBD));
+    CHECK(call("MCP_ChangeEcoSettings", {1, 0, UINT32_MAX, 0}) == int32_t(0xFFFBFBFB));
+    CHECK(call("MCP_ChangeEcoSettings", {1, 0, 0, 0x15180}) == int32_t(0xFFFBFBFB));
+    CHECK(call("MCP_InstallSetTargetUsb", {1, 9}) == 0);
+    CHECK(call("MCP_GetSystemCrashLogDescription", {1, kBuffer, 0x200, 0}) == 0);
+    CHECK(call("MCP_UpdateLaunchUpdater", {1}) == int32_t(0xFFFBFFFC));
+    for (auto name : {"MCP_CopyTitleAbort", "MCP_DeleteTitleAbort"})
+        CHECK(call(name, {1}) == int32_t(0xFFFBFFB6));
 }
 
 uint32_t stat_mode() { return ld32(kStat + 4); }
@@ -439,6 +480,9 @@ int main() {
     fputs("datadatadata", data);
     fclose(data);
     fsys::create_directories(vol / "storage_mlc01/usr/save/00050010/1004a100/user/common");
+    auto code = vol / "storage_mlc01/sys/title/00050010/1004a100/code";
+    fsys::create_directories(code);
+    std::ofstream(code / "app.xml") << "<title_id>000500101004a100</title_id>";
     g_nand = Nand::vol(vol.string());
 
     // Never destroyed: the FS callback thread keeps running.
@@ -448,6 +492,7 @@ int main() {
     ProcessScope scope(process);
     g_issuer = std::this_thread::get_id();
 
+    test_services();
     test_stat_after_write();
     test_stat_mode();
     test_async();

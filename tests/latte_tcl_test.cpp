@@ -123,6 +123,7 @@ auto &functions() { static std::map<std::string, ppc_func_t *> table; return tab
 Body service_body;
 std::vector<uint32_t> callbacks;
 std::vector<uint32_t> drc_connections;
+unsigned tv_completions;
 struct TickOver {};
 
 void tick() {
@@ -241,6 +242,11 @@ uint32_t bundle_link(const char *name) {
 }
 uint32_t guest_call(PPCContext *c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t, uint32_t) {
     assert(!locked);
+    if (fn == 0x1230) {
+        assert(c == &cpu && a0 == 0 && a1 == 0xABCDEF);
+        ++tv_completions;
+        return 42;
+    }
     if (fn == 0x1234 || fn == 0x5678) {
         assert(c == &cpu && a0 == 0 && a1 == 1);
         drc_connections.push_back(fn);
@@ -502,6 +508,17 @@ int main() {
         assert(avm_call("DMAECopyMem", {dst, src, count, 0}) == 0 && cpu.r[4] == 0);
         assert(ld32(kEnd - 4) == 0xCCCCCCCC && ld32(0x90) == 0x44332211);
     }
+    st32(0x80, 0xABCDEF);
+    st32(0x84, 0x1230);
+    assert(avm_call("AVMSetTVScanResolutionAsync", {5, 0x80}) == 0 && tv_completions == 1);
+    assert(avm_call("AVMGetTVScanMode", {0x90}) == 1 && ld32(0x90) == 5);
+    assert(avm_call("AVMSetTVOutPortAsync", {1, 7, 0x80}) == 0 && tv_completions == 2);
+    assert(avm_call("AVMGetCurrentPort", {0x90}) == 1 && ld32(0x90) == 1);
+    assert(avm_call("AVMGetTVScanMode", {0x90}) == 1 && ld32(0x90) == 7);
+    st32(0x84, 0);
+    assert(avm_call("AVMSetTVScanResolutionAsync", {7, 0x80}) == 0);
+    assert(avm_call("AVMSetTVOutPortAsync", {0, 7, 0}) == 0);
+    assert(avm_call("AVMSetTVScanResolutionAsync", {7, kEnd - 4}) == 0 && tv_completions == 2);
     assert(avm_call("AVMSetTVBits", {2, 0}) == 1);
     assert(avm_call("AVMSetTVBits", {3, 255}) == 1);
     assert(avm_call("AVMSetTVBits", {3, 256}) == 0);

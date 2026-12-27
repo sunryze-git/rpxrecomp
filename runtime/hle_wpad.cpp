@@ -12,8 +12,7 @@ constexpr int kChannels = 7;
 constexpr int32_t kErrorNoController = -1;
 constexpr uint8_t kExtensionNotFound = 0xFD;
 constexpr uint32_t kWpadStatusSize = 0x2A, kWpadErrorOffset = 0x29, kWpadExtensionOffset = 0x28;
-// Not known from any header. The work area is never touched, so any size serves.
-constexpr uint32_t kMplsWorkSize = 0x1000;
+constexpr uint32_t kMplsWorkSize = 0x5FE0;
 
 std::atomic<bool> g_initialized{false}, g_sync_busy{false};
 std::atomic<uint32_t> g_speaker_volume{0}, g_motor_enabled{0};
@@ -51,6 +50,8 @@ HLE_UNLOCKED(KPADShutdown) {}
 HLE_UNLOCKED(KPADGetGameMaxControllers) { RETURN(4); }
 HLE_UNLOCKED(WPADGetStatus) { RETURN(g_initialized.load(std::memory_order_relaxed) ? 1 : 0); }
 
+// Only a successful status report fills the 0x18-byte information record.
+HLE_UNLOCKED(WPADGetInfo) { RETURN(kErrorNoController); }
 HLE_UNLOCKED(WPADRead) {
     uint32_t status = ARG(1);
     if (!status) return;

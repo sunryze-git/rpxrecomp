@@ -9,9 +9,8 @@
 namespace {
 
 constexpr uint32_t kSuccess = 0;
-// Placeholder failure nn::Result (not the real system code); callers only test the top bit.
-constexpr uint32_t kResultNoConfig = 0xA0D1FA00;
-constexpr uint32_t kAcNotInitialized = 0xC0D0CC00, kAcInvalidPointer = 0xC0D0C980;
+constexpr uint32_t kResultNoConfig = 0xA0D0FB00, kAcNotConnected = 0xC0D0C900;
+constexpr uint32_t kAcNotInitialized = 0xC0D0CC00, kAcInvalidArgument = 0xC0D0C980;
 ProcessLocal<uint32_t> g_ac_initialize_count;
 // Whether the process asked nn_ac to connect, and it did.
 ProcessLocal<bool> g_ac_connected;
@@ -35,8 +34,8 @@ uint32_t ac_connect() {
 // (uint32_t *): one of the host's IPv4 settings, in host byte order.
 uint32_t ac_assigned(uint32_t out, uint32_t value) {
     if (!*g_ac_initialize_count) return kAcNotInitialized;
-    if (!out) return kAcInvalidPointer;
-    if (!*g_ac_connected || !net::host_interface().address) return kResultNoConfig;
+    if (!out) return kAcInvalidArgument;
+    if (!*g_ac_connected || !net::host_interface().address) return kAcNotConnected;
     st32(out, value);
     return kSuccess;
 }
@@ -65,7 +64,9 @@ HLE(CloseAll__Q2_2nn2acFv) {
     RETURN(kSuccess);
 }
 HLE(Connect__Q2_2nn2acFv) { RETURN(ac_connect()); }
-HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(ac_connect()); }
+HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
+    RETURN(valid_id(ARG(0)) ? ac_connect() : kAcInvalidArgument);
+}
 HLE(ConnectWithRetry__Q2_2nn2acFv) { RETURN(ac_connect()); }
 HLE(ACInitialize) { impl_Initialize__Q2_2nn2acFv(c); }
 HLE(ACFinalize) { impl_Finalize__Q2_2nn2acFv(c); }
@@ -77,13 +78,13 @@ HLE(Close__Q2_2nn2acFv) {
 HLE(ACClose) { impl_Close__Q2_2nn2acFv(c); }
 HLE(IsApplicationConnected__Q2_2nn2acFPb) {
     if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
-    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    if (!ARG(0)) RETURN(kAcInvalidArgument);
     st8(ARG(0), *g_ac_connected);
     RETURN(kSuccess);
 }
 HLE(GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status) {
     if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
-    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    if (!ARG(0)) RETURN(kAcInvalidArgument);
     st32(ARG(0), 0);
     RETURN(kSuccess);
 }
@@ -91,7 +92,7 @@ HLE(GetConnectStatus__Q2_2nn2acFPQ3_2nn2ac6Status) { impl_GetStatus__Q2_2nn2acFP
 // (Result *): the result of the last ConnectAsync.
 HLE(GetConnectResult__Q2_2nn2acFPQ2_2nn6Result) {
     if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
-    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    if (!ARG(0)) RETURN(kAcInvalidArgument);
     st32(ARG(0), *g_ac_connected ? kSuccess : kResultConnectFailed);
     RETURN(kSuccess);
 }
@@ -103,9 +104,11 @@ HLE(GetAssignedPreferedDns__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::hos
 HLE(GetAssignedAlternativeDns__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().dns[1])); }
 HLE(ACConnectAsync) { RETURN(ac_connect()); }
 HLE(ConnectAsync__Q2_2nn2acFv) { RETURN(ac_connect()); }
-HLE(ConnectAsync__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(ac_connect()); }
+HLE(ConnectAsync__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
+    RETURN(valid_id(ARG(0)) ? ac_connect() : kAcInvalidArgument);
+}
 HLE(IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType) {
-    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    if (!ARG(0)) RETURN(kAcInvalidArgument);
     st8(ARG(0), net::connected());
     if (ARG(1)) st32(ARG(1), 0);
     RETURN(kSuccess);
@@ -129,7 +132,8 @@ HLE(GetMacAddress__Q2_2nn2acFQ3_2nn2ac7NicTypePQ3_2nn2ac10MacAddress) {
 
 // (ConfigIdNum, bool *)
 HLE(IsConfigExisting__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPb) {
-    if (ARG(1)) st8(ARG(1), valid_id(ARG(0)) && net::profile_exists(ARG(0) - 1));
+    if (!valid_id(ARG(0)) || !ARG(1)) RETURN(kAcInvalidArgument);
+    st8(ARG(1), net::profile_exists(ARG(0) - 1));
     RETURN(kSuccess);
 }
 
@@ -137,32 +141,33 @@ HLE(IsConfigExisting__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPb) {
 // each of the six, saved or not (NETCfg0.xml to NETCfg5.xml), and the Internet Browser stops when its
 // startup profile does not read (inferred).
 HLE(ReadConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumP16netconf_profile_) {
-    if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
+    if (!valid_id(ARG(0)) || !ARG(1)) RETURN(kAcInvalidArgument);
     net::Profile profile = net::read_profile(ARG(0) - 1);
     memcpy(MEM(ARG(1)), profile.data(), net::kProfileSize);
     RETURN(kSuccess);
 }
 // (ConfigIdNum, const netconf_profile *)
 HLE(WriteConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPC16netconf_profile_) {
-    if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
+    if (!valid_id(ARG(0)) || !ARG(1)) RETURN(kAcInvalidArgument);
     net::Profile profile;
     memcpy(profile.data(), MEM(ARG(1)), net::kProfileSize);
     net::write_profile(ARG(0) - 1, profile);
     RETURN(kSuccess);
 }
 HLE(DeleteConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
-    if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
+    if (!valid_id(ARG(0))) RETURN(kAcInvalidArgument);
     net::delete_profile(ARG(0) - 1);
     RETURN(kSuccess);
 }
 HLE(SetValidFlag__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumb) {
-    if (!valid_id(ARG(0)) || !net::profile_exists(ARG(0) - 1)) RETURN(kResultNoConfig);
+    if (!valid_id(ARG(0))) RETURN(kAcInvalidArgument);
+    if (!net::profile_exists(ARG(0) - 1)) RETURN(kResultNoConfig);
     net::set_profile_valid(ARG(0) - 1, ARG(1) & 0xFF);
     RETURN(kSuccess);
 }
 // The AOSS (automatic setup) settings are accepted and not kept: nothing reads them back.
 HLE(WriteAossConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPC12aoss_config_) {
-    RETURN(valid_id(ARG(0)) ? kSuccess : kResultNoConfig);
+    RETURN(valid_id(ARG(0)) ? kSuccess : kAcInvalidArgument);
 }
 
 HLE(GetStartupId__Q2_2nn2acFPQ3_2nn2ac11ConfigIdNum) {
@@ -170,7 +175,7 @@ HLE(GetStartupId__Q2_2nn2acFPQ3_2nn2ac11ConfigIdNum) {
     RETURN(kSuccess);
 }
 HLE(SetStartupId__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
-    if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
+    if (!valid_id(ARG(0))) RETURN(kAcInvalidArgument);
     net::set_startup_profile(ARG(0) - 1);
     RETURN(kSuccess);
 }
@@ -179,7 +184,7 @@ HLE(GetCompatId__Q2_2nn2acFPQ3_2nn2ac11ConfigIdNum) {
     RETURN(kSuccess);
 }
 HLE(SetCompatId__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
-    if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
+    if (!valid_id(ARG(0))) RETURN(kAcInvalidArgument);
     net::set_compat_profile(ARG(0) - 1);
     RETURN(kSuccess);
 }

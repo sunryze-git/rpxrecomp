@@ -39,10 +39,11 @@ GX2_LAST_FRAME_GAMMA(GX2GetLastFrameGammaB)
 // One GamePad is connected (GX2_DRC_RENDER_MODE_SINGLE).
 HLE_UNLOCKED(GX2GetSystemDRCMode) { RETURN(1); }
 
-// Parameter order (result, data, size) is inferred from the call sites. Nothing launched this title with a result, so the result is 0.
+// (result, data, size). No system app supplied a result block.
 HLE_UNLOCKED(SYSGetStandardResult) {
-    if (ARG(0)) st32(ARG(0), 0);
-    RETURN(0);
+    if (!ARG(0)) RETURN(-100000);
+    st32(ARG(0), 0);
+    RETURN(1);
 }
 
 HLE_UNLOCKED(_SYSGetSystemApplicationTitleId) {

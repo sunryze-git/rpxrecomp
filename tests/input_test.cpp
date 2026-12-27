@@ -338,6 +338,10 @@ int main() {
     assert(ucdb().read("rmtCfg.volume", 1)[0] == 63);
     assert(ucdb().file_text("rmtCfg").find("<rmtCfg type=\"complex\" access=\"7777\">") != std::string::npos);
     assert(call(impl_KPADGetGameMaxControllers) == 4);
+    assert(call(impl_KPADGetMplsWorkSize) == 0x5FE0);
+    memset(MEM(0x80), 0xAA, 0x18);
+    assert(call(impl_WPADGetInfo, {0, 0x80}) == UINT32_MAX);
+    for (int i = 0; i < 0x18; i++) assert(ld8(0x80 + i) == 0xAA);
     st32(0x80, 0x12345678);
     st32(0x84, 0xAAAAAAAA);
     assert(call(impl_KPADRead, {1, 0x80, 1, 0x84}) == 0);

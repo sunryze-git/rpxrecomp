@@ -61,8 +61,12 @@ int main() {
         assert(!call(impl_ACInitialize) && !call(impl_Initialize__Q2_2nn2acFv));
         call(impl_ACFinalize);
         assert(!call(impl_ACClose));
-        assert(call(impl_ACGetAssignedAddress, {0}) == kAcInvalidPointer);
-        assert(call(impl_ACGetAssignedAddress, {0x80}) == kResultNoConfig);
+        for (uint32_t id : {0u, 7u}) {
+            assert(call(impl_Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum, {id}) == 0xC0D0C980);
+            assert(call(impl_ConnectAsync__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum, {id}) == 0xC0D0C980);
+        }
+        assert(call(impl_ACGetAssignedAddress, {0}) == 0xC0D0C980);
+        assert(call(impl_ACGetAssignedAddress, {0x80}) == 0xC0D0C900);
         assert(!call(impl_GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status, {0x80}) && ld32(0x80) == 0);
         assert(!call(impl_GetConnectResult__Q2_2nn2acFPQ2_2nn6Result, {0x88}) && ld32(0x88) == kResultConnectFailed);
         call(impl_Finalize__Q2_2nn2acFv);
@@ -115,7 +119,7 @@ int main() {
         assert(call(impl_Connect__Q2_2nn2acFv) == kResultConnectFailed);
         net::g_online = true;
         assert(!call(impl_Initialize__Q2_2nn2acFv));
-        assert(call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) == kResultNoConfig);
+        assert(call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) == 0xC0D0C900);
         st8(0x84, 1);
         assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && !ld8(0x84));
         assert(!call(impl_ConnectAsync__Q2_2nn2acFv));

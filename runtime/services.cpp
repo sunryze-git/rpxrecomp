@@ -14,40 +14,46 @@ namespace {
 // An nn::Result failure; the module sits in bits 20 and up. The description is made up.
 constexpr uint32_t kResultNfpNoApplet = 0xC0000000 | (27 << 20) | 1;
 
-// The Wii profile buffer is at most this large in every caller's stack frame; the real layout
-// is unknown. It is zeroed on read and not stored on write.
-constexpr uint32_t kCmptProfileSize = 0x24;
-
-// The Wii parental control settings the caller reads: three words, all clear. The real layout
-// is unknown beyond these 12 bytes.
+constexpr uint32_t kCmptProfileSize = 0x20;
+// Big-endian rating, organization and restrictions.
 constexpr uint32_t kPcConfSize = 12;
-uint8_t g_pc_conf[kPcConfSize];
+uint8_t g_pc_conf[kPcConfSize] = {0, 0, 0, 18};
 
 } // namespace
 
 // nn_cmpt: Wii mode.
 HLE(CMPTAcctGetPcConf) {
+    if (!ARG(0)) RETURN(-1);
     memcpy(MEM(ARG(0)), g_pc_conf, kPcConfSize);
     RETURN(0);
 }
 HLE(CMPTAcctSetPcConf) {
+    if (!ARG(0)) RETURN(-1);
     memcpy(g_pc_conf, MEM(ARG(0)), kPcConfSize);
     RETURN(0);
 }
 HLE_UNLOCKED(CMPTAcctGetProfile) {
-    memset(MEM(ARG(0)), 0, kCmptProfileSize);
+    if (!ARG(0)) RETURN(-1);
+    // The eleven UTF-16 nickname units are followed by two untouched padding bytes.
+    uint32_t profile = ARG(0);
+    memset(MEM(profile), 0, 0x16);
+    st16(profile, 'W');
+    st16(profile + 2, 'i');
+    st16(profile + 4, 'i');
+    st32(profile + 0x18, 0);
+    st32(profile + kCmptProfileSize - 4, 1);
     RETURN(0);
 }
-HLE_UNLOCKED(CMPTAcctSetProfile) { RETURN(0); }
+HLE_UNLOCKED(CMPTAcctSetProfile) { RETURN(ARG(0) ? 0 : -1); }
 // The caller ignores the output word.
 HLE_UNLOCKED(CMPTIsClean) { RETURN(0); }
 HLE_UNLOCKED(CMPTAcctSetScreenType) { RETURN(0); }
 HLE_UNLOCKED(CMPTInitSystem) { RETURN(0); }
 // There is no vWii to launch.
 HLE_UNLOCKED(CMPTLaunchDataManager) { RETURN(-1); }
-// Work buffer size for launching Wii mode. The real value is not known; it only has to be nonzero.
+// Work buffer size for launching Wii mode.
 HLE(CMPTGetDataSize) {
-    st32(ARG(0), 0x4000);
+    st32(ARG(0), 0x00C00000);
     RETURN(0);
 }
 

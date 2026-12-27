@@ -15,9 +15,10 @@
 namespace {
 
 constexpr int32_t kMcpSuccess = 0;
-// Generic MCPError; the specific codes are not known.
+// Fallback for unsupported operations with no known result.
 constexpr uint32_t kMcpFailed = 0xFFFFFFFF;
-constexpr uint32_t kAppTypeSystemUpdater = 0x9000000B;
+constexpr uint32_t kMcpInvalidArgument = 0xFFFBFFFB, kMcpBadRequest = 0xFFFBFBFB;
+constexpr uint32_t kMcpNoOperation = 0xFFFBFFB6;
 constexpr uint32_t kAppTypeEula = 0x10000015;
 constexpr uint32_t kTitleListEntrySize = 0x61;
 constexpr uint32_t kSysProdSettingsSize = 0x46, kRegionUsa = 2;
@@ -193,11 +194,13 @@ HLE(MCP_Open) { RETURN(1); }
 HLE(MCP_Close) { RETURN(0); }
 
 HLE(MCP_GetSystemVersion) {
+    if (!ARG(1)) RETURN(kMcpInvalidArgument);
     write_system_version(ARG(1));
     RETURN(0);
 }
 
 HLE(MCP_GetSysProdSettings) {
+    if (!ARG(1) || (ARG(1) & 63)) RETURN(kMcpInvalidArgument);
     write_sys_prod_settings(ARG(1));
     RETURN(0);
 }
@@ -205,40 +208,43 @@ HLE(MCP_GetSysProdSettings) {
 // (handle, count out, list, size). The Wii U Menu sets the count to 0 before the call
 // (022697B4), so it is not a capacity.
 HLE(MCP_DeviceList) {
-    if (ARG(1) && ARG(2)) st32(ARG(1), write_device_list(ARG(2), ARG(3)));
+    if (!ARG(1) || !ARG(2)) RETURN(kMcpInvalidArgument);
+    if (ARG(3) < kDeviceSize) RETURN(-0x1D);
+    st32(ARG(1), write_device_list(ARG(2), ARG(3)));
     RETURN(kMcpSuccess);
 }
 
-HLE(MCP_FullDeviceList) {
-    if (ARG(1) && ARG(2)) st32(ARG(1), write_device_list(ARG(2), ARG(3)));
-    RETURN(kMcpSuccess);
-}
+HLE(MCP_FullDeviceList) { impl_MCP_DeviceList(c); }
 
 // (handle, enable out, max on time out, default off time out)
 HLE(MCP_GetEcoSettings) {
-    for (int i = 0; i < 3; i++)
-        if (ARG(i + 1)) st32(ARG(i + 1), ucdb().get_u32(kEcoSettings[i]));
+    if (!ARG(1) || !ARG(2) || !ARG(3)) RETURN(kMcpInvalidArgument);
+    for (int i = 0; i < 3; i++) st32(ARG(i + 1), ucdb().get_u32(kEcoSettings[i]));
     RETURN(kMcpSuccess);
 }
 
 HLE(MCP_ChangeEcoSettings) {
+    if (ARG(2) == UINT32_MAX || ARG(3) > 0x1517F) RETURN(kMcpBadRequest);
     change_eco_settings(ARG(1), ARG(2), ARG(3));
     RETURN(kMcpSuccess);
 }
 
 // (handle, count out, list, size)
 HLE(MCP_TitleList) {
+    if (!ARG(2) || !ARG(3)) {
+        if (ARG(1)) st32(ARG(1), installed_titles().size());
+        RETURN(kMcpSuccess);
+    }
     title_list(ARG(1), ARG(2), ARG(3), [](const Title &) { return true; });
     RETURN(kMcpSuccess);
 }
 
-// (handle, app type, count out, list, size). One caller (0245FAA0) reads the first list entry
-// without checking the count, so the updater lookup fails instead of returning an unwritten list.
+// (handle, app type, count out, list, size)
 HLE(MCP_TitleListByAppType) {
     uint32_t app_type = ARG(1), count_ptr = ARG(2);
     uint32_t count = titles_of_type(app_type, ARG(3), ARG(4));
     if (count_ptr) st32(count_ptr, count);
-    RETURN(!count && app_type == kAppTypeSystemUpdater ? kMcpFailed : (uint32_t)kMcpSuccess);
+    RETURN(kMcpSuccess);
 }
 
 // (handle, device name, count out, list, size). Every title is on the internal storage.
@@ -251,7 +257,7 @@ HLE(MCP_TitleListByDevice) {
 // (handle, title, info): the title's list entry. The title ID takes r5 and r6, so info is r7.
 HLE(MCP_GetTitleInfo) {
     const Title *title = find_title(arg_u64(c, 5));
-    if (!title || !ARG(4)) RETURN(kMcpFailed);
+    if (!title || !ARG(4)) RETURN(0xFFFBFFFE);
     write_entry(ARG(4), *title);
     RETURN(kMcpSuccess);
 }
@@ -259,20 +265,22 @@ HLE(MCP_GetTitleInfo) {
 // (handle, title, device name, info)
 HLE(MCP_GetTitleInfoByTitleAndDevice) {
     const Title *title = find_title(arg_u64(c, 5));
-    if (!title || !ARG(5) || guest_string(ARG(4)) != "mlc") RETURN(kMcpFailed);
+    if (!ARG(5)) RETURN(kMcpBadRequest);
+    if (!title || guest_string(ARG(4)) != "mlc") RETURN(0xFFFBFFBD);
     write_entry(ARG(5), *title);
     RETURN(kMcpSuccess);
 }
 
 // (handle, title ID out): the running title.
 HLE(MCP_GetTitleId) {
-    if (ARG(1)) st64(ARG(1), title_id());
+    if (!ARG(1)) RETURN(kMcpInvalidArgument);
+    st64(ARG(1), title_id());
     RETURN(kMcpSuccess);
 }
 
 // (handle, info)
 HLE(MCP_GetOwnTitleInfo) {
-    if (!ARG(1)) RETURN(kMcpFailed);
+    if (!ARG(1)) RETURN(kMcpInvalidArgument);
     write_own_title_info(ARG(1));
     RETURN(kMcpSuccess);
 }
@@ -290,22 +298,22 @@ HLE(MCP_InstallUtilGetTitleEnability) { RETURN(kMcpFailed); }
 // Nothing is copied, deleted or updated, and no operation is in progress to abort or finish.
 HLE(MCP_CopyTitleWithoutFlushAsync) { RETURN(kMcpFailed); }
 HLE(MCP_CopyTitleDoneAsync) { RETURN(kMcpFailed); }
-HLE(MCP_CopyTitleAbort) { RETURN(kMcpFailed); }
+HLE(MCP_CopyTitleAbort) { RETURN(kMcpNoOperation); }
 HLE(MCP_DeleteTitleWithoutFlushAsync) { RETURN(kMcpFailed); }
 HLE(MCP_DeleteTitleDoneAsync) { RETURN(kMcpFailed); }
-HLE(MCP_DeleteTitleAbort) { RETURN(kMcpFailed); }
+HLE(MCP_DeleteTitleAbort) { RETURN(kMcpNoOperation); }
 HLE(MCP_DeleteUserDataWithException) { RETURN(kMcpFailed); }
-HLE(MCP_UpdateLaunchUpdater) { RETURN(kMcpFailed); }
+HLE(MCP_UpdateLaunchUpdater) { RETURN(0xFFFBFFFC); }
 HLE(MCP_UpdateCheckContext) {
     if (ARG(1)) st32(ARG(1), 0);
     RETURN(kMcpSuccess);
 }
 
-// (handle, usb): only internal storage exists.
-HLE(MCP_InstallSetTargetUsb) { RETURN(ARG(1) ? kMcpFailed : (uint32_t)kMcpSuccess); }
+// Selecting a target does not probe for a USB device.
+HLE(MCP_InstallSetTargetUsb) { RETURN(kMcpSuccess); }
 
-// (handle, buffer, 0x200, index): the caller continues only on 0x200, so failure ends the enumeration.
-HLE(MCP_GetSystemCrashLogDescription) { RETURN(kMcpFailed); }
+// (handle, buffer, 0x200, index): the caller continues only on 0x200, so zero ends the enumeration.
+HLE(MCP_GetSystemCrashLogDescription) { RETURN(0); }
 // No log is stored; collection is reported as done.
 HLE(MCP_TriggerCrashLogCollectionEx) { RETURN(kMcpSuccess); }
 
