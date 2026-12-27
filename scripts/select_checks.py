@@ -44,7 +44,11 @@ def checks_for(path):
     if path.startswith("docs/") or path in {"README.md", "AGENTS.md", "CONTRIBUTING.md"}:
         return set()
     if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock"}:
-        return {"test-core", "check-recompiler-extra"}
+        checks = {"test-core", "check-recompiler-extra"}
+        # The CLI also checks that the compiler and the console agree on which mods went into a game.
+        if path in {"src/commands.rs", "src/compiler.rs", "src/emit.rs", "src/main.rs", "src/mods.rs", "src/platform.rs"}:
+            checks.add("check-console-cli")
+        return checks
     # The display loop and Qt frontend share the callback contract.
     if path in {"ui/cafe_ui.h", "runtime/frontend.h", "runtime/title_source.h"}:
         return {"check-ui", "check-vulkan-hle"}

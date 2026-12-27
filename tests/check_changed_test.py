@@ -37,9 +37,12 @@ class Selection(unittest.TestCase):
                     self.assertEqual(select([path]), {target})
 
     def test_recompiler_and_shared_ui_header(self):
-        for path in ["src/emit.rs", "src/emit_llvm.rs", "src/bin/tool.rs", "Cargo.toml", "Cargo.lock"]:
+        for path in ["src/emit_llvm.rs", "src/bin/tool.rs", "Cargo.toml", "Cargo.lock"]:
             with self.subTest(path=path):
                 self.assertEqual(select([path]), {"test-core", "check-recompiler-extra"})
+        for name in ["commands", "compiler", "emit", "main", "mods", "platform"]:
+            with self.subTest(name=name):
+                self.assertEqual(select([f"src/{name}.rs"]), {"test-core", "check-recompiler-extra", "check-console-cli"})
         for path in ["ui/cafe_ui.h", "runtime/frontend.h", "runtime/title_source.h"]:
             self.assertEqual(select([path]), {"check-ui", "check-vulkan-hle"})
         self.assertEqual(select(["tests/bench/bench.h"]), {"check-microbench", "check-microbench-gpu"})
