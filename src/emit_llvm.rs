@@ -234,6 +234,10 @@ pub struct Chunk {
     bodies: BTreeMap<u32, Body>,
 }
 impl Chunk {
+    pub(crate) fn start(&self) -> u32 {
+        *self.bodies.keys().next().expect("nonempty IR chunk")
+    }
+
     pub fn add(&mut self, entry: u32, body: Body) {
         // Chunking precedes call resolution. Budget for the context pointers
         // and load/store pairs that will be inserted when rendering the body.

@@ -11,6 +11,9 @@ use std::io;
 use std::path::PathBuf;
 
 const CHUNK_BYTES: usize = 1 << 20;
+// A hook moves a function from IR to C. Restart the size budget at these guest
+// address boundaries so that the move cannot shift every later compilation unit.
+const IR_RANGE: u32 = 64 * 1024;
 
 #[derive(Default)]
 pub struct Options {
@@ -1173,7 +1176,9 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
                 && !hooked
                 && let Some(body) = emitter.llvm(function, &module.overrides.hooks)
             {
-                if ir.last().is_none_or(|chunk| chunk.bytes >= 4 * CHUNK_BYTES) {
+                if ir.last().is_none_or(|chunk| {
+                    chunk.bytes >= 4 * CHUNK_BYTES || chunk.start() / IR_RANGE != addr / IR_RANGE
+                }) {
                     ir.push(Default::default());
                 }
                 ir.last_mut().unwrap().add(addr, body);
@@ -1195,13 +1200,13 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
                 module.program.functions.len()
             );
             let direct = crate::emit_llvm::Chunk::direct_entries(&ir);
-            for (n, chunk) in ir.into_iter().enumerate() {
+            for chunk in ir {
+                let stem = format!("{name}_ir_{:08x}", chunk.start());
                 let text = format!(
                     "{}{}",
                     crate::emit_llvm::header(options.real_gx2),
                     chunk.finish(&direct)
                 );
-                let stem = format!("{name}_ir_{n:03}");
                 output.check(&format!("{stem}.o"))?;
                 output.write(&format!("{stem}.ll"), text.as_bytes())?;
                 writeln!(rules, "LLVM_CODE += {stem}.ll").unwrap();
@@ -1216,10 +1221,6 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         for function in &module.program.functions {
             let addr = function.entry;
             writeln!(declarations, "void fn_{addr:08X}(PPCContext *c);").unwrap();
-            if hooks.contains(&addr) {
-                writeln!(declarations, "void fn_orig_{addr:08X}(PPCContext *c);").unwrap();
-                writeln!(declarations, "extern ppc_func_t *hook_slot_{addr:08X};").unwrap();
-            }
         }
         for index in 0..module.program.rpx.imports.len() {
             writeln!(declarations, "void imp_{name}_{index}(PPCContext *c);").unwrap();
@@ -1236,6 +1237,12 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         for (key, count) in emitter.stats.unsupported {
             *stats.unsupported.entry(key).or_default() += count;
         }
+    }
+    // Only the tables refer to the originals and slots. Keep other C chunks'
+    // declarations unchanged when an existing function gets a hook.
+    for addr in &hooks {
+        writeln!(header, "void fn_orig_{addr:08X}(PPCContext *c);").unwrap();
+        writeln!(header, "extern ppc_func_t *hook_slot_{addr:08X};").unwrap();
     }
     writeln!(rules, "MODULE_HEADERS := {}", headers.join(" ")).unwrap();
     output.write("recomp_funcs.h", header.as_bytes())?;
@@ -1340,6 +1347,43 @@ mod tests {
             emitter.function(function, &mut out, false);
         }
         out
+    }
+
+    #[test]
+    fn a_hook_leaves_later_ir_ranges_unchanged() {
+        let mut rpx = Rpx::from_code(0xfff8, 0xfff8, &[0x4E80_0020; 4]);
+        rpx.functions.extend([0xfffc, 0x10000, 0x10004]);
+        let options = Options {
+            runtime: PathBuf::from("runtime"),
+            app: "app".into(),
+            llvm: true,
+            ..Options::default()
+        };
+        let generate = |hooks| {
+            let module = Module {
+                name: "main".into(),
+                program: Program::analyze(&rpx, &BTreeSet::new()),
+                import_base: 0,
+                overrides: Overrides {
+                    hooks,
+                    ..Default::default()
+                },
+            };
+            let scratch = crate::title::Staging::new(&std::env::temp_dir().join("ranges")).unwrap();
+            write(
+                &[module],
+                Output::new(&scratch.path, &[]).unwrap(),
+                &options,
+            )
+            .unwrap();
+            let later = fs::read_to_string(scratch.path.join("mod_main_ir_00010000.ll")).unwrap();
+            assert!(later.contains("@fn_00010004("));
+            (later, scratch.path.join("mod_main_000.c").exists())
+        };
+        let (before, had_c) = generate(BTreeSet::new());
+        let (after, has_c) = generate(BTreeSet::from([0xfff8]));
+        assert!(!had_c && has_c);
+        assert_eq!(before, after);
     }
 
     #[test]
@@ -1543,7 +1587,8 @@ mod tests {
                 .success()
         );
         let code = read("mod_main_000.c");
-        let header = read("mod_main.h");
+        let header = read("recomp_funcs.h");
+        assert!(!read("mod_main.h").contains("hook_slot_"));
         let tables = read("recomp_tables.c");
         assert!(code.contains("fn_00001008(c);"));
         assert!(!code.contains("hook_slot_00001008"));
