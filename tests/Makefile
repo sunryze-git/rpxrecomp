@@ -1022,15 +1022,35 @@ check-conformance:
 		$(BUILD)/conformance/host $(CONFORMANCE_VTX_REPORT) $(foreach s,$(CONFORMANCE_VTX),--suite $(s)) \
 		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));)
 
+.PHONY: check-asan
+check: check-asan
+ASAN_FLAGS := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+check-asan: check-shader-files $(BUILD)/mods_test_asan $(BUILD)/gx2_page_table_test_asan $(BUILD)/surface_test_asan $(BUILD)/latte_test_asan
+	$(BUILD)/mods_test_asan
+	$(BUILD)/gx2_page_table_test_asan
+	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test_asan > /dev/null
+	$(BUILD)/latte_test_asan
+$(BUILD)/mods_test_asan: mods_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) $(BUILD)/test_mod_plugin.so
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ mods_test.cpp $(MOD_SOURCES) -lpthread -ldl
+$(BUILD)/gx2_page_table_test_asan: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h ../runtime/gx2_frame_arena.h ../runtime/gx2_page_table.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ gx2_page_table_test.cpp
+$(BUILD)/surface_test_asan: $(SURFACE_TEST_DEPS)
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
+$(BUILD)/latte_test_asan: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../runtime/performance.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp -lpthread
+
 .PHONY: check-ppc-diff-llvm check-recompiler-extra
 check-recompiler-extra: check-ppc-interpreter
 ifneq ($(filter Linux-x86_64 Linux-aarch64,$(shell uname -s)-$(PPC_TEST_ARCH)),)
-ifneq ($(shell command -v clang 2>/dev/null),)
 check: check-ppc-diff-llvm
 check-recompiler-extra: check-ppc-diff-llvm
 endif
-endif
 check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
+	@command -v clang >/dev/null || { echo "error: clang is required for check-ppc-diff-llvm" >&2; exit 1; }
 	mkdir -p $(BUILD)
 	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $(BUILD)/mixed.c $(BUILD)/mixed.ll
 ifeq ($(PPC_TEST_ARCH),aarch64)

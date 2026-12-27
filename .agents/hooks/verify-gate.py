@@ -59,11 +59,11 @@ def is_verify_command(cmd: str) -> bool:
             continue
         head = os.path.basename(seg[i])
         rest = seg[i + 1 :]
-        if head == "cargo" and rest and rest[0] in ("test", "check", "clippy", "build"):
+        if head == "cargo" and rest and rest[0] in ("test", "clippy"):
             return True
         if head == "make":
             for tok in rest:
-                if tok in ("test", "test-core", "host", "recompiler") or tok.startswith("check-"):
+                if tok in ("test", "test-core", "test-ui") or tok.startswith("check-"):
                     return True
         if head in ("sh", "bash") and rest and rest[0].endswith("scripts/check.sh"):
             return True
@@ -85,7 +85,10 @@ def git_root(cwd: str) -> str | None:
 
 def state_path(repo_root: str, session_id: str) -> str:
     key = hashlib.sha256(f"{repo_root}:{session_id}".encode()).hexdigest()[:16]
-    return os.path.join("/tmp", f"rpxrecomp-verify-gate-{key}.json")
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    state_dir = os.path.join(base, "rpxrecomp")
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    return os.path.join(state_dir, f"verify-gate-{key}.json")
 
 
 def code_fingerprint(repo_root: str) -> str:

@@ -8,7 +8,14 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export RECOMP_REPO="$repo"
 
-if [[ -n ${RECOMP_IN_SHELL-} ]] || { [[ -n ${IN_NIX_SHELL-} ]] && pkg-config --exists sdl3 shaderc vulkan libavcodec libavutil 2>/dev/null && command -v cargo >/dev/null 2>&1; }; then
+has_host_deps() {
+    pkg-config --exists sdl3 shaderc vulkan zlib libssl libcrypto libavcodec libavutil 2>/dev/null \
+        && command -v cargo >/dev/null 2>&1
+}
+
+if [[ -n ${RECOMP_IN_SHELL-} ]] \
+    || { [[ -n ${IN_NIX_SHELL-} ]] && has_host_deps; } \
+    || { ! command -v nix >/dev/null 2>&1 && has_host_deps && command -v cmake >/dev/null 2>&1; }; then
     export RECOMP_IN_SHELL=1
     if (($#)); then
         exec "$@"

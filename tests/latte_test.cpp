@@ -421,7 +421,7 @@ void batch_boundaries(ListFixture &f) {
     assert(cp.run(1) == Result::Busy);
     before = cp.batch_id();
     assert(cp.run(20) == Result::Idle && cp.batch_id() == before);
-    assert(noted_host_ranges == std::vector<Range>{{0x15000,0x100}});
+    assert((noted_host_ranges == std::vector<Range>{{0x15000,0x100}}));
     submit(cp,bounded);
     assert(cp.run(1) == Result::Busy);
     before = cp.batch_id();

@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -15,20 +17,41 @@ jobs:
     name: Core tests (Linux x86_64)
     # Generated C uses musttail, which requires GCC 15 or newer.
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       # Optimizing the recompiler takes far longer than its tests save by it.
       CARGO_PROFILE_DEV_OPT_LEVEL: 0
       # Enough for file and line numbers in backtraces.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Install Pillow for image comparison tests
+      - name: Install Clang and Pillow
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install Pillow
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang python3-pil
+      - name: Check Rust formatting
+        run: cargo fmt --check
       - name: Run core tests
         run: make test-core
+
+  host:
+    name: Build host (Linux x86_64)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config mold \
+            qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools \
+            libwayland-dev libwayland-bin \
+            libsdl3-dev libvulkan-dev libvulkan-memory-allocator-dev \
+            libshaderc-dev libssl-dev libavcodec-dev libavutil-dev zlib1g-dev
+      - name: Build rpxrecomp and Cafe host
+        run: make host JOBS="$(nproc)"
