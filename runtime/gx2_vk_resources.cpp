@@ -4305,7 +4305,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             if (target->planes.contains({0,layer}) && intersect(target_span(from,0,layer),spans[0]).size)
                 layers |= 1ull << layer;
         const uint64_t bytes = std::max(uint64_t(from_level->slices)*from_level->slice_bytes,
-                                        uint64_t(s.depth)*to_level->slice_bytes);
+                                        uint64_t(to_level->slices)*to_level->slice_bytes);
         const auto *guest = bytes <= UINT32_MAX ? mapped_memory(s.image,uint32_t(bytes)) : nullptr;
         if (!layers || !guest) return std::nullopt;
         if ((changed || cached_invalidated) && cpu_wrote(spans[0])) return std::nullopt;
