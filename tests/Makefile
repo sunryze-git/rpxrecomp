@@ -287,7 +287,7 @@ $(BUILD)/vk-objects/%.o: ../runtime/%.cpp Makefile
 GX2_EMITTER_SOURCES := $(sort $(wildcard ../runtime/gx2_shader*.cpp ../runtime/gx2_shader*.h))
 $(BUILD)/vk-objects/gx2_vk_prewarm.o: $(GX2_EMITTER_SOURCES)
 $(BUILD)/vk-objects/gx2_vk_prewarm.o: VK_RASTER_CFLAGS += -DGX2_EMITTER_ID='"$(shell sha256sum $(GX2_EMITTER_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
-$(BUILD)/vk-objects/latte_gpu_test.o: latte_gpu_test.cpp Makefile
+$(BUILD)/vk-objects/latte_gpu_test.o: latte_gpu_test.cpp process_stubs.h Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_CPPFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
@@ -306,7 +306,7 @@ check-vulkan: check-vulkan-zero-alloc
 .PHONY: check-vulkan-zero-alloc
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $<
-$(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gx2_zero_alloc.map $(VK_RASTER_OBJECTS)
+$(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp process_stubs.h gx2_zero_alloc.map $(VK_RASTER_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(ZERO_ALLOC_FLAGS) -o $@ $< $(VK_RASTER_OBJECTS) $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 

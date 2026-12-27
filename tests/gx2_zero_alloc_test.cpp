@@ -7,6 +7,7 @@
 #include "gx2_vk_recorder.h"
 #include "latte_cp.h"
 #include "latte_render.h"
+#include "process_stubs.h"
 #include <SDL3/SDL_hints.h>
 #include <bit>
 #include <cassert>
@@ -145,8 +146,6 @@ void operator delete(void *p, std::align_val_t, const std::nothrow_t &) noexcept
 void operator delete[](void *p, std::align_val_t, const std::nothrow_t &) noexcept { release_aligned(p); }
 
 namespace {
-struct Type { void *(*make)(); void (*drop)(void *); };
-std::vector<Type> &types() { static std::vector<Type> t; return t; }
 std::vector<Process *> procs;
 std::unique_ptr<gx2::Backend> gpu;
 alignas(4096) uint8_t ram[0x80000];
@@ -542,13 +541,6 @@ bool avm::scan_buffers(avm::ScanBuffer (&out)[2]) {
     out[1] = {drc,32,32,128,0,frame};
     return true;
 }
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    types().push_back({create,destroy});
-    return types().size()-1;
-}
-Process::Process(bool) { for (size_t i = 0; i < types().size(); ++i) locals[i] = types()[i].make(); }
-Process::~Process() { for (size_t i = 0; i < types().size(); ++i) types()[i].drop(locals[i]); }
-void ppc_no_process(const char *) { std::abort(); }
 void fatal(const char *fmt, ...) {
     va_list args; va_start(args,fmt); std::vfprintf(stderr,fmt,args); va_end(args); std::abort();
 }
