@@ -6,7 +6,7 @@
 #include "kernel.h"
 #include "runtime.h"
 #include "ucdb.h"
-#include <atomic>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -34,13 +34,10 @@ enum FsaError : int32_t {
     kFsaNotFile = -0x30028,
 };
 
-// Input manager parameters, indexed by wut's IMParameter. They are the items of im_cfg, which
-// the parameters start as. Only the setters named Nv also store them (inferred from the name).
+// AUXIL keeps separate stored and runtime copies of im_cfg.
 enum ImParameter : uint32_t {
     kImDimEnabled = 1,
-    kImDimPeriod = 2,
     kImApdEnabled = 3,
-    kImApdPeriod = 4,
     kImResetEnable = 5,
     kImParameterCount = 11,
 };
@@ -51,13 +48,27 @@ constexpr const char *kImItems[kImParameterCount] = {
 constexpr int32_t kIosInvalidArg = -4;
 constexpr uint32_t kImHandle = 0x31;
 
-std::atomic<uint32_t> &im_parameter(uint32_t parameter) {
-    static std::atomic<uint32_t> values[kImParameterCount];
-    static std::once_flag loaded;
-    std::call_once(loaded, [] {
-        for (uint32_t i = 0; i < kImParameterCount; i++) values[i] = ucdb().get_u32(std::string("im_cfg.") + kImItems[i]);
-    });
-    return values[parameter];
+struct ImParameters {
+    std::mutex mutex;
+    std::array<uint32_t, kImParameterCount> nv, ram;
+
+    ImParameters() {
+        constexpr uint32_t defaults[] = {10, 1, 300, 1, 3600, 0, 120, 1, 0, 1, 1};
+        std::vector<UcDb::Setting> items;
+        for (uint32_t i = 0; i < kImParameterCount; ++i) {
+            uint32_t v = defaults[i];
+            items.push_back({kImItems[i], UcType::UnsignedInt, {0, 0, uint8_t(v >> 8), uint8_t(v)}});
+        }
+        ucdb().seed("im_cfg", items);
+        for (uint32_t i = 0; i < kImParameterCount; ++i)
+            nv[i] = ucdb().get_u32(std::string("im_cfg.") + kImItems[i]);
+        ram = nv;
+    }
+};
+
+ImParameters &im() {
+    static ImParameters params;
+    return params;
 }
 
 // Hardware registers by (bank, index). Bank 6 is the GameCube controller serial interface. The
@@ -280,14 +291,11 @@ HLE(FSAGetStatFile) {
     RETURN(kFsaOk);
 }
 
-// IM_GetParameters(IMParameters *): reset enabled, dim enabled, dim period, APD enabled, APD period.
+// The first word is inactive_seconds (id 0), not reset_enable (id 5).
 HLE_UNLOCKED(IM_GetParameters) {
-    uint32_t out = ARG(0);
-    st32(out + 0x00, im_parameter(kImResetEnable));
-    st32(out + 0x04, im_parameter(kImDimEnabled));
-    st32(out + 0x08, im_parameter(kImDimPeriod));
-    st32(out + 0x0C, im_parameter(kImApdEnabled));
-    st32(out + 0x10, im_parameter(kImApdPeriod));
+    auto &params = im();
+    std::lock_guard lock(params.mutex);
+    for (uint32_t i = 0; i < 5; ++i) st32(ARG(0) + 4 * i, params.ram[i]);
     RETURN(0);
 }
 
@@ -302,9 +310,29 @@ void write_home_button_params(uint32_t out) {
 
 int32_t set_im_parameter(uint32_t parameter, uint32_t value, bool store) {
     if (parameter >= kImParameterCount) return kIosInvalidArg;
-    im_parameter(parameter) = value;
-    if (store) ucdb().set_u32(std::string("im_cfg.") + kImItems[parameter], value);
+    auto &params = im();
+    std::lock_guard lock(params.mutex);
+    if (store && params.nv[parameter] != value) {
+        ucdb().set_u32(std::string("im_cfg.") + kImItems[parameter], value);
+        params.nv[parameter] = value;
+    }
+    params.ram[parameter] = value;
     return 0;
+}
+
+int32_t get_im_parameter(uint32_t parameter, uint32_t out, bool stored) {
+    if (parameter >= kImParameterCount) return kIosInvalidArg;
+    auto &params = im();
+    std::lock_guard lock(params.mutex);
+    st32(out, stored ? params.nv[parameter] : params.ram[parameter]);
+    return 0;
+}
+
+void enable_im(std::initializer_list<ImParameter> ids, bool enabled) {
+    auto &params = im();
+    std::lock_guard lock(params.mutex);
+    for (auto id : ids)
+        if (!enabled || params.nv[id] == 1) params.ram[id] = enabled;
 }
 
 } // namespace
@@ -320,26 +348,31 @@ HLE_UNLOCKED(IM_SetDeviceStateEx) { RETURN(0); }
 HLE_UNLOCKED(IM_SetRuntimeParameter) { RETURN(set_im_parameter(ARG(0), ARG(1), false)); }
 HLE_UNLOCKED(IM_SetNvParameterWithoutHandleAndItb) { RETURN(set_im_parameter(ARG(0), ARG(1), true)); }
 
+HLE_UNLOCKED(IM_GetRuntimeParameter) { RETURN(get_im_parameter(ARG(0), ARG(1), false)); }
+HLE_UNLOCKED(IM_GetNvParameterWithoutHandleAndItb) { RETURN(get_im_parameter(ARG(0), ARG(1), true)); }
+HLE_UNLOCKED(IM_SetParameter) { RETURN(set_im_parameter(ARG(2), ARG(3), false)); }
+HLE_UNLOCKED(IM_SetNvParameter) { RETURN(set_im_parameter(ARG(2), ARG(3), true)); }
+HLE_UNLOCKED(IM_GetParameter) { RETURN(get_im_parameter(ARG(2), ARG(3), false)); }
+HLE_UNLOCKED(IM_GetNvParameter) { RETURN(get_im_parameter(ARG(2), ARG(3), true)); }
+
 HLE_UNLOCKED(IMEnableAPD) {
-    im_parameter(kImApdEnabled) = 1;
+    enable_im({kImApdEnabled}, true);
     RETURN(0);
 }
 HLE_UNLOCKED(IMDisableAPD) {
-    im_parameter(kImApdEnabled) = 0;
+    enable_im({kImApdEnabled}, false);
     RETURN(0);
 }
 HLE_UNLOCKED(IMEnableDim) {
-    im_parameter(kImDimEnabled) = 1;
+    enable_im({kImDimEnabled, kImResetEnable}, true);
     RETURN(0);
 }
 HLE_UNLOCKED(IMDisableDim) {
-    im_parameter(kImDimEnabled) = 0;
+    enable_im({kImDimEnabled, kImResetEnable}, false);
     RETURN(0);
 }
-HLE_UNLOCKED(IMIsAPDEnabled) {
-    st32(ARG(0), im_parameter(kImApdEnabled));
-    RETURN(0);
-}
+HLE_UNLOCKED(IMIsAPDEnabled) { RETURN(get_im_parameter(kImApdEnabled, ARG(0), false)); }
+HLE_UNLOCKED(IMIsAPDEnabledBySysSettings) { RETURN(get_im_parameter(kImApdEnabled, ARG(0), true)); }
 
 // __OSReadRegister32Ex(bank, index) and __OSWriteRegister32Ex(bank, index, value)
 HLE_UNLOCKED(__OSReadRegister32Ex) { RETURN(read_register(ARG(0), ARG(1))); }

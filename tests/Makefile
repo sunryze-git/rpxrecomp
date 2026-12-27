@@ -520,7 +520,7 @@ $(BUILD)/input_test: input_test.cpp process_stubs.h ../runtime/input.cpp ../runt
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ input_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
-$(BUILD)/coreinit_test: coreinit_test.cpp process_stubs.h ../runtime/coreinit.cpp ../runtime/memory.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/coreinit_test: coreinit_test.cpp process_stubs.h ../runtime/coreinit.cpp ../runtime/hle_coreinit.cpp ../runtime/memory.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 

@@ -13,8 +13,12 @@
 #include <unistd.h>
 #include <vector>
 
+inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/coreinit.cpp"
 #include "../runtime/memory.cpp"
+#include "../runtime/hle_coreinit.cpp"
+#include "../runtime/ucdb.cpp"
+#include "../runtime/platform_posix.cpp"
 #include "process_stubs.h"
 
 using namespace std::chrono_literals;
@@ -46,7 +50,6 @@ bool exit_process() { return false; }
 void log_line(const char *, ...) {}
 
 // What the rest of coreinit.cpp links against; some of these stubs are on tested paths.
-HleFunction::HleFunction(const char *, ppc_func_t *) {}
 thread_local const char *tls_host_function;
 GuestThread *current_thread() { return nullptr; }
 void stop_thread_if_exiting() {}
@@ -401,6 +404,48 @@ static void test_locked_cache_dma() {
     assert(!memcmp(MEM(kTo), MEM(kFrom), 64) && !*MEM(kTo + 64));
 }
 
+UcDb &ucdb() {
+    static UcDb db("");
+    return db;
+}
+
+void test_im() {
+    auto call = [](ppc_func_t *fn, std::initializer_list<uint32_t> args = {}) {
+        PPCContext cpu{};
+        std::copy(args.begin(), args.end(), cpu.r + 3);
+        fn(&cpu);
+        return cpu.r[3];
+    };
+    constexpr uint32_t out = 768;
+    assert(!call(impl_IM_GetParameters, {out}));
+    assert(ld32(out) == 10 && ld32(out + 4) == 1 && ld32(out + 8) == 300);
+    assert(ld32(out + 12) == 1 && ld32(out + 16) == 3600);
+    assert(!call(impl_IMDisableAPD));
+    assert(!call(impl_IMIsAPDEnabled, {out}) && !ld32(out));
+    assert(!call(impl_IMIsAPDEnabledBySysSettings, {out}) && ld32(out) == 1);
+    assert(!call(impl_IMEnableAPD));
+    assert(!call(impl_IM_GetRuntimeParameter, {3, out}) && ld32(out) == 1);
+    assert(!call(impl_IM_SetNvParameterWithoutHandleAndItb, {3, 0}));
+    assert(!call(impl_IMEnableAPD));
+    assert(!call(impl_IMIsAPDEnabled, {out}) && !ld32(out));
+    assert(!ucdb().get_u32("im_cfg.apd_enable"));
+    assert(!call(impl_IM_SetNvParameter, {kImHandle, 0, 5, 1}));
+    assert(!call(impl_IM_SetParameter, {kImHandle, 0, 5, 0}));
+    assert(!call(impl_IM_GetParameter, {kImHandle, 0, 5, out}) && !ld32(out));
+    assert(!call(impl_IM_GetNvParameter, {kImHandle, 0, 5, out}) && ld32(out) == 1);
+    assert(!call(impl_IM_SetNvParameterWithoutHandleAndItb, {1, 0}));
+    assert(!call(impl_IMEnableDim));
+    assert(!call(impl_IM_GetRuntimeParameter, {1, out}) && !ld32(out));
+    assert(!call(impl_IM_GetRuntimeParameter, {5, out}) && ld32(out) == 1);
+    assert(!call(impl_IMDisableDim));
+    assert(!call(impl_IM_GetRuntimeParameter, {5, out}) && !ld32(out));
+    assert(!call(impl_IM_SetRuntimeParameter, {0, 42}));
+    assert(!call(impl_IM_GetParameters, {out}) && ld32(out) == 42);
+    assert(!call(impl_IM_GetNvParameterWithoutHandleAndItb, {0, out}) && ld32(out) == 10);
+    assert(call(impl_IM_GetRuntimeParameter, {11, out}) == uint32_t(-4) && ld32(out) == 10);
+    assert(call(impl_IM_SetNvParameterWithoutHandleAndItb, {11, 1}) == uint32_t(-4));
+}
+
 int main() {
     alarm(30);
     test_internal_names();
@@ -411,6 +456,7 @@ int main() {
     process.mem = memory;
     process.bundle = &g_bundle;
     ProcessScope scope(&process);
+    test_im();
     {
         Process libraries;
         libraries.mem = memory;
