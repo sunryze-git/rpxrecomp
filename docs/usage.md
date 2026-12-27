@@ -732,10 +732,10 @@ rpxrecomp set.rpx erreula.rpl -o out
 
 Cafe and bundles cross-compile for Windows x86-64 from Linux. The recompiler and console setup
 still run on Linux. Use Nix with `nix-command` enabled, CMake 3.24 or newer, Ninja, Make,
-pkg-config, curl, GNU tar and zstd.
+curl, GNU tar and zstd. Packaging also needs Python 3.11 or newer.
 
 `scripts/windows.sh` pairs Nix's MinGW-w64 UCRT compiler with MSYS2's `ucrt64` libraries.
-[tools.nix](../packaging/windows/tools.nix) pins the compiler and Linux Qt tools. Both sides
+[tools.nix](../packaging/windows/tools.nix) pins the compiler, pkgconf and Linux Qt tools. Both sides
 use Qt 6.12.1 so `qmlcachegen` can compile the interface ahead of time. The first run downloads
 the [locked packages](../packaging/windows/ucrt64.lock) into `build/windows/packages` and
 checks their SHA-256 sums before unpacking them under `build/windows/sysroot/<lock hash>`.
@@ -783,11 +783,25 @@ With no argument, `cafe.exe` lists the titles in `bundles` beside its own folder
 
 ### Running on Windows
 
-- Copy `cafe.exe` with the DLLs it imports from `build/windows/sysroot/<lock hash>/ucrt64/bin` and
-  `libmcfgthread-2.dll` from Nix's mcfgthread.
-- Keep `bin` and `share/qt6` together as in the sysroot: Qt finds its plugins and QML modules from
-  where `Qt6Core.dll` is.
-- The NAND, logs and caches default to folders under `%LOCALAPPDATA%\rpxrecomp`.
+For an unsigned test build, run `scripts/windows.sh package` on Linux. It builds Cafe and
+`platform_test.exe`, follows the Qt imports and DLL dependencies, and writes these files and
+their SHA-256 checksums in `build/windows`:
+
+- `Cafe-x86_64.zip` contains `Cafe/bin/cafe.exe` and `Cafe/bin/platform_test.exe`. Extract the
+  whole directory so Qt can find its plugins and QML modules.
+- `Cafe-x86_64-setup.exe` installs Cafe for the current user in `%LOCALAPPDATA%\Programs\Cafe`
+  by default and adds a Start menu shortcut. Uninstall it through Installed apps. The uninstaller leaves
+  added bundles and the NAND, logs and caches under `%LOCALAPPDATA%\rpxrecomp` alone.
+
+Bring Windows bundles built on Linux. Put `bundles`, `root` and `iosu` beside `bin`.
+The package does not include the recompiler, console setup tools or any console data.
+
+On a Windows x86-64 PC, run the ZIP's `bin\platform_test.exe` in a terminal and check for
+`platform_test: ok`. This exercises Winsock with a full send queue and a nonzero linger time.
+Wine accepts the first close, so it cannot verify the Windows retry. Test the installer on a
+machine without Qt or MSYS2, open the library, start a title, stop it and start it again. With
+`RECOMP_LATTE_FRAME_STATS=1`, check for nonzero `cycles=` values on consecutive frames. Check
+Ctrl+Break crash reports for named host frames, then uninstall and verify the user data remains.
 
 What differs from Linux and what is not ported is listed in
 [Host platforms](internals.md#host-platforms).

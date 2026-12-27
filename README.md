@@ -83,8 +83,7 @@ See [Architecture](docs/architecture.md) for the full breakdown of each componen
 - Built-in log viewer and [crash reports](docs/runtime.md#crash-reports) covering both guest and host stacks
 
 Nintendo Network services are not supported, and [Known limits](docs/limits.md) lists other gaps. Linux x86_64 is the
-supported platform; the [Windows cross-build](docs/usage.md#windows) currently fails during Qt Quick configuration
-([#191](https://github.com/sunryze-git/rpxrecomp/issues/191)).
+supported platform. The [Windows cross-build](docs/usage.md#windows) is experimental and still needs testing on Windows.
 
 ## Documentation
 

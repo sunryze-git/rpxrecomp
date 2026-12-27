@@ -1,5 +1,4 @@
 """Windows dependency failures should be reported before CMake or the compiler runs."""
-import hashlib
 import io
 from pathlib import Path
 import shutil
@@ -7,10 +6,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 PACKAGING = REPO / "packaging/windows"
 PREFIX = "mingw-w64-ucrt-x86_64-"
+sys.path.insert(0, str(PACKAGING))
+import package
 
 
 def database(path, packages):
@@ -49,5 +51,21 @@ with tempfile.TemporaryDirectory() as tmp:
         lock.write_text(contents)
         result = subprocess.run([root / "scripts/windows.sh", "true"], text=True, capture_output=True)
         assert result.returncode and error in result.stdout + result.stderr, result
-        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
-        assert not (root / "build/windows/sysroot" / digest / ".complete").exists()
+        assert not list((root / "build/windows").rglob(".complete"))
+
+# A plugin may import a DLL that the executable never loads directly.
+imports = {
+    "plugin.dll": b"DLL Name: Qt6Core.dll\nDLL Name: KERNEL32.dll\n",
+    "Qt6Core.dll": b"DLL Name: helper.DLL\n",
+    "helper.dll": b"DLL Name: QT6CORE.DLL\nDLL Name: api-ms-win-crt-runtime-l1-1-0.dll\n",
+}
+libraries = {"qt6core.dll": Path("Qt6Core.dll"), "helper.dll": Path("helper.dll")}
+with patch.object(subprocess, "check_output", side_effect=lambda command: imports[command[-1].name]):
+    assert set(package.dependencies([Path("plugin.dll")], libraries)) == set(libraries.values())
+    del libraries["helper.dll"]
+    try:
+        package.dependencies([Path("plugin.dll")], libraries)
+    except SystemExit as error:
+        assert "Qt6Core.dll needs missing DLL helper.dll" in str(error), error
+    else:
+        raise AssertionError("accepted a plugin whose dependency is missing")

@@ -2,6 +2,7 @@
 # Run a command in the Windows cross environment: Nix's MinGW-w64 GCC (UCRT) with the host's
 # libraries from MSYS2's ucrt64 repository, which this unpacks into build/windows/sysroot on first
 # use. `wine` runs a program under Nix's Wine with those libraries on its DLL path.
+#   scripts/windows.sh package
 #   scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host -j8
 #   scripts/windows.sh make -C <bundle directory> HOST=$PWD/build/windows/host app.dll
 #   scripts/windows.sh wine build/windows/host/cafe.exe <bundle directory>
@@ -65,6 +66,15 @@ if cmp -s "$CMAKE_TOOLCHAIN_FILE.new" "$CMAKE_TOOLCHAIN_FILE"; then
     rm "$CMAKE_TOOLCHAIN_FILE.new"
 else
     mv "$CMAKE_TOOLCHAIN_FILE.new" "$CMAKE_TOOLCHAIN_FILE"
+fi
+if [[ ${1-} == package ]]; then
+    cd "$repo"
+    export JOBS=${JOBS:-4}
+    make -f "$repo/runtime/host.mk" HOST="$repo/build/windows/host" -j"$JOBS"
+    make -C tests BUILD=../build/windows/tests ../build/windows/tests/platform_test.exe
+    nsis=$(nix build --no-link --print-out-paths --file "$tools" nsis)
+    export PATH=$nsis/bin:$PATH QT_HOST_PATH=$qt_host
+    exec python3 "$packaging/package.py"
 fi
 if [[ ${1-} == wine ]]; then
     shift
