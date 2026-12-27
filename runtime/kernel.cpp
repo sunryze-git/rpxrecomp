@@ -360,12 +360,14 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string args) {
         const Compiled outcome = compile(title);
         if (outcome == Compiled::Stopped) return kError;
         const uint64_t menu = loader.default_title ? loader.default_title() : 0;
+        // The Menu cannot recover from a refused launch. Restart it for a missing system app too.
+        const bool system_app = caller.upid == kUpidMenu && caller.title_id == menu && (title >> 32) == 0x00050010;
         if (has_program(title)) {
             // The launch goes on.
-        } else if (outcome != Compiled::NotOffered && menu != title && has_program(menu)) {
+        } else if ((outcome != Compiled::NotOffered || system_app) && menu != title && has_program(menu)) {
             log("%016llX was not compiled: starting %016llX", (unsigned long long)title, (unsigned long long)menu);
-            // The window knows of a compile that failed, but not of a program that does not load.
-            if (outcome == Compiled::Yes && loader.missing) loader.missing(title);
+            // The window already reported a failed or canceled compile.
+            if (outcome != Compiled::No && loader.missing) loader.missing(title);
             title = menu;
             args.clear();
         } else {

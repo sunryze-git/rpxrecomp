@@ -589,14 +589,11 @@ void test_compile_done() {
     CHECK(c.r[3] == 1 && guest_string(ld32(c.r[4])) == "arg");
 }
 
-// Canceled or failed, or built and still refused by the loader: the Menu starts in place of the game.
-template <kernel::Compiled Outcome> void test_compile_failed() {
-    g_compile = [] { return Outcome; };
-    CHECK(launch_game() == 0);
+void check_menu_restart() {
     CHECK(message(g_master) == kernel::kExit && message(g_master) == kernel::kNoMessage);
-    CHECK(next_title() == kMenuTitle && !g_leaves);
-    // Only a program that was built and does not load is news to the window.
-    CHECK(g_missing.size() == (Outcome == kernel::Compiled::Yes));
+    const uint64_t title = next_title();
+    CHECK(title == kMenuTitle && !g_leaves);
+    if (title != kMenuTitle) return;
     PPCContext c{};
     ProcessScope scope(&g_returned_menu);
     sched_enter();
@@ -605,7 +602,30 @@ template <kernel::Compiled Outcome> void test_compile_failed() {
     CHECK(c.r[3] == 0);
 }
 
-// Without a Menu, or for a title that nobody can compile, the run ends once the master has exited.
+// Canceled or failed, or built and still refused by the loader: the Menu starts in place of the game.
+template <kernel::Compiled Outcome> void test_compile_failed() {
+    g_compile = [] { return Outcome; };
+    CHECK(launch_game() == 0);
+    check_menu_restart();
+    // Only a program that was built and does not load is news to the window.
+    CHECK(g_missing.size() == (Outcome == kernel::Compiled::Yes));
+}
+
+// A system app cannot be compiled on demand. Name the missing app and restart the Menu without its arguments.
+void test_missing_system_app() {
+    constexpr char path[] = "/vol/storage_mlc01/sys/title/00050010/10047200";
+    constexpr uint32_t kPath = 0x10100300;
+    {
+        ProcessScope scope(&g_master);
+        memcpy(MEM(kPath), path, sizeof path);
+        memcpy(MEM(kGameArgs), "arg\0", 5);
+    }
+    CHECK(result(g_master, 0x62, {kPath, sizeof path, kGameArgs, 5}) == 0);
+    CHECK(g_missing == std::vector<uint64_t>{0x0005001010047200ull});
+    check_menu_restart();
+}
+
+// Without a Menu, or for a game that nobody can compile, the run ends once the master has exited.
 template <kernel::Compiled Outcome, bool Menu> void test_compile_ends() {
     g_menu_available = Menu;
     g_compile = [] { return Outcome; };
@@ -662,6 +682,7 @@ void test_launch() {
     apart(test_compile_done);
     apart(test_compile_failed<kernel::Compiled::No>);
     apart(test_compile_failed<kernel::Compiled::Yes>);
+    apart(test_missing_system_app);
     apart(test_compile_ends<kernel::Compiled::No, false>);
     apart(test_compile_ends<kernel::Compiled::NotOffered, true>);
 

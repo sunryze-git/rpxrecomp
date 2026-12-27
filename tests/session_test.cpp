@@ -20,6 +20,7 @@ int main(int argc, char **argv) {
     qputenv("CAFE_REPO", (data.path() + "/repo").toUtf8());
     write(data.path() + "/repo/scripts/system-titles.txt",
           "menu:00050010/10040?00::Wii U Menu\nfrd:00050030/1001510a:--slot overlay:Friend List\n"
+          "set:00050010/10047?00::System Settings\n"
           "hbm:00050030/1001010a:--slot hbm:HOME Menu\nmanual:00050030/1001710a:--slot overlay:Manual\n");
     const auto install = [&](const char *title) { write(data.path() + "/nand/mlc/sys/title/" + title + "/code/app.rpx", "rpx"); };
     QGuiApplication app(argc, argv);
@@ -130,6 +131,9 @@ int main(int argc, char **argv) {
     // What the running title goes on without. Only the player's press of HOME opens Cafe's menu.
     session.missing(0x000500301001710A, false);
     assert(!menus && notices.takeFirst() == "Manual is not in the console storage.");
+    install("00050010/10047200");
+    session.missing(0x0005001010047200, false);
+    assert(!menus && notices.takeFirst() == "System Settings is not compiled. Build it on the Storage page.");
     for (const uint64_t home : {0x000500301001000A, 0x000500301001010A, 0x000500301001020A}) {
         session.missing(home, true);
         assert(std::exchange(menus, 0) == 1 && !notices.takeFirst().isEmpty());

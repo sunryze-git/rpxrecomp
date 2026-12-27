@@ -120,6 +120,7 @@ original arguments.
   - For a game of the library, in Cafe's window, the launch call waits while the guest is paused and Cafe
     compiles the game. The launch then goes on with the new bundle.
   - When that is canceled or fails, the Wii U Menu starts in its place.
+  - When the Wii U Menu launches a missing system app, Cafe names the app and restarts the Menu without the app's arguments.
   - Otherwise, and without a compiled Wii U Menu, the running title gets its normal EXIT. The run ends when
     root asks for the next title.
 
