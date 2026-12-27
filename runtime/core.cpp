@@ -15,6 +15,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "rpx_source.h"
+#include "swkbd.h"
 #include "title_link.h"
 #include "title_rules.h"
 #include "ucdb.h"
@@ -201,6 +202,7 @@ void bind_imports(Process &process) {
     };
     wrap("OSScreenFlipBuffersEx", avm::bind_screen_flip);
     wrap("OSWaitRendezvous", kernel::bind_rendezvous);
+    swkbd::bind(process);
     process.imports.resize(bundle.import_count);
     for (uint32_t i = 0; i < bundle.import_count; i++) {
         const RecompImport &import = bundle.imports[i];

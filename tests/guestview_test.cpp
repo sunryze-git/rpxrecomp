@@ -5,7 +5,9 @@
 #include "remote.h"
 #include <QFile>
 #include <QGuiApplication>
+#include <QInputMethodEvent>
 #include <QQuickWindow>
+#include <QShortcut>
 #include <QSGSimpleTextureNode>
 #include <QTest>
 #include <algorithm>
@@ -21,6 +23,8 @@ QStringList settings, received; // what the window's host and the title's are se
 QList<uint32_t> positions; // of the keys pressed
 std::vector<CafeUiMouse> mice; // what the title's mods hear of the mouse
 bool wants_mouse = false;
+uint64_t form = 0;
+std::u32string typed;
 QList<int> keys; // what the guest hears, each key and its Latin meaning, a release as the negative keys
 int failures;
 std::vector<std::pair<uint64_t, CafeUiCompiled>> answers; // what the title heard about the games it waits for
@@ -174,6 +178,11 @@ int main(int argc, char **argv) {
     };
     host.mouse = [](void *, const CafeUiMouse *mouse) { mice.push_back(*mouse); };
     host.wants_mouse = [](void *) { return wants_mouse; };
+    host.text_form = [](void *) { return form; };
+    host.character = [](void *, uint64_t id, uint32_t key) {
+        require(id && id == form, "text was sent to the wrong form");
+        typed.push_back(key);
+    };
     host.setting = [](void *, const char *key, double value) { received << QString("%1=%2").arg(key).arg(value); };
     static QStringList texts;
     host.text = [](void *, const char *key, const char *value) { texts << QString("title %1=%2").arg(key, value); };
@@ -390,6 +399,41 @@ int main(int argc, char **argv) {
     arrived(kTv);
     view.forceActiveFocus();
     require(QTest::qWaitFor([&] { return GuestView::hasInput(); }), "the view has no focus again");
+    // The input form takes keys from the GamePad and the menu, even across the title connection.
+    keys.clear();
+    key(QEvent::KeyPress, Qt::Key_Z, 44);
+    require(QTest::qWaitFor([] { return keys.size() == 2; }), "gameplay key is lost");
+    form = 17;
+    title->frameReady();
+    require(QTest::qWaitFor([&] { return keys.size() == 4 && view.flags().testFlag(QQuickItem::ItemAcceptsInputMethod); }),
+            "opening a form leaves a button held");
+    require(keys == QList<int>({Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}), "a different key was released");
+    keys.clear();
+    key(QEvent::KeyRelease, Qt::Key_Z, 44);
+    QKeyEvent letter(QEvent::KeyPress, Qt::Key_Z, Qt::NoModifier, QStringLiteral("я"));
+    QCoreApplication::sendEvent(&view, &letter);
+    QInputMethodEvent composing(QStringLiteral("ka"), {});
+    QCoreApplication::sendEvent(&view, &composing);
+    QInputMethodEvent commit;
+    commit.setCommitString(QStringLiteral("か😀"));
+    QCoreApplication::sendEvent(&view, &commit);
+    QTest::keyClick(&window, Qt::Key_Backspace);
+    QTest::keyClick(&window, Qt::Key_Enter);
+    QShortcut escape(QKeySequence(Qt::Key_Escape), &window);
+    bool menu = false;
+    QObject::connect(&escape, &QShortcut::activated, [&] { menu = true; });
+    QTest::keyClick(&window, Qt::Key_Escape);
+    require(QTest::qWaitFor([] { return typed.size() >= 6; }), "the form missed a character");
+    require(!menu && keys.empty() && typed == U"яか😀\b\r\x1b", "form input reached a shortcut or GamePad binding");
+    form = 0;
+    title->frameReady();
+    require(QTest::qWaitFor([&] { return !view.flags().testFlag(QQuickItem::ItemAcceptsInputMethod); }),
+            "the closed form still takes text");
+    QTest::keyClick(&window, Qt::Key_Escape);
+    QTest::keyClick(&window, Qt::Key_Z);
+    require(QTest::qWaitFor([&] { return menu && keys.size() == 4; }), "closing the form lost the menu or game controls");
+    require(keys == QList<int>({Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}), "a binding changed after typing");
+
     mice.clear();
     QTest::mouseMove(&window, {100, 300});
     require(QTest::qWaitFor([&] { return heard(CAFE_UI_MOUSE_POSITION, [](auto &m) { return m.x == 100 && m.y == 300 && m.width == 400; }); }),

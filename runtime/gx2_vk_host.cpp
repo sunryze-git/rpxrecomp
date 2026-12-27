@@ -9,6 +9,7 @@
 #include "mods.h"
 #include "platform.h"
 #include "runtime.h"
+#include "swkbd.h"
 #include "title_link.h"
 #include <algorithm>
 #include <condition_variable>
@@ -116,6 +117,7 @@ struct EventLoop {
     int status{};
     Uint32 wake_event{};
     Process *owner{};
+    std::weak_ptr<swkbd::Input> keyboard;
     // The running title, read by the interface from its own thread.
     std::atomic<uint64_t> shown_title{0};
     // The title compile_title waits for, and the interface's answer.
@@ -154,6 +156,17 @@ struct EventLoop {
 };
 
 EventLoop loop;
+
+uint64_t text_form() {
+    std::lock_guard guard(loop.mutex);
+    auto input = loop.keyboard.lock();
+    return input ? input->id() : 0;
+}
+
+void character(uint64_t form, uint32_t key) {
+    std::lock_guard guard(loop.mutex);
+    if (auto input = loop.keyboard.lock()) input->post(form, key);
+}
 
 // The library's start has nobody waiting in open_vulkan() to report this. Its window needs Vulkan, and
 // opened from a file manager nobody sees stderr, so SDL shows the message.
@@ -428,7 +441,10 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
             return false;
         }
     };
+    host.text_form = [](void *) { return text_form(); };
+    host.character = [](void *, uint64_t form, uint32_t key) { character(form, key); };
     host.key = [](void *, int key, int latin, uint32_t position, bool down) {
+        if (down && text_form()) return; // the window may not have heard about the form yet
         const bool taken = position && mods::dispatch_input(loop.shown_title, {RECOMP_MOD_KEY, position, down, 0, 0});
         if (!taken || !down) on_qt_key(key, down, latin);
     };
@@ -492,8 +508,21 @@ void handle(const SDL_Event &e, Session &session) {
     switch (e.type) {
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
     case SDL_EVENT_QUIT: request_quit(0, true); break;
+    case SDL_EVENT_TEXT_INPUT:
+        if (const auto form = text_form()) {
+            const char *text = e.text.text;
+            while (uint32_t key = SDL_StepUTF8(&text, nullptr))
+                if (key >= 0x20) character(form, key);
+        }
+        break;
     case SDL_EVENT_KEY_DOWN:
-    case SDL_EVENT_KEY_UP: on_key(e.key.key, e.key.down); break;
+        if (const auto form = text_form()) {
+            if (e.key.key == SDLK_BACKSPACE) character(form, '\b');
+            if (!e.key.repeat && (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER)) character(form, '\r');
+            if (!e.key.repeat && e.key.key == SDLK_ESCAPE) character(form, 0x1b);
+        } else if (!e.key.repeat) on_key(e.key.key, true);
+        break;
+    case SDL_EVENT_KEY_UP: on_key(e.key.key, false); break;
     case SDL_EVENT_MOUSE_MOTION:
         if (e.motion.state & SDL_BUTTON_RMASK) session.pads.drag(e.motion.xrel, e.motion.yrel);
         if (session.window)
@@ -596,6 +625,13 @@ int run(bool *user_quit) {
         bool redraw = std::exchange(loop.redraw, false);
         guard.unlock();
         try {
+            if (const bool typing = session.window && text_form();
+                session.window && SDL_TextInputActive(session.window.get()) != typing) {
+                if (typing) {
+                    g_input.buttons = 0;
+                    SDL_StartTextInput(session.window.get());
+                } else SDL_StopTextInput(session.window.get());
+            }
             if (redraw && session.window && !session.display.present() && !(SDL_GetWindowFlags(session.window.get()) &
                                                         (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)))
                 frame_ready();
@@ -689,6 +725,7 @@ void frame_ready() {
 void set_owner(Process *process, uint64_t title) {
     std::lock_guard guard(loop.mutex);
     loop.owner = process;
+    loop.keyboard = process ? process->keyboard : nullptr;
     loop.shown_title = title;
     if (loop.session) loop.session->display.set_owner(process);
     loop.redraw = true;

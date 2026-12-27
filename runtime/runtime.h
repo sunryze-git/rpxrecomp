@@ -153,6 +153,8 @@ struct ImportState {
     uint64_t calls = 0;
 };
 
+namespace swkbd { class Input; }
+
 // A guest process: its address space, the code and imports of its program, and the state the
 // library implementations keep for it (ProcessLocal). Every host thread that runs guest code or
 // touches guest memory acts for one process, set with ProcessScope.
@@ -189,6 +191,7 @@ struct Process {
         }
     } exiting{this};
     std::shared_ptr<mods::Session> mods;
+    std::shared_ptr<swkbd::Input> keyboard;
     std::atomic<uint64_t> mod_frame{0};
     void notify_vblank() {
         if (mods && !exiting) mods->on_vblank(++mod_frame);

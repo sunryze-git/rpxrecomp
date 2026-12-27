@@ -53,6 +53,8 @@ protected:
     void focusOutEvent(QFocusEvent *event) override;
     void hoverEnterEvent(QHoverEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
+    bool event(QEvent *event) override;
+    void inputMethodEvent(QInputMethodEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -64,6 +66,9 @@ protected:
 private:
     void compose();
     void releaseInput();
+    void releaseKeys();
+    void updateTextForm();
+    void type(const QString &text);
     void cancelPointer();
     void updateCapture();
     void mouse(CafeUiMouse event);
@@ -78,6 +83,7 @@ private:
     };
     // By scan code, as the layout can change before the release: what the press sent.
     QHash<quint64, HeldKey> held_keys;
+    uint64_t text_form = 0;
     Qt::MouseButtons held_buttons;
     MouseCapture capture;
     bool dragging = false;

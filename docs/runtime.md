@@ -310,6 +310,15 @@ In the application window, **Settings → Controls** rebinds each button. The
 sticks need a controller. With a layout for another alphabet, a letter key counts as the Latin
 letter on it, unless it is bound as it is, as older versions did. The bare SDL window keeps these keys.
 
+When a title opens a system keyboard input form, type with the PC's current layout in either window.
+Backspace deletes the last character, Enter confirms if the title allows it, and Escape cancels.
+The usual GamePad bindings and the Escape menu shortcut return when the form closes.
+
+Cafe edits the end of the form's current text and replaces highlighted initial text. It uses the title's
+UTF-16 length limit and the keyboard mode, including the two extra keys a title can give the number pad.
+This works through `swkbd.rpl`'s input forms. A keyboard with a title's own text receiver and games that
+draw their own keyboards still need their usual controls.
+
 In the application window, the mouse pointer hides after two seconds without a move over the game. It
 comes back with the next move or touch, and with the menu.
 

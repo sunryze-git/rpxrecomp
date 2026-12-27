@@ -9,6 +9,7 @@
 #include "display_controls.h"
 #include "gx2_vk_display.h"
 #include "runtime.h"
+#include "swkbd.h"
 #include <chrono>
 #include <cstdarg>
 #include <cstring>
@@ -305,6 +306,17 @@ void test_events() {
     push_key(SDLK_Z, false);
     push_key(SDLK_RETURN, false);
     CHECK(buttons_become(0));
+    app->keyboard = std::make_shared<swkbd::Input>();
+    app->keyboard->open();
+    display::set_owner(app, 1);
+    push_key(SDLK_Z, true);
+    SDL_Event text{};
+    text.type = SDL_EVENT_TEXT_INPUT;
+    text.text.text = "я😀";
+    push(text);
+    push_key(SDLK_BACKSPACE, true);
+    push_key(SDLK_RETURN, true);
+    push_key(SDLK_ESCAPE, true);
     SDL_Event quit{};
     quit.type = SDL_EVENT_QUIT;
     push(quit);
@@ -390,6 +402,10 @@ int main(int argc, char **argv) {
     worker.join();
     CHECK(status == 0);
     CHECK(user_quit == !stop);
+    if (!stop) {
+        CHECK(!g_input.buttons);
+        CHECK(app->keyboard->take() == U"я😀\b\r\x1b");
+    }
     display::close();
     CHECK(display::validation_results().clean());
     fprintf(stderr, "display_test: %s\n", g_failures ? "FAILED" : "ok");

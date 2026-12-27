@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace remote {
 
@@ -91,6 +92,7 @@ void Link::reset() {
     pictures = {};
     title_id = 0;
     statistics = wants_mouse = false;
+    if (std::exchange(text_form, 0)) emit textFormChanged();
     latest = {};
     largest_picture = 0;
 }
@@ -135,6 +137,10 @@ void Link::text(const char *key, const char *value) {
 
 void Link::key(int qt_key, int latin, uint32_t position, bool down) {
     send(Message::Key, [&](QDataStream &out) { out << qint32(qt_key) << qint32(latin) << quint32(position) << down; });
+}
+
+void Link::character(quint64 form, quint32 key) {
+    send(Message::Character, [&](QDataStream &out) { out << form << key; });
 }
 
 void Link::aim(float dx, float dy) {
@@ -223,6 +229,10 @@ void Link::handle(Message type, QDataStream &in) {
         emit titleWanted(id);
         break;
     }
+    case Message::TextForm:
+        in >> text_form;
+        emit textFormChanged();
+        break;
     case Message::WantsMouse:
         in >> wants_mouse;
         emit mouseWanted();
@@ -267,6 +277,14 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
     host.key = [](void *user, int key, int latin, uint32_t position, bool down) {
         if (window->connected()) window->key(key, latin, position, down);
         else base->key(user, key, latin, position, down);
+    };
+    host.text_form = [](void *user) -> uint64_t {
+        if (window->connected()) return window->textForm();
+        return base->text_form ? base->text_form(user) : 0;
+    };
+    host.character = [](void *user, uint64_t form, uint32_t key) {
+        if (window->connected()) window->character(form, key);
+        else if (base->character) base->character(user, form, key);
     };
     host.mouse = [](void *user, const CafeUiMouse *mouse) {
         if (window->connected()) window->mouse(*mouse);
@@ -313,7 +331,7 @@ void Client::frameReady() {
     QMetaObject::invokeMethod(this, [this] {
         queued = false;
         for (auto &view : views) view.stale = true;
-        askForMouse();
+        syncInputRequests();
         pump();
     }, Qt::QueuedConnection);
 }
@@ -352,6 +370,13 @@ void Client::handle(Message type, QDataStream &in) {
         bool down = false;
         in >> key >> latin >> position >> down;
         host->key(host->user, key, latin, position, down);
+        break;
+    }
+    case Message::Character: {
+        quint64 form = 0;
+        quint32 key = 0;
+        in >> form >> key;
+        if (host->character) host->character(host->user, form, key);
         break;
     }
     case Message::Mouse: {
@@ -420,7 +445,10 @@ void Client::pump() {
     }
 }
 
-void Client::askForMouse() {
+void Client::syncInputRequests() {
+    const quint64 form = host->text_form ? host->text_form(host->user) : 0;
+    if (std::exchange(text_form, form) != form)
+        send(Message::TextForm, [form](QDataStream &out) { out << form; });
     const bool wanted = host->wants_mouse(host->user);
     if (wanted == wants_mouse) return;
     wants_mouse = wanted;
@@ -428,7 +456,7 @@ void Client::askForMouse() {
 }
 
 void Client::poll() {
-    askForMouse();
+    syncInputRequests();
     if (const uint64_t id = host->title_id(host->user); id != sent_title) {
         sent_title = id;
         send(Message::Title, [&](QDataStream &out) { out << quint64(id); });

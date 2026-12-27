@@ -18,9 +18,9 @@ namespace remote {
 
 enum class Message : quint8 {
     // Window to title.
-    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Compiled, Mouse, Text,
+    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Compiled, Mouse, Text, Character,
     // Title to window.
-    Frame, Title, Performance, Missing, Compile, WantsMouse,
+    Frame, Title, Performance, Missing, Compile, WantsMouse, TextForm,
 };
 
 // What cafe_ui_input_target reports in a title's process, where the window says who has the keyboard.
@@ -75,6 +75,8 @@ public:
     void setting(const char *key, double value);
     void text(const char *key, const char *value);
     void key(int qt_key, int latin, uint32_t position, bool down);
+    void character(quint64 form, quint32 key);
+    quint64 textForm() const { return text_form; }
     void aim(float dx, float dy);
     void pointer(uint32_t screens, float x, float y, float width, float height, bool pressed);
     void input(bool guest);
@@ -97,6 +99,7 @@ signals:
     void pictureArrived();
     // The title asks for the mouse, or no longer does.
     void mouseWanted();
+    void textFormChanged();
     // The runtime reported the title it now shows, as when HOME Menu starts a game.
     void titleArrived();
     // cafe_ui_missing_title in the title's process.
@@ -124,6 +127,7 @@ private:
     // Of the sizes asked for on this connection, in bytes. One asked for earlier can still be on its way.
     qsizetype largest_picture = 0;
     uint64_t title_id = 0;
+    quint64 text_form = 0;
     bool statistics = false, stop_requested = false, wants_mouse = false, controllers = false;
     CafeUiPerformance latest{};
     static inline Link *window = nullptr;
@@ -160,12 +164,13 @@ private:
     void pump();
     void begin();
     void poll();
-    void askForMouse();
+    void syncInputRequests();
     const CafeUiHost *host;
     uint64_t title = 0;
     std::array<View, 4> views;
     std::atomic<bool> queued{false};
     uint64_t sent_title = 0;
+    quint64 text_form = 0;
     bool heard_window = false;
     bool statistics = false, wants_mouse = false;
     QLocalSocket connection;

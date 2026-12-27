@@ -346,11 +346,158 @@ static void check_bundle_scan() {
     fs::remove_all(root);
 }
 
+// Synthetic swkbd exports exercise the code table used by both OSDynLoad and static imports.
+static void check_keyboard() {
+    constexpr uint32_t arg = 0x10000000, text = arg + 0x100, selected = arg + 0x200;
+    static uint32_t state = 2, cursor, calculations;
+    static bool accepted, native_ok;
+    const RecompModule modules[] = {{"main", 0}, {"swkbd", 0}};
+    const RecompExport exports[] = {
+        {1, "SwkbdAppearInputForm__3RplFRCQ3_2nn5swkbd9AppearArg", 0x1000, 1},
+        {1, "SwkbdDisappearInputForm__3RplFv", 0x1004, 1},
+        {1, "SwkbdDestroy__3RplFv", 0x1008, 1},
+        {1, "SwkbdCalc__3RplFRCQ3_2nn5swkbd14ControllerInfo", 0x100c, 1},
+        {1, "SwkbdIsDecideOkButton__3RplFPb", 0x1010, 1},
+        {1, "SwkbdIsDecideCancelButton__3RplFPb", 0x1014, 1},
+        {1, "SwkbdSetEnableOkButton__3RplFb", 0x1018, 1},
+        {1, "SwkbdGetInputFormString__3RplFv", 0x101c, 1},
+        {1, "SwkbdSetInputFormString__3RplFPCw", 0x1020, 1},
+        {1, "SwkbdSetCursorPos__3RplFi", 0x1024, 1},
+        {1, "SwkbdGetStateInputForm__3RplFv", 0x1028, 1},
+    };
+    const RecompFunc functions[] = {
+        {0x1000, [](PPCContext *c) { assert(c->r[3] == arg); c->r[3] = accepted; }},
+        {0x1004, [](PPCContext *c) { c->r[3] = accepted; }},
+        {0x1008, entry},
+        {0x100c, [](PPCContext *) { ++calculations; }},
+        {0x1010, [](PPCContext *c) { c->r[3] = native_ok; }},
+        {0x1014, [](PPCContext *c) { c->r[3] = 0; }},
+        {0x1018, entry},
+        {0x101c, [](PPCContext *c) { c->r[3] = text; }},
+        {0x1020, [](PPCContext *c) {
+            for (uint32_t i = 0;; i += 2) {
+                assert(i < 0x100);
+                uint16_t unit = ld16(c->r[3] + i);
+                st16(text + i, unit);
+                if (!unit) break;
+            }
+        }},
+        {0x1024, [](PPCContext *c) { cursor = c->r[3]; }},
+        {0x1028, [](PPCContext *c) { c->r[3] = state; }},
+    };
+    const RecompImport calc{0, "swkbd", exports[3].name, 0xc0000000, 1, nullptr};
+    ppc_func_t **table = nullptr;
+    uint32_t base = 0, size = 0;
+    RecompBundle bundle{};
+    bundle.modules = modules;
+    bundle.module_count = std::size(modules);
+    bundle.funcs = functions;
+    bundle.func_count = std::size(functions);
+    bundle.exports = exports;
+    bundle.export_count = std::size(exports);
+    bundle.imports = &calc;
+    bundle.import_count = 1;
+    bundle.mem_base = PPC_DEFAULT_MEM_BASE;
+    bundle.code_table = &table;
+    bundle.code_base = &base;
+    bundle.code_size = &size;
+    std::unique_ptr<Process> process(create_program(&bundle));
+    ProcessScope scope(process.get());
+    mem_commit(arg, 4096);
+    assert(process->keyboard);
+    auto &input = *process->keyboard;
+    PPCContext c{};
+    auto call = [&](uint32_t addr, uint32_t value = 0) {
+        c.r[3] = value;
+        ppc_lookup(addr)(&c);
+        return c.r[3];
+    };
+    auto type = [&](std::u32string_view keys) {
+        for (auto key : keys) input.post(input.id(), key);
+        process->imports[0].fn(&c);
+    };
+    auto expect = [&](std::u16string_view expected) {
+        for (size_t i = 0; i < expected.size(); ++i) assert(ld16(text + 2 * i) == expected[i]);
+        assert(!ld16(text + 2 * expected.size()));
+    };
+
+    st32(arg + 0xc0, 1);
+    st32(arg + 0xc8, text);
+    st32(arg + 0xd0, 4);
+    st8(arg + 0xdd, 1);
+    st16(text, 'A');
+    assert(!call(0x1000, arg) && !input.id());
+    accepted = true;
+    assert(call(0x1000, arg) && input.id());
+    const auto first = input.id();
+    state = 1;
+    type(U"é界😀X");
+    expect(u"A");
+    state = 2;
+    type(U"");
+    assert(calculations == 2 && cursor == 4);
+    expect(u"é界😀");
+    type(U"\bZ😀");
+    expect(u"é界Z");
+    assert(cursor == 3);
+    st16(text, 'B'); // a touch changed the live form
+    type(U"!\r");
+    expect(u"B界Z!");
+    assert(!call(0x1014) && call(0x1010, selected) && ld8(selected) && !call(0x1010));
+    call(0x1018, 0);
+    type(U"\r");
+    assert(!call(0x1010));
+    type(U"\x1b");
+    assert(call(0x1014) && !call(0x1014));
+    native_ok = true;
+    assert(call(0x1010)); // the guest still sees a real button press
+    native_ok = false;
+    accepted = false;
+    assert(!call(0x1004) && input.id() == first);
+    accepted = true;
+    assert(call(0x1004) && !input.id());
+
+    st32(arg + 8, 1);
+    st16(arg + 0x20, '.');
+    st16(arg + 0x22, '-');
+    assert(call(0x1000, arg) && input.id() != first);
+    input.post(first, '9');
+    type(U"a12.-");
+    expect(u"12.-");
+    state = 3;
+    type(U"\b");
+    assert(!input.id());
+    state = 2;
+    st32(arg + 8, 3);
+    st32(arg + 0xd0, UINT32_MAX);
+    call(0x1000, arg);
+    type(U"猫a.1_-");
+    expect(u"a1_-");
+    call(0x1008);
+    assert(!input.id());
+    st32(arg + 8, 2);
+    st16(text, 'X');
+    st16(text + 2, 0);
+    call(0x1000, arg);
+    st16(text, 'Y'); // the initial selection has already been replaced on the GamePad
+    type(U"界!");
+    expect(u"Y!");
+    call(0x1008);
+    assert(!input.id());
+    st32(arg + 0xd0, 0);
+    call(0x1000, arg);
+    type(U"1");
+    expect(u"Y!");
+    call(0x1008);
+    assert(munmap(process->mem, 1ull << 32) == 0);
+}
+
 int main() {
     check_internal_names();
     check_format_limits();
     check_format_race();
     check_bundle_scan();
+    check_keyboard();
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}, {0x02000008, rendezvous}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
     const RecompExport exports[] = {{1, "OSScreenFlipBuffersEx", 0x02000004, 1},

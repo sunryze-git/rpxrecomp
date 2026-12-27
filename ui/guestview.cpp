@@ -3,6 +3,9 @@
 #include "remote.h"
 #include <QCoreApplication>
 #include <QFocusEvent>
+#include <QGuiApplication>
+#include <QInputMethod>
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QQuickWindow>
@@ -68,6 +71,8 @@ bool GuestView::hasInput() {
 
 GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
+    if (auto *link = remote::Link::current())
+        connect(link, &remote::Link::textFormChanged, this, &GuestView::updateTextForm);
     setAcceptedMouseButtons(Qt::AllButtons);
     capture.moved = [this](float dx, float dy) { mouse({.kind = CAFE_UI_MOUSE_MOVE, .x = dx, .y = dy}); };
     capture.changed = [this](bool captured) {
@@ -171,6 +176,7 @@ void GuestView::hoverMoveEvent(QHoverEvent *event) {
 
 void GuestView::focusInEvent(QFocusEvent *event) {
     focused = true;
+    updateTextForm();
     showPointers();
     syncInput();
     updateCapture();
@@ -186,9 +192,13 @@ void GuestView::focusOutEvent(QFocusEvent *event) {
     QQuickItem::focusOutEvent(event);
 }
 
-void GuestView::releaseInput() {
+void GuestView::releaseKeys() {
     for (const HeldKey &held : std::as_const(held_keys)) host->key(host->user, held.key, held.latin, held.position, false);
     held_keys.clear();
+}
+
+void GuestView::releaseInput() {
+    releaseKeys();
     cancelPointer();
 }
 
@@ -265,7 +275,51 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
     return node;
 }
 
+void GuestView::updateTextForm() {
+    const uint64_t form = host->text_form ? host->text_form(host->user) : 0;
+    if (form == text_form) return;
+    if (text_form && focused) QGuiApplication::inputMethod()->reset();
+    text_form = form;
+    if (form) releaseKeys();
+    setFlag(ItemAcceptsInputMethod, form != 0);
+    if (focused) QGuiApplication::inputMethod()->update(Qt::ImEnabled);
+}
+
+bool GuestView::event(QEvent *event) {
+    // Escape normally opens the menu, even when the GamePad has its own window.
+    if (text_form && event->type() == QEvent::ShortcutOverride && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+        event->accept();
+        return true;
+    }
+    return QQuickItem::event(event);
+}
+
+void GuestView::type(const QString &text) {
+    for (char32_t ch : text.toUcs4())
+        if (ch >= 0x20) host->character(host->user, text_form, ch);
+}
+
+void GuestView::inputMethodEvent(QInputMethodEvent *event) {
+    if (!text_form) return QQuickItem::inputMethodEvent(event);
+    type(event->commitString());
+    event->accept();
+}
+
 void GuestView::keyPressEvent(QKeyEvent *event) {
+    if (text_form) {
+        switch (event->key()) {
+        case Qt::Key_Backspace: host->character(host->user, text_form, '\b'); break;
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+            if (!event->isAutoRepeat()) host->character(host->user, text_form, '\r');
+            break;
+        case Qt::Key_Escape:
+            if (!event->isAutoRepeat()) host->character(host->user, text_form, 0x1b);
+            break;
+        default: type(event->text()); break;
+        }
+        return;
+    }
     if (event->isAutoRepeat()) return;
     const HeldKey held{event->key(), latinKey(event->key(), event->nativeScanCode()),
                        keyPosition(event->nativeScanCode())};

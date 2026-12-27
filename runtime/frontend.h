@@ -149,6 +149,10 @@ struct CafeUiHost {
     // has the window. latin is the Latin letter on the key of another alphabet's, else the key again.
     // position is the key's Linux input event code, 0 if unknown.
     void (*key)(void *user, int qt_key, int latin, uint32_t position, bool down);
+    // An open software keyboard form, zero otherwise. Characters are Unicode scalars, with
+    // Backspace, Return and Escape as editing commands. A late event names its original form.
+    uint64_t (*text_form)(void *user);
+    void (*character)(void *user, uint64_t form, uint32_t key);
     void (*aim)(void *user, float dx, float dy);
     // The same screens as the last frame of this view.
     void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);
