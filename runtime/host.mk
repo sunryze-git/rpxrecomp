@@ -64,10 +64,20 @@ UI := $(abspath $(RUNTIME)/../ui)
 UI_BUILD := $(abspath $(HOST))/qt
 $(HOST)/gx2_vk_host.o: CPPFLAGS += -DCAFE_WITH_QT
 
+# Ninja tracks CMake files itself. Reconfigure only when the arguments or environment
+# we supply change, since configuring also invalidates Qt's AUTOMOC work.
+UI_CONFIG = -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_LINKER_TYPE=$(or $(CMAKE_LINKER_TYPE),DEFAULT) \
+    -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES=$(call shell_quote,$(RUNTIME_PACKAGES))
+UI_STAMP = $(call shell_quote,$(HOST)/ui-configure.stamp)
+
 host: $(OBJECTS)
-	@cmake -S $(call shell_quote,$(UI)) -B $(call shell_quote,$(UI_BUILD)) -G Ninja -DCMAKE_BUILD_TYPE=Release \
-	    -DCMAKE_LINKER_TYPE=$(or $(CMAKE_LINKER_TYPE),DEFAULT) \
-	    -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
+	@set -- $(call shell_quote,$(UI)) $(UI_CONFIG) $(call shell_quote,$(CAFE_QML_DIR)) $(call shell_quote,$(CMAKE_PREFIX_PATH)); \
+	if ! test -f $(call shell_quote,$(UI_BUILD)/build.ninja) || ! test -f $(call shell_quote,$(UI_BUILD)/CMakeCache.txt) || \
+	    ! printf '%s\n' "$$@" | cmp -s - $(UI_STAMP); then \
+	    : >$(UI_STAMP) && \
+	    cmake -S $(call shell_quote,$(UI)) -B $(call shell_quote,$(UI_BUILD)) $(UI_CONFIG) && \
+	    printf '%s\n' "$$@" >$(UI_STAMP); \
+	fi
 	@cmake --build $(call shell_quote,$(UI_BUILD)) $(if $(JOBS),--parallel $(JOBS))
 
 # The .d file names its object as $(HOST)/name.o, which make expands. ccache would shorten the real path, and make
