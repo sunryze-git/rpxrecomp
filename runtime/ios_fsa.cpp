@@ -549,7 +549,9 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     if (!file) return kInvalidFileHandle;
     struct stat info;
     switch (command) {
-    case kGetPosFile: st32(response + 4, (uint32_t)ftell(file->file)); return kOk;
+    case kGetPosFile:
+        st32(response + 4, (uint32_t)access_host([&] { return ftell(file->file); }));
+        return kOk;
     case kSetPosFile: {
         const uint32_t position = ld32(request + 8);
         return access_host([&] { return fseek(file->file, position, SEEK_SET); }) == 0 ? kOk : kAccessError;

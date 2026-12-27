@@ -906,6 +906,18 @@ void test_fsa_answers_later() {
     sched_leave();
 }
 
+void test_fsa_file_position() {
+    SlowDisk disk;
+    const FsaMessage read(0), position(1);
+    const int32_t fd = open_device("/dev/fsa");
+    const uint32_t file = disk.open(fd, "/vol/content/plain");
+    CHECK(!read.transfer(fd, kFsaReadFile, file, 4) && read.wait() == 4);
+    const int before = g_unlocks;
+    CHECK(!position.on_file(fd, kFsaGetPosFile, file) && position.wait() == 0);
+    CHECK(g_unlocks > before);
+    CHECK(ld32(position.response + 4) == 4);
+}
+
 void test_fsa_read_error() {
     SlowDisk disk;
     const FsaMessage a(0), b(1);
@@ -1127,6 +1139,7 @@ int main() {
     test_fsa_containment();
     signal(SIGPIPE, SIG_IGN);
     test_fsa_answers_later();
+    test_fsa_file_position();
     test_fsa_read_error();
     test_fsa_synchronous_request();
     test_fsa_exit_during_read(false);
