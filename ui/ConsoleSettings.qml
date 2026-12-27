@@ -20,29 +20,11 @@ Column {
         visible: ConsoleStore.problem.length > 0
         width: parent.width
         implicitHeight: visible ? problemCard.implicitHeight + Theme.s3 : 0
-        Rectangle {
+        StatusCard {
             id: problemCard
             y: Theme.s3
-            width: parent.width
-            implicitHeight: problemText.implicitHeight + Theme.s3 * 2
-            radius: Theme.rSmall
-            color: Theme.dangerSoft
-            border.color: Theme.dangerBorder
-            Accessible.role: Accessible.AlertMessage
+            text: ConsoleStore.problem
             Accessible.name: ConsoleStore.problem
-            Text {
-                id: problemText
-                anchors.left: parent.left
-                anchors.leftMargin: Theme.s4
-                anchors.right: parent.right
-                anchors.rightMargin: Theme.s4
-                anchors.verticalCenter: parent.verticalCenter
-                text: ConsoleStore.problem
-                textFormat: Text.PlainText
-                color: Theme.danger
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.WordWrap
-            }
         }
     }
 

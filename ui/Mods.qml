@@ -273,28 +273,10 @@ Column {
         width: parent.width
         implicitHeight: visible ? statusCard.implicitHeight + Theme.s3 : 0
 
-        Rectangle {
+        StatusCard {
             id: statusCard
-            width: parent.width
-            implicitHeight: statusText.implicitHeight + Theme.s3 * 2
-            radius: Theme.rSmall
-            color: ModStore.succeeded ? Theme.raised2 : Theme.dangerSoft
-            border.color: ModStore.succeeded ? Theme.hairlineStrong : Theme.dangerBorder
-            Accessible.role: Accessible.AlertMessage
-
-            Text {
-                id: statusText
-                anchors.left: parent.left
-                anchors.leftMargin: Theme.s4
-                anchors.right: parent.right
-                anchors.rightMargin: Theme.s4
-                anchors.verticalCenter: parent.verticalCenter
-                text: ModStore.status
-                textFormat: Text.PlainText
-                color: ModStore.succeeded ? Theme.ink : Theme.danger
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.WordWrap
-            }
+            text: ModStore.status
+            success: ModStore.succeeded
         }
     }
 
