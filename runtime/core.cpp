@@ -1098,10 +1098,10 @@ struct ScannedBundle {
 std::mutex g_scan_mutex;
 std::map<std::string, ScannedBundle> g_scanned;
 
-// Root, the bundles and IOSU beside the host program (build/recomp/{host,root,bundles,iosu}), or
-// RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
+// Per-component paths override the build root. By default they are beside the host directory.
 std::string system_directory(const char *variable, const char *name) {
     if (const char *text = getenv(variable)) return text;
+    if (const char *build = getenv("CAFE_BUILD_ROOT"); build && *build) return std::string(build) + "/" + name;
     std::string path = platform::executable_path();
     if (path.empty()) fatal("cannot find the host program's directory");
     path.erase(path.find_last_of('/'));

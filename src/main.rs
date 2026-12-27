@@ -13,10 +13,11 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> [-o <output-dir>] [--mods-dir <dir> ...] [--storage <dir>] [--no-build | --keep-build] [--nand]
        rpxrecomp <program.rpx> [library.rpl ...] [-o <output-dir>] [--no-build | --keep-build]
-options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
+options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp setup [setup.sh options]
-       rpxrecomp title list | build <game-id> | import <title-dir> [--nand <dir>] [--out <build-root>]
+       rpxrecomp title list [--json] | build <game-id> | import <title-dir> [--nand <dir>] [--out <build-root>]
+       rpxrecomp console status | settings | backup | mods | cache (see console --help)
        rpxrecomp run [bundle | --prepare-shaders <bundle> [workers]]
        rpxrecomp nand init | install | migrate | verify | upgrade | backups | restore-save
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build | --keep-build]
@@ -137,6 +138,21 @@ mod tests {
         .unwrap();
         assert_eq!(&fs::read(output.join("app.so")).unwrap()[..4], b"\x7fELF");
         assert!(output.join("app.sources").is_file());
+        let second = root.join("command-line");
+        run([
+            root.join("test.rpx").to_str().unwrap(),
+            "--backend",
+            "c",
+            "--runtime",
+            root.join("runtime").to_str().unwrap(),
+            "-o",
+            second.to_str().unwrap(),
+            "--no-host",
+        ]
+        .map(str::to_owned)
+        .into_iter())
+        .unwrap();
+        assert!(second.join("app.so").is_file());
         assert!(!output.join("Makefile").exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -388,12 +404,6 @@ fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String>
 }
 
 fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut inputs = Vec::new();
-    let mut output = None;
-    let mut options = PowerPc {
-        skip_host: false,
-        ..Default::default()
-    };
     let mut args = args.peekable();
     if args.next_if(|arg| arg == "title").is_some() {
         return commands::title(args);
@@ -402,7 +412,10 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         return commands::setup(args);
     }
     if args.next_if(|arg| arg == "run").is_some() {
-        return commands::run(args);
+        return commands::run_helper("runtime", args);
+    }
+    if args.next_if(|arg| arg == "console").is_some() {
+        return commands::run_helper("services", args);
     }
     if args.next_if(|arg| arg == "nand").is_some() {
         return nand::run(args.collect());
@@ -428,6 +441,12 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         print!("{}", describe_mod(Path::new(&dir))?);
         return Ok(());
     }
+    let mut inputs = Vec::new();
+    let mut output = None;
+    let mut options = PowerPc {
+        skip_host: false,
+        ..Default::default()
+    };
     rpxrecomp::handle_interrupts();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -463,6 +482,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             "--system-libs" => {
                 options.system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?))
             }
+            "--no-host" => options.skip_host = true,
             "--no-build" => options.build = false,
             "--keep-build" => options.keep = true,
             "--nand" => options.use_nand = true,

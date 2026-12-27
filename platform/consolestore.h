@@ -3,7 +3,6 @@
 // before it changes, and nothing is written while a title holds the NAND.
 #pragma once
 #include <QObject>
-#include <QQmlEngine>
 #include <QVariantMap>
 #include <memory>
 
@@ -11,8 +10,6 @@ class UcDb;
 
 class ConsoleStore : public QObject {
     Q_OBJECT
-    QML_ELEMENT
-    QML_SINGLETON
     Q_PROPERTY(bool exists READ exists NOTIFY changed)
     // language and country (codes), setupDone, parental and rumble.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)

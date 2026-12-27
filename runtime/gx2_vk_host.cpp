@@ -294,9 +294,9 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
     CafeUiHost host{};
     host.performance = [](bool show, CafeUiPerformance *out) { frame_stats.poll(show, *out); };
-    host.titles = titles.data();
-    host.title_count = uint32_t(titles.size());
-    if (library.rescan) host.rescan = [](void *, const CafeUiTitle **list, uint32_t *count) {
+    host.library.titles = titles.data();
+    host.library.title_count = uint32_t(titles.size());
+    if (library.rescan) host.library.rescan = [](void *, const CafeUiTitle **list, uint32_t *count) {
         std::function<std::vector<Title>()> rescan;
         {
             std::lock_guard guard(loop.mutex);
@@ -312,7 +312,7 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         *list = loop.rescanned_ui.data();
         *count = uint32_t(loop.rescanned_ui.size());
     };
-    if (library.bundles) host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+    if (library.bundles) host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
         std::function<std::vector<Bundle>()> read;
         {
             std::lock_guard guard(loop.mutex);
@@ -330,8 +330,8 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
     host.version = loop.version;
     host.bundle = library.bundle.c_str();
     host.isolation_problem = library.isolation_problem.c_str();
-    host.build_id = library.build_id;
-    host.iosu_build_id = library.iosu_build_id;
+    host.library.build_id = library.build_id;
+    host.library.iosu_build_id = library.iosu_build_id;
     if (library.launch) host.launch = [](void *, uint64_t id) {
         std::lock_guard guard(loop.mutex);
         if (loop.library.launch) loop.library.launch(id);
@@ -391,7 +391,7 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
                                                          : kernel::Compiled::No;
         loop.wake();
     };
-    host.user = &session;
+    host.library.user = host.user = &session;
     host.instance = session.device.vulkan_instance();
     host.gpu = session.device.gpu();
     host.device = session.device.logical();

@@ -2,7 +2,6 @@
 #include <QHash>
 #include <QNetworkAccessManager>
 #include <QObject>
-#include <QQmlEngine>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QVariant>
@@ -13,8 +12,6 @@ class QNetworkReply;
 // The catalog of mods on the internet. Nothing connects until load() is called.
 class ModCatalog : public QObject {
     Q_OBJECT
-    QML_ELEMENT
-    QML_SINGLETON
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
     // Why the last attempt to load the list failed, until one succeeds. An earlier list stays.

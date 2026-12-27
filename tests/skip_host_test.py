@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as scratch:
         (scratch / name).touch()
     host = scratch / "host"
     host.mkdir()
-    environment = {key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "HOST", "RUNTIME")}
+    environment = {key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "HOST", "RUNTIME", "CAFE")}
 
     def commands(rules, target, skip):
         compiler = scratch / target
@@ -38,6 +38,10 @@ with tempfile.TemporaryDirectory() as scratch:
         assert "host.mk RUNTIME" in output, output
     status, output = commands("recomp.mk", "x86_64-linux-gnu", "1")
     assert status == 0 and "host.mk RUNTIME" not in output, output
+    for app in ("rpx-runtime", "cafe"):
+        (host / app).touch(mode=0o755)
+        status, output = commands("recomp.mk", "x86_64-linux-gnu", "1")
+        assert status == 0 and str(host / app) in output, output
     status, output = commands("recomp.mk", "x86_64-linux-gnu", "")
     assert "host.mk RUNTIME" in output, output
 print("skip host: ok")

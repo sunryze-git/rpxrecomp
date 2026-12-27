@@ -15,7 +15,7 @@ from select_checks import GRAPHICS, TESTS, select
 class Selection(unittest.TestCase):
     def test_areas(self):
         for target, paths in {
-            "check-ui": ["ui/Library.qml", "ui/modstore.cpp", "tests/window_test.cpp"],
+            "check-ui": ["ui/Library.qml", "platform/modstore.cpp", "tests/window_test.cpp"],
             "check-shell": ["scripts/shell.sh", "tests/shell_test.py"],
             "check-bench": ["scripts/bench.py", "tests/bench_test.py", "tests/bench_monitor_test.py"],
             "check-hash": ["tests/hash_test.cpp", "tests/gx2_page_table_test.cpp"],
@@ -40,7 +40,7 @@ class Selection(unittest.TestCase):
         for path in ["src/emit.rs", "src/emit_llvm.rs", "src/bin/tool.rs", "Cargo.toml", "Cargo.lock"]:
             with self.subTest(path=path):
                 self.assertEqual(select([path]), {"test-core", "check-recompiler-extra"})
-        for path in ["ui/cafe_ui.h", "runtime/frontend.h"]:
+        for path in ["ui/cafe_ui.h", "runtime/frontend.h", "runtime/title_source.h"]:
             self.assertEqual(select([path]), {"check-ui", "check-vulkan-hle"})
         self.assertEqual(select(["tests/bench/bench.h"]), {"check-microbench", "check-microbench-gpu"})
 

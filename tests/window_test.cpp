@@ -1,16 +1,12 @@
 // Drives the window's scene with key presses: what starts a title, what stops it from starting, and where
 // the focus goes. The host and the guest's picture are stand-ins.
-#include "modcatalog.h"
+#include "stores.h"
 #include "catalog_server.h"
-#include "consolestore.h"
 #include "controllers.h"
 #include "latinkey.h"
 #include "logs.h"
-#include "modstore.h"
-#include "nandstore.h"
 #include "preferences.h"
 #include "session.h"
-#include "shadercache.h"
 #include "titles.h"
 #include "typeface.h"
 #include <QAccessible>
@@ -310,19 +306,19 @@ int main(int argc, char **argv) {
     host.restart = [](void *) { ++restarts; };
     host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     // What every title needs is built.
-    host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+    host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
         static const CafeUiBundle core[] = {{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""}};
         *list = core;
         *count = 2;
     };
     const CafeUiTitle titles[] = {{0x0005000010000001, meta[0].constData(), ""}, {0x0005000010000002, meta[1].constData(), ""}};
-    host.titles = titles;
-    host.title_count = 2;
+    host.library.titles = titles;
+    host.library.title_count = 2;
     Session::setHost(&host);
     Preferences::setHost(&host);
     Controllers::setHost(&host);
-    NandStore::setHost(&host);
-    TitleLibrary::setHost(&host);
+    NandStore::setHost(&host.library);
+    TitleLibrary::setHost(&host.library);
     TitleLibrary::setTitles(titles, 2);
 
     qmlRegisterType<FakeGuest>("Cafe.Ui", 1, 0, "GuestView");
@@ -330,14 +326,14 @@ int main(int argc, char **argv) {
     qmlRegisterType<TitleLibrary>("Cafe.Ui", 1, 0, "TitleLibrary");
     qmlRegisterSingletonType<Preferences>("Cafe.Ui", 1, 0, "Preferences", [](QQmlEngine *, QJSEngine *) -> QObject * { return new Preferences; });
     qmlRegisterSingletonType<Controllers>("Cafe.Ui", 1, 0, "Controllers", [](QQmlEngine *, QJSEngine *) -> QObject * { return new Controllers; });
-    qmlRegisterSingletonType<NandStore>("Cafe.Ui", 1, 0, "NandStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new NandStore; });
+    qmlRegisterSingletonType<DesktopNandStore>("Cafe.Ui", 1, 0, "NandStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new DesktopNandStore; });
     static Server server; // the catalog of mods, from before the window opens
     qmlRegisterSingletonType<ModCatalog>("Cafe.Ui", 1, 0, "ModCatalog", [](QQmlEngine *, QJSEngine *) -> QObject * {
         auto *catalog = new ModCatalog;
         catalog->setSource(server.url() + "index.json", server.url());
         return catalog;
     });
-    qmlRegisterSingletonType<ModStore>("Cafe.Ui", 1, 0, "ModStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ModStore; });
+    qmlRegisterSingletonType<DesktopModStore>("Cafe.Ui", 1, 0, "ModStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new DesktopModStore; });
     qmlRegisterSingletonType<ConsoleStore>("Cafe.Ui", 1, 0, "ConsoleStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ConsoleStore; });
     qmlRegisterSingletonType<ShaderCache>("Cafe.Ui", 1, 0, "ShaderCache", [](QQmlEngine *, QJSEngine *) -> QObject * { return new ShaderCache; });
     qmlRegisterSingletonType<LogModel>("Cafe.Ui", 1, 0, "LogModel", [](QQmlEngine *, QJSEngine *) -> QObject * { return new LogModel; });
@@ -2287,8 +2283,8 @@ int main(int argc, char **argv) {
         CHECK(!nand->busy());
         press(Qt::Key_Escape);
         // A bundle to build again is named on the Storage page.
-        const auto bundles = host.bundles;
-        host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+        const auto bundles = host.library.bundles;
+        host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
             static const CafeUiBundle stale[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/title.so", "outdated"}};
             *list = stale;
             *count = 1;
@@ -2297,7 +2293,7 @@ int main(int argc, char **argv) {
         nand->recheck();
         open(2);
         CHECK(plain("<b>Stale</b>"));
-        host.bundles = bundles;
+        host.library.bundles = bundles;
         NandStore::nameOf = {};
         nand->recheck();
         // The running title, also in a library without titles.
@@ -2315,9 +2311,9 @@ int main(int argc, char **argv) {
     // the dump that Cafe's own files are compiled from is missing.
     {
         static std::vector<CafeUiBundle> found;
-        const auto bundles = host.bundles;
-        host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found.data(), *count = uint32_t(found.size()); };
-        host.rescan = [](void *, const CafeUiTitle **, uint32_t *count) { *count = 0; };
+        const auto bundles = host.library.bundles;
+        host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found.data(), *count = uint32_t(found.size()); };
+        host.library.rescan = [](void *, const CafeUiTitle **, uint32_t *count) { *count = 0; };
         const CafeUiBundle first{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000001/game.so", "old"}, second{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/game.so", "old"},
             iosu{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""}, root{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""}, oldRoot{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", "old"};
         for (const char *low : {"10000001", "10000002"}) write(base + "/nand/mlc/usr/title/00050000/" + low + "/code/game.rpx", "rpx");
@@ -2352,8 +2348,8 @@ int main(int argc, char **argv) {
         show({iosu, root});
         CHECK(scrollerOf(window.contentItem())->hasActiveFocus());
         CHECK(!find("1 game needs compiling again. It compiles when you play it. Your saves stay.") && find("Not compiled yet"));
-        host.bundles = bundles;
-        host.rescan = nullptr;
+        host.library.bundles = bundles;
+        host.library.rescan = nullptr;
         TitleLibrary::setTitles(titles, 2);
         nand->recheck();
         CHECK(find("Play") && !find("Compile and play"));

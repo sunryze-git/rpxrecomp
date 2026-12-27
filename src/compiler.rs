@@ -457,7 +457,8 @@ pub fn iosu(
         println!("build with: make -C {} -f Makefile -j", output.display());
         return Ok(());
     }
-    finish(target, "", "iosu", &inputs, true)
+    // The MinGW rules can still build the import library when the host has not been built yet.
+    finish(target, "", "iosu", &inputs, false)
 }
 
 fn new_build(output: &Path, keep: bool) -> Result<Build, String> {
@@ -478,7 +479,11 @@ fn finish(
 ) -> Result<(), String> {
     let sources_dir = target.dir.join(sources);
     // A host that does not build must not cost the finished bundle. IOSU's Makefile has no host.
-    if !skip_host && std::env::var_os("RPX_SKIP_HOST").is_none() && package::root().is_none() {
+    if name != "iosu"
+        && !skip_host
+        && std::env::var_os("RPX_SKIP_HOST").is_none()
+        && package::root().is_none()
+    {
         run_make(&sources_dir, "host")?;
     }
     crate::make_bundle(&sources_dir, "all", skip_host)?;

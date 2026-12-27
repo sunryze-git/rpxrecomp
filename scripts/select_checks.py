@@ -11,7 +11,7 @@ TESTS = {
     for extension, names in {
         "cpp": "contexts fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
                "package platform ppc_interpreter rpx_source shader_files surface threads",
-        "py": "backend bench clean_stale compare_vtx guard_tool host_header render_gate setup shell "
+        "py": "backend bench clean_stale console_cli compare_vtx guard_tool host_header render_gate setup shell "
               "shot_diff skip_host spike",
     }.items()
     for name in names.split()
@@ -46,9 +46,9 @@ def checks_for(path):
     if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock"}:
         return {"test-core", "check-recompiler-extra"}
     # The display loop and Qt frontend share the callback contract.
-    if path in {"ui/cafe_ui.h", "runtime/frontend.h"}:
+    if path in {"ui/cafe_ui.h", "runtime/frontend.h", "runtime/title_source.h"}:
         return {"check-ui", "check-vulkan-hle"}
-    if path.startswith("ui/"):
+    if path.startswith(("ui/", "platform/")):
         return {"check-ui"}
     # These headers also reach non-graphics tests via runtime.h, threads.cpp or kernel.cpp.
     if path in {"runtime/latte_pipe.h", "runtime/latte_render.h", "runtime/gx2.h",

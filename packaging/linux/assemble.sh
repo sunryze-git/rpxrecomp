@@ -219,7 +219,7 @@ stage() {
     : >/work/bundled.txt
     mkdir -p "$root"/{bin,lib,libexec/desktop-bin,fallback,runtime,scripts}
 
-    install -m755 /work/host/cafe /work/host/rpx-runtime /work/target/release/rpxrecomp "$root/bin/"
+    install -m755 /work/host/cafe /work/host/rpx-runtime /work/host/rpx-services /work/target/release/rpxrecomp "$root/bin/"
     install -m644 $here/appdir/qt.conf "$root/bin/qt.conf"
     # Building a game needs the headers and rules, not the runtime's own sources.
     find $src/runtime -maxdepth 1 -type f \( -name '*.h' -o -name '*.mk' -o -name '*.py' \) \
@@ -254,7 +254,7 @@ stage() {
 
 check() {
     local path tool needed
-    for path in bin/cafe bin/rpx-runtime bin/rpxrecomp scripts/setup.sh; do
+    for path in bin/cafe bin/rpx-runtime bin/rpx-services bin/rpxrecomp scripts/setup.sh; do
         [[ -x $root/$path ]] || die "$path is missing"
     done
     for path in scripts/system-titles.txt runtime/ppc.h runtime/recomp.mk runtime/iosu.mk; do

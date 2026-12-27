@@ -8,34 +8,44 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const TITLE_USAGE: &str = "usage: rpxrecomp title list [--nand <dir>]
+const TITLE_USAGE: &str = "usage: rpxrecomp title list [--nand <dir>] [--json]
        rpxrecomp title build <game-id> [--nand <dir>] [--out <build-root>]
        rpxrecomp title import <title-dir> [--nand <dir>] [--out <build-root>]";
 
 pub fn title(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let operation = args.next().ok_or(TITLE_USAGE)?;
+    if matches!(operation.as_str(), "-h" | "--help") {
+        println!("{TITLE_USAGE}");
+        return Ok(());
+    }
+    let path = |value: Option<String>| {
+        value
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .map(PathBuf::from)
+            .ok_or(TITLE_USAGE)
+    };
     let mut nand = None;
     let mut output = None;
     let mut value = None;
+    let mut json = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--nand" if nand.is_none() => {
-                nand = Some(PathBuf::from(args.next().ok_or(TITLE_USAGE)?))
-            }
-            "--out" if output.is_none() && operation != "list" => {
-                output = Some(PathBuf::from(args.next().ok_or(TITLE_USAGE)?))
-            }
-            _ if !arg.starts_with('-') && value.is_none() => value = Some(arg),
+            "--json" if operation == "list" && !json => json = true,
+            "--nand" if nand.is_none() => nand = Some(path(args.next())?),
+            "--out" if output.is_none() && operation != "list" => output = Some(path(args.next())?),
+            _ if !arg.is_empty() && !arg.starts_with('-') && value.is_none() => value = Some(arg),
             _ => return Err(TITLE_USAGE.into()),
         }
     }
     let console = Console::open(nand, output)?;
     match (operation.as_str(), value.as_deref()) {
         ("list", None) => {
-            for id in console.games()? {
-                println!("{id:016x}");
+            let mut command = helper("services")?;
+            command.env("RECOMP_NAND", &console.nand).arg("titles");
+            if json {
+                command.arg("--json");
             }
-            Ok(())
+            execute(command)
         }
         ("build", Some(id)) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
             rpxrecomp::handle_interrupts();
@@ -43,7 +53,7 @@ pub fn title(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         ("import", Some(dir)) => {
             let result = console.install(Path::new(dir))?;
-            println!("{:016x}: {:?}", result.id, result.action);
+            println!("{result}");
             if let Some(id) = result.game {
                 rpxrecomp::handle_interrupts();
                 console.build_game(id).map_err(|e| {
@@ -68,14 +78,31 @@ pub fn setup(args: impl Iterator<Item = String>) -> Result<(), String> {
     Err(format!("{}: {error}", script.display()))
 }
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let runtime = match package::root() {
-        Some(root) => root.join("bin/rpx-runtime"),
-        None => platform::build_root()?.join("host/rpx-runtime"),
+fn helper(name: &str) -> Result<Command, String> {
+    let directory = match package::root() {
+        Some(root) => root.join("bin"),
+        None => platform::build_root()?.join("host"),
     };
-    let error = Command::new(&runtime).args(args).exec();
+    let path = directory.join(format!("rpx-{name}"));
+    if !path.is_file() {
+        return Err(format!(
+            "{} is missing (build with make {name})",
+            path.display()
+        ));
+    }
+    Ok(Command::new(path))
+}
+
+fn execute(mut command: Command) -> Result<(), String> {
+    let error = command.exec();
     Err(format!(
-        "{}: {error} (build the runtime with make runtime)",
-        runtime.display()
+        "{}: {error}",
+        command.get_program().to_string_lossy()
     ))
+}
+
+pub fn run_helper(name: &str, args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut command = helper(name)?;
+    command.args(args);
+    execute(command)
 }

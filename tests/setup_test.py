@@ -330,9 +330,11 @@ with tempfile.TemporaryDirectory() as scratch:
         ticket = base / f"dump/system/rights/ticket/apps/{digest[2] & 15:04x}/{digest[3] & 31:08x}.tik"
         ticket.parent.mkdir(parents=True, exist_ok=True)
         ticket.write_bytes(bytes(0x1dc) + title_id + bytes(0x2a4 - 0x1e4))
+    assert "title import" in cli("title", "--help")
+    for args in (("list", "--nand", ""), ("build", "--out", "--nand"), ("import", ""), ("list", "--out", "bad")):
+        assert "usage:" in cli("title", *args, fail=True)
     cli("setup", "--dumps", base / "dump", "--no-build")
     assert (nand / "nand.json").is_file()
-    assert cli("title", "list") == ""
     for high in ("0005000e", "0005000c"):
         other = base / high
         shutil.copytree(game, other)
@@ -341,7 +343,6 @@ with tempfile.TemporaryDirectory() as scratch:
         assert result["action"] == "installed" and "game" not in result, result
     result = json.loads(cli("nand", "install", game, nand, "--json"))
     assert result == {"version": 1, "id": game_id, "action": "installed", "game": game_id, "name": "game"}, result
-    assert cli("title", "list") == game_id + "\n"
     assert "already installed " + game_id + " (game)" in cli("nand", "install", game, nand)
     result = json.loads(cli("nand", "install", base / "0005000e", nand, "--json"))
     assert result["game"] == game_id and result["action"] == "unchanged", result

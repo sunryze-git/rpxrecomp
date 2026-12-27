@@ -1,9 +1,8 @@
 #include "titles.h"
 #include "nandstore.h"
-#include <QDir>
+#include "titlecatalog.h"
 #include <QFile>
 #include <QFileInfo>
-#include <QXmlStreamReader>
 #include <algorithm>
 
 namespace {
@@ -50,36 +49,15 @@ QImage decode_tga(const QByteArray &file) {
     return image;
 }
 
-const CafeUiHost *host;
-
-QString text_of(QXmlStreamReader &xml) { return xml.readElementText().simplified(); }
-
-unsigned read_app_version(const QString &appXml) {
-    QFile file(appXml);
-    if (!file.open(QIODevice::ReadOnly)) return 0;
-    QXmlStreamReader xml(&file);
-    while (!xml.atEnd()) {
-        xml.readNext();
-        if (xml.isStartElement() && xml.name() == u"title_version") {
-            bool ok = false;
-            unsigned version = text_of(xml).toUInt(&ok, 16);
-            return ok ? version : 0;
-        }
-    }
-    return 0;
-}
+const CafeTitleSource *host;
 
 QString title_detail(uint64_t id, const QString &code, bool standalone) {
     QStringList parts;
     if (!code.isEmpty()) parts << code;
     if (!standalone && (id >> 32) == 0x00050000) {
-        const QString low = QStringLiteral("%1").arg(uint32_t(id), 8, 16, QLatin1Char('0'));
-        const QString usr = NandStore::location() + "/mlc/usr/title/";
-        if (QFileInfo(usr + "0005000e/" + low + "/code").isDir()) {
-            unsigned version = read_app_version(usr + "0005000e/" + low + "/code/app.xml");
-            parts << (version ? QStringLiteral("Update v%1").arg(version) : QStringLiteral("Update"));
-        }
-        if (QFileInfo(usr + "0005000c/" + low + "/content").isDir()) parts << QStringLiteral("DLC");
+        const auto extra = catalog::extras(NandStore::location(), id);
+        if (extra.update) parts << (extra.version ? QStringLiteral("Update v%1").arg(extra.version) : QStringLiteral("Update"));
+        if (extra.dlc) parts << QStringLiteral("DLC");
     }
     return parts.join(QStringLiteral(" · "));
 }
@@ -103,28 +81,15 @@ static bool startable(const CafeUiTitle &title) {
 }
 
 bool TitleLibrary::installed(uint64_t title) {
-    const QString id = QStringLiteral("%1").arg(title, 16, 16, QLatin1Char('0')), folder = "/title/" + id.left(8) + "/" + id.mid(8);
-    const QString mlc = NandStore::location() + "/mlc";
-    return QFileInfo(mlc + "/usr" + folder).isDir() || QFileInfo(mlc + "/sys" + folder).isDir();
+    return catalog::installed(NandStore::location(), title);
 }
 
 TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
-    Entry entry{id, {}, {}, {}, meta};
-    QFile file(meta + "/meta.xml");
-    if (!meta.isEmpty() && file.open(QIODevice::ReadOnly)) {
-        QXmlStreamReader xml(&file);
-        while (!xml.atEnd()) {
-            xml.readNext();
-            if (!xml.isStartElement()) continue;
-            if (xml.name() == u"longname_en") entry.name = text_of(xml);
-            else if (xml.name() == u"shortname_en" && entry.name.isEmpty()) entry.name = text_of(xml);
-            else if (xml.name() == u"product_code") entry.code = text_of(xml);
-        }
-    }
-    return entry;
+    auto data = catalog::metadata(meta);
+    return {id, data.name, data.code, {}, meta};
 }
 
-void TitleLibrary::setHost(const CafeUiHost *value) { host = value; }
+void TitleLibrary::setHost(const CafeTitleSource *value) { host = value; }
 
 void TitleLibrary::reload() {
     if (!host || !host->rescan) return;
@@ -150,13 +115,8 @@ void TitleLibrary::reload() {
         list.push_back(std::move(entry));
     };
     const QString mlc = NandStore::location() + "/mlc";
-    const QDir games(mlc + "/usr/title/00050000");
-    for (const QString &low : games.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        // An unfinished copy has no title ID for a name.
-        if (low.size() != 8 || QDir(games.filePath(low + "/code")).entryList({"*.rpx"}, QDir::Files).isEmpty()) continue;
-        const QString id = "00050000" + low;
-        add(id, games.filePath(low), outdated.contains(id) ? State::Outdated : State::NotCompiled);
-    }
+    for (const auto &game : catalog::games(NandStore::location()))
+        add(game.id, game.directory, outdated.contains(game.id) ? State::Outdated : State::NotCompiled);
     // HOME Menu is not started from the library.
     for (const auto &title : NandStore::systemTitles())
         if (outdated.contains(title.name) && title.name != "hbm")

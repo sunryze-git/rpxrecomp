@@ -2,7 +2,6 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
-#include <QDesktopServices>
 #include <QDirIterator>
 #include <QDir>
 #include <QFile>
@@ -56,7 +55,7 @@ QByteArray file_identity(const QString &path) {
 #endif
 }
 
-const CafeUiHost *host;
+const CafeTitleSource *host;
 
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
 
@@ -71,9 +70,9 @@ QString package_root() {
     return root.isEmpty() ? QString() : QDir::cleanPath(root);
 }
 
-// Where setup.sh puts what it builds: beside the folder Cafe runs from, or in the cache of a packaged Cafe.
+// Both setup.sh and the compiler honor a build root set by the caller.
 QString output_directory() {
-    if (const QString build = qEnvironmentVariable("CAFE_BUILD_ROOT"); !package_root().isEmpty() && !build.isEmpty())
+    if (const QString build = qEnvironmentVariable("CAFE_BUILD_ROOT"); !build.isEmpty())
         return QDir::cleanPath(build);
     return QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..");
 }
@@ -89,8 +88,6 @@ QString executable(const QString &name) {
     return QFileInfo(name).isAbsolute() ? (QFileInfo(name).isExecutable() ? name : QString())
                                          : QStandardPaths::findExecutable(name);
 }
-
-void open_folder(const QString &path) { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); }
 
 QString repository() {
     if (const QString package = package_root(); !package.isEmpty()) return package;
@@ -225,7 +222,7 @@ void stop(QProcess *process) {
 
 QByteArray NandStore::testedFirmware = "fd492b8648fd6f8bf4f13d86575f4a348e294ced02b84b27ba652cd065490b7b";
 
-void NandStore::setHost(const CafeUiHost *value) { host = value; }
+void NandStore::setHost(const CafeTitleSource *value) { host = value; }
 
 QString NandStore::location() {
     if (qEnvironmentVariableIsSet("RECOMP_NAND")) return QDir::cleanPath(qEnvironmentVariable("RECOMP_NAND"));
@@ -303,8 +300,8 @@ QString NandStore::systemName(uint64_t id) {
 
 // The tools sit in the package, or in the source tree that built the host: build/recomp/host/cafe is three
 // levels down.
-NandStore::NandStore(QObject *parent)
-    : QObject(parent), root(location()), repo(repository()) {
+NandStore::NandStore(QObject *parent, bool keepFirmwareCopy)
+    : QObject(parent), keep_firmware(keepFirmwareCopy), root(location()), repo(repository()) {
     const bool packaged = !package_root().isEmpty();
     for (const char *place : {"target/release", "target/debug", "bin"}) {
         if (packaged != (QString(place) == "bin")) continue;
@@ -547,7 +544,7 @@ void NandStore::readFirmware() {
             ? "This firmware still has its 0x200-byte header. Choose the file without it."
             : "This firmware is still encrypted. Choose the decrypted body, not the fw.img from the dump.";
     else firmware_status = "This file is not a decrypted fw.img body. Choose another one.";
-    keepFirmware();
+    if (keep_firmware) keepFirmware();
 }
 
 // The SHA-256 of the firmware, or empty. The file is read again only once it is another one.
@@ -683,13 +680,6 @@ void NandStore::recheck() {
     refresh();
 }
 
-void NandStore::showInFiles() { open_folder(root); }
-void NandStore::showDumps() {
-    if (dumps.isEmpty()) return;
-    QDir().mkpath(dumps);
-    open_folder(dumps);
-}
-
 void NandStore::setDumpPath(const QString &location) {
     if (busy()) return;
     const QUrl url(location);
@@ -726,11 +716,6 @@ void NandStore::setFirmwarePath(const QString &location) {
     else saved.setValue("console/firmwarePath", chosen);
     chosen_firmware = chosen.isEmpty() ? default_firmware : chosen;
     refresh();
-}
-
-void NandStore::showBackups() {
-    QDir().mkpath(backupsPath());
-    open_folder(backupsPath());
 }
 
 void NandStore::finish(const QString &message, bool ok) {
@@ -823,7 +808,7 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
             if (preparing ? progress.feedShaders(line.toStdString(), clock.elapsed()) : progress.feed(line.toStdString(), clock.elapsed())) {
-                if (line.startsWith("rpx-progress: stage ")) {
+                if (!subject && line.startsWith("rpx-progress: stage ")) {
                     status = describePhase(QString::fromStdString(progress.stageName()));
                     emit changed();
                 }
@@ -1043,14 +1028,6 @@ QString NandStore::titleDirectory(const QString &id) const {
 }
 
 bool NandStore::hasSaves(const QString &id) const { return id.size() == 16 && QFileInfo(saveDirectory(id)).isDir(); }
-
-void NandStore::showSaves(const QString &id) {
-    if (hasSaves(id)) open_folder(saveDirectory(id));
-}
-
-void NandStore::showTitle(const QString &id) {
-    if (const QString path = titleDirectory(id); !path.isEmpty()) open_folder(path);
-}
 
 bool NandStore::programAsAdded(const QString &id) const {
     QFile manifest(root + "/nand.json");
@@ -1337,14 +1314,16 @@ void NandStore::buildInstalled(const QByteArray &report) {
     const auto installed = QJsonDocument::fromJson(report).object();
     const QString installedId = installed["id"].toString(), id = installed["game"].toString();
     const QString how = installed["action"].toString();
-    static const QRegularExpression titleId(R"(^[0-9a-f]{16}\z)");
+    static const QRegularExpression titleId(R"(^0005000[0ce][0-9a-f]{8}\z)");
+    const bool update = installedId.startsWith("0005000e");
+    const bool game = installedId.startsWith("00050000");
     if (installed["version"].toInt() != 1 || !titleId.match(installedId).hasMatch() || installed["name"].toString().isEmpty()
-        || (installed.contains("game") && !titleId.match(id).hasMatch())
+        || (game && id != installedId)
+        || (installed.contains("game") && (!(game || update) || id != "00050000" + installedId.right(8)))
         || (how != "installed" && how != "replaced" && how != "unchanged"))
         return finish("Could not read the installation result. Open Logs for details.", false);
     QString name = nameOf ? nameOf(installedId) : QString();
     if (name.isEmpty()) name = installed["name"].toString();
-    const bool update = installedId.startsWith("0005000e");
     const QString title = update ? "the update for " + name : name;
     const QString outcome = how == "unchanged" ? (update ? "The update for " : "") + name + " was already installed, so nothing was copied."
                           : how == "replaced" ? "Replaced " + title + " with this version." : "Added " + title + ".";

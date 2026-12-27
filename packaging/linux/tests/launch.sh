@@ -33,6 +33,8 @@ if [[ -f "$app/Cafe Release.AppImage" ]]; then
     launcher="$app/Cafe Release.AppImage"
 fi
 [[ $("$launcher" --version) == "Cafe $version" ]] || fail "it is not version $version"
+[[ $("$launcher" --cli run --version) == "rpx-runtime $version" ]] || fail "wrong standalone runtime"
+[[ $("$launcher" --cli console --help) == *"rpxrecomp console status"* ]] || fail "missing console services"
 if [[ $phase == first ]]; then
     # Without a driver Cafe says why, in the log and in a message that needs none.
     VK_DRIVER_FILES=/nonexistent "$launcher" >"$log" 2>&1 &

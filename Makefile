@@ -2,6 +2,8 @@
 # Automatically enters the recomp Nix dev shell via scripts/shell.sh when needed.
 REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SHELL_WRAP := $(REPO)/scripts/shell.sh
+# A component built with system tools needs only its own dependencies.
+COMPONENT_SHELL := $(if $(shell command -v nix),$(SHELL_WRAP))
 OUT ?= $(REPO)/build/recomp
 HOST := $(OUT)/host
 # GNU Make adds -jN to MAKEFLAGS after reading the makefile.
@@ -9,7 +11,7 @@ parallelism = $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS)))
 JOBS ?= $(or $(parallelism),$(shell nproc))
 requested_jobs = $(if $(filter file,$(origin JOBS)),$(parallelism),$(JOBS))
 
-.PHONY: all host runtime recompiler system run package bench-micro test test-ui test-core shell clean-intermediates help
+.PHONY: all host runtime services recompiler system run package bench-micro test test-ui test-core shell clean-intermediates help
 
 all: host
 
@@ -18,6 +20,7 @@ help:
 	  'Targets (run as `make <target>`):' \
 	  '  host                 Build rpxrecomp and the graphical host $(HOST)/cafe' \
 	  '  runtime              Build the SDL runtime $(HOST)/rpx-runtime without Qt' \
+	  '  services             Build the console management CLI without the desktop frontend' \
 	  '  recompiler           Build only the Rust rpxrecomp binary' \
 	  '  system               Build host, IOSU, root, and system titles into $(OUT)' \
 	  '                       (uses local dumps; pass SETUP_ARGS="--keep-build" or "--title menu")' \
@@ -31,18 +34,21 @@ help:
 	  '  clean-intermediates  Remove intermediate C/object files from $(OUT) bundles'
 
 recompiler:
-	@$(SHELL_WRAP) cargo build --release --manifest-path $(REPO)/Cargo.toml
+	@$(COMPONENT_SHELL) cargo build --release --manifest-path $(REPO)/Cargo.toml
 
 host: recompiler
 	@$(SHELL_WRAP) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS)
 
 # The two submakes write the same objects when both frontends are requested together.
 ifneq ($(filter all host run,$(MAKECMDGOALS)),)
-runtime: host
+runtime services: host
+else
+services: recompiler
+	@$(COMPONENT_SHELL) cmake -S $(REPO)/platform -B $(HOST)/services -G Ninja -DCMAKE_BUILD_TYPE=Release
+	@$(COMPONENT_SHELL) cmake --build $(HOST)/services --parallel $(JOBS)
 endif
-# Without Nix, use the runtime packages directly. The full host shell also checks for Cargo and CMake.
 runtime:
-	@$(if $(shell command -v nix),$(SHELL_WRAP)) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS) runtime
+	@$(COMPONENT_SHELL) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS) runtime
 
 system:
 	@$(REPO)/scripts/setup.sh --out $(OUT) $(SETUP_ARGS)

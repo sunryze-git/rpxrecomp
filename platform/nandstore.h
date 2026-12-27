@@ -2,14 +2,13 @@
 // dump and build titles from it (rpxrecomp, tar and scripts/setup.sh). One command runs at a time.
 #pragma once
 #include "buildprogress.h"
-#include "cafe_ui.h"
+#include "../runtime/title_source.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QObject>
 #include <QElapsedTimer>
 #include <QProcess>
-#include <QQmlEngine>
 #include <QTimer>
 #include <QVariantList>
 #include <functional>
@@ -19,8 +18,6 @@
 
 class NandStore : public QObject {
     Q_OBJECT
-    QML_ELEMENT
-    QML_SINGLETON
     Q_PROPERTY(QString path READ path CONSTANT)
     Q_PROPERTY(QString dumps READ dumpsPath NOTIFY changed)
     Q_PROPERTY(QString firmware READ firmwarePath NOTIFY changed)
@@ -109,9 +106,9 @@ class NandStore : public QObject {
     Q_PROPERTY(QString progressEta READ progressEta NOTIFY progressChanged)
 
 public:
-    explicit NandStore(QObject *parent = nullptr);
+    explicit NandStore(QObject *parent = nullptr, bool keepFirmwareCopy = true);
     ~NandStore() override;
-    static void setHost(const CafeUiHost *host);
+    static void setHost(const CafeTitleSource *host);
     // RECOMP_NAND, or the default virtual NAND.
     static QString location();
     // The status line for a line setup.sh prints, or empty for one that is not a step.
@@ -132,6 +129,8 @@ public:
     // SHA-256 of the program that a game (id in hex) was last compiled from, or empty.
     static QString programHash(const QString &id);
 
+    QString saveDirectory(const QString &id) const;
+    QString titleDirectory(const QString &id) const;
     QString path() const { return root; }
     QString dumpsPath() const { return dumps; }
     QString firmwarePath() const { return firmware; }
@@ -204,9 +203,6 @@ public:
     static bool swapFolders(const QString &one, const QString &other);
     static inline std::function<bool(const QString &, const QString &)> exchange = swapFolders;
 
-    Q_INVOKABLE void showInFiles();
-    Q_INVOKABLE void showBackups();
-    Q_INVOKABLE void showDumps();
     Q_INVOKABLE void setDumpPath(const QString &location);
     // Whether this folder (a path or file URL) holds a console dump, complete or not.
     Q_INVOKABLE bool isDump(const QString &location) const;
@@ -229,8 +225,6 @@ public:
     Q_INVOKABLE bool hasSaves(const QString &id) const;
     // When a title's saves last changed, or an invalid date without any.
     Q_INVOKABLE QDateTime savesChanged(const QString &id) const;
-    Q_INVOKABLE void showSaves(const QString &id);
-    Q_INVOKABLE void showTitle(const QString &id);
     // Whether the program files of a game (id in hex) and of its update are those nand.json records from when
     // they were added. Without a record they are not.
     Q_INVOKABLE bool programAsAdded(const QString &id) const;
@@ -315,10 +309,9 @@ private:
     void finishStorage(const QString &message);
     // Whether the NAND is one, and no other process holds it.
     bool resettable() const;
-    QString saveDirectory(const QString &id) const;
     // The path of a new backup, without its ending.
     QString backupFile(const QString &label) const;
-    QString titleDirectory(const QString &id) const;
+    const bool keep_firmware;
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, chosen_firmware, firmware, running, status, ended, outcome;
     // The title a command builds.
     QDateTime backed_up; // when the last backup was made

@@ -21,18 +21,19 @@ ShaderCache::ShaderCache(QObject *parent)
     : QObject(parent), directory(cache_directory()), relocated(qEnvironmentVariableIsSet("RECOMP_LATTE_CACHE_DIR")) {}
 
 void ShaderCache::refresh() {
-    qint64 bytes = 0;
+    total = 0;
     // Empty when there is no default directory, and QDir takes an empty path as the current one.
     if (!directory.isEmpty())
         for (QDirIterator files(directory, QDir::Files, QDirIterator::Subdirectories); files.hasNext();) {
             files.next();
-            bytes += files.fileInfo().size();
+            total += files.fileInfo().size();
         }
-    text = bytes ? QLocale().formattedDataSize(bytes) : QString("Empty");
+    text = total ? QLocale().formattedDataSize(total) : QString("Empty");
     emit changed();
 }
 
-void ShaderCache::clear() {
-    if (!relocated && !directory.isEmpty()) QDir(directory).removeRecursively();
+bool ShaderCache::clear() {
+    const bool cleared = !relocated && !directory.isEmpty() && QDir(directory).removeRecursively();
     refresh();
+    return cleared;
 }

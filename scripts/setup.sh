@@ -38,7 +38,7 @@ if [[ -f $repo/bin/rpxrecomp && ! -e $repo/Cargo.toml ]]; then
     # The launcher can name the package by a link.
     repo=${CAFE_PACKAGE_ROOT:-$repo}
     export CAFE_PACKAGE_ROOT=$repo PATH=$repo/toolchain/bin:$PATH CC=cc CXX=c++ RPX_SKIP_HOST=1
-elif [[ -z ${RECOMP_IN_SHELL-} ]]; then
+elif [[ -z ${RECOMP_IN_SHELL-} ]] && { [[ -z ${RPX_SETUP_TOOL-} ]] || command -v nix >/dev/null; }; then
     exec "$repo/scripts/shell.sh" "$0" "$@"
 fi
 
@@ -385,7 +385,11 @@ done
 
 echo
 echo "Built in $out ($(du -sh "$out" | cut -f1)); NAND at $nand."
-((!packaged)) || cafe=${APPIMAGE:-$cafe}
+if ((packaged)); then
+    cafe=${APPIMAGE:-$cafe}
+elif [[ -n ${RPX_SETUP_TOOL-} && ! -x $cafe ]]; then
+    cafe="$RPX_SETUP_TOOL run"
+fi
 if [[ $nand == "$data/nand" ]]; then
     echo "Run: $cafe"
 else

@@ -819,7 +819,7 @@ int main(int argc, char **argv) {
     qputenv("CAFE_REPO", (scratch.path() + "/repo").toUtf8());
     qputenv("CAFE_DUMPS", (scratch.path() + "/dumps").toUtf8());
     qputenv("CAFE_DEBUG", (scratch.path() + "/missing").toUtf8());
-    CafeUiHost host{};
+    CafeTitleSource host{};
     NandStore::setHost(&host);
     NandStore::program = scratch.path() + "/cafe";
     write(NandStore::program, "old");
@@ -947,9 +947,14 @@ int main(int argc, char **argv) {
                 "  [ -z \"$FAKE_STALL\" ] || { . \"$FAKE_STALL\"; sleep 30; }\n"
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
                 "  [ \"$5\" = --json ] || exit 2\n"
-                "  case $FAKE_ID in 0005000c*) game=;; *) game=,\\\"game\\\":\\\"00050000${FAKE_ID#????????}\\\";; esac\n"
-                "  printf '{\\\"version\\\":1,\\\"id\\\":\\\"%s\\\",\\\"name\\\":\\\"Gambit\\\",\\\"action\\\":\\\"%s\\\"%s}\\n' \"$FAKE_ID\" \"${FAKE_WORD:-installed}\" \"$game\"\n"
-                "  echo 'diagnostic after the report' >&2\n"
+                R"sh(  case $FAKE_ID in
+    0005000c*) game= ;;
+    *) game=',"game":"00050000'${FAKE_ID#????????}'"' ;;
+  esac
+  if [ -n "$FAKE_BAD_GAME" ]; then game=',"game":"00050000deadbeef"'; fi
+  printf '{"version":1,"id":"%s","name":"Gambit","action":"%s"%s}\n' "$FAKE_ID" "${FAKE_WORD:-installed}" "$game"
+  echo 'diagnostic after the report' >&2
+)sh"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
                 "  [ \"$RPX_SKIP_HOST\" = 1 ] || { echo 'this would replace the open Cafe'; exit 1; }\n"
                 "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
@@ -1059,6 +1064,16 @@ int main(int argc, char **argv) {
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && importer.rebuildingId().isEmpty());
+    // A report for an unrelated game must never schedule a build.
+    logged.readAll();
+    qputenv("FAKE_ID", "0005000e12345600");
+    qputenv("FAKE_BAD_GAME", "1");
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(!importer.succeeded() && message.contains("installation result"));
+    assert(!logged.readAll().contains("title build"));
+    qunsetenv("FAKE_BAD_GAME");
+    qputenv("FAKE_ID", "0005000c12345600");
     // Only another Cafe program needs a restart, whatever its file's time says, and later commands do not
     // clear that. All of these files have the same size and time.
     const QDateTime built = QFileInfo(NandStore::program).lastModified();

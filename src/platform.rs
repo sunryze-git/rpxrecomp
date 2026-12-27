@@ -47,31 +47,6 @@ impl Console {
         Ok(Self { nand, output, mods })
     }
 
-    /// Installed games, including ones that have never been compiled.
-    pub fn games(&self) -> Result<Vec<u64>, String> {
-        let games = self.nand.join("mlc/usr/title/00050000");
-        if !games
-            .try_exists()
-            .map_err(|e| format!("{}: {e}", games.display()))?
-        {
-            return Ok(Vec::new());
-        }
-        let entries = title::list(&games).map_err(|e| format!("{}: {e}", games.display()))?;
-        Ok(entries
-            .iter()
-            .filter_map(|path| {
-                let name = path.file_name()?.to_str()?;
-                if name.len() != 8
-                    || !name.bytes().all(|b| b.is_ascii_hexdigit())
-                    || !path.join("code").is_dir()
-                {
-                    return None;
-                }
-                Some(0x0005_0000_0000_0000 | u64::from_str_radix(name, 16).ok()?)
-            })
-            .collect())
-    }
-
     pub fn install(&self, source: &Path) -> Result<nand::Installation, String> {
         nand::install_title(source, &self.nand)
     }

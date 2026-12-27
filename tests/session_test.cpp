@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     host.stop = [](void *) { ++stops; };
     host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
     Session::setHost(&host);
-    TitleLibrary::setHost(&host);
+    TitleLibrary::setHost(&host.library);
 
     Session session;
     session.launch("0005000010000002", "Two");

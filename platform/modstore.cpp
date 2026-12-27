@@ -4,7 +4,6 @@
 #include "../runtime/mods.h"
 #include "../runtime/platform.h"
 #include <QCryptographicHash>
-#include <QDesktopServices>
 #include <QDirIterator>
 #include <QFile>
 #include <QLocale>
@@ -666,16 +665,4 @@ bool ModStore::removeMod(const QString &modId) {
         return finish("Could not remove " + modId);
     }
     return finish("Removed " + entry["name"].toString(), true);
-}
-
-void ModStore::openModsFolder() {
-    if (!QDir().mkpath(root) || !QDesktopServices::openUrl(QUrl::fromLocalFile(root)))
-        finish("Could not open the mods folder");
-}
-
-void ModStore::openModFolder(const QString &modId) {
-    const auto entry = installed(modId);
-    if (entry.isEmpty()) finishMissing(modId);
-    else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(entry["dir"].toString())))
-        finish("Could not open the folder for " + modId);
 }

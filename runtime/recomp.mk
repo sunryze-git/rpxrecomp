@@ -9,7 +9,15 @@ HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 shell_quote = '$(subst ','\'',$(1))'
 HOST_ARG = $(call shell_quote,HOST=$(subst $$,$$$$,$(HOST)))
 # What the script runs. A package names its image, whose files are mounted somewhere else each time.
-CAFE ?= $(HOST)/cafe
+ifndef CAFE
+CAFE := $(HOST)/cafe
+# A desktop-free installation may have only the SDL host.
+ifneq ($(RPX_SKIP_HOST),)
+ifeq ($(shell test ! -x $(call shell_quote,$(CAFE)) && test -x $(call shell_quote,$(HOST)/rpx-runtime) && echo sdl),sdl)
+CAFE := $(HOST)/rpx-runtime
+endif
+endif
+endif
 TARGET_MACHINE := $(shell $(CC) -dumpmachine)
 WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
 

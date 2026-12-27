@@ -264,8 +264,16 @@ static void check_bundle_scan() {
     setenv("XDG_CACHE_HOME", (root / "cache").c_str(), 1);
     setenv("RECOMP_ROOT", (root / "root").c_str(), 1);
     unsetenv("RECOMP_BUNDLES");
+    unsetenv("CAFE_BUILD_ROOT");
     scan_titles();
     assert(!g_scanned.at(cached.string()).problem.empty() && !g_scanned.contains(listed.string()));
+    // Source builds can choose the same output tree for setup, compilation and the runtime.
+    setenv("CAFE_BUILD_ROOT", root.c_str(), 1);
+    scan_titles();
+    assert(g_scanned.contains(cached.string()) && g_scanned.contains(listed.string()));
+    assert(iosu_library() == (root / "iosu/iosu.so").string());
+    setenv("CAFE_BUILD_ROOT", "/somewhere-else", 1);
+    assert(system_directory("RECOMP_ROOT", "root") == (root / "root").string());
     setenv("RECOMP_BUNDLES", (root / "bundles").c_str(), 1);
     scan_titles();
     assert(g_scanned.size() == 1 && g_titles.empty() && g_standalone.empty());

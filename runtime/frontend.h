@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include "performance.h"
+#include "title_source.h"
 
 extern "C" {
 
@@ -11,21 +12,6 @@ enum CafeUiScreens { CAFE_UI_SCREEN_TV = 1, CAFE_UI_SCREEN_GAMEPAD = 2 };
 struct CafeUiFrame {
     VkImage image;
     uint32_t width, height; // in SHADER_READ_ONLY_OPTIMAL layout, owned by the host
-};
-
-struct CafeUiTitle {
-    uint64_t id;
-    const char *meta; // directory holding meta.xml and iconTex.tga, or empty
-    const char *name; // standalone RPX name, or empty
-};
-
-enum CafeUiBundleKind { CAFE_UI_BUNDLE_TITLE, CAFE_UI_BUNDLE_ROOT, CAFE_UI_BUNDLE_IOSU };
-
-struct CafeUiBundle {
-    CafeUiBundleKind kind;
-    uint64_t id; // the title, 0 for one without a title ID or that cannot be used
-    const char *path;
-    const char *problem; // why it cannot be used, or empty
 };
 
 // How the window answers CafeFrontend::compile_title: it compiled the title, that was canceled or failed, or it
@@ -82,22 +68,11 @@ struct CafeUiHost {
     uint32_t queue_family;
     // The title whose frames the window shows, 0 before the first. Any thread.
     uint64_t (*title_id)(void *user);
-    // The titles to offer while none runs. With none, the window shows only the running guest.
-    const CafeUiTitle *titles;
-    uint32_t title_count;
-    // Reads the bundles on disk again and returns the whole list of titles, which stays valid until the
-    // next call. Null when booting directly.
-    void (*rescan)(void *user, const CafeUiTitle **titles, uint32_t *count);
-    // What a title's and IOSU's build ID must be for this host to load them: the hash of the sha256sum lines
-    // of recomp_abi.h and ppc.h, and of iosu_abi.h and arm.h (recomp.mk, iosu.mk). Empty when it takes any.
-    const char *build_id, *iosu_build_id;
+    CafeTitleSource library;
     // The commit or tag Cafe was built from.
     const char *version;
     // Why titles cannot be isolated on this system, or empty (isolation.h).
     const char *isolation_problem;
-    // The bundles found by the last rescan, with root and IOSU where they exist. Valid until the next call.
-    // Null when booting directly. Main thread.
-    void (*bundles)(void *user, const CafeUiBundle **list, uint32_t *count);
     // Starts the system on a title. Null when booting directly, where the window runs this bundle in a process of
     // its own at once, or the whole system if it is empty, and closes with it.
     void (*launch)(void *user, uint64_t id);

@@ -73,7 +73,7 @@ int main() {
     // One is compiled but not in this NAND.
     static const CafeUiTitle running[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""}, {0x0005000050505050ULL, "", ""}};
     static const CafeUiBundle found[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/bundles/0005000030303030/game.so", "built for ABI 1"}};
-    CafeUiHost host{};
+    CafeTitleSource host{};
     host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = running, *count = 2; };
     host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found, *count = 1; };
     TitleLibrary::setHost(&host);

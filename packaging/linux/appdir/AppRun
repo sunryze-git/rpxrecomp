@@ -1,5 +1,6 @@
 #!/bin/sh
 # Starts Cafe from its AppImage.
+#   --cli               pass the remaining arguments to rpxrecomp
 #   --install-desktop   add Cafe to the user's applications menu, and exit
 #   --remove-desktop    take it out again, and exit
 here=$(dirname "$(readlink -f "$0")")

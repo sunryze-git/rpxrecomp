@@ -216,8 +216,8 @@ int run_title(const CafeUiHost *host) {
     AppScope scope(&app);
     const auto id = qEnvironmentVariable("CAFE_SESSION_TITLE").toULongLong(nullptr, 16);
     bool found = !qEnvironmentVariableIsSet("CAFE_SESSION_TITLE"); // the one on the command line
-    for (uint32_t i = 0; i < host->title_count; ++i)
-        if (host->titles[i].id == id && qEnvironmentVariable("CAFE_SESSION_BUNDLE") == QString::fromUtf8(host->titles[i].name))
+    for (uint32_t i = 0; i < host->library.title_count; ++i)
+        if (host->library.titles[i].id == id && qEnvironmentVariable("CAFE_SESSION_BUNDLE") == QString::fromUtf8(host->library.titles[i].name))
             found = true;
     if (!found || !host->launch) return 1;
     remote::input_target = CAFE_UI_INPUT_NONE;
@@ -282,9 +282,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     Session::setHost(&window_host);
     Preferences::setHost(&window_host);
     Controllers::setHost(&window_host);
-    NandStore::setHost(host);
-    TitleLibrary::setHost(host);
-    TitleLibrary::setTitles(host->titles, host->title_count);
+    NandStore::setHost(&host->library);
+    TitleLibrary::setHost(&host->library);
+    TitleLibrary::setTitles(host->library.titles, host->library.title_count);
     TitleLibrary::reload();
     NandStore::onTitlesBuilt = [] { TitleLibrary::reload(); };
     NandStore::isReady = [](const QString &id) { return TitleLibrary::ready(id.toULongLong(nullptr, 16)); };
@@ -504,9 +504,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &) {
         auto env = Preferences::gameEnvironment();
         env.insert("CAFE_SESSION_TITLE", id);
-        for (uint32_t i = 0; i < host->title_count; ++i)
-            if (host->titles[i].id == id.toULongLong(nullptr, 16))
-                env.insert("CAFE_SESSION_BUNDLE", QString::fromUtf8(host->titles[i].name));
+        for (uint32_t i = 0; i < host->library.title_count; ++i)
+            if (host->library.titles[i].id == id.toULongLong(nullptr, 16))
+                env.insert("CAFE_SESSION_BUNDLE", QString::fromUtf8(host->library.titles[i].name));
         if (const QString error = start(env, {}); !error.isEmpty()) restore(error);
     });
     if (!host->launch) {

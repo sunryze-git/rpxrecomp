@@ -1,7 +1,7 @@
 // The titles the host offers, and the installed ones it could offer once they are compiled: names and
 // icons from their NAND meta directories.
 #pragma once
-#include "cafe_ui.h"
+#include "../runtime/title_source.h"
 #include <QAbstractListModel>
 #include <QQmlEngine>
 #include <QQuickImageProvider>
@@ -34,7 +34,7 @@ public:
     int totalCount() const { return int(entries().size()); }
     int outdatedGames() const;
 
-    static void setHost(const CafeUiHost *host);
+    static void setHost(const CafeTitleSource *host);
     // Reads the titles' meta.xml files. Call before the interface loads.
     static void setTitles(const CafeUiTitle *titles, uint32_t count);
     // Has the host read the bundles again, and offers their titles with the installed games that have none.

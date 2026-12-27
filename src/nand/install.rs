@@ -40,27 +40,36 @@ pub struct Installation {
     pub game: Option<u64>,
 }
 
+impl InstallAction {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Replaced => "replaced",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+impl std::fmt::Display for Installation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let action = match self.action {
+            InstallAction::Unchanged => "already installed",
+            _ => self.action.word(),
+        };
+        write!(f, "{action} {:016x} ({})", self.id, self.name)
+    }
+}
+
 impl Installation {
     pub(super) fn report(&self, root: &Path, json: bool) {
-        let action = match self.action {
-            InstallAction::Installed => "installed",
-            InstallAction::Replaced => "replaced",
-            InstallAction::Unchanged if json => "unchanged",
-            InstallAction::Unchanged => "already installed",
-        };
         if !json {
-            println!(
-                "{}: {action} {:016x} ({})",
-                root.display(),
-                self.id,
-                self.name
-            );
+            println!("{}: {self}", root.display());
             return;
         }
         use super::json::Value;
         let mut fields = BTreeMap::from([
             ("version".into(), Value::Number(1)),
-            ("action".into(), Value::String(action.into())),
+            ("action".into(), Value::String(self.action.word().into())),
             ("id".into(), Value::String(format!("{:016x}", self.id))),
             ("name".into(), Value::String(self.name.clone())),
         ]);

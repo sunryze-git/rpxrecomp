@@ -1,13 +1,10 @@
 #pragma once
 #include <QMap>
 #include <QObject>
-#include <QQmlEngine>
 #include <QVariant>
 
 class ModStore : public QObject {
     Q_OBJECT
-    QML_ELEMENT
-    QML_SINGLETON
     Q_PROPERTY(QString modsDir READ modsDir NOTIFY changed)
     Q_PROPERTY(int count READ count NOTIFY changed)
     Q_PROPERTY(QString status READ status NOTIFY changed)
@@ -43,22 +40,22 @@ public:
     // The mod (id) that importMod installed last.
     Q_INVOKABLE QString lastImported() const { return last_imported; }
     Q_INVOKABLE bool removeMod(const QString &modId);
-    Q_INVOKABLE void openModsFolder();
-    Q_INVOKABLE void openModFolder(const QString &modId);
 
 signals:
     void changed();
 
-private:
-    // Reads the mods and the saved record of the builds, which another open Cafe can change.
-    void read();
+protected:
     QVariantMap installed(const QString &id) const;
     bool finishMissing(const QString &id);
+    bool finish(const QString &message, bool ok = false);
+
+private:
+    // Another client can change mods and the saved record of builds.
+    void read();
     // What the enabled mods would compile into the title now, as hashes.
     QString codeMods(const QString &titleId) const;
     // Call before a change to a code mod of these titles.
     void keepBuilt(const QStringList &titleIds);
-    bool finish(const QString &message, bool ok = false);
 
     QString root, outcome, last_imported;
     QStringList problems;
