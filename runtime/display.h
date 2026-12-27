@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+struct CafeFrontend;
 namespace kernel { enum class Compiled; }
 namespace gx2::vk { class Device; class Display; class Image; struct Diagnostics; }
 
@@ -45,8 +46,8 @@ struct Library {
     // Runs on the new device, which the window needs before a title asks for it.
     std::function<void(gx2::vk::Device &)> on_device;
 };
-// Whether the host will use its Qt window.
-bool has_window();
+// Selects the frontend before starting any guest threads. False selects SDL.
+bool set_frontend(const CafeFrontend *frontend, const char *version);
 // Before run: what the window offers or runs.
 void set_library(Library library);
 

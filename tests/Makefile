@@ -524,22 +524,22 @@ $(BUILD)/coreinit_test: coreinit_test.cpp process_stubs.h ../runtime/coreinit.cp
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 
-$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/ppc_interpreter.cpp ../runtime/kernel.h ../runtime/package.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/frontend.h ../runtime/ppc_interpreter.cpp ../runtime/kernel.h ../runtime/package.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp ../runtime/ppc_interpreter.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
-$(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
+$(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h ../runtime/frontend.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp ../ui/controllers.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/moc_controllers.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan sdl3)
 
-$(BUILD)/moc_controllers.cpp: ../ui/controllers.h ../ui/cafe_ui.h
+$(BUILD)/moc_controllers.cpp: ../ui/controllers.h ../ui/cafe_ui.h ../runtime/frontend.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
-$(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h
+$(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h ../runtime/frontend.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
@@ -569,7 +569,7 @@ $(BUILD)/consolestore_test: consolestore_test.cpp qt_write.h ../ui/consolestore.
 $(BUILD)/modstore_test $(BUILD)/modcatalog_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS) ../ui/cemurules.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Network Qt6Qml vulkan) -lpthread -ldl
 
-$(BUILD)/moc_titles.cpp: ../ui/titles.h ../ui/cafe_ui.h
+$(BUILD)/moc_titles.cpp: ../ui/titles.h ../ui/cafe_ui.h ../runtime/frontend.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick) $< -o $@
 
@@ -591,7 +591,7 @@ $(BUILD)/crashreport_test: crashreport_test.cpp ../ui/crashreport.cpp ../ui/cras
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core)
 
-$(BUILD)/moc_session.cpp: ../ui/session.h ../ui/cafe_ui.h
+$(BUILD)/moc_session.cpp: ../ui/session.h ../ui/cafe_ui.h ../runtime/frontend.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
@@ -620,7 +620,7 @@ $(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h $(BUILD)
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Test vulkan)
 
-$(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp: $(BUILD)/moc_%.cpp: ../ui/%.h ../ui/cafe_ui.h
+$(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp: $(BUILD)/moc_%.cpp: ../ui/%.h ../ui/cafe_ui.h ../runtime/frontend.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick Qt6Network) $< -o $@
 
@@ -661,6 +661,7 @@ $(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/audio_output
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
 DISPLAY_TEST_OBJECTS := $(addprefix $(BUILD)/vk-objects/,gx2_vk_host.o mods.o title_link.o) $(filter-out %/gx2_vk_scan.o %/gx2_surface.o,$(VULKAN_OBJECTS))
+-include $(BUILD)/vk-objects/gx2_vk_host.d
 $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread

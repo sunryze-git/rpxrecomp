@@ -34,9 +34,9 @@ with tempfile.TemporaryDirectory() as scratch:
     host = scratch / "host"
     environment = {key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
 
-    def make(*options):
+    def make(*options, target=f"{host}/probe.o"):
         run = subprocess.run(["make", *options, "-f", "runtime/host.mk", "RUNTIME=runtime", f"HOST={host}",
-                              f"CXX={compiler}", "RUNTIME_PACKAGES=", f"{host}/probe.o"],
+                              f"CXX={compiler}", "RUNTIME_PACKAGES=", target],
                              cwd=scratch, env=environment, text=True, capture_output=True)
         assert run.returncode == 0, run.stdout + run.stderr
         return run.stdout
@@ -47,4 +47,12 @@ with tempfile.TemporaryDirectory() as scratch:
     # The same text in every checkout, so that worktrees share cached objects.
     record = (host / "probe.d").read_text()
     assert record.startswith("$(HOST)/probe.o:"), record
+
+    # A source tree without ui/ can still link the same runtime objects for SDL.
+    (runtime / "sdl").mkdir()
+    (runtime / "sdl/main.cpp").touch()
+    commands = make("-n", target="runtime")
+    link = next(line for line in commands.splitlines() if "rpx-runtime" in line)
+    assert "probe.o" in link and "sdl/main.cpp" in link and "-rdynamic" in link, link
+    assert "cmake" not in commands and "Qt" not in commands, commands
 print("host header: ok")

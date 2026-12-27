@@ -45,8 +45,8 @@ def checks_for(path):
         return set()
     if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock"}:
         return {"test-core", "check-recompiler-extra"}
-    # runtime/gx2_vk_host.cpp includes ui/cafe_ui.h outside the Qt UI build.
-    if path == "ui/cafe_ui.h":
+    # The display loop and Qt frontend share the callback contract.
+    if path in {"ui/cafe_ui.h", "runtime/frontend.h"}:
         return {"check-ui", "check-vulkan-hle"}
     if path.startswith("ui/"):
         return {"check-ui"}

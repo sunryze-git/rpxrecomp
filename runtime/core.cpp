@@ -2,6 +2,7 @@
 #include "avm.h"
 #include "bundle_status.h"
 #include "display.h"
+#include "frontend.h"
 #include "fs.h"
 #include "gx2.h"
 #include "gx2_vk_device.h"
@@ -1499,9 +1500,9 @@ void isolate_title(const std::string &program, bool opens_window) {
 
 } // namespace
 
-int main(int argc, char **argv) {
+int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
     if (argc == 2 && !strcmp(argv[1], "--version")) {
-        printf("Cafe %s\n", cafe_version);
+        printf("%s %s\n", frontend ? "Cafe" : "rpx-runtime", cafe_version);
         return 0;
     }
     bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
@@ -1510,8 +1511,10 @@ int main(int argc, char **argv) {
     if (help || (argc > 2 && !prepare) || (prepare && (workers < 1 || workers > 64))) {
         fprintf(help ? stdout : stderr, "usage: %s [--version | bundle directory or program .so]\n"
                 "       %s --prepare-shaders <bundle directory or program .so> [workers]\n"
-                "Open the title library or run the specified bundle directly.\n"
-                "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n", argv[0], argv[0]);
+                "%s", argv[0], argv[0],
+                frontend ? "Open the title library or run the specified bundle directly.\n"
+                           "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n"
+                         : "Boot the system or run a bundle with SDL. Set SDL_VIDEO_DRIVER=offscreen for headless use.\n");
         return help ? 0 : 2;
     }
     clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
@@ -1526,7 +1529,7 @@ int main(int argc, char **argv) {
     crash_init();
     title_link::attach();
     // Apply saved engine settings before starting the guest.
-    const bool window = display::has_window();
+    const bool window = display::set_frontend(frontend, cafe_version);
     // With the application window and nothing chosen on the command line, the library comes first.
     const bool library_first = argc == 1 && window && !getenv("RECOMP_COLDBOOT_TITLE");
     // For coding agents, whose own runners would disturb the test bench (docs/bench.md).

@@ -1,7 +1,5 @@
 // Recycle a guest address space with the real loader and stand-ins for guest threads and GX2.
-#define main runtime_main
 #include "../runtime/core.cpp"
-#undef main
 #include <cassert>
 #include <csetjmp>
 #include <fstream>

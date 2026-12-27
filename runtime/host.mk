@@ -58,11 +58,10 @@ OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES)) $(HOST)/v
 
 .SECONDARY:
 
-.PHONY: host
+.PHONY: host runtime
 # Qt generates and links the QML resources into the same executable as the runtime.
 UI := $(abspath $(RUNTIME)/../ui)
 UI_BUILD := $(abspath $(HOST))/qt
-$(HOST)/gx2_vk_host.o: CPPFLAGS += -DCAFE_WITH_QT
 
 # Ninja tracks CMake files itself. Reconfigure only when the arguments or environment
 # we supply change, since configuring also invalidates Qt's AUTOMOC work.
@@ -79,6 +78,14 @@ host: $(OBJECTS)
 	    printf '%s\n' "$$@" >$(UI_STAMP); \
 	fi
 	@cmake --build $(call shell_quote,$(UI_BUILD)) $(if $(JOBS),--parallel $(JOBS))
+
+# The SDL frontend shares the runtime objects with Cafe. Guest libraries resolve their
+# runtime calls against the executable, just as with CMake's ENABLE_EXPORTS.
+runtime: $(HOST)/rpx-runtime
+
+$(HOST)/rpx-runtime: $(OBJECTS) $(RUNTIME)/sdl/main.cpp
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -rdynamic -o $(call shell_quote,$@) $(foreach file,$^,$(call shell_quote,$(file))) \
+	    $(shell pkg-config --libs $(RUNTIME_PACKAGES)) -lm -lpthread -ldl
 
 # The .d file names its object as $(HOST)/name.o, which make expands. ccache would shorten the real path, and make
 # would then not see that a header changed. It also lets worktrees share the object.

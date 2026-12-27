@@ -9,7 +9,7 @@ parallelism = $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS)))
 JOBS ?= $(or $(parallelism),$(shell nproc))
 requested_jobs = $(if $(filter file,$(origin JOBS)),$(parallelism),$(JOBS))
 
-.PHONY: all host recompiler system run package bench-micro test test-ui test-core shell clean-intermediates help
+.PHONY: all host runtime recompiler system run package bench-micro test test-ui test-core shell clean-intermediates help
 
 all: host
 
@@ -17,6 +17,7 @@ help:
 	@printf '%s\n' \
 	  'Targets (run as `make <target>`):' \
 	  '  host                 Build rpxrecomp and the graphical host $(HOST)/cafe' \
+	  '  runtime              Build the SDL runtime $(HOST)/rpx-runtime without Qt' \
 	  '  recompiler           Build only the Rust rpxrecomp binary' \
 	  '  system               Build host, IOSU, root, and system titles into $(OUT)' \
 	  '                       (uses local dumps; pass SETUP_ARGS="--keep-build" or "--title menu")' \
@@ -34,6 +35,14 @@ recompiler:
 
 host: recompiler
 	@$(SHELL_WRAP) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS)
+
+# The two submakes write the same objects when both frontends are requested together.
+ifneq ($(filter all host run,$(MAKECMDGOALS)),)
+runtime: host
+endif
+# Without Nix, use the runtime packages directly. The full host shell also checks for Cargo and CMake.
+runtime:
+	@$(if $(shell command -v nix),$(SHELL_WRAP)) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS) runtime
 
 system:
 	@$(REPO)/scripts/setup.sh --out $(OUT) $(SETUP_ARGS)

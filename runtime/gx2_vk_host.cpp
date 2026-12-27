@@ -1,6 +1,7 @@
 #include "display.h"
 #include "gx2_frame_stats.h"
 #include "display_controls.h"
+#include "frontend.h"
 #include "gx2_vk_display.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
@@ -9,7 +10,6 @@
 #include "platform.h"
 #include "runtime.h"
 #include "title_link.h"
-#include "../ui/cafe_ui.h"
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
@@ -41,17 +41,6 @@ Window open_window() {
     return create_window(size.x, size.y);
 }
 
-struct Ui {
-    const char *const *(*extensions)(uint32_t *);
-    int (*run)(const CafeUiHost *);
-    void (*quit)();
-    void (*frame_ready)();
-    int (*input_target)();
-    void (*key)(int, bool, bool);
-    void (*missing_title)(uint64_t, bool);
-    bool (*compile_title)(uint64_t);
-};
-
 // The variables set from the user's saved engine settings, which a restart takes back out so that a
 // setting turned off since does not linger in the inherited environment.
 std::vector<std::string> &exported_variables() {
@@ -59,28 +48,10 @@ std::vector<std::string> &exported_variables() {
     return names;
 }
 
-[[maybe_unused]] void export_variable(const char *name, const char *value) {
+void export_variable(const char *name, const char *value) {
     if (std::getenv(name)) return; // set by hand: that wins
     setenv(name, value, 1);
     exported_variables().push_back(name);
-}
-
-std::optional<Ui> find_ui() {
-#ifdef CAFE_WITH_QT
-    const char *choice = std::getenv("CAFE_UI");
-    if ((choice && std::string_view(choice) == "sdl") || display::offscreen()) return {};
-    cafe_ui_environment(export_variable);
-    return Ui{cafe_ui_instance_extensions, cafe_ui_run, cafe_ui_quit, cafe_ui_frame_ready,
-              cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title,
-              cafe_ui_compile_title};
-#else
-    return {};
-#endif
-}
-
-const std::optional<Ui> &window_ui() {
-    static const std::optional<Ui> ui = find_ui();
-    return ui;
 }
 
 // Construct and destroy all SDL window and WSI objects on the thread running display::run.
@@ -100,10 +71,10 @@ struct Session {
     std::vector<CafeUiController> controllers_ui;
     std::string setup_mapping;
 
-    Session(Diagnostics &diagnostics, const Ui *ui, Options opts)
+    Session(Diagnostics &diagnostics, const CafeFrontend *ui, Options opts)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
           device(window.get(), std::move(opts), diagnostics) {}
-    static Options options(const Ui *ui) {
+    static Options options(const CafeFrontend *ui) {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
         result.disable_optional = flag && std::string_view(flag) == "1";
@@ -143,7 +114,8 @@ struct EventLoop {
     // The title compile_title waits for, and the interface's answer.
     uint64_t wanted_title{};
     std::optional<kernel::Compiled> compiled;
-    std::optional<Ui> ui;
+    const CafeFrontend *ui{};
+    const char *version{};
     Library library;
     // The list the interface got from its last rescan.
     std::vector<Title> rescanned;
@@ -317,7 +289,7 @@ void request_quit(int status, bool user_quit) {
 // Milliseconds between two looks at the controllers for a title in another process.
 constexpr int kControllerPoll = 4;
 
-int run_ui(Session &session, const Ui &ui, const Library &library) {
+int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
     CafeUiHost host{};
@@ -355,9 +327,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         *list = loop.bundles_ui.data();
         *count = uint32_t(loop.bundles_ui.size());
     };
-#ifdef CAFE_WITH_QT
-    host.version = cafe_version;
-#endif
+    host.version = loop.version;
     host.bundle = library.bundle.c_str();
     host.isolation_problem = library.isolation_problem.c_str();
     host.build_id = library.build_id;
@@ -532,7 +502,14 @@ void handle(const SDL_Event &e, Session &session) {
 }
 }
 
-bool has_window() { return window_ui().has_value(); }
+bool set_frontend(const CafeFrontend *frontend, const char *version) {
+    const char *choice = std::getenv("CAFE_UI");
+    if (!frontend || (choice && std::string_view(choice) == "sdl") || offscreen()) return false;
+    frontend->environment(export_variable);
+    loop.ui = frontend;
+    loop.version = version;
+    return true;
+}
 
 bool offscreen() {
     const char *driver = std::getenv("SDL_VIDEO_DRIVER");
@@ -560,13 +537,12 @@ Graphics open_vulkan(std::function<void(Device &)> on_device) {
 int run(bool *user_quit) {
     std::unique_lock guard(loop.mutex);
     loop.main = std::this_thread::get_id();
-    loop.ui = window_ui();
     // A worker may already be waiting in open_vulkan() when the main loop starts.
     if (loop.ui) loop.requested = true;
     while (!loop.quit && !loop.closing) {
         if (loop.requested && !loop.session) {
             try {
-                const Ui *ui = loop.ui ? &*loop.ui : nullptr;
+                const CafeFrontend *ui = loop.ui;
                 auto options = Session::options(ui);
                 options.on_device = std::move(loop.on_device);
                 if (!options.on_device) options.on_device = std::move(loop.library.on_device);

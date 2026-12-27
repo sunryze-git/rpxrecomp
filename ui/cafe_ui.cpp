@@ -601,3 +601,10 @@ extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
         controller_key = false;
     }, Qt::QueuedConnection);
 }
+
+int main(int argc, char **argv) {
+    const CafeFrontend frontend{cafe_ui_environment, cafe_ui_instance_extensions, cafe_ui_run, cafe_ui_quit,
+                                cafe_ui_frame_ready, cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title,
+                                cafe_ui_compile_title};
+    return runtime_main(argc, argv, &frontend);
+}

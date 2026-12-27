@@ -40,7 +40,8 @@ class Selection(unittest.TestCase):
         for path in ["src/emit.rs", "src/emit_llvm.rs", "src/bin/tool.rs", "Cargo.toml", "Cargo.lock"]:
             with self.subTest(path=path):
                 self.assertEqual(select([path]), {"test-core", "check-recompiler-extra"})
-        self.assertEqual(select(["ui/cafe_ui.h"]), {"check-ui", "check-vulkan-hle"})
+        for path in ["ui/cafe_ui.h", "runtime/frontend.h"]:
+            self.assertEqual(select([path]), {"check-ui", "check-vulkan-hle"})
         self.assertEqual(select(["tests/bench/bench.h"]), {"check-microbench", "check-microbench-gpu"})
 
     def test_graphics(self):
