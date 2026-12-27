@@ -79,7 +79,7 @@ constexpr uint32_t kIciFn = 0x1000, kIpcFn = 0x1004, kTimerFn = 0x1008, kSignalF
 constexpr uint32_t kWaitEventFn = 0x1014, kInterruptCoreFn = 0x1018, kIdleCoreFn = 0x101C, kWaiterFn = 0x1020;
 constexpr uint32_t kIpcBoundsFn = 0x1024, kIpcCoreFn = 0x1028, kWorkerFn = 0x102C, kSchedulerFn = 0x1030;
 constexpr uint32_t kPreemptFn = 0x1034, kNoOpFn = 0x1038, kAnswersFn = 0x103C, kEventSignalFn = 0x1040;
-constexpr uint32_t kTimeoutWaiterFn = 0x1044;
+constexpr uint32_t kTimeoutWaiterFn = 0x1044, kParkFn = 0x1048;
 
 // Guest memory. Each context and thread has 0x1000 bytes, more than an OSContext and an OSThread.
 constexpr uint32_t kZeroWords = 0x10000000, kHandlers = 0x10000100, kBatches = 0x10001000;
@@ -442,6 +442,8 @@ void test_idle_wakeups() {
     Machine machine;
     sched_enter();
     Core &core = machine.cores().core[1];
+    Core &from = machine.cores().core[0];
+    Vehicle *sender = machine.start(0, kParkFn);
     Vehicle *idle = machine.start(1, kIdleCoreFn);
     idle->scheduler = true;
     core.scheduler = idle;
@@ -457,11 +459,20 @@ void test_idle_wakeups() {
         }
         const uint32_t returns = state.idle_returns;
         if (source == 0) {
-            PPCContext c{};
-            c.r[3] = 2;
-            c.r[4] = 1;
-            send_ici(&c);
+            sender->ctx.r[3] = 2;
+            sender->ctx.r[4] = 1;
+            send_ici(&sender->ctx);
             CHECK(!g_waiter_map.contains(&core));
+            // With the runtime lock still held, the idle core cannot have resumed yet.
+            CHECK(core.woken && ppc_attention(&sender->ctx));
+            set_attention(sender, false);
+            check_wakes(from, from.wake_time + 1'000);
+            CHECK(core.woken && ppc_attention(&sender->ctx));
+            // Once the sender has run well past a normal wake, it yields until the
+            // idle loop takes the ICI, without waiting for guest code to run.
+            check_wakes(from, from.wake_time + 1'000'000);
+            CHECK(!core.woken && !from.waking);
+            set_attention(sender, false);
         } else if (source == 1) {
             complete_ipc(1, message_at(n + 1));
             CHECK(!g_waiter_map.contains(&core));
@@ -1277,6 +1288,7 @@ ppc_func_t *ppc_lookup(uint32_t address) {
     case kWaitEventFn: return wait_for_event;
     case kInterruptCoreFn: return interrupt_core;
     case kIdleCoreFn: return idle_core;
+    case kParkFn: return [](PPCContext *) { park_until_exit(); };
     case kWaiterFn: return waiter;
     case kTimeoutWaiterFn: return timeout_waiter;
     case kIpcBoundsFn: return ipc_bounds;

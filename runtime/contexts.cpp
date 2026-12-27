@@ -136,6 +136,10 @@ struct Core {
     // has taken yet.
     uint32_t pending = 0;
     bool woken = false;
+    bool sleeping = false;
+    // Idle cores this core has woken that have yet to leave their host wait.
+    uint32_t waking = 0;
+    uint64_t wake_time = 0;
     Timer timers[kTimersPerCore];
     Callback ici;
     // coreinit's IPC driver on the core (0x1E00): its completion callback, where it takes each
@@ -568,7 +572,7 @@ void set_pending(Process *process, uint32_t number, uint32_t source);
     // An ICI can come after the scheduler picked this context. Like the console, which holds it back while
     // interrupts are disabled, the core takes it once the context enables them (once a handler is registered).
     if (target != v && v->scheduler && core.woken && core.ici.entry) set_pending(v->process, number, kSourceIci);
-    set_attention(target, core.pending != 0);
+    set_attention(target, core.pending || core.waking);
     if (resume) {
         target->next = Vehicle::Next::Resume;
     } else {
@@ -640,7 +644,8 @@ void deliver_event(Vehicle *v) {
     sched_enter();
     saved.core = c.core;
     saved.reserve_addr = UINT32_MAX;
-    saved.attention = g_cores->core[c.core].pending != 0;
+    const Core &resumed = g_cores->core[c.core];
+    saved.attention = resumed.pending || resumed.waking;
     c = saved;
     st32(core_word(c.core, kWordEnabled), 1);
 }
@@ -938,7 +943,7 @@ void set_exception_handler(PPCContext *c) {
         } else if (!core.ici.entry && (core.pending & kSourceIci)) {
             core.pending &= ~kSourceIci;
             if (!core.pending) st32(core_word(c->core, kWordPending), 0);
-            if (core.running) set_attention(core.running, core.pending != 0);
+            if (core.running) set_attention(core.running, core.pending || core.waking);
         }
     }
     c->r[3] = 0;
@@ -999,10 +1004,26 @@ void send_ici(PPCContext *c) {
     if (type != 2) fatal("ICI type %u is not implemented", type);
     if (number >= kCores) RETURN(0);
     Core &core = g_cores->core[number];
+    Core &sender = g_cores->core[c->core];
+    if (core.sleeping && sender.running && number != c->core) {
+        if (!sender.waking) sender.wake_time = guest_clock::host_ns();
+        sender.waking |= 1u << number;
+        set_attention(sender.running, true);
+    }
     core.woken = true;
     if (core.running && !core.running->scheduler && core.ici.entry) set_pending(&current_process(), number, kSourceIci);
     else sched_notify(&core);
     RETURN(0);
+}
+
+// The sender usually continues first. On the console even the slowest measured idle wake
+// took 16 us. Past that point let a descheduled host thread get a CPU before we run on.
+void check_wakes(Core &sender, uint64_t now) {
+    if (now - sender.wake_time < 16'000) {
+        set_attention(sender.running, true);
+        return;
+    }
+    while (sender.waking) sched_wait(&sender);
 }
 
 // The fast system calls (the low five bits of r0), which answer in registers. Needs the lock.
@@ -1407,7 +1428,9 @@ extern "C" void ppc_interrupt(PPCContext *c, uint32_t addr) {
     if (ppc_setjmp(c, point)) return;
     sched_enter();
     set_attention(v, false);
-    if (g_cores->core[c->core].pending && ld32(core_word(c->core, kWordEnabled)))
+    Core &core = g_cores->core[c->core];
+    if (core.waking) check_wakes(core, guest_clock::host_ns());
+    if (core.pending && ld32(core_word(c->core, kWordEnabled)))
         deliver(v, addr, &point, (uintptr_t)__builtin_frame_address(0));
     sched_leave();
 }
@@ -1481,6 +1504,12 @@ extern "C" void host_IdlePoll(PPCContext *c) {
             core.woken = false;
             core.pending &= ~kSourceIci;
             if (!core.pending) st32(core_word(c->core, kWordPending), 0);
+            // Acknowledge before running guest code that might need a lock held by the sender.
+            for (Core &sender : g_cores->core) {
+                if (!(sender.waking & (1u << c->core))) continue;
+                sender.waking &= ~(1u << c->core);
+                if (!sender.waking) sched_notify(&sender);
+            }
             break;
         }
         if (core.pending && ld32(core_word(c->core, kWordEnabled)))
@@ -1489,7 +1518,9 @@ extern "C" void host_IdlePoll(PPCContext *c) {
             pump = true;
             break;
         }
+        core.sleeping = true;
         sched_wait_until(os_ticks() + kTicksPerSecond / 200, &core);
+        core.sleeping = false;
     }
     sched_leave();
     if (pump) guest_call(c, links.pump_kernel_messages);
