@@ -360,15 +360,6 @@ QVariantList ModStore::modsForTitle(const QString &titleId) const {
     return result;
 }
 
-int ModStore::titleModCount(const QString &titleId) const { return modsForTitle(titleId).size(); }
-
-int ModStore::titleEnabledModCount(const QString &titleId) const {
-    int count = 0;
-    for (const auto &entry : modsForTitle(titleId))
-        if (entry.toMap()["enabled"].toBool()) ++count;
-    return count;
-}
-
 bool ModStore::titleNeedsRebuild(const QString &titleId) const {
     if (const auto compiled = NandStore::compiledMods(titleId)) return *compiled != codeMods(titleId);
     const auto last = built.constFind(titleId.toLower());

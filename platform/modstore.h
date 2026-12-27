@@ -22,8 +22,6 @@ public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE QVariantList modsForTitle(const QString &titleId) const;
-    Q_INVOKABLE int titleModCount(const QString &titleId) const;
-    Q_INVOKABLE int titleEnabledModCount(const QString &titleId) const;
     // Whether the title was built with other code mods than the enabled ones. Kept across restarts.
     Q_INVOKABLE bool titleNeedsRebuild(const QString &titleId) const;
     Q_INVOKABLE QStringList titlesNeedingRebuild() const;

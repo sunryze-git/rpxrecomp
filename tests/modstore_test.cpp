@@ -22,6 +22,15 @@ QVariantMap findMod(const ModStore &store, const QString &title, const QString &
         if (item.toMap()["id"] == id) return item.toMap();
     return {};
 }
+
+QStringList enabledMods(const ModStore &store, const QString &title) {
+    QStringList ids;
+    for (const auto &item : store.modsForTitle(title)) {
+        const auto mod = item.toMap();
+        if (mod["enabled"].toBool()) ids << mod["id"].toString();
+    }
+    return ids;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -68,8 +77,8 @@ int main(int argc, char **argv) {
     write(root + "/bad/mod.toml", "[mod]\nenabled = broken\n");
     store.refresh();
     assert(store.count() == 2 && store.warnings().size() == 1 && store.modsForTitle("").size() == 2);
-    assert(store.titleModCount(game.toUpper()) == 2 && store.titleEnabledModCount(game) == 1);
-    assert(store.titleModCount(other) == 1 && !store.titleModCount("1234abcd"));
+    assert(store.modsForTitle(game.toUpper()).size() == 2 && enabledMods(store, game) == QStringList{"plain"});
+    assert(store.modsForTitle(other).size() == 1 && store.modsForTitle("1234abcd").isEmpty());
     const auto info = store.modsForTitle(other).first().toMap();
     const QString elf = info["pluginHash"].toString();
     assert(info["id"] == "Native" && info["name"] == "Example" && info["dir"] == root + "/Native");
@@ -81,7 +90,7 @@ int main(int argc, char **argv) {
     assert(findMod(store, game, "plain")["summary"] == "No runtime or code changes");
     assert(store.setEnabled("plain", false) && store.titlesNeedingRebuild().isEmpty());
     assert(read(root + "/plain/mod.toml") == "[mod]\r\nenabled = false\r\ntitle_ids = [\"000500001234abcd\"]\r\n");
-    assert(store.setEnabled("Native", true, elf) && store.titleEnabledModCount(game) == 1);
+    assert(store.setEnabled("Native", true, elf) && enabledMods(store, game) == QStringList{"Native"});
     assert(read(root + "/Native/mod.toml") == QByteArray(manifest).replace("false # keep", "true # keep"));
     assert(store.titleNeedsRebuild(game.toUpper()) && store.titleNeedsRebuild(other));
     store.clearRebuildNeeded(game.toUpper());
@@ -99,11 +108,11 @@ int main(int argc, char **argv) {
         store.clearRebuildNeeded("");
         assert(store.setEnabled("Native", true, elf) && second.titleNeedsRebuild(game));
         second.refresh();
-        assert(second.titleNeedsRebuild(game) && second.titleEnabledModCount(game) == 1);
+        assert(second.titleNeedsRebuild(game) && enabledMods(second, game) == QStringList{"Native"});
         store.clearRebuildNeeded("");
         assert(second.setEnabled("Native", false) && second.titleNeedsRebuild(game) && ModStore().titleNeedsRebuild(game));
         store.refresh();
-        assert(store.titleNeedsRebuild(game) && !store.titleEnabledModCount(game));
+        assert(store.titleNeedsRebuild(game) && enabledMods(store, game).isEmpty());
     }
     store.clearRebuildNeeded(game);
     assert(!ModStore().titleNeedsRebuild(game) && ModStore().titleNeedsRebuild(other));
@@ -151,7 +160,7 @@ int main(int argc, char **argv) {
     assert(!store.importMod(fallback, "bad"));
     store.clearRebuildNeeded("");
     assert(store.importMod(fallback, game.toUpper()) && !store.titleNeedsRebuild(game));
-    assert(store.titleEnabledModCount(game) == 1);
+    assert(enabledMods(store, game) == QStringList{"Fallback"});
     const auto content = findMod(store, game, "Fallback");
     assert(content["name"] == "Fallback" && content["titleIds"].toStringList() == QStringList{game});
     assert(!content["requiresRebuild"].toBool() && content["contentFiles"] == 1);
