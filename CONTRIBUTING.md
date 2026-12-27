@@ -77,7 +77,7 @@ out of the review.
 
 ## First checks
 
-On Linux x86_64, pull request CI runs formatting, core tests and a host build:
+On Linux x86_64 and ARM64, pull request CI runs formatting, core tests and a host build:
 
 ```sh
 cargo fmt --check

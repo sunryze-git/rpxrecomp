@@ -912,10 +912,10 @@ check-host-workers: $(BUILD)/host_workers_test $(BUILD)/host_workers_test_tsan
 	$(BUILD)/host_workers_test
 	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_workers_test_tsan
 
-$(BUILD)/host_workers_test: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h
+$(BUILD)/host_workers_test: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ host_workers_test.cpp -lpthread
-$(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h
+$(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ host_workers_test.cpp -lpthread
 

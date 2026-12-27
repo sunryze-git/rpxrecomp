@@ -1,31 +1,30 @@
 // host_workers::Pool: every item runs once, chunks see the caller's rounding and flush-to-zero modes,
 // a chunk's exception reaches the caller, and several callers can share the pool.
 #include "host_workers.h"
+#include "ppc.h"
 #include <cassert>
-#include <cfenv>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
-#include <xmmintrin.h>
 
 namespace {
 
 // Depends on the rounding mode, and on flush-to-zero for the underflowing product.
 float probe(size_t i) {
-    volatile float third = 1.0f / float(3 + i % 7), tiny = 1e-30f;
-    return third + tiny * tiny;
+    volatile float tiny = 0x1p-65f, divisor = float(3 + i % 7);
+    return i % 2 ? tiny * tiny : 1.0f / divisor;
 }
 
-void check_modes(host_workers::Pool &pool, int rounding, unsigned flush) {
-    std::fesetround(rounding);
-    _MM_SET_FLUSH_ZERO_MODE(flush);
+void check_modes(host_workers::Pool &pool, uint32_t fpscr) {
+    ppc_apply_rounding(fpscr);
     std::vector<float> expected(4096), got(4096);
     for (size_t i = 0; i < expected.size(); ++i) expected[i] = probe(i);
     pool.parallel_for(got.size(), 64, [&](size_t first, size_t end) {
         for (size_t i = first; i < end; ++i) got[i] = probe(i);
     });
-    assert(got == expected);
-    std::fesetround(FE_TONEAREST);
-    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_OFF);
+    // Under FPCR.FZ, comparing the floats would treat a denormal as zero.
+    assert(!std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)));
+    ppc_apply_rounding(0);
 }
 
 } // namespace
@@ -60,9 +59,9 @@ int main() {
     });
     for (auto &count : seen) assert(count == 1);
 
-    check_modes(pool, FE_UPWARD, _MM_FLUSH_ZERO_ON);
-    check_modes(pool, FE_DOWNWARD, _MM_FLUSH_ZERO_OFF);
-    check_modes(pool, FE_TOWARDZERO, _MM_FLUSH_ZERO_ON);
+    check_modes(pool, 2 | FPSCR_NI);
+    check_modes(pool, 3);
+    check_modes(pool, 1 | FPSCR_NI);
 
     bool thrown = false;
     try {

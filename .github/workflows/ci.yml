@@ -14,9 +14,17 @@ concurrency:
 
 jobs:
   core:
-    name: Core tests (Linux x86_64)
+    name: Core tests (Linux ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
     # Generated C uses musttail, which requires GCC 15 or newer.
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
       # Optimizing the recompiler takes far longer than its tests save by it.
@@ -37,8 +45,16 @@ jobs:
         run: make test-core
 
   host:
-    name: Build host (Linux x86_64)
-    runs-on: ubuntu-26.04
+    name: Build host (Linux ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
