@@ -18,6 +18,13 @@ env = dict(os.environ, RECOMP_NAND="nand", RECOMP_GX2_SHOT="600")
 subprocess.run(["build/recomp/host/cafe", "x.so"], env=env)
 """
 BLOCKED = """
+build/recomp/host/rpx-runtime
+timeout 90 ./rpx-runtime game.so
+target/release/rpxrecomp run
+target/release/rpxrecomp run game.so
+./Cafe-x86_64.AppImage --cli run game.so
+python3 -c 'import subprocess; subprocess.run(["build/host/rpx-runtime"])'
+python3 -c 'import subprocess; subprocess.run(["target/release/rpxrecomp", "run", "game.so"])'
 build/recomp/host/cafe x.so
 cd build && RECOMP_NAND=/n timeout -k 5 90 recomp/host/cafe bundles/menu/men.so >log 2>&1
 env SDL_VIDEO_DRIVER=offscreen RECOMP_COLDBOOT_TITLE=0005 build/host/cafe
@@ -47,6 +54,13 @@ bash -c "scripts/bench.py status; ./cafe x.so"
     "python3 -c 'import subprocess; subprocess.Popen([\"timeout\", \"9\", str(d / \"host/cafe\"), so])'",
 ]
 ALLOWED = """
+target/release/rpxrecomp title build 0005000012345678
+target/release/rpxrecomp run --version
+./rpx-runtime --help
+./Cafe-x86_64.AppImage --cli console status
+nm -D host/rpx-runtime
+python3 -c 'import subprocess; subprocess.run(["target/release/rpxrecomp", "run", "--help"])'
+python3 -c 'import subprocess; subprocess.run(["target/release/rpxrecomp", "title", "list"])'
 build/recomp/host/cafe
 CAFE_UI_KEYS=Return@600 timeout 25 build/recomp/host/cafe >log 2>&1
 build/recomp/host/cafe --version

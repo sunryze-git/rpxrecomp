@@ -308,9 +308,21 @@ def is_tracked(path: str) -> bool:
         ["git", "-C", folder, "ls-files", "--error-unmatch", name], capture_output=True).returncode == 0
 
 
+def starts_runtime(name: str, args: list[str]) -> bool:
+    """The SDL runtime boots the system even when no bundle was named."""
+    if name == "rpxrecomp" and args[:1] == ["run"]:
+        args = args[1:]
+    elif (name == "AppRun" or name.endswith(".AppImage")) and args[:2] == ["--cli", "run"]:
+        args = args[2:]
+    elif name != "rpx-runtime":
+        return False
+    return not args or args[0] not in ("--help", "-h", "--version")
+
+
 def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
     """What starts a title without the bench in a shell command, or None."""
-    if depth > 3 or not (depth or "cafe" in command or "ARGS=" in command or re.search(r"\.(?:py|sh)\b|\b(?:ba|z)?sh\b|python", command)):
+    if depth > 3 or not (depth or any(s in command for s in ("cafe", "ARGS=", "rpx-runtime", "rpxrecomp", "--cli"))
+                         or re.search(r"\.(?:py|sh)\b|\b(?:ba|z)?sh\b|python", command)):
         return None
     inline = []
 
@@ -362,6 +374,8 @@ def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
                 break
             if i and wrapped and ENV_ASSIGN_RE.match(word):
                 settings += word + " "
+            elif starts_runtime(name, words[i + 1:]):
+                return word
             elif name in ("cafe", "cafe.exe"):
                 options = {"--version", "--help", "-h"} & set(words[i + 1:])
                 if not options and (runs_title(words[i + 1:]) or WINDOWLESS_RE.search(settings)):
@@ -413,6 +427,10 @@ def script_launch(text: str, interpreter: str, cwd: str, depth: int) -> bool:
         return False  # If a script uses the bench for only some of its launches, cafe itself refuses the others.
     harmless = 0
     for command in (n for call in starts for arg in call.args for n in ast.walk(arg) if isinstance(n, ast.List)):
+        words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else "" for e in command.elts]
+        for i, word in enumerate(words):
+            if starts_runtime(os.path.basename(word), words[i + 1:]) and wraps_only(command.elts[:i]):
+                return True
         at = next((i for i, e in enumerate(command.elts) if names_cafe(e)), None)
         if at is None:
             continue
