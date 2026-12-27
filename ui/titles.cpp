@@ -81,7 +81,8 @@ static bool startable(const CafeUiTitle &title) {
 }
 
 bool TitleLibrary::installed(uint64_t title) {
-    return catalog::installed(NandStore::location(), title);
+    const QString id = QStringLiteral("%1").arg(title, 16, 16, QLatin1Char('0'));
+    return !catalog::directory(NandStore::location(), id).isEmpty();
 }
 
 TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
@@ -176,13 +177,8 @@ bool TitleLibrary::contains(uint64_t id) {
 QString TitleLibrary::name(uint64_t id) {
     for (const Entry &entry : entries())
         if (entry.id == id) return entry.name;
-    const QString high = QStringLiteral("%1").arg(uint32_t(id >> 32), 8, 16, QLatin1Char('0')),
-                  low = QStringLiteral("%1").arg(uint32_t(id), 8, 16, QLatin1Char('0'));
-    for (const char *titles : {"sys", "usr"}) {
-        const QString meta = NandStore::location() + "/mlc/" + titles + "/title/" + high + "/" + low + "/meta";
-        if (QFileInfo(meta).isDir()) return read(id, meta).name;
-    }
-    return {};
+    const QString title = QStringLiteral("%1").arg(id, 16, 16, QLatin1Char('0'));
+    return catalog::metadata(catalog::directory(NandStore::location(), title, "/meta")).name;
 }
 
 QImage TitleLibrary::icon(uint64_t id) {

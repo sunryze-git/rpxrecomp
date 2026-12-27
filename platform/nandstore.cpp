@@ -1,4 +1,5 @@
 #include "nandstore.h"
+#include "titlecatalog.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -1020,11 +1021,7 @@ QString NandStore::saveDirectory(const QString &id) const {
 }
 
 QString NandStore::titleDirectory(const QString &id) const {
-    for (const char *titles : {"sys", "usr"}) {
-        const QString path = root + "/mlc/" + titles + "/title/" + id.left(8) + "/" + id.mid(8);
-        if (QFileInfo(path).isDir()) return path;
-    }
-    return {};
+    return catalog::directory(root, id);
 }
 
 bool NandStore::hasSaves(const QString &id) const { return id.size() == 16 && QFileInfo(saveDirectory(id)).isDir(); }

@@ -36,9 +36,13 @@ std::vector<Game> games(const QString &nand) {
     return list;
 }
 
-bool installed(const QString &nand, uint64_t title) {
-    const QString id = QStringLiteral("%1").arg(title, 16, 16, QLatin1Char('0')), folder = "/title/" + id.left(8) + "/" + id.mid(8);
-    return QFileInfo(nand + "/mlc/usr" + folder).isDir() || QFileInfo(nand + "/mlc/sys" + folder).isDir();
+QString directory(const QString &nand, const QString &id, const QString &suffix) {
+    const QString folder = "/title/" + id.left(8) + "/" + id.mid(8) + suffix;
+    for (const char *area : {"sys", "usr"}) {
+        const QString path = nand + "/mlc/" + area + folder;
+        if (QFileInfo(path).isDir()) return path;
+    }
+    return {};
 }
 
 Metadata metadata(const QString &meta) {

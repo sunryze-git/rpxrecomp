@@ -560,8 +560,7 @@ $(BUILD)/moc_nandstore.cpp: ../platform/nandstore.h ../platform/buildprogress.h 
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Core) $< -o $@
 
-CATALOG_SOURCES := ../platform/titlecatalog.cpp ../platform/titlecatalog.h
-NANDSTORE_SOURCES := ../platform/nandstore.cpp $(BUILD)/moc_nandstore.cpp $(MOD_SOURCES)
+NANDSTORE_SOURCES := ../platform/nandstore.cpp ../platform/titlecatalog.cpp ../platform/titlecatalog.h $(BUILD)/moc_nandstore.cpp $(MOD_SOURCES)
 
 .PHONY: check-modstore
 check-modstore: $(BUILD)/modstore_test
@@ -579,7 +578,7 @@ $(BUILD)/consolestore_test: consolestore_test.cpp qt_write.h ../platform/console
 $(BUILD)/modstore_test $(BUILD)/modcatalog_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS) ../platform/cemurules.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core Qt6Network) -lpthread -ldl
 
-$(BUILD)/titles_test: titles_test.cpp qt_write.h ../ui/titles.cpp $(CATALOG_SOURCES) $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
+$(BUILD)/titles_test: titles_test.cpp qt_write.h ../ui/titles.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick vulkan) -lpthread -ldl
 
 $(BUILD)/ui_logs_test: ui_logs_test.cpp ../ui/logs.cpp $(BUILD)/moc_logs.cpp
@@ -589,14 +588,14 @@ $(BUILD)/crashreport_test: crashreport_test.cpp ../ui/crashreport.cpp ../ui/cras
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core)
 
-$(BUILD)/session_test: session_test.cpp qt_write.h ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(CATALOG_SOURCES) $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
+$(BUILD)/session_test: session_test.cpp qt_write.h ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan) -lpthread -ldl
 
 .PHONY: check-console-cli
 check-console-cli: $(BUILD)/rpx-services
 	python3 console_cli_test.py $<
 
-$(BUILD)/rpx-services: ../platform/cli.cpp $(CATALOG_SOURCES) ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/shadercache.cpp ../platform/consolestore.cpp ../runtime/ucdb.cpp $(foreach name,modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) ../platform/cemurules.h
+$(BUILD)/rpx-services: ../platform/cli.cpp ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/shadercache.cpp ../platform/consolestore.cpp ../runtime/ucdb.cpp $(foreach name,modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) ../platform/cemurules.h
 	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core) -lpthread -ldl
 
 # The window's scene as a module that loads from its source files.
@@ -607,7 +606,7 @@ $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
 	{ echo "module Cafe.Ui"; for file in $(basename $(notdir $^)); do \
 	    case $$file in Theme|GameOptionList) printf 'singleton ' ;; esac; echo "$$file 1.0 $$file.qml"; done; } > $@
 
-$(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h ../ui/stores.cpp $(BUILD)/moc_stores.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(CATALOG_SOURCES) ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/modcatalog.cpp ../platform/consolestore.cpp ../platform/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore modcatalog consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
+$(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h ../ui/stores.cpp $(BUILD)/moc_stores.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/modcatalog.cpp ../platform/consolestore.cpp ../platform/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore modcatalog consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6QuickTest Qt6Test vulkan) -lpthread -ldl
 
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir

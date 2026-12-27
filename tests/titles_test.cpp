@@ -70,6 +70,15 @@ int main() {
     write(games + "20202020/meta/meta.xml", "<menu><longname_en>Dune Relay</longname_en></menu>");
     write(games + ".rpxrecomp-1-0.partial/code/game.rpx", "rpx");
     write(games + "40404040/content/data.bin", "no program");
+    // A title outside the library can have a system folder but only user metadata.
+    constexpr uint64_t unlisted = 0x00050010abcdef01;
+    const QString system = nand + "/mlc/sys/title/00050010/abcdef01";
+    assert(!TitleLibrary::installed(unlisted) && TitleLibrary::name(unlisted).isEmpty());
+    assert(QDir().mkpath(system) && TitleLibrary::installed(unlisted));
+    write(nand + "/mlc/usr/title/00050010/abcdef01/meta/meta.xml", "<menu><shortname_en>User</shortname_en></menu>");
+    assert(TitleLibrary::name(unlisted) == "User");
+    write(system + "/meta/meta.xml", "<menu><shortname_en>System</shortname_en></menu>");
+    assert(TitleLibrary::name(unlisted) == "System");
     // One is compiled but not in this NAND.
     static const CafeUiTitle running[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""}, {0x0005000050505050ULL, "", ""}};
     static const CafeUiBundle found[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/bundles/0005000030303030/game.so", "built for ABI 1"}};
