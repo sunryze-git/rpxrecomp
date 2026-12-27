@@ -105,7 +105,6 @@ HLE_UNLOCKED(DCFlushRange) { ppc_sync(); }
 HLE_UNLOCKED(DCFlushRangeNoSync) {}
 HLE_UNLOCKED(DCStoreRange) { ppc_sync(); }
 HLE_UNLOCKED(DCStoreRangeNoSync) {}
-HLE_UNLOCKED(DCInvalidateRange) {}
 HLE_UNLOCKED(DCTouchRange) {}
 HLE_UNLOCKED(ICInvalidateRange) {}
 HLE_UNLOCKED(OSMemoryBarrier) { ppc_sync(); }

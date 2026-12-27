@@ -784,6 +784,7 @@ public:
     bool copy_depth(const Surface &, uint32_t src_layer, const Surface &, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect, bool depth_order = false,
                     uint8_t *memory = nullptr, const char *reason = "copy_depth");
+    void store_color_range(TextureSpan);
     void store_surface(const Surface &);
     struct MultisampleBacking {
         Surface layout;

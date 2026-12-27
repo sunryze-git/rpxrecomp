@@ -176,6 +176,7 @@ define RASTER_CASES
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< depth-array-views
 	RECOMP_VK_VALIDATION=1 $< masked-target-store
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-overlap-write
+	RECOMP_VK_VALIDATION=1 $< cpu-color-read
 	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< gpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< narrow-mip-copy

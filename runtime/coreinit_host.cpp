@@ -69,6 +69,7 @@ FORWARD(OSReportInfo)
 FORWARD(OSReportWarn)
 FORWARD(COSError)
 FORWARD(COSVerbose)
+FORWARD(DCInvalidateRange)
 FORWARD(OSReadRegister16)
 FORWARD(OSWriteRegister16)
 

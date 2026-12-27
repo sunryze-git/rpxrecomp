@@ -507,7 +507,7 @@ void submit(latte::Processor &cp, const std::vector<uint32_t> &commands, bool fl
     if (flip) latte::present(cp);
 }
 std::vector<uint32_t> triangle_commands(bool green, unsigned edge_samples = 0, uint32_t output = target,
-                                        uint32_t width = 32) {
+                                        uint32_t width = 32, uint32_t tile_mode = 0) {
     constexpr uint32_t export_done = (0x28u << 23) | (1u << 21);
     gpu_word(ps, 0);
     gpu_word(ps + 4, export_done | (green ? 4 | 5 << 3 : 5 | 4 << 3) | (4 << 6) | (5 << 9));
@@ -518,7 +518,7 @@ std::vector<uint32_t> triangle_commands(bool green, unsigned edge_samples = 0, u
     };
     reg(0x28040, output >> 8);
     reg(0x28060, (15 << 10) | 3);
-    reg(0x280A0, (0x1A << 2) | (edge_samples ? 2 << 18 : 0));
+    reg(0x280A0, (0x1A << 2) | (tile_mode << 8) | (edge_samples ? 2 << 18 : 0));
     reg(0x28238, 0xF);
     reg(0x28808, 0x00CC0000);
     reg(0x28C04, edge_samples);
@@ -9970,6 +9970,44 @@ void cpu_overlap_write(latte::Processor &cp) {
     expect_scan(fixture_surface(target),{91,91,91,91});
     sample_texel(cp,second,target);
     expect_scan(fixture_surface(target),{117,117,117,117});
+}
+
+// A color flush and draw completion precede the CPU's cache invalidation. For a tiled
+// target the CPU instead reads a linear copy after that copy has completed.
+void cpu_color_read(latte::Processor &cp) {
+    constexpr uint32_t src = 0x18000, dst = 0x20000, bytes = 32*32*4;
+    for (bool tiled : {false,true}) {
+        std::memset(MEM(src),0xcd,bytes);
+        std::memset(MEM(dst),0,bytes);
+        auto commands = triangle_commands(true,0,src,32,tiled ? 4 : 1);
+        commands.insert(commands.end(),{0xC0034300,0x82003fc0,bytes >> 8,src >> 8,4});
+        submit(cp,commands,false);
+        latte::wait_work();
+        if (tiled) {
+            auto from = fixture_surface(src);
+            from.tile_mode = 4;
+            gx2::calc_surface(from);
+            *host<gx2::Surface>(0x8000) = from;
+            auto to = fixture_surface(dst);
+            to.tile_mode = 16;
+            gx2::calc_surface(to);
+            *host<gx2::Surface>(0x8100) = to;
+            gx2::renderer().copy_surface(0x8000,0,0,0x8100,0,0);
+            latte::wait_work();
+        }
+        const uint32_t image = tiled ? dst : src;
+        std::thread([process = tls_process,image] {
+            ProcessScope scope(process);
+            gx2::renderer().store_color_range(image+32,32);
+        }).join();
+        for (unsigned i = 0; i < bytes; ++i) {
+            const bool copied = i >= 32 && i < 64;
+            const uint8_t green = (i & 1) ? 255 : 0;
+            assert(MEM(image)[i] == (copied ? green : (tiled ? 0 : 0xcd)));
+        }
+        gx2::renderer().store_color_range(image,bytes);
+        expect_rgba({MEM(image),MEM(image+bytes)},{0,255,0,255});
+    }
 }
 
 void copy_drawn_target(latte::Processor &cp, bool gpu_source) {
@@ -21882,6 +21920,7 @@ int main(int argc, char **argv) {
             else if (name == "polygon-offset") polygon_offset(cp);
             else if (name == "masked-target-store") masked_target_store();
             else if (name == "cpu-overlap-write") cpu_overlap_write(cp);
+            else if (name == "cpu-color-read") cpu_color_read(cp);
             else if (name == "cpu-surface-copy" || name == "gpu-surface-copy") copy_drawn_target(cp,name == "gpu-surface-copy");
             else if (name == "narrow-mip-copy") copy_narrow_mip();
             else if (name == "tiled-texture-upload") tiled_texture_upload();

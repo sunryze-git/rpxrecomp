@@ -346,6 +346,14 @@ public:
         }
         c.scans.copy_scan(output, source, native, {width, height});
     }
+    void store_color_range(uint32_t address, uint32_t bytes) override {
+        RenderGuard guard(render_lock);
+        auto *c = existing_context();
+        if (!c || !c->resources.guest_page_table().range_has_flag(address,bytes,PageKind::ColorTarget)) return;
+        c->recorder.enter_guest_thread([&] { c->raster.flush(); });
+        c->raster.flush();
+        c->resources.store_color_range({address,bytes});
+    }
     void store_surface(const Surface &s) override {
         RenderGuard guard(render_lock);
         auto &c = context();

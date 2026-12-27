@@ -2082,6 +2082,19 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
     return true;
 }
 
+void Resources::store_color_range(TextureSpan range) {
+    std::vector<uint32_t> keys;
+    color_index.find(range,keys);
+    for (auto key : keys) {
+        auto &target = colors.at(key);
+        if (!target.owned.overlaps(range)) continue;
+        // Ownership is disjoint, including for aliases. Keep CPU writes made since the draw.
+        if (!store_target(target,target.layout,false,false,std::span(&range,1),"store_surface") &&
+            latte::count_feature("unexported CPU color read",target.layout.format) == 1)
+            log_line("Vulkan cannot store color format %#x for a CPU read",uint32_t(target.layout.format));
+    }
+}
+
 void Resources::store_surface(const Surface &s) {
     if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
     auto &targets = (s.use & 4) ? depths : colors;

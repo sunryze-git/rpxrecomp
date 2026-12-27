@@ -58,9 +58,9 @@ Other builds use the host coreinit, for example a single RPX file by default. Th
   unsupported status). Set `RECOMP_FAIL_ON_UNIMPLEMENTED=1` to abort on the first unimplemented static import, dynamic
   export stub, or logged no-op HLE stub instead.
 - Guest-memory texture uploads include the mip chain, volume textures included.
-- A program that reads a drawn color image with the CPU can get the old memory. Drawn pixels stay on the GPU until the
-  renderer itself needs them in guest memory, and `GX2Invalidate` and `GX2DrawDone` do not copy them back
-  ([#244](https://github.com/sunryze-git/rpxrecomp/issues/244)).
+- After a draw or copy completes, `DCInvalidateRange` copies the requested color buffer bytes back to guest memory.
+  CPU reads without this call can still see old pixels. Rebuild bundles that use recompiled coreinit to pick up
+  the host override ([#244](https://github.com/sunryze-git/rpxrecomp/issues/244)).
 
 Border colors:
 

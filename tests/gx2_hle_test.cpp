@@ -28,6 +28,7 @@ std::map<std::string, ppc_func_t *> &functions() {
 
 struct Renderer : gx2::Backend {
     unsigned draws = 0, copies = 0, batches = 0;
+    uint32_t read_address{}, read_size{};
     // Command batches that run now, and what the last draw got.
     unsigned nested = 0, draw_nested = 0;
     std::vector<uint32_t> draw_args;
@@ -55,6 +56,10 @@ struct Renderer : gx2::Backend {
     void copy_to_scan(uint32_t, uint32_t) override {}
     void copy_surface(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override { ++copies; }
     void invalidate(uint32_t, uint32_t, uint32_t) override {}
+    void store_color_range(uint32_t address, uint32_t size) override {
+        read_address = address;
+        read_size = size;
+    }
     void swap() override {}
     std::vector<uint8_t> read_image(const display::Image &) override { return {}; }
 };
@@ -440,7 +445,11 @@ int main() {
     Process process;
     process.mem = static_cast<uint8_t *>(map);
     ProcessScope scope(&process);
+    call("DCInvalidateRange",{kSource,32});
+    assert(!recorder);
     gx2::renderer();
+    call("DCInvalidateRange",{kSource+32,64});
+    assert(recorder->read_address == kSource+32 && recorder->read_size == 64);
     surface_copies();
     aa_resolves();
     bound_surfaces();

@@ -772,6 +772,12 @@ HLE(GX2SwapScanBuffers) {
     current_process().notify_vblank();
     sched_enter();
 }
+// A CPU cache invalidation can make a drawn image visible without another GPU consumer.
+// Cache operations before graphics startup must not create a renderer.
+HLE(DCInvalidateRange) {
+    if (g_backend && ARG(1)) g_backend->store_color_range(ARG(0),ARG(1));
+}
+
 HLE(GX2Invalidate) {
     // Flushing only the color and depth buffers leaves what a draw reads alone.
     constexpr uint32_t kTargets = 0x30;

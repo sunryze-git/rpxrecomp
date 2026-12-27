@@ -284,6 +284,7 @@ struct Backend {
     virtual bool resolve_color(const Surface &, const Surface &, uint32_t, uint32_t) { return false; }
     virtual bool copy_depth(const Surface &, uint32_t, const Surface &, uint32_t, uint32_t,
                             const std::array<uint32_t, 4> &) { return false; }
+    virtual void store_color_range(uint32_t, uint32_t) {}
     virtual void store_surface(const Surface &) {}
     virtual void store_surfaces(uint32_t, uint32_t) {}
     // Stores every render target in guest memory and keeps the images. Returns how many it could not store.

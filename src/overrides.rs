@@ -77,9 +77,8 @@ const COREINIT_DATA_ANCHOR: (u32, &str) = (0x1006_07B0, "__OSPlatformInfo");
 const COREINIT_START: u32 = 0x0201_C948;
 
 /// With `--coreinit all`, the exports that stay on the host: the loader, whose work rpxrecomp does
-/// at build time, the system arena, logging, and the register accessors the host models, which on
-/// the console read the hardware directly. Everything else, the scheduler and the IPC driver
-/// included, runs as coreinit's own code.
+/// at build time, the system arena, logging, CPU cache invalidation and register access.
+/// Everything else, including the scheduler and IPC driver, runs as coreinit's own code.
 const ALL_HOST_EXPORTS: &[&str] = &[
     "OSDynLoad_Acquire",
     "OSDynLoad_AcquireContainingModule",
@@ -99,6 +98,7 @@ const ALL_HOST_EXPORTS: &[&str] = &[
     "COSVerbose",
     "OSLogPrintf",
     "OSPanic",
+    "DCInvalidateRange",
     "OSReadRegister16",
     "OSWriteRegister16",
 ];
@@ -371,14 +371,18 @@ impl Overrides {
                 });
             }
         };
+        let mut functions: BTreeMap<_, _> = code(COREINIT).into_iter().collect();
         for name in bound {
-            if !rpx.exports.iter().any(|e| &e.name == name) {
+            let Some(entry) = rpx.exports.iter().find(|e| &e.name == name) else {
                 return Err(format!("coreinit has no export {name}"));
+            };
+            if name == "DCInvalidateRange" && entry.is_func {
+                functions.insert(entry.addr, name.clone());
             }
         }
         Ok(Overrides {
             hooks: BTreeSet::new(),
-            functions: code(COREINIT).into_iter().collect(),
+            functions,
             bound: Some(bound.iter().cloned().collect()),
             start: Some(COREINIT_START.wrapping_add(shift)),
             links: code(COREINIT_LINKS)
@@ -501,7 +505,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn all_of_coreinit_keeps_only_the_loader_and_logging_on_the_host() {
+    fn all_of_coreinit_uses_host_services_and_guest_scheduling() {
         let rpx = all_coreinit_exports();
         let save_context = rpx
             .exports
@@ -510,6 +514,15 @@ pub(crate) mod tests {
             .unwrap()
             .addr;
         let overrides = Overrides::coreinit(&rpx, &Coreinit::All).expect("matching exports");
+        let invalidate = rpx
+            .exports
+            .iter()
+            .find(|e| e.name == "DCInvalidateRange")
+            .unwrap();
+        assert_eq!(overrides.functions[&invalidate.addr], "DCInvalidateRange");
+        let selected = Overrides::coreinit(&rpx, &Coreinit::Exports(vec![invalidate.name.clone()]))
+            .expect("selected export");
+        assert_eq!(selected.functions[&invalidate.addr], "DCInvalidateRange");
         assert_eq!(overrides.functions[&0x0280_8998], "SwitchStack");
         assert_eq!(overrides.functions[&0x0281_4A68], "OSPanic");
         assert!(
