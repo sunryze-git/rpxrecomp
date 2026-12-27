@@ -23,6 +23,10 @@ if [ "$1" = nand ]; then
     [ -f "$5/nand.json" ] || echo '{}' >"$5/nand.json"
     exit
 fi
+if [ "$1 $2" = "title build" ]; then
+    [ "$4" = --nand ] && [ "$6" = --out ] || exit 2
+    set -- "$5/mlc/usr/title/${3%????????}/${3#????????}" -o "$7/bundles/$3"
+fi
 how=
 case "$*" in *"$FAKE_MATCH"*) how=$FAKE_BREAK ;; esac
 symbol=recomp_build_id headers="recomp_abi.h ppc.h"

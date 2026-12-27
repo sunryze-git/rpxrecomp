@@ -793,12 +793,12 @@ void packaged() {
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
 
-    assert(NandStore::describeStep("== pull /vol/system/config") == "Pulling /vol/system/config");
-    assert(NandStore::describeStep("== rpxrecomp") == "Building the recompiler");
-    assert(NandStore::describeStep("== nand: checking /a/nand") == "Updating the console storage");
-    assert(NandStore::describeStep("== nand init (/a/nand)") == "Updating the console storage");
-    assert(NandStore::describeStep("== host (/a/host/cafe)") == "Building the runtime");
-    assert(NandStore::describeStep("== menu") == "Building Wii U Menu");
+    assert(NandStore::describeStep("rpx-progress: phase pull /vol/system/config") == "Pulling /vol/system/config");
+    assert(NandStore::describeStep("rpx-progress: phase rpxrecomp") == "Building the recompiler");
+    assert(NandStore::describeStep("rpx-progress: phase nand") == "Updating the console storage");
+    assert(NandStore::describeStep("== nand init (/a/nand)").isEmpty());
+    assert(NandStore::describeStep("rpx-progress: phase host") == "Building the runtime");
+    assert(NandStore::describeStep("rpx-progress: phase menu") == "Building Wii U Menu");
     assert(NandStore::describeStep("== chat (skipped: /a/code not in dump)").isEmpty());
     assert(NandStore::describeStep("   Compiling rpxrecomp v0.1.0").isEmpty());
     assert(NandStore::describeError("/a/b.c:12:3: error: unknown type name 'x'") == "unknown type name 'x'");
@@ -943,10 +943,13 @@ int main(int argc, char **argv) {
     write(tool, "#!/bin/sh\n"
                 "echo \"$@\" >> " + log.toUtf8() + "\n"
                 "if [ \"$1 $2\" = \"nand install\" ]; then\n"
-                "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\"; exit 1; }\n"
+                "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\" >&2; exit 1; }\n"
                 "  [ -z \"$FAKE_STALL\" ] || { . \"$FAKE_STALL\"; sleep 30; }\n"
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
-                "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
+                "  [ \"$5\" = --json ] || exit 2\n"
+                "  case $FAKE_ID in 0005000c*) game=;; *) game=,\\\"game\\\":\\\"00050000${FAKE_ID#????????}\\\";; esac\n"
+                "  printf '{\\\"version\\\":1,\\\"id\\\":\\\"%s\\\",\\\"name\\\":\\\"Gambit\\\",\\\"action\\\":\\\"%s\\\"%s}\\n' \"$FAKE_ID\" \"${FAKE_WORD:-installed}\" \"$game\"\n"
+                "  echo 'diagnostic after the report' >&2\n"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
                 "  [ \"$RPX_SKIP_HOST\" = 1 ] || { echo 'this would replace the open Cafe'; exit 1; }\n"
                 "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
@@ -980,8 +983,8 @@ int main(int argc, char **argv) {
     QFile logged(log);
     assert(logged.open(QIODevice::ReadOnly));
     const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
-    assert(lines.size() == 3 && lines[0] == "nand install " + dump + " " + nand);
-    assert(lines[1] == nand + "/mlc/usr/title/00050000/12345600 -o " + output + "/bundles/0005000012345600 --nand --coreinit all --gx2 real");
+    assert(lines.size() == 3 && lines[0] == "nand install " + dump + " " + nand + " --json");
+    assert(lines[1] == "title build 0005000012345600 --nand " + nand + " --out " + output);
     assert(lines[2] == "HOST=" + QCoreApplication::applicationDirPath());
 
     importer.importTitle(scratch.path() + "/missing");
@@ -994,13 +997,13 @@ int main(int argc, char **argv) {
         QDir().mkpath(dump + child);
         importer.importTitle(QUrl::fromLocalFile(dump + child).toString());
         waiting.exec();
-        assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + dump + " " + nand + "\n"));
+        assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + dump + " " + nand + " --json\n"));
     }
     const QString unnamed = scratch.path() + "/0005000E/1234560A";
     QDir().mkpath(unnamed + "/code");
     importer.importTitle(unnamed + "/code");
     waiting.exec();
-    assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + unnamed + " " + nand + "\n"));
+    assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + unnamed + " " + nand + " --json\n"));
     listed = 2;
 
     // An update rebuilds the installed base game, including its code mods.
@@ -1009,13 +1012,13 @@ int main(int argc, char **argv) {
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && listed == 3);
-    const QString build = lines[1] + " --mods-dir " + nand + "/mods";
+    const QString build = lines[1];
     assert(QString::fromUtf8(logged.readAll()).split('\n').contains(build));
 
     // A title that is already installed is built again, which retries a build that failed. Titles run in
     // processes of their own, so the next Play uses the new build without a restart.
     qputenv("FAKE_ID", "0005000012345600");
-    qputenv("FAKE_WORD", "already installed");
+    qputenv("FAKE_WORD", "unchanged");
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && !importer.restartNeeded() && listed == 4);
@@ -1275,7 +1278,7 @@ int main(int argc, char **argv) {
     NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
     waiting.exec();
     const QStringList steps = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
-    assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") && steps[0].endsWith(" --skip root --skip menu --skip set --skip hbm"));
+    assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") && steps[0].endsWith(" --part iosu"));
     assert(steps[1].contains("0005000012345600"));
 
     // The system apps: the missing ones, and all of them when none is.
@@ -1288,12 +1291,12 @@ int main(int argc, char **argv) {
     NandStore::onTitlesBuilt = [&] { bundles.back().problem.clear(), bundles.back().id = 0x0005001010047100; };
     builder.build();
     waiting.exec();
-    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --skip iosu --skip root --skip menu --skip hbm\n"));
+    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --part set\n"));
     NandStore::onTitlesBuilt = {};
     builder.recheck();
     builder.build();
     waiting.exec();
-    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(output.toUtf8() + " --skip hbm\n"));
+    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(output.toUtf8() + " --part iosu --part root --part menu --part set\n"));
     // The first error is the reason, not make's last line.
     qputenv("FAKE_FAIL", "1");
     builder.build();

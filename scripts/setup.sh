@@ -15,6 +15,7 @@
 #   --title <name>       Build the named bundle(s) and the Menu; may be repeated
 #   --skip <name>        Leave this part as it is: iosu, root, menu or a bundle; may be repeated. Not
 #                        together with --title or --only for the same one
+#   --part <name>        Build exactly these parts (iosu, root or an app); may be repeated
 #   --only <name>        Rebuild just this bundle on an existing setup, retaining intermediates
 #   --keep-build         Keep intermediate generated C/object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
@@ -49,7 +50,7 @@ data=${XDG_DATA_HOME-}
 [[ $data == /* ]] || data=$HOME/.local/share
 data+=/rpxrecomp
 local_dumps=$repo/build/dumps
-out=$repo/build/recomp
+out=${CAFE_BUILD_ROOT:-$repo/build/recomp}
 if ((packaged)); then
     local_dumps=$data/dumps
     cache=${XDG_CACHE_HOME-}
@@ -64,6 +65,7 @@ backend_flag=()
 jobs=${JOBS:-}
 only=0
 selected_titles=()
+parts=()
 skipped=()
 
 while (($#)); do
@@ -74,6 +76,7 @@ while (($#)); do
         --fw) fw_body=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --nand) nand=$2; shift 2 ;;
+        --part) parts+=("${2:?--part needs a name}"); shift 2 ;;
         --only) only=1; keep_flag=(--keep-build); selected_titles+=("$2"); shift 2 ;;
         --skip) skipped+=("$2"); shift 2 ;;
         --title) selected_titles+=("$2"); shift 2 ;;
@@ -84,17 +87,30 @@ while (($#)); do
         --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
-            sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--backend c|llvm] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--part <name>] [--backend c|llvm] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
 die() { echo "setup: $*" >&2; exit 1; }
 
+# Phase names are part of the progress protocol. The adjacent log messages are for people.
+phase() {
+    [[ -z ${RPX_PROGRESS-} ]] || echo "rpx-progress: phase $1"
+}
+
+if ((${#parts[@]} && (${#skipped[@]} || ${#selected_titles[@]} || !build))); then
+    die "--part cannot be combined with --skip, --title, --only or --no-build"
+fi
+
 skips() {
     local name
+    if ((${#parts[@]})); then
+        for name in "${parts[@]}"; do [[ $name != "$1" ]] || return 1; done
+        return 0
+    fi
     for name in "${skipped[@]}"; do [[ $name != "$1" ]] || return 0; done
     return 1
 }
@@ -147,6 +163,7 @@ if ((pull)); then
         /vol/system_slc/rights:system/rights
     )
     for item in "${pulls[@]}"; do
+        phase "pull ${item%%:*}"
         echo "== pull ${item%%:*}"
         "${cli[@]}" sd pull "${item%%:*}" "$dumps/${item#*:}"
     done
@@ -158,7 +175,10 @@ fi
 
 if ((packaged)); then
     rpxrecomp=$repo/bin/rpxrecomp
+elif [[ -n ${RPX_SETUP_TOOL-} ]]; then
+    rpxrecomp=$RPX_SETUP_TOOL
 else
+    phase "rpxrecomp"
     echo "== rpxrecomp (jobs: $jobs)"
     target_dir=${CARGO_TARGET_DIR:-$repo/target}
     cargo build --release -j "$jobs" --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
@@ -168,6 +188,7 @@ fi
 if ((only)); then
     [[ -f $nand/nand.json ]] || die "--only needs an initialized NAND"
 elif [[ -f $nand/nand.json ]]; then
+    phase "nand"
     echo "== nand: checking $nand"
     "$rpxrecomp" nand upgrade --from "$dumps" "$nand"
     # Backfill sys/cert.sys if an older NAND lacks it or ES created it empty (needed for Mii Maker).
@@ -177,6 +198,7 @@ elif [[ -f $nand/nand.json ]]; then
         echo "== nand: seeded slc/rights/sys/cert.sys from $dumps"
     fi
 else
+    phase "nand"
     echo "== nand init ($nand)"
     "$rpxrecomp" nand init --from "$dumps" "$nand"
     [[ -f $nand/nand.json ]] || die "nand init made no NAND in $nand"
@@ -261,6 +283,9 @@ is_available() {
     done
     return 1
 }
+for name in "${parts[@]}"; do
+    [[ $name == iosu || $name == root ]] || is_available "$name" || die "unknown or unavailable part: $name"
+done
 for name in "${selected_titles[@]}"; do
     ((only)) || is_available "$name" || die "unknown or unavailable title: $name"
 done

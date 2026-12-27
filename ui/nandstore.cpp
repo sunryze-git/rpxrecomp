@@ -1,5 +1,4 @@
 #include "nandstore.h"
-#include "../runtime/mods.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -240,13 +239,15 @@ QString NandStore::location() {
 }
 
 QString NandStore::describeStep(const QString &line) {
-    if (!line.startsWith("== ")) return {};
-    const QString step = line.mid(3).trimmed();
-    if (step.startsWith("pull ")) return "Pulling " + step.mid(5);
-    if (step.contains("(skipped")) return {};
-    const QString word = step.section(' ', 0, 0);
+    const QString prefix = "rpx-progress: phase ";
+    if (!line.startsWith(prefix)) return {};
+    return describePhase(line.mid(prefix.size()));
+}
+
+QString NandStore::describePhase(const QString &word) {
+    if (word.startsWith("pull ")) return "Pulling " + word.mid(5);
     if (word == "rpxrecomp") return "Building the recompiler";
-    if (word.startsWith("nand")) return "Updating the console storage";
+    if (word == "nand") return "Updating the console storage";
     if (word == "host") return "Building the runtime";
     if (word == "iosu" || word == "root") return "Building the console's system files";
     for (const QStringList &fields : system_title_fields())
@@ -389,7 +390,6 @@ QString NandStore::progressDetail() const {
 QString NandStore::progressStep() const {
     if (parts > 1) return QString("Part %1 of %2: %3").arg(part).arg(parts).arg(preparing ? "shaders" : subject ? "the game" : "system files");
     if (progress.stageCount() == 0) return {};
-    // setup.sh names what it builds in the line before.
     return QString("Step %1 of %2").arg(progress.stageIndex()).arg(progress.stageCount()) + (status.isEmpty() ? "" : ": " + status);
 }
 
@@ -798,7 +798,10 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         return finish(package_root().isEmpty() ? QString("The source tree is newer than this Cafe. Run make, then restart Cafe.")
                                                : "Cafe's own files do not fit together. " + repair() + ".", false);
     process = new QProcess(this);
-    process->setProcessChannelMode(QProcess::MergedChannels);
+    // Keep the install report separate from diagnostics, even when they arrive last.
+    const bool installing = name == "import" && building.isEmpty();
+    if (installing) process->setReadChannel(QProcess::StandardError);
+    else process->setProcessChannelMode(QProcess::MergedChannels);
     // Makes the builds print the lines that progress follows.
     QProcessEnvironment values = base;
     values.insert("RPX_PROGRESS", "1");
@@ -820,7 +823,16 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
             if (preparing ? progress.feedShaders(line.toStdString(), clock.elapsed()) : progress.feed(line.toStdString(), clock.elapsed())) {
+                if (line.startsWith("rpx-progress: stage ")) {
+                    status = describePhase(QString::fromStdString(progress.stageName()));
+                    emit changed();
+                }
                 emit progressChanged();
+                continue;
+            }
+            if (const QString step = describeStep(line); !step.isEmpty()) {
+                status = step;
+                emit changed();
                 continue;
             }
             report(line);
@@ -828,10 +840,6 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
             static const QRegularExpression make(R"((^|: )make(\[\d+\])?: )");
             if (!line.isEmpty() && !make.match(line).hasMatch()) lastLine = line;
             if (firstError.isEmpty()) firstError = describeError(line);
-            if (const QString step = describeStep(line); !step.isEmpty()) {
-                status = step;
-                emit changed();
-            }
         }
     });
     connect(process, &QProcess::errorOccurred, this, [this, failed, then](QProcess::ProcessError error) {
@@ -843,7 +851,7 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         process = nullptr;
         then();
     });
-    connect(process, &QProcess::finished, this, [this, done, failed, then](int code, QProcess::ExitStatus exit) {
+    connect(process, &QProcess::finished, this, [this, done, failed, then, installing](int code, QProcess::ExitStatus exit) {
         if (const QString rest = QString::fromUtf8(process->readAll()).trimmed(); !rest.isEmpty()) {
             report(rest);
             lastLine = rest.section('\n', -1).trimmed();
@@ -852,9 +860,10 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         if (!ok || canceled) removeUnfinished();
         unfinished.clear();
         if (preparing && !ok && !canceled) report(failed);
-        if ((ok || preparing) && !canceled && then) {
-            process->deleteLater();
-            process = nullptr;
+        if ((ok || preparing) && !canceled && (then || installing)) {
+            auto *completed = std::exchange(process, nullptr);
+            completed->deleteLater();
+            if (installing) return buildInstalled(completed->readAllStandardOutput());
             return then();
         }
         // Without its shaders the game is still ready. One that a running title waits for does not start.
@@ -1220,11 +1229,7 @@ void NandStore::finishApps(const QStringList &parts) {
 void NandStore::buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,
                            std::function<void()> then) {
     QStringList arguments{"--dumps", dumps, "--fw", firmware, "--nand", root, "--out", output_directory()};
-    // Also those that the console lacks: setup.sh stops for a missing Wii U Menu unless told to skip it.
-    QStringList all{"iosu", "root"};
-    for (const QStringList &fields : system_title_fields()) all << fields[0];
-    for (const QString &name : all)
-        if (!parts.contains(name)) arguments << "--skip" << name;
+    for (const QString &part : parts) arguments << "--part" << part;
     run(job, setup, arguments, done, failed, std::move(then));
 }
 
@@ -1324,27 +1329,26 @@ void NandStore::importTitle(const QString &location) {
         (QFileInfo(game + "/code/app.xml").isFile() || titleFolder.match(game).hasMatch()))
         source = game;
     forgetTarget();
-    run("import", tool, {"nand", "install", source, root}, {}, "Could not add the game",
-        [this] {
-            const auto installed = QRegularExpression(R"(: (already installed|installed|replaced) ([0-9a-f]{16}) \((.+)\)$)").match(lastLine);
-            if (!installed.hasMatch()) return finish("Could not add the game. Open Logs for details.", false);
-            // The recompiler knows the program's name, and the library the game's.
-            const QString id = installed.captured(2), name = nameOf ? nameOf(id) : QString();
-            buildInstalled(id, name.isEmpty() ? installed.captured(3) : name, installed.captured(1));
-        },
-        {}, "Copying the game to the console storage");
+    run("import", tool, {"nand", "install", source, root, "--json"}, {}, "Could not add the game",
+        {}, {}, "Copying the game to the console storage");
 }
 
-// Only games have a program to recompile. An update changes its game's program, so the game is
-// built again; an update with no game installed waits for it.
-void NandStore::buildInstalled(const QString &installedId, const QString &name, const QString &how) {
+void NandStore::buildInstalled(const QByteArray &report) {
+    const auto installed = QJsonDocument::fromJson(report).object();
+    const QString installedId = installed["id"].toString(), id = installed["game"].toString();
+    const QString how = installed["action"].toString();
+    static const QRegularExpression titleId(R"(^[0-9a-f]{16}\z)");
+    if (installed["version"].toInt() != 1 || !titleId.match(installedId).hasMatch() || installed["name"].toString().isEmpty()
+        || (installed.contains("game") && !titleId.match(id).hasMatch())
+        || (how != "installed" && how != "replaced" && how != "unchanged"))
+        return finish("Could not read the installation result. Open Logs for details.", false);
+    QString name = nameOf ? nameOf(installedId) : QString();
+    if (name.isEmpty()) name = installed["name"].toString();
     const bool update = installedId.startsWith("0005000e");
-    const QString id = update ? "00050000" + installedId.mid(8) : installedId;
     const QString title = update ? "the update for " + name : name;
-    const QString outcome = how == "already installed" ? (update ? "The update for " : "") + name + " was already installed, so nothing was copied."
+    const QString outcome = how == "unchanged" ? (update ? "The update for " : "") + name + " was already installed, so nothing was copied."
                           : how == "replaced" ? "Replaced " + title + " with this version." : "Added " + title + ".";
-    if (!id.startsWith("00050000")) return finish(outcome + " It has no program to compile.", true);
-    if (update && titleDirectory(id).isEmpty()) return finish(outcome + " It applies when you add the game.", true);
+    if (id.isEmpty()) return finish(outcome + (update ? " It applies when you add the game." : " It has no program to compile."), true);
     buildGame("import", id, name, false, [this, name, how, outcome] {
         finish((how == "installed" ? QString() : outcome + " ") + name + " is ready to play.", true);
     });
@@ -1376,11 +1380,7 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     subject = true;
     const QString failed = job == "import" ? "Added " + name + ", but could not compile it" : "Could not compile " + name;
     if (tool.isEmpty()) return finish(failed + ". " + no_recompiler() + ".", false);
-    const QString directory = titleDirectory(id);
-    if (directory.isEmpty()) return finish(failed + ": it is not in the console storage", false);
-    QStringList arguments{directory, "-o", output_directory() + "/bundles/" + id, "--nand", "--coreinit", "all", "--gx2", "real"};
-    const QString modsDir = QString::fromStdString(mods::default_mods_dir(root.toStdString()));
-    if (QFileInfo(modsDir).isDir()) arguments << "--mods-dir" << modsDir;
+    QStringList arguments{"title", "build", id, "--nand", root, "--out", output_directory()};
     // After the system files this is already the second part.
     if (part == 0 && shadersFor(id)) {
         part = 1;

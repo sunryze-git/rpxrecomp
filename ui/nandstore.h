@@ -262,6 +262,7 @@ signals:
     void launchReady(const QString &id, const QString &name);
 
 private:
+    static QString describePhase(const QString &word);
     void refresh();
     bool sameProgram();
     bool sourceChanged() const;
@@ -283,8 +284,7 @@ private:
     void run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
              const QString &failed, std::function<void()> then = {}, const QStringList &environment = {},
              const QString &step = {}, const QProcessEnvironment &base = QProcessEnvironment::systemEnvironment());
-    // `how` is what rpxrecomp did: installed, replaced or already installed.
-    void buildInstalled(const QString &id, const QString &name, const QString &how);
+    void buildInstalled(const QByteArray &report);
     // Builds IOSU and root first if they cannot run, then the title. `then` follows both.
     // `compiled` says that the title itself can stay as it is.
     void buildGame(const QString &job, const QString &id, const QString &name, bool compiled, std::function<void()> then);

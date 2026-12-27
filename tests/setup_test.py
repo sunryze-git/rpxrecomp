@@ -1,15 +1,19 @@
 """scripts/setup.sh builds only what it is asked for, whatever else the dump lacks. The dump and the NAND are
 made up, and stand-ins for cargo and rpxrecomp log their arguments and leave small builds."""
+import hashlib
 import json
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SETUP = REPO / "scripts" / "setup.sh"
+sys.path.append(str(REPO / "packaging/linux/tests"))
+from fixtures import populate, rpx
 
 # Which program a title has is the real tool's answer.
 cargo = subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "rpxrecomp", "--message-format=json", "--manifest-path", REPO / "Cargo.toml"],
@@ -53,6 +57,12 @@ with tempfile.TemporaryDirectory() as scratch:
     assert status == 0, output
     assert f"iosu {firmware} -o {out}/iosu" in calls and f"root.rpx -o {out}/root" in calls, calls
     assert "bundles/" not in calls, calls
+    # Frontends can ask for a positive list without knowing the other system apps.
+    status, output, calls = setup("--part", "set", "--part", "root", RPX_PROGRESS="1")
+    assert status == 0 and "bundles/set" in calls and "root.rpx" in calls and "iosu " not in calls, output
+    assert "rpx-progress: stage 1 2 root" in output and "rpx-progress: stage 2 2 set" in output
+    for extra in (("--part", "unknown"), ("--title", "set"), ("--only", "set"), ("--skip", "menu"), ("--no-build",)):
+        assert setup("--part", "root", *extra)[0], extra
     # The other apps do not need it either.
     status, output, calls = setup("--skip", "menu")
     assert status == 0 and f"-o {out}/bundles/set" in calls, output
@@ -294,4 +304,60 @@ with tempfile.TemporaryDirectory() as scratch:
     finally:
         for path in [package, *package.rglob("*")]:
             path.chmod(path.stat().st_mode | 0o200)
+# The actual CLI, with a synthetic console and no graphical host build.
+with tempfile.TemporaryDirectory() as scratch:
+    base = pathlib.Path(scratch)
+    populate(base)
+    nand, build = base / "console storage", base / "build root"
+    env = {key: value for key, value in os.environ.items() if key not in
+           ("CAFE_PACKAGE_ROOT", "RECOMP_MODS_DIR", "RPX_SKIP_HOST", "MAKEFLAGS", "MFLAGS", "HOST")}
+    env.update(RECOMP_IN_SHELL="1", RECOMP_NAND=str(nand), CAFE_BUILD_ROOT=str(build), JOBS="1")
+
+    def cli(*args, fail=False, **values):
+        result = subprocess.run([RPXRECOMP, *args], capture_output=True, text=True, env=env | values)
+        assert (result.returncode != 0) == fail, (args, result.stdout, result.stderr)
+        return result.stderr if fail else result.stdout
+
+    code = base / "dump/system/title/00050010/1000400a/code"
+    for name in ("coreinit", "gx2", "tcl"):
+        (code / f"{name}.rpl").write_bytes(rpx())
+    game = base / "Game Folder"
+    game_id = "0005000012345678"
+    # Synthetic records in the same format as tests/nand_install.rs.
+    for high in ("00050000", "0005000e", "0005000c"):
+        title_id = bytes.fromhex(high + game_id[8:])
+        digest = hashlib.sha1(title_id).digest()
+        ticket = base / f"dump/system/rights/ticket/apps/{digest[2] & 15:04x}/{digest[3] & 31:08x}.tik"
+        ticket.parent.mkdir(parents=True, exist_ok=True)
+        ticket.write_bytes(bytes(0x1dc) + title_id + bytes(0x2a4 - 0x1e4))
+    cli("setup", "--dumps", base / "dump", "--no-build")
+    assert (nand / "nand.json").is_file()
+    assert cli("title", "list") == ""
+    for high in ("0005000e", "0005000c"):
+        other = base / high
+        shutil.copytree(game, other)
+        (other / "code/app.xml").write_text(f"<title_id>{high}12345678</title_id>")
+        result = json.loads(cli("nand", "install", other, nand, "--json"))
+        assert result["action"] == "installed" and "game" not in result, result
+    result = json.loads(cli("nand", "install", game, nand, "--json"))
+    assert result == {"version": 1, "id": game_id, "action": "installed", "game": game_id, "name": "game"}, result
+    assert cli("title", "list") == game_id + "\n"
+    assert "already installed " + game_id + " (game)" in cli("nand", "install", game, nand)
+    result = json.loads(cli("nand", "install", base / "0005000e", nand, "--json"))
+    assert result["game"] == game_id and result["action"] == "unchanged", result
+    assert "expected a game ID" in cli("title", "build", result["id"], fail=True)
+    assert "usage:" in cli("title", "build", "../not-a-game", fail=True)
+    pack = nand / "mods/broken"
+    pack.mkdir(parents=True)
+    (pack / "mod.toml").write_text(f"[mod]\ntitle_ids={game_id}\npatches='missing.txt'\n")
+    assert "missing.txt" in cli("title", "build", game_id, fail=True)
+    # The synthetic system libraries have no exports. The real profile must reject them,
+    # leaving the installation in place and no partial bundle. The update overlays the base.
+    (game / "code/game.rpx").write_bytes(b"not a program")
+    error = cli("title", "import", game, fail=True, RECOMP_MODS_DIR=str(base / "no mods"))
+    assert "installation succeeded" in error and "tcl has no AddrCreate export" in error, error
+    assert (nand / "mlc/usr/title/00050000/12345678/code/game.rpx").read_bytes() == b"not a program"
+    assert not list(build.rglob("*.so")) and not (build / "host").exists()
+    (nand / "mlc/usr/title/00050000/12345678/code/app.xml").write_text("<title_id>0005000000000001</title_id>")
+    assert "expected " + game_id in cli("title", "build", game_id, fail=True)
 print("setup: ok")

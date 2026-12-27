@@ -14,7 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Games, their updates and their add-on content.
-const INSTALLABLE: [u32; 3] = [GAME, 0x0005_000e, 0x0005_000c];
+const INSTALLABLE: [u32; 3] = [GAME, UPDATE, ADD_ON];
+const UPDATE: u32 = 0x0005_000e;
 const GAME: u32 = 0x0005_0000;
 const ADD_ON: u32 = 0x0005_000c;
 
@@ -23,7 +24,56 @@ const TICKET_BASE: usize = 0x2A4;
 const EXTENSION_SIZE: usize = 0x2A8;
 const TICKET_TITLE_ID: usize = 0x1DC;
 
-pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallAction {
+    Installed,
+    Replaced,
+    Unchanged,
+}
+
+/// A successful installation. Only a game or an update with a base game needs a build.
+#[derive(Debug)]
+pub struct Installation {
+    pub id: u64,
+    pub name: String,
+    pub action: InstallAction,
+    pub game: Option<u64>,
+}
+
+impl Installation {
+    pub(super) fn report(&self, root: &Path, json: bool) {
+        let action = match self.action {
+            InstallAction::Installed => "installed",
+            InstallAction::Replaced => "replaced",
+            InstallAction::Unchanged if json => "unchanged",
+            InstallAction::Unchanged => "already installed",
+        };
+        if !json {
+            println!(
+                "{}: {action} {:016x} ({})",
+                root.display(),
+                self.id,
+                self.name
+            );
+            return;
+        }
+        use super::json::Value;
+        let mut fields = BTreeMap::from([
+            ("version".into(), Value::Number(1)),
+            ("action".into(), Value::String(action.into())),
+            ("id".into(), Value::String(format!("{:016x}", self.id))),
+            ("name".into(), Value::String(self.name.clone())),
+        ]);
+        if let Some(game) = self.game {
+            fields.insert("game".into(), Value::String(format!("{game:016x}")));
+        }
+        let mut text = String::new();
+        Value::Object(fields).write(&mut text, 0);
+        println!("{text}");
+    }
+}
+
+pub fn install_title(source: &Path, root: &Path) -> Result<Installation, String> {
     if let Some(reason) = title::not_a_title(source) {
         return Err(format!("{}: {reason}", source.display()));
     }
@@ -64,16 +114,26 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     let replaces = destination.exists();
     let rights = root.join("slc/rights");
     require_ticket(source, &rights, id)?;
+    let installed = |action| Installation {
+        id,
+        name,
+        action,
+        game: match high {
+            GAME => Some(id),
+            UPDATE
+                if root
+                    .join(format!("mlc/usr/title/{GAME:08x}/{low:08x}"))
+                    .is_dir() =>
+            {
+                Some((u64::from(GAME) << 32) | u64::from(low))
+            }
+            _ => None,
+        },
+    };
     // An installed copy that cannot be read is replaced too.
     if replaces && title::same_tree(source, &destination).unwrap_or(false) {
         record_missing(&mut manifest, root, &destination, &prefix)?;
-        println!(
-            "{}: already installed {:016x} ({})",
-            root.display(),
-            id,
-            name
-        );
-        return Ok(());
+        return Ok(installed(InstallAction::Unchanged));
     }
 
     let staging = title::Staging::new(&destination).map_err(error(&destination))?;
@@ -106,9 +166,11 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
         sync_dir(titles).map_err(error(titles))?;
         complete.publish()?;
     }
-    let done = if replaces { "replaced" } else { "installed" };
-    println!("{}: {done} {:016x} ({})", root.display(), id, name);
-    Ok(())
+    Ok(installed(if replaces {
+        InstallAction::Replaced
+    } else {
+        InstallAction::Installed
+    }))
 }
 
 /// Where a title belongs. One folder on the way can be a link to another drive. A link to elsewhere in the

@@ -20,7 +20,6 @@ pub struct Build {
 
 impl Build {
     pub fn new(output: PathBuf, keep: bool) -> io::Result<Self> {
-        crate::handle_interrupts();
         fs::create_dir_all(&output)?;
         if keep {
             return Ok(Self {

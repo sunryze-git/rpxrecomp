@@ -1,4 +1,6 @@
 //! Command-line frontend for the recompiler and console tools.
+mod commands;
+
 use rpxrecomp::{
     compiler::{self, PatchFiles, PowerPc, read_patch},
     emit, mods, nand,
@@ -13,7 +15,10 @@ const USAGE: &str = "usage: rpxrecomp <title-dir> [-o <output-dir>] [--mods-dir 
        rpxrecomp <program.rpx> [library.rpl ...] [-o <output-dir>] [--no-build | --keep-build]
 options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
-       rpxrecomp nand init | install | migrate | verify | upgrade
+       rpxrecomp setup [setup.sh options]
+       rpxrecomp title list | build <game-id> | import <title-dir> [--nand <dir>] [--out <build-root>]
+       rpxrecomp run [bundle | --prepare-shaders <bundle> [workers]]
+       rpxrecomp nand init | install | migrate | verify | upgrade | backups | restore-save
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build | --keep-build]
                       [--listing <file>]
        rpxrecomp checksum <module.rpx|.rpl> ...
@@ -390,10 +395,20 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         ..Default::default()
     };
     let mut args = args.peekable();
+    if args.next_if(|arg| arg == "title").is_some() {
+        return commands::title(args);
+    }
+    if args.next_if(|arg| arg == "setup").is_some() {
+        return commands::setup(args);
+    }
+    if args.next_if(|arg| arg == "run").is_some() {
+        return commands::run(args);
+    }
     if args.next_if(|arg| arg == "nand").is_some() {
         return nand::run(args.collect());
     }
     if args.next_if(|arg| arg == "iosu").is_some() {
+        rpxrecomp::handle_interrupts();
         return recompile_iosu(args.collect());
     }
     if args.next_if(|arg| arg == "checksum").is_some() {
@@ -413,6 +428,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         print!("{}", describe_mod(Path::new(&dir))?);
         return Ok(());
     }
+    rpxrecomp::handle_interrupts();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),

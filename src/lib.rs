@@ -16,6 +16,7 @@ pub mod nand;
 pub mod output;
 pub mod overrides;
 pub mod package;
+pub mod platform;
 pub mod ppc;
 pub mod rpx;
 pub mod sha256;
@@ -30,7 +31,7 @@ use std::time::Duration;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Makes the signals that stop a build end it with an error, so that its files are removed.
-fn handle_interrupts() {
+pub fn handle_interrupts() {
     extern "C" fn interrupt(_: libc::c_int) {
         INTERRUPTED.store(true, Ordering::Relaxed);
     }

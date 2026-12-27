@@ -50,7 +50,7 @@ compile() {
     cargo build --release --locked -j "$JOBS" --manifest-path $src/Cargo.toml --target-dir /work/target
     echo "== cafe"
     # For every x86-64 CPU, not only those like the one that builds it.
-    make -f $src/runtime/host.mk HOST=/work/host MARCH=-march=x86-64 JOBS="$JOBS" CAFE_VERSION="$VERSION" -j"$JOBS"
+    make -f $src/runtime/host.mk HOST=/work/host MARCH=-march=x86-64 JOBS="$JOBS" CAFE_VERSION="$VERSION" -j"$JOBS" host runtime
     echo "== desktop integration"
     rsvg-convert -w 128 -h 128 -o /work/cafe.png $here/appdir/cafe.svg
     cmake -S $here/desktop -B /work/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release -DICON=/work/cafe.png
@@ -219,7 +219,7 @@ stage() {
     : >/work/bundled.txt
     mkdir -p "$root"/{bin,lib,libexec/desktop-bin,fallback,runtime,scripts}
 
-    install -m755 /work/host/cafe /work/target/release/rpxrecomp "$root/bin/"
+    install -m755 /work/host/cafe /work/host/rpx-runtime /work/target/release/rpxrecomp "$root/bin/"
     install -m644 $here/appdir/qt.conf "$root/bin/qt.conf"
     # Building a game needs the headers and rules, not the runtime's own sources.
     find $src/runtime -maxdepth 1 -type f \( -name '*.h' -o -name '*.mk' -o -name '*.py' \) \
@@ -254,7 +254,7 @@ stage() {
 
 check() {
     local path tool needed
-    for path in bin/cafe bin/rpxrecomp scripts/setup.sh; do
+    for path in bin/cafe bin/rpx-runtime bin/rpxrecomp scripts/setup.sh; do
         [[ -x $root/$path ]] || die "$path is missing"
     done
     for path in scripts/system-titles.txt runtime/ppc.h runtime/recomp.mk runtime/iosu.mk; do

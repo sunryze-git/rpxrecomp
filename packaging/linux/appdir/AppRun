@@ -53,6 +53,7 @@ if command -v xdg-open >/dev/null 2>&1; then PATH=$root/libexec/desktop-bin:$PAT
 export PATH="$root/toolchain/bin:$PATH"
 
 case ${1-} in
+    --cli) shift; exec "$root/bin/rpxrecomp" "$@" ;;
     --version|--help|-h) ;;
     *) "$root/libexec/desktop-entry" offer ;;
 esac

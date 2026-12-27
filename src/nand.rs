@@ -20,11 +20,12 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 mod install;
+pub use install::{InstallAction, Installation, install_title};
 mod saves;
 mod signature;
 
 pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
-       rpxrecomp nand install <title-dir> [<nand>]
+       rpxrecomp nand install <title-dir> [<nand>] [--json]
        rpxrecomp nand migrate <bundles-dir> [<nand>]
        rpxrecomp nand verify [<nand>]
        rpxrecomp nand upgrade [--from <dumps>] [<nand>]
@@ -99,10 +100,12 @@ pub fn default_root() -> Result<PathBuf, String> {
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let mut args = args.into_iter();
     let command = args.next().ok_or(USAGE)?;
+    let mut json = false;
     let mut from = None;
     let mut paths = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--json" if command == "install" && !json => json = true,
             "--from" if command == "init" || command == "upgrade" => {
                 from = Some(PathBuf::from(args.next().ok_or(USAGE)?))
             }
@@ -116,7 +119,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     };
     match (command.as_str(), paths.len()) {
         ("init", 0 | 1) => init(&from.ok_or(USAGE)?, &root(0)?),
-        ("install", 1 | 2) => install::install(&paths[0], &root(1)?),
+        ("install", 1 | 2) => {
+            let root = root(1)?;
+            install_title(&paths[0], &root)?.report(&root, json);
+            Ok(())
+        }
         ("migrate", 1 | 2) => migrate(&paths[0], &root(1)?),
         ("verify", 0 | 1) => verify(&root(0)?),
         ("upgrade", 0 | 1) => upgrade(&root(0)?, from.as_deref()),
