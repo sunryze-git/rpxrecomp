@@ -238,8 +238,8 @@ impl<'a> Program<'a> {
             .filter(|l| pids.contains(&l.pid))
             .map(|l| l.entry)
             .collect();
-        entries.extend(program.data_pointers());
         entries.retain(|&e| program.decode(e).is_some());
+        program.add_data_pointers(&mut entries);
         let mut pending = entries.clone();
         let mut owners = HashMap::new();
         let mut functions = BTreeMap::new();
@@ -327,8 +327,7 @@ impl<'a> Program<'a> {
     }
 
     /// Words in the processes' data that point into their code: Thumb with bit 0 set, ARM aligned.
-    fn data_pointers(&self) -> BTreeSet<u32> {
-        let mut out = BTreeSet::new();
+    fn add_data_pointers(&self, entries: &mut BTreeSet<u32>) {
         for s in self
             .image
             .segments
@@ -339,14 +338,13 @@ impl<'a> Program<'a> {
                 let value = be32(&s.data, at).unwrap();
                 if self.in_code(value & !1)
                     && (value & 1 != 0 || value & 3 == 0)
-                    && !out.contains(&value)
+                    && !entries.contains(&value)
                     && self.plausible(value)
                 {
-                    out.insert(value);
+                    entries.insert(value);
                 }
             }
         }
-        out
     }
 
     /// The cases of `add pc, pc, rI, lsl #2` (a table of branches after it) or
@@ -977,6 +975,30 @@ mod tests {
                 stack_size: 0x1000,
                 stack_bottom: 0x8000,
             }],
+        }
+    }
+
+    #[test]
+    fn repeated_data_pointers_keep_launch_entries_and_both_instruction_modes() {
+        // A conditional first instruction is valid at launch but not as a guessed entry.
+        let mut img = image(&[0x01A0_0000, 0xE12F_FF1E, 0xE12F_FF1E], &[0x3001, 0x4770]);
+        let data = [0x1000u32, 0x1008, 0x100d, 0x1002, 0x2000]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>()
+            .repeat(64);
+        img.segments.push(Segment {
+            vaddr: 0x2000,
+            memsz: data.len() as u32,
+            flags: 0xA0_0006,
+            file_offset: 0,
+            data,
+        });
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1008, 0x100d]));
+        for f in &program.functions {
+            let first = &f.lines[&(f.entry & !1)];
+            assert!(Rc::ptr_eq(first, &program.decode(f.entry).unwrap()));
         }
     }
 
