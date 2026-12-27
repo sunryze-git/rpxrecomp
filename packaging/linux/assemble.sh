@@ -137,9 +137,13 @@ copy_licenses() {
     local licenses=$app/usr/share/licenses/cafe path package
     mkdir -p "$licenses/libraries" "$licenses/crates"
     install -m644 $src/LICENSE "$licenses/LICENSE"
+    install -m644 $src/THIRD_PARTY_NOTICES.md "$licenses/THIRD_PARTY_NOTICES.md"
     install -m644 $src/ui/fonts/OFL.txt "$licenses/libraries/Inter-OFL.txt"
+    install -m644 $src/ui/wayland/pointer-constraints-unstable-v1.xml "$licenses/libraries/wayland-pointer-constraints-unstable-v1.xml"
+    install -m644 $src/ui/wayland/relative-pointer-unstable-v1.xml "$licenses/libraries/wayland-relative-pointer-unstable-v1.xml"
     install -m644 /usr/share/doc/ffmpeg/COPYING.LGPLv2.1 "$licenses/libraries/ffmpeg-LGPL-2.1.txt"
     install -m644 /usr/share/doc/ffmpeg/LICENSE.md "$licenses/libraries/ffmpeg-LICENSE.md"
+    install -m644 /usr/share/doc/vulkan-headers/LICENSE.md "$licenses/libraries/vulkan-headers.md"
     install -m644 /usr/share/doc/vulkan-loader/LICENSE.txt "$licenses/libraries/vulkan-loader.txt"
     install -m644 /usr/share/doc/sdl3/LICENSE.txt "$licenses/libraries/sdl3.txt"
     install -m644 $here/appdir/type2-runtime-LICENSE "$licenses/libraries/appimage-runtime.txt"
@@ -155,6 +159,7 @@ copy_licenses() {
         echo "Libraries in this package and where their sources are. Licenses are beside this file."
         echo
         echo "ffmpeg 8.0.4 (LGPL build, H.264 decoder only)  https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz"
+        echo "vulkan-headers 1.4.363.0  https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz"
         echo "vulkan-loader 1.4.363.0  https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz"
         local part
         for part in qtbase qtdeclarative qtwayland qtsvg qtshadertools; do
@@ -175,8 +180,8 @@ copy_licenses() {
             # Debian 13 records files below /usr; some packages still name them without it.
             dpkg-query -S "$path" 2>/dev/null || dpkg-query -S "${path#/usr}" || die "no package owns $path"
         done | sed 's/: .*//'
-        # Built into libshaderc.
-        printf '%s\n' glslang-dev:amd64 spirv-tools
+        # Built into libshaderc or compiled as header-only libraries.
+        printf '%s\n' glslang-dev:amd64 spirv-tools libvulkan-memory-allocator-dev
     } | sort -u | while read -r package; do
         install -m644 "/usr/share/doc/${package%%:*}/copyright" "$licenses/libraries/${package%%:*}.txt"
         dpkg-query -W -f '${binary:Package} ${Version}  https://snapshot.debian.org/package/${source:Package}/${source:Version}/\n' "$package"

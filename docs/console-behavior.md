@@ -8,7 +8,7 @@ the console.
 
 | Behavior | Console | Ours | Evidence |
 |---|---|---|---|
-| [File requests](#file-requests) | A read takes milliseconds and leaves the core free | Done within the call, in microseconds | Measured, SD card only |
+| [File requests](#file-requests) | A read takes milliseconds and leaves the core free | Dispatched on a host worker thread; completes in tens of microseconds | Measured, SD card only |
 | [Thread order](#thread-order) | By priority, then first come first served | Same | Measured |
 | [Thread wake-up](#thread-wake-up) | 4 to 5 us on an idle core | 8 to 16 us, milliseconds on a loaded PC | Measured |
 | [Display rate](#display-rate) | 59.94 Hz | 60 Hz by default | Measured |
@@ -42,18 +42,20 @@ python3 tests/behavior/compare.py HOST_LOG CONSOLE_LOG CONSOLE_LOG
 
 The file was on the SD card. **Internal storage, USB storage and discs have not been measured.**
 
-| Median | Console | Ours |
+| Median | Console | Ours (pre-worker, 2026-12-25) |
 |---|---|---|
 | Open a file | 2.6 to 2.7 ms | 0.008 ms |
-| Read 4 KiB | 1.2 ms | 0.005 ms |
+| Read 4 KiB | 1.2 ms | 0.005 ms (~0.026 ms after worker change) |
 | Read 64 KiB | 3.9 to 4.0 ms | 0.009 to 0.010 ms |
 | Read 1 MiB | 46.4 ms | 0.08 ms |
 | Request that reads nothing from the card | 0.09 to 0.10 ms | 0.004 ms |
 
 - **Core:** while a thread waits for a read, a lower-priority thread of the same core gets 99% of the time it gets alone.
-  Ours gets none.
-- **Async calls:** the call returns after 0.17 ms and the callback follows when the read is done. Ours finishes the read
-  before the call returns.
+  Since commit `132749f0`, `/dev/fsa` requests run on a per-process host worker thread rather than blocking the calling
+  core inside `submit_ipc`.
+- **Async calls:** on the console the call returns after 0.17 ms and the callback follows when the read is done. With
+  the host worker thread (`132749f0`), the async call returns and the callback arrives afterward via an interrupt, though
+  fast host reads still finish orders of magnitude sooner than the console's SD card.
 - **Order:** four async reads of 256, 4, 256 and 4 KiB were started without waiting. Their callbacks always came in the
   order the reads were started, in 16 rounds with one client and 16 with two clients taking turns. The first
   callback always arrived after the program had begun to submit the fourth read. This is the order a program sees. It does

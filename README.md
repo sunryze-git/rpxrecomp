@@ -2,7 +2,7 @@
 
 # rpxrecomp
 
-Runs Wii U games and system software as native programs on a PC.
+Experimental static recompiler for Wii U games and system software on Linux.
 
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 ![Platform: Linux](https://img.shields.io/badge/PC-Linux%20x86__64-informational)
@@ -19,58 +19,70 @@ Runs Wii U games and system software as native programs on a PC.
 
 </div>
 
-rpxrecomp is a static recompiler: it translates a game's code into a program for your PC before you play. Its app,
-**Cafe**, sets up the console's files, compiles your games and starts them. The console's own software, such as
-the Wii U Menu and the HOME Menu, runs the same way.
+rpxrecomp translates Wii U PowerPC executables (`RPX`/`RPL`) and IOSU ARM firmware into native libraries before you
+run them. Its launcher, **Cafe**, imports your console dump, compiles your titles and runs them with a host runtime
+and Vulkan renderer. The console's own software, such as the Wii U Menu and the HOME Menu, compiles and runs the same
+way.
 
 > [!NOTE]
-> rpxrecomp is experimental, and not every game runs yet. [Title compatibility](docs/titles.md) lists what has been tried.
+> rpxrecomp is early and experimental. Out of seven commercial games tried so far, three reach gameplay (a tutorial,
+> a first level and a new world); save/reload and long play have not been verified yet. See
+> [Title compatibility](docs/titles.md) for current results and open regressions.
 
 ## Quick start
 
-You need:
+Before building, note what you must supply from your own Wii U console:
 
-- a Linux x86_64 PC with a graphics driver for Vulkan 1.3 (one for 1.2 works if it has the extensions
-  Cafe needs, and Cafe names what is missing)
-- glibc 2.39 or newer, as in Ubuntu 24.04 or Debian 13, and `fusermount3` for the AppImage
-- a dump of the system files of your own Wii U
-- the decrypted `fw.img` body from the same console
-- a decrypted dump of a game you own, whose ticket is in the system dump
+- a dump of your console's system files (`storage_mlc01` and `system`, tested only on USA 5.5.6)
+- the **decrypted `fw.img` body** from that console (Cafe does not decrypt `fw.img`, this project provides no keys,
+  and the setup guide does not yet walk through decrypting it)
+- a decrypted dump of a game you own, whose ticket is in the system dump's `system/rights`
 
-1. Download `Cafe-x86_64.AppImage` from the [latest release](https://github.com/sunryze-git/rpxrecomp/releases/latest) into
-   a folder where it can stay.
-2. In your file manager, allow it to run as a program and open it. Accept the shortcut prompt to have Cafe in
-   the applications menu.
-3. Follow [Getting started](docs/getting-started.md). It says which folders to copy from the console and what
-   the firmware file is. Cafe asks for them in three steps, then compiles your first game, which takes several minutes.
+System requirements:
 
-If nothing opens, install your distribution's `fuse3` package, or run the file in a terminal with
-`--appimage-extract-and-run`. The [usage guide](docs/usage.md) covers updates, controls, settings and
-[building Cafe yourself](docs/usage.md#build-the-appimage).
+- Linux x86_64 with a Vulkan 1.3 driver (or Vulkan 1.2 with the extensions listed in [Graphics](docs/graphics.md);
+  tested on AMD RADV, Intel ANV and Mesa lavapipe; NVIDIA proprietary drivers have open test failures in
+  [#84](https://github.com/sunryze-git/rpxrecomp/issues/84))
+- glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13) and `fusermount3` if running the AppImage
 
-## How it works
+No prebuilt release binary is published yet. Build the self-contained Linux AppImage (requires Podman or Docker, Git,
+Make, Python 3.12+, curl, zstd and binutils):
+
+```sh
+git clone https://github.com/sunryze-git/rpxrecomp.git
+cd rpxrecomp
+make package
+```
+
+Or build the host directly from source (`make host`) using Nix (`shell.nix`) or the host packages listed in
+[Building and running](docs/usage.md#inputs). Once `Cafe-x86_64.AppImage` (or `build/recomp/host/cafe`) opens, follow
+[Getting started](docs/getting-started.md) to point Cafe at your console dump, firmware body and game folder.
+
+## Recompiler and runtime pipeline
 
 ![Compile: rpxrecomp and a compiler turn the game, the system apps and the firmware from your console into native libraries. Play: Cafe's host runtime runs those libraries and connects them to your PC.](docs/how-it-works.svg)
 
 Blue is the console's own software, recompiled. Orange is code written for this project.
 
-- **Compile.** rpxrecomp finds the functions in the console's programs and translates them to LLVM IR and C. A
-  compiler turns that into native code.
-- **Play.** Cafe loads the result next to its host runtime, which stands in for the console's kernels and hardware.
-  Graphics go through Vulkan.
+- **Compile.** rpxrecomp discovers functions in the console's binaries and emits LLVM IR (default on x86-64 and ARM64
+  Linux) and C, which Clang/GCC compile into native shared libraries.
+- **Play.** Cafe loads the compiled libraries next to its host runtime, which implements the console's kernel,
+  file/storage, audio, input and Vulkan graphics layers.
 
-[Architecture](docs/architecture.md) follows each part in more detail.
+See [Architecture](docs/architecture.md) for the full breakdown of each component.
 
 ## Features
 
-- **Library:** games with their updates and DLC, and [mods, saves and settings](docs/usage.md#cafe-interface) for each game
-- **System software:** the Wii U Menu, the HOME Menu and [several system apps](docs/titles.md#system-titles)
-- **Picture:** [internal resolution](docs/graphics.md#internal-resolution) up to 4x, anisotropic filtering, scaling filters and FXAA
-- **Controls:** [controllers](docs/runtime.md#controllers) through SDL3, keyboard and mouse, with GamePad motion and touch
-- **Problem reports:** a log viewer and [crash reports](docs/runtime.md#crash-reports) that cover both the game and the runtime
+- Game library with updates, DLC, [mods, saves and per-game settings](docs/usage.md#cafe-interface)
+- Recompiled system software including the Wii U Menu, the HOME Menu and [system apps](docs/titles.md#system-titles)
+- [Internal resolution](docs/graphics.md#internal-resolution) scaling up to 4x, anisotropic filtering, scaling filters
+  (including FSR 1.0 and CAS rewrites) and FXAA
+- [Controllers](docs/runtime.md#controllers) through SDL3, keyboard and mouse, with GamePad motion and touch
+- Built-in log viewer and [crash reports](docs/runtime.md#crash-reports) covering both guest and host stacks
 
-Nintendo Network services are not supported. [Known limits](docs/limits.md) lists other gaps. Linux x86_64 is
-the supported platform, and a [Windows build](docs/usage.md#windows) exists but is less complete.
+Nintendo Network services are not supported, and [Known limits](docs/limits.md) lists other gaps. Linux x86_64 is the
+supported platform; the [Windows cross-build](docs/usage.md#windows) currently fails during Qt Quick configuration
+([#191](https://github.com/sunryze-git/rpxrecomp/issues/191)).
 
 ## Documentation
 
@@ -101,21 +113,36 @@ You can work on the recompiler and run its tests without a Wii U, a dump or a GP
 make test-core
 ```
 
-The [contributor guide](CONTRIBUTING.md) lists the tools this needs, the full test suite and how to send a change. All
-changes go through pull requests. For help with setup, ask in
+The [contributor guide](CONTRIBUTING.md) lists the required tools, the full test suite and pull request rules. All
+changes go through pull requests. For setup help, ask in
 [Discussions](https://github.com/sunryze-git/rpxrecomp/discussions/categories/q-a).
 
-## Legal
+## Acknowledgements
 
-- This repository holds only original source code. It has no Nintendo code, firmware, keys or dumps.
-- You dump the files from your own console and build locally.
-- The recompiled output is derived from your dump, so do not redistribute it.
+This project builds on public Wii U research and prior open-source work:
+
+- [decaf-emu](https://github.com/decaf-emu/decaf-emu) for Wii U kernel, IPC and socket behavior references
+- [Cemu](https://github.com/cemu-project/Cemu) for RPX checksum compatibility (`moduleMatches`) and graphic pack patch format conventions
+- [wut](https://github.com/devkitPro/wut) for public Wii U OS headers and homebrew toolchain support used to run hardware behavior tests
+
+## Legal and third-party notices
+
+- This repository contains no Nintendo code, firmware, keys or dumps.
+- Third-party fonts, header-only dependencies and shader algorithm attributions are listed in
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- You dump the files from your own console and compile locally; do not redistribute recompiled output derived from
+  your dump.
 
 rpxrecomp is not affiliated with or endorsed by Nintendo.
 
-## License
+## Development notes and license
 
-Copyright (C) 2026 the rpxrecomp authors. Licensed under GPL-2.0-or-later, either version 2 of
-the License or, at your option, any later version. See [LICENSE](LICENSE).
+Copyright (C) 2026 the rpxrecomp authors. Source code is licensed under GPL-2.0-or-later, either version 2 of the
+License or, at your option, any later version (see [LICENSE](LICENSE)); the combined Linux AppImage binary is
+distributed under GPL-3.0-or-later terms due to Apache-2.0 OpenSSL and LGPL-3.0 Qt (see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-AI tools were involved in development.
+AI coding tools are used heavily during development for code generation, refactoring and review. Pull requests run
+automated Rust, C++, ASan/UBSan and host-build checks in CI (`make test-core` and `make host`), while Vulkan suites
+(`make test`) and retail-console behavior comparisons are run locally as needed. See
+[AI-assisted contributions](CONTRIBUTING.md#ai-assisted-contributions) for the review bar.

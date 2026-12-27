@@ -63,7 +63,8 @@ vec4 bicubic(vec2 p) {
     return sum;
 }
 
-// AMD FidelityFX Super Resolution 1.0: EASU, then RCAS on its output.
+// Rewrite of AMD FidelityFX Super Resolution 1.0 (EASU, then RCAS on its output).
+// Upstream algorithm: Copyright (c) 2021 Advanced Micro Devices, Inc. (MIT). See THIRD_PARTY_NOTICES.md.
 float luma(vec4 c) { return c.r * 0.5 + c.g + c.b * 0.5; }
 
 void easu_set(inout vec2 dir, inout float len, float w, float a, float b, float c, float d, float e) {
@@ -133,7 +134,8 @@ vec4 rcas(ivec2 p) {
     return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
 }
 
-// NVIDIA FXAA 3.11, quality preset 39, at the picture's own size.
+// Rewrite of NVIDIA FXAA 3.11, quality preset 39, at the picture's own size.
+// Upstream algorithm: Copyright (c) 2014-2015, NVIDIA CORPORATION (BSD-3-Clause). See THIRD_PARTY_NOTICES.md.
 float fxaa_luma(vec2 p) { return dot(bilinear(p).rgb, vec3(0.299, 0.587, 0.114)); }
 
 vec4 fxaa(ivec2 p) {
@@ -171,7 +173,8 @@ vec4 fxaa(ivec2 p) {
     return bilinear(pos + (horizontal ? vec2(0, side) : vec2(side, 0)) * offset);
 }
 
-// AMD FidelityFX CAS without scaling, with the diagonals and the green channel's weight for all three.
+// Rewrite of AMD FidelityFX CAS without scaling, with the diagonals and the green channel's weight for all three.
+// Upstream algorithm: Copyright (c) 2017-2019, 2020 Advanced Micro Devices, Inc. (MIT). See THIRD_PARTY_NOTICES.md.
 vec4 cas(ivec2 p) {
     vec4 e = texel(p);
     vec3 a = texel(p + ivec2(-1, -1)).rgb, b = texel(p + ivec2(0, -1)).rgb, c = texel(p + ivec2(1, -1)).rgb;

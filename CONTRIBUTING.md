@@ -26,13 +26,15 @@ Bug reports, tests, documentation, fixes and new features are welcome.
 - [Report a security issue privately](SECURITY.md).
 
 For compatibility reports, search by title and add results to the existing issue when possible.
-Describe what you tested so readers know how far you got. Choose a status:
+Describe what you tested so readers know how far you got, using the milestones in
+[Title compatibility](docs/titles.md):
 
-| Status | Meaning |
+| Milestone | Reached when |
 |---|---|
-| **Works** | The title boots, renders and supports basic navigation |
-| **Partial** | The title launches with issues |
-| **Doesn't boot** | The title fails to launch |
+| **Boots** | The title shows its first screen or menu |
+| **Gameplay** | The player controls the game itself, past menus and movies |
+| **Save and reload** | A save made in the game loads after a restart |
+| **Long play** | An hour or more without a restart |
 
 ## Triaging reports
 
@@ -75,16 +77,18 @@ out of the review.
 
 ## First checks
 
-On Linux x86_64, run the same checks as CI from the repository root:
+On Linux x86_64, pull request CI runs formatting, core tests and a host build:
 
 ```sh
+cargo fmt --check
 make test-core
+make host
 ```
 
-This target uses the tools on your PATH.
+`make test-core` uses the tools on your PATH and needs no GPU, Qt installation or console dump.
 
 - **Needs:** current stable Rust with Cargo (edition 2024), GCC 15 or newer, G++ with C++20 support,
-  GNU Make, binutils, Python 3 and Pillow.
+  Clang (for the default LLVM backend tests on Linux x86-64/ARM64), GNU Make, binutils, Python 3 and Pillow.
 - **Compiler:** the Rust tests invoke `cc` directly to compile generated C that uses `musttail`.
 - **Nix:** run `make shell` first.
 - **Not needed:** console files, a Vulkan driver or a display.
@@ -103,8 +107,9 @@ This target uses the tools on your PATH.
 
 ### Reading console code
 
-Test the console from the outside first. If that cannot answer a question about the system software,
-you may disassemble the smallest part that does, from your own dump.
+This project does not enforce a formal two-team clean-room separation. Test the console from the outside first.
+If that cannot answer a question about the system software, you may disassemble the smallest part that does,
+from your own dump.
 
 - Record the behavior in your own words, with the library, its version and the address. Do not
   commit, paste or translate the code.

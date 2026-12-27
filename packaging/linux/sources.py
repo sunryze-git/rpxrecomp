@@ -3,6 +3,7 @@
 Collects the source of what a package holds beside Cafe itself into one archive, to publish next to it. The two
 SOURCES.txt files of the AppDir name it: files that sources.lock pins, and Debian's source packages. Fails when
 one is missing or another file than it was. build.sh --sources runs it in the build container."""
+from collections import Counter
 import hashlib
 import http.client
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.parse
 import urllib.request
 
 DEBIAN = re.compile(r"https://snapshot\.debian\.org/package/([^/\s]+)/([^/\s]+)/")
@@ -36,8 +38,17 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def fetch(url, sha256, cache):
-    file = cache / url.rsplit("/", 1)[1]
+def archive_name(url, counts):
+    base = url.rsplit("/", 1)[1]
+    if counts[base] == 1:
+        return base
+    parts = [p for p in urllib.parse.urlparse(url).path.split("/") if p]
+    prefix = parts[1] if len(parts) >= 2 else parts[0]
+    return f"{prefix}-{base}"
+
+
+def fetch(url, sha256, cache, filename):
+    file = cache / filename
     if file.exists() and digest(file) == sha256:
         return file
     print(f"== {file.name}", flush=True)
@@ -93,11 +104,12 @@ def main():
     if not debian:
         fail("no Debian package is named")
 
-    files = {f"upstream/{url.rsplit('/', 1)[1]}": url for url in lock}
+    counts = Counter(url.rsplit("/", 1)[1] for url in lock)
+    files = {f"upstream/{archive_name(url, counts)}": url for url in lock}
     if len(files) != len(lock):
-        fail("two files in sources.lock have one name")
+        fail("two files in sources.lock resolve to one archive name")
     cache.mkdir(parents=True, exist_ok=True)
-    files = {name: fetch(url, lock[url], cache) for name, url in files.items()}
+    files = {name: fetch(url, lock[url], cache, name.removeprefix("upstream/")) for name, url in files.items()}
     for name, version in debian:
         for file in debian_source(name, version, cache / "debian" / name):
             files[f"debian/{file.name}"] = file

@@ -12,6 +12,7 @@ fcf78dd9656c10eb8cf9fbd5f59a0b6b01386205fe1934b3b287a0a1898145c0  https://gcc.gn
 feced2d430dd5a97805fa289fed3fc8ff2b094c02d05287fd6133e7f1f0ec926  https://gcc.gnu.org/pub/gcc/infrastructure/mpfr-4.1.0.tar.bz2
 4c4f6df4647c9f01f871d7edd3716d8aeeffda9d22ffbebe3fccd95a6ab52c95  https://github.com/AppImage/type2-runtime/archive/refs/tags/20251108.tar.gz
 37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3  https://github.com/facebook/zstd/archive/v1.5.7.tar.gz
+4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e  https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
 941eff558fc74f248745fb7df367640cf89a8457f216dae498a74ae14b6ba6f7  https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
 70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0  https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz
 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz

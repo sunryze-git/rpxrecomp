@@ -51,7 +51,7 @@ mkdir -p "$out"
 exec 9>"$out/lock"
 flock --nonblock 9 || die "another build is using $out"
 echo "== build environment"
-"${engine[@]}" build -t localhost/cafe-appimage-builder "$here/builder"
+"${engine[@]}" build -f "$here/builder/Containerfile" -t localhost/cafe-appimage-builder "$here/builder"
 image=$("${engine[@]}" image inspect --format '{{.Id}}' localhost/cafe-appimage-builder)
 image=${image#sha256:}
 # Objects from another environment must not be reused: make does not see that its compiler changed.

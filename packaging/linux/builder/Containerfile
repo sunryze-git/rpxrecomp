@@ -65,6 +65,7 @@ RUN cd /tmp && for part in headers loader; do \
             -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_SYSCONFDIR=/etc \
         && cmake --build "$part/build" --parallel 4 && cmake --install "$part/build" || exit 1; \
     done && ldconfig \
+    && install -Dm644 headers/LICENSE.md /usr/share/doc/vulkan-headers/LICENSE.md \
     && install -Dm644 loader/LICENSE.txt /usr/share/doc/vulkan-loader/LICENSE.txt && rm -rf headers loader
 
 ADD --checksum=sha256:60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427 \

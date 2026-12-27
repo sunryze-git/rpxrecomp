@@ -102,12 +102,11 @@ Everything else is optional and has a fallback:
 | AMD Radeon RX 9070 XT (RADV) | Mesa 26.3.1 | Vulkan 1.3, and 1.2 through `RECOMP_VK_HIDE=Vulkan1.3` |
 | Intel UHD 630, Coffee Lake (ANV) | Mesa 26.1.8 | Vulkan 1.3 |
 | CPU (lavapipe) | Mesa 26.3.2, LLVM 21 | Vulkan 1.3 |
+| NVIDIA GeForce RTX 3050 (proprietary) | Linux proprietary driver | Tested with open raster and resource test failures ([#84](https://github.com/sunryze-git/rpxrecomp/issues/84)) |
 
-From the feature list, we also expect these to work, though nobody has tried them:
-
-- AMD GCN and newer on RADV
-- NVIDIA Maxwell (GTX 750, 900 series) and newer on a 2022 or later proprietary driver
-- Intel Gen9 (Skylake) and newer on ANV
+From the feature list, we also expect AMD GCN+ on RADV and Intel Gen9+ (Skylake and newer) on ANV to work,
+though older generations have not been tried. NVIDIA proprietary drivers currently have unresolved test
+failures tracked in [#84](https://github.com/sunryze-git/rpxrecomp/issues/84).
 
 NVIDIA Kepler is untested. Intel's Gen7 and Gen8 parts (Ivy Bridge to Broadwell, `intel_hasvk`) are not
 supported: the driver lacks the descriptor indexing the renderer requires, so they are rejected.

@@ -22,8 +22,8 @@ Keep the AppImage in a permanent folder. Allow execution in its file properties 
 Cafe offers to add itself to the applications menu. To update, close Cafe and replace the file.
 If you move it, open it once from its new location so the shortcut follows it.
 
-[Download it](https://github.com/sunryze-git/rpxrecomp/releases/latest), or [build it](#build-the-appimage). To check a
-download, put its `.sha256` file beside it and run `sha256sum --check Cafe-x86_64.AppImage.sha256`. If nothing
+No prebuilt release binary is published yet; [build the AppImage](#build-the-appimage) from source. Once releases
+are published, you can verify a download with `sha256sum --check Cafe-x86_64.AppImage.sha256`. If nothing
 opens, install your distribution's `fuse3` package, or run the file in a terminal with
 `--appimage-extract-and-run`. The AppImage needs glibc 2.39 or newer.
 
@@ -82,14 +82,16 @@ The host build needs:
 - The Vulkan headers and loader, and Vulkan Memory Allocator
 - shaderc
 - zlib
-- OpenSSL's libcrypto
+- OpenSSL (`libssl` and `libcrypto`)
 - FFmpeg's libavcodec and libavutil, for H.264 video decoding
 - Rust (`cargo`)
 - A C++20 compiler
 
 Building titles from source on x86-64 or ARM64 Linux also needs Clang, for the default [LLVM backend](#options).
 
-The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `scripts/shell.sh`.
+The `Makefile` and `scripts/*.sh` enter `shell.nix` automatically through `scripts/shell.sh` when Nix is
+installed. On Linux systems without Nix, `scripts/shell.sh` runs directly when the required build tools and
+`pkg-config` packages above are installed on your `PATH`.
 
 ## Make targets
 
@@ -644,12 +646,18 @@ rpxrecomp set.rpx erreula.rpl -o out
 | `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
 | `--trace-pc` | Make the generated code record the guest address of each instruction in the context. Uses the C backend |
+| `--strict` | Fail with a non-zero exit status if any relocations are skipped, branches leave known code, or unsupported instructions are encountered |
 | `--process <name> ...` | With `rpxrecomp iosu`: which IOSU processes to build. See [IOSU processes](runtime.md#iosu-processes) |
 | `--listing <file>` | With `rpxrecomp iosu`: write the instructions the analysis reached, and build nothing |
 
 `rpxrecomp --help` has the rest.
 
 ## Windows
+
+> [!WARNING]
+> The Windows cross-build is currently broken during Qt Quick configuration with the MSYS2 `mingw64` sysroot
+> ([#191](https://github.com/sunryze-git/rpxrecomp/issues/191)). The instructions below are kept for reference
+> while that issue is open.
 
 Cafe and the bundles cross-compile for Windows x86-64 from Linux. The recompiler itself still runs
 on Linux.

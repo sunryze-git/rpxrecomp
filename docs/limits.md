@@ -29,8 +29,8 @@ the default for a title directory when the system libraries include `coreinit.rp
 
 - A higher-priority thread preempts a running one, but only at a point where the running code checks for
   interrupts: the end of a loop pass, or when it enables interrupts again. Straight code runs on until then.
-- A file request holds its core until the host has done the work. No other thread of that core runs meanwhile, while on
-  the console the core [stays free](console-behavior.md#file-requests).
+- File requests run on a per-process host worker thread so the calling core stays free, though host reads finish in tens
+  of microseconds rather than the milliseconds seen on the console's SD card ([file requests](console-behavior.md#file-requests)).
 
 Other builds use the host coreinit, for example a single RPX file by default. They are more limited:
 
@@ -52,6 +52,11 @@ Other builds use the host coreinit, for example a single RPX file by default. Th
 ## Textures and shaders
 
 - Vertex and pixel shaders can sample tiled textures and rendered mip levels.
+- In the HLE GX2 path (`--gx2 hle`), `GX2SetTVScale`, `GX2SetDRCScale`, `GX2SetTVGamma` and `GX2SetDRCGamma` are
+  no-ops that log once when called.
+- Other unimplemented static imports and dynamic export stubs log once and return `0` (except FS calls, which return
+  unsupported status). Set `RECOMP_FAIL_ON_UNIMPLEMENTED=1` to abort on the first unimplemented static import, dynamic
+  export stub, or logged no-op HLE stub instead.
 - Guest-memory texture uploads include the mip chain, volume textures included.
 - A program that reads a drawn color image with the CPU can get the old memory. Drawn pixels stay on the GPU until the
   renderer itself needs them in guest memory, and `GX2Invalidate` and `GX2DrawDone` do not copy them back

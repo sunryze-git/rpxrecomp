@@ -28,6 +28,7 @@ A revision is given where it was recorded.
 `0005000010176900`
 
 - The maintainer played the tutorial by hand, including swimming in ink ([#16](https://github.com/sunryze-git/rpxrecomp/issues/16), [#17](https://github.com/sunryze-git/rpxrecomp/issues/17)). The dated result is a later timing run that reached it.
+- Can hang at launch under CPU load ([#250](https://github.com/sunryze-git/rpxrecomp/issues/250); hung in 22 of 45 constrained-CPU starts).
 - Later scenes are not checked, and brightness has not been compared with a console.
 - In the tutorial, brightness stays the same at 0.5x, 1x, 2x and 4x internal resolution ([#19](https://github.com/sunryze-git/rpxrecomp/issues/19)).
 
@@ -36,6 +37,7 @@ A revision is given where it was recorded.
 `000500001010EC00`
 
 - Timing runs load a race and draw its start ([#10](https://github.com/sunryze-git/rpxrecomp/issues/10)). Driving and finishing a race are not recorded.
+- Can crash during loading ([#291](https://github.com/sunryze-git/rpxrecomp/issues/291)).
 
 ### New Super Mario Bros. U
 

@@ -32,6 +32,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_TRACE_DIR` | directory | Enable asynchronous import tracing to a new directory. An [isolated](runtime.md#isolation) title can write to the folder it is in, so that must not be your home folder or one above it. Combine with `RECOMP_TRACE` to delay capture |
 | `RECOMP_TRACE_ASYNC` | `1` | Create a trace directory beside the crash reports. An explicit `RECOMP_TRACE_DIR` takes precedence |
 | `RECOMP_SUMMARY` | set | Print call counts per imported function at exit |
+| `RECOMP_FAIL_ON_UNIMPLEMENTED` | `1` | Abort immediately when a guest calls an unresolved static import, dynamic export stub, or logged no-op HLE stub |
 | `RECOMP_CRASH_DIR` | directory | Directory for crash reports, the default IOSU log and screenshots. Default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs` |
 | `RECOMP_PPC_LOG` | file, or `-` | File for the PowerPC side's system log (`OSReport` and the kernel's messages). Default stdout, `-` for stderr |
 | `RECOMP_KERNEL_LOG` | set | Log each system call of the recompiled coreinit with its arguments and results, kernel messages and rendezvous arrivals |
