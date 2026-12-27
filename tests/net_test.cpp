@@ -2,10 +2,11 @@
 // the IOS layer to a host peer, with stand-ins for the rest of the runtime. Also /dev/net/ifmgr/ncl and
 // the connection profiles. `net_test offline` checks the devices with RECOMP_NETWORK=0,
 // `net_test default` without it, and `net_test policy` which destinations they refuse by default.
+#include "check.h"
 #include "fs.h"
 #include "ios.h"
 #include "net.h"
-#include "runtime.h"
+#include "process_stubs.h"
 #include "ucdb.h"
 #include <arpa/inet.h>
 #include <chrono>
@@ -41,10 +42,6 @@ std::mutex g_calls_lock;
 std::condition_variable g_calls_changed;
 std::vector<GuestCall> g_calls;
 
-std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
-    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
-    return types;
-}
 std::string g_vol;
 std::string g_logged; // every line logged, formats only
 } // namespace
@@ -53,20 +50,6 @@ __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
 thread_local const char *tls_host_function;
 
-size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
-    local_types().emplace_back(create, destroy);
-    return local_types().size() - 1;
-}
-Process::Process(bool) {
-    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
-}
-Process::~Process() {
-    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
-}
-void ppc_no_process(const char *caller) {
-    fprintf(stderr, "%s has no guest process\n", caller);
-    abort();
-}
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
 void log_line(const char *format, ...) {
     g_logged += format;
@@ -123,15 +106,6 @@ UcDb &ucdb() {
 }
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(condition)                                                            \
-    do {                                                                            \
-        if (!(condition)) {                                                         \
-            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
-            g_failures++;                                                           \
-        }                                                                           \
-    } while (0)
 
 int32_t call(const char *name, std::initializer_list<uint32_t> args) {
     PPCContext c{};
