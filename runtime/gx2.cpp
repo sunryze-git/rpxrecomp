@@ -828,10 +828,30 @@ HLE(GX2SetTVEnable) { g_gx2->output_enabled[display::kTv] = ARG(0) != 0; }
 HLE(GX2SetDRCEnable) { g_gx2->output_enabled[display::kDrc] = ARG(0) != 0; }
 HLE(GX2SetTVBuffer) {}
 HLE(GX2SetDRCBuffer) {}
-HLE(GX2SetTVScale) {}
-HLE(GX2SetDRCScale) {}
-HLE(GX2SetTVGamma) {}
-HLE(GX2SetDRCGamma) {}
+template <size_t N>
+void log_gx2_stub_once(std::atomic<bool> &logged, const char (&name)[N]) {
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        log_line("unimplemented gx2::%s (no-op in HLE)", name);
+    if (fail_on_unimplemented())
+        fatal("unimplemented gx2::%s (RECOMP_FAIL_ON_UNIMPLEMENTED=1)", name);
+}
+
+HLE(GX2SetTVScale) {
+    static std::atomic<bool> logged;
+    log_gx2_stub_once(logged, "GX2SetTVScale");
+}
+HLE(GX2SetDRCScale) {
+    static std::atomic<bool> logged;
+    log_gx2_stub_once(logged, "GX2SetDRCScale");
+}
+HLE(GX2SetTVGamma) {
+    static std::atomic<bool> logged;
+    log_gx2_stub_once(logged, "GX2SetTVGamma");
+}
+HLE(GX2SetDRCGamma) {
+    static std::atomic<bool> logged;
+    log_gx2_stub_once(logged, "GX2SetDRCGamma");
+}
 HLE(GX2InitColorBufferRegs) {}
 HLE(GX2InitDepthBufferRegs) {}
 HLE(GX2InitDepthBufferHiZEnable) {}

@@ -68,6 +68,13 @@ void crash_thread_init();
 // Writes a crash report for a fatal error on this thread.
 void crash_report(const char *reason);
 void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
+inline bool fail_on_unimplemented() {
+    static const bool enabled = [] {
+        const char *v = getenv("RECOMP_FAIL_ON_UNIMPLEMENTED");
+        return v && *v && strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
 // The host output volume, 0 to 1, over what the guest mixes. Any thread.
 void audio_set_volume(float volume);
 // The same for one device's mix before they are summed: 0 the TV, 1 the GamePad. Any thread.

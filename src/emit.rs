@@ -26,6 +26,8 @@ pub struct Options {
     /// Tests for a pending interrupt at loop back-edges, for a program that runs all of coreinit.
     pub interrupt_tests: bool,
     pub real_gx2: bool,
+    /// Reject incomplete translations before publishing generated files.
+    pub strict: bool,
 }
 
 /// The guest processes one host process can hold. Each has its own 4 GiB guest address space at
@@ -1235,6 +1237,13 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         options.app,
         slot.mem_base()
     );
+    if options.strict && (stats.bad_branches != 0 || !stats.unsupported.is_empty()) {
+        let unsupported: usize = stats.unsupported.values().sum();
+        return Err(io::Error::other(format!(
+            "--strict: incomplete translation (0 skipped relocations, {} bad branches, {unsupported} unsupported instructions)",
+            stats.bad_branches
+        )));
+    }
     output.makefile(&makefile, "recomp")?;
     Ok(stats)
 }

@@ -259,13 +259,45 @@ impl Rpx {
         let shnum = be16(file, 0x30) as usize;
         let shstrndx = be16(file, 0x32) as usize;
 
-        let mut sections = Vec::with_capacity(shnum);
-        let mut name_offsets = Vec::with_capacity(shnum);
+        // No Wii U RPX/RPL section or combined inflated image exceeds 256 MiB.
+        const MAX_SECTION_BYTES: u32 = 256 * 1024 * 1024;
+        const MAX_TOTAL_INFLATED_BYTES: usize = 256 * 1024 * 1024;
+        let mut total_inflated: usize = 0;
         for i in 0..shnum {
             let h = shoff + i * shentsize;
             if h + 40 > file.len() {
                 return Err("section header out of range".into());
             }
+            let kind = be32(file, h + 4);
+            let flags = be32(file, h + 8);
+            let offset = be32(file, h + 16) as usize;
+            let size = be32(file, h + 20);
+            if kind != SHT_NOBITS && offset != 0 && size != 0 && flags & SHF_RPL_ZLIB != 0 {
+                let raw = file
+                    .get(offset..offset + size as usize)
+                    .ok_or("section data out of range")?;
+                if raw.len() < 4 {
+                    return Err(format!("section {i}: compressed data is too short"));
+                }
+                let declared = be32(raw, 0);
+                if declared > MAX_SECTION_BYTES {
+                    return Err(format!(
+                        "section {i}: inflated size {declared} exceeds limit"
+                    ));
+                }
+                total_inflated = total_inflated.saturating_add(declared as usize);
+                if total_inflated > MAX_TOTAL_INFLATED_BYTES {
+                    return Err(format!(
+                        "section {i}: total inflated size exceeds limit ({MAX_TOTAL_INFLATED_BYTES} bytes)"
+                    ));
+                }
+            }
+        }
+
+        let mut sections = Vec::with_capacity(shnum);
+        let mut name_offsets = Vec::with_capacity(shnum);
+        for i in 0..shnum {
+            let h = shoff + i * shentsize;
             let kind = be32(file, h + 4);
             let flags = be32(file, h + 8);
             if kind == SHT_RPL_IMPORTS && flags & SHF_RPL_TLS != 0 {
@@ -283,11 +315,9 @@ impl Rpx {
                     .get(offset..offset + size as usize)
                     .ok_or("section data out of range")?;
                 if flags & SHF_RPL_ZLIB != 0 {
-                    if raw.len() < 4 {
-                        return Err(format!("section {i}: compressed data is too short"));
-                    }
                     mem_size = be32(raw, 0);
                     flate2::read::ZlibDecoder::new(&raw[4..])
+                        .take(u64::from(mem_size) + 1)
                         .read_to_end(&mut data)
                         .map_err(|e| format!("section {i}: inflate failed: {e}"))?;
                     if data.len() != mem_size as usize {
@@ -297,12 +327,16 @@ impl Rpx {
                     data = raw.to_vec();
                 }
             }
+            let addr = be32(file, h + 12);
+            if flags & SHF_ALLOC != 0 && addr.checked_add(mem_size).is_none() {
+                return Err(format!("section {i}: address range overflows 32 bits"));
+            }
             name_offsets.push(be32(file, h) as usize);
             sections.push(Section {
                 name: String::new(),
                 kind,
                 flags: flags & !SHF_RPL_ZLIB,
-                addr: be32(file, h + 12),
+                addr,
                 size: mem_size,
                 raw_data: data.clone(),
                 data,
@@ -419,7 +453,7 @@ impl Rpx {
         {
             if section.is_code() == code {
                 low = low.min(section.addr);
-                high = high.max(section.addr + section.size);
+                high = high.max(section.addr.saturating_add(section.size));
             }
         }
         (low, high)
@@ -1187,5 +1221,114 @@ mod tests {
                 "relocation kind {kind}"
             );
         }
+    }
+
+    fn elf_with_sections(sections: &[(u32, u32, u32, u32, &[u8])]) -> Vec<u8> {
+        let mut file = vec![0; 0x34];
+        file[..6].copy_from_slice(b"\x7fELF\x01\x02");
+        file[0x12..0x14].copy_from_slice(&20u16.to_be_bytes());
+        file[0x18..0x1C].copy_from_slice(&0x0200_0000u32.to_be_bytes());
+        let mut table = Vec::new();
+        for &(name, kind, flags, addr, data) in sections {
+            let offset = if data.is_empty() || kind == SHT_NOBITS {
+                0
+            } else {
+                file.len() as u32
+            };
+            let size = if kind == SHT_NOBITS {
+                addr.wrapping_neg().max(0x2000)
+            } else {
+                data.len() as u32
+            };
+            if kind != SHT_NOBITS {
+                file.extend_from_slice(data);
+            }
+            for word in [name, kind, flags, addr, offset, size, 0, 0, 4, 0] {
+                table.extend(word.to_be_bytes());
+            }
+        }
+        let headers = file.len() as u32;
+        file[0x20..0x24].copy_from_slice(&headers.to_be_bytes());
+        file.extend(table);
+        let count = sections.len() as u16;
+        for (at, value) in [(0x2E, 40u16), (0x30, count), (0x32, count - 1)] {
+            file[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        file
+    }
+
+    #[test]
+    fn compressed_section_rejects_oversized_and_bomb_inputs() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let names = b"\0.text\0.shstrtab\0";
+
+        // Declared size above the 256 MiB cap is rejected before inflating.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&0x2000_0000u32.to_be_bytes());
+        let mut enc = ZlibEncoder::new(&mut huge, Compression::fast());
+        enc.write_all(&[0u8; 16]).unwrap();
+        enc.finish().unwrap();
+        let file = elf_with_sections(&[
+            (0, 0, 0, 0, &[]),
+            (
+                1,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_EXECINSTR | SHF_RPL_ZLIB,
+                0x0200_0000,
+                &huge,
+            ),
+            (7, SHT_STRTAB, 0, 0, names),
+        ]);
+        let err = Rpx::parse(&file).err().expect("expected oversized error");
+        assert!(err.contains("exceeds limit"), "{err}");
+
+        // Stream that expands past its declared size stops at mem_size + 1 and errors.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&16u32.to_be_bytes());
+        let mut enc = ZlibEncoder::new(&mut bomb, Compression::best());
+        enc.write_all(&vec![0u8; 64 * 1024]).unwrap();
+        enc.finish().unwrap();
+        let file = elf_with_sections(&[
+            (0, 0, 0, 0, &[]),
+            (
+                1,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_EXECINSTR | SHF_RPL_ZLIB,
+                0x0200_0000,
+                &bomb,
+            ),
+            (7, SHT_STRTAB, 0, 0, names),
+        ]);
+        let err = Rpx::parse(&file).err().expect("expected bomb error");
+        assert!(err.contains("inflated size mismatch"), "{err}");
+
+        // Multiple sections claiming 100 MiB each exceed the 256 MiB total inflated cap before inflating.
+        let mut big = Vec::new();
+        big.extend_from_slice(&(100u32 * 1024 * 1024).to_be_bytes());
+        let mut enc = ZlibEncoder::new(&mut big, Compression::fast());
+        enc.write_all(&[0u8; 8]).unwrap();
+        enc.finish().unwrap();
+        let file = elf_with_sections(&[
+            (0, 0, 0, 0, &[]),
+            (1, SHT_PROGBITS, SHF_ALLOC | SHF_RPL_ZLIB, 0x1000_0000, &big),
+            (1, SHT_PROGBITS, SHF_ALLOC | SHF_RPL_ZLIB, 0x2000_0000, &big),
+            (1, SHT_PROGBITS, SHF_ALLOC | SHF_RPL_ZLIB, 0x3000_0000, &big),
+            (7, SHT_STRTAB, 0, 0, names),
+        ]);
+        let err = Rpx::parse(&file).err().expect("expected total cap error");
+        assert!(err.contains("total inflated size exceeds limit"), "{err}");
+    }
+
+    #[test]
+    fn loaded_section_rejects_u32_address_overflow() {
+        let names = b"\0.bss\0.shstrtab\0";
+        let file = elf_with_sections(&[
+            (0, 0, 0, 0, &[]),
+            (1, SHT_NOBITS, SHF_ALLOC, 0xFFFF_F000, &[]),
+            (6, SHT_STRTAB, 0, 0, names),
+        ]);
+        let err = Rpx::parse(&file).err().expect("expected overflow error");
+        assert!(err.contains("overflows 32 bits"), "{err}");
     }
 }

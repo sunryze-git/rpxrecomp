@@ -518,6 +518,8 @@ thread_local Stub *tls_stub;
 void call_stub(PPCContext *c) {
     if (!tls_stub->reported.exchange(true, std::memory_order_relaxed))
         log_line("unimplemented dynamic export %s", tls_stub->name.c_str());
+    if (fail_on_unimplemented())
+        fatal("unimplemented dynamic export %s (RECOMP_FAIL_ON_UNIMPLEMENTED=1)", tls_stub->name.c_str());
     c->r[3] = 0;
 }
 
@@ -600,6 +602,8 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
         if ((tracing && !g_import_trace) || prev == 0)
             log_line("unimplemented %s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4],
                      c->r[5], c->r[6], c->lr);
+        if (fail_on_unimplemented())
+            fatal("unimplemented import %s::%s (RECOMP_FAIL_ON_UNIMPLEMENTED=1)", import.lib, import.name);
         // An FS call that reported success would leave its outputs unset and post no completion.
         c->r[3] = returns_fs_status(import.lib, import.name) ? (uint32_t)kFsStatusUnsupportedCommand : 0;
         return;

@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> [-o <output-dir>] [--mods-dir <dir> ...] [--storage <dir>] [--no-build | --keep-build] [--nand]
        rpxrecomp <program.rpx> [library.rpl ...] [-o <output-dir>] [--no-build | --keep-build]
-options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
+options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp nand init | install | migrate | verify | upgrade
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build | --keep-build]
@@ -47,7 +47,7 @@ fn load(
             // All guest threads start with the main executable's r13 and r2.
             module.sda_base = main.sda_base;
             module.sda2_base = main.sda2_base;
-            placed.shift_for(&module, index)
+            placed.shift_for(&module, index)?
         } else {
             rpx::Shift::default()
         };
@@ -97,19 +97,28 @@ impl Placed {
 
     /// The shift that puts a module's code and data after those placed so far. A kind of section
     /// that no module has yet stays at its link address, as the first module's does.
-    fn shift_for(&self, linked: &rpx::Rpx, index: usize) -> rpx::Shift {
-        let (code_start, _) = linked.extent(true);
-        let (data_start, _) = linked.extent(false);
-        let after = |end: u32, align: u32, start: u32| match end {
-            0 => 0,
-            _ => end.next_multiple_of(align).wrapping_sub(start),
+    fn shift_for(&self, linked: &rpx::Rpx, index: usize) -> Result<rpx::Shift, String> {
+        let (code_start, code_end) = linked.extent(true);
+        let (data_start, data_end) = linked.extent(false);
+        let after = |end: u32, align: u32, start: u32, mod_end: u32| -> Result<u32, String> {
+            if end == 0 || mod_end == 0 {
+                return Ok(0);
+            }
+            let aligned = end
+                .checked_next_multiple_of(align)
+                .ok_or_else(|| format!("placed address {end:#x} overflows alignment {align:#x}"))?;
+            let span = mod_end.saturating_sub(start);
+            aligned.checked_add(span).ok_or_else(|| {
+                format!("placed module end overflows 32 bits at {aligned:#x} + {span:#x}")
+            })?;
+            Ok(aligned.wrapping_sub(start))
         };
-        rpx::Shift {
-            code: after(self.code_end, 0x10_0000, code_start),
-            data: after(self.data_end, 0x1_0000, data_start),
+        Ok(rpx::Shift {
+            code: after(self.code_end, 0x10_0000, code_start, code_end)?,
+            data: after(self.data_end, 0x1_0000, data_start, data_end)?,
             // Import tables of up to 63 libraries fit below the runtime's host addresses at 0xC8000000.
             tables: index as u32 * 0x0020_0000,
-        }
+        })
     }
 }
 
@@ -325,6 +334,94 @@ mod tests {
     }
 
     #[test]
+    fn strict_rejects_unsupported_instructions_and_shift_rejects_overflow() {
+        let placed = Placed {
+            code_end: 0xFFFF_F800,
+            data_end: 0,
+        };
+        let dummy = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        let err = placed
+            .shift_for(&dummy, 1)
+            .err()
+            .expect("expected overflow");
+        assert!(err.contains("overflows"), "{err}");
+
+        let near_end = Placed {
+            code_end: 0xFFE0_0000,
+            data_end: 0,
+        };
+        let mut huge_span = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        huge_span.sections[0].size = 0x0030_0000;
+        let err = near_end
+            .shift_for(&huge_span, 1)
+            .err()
+            .expect("expected module end overflow");
+        assert!(err.contains("placed module end overflows"), "{err}");
+
+        // Replace the blr word in minimal_rpx() with an invalid opcode word (0x0000_0000).
+        let mut bad_rpx = minimal_rpx();
+        let blr = 0x4E80_0020u32.to_be_bytes();
+        let pos = bad_rpx
+            .windows(4)
+            .position(|w| w == blr)
+            .expect("blr in minimal_rpx");
+        bad_rpx[pos..pos + 4].copy_from_slice(&0u32.to_be_bytes());
+
+        let root = std::env::temp_dir().join(format!("rpx-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let good_input = root.join("good.rpx");
+        let bad_input = root.join("bad.rpx");
+        let out = root.join("out");
+        std::fs::write(&good_input, minimal_rpx()).unwrap();
+        std::fs::write(&bad_input, &bad_rpx).unwrap();
+        let runtime = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
+
+        // First produce a valid standalone bundle into `out`.
+        let good_args = [
+            good_input.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--runtime",
+            runtime,
+            "--backend",
+            "c",
+            "--no-build",
+        ];
+        run(good_args.into_iter().map(String::from)).unwrap();
+        let makefile_before = std::fs::read(out.join("Makefile")).unwrap();
+        let sources_before = std::fs::read(out.join("app.sources")).unwrap();
+
+        // A failing --strict run into the same directory must not clobber Makefile or .sources.
+        let bad_args = [
+            bad_input.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--runtime",
+            runtime,
+            "--backend",
+            "c",
+            "--no-build",
+            "--strict",
+        ];
+        let err = run(bad_args.into_iter().map(String::from)).unwrap_err();
+        assert!(err.contains("--strict: incomplete translation"), "{err}");
+        assert_eq!(
+            std::fs::read(out.join("Makefile")).unwrap(),
+            makefile_before
+        );
+        assert_eq!(
+            std::fs::read(out.join("app.sources")).unwrap(),
+            sources_before
+        );
+
+        // --help and -h exit cleanly.
+        run(["--help"].into_iter().map(String::from)).unwrap();
+        run(["-h"].into_iter().map(String::from)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn describes_a_mod_as_it_is_read() {
         let root = std::env::temp_dir().join(format!("rpx-describe-mod-{}", std::process::id()));
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -442,7 +539,7 @@ mod tests {
         placed.add(&code_only);
         placed.add(&data_only);
         let next = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
-        let shift = placed.shift_for(&next, 2);
+        let shift = placed.shift_for(&next, 2).unwrap();
         // Code ends at 0x02000400 in the first module, which the data-only one leaves alone.
         assert_eq!(shift.code, 0x0210_0000 - 0x0200_0000);
         assert_eq!(shift.tables, 0x0040_0000);
@@ -450,7 +547,7 @@ mod tests {
         with_data.add_data(0x1000_0000, &[0; 4]);
         // Data ends at 0x10010004 in the second one.
         assert_eq!(
-            placed.shift_for(&with_data, 2).data,
+            placed.shift_for(&with_data, 2).unwrap().data,
             0x1002_0000 - 0x1000_0000
         );
     }
@@ -462,7 +559,7 @@ mod tests {
         let code_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
         let mut placed = Placed::default();
         placed.add(&code_only);
-        let shift = placed.shift_for(&next, 1);
+        let shift = placed.shift_for(&next, 1).unwrap();
         assert_eq!(shift.code, 0x0210_0000 - 0x0200_0000);
         assert_eq!(shift.data, 0);
         let mut data_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
@@ -470,7 +567,7 @@ mod tests {
         data_only.add_data(0x1000_0000, &[0; 4]);
         let mut placed = Placed::default();
         placed.add(&data_only);
-        let shift = placed.shift_for(&next, 1);
+        let shift = placed.shift_for(&next, 1).unwrap();
         assert_eq!(shift.code, 0);
         assert_eq!(shift.data, 0x1001_0000 - 0x1000_0000);
     }
@@ -587,6 +684,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         slot: None,
         interrupt_tests: false,
         real_gx2: false,
+        strict: false,
     };
     let mut args = args.peekable();
     if args.next_if(|arg| arg == "nand").is_some() {
@@ -630,7 +728,12 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     _ => return Err("--backend requires c or llvm".into()),
                 }
             }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
             "--trace-pc" => options.trace_pc = true,
+            "--strict" => options.strict = true,
             "--slot" => {
                 let name = args.next().ok_or(USAGE)?;
                 options.slot = Some(emit::Slot::parse(&name).ok_or(USAGE)?);
@@ -1032,6 +1135,7 @@ fn recompile(
     }
     let mut modules = Vec::new();
     let mut import_base = 0;
+    let mut skipped_relocs = 0usize;
     for (index, (name, rpx)) in loaded.iter().enumerate() {
         let mut overrides = match coreinit {
             _ if index >= first_system_module && name.eq_ignore_ascii_case("snd_core") => {
@@ -1066,6 +1170,7 @@ fn recompile(
         for (kind, count) in &rpx.skipped_relocs {
             println!("warning: {name}: skipped {count} relocations of type {kind}");
         }
+        skipped_relocs += rpx.skipped_relocs.values().sum::<usize>();
         modules.push(emit::Module {
             name: name.clone(),
             program,
@@ -1073,6 +1178,11 @@ fn recompile(
             overrides,
         });
         import_base += rpx.imports.len();
+    }
+    if options.strict && skipped_relocs != 0 {
+        return Err(format!(
+            "--strict: incomplete translation ({skipped_relocs} skipped relocations, 0 bad branches, 0 unsupported instructions)"
+        ));
     }
     let files = output::Output::new(output, inputs).map_err(|e| e.to_string())?;
     let stats = emit::write(&modules, files, options).map_err(|e| e.to_string())?;

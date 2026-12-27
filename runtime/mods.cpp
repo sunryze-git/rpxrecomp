@@ -249,10 +249,12 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
       try {
         size_t z = 0;
         long long v = std::stoll(val, &z, 10);
-        if (z != val.size() || v < INT32_MIN || v > INT32_MAX)
-          throw 1;
+        if (z != val.size() || v < INT32_MIN || v > INT32_MAX) {
+          error = "invalid priority";
+          return false;
+        }
         m.priority = (int32_t)v;
-      } catch (...) {
+      } catch (const std::exception &) {
         error = "invalid priority";
         return false;
       }
