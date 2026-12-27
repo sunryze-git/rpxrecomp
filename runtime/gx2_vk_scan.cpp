@@ -4,9 +4,10 @@
 namespace gx2::vk {
 namespace {
 void validate_rgba(const Surface &s, VkExtent2D extent) {
+    // Stored MSAA color targets already contain resolved rows in guest memory.
     const uint32_t format = s.format;
     if (!s.image || !extent.width || !extent.height || extent.width > s.width || extent.height > s.height ||
-        (format != 0x1a && format != 0x41a) || s.aa || s.depth != 1)
+        (format != 0x1a && format != 0x41a) || s.aa > 3 || s.depth != 1)
         throw std::invalid_argument("incompatible guest scan surface");
 }
 }
