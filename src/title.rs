@@ -109,13 +109,12 @@ pub(crate) fn remove_abandoned(parent: &Path) -> io::Result<()> {
 
 /// System libraries recompiled with every title, from the OS title's `code` directory.
 const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
-/// System libraries that are PowerPC code only, or whose IOSU requests go to devices emulated on the
-/// host (runtime/ios.h) or to recompiled IOSU processes (runtime/iosu.h). Each is recompiled with a
-/// title when one of its modules imports it or names it, as `<name>` or `<name>.rpl`.
-const ON_DEMAND_LIBRARIES: [&str; 20] = [
+/// Recompile a library when one of the title's modules imports it or names it as `<name>` or
+/// `<name>.rpl`. Its IOSU requests still need a host device or a recompiled IOSU process.
+const ON_DEMAND_LIBRARIES: [&str; 21] = [
     "proc_ui", "sysapp", "nn_sl", "nn_olv", "zlib125", "nsysuvd", "drmapp", "nn_idbe", "nn_act",
     "nn_acp", "nn_spm", "nn_pdm", "nn_nim", "nn_boss", "nn_fp", "snd_user", "nn_vctl", "nn_uds",
-    "nn_aoc", "nn_ec",
+    "nn_aoc", "nn_ec", "nlibnss2",
 ];
 /// Libraries sharing coreinit's FS clients, IPC handles or asynchronous I/O with their callers.
 const REAL_COREINIT_LIBRARIES: [&str; 10] = [
@@ -725,6 +724,25 @@ mod tests {
         assert!(library_name_matches("nfc.rpl", "nfc"));
         assert!(library_name_matches("NTAG.RPL", "ntag"));
         assert!(!library_name_matches("nfc.extra.rpl", "nfc"));
+    }
+
+    #[test]
+    fn recompile_nlibnss2_only_for_titles_that_use_it() {
+        use crate::rpx::tests::{module_with_exports, module_with_import};
+        let scratch = Staging::new(&std::env::temp_dir().join("system-app")).unwrap();
+        let app = scratch.path.join("00050010/10062100");
+        fs::create_dir_all(app.join("code")).unwrap();
+        let program = app.join("code/app.rpx");
+        let library = scratch.path.join("nlibnss2.rpl");
+        fs::write(&library, module_with_exports(&[])).unwrap();
+        for import in ["other", "nlibnss2"] {
+            fs::write(&program, module_with_import(import)).unwrap();
+            let title = Title::open(&app).unwrap();
+            let mut modules = HashMap::new();
+            let chosen = system_libraries(&scratch.path, &title, true, &mut modules).unwrap();
+            assert_eq!(modules[&program].imports[0].lib, import);
+            assert_eq!(chosen.contains(&library), import == "nlibnss2");
+        }
     }
 
     #[test]

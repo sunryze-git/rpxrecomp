@@ -1243,7 +1243,13 @@ pub(crate) mod tests {
             if kind != SHT_NOBITS {
                 file.extend_from_slice(data);
             }
-            for word in [name, kind, flags, addr, offset, size, 0, 0, 4, 0] {
+            // The last section holds both section and symbol names.
+            let link = if kind == SHT_SYMTAB {
+                sections.len() as u32 - 1
+            } else {
+                0
+            };
+            for word in [name, kind, flags, addr, offset, size, link, 0, 4, 0] {
                 table.extend(word.to_be_bytes());
             }
         }
@@ -1255,6 +1261,21 @@ pub(crate) mod tests {
             file[at..at + 2].copy_from_slice(&value.to_be_bytes());
         }
         file
+    }
+
+    pub(crate) fn module_with_import(library: &str) -> Vec<u8> {
+        let names = format!("\0init\0.fimport_{library}\0");
+        let mut symbols = [0; 32];
+        symbols[19] = 1; // name: init
+        symbols[28] = 0x12; // global function
+        symbols[31] = 1; // import section
+        elf_with_sections(&[
+            (0, 0, 0, 0, &[]),
+            (6, SHT_RPL_IMPORTS, 0, 0, &[0; 8]),
+            (0, SHT_SYMTAB, 0, 0, &symbols),
+            (0, SHT_RPL_FILEINFO, 0, 0, &[0; 0x60]),
+            (0, SHT_STRTAB, 0, 0, names.as_bytes()),
+        ])
     }
 
     /// A single return instruction and the export tables needed to exercise a title build.
