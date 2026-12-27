@@ -730,23 +730,17 @@ rpxrecomp set.rpx erreula.rpl -o out
 
 ## Windows
 
-> [!WARNING]
-> The Windows cross-build is currently broken during Qt Quick configuration with the MSYS2 `mingw64` sysroot
-> ([#191](https://github.com/sunryze-git/rpxrecomp/issues/191)). The instructions below are kept for reference
-> while that issue is open.
+Cafe and bundles cross-compile for Windows x86-64 from Linux. The recompiler and console setup
+still run on Linux. Use Nix with `nix-command` enabled, CMake 3.24 or newer, Ninja, Make,
+pkg-config, curl, GNU tar and zstd.
 
-Cafe and the bundles cross-compile for Windows x86-64 from Linux. The recompiler itself still runs
-on Linux.
-
-`scripts/windows.sh` runs a command with:
-
-- Nix's MinGW-w64 GCC.
-- The host's libraries (Qt 6, SDL3, shaderc, OpenSSL, FFmpeg and their dependencies) from MSYS2's
-  `mingw64` repository. On first use it downloads them, checks them against the repository's database
-  and unpacks them into `build/windows/sysroot`.
-
-It also writes a CMake toolchain file for Cafe's interface, whose Qt build tools come from Nix's Qt
-for Linux. The QML is compiled when it loads, since Nix's Qt can be a patch release behind MSYS2's.
+`scripts/windows.sh` pairs Nix's MinGW-w64 UCRT compiler with MSYS2's `ucrt64` libraries.
+[tools.nix](../packaging/windows/tools.nix) pins the compiler and Linux Qt tools. Both sides
+use Qt 6.12.1 so `qmlcachegen` can compile the interface ahead of time. The first run downloads
+the [locked packages](../packaging/windows/ucrt64.lock) into `build/windows/packages` and
+checks their SHA-256 sums before unpacking them under `build/windows/sysroot/<lock hash>`.
+A changed lock starts a new sysroot. If a cached download fails verification, remove that archive
+and retry.
 
 ```sh
 # The host: build/windows/host/cafe.exe and its import library libcafe.dll.a
@@ -789,7 +783,7 @@ With no argument, `cafe.exe` lists the titles in `bundles` beside its own folder
 
 ### Running on Windows
 
-- Copy `cafe.exe` with the DLLs it imports from `build/windows/sysroot/mingw64/bin` and
+- Copy `cafe.exe` with the DLLs it imports from `build/windows/sysroot/<lock hash>/ucrt64/bin` and
   `libmcfgthread-2.dll` from Nix's mcfgthread.
 - Keep `bin` and `share/qt6` together as in the sysroot: Qt finds its plugins and QML modules from
   where `Qt6Core.dll` is.

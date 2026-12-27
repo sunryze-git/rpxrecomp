@@ -67,10 +67,14 @@ UI_BUILD := $(abspath $(HOST))/qt
 # we supply change, since configuring also invalidates Qt's AUTOMOC work.
 UI_CONFIG = -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_LINKER_TYPE=$(or $(CMAKE_LINKER_TYPE),DEFAULT) \
     -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES=$(call shell_quote,$(RUNTIME_PACKAGES))
+# A prior MinGW build can cache an incompatible compiler and Qt prefix.
+ifdef WINDOWS
+UI_CONFIG += --fresh
+endif
 UI_STAMP = $(call shell_quote,$(HOST)/ui-configure.stamp)
 
 host: $(OBJECTS)
-	@set -- $(call shell_quote,$(UI)) $(UI_CONFIG) $(call shell_quote,$(CAFE_QML_DIR)) $(call shell_quote,$(CMAKE_PREFIX_PATH)); \
+	@set -- $(call shell_quote,$(UI)) $(UI_CONFIG) $(call shell_quote,$(CAFE_QML_DIR)) $(call shell_quote,$(CMAKE_PREFIX_PATH)) $(call shell_quote,$(PKG_CONFIG_SYSROOT_DIR)); \
 	if ! test -f $(call shell_quote,$(UI_BUILD)/build.ninja) || ! test -f $(call shell_quote,$(UI_BUILD)/CMakeCache.txt) || \
 	    ! printf '%s\n' "$$@" | cmp -s - $(UI_STAMP); then \
 	    : >$(UI_STAMP) && \

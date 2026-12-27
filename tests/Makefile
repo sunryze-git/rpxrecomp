@@ -951,6 +951,10 @@ check-backend:
 	python3 backend_test.py
 check-shell:
 	python3 shell_test.py
+.PHONY: check-windows
+check: check-windows
+check-windows:
+	python3 windows_test.py
 check-shot-diff:
 	python3 shot_diff_test.py
 check-render-gate:
