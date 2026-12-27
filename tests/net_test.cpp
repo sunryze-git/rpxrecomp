@@ -173,6 +173,29 @@ int32_t guest_socket(int32_t handle, uint32_t type) {
     put_words(kBlock, {2, type, 0});
     return ioctl(handle, 0x11, kBlock, 0xC);
 }
+int32_t guest_bind(int32_t handle, int32_t fd, uint16_t port, uint32_t ip = INADDR_LOOPBACK) {
+    put_words(kBlock, {(uint32_t)fd});
+    put_address(kBlock + 4, port, ip);
+    st32(kBlock + 0x14, 16);
+    return ioctl(handle, 0x02, kBlock, 0x18);
+}
+int32_t guest_listen(int32_t handle, int32_t fd) {
+    put_words(kBlock, {(uint32_t)fd, 4});
+    return ioctl(handle, 0x0A, kBlock, 8);
+}
+int32_t guest_sendto(int32_t handle, int32_t fd, uint16_t port, uint32_t ip = INADDR_LOOPBACK) {
+    memcpy(host(kData2), "ping", 4);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_address(kBlock + 8, port, ip);
+    st32(kBlock + 0x18, 16);
+    put_vectors({{kBlock, 0x1C}, {kData2, 4}, {0, 0}, {0, 0}});
+    return ioctlv(handle, 0x0F, 4, 0);
+}
+uint16_t guest_bound_port(int32_t handle, int32_t fd) {
+    put_words(kBlock, {(uint32_t)fd});
+    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
+    return guest_port(kAnswer + 4);
+}
 int32_t guest_connect(int32_t handle, int32_t fd, uint16_t port, uint32_t ip = INADDR_LOOPBACK) {
     put_words(kBlock, {(uint32_t)fd});
     put_address(kBlock + 4, port, ip);
@@ -253,9 +276,8 @@ void test_tcp(int32_t handle) {
     CHECK(peer >= 0);
 
     // getsockname answers in the output block.
-    put_words(kBlock, {(uint32_t)fd});
-    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
-    CHECK(ld16(kAnswer + 4) == 2 && guest_port(kAnswer + 4) != 0 && ld32(kAnswer + 0x14) == 16);
+    const uint16_t local = guest_bound_port(handle, fd);
+    CHECK(ld16(kAnswer + 4) == 2 && local != 0 && ld32(kAnswer + 0x14) == 16);
     put_words(kBlock, {(uint32_t)fd});
     CHECK(ioctl(handle, 0x06, kBlock, 0x18, kAnswer, 0x18) == 0);
     CHECK(guest_port(kAnswer + 4) == port);
@@ -359,15 +381,9 @@ void test_session_close() {
 
 void test_server(int32_t handle) {
     int32_t fd = guest_socket(handle, 1);
-    put_words(kBlock, {(uint32_t)fd});
-    put_address(kBlock + 4, 0);
-    st32(kBlock + 0x14, 16);
-    CHECK(ioctl(handle, 0x02, kBlock, 0x18) == 0);
-    put_words(kBlock, {(uint32_t)fd, 4});
-    CHECK(ioctl(handle, 0x0A, kBlock, 8) == 0);
-    put_words(kBlock, {(uint32_t)fd});
-    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
-    uint16_t port = guest_port(kAnswer + 4);
+    CHECK(guest_bind(handle, fd, 0) == 0);
+    CHECK(guest_listen(handle, fd) == 0);
+    const uint16_t port = guest_bound_port(handle, fd);
 
     int client = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_in address{};
@@ -395,13 +411,8 @@ void test_server(int32_t handle) {
 
 void test_udp(int32_t handle) {
     int32_t fd = guest_socket(handle, 2);
-    put_words(kBlock, {(uint32_t)fd});
-    put_address(kBlock + 4, 0);
-    st32(kBlock + 0x14, 16);
-    CHECK(ioctl(handle, 0x02, kBlock, 0x18) == 0);
-    put_words(kBlock, {(uint32_t)fd});
-    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
-    uint16_t guest = guest_port(kAnswer + 4);
+    CHECK(guest_bind(handle, fd, 0) == 0);
+    const uint16_t guest = guest_bound_port(handle, fd);
 
     int peer = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     sockaddr_in address{};
@@ -412,13 +423,7 @@ void test_udp(int32_t handle) {
     getsockname(peer, (sockaddr *)&address, &length);
     uint16_t peer_port = ntohs(address.sin_port);
 
-    // sendto: {fd, flags, sockaddr, address length}, then the data.
-    memcpy(host(kData2), "ping", 4);
-    put_words(kBlock, {(uint32_t)fd, 0});
-    put_address(kBlock + 8, peer_port);
-    st32(kBlock + 0x18, 16);
-    put_vectors({{kBlock, 0x1C}, {kData2, 4}, {0, 0}, {0, 0}});
-    CHECK(ioctlv(handle, 0x0F, 4, 0) == 4);
+    CHECK(guest_sendto(handle, fd, peer_port) == 4);
     char text[8] = {};
     sockaddr_in from{};
     length = sizeof from;
@@ -823,10 +828,7 @@ void test_window(int32_t handle) {
     uint8_t *past = (uint8_t *)(PPC_DEFAULT_MEM_BASE + (1ull << 32));
     memset(past, 0xAA, 0x20);
     int32_t fd = guest_socket(handle, 2);
-    put_words(kBlock, {(uint32_t)fd});
-    put_address(kBlock + 4, 0);
-    st32(kBlock + 0x14, 16);
-    CHECK(ioctl(handle, 0x02, kBlock, 0x18) == 0);
+    CHECK(guest_bind(handle, fd, 0) == 0);
     // getsockname and select with an output block too small for their answers.
     put_words(kBlock, {(uint32_t)fd});
     CHECK(ioctl(handle, 0x07, kBlock, 0x18, kTop, 4) == socket_error(11));
@@ -835,12 +837,12 @@ void test_window(int32_t handle) {
     CHECK(ioctl(handle, 0x2E, kBlock, 4, 0xFFFFF000, 0x2000) == -29);
 
     // recvfrom's sender address, in a vector at the window's end.
-    CHECK(ioctl(handle, 0x07, (put_words(kBlock, {(uint32_t)fd}), kBlock), 0x18, kAnswer, 0x18) == 0);
+    const uint16_t port = guest_bound_port(handle, fd);
     int peer = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons(guest_port(kAnswer + 4));
+    address.sin_port = htons(port);
     CHECK(sendto(peer, "pong", 4, 0, (sockaddr *)&address, sizeof address) == 4);
     put_words(kBlock, {(uint32_t)fd, 0});
     put_vectors({{kBlock, 8}, {kData, 8}, {0, 0}, {0, 0}, {0xFFFFFFF8, 8}});
@@ -922,20 +924,9 @@ void test_ncl() {
 
 // Offline, no datagram from the network reaches a guest socket, though bind still succeeds.
 void test_offline_sockets(int32_t handle) {
-    auto bind_to = [&](int32_t fd, uint32_t ip) {
-        put_words(kBlock, {(uint32_t)fd});
-        put_address(kBlock + 4, 0, ip);
-        st32(kBlock + 0x14, 16);
-        return ioctl(handle, 0x02, kBlock, 0x18);
-    };
-    auto name = [&](int32_t fd) {
-        put_words(kBlock, {(uint32_t)fd});
-        CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
-    };
     int32_t fd = guest_socket(handle, 2);
-    CHECK(bind_to(fd, INADDR_ANY) == 0);
-    name(fd);
-    uint16_t port = guest_port(kAnswer + 4);
+    CHECK(guest_bind(handle, fd, 0, INADDR_ANY) == 0);
+    const uint16_t port = guest_bound_port(handle, fd);
     CHECK(port != 0 && ld32(kAnswer + 8) == INADDR_LOOPBACK);
 
     // A LAN sender reaches the host's address, where nothing of the guest's listens.
@@ -960,39 +951,14 @@ void test_offline_sockets(int32_t handle) {
 
     // An address the host does not have binds too.
     fd = guest_socket(handle, 2);
-    CHECK(bind_to(fd, 0xC0000201) == 0);
+    CHECK(guest_bind(handle, fd, 0, 0xC0000201) == 0);
     CHECK(guest_close(handle, fd) == 0);
 
     // send on an unbound socket would give it a port on every interface.
     fd = guest_socket(handle, 2);
     CHECK(guest_send(handle, fd, "data") == kNetUnreach);
-    name(fd);
-    CHECK(guest_port(kAnswer + 4) == 0);
+    CHECK(guest_bound_port(handle, fd) == 0);
     CHECK(guest_close(handle, fd) == 0);
-}
-
-int32_t guest_bind(int32_t handle, int32_t fd, uint16_t port, uint32_t ip) {
-    put_words(kBlock, {(uint32_t)fd});
-    put_address(kBlock + 4, port, ip);
-    st32(kBlock + 0x14, 16);
-    return ioctl(handle, 0x02, kBlock, 0x18);
-}
-int32_t guest_listen(int32_t handle, int32_t fd) {
-    put_words(kBlock, {(uint32_t)fd, 4});
-    return ioctl(handle, 0x0A, kBlock, 8);
-}
-int32_t guest_sendto(int32_t handle, int32_t fd, uint16_t port, uint32_t ip = INADDR_LOOPBACK) {
-    memcpy(host(kData2), "ping", 4);
-    put_words(kBlock, {(uint32_t)fd, 0});
-    put_address(kBlock + 8, port, ip);
-    st32(kBlock + 0x18, 16);
-    put_vectors({{kBlock, 0x1C}, {kData2, 4}, {0, 0}, {0, 0}});
-    return ioctlv(handle, 0x0F, 4, 0);
-}
-uint16_t guest_bound_port(int32_t handle, int32_t fd) {
-    put_words(kBlock, {(uint32_t)fd});
-    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
-    return guest_port(kAnswer + 4);
 }
 
 // A host socket bound to `ip`, with SO_REUSEADDR, on `port` or a free one.
