@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory() as scratch:
         assert status and f"unavailable title: {name}" in output and "iosu" not in calls, output
     # A folder without a program is no Menu, also when none is configured.
     menu.rename(menu.with_name("men.txt"))
+    (nand / "mlc/sys/title/00050010/10040100/code/men.rpx").unlink()
     status, output, calls = setup()
     assert status and "configured Menu 10040100 is missing" in output and "iosu" not in calls, output
     config.write_text("<system/>")
@@ -108,6 +109,15 @@ with tempfile.TemporaryDirectory() as scratch:
         file.write_text("x")
     status, output, calls = setup("--title", "set", "--title", "hbm")
     assert status == 0 and f"10047200 -o {out}/bundles/set" in calls and f"1001020a -o {out}/bundles/hbm" in calls, output
+    # The dump wins per app. A folder with just metadata does not hide the installed program.
+    home_dir = nand / "mlc/sys/title/00050030/1001020a"
+    assert (home_dir / "code/hbm.rpx").is_file()
+    assert f"{home_menu.parents[1]} -o {out}/bundles/hbm" in calls
+    home_menu.rename(home_menu.with_suffix(".txt"))
+    status, output, calls = setup("--only", "hbm")
+    assert status == 0 and f"{home_dir} -o {out}/bundles/hbm" in calls and "--slot hbm" in calls, output
+    home_menu.with_suffix(".txt").rename(home_menu)
+    shutil.rmtree(home_dir)
     config.write_text('<system><default_title_id type="hexBinary" length="8">0005001010040200</default_title_id></system>')
     other.rename(other.with_name("men.txt"))
     status, output, calls = setup("--only", "set")
@@ -232,9 +242,23 @@ with tempfile.TemporaryDirectory() as scratch:
     gone = dump.rename(scratch / "gone")
     status, output, calls = setup("--skip", "menu", "--skip", "set")
     assert status == 0 and f"{kept} -o {out}/root" in calls and f"-o {out}/iosu" in calls, output
-    for arguments, own in ((), nand), (("--skip", "menu"), scratch / "none"):
-        status, output, calls = setup(*arguments, nand=own)
-        assert status and "sys/title not found" in output and not calls, output
+    status, output, calls = setup("--skip", "menu", nand=scratch / "none")
+    assert status and "sys/title not found" in output and not calls, output
+    # No dump, no configured Menu. Use the installed Menu's region for every app.
+    storage = scratch / "storage only"
+    us_menu = storage / "mlc/sys/title/00050010/10040100"
+    us_home = storage / "mlc/sys/title/00050030/1001010a"
+    for file in (storage / "nand.json", storage / kept.relative_to(nand), us_menu / "code/men.rpx", us_home / "code/HOME.RPX"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("x")
+    status, output, calls = setup(nand=storage, RPX_PROGRESS="1")
+    assert status == 0 and f"{us_menu} -o {out}/bundles/menu" in calls and f"{us_home} -o {out}/bundles/hbm" in calls, output
+    assert "rpx-progress: stage 4 4 hbm" in output, output
+    (us_home / "code/HOME.RPX").unlink()
+    (us_home / "code/cos.xml").write_text(choice.format("HOME.RPX"))
+    for option in ("--part", "--only", "--title"):
+        status, output, calls = setup(option, "hbm", nand=storage)
+        assert status and "mlc/sys/title/00050030/1001010a/code/HOME.RPX" in output and " -o " not in calls, output
     gone.rename(dump)
     shutil.rmtree(nand / "slc/title")
     # A NAND that was not made is noticed as well.
@@ -301,6 +325,10 @@ with tempfile.TemporaryDirectory() as scratch:
         status, output, calls = run_packaged(moved, XDG_DATA_HOME="data", CAFE_BUILD_ROOT=str(scratch / "a build"),
                                              FAKE_RUNTIME=str(moved / "runtime"))
         assert status == 0 and (scratch / "a build/root/app.so").exists() and str(home / ".local/share") in calls, output
+        # With no explicit --dumps, a missing default dump is fine on an existing setup.
+        (home / "data/rpxrecomp/dumps/console").rename(home / "old dump")
+        status, output, calls = run_packaged(moved, "--only", "set", FAKE_RUNTIME=str(moved / "runtime"))
+        assert status == 0 and "/nand/mlc/sys/title/00050010/10047100 -o " in calls, output
     finally:
         for path in [package, *package.rglob("*")]:
             path.chmod(path.stat().st_mode | 0o200)
@@ -333,8 +361,15 @@ with tempfile.TemporaryDirectory() as scratch:
     assert "title import" in cli("title", "--help")
     for args in (("list", "--nand", ""), ("build", "--out", "--nand"), ("import", ""), ("list", "--out", "bad")):
         assert "usage:" in cli("title", *args, fail=True)
+    home = base / "dump/storage_mlc01/sys/title/00050030/1001010a/code/hbm.rpx"
+    home.parent.mkdir(parents=True)
+    home.write_bytes(rpx())
     cli("setup", "--dumps", base / "dump", "--no-build")
     assert (nand / "nand.json").is_file()
+    (base / "dump").rename(base / "old dump")
+    # Exercise the real recompiler through library discovery, with only the installed MLC and SLC.
+    error = cli("setup", "--dumps", base / "dump", "--part", "hbm", fail=True)
+    assert "tcl has no AddrCreate export" in error, error
     for high in ("0005000e", "0005000c"):
         other = base / high
         shutil.copytree(game, other)

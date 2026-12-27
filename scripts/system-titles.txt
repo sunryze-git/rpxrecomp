@@ -1,7 +1,7 @@
 # The console's own apps that scripts/setup.sh builds and Cafe's setup counts, in build order:
 #   name:title directory:extra rpxrecomp options:label
 # name is the bundle's directory. ? stands for the console's region, which is that of its Wii U Menu:
-# 0 for Japan, 1 for America, 2 for Europe. An app whose dump has no program is left out. HOME Menu
+# 0 for Japan, 1 for America, 2 for Europe. An app with no program in the dump or NAND is left out. HOME Menu
 # uses slot hbm, and the overlay applets share slot overlay.
 menu:00050010/10040?00::Wii U Menu
 set:00050010/10047?00::System Settings

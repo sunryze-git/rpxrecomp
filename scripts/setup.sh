@@ -2,7 +2,7 @@
 # setup.sh [options]
 #
 # Builds the recompiler, host runtime, IOSU processes, root, and system title bundles from local
-# console dumps (default: build/dumps/console) into build/recomp, and
+# console dumps (default: build/dumps/console) or installed titles into build/recomp, and
 # initializes the virtual NAND if it does not exist yet.
 #
 # Options:
@@ -142,7 +142,7 @@ fi
 export JOBS=$jobs
 
 if [[ -z $dumps ]]; then
-    if ((pull)) || [[ -d $local_dumps/console/storage_mlc01 ]]; then
+    if ((pull)) || [[ -d $local_dumps/console/storage_mlc01 || -f $nand/nand.json ]]; then
         dumps=$local_dumps/console
     else
         die "no local dumps found in $local_dumps/console (pass --dumps <dir>, or --pull to read from a live console)"
@@ -170,8 +170,7 @@ if ((pull)); then
     (cd "$dumps" && find . -type f -not -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
 fi
 
-# Without the apps, a NAND that is there has all that a build needs.
-[[ -d $dumps/storage_mlc01/sys/title ]] || { [[ -f $nand/nand.json ]] && skips menu; } || die "$dumps/storage_mlc01/sys/title not found"
+[[ -d $dumps/storage_mlc01/sys/title || -f $nand/nand.json ]] || die "$dumps/storage_mlc01/sys/title not found"
 
 if ((packaged)); then
     rpxrecomp=$repo/bin/rpxrecomp
@@ -208,12 +207,32 @@ fi
 ((only)) || skips iosu || [[ -f $fw_body ]] || die "$fw_body: decrypted fw.img body not found (set --fw or FW_BODY, or use --no-build)"
 
 titles=$dumps/storage_mlc01/sys/title
+installed=$nand/mlc/sys/title
 
-# Some dumps have a title's metadata but no program. The dev shell's Bash has no compgen.
-available() {
+# A title can have metadata but no program. The dev shell's Bash has no compgen.
+has_program() {
     local program
-    for program in "$titles/$1"/code/*.[rR][pP][xX]; do [[ ! -f $program ]] || return 0; done
+    for program in "$1"/code/*.[rR][pP][xX]; do [[ ! -f $program ]] || return 0; done
     return 1
+}
+
+# Set app to the directory to use for both program selection and compilation.
+available() {
+    for app in "$titles/$1" "$installed/$1"; do
+        if has_program "$app"; then return 0; fi
+    done
+    return 1
+}
+
+missing_program() {
+    local dir program
+    for dir in "$installed/$1" "$titles/$1"; do
+        if [[ -f $dir/code/cos.xml ]] && program=$("$rpxrecomp" program "$dir" 2>/dev/null) && [[ -n $program ]]; then
+            echo "$program"
+            return
+        fi
+    done
+    echo "$installed/$1/code/*.rpx"
 }
 
 # Close Software returns to the NAND's Menu, even with a different coldboot title.
@@ -221,45 +240,39 @@ system=$nand/slc/config/system.xml
 menu_pattern='<default_title_id[^>]*>[[:space:]]*00050010(10040[[:xdigit:]]00)[[:space:]]*</default_title_id>'
 bundles=()
 region=
-if [[ -f $system && $(<"$system") =~ $menu_pattern ]]; then
-    menu=${BASH_REMATCH[1],,}
-    ((only)) || skips menu || available "00050010/$menu" || die "configured Menu $menu is missing from $titles/00050010"
-    bundles+=("menu:00050010/$menu:")
-    region=${menu:5:1}
-else
-    for menu in "$titles"/00050010/10040[[:xdigit:]]00; do
-        available "00050010/${menu##*/}" || continue
-        menu=${menu##*/}
-        bundles+=("menu:00050010/$menu:")
-        region=${menu:5:1}
-        break
-    done
-    if ((${#bundles[@]} == 0)); then
-        for menu in "$nand"/mlc/sys/title/00050010/10040[[:xdigit:]]00/code/*.[rR][pP][xX]; do
-            [[ -f $menu ]] || continue
-            menu=${menu%/code/*}
-            region=${menu: -3:1}
-            break
-        done
-        echo "setup: no regional Wii U Menu found in $titles/00050010; Close Software may be unavailable" >&2
-    fi
-fi
 
-# Sets title to the one of the Menu's region, or without a Menu to the first in the dump.
+# Without a Menu to give the region, prefer the first program in the dump, then the NAND.
 regional() {
-    local found
+    local base found
     [[ $title == *\?* ]] || return 0
-    if [[ -z $region ]]; then
-        for found in "$titles/${title%%\?*}"[[:xdigit:]]"${title##*\?}"; do
-            found=${found#"$titles/"}
-            ! available "$found" || { title=$found; return 0; }
-        done
+    if [[ -n $region ]]; then
+        title=${title/\?/$region}
+        return
     fi
-    title=${title/\?/${region:-1}}
+    for base in "$titles" "$installed"; do
+        for found in "$base/${title%%\?*}"[[:xdigit:]]"${title##*\?}"; do
+            has_program "$found" || continue
+            title=${found#"$base/"}
+            return
+        done
+    done
 }
 while IFS=: read -r name title options _; do
-    [[ -z $name || $name == \#* || $name == menu ]] && continue
-    regional
+    [[ -z $name || $name == \#* ]] && continue
+    if [[ $name == menu && -f $system && $(<"$system") =~ $menu_pattern ]]; then
+        menu=${BASH_REMATCH[1],,}
+        title=00050010/$menu
+        ((only)) || skips menu || available "$title" || die "configured Menu $menu is missing: $(missing_program "$title")"
+    else
+        regional
+    fi
+    if [[ $name == menu ]]; then
+        if [[ $title == *\?* ]]; then
+            echo "setup: no regional Wii U Menu found in the dump or console storage; Close Software may be unavailable" >&2
+        else
+            region=${title: -3:1}
+        fi
+    fi
     bundles+=("$name:$title:$options")
 done <"$repo/scripts/system-titles.txt"
 
@@ -275,19 +288,21 @@ want_title() {
 }
 
 # An app asked for by name is not left out.
-is_available() {
+require_app() {
     local bundle name title
     for bundle in "${bundles[@]}"; do
         IFS=: read -r name title _ <<<"$bundle"
-        [[ $name != "$1" ]] || { available "$title"; return; }
+        [[ $name == "$1" ]] || continue
+        available "$title" || die "unavailable $2: $name (missing $(missing_program "$title") in console storage and no program in the dump)"
+        return
     done
-    return 1
+    die "unknown or unavailable $2: $1"
 }
 for name in "${parts[@]}"; do
-    [[ $name == iosu || $name == root ]] || is_available "$name" || die "unknown or unavailable part: $name"
+    [[ $name == iosu || $name == root ]] || require_app "$name" part
 done
 for name in "${selected_titles[@]}"; do
-    ((only)) || is_available "$name" || die "unknown or unavailable title: $name"
+    require_app "$name" title
 done
 
 # With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime unless
@@ -370,14 +385,14 @@ for bundle in "${bundles[@]}"; do
     IFS=: read -r name title options <<<"$bundle"
     want_title "$name" || continue
     if ! available "$title"; then
-        echo "== $name (skipped: no program in $titles/$title/code)"
+        echo "== $name (skipped: no program in $titles/$title/code or $installed/$title/code)"
         continue
     fi
     announce "$name"
     echo "== $name"
-    program=$("$rpxrecomp" program "$titles/$title")
+    program=$("$rpxrecomp" program "$app")
     # shellcheck disable=SC2086
-    "$rpxrecomp" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${backend_flag[@]}" "${keep_flag[@]}" $options
+    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${backend_flag[@]}" "${keep_flag[@]}" $options
     # The library is named after the title's program.
     file=${program##*/}
     usable "$out/bundles/$name/${file%.*}" "$program" "$(build_id recomp_abi.h ppc.h)" || unusable "$name" "$out/bundles/$name"
