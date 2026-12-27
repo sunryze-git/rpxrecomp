@@ -124,7 +124,12 @@ with tempfile.TemporaryDirectory() as scratch:
     cache.mkdir(parents=True)
     (cache / "shaders").write_bytes(b"12345")
     assert console("cache") == {"custom": False, "defaultBytes": 5}
+    fallback = home / ".cache/rpxrecomp/latte/vulkan"
+    fallback.mkdir(parents=True)
+    (fallback / "shaders").write_bytes(b"abc")
+    assert console("cache", XDG_CACHE_HOME="relative")["defaultBytes"] == 3
     assert "left alone" in console("cache", "clear", fail=True, RECOMP_LATTE_CACHE_DIR=str(home / "custom"))
     assert cache.exists()
     assert console("cache", "clear")["defaultBytes"] == 0 and not cache.exists()
+    assert (fallback / "shaders").read_bytes() == b"abc"
 print("console CLI: ok")

@@ -1,4 +1,5 @@
 #include "shadercache.h"
+#include "../runtime/platform.h"
 #include <QDir>
 #include <QDirIterator>
 #include <QLocale>
@@ -10,8 +11,9 @@ QString cache_directory() {
     const QString base = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA"));
     if (!QDir::isAbsolutePath(base)) return {};
 #else
-    const QString xdg = qEnvironmentVariable("XDG_CACHE_HOME");
-    const QString base = xdg.startsWith('/') ? xdg : QDir::homePath() + "/.cache";
+    QString base = QString::fromStdString(platform::user_directory(platform::UserDirectory::Cache));
+    // Qt can still find a home directory when HOME is unset.
+    if (base.isEmpty()) base = QDir::homePath() + "/.cache";
 #endif
     return base + "/rpxrecomp/latte/vulkan";
 }
