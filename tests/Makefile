@@ -573,7 +573,7 @@ check-modcatalog: $(BUILD)/modcatalog_test
 
 $(BUILD)/modstore_test: modstore_test.cpp qt_write.h ../platform/modstore.cpp ../platform/cemurules.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
 $(BUILD)/modcatalog_test: modcatalog_test.cpp catalog_server.h qt_write.h ../platform/modcatalog.cpp $(BUILD)/moc_modcatalog.cpp ../platform/modstore.cpp ../platform/cemurules.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
-$(BUILD)/nandstore_test: nandstore_test.cpp $(NANDSTORE_SOURCES)
+$(BUILD)/nandstore_test: nandstore_test.cpp qt_write.h $(NANDSTORE_SOURCES)
 $(BUILD)/consolestore_test: consolestore_test.cpp qt_write.h ../platform/consolestore.cpp $(BUILD)/moc_consolestore.cpp ../runtime/ucdb.cpp $(NANDSTORE_SOURCES)
 
 $(BUILD)/modstore_test $(BUILD)/modcatalog_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS) ../platform/cemurules.h

@@ -1,4 +1,5 @@
 #include "nandstore.h"
+#include "qt_write.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDeadlineTimer>
@@ -33,10 +34,14 @@ extern "C" int setpgid(pid_t process, pid_t group) noexcept {
 #endif
 
 namespace {
-void write(const QString &path, const QByteArray &data) {
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QFile file(path);
-    assert(file.open(QIODevice::WriteOnly) && file.write(data) == data.size());
+void writeExecutable(const QString &path, const QByteArray &data) {
+    write(path, data);
+    if (!QFile::setPermissions(path, QFile::permissions(path) | QFile::ExeUser))
+        qFatal("cannot make %s executable", qPrintable(path));
+}
+
+void script(const QString &path, const QByteArray &text) {
+    writeExecutable(path, "#!/bin/sh\n" + text);
 }
 
 // The archives in the backups folder whose names start with label.
@@ -139,10 +144,6 @@ void shaders() {
     qputenv("CAFE_REPO", (base + "/repo").toUtf8());
     write(nand + "/nand.json", "{}");
     QDir().mkpath(nand + "/mlc/usr/title/00050000/10101d00");
-    const auto script = [](const QString &path, const QByteArray &text) {
-        write(path, "#!/bin/sh\n" + text);
-        QFile::setPermissions(path, QFile::permissions(path) | QFile::ExeUser);
-    };
     script(base + "/repo/target/release/rpxrecomp", "echo compiled >> '" + log.toUtf8() + "'\n");
     const QString program = std::exchange(NandStore::program, base + "/cafe");
     const auto cafe = [&](const QByteArray &text) {
@@ -282,12 +283,8 @@ void restoring() {
     qputenv("CAFE_REPO", (base + "/repo").toUtf8());
     write(nand + "/nand.json", "{}");
     write(save, "current");
-    const auto script = [&](const QByteArray &text) {
-        write(tool, "#!/bin/sh\n" + text);
-        QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
-    };
     const QByteArray list = "if [ \"$2\" = backups ]; then [ \"$3 $4\" = '" + (base + "/backups " + id).toUtf8() + "' ] && cat '" + base.toUtf8() + "/list'; exit; fi\n";
-    script(list);
+    script(tool, list);
     NandStore store;
     const auto listed = [&] {
         QEventLoop waiting;
@@ -322,8 +319,8 @@ void restoring() {
 
     assert(store.savesChanged(id) == QFileInfo(save).lastModified() && !store.savesChanged("0005000010101e00").isValid());
     // rpxrecomp backs up the current saves itself, to the name that it gets.
-    script(list + "[ \"$1 $2 $4 $6\" = 'nand restore-save " + (id + " " + nand).toUtf8() + "' ] && [ -f \"$3\" ] || exit 1\n"
-                  "cp '" + save.toUtf8() + "' \"$5\" && echo restored > '" + save.toUtf8() + "' && printf 'game\\t%s\\n' \"${5##*/}\" >> '" + base.toUtf8() + "/list'\n");
+    script(tool, list + "[ \"$1 $2 $4 $6\" = 'nand restore-save " + (id + " " + nand).toUtf8() + "' ] && [ -f \"$3\" ] || exit 1\n"
+                        "cp '" + save.toUtf8() + "' \"$5\" && echo restored > '" + save.toUtf8() + "' && printf 'game\\t%s\\n' \"${5##*/}\" >> '" + base.toUtf8() + "/list'\n");
     QEventLoop waiting;
     QObject::connect(&store, &NandStore::finished, &waiting, &QEventLoop::quit);
     store.restoreSaves(id, "Kart: Deluxe", files[0]);
@@ -337,23 +334,23 @@ void restoring() {
     assert(store.backupList().size() == 6);
     assert(store.backupList()[0].toMap()["file"] == kept[0] && store.backupList()[0].toMap()["origin"] == "restore");
 
-    script(list + "echo \"$3: this backup is empty\"; exit 1\n");
+    script(tool, list + "echo \"$3: this backup is empty\"; exit 1\n");
     store.restoreSaves(id, "Kart", files[0]);
     waiting.exec();
     assert(!store.succeeded() && store.result() == "Your saves are unchanged. Could not restore the backup: this backup is empty");
     // One that dies can have replaced the saves already.
-    script(list + "kill -9 $$\n");
+    script(tool, list + "kill -9 $$\n");
     store.restoreSaves(id, "Kart", files[0]);
     waiting.exec();
     assert(!store.succeeded() && store.result() == "The restore was interrupted. This game has either its old saves or the restored ones, complete.");
     // A list that cannot be read again shows nothing old, and does not say that there are no backups.
-    script("exit 1\n");
+    script(tool, "exit 1\n");
     store.listBackups(id);
     for (QDeadlineTimer limit(10000); store.backupsListed() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     assert(store.backupList().isEmpty() && !store.backupsListed());
     // Closing Cafe ends a restore and removes what it had written, but not another command's copies.
     const QString group = nand + "/mlc/usr/save/00050000/";
-    script(list + "mkdir -p '" + group.toUtf8() + "'.rpxrecomp-$$-0.partial '" + group.toUtf8() + "'.rpxrecomp-1-0.partial\necho half > \"$5.partial\"\nsleep 30\n");
+    script(tool, list + "mkdir -p '" + group.toUtf8() + "'.rpxrecomp-$$-0.partial '" + group.toUtf8() + "'.rpxrecomp-1-0.partial\necho half > \"$5.partial\"\nsleep 30\n");
     const auto partial = [&] { return QDir(store.backupsPath()).entryList({"*.partial"}, QDir::Files).size(); };
     {
         NandStore closing;
@@ -371,10 +368,6 @@ void restoring() {
 void system_apps() {
     QTemporaryDir scratch;
     const QString base = scratch.path(), nand = base + "/nand", dump = base + "/dump", log = base + "/log", repo = base + "/repo", out = base + "/out";
-    const auto script = [](const QString &path, const QByteArray &text) {
-        write(path, text);
-        QFile::setPermissions(path, QFile::permissions(path) | QFile::ExeUser);
-    };
     const auto real = [](const QString &path) {
         QFile file("../" + path);
         assert(file.open(QIODevice::ReadOnly));
@@ -382,17 +375,17 @@ void system_apps() {
     };
     // Cafe builds beside its own program, here the test's. That stays as it is.
     const QByteArray beside = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..").toUtf8();
-    script(repo + "/scripts/real.sh", real("scripts/setup.sh"));
-    script(repo + "/scripts/setup.sh", "#!/bin/sh\ncase \" $* \" in *\" --out " + beside + " \"*) ;; *) echo 'setup: another output'; exit 1;; esac\n"
-                                       "exec '" + repo.toUtf8() + "/scripts/real.sh' \"$@\" --out '" + out.toUtf8() + "'\n");
+    writeExecutable(repo + "/scripts/real.sh", real("scripts/setup.sh"));
+    writeExecutable(repo + "/scripts/setup.sh", "#!/bin/sh\ncase \" $* \" in *\" --out " + beside + " \"*) ;; *) echo 'setup: another output'; exit 1;; esac\n"
+                                                "exec '" + repo.toUtf8() + "/scripts/real.sh' \"$@\" --out '" + out.toUtf8() + "'\n");
     for (const char *header : {"recomp_abi.h", "ppc.h", "iosu_abi.h", "arm.h"}) write(repo + "/runtime/" + header, real(QString("runtime/") + header));
     write(repo + "/scripts/system-titles.txt", real("scripts/system-titles.txt"));
-    script(repo + "/target/release/rpxrecomp", real("tests/fake_rpxrecomp.sh"));
+    writeExecutable(repo + "/target/release/rpxrecomp", real("tests/fake_rpxrecomp.sh"));
     qputenv("FAKE_LOG", log.toUtf8());
     qputenv("FAKE_RUNTIME", (repo + "/runtime").toUtf8());
     qputenv("FAKE_FROM", beside);
     qputenv("FAKE_TO", out.toUtf8());
-    script(base + "/bin/cargo", "#!/bin/sh\n");
+    writeExecutable(base + "/bin/cargo", "#!/bin/sh\n");
     const QByteArray path = qgetenv("PATH");
     qputenv("PATH", (base + "/bin:").toUtf8() + path);
     qputenv("RECOMP_IN_SHELL", "1");
@@ -623,7 +616,7 @@ void system_apps() {
         for (const QString &folder : folders) QDir().mkpath(nand + "/" + folder);
         write(nand + "/nand.json", R"({"seed": {"files": {"mlc/usr/title/00050000/12345600/code/game.rpx": "0", "slc/proc/prefs/a.xml": "0"}}})");
         write(nand + "/slc/proc/prefs/a.xml", "a");
-        script(repo + "/target/release/rpxrecomp", "#!/bin/sh\necho x >> '" + log.toUtf8() + "'\necho '1 problem'\nexit 1\n");
+        writeExecutable(repo + "/target/release/rpxrecomp", "#!/bin/sh\necho x >> '" + log.toUtf8() + "'\necho '1 problem'\nexit 1\n");
         NandStore verifier;
         QObject::connect(&verifier, &NandStore::finished, [&](const QString &) { it->waiting.quit(); });
         const QString failed = "Problems found: 1 problem";
@@ -676,8 +669,7 @@ void packaged() {
     const auto copy = [&](const QString &from, const QString &to) {
         QFile file("../" + from);
         assert(file.open(QIODevice::ReadOnly));
-        write(package + "/" + to, file.readAll());
-        QFile::setPermissions(package + "/" + to, QFile::permissions(package + "/" + to) | QFile::ExeUser);
+        writeExecutable(package + "/" + to, file.readAll());
     };
     copy("scripts/setup.sh", "scripts/setup.sh");
     copy("scripts/system-titles.txt", "scripts/system-titles.txt");
@@ -883,8 +875,7 @@ int main(int argc, char **argv) {
     const QByteArray path = qgetenv("PATH");
     const auto left = [&] { return QDir(store.backupsPath()).entryList(QDir::Files); };
     const QStringList finished = left();
-    write(scratch.path() + "/bin/tar", "#!/bin/sh\necho half > \"$2\"\n[ -z \"$FAKE_FAIL\" ] || exit 1\nsleep 30\n");
-    QFile::setPermissions(scratch.path() + "/bin/tar", QFile::permissions(scratch.path() + "/bin/tar") | QFile::ExeUser);
+    writeExecutable(scratch.path() + "/bin/tar", "#!/bin/sh\necho half > \"$2\"\n[ -z \"$FAKE_FAIL\" ] || exit 1\nsleep 30\n");
     qputenv("PATH", (scratch.path() + "/bin:").toUtf8() + path);
     {
         NandStore stopped;
@@ -940,7 +931,8 @@ int main(int argc, char **argv) {
     // Importing a game installs it, then builds the installed copy. The tool is a script that logs
     // its arguments and environment.
     const QString log = scratch.path() + "/tool.log", tool = scratch.path() + "/repo/target/release/rpxrecomp";
-    write(tool, "#!/bin/sh\n"
+    writeExecutable(tool,
+                "#!/bin/sh\n"
                 "echo \"$@\" >> " + log.toUtf8() + "\n"
                 "if [ \"$1 $2\" = \"nand install\" ]; then\n"
                 "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\" >&2; exit 1; }\n"
@@ -959,7 +951,6 @@ int main(int argc, char **argv) {
                 "  [ \"$RPX_SKIP_HOST\" = 1 ] || { echo 'this would replace the open Cafe'; exit 1; }\n"
                 "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
                 "fi\n");
-    QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
     // What every title needs is compiled.
     const std::vector<Bundle> core{{CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/root/app.so", ""}};
     bundles = core;
@@ -1261,8 +1252,7 @@ int main(int argc, char **argv) {
     write(scratch.path() + "/repo/scripts/system-titles.txt", "# comment\nmenu:00050010/10040?00::Wii U Menu\nset:00050010/10047100::System Settings\n"
                                                               "hbm:00050030/1001010a:--slot hbm:HOME Menu\n");
     const QString setup = scratch.path() + "/repo/scripts/setup.sh";
-    write(setup, "#!/bin/sh\necho \"setup $@\" >> " + log.toUtf8() + "\n[ -z \"$FAKE_FAIL\" ] || { echo 'x.c:1: error: broken'; echo 'make: *** [all] Error 1'; exit 1; }\n");
-    QFile::setPermissions(setup, QFile::permissions(setup) | QFile::ExeUser);
+    writeExecutable(setup, "#!/bin/sh\necho \"setup $@\" >> " + log.toUtf8() + "\n[ -z \"$FAKE_FAIL\" ] || { echo 'x.c:1: error: broken'; echo 'make: *** [all] Error 1'; exit 1; }\n");
     const QString console = scratch.path() + "/dumps";
     write(console + "/system/title/00050010/1000400a/code/root.rpx", "rpx");
     for (const char *title : {"00050010/10040100", "00050010/10047100"}) {
