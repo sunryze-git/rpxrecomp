@@ -383,14 +383,12 @@ Column {
             spacing: Theme.s2
             CafeButton {
                 id: gameButton
-                text: NandStore.job === "import" ? "Cancel" : "Add game…"
-                primary: NandStore.job !== "import"
-                danger: NandStore.job === "import"
-                enabled: NandStore.job === "import" || (!guide.locked && NandStore.importBlocked.length === 0)
+                text: "Add game…"
+                primary: true
+                enabled: !guide.running && (!NandStore.busy || NandStore.compiling) && !NandStore.importBlocked
                 onClicked: {
                     guide.engaged = true
-                    if (NandStore.job === "import") NandStore.cancel()
-                    else gameChooser.open()
+                    gameChooser.open()
                 }
             }
             CafeButton {

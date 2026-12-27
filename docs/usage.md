@@ -160,7 +160,7 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 
 | Action | Result |
 |---|---|
-| Select a game and press Return or controller A | Starts that game. One that is not compiled yet, needs compiling again or has changed mods is compiled first, and its button says **Compile and play**. A game needs compiling again when its build was made for another version of Cafe or before the game's files changed |
+| Select a game and press Return or controller A | Starts that game. One that is not compiled yet, needs compiling again or has changed mods is compiled first. A game needs compiling again when its build was made for another version of Cafe or before the game's files changed |
 | Press Up or Down, or Left or Right | Goes from row to row on a page, or along the controls of one row |
 | Press Y on a controller, or the Menu key | Opens the selected game's **Game settings**, or those of a game that is starting |
 | Escape, Guide or L3 + R3 during play | Opens the menu. The game does not see L3 or R3 if both go down within 50 ms |
@@ -229,7 +229,7 @@ cafe-debug's agent running on a console with Aroma. It uses the `cafe-debug sd p
 **Add game…** in the library or on the Storage page installs a decrypted dump of a game, its update or its DLC from your
 own console.
 
-1. Choose the game's folder, or drop the folder on the Cafe window. The folder holds `code`,
+1. Choose the game's folder, or drop one or more folders on the Cafe window. The folder holds `code`,
    `content` and `meta`. A game needs its RPX in `code`. `code/app.xml` holds the title ID.
    Without it, the folder has to be named as on the console, such as `00050000/10101234`.
    `code/title.tmd` is optional.
@@ -254,17 +254,23 @@ own console.
 
 ### Build progress
 
-While Cafe compiles (add, rebuild, Play or the system apps), a popup shows the game or app, a progress bar
-and an estimate of the time left.
+Open **Tasks** in the sidebar to see what Cafe is preparing and what is waiting. The library shows
+each game's progress. Cafe runs one build at a time. A game that is ready can start while a different
+game compiles. Copying into console storage and replacing shared system files must finish first.
+
+Press **Play** to move a waiting game to the front or use its build in progress. Only the last game
+you requested starts automatically. Other builds stay in the queue. Cafe runs builds at lower CPU
+priority and waits until you stop playing before starting another import.
 
 | Item | Behavior |
 |---|---|
-| Estimate | Appears after a few of the generated C files have compiled |
-| **Hide** | Keeps the build running. After Play, the game then waits for you to press Play again |
-| **Show progress**, or **Compiling** in the sidebar | Brings the popup back |
-| **Cancel** | Stops the build. Finished system files and system apps stay. An unfinished game starts over next time |
-| Quit, or the window's close button | Asks first, because it stops the build. It also asks while Cafe copies a game, creates or resets the storage, backs up saves or pulls a dump |
-| **Play** | Starts the added or rebuilt game when the build has ended |
+| **Prioritize** | Moves a task to the front of the queue, after the active task |
+| **Cancel launch** | Keeps the build and clears the request to start the game |
+| **Play now** | Ends shader preparation early and starts the game after the helper exits. Finished shaders are kept |
+| **Show progress** | Opens details for the active build. The time estimate appears after a few generated C files have compiled |
+| **Hide** | Closes the details. The build and any automatic launch continue |
+| **Cancel** | Removes a queued task or stops the active one. Finished system files and apps stay. An unfinished game starts over next time |
+| Quit, or the window's close button | Asks before stopping an active build. Queued tasks last only until you quit Cafe |
 | Cafe itself | Stays open and is not rebuilt. After you update the source tree, builds stop with a message until you run `make` and restart Cafe, if games built from the new sources would not run in the open one |
 | `RPX_PROGRESS` | Cafe sets it for the commands it runs. It makes `scripts/setup.sh` and `runtime/recomp.mk` print `rpx-progress:` lines for Cafe. They print nothing without it |
 | `RPX_SKIP_HOST=1` | Cafe sets it for the commands it runs. `scripts/setup.sh` and the bundle builds then use the `cafe` that is there instead of building it |

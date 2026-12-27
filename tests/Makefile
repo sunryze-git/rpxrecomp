@@ -555,7 +555,7 @@ $(UI_MOC) $(PLATFORM_MOC) $(BUILD)/window_test.moc:
 $(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp ../ui/controllers.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/moc_controllers.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan sdl3)
 
-$(BUILD)/moc_nandstore.cpp: ../platform/nandstore.h ../platform/buildprogress.h ../runtime/title_source.h
+$(BUILD)/moc_nandstore.cpp: ../platform/nandstore.h ../platform/jobmanager.h ../platform/buildprogress.h ../runtime/title_source.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Core) $< -o $@
 

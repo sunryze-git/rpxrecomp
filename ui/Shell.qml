@@ -16,7 +16,7 @@ Item {
     }
     // A hidden control keeps the focus, without a change to hear of.
     onRunningChanged: Qt.callLater(recoverFocus)
-    onBackgroundBuildChanged: Qt.callLater(recoverFocus)
+    onTasksByIdChanged: Qt.callLater(recoverFocus)
     onRestartNeededChanged: Qt.callLater(recoverFocus)
     function recoverFocus() {
         const window = shell.Window.window
@@ -32,12 +32,13 @@ Item {
         else focusHome()
     }
 
-    // Library, a game's settings, Storage, Settings and Logs. Older versions had their Mods page second, and a
+    // Library, a game's settings, Storage, Settings, Logs and Tasks. Older versions had their Mods page second, and a
     // restart into this one passes the number on.
     readonly property int libraryPage: 0
     readonly property int gamePage: 1
     readonly property int storagePage: 2
     readonly property int logsPage: 4
+    readonly property int tasksPage: 5
     property alias page: nav.current
     property bool running: false
     property bool starting: false
@@ -51,10 +52,29 @@ Item {
     property string runningId
     // A restart would replace the process under a running command or a starting title.
     readonly property bool restartNeeded: (Preferences.restartNeeded || NandStore.restartNeeded) && !NandStore.busy
-    readonly property bool backgroundBuild: NandStore.compiling && NandStore.progressHidden
-    // Why nothing can be added now, or empty.
+    // Preparation can queue behind a build. Storage changes still need exclusive access.
     readonly property string addBlocked: running || starting ? "Stop " + runningName + " to add games or mods"
-                                       : NandStore.busy ? "You can add games or mods when the current task finishes" : ""
+                                        : !canPrepare ? "You can add games when the current task finishes" : ""
+    readonly property bool canPrepare: !NandStore.busy || NandStore.compiling
+    readonly property bool canRequestPlay: canPrepare || (running && !NandStore.job)
+    // Index once for all the Library covers. An active job takes precedence over a queued update.
+    readonly property var tasksById: {
+        const byId = {}
+        for (const task of NandStore.tasks) {
+            const id = task.titleId.toLowerCase()
+            if (id && (!byId[id] || task.active)) byId[id] = task
+        }
+        return byId
+    }
+    function taskFor(id) { return tasksById[id.toLowerCase()] }
+    function taskStatus(id) {
+        const task = taskFor(id)
+        const pending = id && NandStore.pendingPlay.toLowerCase() === id.toLowerCase()
+        if (!task) return pending ? "Launch queued" : ""
+        const status = task.active ? NandStore.progressTitle + (NandStore.progressIndeterminate ? "" : ", " + NandStore.progressPercent + "%") : "Queued"
+        return pending ? status + " · Launch queued" : status
+    }
+    function warming(id) { return NandStore.preparingShaders && !!taskFor(id)?.active }
     signal launch(string titleId, string name)
     signal switchTitle(string titleId, string name)
     signal resume
@@ -72,7 +92,7 @@ Item {
     QtObject {
         id: nav
         property int current: {
-            const page = Math.max(0, Math.min(shell.logsPage, Preferences.restored.tab ?? 0))
+            const page = Math.max(0, Math.min(shell.tasksPage, Preferences.restored.tab ?? 0))
             const title = Preferences.restored.title ?? ""
             const entry = page === shell.gamePage ? shell.lookUp(title) : {}
             return page === shell.gamePage && (!entry.titleId || entry.standalone) ? shell.libraryPage : page
@@ -208,7 +228,6 @@ Item {
         width: shell.narrow ? 166 : 204
         height: parent.height
         current: nav.current
-        showBuild: shell.backgroundBuild && (!shell.running || NandStore.held)
         showRestart: shell.restartNeeded && !shell.running && !shell.starting
         onPicked: page => nav.current = page
         onEntered: shell.enterPage()
@@ -220,7 +239,7 @@ Item {
         x: sidebar.width
         width: parent.width - sidebar.width
         height: parent.height
-        sourceComponent: [library, gamePageView, storagePageView, settingsPageView, logsPageView][nav.current]
+        sourceComponent: [library, gamePageView, storagePageView, settingsPageView, logsPageView, tasksPageView][nav.current]
         onLoaded: { item.opacity = 0; fade.restart() }
         NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
     }
@@ -280,10 +299,11 @@ Item {
             const urls = []
             for (let i = 0; i < drop.urls.length; ++i) urls.push(drop.urls[i].toString())
             if (ModStore.isModFolder(urls[0])) {
-                shell.addMods(urls)
+                if (shell.modsWait) shell.notice("You can add mods when the current task finishes")
+                else shell.addMods(urls)
                 return
             }
-            if (!NandStore.exists && NandStore.isDump(urls[0])) {
+            if (!NandStore.busy && !NandStore.exists && NandStore.isDump(urls[0])) {
                 shell.openStorage()
                 NandStore.setDumpPath(urls[0])
                 return
@@ -292,9 +312,8 @@ Item {
                 shell.notice(NandStore.importBlocked)
                 return
             }
-            shell.openStorage()
-            NandStore.importTitle(urls[0])
-            if (urls.length > 1) shell.notice("Importing first folder (1 game at a time)")
+            for (const url of urls) NandStore.importTitle(url)
+            shell.open(shell.tasksPage)
         }
     }
     Rectangle {
@@ -364,6 +383,7 @@ Item {
             onBack: shell.closeGame()
         }
     }
+    Component { id: tasksPageView; Tasks { host: shell } }
     Component { id: storagePageView; Nand { host: shell; running: shell.running || shell.starting } }
     Component { id: settingsPageView; Settings { host: shell; running: shell.running || shell.starting } }
     Component { id: logsPageView; Logs { host: shell; onNotice: message => shell.notice(message) } }

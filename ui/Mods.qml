@@ -181,6 +181,7 @@ Column {
     Item {
         id: rebuildWrap
         readonly property bool active: NandStore.job === "rebuild" && mine
+        readonly property bool queued: NandStore.tasks.some(task => !task.active && task.titleId.toLowerCase() === page.titleId.toLowerCase())
         readonly property bool mine: NandStore.rebuildingId.toLowerCase() === page.titleId.toLowerCase()
         readonly property bool finished: NandStore.lastJob === "rebuild" && mine
         readonly property bool failed: finished && !NandStore.succeeded && !active
@@ -252,10 +253,11 @@ Column {
                 anchors.rightMargin: Theme.s4
                 anchors.verticalCenter: parent.verticalCenter
                 visible: rebuildWrap.active || rebuildWrap.completed || page.needsRebuild
-                text: rebuildWrap.active ? "Cancel" : rebuildWrap.completed ? "Dismiss" : "Compile"
+                text: rebuildWrap.active ? "Cancel" : rebuildWrap.queued ? "Queued" : rebuildWrap.completed ? "Dismiss" : "Compile"
                 primary: !rebuildWrap.active && !rebuildWrap.completed
                 quiet: rebuildWrap.completed
-                enabled: rebuildWrap.active || rebuildWrap.completed || (!page.locked && !NandStore.importBlocked)
+                enabled: rebuildWrap.active || (!rebuildWrap.queued && (rebuildWrap.completed
+                    || (!page.running && (!NandStore.busy || NandStore.compiling) && !NandStore.importBlocked)))
                 onClicked: {
                     if (rebuildWrap.active) NandStore.cancel()
                     else if (rebuildWrap.completed) page.rebuildDoneSeen = true

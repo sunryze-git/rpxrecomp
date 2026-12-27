@@ -110,7 +110,6 @@ Item {
     // The strip is about the title that starts, whichever is selected.
     readonly property var dockTitle: starting && host.runningEntry.titleId ? host.runningEntry : currentTitle
     readonly property bool dockHasSettings: dockTitle.titleId.length > 0 && !dockTitle.standalone
-    readonly property bool needsCompile: currentTitle.titleId.length > 0 && (currentTitle.state !== TitleLibrary.Ready || currentNeedsRebuild)
 
     property int modRevision: 0
     Connections {
@@ -123,10 +122,9 @@ Item {
     readonly property string dockStatusMessage: {
         if (host.stopping && !page.running) return host.stopStatus
         if (page.starting) return "Starting " + (page.runningTitle || page.currentTitle.name) + "…"
-        if (NandStore.compiling)
-            return NandStore.progressTitle + (NandStore.progressIndeterminate ? "" : ", " + NandStore.progressPercent + "%")
-        if (NandStore.busy) return (NandStore.step || "Working") + "…"
-        if (needsCompile && page.running) return "Stop the running game to compile this one"
+        const status = host.taskStatus(currentTitle.titleId)
+        if (status) return status
+        if (!host.canRequestPlay) return (NandStore.step || "Working") + "…"
         // How compiling it failed or was canceled, until the next command.
         if (["import", "play"].includes(NandStore.lastJob) && !NandStore.succeeded && NandStore.rebuildingId === page.currentTitle.titleId)
             return NandStore.result
@@ -414,10 +412,14 @@ Item {
                     required property string titleId
                     required property int index
                     readonly property bool selected: page.current === index
+                    readonly property var task: page.host.taskFor(titleId)
+                    readonly property string taskLabel: !task ? "" : !task.active ? "Queued"
+                        : NandStore.progressIndeterminate ? "Preparing" : NandStore.progressPercent + "%"
                     width: page.tile
                     height: page.list ? 46 : cover.height + caption.anchors.topMargin + caption.implicitHeight
                     Accessible.role: Accessible.ListItem
                     Accessible.name: cell.name
+                    Accessible.description: page.host.taskStatus(cell.titleId)
                     Accessible.selected: selected
                     Accessible.onPressAction: { page.current = cell.index; page.play() }
 
@@ -437,6 +439,24 @@ Item {
                         icon: cell.icon
                         name: cell.name
                         highlighted: hover.hovered && !page.list
+                        Rectangle {
+                            visible: !page.list && !!cell.task
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.margins: Theme.s2
+                            width: badge.implicitWidth + Theme.s3
+                            height: badge.implicitHeight + Theme.s1
+                            radius: Theme.rSmall
+                            color: Theme.raised
+                            Text {
+                                id: badge
+                                anchors.centerIn: parent
+                                text: cell.taskLabel
+                                color: Theme.accentText
+                                font.pixelSize: Theme.tSmall
+                                font.weight: Font.DemiBold
+                            }
+                        }
                         // The selection, heavier while the keyboard or controller is on it.
                         Rectangle {
                             visible: cell.selected && !page.list
@@ -456,7 +476,7 @@ Item {
                         anchors.topMargin: page.tight ? Theme.s2 : 10
                         x: page.list ? cover.x + cover.width + Theme.s3 : 0
                         width: parent.width - x - (page.list ? Theme.s3 : 0)
-                        text: cell.name
+                        text: page.list && cell.task ? cell.taskLabel + " · " + cell.name : cell.name
                         textFormat: Text.PlainText
                         color: cell.selected ? Theme.accentText : Theme.label
                         font.pixelSize: page.narrow ? Theme.tBody : Theme.tLabel
@@ -475,10 +495,11 @@ Item {
         }
     }
 
+    readonly property bool canPlay: !starting && !host.stopping && host.canRequestPlay && currentTitle.titleId.length > 0
     function play() {
         if (canResume) resume()
-        else if (running && !starting && !host.stopping && !NandStore.busy && !needsCompile && currentTitle.titleId) switchTitle(currentTitle.titleId, currentTitle.name)
-        else if (!running && !starting && !NandStore.busy && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
+        else if (running && canPlay) switchTitle(currentTitle.titleId, currentTitle.name)
+        else if (!running && canPlay) launch(currentTitle.titleId, currentTitle.name)
     }
 
     function focusPlay() {
@@ -591,10 +612,10 @@ Item {
             CafeButton {
                 id: playButton
                 symbol: page.starting ? "" : "play"
-                text: page.starting ? "Starting…" : page.needsCompile ? "Compile and play" : "Play"
+                text: page.starting ? "Starting…" : page.host.warming(page.currentTitle.titleId) ? "Play now" : "Play"
                 // Starting this one ends the running one, so Resume comes first.
                 primary: !page.running
-                enabled: !page.starting && !page.host.stopping && !NandStore.busy && page.currentTitle.titleId.length > 0 && !(page.running && page.needsCompile)
+                enabled: page.canPlay
                 KeyNavigation.left: cancelButton.visible ? cancelButton : settingsButton
                 onClicked: page.play()
             }

@@ -2,11 +2,10 @@ import QtQuick
 import Cafe.Ui
 
 // The way between pages, always in the same place: the pages at the top, quitting at the bottom, and above
-// that a hidden build or a waiting restart.
+// that a waiting restart.
 Rectangle {
     id: sidebar
     property int current: 0
-    property bool showBuild: false
     property bool showRestart: false
     signal picked(int page)
     signal entered
@@ -17,7 +16,8 @@ Rectangle {
         { page: 0, symbol: "library", text: "Library" },
         { page: 2, symbol: "storage", text: "Storage" },
         { page: 3, symbol: "settings", text: "Settings" },
-        { page: 4, symbol: "logs", text: "Logs" }
+        { page: 4, symbol: "logs", text: "Logs" },
+        { page: 5, symbol: "progress", text: "Tasks" }
     ]
     // A game's settings belong to the Library.
     readonly property int currentRow: Math.max(0, pages.findIndex(entry => entry.page === (current === 1 ? 0 : current)))
@@ -30,7 +30,7 @@ Rectangle {
     function step(by) {
         const stops = []
         for (let i = 0; i < pages.length; ++i) stops.push(items.itemAt(i).link)
-        for (const item of [buildItem, restartItem, quitItem])
+        for (const item of [restartItem, quitItem])
             if (item.visible) stops.push(item)
         const from = stops.findIndex(item => item.activeFocus)
         const to = Math.max(0, Math.min(stops.length - 1, from + by))
@@ -91,7 +91,7 @@ Rectangle {
                     id: link
                     y: entry.divided ? 29 : 0
                     symbol: entry.modelData.symbol
-                    text: entry.modelData.text
+                    text: entry.modelData.text + (entry.modelData.page === 5 && NandStore.tasks.length ? " (" + NandStore.tasks.length + ")" : "")
                     selected: sidebar.currentRow === entry.index
                     // Selection changes before focus moves to the new page.
                     activeFocusOnTab: selected || activeFocus
@@ -112,15 +112,6 @@ Rectangle {
         anchors.bottomMargin: 14
         spacing: 2
 
-        NavItem {
-            id: buildItem
-            visible: sidebar.showBuild
-            height: 38
-            activeFocusOnTab: true
-            symbol: "progress"
-            text: NandStore.progressIndeterminate ? "Compiling…" : "Compiling " + NandStore.progressPercent + "%"
-            onTriggered: NandStore.showProgress()
-        }
         Text {
             visible: sidebar.showRestart
             leftPadding: Theme.s3
@@ -141,7 +132,7 @@ Rectangle {
             onTriggered: Preferences.restart()
         }
         Item {
-            visible: sidebar.showBuild || sidebar.showRestart
+            visible: sidebar.showRestart
             width: parent.width
             height: 13
             Rectangle {

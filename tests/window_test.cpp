@@ -134,7 +134,7 @@ QQuickItem *find(const QString &text, QQuickItem *from = view->contentItem()) {
 }
 
 QQuickItem *shellOf(QQuickItem *from) {
-    if (from->property("backgroundBuild").isValid()) return from;
+    if (from->property("tasksPage").isValid()) return from;
     for (QQuickItem *child : from->childItems())
         if (QQuickItem *found = shellOf(child)) return found;
     return nullptr;
@@ -394,6 +394,7 @@ int main(int argc, char **argv) {
     const auto rebuild = [&](bool hide) {
         const int before = started.size();
         nand->rebuildTitle(kFirst, "First");
+        nand->showProgress();
         QTest::qWait(50);
         CHECK(nand->busy() && focused() == "Hide");
         if (hide) press(Qt::Key_Return);
@@ -1303,7 +1304,7 @@ int main(int argc, char **argv) {
     };
     hold_build(true);
     request();
-    CHECK(!find("Resume") && !find("Compile and play"));
+    CHECK(!find("Resume") && !find("Play"));
     hold_build(false);
     answered(CAFE_UI_COMPILED);
     back_in_guest();
@@ -1421,18 +1422,31 @@ int main(int argc, char **argv) {
     NandStore::shaderEnvironment = {};
     link("cafe");
     nand->programReplaced();
-    // While Cafe builds something else, the game cannot be compiled.
+    // The running title waits behind another build. Canceling that build does not answer its request.
     hold_build(true);
     nand->rebuildTitle(kFirst, "First");
-    CHECK(focused() == "Hide");
+    CHECK(nand->tasks().size() == 1 && !find("Hide"));
+    QMetaObject::invokeMethod(window.rootObject(), "quit");
+    CHECK(find("Quit Cafe?") && find("First is still compiling. If you quit, it starts over next time. Finished builds are kept."));
     press(Qt::Key_Return);
+    const int firstTask = nand->tasks().first().toMap().value("key").toInt();
+    answers.clear();
+    compiled = false;
+    session->compile(kWanted);
+    CHECK(nand->tasks().size() == 2 && answers.empty() && nand->job() == "rebuild" && !find("Getting Second ready"));
+    CHECK(find("Second is queued and will start when it is ready."));
+    const int queuedTask = nand->tasks().last().toMap().value("key").toInt();
+    nand->cancelTask(queuedTask);
+    CHECK(nand->tasks().size() == 1 && nand->job() == "rebuild" && answers.size() == 1
+          && answers.front() == std::pair(kWanted, CAFE_UI_NOT_COMPILED));
     answers.clear();
     session->compile(kWanted);
-    CHECK(answers.size() == 1 && answers[0] == std::pair(kWanted, CAFE_UI_NOT_COMPILED) && nand->job() == "rebuild");
-    CHECK(find("Second is not compiled. Start it again when Cafe's current task ends."));
+    CHECK(nand->tasks().size() == 2 && answers.empty());
+    nand->cancelTask(firstTask);
+    CHECK(nand->tasks().size() == 1 && answers.empty() && find("Getting Second ready") && focused() == "Hide");
     hold_build(false);
-    CHECK(!nand->busy());
-    CHECK(answers.size() == 1 && started.size() == runs);
+    answered(CAFE_UI_COMPILED);
+    back_in_guest();
 
     // A game whose files are not the recorded ones is only compiled when the user says so. Staying as it is,
     // by any way out of the question, answers the waiting title.
@@ -1516,6 +1530,40 @@ int main(int argc, char **argv) {
     CHECK(find("Second could not start") && focused() == "Close" && !find("Try again") && !find("Open Logs") && !find("Copy"));
     press(Qt::Key_Return);
     CHECK(!find("Close") && started.size() == 2);
+
+    // A ready game starts from the library while another game compiles in the background.
+    hold_build(true);
+    nand->rebuildTitle(kFirst, "First");
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
+    CHECK(shell->property("selectedId") == kSecond && find("Play") && find("Play")->isEnabled() && !find("Hide"));
+    click(find("Play"));
+    CHECK(session->starting() && started.size() == 3 && started.last() == kSecond && nand->job() == "rebuild");
+    end({});
+    started.removeLast();
+
+    // Canceling a queued launch leaves its build in the queue. Progress is optional for the active build.
+    nand->play(kSecond, "Second", true);
+    CHECK(find("Tasks (2)") && nand->pendingPlay() == kSecond);
+    click(find("Tasks (2)"));
+    CHECK(find("Show progress") && find("Cancel launch") && find("Prioritize"));
+    click(find("Cancel launch"));
+    CHECK(nand->pendingPlay().isEmpty() && !find("Cancel launch") && nand->tasks().size() == 2);
+    click(find("Show progress"));
+    CHECK(focused() == "Hide");
+    press(Qt::Key_Return);
+    CHECK(!find("Hide") && find("Prioritize"));
+    hold_build(false);
+    CHECK(!nand->busy() && nand->succeeded() && started.size() == 2 && !find("Prioritize"));
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
+    CHECK(shell->property("selectedId") == kFirst && find("Play"));
+
+    // A failed Play still reports the failure when progress was never opened.
+    write(base + "/broken", "");
+    nand->play(kFirst, "First", true);
+    CHECK(!nand->busy() && !nand->succeeded() && find("Could not get First ready") && focused() == "Close");
+    CHECK(nand->pendingPlay().isEmpty() && started.size() == 2);
+    press(Qt::Key_Return);
+    QFile::remove(base + "/broken");
 
     // A build of a game alone needs no restart. The popup offers Play.
     rebuild(false);
@@ -1856,6 +1904,7 @@ int main(int argc, char **argv) {
     write(base + "/nand/nand.json", "{}");
     nand->recheck();
     nand->importTitle(base + "/game");
+    nand->showProgress();
     CHECK(find("Hide"));
     asked("Stop and quit?", "Your game is still being copied. If you quit, it is not added.", "Keep going");
     // The same for a compile.
@@ -1875,6 +1924,7 @@ int main(int argc, char **argv) {
                                "fi\n").toUtf8(), true);
     NandStore::shaderEnvironment = Preferences::shaderEnvironment;
     nand->rebuildTitle(kFirst, "First");
+    nand->showProgress();
     CHECK(QTest::qWaitFor([&] { return nand->preparingShaders(); }, 5000));
     CHECK(!find("Clear…")->isEnabled());
     QFile::remove(base + "/hold-shaders");
@@ -1883,6 +1933,7 @@ int main(int argc, char **argv) {
     press(Qt::Key_Escape);
     write(NandStore::program, "#!/bin/sh\n[ \"$1\" != --prepare-shaders ] || exec sleep 30\n", true);
     nand->rebuildTitle(kFirst, "First");
+    nand->showProgress();
     CHECK(QTest::qWaitFor([&] { return nand->preparingShaders(); }, 5000));
     asked("Stop and quit?", "The shaders of First are still being prepared. If you quit, the game stays compiled, and finished shaders are kept.", "Keep going");
     CHECK(nand->succeeded() && find("Canceled. First is compiled, and its finished shaders are kept."));
@@ -1893,7 +1944,8 @@ int main(int argc, char **argv) {
     asked("Stop compiling and quit?", "First is still compiling. If you quit, it starts over next time. Finished builds are kept.", "Keep compiling");
     TitleLibrary::setTitles(titles, 2);
     // Play compiles a game again when its code mods changed since its build, and that ends the need.
-    write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\n", true);
+    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
+    hold_build(true);
     write(base + "/code/mod.toml", QByteArray("[mod]\nname = \"Code\"\ntitle_ids = [\"") + kFirst + "\", \"0005000010000009\"]\ncode_hooks = [\"02000000\"]\n");
     auto *mods = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
     CHECK(mods->importMod(base + "/code"));
@@ -1905,6 +1957,12 @@ int main(int argc, char **argv) {
     CHECK(find("Needs compiling again for its mods"));
     started.clear();
     QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
+    CHECK(nand->pendingPlay() == kFirst && !find("Hide"));
+    nand->showProgress();
+    CHECK(focused() == "Hide");
+    press(Qt::Key_Return);
+    CHECK(!find("Hide") && nand->pendingPlay() == kFirst && started.isEmpty());
+    hold_build(false);
     CHECK(started == QStringList{kFirst} && nand->lastJob() == "play" && nand->succeeded() && !mods->titleNeedsRebuild(kFirst));
     end({});
     // It also sees what another open Cafe changed.
@@ -2125,6 +2183,7 @@ int main(int argc, char **argv) {
         write(base + "/hold", "");
         write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
         nand->rebuildTitle(kSecond, "Second");
+        nand->showProgress();
         CHECK(nand->busy() && catalog->installing().isEmpty() && !has("shelves", "1.10.0"));
         CHECK(find("Stopped the download of a mod"));
         CHECK(find("You can install mods when the current task finishes.") && !named("Install <b>shelves</b>")->isEnabled());
@@ -2277,6 +2336,7 @@ int main(int argc, char **argv) {
         write(base + "/repo/target/release/rpxrecomp",
               ("#!/bin/sh\necho 'rpx-progress: stage 1 2 game'\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
         nand->rebuildTitle(kSecond, name);
+        nand->showProgress();
         CHECK(find("Step 1 of 2: Compiling " + name) && find("Compiling " + name + "\u2026"));
         CHECK(plain(name));
         QFile::remove(base + "/hold");
@@ -2326,7 +2386,7 @@ int main(int argc, char **argv) {
         open(0);
         show({first, second, iosu, root});
         CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") && find("Needs compiling again")
-              && find("Compile and play") && !find("Play") && !find("Open Storage"));
+              && find("Play") && find("Play")->isEnabled() && !find("Open Storage"));
         // Without the dump, but with Cafe's own files ready, the games still compile.
         nand->setDumpPath(base + "/no dump");
         CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") && !find("Open Storage"));
@@ -2352,7 +2412,7 @@ int main(int argc, char **argv) {
         host.library.rescan = nullptr;
         TitleLibrary::setTitles(titles, 2);
         nand->recheck();
-        CHECK(find("Play") && !find("Compile and play"));
+        CHECK(find("Play") && find("Ready to play"));
     }
     // With nothing to lose the window closes and Cafe quits.
     CHECK(quits == 1);

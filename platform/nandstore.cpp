@@ -12,6 +12,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
@@ -741,6 +742,12 @@ void NandStore::setFirmwarePath(const QString &location) {
 
 void NandStore::finish(const QString &message, bool ok) {
     const bool compiled = compiling();
+    const auto completed = std::exchange(jobs.active, {});
+    const bool launch = completed.key && jobs.launch == completed.key;
+    const bool guest = completed.key && jobs.guest == completed.key;
+    if (launch) jobs.launch = 0;
+    if (guest) jobs.guest = 0;
+    skip_shaders = system_apps_only = false;
     ended = running;
     running.clear();
     unfinished.clear();
@@ -757,10 +764,19 @@ void NandStore::finish(const QString &message, bool ok) {
     if (compiled && onTitlesBuilt) onTitlesBuilt();
     refresh();
     outcome = message.isEmpty() ? canceledMessage() : message;
+    if ((launch || guest || ended == "play") && ok && !canceled &&
+        ((isReady && !isReady(completed.id)) || !missingCore().isEmpty())) {
+        success = false;
+        outcome = "Could not start " + completed.name + ": " +
+                  (stale_bundle.isEmpty() ? "its build is missing" : "its build is outdated") + ".";
+    }
     subject = preparing = false;
     if (!listed_id.isEmpty() && (ended == "backup" || ended == "restore")) listBackups(listed_id);
     emit changed();
-    emit finished(outcome);
+    emit finished(outcome, launch || guest);
+    if (guest) emit guestReady(success && !canceled);
+    if (launch && success && !canceled) emit launchReady(completed.id, completed.name);
+    dispatch();
 }
 
 // A row that shows it already says what was backed up, so there it is only when.
@@ -800,6 +816,7 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
                     const QString &step, const QProcessEnvironment &base) {
     if (process) return;
     running = name;
+    if (!compiling()) for_running = false;
     if (compiling() && !preparing && sourceChanged())
         return finish(package_root().isEmpty() ? QString("The source tree is newer than this Cafe. Run make, then restart Cafe.")
                                                : "Cafe's own files do not fit together. " + repair() + ".", false);
@@ -817,12 +834,19 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     process->setProcessEnvironment(values);
     // In a process group of their own, so that cancel reaches everything they start.
 #ifndef Q_OS_WIN
-    process->setChildProcessModifier([isolated = preparing] {
+    process->setChildProcessModifier([isolated = preparing, background = compiling()] {
+        if (background) {
+            [[maybe_unused]] const int priority = nice(10);
+        }
         setpgid(0, 0);
 #ifdef Q_OS_LINUX
         // It loads the game's code, and its lock does not cover what is already open.
         if (isolated) syscall(SYS_close_range, 3, ~0u, 4 /* CLOSE_RANGE_CLOEXEC */);
 #endif
+    });
+#else
+    if (compiling()) process->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+        args->flags |= BELOW_NORMAL_PRIORITY_CLASS;
     });
 #endif
     connect(process, &QProcess::readyRead, this, [this] {
@@ -863,9 +887,11 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
             lastLine = rest.section('\n', -1).trimmed();
         }
         const bool ok = code == 0 && exit == QProcess::NormalExit;
+        // Play now asks the helper to flush the cache, then uses the normal completion path.
+        if (skip_shaders) canceled = false;
         if (!ok || canceled) removeUnfinished();
         unfinished.clear();
-        if (preparing && !ok && !canceled) report(failed);
+        if (preparing && !ok && !canceled && !skip_shaders) report(failed);
         if ((ok || preparing) && !canceled && (then || installing)) {
             auto *completed = std::exchange(process, nullptr);
             completed->deleteLater();
@@ -918,6 +944,7 @@ void NandStore::removeUnfinished() {
 void NandStore::cancel() {
     if (!process || canceled) return;
     canceled = true;
+    jobs.active.stopping = !skip_shaders;
     if (process->state() == QProcess::Starting) connect(process, &QProcess::started, this, [this] { stop(process); });
     else stop(process);
     emit changed();
@@ -937,13 +964,13 @@ void NandStore::hideProgress() {
 
 void NandStore::verify() {
     if (tool.isEmpty()) return;
-    if (process) return;
+    if (busy() || session_active) return;
     verified_state = storageState();
     run("verify", tool, {"nand", "verify", root}, "Verified, no problems found", "Problems found");
 }
 
 void NandStore::initialize() {
-    if (process) return;
+    if (busy() || session_active) return;
     refresh(); // the dump can have changed since it was checked
     if (!missingTools().isEmpty() || initialized) return;
     run("init", tool, {"nand", "init", "--from", dumps, root}, {}, "Could not create the console storage",
@@ -959,7 +986,7 @@ void NandStore::finishStorage(const QString &message) {
 }
 
 void NandStore::reset() {
-    if (process) return;
+    if (busy() || session_active) return;
     refresh();
     if (!missingTools().isEmpty() || !initialized) return;
     if (!resettable()) {
@@ -1135,7 +1162,7 @@ void NandStore::listBackups(const QString &id) {
 }
 
 void NandStore::restoreSaves(const QString &id, const QString &name, const QString &backup) {
-    if (process || tool.isEmpty() || id.size() != 16) return;
+    if (busy() || session_active || tool.isEmpty() || id.size() != 16) return;
     const QString kept = backupFile((name.isEmpty() ? id : name) + " before a restore") + ".tar.gz";
     backup_id = id;
     unfinished = kept + ".partial";
@@ -1145,7 +1172,7 @@ void NandStore::restoreSaves(const QString &id, const QString &name, const QStri
 }
 
 void NandStore::backupSaves(const QString &id, const QString &name) {
-    if (process) return;
+    if (busy() || session_active) return;
     const QString source = id.isEmpty() ? root + "/mlc/usr/save" : saveDirectory(id);
     running = "backup";
     backup_id = id;
@@ -1174,14 +1201,20 @@ void NandStore::backupSaves(const QString &id, const QString &name) {
 }
 
 void NandStore::pull(const QString &console) {
-    if (process || !pullBlocked().isEmpty()) return;
+    if (busy() || session_active || !pullBlocked().isEmpty()) return;
     QStringList arguments{"--pull", "--no-build", "--dumps", dumps, "--nand", root};
     if (!console.trimmed().isEmpty()) arguments << "--console" << console.trimmed();
     run("pull", setup, arguments, "Pulled a fresh dump and updated the console storage", "Could not pull from the console");
 }
 
 void NandStore::build() {
-    if (process || !buildBlocked().isEmpty()) return;
+    if (!buildBlocked().isEmpty()) return;
+    jobs.submit({0, "build", {}, "System apps"});
+    dispatch();
+}
+
+void NandStore::startBuild() {
+    if (const QString blocked = buildBlocked(); !blocked.isEmpty()) return finish(blocked + ".", false);
     QStringList parts = missingCore();
     QStringList apps;
     for (const SystemTitle &title : systemTitles(dumps)) {
@@ -1224,6 +1257,7 @@ void NandStore::buildParts(const QString &job, const QStringList &parts, const Q
                            std::function<void()> then) {
     QStringList arguments{"--dumps", dumps, "--fw", firmware, "--nand", root, "--out", output_directory()};
     for (const QString &part : parts) arguments << "--part" << part;
+    system_apps_only = !parts.contains("iosu") && !parts.contains("root");
     run(job, setup, arguments, done, failed, std::move(then));
 }
 
@@ -1264,33 +1298,127 @@ std::optional<QString> NandStore::compiledMods(const QString &id) {
     return mods.toString();
 }
 
-void NandStore::play(const QString &id, const QString &name, bool outdated, bool held) {
-    if (process) return;
-    for_running = held;
-    // Bundles can change while Cafe is open.
-    recheck();
-    const bool ready = !outdated && (!isReady || isReady(id));
-    if (ready && missingCore().isEmpty() && !held) {
-        emit launchReady(id, name);
-        return;
+void NandStore::setSessionActive(bool active) {
+    if (session_active == active) return;
+    session_active = active;
+    emit changed();
+    // Give a title switch its chance to launch before resuming queued imports.
+    if (!active) QMetaObject::invokeMethod(this, &NandStore::dispatch, Qt::QueuedConnection);
+}
+
+void NandStore::prioritize(int key) {
+    jobs.prioritize(key);
+    dispatch();
+}
+
+void NandStore::cancelLaunch() {
+    jobs.launch = 0;
+    emit changed();
+}
+
+void NandStore::cancelTask(int key) {
+    if (!key) return;
+    if (key == jobs.active.key) {
+        skip_shaders = false;
+        return cancel();
     }
-    running = "play";
+    if (!jobs.remove(key)) return;
+    if (jobs.launch == key) jobs.launch = 0;
+    if (jobs.guest == key) {
+        jobs.guest = 0;
+        emit guestReady(false);
+    }
+    dispatch();
+}
+
+void NandStore::releaseGuest() {
+    const int key = std::exchange(jobs.guest, 0);
+    if (!key) return;
+    // A guest can also be waiting on a rebuild somebody else started.
+    if (jobs.lookup(key).guest_only) return cancelTask(key);
+    if (key == jobs.active.key) {
+        for_running = false;
+        hideProgress();
+    }
+}
+
+void NandStore::dispatch() {
+    if (dispatching) return;
+    QScopedValueRollback guard(dispatching, true);
+    // A failed preflight or a cache hit can finish synchronously.
+    while (!process && !jobs.active.key && !jobs.waiting.isEmpty()) {
+        if (jobs.guest) jobs.prioritize(jobs.guest);
+        const auto next = jobs.waiting.first();
+        if (session_active && next.key != jobs.guest &&
+            (next.kind != "rebuild" || (isRunning && isRunning(next.id)))) break;
+        jobs.active = jobs.waiting.takeFirst();
+        for_running = next.key == jobs.guest;
+        hidden = !for_running;
+        canceled = false;
+        running = next.kind;
+        forgetTarget();
+        if (next.kind == "build") startBuild();
+        else if (next.kind == "import") startImport(next.source);
+        else if (next.kind == "rebuild") startRebuild(next.id, next.name);
+        else startPlay(next);
+    }
+    emit changed();
+}
+
+void NandStore::play(const QString &id, const QString &name, bool outdated, bool held) {
+    const int key = jobs.submit({0, "play", id.toLower(), name, {}, outdated, held}, true);
+    if (held) jobs.guest = key;
+    else jobs.launch = key;
+    if (key == jobs.active.key) {
+        if (held) {
+            for_running = true;
+            showProgress();
+        } else if (preparing && !canceled) {
+            skip_shaders = true;
+            cancel();
+        }
+    } else if (!held && process) tryLaunchReady();
+    dispatch();
+}
+
+// Take a ready title out of the queue as soon as the worker no longer
+// writes shared files. A requested rebuild must finish even on a cache hit.
+void NandStore::tryLaunchReady() {
+    if (session_active || !jobs.launch || jobs.launch == jobs.active.key) return;
+    const auto job = jobs.lookup(jobs.launch);
+    if (job.kind != "play" || job.outdated || job.id == jobs.active.id) return;
+    if (!subject && !(system_apps_only && job.id.startsWith("00050000"))) return;
+    recheck();
+    if ((isReady && !isReady(job.id)) || !missingCore().isEmpty()) return;
+    jobs.remove(job.key);
+    jobs.launch = 0;
+    emit changed();
+    emit launchReady(job.id, job.name);
+}
+
+void NandStore::startPlay(const JobManager::Job &job) {
+    const auto &id = job.id;
+    const auto &name = job.name;
     building = id;
     building_name = name;
+    recheck();
+    const bool ready = !job.outdated && (!isReady || isReady(id));
     // The running title was started with other system files than the ones a build would make now.
-    if (held && !missingCore().isEmpty())
+    if (for_running && !missingCore().isEmpty())
         return finish("Could not start " + name + ". Cafe's system files changed while a title runs. Stop it, then press Play.", false);
-    if (ready && held) return finish(name + " is ready to play.", true);
-    const auto launch = [this, id, name] {
-        const bool wait = hidden;
-        if (onTitlesBuilt) onTitlesBuilt();
-        refresh();
-        // A build can end well and still not suit this Cafe, for example when the runtime changed under it.
-        if ((isReady && !isReady(id)) || !missingCore().isEmpty())
-            return finish("Could not start " + name + ": " + (stale_bundle.isEmpty() ? "its build is missing" : "its build is outdated"), false);
-        finish(name + " is ready to play.", true);
-        if (!wait && !for_running) emit launchReady(id, name);
-    };
+    const auto launch = [this, name] { finish(name + " is ready to play.", true); };
+    if (ready && missingCore().isEmpty()) {
+        if (for_running) return launch();
+        const bool requested = jobs.launch == job.key;
+        if (requested) jobs.launch = 0;
+        jobs.active = {};
+        running.clear();
+        forgetTarget();
+        hidden = false;
+        emit changed();
+        if (requested) emit launchReady(id, name);
+        return;
+    }
     if (id.startsWith("00050000")) return buildGame("play", id, name, ready && isReady, launch);
     QStringList needed = missingCore();
     const QString failed = "Could not get " + name + " ready";
@@ -1312,7 +1440,10 @@ void NandStore::buildGame(const QString &job, const QString &id, const QString &
     const QString blocked = playBlocked();
     if (job == "play" && !blocked.isEmpty())
         return finish("Cafe's system files need compiling first. " + blocked + ".", false);
-    if (core.isEmpty()) return buildTitleBundle(job, id, name, std::move(then));
+    // Rebuild can prepare a bundle without a usable console. Never replace
+    // system files underneath a running title.
+    if (core.isEmpty() || (job == "rebuild" && (session_active || !blocked.isEmpty())))
+        return buildTitleBundle(job, id, name, std::move(then));
     if (!blocked.isEmpty()) {
         // An added game still compiles, and its outcome says what else it needs.
         return buildTitleBundle(job, id, name, [this, name, blocked] {
@@ -1329,7 +1460,7 @@ void NandStore::buildGame(const QString &job, const QString &id, const QString &
 }
 
 void NandStore::importTitle(const QString &location) {
-    if (process || !importBlocked().isEmpty()) return;
+    if (!importBlocked().isEmpty()) return;
     const QUrl url(location);
     QString source = QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : location);
     // As in setDumpPath: one of the folders in the game stands for the game.
@@ -1340,6 +1471,12 @@ void NandStore::importTitle(const QString &location) {
     if (QStringList{"code", "content", "meta"}.contains(chosen.fileName()) &&
         (QFileInfo(game + "/code/app.xml").isFile() || titleFolder.match(game).hasMatch()))
         source = game;
+    jobs.submit({0, "import", {}, QFileInfo(source).fileName(), source});
+    dispatch();
+}
+
+void NandStore::startImport(const QString &source) {
+    if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked + ".", false);
     forgetTarget();
     run("import", tool, {"nand", "install", source, root, "--json"}, {}, "Could not add the game",
         {}, {}, "Copying the game to the console storage");
@@ -1363,29 +1500,38 @@ void NandStore::buildInstalled(const QByteArray &report) {
     const QString outcome = how == "unchanged" ? (update ? "The update for " : "") + name + " was already installed, so nothing was copied."
                           : how == "replaced" ? "Replaced " + title + " with this version." : "Added " + title + ".";
     if (id.isEmpty()) return finish(outcome + (update ? " It applies when you add the game." : " It has no program to compile."), true);
+    jobs.active.id = id;
+    jobs.active.name = name;
+    // Show the installed game and its progress while the first build runs.
+    if (onTitlesBuilt) onTitlesBuilt();
+    // An import only learns its title ID once the installer has published it.
+    // Join a Play request made during that copy instead of building twice.
+    for (const auto &queued : std::as_const(jobs.waiting)) {
+        if (queued.id != id) continue;
+        if (queued.key == jobs.launch) jobs.launch = jobs.active.key;
+        if (queued.key == jobs.guest) jobs.guest = jobs.active.key;
+        jobs.remove(queued.key);
+        break;
+    }
     buildGame("import", id, name, false, [this, name, how, outcome] {
         finish((how == "installed" ? QString() : outcome + " ") + name + " is ready to play.", true);
     });
 }
 
 void NandStore::rebuildTitle(const QString &id, const QString &name) {
-    if (busy()) {
-        // finish() would discard the running process.
-        success = false;
-        outcome = "Cafe is busy. Wait for the current job to finish.";
-        emit changed();
-        emit finished(outcome);
-        return;
-    }
-    running = "rebuild";
-    forgetTarget();
+    jobs.submit({0, "rebuild", id.toLower(), name.isEmpty() ? id : name});
+    dispatch();
+}
+
+void NandStore::startRebuild(const QString &id, const QString &name) {
     if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked + ".", false);
     if (!QRegularExpression(R"(^00050000[0-9a-fA-F]{8}\z)").match(id).hasMatch())
         return finish("Invalid game ID", false);
-    const QString game = id.toLower();
-    if (titleDirectory(game).isEmpty()) return finish("Could not find " + game + " in the console storage", false);
-    const QString title = name.isEmpty() ? game : name;
-    buildTitleBundle("rebuild", game, title, [this, title] { finish("Compiled " + title + ".", true); });
+    if (titleDirectory(id).isEmpty()) return finish("Could not find " + id + " in the console storage", false);
+    readBundles();
+    if (for_running && !missingCore().isEmpty())
+        return finish("Could not start " + name + ". Cafe's system files changed while a title runs. Stop it, then press Play.", false);
+    buildGame("rebuild", id, name, false, [this, name] { finish("Compiled " + name + ".", true); });
 }
 
 void NandStore::buildTitleBundle(const QString &job, const QString &id, const QString &name, std::function<void()> then) {
@@ -1405,6 +1551,7 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     run(job, shell.isEmpty() ? tool : shell, arguments, {}, failed,
         [this, job, id, then = std::move(then)] { prepareShaders(job, id, then); },
         {"HOST=" + (package_root().isEmpty() ? QCoreApplication::applicationDirPath() : package_root() + "/bin")}, "Compiling " + name);
+    if (process) tryLaunchReady();
 }
 
 std::optional<QProcessEnvironment> NandStore::shadersFor(const QString &id) const {

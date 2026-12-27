@@ -244,7 +244,17 @@ void shaders() {
         assert(contents(saved) == "saved\n" && launched.isEmpty() && !store.busy() && store.succeeded() == !held);
         assert(message == (held ? "Canceled. Kart is compiled, but it did not start." : "Canceled. Kart is compiled, and its finished shaders are kept."));
     }
-    // So does closing Cafe.
+    // Play now waits for the writer to save before launching, without recompiling.
+    ran();
+    QFile::remove(saved);
+    store.rebuildTitle(id, "Kart");
+    until_preparing(store);
+    store.play(id, "Kart");
+    assert(launched.isEmpty() && store.pendingPlay() == id && store.canceling());
+    wait_finished();
+    assert(contents(saved) == "saved\n" && store.succeeded() && launched == QStringList(id));
+    assert(store.tasks().isEmpty() && ran() == QStringList({"compiled", prepared}));
+    // Closing Cafe also keeps the finished shaders.
     QFile::remove(saved);
     {
         NandStore closing;
@@ -1000,7 +1010,7 @@ int main(int argc, char **argv) {
     assert(importer.compiling() && importer.progressTitle() == "Adding your game" && importer.progressIndeterminate());
     waiting.exec();
     assert(progress.contains("Getting Gambit ready|Compiling code, 2 of 4") && progress.last() == "Getting Gambit ready|Linking" && importer.progressPercent() == 99 && !importer.compiling());
-    assert(importer.succeeded() && message == "Gambit is ready to play." && listed == 1);
+    assert(importer.succeeded() && message == "Gambit is ready to play." && listed == 2);
     QFile logged(log);
     assert(logged.open(QIODevice::ReadOnly));
     const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
@@ -1010,7 +1020,7 @@ int main(int argc, char **argv) {
 
     importer.importTitle(scratch.path() + "/missing");
     waiting.exec();
-    assert(!importer.succeeded() && message == "Could not add the game: no app.xml and no title ID in the path" && listed == 2);
+    assert(!importer.succeeded() && message == "Could not add the game: no app.xml and no title ID in the path" && listed == 3);
     logged.readAll();
 
     // A folder picker returns one of the game's folders when the player opens the game itself.
@@ -1025,14 +1035,14 @@ int main(int argc, char **argv) {
     importer.importTitle(unnamed + "/code");
     waiting.exec();
     assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + unnamed + " " + nand + " --json\n"));
-    listed = 2;
+    listed = 0;
 
     // An update rebuilds the installed base game, including its code mods.
     assert(QDir().mkpath(nand + "/mods"));
     qputenv("FAKE_ID", "0005000e12345600");
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.succeeded() && listed == 3);
+    assert(importer.succeeded() && listed == 2);
     const QString build = lines[1];
     assert(QString::fromUtf8(logged.readAll()).split('\n').contains(build));
 
@@ -1058,8 +1068,8 @@ int main(int argc, char **argv) {
     logged.readAll();
     importer.rebuildTitle("0005000012345600", "Gambit");
     assert(importer.busy() && importer.job() == "rebuild" && importer.rebuildingId() == "0005000012345600");
-    importer.rebuildTitle("bad");
-    assert(importer.busy() && !importer.succeeded() && message.contains("busy"));
+    importer.rebuildTitle("0005000012345600", "Gambit");
+    assert(importer.busy() && importer.tasks().size() == 1);
     waiting.exec();
     assert(importer.succeeded() && !importer.restartNeeded() && listed == 5 && importer.lastJob() == "rebuild");
     assert(message == "Compiled Gambit." && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
@@ -1204,6 +1214,79 @@ int main(int argc, char **argv) {
     logged.readAll();
     importer.play("0005000012345600", "Gambit");
     assert(!importer.busy() && launched.size() == 1 && logged.readAll().isEmpty());
+    // A different ready title can launch while the original rebuild keeps its worker.
+    importer.rebuildTitle("0005000012345600", "Gambit");
+    importer.play("0005001010047100", "System Settings");
+    assert(importer.busy() && importer.job() == "rebuild" && launched.size() == 2 && launched.last() == "0005001010047100");
+    waiting.exec();
+    assert(importer.succeeded() && launched.size() == 2);
+    launched.removeLast();
+    logged.readAll();
+    // A queued rebuild takes priority when requested, even with an older, usable bundle.
+    const QString gambit = "0005000012345600", other = "00050000abcdef12";
+    importer.rebuildTitle(gambit, "Gambit");
+    importer.importTitle(dump);
+    importer.rebuildTitle(other, "Other");
+    importer.play(other, "Other");
+    const auto tasks = importer.tasks();
+    assert(tasks.size() == 3 && tasks[1].toMap()["titleId"] == other && importer.pendingPlay() == other);
+    const int install = tasks.last().toMap()["key"].toInt();
+    importer.prioritize(install);
+    assert(importer.tasks()[1].toMap()["key"] == install);
+    importer.cancelTask(install);
+    assert(importer.tasks().size() == 2);
+    importer.play(gambit, "Gambit");
+    assert(importer.pendingPlay() == gambit && importer.tasks().size() == 2);
+    waiting.exec();
+    assert(launched == QStringList({gambit, gambit}) && importer.rebuildingId() == other);
+    waiting.exec();
+    assert(!importer.busy() && launched.size() == 2 && logged.readAll().count("title build ") == 2);
+    launched.removeLast();
+    // Play while the previous process is stopping starts a fresh job once it exits.
+    importer.rebuildTitle(gambit, "Gambit");
+    importer.cancel();
+    importer.play(gambit, "Gambit", true);
+    assert(importer.tasks().size() == 2 && launched.size() == 1);
+    waiting.exec();
+    assert(importer.busy() && importer.pendingPlay() == gambit && launched.size() == 1);
+    waiting.exec();
+    assert(!importer.busy() && launched == QStringList({gambit, gambit}));
+    launched.removeLast();
+    // A canceled launch keeps preparation. Storage writes resume only after the session ends.
+    importer.play(gambit, "Gambit", true);
+    importer.cancelLaunch();
+    importer.importTitle(dump);
+    importer.importTitle(dump);
+    assert(importer.tasks().size() == 2 && importer.pendingPlay().isEmpty());
+    importer.setSessionActive(true);
+    waiting.exec();
+    assert(importer.busy() && importer.job().isEmpty() && importer.tasks().size() == 1 && launched.size() == 1);
+    importer.setSessionActive(false);
+    QCoreApplication::processEvents();
+    assert(importer.job() == "import");
+    waiting.exec();
+    assert(!importer.busy() && importer.succeeded() && launched.size() == 1);
+    logged.readAll();
+    // Ending a session removes only its own wait, including a request that joined an existing rebuild.
+    importer.rebuildTitle(gambit, "Gambit");
+    importer.play(other, "Other", false, true);
+    assert(importer.tasks().size() == 2);
+    importer.releaseGuest();
+    assert(importer.tasks().size() == 1 && !importer.canceling());
+    importer.play(gambit, "Gambit", false, true);
+    assert(importer.held());
+    importer.releaseGuest();
+    assert(!importer.held() && !importer.canceling() && importer.busy());
+    waiting.exec();
+    assert(importer.succeeded() && launched.size() == 1);
+    logged.readAll();
+    // The copy has not reported its ID yet. Play joins it once known, even for a forced rebuild.
+    importer.importTitle(dump);
+    importer.play(gambit, "Gambit", true);
+    assert(importer.tasks().size() == 2 && launched.size() == 1);
+    waiting.exec();
+    assert(!importer.busy() && launched == QStringList({gambit, gambit}) && logged.readAll().count("title build ") == 1);
+    launched.removeLast();
     // One that is outdated for its mods is compiled first, though it can run.
     importer.play("0005000012345600", "Gambit", true);
     assert(importer.busy() && importer.job() == "play" && launched.size() == 1);
@@ -1229,14 +1312,16 @@ int main(int argc, char **argv) {
         waiting.exec();
         assert(message == (ready ? "Canceled. Press Play to try again." : "Canceled. Gambit starts compiling from the beginning when you press Play."));
     }
-    // Hidden, it only says that the title is ready.
+    // Hiding the progress window leaves the automatic launch intact.
     compiled = false;
     NandStore::onTitlesBuilt = {};
     importer.play("0005000012345600", "Gambit");
     NandStore::onTitlesBuilt = [&] { compiled = true; };
+    importer.showProgress();
     importer.hideProgress();
     waiting.exec();
-    assert(importer.succeeded() && message == "Gambit is ready to play." && launched.size() == 2);
+    assert(importer.succeeded() && message == "Gambit is ready to play." && launched.size() == 3);
+    launched.removeLast();
     // A build that ends well and still cannot start does not try to.
     compiled = false;
     NandStore::onTitlesBuilt = {};
@@ -1311,6 +1396,20 @@ int main(int argc, char **argv) {
     assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") && steps[0].endsWith(" --part iosu"));
     assert(steps[1].contains("0005000012345600"));
 
+    // Play joining an existing rebuild still gets the missing system files on its first attempt.
+    bundles = {core[1]};
+    NandStore::onTitlesBuilt = {};
+    builder.recheck();
+    builder.rebuildTitle(gambit, "Gambit");
+    builder.play(gambit, "Gambit");
+    assert(builder.tasks().size() == 1 && builder.progressStep() == "Part 1 of 2: system files");
+    NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
+    waiting.exec();
+    const QByteArray joined = logged.readAll();
+    assert(builder.succeeded() && launched.size() == 5 && launched.last() == gambit);
+    assert(joined.startsWith("setup ") && joined.count("title build ") == 1);
+    launched.removeLast();
+
     // The system apps: the missing ones, and all of them when none is.
     bundles = core;
     bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/bundles/menu/men.so", "", 0x0005001010040100});
@@ -1320,6 +1419,9 @@ int main(int argc, char **argv) {
     assert(builder.systemBuilt() == 1 && builder.systemOutdated() == 1);
     NandStore::onTitlesBuilt = [&] { bundles.back().problem.clear(), bundles.back().id = 0x0005001010047100; };
     builder.build();
+    builder.play(gambit, "Gambit");
+    assert(builder.busy() && launched.size() == 5 && launched.last() == gambit);
+    launched.removeLast();
     waiting.exec();
     assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(" --part set\n"));
     NandStore::onTitlesBuilt = {};

@@ -100,7 +100,7 @@ Item {
             CafeButton {
                 readonly property string game: NandStore.staleId
                 text: game ? "Rebuild game" : "Rebuild system"
-                enabled: !page.locked && (game ? !NandStore.importBlocked : !NandStore.buildBlocked)
+                enabled: !page.running && page.host.canPrepare && (game ? !NandStore.importBlocked : !NandStore.buildBlocked)
                 onClicked: game ? NandStore.rebuildTitle(game, NandStore.staleName) : NandStore.build()
             }
         }
@@ -170,9 +170,9 @@ Item {
                     onClicked: NandStore.showProgress()
                 }
                 CafeButton {
-                    text: NandStore.job === "import" ? "Cancel" : "Add game…"
-                    enabled: NandStore.job === "import" || (!page.locked && NandStore.importBlocked.length === 0)
-                    onClicked: NandStore.job === "import" ? NandStore.cancel() : chooser.open()
+                    text: "Add game…"
+                    enabled: !page.running && page.host.canPrepare && !NandStore.importBlocked
+                    onClicked: chooser.open()
                 }
             }
         }
@@ -294,9 +294,10 @@ Item {
                     onClicked: NandStore.showProgress()
                 }
                 CafeButton {
-                    text: NandStore.job === "build" ? "Cancel" : NandStore.systemBuilt === 0 ? "Build"
+                    readonly property bool queued: NandStore.tasks.some(task => task.kind === "build" && !task.active)
+                    text: queued ? "Queued" : NandStore.job === "build" ? "Cancel" : NandStore.systemBuilt === 0 ? "Build"
                         : NandStore.systemBuilt < NandStore.systemTotal ? "Resume" : "Rebuild"
-                    enabled: NandStore.job === "build" || (!page.locked && NandStore.buildBlocked.length === 0)
+                    enabled: NandStore.job === "build" || (!queued && !page.running && page.host.canPrepare && !NandStore.buildBlocked)
                     onClicked: NandStore.job === "build" ? NandStore.cancel() : NandStore.build()
                 }
             }

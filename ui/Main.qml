@@ -34,13 +34,13 @@ Item {
         // It can have written the game's files itself, so others than the added ones are compiled only on request.
         onCompileRequested: (id, name) => {
             gameQuestion.close()
-            if (NandStore.busy || NandStore.programAsAdded(id)) root.compileHeld(id, name)
+            if (NandStore.programAsAdded(id)) root.compileHeld(id, name)
             else gameQuestion.ask("compile", id, name)
         }
         // Nobody waits any more when the run ends meanwhile.
         onCompilingChanged: {
             if (compilingId) return
-            if (NandStore.held && NandStore.busy) compile.cancel()
+            NandStore.releaseGuest()
             if (gameQuestion.compileAsked) {
                 gameQuestion.compileAsked = false
                 gameQuestion.close()
@@ -59,15 +59,16 @@ Item {
     }
     Connections {
         target: NandStore
-        function onLaunchReady(id, name) { root.launch(id, name) }
-        function onFinished() { if (NandStore.held) session.compiled(NandStore.succeeded) }
+        function onLaunchReady(id, name) {
+            if (compile.visible) compile.close()
+            root.launch(id, name)
+        }
+        function onGuestReady(ok) { session.compiled(ok) }
     }
     // Compiles the game that the running title waits for.
     function compileHeld(id, name) {
-        if (NandStore.busy) {
-            session.compiled(false)
-            toast.show(name + " is not compiled. Start it again when Cafe's current task ends.")
-        } else NandStore.play(id, name, false, true)
+        NandStore.play(id, name, false, true)
+        if (session.compilingId && !NandStore.held) toast.show(name + " is queued and will start when it is ready.")
     }
     function launch(id, name) {
         if (!mayLaunch(name)) return
@@ -98,6 +99,7 @@ Item {
     readonly property bool shellShown: !running || menuOpen
     // From the launch on, so that the settings a title gets as it starts are its own.
     readonly property bool occupied: running || session.starting
+    Binding { target: NandStore; property: "sessionActive"; value: root.occupied || session.stopping || !!root.launchedId }
     Binding { target: Preferences; property: "startedTitle"; value: root.occupied ? root.launchedId : "" }
     Binding { target: Preferences; property: "runningTitle"; value: root.occupied ? session.titleId || root.launchedId : "" }
     Binding { target: GameOptionList; property: "runningName"; value: shell.runningName }
@@ -172,7 +174,8 @@ Item {
         property Item returnFocus
         readonly property bool copying: NandStore.job === "import" && !NandStore.rebuildingName
         readonly property bool compiling: NandStore.compiling && !copying && !NandStore.preparingShaders
-        readonly property string loss: compiling ? (NandStore.job !== "build" && NandStore.rebuildingName || "A system app")
+        readonly property string loss: !NandStore.job ? "Quitting clears the remaining queue."
+            : compiling ? (NandStore.job !== "build" && NandStore.rebuildingName || "A system app")
                                                    + " is still compiling. If you quit, it starts over next time. Finished builds are kept."
             : NandStore.preparingShaders ? "The shaders of " + NandStore.rebuildingName + " are still being prepared. If you quit, the game stays compiled, and finished shaders are kept."
             : copying ? "Your game is still being copied. If you quit, it is not added."
@@ -322,6 +325,15 @@ Item {
                             text: gameQuestion.compiling
                                 ? "The game's files changed since it was added, or Cafe has no record of them."
                                 : "This stops " + (session.title || "the running game") + "."
+                            textFormat: Text.PlainText
+                            color: Theme.muted
+                            font.pixelSize: Theme.tBody
+                            wrapMode: Text.Wrap
+                        }
+                        Text {
+                            visible: gameQuestion.action === "quit" && root.working
+                            width: parent.width
+                            text: quitQuestion.loss
                             textFormat: Text.PlainText
                             color: Theme.muted
                             font.pixelSize: Theme.tBody

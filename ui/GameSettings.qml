@@ -22,8 +22,8 @@ Item {
     readonly property bool isRunning: running && runningId === titleId
     // count's signal follows every change of the mods.
     readonly property bool needsRebuild: ModStore.count >= 0 && ModStore.titleNeedsRebuild(titleId)
-    readonly property bool compiled: entry.state === TitleLibrary.Ready && !needsRebuild
-    readonly property bool canPlay: !host.stopping && (isRunning || !starting && !NandStore.busy && titleId.length > 0 && !(running && !compiled))
+    readonly property string taskStatus: host.taskStatus(titleId)
+    readonly property bool canPlay: !host.stopping && (isRunning || !starting && host.canRequestPlay && titleId.length > 0)
     readonly property int gutter: Theme.gutter(width)
     property int section: 0
     // Its Mods show the catalog's instead of the installed ones.
@@ -147,6 +147,7 @@ Item {
                         : page.isRunning ? "Running"
                         : page.starting ? "Starting " + page.runningName + "…"
                         : page.running ? (page.runningTitle || "Another game") + " is running"
+                        : page.taskStatus ? page.taskStatus
                         : page.entry.state === TitleLibrary.NotCompiled ? "Not compiled yet"
                         : page.entry.state === TitleLibrary.Outdated ? "Needs compiling again"
                         : page.needsRebuild ? "Needs compiling again for its mods" : "Ready to play"
@@ -175,7 +176,8 @@ Item {
                 CafeButton {
                     id: playButton
                     symbol: page.starting ? "" : "play"
-                    text: page.isRunning ? "Resume" : page.starting ? "Starting…" : page.compiled || !page.entry.titleId ? "Play" : "Compile and play"
+                    text: page.isRunning ? "Resume" : page.starting ? "Starting…"
+                        : page.host.warming(page.titleId) ? "Play now" : "Play"
                     primary: !page.running || page.isRunning
                     KeyNavigation.left: stopButton.visible ? stopButton : null
                     enabled: page.canPlay

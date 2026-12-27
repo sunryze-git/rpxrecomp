@@ -3,7 +3,7 @@ import QtQuick.Controls.Basic
 import Cafe.Ui
 
 // Follows a command that compiles titles (build, rebuild, import or play). Hide leaves it running in the
-// background, and the Storage page reopens this. When the command ends it shows the outcome until closed.
+// background, and Tasks reopens this. When the command ends it shows the outcome until closed.
 CafeDialog {
     id: popup
     signal openLogs
@@ -18,8 +18,6 @@ CafeDialog {
     property string outcome
     property bool outcomeOk: false
     property bool canceling: false
-    // The running command was hidden, so it does not come back by itself.
-    property bool wasHidden: false
     // Why nothing was compiled: something has to be chosen on the Storage page.
     readonly property bool blocked: done && NandStore.lastJob !== "build" && outcome.includes("on the Storage page")
     // The command that failed left the game installed, so Play tries again.
@@ -36,8 +34,7 @@ CafeDialog {
     // Escape hides it while the build runs, and closes the outcome after.
     onOpened: (done ? closeButton : hideButton).forceActiveFocus()
     onClosed: {
-        if (NandStore.compiling) {
-            wasHidden = true
+        if (NandStore.compiling && !done) {
             NandStore.hideProgress()
         }
         canceling = false
@@ -56,24 +53,24 @@ CafeDialog {
         if (NandStore.compiling && !NandStore.progressHidden && !visible) {
             outcome = ""
             canceling = false
-            wasHidden = false
             open()
         }
     }
     Component.onCompleted: sync()
     Connections {
         target: NandStore
-        function onChanged() { popup.sync() }
-        function onFinished(message) {
-            // Play that ended well starts the title, and one that never ran has something to say. So has one
-            // that a running title waited for.
-            if (NandStore.lastJob === "play" && !NandStore.succeeded && !popup.visible && !popup.canceling && (!popup.wasHidden || NandStore.held)) popup.open()
-            popup.wasHidden = false
+        function onChanged() {
+            if (popup.visible && !popup.done && NandStore.compiling && NandStore.progressHidden) return popup.close()
+            if (NandStore.canceling) popup.canceling = true
+            popup.sync()
+        }
+        function onFinished(message, requested) {
+            if (requested && !NandStore.succeeded && !popup.visible && !popup.canceling) popup.open()
             if (!popup.visible) {
                 popup.canceling = false
                 return
             }
-            if (popup.canceling || (NandStore.lastJob === "play" && NandStore.succeeded)) return popup.close()
+            if (popup.canceling || (NandStore.succeeded && (requested || NandStore.tasks.length))) return popup.close()
             popup.outcome = message
             popup.outcomeOk = NandStore.succeeded
             const game = ["import", "rebuild", "play"].includes(NandStore.lastJob)
@@ -176,7 +173,7 @@ CafeDialog {
                 width: parent.width
                 topPadding: Theme.s2
                 text: (NandStore.held ? "The game starts when this is done. You can hide this meanwhile."
-                    : NandStore.job === "play" ? "The game starts when this is done. If you hide this, press Play when it is ready."
+                    : NandStore.pendingPlay && NandStore.pendingPlay === NandStore.rebuildingId ? "The game starts when this is done. Hide keeps the launch scheduled."
                     : NandStore.job === "import" ? "You can hide this and keep using Cafe. The game will be in your library."
                     : "You can hide this and keep using Cafe.")
                     + (NandStore.preparingShaders ? " If you cancel, the game stays compiled." : "")

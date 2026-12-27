@@ -169,6 +169,31 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_title_builds_publish_matching_reports_and_libraries() {
+        let scratch = scratch();
+        // Cafe and the CLI can both start before either publishes its result.
+        let stage = |version: &str| {
+            let build = Build::new(scratch.path.clone(), false).unwrap();
+            build.check("demo", true, &[]).unwrap();
+            for file in ["demo.so", "demo.sources", "demo.so.build.json"] {
+                fs::write(build.dir.join(file), version).unwrap();
+            }
+            build
+        };
+        let cafe = stage("cafe");
+        let cli = stage("cli");
+        for (build, version) in [(cli, "cli"), (cafe, "cafe")] {
+            build.publish("demo", true, &[]).unwrap();
+            for file in ["demo.so", "demo.sources", "demo.so.build.json"] {
+                assert_eq!(
+                    fs::read_to_string(scratch.path.join(file)).unwrap(),
+                    version
+                );
+            }
+        }
+    }
+
+    #[test]
     fn only_abandoned_builds_are_removed() {
         let scratch = scratch();
         let killed = scratch.path.join(format!("{PREFIX}1-0"));

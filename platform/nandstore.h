@@ -3,6 +3,7 @@
 #pragma once
 #include "buildprogress.h"
 #include "../runtime/title_source.h"
+#include "jobmanager.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -58,6 +59,9 @@ class NandStore : public QObject {
     // this window does not match. Cafe's own builds leave it alone.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
+    Q_PROPERTY(QVariantList tasks READ tasks NOTIFY changed)
+    Q_PROPERTY(QString pendingPlay READ pendingPlay NOTIFY changed)
+    Q_PROPERTY(bool sessionActive READ sessionActive WRITE setSessionActive NOTIFY changed)
     // The running command (verify, init, reset, backup, restore, pull, build, rebuild, import or play), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
     // The title whose saves the running or last backup or restore is about, or empty for every title's.
@@ -88,7 +92,7 @@ class NandStore : public QObject {
     Q_PROPERTY(bool compiling READ compiling NOTIFY changed)
     // The running or last play() compiles for a title that runs and waits.
     Q_PROPERTY(bool held READ held NOTIFY changed)
-    // The progress popup was hidden, so the build runs on in the background, until the command ends.
+    // Details are optional for background preparation.
     Q_PROPERTY(bool progressHidden READ progressHidden NOTIFY changed)
     // cancel() was called and the command has not ended yet.
     Q_PROPERTY(bool canceling READ canceling NOTIFY changed)
@@ -161,7 +165,15 @@ public:
     QString staleName() const { return stale_name; }
     QString staleId() const { return stale_id; }
     bool restartNeeded() const { return needs_restart; }
-    bool busy() const { return process != nullptr; }
+    bool busy() const { return process || jobs.active.key || !jobs.waiting.isEmpty(); }
+    QVariantList tasks() const { return jobs.tasks(); }
+    QString pendingPlay() const { return jobs.lookup(jobs.launch).id; }
+    bool sessionActive() const { return session_active; }
+    void setSessionActive(bool active);
+    Q_INVOKABLE void prioritize(int key);
+    Q_INVOKABLE void cancelTask(int key);
+    Q_INVOKABLE void cancelLaunch();
+    Q_INVOKABLE void releaseGuest();
     QString job() const { return running; }
     QString step() const { return status; }
     QString lastJob() const { return ended; }
@@ -175,7 +187,7 @@ public:
     QString rebuildingId() const { return building; }
     QString rebuildingName() const { return building_name; }
     bool compiling() const;
-    bool held() const { return for_running && (running.isEmpty() ? ended : running) == "play"; }
+    bool held() const { return for_running; }
     bool progressHidden() const { return hidden; }
     bool canceling() const { return canceled && process; }
     bool preparingShaders() const { return preparing && process; }
@@ -235,7 +247,7 @@ public:
     // Builds missing system files and apps, or all of them when all can run.
     Q_INVOKABLE void build();
     // Starts a title (id in hex) with launchReady, after compiling what it lacks, or also a game whose build
-    // is outdated for its mods. held is for a game that a running title starts and waits for: finished says how
+    // is outdated for its mods. held is for a game that a running title starts and waits for: guestReady says how
     // it went, and nothing is launched.
     Q_INVOKABLE void play(const QString &id, const QString &name, bool outdated = false, bool held = false);
     // Installs a decrypted game dump (a folder path or file URL) into the NAND, then builds it.
@@ -250,13 +262,23 @@ signals:
     // The progress of a compiling command moved, or a second passed.
     void progressChanged();
     void backupsChanged();
-    // A command ended, with its outcome.
-    void finished(const QString &message);
-    // Everything play() needs is there. Not sent when its progress was hidden.
+    // A command ended. Only an outstanding launch should interrupt the player on failure.
+    void finished(const QString &message, bool requested);
+    // Only the job the running title requested can answer it.
+    void guestReady(bool ok);
+    // Everything play() needs is there.
     void launchReady(const QString &id, const QString &name);
 
 private:
     static QString describePhase(const QString &word);
+    JobManager jobs;
+    bool session_active = false, dispatching = false, skip_shaders = false, system_apps_only = false;
+    void dispatch();
+    void tryLaunchReady();
+    void startPlay(const JobManager::Job &job);
+    void startImport(const QString &source);
+    void startRebuild(const QString &id, const QString &name);
+    void startBuild();
     void refresh();
     bool sameProgram();
     bool sourceChanged() const;
