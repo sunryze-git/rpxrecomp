@@ -223,8 +223,28 @@ void release_on_three_cores(Process &process) {
 // What the kernel keeps for a process is sized and counted by the process.
 void test_kept_sizes() {
     constexpr uint32_t kData = 0x10000000, kPastEnd = 0x101FFFF0, kName = 0x10100600, kWords = 0x10100700;
-    // Arguments of a switch request: at most 1 MiB, all mapped.
-    CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, kData, 0x100001}) == kError);
+    {
+        ProcessScope scope(&g_root);
+        st32(kData, 0xFFFFFFFF);
+        PPCContext c{};
+        c.r[3] = kWords;
+        c.r[4] = kData;
+        c.r[5] = 4;
+        g_functions.at("OSGetCallArgs")(&c);
+        CHECK(c.r[3] == 1 && ld32(kWords) == 0 && ld32(kData) == 0x00FFFFFF);
+        st32(kData, 0xFFFFFFFF);
+        CHECK(sc(g_root, 0x2F, {kData, 4}).r[4] == 0 && ld32(kData) == 0x00FFFFFF);
+        CHECK(sc(g_root, 0x2F, {0, 4}).r[4] == 0);
+        CHECK(sc(g_root, 0x2F, {0xFFFFFFFF, 4}).r[4] == kError);
+        CHECK(result(g_root, 0x1A, {2, kPastEnd, 0x40C}) == 0);
+        for (uint32_t type : {7u, 8u, 9u}) {
+            st32(kData, 0xFFFFFFFF);
+            CHECK(result(g_root, 0x1A, {type, kData, type == 7 ? 4u : type == 8 ? 0x24u : 0x40u}) == 1);
+            CHECK(ld32(kData) == 0);
+        }
+    }
+    // Arguments of a switch request: at most 256 bytes, all mapped.
+    CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, kData, 0x101}) == kError);
     CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, kPastEnd, 0x100}) == kError);
     CHECK(result(g_root, 0x6C, {kData, 0x1001}) == kError);
     CHECK(result(g_root, 0x6C, {kPastEnd, 0xD4}) == kError);
@@ -300,7 +320,7 @@ void test_boot() {
         ProcessScope scope(&g_root);
         memset(MEM(kInfo), 0xFF, 0x500);
     }
-    CHECK(result(g_root, 0x1A, {2, kInfo, 0x40C, 0}) == 0);
+    CHECK(result(g_root, 0x1A, {2, kInfo, 0x40C, 0}) == 1);
     {
         ProcessScope scope(&g_root);
         CHECK(ld32(kInfo + 8) == 0 && ld32(kInfo + 0x408) == 0 && ld32(kInfo + 0x40C) == 0xFFFFFFFF);
@@ -417,11 +437,15 @@ void test_master_switch() {
     CHECK(result64(g_root, 0x61) == kMenuTitle);
     CHECK(call("__OSGetCopyDataPtr", 0) == 0);
     CHECK(call("__OSGetCopyDataSize", 0) == 0);
+    {
+        ProcessScope scope(&g_master);
+        memset(MEM(kBuffer), 0xFF, 9);
+    }
     PPCContext args = sc(g_master, 0x2F, {kBuffer, 8});
     CHECK(args.r[3] == kernel::kUpidRoot && args.r[4] == 0);
     {
         ProcessScope scope(&g_master);
-        CHECK(memcmp(MEM(kBuffer), "ARGS", 4) == 0);
+        CHECK(memcmp(MEM(kBuffer), "ARGS", 4) == 0 && !ld32(kBuffer + 4) && ld8(kBuffer + 8) == 0xFF);
         CHECK(ld32(0xE2800000) == 3 && memcmp(MEM(0xE2800004), "ARG", 3) == 0);
         PPCContext c{};
         g_functions.at("__OSClearCopyData")(&c);
@@ -707,8 +731,12 @@ void test_launch() {
     CHECK(result(g_settings, 0x7E) == 0);
     CHECK(result(g_settings, 0x7E) == kError);
     CHECK(result64(g_settings, 0x7D) == 0xA00000001C000000ull);
-    CHECK(result(g_settings, 0x1A, {3, kArgs, sizeof args - 1}) == kError);
-    CHECK(result(g_settings, 0x1A, {3, kArgs, 4096}) == 0);
+    CHECK(result(g_settings, 0x1A, {3, kArgs, 4}) == 1);
+    {
+        ProcessScope scope(&g_settings);
+        CHECK(!memcmp(MEM(kArgs), args, 3) && !ld8(kArgs + 3));
+    }
+    CHECK(result(g_settings, 0x1A, {3, kArgs, 4096}) == 1);
     {
         ProcessScope scope(&g_settings);
         CHECK(memcmp(MEM(kArgs), args, sizeof args) == 0);
@@ -759,9 +787,10 @@ void test_home_menu() {
     constexpr uint32_t kArgs = 0x10100200, kBuffer = 0x10100300;
     {
         ProcessScope scope(&g_settings);
+        memset(MEM(kArgs), 'X', 0x100);
         memcpy(MEM(kArgs), "TAG4", 4);
     }
-    CHECK(result(g_settings, 0x2A, {kernel::kTargetHomeMenu, kArgs, 4}) == 0);
+    CHECK(result(g_settings, 0x2A, {kernel::kTargetHomeMenu, kArgs, 0x100}) == 0);
     CHECK(g_home_menu.upid == kernel::kUpidHomeMenu);
     CHECK(message(g_settings) == kernel::kRelease);
     release_on_three_cores(g_settings);
@@ -769,11 +798,16 @@ void test_home_menu() {
     // The game is still what runs while the HOME Menu is over it.
     CHECK(g_shown_title == kSettingsTitle);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
-    PPCContext args = sc(g_home_menu, 0x2F, {kBuffer, 4});
+    {
+        ProcessScope scope(&g_home_menu);
+        memset(MEM(kBuffer), 0xFF, 0x101);
+    }
+    PPCContext args = sc(g_home_menu, 0x2F, {kBuffer, 0x100});
     CHECK(args.r[3] == kernel::kUpidGame);
     {
         ProcessScope scope(&g_home_menu);
-        CHECK(memcmp(MEM(kBuffer), "TAG4", 4) == 0);
+        CHECK(memcmp(MEM(kBuffer), "TAG4", 4) == 0 && ld8(kBuffer + 0xFE) == 'X' && ld8(kBuffer + 0xFF) == 0 &&
+              ld8(kBuffer + 0x100) == 0xFF);
     }
 
     // Resume targets the caller's UPID directly. Open HOME again to close the title.
@@ -833,7 +867,7 @@ void test_home_menu() {
         ProcessScope scope(&g_home_menu);
         memset(MEM(kBuffer), 0xFF, 12);
     }
-    CHECK(result(g_home_menu, 0x1A, {0x11, kBuffer, 12}) == 0);
+    CHECK(result(g_home_menu, 0x1A, {0x11, kBuffer, 12}) == 1);
     {
         ProcessScope scope(&g_home_menu);
         CHECK(ld64(kBuffer) == 0 && ld32(kBuffer + 8) == 0xFFFFFFFF);
@@ -850,7 +884,7 @@ void test_home_menu() {
     CHECK(result(g_root, 0x73, {}, 1) == 0);
     for (std::thread &core : cores) core.join();
     CHECK(g_returned_menu.upid == kernel::kUpidMenu);
-    CHECK(result(g_returned_menu, 0x1A, {3, kBuffer, 32}) == 0);
+    CHECK(result(g_returned_menu, 0x1A, {3, kBuffer, 32}) == 1);
     {
         ProcessScope scope(&g_returned_menu);
         constexpr char args[] = "a\0a\0a\0a\0a\0last\0";
@@ -1069,7 +1103,7 @@ void test_power_off() {
     CHECK(result(title, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
     CHECK(message(title) == kernel::kReleaseShutdown);
     constexpr uint32_t kBuffer = 0x10100100;
-    CHECK(result(title, 0x1A, {0x11, kBuffer, 8}) == 0);
+    CHECK(result(title, 0x1A, {0x11, kBuffer, 8}) == 1);
     ProcessScope scope(&title);
     CHECK(ld32(kBuffer) == 1 && ld32(kBuffer + 4) == 0);
     release_on_three_cores(title);

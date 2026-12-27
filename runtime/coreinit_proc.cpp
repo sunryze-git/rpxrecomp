@@ -187,14 +187,11 @@ HLE(OSDriver_Deregister) {
     RETURN(0);
 }
 
-// (process *, buffer, size): what the process that switched to this one passed. Without such a
-// process the call reports nothing (inferred; the kernel's answer then is unknown).
 HLE(OSGetCallArgs) {
-    uint32_t buffer = ARG(1), size = buffer ? ARG(2) : 0;
-    if (size) memset(MEM(buffer), 0, size);
-    uint32_t caller = kernel::get_call_args(MEM(buffer), size);
+    uint32_t caller;
+    bool copied = kernel::get_call_args(ARG(1), ARG(2), caller);
     if (ARG(0)) st32(ARG(0), caller);
-    RETURN(caller != 0);
+    RETURN(copied);
 }
 
 // The kernel prepares the title and tells the master to exit; root then starts the title. A program

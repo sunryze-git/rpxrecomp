@@ -572,36 +572,42 @@ void sc_translate_address(PPCContext *c, KProcess &) { avm::translate_display_ad
 
 void sc_get_info(PPCContext *c, KProcess &p) {
     uint32_t id = ARG(0), buffer = ARG(1), size = ARG(2);
-    if (id == 3 && !p.launch_args.empty()) {
-        if (size < p.launch_args.size() || !mapped_memory(buffer, size)) RETURN(kError);
+    if (!buffer || !mapped_memory(buffer, size)) RETURN(0);
+    // This runtime never sets boot flag 0x08000000, so process checks are disabled.
+    if (id == 7 || id == 8 || id == 9) {
         memset(MEM(buffer), 0, size);
-        memcpy(MEM(buffer), p.launch_args.data(), p.launch_args.size());
-        RETURN(0);
+        RETURN(1);
+    }
+    if (id == 3 && !p.launch_args.empty()) {
+        if (!size) RETURN(0);
+        memset(MEM(buffer), 0, size);
+        memcpy(MEM(buffer), p.launch_args.data(), std::min<size_t>(size - 1, p.launch_args.size()));
+        RETURN(1);
     }
     if (setting(id, false)) {
         const std::vector<uint8_t> &value = g_state.settings[id];
         memset(MEM(buffer), 0, size);
         memcpy(MEM(buffer), value.data(), std::min<size_t>(size, value.size()));
-        RETURN(0);
+        RETURN(1);
     }
     if (id == kGetTimestampLevel && size == 4) {
         st32(buffer, g_state.timestamp_level);
-        RETURN(0);
+        RETURN(1);
     }
     // coreinit reads these on 0xFACEBACD (0x0201CD3C). The kernel reports reason 1 and no
     // automatic power-down flag for a normal power-off (0xFFF157D0).
     if (id == kInfoShutdown) {
         memset(MEM(buffer), 0, std::min(size, 8u));
         if (g_state.power_off && size >= 4) st32(buffer, 1);
-        RETURN(0);
+        RETURN(1);
     }
-    if (id != kInfoBoot && runs_coreinit() && kernel_info(id, buffer, size)) RETURN(0);
+    if (id != kInfoBoot && runs_coreinit() && kernel_info(id, buffer, size)) RETURN(1);
     if (id != kInfoBoot) fatal("__KernelGetInfo(%u) is not implemented", id);
     size = std::min(size, kBootInfoSize);
     memset(MEM(buffer), 0, size);
     if (g_cold_boot && size >= kBootFlags + 4) st32(buffer + kBootFlags, kColdBoot);
     if (size >= kBootConsoleType + 4) st32(buffer + kBootConsoleType, kConsoleType);
-    RETURN(0);
+    RETURN(1);
 }
 
 // The word coreinit's message pump reads (0x0201D150). coreinit panics when it is 0 (0x0201CA24).
@@ -634,8 +640,7 @@ void sc_get_foreground_bucket(PPCContext *c, KProcess &p) {
     c->r[4] = size;
 }
 
-// Far above what a title passes to another; the kernel's own limit is unknown.
-constexpr uint32_t kMaxCallArgs = 0x100000;
+constexpr uint32_t kMaxCallArgs = 0x100;
 
 // The target gets the arguments as its call arguments. args is null when they are not all mapped.
 int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_t size, bool shutdown = false) {
@@ -652,7 +657,9 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
     p.switch_result = 0;
     if (to) {
         to->caller_upid = p.upid;
-        to->call_args.assign(args, args + size);
+        to->call_args.clear();
+        if (size) to->call_args.assign(args, args + size);
+        if (size == kMaxCallArgs) to->call_args.back() = 0;
     }
     // Root itself starts the HOME Menu at boot, which nobody asked to see.
     if (!to && title && title != regional(kErrorDisplayTitle) && p.upid != kUpidRoot && g_state.loader.missing) {
@@ -686,18 +693,22 @@ void sc_get_message(PPCContext *c, KProcess &p) {
     RETURN(code);
 }
 
-uint32_t copy_call_args(KProcess &p, uint8_t *buffer, uint32_t size) {
-    size_t length = std::min<size_t>(size, p.call_args.size());
-    if (length) memcpy(buffer, p.call_args.data(), length);
-    return p.caller_upid;
+bool copy_call_args(const KProcess &p, uint32_t buffer, uint32_t size) {
+    if (!buffer || !size) return true;
+    size = p.call_args.empty() ? 1 : std::min(size, kLaunchArgsSize);
+    uint8_t *out = mapped_memory(buffer, size);
+    if (!out) return false;
+    size_t length = std::min<size_t>(size - 1, p.call_args.size());
+    if (length) memcpy(out, p.call_args.data(), length);
+    memset(out + length, 0, size - length);
+    return true;
 }
 
-// (buffer, size) from OSGetCallArgs (0x0201DBC4): r3 is the process that passed the arguments, r4
-// zero on success.
+// r3 holds the caller even when the copy fails.
 void sc_get_call_args(PPCContext *c, KProcess &p) {
-    uint32_t buffer = ARG(0), size = buffer ? ARG(1) : 0;
-    c->r[3] = copy_call_args(p, MEM(buffer), size);
-    c->r[4] = 0;
+    bool copied = copy_call_args(p, ARG(0), ARG(1));
+    c->r[3] = p.caller_upid;
+    c->r[4] = copied ? 0 : kError;
 }
 
 void sc_return_zero(PPCContext *c, KProcess &) { RETURN(0); }
@@ -1132,8 +1143,10 @@ int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size) 
 
 void release_foreground(uint32_t core) { release_core(find(current_process()), core); }
 
-uint32_t get_call_args(uint8_t *buffer, uint32_t size) {
-    return copy_call_args(find(current_process()), buffer, size);
+bool get_call_args(uint32_t buffer, uint32_t size, uint32_t &caller) {
+    const KProcess &p = find(current_process());
+    caller = p.caller_upid;
+    return copy_call_args(p, buffer, size);
 }
 
 bool in_foreground() { return g_state.foreground == &find(current_process()); }

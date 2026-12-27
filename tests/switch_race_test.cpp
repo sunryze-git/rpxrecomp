@@ -478,7 +478,7 @@ void open_home(PPCContext *c, HomeAction action) {
 
 [[noreturn]] void run_game(PPCContext *c) {
     const uint32_t game = g_run->games_started++;
-    CHECK(system_call(c, 0x1A00, 3, kArguments, 16) == 0);
+    CHECK(system_call(c, 0x1A00, 3, kArguments, 16) == 1);
     CHECK(uint32_t(atoi((const char *)MEM(kArguments))) == g_run->launches);
     const Ending ending = Ending((g_run->seed + game) % kEndings);
     for (uint32_t resumes = g_os->rng[1]() % 3; resumes; resumes--) {
@@ -508,7 +508,7 @@ void open_home(PPCContext *c, HomeAction action) {
 
 [[noreturn]] void run_home(PPCContext *c) {
     for (uint32_t opened = 0;; acquire(c)) {
-        CHECK(system_call(c, 0x2F00, kArguments, 8) == kUpidGame && c->r[4] == 0);
+        CHECK(system_call(c, 0x2F00, kArguments, 9) == kUpidGame && c->r[4] == 0);
         const uint32_t number = ld32(kArguments + 4);
         // The same arguments again: the game exited as the HOME Menu gave it the foreground.
         if (number != opened) g_run->homes_seen++;

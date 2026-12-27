@@ -140,9 +140,8 @@ int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size);
 int32_t switch_target();
 // OSReleaseForeground on one core (0x2800).
 void release_foreground(uint32_t core);
-// OSGetCallArgs (0x2F00): copies what the process that switched to this one passed, up to size
-// bytes, and returns that process's UPID (0 when none did).
-uint32_t get_call_args(uint8_t *buffer, uint32_t size);
+// OSGetCallArgs (0x2F00): reports the caller's UPID even if the destination is refused.
+bool get_call_args(uint32_t buffer, uint32_t size, uint32_t &caller);
 bool in_foreground();
 // The title the master process (the Menu or the application) runs, 0 when there is none.
 uint64_t master_title();
