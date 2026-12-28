@@ -367,9 +367,26 @@ with tempfile.TemporaryDirectory() as scratch:
     cli("setup", "--dumps", base / "dump", "--no-build")
     assert (nand / "nand.json").is_file()
     (base / "dump").rename(base / "old dump")
-    # Exercise the real recompiler through library discovery, with only the installed MLC and SLC.
-    error = cli("setup", "--dumps", base / "dump", "--part", "hbm", fail=True)
-    assert "tcl has no AddrCreate export" in error, error
+    # Finding all three OS libraries gets as far as the synthetic TCL's missing exports.
+    def check_home():
+        error = cli("setup", "--dumps", base / "dump", "--part", "hbm", fail=True)
+        assert "tcl has no AddrCreate export" in error, error
+
+    check_home()
+    # Adding the dumped program must still work without a complete set of dumped libraries.
+    home.parent.mkdir(parents=True)
+    home.write_bytes(rpx())
+    check_home()
+    code.mkdir(parents=True)
+    (code / "coreinit.rpl").write_bytes(rpx())
+    check_home()
+    # A complete dump wins even when the installed files are present but unusable.
+    for name in ("gx2", "tcl"):
+        (code / f"{name}.rpl").write_bytes(rpx())
+    installed_tcl = nand / "slc/title/00050010/1000400a/code/tcl.rpl"
+    installed_tcl.write_bytes(b"invalid")
+    check_home()
+    installed_tcl.write_bytes(rpx())
     for high in ("0005000e", "0005000c"):
         other = base / high
         shutil.copytree(game, other)

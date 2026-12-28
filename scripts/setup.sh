@@ -208,6 +208,7 @@ fi
 
 titles=$dumps/storage_mlc01/sys/title
 installed=$nand/mlc/sys/title
+os_code=title/00050010/1000400a/code
 
 # A title can have metadata but no program. The dev shell's Bash has no compgen.
 has_program() {
@@ -373,9 +374,9 @@ if ((!only)); then
     if ! skips root; then
         announce root
         echo "== root"
-        root=$dumps/system/title/00050010/1000400a/code/root.rpx
+        root=$dumps/system/$os_code/root.rpx
         # The NAND keeps it when the dump is gone.
-        [[ -f $root ]] || root=$nand/slc/title/00050010/1000400a/code/root.rpx
+        [[ -f $root ]] || root=$nand/slc/$os_code/root.rpx
         "$rpxrecomp" "$root" -o "$out/root" --coreinit all "${backend_flag[@]}" "${keep_flag[@]}"
         usable "$out/root/app" "$root" "$(build_id recomp_abi.h ppc.h)" || unusable root "$out/root"
     fi
@@ -391,8 +392,20 @@ for bundle in "${bundles[@]}"; do
     announce "$name"
     echo "== $name"
     program=$("$rpxrecomp" program "$app")
+    # A dumped program can lack its OS libraries. Follow title::system_libraries_of's
+    # search order, then try the installed set. Keep the libraries together.
+    libs=()
+    if [[ $app == "$titles/$title" ]]; then
+        for volume in "$dumps/storage_mlc01/sys" "$dumps/system" "$dumps/slc" "$nand/slc"; do
+            code=$volume/$os_code
+            if [[ -f $code/coreinit.rpl && -f $code/gx2.rpl && -f $code/tcl.rpl ]]; then
+                libs=(--system-libs "$code")
+                break
+            fi
+        done
+    fi
     # shellcheck disable=SC2086
-    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${backend_flag[@]}" "${keep_flag[@]}" $options
+    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${libs[@]}" "${backend_flag[@]}" "${keep_flag[@]}" $options
     # The library is named after the title's program.
     file=${program##*/}
     usable "$out/bundles/$name/${file%.*}" "$program" "$(build_id recomp_abi.h ppc.h)" || unusable "$name" "$out/bundles/$name"
