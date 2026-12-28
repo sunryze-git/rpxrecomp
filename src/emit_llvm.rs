@@ -1276,6 +1276,59 @@ impl Builder {
                 let v = self.read(644, "i32");
                 self.write(4 * d, "i32", &v);
             }
+            31 if x == 339 && i.spr() == 1 => {
+                let mut v = "0".to_string();
+                // SO, OV, CA and the string byte count
+                for (off, shift) in [(708, 31), (709, 30), (710, 29), (711, 0)] {
+                    let byte = self.read(off, "i8");
+                    let byte = self.value(format!("zext i8 {byte} to i32"));
+                    let byte = self.value(format!("shl i32 {byte}, {shift}"));
+                    v = self.value(format!("or i32 {v}, {byte}"));
+                }
+                self.write(4 * d, "i32", &v);
+            }
+            31 if x == 467 && i.spr() == 1 => {
+                let v = g(self, d);
+                for (off, shift, mask) in [(708, 31, 1), (709, 30, 1), (710, 29, 1), (711, 0, 127)]
+                {
+                    let bits = self.value(format!("lshr i32 {v}, {shift}"));
+                    let bits = self.value(format!("and i32 {bits}, {mask}"));
+                    let byte = self.value(format!("trunc i32 {bits} to i8"));
+                    self.write(off, "i8", &byte);
+                }
+            }
+            // The GQRs and their user-mode copies, from 896.
+            31 if matches!(x, 339 | 467) && matches!(i.spr(), 896..=903 | 912..=919) => {
+                let gqr = self.ptr(652 + 4 * (i.spr() & 7));
+                if x == 339 {
+                    let v = self.value(format!("load i32, ptr {gqr}"));
+                    self.write(4 * d, "i32", &v);
+                } else {
+                    let v = g(self, d);
+                    writeln!(self.code, "  store i32 {v}, ptr {gqr}").unwrap();
+                }
+            }
+            31 if x == 371 && matches!(i.spr(), 268 | 269) => {
+                let mut v = self.value("call i64 @ppc_timebase() strictfp".into());
+                if i.spr() == 269 {
+                    v = self.value(format!("lshr i64 {v}, 32"));
+                }
+                let v = self.value(format!("trunc i64 {v} to i32"));
+                self.write(4 * d, "i32", &v);
+            }
+            // dcbz, and dcbz_l under opcode 4
+            4 | 31 if x == 1014 => {
+                let raw = self.address(Address::Indexed(a, b));
+                let ea = self.value(format!("call i32 @ir_core(ptr %c, i32 {raw}) strictfp"));
+                let line = self.value(format!("and i32 {ea}, -32"));
+                let ix = self.value(format!("zext i32 {line} to i64"));
+                let p = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
+                writeln!(
+                    self.code,
+                    "  store <32 x i8> zeroinitializer, ptr {p}, align 1"
+                )
+                .unwrap();
+            }
             // Cache hints and flushes: the host keeps guest memory coherent.
             31 if matches!(x, 54 | 86 | 246 | 278 | 470 | 982) => {}
             31 if matches!(x, 598 | 854) => self.code.push_str("  fence seq_cst\n"),
@@ -1579,6 +1632,52 @@ impl Builder {
                     self.write(384 + 8 * d, "double", &v)
                 }
                 self.write(128 + 8 * d, "double", &v);
+            }
+            59 if x & 31 == 24 && !i.rc() => {
+                let r = self.arithmetic(128 + 8 * b);
+                let v = self.value(format!(r#"call double @llvm.experimental.constrained.fdiv.f64(double 1.0, double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                let v = self.round(&v);
+                self.write(384 + 8 * d, "double", &v);
+                self.write(128 + 8 * d, "double", &v);
+            }
+            63 if x & 31 == 26 && !i.rc() => {
+                let r = self.arithmetic(128 + 8 * b);
+                let v = self.value(format!(r#"call double @llvm.experimental.constrained.sqrt.f64(double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                let v = self.value(format!(r#"call double @llvm.experimental.constrained.fdiv.f64(double 1.0, double {v}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                self.write(128 + 8 * d, "double", &v);
+            }
+            // ps_cmp: the first two compare lane 0, the others lane 1. FPSCR and SO stay.
+            4 if matches!(x, 0 | 32 | 64 | 96) => {
+                let lane = if x < 64 { 128 } else { 384 };
+                let l = self.arithmetic(lane + 8 * a);
+                let r = self.arithmetic(lane + 8 * b);
+                let mut v = "1".to_string();
+                for (predicate, bit) in [("oeq", 2), ("ogt", 4), ("olt", 8)] {
+                    let test = self.value(format!("fcmp {predicate} double {l}, {r}"));
+                    v = self.value(format!("select i1 {test}, i8 {bit}, i8 {v}"));
+                }
+                self.write(700 + i.crf(), "i8", &v);
+            }
+            // Indexed quantized loads and stores. The helpers take W and the GQR number where
+            // psq_l and psq_st have them.
+            4 if matches!(x & 63, 6 | 7 | 38 | 39) => {
+                let store = x & 1 != 0;
+                let update = x & 32 != 0;
+                let word = (if store { 60 } else { 56 }) << 26
+                    | d << 21
+                    | (i.0 >> 10 & 1) << 15
+                    | (i.0 >> 7 & 7) << 12;
+                let addr = Address::Indexed(a, b);
+                let raw = self.address(addr);
+                if store {
+                    self.psq_store(addr, &raw, word, update);
+                } else {
+                    let ea = self.value(format!("call i32 @ir_core(ptr %c, i32 {raw}) strictfp"));
+                    self.psq_load(d, &ea, word);
+                }
+                if update {
+                    self.write(4 * a, "i32", &raw);
+                }
             }
             4 if matches!(x, 528 | 560 | 592 | 624) && !i.rc() => {
                 let l = self.read_fp(128 + 8 * a + if x & 64 != 0 { 256 } else { 0 });
@@ -2031,6 +2130,10 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
             Op::Unknown => match i.op() {
                 46 | 47 => {
                     later = 0;
+                    0
+                }
+                // ps_cmp, dcbz_l and the indexed quantized stores write no FP register.
+                4 if matches!(i.xo(), 0 | 32 | 64 | 96 | 1014) || matches!(i.xo() & 63, 7 | 39) => {
                     0
                 }
                 4 | 56 | 57 | 59 => (1u64 << i.d()) | (1u64 << (i.d() + 32)),
@@ -2645,6 +2748,35 @@ mod tests {
     const CR_LOGIC: [u32; 8] = [33, 129, 193, 225, 257, 289, 417, 449];
     // lhax, lhaux, lwbrx, lhbrx, stwbrx, sthbrx
     const INDEXED: [u32; 6] = [343, 375, 534, 790, 662, 918];
+
+    /// mtspr or mfspr of `spr` (XO 467 or 339), and mftb (XO 371).
+    fn spr_form(d: u32, spr: u32, xo: u32) -> u32 {
+        x_form(31, d, spr & 31, spr >> 5, xo)
+    }
+
+    #[test]
+    fn time_base_special_registers_and_quantized_instructions_do_not_fall_back_to_c() {
+        let mut words = vec![
+            spr_form(3, 268, 371),     // mftb
+            spr_form(3, 269, 371),     // mftbu
+            spr_form(3, 1, 339),       // mfxer
+            spr_form(3, 1, 467),       // mtxer
+            x_form(31, 0, 3, 4, 1014), // dcbz
+            x_form(4, 0, 3, 4, 1014),  // dcbz_l
+            x_form(59, 1, 0, 2, 24),   // fres
+            x_form(63, 1, 0, 2, 26),   // frsqrte
+        ];
+        for spr in [896, 903, 912, 919] {
+            words.extend([spr_form(3, spr, 339), spr_form(3, spr, 467)]);
+        }
+        // ps_cmpu0, ps_cmpo0, ps_cmpu1 and ps_cmpo1
+        words.extend([0, 32, 64, 96].map(|xo| x_form(4, 4, 1, 2, xo)));
+        // psq_lx, psq_stx, psq_lux and psq_stux
+        words.extend([6, 7, 38, 39].map(|xo| x_form(4, 1, 3, 4, xo)));
+        for word in words {
+            assert!(lowers(word), "{word:08x}");
+        }
+    }
 
     #[test]
     fn common_instructions_do_not_fall_back_to_c() {
@@ -3347,7 +3479,7 @@ static void psq_l_hidden(double *ps0, double *ps1, uint32_t ea, uint32_t one, ui
 typedef struct { ppc_func_t *llvm, *c; } Pair;
 extern const Pair programs[];
 extern const unsigned count;
-extern const Pair reg_wrap, reg_ni_denorm, reg_nan_bits, reg_interrupt;
+extern const Pair reg_wrap, reg_ni_denorm, reg_nan_bits, reg_interrupt, reg_psq_r0_update;
 
 static struct { uint32_t ea, value, size; } gathered[2][256];
 static unsigned gathers[2], side;
@@ -3410,6 +3542,7 @@ int main(void) {
         for (unsigned round = 0; round < 140; round++) {
             PPCContext start = {.core = 1, .attention = round % 3 == 0, .fpscr = round % 8};
             start.r[3] = bases[round % 7];
+            start.r[10] = 4 * (next() % 4);
             static const uint32_t types[] = {0, 4, 5, 6, 7};
             start.gqr[2] = (next() & 0x3f003f00) | types[next() % 5] << 16 | types[next() % 5];
             numbers = start.gqr[2] >> 16 & 4;
@@ -3432,7 +3565,8 @@ int main(void) {
                 ppc_apply_rounding(0);
                 for (unsigned w = 0; w < 2; w++) memcpy(after[side][w], windows[w], sizeof before);
             }
-            bool ok = end[0].r[3] == end[1].r[3] && end[0].fpscr == end[1].fpscr && gathers[0] == gathers[1];
+            bool ok = end[0].r[3] == end[1].r[3] && end[0].fpscr == end[1].fpscr && gathers[0] == gathers[1] &&
+                      !memcmp(end[0].cr, end[1].cr, sizeof end[0].cr);
             for (unsigned i = 0; i < 32; i++) {
                 ok &= same_double(end[0].f[i], end[1].f[i]) && same_double(end[0].p1[i], end[1].p1[i]);
             }
@@ -3544,6 +3678,29 @@ int main(void) {
             return 1;
         }
     }
+    {
+        // 5. psq_lux / psq_stux with rA == 0 write back EA into r0, matching the C backend.
+        PPCContext end[2];
+        uint32_t words[2][2];
+        for (side = 0; side < 2; side++) {
+            PPCContext ctx = {.core = 1};
+            ctx.r[0] = 0x12345678;
+            ctx.r[3] = 0x00102000;
+            ctx.f[2] = 3.25;
+            ctx.p1[2] = -1.5;
+            uint32_t seed[2] = {__builtin_bswap32(0x3fc00000u), __builtin_bswap32(0xc0200000u)};
+            memcpy(mem + ctx.r[3], seed, sizeof seed);
+            (side ? reg_psq_r0_update.c : reg_psq_r0_update.llvm)(&ctx);
+            memcpy(words[side], mem + ctx.r[3], sizeof words[side]);
+            end[side] = ctx;
+        }
+        if (end[0].r[0] != end[1].r[0] || end[0].r[0] != 0x00102000 ||
+            !same_double(end[0].f[1], end[1].f[1]) || !same_double(end[0].p1[1], end[1].p1[1]) ||
+            words[0][0] != words[1][0] || words[0][1] != words[1][1]) {
+            fprintf(stderr, "psq r0 update regression failed: r0=%08x/%08x\n", end[0].r[0], end[1].r[0]);
+            return 1;
+        }
+    }
     return 0;
 }
 "##;
@@ -3579,7 +3736,7 @@ int main(void) {
                 let (d, a, b, m) = (reg(), reg(), reg(), reg());
                 let load =
                     d << 21 | 3 << 16 | below(2) << 15 | below(2) * 2 << 12 | (below(16) * 4);
-                words.push(match below(16) {
+                words.push(match below(21) {
                     0..=2 => 56 << 26 | load,
                     3 | 4 => 60 << 26 | load,
                     // psq_lu and psq_stu by 8
@@ -3593,6 +3750,20 @@ int main(void) {
                         let a = if xo < 528 { 0 } else { a };
                         4 << 26 | d << 21 | a << 16 | b << 11 | xo << 1
                     }
+                    11 => {
+                        // psq_lx, psq_stx and, from r3 only, their update forms
+                        let xo = [6, 7, 38, 39][below(4) as usize];
+                        let (a, b) = if xo < 32 && below(2) == 0 {
+                            (0, 3)
+                        } else {
+                            (3, 10)
+                        };
+                        x_form(4, d, a, b, xo) | below(2) << 10 | (below(2) * 2) << 7
+                    }
+                    // ps_cmp into any field
+                    12 => x_form(4, 4 * below(8), a, b, 32 * below(4)),
+                    13 => x_form(59, d, 0, b, 24), // fres
+                    14 => x_form(63, d, 0, b, 26), // frsqrte
                     _ => {
                         let xo = [
                             10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31,
@@ -3666,6 +3837,12 @@ int main(void) {
                 0x4200fffc,
                 0x4e800020,
             ],
+        );
+        // psq_lux f1, r0, r3, 0, qr0; psq_stux f2, r0, r3, 0, qr0; blr
+        add_reg(
+            "reg_psq_r0_update",
+            0x50400,
+            &[x_form(4, 1, 0, 3, 38), x_form(4, 2, 0, 3, 39), 0x4e800020],
         );
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-pairs")).unwrap();
         let [ll, source, exe] =
@@ -3758,6 +3935,8 @@ void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
 }
 // Only the LLVM code tests for interrupts. It loads its registers again after one, which shows any it did not store.
 void ppc_interrupt(PPCContext *c, uint32_t pc) { c->attention = 0; }
+static uint64_t ticks;
+uint64_t ppc_timebase(void) { return ticks += 0x123456789; }
 ppc_func_t *ppc_lookup_slow(uint32_t addr) { abort(); }
 void ppc_unwound(uintptr_t below) {}
 void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word) { abort(); }
@@ -3787,6 +3966,9 @@ int main(void) {
             start.attention = round % 3 == 0;
             start.so = next() & 1;
             start.ca = next() & 1;
+            start.ov = next() & 1;
+            start.xer_count = next() & 127;
+            for (unsigned i = 0; i < 8; i++) start.gqr[i] = next();
             for (unsigned i = 0; i < 32; i++) start.r[i] = word();
             for (unsigned i = 0; i < 8; i++) start.cr[i] = next() & 15;
             for (unsigned i = 1; i < 6; i++) start.f[i] = bits_f64((uint64_t)word() << 32 | word());
@@ -3803,6 +3985,7 @@ int main(void) {
                 memcpy(&state->c, &start, sizeof start);
                 for (unsigned i = 0; i < 1024; i++) mem[(uint32_t)(near + i)] = before[i];
                 memcpy(mem + PPC_CORE_AREA, before + 1024, 1024);
+                ticks = 0;
                 (side ? programs[n].c : programs[n].llvm)(&state->c);
                 state->c.attention = 0;
                 for (unsigned i = 0; i < 1024; i++) state->near[i] = mem[(uint32_t)(near + i)];
@@ -3852,6 +4035,11 @@ int main(void) {
             vec![x_form(31, 3, 0, 3, 534), blr],  // lwbrx r3, 0, r3
             vec![x_form(31, 5, 0, 3, 662), blr],  // stwbrx r5, 0, r3
         ]);
+        // mfxer after writes of XER that the function still holds in locals: mtxer, and addo.
+        programs.extend([
+            vec![spr_form(4, 1, 467), spr_form(5, 1, 339), blr],
+            vec![x_form(31, 4, 5, 6, 778), spr_form(7, 1, 339), blr],
+        ]);
         for n in 0..240 {
             // li r11, 3; mtctr r11. Half of the programs are loops.
             let looped = n % 2 != 0;
@@ -3866,7 +4054,7 @@ int main(void) {
                 let mut reg = || 4 + below(5);
                 let (d, a, b) = (reg(), reg(), reg());
                 let record = below(2);
-                words.push(match below(12) {
+                words.push(match below(17) {
                     0..=2 => x_form(31, d, a, b, CARRY[below(8) as usize]) | record,
                     3 => x_form(31, d, a, b, LOGIC[below(4) as usize]) | record,
                     4 => x_form(31, d, a, b, 792) | record,
@@ -3881,6 +4069,18 @@ int main(void) {
                     8 => x_form(31, d, 0, 0, 144) | below(256) << 12,
                     9 => [x_form(31, d, 0, 0, 19), 0x7c0902a6 | d << 21][below(2) as usize],
                     10 => x_form(31, d, 3, 10, INDEXED[below(6) as usize]),
+                    11 => spr_form(d, 268 + below(2), 371), // mftb, mftbu
+                    12 => spr_form(d, 1, [339, 467][below(2) as usize]), // XER
+                    13 => {
+                        // The GQRs and their user-mode copies
+                        let spr = 896 + 16 * below(2) + below(8);
+                        spr_form(d, spr, [339, 467][below(2) as usize])
+                    }
+                    14 => {
+                        // dcbz and dcbz_l
+                        let (a, b) = [(3, 10), (0, 3), (10, 3)][below(3) as usize];
+                        x_form([31, 4][below(2) as usize], 0, a, b, 1014)
+                    }
                     _ => [
                         43 << 26 | d << 21 | 3 << 16 | 2 * below(4),
                         x_form(63, 1 + below(5), 0, 1 + below(5), 136),
