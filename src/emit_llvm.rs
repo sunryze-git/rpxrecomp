@@ -3073,7 +3073,8 @@ mod tests {
                 &format!("RUNTIME={runtime}"),
             ])
             // With -S, clang has no use for the rule's -c.
-            .arg("OPT=-O2 -S -Wno-unused-command-line-argument")
+            // Native Linux Clang may outline atomics. Inspect the Armv8-A LL/SC sequence here.
+            .arg("OPT=-O2 -S -mno-outline-atomics -Wno-unused-command-line-argument")
             .args([
                 "TARGET_MACHINE=aarch64-linux-gnu",
                 "MARCH=-march=armv8-a",
