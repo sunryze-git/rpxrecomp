@@ -161,6 +161,30 @@ class GuardToolTest(unittest.TestCase):
                 with self.subTest(line):
                     self.assertEqual(self.decide("run_command", dict(CommandLine=line), REPO), decision)
 
+    def test_commit_after_cd(self):
+        """A commit is judged in the checkout that the command moved to."""
+        main, topic = self.dir / "main", self.dir / "topic"
+        git = ["git", "-C", main, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", "-b", "main", main], check=True)
+        (main / ".agents/hooks").mkdir(parents=True)
+        hook = main / ".agents/hooks/guard-tool.py"
+        hook.write_bytes(HOOK.read_bytes())
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a"], check=True)
+        subprocess.run([*git, "worktree", "add", "-q", "-b", "fix/topic", topic], check=True)
+        commit = "git commit -m x"
+        allowed = (f"cd {topic}; {commit}", f"W={self.dir}; cd $W/topic && {commit}", f'export W={topic}\ncd "${{W}}"\n{commit}',
+                   f"A={self.dir}; B=$A/topic; cd $B; {commit}", f"{{ cd {topic}\n{commit}\n}} >log 2>&1",
+                   f"if true; then cd {topic}; {commit}; fi")
+        denied = (commit, f"W={main}; cd $W; {commit}", f"cd $UNKNOWN; {commit}", f"W=$(pwd); cd $W; {commit}",
+                  f"W={topic} true; cd $W; {commit}", f"W={topic}; W=$(pwd); cd $W; {commit}", f"{{ {commit}; }}", f"if true; then {commit}; fi",
+                  f"W={topic}; for W in .; do cd $W; {commit}; done")
+        for status, commands in ((0, allowed), (2, denied)):
+            for command in commands:
+                with self.subTest(command):
+                    payload = dict(tool_name="Bash", tool_input=dict(command=command), cwd=str(main))
+                    done = subprocess.run([sys.executable, hook], input=json.dumps(payload), text=True, capture_output=True)
+                    self.assertEqual(done.returncode, status, done.stderr)
+
     def test_antigravity_edits(self):
         key = "-----BEGIN " + "PRIVATE KEY-----"
         matcher = json.loads((REPO / ".agents/hooks.json").read_text())["rpxrecomp-guard"]["PreToolUse"][0]["matcher"]

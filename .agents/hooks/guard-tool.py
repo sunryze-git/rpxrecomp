@@ -327,6 +327,10 @@ def starts_runtime(name: str, args: list[str]) -> bool:
     return not args or args[0] not in ("--help", "-h", "--version")
 
 
+def expand(word: str, variables: dict[str, str]) -> str:
+    return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: variables.get(m[1] or m[2], m[0]), word)
+
+
 def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
     """What starts a title without the bench in a shell command, or None."""
     if depth > 3 or not (depth or any(s in command for s in ("cafe", "ARGS=", "rpx-runtime", "rpxrecomp", "--cli"))
@@ -350,11 +354,8 @@ def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
     variables: dict[str, str] = {}
     exported = ""
 
-    def expand(word: str) -> str:
-        return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: variables.get(m[1] or m[2], m[0]), word)
-
     for words in simple_commands(command):
-        words = [expand(w) for w in words]
+        words = [expand(w, variables) for w in words]
         settings, exports = exported, words[:1] == ["export"]
         while words and (ENV_ASSIGN_RE.match(words[0]) or words[0] in ("export", "local")):
             name, _, value = words[0].partition("=")
@@ -514,7 +515,16 @@ def main() -> None:
         found = title_launch(cmd, cwd)
         if found:
             deny(is_agy, bench_advice(found, cwd))
+        variables: dict[str, str] = {}
         for seg in shell_segments(cmd):
+            seg = [expand(word, variables) for word in seg]
+            while seg and seg[0] in ("{", "do", "then", "else", "export"):
+                seg.pop(0)
+            if all(ENV_ASSIGN_RE.match(word) for word in seg):
+                variables.update(word.split("=", 1) for word in seg)
+                continue
+            if seg[0] == "for":
+                variables.pop(seg[1] if len(seg) > 1 else "", None)
             # Follow `cd` so `cd other-repo && git commit` is judged in other-repo.
             # A target that can't be resolved statically keeps the current directory.
             if seg[0] == "cd":
