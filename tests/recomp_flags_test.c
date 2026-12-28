@@ -19,16 +19,16 @@ static NOINLINE double op_sqrt(double a) { return sqrt(a); }
 static NOINLINE double op_rsqrt(double a) { return 1.0 / sqrt(a); }
 static NOINLINE double op_nearbyint(double a) { return nearbyint(a); }
 static NOINLINE double op_to_float(double a) { return (double)(float)a; }
-static NOINLINE double op_fma(double a, double b, double c) { return fma(a, b, c); }
+static NOINLINE double op_fma(double a, double b, double c) { return ppc_fma_(a, b, c); }
 static NOINLINE double op_fnmsub(double a, double b, double c) {
 #ifdef PPC_ARM64_BASELINE
     // Without -frounding-math, GCC can fold the negation into FMSUB before rounding.
     return -op_fma(a, b, -c);
 #else
-    return -fma(a, b, -c);
+    return -ppc_fma_(a, b, -c);
 #endif
 }
-static NOINLINE double op_fma_single(double a, double b, double c) { return (double)(float)(fma(a, b, c)); }
+static NOINLINE double op_fma_single(double a, double b, double c) { return (double)(float)(ppc_fma_(a, b, c)); }
 static NOINLINE double op_mul_add(double a, double b, double c) { return a * b + c; }
 static NOINLINE double op_mul_sub(double a, double b, double c) { return a * b - c; }
 static NOINLINE double op_add(double a, double b) { return a + b; }

@@ -264,8 +264,9 @@ static double ref_fp_binop(int kind, double a, double b, double c_op, uint32_t f
     case 25: res = va * vc; break;
     case 28: res = fma(va, vc, -vb); break;
     case 29: res = fma(va, vc, vb); break;
-    case 30: res = -fma(va, vc, -vb); break;
-    case 31: res = -fma(va, vc, vb); break;
+    // Store the rounded product and sum before the negation, even on FNMADD hosts.
+    case 30: res = fma(va, vc, -vb); res = -res; break;
+    case 31: res = fma(va, vc, vb); res = -res; break;
     default: abort();
     }
     if (single) {

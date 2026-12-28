@@ -689,10 +689,10 @@ fn float_op(i: Insn) -> Option<String> {
         22 => return result(format!("sqrt({fb})")),
         24 if single => return result(format!("1.0 / {fb}")),
         25 => return result(format!("{fa} * {fc}")),
-        28 => return result(format!("fma({fa}, {fc}, -{fb})")),
-        29 => return result(format!("fma({fa}, {fc}, {fb})")),
-        30 => return result(format!("-fma({fa}, {fc}, -{fb})")),
-        31 => return result(format!("-fma({fa}, {fc}, {fb})")),
+        28 => return result(format!("ppc_fma_({fa}, {fc}, -{fb})")),
+        29 => return result(format!("ppc_fma_({fa}, {fc}, {fb})")),
+        30 => return result(format!("-ppc_fma_({fa}, {fc}, -{fb})")),
+        31 => return result(format!("-ppc_fma_({fa}, {fc}, {fb})")),
         _ => {}
     }
     if single {
@@ -771,8 +771,8 @@ fn paired(i: Insn) -> Option<String> {
     // fma(a, c, b) per lane, with optional negation of b and of the result.
     let fused = |neg: &str, sub: &str, lo: &str, hi: &str| {
         pair(
-            format!("{neg}fma({a0}, {lo}, {sub}{b0})"),
-            format!("{neg}fma({a1}, {hi}, {sub}{b1})"),
+            format!("{neg}ppc_fma_({a0}, {lo}, {sub}{b0})"),
+            format!("{neg}ppc_fma_({a1}, {hi}, {sub}{b1})"),
         )
     };
     match i.xo() & 31 {

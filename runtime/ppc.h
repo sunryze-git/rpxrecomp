@@ -464,6 +464,18 @@ static inline double fdiv_(PPCContext *c, double a, double b) {
     return a / b;
 }
 
+// ARM64 Clang can fold -fma into FNMADD even with -frounding-math. PowerPC
+// rounds the fused result before negating it, including for a following fneg.
+#if defined(__aarch64__) && defined(__clang__)
+static inline double ppc_fma_(double a, double b, double c) {
+    double result = fma(a, b, c);
+    __asm__("" : "+w"(result));
+    return result;
+}
+#else
+#define ppc_fma_ fma
+#endif
+
 static inline double fcti_(double v, int truncate) {
     int32_t r;
     if (v != v || v <= -2147483648.0) r = INT32_MIN;

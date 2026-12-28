@@ -224,10 +224,10 @@ bool float_op(PPCContext *c, Insn i) {
     case 22: result = sqrt(b); break;
     case 24: result = 1.0 / b; arithmetic = single; break;
     case 25: result = a * m; break;
-    case 28: result = fma(a, m, -b); break;
-    case 29: result = fma(a, m, b); break;
-    case 30: result = -fma(a, m, -b); break;
-    case 31: result = -fma(a, m, b); break;
+    case 28: result = ppc_fma_(a, m, -b); break;
+    case 29: result = ppc_fma_(a, m, b); break;
+    case 30: result = -ppc_fma_(a, m, -b); break;
+    case 31: result = -ppc_fma_(a, m, b); break;
     default: arithmetic = false;
     }
     if (arithmetic) {

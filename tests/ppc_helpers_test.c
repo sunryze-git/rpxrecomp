@@ -407,7 +407,7 @@ static void test_rounding(void) {
             check_underflow(to);
             check_f32_load_mode(to);
             volatile double one = 1.0, half_ulp = 0x1p-53;
-            double negated = -fma(one, one, half_ulp);
+            double negated = -ppc_fma_(one, one, half_ulp);
             if (negated != ((to & 3) == 2 ? -0x1.0000000000001p0 : -1.0))
                 FAIL("FPSCR %u: negated fused result %a", to, negated);
             if ((uint32_t)f64_bits(fctiw_(tiny)) != ((to & 3) == 2) ||
