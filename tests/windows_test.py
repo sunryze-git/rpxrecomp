@@ -53,6 +53,23 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode and error in result.stdout + result.stderr, result
         assert not list((root / "build/windows").rglob(".complete"))
 
+# Both the ZIP and the installer use this tree. A missing catalog silently hides system apps.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    for name in ("bin/qt.conf", "share/qt6/plugins/platforms/qwindows.dll"):
+        path = root / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"fixture")
+    try:
+        package.check_data(root)
+    except SystemExit as error:
+        assert "scripts/system-titles.txt" in str(error), error
+    else:
+        raise AssertionError("accepted a package without the system-title catalog")
+    (root / "scripts").mkdir()
+    shutil.copyfile(REPO / "scripts/system-titles.txt", root / "scripts/system-titles.txt")
+    package.check_data(root)
+
 # A plugin may import a DLL that the executable never loads directly.
 imports = {
     "plugin.dll": b"DLL Name: Qt6Core.dll\nDLL Name: KERNEL32.dll\n",

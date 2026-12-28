@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -47,6 +48,21 @@ with tempfile.TemporaryDirectory() as scratch:
     assert next((home / "backups/console").glob("cafe *.xml")).read_text() == original
     assert "not one" in console("settings", "language", "99", fail=True)
     assert console("settings")["language"] == 2
+
+    # Windows installs Cafe in bin without a launcher to set CAFE_PACKAGE_ROOT.
+    package = home / "portable Cafe"
+    (package / "bin").mkdir(parents=True)
+    (package / "scripts").mkdir()
+    shutil.copy2(helper, package / "bin/rpx-services")
+    shutil.copyfile(repo / "scripts/system-titles.txt", package / "scripts/system-titles.txt")
+    code = nand / "mlc/sys/title/00050010/10047100/code"
+    code.mkdir(parents=True)
+    (code / "set.rpx").touch()
+    portable = env.copy()
+    del portable["CAFE_REPO"]
+    status = subprocess.check_output([package / "bin/rpx-services", "status"], cwd=home, env=portable, timeout=10)
+    assert json.loads(status)["systemTitles"] == [
+        {"id": "0005001010047100", "name": "set", "label": "System Settings", "installed": True, "buildable": False}]
 
     game = "0005000012345678"
     def titles(*args):

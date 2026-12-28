@@ -84,9 +84,19 @@ def stage(root, prefix):
     for library in dependencies(programs, libraries):
         shutil.copyfile(library, bindir / library.name)
     shutil.copytree(prefix / "share/licenses", root / "licenses")
+    (root / "scripts").mkdir()
+    shutil.copyfile(REPO / "scripts/system-titles.txt", root / "scripts/system-titles.txt")
+    shutil.copyfile(REPO / "THIRD_PARTY_NOTICES.md", root / "licenses/THIRD_PARTY_NOTICES.md")
     shutil.copyfile(REPO / "LICENSE", root / "LICENSE.txt")
     shutil.copyfile(REPO / "ui/fonts/OFL.txt", root / "licenses/Inter.txt")
     shutil.copyfile(HERE / "ucrt64.lock", root / "ucrt64.lock")
+
+
+def check_data(root):
+    for name in ("scripts/system-titles.txt", "bin/qt.conf", "share/qt6/plugins/platforms/qwindows.dll"):
+        path = root / name
+        if not path.is_file() or not path.stat().st_size:
+            raise SystemExit(f"Missing or empty Windows package file: {name}")
 
 
 def package():
@@ -95,6 +105,7 @@ def package():
     with tempfile.TemporaryDirectory(dir=OUT) as work:
         root = Path(work) / "Cafe"
         stage(root, Path(os.environ["PKG_CONFIG_SYSROOT_DIR"]) / "ucrt64")
+        check_data(root)
         # Delete only shipped files on uninstall. Bundles may have been added beside bin.
         manifest = Path(work) / "uninstall.nsh"
         with manifest.open("w") as output:

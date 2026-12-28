@@ -92,7 +92,9 @@ QString executable(const QString &name) {
 
 QString repository() {
     if (const QString package = package_root(); !package.isEmpty()) return package;
-    return qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../../.."));
+    // The portable Windows build has bin/ beside scripts/ and no launcher to set CAFE_PACKAGE_ROOT.
+    const QDir app(QCoreApplication::applicationDirPath());
+    return qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(app.filePath(app.dirName() == "bin" ? ".." : "../../..")));
 }
 
 // The first bytes of a file, or fewer if it is shorter.
