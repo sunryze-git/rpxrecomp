@@ -2055,7 +2055,8 @@ pub fn lower(
     f: &Function,
     polls: bool,
     prefix: &str,
-    eligible: impl Fn(u32) -> bool,
+    can_call: impl Fn(u32) -> bool,
+    can_specialize: impl Fn(u32) -> bool,
 ) -> Option<Body> {
     let entry = f.entry;
     if !f.body.contains(&entry) {
@@ -2225,7 +2226,7 @@ pub fn lower(
             Op::Branch(Flow::Call(t))
                 if import.is_none()
                     && t != next
-                    && eligible(t)
+                    && can_specialize(t)
                     && program.entries.contains(&t)
                     && !program.rpx.landing_pads.contains_key(&pc)
                     && let Some(leaf) = Leaf::analyze(program, t) =>
@@ -2274,7 +2275,7 @@ pub fn lower(
                 b.write(640, "i32", &next.to_string());
                 let pred = b.cond(i);
                 if import.is_some() || t != next {
-                    if import.is_none() && (!eligible(t) || !program.entries.contains(&t)) {
+                    if import.is_none() && (!can_call(t) || !program.entries.contains(&t)) {
                         return None;
                     }
                     if let Some(ref test) = pred {
@@ -2423,7 +2424,10 @@ mod tests {
         let program = Program::analyze(&rpx, &Default::default());
         let mut chunk = Chunk::default();
         for f in &program.functions {
-            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+            chunk.add(
+                f.entry,
+                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
+            );
         }
         let direct = Chunk::direct_entries(&[chunk]);
         for target in [0x13008, 0x13014] {
@@ -2443,7 +2447,10 @@ mod tests {
         let mut chunks = Vec::new();
         for f in &program.functions {
             let mut chunk = Chunk::default();
-            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+            chunk.add(
+                f.entry,
+                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
+            );
             chunks.push(chunk);
         }
         assert_eq!(chunks.len(), 3);
@@ -2490,7 +2497,10 @@ mod tests {
                 continue;
             }
             let mut c = Chunk::default();
-            c.add(f.entry, lower(&prog_fb, f, true, "", |_| true).unwrap());
+            c.add(
+                f.entry,
+                lower(&prog_fb, f, true, "", |_| true, |_| true).unwrap(),
+            );
             fb_chunks.push(c);
         }
         let fb_direct = Chunk::direct_entries(&fb_chunks);
@@ -2531,7 +2541,10 @@ mod tests {
         assert!(!f.labels.contains(&f.entry));
         let mut chunk = Chunk::default();
         for f in program.functions.iter().filter(|f| f.entry != 0x15028) {
-            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+            chunk.add(
+                f.entry,
+                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
+            );
         }
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         assert!(direct.0[&0x15014].in_regs.contains(&12));
@@ -2571,7 +2584,7 @@ mod tests {
             .iter()
             .find(|f| f.entry == 0x1000)
             .unwrap();
-        let body = lower(&program, f, true, "", |_| true).unwrap();
+        let body = lower(&program, f, true, "", |_| true, |_| true).unwrap();
         assert!(!body.builder.tail);
         chunk.add(f.entry, body);
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
@@ -2587,7 +2600,7 @@ mod tests {
         assert!(prog_tail.switches.is_empty());
         let mut tchunk = Chunk::default();
         let tf = &prog_tail.functions[0];
-        let tbody = lower(&prog_tail, tf, true, "", |_| true).unwrap();
+        let tbody = lower(&prog_tail, tf, true, "", |_| true, |_| true).unwrap();
         assert!(tbody.builder.tail);
         tchunk.add(tf.entry, tbody);
         let tdirect = Chunk::direct_entries(std::slice::from_ref(&tchunk));
@@ -2600,7 +2613,15 @@ mod tests {
     fn lowers(word: u32) -> bool {
         let rpx = Rpx::from_code(0x1000, 0x1000, &[word, 0x4e800020]);
         let program = Program::analyze(&rpx, &Default::default());
-        lower(&program, &program.functions[0], true, "", |_| true).is_some()
+        lower(
+            &program,
+            &program.functions[0],
+            true,
+            "",
+            |_| true,
+            |_| true,
+        )
+        .is_some()
     }
     fn x_form(op: u32, d: u32, a: u32, b: u32, xo: u32) -> u32 {
         op << 26 | d << 21 | a << 16 | b << 11 | xo << 1
@@ -2671,7 +2692,10 @@ mod tests {
         let program = Program::analyze(&rpx, &Default::default());
         let mut chunk = Chunk::default();
         for f in &program.functions {
-            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+            chunk.add(
+                f.entry,
+                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
+            );
         }
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         let sig = &direct.0[&0x1008];
@@ -2839,7 +2863,7 @@ mod tests {
             }
             let program = Program::analyze(&rpx, &Default::default());
             let f = &program.functions[0];
-            let body = lower(&program, f, true, "", |_| true).unwrap();
+            let body = lower(&program, f, true, "", |_| true, |_| true).unwrap();
             if entry == 0xd000 {
                 assert!(body.builder.code.contains("call fastcc {double,double}"))
             }
@@ -2853,7 +2877,7 @@ mod tests {
                 assert!(body.builder.code.contains("load atomic"));
             }
             if entry == 0x3000 {
-                assert!(lower(&program, f, true, "", |_| false).is_none());
+                assert!(lower(&program, f, true, "", |_| false, |_| false).is_none());
             }
             if entry == 0x5000 {
                 assert!(body.builder.code.contains("call fastcc {i32,i32}"))
@@ -2872,7 +2896,10 @@ mod tests {
         let program = Program::analyze(&rpx, &Default::default());
         let mut chunk = Chunk::default();
         for f in &program.functions {
-            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+            chunk.add(
+                f.entry,
+                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
+            );
         }
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         let text = chunk.finish(&direct);
@@ -2883,7 +2910,10 @@ mod tests {
         let program = Program::analyze(&rpx, &Default::default());
         let mut chunk = Chunk::default();
         for f in &program.functions {
-            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+            chunk.add(
+                f.entry,
+                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
+            );
         }
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         ir.push_str(&chunk.finish(&direct));
@@ -3009,7 +3039,15 @@ mod tests {
         let mut chunk = Chunk::default();
         chunk.add(
             entry,
-            lower(&program, &program.functions[0], true, prefix, |_| true).unwrap(),
+            lower(
+                &program,
+                &program.functions[0],
+                true,
+                prefix,
+                |_| true,
+                |_| true,
+            )
+            .unwrap(),
         );
         ir.push_str(&chunk.finish(&DirectEntries::default()));
     }

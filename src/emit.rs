@@ -455,18 +455,24 @@ impl Emitter<'_> {
         {
             return None;
         }
+        // A caller of a setjmp or save point keeps the jump buffer in its C frame.
+        let can_call = |target: u32| {
+            !self.save_points.contains(&target) && !self.jumps.setjmps.contains(&target)
+        };
+        // A leaf copied into its caller would bypass the function that replaces or checks it.
+        let can_specialize = |target: u32| {
+            can_call(target)
+                && !hooks.contains(&target)
+                && !self.host_functions.contains_key(&target)
+                && !self.jumps.longjmps.contains(&target)
+        };
         crate::emit_llvm::lower(
             self.program,
             f,
             self.options.interrupt_tests,
             self.import_prefix,
-            |target| {
-                !hooks.contains(&target)
-                    && !self.host_functions.contains_key(&target)
-                    && !self.save_points.contains(&target)
-                    && !self.jumps.setjmps.contains(&target)
-                    && !self.jumps.longjmps.contains(&target)
-            },
+            can_call,
+            can_specialize,
         )
     }
 
@@ -1364,6 +1370,309 @@ mod tests {
             emitter.function(function, &mut out, false);
         }
         out
+    }
+
+    /// Callers of a hook, a host function and a longjmp function, and the two kinds of caller that
+    /// need a jump buffer in their frame. Entries are in the order of the addresses.
+    mod calls {
+        use super::*;
+
+        pub const BASE: u32 = 0x1000;
+        const BLR: u32 = 0x4E80_0020;
+
+        fn bl(from: u32, to: u32) -> u32 {
+            0x4800_0001 | to.wrapping_sub(from) & 0x03FF_FFFC
+        }
+
+        fn addi(d: u32, a: u32, imm: u32) -> u32 {
+            14 << 26 | d << 21 | a << 16 | imm
+        }
+
+        pub struct Guest {
+            pub rpx: Rpx,
+            pub hooked: u32,
+            pub host: u32,
+            pub save_point: u32,
+            /// Callers that the LLVM backend has to take.
+            pub lowered: Vec<u32>,
+            /// Callers that stay in C for their jump buffer.
+            pub buffered: Vec<u32>,
+            /// The functions the harness runs.
+            pub run: Vec<u32>,
+        }
+
+        pub fn guest() -> Guest {
+            let mut words = Vec::new();
+            let mut entries = Vec::new();
+            let mut add = |body: &dyn Fn(u32) -> Vec<u32>| {
+                let entry = BASE + 4 * words.len() as u32;
+                words.extend(body(entry));
+                entries.push(entry);
+                entry
+            };
+            // addi r3, r3, 1
+            let hooked = add(&|_| vec![addi(3, 3, 1), BLR]);
+            let host = add(&|_| vec![BLR]);
+            // mflr r5; stw r5, 0(r3); stw r1, 4(r3); li r3, 0
+            let setjmp = add(&|_| vec![0x7CA8_02A6, 0x90A3_0000, 0x9023_0004, addi(3, 0, 0), BLR]);
+            // cmpwi r7, 0; beqlr; lwz r6, 0(r9); mtlr r6; lwz r1, 4(r9); li r3, 1
+            let longjmp = add(&|_| {
+                vec![
+                    0x2C07_0000,
+                    0x4D82_0020,
+                    0x80C9_0000,
+                    0x7CC8_03A6,
+                    0x8029_0004,
+                    addi(3, 0, 1),
+                    BLR,
+                ]
+            });
+            let save_point = add(&|_| vec![BLR]);
+            // Changes registers on both sides of the call, so both backends have some to keep.
+            let around = |target: u32, call: u32| {
+                move |entry: u32| {
+                    vec![
+                        addi(3, 3, 5),
+                        addi(4, 4, 7),
+                        addi(31, 31, 1),
+                        0x2C03_0000, // cmpwi r3, 0
+                        if call == 0 {
+                            bl(entry + 16, target)
+                        } else {
+                            call | target.wrapping_sub(entry + 16) & 0xFFFC
+                        },
+                        0x7CA3_2214, // add r5, r3, r4
+                        0x7CC5_FA14, // add r6, r5, r31
+                        0x7CE8_02A6, // mflr r7
+                        BLR,
+                    ]
+                }
+            };
+            let mut lowered = Vec::new();
+            // bl and bnel
+            for target in [hooked, host] {
+                for call in [0, 0x4082_0001] {
+                    lowered.push(add(&around(target, call)));
+                }
+            }
+            // addi r31, r31, 5; addi r4, r4, 3; bl longjmp; addi r30, r30, 1; add r5, r3, r4
+            let inner = add(&|entry| {
+                vec![
+                    addi(31, 31, 5),
+                    addi(4, 4, 3),
+                    bl(entry + 8, longjmp),
+                    addi(30, 30, 1),
+                    0x7CA3_2214,
+                    BLR,
+                ]
+            });
+            // addi r29, r29, 1; bl inner; add r29, r29, r31
+            let middle =
+                add(&|entry| vec![addi(29, 29, 1), bl(entry + 4, inner), 0x7FBD_FA14, BLR]);
+            lowered.extend([inner, middle]);
+            // li r9, 0x3000; li r3, 0x3000; bl setjmp; cmpwi r3, 0; bne +8; bl middle; add r20, r31, r4
+            let outer = add(&|entry| {
+                vec![
+                    addi(9, 0, 0x3000),
+                    addi(3, 0, 0x3000),
+                    bl(entry + 8, setjmp),
+                    0x2C03_0000,
+                    0x4082_0008,
+                    bl(entry + 20, middle),
+                    0x7E9F_2214,
+                    BLR,
+                ]
+            });
+            let saver = add(&|entry| vec![bl(entry, save_point), BLR]);
+            let mut rpx = Rpx::from_code(BASE, BASE, &words);
+            rpx.functions.extend(entries);
+            let mut run = lowered.clone();
+            run.push(outer);
+            Guest {
+                rpx,
+                hooked,
+                host,
+                save_point,
+                lowered,
+                buffered: vec![outer, saver],
+                run,
+            }
+        }
+
+        pub fn translate(guest: &Guest, llvm: bool) -> crate::title::Staging {
+            let options = Options {
+                runtime: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime")),
+                app: "app".into(),
+                llvm,
+                ..Options::default()
+            };
+            let module = Module {
+                name: "main".into(),
+                program: Program::analyze(&guest.rpx, &BTreeSet::from([guest.host])),
+                import_base: 0,
+                overrides: Overrides {
+                    hooks: BTreeSet::from([guest.hooked]),
+                    functions: BTreeMap::from([(guest.host, "test_host".to_string())]),
+                    save_points: BTreeSet::from([guest.save_point]),
+                    ..Default::default()
+                },
+            };
+            let scratch = crate::title::Staging::new(&std::env::temp_dir().join("calls")).unwrap();
+            write(
+                &[module],
+                Output::new(&scratch.path, &[]).unwrap(),
+                &options,
+            )
+            .unwrap();
+            scratch
+        }
+
+        /// The generated files with this extension, joined.
+        pub fn sources(dir: &std::path::Path, extension: &str) -> String {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == extension))
+                .map(|path| fs::read_to_string(path).unwrap())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn only_callers_with_a_jump_buffer_stay_in_c() {
+        let guest = calls::guest();
+        let scratch = calls::translate(&guest, true);
+        let ir = calls::sources(&scratch.path, "ll");
+        let c = calls::sources(&scratch.path, "c");
+        for &entry in &guest.lowered {
+            assert!(
+                ir.contains(&format!("define hidden void @fn_{entry:08X}(")),
+                "fn_{entry:08X}\n{c}"
+            );
+        }
+        for &entry in &guest.buffered {
+            assert!(
+                c.contains(&format!("void fn_{entry:08X}(PPCContext *restrict c) {{")),
+                "fn_{entry:08X}"
+            );
+        }
+    }
+
+    /// Runs the callers above as both backends build them and compares the registers they leave.
+    #[test]
+    #[ignore = "requires Linux and clang, run by check-ppc-diff-llvm"]
+    fn llvm_edges_calls() {
+        let guest = calls::guest();
+        let run = |llvm: bool| {
+            let scratch = calls::translate(&guest, llvm);
+            let dir = &scratch.path;
+            let done = |command: &mut std::process::Command| {
+                let out = command.current_dir(dir).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap()
+            };
+            done(
+                std::process::Command::new("make")
+                    .env_remove("MAKEFLAGS")
+                    .args(["-j4", "app.so"]),
+            );
+            let mut lookup = String::new();
+            let mut scenarios = String::new();
+            let mut declared = String::new();
+            for function in &Program::analyze(&guest.rpx, &BTreeSet::new()).functions {
+                let entry = function.entry;
+                writeln!(declared, "void fn_{entry:08X}(PPCContext *);").unwrap();
+                writeln!(lookup, "case {entry:#x}: return fn_{entry:08X};").unwrap();
+            }
+            for &entry in &guest.run {
+                // r3 takes each branch of the conditional calls, r7 of the longjmp.
+                writeln!(
+                    scenarios,
+                    "for (int r3 = -5; r3 <= 3; r3 += 8) for (int r7 = 0; r7 < 2; r7++) \
+                     run(fn_{entry:08X}, {entry:#x}, r3, r7);"
+                )
+                .unwrap();
+            }
+            let hooked = guest.hooked;
+            fs::write(
+                dir.join("harness.c"),
+                format!(
+                    r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "ppc.h"
+{declared}
+extern ppc_func_t *hook_slot_{hooked:08X};
+void fn_orig_{hooked:08X}(PPCContext *);
+static void clobber(PPCContext *c, uint32_t n) {{
+    c->r[3] += n; c->r[4] ^= n; c->r[29] += 2 * n; c->r[30] -= n; c->r[31] += 3 * n;
+    c->cr[0] ^= 6; c->ctr += n;
+}}
+static void hook(PPCContext *c) {{ clobber(c, 0x100); fn_orig_{hooked:08X}(c); }}
+void host_test_host(PPCContext *c) {{ clobber(c, 0x1000); }}
+ppc_func_t *ppc_lookup_slow(uint32_t addr) {{
+    switch (addr) {{ {lookup} }}
+    abort();
+}}
+void ppc_unwound(uintptr_t below) {{}}
+// No caller of the save point runs.
+void ppc_save_point(PPCContext *c, jmp_buf *point, uintptr_t frame) {{ abort(); }}
+void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word) {{ abort(); }}
+void ppc_bad_branch(PPCContext *c, uint32_t addr, uint32_t target) {{ abort(); }}
+static void run(ppc_func_t *fn, uint32_t entry, int r3, int r7) {{
+    PPCContext c;
+    memset(&c, 0, sizeof c);
+    for (unsigned i = 0; i < 32; i++) c.r[i] = 0x10 * i;
+    c.r[1] = 0x8000;
+    c.r[3] = r3;
+    c.r[7] = r7;
+    c.ctr = 2;
+    c.lr = 0x1234;
+    fn(&c);
+    printf("%x %d %d:", entry, r3, r7);
+    for (unsigned i = 0; i < 32; i++) printf(" %x", c.r[i]);
+    for (unsigned i = 0; i < 8; i++) printf(" %x", c.cr[i]);
+    printf(" %x %x\n", c.lr, c.ctr);
+}}
+int main(void) {{
+    for (uint64_t slot = 1; slot <= 2; slot++)
+        if (mmap((void *)(slot << 32), 1 << 16, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)(slot << 32))
+            return 1;
+    hook_slot_{hooked:08X} = hook;
+    {scenarios}
+    return 0;
+}}
+"#
+                ),
+            )
+            .unwrap();
+            let objects: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == "o"))
+                .collect();
+            done(
+                std::process::Command::new("cc")
+                    .args([
+                        "-std=gnu2x",
+                        "-w",
+                        "-I",
+                        concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"),
+                    ])
+                    .arg("harness.c")
+                    .args(objects)
+                    .args(["-lm", "-o", "harness"]),
+            );
+            done(&mut std::process::Command::new(dir.join("harness")))
+        };
+        assert_eq!(run(true), run(false));
     }
 
     #[test]
