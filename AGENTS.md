@@ -27,8 +27,8 @@ Use `upstream` on a fork or `origin` on a direct clone.
 
 - **One worktree per thread:** Reuse your thread's worktree rather than creating nested worktrees.
   If `git worktree list` shows more than one entry and you are in the shared main checkout, leave its
-  branch alone and work in your own worktree instead, with
-  `git fetch <remote> && git worktree add -b <branch> ../rpxrecomp-<topic> <remote>/main --no-track`.
+  branch alone and work in your own worktree instead, in the ignored `.worktrees/` folder, with
+  `git fetch <remote> && git worktree add -b <branch> .worktrees/<topic> <remote>/main --no-track`.
   If a side-by-side comparison needs a temporary checkout, remove it as soon as the comparison ends,
   and prune merged local branches and worktrees when wrapping up.
   Keep one scope per PR: related fixes or features toward one goal go in one PR as logical commits.
