@@ -2132,16 +2132,30 @@ pub fn lower(
                 .unwrap();
             }
             Op::Branch(Flow::IndirectCall) => {
-                if i.0 != 0x4e800421 || program.rpx.landing_pads.contains_key(&pc) {
+                if program.rpx.landing_pads.contains_key(&pc) {
                     return None;
                 }
-                b.write(640, "i32", &(pc + 4).to_string());
+                // bclrl goes to the LR from before the call sets it.
+                let lr = (i.xo() == 16).then(|| b.read(640, "i32"));
+                b.write(640, "i32", &next.to_string());
+                let pred = b.cond(i);
+                if let Some(ref test) = pred {
+                    writeln!(
+                        b.code,
+                        "  br i1 {test}, label %call{pc}, label %skip{pc}\ncall{pc}:"
+                    )
+                    .unwrap();
+                }
                 b.effects = Effects::ALL;
-                let ctr = b.read(644, "i32");
+                let address = lr.unwrap_or_else(|| b.read(644, "i32"));
                 b.sync(false);
-                let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
+                let target = b.value(format!("call ptr @ir_lookup(i32 {address}) strictfp"));
                 writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
                 b.sync(true);
+                if pred.is_some() {
+                    writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
+                    b.joins = true;
+                }
             }
             Op::Branch(Flow::IndirectJump) => {
                 if let Some(cases) = program.switches.get(&pc) {

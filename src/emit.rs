@@ -1372,8 +1372,8 @@ mod tests {
         out
     }
 
-    /// Callers of a hook, a host function and a longjmp function, and the two kinds of caller that
-    /// need a jump buffer in their frame. Entries are in the order of the addresses.
+    /// Callers of a hook, a host function and a longjmp function, callers through CTR and LR, and
+    /// the two kinds of caller that need a jump buffer in their frame. Entries are in the order of the addresses.
     mod calls {
         use super::*;
 
@@ -1484,6 +1484,32 @@ mod tests {
                 ]
             });
             let saver = add(&|entry| vec![bl(entry, save_point), BLR]);
+            // mflr r8; add r9, r9, r8; addi r10, r10, 1
+            let target = add(&|_| vec![0x7D08_02A6, 0x7D29_4214, addi(10, 10, 1), BLR]);
+            let (mtctr, mtlr) = (0x7D89_03A6, 0x7D88_03A6); // from r12
+            for (mt, call) in [
+                (mtctr, 0x4E80_0421), // bctrl
+                (mtctr, 0x4D82_0421), // beqctrl
+                (mtctr, 0x4C82_0421), // bnectrl
+                (mtlr, 0x4E80_0021),  // blrl
+                (mtlr, 0x4D82_0021),  // beqlrl
+                (mtlr, 0x4C82_0021),  // bnelrl
+                (mtlr, 0x4E00_0021),  // bdnzlrl
+                (mtlr, 0x4C02_0021),  // bdnzflrl
+            ] {
+                lowered.push(add(&|_| {
+                    vec![
+                        addi(12, 0, target),
+                        mt,
+                        0x2C03_0000, // cmpwi r3, 0
+                        call,
+                        0x7D68_02A6, // mflr r11
+                        0x7CE9_02A6, // mfctr r7
+                        0x7CA9_5214, // add r5, r9, r10
+                        BLR,
+                    ]
+                }));
+            }
             let mut rpx = Rpx::from_code(BASE, BASE, &words);
             rpx.functions.extend(entries);
             let mut run = lowered.clone();
@@ -1589,11 +1615,11 @@ mod tests {
                 writeln!(lookup, "case {entry:#x}: return fn_{entry:08X};").unwrap();
             }
             for &entry in &guest.run {
-                // r3 takes each branch of the conditional calls, r7 of the longjmp.
+                // r3 takes each branch of the conditional calls, r7 of the longjmp and of bdnz.
                 writeln!(
                     scenarios,
-                    "for (int r3 = -5; r3 <= 3; r3 += 8) for (int r7 = 0; r7 < 2; r7++) \
-                     run(fn_{entry:08X}, {entry:#x}, r3, r7);"
+                    "for (int ri = 0; ri < 3; ri++) {{ int r3 = ri == 0 ? -5 : ri == 1 ? 0 : 3; \
+                     for (int r7 = 0; r7 < 2; r7++) run(fn_{entry:08X}, {entry:#x}, r3, r7); }}"
                 )
                 .unwrap();
             }
@@ -1632,7 +1658,7 @@ static void run(ppc_func_t *fn, uint32_t entry, int r3, int r7) {{
     c.r[1] = 0x8000;
     c.r[3] = r3;
     c.r[7] = r7;
-    c.ctr = 2;
+    c.ctr = 1 + r7;
     c.lr = 0x1234;
     fn(&c);
     printf("%x %d %d:", entry, r3, r7);
