@@ -1,6 +1,4 @@
-// The lock on a title's process (isolation.h). A process that is locked tries to reach files, sockets and processes that this
-// test makes, and is refused. The same attempts work without the lock, or the test fails. Everything runs again with only
-// what Landlock offers in Linux 6.2.
+// Process and thread locks (isolation.h) refuse access that each test deliberately leaves out.
 #include "isolation.h"
 #include "platform.h"
 #include <arpa/inet.h>
@@ -308,6 +306,25 @@ int main() {
         });
         if (status) fail("the network, when it is on: " + std::to_string(status));
         if (in_child([&]() -> int { isolation::lock(rules(), newest); abort(); }) != 128 + SIGABRT) fail("a locked process cannot abort");
+    }
+    // A worker can be restricted while the UI thread keeps its normal file access. Restrictions
+    // inherited by a newly created worker must remain in force.
+    {
+        std::string ui_text;
+        if (!(std::ifstream(v.file("file")) >> ui_text) || ui_text != "private") fail("the UI thread cannot read its file");
+        bool restricted_open = true, child_restricted_open = true;
+        std::string error;
+        std::thread worker([&] {
+            error = isolation::lock_thread(rules());
+            if (!error.empty()) return;
+            restricted_open = opens(v.file("file"), O_RDONLY);
+            std::thread child([&] { child_restricted_open = opens(v.file("file"), O_RDONLY); });
+            child.join();
+        });
+        worker.join();
+        if (!error.empty()) fail("cannot lock a worker thread: " + error);
+        if (restricted_open || child_restricted_open) fail("thread lock allows a restricted thread to read a private file");
+        if (!(std::ifstream(v.file("file")) >> ui_text) || ui_text != "private") fail("thread lock restricted the UI thread");
     }
     // The other thread would stay free.
     if (in_child([] {

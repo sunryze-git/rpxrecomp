@@ -1,5 +1,4 @@
 #include "crashreport.h"
-#include <QBuffer>
 #include <QFile>
 #include <QTemporaryDir>
 #include <QTimeZone>
@@ -71,40 +70,10 @@ int main() {
     assert(crash_report("", "", "cannot write /home/alice.", "", {}, when, "/home/alice").contains("Error: cannot write ~.\n"));
     assert(crash_report("", "", "/home/alice.other/x", "", {}, when, "/home/alice").contains("Error: /home/alice.other/x\n"));
 
-    // Only a crash's report counts: the runtime goes on after a dump.
-    assert(crash_report_file("report: build/run-output/recomp-crash-20261221-1-42.txt\n") ==
-           "build/run-output/recomp-crash-20261221-1-42.txt");
-    assert(crash_report_file("report: build/run-output/recomp-dump-20261221-1-42.txt").isEmpty());
-    assert(crash_report_file("crash [GX2]: SIGSEGV").isEmpty());
-
     // The report file's header names the title that crashed.
     assert(crash_title_id("\ncrash [GX2]: SIGSEGV\ntitle 0005000010176900, pid 42, 20261221-120000\n") == "0005000010176900");
     assert(crash_title_id("crash [GX2]: SIGSEGV\npid 42, 20261221-120000\n").isEmpty());
 
-    // The runtime's standard error carries what the game writes. A line without an end comes in parts.
-    QByteArray text = "one\n" + QByteArray(200000, 'x') + "\ntwo\nrest";
-    QBuffer errors(&text);
-    assert(errors.open(QIODevice::ReadOnly));
-    QByteArray line, all;
-    qsizetype longest = 0;
-    while (runtime_line(errors, false, line)) {
-        longest = qMax(longest, line.size());
-        all += line;
-    }
-    assert(longest <= 65536 && all == text.chopped(4));
-    // What stays without a newline is read once the runtime has ended, or when it grows too long.
-    assert(runtime_line(errors, true, line) && line == "rest" && !runtime_line(errors, true, line));
-    QByteArray endless(200000, 'y');
-    QBuffer flood(&endless);
-    assert(flood.open(QIODevice::ReadOnly));
-    qsizetype taken = 0;
-    while (runtime_line(flood, false, line)) {
-        assert(line.size() <= 65536);
-        taken += line.size();
-    }
-    assert(endless.size() - taken < 65536);
-
-    // The report's path comes from the same lines, so only a plain file is read.
     QTemporaryDir scratch;
     const QString plain = scratch.filePath("recomp-crash-1.txt"), pipe = scratch.filePath("recomp-crash-2.txt");
     QFile file(plain);

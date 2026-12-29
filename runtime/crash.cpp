@@ -3,6 +3,7 @@
 // writes a report of a running program, for hangs, and lets it continue.
 #include "runtime.h"
 #include "kernel.h"
+#include "guest_fault.h"
 #include "platform.h"
 #include <algorithm>
 #include <atomic>
@@ -25,8 +26,9 @@ constexpr int kStderr = 1, kFile = 2, kBoth = kStderr | kFile;
 // The thread writing a report, or 0. A second thread that crashes meanwhile waits for the first
 // to finish and exit.
 std::atomic<uint64_t> g_reporter{0};
-int g_file = -1;
-char g_line[4096];
+thread_local int g_file = -1;
+thread_local char g_line[4096];
+thread_local char g_path[512];
 
 void emit(int targets, const char *format, ...) __attribute__((format(printf, 2, 3)));
 void emit(int targets, const char *format, ...) {
@@ -48,7 +50,7 @@ bool read32(const Process &process, uint32_t addr, uint32_t &value) {
 
 // "02010084 (set fn_02010000+0x84)" for an address in recompiled code.
 const char *guest_location(const Process &process, uint32_t addr) {
-    static char text[128];
+    static thread_local char text[128];
     const RecompBundle &bundle = *process.bundle;
     const char *module = nullptr;
     for (uint32_t i = 0; i < bundle.section_count; i++) {
@@ -109,7 +111,7 @@ const RecompFunc *guest_function_at(void *pc, const platform::Location &info) {
 }
 
 const char *host_location(void *pc) {
-    static char text[192];
+    static thread_local char text[192];
     platform::Location info;
     if (!platform::locate(pc, info)) snprintf(text, sizeof text, "%p", pc);
     else if (info.symbol)
@@ -269,12 +271,18 @@ void thread_entry(GuestThread *thread, const char *state) {
 // Opens recomp-<kind>-<time>-<pid>.txt in the cached output directory (signal-safe).
 char g_crash_dir[384] = ".";
 
-void open_file(const char *kind, const char *stamp) {
-    char name[512];
-    snprintf(name, sizeof name, "%s/recomp-%s-%s-%d.txt", g_crash_dir, kind, stamp, platform::process_id());
-    g_file = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (g_file < 0) emit(kStderr, "cannot write the report to %s: %s\n", name, strerror(errno));
-    else emit(kStderr, "report: %s\n", name);
+void open_file(const char *kind, const char *stamp, bool recovered) {
+    // Two titles can fail within the same second in one long-lived Cafe.
+    static std::atomic<unsigned> sequence{};
+    if (recovered)
+        snprintf(g_path, sizeof g_path, "%s/recomp-%s-%s-%d-%u.txt", g_crash_dir, kind, stamp, platform::process_id(), ++sequence);
+    else
+        snprintf(g_path, sizeof g_path, "%s/recomp-%s-%s-%d.txt", g_crash_dir, kind, stamp, platform::process_id());
+    g_file = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (g_file < 0) {
+        emit(kStderr, "cannot write the report to %s: %s\n", g_path, strerror(errno));
+        g_path[0] = 0;
+    } else emit(kStderr, "report: %s\n", g_path);
 }
 
 bool begin_report() {
@@ -288,14 +296,14 @@ bool begin_report() {
 }
 
 // The report for this thread. Faults also pass the host state at the fault.
-void write_report(const char *kind, const char *reason, const platform::Fault *fault) {
+void write_report(const char *kind, const char *reason, const platform::Fault *fault, bool recovered = false) {
     time_t now = time(nullptr);
     tm local;
     localtime_r(&now, &local);
     char stamp[32];
     strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &local);
     emit(kStderr, "\n");
-    open_file(strcmp(kind, "dump") == 0 ? "dump" : "crash", stamp);
+    open_file(strcmp(kind, "dump") == 0 ? "dump" : "crash", stamp, recovered);
     emit(kBoth, "%s [%s]: %s\n", kind, thread_label(), reason);
     if (tls_process) emit(kFile, "title %016llX, ", (unsigned long long)title_id());
     emit(kFile, "pid %d, %s\n", platform::process_id(), stamp);
@@ -318,8 +326,11 @@ void write_report(const char *kind, const char *reason, const platform::Fault *f
         emit(kBoth, "guest call stack:\n");
         guest_stack(kBoth, *process, *ctx, "  ");
     }
-    emit(kBoth, "host call stack:\n");
-    host_stack(kBoth, fault);
+    // A recovery jump already discarded the faulting stack. Only use frames the OS saved.
+    if (!recovered || (fault && fault->frame_count)) {
+        emit(kBoth, "host call stack:\n");
+        host_stack(kBoth, fault);
+    }
     if (process && ctx) {
         emit(kFile, "\nguest registers (as of the last call into the runtime):\n");
         guest_registers(*process, *ctx);
@@ -342,7 +353,7 @@ void write_report(const char *kind, const char *reason, const platform::Fault *f
 // The fault's description, with the guest address it touched when it is in a guest address space.
 const char *fault_reason(const platform::Fault &fault) {
     if (fault.reason[0]) return fault.reason;
-    static char text[160];
+    static thread_local char text[160];
     snprintf(text, sizeof text, "%s host address %p", fault.access, (void *)fault.address);
     for (const Process *process : processes())
         if (process->mem && fault.address - (uint64_t)process->mem < (1ull << 32))
@@ -351,7 +362,19 @@ const char *fault_reason(const platform::Fault &fault) {
     return text;
 }
 
+// Keep the fault outside the setjmp frame. Automatic variables changed between
+// setjmp and longjmp would be indeterminate when the scheduler resumes.
+thread_local platform::Fault pending;
+thread_local uint32_t guest_address;
+
 void on_fault(const platform::Fault &fault) {
+    auto *boundary = guest_fault::active.load(std::memory_order_acquire);
+    if (boundary && !fault.reason[0] && uintptr_t(fault.pc) >= boundary->begin && uintptr_t(fault.pc) < boundary->end &&
+        fault.address - boundary->memory < (1ull << 32) && (!guest_fault::eligible || guest_fault::eligible())) {
+        pending = fault;
+        guest_address = uint32_t(fault.address - boundary->memory);
+        guest_fault::recover(*boundary);
+    }
     begin_report();
     // A report that hangs (in malloc, say, if the fault was inside it) still ends.
     platform::exit_after(10);
@@ -387,6 +410,27 @@ void crash_thread_init() { platform::crash_thread_init(); }
 void crash_init() {
     std::string dir = default_output_dir();
     if (!dir.empty() && dir.size() < sizeof g_crash_dir) memcpy(g_crash_dir, dir.c_str(), dir.size() + 1);
+    guest_fault::prepare = [](guest_fault::Boundary &boundary, const void *bundle, const uint8_t *memory) {
+        boundary.memory = uintptr_t(memory);
+        boundary.begin = boundary.end = 0;
+        if (memory) platform::bundle_code(bundle, boundary.begin, boundary.end);
+    };
+    guest_fault::trap = [](const char *reason) {
+        pending = {};
+        snprintf(pending.reason, sizeof pending.reason, "%s", reason);
+        guest_fault::recover(*guest_fault::active.load());
+    };
+    guest_fault::write_error = [](const char *reason) {
+        write_report("fatal", reason, nullptr, true);
+        return guest_fault::Report{std::string("fatal [") + thread_label() + "]: " + reason, g_path};
+    };
+    guest_fault::write_report = [] {
+        if (pending.pc)
+            snprintf(pending.reason, sizeof pending.reason, "%s guest address %08X, which is not mapped", pending.access, guest_address);
+        const char *reason = pending.reason;
+        write_report("crash", reason, pending.pc ? &pending : nullptr, true);
+        return guest_fault::Report{std::string("crash [") + thread_label() + "]: " + reason, g_path};
+    };
     platform::install_crash_handlers(on_fault, on_dump);
     std::set_terminate(on_terminate);
 }

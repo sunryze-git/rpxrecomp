@@ -1128,16 +1128,16 @@ int main(int argc, char **argv) {
     CHECK(detail("Renderer mode") == "Performance, from Settings. Try Accurate if its graphics look wrong.");
     window.resize(760, 480);
     QStringList met;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 6; ++i) {
         press(Qt::Key_Down, true);
         met << held();
     }
-    CHECK(met == QStringList({"Renderer mode", "Internal resolution", "Compatibility mode", "Exact multiply-add", "Fast shader math", "GamePad screen", "Motion input"}));
+    CHECK(met == QStringList({"Renderer mode", "Internal resolution", "Exact multiply-add", "Fast shader math", "GamePad screen", "Motion input"}));
     // Nothing of its own, so there is nothing to give back.
     CHECK(preferences->games().isEmpty() && !find("Share all")->isEnabled());
     press(Qt::Key_Right, true);
     CHECK(preferences->games()[kFirst].toMap() == QVariantMap({{"motion", 0}}) && detail("Motion input") == "Only for this game. Settings has Auto.");
-    for (int i = 0; i < 6; ++i) press(Qt::Key_Up, true);
+    for (int i = 0; i < 5; ++i) press(Qt::Key_Up, true);
     CHECK(held() == "Renderer mode");
     press(Qt::Key_Right, true);
     CHECK(preferences->integer("rendererMode") == 1 && detail("Renderer mode").startsWith("Only for this game. Settings has Performance."));
@@ -1154,22 +1154,26 @@ int main(int argc, char **argv) {
     CHECK(!detail("Internal resolution").contains("own choice"));
     // It starts another. What applies at once is that one's, and what was read at the start stays.
     preferences->setFor(kFirst, "safeMode", true);
-    preferences->setFor(kSecond, "safeMode", false);
+    CHECK(!preferences->games()[kFirst].toMap().contains("safeMode"));
+    section(6);
+    CHECK(!detail("Compatibility mode").contains("own choice"));
+    section(1);
+    preferences->setFor(kFirst, "exactMultiplyAdd", true);
+    preferences->setFor(kSecond, "exactMultiplyAdd", false);
     reported = 0x0005000010000002;
     session->refresh();
     QTest::qWait(30);
     CHECK(preferences->runningTitle() == kSecond && preferences->startedTitle() == kFirst && !detail("Renderer mode").contains("own choice"));
-    section(6);
-    CHECK(detail("Compatibility mode").endsWith(" First has its own choice: On."));
+    CHECK(detail("Exact multiply-add").endsWith(" First has its own choice: On."));
     // Also when the first one is no longer in the library.
     TitleLibrary::setTitles(titles + 1, 1);
     QTest::qWait(30);
-    CHECK(detail("Compatibility mode").endsWith(" First has its own choice: On."));
+    CHECK(detail("Exact multiply-add").endsWith(" First has its own choice: On."));
     TitleLibrary::setTitles(titles, 2);
     QTest::qWait(30);
     section(1);
     reported = 0;
-    preferences->shareFor(kFirst, "safeMode");
+    preferences->shareFor(kFirst, "exactMultiplyAdd");
     preferences->shareFor(kSecond);
     end({});
     CHECK(preferences->runningTitle().isEmpty() && preferences->effective("rendererMode") == 1);

@@ -7,7 +7,7 @@
 #include <thread>
 
 namespace {
-int live_locals, releases;
+int live_locals, releases, resets;
 jmp_buf cancelled;
 bool interrupt_wait;
 struct State {
@@ -58,6 +58,22 @@ void gx2::release_process(Process &process) {
     assert(!create_program(process.bundle));
     ++releases;
 }
+
+void kernel::end_contexts(Process &process) { assert(process.exiting); }
+void wake_threads_for_exit() {
+    for (auto *process : processes()) assert(process->exiting);
+}
+void kernel::reset_session() {
+    for (auto *process : processes()) assert(process->exiting && process->mem);
+}
+void gx2::reset_renderer() {
+    for (auto *process : processes()) {
+        ProcessScope scope(process);
+        assert(process->exiting && *MEM(0x03000000) == 99);
+    }
+    ++resets;
+}
+void display::set_owner(Process *owner, uint64_t title) { assert(!owner && !title); }
 
 static void check_mapped_ranges(Process &title) {
     ProcessScope scope(&title);
@@ -316,6 +332,23 @@ static void check_bundle_scan() {
         fs::rename(built, game);
     };
     setenv("RECOMP_BUNDLES", (root / "bundles").c_str(), 1);
+    // Loading a second standalone object must switch both content and saves.
+    compile(RECOMP_ABI_VERSION, 0);
+    setenv("RECOMP_NAND", "", 1);
+    unsetenv("RECOMP_VOL");
+    for (const char *name : {"one", "two", "one"}) {
+        const auto dir = root / name;
+        const auto file = dir / "program.so";
+        write(dir / "vol/content/item", name);
+        const auto slot = dir / "vol/storage_mlc01/usr/save/00000000/00000000/user/common/slot";
+        write(slot, name);
+        if (!fs::exists(file)) fs::copy_file(game, file);
+        auto *bundle = load_program(file.string());
+        assert(acquire_console_storage(bundle_file(bundle)).empty());
+        assert(nand().resolve({}, "/vol/content/item", NandIntent::Read).host == dir / "vol/content/item");
+        assert(nand().resolve({}, "/vol/save/common/slot", NandIntent::Write).host == slot);
+    }
+    unsetenv("RECOMP_NAND");
     compile(RECOMP_ABI_VERSION + 1, 1);
     scan_titles();
     assert(g_titles.empty() && g_scanned.at(game.string()).problem.find("Rebuild") != std::string::npos);
@@ -548,6 +581,7 @@ int main() {
     const auto overlay = std::string(root) + "/patch/content";
     std::filesystem::create_directories(base);
     std::filesystem::create_directories(overlay);
+    assert(acquire_console_storage({}).empty());
     std::ofstream(base + "/item") << "base";
     std::ofstream(overlay + "/item") << "overlay";
     guest_clock::state().configure_refresh_hz(nullptr);
@@ -562,6 +596,24 @@ int main() {
     auto item = [&] {
         return nand().resolve({bundles[0].title_id}, "/vol/content/item", NandIntent::Read).host;
     };
+    // A new session reuses both memory slots, including after a guest fault.
+    bundles[1].mem_base = 2 * PPC_DEFAULT_MEM_BASE;
+    for (int n = 0; n < 3; ++n) {
+        g_coldboot_choice = bundles[0].title_id;
+        for (auto &bundle : bundles) {
+            Process *title = create_program(&bundle);
+            ProcessScope guest(title);
+            assert(*MEM(data.addr) == (bundle.title_id ? 42 : 0));
+            *MEM(data.addr) = 99;
+        }
+        assert(item() == overlay + "/item" && live_locals == 2);
+        if (n == 1) processes().front()->exiting = true;
+        reset_guest_session();
+        assert(resets == n + 1 && !live_locals && processes().empty());
+        assert(!tables[0] && !tables[1] && !sizes[0] && !sizes[1]);
+        assert(!g_coldboot_choice && item() == base + "/item" && !guest_clock::refresh_override_hz());
+    }
+    bundles[1].mem_base = PPC_DEFAULT_MEM_BASE;
     Process home;
     ProcessScope scope(&home);
     uint64_t previous = 0;

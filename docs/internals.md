@@ -243,7 +243,8 @@ On aarch64 Linux:
 | Timed waits | condition variables on `CLOCK_MONOTONIC` | winpthreads' relative timed wait |
 | Crash reports | signal handlers on an alternate stack, `SIGQUIT` for a dump | unhandled exception filter, `SIGABRT`, `Ctrl+Break` for a dump |
 
-A bad guest access is a host fault that ends the program. The handlers only write the report.
+Verified faults in direct translated guest execution are reported as guest crashes and can end a guest session while Cafe continues. Faults in
+host code or unsafe native callbacks still end Cafe after writing a host crash report. See [guest isolation](runtime.md#isolation).
 
 ### Other differences on Windows
 

@@ -1,5 +1,6 @@
 // coreinit: logging, memory blocks, caches, time and process information.
 #include "kernel.h"
+#include "guest_fault.h"
 #include "runtime.h"
 #include <algorithm>
 #include <array>
@@ -61,8 +62,21 @@ HLE(COSInfo) { report(guest_format(c, ARG(1), 5)); }
 HLE(COSVerbose) { report(guest_format(c, ARG(1), 5)); }
 HLE(OSLogPrintf) { report(guest_format(c, ARG(3), 7)); }
 HLE(OSConsoleWrite) { report(guest_string(ARG(0), std::min(ARG(1), 0x10000u))); }
-HLE(OSPanic) { fatal("OSPanic at %s:%u: %s", guest_string(ARG(0)).c_str(), ARG(1), guest_format(c, ARG(2), 6).c_str()); }
-HLE(OSFatal) { fatal("OSFatal: %s", guest_string(ARG(0)).c_str()); }
+// A guest panic arrives under the scheduler lock. Finish the report and
+// destroy its strings before the scheduler leaves this stack.
+static void panic(const std::string &reason) {
+    if (!current_process().recoverable || !kernel::crash_process) fatal("%s", reason.c_str());
+    auto report = guest_fault::report_error(reason.c_str());
+    kernel::crash_process(report.message.c_str(), report.path.c_str());
+}
+HLE(OSPanic) {
+    panic("OSPanic at " + guest_string(ARG(0)) + ":" + std::to_string(ARG(1)) + ": " + guest_format(c, ARG(2), 6));
+    stop_thread_if_exiting();
+}
+HLE(OSFatal) {
+    panic("OSFatal: " + guest_string(ARG(0)));
+    stop_thread_if_exiting();
+}
 // A title ends its process; root, or a program run alone, ends the host.
 HLE(exit) {
     if (kernel::exit_process()) stop_thread_if_exiting();

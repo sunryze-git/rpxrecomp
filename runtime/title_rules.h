@@ -1,6 +1,8 @@
-// What a title's process may reach once it is locked (isolation.h).
+// What a restricted guest thread or headless process may reach (isolation.h).
 #pragma once
 #include "isolation.h"
+#include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -9,11 +11,18 @@ struct TitleFolders {
     std::string executable, iosu, program;
     // Where bundles are, for those too that are compiled while the title runs, and each one's library.
     std::vector<std::string> bundle_directories, bundles;
-    // The storage, or without one the folder that stands in for it.
-    std::string nand, vol;
+    std::string nand;
     std::string mods, shader_cache;
 };
 
-// Creates the folders that a title may write to, since access can only be given to what exists. The drivers' shader
-// caches move into Cafe's own, through the environment.
+// Host I/O and the worker's restrictions must agree on the selected volume.
+inline std::string standalone_volume(const std::string &program) {
+    if (const char *vol = std::getenv("RECOMP_VOL")) return vol;
+    return (std::filesystem::path(program).parent_path() / "vol").string();
+}
+
+// Direct driver writes to Cafe's cache before Vulkan or any guest threads start.
+void configure_driver_cache(const std::string &cache);
+
+// Create writable folders first. Landlock can only grant access to existing paths.
 isolation::Rules title_rules(const TitleFolders &folders);

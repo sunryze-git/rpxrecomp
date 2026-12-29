@@ -16,8 +16,10 @@ thread_local const char *tls_host_function;
 namespace {
 
 ppc_func_t *invalidate_range;
+unsigned destroyed, closed;
 
 struct Renderer : gx2::Backend {
+    ~Renderer() override { ++destroyed; }
     unsigned stores = 0;
     uint32_t address = 0, size = 0;
     void draw(const gx2::State &, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -78,6 +80,7 @@ void fatal(const char *format, ...) {
     fputs(format, stderr);
     abort();
 }
+void display::close() { ++closed; }
 const gx2::vk::Diagnostics &display::validation_results() {
     static const gx2::vk::Diagnostics clean;
     return clean;
@@ -92,6 +95,12 @@ int main() {
     process.mem = static_cast<uint8_t *>(map);
     ProcessScope scope(&process);
     cache_invalidation();
+    gx2::reset_renderer();
+    assert(destroyed == 1 && !closed);
+    gx2::renderer();
+    assert(!recorder->stores);
+    assert(gx2::finish_renderer());
+    assert(destroyed == 2 && closed == 1);
     fetch_program_size();
     std::puts("gx2_renderer_test: ok");
 }

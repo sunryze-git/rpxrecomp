@@ -4,6 +4,7 @@
 #include "display.h"
 #include "frontend.h"
 #include "fs.h"
+#include "guest_fault.h"
 #include "gx2.h"
 #include "gx2_vk_device.h"
 #include "import_trace.h"
@@ -16,11 +17,11 @@
 #include "runtime.h"
 #include "rpx_source.h"
 #include "swkbd.h"
-#include "title_link.h"
 #include "title_rules.h"
 #include "ucdb.h"
 #include <algorithm>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
@@ -339,15 +340,9 @@ uint32_t bundle_link(const char *name) {
     return addr;
 }
 
-const std::string &vol_root() {
-    static const std::string root = [] {
-        if (const char *text = getenv("RECOMP_VOL")) return std::string(text);
-        platform::Location info;
-        if (!platform::locate(&current_bundle(), info) || !info.file) return std::string("vol");
-        std::string path = info.file;
-        return path.substr(0, path.find_last_of('/') + 1) + "vol";
-    }();
-    return root;
+static std::string bundle_file(const RecompBundle *bundle) {
+    platform::Location info;
+    return bundle && platform::locate(bundle, info) && info.file ? info.file : "";
 }
 
 // RECOMP_NAND, else the user's NAND when it exists. Empty with RECOMP_VOL, or for the vol beside the program.
@@ -359,19 +354,35 @@ std::string nand_root() {
     return !user.empty() && stat(user.c_str(), &info) == 0 && S_ISDIR(info.st_mode) ? user : std::string();
 }
 
-Nand &nand() {
-    // Never destroyed: it holds the tree's lock until the process exits.
-    static Nand *instance = [] {
-        const std::string root = nand_root();
-        if (root.empty()) return Nand::vol(vol_root()).release();
-        std::string error;
-        std::unique_ptr<Nand> opened = Nand::open(root, error);
-        if (!opened) fatal("cannot open the console storage %s: %s", root.c_str(), error.c_str());
+// Desktop sessions acquire storage before letting IOSU run. Command-line
+// boots open it lazily and hold it until exit.
+static auto &storage = *new std::unique_ptr<Nand>;
+static std::string acquire_console_storage(const std::string &program) {
+    std::string error;
+    if (storage && !storage->root_directory().empty()) {
+        if (!storage->acquire_storage(error)) return "Cannot open console storage: " + error;
+    } else if (auto root = nand_root(); !root.empty()) {
+        auto opened = Nand::open(root, error);
+        if (!opened) return "Cannot open console storage " + root + ": " + error;
         if (!error.empty()) log_line("NAND: %s", error.c_str());
         guest_clock::keep_adjustment(root + "/clock");
-        return opened.release();
-    }();
-    return *instance;
+        storage = std::move(opened);
+    } else {
+        // Standalone programs have independent content and saves. Only
+        // change the active volume before boot or while IOSU is parked.
+        storage = Nand::vol(standalone_volume(program));
+    }
+    return {};
+}
+
+Nand &nand() {
+    static std::once_flag initialized;
+    std::call_once(initialized, [] {
+        if (storage) return;
+        auto error = acquire_console_storage(tls_process ? bundle_file(tls_process->bundle) : "");
+        if (!error.empty()) fatal("%s", error.c_str());
+    });
+    return *storage;
 }
 
 uint32_t ios::device_id() {
@@ -572,6 +583,8 @@ const char *hle_name(uint32_t addr, bool &stub) {
     return nullptr;
 }
 
+[[noreturn]] static void guest_trap(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
 ppc_func_t *ppc_lookup_slow(uint32_t addr) {
     uint32_t hle_off = addr - kHleBase;
     if ((hle_off & 3) == 0 && (hle_off >> 2) < kMaxHleSlots) {
@@ -588,10 +601,11 @@ ppc_func_t *ppc_lookup_slow(uint32_t addr) {
         return call_generated;
     }
     if (auto found = process.host_functions.find(addr); found != process.host_functions.end()) return found->second;
-    std::shared_lock lock(g_hle_lock);
-    auto found = g_hle_functions.find(addr);
-    if (found == g_hle_functions.end()) fatal("call to %08X, which is not a known function", addr);
-    return found->second;
+    {
+        std::shared_lock lock(g_hle_lock);
+        if (auto found = g_hle_functions.find(addr); found != g_hle_functions.end()) return found->second;
+    }
+    guest_trap("call to %08X, which is not a known function", addr);
 }
 
 ppc_func_t *ppc_lookup(uint32_t addr) {
@@ -683,20 +697,34 @@ void frame_reached(uint32_t frame) {
     }
 }
 
+// A translated trap can return to the scheduler. Direct boots and unsafe native
+// callbacks still terminate the host with its usual report.
+[[noreturn]] static void guest_trap(const char *format, ...) {
+    char message[1024];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof message, format, args);
+    va_end(args);
+    guest_fault::raise(message);
+    fatal("%s", message);
+}
+
 void ppc_trap(PPCContext *c, uint32_t addr) {
-    const std::string file = is_mapped_string(c->r[4]) ? guest_string(c->r[4]) : "?";
-    const std::string text = is_mapped_string(c->r[5]) ? guest_string(c->r[5]) : "?";
-    fatal("trap at %08X (r3=%08X r4=\"%s\" r5=\"%s\")", addr, c->r[3], file.c_str(), text.c_str());
+    char message[1024];
+    snprintf(message, sizeof message, "trap at %08X (r3=%08X r4=\"%s\" r5=\"%s\")", addr, c->r[3],
+             is_mapped_string(c->r[4]) ? guest_string(c->r[4]).c_str() : "?",
+             is_mapped_string(c->r[5]) ? guest_string(c->r[5]).c_str() : "?");
+    guest_trap("%s", message);
 }
 
 void ppc_syscall(PPCContext *c, uint32_t addr) { kernel::syscall(c, addr); }
 
 void ppc_unsupported(PPCContext *, uint32_t addr, uint32_t word) {
-    fatal("unsupported instruction %08X at %08X", word, addr);
+    guest_trap("unsupported instruction %08X at %08X", word, addr);
 }
 
 void ppc_bad_branch(PPCContext *, uint32_t addr, uint32_t target) {
-    fatal("branch at %08X to %08X, which is outside the recompiled code", addr, target);
+    guest_trap("branch at %08X to %08X, which is outside the recompiled code", addr, target);
 }
 
 namespace {
@@ -1058,6 +1086,7 @@ Process *create_program(const RecompBundle *bundle) {
     std::vector<VerifiedRpx> sources = load_sources(*bundle);
     Process *process = new Process;
     process->bundle = bundle;
+    process->recoverable = kernel::crash_process != nullptr;
     process->sources = std::move(sources);
     process->mem = reserve_guest_memory(bundle->mem_base);
     ProcessScope scope(process);
@@ -1370,20 +1399,26 @@ kernel::Compiled compile_title(uint64_t title_id) {
     return outcome;
 }
 
-// Loads the program on this thread and starts it: root with the whole system, or one bundle.
+void uncompiled_title(uint64_t id);
+
+// Start root with the whole system, or a single bundle.
 void start_console(const RecompBundle *bundle) {
     static std::once_flag trace_started;
     std::call_once(trace_started, start_import_trace);
-    iosu::start(iosu_library(), ios::start_offline_processes);
+    static std::once_flag iosu_started;
+    std::call_once(iosu_started, [] { iosu::start(iosu_library(), ios::start_offline_processes); });
     bool system = bundle == nullptr;
     if (system) {
-        bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
+        static const auto *root_program = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
+        bundle = root_program;
         find_titles(true);
         kernel::boot_system({load_title, start_program, coldboot_title, show_process, has_title, default_title,
-                             [](uint64_t title_id) { display::missing_title(title_id, false); }, display::leave, compile_title});
+                             [](uint64_t title_id) { display::missing_title(title_id, false); }, display::leave, compile_title, uncompiled_title});
     }
-    // The process's threads run until exit, so it is never destroyed.
+    // IOSU and the timer can already be running on subsequent launches.
+    sched_enter();
     Process *process = create_program(bundle);
+    sched_leave();
     // A program run alone is the foreground process.
     if (!system) display::set_owner(process, bundle->title_id);
     ProcessScope scope(process);
@@ -1396,10 +1431,14 @@ void start_console(const RecompBundle *bundle) {
     bool root = strcmp(bundle->modules[0].name, "root") == 0;
     if (system && !root) fatal("%s is not root.rpx", bundle->modules[0].name);
     sched_enter();
-    kernel::create_process(process, root ? kernel::kUpidRoot : kernel::kUpidGame, root ? kOsTitle : title_id(), false);
+    const bool created = kernel::create_process(process, root ? kernel::kUpidRoot : kernel::kUpidGame,
+                                                root ? kOsTitle : title_id(), false);
+    if (created && process->recoverable) start_program(process);
     sched_leave();
-    if (g_summary) atexit(print_import_summaries);
-    threads_start_main(bundle->entry);
+    if (!process->recoverable) {
+        if (g_summary) atexit(print_import_summaries);
+        threads_start_main(bundle->entry);
+    }
 }
 
 // The directory of a title's meta.xml and iconTex.tga in the NAND, or empty.
@@ -1445,14 +1484,124 @@ std::vector<display::Title> installed_titles() {
     return titles;
 }
 
-void start_in_background(std::function<const RecompBundle *()> program) {
-    std::thread([program = std::move(program)] {
-        try {
-            start_console(program());
-        } catch (const std::exception &error) {
-            fatal("cannot start the console: %s", error.what());
+std::string isolate_title(const std::string &program, bool opens_window, bool worker = false);
+
+// The scheduler lock is held. Keep all guest memory mapped until every
+// guest worker and the renderer have finished using it.
+void reset_guest_session() {
+    for (Process *process : processes()) {
+        process->exiting = true;
+        kernel::end_contexts(*process);
+    }
+    wake_threads_for_exit();
+    for (Process *process : processes()) {
+        if (!wait_threads_stopped(*process) || !kernel::wait_contexts_stopped(*process))
+            fatal("the session changed while stopping its threads");
+    }
+    kernel::reset_session();
+    gx2::reset_renderer();
+    display::set_owner(nullptr, 0);
+    while (!g_processes.empty()) {
+        Process *process = g_processes.back();
+        if (g_summary) print_import_summary(*process);
+        platform::unmap(process->mem, 1ull << 32);
+        delete process;
+    }
+    g_coldboot_choice = 0;
+}
+
+// Qt owns the window for the life of Cafe. One worker owns each run from
+// launch through reclamation. Its descendants inherit the same restrictions.
+struct PlaySession {
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopping = false;
+    std::atomic<bool> active{false};
+    bool parked = true;
+    std::string error, report;
+
+    void request_stop(const char *message = "", const char *path = "") {
+        std::lock_guard guard(mutex);
+        if (error.empty() && *message) {
+            error = message;
+            report = path;
         }
-    }).detach();
+        stopping = true;
+        changed.notify_one();
+    }
+
+    void join() {
+        if (worker.joinable()) worker.join();
+    }
+
+    void launch(const RecompBundle *program, uint64_t id) {
+        join();
+        active = true;
+        stopping = false;
+        error.clear();
+        report.clear();
+        g_coldboot_choice = program ? 0 : id;
+        worker = std::thread([this, program] {
+            const std::string path = bundle_file(program);
+            auto problem = isolate_title(path, false, true);
+            if (problem.empty() && !parked && !iosu::park()) problem = "The console is still busy. Try again.";
+            if (problem.empty()) problem = acquire_console_storage(path);
+            if (!problem.empty()) {
+                g_coldboot_choice = 0;
+                active = false;
+                display::returned(problem.c_str(), "");
+                return;
+            }
+            iosu::resume();
+            if (!program) gx2::prefetch_shaders(display::open_vulkan().device, g_coldboot_choice);
+            start_console(program);
+            {
+                std::unique_lock guard(mutex);
+                changed.wait(guard, [this] { return stopping; });
+            }
+            guest_set_paused(false);
+            guest_set_held(false);
+            sched_enter();
+            // On Stop give the foreground title time to save. A fault has
+            // already stopped the affected process and must not re-enter it.
+            if (Process *title = kernel::request_power_off()) {
+                const auto deadline = guest_clock::host_ticks() + 2 * kTicksPerSecond;
+                while (!title->exiting) {
+                    const auto now = guest_clock::host_ticks();
+                    if (now >= deadline || sched_wait_host_ticks(deadline - now, title)) break;
+                }
+            }
+            reset_guest_session();
+            sched_leave();
+            parked = iosu::park();
+            if (parked) {
+                storage->release_storage();
+            } else log_line("IOSU is still busy, keeping the console storage locked");
+            active = false;
+            display::returned(error.c_str(), report.c_str());
+        });
+    }
+};
+PlaySession play;
+
+void uncompiled_title(uint64_t id) {
+    // Root may still need to let the current game save before leaving.
+    char message[96];
+    snprintf(message, sizeof message, "kernel: cannot launch %016llX: no recompiled program", (unsigned long long)id);
+    std::lock_guard guard(play.mutex);
+    if (play.error.empty()) play.error = message;
+}
+
+void guest_exited(const char *message, const char *path) {
+    // The caller owns the scheduler lock. Close this process immediately,
+    // then let the worker wait for every core, including the caller.
+    Process &process = current_process();
+    process.exiting = true;
+    kernel::end_contexts(process);
+    wake_threads_for_exit();
+    play.request_stop(message, path);
+    display::leave();
 }
 
 // Standalone programs have no NAND title ID. Their keys are local to the library.
@@ -1470,7 +1619,9 @@ display::Library make_library() {
     library.titles.insert(library.titles.end(), standalone.begin(), standalone.end());
     // Titles built while the library is open join it. Programs built meanwhile are not offered.
     library.rescan = [standalone = std::move(standalone)] {
-        scan_titles();
+        // A running title can still be executing code in a replaced library.
+        if (play.active) add_titles();
+        else scan_titles();
         auto titles = installed_titles();
         titles.insert(titles.end(), standalone.begin(), standalone.end());
         return titles;
@@ -1483,23 +1634,26 @@ display::Library make_library() {
     library.launch = [direct = std::move(direct)](uint64_t title) {
         const auto found = direct.find(title);
         const auto *program = found == direct.end() ? nullptr : found->second;
-        if (!program) g_coldboot_choice = title;
-        start_in_background([program] { return program; });
+        if (getenv("CAFE_BENCH_ONLY") && !getenv("CAFE_BENCH_JOB"))
+            return display::returned("CAFE_BENCH_ONLY is set. Start titles through scripts/bench.py.", "");
+        play.launch(program, title);
     };
+    library.stop = [] { play.request_stop(); };
+    library.join = [] { play.join(); };
     return library;
 }
 
-// Locks this process, before it loads anything that a title could have changed. Where that is not possible it ends,
-// unless the user allows titles to run without a lock. They then have no network.
-void isolate_title(const std::string &program, bool opens_window) {
+// Restrict the library's launch worker and its descendants, or the entire
+// headless process. An explicitly unrestricted launch must run offline.
+std::string isolate_title(const std::string &program, bool opens_window, bool worker) {
     const char *choice = getenv("RECOMP_ISOLATION");
     std::string reason;
     if (choice && !strcmp(choice, "0")) reason = "isolation is turned off";
     else if (opens_window) reason = "CAFE_UI=sdl opens the window in the title's process";
     if (!reason.empty()) {
-        setenv("RECOMP_NETWORK", "0", 1);
+        if (!worker) setenv("RECOMP_NETWORK", "0", 1);
         log_line("Titles are not isolated from this computer, and have no network: %s", reason.c_str());
-        return;
+        return {};
     }
     TitleFolders folders;
     folders.executable = display::startup_executable_path();
@@ -1512,14 +1666,17 @@ void isolate_title(const std::string &program, bool opens_window) {
     if (folders.bundle_directories.size() > 1) std::filesystem::create_directories(folders.bundle_directories.back(), ignored);
     folders.bundles = bundle_files(folders.bundle_directories, platform::kLibrarySuffix);
     if (program.empty()) folders.bundles.push_back(program_path(system_directory("RECOMP_ROOT", "root")));
-    if (const char *vol = getenv("RECOMP_VOL")) folders.vol = vol;
-    else if (!program.empty()) folders.vol = std::filesystem::path(program).replace_filename("vol").string();
     folders.mods = mods::default_mods_dir(folders.nand);
     folders.shader_cache = gx2::vk::latte_cache_directory().string();
-    const std::string error = isolation::lock(title_rules(folders));
+    if (!worker) configure_driver_cache(folders.shader_cache);
+    const auto rules = title_rules(folders);
+    const std::string error = worker ? isolation::lock_thread(rules) : isolation::lock(rules);
+    if (worker && !error.empty()) return "Cannot restrict guest threads: " + error +
+        ". Turn on Run games without isolation to play offline.";
     if (!error.empty())
         fatal("cannot isolate titles from this computer: %s. Turn on \"Run games without isolation\" in Cafe's advanced settings, or set "
               "RECOMP_ISOLATION=0, to run them anyway, without the network.", error.c_str());
+    return {};
 }
 
 // Replays a capture in a process that has the title's memory and ID, but none of its code.
@@ -1609,7 +1766,6 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
     }
     crash_init();
     if (replay) return replay_capture(argv[2], replay_options);
-    title_link::attach();
     // Apply saved engine settings before starting the guest.
     const bool window = display::set_frontend(frontend, cafe_version);
     // With the application window and nothing chosen on the command line, the library comes first.
@@ -1622,14 +1778,15 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
     }
     // Found before the lock, which does not let a title list the folder.
     const std::string bundle = argc == 1 ? "" : program_path(argv[1]);
-    const bool has_link = getenv("CAFE_UI_WINDOW");
-    if (has_link || !window) isolate_title(bundle, !has_link && !display::offscreen());
+    if (!window) isolate_title(bundle, !display::offscreen());
+    else if (const auto *choice = getenv("RECOMP_ISOLATION"); choice && !strcmp(choice, "0"))
+        setenv("RECOMP_NETWORK", "0", 1);
+    else configure_driver_cache(gx2::vk::latte_cache_directory().string());
     if (library_first) {
         find_titles(false);
+        kernel::crash_process = guest_exited;
         auto library = make_library();
         library.isolation_problem = isolation::problem();
-        // The library started this process for one title, which it already chose.
-        if (const char *id = getenv("CAFE_SESSION_TITLE")) library.on_device = gx2::prefetch_shaders(strtoull(id, nullptr, 16));
         display::set_library(std::move(library));
         threads_run_display();
     }
@@ -1637,9 +1794,12 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
     if (window) {
         display::Library library;
         library.isolation_problem = isolation::problem();
-        // The window runs the title in another process with these arguments, which starts it once it is asked to.
-        if (getenv("CAFE_UI_WINDOW")) library.launch = [program](uint64_t) { start_in_background(program); };
-        else library.bundle = bundle;
+        library.boot = [program, bundle] {
+            std::thread([program, bundle] {
+                if (const auto error = isolate_title(bundle, false, true); !error.empty()) fatal("%s", error.c_str());
+                start_console(program());
+            }).detach();
+        };
         display::set_library(std::move(library));
         threads_run_display();
     }

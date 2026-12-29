@@ -375,19 +375,23 @@ int main() {
         assert(std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD"));
     });
 
-    // With each game in its own process, only what Cafe itself reads at start needs a restart.
-    assert(!prefs.gamesApart());
+    // A library launch selects its own shader settings and output device.
+    // The Vulkan device and guest thread restrictions last for the entire run.
     host.launch = [](void *, uint64_t) {};
-    assert(prefs.gamesApart());
-    for (const char *name : {"asyncTrace", "fastShaderMath", "exactMultiplyAdd"}) prefs.set(name, true);
+    for (const char *name : {"fastShaderMath", "exactMultiplyAdd"}) prefs.set(name, true);
     prefs.set("outputDevice", "Headphones");
+    assert(Preferences::outputDevice() == "Headphones");
     assert(!prefs.restartNeeded());
-    prefs.set("vsync", true);
-    assert(prefs.restartNeeded());
-    prefs.set("vsync", false);
+    for (const char *name : {"vsync", "safeMode", "isolation", "network", "asyncTrace", "gpuDetile", "syncShaders"}) {
+        const bool saved = prefs.integer(name);
+        prefs.set(name, !saved);
+        assert(prefs.restartNeeded());
+        prefs.set(name, saved);
+        assert(!prefs.restartNeeded());
+    }
 
-    // A game's environment lacks what Cafe exported for itself, so the game exports the settings as they are
-    // then, and keeps what was set by hand.
+    // Shader preparation ignores Cafe's own exports and keeps explicit overrides.
+    prefs.set("asyncTrace", true);
     const auto set = [](const char *name, const char *value) {
         if (!qEnvironmentVariableIsSet(name)) qputenv(name, value);
     };
@@ -399,7 +403,9 @@ int main() {
     const auto game = Preferences::gameEnvironment();
     for (const char *name : {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD"})
         assert(!game.contains(name));
-    assert(game.value("RECOMP_AUDIO_OUTPUT") == "By hand");
+    assert(game.value("RECOMP_AUDIO_OUTPUT") == "By hand" && Preferences::outputDevice() == "By hand");
+    for (const char *name : {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD", "RECOMP_AUDIO_OUTPUT"})
+        qunsetenv(name);
     for (const char *group : {"graphics", "audio"}) prefs.reset(group);
     prefs.set("asyncTrace", false);
     assert(!prefs.restartNeeded());
@@ -471,22 +477,14 @@ int main() {
         QSettings("cafe", "cafe").clear();
         const QString game = "0005000010101d00", other = "0005000010101e00";
         static QMap<QString, double> sent;
-        static QMap<QString, QString> variables;
         host.setting = [](void *, const char *name, double value) { sent[name] = value; };
-        const auto environment = [&](const QString &title) {
-            variables.clear();
-            if (title.isEmpty()) qunsetenv("CAFE_SESSION_TITLE");
-            else qputenv("CAFE_SESSION_TITLE", title.toUtf8());
-            Preferences::exportEnvironment([](const char *name, const char *value) { variables[name] = value; });
-            qunsetenv("CAFE_SESSION_TITLE");
-            return variables;
-        };
+        Preferences::exportEnvironment([](const char *, const char *) {});
         {
             Preferences prefs;
             const auto before = sent;
             prefs.setStartedTitle(game);
             prefs.setRunningTitle(game);
-            assert(sent == before && prefs.games().isEmpty() && prefs.runningOwn().isEmpty() && environment(game).isEmpty());
+            assert(sent == before && prefs.games().isEmpty() && prefs.runningOwn().isEmpty());
             assert(!QSettings("cafe", "cafe").childGroups().contains("games"));
             // What applies at once follows the running title, also when that changes by itself.
             prefs.setFor(game, "rendererMode", 0);
@@ -510,15 +508,25 @@ int main() {
             prefs.setRunningTitle(other);
             prefs.setEffective("gamepad", 2);
             assert(prefs.integer("gamepad") == 2 && !prefs.games()[other].toMap().contains("gamepad"));
-            // What is read at start reaches that game's process only, and is that of the title it started with.
+            // Launch overrides never mutate the environment or leak to the next game.
             prefs.set("safeMode", true);
-            prefs.setFor(game, "safeMode", false); // the default, but not the shared value
+            prefs.setFor(game, "safeMode", false);
+            assert(!prefs.games()[game].toMap().contains("safeMode"));
+            assert(!Preferences::shaderEnvironment(game));
+            prefs.set("safeMode", false);
             prefs.setFor(game, "exactMultiplyAdd", true);
-            assert(environment({}).keys() == QStringList("RECOMP_VK_DISABLE_OPTIONAL") && environment(other) == environment({}));
-            assert(environment(game.toUpper()).keys() == QStringList("RECOMP_LATTE_EXACT_MULADD"));
-            // Its shaders are prepared with the same values, unless Compatibility mode or the user leaves them out.
+            Preferences::applyGameSettings(game.toUpper());
+            assert(sent["graphics.exactMultiplyAdd"] == 1 && sent["graphics.fastShaderMath"] == 0);
+            assert(!qEnvironmentVariableIsSet("RECOMP_LATTE_EXACT_MULADD"));
+            Preferences::applyGameSettings(other);
+            assert(sent["graphics.exactMultiplyAdd"] == 0);
+            qputenv("RECOMP_LATTE_EXACT_MULADD", "0");
+            Preferences::applyGameSettings(game);
+            assert(sent["graphics.exactMultiplyAdd"] == 0);
             qunsetenv("RECOMP_LATTE_EXACT_MULADD");
-            assert(!Preferences::shaderEnvironment(other));
+            Preferences::applyGameSettings(game);
+            Preferences::applyGameSettings({});
+            assert(sent["graphics.exactMultiplyAdd"] == 0);
             prefs.set("network", true);
             const auto shaders = Preferences::shaderEnvironment(game.toUpper());
             assert(shaders && shaders->value("RECOMP_LATTE_EXACT_MULADD") == "1" && !shaders->contains("RECOMP_VK_DISABLE_OPTIONAL"));
@@ -538,7 +546,7 @@ int main() {
             prefs.set("resolutionScale", 1);
             prefs.setRunningTitle(other);
             assert(prefs.lastSent()["rendererMode"] == 1 && prefs.lastSent()["resolutionScale"] == 1 && prefs.lastSent()["motion"] == 3);
-            assert(prefs.runningOwn() == QVariantMap({{"safeMode", false}, {"exactMultiplyAdd", true}, {"motion", 3}}));
+            assert(prefs.runningOwn() == QVariantMap({{"exactMultiplyAdd", true}, {"motion", 3}}));
             // Only what a game can have, and only for a game.
             prefs.setFor(game, "volume", 0.1);
             prefs.setFor("../audio", "motion", 1);
@@ -547,7 +555,7 @@ int main() {
         }
         {
             Preferences prefs;
-            const QVariantMap kept{{"rendererMode", 0}, {"resolutionScale", 4.0}, {"gamepad", 1}, {"safeMode", false}, {"exactMultiplyAdd", true}};
+            const QVariantMap kept{{"rendererMode", 0}, {"resolutionScale", 4.0}, {"gamepad", 1}, {"exactMultiplyAdd", true}};
             assert(prefs.games()[game].toMap() == kept && prefs.games()[other].toMap() == QVariantMap({{"motion", 3}}));
             prefs.setRunningTitle(game);
             // Shared again, one at a time and then all. Restoring shared defaults leaves a game's alone.

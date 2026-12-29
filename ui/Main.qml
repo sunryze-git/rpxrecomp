@@ -49,9 +49,7 @@ Item {
         discordEnabled: Preferences.values.discordEnabled
     }
 
-    // Every start goes through NandStore, which first compiles what the title lacks, and ends in launch(). A
-    // title runs in a new process of the Cafe on disk, which has to be the one this window came from, so a
-    // Cafe built since then needs a restart first.
+    // NandStore builds missing bundles. They must match the running host's ABI.
     function start(id, name) {
         if (!mayLaunch(name)) return
         ModStore.refresh() // Another open Cafe can have changed the mods.

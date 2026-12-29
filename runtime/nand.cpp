@@ -198,15 +198,7 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
     }
     std::unique_ptr<Nand> nand(new Nand);
     nand->root_ = root;
-    nand->lock_fd_ = ::open((root + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (nand->lock_fd_ < 0) {
-        error = std::string("cannot create .lock: ") + strerror(errno);
-        return nullptr;
-    }
-    if (!platform::try_lock_file(nand->lock_fd_)) {
-        error = "in use by another process";
-        return nullptr;
-    }
+    if (!nand->acquire_storage(error)) return nullptr;
     // The folder itself stays, since a locked process may only change what is in it.
     std::error_code failed;
     const auto ram = std::filesystem::symlink_status(root + "/ram", failed);
@@ -257,8 +249,39 @@ std::unique_ptr<Nand> Nand::vol(const std::string &dir) {
     return nand;
 }
 
-Nand::~Nand() {
-    if (lock_fd_ >= 0) close(lock_fd_);
+Nand::~Nand() { release_storage(); }
+
+void Nand::release_storage() {
+    if (lock_fd_ < 0) return;
+    if (!merged_.empty()) {
+        // The next session can install a different update. Discard our
+        // generated links while we still own the storage.
+        std::error_code error;
+        std::filesystem::remove_all(merge_root(), error);
+        merged_.clear();
+    }
+    close(lock_fd_);
+    lock_fd_ = -1;
+}
+
+bool Nand::acquire_storage(std::string &error) {
+    if (lock_fd_ >= 0 || root_.empty()) return true;
+    lock_fd_ = ::open((root_ + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd_ < 0) {
+        error = std::string("cannot create .lock: ") + strerror(errno);
+        return false;
+    }
+    if (!platform::try_lock_file(lock_fd_)) {
+        error = "in use by another process";
+        release_storage();
+        return false;
+    }
+    // Games, updates and saves may have changed in the library.
+    cache_.clear();
+    content_directories_.clear();
+    update_directories_.clear();
+    save_directories_.clear();
+    return true;
 }
 
 // IOSU's system volumes and the binds MCP makes of them: /vol/system_slc and /vol/system_ram, and

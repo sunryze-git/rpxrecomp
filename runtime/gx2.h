@@ -8,7 +8,6 @@
 #include "runtime.h"
 #include <cstring>
 #include <filesystem>
-#include <functional>
 #include <vector>
 
 namespace gx2 {
@@ -300,9 +299,11 @@ inline void shutdown_renderer(std::unique_ptr<Backend> &owner) {
 }
 // The host creates one Vulkan renderer.
 Backend &renderer();
+// Discard guest GPU state while the application's display and device stay alive.
+void reset_renderer();
 bool finish_renderer();
 // Starts loading a title's shader archive on a device that opens before the title's renderer.
-std::function<void(vk::Device &)> prefetch_shaders(uint64_t title);
+void prefetch_shaders(vk::Device &device, uint64_t title);
 // Compiles the shaders in a title's files before it runs, with progress on stdout. A signal stops it, and
 // running it again continues. Returns the exit code.
 int prepare_shaders(uint64_t title, const std::vector<std::filesystem::path> &directories, unsigned workers);

@@ -522,6 +522,33 @@ void show(Display &display) {
     throw std::runtime_error("swapchain did not present in five seconds");
 }
 
+// Reuse the same device and display across play sessions, including a resize.
+// The UI gets a sampled image and the recorder must never download its pixels.
+void library_frames(Device &device, Recorder &main, Display &display) {
+    display.set_owner(nullptr);
+    for (unsigned n = 0; n < 3; ++n) {
+        Process game;
+        display.set_owner(&game);
+        require(!display.ui_frame(3, {1426, 1000}), "new title inherited a frame");
+        {
+            Recorder guest(device);
+            Display::Producer output(display, guest, game);
+            auto source = std::make_shared<Image>(device, VkExtent2D{8, 8});
+            guest.clear(source, {1, 0, 0, 1});
+            output.copy_scan(display::kTv, source);
+            output.flip();
+            main.take_activity();
+            NoReadbackScope forbid;
+            auto first = display.ui_frame(3, {1426, 1000});
+            require(first && first == display.ui_frame(3, {1426, 1000}), "UI frame was not reused");
+            require(display.ui_frame(3, {853, 480}) != VK_NULL_HANDLE, "resized UI frame missing");
+            require(!main.take_activity().readback_bytes, "UI read pixels back to the host");
+        }
+        display.set_owner(nullptr);
+        require(!display.ui_frame(3, {853, 480}), "library kept a stopped game's frame");
+    }
+}
+
 void threaded_flip(Device &device, Recorder &main, Display &display, Process &process, bool windowed) {
     display.set_owner(&process);
     std::promise<void> published, sampled;
@@ -837,6 +864,7 @@ int main(int argc, char **argv) try {
             std::printf("first swapchain/present %.3f ms\n", elapsed(first));
         }
         Process other, reformatted;
+        library_frames(device, recorder, display);
         threaded_flip(device, recorder, display, other, wsi);
         rollback(device, recorder);
         format_change(device, recorder, display, reformatted);

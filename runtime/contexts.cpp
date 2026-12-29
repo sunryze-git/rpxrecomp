@@ -15,6 +15,7 @@
 // objects with destructors across a call that can jump.
 #include "frame_timeline.h"
 #include "host_cores.h"
+#include "guest_fault.h"
 #include "ios.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -283,11 +284,15 @@ bool fibers_enabled() {
     return !(features & 1);
 }
 
+[[noreturn]] void return_to_carrier(jmp_buf *point) {
+    __asm__ volatile("ldmxcsr 64(%0); fldcw 68(%0)" : : "r"(point) : "memory");
+    ppc_fiber_restore(point);
+}
+
 [[noreturn]] void dispatch(Core &core) {
     // The outgoing continuation was saved at OSSaveContext or interrupt entry.
     // Keep g_lock until the scheduler is off the outgoing stack.
-    __asm__ volatile("ldmxcsr 64(%0); fldcw 68(%0)" : : "r"(&core.dispatch) : "memory");
-    ppc_fiber_restore(&core.dispatch);
+    return_to_carrier(&core.dispatch);
 }
 
 [[noreturn]] __attribute__((naked)) void enter_stack(void *, Vehicle *, void (*)(Vehicle *)) {
@@ -325,6 +330,17 @@ void *carrier_main(void *arg) {
     sched_mark_pausable();
     crash_thread_init();
     Cores &cores = *g_cores;
+    // The recovery frame must stay on this carrier, even when a guest stack
+    // moves to another pthread. A fault returns here with its vehicle active.
+    guest_fault::Boundary boundary;
+    if (core.process->recoverable && crash_process) {
+        // A fiber's stack can be above the carrier's. A checked siglongjmp
+        // would reject that switch. Fault handlers use SA_NODEFER and an
+        // empty mask, so the fiber switch need not restore a signal mask.
+        boundary.return_to_carrier = return_to_carrier;
+        if (ppc_fiber_save(&boundary.point)) recover_guest_fault();
+        guest_fault::arm(boundary, core.process->bundle, core.process->mem);
+    }
     sched_enter();
     if (ppc_fiber_save(&core.dispatch)) {
         tls_vehicle = nullptr;
@@ -333,6 +349,7 @@ void *carrier_main(void *arg) {
     while (!core.process->exiting && !core.running) sched_wait(&core);
     if (!core.process->exiting) activate(core.running);
 
+    guest_fault::disarm();
     // Keep every carrier's TLS alive until all carriers have left guest frames.
     if (!--cores.running_carriers) {
         for (Core &other : cores.core) other.running = other.scheduler = nullptr;
@@ -392,8 +409,16 @@ void *vehicle_main(void *arg) {
     ProcessScope::enter(v->process);
     crash_thread_init();
     jmp_buf stop;
-    if (_setjmp(stop)) return nullptr;
+    if (_setjmp(stop)) {
+        guest_fault::disarm();
+        return nullptr;
+    }
     tls_vehicle_stop = &stop;
+    guest_fault::Boundary boundary;
+    if (v->process->recoverable && crash_process) {
+        if (GUEST_FAULT_SETJMP(boundary)) recover_guest_fault();
+        guest_fault::arm(boundary, v->process->bundle, v->process->mem);
+    }
     if (!_setjmp(v->base)) {
         sched_enter();
         park(v);

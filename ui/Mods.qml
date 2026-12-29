@@ -130,10 +130,7 @@ Column {
             }
             Text {
                 width: parent.width
-                text: "This mod contains native code. " + (Preferences.isolates
-                      ? "Isolation keeps it from your files, but it can change the saves and console settings of all games."
-                      : "Games run without isolation, so it can read, change or delete your files.")
-                      + " Turn it on only if you trust where it came from."
+                text: "This mod runs native code inside Cafe and can access your files, including other games’ saves. Only enable it if you trust its source."
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
                 wrapMode: Text.Wrap

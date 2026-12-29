@@ -90,6 +90,13 @@ static void test_open(const fs::path &base) {
 
     CHECK(!Nand::open(root.string(), error));
     CHECK(error == "in use by another process");
+    first->release_storage();
+    auto other = Nand::open(root.string(), error);
+    CHECK(other && !first->acquire_storage(error));
+    other.reset();
+    touch(root / "ram/config/session");
+    CHECK(first->acquire_storage(error) && fs::exists(root / "ram/config/session"));
+    CHECK(!Nand::open(root.string(), error));
     first.reset();
     CHECK(Nand::open(root.string(), error));
 
@@ -228,6 +235,16 @@ static void test_update_content(const fs::path &base) {
     CHECK(nand->read_only(listed.host));
     CHECK(nand->read_only(listed.host + "/dir"));
     CHECK(nand->resolve(game, "/vol/content/data.bin", NandIntent::Write).status == NandStatus::PermissionDenied);
+
+    // The merge paths are reused. New listings must include base files and
+    // changes made between sessions, without links left from the first one.
+    nand->release_storage();
+    touch(root / "mlc/usr/title/0005000e/10145000/content/added.bin", "after");
+    CHECK(nand->acquire_storage(error));
+    listed = read(*nand, game, "/vol/content/Dir");
+    CHECK(fs::exists(fs::path(listed.host) / "keep.bin"));
+    listed = read(*nand, game, "/vol/content");
+    CHECK(fs::exists(fs::path(listed.host) / "added.bin"));
 
     // A title without an update is unchanged.
     NandView other;

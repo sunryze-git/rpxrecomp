@@ -942,6 +942,18 @@ void test_output_device() {
     assert(stream && stream->own);
     unsetenv("RECOMP_AUDIO_OUTPUT");
     stream.reset();
+    for (int session = 0; session < 2; ++session) {
+        audio_prepare_output(part.c_str());
+        assert(g_prepared_output);
+        auto first = Output::open();
+        auto second = Output::open();
+        assert(first && second && first->own != second->own);
+        assert(g_prepared_output);
+        first.reset();
+        second.reset();
+        audio_release_output();
+        assert(!g_prepared_output);
+    }
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 

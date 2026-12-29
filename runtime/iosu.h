@@ -15,6 +15,11 @@ constexpr uint32_t kMcpPid = 1;
 // PIDs the bundle has, a bit each; the host stands in for the others.
 void start(const std::string &path, const std::function<void(uint32_t)> &before_processes = {});
 
+// Stop dispatching once outstanding work drains, so the library can edit
+// storage between games. Never release the storage lock on a timeout.
+bool park();
+void resume();
+
 // The build ID start() needs an iosu.so to have, or empty when it takes any.
 const char *build_id();
 

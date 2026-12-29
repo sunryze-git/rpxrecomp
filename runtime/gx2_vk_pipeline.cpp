@@ -1,6 +1,7 @@
 #include "gx2_vk_pipeline.h"
 #include "gx2_vk_debug.h"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -94,21 +95,27 @@ Module::Module(VkDevice device, const std::vector<uint32_t> &words) : device(dev
 }
 Module::~Module() { vkDestroyShaderModule(device, handle, nullptr); }
 
-bool fast_shader_math() {
-    static const bool on = [] {
-        const char *text = std::getenv("RECOMP_LATTE_FAST_MATH");
-        return text && text[0] == '1' && !text[1];
-    }();
-    return on;
+namespace {
+bool enabled(const char *name) {
+    const char *text = std::getenv(name);
+    return text && text[0] == '1' && !text[1];
 }
 
-bool exact_multiply_add() {
-    static const bool on = [] {
-        const char *text = std::getenv("RECOMP_LATTE_EXACT_MULADD");
-        return text && text[0] == '1' && !text[1];
-    }();
-    return on;
+std::atomic<bool> &fast_math() {
+    static std::atomic<bool> value{enabled("RECOMP_LATTE_FAST_MATH")};
+    return value;
 }
+
+std::atomic<bool> &exact_math() {
+    static std::atomic<bool> value{enabled("RECOMP_LATTE_EXACT_MULADD")};
+    return value;
+}
+} // namespace
+
+bool fast_shader_math() { return fast_math().load(std::memory_order_relaxed); }
+bool exact_multiply_add() { return exact_math().load(std::memory_order_relaxed); }
+void set_fast_shader_math(bool on) { fast_math().store(on, std::memory_order_relaxed); }
+void set_exact_multiply_add(bool on) { exact_math().store(on, std::memory_order_relaxed); }
 
 bool uses_second_source(const Blend &blend) {
     auto second = [](uint32_t value) { return value >= 15 && value <= 18; };

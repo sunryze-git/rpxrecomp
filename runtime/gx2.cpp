@@ -18,8 +18,12 @@ Backend &gx2::renderer() {
     }
     return *g_backend;
 }
-bool gx2::finish_renderer() {
+void gx2::reset_renderer() {
     shutdown_renderer(g_backend);
+}
+bool gx2::finish_renderer() {
+    reset_renderer();
+    display::close();
     return display::validation_results().clean();
 }
 void gx2::release_process(Process &process) {

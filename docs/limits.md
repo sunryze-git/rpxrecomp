@@ -110,7 +110,7 @@ Device features:
 
 ## Network
 
-- Titles without [isolation](runtime.md#isolation) are always offline, so they are on Windows and with `CAFE_UI=sdl`.
+- Titles without Linux guest-thread restrictions are offline. Restrictions are defense in depth only and do not contain native code in Cafe's shared process.
 - Titles are offline unless **Settings → Advanced → Internet access for games** or `RECOMP_NETWORK=1` turns the network on.
 - They reach the internet through the host's sockets and OpenSSL, on the recompiled `nsysnet` and `nlibcurl` only.
 - Nintendo Network servers are gone and need a client certificate the runtime cannot present, so online features of system titles still fail.

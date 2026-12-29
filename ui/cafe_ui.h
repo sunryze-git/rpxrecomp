@@ -17,7 +17,7 @@ void cafe_ui_frame_ready();
 // it, which opens the menu. Otherwise the running title asked for it. An id of 0 names none.
 void cafe_ui_missing_title(uint64_t id, bool home_pressed);
 // Any thread. Asks the window to compile a title that the running one starts, which CafeUiHost::compiled
-// answers. False when no window can: the title runs in the window's own process.
+// answers. False if the window has closed.
 bool cafe_ui_compile_title(uint64_t id);
 
 // Any thread. The guest when it has the keyboard focus, else the menu while a window of Cafe is active,

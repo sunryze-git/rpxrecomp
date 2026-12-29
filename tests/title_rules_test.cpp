@@ -87,6 +87,7 @@ int main() {
 
     std::fflush(nullptr);
     if (const pid_t child = fork(); !child) {
+        configure_driver_cache(folders.shader_cache);
         if (const std::string error = isolation::lock(title_rules(folders)); !error.empty()) expect(false, "no lock: " + error);
         for (const fs::path &path : {nand / "nand.json", nand / "mods/one/mod.so", nand / "mlc/usr/title/00050000/00005678/code/two.rpx",
                                      nand / "mlc/usr/title/00050000/00001234/content/level", nand / "slc/title/00050010/1000400a/code/coreinit.rpl",
@@ -112,6 +113,31 @@ int main() {
         int status = 0;
         waitpid(child, &status, 0);
         failures += status != 0;
+    }
+    // Restrict each launch to its own standalone volume. The parent is
+    // still the desktop side and can open either game's files.
+    unsetenv("RECOMP_VOL");
+    const fs::path slot = "vol/storage_mlc01/usr/save/00000000/00000000/user/common/slot";
+    for (const char *game : {"one", "two"}) {
+        write_file(base / game / "vol/content/item");
+        write_file(base / game / slot);
+    }
+    for (const char *game : {"one", "two"}) {
+        const auto dir = base / game;
+        const auto other = base / (std::string(game) == "one" ? "two" : "one");
+        if (const pid_t child = fork(); !child) {
+            folders.program = dir / "game.so";
+            folders.nand.clear();
+            expect(isolation::lock_thread(title_rules(folders)).empty(), "cannot restrict standalone worker");
+            expect(reads(dir / "vol/content/item") && !writes(dir / "vol/content/item"), "wrong content access");
+            expect(writes(dir / slot), "game cannot save");
+            expect(!writes(other / slot), "game can change the other game's save");
+            _exit(failures != 0);
+        } else {
+            int status = 0;
+            waitpid(child, &status, 0);
+            failures += status != 0;
+        }
     }
     std::error_code ignored;
     fs::remove_all(base, ignored);

@@ -41,12 +41,6 @@ QString uncompiled_title(const QString &line) {
     return launch.match(line).captured(1).toLower();
 }
 
-QString crash_report_file(const QString &line) {
-    if (!line.startsWith("report: ")) return {};
-    const QString path = line.mid(8).trimmed();
-    return QFileInfo(path).fileName().startsWith("recomp-crash-") ? path : QString();
-}
-
 QString crash_title_id(const QString &report_text) {
     static const QRegularExpression line(R"(^title ([0-9A-Fa-f]{16}),)", QRegularExpression::MultilineOption);
     return line.match(report_text).captured(1).toLower();
@@ -54,16 +48,8 @@ QString crash_title_id(const QString &report_text) {
 
 QString crash_report_title(const QString &path) {
     QFile file(path);
-    // A line of the runtime's says where the report is. Opening a pipe that nothing writes to never returns.
+    // Only read regular reports. Opening a pipe without a writer would block the UI.
     return QFileInfo(path).isFile() && file.open(QIODevice::ReadOnly) ? crash_title_id(QString::fromUtf8(file.read(4096))) : QString();
-}
-
-bool runtime_line(QIODevice &errors, bool ended, QByteArray &line) {
-    // The game writes there too. A longer line comes in parts, so that one without an end is not kept.
-    constexpr qsizetype kLongest = 65536;
-    if (!errors.canReadLine() && errors.bytesAvailable() < kLongest && !(ended && errors.bytesAvailable())) return false;
-    line = errors.readLine(kLongest);
-    return true;
 }
 
 QString crash_report(const QString &title, const QString &title_id, const QString &error, const QString &report_path,

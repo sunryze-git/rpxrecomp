@@ -169,6 +169,25 @@ static void locate_export(const void *address, Location &out) {
     }
 }
 
+bool bundle_code(const void *symbol, uintptr_t &begin, uintptr_t &end) {
+    HMODULE module;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (const char *)symbol, &module) || module == GetModuleHandleW(nullptr))
+        return false;
+    const auto base = uintptr_t(module);
+    auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+    auto *section = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (!(section[i].Characteristics & IMAGE_SCN_CNT_CODE)) continue;
+        if (!(section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        begin = base + section[i].VirtualAddress;
+        end = begin + section[i].Misc.VirtualSize;
+        return true;
+    }
+    return false;
+}
+
 bool locate(const void *address, Location &out) {
     HMODULE module;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,

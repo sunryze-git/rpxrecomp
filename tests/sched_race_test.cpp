@@ -80,7 +80,7 @@ constexpr uint32_t kIciFn = 0x1000, kIpcFn = 0x1004, kTimerFn = 0x1008, kSignalF
 constexpr uint32_t kWaitEventFn = 0x1014, kInterruptCoreFn = 0x1018, kIdleCoreFn = 0x101C, kWaiterFn = 0x1020;
 constexpr uint32_t kIpcBoundsFn = 0x1024, kIpcCoreFn = 0x1028, kWorkerFn = 0x102C, kSchedulerFn = 0x1030;
 constexpr uint32_t kPreemptFn = 0x1034, kNoOpFn = 0x1038, kAnswersFn = 0x103C, kEventSignalFn = 0x1040;
-constexpr uint32_t kTimeoutWaiterFn = 0x1044, kParkFn = 0x1048;
+constexpr uint32_t kTimeoutWaiterFn = 0x1044, kParkFn = 0x1048, kFaultFn = 0x104C, kNestedFn = 0x1050;
 
 // Guest memory. Each context and thread has 0x1000 bytes, more than an OSContext and an OSThread.
 constexpr uint32_t kZeroWords = 0x10000000, kHandlers = 0x10000100, kBatches = 0x10001000;
@@ -146,7 +146,8 @@ struct Machine {
     Process process;
     RecompBundle bundle{};
 
-    Machine() {
+    explicit Machine(bool recoverable = false) {
+        process.recoverable = recoverable;
         process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
                                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         CHECK(process.mem != MAP_FAILED);
@@ -1154,6 +1155,56 @@ void test_abrupt_exit() {
     }
 }
 
+// The signal classifier has its own tests. Enter the scheduler here exactly as a
+// verified fault does, with each core on its own guest stack.
+std::barrier fault_barrier(3);
+std::atomic<unsigned> reports;
+
+void faulting_core(PPCContext *c) {
+    CHECK(guest_fault::eligible());
+    sched_enter();
+    CHECK(!guest_fault::eligible());
+    sched_leave();
+    guest_call(c, kNestedFn);
+    CHECK(guest_fault::eligible());
+    fault_barrier.arrive_and_wait();
+    auto *boundary = guest_fault::active.load();
+    if (!boundary) fatal("unarmed guest core");
+#ifdef PPC_FIBERS
+    CHECK(bool(boundary->return_to_carrier) == bool(c->fiber));
+#endif
+    guest_fault::recover(*boundary);
+}
+
+void test_fault_exit() {
+    g_phase = "simultaneous guest faults";
+    guest_fault::prepare = [](guest_fault::Boundary &, const void *, const uint8_t *) {};
+    guest_fault::write_report = [] {
+        CHECK(sched_holds_lock());
+        ++reports;
+        return guest_fault::Report{"guest fault", "report.txt"};
+    };
+    kernel::crash_process = [](const char *message, const char *path) {
+        CHECK(!strcmp(message, "guest fault") && !strcmp(path, "report.txt"));
+        auto &process = current_process();
+        process.exiting = true;
+        end_contexts(process);
+        wake_threads_for_exit();
+    };
+    for (unsigned n = 1; n <= 2; n++) {
+        reports = 0;
+        Machine machine(true);
+        sched_enter();
+        for (uint32_t i = 0; i < 3; ++i) machine.start(i, kFaultFn);
+        CHECK(wait_contexts_stopped(machine.process));
+        CHECK(machine.process.exiting && reports == 1);
+        sched_leave();
+    }
+    kernel::crash_process = nullptr;
+    guest_fault::prepare = nullptr;
+    guest_fault::write_report = nullptr;
+}
+
 // --- Rendezvous -------------------------------------------------------------------------------------
 
 constexpr uint32_t kWaves = 100;
@@ -1279,6 +1330,8 @@ bool ios::submit(uint32_t message, uint32_t core) { return submit_to_device(mess
 
 ppc_func_t *ppc_lookup(uint32_t address) {
     switch (address) {
+    case kFaultFn: return faulting_core;
+    case kNestedFn: return [](PPCContext *) { CHECK(!guest_fault::eligible()); };
     case kIciFn: return on_ici;
     case kIpcFn: return on_ipc;
     case kAnswersFn: return on_answers;
@@ -1330,6 +1383,7 @@ int main() {
         test_nearer_timeout();
         test_switching();
         test_abrupt_exit();
+        test_fault_exit();
         if (g_failures) fprintf(stderr, "failed with %s\n", fibers ? "carriers" : "host thread vehicles");
     }
     if (set) setenv("RECOMP_FIBERS", outer.c_str(), 1);

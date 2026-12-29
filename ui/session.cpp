@@ -48,7 +48,7 @@ QString Session::titleId() const { return shown ? hex(shown) : QString(); }
 bool Session::hasLibrary() const { return host->launch != nullptr; }
 
 void Session::launch(const QString &id, const QString &name) {
-    if (waiting || !hasLibrary()) return;
+    if (waiting || ending || launched_id || !hasLibrary()) return;
     waiting = true;
     launched = name;
     launched_id = id.toULongLong(nullptr, 16);

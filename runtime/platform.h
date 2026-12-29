@@ -138,6 +138,10 @@ int cond_wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, const timespec
 // lets them run 50 us over to group wake-ups. Threads it starts later inherit this. Does nothing on Windows.
 void set_precise_timers();
 
+// Executable segment of a loaded bundle containing the given data symbol.
+// Resolves loader metadata before the thread executes guest instructions.
+bool bundle_code(const void *symbol, uintptr_t &begin, uintptr_t &end);
+
 // Crash handling. A fault calls the handler on the faulting thread, which must not return.
 struct Fault {
     // The exit status for it.

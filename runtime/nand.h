@@ -48,6 +48,10 @@ public:
     // /vol is one host directory (RECOMP_VOL or a bundle's vol) and every mount lies under it.
     static std::unique_ptr<Nand> vol(const std::string &dir);
     ~Nand();
+    // Only with all PPC processes gone and IOSU parked. Leave the console's
+    // RAM volume intact while the library has control of the storage.
+    void release_storage();
+    bool acquire_storage(std::string &error);
 
     // Maps a guest path (absolute, or relative to the view's directory) to a host path.
     // Mounts: /vol/content (the view's title with its installed update's files over it, read-only),

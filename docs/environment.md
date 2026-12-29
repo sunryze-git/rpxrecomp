@@ -21,7 +21,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_BUNDLES` | directory | Look for bundles only here ([where bundles go](usage.md#where-bundles-go)) |
 | `RECOMP_ROOT` | directory | The bundle of the console's `root` program, instead of `root` beside the host program's directory |
 | `RECOMP_MODS_DIR` | directory | Mods, instead of `mods` in the virtual NAND |
-| `RECOMP_ISOLATION` | `0` | Run titles without [isolation](runtime.md#isolation), and offline |
+| `RECOMP_ISOLATION` | `0` | Disable Linux guest-thread restrictions. They are defense in depth, not a security boundary. Games are offline when restrictions are unavailable or disabled |
 | `CAFE_UI` | `sdl` | A bare SDL window instead of Cafe's interface |
 
 ## Tracing, logs and reports
@@ -29,7 +29,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | Variable | Value | Effect |
 |---|---|---|
 | `RECOMP_TRACE` | `1`, or a frame | Trace imported calls and returns to stderr. A value above 1 starts tracing at that display frame |
-| `RECOMP_TRACE_DIR` | directory | Enable asynchronous import tracing to a new directory. An [isolated](runtime.md#isolation) title can write to the folder it is in, so that must not be your home folder or one above it. Combine with `RECOMP_TRACE` to delay capture |
+| `RECOMP_TRACE_DIR` | directory | Enable asynchronous import tracing to a new directory. The guest thread must be allowed to write there. Combine with `RECOMP_TRACE` to delay capture |
 | `RECOMP_TRACE_ASYNC` | `1` | Create a trace directory beside the crash reports. An explicit `RECOMP_TRACE_DIR` takes precedence |
 | `RECOMP_SUMMARY` | set | Print call counts per imported function at exit |
 | `RECOMP_FAIL_ON_UNIMPLEMENTED` | `1` | Abort immediately when a guest calls an unresolved static import, or dynamic export stub |

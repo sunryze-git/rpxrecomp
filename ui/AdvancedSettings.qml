@@ -12,7 +12,6 @@ Column {
     }
     readonly property var values: Preferences.values
     width: parent ? parent.width : 0
-    // Games fill the cache in their own process.
     Component.onCompleted: ShaderCache.refresh()
     onRunningChanged: ShaderCache.refresh()
     onPreparingShadersChanged: {
@@ -24,8 +23,7 @@ Column {
         width: parent.width
         topPadding: Theme.s2
         bottomPadding: Theme.s2
-        text: (Preferences.gamesApart ? "These changes apply the next time a game starts" : "These changes need a restart")
-            + ", except under Debug. Keep the rendering defaults unless you see graphics issues or crashes."
+        text: "Restart Cafe to apply changes to rendering, network access, isolation or traces."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
@@ -34,7 +32,7 @@ Column {
     SettingGroup { text: "Rendering"; topPadding: Theme.s3 }
     SettingRow {
         title: "Compatibility mode"
-        detail: "Turn on if games crash or show broken graphics." + GameOptionList.note("safeMode")
+        detail: "Turn on if games crash or show broken graphics. Applies to all games."
         CafeSwitch {
             label: "Compatibility mode"
             checked: values.safeMode
@@ -85,10 +83,10 @@ Column {
     SettingGroup { text: "Isolation" }
     SettingRow {
         title: "Run games without isolation"
-        detail: (Preferences.isolationProblem ? "Cafe cannot isolate games here: " + Preferences.isolationProblem + ". Without isolation, a harmful game or mod can reach your files and other programs."
-              : Preferences.isolates ? "Games and mods are isolated from your files and other programs."
-              : "Games are not isolated. A harmful game or mod can reach your files and other programs.")
-            + (Preferences.isolates === values.isolation ? "" : " RECOMP_ISOLATION overrides this setting.")
+        detail: (Preferences.isolationProblem ? "Guest thread restrictions are unavailable here. " + Preferences.isolationProblem + ". "
+              : "Linux can restrict which files and services guest threads use. ")
+            + "Games share Cafe’s memory. Only run games and native mods you trust."
+            + (Preferences.isolates === values.isolation ? "" : " RECOMP_ISOLATION or a pending restart overrides this choice.")
         CafeSwitch {
             label: "Run games without isolation"
             checked: !values.isolation

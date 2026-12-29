@@ -200,7 +200,7 @@ uint64_t regional(uint64_t title) {
 KProcess *create_resident(uint64_t title, uint32_t upid) {
     Process *process = g_state.loader.load(title);
     if (!process) return nullptr;
-    create_process(process, upid, title, true);
+    if (!create_process(process, upid, title, true)) return nullptr;
     return g_state.processes.back().get();
 }
 
@@ -371,9 +371,10 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string args) {
             title = menu;
             args.clear();
         } else {
-            if (outcome == Compiled::NotOffered)
+            if (outcome == Compiled::NotOffered) {
                 log("cannot launch %016llX: no recompiled program", (unsigned long long)title);
-            else
+                if (loader.uncompiled) loader.uncompiled(title);
+            } else
                 log("%016llX was not compiled, and neither is a Wii U Menu to go back to", (unsigned long long)title);
             // Neither the Menu nor the HOME Menu goes on after an error. The master exits as for any
             // launch, so that it can save.
@@ -1029,12 +1030,18 @@ void log(const char *format, ...) {
     log_line("kernel: %s", text);
 }
 
-void create_process(Process *process, uint32_t upid, uint64_t title_id, bool delayed_start) {
+bool create_process(Process *process, uint32_t upid, uint64_t title_id, bool delayed_start) {
     auto p = std::make_unique<KProcess>(KProcess{process, upid, title_id});
     // Standalone RPX files have no installed title for MCP to prepare.
     if (upid != kUpidRoot && (title_id || g_state.system)) {
         int32_t result = iosu::launch_title(upid, title_id, p->memory);
-        if (result < 0) fatal("MCP refuses to launch %016llX: %d", (unsigned long long)title_id, result);
+        if (result < 0) {
+            char error[128];
+            snprintf(error, sizeof error, "MCP refuses to launch %016llX: %d", (unsigned long long)title_id, result);
+            if (!crash_process) fatal("%s", error);
+            crash_process(error, "");
+            return false;
+        }
     }
     process->upid = upid;
     {
@@ -1049,6 +1056,7 @@ void create_process(Process *process, uint32_t upid, uint64_t title_id, bool del
     if (g_log) log("process %u for %016llX", upid, (unsigned long long)title_id);
     g_state.processes.push_back(std::move(p));
     if (!g_state.foreground) g_state.foreground = g_state.processes.back().get();
+    return true;
 }
 
 void boot_system(const TitleLoader &loader) {
@@ -1071,6 +1079,17 @@ Process *request_power_off() {
     g_state.power_off = true;
     post(*p, kExit);
     return p->process;
+}
+
+void reset_session() {
+    for (const auto &p : g_state.processes) {
+        ProcessScope scope(p->process);
+        audio_close_stream();
+        ios::close_process();
+        ios::end_mounts();
+        if (p->upid != kUpidRoot && (p->title_id || g_state.system)) iosu::close_title(p->upid);
+    }
+    g_state = {};
 }
 
 bool exit_process() {

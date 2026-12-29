@@ -79,6 +79,8 @@ std::array<bool, kThreadCount> g_host_alive;
 // Thread 0 is the kernel's root thread on the console, and ID 0 names the caller in thread calls.
 uint32_t g_thread_hint = 1;
 Thread *g_current;
+bool g_parked;
+std::condition_variable &g_idle = *new std::condition_variable;
 // Highest priority among ready threads, or -1 when g_ready is empty.
 std::atomic<int32_t> g_top_ready_priority{-1};
 
@@ -154,8 +156,12 @@ void unlink(Thread *thread) {
 }
 
 void run_next() {
+    if (g_parked) return;
     g_current = g_ready.pop();
-    if (!g_current) return;
+    if (!g_current) {
+        g_idle.notify_one();
+        return;
+    }
     g_current->list = nullptr;
     g_current->state = State::Running;
     ist32(kTlsSlot, g_current->tls);
@@ -443,7 +449,7 @@ int32_t create_timer(uint32_t pid, uint32_t delay, uint32_t period, uint32_t que
     platform::set_precise_timers();
     Lock lock(g_kernel);
     for (;;) {
-        if (g_uptime.held()) {
+        if (g_parked || g_uptime.held()) {
             g_timer_wake_deadline = UINT64_MAX;
             g_timers_changed.wait(lock);
             continue;
@@ -951,6 +957,21 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
 }
 
 } // namespace
+
+bool park() {
+    Lock lock(g_kernel);
+    if (!g_idle.wait_for(lock, std::chrono::seconds(2), [] { return !g_current; })) return false;
+    g_parked = true;
+    return true;
+}
+
+void resume() {
+    Lock lock(g_kernel);
+    if (!g_parked) return;
+    g_parked = false;
+    g_timers_changed.notify_all();
+    run_next();
+}
 
 Thread *current() { return g_current; }
 

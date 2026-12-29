@@ -33,8 +33,7 @@ struct Bundle {
 struct Library {
     std::vector<Title> titles;
     std::function<void(uint64_t)> launch;
-    // Without launch: what the window runs at once instead of showing a library, or empty for the system.
-    std::string bundle;
+    std::function<void()> boot, stop, join;
     // Loads the titles built since the library opened and returns the whole list.
     std::function<std::vector<Title>()> rescan;
     // What a title's and IOSU's build ID must be for this host to load them.
@@ -43,8 +42,6 @@ struct Library {
     std::string isolation_problem;
     // The bundles the last scan found, usable or not.
     std::function<std::vector<Bundle>()> bundles;
-    // Runs on the new device, which the window needs before a title asks for it.
-    std::function<void(gx2::vk::Device &)> on_device;
 };
 // Selects the frontend before starting any guest threads. False selects SDL.
 bool set_frontend(const CafeFrontend *frontend, const char *version);
@@ -109,5 +106,6 @@ void missing_title(uint64_t title, bool home_pressed);
 kernel::Compiled compile_title(uint64_t title);
 // Ends the run as the interface's stop does, so that a title still running can save first. Any thread.
 void leave();
+void returned(const char *message, const char *report);
 
 } // namespace display

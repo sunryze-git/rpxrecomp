@@ -256,7 +256,7 @@ endif
 
 VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
     ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp \
-    ../runtime/logs.cpp ../runtime/mods.cpp ../runtime/platform_posix.cpp ../runtime/shader_files.cpp ../runtime/title_link.cpp
+    ../runtime/logs.cpp ../runtime/mods.cpp ../runtime/platform_posix.cpp ../runtime/shader_files.cpp
 VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
 VK_RASTER_PACKAGES = sdl3 vulkan shaderc libcrypto
 VK_RASTER_CFLAGS = $(shell pkg-config --cflags $(VK_RASTER_PACKAGES))
@@ -344,7 +344,7 @@ check-vulkan-hle: $(BUILD)/display_test
 
 check: check-ui check-latte check-units
 .PHONY: check-units
-check-units: $(BUILD)/process_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/ios_test_tsan $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/title_link_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check-units: $(BUILD)/process_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/ios_test_tsan $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/nand_test
 	$(BUILD)/mods_test
 	$(BUILD)/ios_test
@@ -357,7 +357,6 @@ check-units: $(BUILD)/process_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD
 	$(BUILD)/net_test policy
 	$(BUILD)/kernel_test
 	$(BUILD)/audio_test
-	$(BUILD)/title_link_test
 	$(BUILD)/isolation_test
 	$(BUILD)/title_rules_test
 	UCDB_REAL_FILES=$(UCDB_REAL_FILES) $(BUILD)/ucdb_test
@@ -455,15 +454,19 @@ check: check-threads
 .PHONY: check-threads
 check-threads: $(BUILD)/threads_test
 	$<
-$(BUILD)/threads_test: threads_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/fault_bundle.so: fault_bundle.c ../runtime/recomp_abi.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp -lpthread
+	$(CC) -O2 -fPIC -shared -I../runtime -o $@ $<
+
+$(BUILD)/threads_test: threads_test.cpp process_stubs.h $(BUILD)/fault_bundle.so ../runtime/crash.cpp ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp ../runtime/crash.cpp -L$(BUILD) -l:fault_bundle.so -Wl,-rpath,'$$ORIGIN' -lpthread -ldl
 
 check: check-contexts
 .PHONY: check-contexts
 check-contexts: $(BUILD)/contexts_test
 	$<
-$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/ppc.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/host_cores.h
+$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/ppc.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp ../runtime/platform_posix.cpp -lpthread
 
@@ -471,7 +474,7 @@ check: check-sched-races
 .PHONY: check-sched-races
 check-sched-races: $(BUILD)/sched_race_test
 	$<
-$(BUILD)/sched_race_test: sched_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/sched_race_test: sched_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ sched_race_test.cpp ../runtime/platform_posix.cpp -lpthread
 
@@ -479,7 +482,7 @@ check: check-switch-races
 .PHONY: check-switch-races
 check-switch-races: $(BUILD)/switch_race_test
 	$<
-$(BUILD)/switch_race_test: switch_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/kernel.cpp ../runtime/platform_posix.cpp ../runtime/avm.h ../runtime/frame_timeline.h ../runtime/gx2.h ../runtime/ios.h ../runtime/iosu.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/switch_race_test: switch_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/kernel.cpp ../runtime/platform_posix.cpp ../runtime/avm.h ../runtime/frame_timeline.h ../runtime/gx2.h ../runtime/ios.h ../runtime/iosu.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -MMD -MP -o $@ switch_race_test.cpp ../runtime/platform_posix.cpp -lpthread
 -include $(BUILD)/switch_race_test.d
@@ -531,11 +534,11 @@ $(BUILD)/process_test: process_test.cpp ../runtime/swkbd.cpp ../runtime/swkbd.h 
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp ../runtime/swkbd.cpp ../runtime/ppc_interpreter.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
-UI_MOC := $(foreach name,preferences controllers session logs stores titles guestview remote,$(BUILD)/moc_$(name).cpp)
+UI_MOC := $(foreach name,preferences controllers session logs stores titles guestview,$(BUILD)/moc_$(name).cpp)
 PLATFORM_MOC := $(foreach name,modcatalog modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp)
 $(UI_MOC): $(BUILD)/moc_%.cpp: ../ui/%.h
 $(PLATFORM_MOC): $(BUILD)/moc_%.cpp: ../platform/%.h
-$(foreach name,preferences controllers session guestview remote,$(BUILD)/moc_$(name).cpp): ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
+$(foreach name,preferences controllers session guestview,$(BUILD)/moc_$(name).cpp): ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
 $(BUILD)/moc_titles.cpp: ../runtime/title_source.h
 $(BUILD)/window_test.moc: window_test.cpp
 
@@ -543,7 +546,7 @@ $(UI_MOC): private MOC_MODULES := Qt6Qml
 $(PLATFORM_MOC): private MOC_MODULES := Qt6Core
 $(BUILD)/moc_modcatalog.cpp: private MOC_MODULES := Qt6Core Qt6Network
 $(BUILD)/moc_titles.cpp $(BUILD)/window_test.moc: private MOC_MODULES := Qt6Quick
-$(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp: private MOC_MODULES := Qt6Quick Qt6Network
+$(BUILD)/moc_guestview.cpp: private MOC_MODULES := Qt6Quick
 $(UI_MOC) $(PLATFORM_MOC) $(BUILD)/window_test.moc:
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I $(MOC_MODULES)) $< -o $@
@@ -607,8 +610,8 @@ $(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h ../ui/st
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Test vulkan)
 
-$(BUILD)/guestview_test: guestview_test.cpp ../ui/guestview.cpp ../ui/mousecapture.cpp ../ui/mousecapture.h ../ui/remote.cpp $(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp ../runtime/performance.h
-	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network Qt6Test vulkan)
+$(BUILD)/guestview_test: guestview_test.cpp ../ui/guestview.cpp ../ui/mousecapture.cpp ../ui/mousecapture.h $(BUILD)/moc_guestview.cpp ../runtime/performance.h
+	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Test vulkan)
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord_icons.h ../ui/discord.h
 	mkdir -p $(BUILD)
@@ -626,10 +629,6 @@ $(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ gamepad_test.cpp $(shell pkg-config --cflags --libs sdl3)
 
-$(BUILD)/title_link_test: title_link_test.cpp ../runtime/title_link.cpp ../runtime/title_link.h ../runtime/audio_output.h ../runtime/pad_input.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ title_link_test.cpp ../runtime/title_link.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
-
 $(BUILD)/isolation_test: isolation_test.cpp ../runtime/isolation.cpp ../runtime/isolation.h ../runtime/platform_posix.cpp ../runtime/platform.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ isolation_test.cpp ../runtime/isolation.cpp ../runtime/platform_posix.cpp -lpthread
@@ -639,11 +638,11 @@ $(BUILD)/title_rules_test: title_rules_test.cpp $(TITLE_RULES_SOURCES) ../runtim
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ title_rules_test.cpp $(TITLE_RULES_SOURCES) -lcrypto -lz -lpthread -ldl
 
-$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/audio_output.h ../runtime/title_link.h ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
-DISPLAY_TEST_OBJECTS := $(addprefix $(BUILD)/vk-objects/,gx2_vk_host.o mods.o title_link.o) $(filter-out %/gx2_vk_scan.o %/gx2_surface.o,$(VULKAN_OBJECTS))
+DISPLAY_TEST_OBJECTS := $(addprefix $(BUILD)/vk-objects/,gx2_vk_host.o mods.o) $(filter-out %/gx2_vk_scan.o %/gx2_surface.o,$(VULKAN_OBJECTS))
 -include $(BUILD)/vk-objects/gx2_vk_host.d
 $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
 	mkdir -p $(BUILD)
@@ -735,7 +734,7 @@ $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h ../ru
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp ../runtime/platform_posix.cpp
 
-$(BUILD)/crash_test: crash_test.cpp ../runtime/crash.cpp ../runtime/runtime.h ../runtime/kernel.h ../runtime/platform.h ../runtime/platform_posix.cpp
+$(BUILD)/crash_test: crash_test.cpp ../runtime/guest_fault.h ../runtime/crash.cpp ../runtime/runtime.h ../runtime/kernel.h ../runtime/platform.h ../runtime/platform_posix.cpp
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ crash_test.cpp ../runtime/crash.cpp ../runtime/platform_posix.cpp -lpthread -ldl
 
@@ -1008,7 +1007,7 @@ $(BUILD)/bench/code.o: $(BUILD)/bench/kernels.cpp ../runtime/recomp.mk
 	$(MAKE) -C $(@D) -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) RPX_INNER=1 code.o
 $(BUILD)/bench/cpu_bench: bench/cpu_bench.cpp bench/bench.h ir_host.h ../runtime/ppc.h $(BUILD)/bench/kernels.cpp $(BUILD)/bench/code.o $(IR_HOST)
 	$(CXX) $(BENCH_CXXFLAGS) -o $@ $< $(filter %.cpp %.o,$(wordlist 2,9,$^))
-$(BUILD)/bench/sched_bench: bench/sched_bench.cpp bench/bench.h process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/clock.h ../runtime/ppc.h
+$(BUILD)/bench/sched_bench: bench/sched_bench.cpp bench/bench.h process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/clock.h ../runtime/ppc.h
 	mkdir -p $(@D)
 	$(CXX) $(BENCH_CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< ../runtime/platform_posix.cpp -lpthread
 

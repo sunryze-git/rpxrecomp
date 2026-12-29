@@ -150,7 +150,7 @@ Column {
     SettingGroup { text: "Accuracy" }
     SettingRow {
         title: "Exact multiply-add"
-        detail: "Round multiply-adds and dot products in shaders like the console, to the last bit. Takes 3 to 4 times the GPU time in tested games. " + (Preferences.gamesApart ? "Applies the next time a game starts." : "Needs a restart.") + GameOptionList.note("exactMultiplyAdd")
+        detail: "Round multiply-adds and dot products in shaders like the console, to the last bit. Takes 3 to 4 times the GPU time in tested games. Applies the next time a game starts." + GameOptionList.note("exactMultiplyAdd")
         CafeSwitch {
             label: "Exact multiply-add"
             checked: values.exactMultiplyAdd
@@ -161,7 +161,7 @@ Column {
     SettingGroup { text: "Hacks (may break games)" }
     SettingRow {
         title: "Fast shader math"
-        detail: "Multiply in shaders with PC rules instead of the console's, where 0 times anything is 0. Saves a little GPU time, but can break effects in some games. " + (Preferences.gamesApart ? "Applies the next time a game starts." : "Needs a restart.") + GameOptionList.note("fastShaderMath")
+        detail: "Multiply in shaders with PC rules instead of the console's, where 0 times anything is 0. Saves a little GPU time, but can break effects in some games. Applies the next time a game starts." + GameOptionList.note("fastShaderMath")
         CafeSwitch {
             label: "Fast shader math"
             checked: values.fastShaderMath

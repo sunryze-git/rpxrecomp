@@ -469,7 +469,13 @@ Display::Frame Display::Producer::flip() {
 
 void Display::set_owner(Process *process) {
     std::lock_guard guard(scan_lock);
-    selection.set_owner(process ? process->instance : 0);
+    if (!process) {
+        selection = {};
+        fronts.clear();
+        closed_producers.clear();
+        return;
+    }
+    selection.set_owner(process->instance);
     prune_fronts();
 }
 
@@ -511,8 +517,11 @@ Display::Composition Display::composition(unsigned screens) const {
 
 VkImage Display::ui_frame(unsigned screens, VkExtent2D extent) {
     auto source = composition(screens);
-    if (!source.live || !extent.width || !extent.height) return {};
     auto &ring = ui_rings[screens & 3];
+    if (!source.live || !extent.width || !extent.height) {
+        ring.source = {};
+        return {};
+    }
     const auto &current = ring.images[ring.current];
     if (current && same(current->extent, extent) && ring.source == source) return current->handle;
 
@@ -530,12 +539,6 @@ VkImage Display::ui_frame(unsigned screens, VkExtent2D extent) {
     ring.source = std::move(source);
     ring.current = next;
     return target->handle;
-}
-
-std::vector<uint8_t> Display::ui_pixels(unsigned screens, VkExtent2D extent) {
-    if (!ui_frame(screens, extent)) return {};
-    const auto &ring = ui_rings[screens & 3];
-    return recorder.readback(ring.images[ring.current], ReadbackReason::UiPixels);
 }
 
 display::ScreenLayout Display::compose(const ImagePtr &to, float density, const Composition &source) {

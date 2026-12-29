@@ -73,10 +73,9 @@ struct CafeUiHost {
     const char *version;
     // Why titles cannot be isolated on this system, or empty (isolation.h).
     const char *isolation_problem;
-    // Starts the system on a title. Null when booting directly, where the window runs this bundle in a process of
-    // its own at once, or the whole system if it is empty, and closes with it.
+    // Starts a library title. Null for direct boot, where the window closes with the title.
     void (*launch)(void *user, uint64_t id);
-    const char *bundle;
+    void (*boot)(void *user); // Direct boot, after the view is ready.
     // Applies a preference. Keys:
     //   "volume", "volume.tv", "volume.gamepad": 0 to 1, the whole output and each device's mix.
     //   "audio.latency": 0 low, 1 normal, 2 high, how much audio waits in the output queue. RECOMP_AUDIO_LATENCY
@@ -110,23 +109,19 @@ struct CafeUiHost {
     //     plus, minus, home); 0 unbinds it.
     void (*setting)(void *user, const char *key, double value);
     // Applies a text setting. Keys:
+    //   "audio.device": prepare the selected SDL output before starting a title.
     //   "pad.mapping": a controller's layout as an SDL mapping.
     //   "pad.profile.<model>": what the user set for a model of controller (Profile::parse in pad_profile.h). What it
     //     leaves out follows the "pad." settings above.
     void (*text)(void *user, const char *key, const char *value);
     // Main thread. The list stays valid until the next call.
     void (*controllers)(void *user, const CafeUiController **list, uint32_t *count);
-    // For a title about to start in a process of its own: makes the memory through which it gets the controllers and
-    // plays sound, on the device whose name contains audio_device. That process inherits its file (title_link.h),
-    // which is negative where the title opens its devices itself. False if it fails. Main thread.
-    bool (*open_title)(void *user, const char *audio_device, int *file);
-    void (*close_title)(void *user);
     // Vibrates a controller for a moment.
     void (*test_rumble)(void *user, uint32_t id);
     // Asks for a controller's layout one button at a time. Main thread. False when no setup runs, as after the
     // controller left.
     bool (*controller_setup)(void *user, CafeUiSetupAction action, uint32_t id, CafeUiSetup *out);
-    // Ends the runtime process for the running title.
+    // Stops the current title.
     void (*stop)(void *user);
     // Answers CafeFrontend::compile_title. An answer nobody waits for does nothing.
     void (*compiled)(void *user, uint64_t id, CafeUiCompiled outcome);
@@ -142,9 +137,6 @@ struct CafeUiHost {
     // the GamePad together (CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, which leaves the GamePad out
     // while it is hidden or in a window of its own) or the GamePad alone.
     bool (*frame)(void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out);
-    // Main thread. Like frame, but reads the picture back as width * height RGBA8 pixels, which stay valid
-    // until the next call. For a window in another process.
-    bool (*capture)(void *user, uint32_t screens, uint32_t width, uint32_t height, const uint8_t **pixels);
     // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
     // has the window. latin is the Latin letter on the key of another alphabet's, else the key again.
     // position is the key's Linux input event code, 0 if unknown.
@@ -180,6 +172,7 @@ struct CafeFrontend {
     void (*key)(int, bool, bool);
     void (*missing_title)(uint64_t, bool);
     bool (*compile_title)(uint64_t);
+    void (*returned)(const char *message, const char *report);
 };
 
 // Called once on the main thread. With no frontend the runtime owns the SDL event loop.

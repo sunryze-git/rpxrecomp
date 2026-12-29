@@ -80,7 +80,7 @@ See [Architecture](docs/architecture.md) for the full breakdown of each componen
 - [Internal resolution](docs/graphics.md#internal-resolution) scaling up to 4x, anisotropic filtering, scaling filters
   (including FSR 1.0 and CAS rewrites) and FXAA
 - [Controllers](docs/runtime.md#controllers) through SDL3, keyboard and mouse, with GamePad motion and touch
-- Built-in log viewer and [crash reports](docs/runtime.md#crash-reports) covering both guest and host stacks
+- Built-in log viewer and [crash reports](docs/runtime.md#crash-reports) covering both guest and host stacks. With Cafe's Qt interface, verified guest faults return to the library while host crashes exit Cafe
 
 Nintendo Network services are not supported, and [Known limits](docs/limits.md) lists other gaps. Linux x86_64 is the
 supported platform. The [Windows cross-build](docs/usage.md#windows) is experimental and still needs testing on Windows.

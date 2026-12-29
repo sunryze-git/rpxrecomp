@@ -23,6 +23,9 @@ struct Process;
 
 namespace kernel {
 
+// Installed before a library session starts. Called with the scheduler lock held.
+inline void (*crash_process)(const char *message, const char *path) = nullptr;
+
 // The foreground bucket (coreinit's region table at 0x1003B00C): region 0, the program's free
 // area, is the first 40 MiB; copy data, transition audio, saved frames and a control page follow.
 constexpr uint32_t kBucketBase = 0xE0000000, kBucketSize = 0x04000000;
@@ -50,7 +53,8 @@ constexpr uint32_t kUpidRoot = 1, kUpidMenu = 2, kUpidHomeMenu = 5, kUpidGame = 
 
 // Adds a process to the kernel. The first one owns the foreground. A delayed-start process waits
 // in coreinit's driver acquire thread until it is given the foreground. Needs the runtime lock.
-void create_process(Process *process, uint32_t upid, uint64_t title_id, bool delayed_start);
+// False if the console refused the launch and the library is taking over.
+bool create_process(Process *process, uint32_t upid, uint64_t title_id, bool delayed_start);
 
 // Completes the start of the calling thread's process before its program runs, when the program
 // was built with the recompiled coreinit: the words coreinit's own OS init would take from the
@@ -107,6 +111,7 @@ struct TitleLoader {
     void (*missing)(uint64_t title_id) = nullptr;
     void (*leave)() = nullptr;
     Compiled (*compile)(uint64_t title_id) = nullptr;
+    void (*uncompiled)(uint64_t title_id) = nullptr;
 };
 // The digit of a system title's ID that differs between the regions.
 constexpr uint64_t kRegionDigit = 0xF00;
@@ -121,6 +126,8 @@ bool has_home_menu();
 // With the runtime lock held, request EXIT and wait on the returned process until it is exiting.
 // Returns null if a switch is in progress or no foreground title can be asked to exit.
 Process *request_power_off();
+// After all PPC cores and workers have stopped, close the session's handles. IOSU stays up.
+void reset_session();
 
 // The calling process ends (exit, or its main thread returned). During power-off this wakes
 // the host. Otherwise the kernel hands control back to root or returns false for a standalone title.

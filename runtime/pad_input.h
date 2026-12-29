@@ -94,14 +94,8 @@ class Controller {
     Sample live;
     std::optional<PadState> sticks;
     std::optional<Motion> motion;
-    void (*source)(Sample &) = nullptr;
 
 public:
-    // Each read then brings the live sample up to date itself.
-    void follow(void (*update)(Sample &)) {
-        std::lock_guard guard(mutex);
-        source = update;
-    }
     void update(const Sample &sample) {
         std::lock_guard guard(mutex);
         live = sample;
@@ -113,7 +107,6 @@ public:
     }
     Sample read() {
         std::lock_guard guard(mutex);
-        if (source) source(live);
         Sample result = live;
         if (sticks) {
             result.pad = *sticks;

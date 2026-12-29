@@ -8,6 +8,7 @@
 
 namespace {
 const CafeUiHost *host;
+bool restrict_guest_threads = true;
 
 // A setting: where it is kept (group/name), its default and range, the host key it is sent under (none
 // when the interface handles it alone), the environment variable a non-default value sets for the
@@ -120,7 +121,7 @@ const Entry *find(const QString &name) {
 
 // The settings that a game can have its own value for.
 bool perGame(const QString &name) {
-    static const QStringList names{"rendererMode", "resolutionScale", "safeMode", "exactMultiplyAdd", "fastShaderMath", "gamepad", "motion"};
+    static const QStringList names{"rendererMode", "resolutionScale", "exactMultiplyAdd", "fastShaderMath", "gamepad", "motion"};
     return names.contains(name);
 }
 
@@ -244,14 +245,29 @@ double Preferences::capHeight(const QFont &font) { return QFontMetricsF(font).ca
 
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     exported().clear();
-    const QString game = gameGroup(qEnvironmentVariable("CAFE_SESSION_TITLE").toLower());
+    restrict_guest_threads = qEnvironmentVariableIsSet("RECOMP_ISOLATION") ? qgetenv("RECOMP_ISOLATION") != "0"
+                                                                         : saved("isolation").toBool();
     for (const Entry &entry : entries()) {
         if (!entry.env) continue;
-        const QVariant value = savedFor(game, entry);
+        const QVariant value = savedFor({}, entry);
         if (value == entry.fallback) continue;
         if (!qEnvironmentVariableIsSet(entry.env)) exported() << entry.env;
         set(entry.env, variable(entry, value).constData());
     }
+}
+
+void Preferences::applyGameSettings(const QString &id) {
+    const auto env = gameEnvironment();
+    const QString game = gameGroup(id.toLower());
+    for (const char *name : {"fastShaderMath", "exactMultiplyAdd"}) {
+        const Entry &entry = *find(name);
+        const bool value = env.contains(entry.env) ? env.value(entry.env) == "1" : savedFor(game, entry).toBool();
+        host->setting(host->user, (QByteArray("graphics.") + name).constData(), value);
+    }
+}
+
+QByteArray Preferences::outputDevice() {
+    return gameEnvironment().value("RECOMP_AUDIO_OUTPUT", saved("outputDevice").toString()).toUtf8();
 }
 
 QProcessEnvironment Preferences::gameEnvironment() {
@@ -408,16 +424,12 @@ QString Preferences::keyName(int key) const {
 
 bool Preferences::restartNeeded() const {
     return std::any_of(entries().begin(), entries().end(), [this](const Entry &entry) {
-        return entry.at_start && !(entry.env && gamesApart()) && current[entry.name] != started[entry.name];
+        if (!entry.at_start || current[entry.name] == started[entry.name]) return false;
+        return !host->launch || (!perGame(entry.name) && QString(entry.name) != "outputDevice");
     });
 }
 
-bool Preferences::gamesApart() const { return host->launch != nullptr; }
-
-bool Preferences::isolates() {
-    const auto env = gameEnvironment();
-    return env.contains("RECOMP_ISOLATION") ? env.value("RECOMP_ISOLATION") != "0" : saved("isolation").toBool();
-}
+bool Preferences::isolates() { return restrict_guest_threads; }
 
 QString Preferences::isolationProblem() const { return QString::fromUtf8(host->isolation_problem); }
 

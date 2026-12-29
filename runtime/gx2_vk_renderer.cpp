@@ -229,7 +229,6 @@ public:
         last_process = nullptr;
         last_context = nullptr;
         processes.clear();
-        display::close();
     }
     void prepare_shutdown() override {
         RenderGuard guard(render_lock);

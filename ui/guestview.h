@@ -4,7 +4,6 @@
 #include "cafe_ui.h"
 #include "mousecapture.h"
 #include <QHash>
-#include <QImage>
 #include <QQuickItem>
 #include <QTimer>
 #include <atomic>
@@ -34,14 +33,11 @@ public:
     Q_INVOKABLE QVariantMap performance(bool show);
     // The host has a new frame. Any thread.
     static void frameReady();
+    // Main thread, before the library can start another game.
+    static void endSession();
     static void setHost(const CafeUiHost *host);
     // Whether a view of the guest has the keyboard focus, so keys reach the guest.
     static bool hasInput();
-    // Tells a title in another process whether the guest has the keyboard. Main thread.
-    static void syncInput();
-    // Captures the mouse or lets it go, as the title now wants. Main thread.
-    static void syncMouse();
-
 signals:
     void liveChanged();
     void screensChanged();
@@ -91,8 +87,6 @@ private:
     QTimer pointer_rest;
     QPointF hovered;
     CafeUiFrame frame{};
-    QImage picture; // the title's picture when it runs in another process
-    quint64 picture_serial = 0, texture_serial = 0;
     int screens_ = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD;
     std::atomic<bool> has_frame{false}, focused{false};
 };

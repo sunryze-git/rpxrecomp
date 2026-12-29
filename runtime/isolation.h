@@ -1,4 +1,4 @@
-// Locks a title's process, so that a title that takes it over reaches neither the user's files nor other programs.
+// Restrict headless processes or the worker threads of the graphical host.
 //
 // Landlock limits the files it can open, and a system call filter refuses what Landlock does not cover: other
 // processes, local sockets, files' permissions and times, and new programs. Only on Linux.
@@ -26,5 +26,8 @@ std::string problem();
 // Locks this process for good, while it has a single thread. Returns why it failed, or nothing. After a failure the
 // process may be locked in part, and has to end. `newest` is for tests: the Landlock version to make do with.
 std::string lock(const Rules &rules, int newest = 1 << 30);
+// Restricts only the calling thread and threads it creates. In a shared-address-space application this is
+// defense in depth for that thread, not a security boundary against code in other threads.
+std::string lock_thread(const Rules &rules);
 
 } // namespace isolation

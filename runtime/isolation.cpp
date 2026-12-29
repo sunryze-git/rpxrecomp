@@ -3,6 +3,7 @@
 namespace isolation {
 std::string problem() { return "this system has no isolation for games that Cafe can use"; }
 std::string lock(const Rules &, int) { return problem(); }
+std::string lock_thread(const Rules &) { return problem(); }
 } // namespace isolation
 #else
 #include <algorithm>
@@ -246,11 +247,7 @@ std::string problem() {
     return {};
 }
 
-std::string lock(const Rules &rules, int newest) {
-    if (std::string reason = problem(); !reason.empty()) return reason;
-    // Landlock covers the calling thread and those it starts later.
-    if (threads() != 1) return "the process already has several threads";
-    const int version = std::min(landlock_version(), newest);
+static std::string restrict_thread(const Rules &rules, int version) {
     const uint64_t known = rights(version);
     const Ruleset handled{known, 0, version >= 6 ? kScopes : 0};
     const int ruleset = int(syscall(kCreateRuleset, &handled, version >= 6 ? sizeof handled : sizeof handled.files, 0));
@@ -264,6 +261,17 @@ std::string lock(const Rules &rules, int newest) {
     close(ruleset);
     if (error.empty() && !filter_calls(rules.network)) error = failure("system call filter");
     return error;
+}
+
+std::string lock(const Rules &rules, int newest) {
+    if (std::string reason = problem(); !reason.empty()) return reason;
+    if (threads() != 1) return "the process already has several threads";
+    return restrict_thread(rules, std::min(landlock_version(), newest));
+}
+
+std::string lock_thread(const Rules &rules) {
+    if (std::string reason = problem(); !reason.empty()) return reason;
+    return restrict_thread(rules, landlock_version());
 }
 
 } // namespace isolation

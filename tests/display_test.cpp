@@ -4,7 +4,6 @@
 // and the system scan buffers. With the argument "stop", checks that an exit on another thread
 // stops the main thread's use of SDL.
 //
-#include "audio_output.h"
 #include "display.h"
 #include "display_controls.h"
 #include "gx2_vk_display.h"
@@ -24,13 +23,17 @@
 InputState g_input;
 Process::Process(bool) {}
 Process::~Process() = default;
+void audio_prepare_output(const char *) {}
+void audio_release_output() {}
+namespace gx2::vk {
+void set_fast_shader_math(bool) {}
+void set_exact_multiply_add(bool) {}
+}
 void audio_set_volume(float) {}
 void audio_set_device_volume(int, float) {}
 void audio_set_latency(int) {}
 void audio_set_resampler(int) {}
 void audio_set_routing(int) {}
-SDL_AudioStream *audio_open_device(const char *, SDL_AudioStreamCallback, void *) { return nullptr; }
-int audio_device_period_ms(SDL_AudioStream *) { return 0; }
 void guest_set_paused(bool) {}
 void log_line(const char *format, ...) {
     va_list args;

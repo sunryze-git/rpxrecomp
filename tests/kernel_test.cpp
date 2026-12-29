@@ -59,6 +59,7 @@ std::map<Process *, std::array<uint8_t, 16>> g_last_system_messages;
 std::map<std::string, ppc_func_t *> g_functions;
 std::map<std::string, uint32_t> g_addresses;
 iosu::TitleMemory g_prepared_memory;
+int32_t g_launch_result;
 constexpr uint32_t kTestCodegenBase = 0x101D0000;
 } // namespace
 
@@ -150,7 +151,7 @@ std::vector<Process *> g_ended_mounts;
 void ios::end_mounts() { g_ended_mounts.push_back(tls_process); }
 int32_t iosu::launch_title(uint32_t, uint64_t, TitleMemory &area) {
     area = g_prepared_memory;
-    return 0;
+    return g_launch_result;
 }
 uint32_t map_codegen_area(uint32_t size) {
     if (size != 4096) throw std::runtime_error("unexpected codegen size");
@@ -266,6 +267,41 @@ void test_kept_sizes() {
     uint32_t waiting = 0;
     while (message(g_root) == 0x1234) waiting++;
     CHECK(waiting == 0xFFFF);
+}
+
+// Power-off and a guest fault both leave kernel state behind until the
+// session has stopped its cores. A later game must own a fresh foreground.
+void test_session_reset() {
+    {
+        Process refused;
+        ProcessScope scope(&refused);
+        sched_enter();
+        static std::string reason;
+        kernel::crash_process = [](const char *message, const char *) { reason = message; };
+        g_launch_result = -262152;
+        CHECK(!kernel::create_process(&refused, kernel::kUpidGame, kGameTitle, false));
+        CHECK(reason == "MCP refuses to launch 00050000101ABC00: -262152" && !kernel::master_title());
+        kernel::crash_process = nullptr;
+        g_launch_result = 0;
+        sched_leave();
+    }
+    for (unsigned n = 0; n < 4; ++n) {
+        Process title;
+        title.mem = (uint8_t *)(PPC_DEFAULT_MEM_BASE * 2);
+        ProcessScope scope(&title);
+        sched_enter();
+        kernel::create_process(&title, kernel::kUpidGame, kGameTitle + n, false);
+        CHECK(kernel::master_title() == kGameTitle + n);
+        CHECK(kernel::in_foreground());
+        if (n % 2) CHECK(kernel::request_power_off() == &title);
+        title.exiting = true;
+        g_ended_mounts.clear();
+        kernel::reset_session();
+        CHECK(g_ended_mounts == std::vector<Process *>{&title});
+        CHECK(!kernel::master_title() && !kernel::request_power_off());
+        sched_leave();
+    }
+    g_ended_mounts.clear();
 }
 
 void test_boot() {
@@ -514,6 +550,7 @@ bool started(Process &process) { return std::find(g_started.begin(), g_started.e
 uint64_t g_shown_title;
 std::vector<uint64_t> g_missing;
 int g_leaves = 0;
+uint64_t g_uncompiled;
 // How the loader answers a launch that needs a compile, which it is asked without the runtime lock.
 std::function<kernel::Compiled()> g_compile = [] { return kernel::Compiled::NotOffered; };
 std::vector<uint64_t> g_compiles;
@@ -630,6 +667,7 @@ template <kernel::Compiled Outcome, bool Menu> void test_compile_ends() {
     g_menu_available = Menu;
     g_compile = [] { return Outcome; };
     CHECK(launch_game() == 0);
+    CHECK(g_uncompiled == (Outcome == kernel::Compiled::NotOffered ? kGameTitle : 0));
     CHECK(message(g_master) == kernel::kExit && !g_leaves);
     CHECK(launch_game() == 0 && message(g_master) == kernel::kNoMessage && !g_leaves);
     exit_title(g_master);
@@ -670,7 +708,7 @@ void test_launch() {
     sched_enter();
     kernel::boot_system({load, start, [] { return kSettingsTitle; }, [](Process *) { g_shown_title = kernel::master_title(); },
                          has_title, [] { return kMenuTitle; }, [](uint64_t title) { g_missing.push_back(title); },
-                         [] { g_leaves++; }, compile});
+                         [] { g_leaves++; }, compile, [](uint64_t id) { g_uncompiled = id; }});
     CHECK(kernel::has_home_menu());
     sched_leave();
     // test_waits left the master's switch to root pending.
@@ -1246,6 +1284,7 @@ int main() {
         ProcessScope other(&g_master);
         CHECK(fast(0x17) == 0);
     }
+    test_session_reset();
     test_boot();
     test_master_switch();
     test_waits();

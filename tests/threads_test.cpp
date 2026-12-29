@@ -6,6 +6,7 @@
 #include <chrono>
 #include <dirent.h>
 #include <latch>
+#include <fstream>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -18,7 +19,12 @@ __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
 void fatal(const char *, ...) { abort(); }
 void log_line(const char *, ...) {}
-void crash_thread_init() {}
+extern "C" RecompBundle *fault_test_bundle();
+extern "C" void fault_test_read(const uint8_t *);
+const char *hle_name(uint32_t, bool &) { return nullptr; }
+uint64_t title_id() { return current_bundle().title_id; }
+char crash_directory[] = "/tmp/cafe-thread-crash-XXXXXX";
+std::string default_output_dir() { return crash_directory; }
 bool gx2::finish_renderer() { return host_workers.empty(); }
 namespace display {
 int run(bool *user_quit) {
@@ -70,7 +76,7 @@ constexpr uint32_t kFakeCreateThreadType = 0x101C;
 constexpr uint32_t kFakeSetThreadName = 0x1020, kFakeResumeThread = 0x1024, kFakeSysEntry = 0x1028;
 constexpr uint32_t kMutexA = 0x30000000, kMutexB = 0x30000100, kMutexC = 0x30000200, kEvent = 0x30000300;
 constexpr uint32_t kAlarm = 0x30000400;
-constexpr uint32_t kRearmOtherAlarm = 0x1030, kTimedWait = 0x1034;
+constexpr uint32_t kRearmOtherAlarm = 0x1030, kTimedWait = 0x1034, kFault = 0x1038, kReturn = 0x103C;
 constexpr uint64_t kGuestTime = 5000000;
 std::atomic<int> g_alarm_fires, g_steps, g_woken, g_timed_result{-1}, g_alarm_slack;
 std::atomic<bool> g_waited, g_stop_steps;
@@ -176,6 +182,14 @@ void wait_forever(PPCContext *c) {
 
 ppc_func_t *ppc_lookup(uint32_t addr) {
     switch (addr) {
+    case kFault: return [](PPCContext *) {
+        sched_enter();
+        interrupts_block();
+        sched_leave();
+        fault_test_read(current_process().mem);
+        abort();
+    };
+    case kReturn: return [](PPCContext *c) { c->r[3] = 0; };
     case kGetTime: return get_time;
     case kAlarmCallback: return alarm_callback;
     case kRearmOtherAlarm: return rearm_other_alarm;
@@ -216,9 +230,10 @@ struct TestProcess {
     Process process;
     RecompBundle bundle{};
     GuestThread main;
-    TestProcess() {
-        process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
-                                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    explicit TestProcess(uint64_t address = 0) {
+        process.mem = (uint8_t *)mmap((void *)address, 1ull << 32, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+        if (process.mem == MAP_FAILED) abort();
         process.bundle = &bundle;
         process.system_arena.base = 0x40000000;
         main.process = &process;
@@ -713,6 +728,47 @@ int task_count() {
     return count;
 }
 
+// A fault while the title owns the interrupt gate must leave the next
+// title free to claim the same core. Its main return ends just that title.
+bool test_library_exit() {
+    alarm(5);
+    if (!mkdtemp(crash_directory)) return false;
+    crash_init();
+    static int reports;
+    kernel::crash_process = [](const char *message, const char *path) {
+        if (!sched_holds_lock()) abort();
+        if (current_bundle().entry == kFault) {
+            std::ifstream file(path);
+            std::string line;
+            if (!strstr(message, "guest address 00000000") || !std::getline(file, line) || line != message) abort();
+            if (unlink(path)) abort();
+            ++reports;
+        } else if (*message || *path) abort();
+        current_process().exiting = true;
+        wake_threads_for_exit();
+    };
+    for (uint32_t entry : {kFault, kReturn, kFault, kReturn}) {
+        // Use the real slot. An anonymous mapping can sit directly above
+        // the host stack, inside the stack-overflow guard.
+        TestProcess test(PPC_DEFAULT_MEM_BASE);
+        if (mprotect(test.process.mem, 4096, PROT_NONE)) return false;
+        test.process.recoverable = true;
+        auto *bundle = fault_test_bundle();
+        bundle->entry = entry;
+        test.process.bundle = bundle;
+        sched_enter();
+        ProcessScope::enter(&test.process);
+        start_host_thread(create_main_thread(entry));
+        ProcessScope::enter(nullptr);
+        auto &tables = g_tables.of(test.process);
+        while (tables.host_threads) sched_wait(&tables.host_threads);
+        if (!test.process.exiting || !tables.threads.empty() || g_interrupt_owner || g_core_owners[1]) return false;
+        sched_leave();
+        munmap(test.process.mem, 1ull << 32);
+    }
+    return reports == 2 && !rmdir(crash_directory);
+}
+
 bool test_display_exit() {
     alarm(5);
     TestProcess test;
@@ -805,10 +861,11 @@ bool test_coreinit_system_thread_entry() {
     g_running_ctx = &test.main.ctx;
     test.main.ctx.r[1] = 0x30010000;
     static std::atomic<int> runs{0};
-    const uint32_t index = g_coreinit_thread_bodies.size();
+    const uint32_t index = g_tables.of(test.process).coreinit_thread_bodies.size();
     test.enter();
     start_system_thread("once", [](PPCContext *) { runs++; }, -1, 16);
     test.leave();
+    ProcessScope scope(&test.process);
     for (uint32_t argument : {index + 1, 0xFFFFFFFFu, index, index}) {
         PPCContext c{};
         c.r[3] = argument;
@@ -965,7 +1022,7 @@ int main() {
     bool mutexes = run(test_mutexes_of_ended_threads);
     bool alarm = run(test_periodic_alarm);
     bool rearmed = run(test_alarm_rearmed_by_callback);
-    bool exited = run(test_exited_process_threads) && run(test_display_exit);
+    bool exited = run(test_exited_process_threads) && run(test_library_exit) && run(test_display_exit);
     bool paused = run(test_pause_resume_and_exit);
     bool band = run(test_coreinit_system_thread_band) && run(test_coreinit_system_thread_entry);
     bool capacity = run(test_queue_capacity);

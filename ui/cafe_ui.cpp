@@ -5,21 +5,17 @@
 #include "logs.h"
 #include "nandstore.h"
 #include "preferences.h"
-#include "remote.h"
 #include "screenawake.h"
 #include "session.h"
 #include "titles.h"
-#include "../runtime/title_link.h"
 #include "typeface.h"
 #include <QAnimationDriver>
-#include <QFileInfo>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QMouseEvent>
 #include <QPlatformSurfaceEvent>
 #include <QPointer>
-#include <QProcess>
 #include <QSettings>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
@@ -32,18 +28,12 @@
 #include <cstdio>
 #include <mutex>
 #include <vector>
-#ifdef Q_OS_UNIX
-#include <fcntl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 
 namespace {
 std::atomic<bool> quit_requested{false}, window_active{false};
 QPointer<QQuickView> main_view;
 std::mutex app_lock;
 QCoreApplication *running_app;
-remote::Client *title_client; // under app_lock
 bool controller_key; // main thread, while cafe_ui_key delivers a controller's key
 
 // cafe_ui_quit may come from any thread while the application is being set up or torn down.
@@ -62,12 +52,10 @@ struct AppScope {
 class AnimationClock : public QAnimationDriver {
     QTimer timer;
     QMetaObject::Connection rateChanged;
-    remote::Link &link;
-    qreal rate = 0;
+    const CafeUiHost &host;
 
     void setRate(qreal hz) {
-        rate = hz;
-        if (link.connected()) link.setting("screen.hz", hz);
+        host.setting(host.user, "screen.hz", hz);
         timer.setInterval(hz > 0 ? qMax(1, qRound(1000 / hz)) : 16);
     }
 
@@ -78,8 +66,7 @@ class AnimationClock : public QAnimationDriver {
     }
 
 public:
-    AnimationClock(QWindow &window, remote::Link &link) : link(link) {
-        connect(&link, &remote::Link::ready, this, [this] { this->link.setting("screen.hz", rate); });
+    AnimationClock(QWindow &window, const CafeUiHost &host) : host(host) {
         timer.setTimerType(Qt::PreciseTimer);
         followScreen(window.screen());
         connect(&window, &QWindow::screenChanged, this, &AnimationClock::followScreen);
@@ -212,50 +199,7 @@ extern "C" const char *const *cafe_ui_instance_extensions(uint32_t *count) {
     return pointers.data();
 }
 
-// The process of a title: no window, only a connection to the one that started it.
-int run_title(const CafeUiHost *host) {
-    int argc = 1;
-    char name[] = "cafe";
-    char *argv[] = {name, nullptr};
-    QCoreApplication app(argc, argv);
-    AppScope scope(&app);
-    const auto id = qEnvironmentVariable("CAFE_SESSION_TITLE").toULongLong(nullptr, 16);
-    bool found = !qEnvironmentVariableIsSet("CAFE_SESSION_TITLE"); // the one on the command line
-    for (uint32_t i = 0; i < host->library.title_count; ++i)
-        if (host->library.titles[i].id == id && qEnvironmentVariable("CAFE_SESSION_BUNDLE") == QString::fromUtf8(host->library.titles[i].name))
-            found = true;
-    if (!found || !host->launch) return 1;
-    remote::input_target = CAFE_UI_INPUT_NONE;
-    remote::Client client(host);
-    {
-        std::lock_guard guard(app_lock);
-        title_client = &client;
-    }
-    // Without its window the title has no input and nobody to show. One that never had it did not start.
-    bool failed = false;
-    QObject::connect(&client, &remote::Channel::closed, &app, [&, host] {
-        if (client.heard()) return host->stop(host->user);
-        std::fprintf(stderr, "cafe: the title cannot reach its window\n");
-        failed = true;
-        app.exit(1);
-    });
-    if (title_link::window >= 0) client.take(title_link::window, id);
-    else client.connectTo(qEnvironmentVariable("CAFE_UI_WINDOW"), id);
-    QTimer events;
-    events.setTimerType(Qt::PreciseTimer);
-    events.setSingleShot(true);
-    QObject::connect(&events, &QTimer::timeout, &app, [&events, host] {
-        if (const int delay = host->poll_events(host->user)) events.start(delay);
-    });
-    events.start(0);
-    const int status = failed ? 1 : quit_requested ? 0 : app.exec();
-    std::lock_guard guard(app_lock);
-    title_client = nullptr;
-    return status;
-}
-
 extern "C" int cafe_ui_run(const CafeUiHost *host) {
-    if (qEnvironmentVariableIsSet("CAFE_UI_WINDOW")) return run_title(host);
     qputenv("QSG_RENDER_LOOP", "basic");
     int argc = 1;
     char name[] = "cafe";
@@ -265,8 +209,6 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     LogCapture logs;
     std::fprintf(stderr, "Cafe %s\n", host->version);
     AppScope scope(&app);
-    remote::Link link;
-    remote::Link::setCurrent(&link);
     QuitWatcher watcher;
     app.installEventFilter(&watcher);
     bool fullscreen = false; // whether the window was last asked to fill the screen
@@ -281,12 +223,10 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         std::fprintf(stderr, "cafe: cannot use the Vulkan instance\n");
         return 1;
     }
-    // Titles run in processes of their own: what the window asks of the host goes to the one running.
-    const CafeUiHost window_host = remote::through(*host, link);
-    GuestView::setHost(&window_host);
-    Session::setHost(&window_host);
-    Preferences::setHost(&window_host);
-    Controllers::setHost(&window_host);
+    GuestView::setHost(host);
+    Session::setHost(host);
+    Preferences::setHost(host);
+    Controllers::setHost(host);
     NandStore::setHost(&host->library);
     TitleLibrary::setHost(&host->library);
     TitleLibrary::setTitles(host->library.titles, host->library.title_count);
@@ -296,12 +236,12 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     NandStore::nameOf = [](const QString &id) { return TitleLibrary::name(id.toULongLong(nullptr, 16)); };
 
     NandStore::shaderEnvironment = Preferences::shaderEnvironment;
-    NandStore::isRunning = [&window_host](const QString &id) { return window_host.title_id(window_host.user) == id.toULongLong(nullptr, 16); };
+    NandStore::isRunning = [host](const QString &id) { return host->title_id(host->user) == id.toULongLong(nullptr, 16); };
 
     ScreenAwake awake;
     TeardownHold teardown;
     QQuickView view;
-    AnimationClock clock(view, link);
+    AnimationClock clock(view, *host);
 #ifdef CAFE_QML_DIR
     view.engine()->addImportPath(QStringLiteral(CAFE_QML_DIR));
 #endif
@@ -415,115 +355,24 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
             preferences->set("fullscreen", fullscreen = visibility == QWindow::FullScreen);
     });
     auto *session = view.rootObject()->findChild<Session *>();
-    QString failure, report, uncompiled;
-    QProcess runtime;
-    link.follow(&runtime);
-    // Passed on and not shared: a title that has the terminal can read what the user types there.
-    const auto read_output = [&runtime] {
-        const QByteArray text = runtime.readAllStandardOutput();
-        std::fwrite(text.constData(), 1, size_t(text.size()), stdout);
-        std::fflush(stdout);
+    const auto prepare = [host, nand] {
+        if (!qEnvironmentVariableIsSet("RECOMP_FW_IMG") && nand->hasFirmware())
+            qputenv("RECOMP_FW_IMG", nand->firmwarePath().toUtf8());
+        host->text(host->user, "audio.device", Preferences::outputDevice().constData());
     };
-    QObject::connect(&runtime, &QProcess::readyReadStandardOutput, &view, read_output);
-    const auto read_errors = [&] {
-        for (QByteArray line; runtime_line(runtime, runtime.state() == QProcess::NotRunning, line);) {
-            std::fwrite(line.constData(), 1, line.size(), stderr);
-            if (line.startsWith("fatal [") || line.startsWith("crash ["))
-                failure = QString::fromUtf8(line.left(512)).trimmed();
-            else if (const QString file = crash_report_file(QString::fromUtf8(line)); !file.isEmpty())
-                report = QFileInfo(file).absoluteFilePath();
-            else if (!uncompiled_title(QString::fromUtf8(line)).isEmpty())
-                uncompiled = QString::fromUtf8(line).trimmed();
-        }
-    };
-    runtime.setReadChannel(QProcess::StandardError);
-    QObject::connect(&runtime, &QProcess::readyReadStandardError, &view, read_errors);
-    const auto restore = [&](const QString &error) {
-        link.close();
-        host->close_title(host->user);
-        GuestView::frameReady();
-        const QString crashed = !error.isEmpty() && !report.isEmpty() ? crash_report_title(report) : QString();
-        session->returned(error, error.isEmpty() ? QString() : report, crashed);
-    };
-    QObject::connect(&runtime, &QProcess::finished, &view, [&, read_output, read_errors, restore](int code, QProcess::ExitStatus how) {
-        read_output();
-        read_errors();
-        if (failure.isEmpty() && (code || how == QProcess::CrashExit))
-            failure = how == QProcess::CrashExit ? QStringLiteral("The runtime crashed.")
-                                                 : QStringLiteral("The runtime exited with code %1.").arg(code);
-        if (!host->launch) return app.exit(how == QProcess::CrashExit ? 1 : code);
-        restore(link.stopped() ? QString() : failure.isEmpty() ? uncompiled : failure);
-    });
-    QObject::connect(&runtime, &QProcess::errorOccurred, &view, [&, restore](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart) return;
-        if (host->launch) return restore(runtime.errorString());
-        std::fprintf(stderr, "cafe: cannot start the title: %s\n", qPrintable(runtime.errorString()));
-        app.exit(1);
-    });
-    // The title takes up the settings the library holds, once it is listening.
-    QObject::connect(&link, &remote::Link::ready, preferences, [preferences, controllers, &link] {
+    QObject::connect(session, &Session::launchRequested, &view, [=](const QString &id, const QString &) {
+        QSettings("cafe", "cafe").sync();
+        Preferences::applyGameSettings(id);
         preferences->resend();
         controllers->resend();
-        GuestView::syncInput();
-        link.start();
-        GuestView::frameReady(); // the views ask the title for their pictures
+        prepare();
+        host->launch(host->user, id.toULongLong(nullptr, 16));
     });
-    QObject::connect(&link, &remote::Link::pictureArrived, &view, &GuestView::frameReady);
-    QObject::connect(&link, &remote::Link::mouseWanted, &view, &GuestView::syncMouse);
-    // A title that crashes right after switching is reported under the title it switched to.
-    QObject::connect(&link, &remote::Link::titleArrived, session, &Session::refresh);
-    QObject::connect(&link, &remote::Link::titleMissing, session, &Session::missing);
-    QObject::connect(&link, &remote::Link::titleWanted, session, &Session::compile);
-    // Returns why it cannot start the title, or nothing.
-    const auto start = [&](QProcessEnvironment env, const QStringList &arguments) {
-        QSettings("cafe", "cafe").sync();
-        failure.clear();
-        report.clear();
-        uncompiled.clear();
-        const QString socket = link.open();
-        if (socket.isEmpty()) return QStringLiteral("Cannot listen for the runtime.");
-        env.remove("CAFE_STDERR_FD");
-        env.insert("CAFE_UI_WINDOW", socket);
-        // The firmware may have moved since IOSU was built from it.
-        if (!env.contains("RECOMP_FW_IMG") && nand->hasFirmware()) env.insert("RECOMP_FW_IMG", nand->firmwarePath());
-        const QByteArray speaker = env.contains("RECOMP_AUDIO_OUTPUT") ? env.value("RECOMP_AUDIO_OUTPUT").toUtf8()
-                                                                      : Preferences::saved("outputDevice").toString().toUtf8();
-        int shared = -1;
-        if (!host->open_title(host->user, speaker.constData(), &shared))
-            return QStringLiteral("Cannot share memory with the runtime.");
-        link.ownControllers(shared >= 0);
-#ifdef Q_OS_UNIX
-        if (shared >= 0) env.insert(title_link::kVariable, QString::number(shared));
-        runtime.setChildProcessModifier([shared] {
-#ifdef Q_OS_LINUX
-            // A lock does not cover what is already open, such as the terminal or log file behind this process's stderr.
-            syscall(SYS_close_range, 3, ~0u, 4 /* CLOSE_RANGE_CLOEXEC */);
-#endif
-            if (shared >= 0) fcntl(shared, F_SETFD, 0);
-        });
-#endif
-        runtime.setProcessEnvironment(env);
-        runtime.start(QCoreApplication::applicationFilePath(), arguments);
-        return QString();
-    };
-    QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &) {
-        auto env = Preferences::gameEnvironment();
-        env.insert("CAFE_SESSION_TITLE", id);
-        for (uint32_t i = 0; i < host->library.title_count; ++i)
-            if (host->library.titles[i].id == id.toULongLong(nullptr, 16))
-                env.insert("CAFE_SESSION_BUNDLE", QString::fromUtf8(host->library.titles[i].name));
-        if (const QString error = start(env, {}); !error.isEmpty()) restore(error);
-    });
-    if (!host->launch) {
-        const QString bundle = QString::fromLocal8Bit(host->bundle);
-        const QString error = start(Preferences::gameEnvironment(), bundle.isEmpty() ? QStringList() : QStringList(bundle));
-        if (!error.isEmpty()) {
-            std::fprintf(stderr, "cafe: %s\n", qPrintable(error));
-            return 1;
-        }
+    if (host->boot) {
+        prepare();
+        host->boot(host->user);
     }
     install_dev_hooks(view, gamepad_view);
-    if (quit_requested) return 0;
     QTimer events;
     events.setTimerType(Qt::PreciseTimer);
     events.setSingleShot(true);
@@ -531,10 +380,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         if (const int delay = host->poll_events(host->user)) events.start(delay);
     });
     events.start(0);
-    const int status = app.exec();
-    QObject::disconnect(&runtime, nullptr, &view, nullptr);
-    link.stop();
-    if (link.running() && !runtime.waitForFinished(5000)) runtime.kill();
+    const int status = quit_requested ? 0 : app.exec();
     window_active = false;
     teardown.take();
     return status;
@@ -552,13 +398,11 @@ extern "C" void cafe_ui_quit() {
 
 extern "C" void cafe_ui_frame_ready() {
     std::lock_guard guard(app_lock);
-    if (title_client) title_client->frameReady();
-    else GuestView::frameReady();
+    GuestView::frameReady();
 }
 
 extern "C" void cafe_ui_missing_title(uint64_t id, bool home_pressed) {
     std::lock_guard guard(app_lock);
-    if (title_client) return title_client->missingTitle(id, home_pressed);
     if (!running_app) return;
     QMetaObject::invokeMethod(running_app, [id, home_pressed] {
         if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id, home_pressed);
@@ -567,12 +411,26 @@ extern "C" void cafe_ui_missing_title(uint64_t id, bool home_pressed) {
 
 extern "C" bool cafe_ui_compile_title(uint64_t id) {
     std::lock_guard guard(app_lock);
-    if (title_client) title_client->compileTitle(id);
-    return title_client;
+    if (!running_app) return false;
+    QMetaObject::invokeMethod(running_app, [id] {
+        if (main_view) main_view->rootObject()->findChild<Session *>()->compile(id);
+    }, Qt::QueuedConnection);
+    return true;
+}
+
+static void title_returned(const char *message, const char *path) {
+    std::lock_guard guard(app_lock);
+    if (!running_app) return;
+    QMetaObject::invokeMethod(running_app, [error = QString::fromUtf8(message), report = QString::fromUtf8(path)] {
+        if (!main_view) return;
+        GuestView::endSession();
+        Preferences::applyGameSettings({});
+        auto *session = main_view->rootObject()->findChild<Session *>();
+        session->returned(error, report, report.isEmpty() ? QString() : crash_report_title(report));
+    }, Qt::QueuedConnection);
 }
 
 extern "C" int cafe_ui_input_target() {
-    if (const int target = remote::input_target; target >= 0) return target;
     if (Controllers::capturing()) return CAFE_UI_INPUT_NONE;
     if (GuestView::hasInput()) return CAFE_UI_INPUT_GUEST;
     return window_active ? CAFE_UI_INPUT_MENU : CAFE_UI_INPUT_NONE;
@@ -610,6 +468,6 @@ extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
 int main(int argc, char **argv) {
     const CafeFrontend frontend{cafe_ui_environment, cafe_ui_instance_extensions, cafe_ui_run, cafe_ui_quit,
                                 cafe_ui_frame_ready, cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title,
-                                cafe_ui_compile_title};
+                                cafe_ui_compile_title, title_returned};
     return runtime_main(argc, argv, &frontend);
 }

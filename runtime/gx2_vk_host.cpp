@@ -5,12 +5,12 @@
 #include "gx2_vk_display.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
+#include "gx2_vk_pipeline.h"
 #include "kernel.h"
 #include "mods.h"
 #include "platform.h"
 #include "runtime.h"
 #include "swkbd.h"
-#include "title_link.h"
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
@@ -67,12 +67,9 @@ struct Session {
     Recorder presenter{device};
     Display display{device, presenter, window.get()};
     // The lock refuses controllers to a headless run, and SDL would look for them again on every pass.
-    pad::Gamepads pads{!title_link::title_side && !offscreen()};
-    // The title that runs in a process of its own, in the window's.
-    std::unique_ptr<title_link::Window> title;
+    pad::Gamepads pads{!offscreen()};
     pad::Router router;
     pad::SharedTuning tuning;
-    std::vector<uint8_t> captured;
     std::vector<pad::Gamepads::Info> controllers;
     std::vector<CafeUiController> controllers_ui;
     std::string setup_mapping;
@@ -103,8 +100,7 @@ struct Session {
         auto state = router.update(menu, guest, target, SDL_GetTicks(), keys);
         auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
         on_pad(state, motion);
-        if (title) title->memory().controller.write({state, motion});
-        pads.rumble(target == pad::Target::Guest && (title ? title->memory().rumble != 0 : g_input.rumble.on()));
+        pads.rumble(target == pad::Target::Guest && g_input.rumble.on());
         for (const auto &key : keys) send(key);
     }
 };
@@ -113,7 +109,7 @@ struct EventLoop {
     std::mutex mutex;
     std::condition_variable changed;
     std::thread::id main;
-    bool requested{}, redraw{}, quit{}, user_quit{}, closing{}, returned{};
+    bool requested{}, redraw{}, quit{}, user_quit{}, closing{}, returned{}, stopping{};
     int status{};
     Uint32 wake_event{};
     Process *owner{};
@@ -179,8 +175,6 @@ void report_start_failure() {
     } catch (...) {
     }
     fprintf(stderr, "fatal [host]: Cafe could not start Vulkan: %s\n", reason.c_str());
-    // The library shows the line above for a title that it started.
-    if (!loop.library.launch || std::getenv("CAFE_UI_WINDOW")) return;
     const std::string message = "Cafe needs a graphics card with Vulkan 1.2 and a driver for it. Install or update "
                                 "your graphics driver, then open Cafe again.\n\nVulkan did not start: " + reason;
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cafe", message.c_str(), nullptr))
@@ -209,7 +203,9 @@ void prepare_exec() {
 void apply_setting(Session &session, std::string_view name, double value) {
     auto &display = session.display;
     pad::Tuning tuned = session.tuning.load();
-    if (name == "volume") audio_set_volume(float(value));
+    if (name == "graphics.fastShaderMath") set_fast_shader_math(value != 0);
+    else if (name == "graphics.exactMultiplyAdd") set_exact_multiply_add(value != 0);
+    else if (name == "volume") audio_set_volume(float(value));
     else if (name == "volume.tv") audio_set_device_volume(0, float(value));
     else if (name == "volume.gamepad") audio_set_device_volume(1, float(value));
     else if (name == "audio.latency") audio_set_latency(int(value));
@@ -307,9 +303,6 @@ void request_quit(int status, bool user_quit) {
     if (loop.ui) loop.ui->quit();
 }
 
-// Milliseconds between two looks at the controllers for a title in another process.
-constexpr int kControllerPoll = 4;
-
 int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
@@ -349,13 +342,16 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         *count = uint32_t(loop.bundles_ui.size());
     };
     host.version = loop.version;
-    host.bundle = library.bundle.c_str();
+    if (library.boot) host.boot = [](void *) { loop.library.boot(); };
     host.isolation_problem = library.isolation_problem.c_str();
     host.library.build_id = library.build_id;
     host.library.iosu_build_id = library.iosu_build_id;
     if (library.launch) host.launch = [](void *, uint64_t id) {
-        std::lock_guard guard(loop.mutex);
-        if (loop.library.launch) loop.library.launch(id);
+        {
+            std::lock_guard guard(loop.mutex);
+            loop.stopping = false;
+        }
+        loop.library.launch(id);
     };
     host.setting = [](void *user, const char *key, double value) {
         apply_setting(*static_cast<Session *>(user), key, value);
@@ -365,7 +361,8 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         auto &pads = static_cast<Session *>(user)->pads;
         constexpr std::string_view profile = "pad.profile.";
         const std::string_view name = key;
-        if (name.starts_with(profile)) pads.set_profile(name.substr(profile.size()), value);
+        if (name == "audio.device") audio_prepare_output(value);
+        else if (name.starts_with(profile)) pads.set_profile(name.substr(profile.size()), value);
         else if (name == "pad.mapping" && !pads.add_mapping(value)) log_line("Cannot use a controller's saved layout: %s", SDL_GetError());
     };
     host.controllers = [](void *user, const CafeUiController **list, uint32_t *count) {
@@ -374,14 +371,6 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         *list = session.controllers_ui.data();
         *count = uint32_t(session.controllers_ui.size());
     };
-    host.open_title = [](void *user, const char *audio_device, int *file) {
-        auto &title = static_cast<Session *>(user)->title;
-        title.reset();
-        title = title_link::Window::open(audio_device);
-        *file = title ? title->file() : -1;
-        return title || !title_link::kWindowOwnsDevices;
-    };
-    host.close_title = [](void *user) { static_cast<Session *>(user)->title.reset(); };
     host.test_rumble = [](void *user, uint32_t id) { static_cast<Session *>(user)->pads.test_rumble(id); };
     host.controller_setup = [](void *user, CafeUiSetupAction action, uint32_t id, CafeUiSetup *out) {
         return setup_controller(*static_cast<Session *>(user), action, id, *out);
@@ -402,7 +391,7 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         reexec_self(g_startup_exe, arguments.data());
         quit(1);
     };
-    host.stop = [](void *) { request_quit(0, true); };
+    host.stop = [](void *) { leave(); };
     host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) {
         std::lock_guard guard(loop.mutex);
         // Late, or for another title.
@@ -427,17 +416,6 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
             return image != VK_NULL_HANDLE;
         } catch (const std::exception &e) {
             log_line("Frame composition failed: %s", e.what());
-            return false;
-        }
-    };
-    host.capture = [](void *user, uint32_t screens, uint32_t width, uint32_t height, const uint8_t **pixels) {
-        try {
-            auto &session = *static_cast<Session *>(user);
-            session.captured = session.display.ui_pixels(screens, {width, height});
-            *pixels = session.captured.data();
-            return !session.captured.empty();
-        } catch (const std::exception &e) {
-            log_line("Frame capture failed: %s", e.what());
             return false;
         }
     };
@@ -480,25 +458,18 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
             }
             session.pads.handle(event);
         }
-        // The window's process hands over the controllers and asks for their rumble as often.
-        if (title_link::title_side) {
-            title_link::title_side->rumble = g_input.rumble.on();
-            return kControllerPoll;
-        }
         const auto &ui = *loop.ui;
         const auto target = pad::Target(ui.input_target());
         session.route_pads(target, [&](const pad::MenuKey &key) {
             ui.key(key.key, key.down, key.repeat);
         });
-        if (session.title && target == pad::Target::Guest) return kControllerPoll;
         return session.pads.connected() || target == pad::Target::Guest ? 16 : 250;
     };
-    if (title_link::title_side) {
-        // For SIGTERM, which SDL turns into an event.
-        if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) log_line("SDL has no events: %s", SDL_GetError());
-        g_input.controller.follow([](pad::Sample &live) { title_link::title_side->controller.read(live); });
-    }
     const int status = ui.run(&host);
+    if (library.join) {
+        leave();
+        library.join();
+    }
     on_pad({});
     return status;
 }
@@ -586,7 +557,6 @@ int run(bool *user_quit) {
                 const CafeFrontend *ui = loop.ui;
                 auto options = Session::options(ui);
                 options.on_device = std::move(loop.on_device);
-                if (!options.on_device) options.on_device = std::move(loop.library.on_device);
                 loop.session = std::make_unique<Session>(loop.diagnostics, ui, std::move(options));
                 loop.session->display.set_owner(loop.owner);
                 if (!loop.ui) {
@@ -684,7 +654,28 @@ void close() {
 }
 
 void quit(int status) { request_quit(status, false); }
-void leave() { request_quit(0, true); }
+void leave() {
+    if (!loop.library.stop) return request_quit(0, true);
+    loop.library.stop();
+    std::lock_guard guard(loop.mutex);
+    loop.stopping = true;
+    if (loop.wanted_title) loop.compiled = kernel::Compiled::Stopped;
+    loop.wake();
+}
+
+void returned(const char *message, const char *report) {
+    // No more guest streams can open. Release the old output before Qt
+    // handles a queued launch, which may select another device.
+    audio_release_output();
+    std::lock_guard guard(loop.mutex);
+    CafeUiPerformance ignored;
+    frame_stats.poll(false, ignored);
+    g_input.buttons = 0;
+    g_input.controller.script({}, {});
+    g_input.touched = false;
+    g_input.rumble.stop();
+    if (!loop.quit && loop.ui && loop.ui->returned) loop.ui->returned(message, report);
+}
 
 void missing_title(uint64_t title, bool home_pressed) {
     std::lock_guard guard(loop.mutex);
@@ -693,7 +684,7 @@ void missing_title(uint64_t title, bool home_pressed) {
 
 kernel::Compiled compile_title(uint64_t title) {
     std::unique_lock guard(loop.mutex);
-    if (loop.quit) return kernel::Compiled::Stopped;
+    if (loop.quit || loop.stopping) return kernel::Compiled::Stopped;
     if (!loop.ui || !loop.ui->compile_title(title)) return kernel::Compiled::NotOffered;
     loop.compiled.reset();
     loop.wanted_title = title;

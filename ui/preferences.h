@@ -20,12 +20,12 @@ class Preferences : public QObject {
     // FrameTime, Lows, Graph, Gpu, Details, and Corner as 0 to 3 from the top left clockwise), audio, controls,
     // keyboard ("bind.a" and so on, a Qt::Key), appearance, engine and debug.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
-    // The values that single games have of their own (rendererMode, resolutionScale, safeMode, exactMultiplyAdd,
+    // The values that single games have of their own (rendererMode, resolutionScale, exactMultiplyAdd,
     // fastShaderMath, gamepad and motion), by title ID in hex. What a game has none for follows values.
     Q_PROPERTY(QVariantMap games READ games NOTIFY changed)
     // Those that apply to the running title.
     Q_PROPERTY(QVariantMap runningOwn READ runningOwn NOTIFY changed)
-    // The title that runs, and the one its process was started with, or empty. They differ once a title has started
+    // The title that runs, and the one launched from the library, or empty. They differ once a title has started
     // another. What is read at start stays that of the first.
     Q_PROPERTY(QString runningTitle READ runningTitle WRITE setRunningTitle NOTIFY changed)
     Q_PROPERTY(QString startedTitle READ startedTitle WRITE setStartedTitle NOTIFY changed)
@@ -35,11 +35,8 @@ class Preferences : public QObject {
     Q_PROPERTY(bool appActive READ appActive WRITE setAppActive NOTIFY changed)
     // A key is being captured for a binding, so Escape belongs to that.
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY changed)
-    // A setting read only at start differs from the one this run started with, so it waits for a restart. With
-    // gamesApart, those that only a game reads do not.
+    // Settings tied to the window, device and console lifetime take effect on restart.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
-    // Each game runs in a process of its own, which reads the settings when it starts.
-    Q_PROPERTY(bool gamesApart READ gamesApart CONSTANT)
     // Whether a game that starts now is isolated: a variable set by hand wins.
     Q_PROPERTY(bool isolates READ isolates NOTIFY changed)
     // Why this system cannot isolate games, or empty.
@@ -57,11 +54,11 @@ class Preferences : public QObject {
 public:
     explicit Preferences(QObject *parent = nullptr);
     static void setHost(const CafeUiHost *host);
-    // The environment variables the saved engine settings stand for, read before anything else starts. In the
-    // process of a title (CAFE_SESSION_TITLE), its own values come first.
+    // Apply shared settings at startup, then select shader options between titles.
     static void exportEnvironment(void (*set)(const char *name, const char *value));
-    // This process's environment for a game's, without what exportEnvironment added: the settings may have
-    // changed since, and the game adds its own. Variables set by hand stay.
+    static void applyGameSettings(const QString &id);
+    static QByteArray outputDevice();
+    // Strip Cafe's own exports, keeping variables supplied by the user.
     static QProcessEnvironment gameEnvironment();
     // The environment to prepare a game's shaders in (id in hex), with the settings it will run with, or nothing
     // when they are not to be prepared.
@@ -78,7 +75,6 @@ public:
     bool appActive() const { return app_active; }
     bool capturing() const { return capture; }
     bool restartNeeded() const;
-    bool gamesApart() const;
     QString isolationProblem() const;
     static bool isolates();
     bool controllerInput() const { return controller_input; }

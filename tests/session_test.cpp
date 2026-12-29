@@ -37,6 +37,8 @@ int main(int argc, char **argv) {
     reported = 0x0005000010000002;
     session.refresh();
     session.started();
+    session.launch("0005000010000003", "Three");
+    assert(!session.starting() && session.title() == "Two");
     session.returned({});
 
     // The next title draws before the runtime reports it, then crashes without a report file.

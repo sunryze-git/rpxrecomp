@@ -8,7 +8,7 @@ in [Environment variables](environment.md).
 | [Virtual NAND](#virtual-nand) | One storage tree for every title, managed with `rpxrecomp nand` |
 | [Crash reports](#crash-reports) | What a fault prints and writes |
 | [Tracing intermittent bugs](#tracing-intermittent-bugs) | Recording a run's imports and frames |
-| [Isolation](#isolation) | What a title's process may reach on this computer |
+| [Isolation](#isolation) | Linux restrictions on the guest launch thread |
 | [Window and input](#window-and-input) | Layout, keyboard, controllers, motion and the Qt interface |
 | [Storage and `/vol`](#storage-and-vol) | Where guest paths land on the host |
 | [System configuration](#system-configuration) | UC settings and their files |
@@ -257,35 +257,22 @@ receives stay in the log.
 
 ## Isolation
 
-A title's process locks itself before it loads a bundle, a mod or a graphics driver (`runtime/isolation.cpp`), so a title that
-breaks out of the runtime does not get the user's permissions. It uses Landlock for files and a system call
-filter for the rest. No step can be undone, and the process ends if one fails.
+With Cafe's Qt interface, the guest and desktop interface run in one process. On Linux, Cafe applies Landlock and a system-call
+filter to the guest launch thread and threads created by it (`runtime/isolation.cpp`). Qt and Cafe's other threads stay unrestricted,
+so they can use the window system, audio devices, controllers and Vulkan.
 
-| A title's process can | It cannot |
-|---|---|
-| Read system files, its bundles and their recorded sources, the virtual NAND and mods | Open any other file |
-| Write saves and system settings in the NAND, logs, crash reports and shader caches | Write installed titles, `mods`, `nand.json` or bundles |
-| Use the graphics devices | Open input devices or a sound server. Its window has those |
-| Talk to its window, over a socket made before the lock | Connect to other local sockets, such as D-Bus or Wayland |
-| Use the network, if it is turned on | Start programs, or signal, trace, read or slow down other processes |
+These restrictions provide defense in depth. Guest and interface code share an address space, and the guest can reach memory,
+open file descriptors and process state belonging to Cafe. A native mod can run code in that same process. Bundle discovery and loading
+also run on the unrestricted host side. Only run bundles and native mods you trust. Cafe does not promise to contain hostile code.
 
-`runtime/title_rules.cpp` has the whole list. Files and folders named by [variables](environment.md) such as `RECOMP_SHOT_DIR` are added to it.
-The graphics driver keeps its shader cache in `~/.cache/rpxrecomp/latte/vulkan/driver`, not in the one it shares between programs.
+The restricted guest thread is limited to the files and devices named by `runtime/title_rules.cpp` and the environment variables documented
+in [the environment reference](environment.md). The system-call filter blocks starting programs and accessing other processes. Linux isolation
+requires kernel 6.2 or newer with Landlock enabled. Where it is unavailable, Cafe refuses to start a game unless you opt into
+**Run games without isolation** or set `RECOMP_ISOLATION=0`. Both options disable guest networking. The SDL window runs unrestricted
+and offline. Headless runs apply the restrictions to the whole process by default.
 
-These stay reachable:
-
-- everything in the NAND, including other titles' saves and the console's certificates
-- whether a file exists, with its size and dates
-- the kernel, through the graphics driver and the calls that are left. A flaw there is a way out
-- with the network on, other devices and services on this computer, if a title gets past the runtime's own checks
-
-It needs Linux 6.2 or newer with Landlock turned on. Elsewhere titles do not start, unless **Settings → Advanced → Run games without isolation**
-or `RECOMP_ISOLATION=0` allows it. They then have no network. That includes Windows. `CAFE_UI=sdl` runs without isolation too, since the
-process needs the desktop for its window.
-
-`cafe --prepare-shaders` locks itself in the same way.
-
-A headless run has no window to play its sound or read controllers, so it has neither.
+Thread restrictions cannot revoke descriptors opened before the guest starts, and do not prevent other threads in Cafe from accessing the same
+resources. `cafe --prepare-shaders` still uses the full process lock because it runs without the Qt interface.
 
 ## Window and input
 
@@ -446,7 +433,7 @@ Qt does not see SDL's events. In Qt mode, the window's process reads the control
 
 | State | Controller input goes to |
 |---|---|
-| A view of the guest has the keyboard focus | The guest, through the [memory the two processes share](#shared-memory) |
+| A view of the guest has the keyboard focus | The guest, directly through host input callbacks |
 | A window of Cafe is active and the guest does not have the focus | The menu, or the file or color picker that is open |
 | No window is active | Nowhere |
 
@@ -516,42 +503,30 @@ open or not. It goes on when neither needs the pause any more.
 This is a host pause, not a HOME ProcUI foreground release. It takes effect at once on every title,
 loading screens and titles that disable the HOME button included.
 
-#### Library and title process
+#### Library and guest session
 
 Started without arguments, Cafe lists loadable bundles and installed games that still need compiling.
 The [title catalog](../platform/titlecatalog.cpp) reads names from `meta.xml`. The
 [desktop model](../ui/titles.cpp) decodes `meta/iconTex.tga` icons and filters the list.
 
-Launching a title runs the whole system in a child process, so the window stays open and never
-changes. `cafe BUNDLE` and `RECOMP_COLDBOOT_TITLE` do the same without the library: the window starts that child at once with its
-own arguments, and closes with it and with its exit status. To debug such a title, attach to the child or use `CAFE_UI=sdl`,
-which keeps everything in one process.
+With the Qt interface, Cafe runs the guest and window in the same process. The renderer provides Qt a Vulkan image directly. SDL owns audio and
+controller devices, and input and settings reach the guest without process-to-process forwarding. IOSU stays loaded while PowerPC guest sessions
+are replaced. Stop waits for guest threads and GPU work before releasing the game's memory. Once IOSU is idle, Cafe suspends its scheduler
+and releases the storage lock. The next launch takes the lock before resuming IOSU. If IOSU is still busy after two seconds, Cafe keeps
+the lock to protect saves. In that case, close Cafe before changing console storage.
 
-The child has no window. Over a local socket (`ui/remote.cpp`), it:
-
-- composes the picture the window asks for and sends it as pixels
-- takes the window's input and settings
-- asks for a program for a game that the running title starts, and waits for the answer. The window's
-  process compiles it. The child then only adds the new bundle: it closes and replaces nothing it has loaded
+`cafe BUNDLE` and `RECOMP_COLDBOOT_TITLE` boot directly without the library and exit with the guest. `CAFE_UI=sdl` and headless mode retain their
+existing runtime paths.
 
 | Event | From the library | Direct boot |
 |---|---|---|
-| Stop, or the window's close button while a title runs | Asks if the title has drawn, then ends the child and returns to the library | Asks if the title has drawn, then exits |
-| The child crashes | Returns to the library with an error dialog and the runtime log | Exits with the title's status, or 1 if a signal ended it |
+| Stop | Ends the guest session and returns to the library | Ends the run |
+| Guest crash | Returns to the library with a crash report and error dialog | Ends the run with the guest crash report |
+| Cafe host crash | Writes a host crash report when possible, then exits Cafe | Same |
 
-##### Shared memory
-
-On Linux, the title's process opens no controller and no sound device. The window's process does, and shares one block of
-memory with it (`runtime/title_link.h`), which the title inherits as an open file:
-
-- **Controllers:** the window writes the GamePad's buttons, sticks and motion. The title reads them each time the guest asks. It
-  writes back whether the controllers should vibrate.
-- **Sound:** each process of the console has a ring that its audio thread fills. SDL's audio thread in the window adds them up
-  and plays them, so the ring takes the place of SDL's queue.
-
-If the block cannot be made, the title does not start. The window trusts nothing in it: it bounds every number, and the title
-cannot resize it. On Windows, and in
-the bare SDL window, the title opens its devices itself.
+Verified faults during direct translated guest execution and explicit guest traps are handled as guest crashes. Cafe records the report and asks
+the scheduler to end that guest session. Faults in host code, unsafe native callbacks, or other runtime failures remain Cafe crashes and exit the
+application. Cafe does not force-kill a hung guest process; it shares the host process and must rely on cooperative scheduler checkpoints.
 
 #### Settings
 
@@ -563,7 +538,7 @@ volume per device, GamePad placement, layout, order and size, scaling filter, in
 controller tuning, key bindings and the stylus. The UI stores them in `~/.config/cafe` and sends
 them all at start.
 
-**Engine settings** in **Settings → Advanced** are read once, at start:
+**Engine settings** in **Settings → Advanced** are read once, when the runtime starts:
 
 | Setting | Variable |
 |---|---|
@@ -571,7 +546,7 @@ them all at start.
 | Wait for shaders | `RECOMP_LATTE_SYNC_SHADERS` |
 | GPU texture conversion | `RECOMP_VK_GPU_DETILE` |
 | Internet access for games | `RECOMP_NETWORK` |
-| Run games without isolation | `RECOMP_ISOLATION` |
+| Restrict the Linux guest launch thread | `RECOMP_ISOLATION` |
 
 **Prepare shaders**, also there, has no variable. When it is on, Cafe runs `cafe --prepare-shaders` on a game after compiling
 it, with the settings that the game will run with. A failure is only logged. It is skipped for a running game and in
@@ -638,7 +613,7 @@ that theme's accent.
 
 ### Foreground switches
 
-When another process takes the foreground, the window keeps the last frame until the new owner
+When another guest process takes the foreground, the window keeps the last frame until the new owner
 flips a frame it copied to a scan buffer.
 
 A process that gives up the foreground saves the frame it shows, as GX2's foreground release does.

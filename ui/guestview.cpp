@@ -1,6 +1,5 @@
 #include "guestview.h"
 #include "latinkey.h"
-#include "remote.h"
 #include <QCoreApplication>
 #include <QFocusEvent>
 #include <QGuiApplication>
@@ -56,14 +55,6 @@ QVariantMap GuestView::performance(bool show) {
     return result;
 }
 
-void GuestView::syncInput() {
-    if (auto *link = remote::Link::current(); link && link->connected()) link->input(hasInput());
-}
-
-void GuestView::syncMouse() {
-    for (GuestView *view : views) view->updateCapture();
-}
-
 bool GuestView::hasInput() {
     std::lock_guard guard(active_lock);
     return std::ranges::any_of(views, [](GuestView *view) { return view->focused && view->has_frame; });
@@ -71,8 +62,6 @@ bool GuestView::hasInput() {
 
 GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
-    if (auto *link = remote::Link::current())
-        connect(link, &remote::Link::textFormChanged, this, &GuestView::updateTextForm);
     setAcceptedMouseButtons(Qt::AllButtons);
     capture.moved = [this](float dx, float dy) { mouse({.kind = CAFE_UI_MOUSE_MOVE, .x = dx, .y = dy}); };
     capture.changed = [this](bool captured) {
@@ -99,6 +88,20 @@ GuestView::~GuestView() {
     frame_pending = false; // a queued update for this view is dropped with it
 }
 
+void GuestView::endSession() {
+    // A pending launch can publish its first frame before the next scene update.
+    // Deliver the stopped state now so it cannot merge with that first frame.
+    for (GuestView *view : views) {
+        view->releaseInput();
+        view->updateTextForm();
+        if (view->has_frame.exchange(false)) {
+            view->updateCapture();
+            view->update();
+            emit view->liveChanged();
+        }
+    }
+}
+
 void GuestView::frameReady() {
     if (frame_pending.exchange(true)) return;
     std::lock_guard guard(active_lock);
@@ -110,6 +113,7 @@ void GuestView::frameReady() {
     for (GuestView *view : views)
         QMetaObject::invokeMethod(view, [view, last = view == views.back()] {
             if (last) frame_pending = false;
+            view->updateTextForm();
             view->update();
         }, Qt::QueuedConnection);
 }
@@ -178,7 +182,6 @@ void GuestView::focusInEvent(QFocusEvent *event) {
     focused = true;
     updateTextForm();
     showPointers();
-    syncInput();
     updateCapture();
     QQuickItem::focusInEvent(event);
 }
@@ -187,7 +190,6 @@ void GuestView::focusOutEvent(QFocusEvent *event) {
     focused = false;
     showPointers();
     releaseInput();
-    syncInput();
     updateCapture();
     QQuickItem::focusOutEvent(event);
 }
@@ -227,24 +229,9 @@ void GuestView::compose() {
     releaseQueue();
     const qreal ratio = window()->effectiveDevicePixelRatio();
     const uint32_t width = uint32_t(qRound(this->width() * ratio)), height = uint32_t(qRound(this->height() * ratio));
-    auto *link = remote::Link::current();
-    bool shown;
-    if (link && link->connected()) {
-        // The title runs in another process, which sends its picture as pixels.
-        if (width && height) link->want(uint32_t(screens_), width, height);
-        picture = link->frame(uint32_t(screens_));
-        picture_serial = link->serial(uint32_t(screens_));
-        frame.width = uint32_t(picture.width());
-        frame.height = uint32_t(picture.height());
-        shown = !picture.isNull();
-    } else {
-        picture = {};
-        picture_serial = 0;
-        shown = width && height && host->frame(host->user, uint32_t(screens_), width, height, &frame);
-    }
+    const bool shown = width && height && host->frame(host->user, uint32_t(screens_), width, height, &frame);
     if (shown != has_frame) {
         has_frame = shown;
-        syncInput();
         QMetaObject::invokeMethod(this, &GuestView::liveChanged, Qt::QueuedConnection);
     }
     updateCapture();
@@ -260,17 +247,10 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
         node = new QSGSimpleTextureNode;
         node->setOwnsTexture(true);
         node->setFiltering(QSGTexture::Linear);
-        texture_serial = 0;
     }
-    if (picture.isNull()) {
-        node->setTexture(QNativeInterface::QSGVulkanTexture::fromNative(
-            frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, window(), QSize(frame.width, frame.height),
-            QQuickWindow::TextureIsOpaque));
-        texture_serial = 0;
-    } else if (texture_serial != picture_serial) {
-        node->setTexture(window()->createTextureFromImage(picture, QQuickWindow::TextureIsOpaque));
-        texture_serial = picture_serial;
-    }
+    node->setTexture(QNativeInterface::QSGVulkanTexture::fromNative(
+        frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, window(), QSize(frame.width, frame.height),
+        QQuickWindow::TextureIsOpaque));
     node->setRect(boundingRect());
     return node;
 }

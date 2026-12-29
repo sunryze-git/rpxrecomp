@@ -85,6 +85,9 @@ void audio_set_latency(int level);
 void audio_set_resampler(int mode);
 // Which device's mix is heard: 0 both, 1 the TV, 2 the GamePad. Any thread.
 void audio_set_routing(int device);
+// Open the selected device before restricting the worker. Release it when all mixers have stopped.
+void audio_prepare_output(const char *wanted);
+void audio_release_output();
 // Releases the calling process's output device. Needs the runtime lock.
 void audio_close_stream();
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
@@ -126,8 +129,6 @@ uint32_t loaded_library_function(const char *library, const char *name);
 // A function the program exports, or 0.
 uint32_t program_export(const char *name);
 
-// The host directory that stands in for /vol: RECOMP_VOL, or vol beside the executable.
-const std::string &vol_root();
 // RECOMP_TITLE_ID, or the title ID the program was recompiled with.
 uint64_t title_id();
 // A renderer reached this frame of its program: RECOMP_TRACE=<frame> starts tracing at it, and
@@ -159,6 +160,7 @@ namespace swkbd { class Input; }
 // library implementations keep for it (ProcessLocal). Every host thread that runs guest code or
 // touches guest memory acts for one process, set with ProcessScope.
 struct Process {
+    bool recoverable = false; // The library can stop this guest without ending the host.
     static constexpr size_t kMaxLocals = 64;
     // Guest slots and host addresses can both be reused while a reply or a scan frame is pending.
     inline static std::atomic<uint64_t> next_instance{1};
@@ -289,6 +291,7 @@ bool sched_unlock_raw();
 void sched_relock_raw(bool was_locked);
 bool sched_holds_lock();
 struct FiberState : PPCFiberState {
+    bool in_host_callback = false;
     int32_t socket_error = 0;
 };
 // Used only by non-suspending helpers. Callers spanning guest code use c->fiber.
@@ -495,6 +498,7 @@ void guest_on_pause(void (*callback)(bool paused), bool locked = false);
 void sched_mark_pausable();
 // With the runtime lock held: the calling thread stops for good when its process is exiting.
 void stop_thread_if_exiting();
+[[noreturn]] void recover_guest_fault();
 // End the host through its display loop. Called under the runtime lock.
 [[noreturn]] void request_host_exit(int status);
 // Waits under the runtime lock for all host threads to stop. False if another caller reclaimed the slot.

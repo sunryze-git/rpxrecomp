@@ -93,7 +93,7 @@ Column {
     }
     SettingRow {
         title: "Output device"
-        detail: "Part of the device's name, as listed in the log. Empty uses the system default. " + (Preferences.gamesApart ? "Applies the next time a game starts." : "Needs a restart.")
+        detail: "Part of the device's name, as listed in the log. Empty uses the system default. Applies the next time a game starts."
         CafeTextField {
             width: 260
             Accessible.name: "Output device"

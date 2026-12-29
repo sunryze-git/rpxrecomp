@@ -161,7 +161,8 @@ void add_vol(isolation::Rules &rules, const std::string &vol) {
     std::error_code error;
     rules.read.push_back(vol);
     if (!fs::is_directory(vol, error)) return;
-    fs::create_directory(find(vol, "save"), error);
+    // /vol/save is an alias below the MLC, even for a standalone program.
+    fs::create_directory(find(vol, "storage_mlc01"), error);
     add_children(rules.write, vol, {"content", "code", "meta"});
 }
 
@@ -187,22 +188,25 @@ void add_output(isolation::Rules &rules, const std::string &cache) {
         else rules.write.push_back(folder);
     }
     // Beside this folder the cache holds programs that Cafe runs.
-    if (cache.empty()) return;
-    const std::string driver = cache + "/vulkan/driver";
-    fs::create_directories(driver, error);
-    rules.write.push_back(cache);
-    // The usual ones belong to every program of the user's.
-    setenv("MESA_SHADER_CACHE_DIR", driver.c_str(), 1);
-    setenv("__GL_SHADER_DISK_CACHE_PATH", driver.c_str(), 1);
+    if (!cache.empty()) rules.write.push_back(cache);
 }
 
 } // namespace
+
+void configure_driver_cache(const std::string &cache) {
+    if (cache.empty()) return;
+    std::error_code error;
+    const std::string driver = cache + "/vulkan/driver";
+    fs::create_directories(driver, error);
+    setenv("MESA_SHADER_CACHE_DIR", driver.c_str(), 1);
+    setenv("__GL_SHADER_DISK_CACHE_PATH", driver.c_str(), 1);
+}
 
 isolation::Rules title_rules(const TitleFolders &folders) {
     isolation::Rules rules;
     add_system(rules);
     add_programs(rules, folders);
-    if (folders.nand.empty()) add_vol(rules, folders.vol);
+    if (folders.nand.empty()) add_vol(rules, standalone_volume(folders.program));
     else add_storage(rules, folders.nand);
     if (!folders.mods.empty()) rules.read.push_back(folders.mods);
     add_output(rules, folders.shader_cache);

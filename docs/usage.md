@@ -140,8 +140,8 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
   A mod that gives itself an ID replaces the installed copy, stays on or off as that was, and keeps the old
   `mod.toml`, with any settings in it, as `mod.toml.previous` if the new one differs.
   The page says when a mod was made for another version of the game.
-  A mod with native code can change the saves of every game, and without [isolation](runtime.md#isolation) also your
-  own files. So it is imported turned off, and Cafe asks before it turns one on. An update of such a mod that changes any file but `mod.toml` is
+  A mod with native code can access Cafe's process memory and files. Linux guest-thread restrictions are not a security boundary against native
+  code. So it is imported turned off, and Cafe asks before it turns one on. An update of such a mod that changes any file but `mod.toml` is
   turned off again.
 - **Find mods**, beside Add mod, lists the mods for this game in the
   [mod catalog](https://github.com/sunryze-git/rpxrecomp-mods) and installs or updates them. An installed mod is on.
@@ -466,9 +466,7 @@ For a custom source build, use `make OUT=/path/to/build services runtime` and se
 `title list` prints one ID per line. With `--json` it includes names, product codes, update
 versions and DLC presence.
 
-`run` boots the system when given no bundle. It uses SDL3 and skips the library. In a window
-it runs the title in the same process, without [isolation](runtime.md#isolation) or guest network
-access. Set `SDL_VIDEO_DRIVER=offscreen` for a windowless run. To prepare shaders separately,
+`run` boots the system when given no bundle. It uses SDL3 and skips the library. Set `SDL_VIDEO_DRIVER=offscreen` for a windowless run. To prepare shaders separately,
 use `run --prepare-shaders <bundle> [workers]`.
 
 ### Console commands

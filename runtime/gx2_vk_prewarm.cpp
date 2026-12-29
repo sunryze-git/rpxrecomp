@@ -278,6 +278,6 @@ bool PipelineArchive::store(std::span<const WarmPipelineRecipe> recipes, std::sp
 }
 }
 
-std::function<void(gx2::vk::Device &)> gx2::prefetch_shaders(uint64_t title) {
-    return [title](vk::Device &device) { vk::PipelineArchive::prefetch(device,title); };
+void gx2::prefetch_shaders(vk::Device &device, uint64_t title) {
+    vk::PipelineArchive::prefetch(device, title);
 }

@@ -978,7 +978,6 @@ const char *readback_reason_name(ReadbackReason reason) {
     case ReadbackReason::StreamOut: return "stream_out";
     case ReadbackReason::Capture: return "capture";
     case ReadbackReason::ReadImage: return "read_image";
-    case ReadbackReason::UiPixels: return "ui_pixels";
     case ReadbackReason::CopyDepth: return "copy_depth";
     case ReadbackReason::Reinterpret: return "reinterpret";
     case ReadbackReason::ReloadReconciled: return "reload_reconciled";

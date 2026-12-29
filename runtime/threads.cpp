@@ -2,6 +2,7 @@
 #include "display.h"
 #include "frame_timeline.h"
 #include "gx2.h"
+#include "guest_fault.h"
 #include "kernel.h"
 #include "platform.h"
 #include "runtime.h"
@@ -82,6 +83,14 @@ void core_release() {
 // Where the calling host thread ends when its process exits: the bottom of its main function.
 thread_local jmp_buf *tls_stop;
 thread_local bool tls_holds_g_lock = false;
+thread_local bool tls_in_host_callback;
+
+// An HLE can call back into translated code, leaving native frames with cleanup
+// obligations on the stack. A fiber may resume that callback on another carrier.
+const int install_fault_check = (guest_fault::eligible = [] {
+    FiberState *fiber = current_fiber();
+    return !sched_holds_lock() && !(fiber ? fiber->in_host_callback : tls_in_host_callback);
+}, 0);
 
 void host_thread_ended(Process &process);
 
@@ -217,6 +226,8 @@ struct ThreadTables {
     GuestThread *alarm_thread = nullptr;
     uint64_t alarm_next_deadline = UINT64_MAX;
     uint32_t link_sleep_ticks = 0;
+    // The guest passes the index back to RecompSystemThreadEntry exactly once.
+    std::vector<void (*)(PPCContext *)> coreinit_thread_bodies;
     // The host threads that run its guest threads.
     uint32_t host_threads = 0;
 };
@@ -274,8 +285,16 @@ void *thread_main(void *arg) {
     ProcessScope scope(thread->process);
     crash_thread_init();
     jmp_buf stop;
-    if (_setjmp(stop)) return nullptr;
+    if (_setjmp(stop)) {
+        guest_fault::disarm();
+        return nullptr;
+    }
     tls_stop = &stop;
+    guest_fault::Boundary boundary;
+    if (thread->process->recoverable && kernel::crash_process) {
+        if (GUEST_FAULT_SETJMP(boundary)) recover_guest_fault();
+        guest_fault::arm(boundary, thread->process->bundle, thread->process->mem);
+    }
     sched_enter();
     core_acquire();
     ppc_apply_rounding(thread->ctx.fpscr);
@@ -285,10 +304,14 @@ void *thread_main(void *arg) {
     }
     sched_leave();
     ppc_lookup(thread->entry)(&thread->ctx);
+    guest_fault::disarm();
     sched_enter();
     finish_thread(thread);
     // A title returning from its main function ends its process; in the whole system root goes on.
-    if (thread == g_tables->main_thread && kernel::exit_process()) stop_if_exiting();
+    if (thread == g_tables->main_thread) {
+        if (kernel::exit_process()) stop_if_exiting();
+        if (thread->process->recoverable && kernel::crash_process) request_host_exit(int(thread->ctx.r[3]));
+    }
     host_thread_ended(*thread->process);
     sched_leave();
     return nullptr;
@@ -639,10 +662,6 @@ void *system_thread_main(void *arg) {
     return nullptr;
 }
 
-// The bodies of system threads on the recompiled coreinit, indexed by their entry's argument, and
-// null once run. Under the runtime lock.
-std::vector<void (*)(PPCContext *)> g_coreinit_thread_bodies;
-
 void start_coreinit_thread(const char *name, void (*body)(PPCContext *), int core, uint32_t priority) {
     PPCContext *c = kernel::running_context();
     if (!c) fatal("system thread %s started outside a context", name);
@@ -650,8 +669,8 @@ void start_coreinit_thread(const char *name, void (*body)(PPCContext *), int cor
     uint32_t stack = system_arena().alloc(kStackSize, 16), thread = system_arena().alloc(kThreadStructSize, 8);
     uint32_t label = system_arena().alloc(strlen(name) + 1, 4);
     strcpy((char *)MEM(label), name);
-    uint32_t index = g_coreinit_thread_bodies.size();
-    g_coreinit_thread_bodies.push_back(body);
+    uint32_t index = g_tables->coreinit_thread_bodies.size();
+    g_tables->coreinit_thread_bodies.push_back(body);
     uint32_t create = bundle_link("OSCreateThreadType");
     uint32_t set_name = bundle_link("OSSetThreadName");
     uint32_t resume = bundle_link("OSResumeThread"), entry = hle_address("RecompSystemThreadEntry");
@@ -689,7 +708,7 @@ HLE_UNLOCKED(RecompSystemThreadEntry) {
     // start a second service loop.
     void (*body)(PPCContext *) = nullptr;
     sched_enter();
-    if (ARG(0) < g_coreinit_thread_bodies.size()) body = std::exchange(g_coreinit_thread_bodies[ARG(0)], nullptr);
+    if (ARG(0) < g_tables->coreinit_thread_bodies.size()) body = std::exchange(g_tables->coreinit_thread_bodies[ARG(0)], nullptr);
     sched_leave();
     if (body) body(c);
 }
@@ -1026,9 +1045,13 @@ uint32_t guest_call(PPCContext *c, uint32_t addr, uint32_t a0, uint32_t a1, uint
     c->r[5] = a2;
     c->r[6] = a3;
     const char *outer = host_function(c);
+    bool &nested = c->fiber ? static_cast<FiberState *>(c->fiber)->in_host_callback : tls_in_host_callback;
+    const bool was_nested = nested;
+    nested = true;
     host_function(c) = nullptr;
     ppc_lookup(addr)(c);
     host_function(c) = outer;
+    nested = was_nested;
     return c->r[3];
 }
 
@@ -1049,6 +1072,19 @@ GuestThread *create_main_thread(uint32_t entry) {
 } // namespace
 
 void stop_thread_if_exiting() { stop_if_exiting(); }
+
+// Back on the host thread's own stack, outside the signal handler. Lock without
+// waiting for a paused game. Another core may already have initiated the exit.
+[[noreturn]] void recover_guest_fault() {
+    guest_fault::disarm();
+    sched_relock_raw(true);
+    if (!current_process().exiting) {
+        auto report = guest_fault::report();
+        kernel::crash_process(report.message.c_str(), report.path.c_str());
+    }
+    stop_if_exiting();
+    fatal("the scheduler could not stop a faulted title");
+}
 
 bool wait_threads_stopped(Process &process) {
     uint64_t instance = process.instance;
@@ -1087,6 +1123,11 @@ void threads_start_main(uint32_t entry) {
 }
 
 [[noreturn]] void request_host_exit(int status) {
+    if (tls_process && tls_process->recoverable && kernel::crash_process) {
+        kernel::crash_process(status ? "The guest exited with a failure." : "", "");
+        stop_if_exiting();
+        fatal("the scheduler could not stop an exiting title");
+    }
     display::quit(status);
     core_release();
     sched_leave();
@@ -1188,6 +1229,10 @@ HLE(OSJoinThread) {
 HLE(OSExitThread) {
     tls_thread->ctx.r[3] = ARG(0);
     finish_thread(tls_thread);
+    if (tls_thread == g_tables->main_thread && tls_thread->process->recoverable && kernel::crash_process) {
+        if (kernel::exit_process()) stop_if_exiting();
+        request_host_exit(int(tls_thread->ctx.r[3]));
+    }
     if (tls_stop) host_thread_ended(*tls_thread->process);
     sched_leave();
     pthread_exit(nullptr);

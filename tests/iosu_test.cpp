@@ -734,6 +734,18 @@ int main() {
         return 2;
     }
     test_host_threads();
+    // Late completions can queue work while the library owns storage. It
+    // must not dispatch until the console has reacquired the tree.
+    CHECK(iosu::park());
+    iosu::Thread queued{};
+    queued.priority = 2;
+    {
+        iosu::Lock lock(iosu::g_kernel);
+        iosu::make_ready(&queued);
+        CHECK(!iosu::current() && queued.in_ready);
+    }
+    iosu::resume();
+    CHECK(iosu::current() == &queued && !queued.in_ready);
     iosu::Thread thread;
     iosu::g_current = &thread;
     thread.pid = 1;

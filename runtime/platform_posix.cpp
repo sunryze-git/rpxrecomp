@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <link.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -65,6 +66,36 @@ void library_close(void *library) { dlclose(library); }
 std::string library_error() {
     const char *text = dlerror();
     return text ? text : "";
+}
+
+bool bundle_code(const void *symbol, uintptr_t &begin, uintptr_t &end) {
+    struct Search {
+        uintptr_t symbol, begin, end;
+    } search{uintptr_t(symbol), 0, 0};
+    dl_iterate_phdr([](dl_phdr_info *image, size_t, void *data) {
+        if (!image->dlpi_name || !*image->dlpi_name) return 0; // Cafe itself
+        auto &query = *static_cast<Search *>(data);
+        uintptr_t first = 0, last = 0;
+        bool found = false;
+        for (unsigned i = 0; i < image->dlpi_phnum; ++i) {
+            const auto &header = image->dlpi_phdr[i];
+            if (header.p_type != PT_LOAD) continue;
+            const auto base = image->dlpi_addr + header.p_vaddr;
+            if (query.symbol - base < header.p_memsz) found = true;
+            if (header.p_flags & PF_X) {
+                if (first) return 0; // refuse ambiguous layouts
+                first = base;
+                last = base + header.p_memsz;
+            }
+        }
+        if (!found || !first) return 0;
+        query.begin = first;
+        query.end = last;
+        return 1;
+    }, &search);
+    begin = search.begin;
+    end = search.end;
+    return begin != 0;
 }
 
 bool locate(const void *address, Location &out) {
