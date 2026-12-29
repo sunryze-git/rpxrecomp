@@ -1054,16 +1054,9 @@ void fast_call(PPCContext *c, Cores &cores, Core &core, uint32_t addr) {
     switch (c->r[0] & 0x1F) {
     case 6:
         load(c, c->r[3]);
-    case 7:
-        c->r[4] = ld32(core_word(c->core, kWordEnabled));
-        c->r[3] = msr(c->core);
-        return;
     case 8:
         set_current(core, c->r[3]);
         if (c->r[4]) load(c, c->r[3]);
-        return;
-    case 9:
-        c->r[3] = core.fpu_owner;
         return;
     case 0xA:
         set_fpu_owner(core, c->core, c->r[3]);
@@ -1349,7 +1342,7 @@ bool context_syscall(PPCContext *c, uint32_t addr) {
     sched_enter();
     Cores &cores = *g_cores;
     Core &core = cores.core[c->core];
-    if (log_enabled() && (fast != 7 && fast != 9))
+    if (log_enabled())
         log("c%u sc %X(%08X, %08X, %08X) at %08X", c->core, r0, c->r[3], c->r[4], c->r[5], addr);
     if (fast) {
         fast_call(c, cores, core, addr);
