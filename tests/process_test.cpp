@@ -291,7 +291,7 @@ static void check_bundle_scan() {
     assert(iosu_library() == (root / "iosu/iosu.so").string());
     setenv("RECOMP_IOSU", (root / "iosu/iosu.so").c_str(), 1);
     assert(iosu_library() == (root / "iosu/iosu.so").string());
-    unsetenv("RECOMP_IOSU");
+    // Keep IOSU in the fixture so bundle_states cannot find a local build beside the test.
     fs::remove_all(root / "bundles");
     scan_titles();
     assert(skipped_bundle().empty() && bundle_states().empty());
@@ -347,7 +347,7 @@ static void check_bundle_scan() {
     fs::remove(game);
     scan_titles();
     assert(g_titles.empty() && g_scanned.empty());
-    for (const char *name : {"XDG_CACHE_HOME", "RECOMP_ROOT", "RECOMP_BUNDLES"}) unsetenv(name);
+    for (const char *name : {"XDG_CACHE_HOME", "RECOMP_ROOT", "RECOMP_BUNDLES", "RECOMP_IOSU"}) unsetenv(name);
     fs::remove_all(root);
 }
 
