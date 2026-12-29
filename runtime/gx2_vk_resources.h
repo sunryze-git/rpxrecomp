@@ -686,7 +686,7 @@ private:
     std::shared_ptr<SamplerMap> samplers = std::make_shared<SamplerMap>();
     uint64_t sampler_epoch{};
     const std::shared_ptr<Sampler> &sampler_owner(const SamplerKey &key);
-    static uint32_t anisotropy_flags(uint32_t mode, bool linear_allowed, bool compare);
+    static uint32_t anisotropy_flags(uint32_t mode, uint32_t lod, bool linear_allowed, bool compare, bool mipmapped);
     uint32_t custom_border_samplers{};
     std::map<abi::NumericClass,FullscreenCopyRecipe> copy_shaders;
     std::map<std::pair<VkFormat,VkSampleCountFlagBits>,std::shared_ptr<Pipeline>> copy_pipelines;
@@ -932,9 +932,10 @@ public:
     SamplerResolution resolve_sampler(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int,
                                       bool can_soft_border, uint32_t view_swizzle,
                                       const std::array<uint32_t, 4> &border, bool border_exact,
-                                      VkFormat view_format = VK_FORMAT_UNDEFINED) const;
+                                      VkFormat view_format = VK_FORMAT_UNDEFINED, bool mipmapped = true) const;
     // The key of a sampler whose wraps need no border.
-    static SamplerKey plain_sampler_key(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int);
+    static SamplerKey plain_sampler_key(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int,
+                                        bool mipmapped = true);
     Sampler &sampler_fast(const SamplerKey &key) { return *sampler_owner(key); }
     void retain_samplers();
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const SamplerKey &key);

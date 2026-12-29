@@ -191,8 +191,9 @@ Settings → Graphics → Anisotropic filtering takes up to 2, 4, 8 or 16 sample
 slope, so floors and walls seen at an angle stay sharp. A valid `RECOMP_LATTE_ANISOTROPY` (1, 2, 4, 8
 or 16) sets the same level and overrides the setting.
 
-- It applies to samplers with linear minification and mipmaps, and not to depth comparisons, so
-  point-sampled text and sprites keep their look.
+- It applies to samplers with linear minification and a non-empty LOD range on mipmapped 2D, 3D and
+  cube textures, and not to depth comparisons, 1D textures or single-level views, so point-sampled
+  text, sprites and single-mip render targets keep their look.
 - The device's limit caps the level, and devices without `samplerAnisotropy` ignore it.
 - Off turns anisotropic filtering off.
 - At every level, the setting ignores the anisotropy ratio a title asks for.

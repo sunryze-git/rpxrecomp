@@ -1914,6 +1914,7 @@ struct Raster::Impl {
         uint32_t slot;
         VkFormat format;
         uint64_t graphics;
+        bool mipmapped;
     };
     // A pixel texture that repeat_draw() binds in place of the last one of the use, which has the same format.
     struct NewTexture {
@@ -3817,9 +3818,11 @@ struct Raster::Impl {
             }
             if (use.view_class.snorm_rgb10()) found |= kUseSoftBorder;
             if (use.samplerless()) continue;
-            // sampler_words() depends on the texture only by whether it is 1D.
+            // sampler_words() depends on the texture only by whether it is 1D; anisotropy also needs 2D+ mips.
             const bool planar = bound && texture.surface.dim != 0;
-            if (kept && planar && kept->format == v_fmt && kept->graphics == r.graphics_state_epoch()) {
+            const bool mipmapped = planar && texture.surface.dim != 4 && v_range.levelCount > 1;
+            if (kept && planar && kept->format == v_fmt && kept->graphics == r.graphics_state_epoch() &&
+                kept->mipmapped == mipmapped) {
                 tex_out.back().sampler = kept->handle;
                 rec.sampler_slot = kept->slot;
                 if (!push_descriptors) r.reuse_slot(abi::kBindlessSamplerBinding,kept->slot);
@@ -3894,17 +3897,19 @@ struct Raster::Impl {
             const uint32_t max_fast_wrap = device.sampler_mirror_clamp ? 3u : 2u;
             Resources::SamplerResolution resolved{};
             if ((w0 & 7u) <= max_fast_wrap && ((w0 >> 3) & 7u) <= max_fast_wrap && ((w0 >> 6) & 7u) <= max_fast_wrap) {
-                resolved.key = Resources::plain_sampler_key(words, linear, use.comparison, is_int);
+                resolved.key = Resources::plain_sampler_key(words, linear, use.comparison, is_int, mipmapped);
                 // The other uses also put sampler fields into their record.
-                if (planar && use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa && !use.view_class.snorm_rgb10() &&
-                    !use.comparison && !use.gather && !use.half_offset && !use.lod_query && !use.explicit_volume_lod && !minor)
+                if (planar && texture.surface.dim != 4 && use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa &&
+                    !use.view_class.snorm_rgb10() && !use.comparison && !use.gather && !use.half_offset &&
+                    !use.lod_query && !use.explicit_volume_lod && !minor)
                     found |= kUsePlainSampler;
             } else {
                 const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim <= 1 &&
                     use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
                 resolved = resources.resolve_sampler(words, linear, use.comparison, is_int, can_soft_border, view_swizzle,
                                                      sampler_border(s, vertex, use, bound, view_swizzle),
-                                                     !bound || border_exact(texture.surface.format, v_fmt), v_fmt);
+                                                     !bound || border_exact(texture.surface.format, v_fmt), v_fmt,
+                                                     mipmapped);
             }
             Resources::Sampler *cached = nullptr;
             const bool custom = (resolved.key.flags & 0x38u) == 0x38u;
@@ -4986,7 +4991,8 @@ struct Raster::Impl {
             // The lookup can have uploaded the texture, which may submit the last draw.
             if (!last_draw_stands() || !view.reusable || view.target_token) return false;
             const auto &old = pending_textures[pending.back().tex_first + vs_tex_records.size() + i];
-            if (view.format != old.view.format) return false;
+            if (view.format != old.view.format || (view.range.levelCount > 1) != (old.view.range.levelCount > 1))
+                return false;
             uint32_t image_slot = old.image_slot;
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) {
                 image_slot = r.use_slot(abi::kBindlessImageBinding,view.slots->for_layout(old.layout));
@@ -5494,7 +5500,8 @@ struct Raster::Impl {
                     std::optional<KeptSampler> kept;
                     if (end == i + 1 && valid && (flags[i] & kUsePlainSampler) && same_sampler(i)) {
                         const auto &use = pending_textures[first + i];
-                        kept = {use.sampler, records[uses[i].record_index].sampler_slot, use.view.format, r.graphics_state_epoch()};
+                        kept = {use.sampler, records[uses[i].record_index].sampler_slot, use.view.format,
+                                r.graphics_state_epoch(), use.view.range.levelCount > 1};
                     }
                     texture_records(s, st == 0, all.subspan(i, end - i), flags.subspan(i, end - i), att, records,
                                     pending_textures, descriptors, nullptr, depth_writes, true, kept);

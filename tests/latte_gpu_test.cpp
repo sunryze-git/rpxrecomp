@@ -15629,23 +15629,26 @@ void anisotropic_samplers() {
     auto &device = display::open_vulkan().device;
     Recorder rec(device);
     Resources resources(device,rec);
-    // Linear minification with linear mips, the same with point minification, and a depth comparison.
-    const uint32_t trilinear[3] = {(1u << 9) | (1u << 12) | (2u << 17), 0, 0};
-    const uint32_t point[3] = {(1u << 9) | (2u << 17), 0, 0};
-    const uint32_t shadow[3] = {(1u << 9) | (1u << 12) | (2u << 17) | (VK_COMPARE_OP_LESS << 26), 0, 0};
+    // Linear minification with linear mips, the same with point minification, a single-LOD clamp, and a depth comparison.
+    const uint32_t trilinear[3] = {(1u << 9) | (1u << 12) | (2u << 17), 1023u << 10, 0};
+    const uint32_t clamped_lod[3] = {(1u << 9) | (1u << 12) | (2u << 17), 0, 0};
+    const uint32_t point[3] = {(1u << 9) | (2u << 17), 1023u << 10, 0};
+    const uint32_t shadow[3] = {(1u << 9) | (1u << 12) | (2u << 17) | (VK_COMPARE_OP_LESS << 26), 1023u << 10, 0};
     // Both ways a draw resolves its samplers: wraps that need a border and wraps that do not.
     for (const uint32_t wrap : {0u, 4u}) {
-        auto key = [&](const uint32_t *base, bool compare = false) {
+        auto key = [&](const uint32_t *base, bool compare = false, bool mipmapped = true) {
             const uint32_t words[3] = {base[0] | wrap | (wrap << 3), base[1], base[2]};
-            return wrap ? resources.resolve_sampler(words,true,compare,false,false,0x00010203u,{},true).key
-                        : Resources::plain_sampler_key(words,true,compare,false);
+            return wrap ? resources.resolve_sampler(words,true,compare,false,false,0x00010203u,{},true,
+                                                    VK_FORMAT_UNDEFINED,mipmapped).key
+                        : Resources::plain_sampler_key(words,true,compare,false,mipmapped);
         };
         assert(anisotropy() == 1);
-        const auto off = key(trilinear), plain = key(point), depth = key(shadow,true);
+        const auto off = key(trilinear), plain = key(point), depth = key(shadow,true), clamped = key(clamped_lod);
         set_anisotropy(12);
         assert(anisotropy() == 8);
         const auto on = key(trilinear);
-        assert(!(on == off) && key(point) == plain && key(shadow,true) == depth);
+        assert(!(on == off) && key(point) == plain && key(shadow,true) == depth &&
+               key(trilinear,false,false) == off && key(clamped_lod) == clamped);
         // Validation checks the anisotropic sampler against the device's limits.
         resources.sampler(on);
         resources.sampler(off);

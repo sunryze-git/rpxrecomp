@@ -5037,28 +5037,30 @@ bool unswizzle_border(uint32_t view_swizzle, std::array<uint32_t, 4> &border) {
 }
 }
 
-uint32_t Resources::anisotropy_flags(uint32_t mode, bool linear_allowed, bool compare) {
+uint32_t Resources::anisotropy_flags(uint32_t mode, uint32_t lod, bool linear_allowed, bool compare, bool mipmapped) {
     // Only blended minification with mips to choose from gains from more taps.
-    const bool anisotropic = linear_allowed && !compare && (mode >> 12 & 1) && (mode >> 17 & 3);
+    const bool has_lod_range = ((lod >> 10) & 1023u) > (lod & 1023u);
+    const bool anisotropic = mipmapped && has_lod_range && linear_allowed && !compare &&
+                             (mode >> 12 & 1) && (mode >> 17 & 3);
     return anisotropic ? uint32_t(std::countr_zero(anisotropy())) << 6 : 0u;
 }
 
 Resources::SamplerKey Resources::plain_sampler_key(const uint32_t words[3], bool linear_allowed, bool compare,
-                                                   bool is_int) {
+                                                   bool is_int, bool mipmapped) {
     return {words[0], words[1], uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) |
-                                    anisotropy_flags(words[0], linear_allowed, compare), {}};
+                                    anisotropy_flags(words[0], words[1], linear_allowed, compare, mipmapped), {}};
 }
 
 Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3], bool linear_allowed, bool compare,
                                                         bool is_int, bool can_soft_border, uint32_t view_swizzle,
                                                         const std::array<uint32_t, 4> &border, bool border_exact,
-                                                        VkFormat view_format) const {
+                                                        VkFormat view_format, bool mipmapped) const {
     const uint32_t mode = words[0];
     const uint32_t x = mode & 7u, y = (mode >> 3) & 7u, z = (mode >> 6) & 7u;
     const uint32_t border_min = device.sampler_mirror_clamp ? 4u : 3u;
     const bool has_border_xy = (x >= border_min || y >= border_min);
     const bool has_border_any = has_border_xy || (z >= border_min);
-    const uint32_t anisotropy_bits = anisotropy_flags(mode, linear_allowed, compare);
+    const uint32_t anisotropy_bits = anisotropy_flags(mode, words[1], linear_allowed, compare, mipmapped);
     const uint32_t one = is_int ? 1u : std::bit_cast<uint32_t>(1.f);
     auto fixed = [one](uint32_t kind) {
         const uint32_t rgb = kind == 2u ? one : 0u;
