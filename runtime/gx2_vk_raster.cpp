@@ -1957,7 +1957,7 @@ struct Raster::Impl {
         uint32_t fetch_count{};
         std::array<uint32_t,7> pushed_textures{};
         const ShaderRegisters *regs{};
-        // Whether repeat_draw() can take everything but the ALU constants and pixel textures from this draw's packet.
+        // A repeat can change ALU constants, pixel textures, vertex fetches and automatic index counts.
         bool repeatable{};
     } previous;
     std::vector<uint8_t> capture_uses;
@@ -2398,11 +2398,11 @@ struct Raster::Impl {
         return it->second.task;
     }
 
-    PipelineSet &pipelines_for(Program &program, const FetchInputs::Layout *layout, const State &state) {
+    PipelineSet &pipelines_for(Program &program, const FetchInputs::Layout *layout) {
         const auto &semantics = program.vs.reflection.attribute_semantics;
         if (!layout || !layout->code || !program.vs.glsl.empty() || semantics.size() > 16)
             return program.generic;
-        // Specialize one layout, including the alignment guaranteed by the current bindings.
+        // Specialize one layout. Buffer addresses and strides are in the fetch records.
         // The generic pipeline handles every other layout without multiplying shader variants.
         auto &fixed = program.specialized;
         std::array<abi::FetchLayout,16> formats;
@@ -4906,6 +4906,26 @@ struct Raster::Impl {
                  (uint32_t(provoking_last)<<4),
                  restart ? s.primitive_restart : 0},provoking_last,rotate_last,restart};
     }
+    DrawIndices bind_indices(const State &s, const IndexSource &source, uint32_t address,
+                             std::span<const uint8_t> immediate) {
+        const auto &[key,provoking_last,rotate_last,restart] = source;
+        auto assemble = [&](std::span<const uint8_t> snapshot = {}) -> const ConvertedIndices & {
+            return indices_for(converted,index_scratch,s.shader_regs,key.mode,key.count,key.type,address,immediate,
+                               key.offset,rotate_last,restart ? std::optional(key.restart) : std::nullopt,provoking_last,snapshot);
+        };
+        if (immediate.empty()) {
+            ++counts.index_lookups;
+            const auto &binding = resources.index_data(key,assemble);
+            retain_batch_owner(binding.owner);
+            return {binding.slice,binding.primitive,binding.count,binding.max_vertex};
+        }
+        // Packet contents have no guest address to key or invalidate a cached binding.
+        const auto &indices = assemble();
+        if (indices.data.empty()) return {};
+        return {r.upload_data(std::as_bytes(std::span(indices.data)),4),indices.primitive,
+                uint32_t(indices.data.size()),indices.max_vertex};
+    }
+    static constexpr uint32_t max_index_count = UINT32_MAX / 24;
     static constexpr size_t max_pending_draws = 1024;
     // Tells the resources what a draw writes. Queue the surfaces too unless the last draw already did.
     void note_writes(const State &s, const Program &prog, bool depth_writes, bool queue) {
@@ -4993,8 +5013,22 @@ struct Raster::Impl {
         }
         if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(pkt.push.base,previous.pushed_textures);
     }
-    // Queues the last draw again with the current ALU constants and pixel textures. False when anything else may have
-    // changed, which leaves the last draw as it was for draw() to compare in detail.
+    void bind_fetches(const State &s, const Program &prog, const FetchInputs::Layout *layout, uint32_t max_vertex,
+                      abi::PushConstants &push, uint32_t instances) {
+        fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,max_vertex,push,instances,
+                      fetch_rec_cache,stage_dedup_epoch + resources.stream_out_epoch(),
+                      [&](const GeometryKey &key, auto bytes) {
+                          bool resident;
+                          auto slice = resources.geometry_data(key,bytes,&resident);
+                          const TextureSpan span{key.address,key.size};
+                          if (resident && std::ranges::none_of(pending_stream_reads, [&](auto read) {
+                              return read.addr == span.addr && read.size == span.size;
+                          })) pending_stream_reads.emplace_back(span);
+                          return slice;
+                      });
+    }
+    // Queue the last packet again if its bindings can be brought up to date.
+    // Otherwise draw() compares the state in detail.
     bool repeat_draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
                      uint32_t offset, uint32_t instances) {
         const auto &last = previous;
@@ -5002,7 +5036,7 @@ struct Raster::Impl {
         if (last.source != &s || !last.repeatable || last.regs != regs || open_queries ||
             pending.empty() || pending.size() >= max_pending_draws) return false;
         if (last.program_gen != s.program_gen || last.targets_gen != s.targets_gen ||
-            last.draw_state_gen != s.draw_state_gen || last.vbs_gen != s.vbs_gen) return false;
+            last.draw_state_gen != s.draw_state_gen || !s.vbs_gen) return false;
         if (last.stages[0].textures != s.textures_gen[0] || last.stages[0].samplers != s.samplers_gen[0] ||
             !s.textures_gen[1] || last.stages[1].samplers != s.samplers_gen[1]) return false;
         if (!last_draw_stands() || resources.has_stream_outputs() ||
@@ -5011,18 +5045,65 @@ struct Raster::Impl {
             last.index_evict != resources.geometry_evict_version()) return false;
         if (last.masked != mask_colors || last.wire != wireframe() || last.scale != render_scale() ||
             last.aniso != anisotropy() || last.border_headroom != resources.has_custom_border_headroom()) return false;
-        if (last.instances != instances || last.index_key != index_source(s,mode,count,type,address,offset,false).key) return false;
+        if (last.instances != instances) return false;
+        auto key = last.index_key;
+        const bool resized = count != key.count;
+        if (resized) {
+            // Automatic indices have no guest byte range that depends on count.
+            if (address || count > max_index_count || (regs && regs->rectangle)) return false;
+            key.count = count;
+        }
+        const auto source = index_source(s,mode,count,type,address,offset,false);
+        if (source.key != key) return false;
         if (regs && (regs->geometry || regs->stream_out ||
-                     last.base_vertex != std::bit_cast<int32_t>(regs->base_vertex) ||
                      last.start_instance != regs->start_instance || last.stages[0].bools != regs->vs_bools ||
                      last.stages[1].bools != regs->ps_bools ||
                      !std::ranges::equal(last.stages[0].step_rates,regs->step_rates))) return false;
+        const bool rebound = last.vbs_gen != s.vbs_gen;
+        if (rebound && regs && last.layout && !last.layout->matches(*regs)) return false;
         const auto &prog = *last.program;
         const auto &slot = *last.pipeline;
         const bool same_textures = last.stages[1].textures == s.textures_gen[1];
         if (!same_textures && !find_new_textures(s,prog,slot)) return false;
         if (!move_alu(s,slot,0,prog.vs.reflection.caps) || !move_alu(s,slot,1,prog.ps.reflection.caps)) return false;
+        const int32_t base = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
+        const bool refresh_fetches = rebound || resized || base != last.base_vertex;
+        if (refresh_fetches) {
+            auto index = last.index;
+            if (resized) {
+                index = bind_indices(s,source,0,{});
+                if (!index.count || index.primitive != last.index.primitive ||
+                    !last_draw_stands() || last.index_upload != r.upload_epoch()) return false;
+            }
+            abi::PushConstants push{};
+            push.base_vertex = base;
+            push.start_instance = last.start_instance;
+            bind_fetches(s,prog,last.layout,index.max_vertex,push,instances);
+            if (!last_draw_stands() || last.index_upload != r.upload_epoch()) return false;
+            // This batch holds the index buffer even if fetching vertices evicted
+            // its page watch. Only a later draw needs to look up the indices again.
+            if (last.index_evict != resources.geometry_evict_version())
+                previous.has_index = previous.repeatable = false;
+            if (resized) {
+                previous.index_key = source.key;
+                previous.index = index;
+                previous.max_vertex = index.max_vertex;
+            }
+            previous.vbs_gen = s.vbs_gen;
+            previous.base_vertex = base;
+            previous.fetch_records = push.fetch_records;
+            previous.fetch_count = push.fetch_record_count;
+        }
         auto &pkt = pending.emplace_back(pending.back());
+        if (resized) {
+            pkt.indices = last.index.slice;
+            pkt.count = last.index.count;
+        }
+        if (refresh_fetches) {
+            pkt.push.base.base_vertex = base;
+            pkt.push.base.fetch_records = last.fetch_records;
+            pkt.push.base.fetch_record_count = last.fetch_count;
+        }
         if (!same_textures) {
             bind_new_textures(pkt,prog,slot);
             previous.stages[1].textures = s.textures_gen[1];
@@ -5089,31 +5170,14 @@ struct Raster::Impl {
         const bool color_write = s.color_write && !mask_colors;
         if (!prog.vs.error.empty() || !prog.ps.error.empty())
             throw std::invalid_argument(prog.vs.error + prog.ps.error);
-        if (count > UINT32_MAX / 24) throw std::invalid_argument("GX2 index count");
-        const auto [index_key,provoking_last,rotate_last,restart] =
-            index_source(s,mode,count,type,address,offset,!immediate.empty());
-        auto assemble = [&](std::span<const uint8_t> snapshot = {}) -> const ConvertedIndices & {
-            return indices_for(converted,index_scratch,regs,mode,count,type,address,immediate,offset,rotate_last,
-                               restart ? std::optional(s.primitive_restart) : std::nullopt,provoking_last,snapshot);
-        };
-        auto bind_indices = [&]() -> DrawIndices {
-            if (immediate.empty()) {
-                ++counts.index_lookups;
-                const auto &binding = resources.index_data(index_key,assemble);
-                retain_batch_owner(binding.owner);
-                return {binding.slice,binding.primitive,binding.count,binding.max_vertex};
-            }
-            // Packet contents have no guest address to key or invalidate a cached binding.
-            const auto &indices = assemble();
-            if (indices.data.empty()) return {};
-            return {r.upload_data(std::as_bytes(std::span(indices.data)),4),indices.primitive,
-                    uint32_t(indices.data.size()),indices.max_vertex};
-        };
+        if (count > max_index_count) throw std::invalid_argument("GX2 index count");
+        const auto indices = index_source(s,mode,count,type,address,offset,!immediate.empty());
+        const auto &index_key = indices.key;
         // A batch checks the guest's indices once, and the open one already holds the owner of the last binding.
         const bool same_index = continuous && immediate.empty() && previous.has_index &&
             previous.index_key == index_key && previous.index_upload == r.upload_epoch() &&
             previous.index_evict == resources.geometry_evict_version();
-        auto index = same_index ? previous.index : bind_indices();
+        auto index = same_index ? previous.index : bind_indices(s,indices,address,immediate);
         const auto index_batch = batch_retain_epoch;
         auto index_epoch = r.upload_epoch();
         auto index_evict = resources.geometry_evict_version();
@@ -5140,7 +5204,7 @@ struct Raster::Impl {
         ps.alpha[1] = s.alpha_ref;
         if (!reuse_draw) {
             prepared = {};
-            state.provoking_last = provoking_last;
+            state.provoking_last = indices.provoking_last;
             state.primitive = topology_class(index.primitive);
             state.remap_z = regs && !regs->zero_to_one;
             state.clamp_z = regs && regs->depth_unclipped;
@@ -5316,7 +5380,7 @@ struct Raster::Impl {
             ++counts.pipeline_lookups;
             return set.lookup(state, device.eds3_blend);
         };
-        const bool same_layout = previous.program == &prog && s.vbs_gen && previous.vbs_gen == s.vbs_gen &&
+        const bool same_layout = previous.program == &prog &&
             previous.layout == layout && (!layout || layout->code) && previous.fetch_layout == fetch_inputs.fast_prog_epoch;
         const bool same_pipeline = reuse_draw && same_layout &&
             state.ps_textures == old_ps_textures && state.vs_soft_border == old_vs_soft_border &&
@@ -5324,7 +5388,7 @@ struct Raster::Impl {
         auto *chosen = same_pipeline ? previous.pipeline : nullptr;
         Future exact;
         if (!chosen) {
-            auto &set = pipelines_for(prog, layout, s);
+            auto &set = pipelines_for(prog, layout);
             auto &own = lookup(set, state);
             chosen = &own;
             if (generic_first && !ready(own) && prepared_shaders->size()) {
@@ -5457,27 +5521,18 @@ struct Raster::Impl {
         // Sampling or a partial StreamOut fetch may submit the previous command slot.
         (void)r.commands();
         sync_cb_caches(r.graphics_state_epoch(),resources.current_batch());
-        if (continuous && same_layout && previous.dedup == stage_dedup_epoch &&
+        if (continuous && same_layout && s.vbs_gen && previous.vbs_gen == s.vbs_gen &&
+            previous.dedup == stage_dedup_epoch &&
             previous.stream == resources.stream_out_epoch() && previous.retain == batch_retain_epoch &&
             previous.max_vertex == index.max_vertex && previous.instances == instances &&
             previous.base_vertex == push.base_vertex && previous.start_instance == push.start_instance) {
             push.fetch_records = previous.fetch_records;
             push.fetch_record_count = previous.fetch_count;
         } else {
-            fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,
-                          fetch_rec_cache,stage_dedup_epoch + resources.stream_out_epoch(),
-                          [&](const GeometryKey &key, auto bytes) {
-                              bool resident;
-                              auto slice = resources.geometry_data(key,bytes,&resident);
-                              const TextureSpan span{key.address,key.size};
-                              if (resident && std::ranges::none_of(pending_stream_reads, [&](auto read) {
-                                  return read.addr == span.addr && read.size == span.size;
-                              })) pending_stream_reads.emplace_back(span);
-                              return slice;
-                          });
+            bind_fetches(s,prog,layout,index.max_vertex,push,instances);
         }
         if (index_batch != batch_retain_epoch || index_epoch != r.upload_epoch()) {
-            index = bind_indices();
+            index = bind_indices(s,indices,address,immediate);
             index_epoch = r.upload_epoch();
             index_evict = resources.geometry_evict_version();
         }
@@ -5656,13 +5711,13 @@ struct Raster::Impl {
                 previous.push_descriptors = push_descriptors;
                 previous.border_headroom = hw_border_headroom;
                 previous.dual = dual;
-                previous.vbs_gen = s.vbs_gen;
                 previous.layout = layout;
                 previous.fetch_layout = fetch_inputs.fast_prog_epoch;
                 previous.shader_inval = shader_inval_epoch;
                 previous.texture_binding = slot.texture_binding;
                 previous.attachment_scale = att.scale;
             }
+            previous.vbs_gen = s.vbs_gen;
             previous.program_gen = s.program_gen;
             previous.regs = regs;
             previous.dedup = stage_dedup_epoch;

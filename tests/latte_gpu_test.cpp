@@ -2227,6 +2227,12 @@ struct ReuseRig {
         draw(first,color);
         draw(first,color);
     }
+    void fill_geometry(size_t entries) {
+        const std::byte filler[4]{};
+        for (size_t i = resources.geometry_stats().entries; i < entries; ++i)
+            resources.geometry_data(gx2::vk::GeometryKey{0,0,uint32_t(i+1),0,0,0,0,0},filler);
+        assert(resources.geometry_stats().entries == entries);
+    }
     void expect(const gx2::vk::Raster::Counts &counts, unsigned stages, unsigned indices, unsigned programs, const char *what) const {
         if (counts.stage_lookups == stages && counts.index_lookups == indices && counts.program_lookups == programs) return;
         std::fprintf(stderr,"%s, %s: %u stages, %u indices, %u programs, expected %u, %u, %u\n",hle ? "structures" : "registers",
@@ -2518,10 +2524,7 @@ void reused_indices(bool hle) {
     std::memcpy(ram+evict_indices,first_tri,sizeof first_tri);
     rig.address = evict_indices;
     rig.count = 3;
-    const std::byte filler[4]{};
-    uint32_t pad = 1;
-    while (rig.resources.geometry_stats().entries < 16383)
-        rig.resources.geometry_data(gx2::vk::GeometryKey{0,0,pad++,0,0,0,0,0},filler);
+    rig.fill_geometry(16383);
     draw(0,1,"pre-eviction indices");
     assert(rig.resources.geometry_stats().entries == 1);
     const uint64_t batch_before = rig.resources.current_batch();
@@ -4894,7 +4897,8 @@ void reused_pipelines(bool hle) {
     draw(6,{50,60},1,"list");
     rig.check("draw state");
 
-    // The right half of the target, with 16 bytes to a vertex.
+    // The right half of the target, with 16 bytes to a vertex. New bindings change the
+    // fetch records, but the pipeline still decodes the same attributes.
     rig.shift(0);
     rig.color_constants(70,80);
     settle(0,{70,80});
@@ -4904,7 +4908,7 @@ void reused_pipelines(bool hle) {
     state.attrib_buffers[0] = {wide,48,16};
     state.vbs_gen = ++rig.gen;
     rig.color_constants(71,81);
-    draw(16,{71,81},1,"vertex stride");
+    draw(16,{71,81},0,"vertex stride");
     draw(16,{71,81},0,"the same vertex stride");
     rig.check("vertex stride");
     // Only the fetch shader changes: the draw state and the vertex buffer keep their generations. It exchanges X and Y,
@@ -4916,7 +4920,7 @@ void reused_pipelines(bool hle) {
     settle(0,{72,82});
     state.attrib_buffers[0] = {swapped,24,8};
     state.vbs_gen = ++rig.gen;
-    draw(0,{72,82},1,"vertex buffer");
+    draw(0,{72,82},0,"vertex buffer");
     std::memcpy(ram+swapped_fs,ram+fs,32);
     gpu_word(swapped_fs+20,(0x1Eu<<22) | 1<<9 | 4<<15 | 5<<18);
     const auto fetch = [&](uint32_t address) {
@@ -4985,8 +4989,7 @@ void reused_pipelines(bool hle) {
     rig.resources.end_batch();
 }
 
-// Draws that only change ALU constants repeat the last packet. Anything else that changes must go through the whole
-// draw, so each case below changes one thing after such a draw, and then changes it back.
+// Each case changes one thing after a repeated draw, then changes it back.
 void repeated_draws(bool hle) {
     constexpr uint32_t swapped_ps = 0x3600, instance_vs = 0x3700, instance_fs = 0x3a00;
     constexpr uint32_t index_data = 0x6200, far_vertices = 0x6300, shift_data = 0x6400, depth = 0x50000;
@@ -5003,6 +5006,7 @@ void repeated_draws(bool hle) {
         if (counts.repeated != repeated)
             std::fprintf(stderr,"%s, %s: %s\n",hle ? "structures" : "registers",what,repeated ? "not repeated" : "repeated");
         assert(counts.repeated == repeated);
+        return counts;
     };
     // Draws until a draw repeats the one before it, in a new command buffer so that no submission falls into a case.
     const auto ready = [&](unsigned first, const char *what) {
@@ -5086,8 +5090,67 @@ void repeated_draws(bool hle) {
     expect("viewport",0,16,[&] { state.viewport[0] = 16; drawn(); },[&] { state.viewport[0] = 0; drawn(); });
     expect("scissor",0,16,[&] { state.scissor[0] = 16; drawn(); },[&] { state.scissor[0] = 0; drawn(); });
     const auto buffer = state.attrib_buffers[0];
-    expect("vertex buffer",0,16,[&] { state.attrib_buffers[0] = {rig.vertices+24,24,8}; state.vbs_gen = ++rig.gen; },
-           [&] { state.attrib_buffers[0] = buffer; state.vbs_gen = ++rig.gen; });
+    next();
+    ready(0,"vertex buffer");
+    next();
+    state.attrib_buffers[0] = {rig.vertices+24,24,8};
+    state.vbs_gen = ++rig.gen;
+    draw(16,rig.pushed,"vertex buffer");
+    draw(16,true,"same vertex buffer");
+    rig.check("vertex buffer");
+    next();
+    ready(16,"vertex buffer back");
+    state.attrib_buffers[0] = buffer;
+    state.vbs_gen = ++rig.gen;
+    draw(0,true,"vertex buffer back");
+    next();
+    draw(0,rig.pushed,"constants after vertex buffer");
+    state.vbs_gen = 0;
+    draw(0,false,"untracked vertex buffer");
+    draw(0,false,"still untracked vertex buffer");
+    state.vbs_gen = ++rig.gen;
+    rig.check("vertex buffer back");
+    // With automatic indices, three vertices cover the right half and six
+    // cover the entire target. Both the packet count and the fetch range change.
+    constexpr uint32_t pair = 0x6500;
+    write_floats(pair,{0,-1,4,-1,0,3, -1,-1,3,-1,-1,3});
+    state.attrib_buffers[0] = {pair,48,8};
+    state.vbs_gen = ++rig.gen;
+    next();
+    ready(16,"automatic index count");
+    rig.count = 6;
+    const auto longer = draw(0,true,"longer automatic index list");
+    assert(longer.index_lookups == 1);
+    const auto same = draw(0,true,"same automatic index list");
+    assert(!same.index_lookups);
+    next();
+    rig.count = 3;
+    draw(16,rig.pushed,"shorter automatic index list");
+    rig.check("automatic index count");
+    if (!hle) {
+        // The six-index list is cached. Fetching its longer vertex range can
+        // evict it after binding, so only this draw can use that binding.
+        constexpr uint32_t staged = 0x38000;
+        std::memcpy(ram+staged,ram+pair,48);
+        state.attrib_buffers[0] = {staged,48,8};
+        state.vbs_gen = ++rig.gen;
+        next();
+        ready(16,"automatic indices before eviction");
+        rig.fill_geometry(16384);
+        const auto epoch = rig.resources.geometry_evict_version();
+        rig.count = 6;
+        const auto held = draw(0,true,"automatic indices during eviction");
+        assert(held.index_lookups == 1 && rig.resources.geometry_evict_version() != epoch);
+        next();
+        rig.shift(16);
+        const auto rebound = draw(16,false,"automatic indices after eviction");
+        assert(rebound.index_lookups == 1);
+        rig.check("automatic indices after eviction");
+        rig.shift(0);
+        rig.count = 3;
+    }
+    state.attrib_buffers[0] = buffer;
+    state.vbs_gen = ++rig.gen;
     // The same stage constants with red and green exchanged.
     rig.words(swapped_ps,{2,(8u<<26) | (1<<18),0,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9),
                           257,(0x19<<7) | (1<<4),(1u<<31) | 256,(0x19<<7) | (1<<4) | (1<<29)});
@@ -5127,7 +5190,57 @@ void repeated_draws(bool hle) {
     if (!hle) {
         value("vertex bools",0,0,rig.regs.vs_bools,rig.regs.vs_bools+1);
         value("pixel bools",0,0,rig.regs.ps_bools,rig.regs.ps_bools+1);
-        value("base vertex",0,16,rig.regs.base_vertex,3u);
+        // Moving the base needs a longer vertex upload. Slide back again without
+        // changing the constants, then check that the repeated draw kept that base.
+        next();
+        ready(0,"base vertex");
+        next();
+        rig.regs.base_vertex = 3;
+        draw(16,rig.pushed,"base vertex");
+        draw(16,true,"same base vertex");
+        rig.check("base vertex");
+        next();
+        ready(16,"base vertex back");
+        rig.regs.base_vertex = 0;
+        draw(0,true,"base vertex back");
+        next();
+        draw(0,rig.pushed,"constants after base vertex");
+        rig.check("base vertex back");
+        // A longer fetch can evict the index entry during the repeat. This draw
+        // holds the old binding, but the next one must see the new indices.
+        constexpr uint32_t evict_indices = 0x34000, evict_vertices = 0x36000;
+        const uint16_t first_tri[]{0,1,2}, second_tri[]{3,4,5};
+        std::memcpy(ram+evict_vertices,ram+rig.vertices,48);
+        std::memcpy(ram+evict_indices,first_tri,sizeof first_tri);
+        state.attrib_buffers[0] = {evict_vertices,48,8};
+        state.vbs_gen = ++rig.gen;
+        rig.address = evict_indices;
+        next();
+        ready(0,"repeat before eviction");
+        rig.fill_geometry(16384);
+        const auto epoch = rig.resources.geometry_evict_version();
+        rig.regs.base_vertex = 3;
+        const auto held = draw(16,true,"eviction during repeat");
+        assert(!held.index_lookups);
+        assert(rig.resources.geometry_evict_version() != epoch);
+        const auto batch = rig.resources.current_batch();
+        std::memcpy(ram+evict_indices,second_tri,sizeof second_tri);
+        rig.resources.invalidate(evict_indices,sizeof second_tri);
+        assert(rig.resources.current_batch() == batch);
+        rig.regs.base_vertex = 0;
+        next();
+        const auto rebound = draw(16,false,"indices after eviction");
+        assert(rebound.index_lookups == 1);
+        rig.check("indices after eviction");
+        next();
+        ready(16,"negative base vertex");
+        rig.regs.base_vertex = uint32_t(-3);
+        draw(0,true,"negative base vertex");
+        rig.check("negative base vertex");
+        rig.regs.base_vertex = 0;
+        rig.address = 0;
+        state.attrib_buffers[0] = buffer;
+        state.vbs_gen = ++rig.gen;
         // Instance data moves the triangle by 16 columns for element 0 and not at all for element 1.
         std::memcpy(ram+instance_fs,ram+fs,32);
         gpu_word(instance_fs+4,(2u<<23) | (1u<<21) | (1u<<10));

@@ -143,8 +143,10 @@ void long_display_list() {
     });
 }
 
+enum class VertexChange { None, Buffer, TrackedBuffer, Base, Count };
+
 // Draws that each add 1/255 to the red of the target they cover, so a target counts its draws.
-void draws(const char *name, unsigned targets) {
+template<VertexChange Change = VertexChange::None> void draws(const char *name, unsigned targets) {
     using namespace gx2::vk;
     constexpr unsigned count = 240;
     auto &device = display::open_vulkan().device;
@@ -153,6 +155,20 @@ void draws(const char *name, unsigned targets) {
     Raster raster(device,recorder,resources);
     gx2::ShaderRegisters regs{};
     auto state = triangle_state(regs);
+    // Alternate full-screen and left-half triangles with the same fetch layout.
+    constexpr uint32_t left = positions + 32;
+    if constexpr (Change != VertexChange::None) {
+        write_floats(left,{0,-1, 0,3, -4,-1});
+        state.program_gen = state.targets_gen = state.draw_state_gen = 1;
+    }
+    if constexpr (Change == VertexChange::Base)
+        state.attrib_buffers[0] = {positions,left-positions+24,8};
+    if constexpr (Change == VertexChange::Count)
+        write_floats(left+32,{0,-1,0,3,-4,-1, 0,-1,4,-1,0,3});
+    if constexpr (Change == VertexChange::Base || Change == VertexChange::TrackedBuffer || Change == VertexChange::Count) {
+        state.vbs_gen = 1;
+        for (unsigned st = 0; st < 2; ++st) state.textures_gen[st] = state.samplers_gen[st] = 1;
+    }
     // MOV R0, C0 and export it, as blend_switch does.
     gpu_word(ps,2); gpu_word(ps+4,(8u<<26) | (3<<18));
     gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
@@ -177,7 +193,19 @@ void draws(const char *name, unsigned targets) {
         resources.begin_batch();
         for (unsigned i = 0; i < count; ++i) {
             state.color_buffers[0].surface = surfaces[i%targets];
-            raster.draw(state,4,3,0,0,0,1);
+            if constexpr (Change == VertexChange::Buffer || Change == VertexChange::TrackedBuffer) {
+                state.attrib_buffers[0] = {i & 1 ? left : positions,24,8};
+                ++state.vbs_gen;
+            }
+            if constexpr (Change == VertexChange::Base) regs.base_vertex = i & 1 ? (left-positions)/8 : 0;
+            unsigned vertices = 3;
+            if constexpr (Change == VertexChange::Count) {
+                // The six-vertex buffer covers both halves with one triangle each.
+                if (!(i & 1)) vertices = 6;
+                state.attrib_buffers[0] = {i & 1 ? left : left+32,vertices*8,8};
+                ++state.vbs_gen;
+            }
+            raster.draw(state,4,vertices,0,0,0,1);
         }
         raster.flush();
         resources.end_batch();
@@ -186,7 +214,10 @@ void draws(const char *name, unsigned targets) {
         for (const auto &surface : surfaces) {
             const auto pixels = recorder.readback(resources.drawn_color(surface));
             bool same = pixels.size() == 32*32*4;
-            for (size_t i = 0; i < pixels.size(); ++i) same &= pixels[i] == (i%4 ? 0 : pixels[0]);
+            for (size_t i = 0; i < pixels.size(); ++i) {
+                const auto red = Change != VertexChange::None && (i/4)%32 >= 16 ? count/2 : pixels[0];
+                same &= pixels[i] == (i%4 ? 0 : red);
+            }
             drawn += (same ? std::to_string(pixels[0]) : "uneven") + "/";
         }
         return drawn;
@@ -386,6 +417,10 @@ int main(int argc, char **argv) {
         long_display_list();
         draws("gpu.draw",1);
         draws("gpu.draw_target_switch",2);
+        draws<VertexChange::Buffer>("gpu.draw_vertex_switch",1);
+        draws<VertexChange::TrackedBuffer>("gpu.draw_tracked_vertex_switch",1);
+        draws<VertexChange::Base>("gpu.draw_base_vertex",1);
+        draws<VertexChange::Count>("gpu.draw_auto_index_count",1);
         plans("gpu.plan_independent",true);
         plans("gpu.plan_dependent",false);
         for (uint32_t mode : {3u,4u,7u}) volumes(mode);
