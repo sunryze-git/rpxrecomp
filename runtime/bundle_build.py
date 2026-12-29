@@ -11,17 +11,14 @@ import time
 
 
 def main():
-    make, target, runtime, cc, opt, march, base, pgo = sys.argv[1:]
+    make, target, runtime, clang, machine, opt, march, base = sys.argv[1:]
     bundle = Path(target)
     manifest = Path(target + ".build.json")
     header = (Path(runtime) / "recomp_abi.h").read_text()
     abi = int(re.search(r"^#define RECOMP_ABI_VERSION (\d+)", header, re.M)[1])
-    version = subprocess.check_output([*shlex.split(cc), "--version"], text=True).splitlines()[0]
-    config = dict(abi_version=abi, compiler=cc, version=version, opt=opt, march=march,
-                  mem_base=base, pgo=pgo)
-    if os.environ.get("RPX_LLVM") == "1":
-        config["llvm_compiler"] = subprocess.check_output(
-            ["clang", "--version"], text=True).splitlines()[0]
+    version = subprocess.check_output([*shlex.split(clang), "--version"], text=True).splitlines()[0]
+    config = dict(abi_version=abi, compiler=clang, version=version, target=machine, opt=opt, march=march,
+                  mem_base=base)
     previous = {}
     if manifest.exists():
         previous = json.loads(manifest.read_text())
@@ -39,8 +36,7 @@ def main():
     if cache is not None:
         # This is a new private directory. Only verified objects exist in it.
         command.append(f"MARCH={march}")
-    elif (any(previous.get(k) != v for k, v in config.items())
-            or previous.get("llvm_compiler") != config.get("llvm_compiler")):
+    elif any(previous.get(k) != v for k, v in config.items()):
         command.append("-B")
     with subprocess.Popen(command, close_fds=False) as proc:
         _, status, usage = os.wait4(proc.pid, 0)

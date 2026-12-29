@@ -1,4 +1,4 @@
-//! Guest operations for the LLVM backend. Unknown effects force whole-function fallback.
+//! Guest operations that are optimized before lowering. Functions with unknown effects are lowered as they are.
 use crate::analysis::Program;
 use crate::ppc::{self, Flow, Insn};
 

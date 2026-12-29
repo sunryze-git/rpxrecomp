@@ -17,7 +17,7 @@ in {
   inherit (pkgs) nsis;
   wine = pkgs.wineWow64Packages.stable;
   environment = pkgs.writeText "windows-env" ''
-    export PATH=${win.stdenv.cc}/bin:${pkgConfig}/bin:$PATH
+    export PATH=${win.stdenv.cc}/bin:${pkgConfig}/bin:${pkgs.llvmPackages_latest.clang-unwrapped}/bin:$PATH
     export CPPFLAGS="-I${win.windows.mcfgthreads.dev}/include -I${win.windows.pthreads}/include -I${pkgs.vulkan-memory-allocator}/include"
     export LDFLAGS="-L${win.windows.mcfgthreads}/lib -L${win.windows.pthreads}/lib"
     export MCF_BIN=${win.windows.mcfgthreads}/bin

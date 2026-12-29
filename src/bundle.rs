@@ -127,7 +127,7 @@ mod tests {
 
     fn finish(output: &Path, contents: &str) -> io::Result<()> {
         let build = Build::new(output.to_owned(), false)?;
-        for file in ["demo", "demo.so", "demo.sources", "code_000.c"] {
+        for file in ["demo", "demo.so", "demo.sources", "code_000.ll"] {
             fs::write(build.dir.join(file), contents)?;
         }
         build.publish("demo", true, &[])
@@ -198,7 +198,7 @@ mod tests {
         let scratch = scratch();
         let killed = scratch.path.join(format!("{PREFIX}1-0"));
         fs::create_dir(&killed).unwrap();
-        fs::write(killed.join("code_000.c"), "generated").unwrap();
+        fs::write(killed.join("code_000.ll"), "generated").unwrap();
         let running = Build::new(scratch.path.clone(), false).unwrap();
         assert!(!killed.exists());
         let other = Build::new(scratch.path.clone(), false).unwrap();
@@ -225,11 +225,11 @@ mod tests {
         let scratch = scratch();
         let records = scratch.path.join("build");
         let mut kept = output::Output::new(&records, &[]).unwrap();
-        kept.chunk(b"generated").unwrap();
-        kept.chunk(b"generated").unwrap();
+        kept.code("code_000", b"generated").unwrap();
+        kept.code("code_001", b"generated").unwrap();
         kept.makefile("RUNTIME := .\n", "recomp").unwrap();
-        fs::write(records.join("code_001.c"), "handwritten").unwrap();
+        fs::write(records.join("code_001.ll"), "handwritten").unwrap();
         finish(&scratch.path, "new").unwrap();
-        assert_eq!(names(&records), [".rpxrecomp-files", "code_001.c"]);
+        assert_eq!(names(&records), [".rpxrecomp-files", "code_001.ll"]);
     }
 }

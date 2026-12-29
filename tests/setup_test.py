@@ -23,7 +23,7 @@ RPXRECOMP = next(filter(None, (json.loads(line).get("executable") for line in ca
 with tempfile.TemporaryDirectory() as scratch:
     scratch = pathlib.Path(scratch)
     log = scratch / "log"
-    tools = {"bin/cargo": "exit 0", "bin/mingw-cc": "echo x86_64-w64-mingw32",
+    tools = {"bin/cargo": "exit 0",
              "bin/make": 'mkdir -p "$HOST"; for name in $FAKE_HOST; do echo x >"$HOST/$name"; done',
              "target/release/rpxrecomp": f'exec "{REPO}/tests/fake_rpxrecomp.sh" "$@"'}
     for name, body in tools.items():
@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as scratch:
         file.write_text("x")
     # The NAND starts a Menu that the dump does not have.
     config.write_text('<system><default_title_id type="hexBinary" length="8">0005001010040100</default_title_id></system>')
-    environment = {key: value for key, value in os.environ.items() if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS", "CC", "CXX")}
+    environment = {key: value for key, value in os.environ.items() if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS", "RPX_TARGET")}
     environment |= {"RECOMP_IN_SHELL": "1", "RPX_SKIP_HOST": "1", "CARGO_TARGET_DIR": str(scratch / "target"),
                     "FAKE_LOG": str(log), "FAKE_RUNTIME": str(REPO / "runtime"), "FAKE_REAL": RPXRECOMP,
                     "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}
@@ -66,13 +66,6 @@ with tempfile.TemporaryDirectory() as scratch:
     # The other apps do not need it either.
     status, output, calls = setup("--skip", "menu")
     assert status == 0 and f"-o {out}/bundles/set" in calls, output
-    # The backend goes to the PowerPC programs, not to IOSU's ARM ones.
-    status, output, calls = setup("--skip", "menu", "--backend", "c")
-    lines = calls.splitlines()
-    assert status == 0 and all(("--backend c" in line) == (f"-o {out}/root" in line or "bundles/set" in line) for line in lines), calls
-    assert sum("--backend c" in line for line in lines) == 2, calls
-    assert "--backend" not in setup("--skip", "menu")[2]
-    assert setup("--backend", "gcc")[0] == 2
     # Asked for, it is missed, before anything is built.
     for arguments in ((), ("--title", "menu"), ("--title", "set")):
         status, output, calls = setup(*arguments)
@@ -176,8 +169,8 @@ with tempfile.TemporaryDirectory() as scratch:
     settings = american
     status, output, calls = setup("--only", "menu", FAKE_BREAK="nothing")
     assert status and "10040100 -o" in calls and "the build of menu ended" in output, output
-    # With a MinGW compiler the builds are DLLs, and a library for Linux does not stand in for one.
-    windows = {"CC": "mingw-cc"}
+    # For Windows the builds are DLLs, and a library for Linux does not stand in for one.
+    windows = {"RPX_TARGET": "x86_64-w64-windows-gnu"}
     status, output, calls = setup(*everything, **windows)
     assert status and "the build of iosu ended" in output, output
     status, output, calls = setup(*everything, FAKE_SUFFIX="dll", **windows)
@@ -215,15 +208,15 @@ with tempfile.TemporaryDirectory() as scratch:
     status, output, calls = setup("--title", "set", "--skip", "menu")
     assert status == 0 and (out / "bundles/set/app.so").exists(), output
 
-    # The host is the one that the C++ compiler makes, and the one to run.
-    for compiler, right, wrong in ({}, "cafe", "cafe.exe"), ({"CXX": "mingw-cc"}, "cafe.exe", "cafe"):
+    # The host is the one for the target, and the one to run.
+    for target, right, wrong in ({}, "cafe", "cafe.exe"), ({"RPX_TARGET": "x86_64-w64-windows-gnu", "FAKE_SUFFIX": "dll"}, "cafe.exe", "cafe"):
         for left in ("", wrong):
             shutil.rmtree(out, ignore_errors=True)
-            status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **compiler)
+            status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **target)
             assert status and "the build of host ended" in output and "Built in" not in output and not calls.count("iosu"), output
         for left in (right, "cafe cafe.exe"):
             shutil.rmtree(out, ignore_errors=True)
-            status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **compiler)
+            status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **target)
             assert status == 0 and output.endswith(f"{out}/host/{right}\n"), output
 
     # Asking for an app and skipping it is a mistake. Skipping another one is not.
@@ -280,7 +273,7 @@ with tempfile.TemporaryDirectory() as scratch:
     # None of these may run. The first cc in PATH can be ccache, which looks for the next one itself.
     forbidden = scratch / "forbidden"
     forbidden.mkdir()
-    for name in ("cargo", "nix", "make", "cc", "mycc"):
+    for name in ("cargo", "nix", "make", "cc"):
         (forbidden / name).write_text('#!/bin/sh\necho "forbidden $0" >>"$FAKE_LOG"\nexit 1\n')
     for tool in [tools / "cc", *forbidden.iterdir()]:
         tool.chmod(0o755)
@@ -288,7 +281,7 @@ with tempfile.TemporaryDirectory() as scratch:
     (home / "data/rpxrecomp/dumps/fw").mkdir()
     shutil.copy(firmware, home / "data/rpxrecomp/dumps/fw/fw-body.bin")
     packaged = {key: value for key, value in environment.items() if key not in ("RECOMP_IN_SHELL", "RPX_SKIP_HOST", "CARGO_TARGET_DIR")}
-    packaged |= {"HOME": str(home), "XDG_DATA_HOME": str(home / "data"), "XDG_CACHE_HOME": str(home / "cache"), "CC": "mycc",
+    packaged |= {"HOME": str(home), "XDG_DATA_HOME": str(home / "data"), "XDG_CACHE_HOME": str(home / "cache"),
                  "FAKE_RUNTIME": str(package / "runtime"), "PATH": f"{forbidden}:{os.environ['PATH']}"}
     before = sorted(package.rglob("*"))
     for path in [package, *before]:

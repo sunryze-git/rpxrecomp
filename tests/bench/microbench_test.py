@@ -34,9 +34,9 @@ class Programs(unittest.TestCase):
                 self.assertGreaterEqual(measured["p95_ns"], measured["median_ns"])
 
     def test_cpu(self):
-        self.check([BUILD / "cpu_bench"], {f"cpu.c.{name}" for name in
+        self.check([BUILD / "cpu_bench"], {f"cpu.{name}" for name in
                                            ("int_alu", "paired_single", "branch_dispatch", "atomic_sync")})
-        self.check([BUILD / "bench_kernels", "--time"], {"cpu.recompile_c", "cpu.recompile_llvm"})
+        self.check([BUILD / "bench_kernels", "--time"], {"cpu.recompile"})
 
     def test_sched(self):
         # Kernels with shadow stacks have no context_switch_fibers.

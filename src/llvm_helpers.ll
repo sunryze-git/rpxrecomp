@@ -1,7 +1,20 @@
-declare hidden double @ir_nan(i32) cold memory(none)
-declare hidden i32 @ir_cut(double) cold memory(none)
-declare hidden void @ir_fpscr(ptr, i32, i32, i32)
+declare double @ir_nan(i32) cold memory(none)
+declare i32 @ir_cut(double) cold memory(none)
+declare void @ir_fpscr(ptr, i32, i32, i32)
 declare void @ppc_interrupt(ptr, i32) cold
+declare void @ppc_trap(ptr, i32) cold noreturn
+declare void @ppc_syscall(ptr, i32)
+declare void @ppc_unsupported(ptr, i32, i32) cold noreturn
+declare void @ppc_bad_branch(ptr, i32, i32) cold noreturn
+; Guest setjmp, longjmp and exceptions (ppc_support.cpp). The size of a jump buffer in the generated
+; code is checked there.
+declare i32 @ppc_save_jump(ptr, ptr) returns_twice
+declare void @ppc_save_point(ptr, ptr, ptr)
+declare void @ppc_guest_setjmp(ptr, ptr, ptr)
+declare void @ppc_guest_longjmp(ptr) cold
+declare i32 @ppc_guest_invoke(ptr, ptr, i32)
+declare void @ppc_scope_end(ptr, ptr)
+declare ptr @llvm.frameaddress.p0(i32)
 declare i64 @ppc_timebase()
 declare i32 @llvm.fshl.i32(i32,i32,i32)
 declare i16 @llvm.bswap.i16(i16)
@@ -106,8 +119,9 @@ done:
   ret double %v
 }
 declare i32 @llvm.ctlz.i32(i32,i1)
-declare hidden void @ir_multiple(ptr, i32, i32, i32) cold
-declare hidden void @ir_spin() cold
+declare void @ir_multiple(ptr, i32, i32, i32) cold
+declare void @ir_string(ptr, i32, i32, i32, i32) cold
+declare void @ir_spin() cold
 
 ; Save live caller registers only when the exceptional path is actually taken.
 ; Disable vzeroupper so LLVM does not wipe upper ymm lanes before ret under preserve_allcc. recomp.mk
@@ -182,7 +196,7 @@ done:
 
 declare double @llvm.experimental.constrained.nearbyint.f64(double,metadata,metadata)
 declare double @llvm.experimental.constrained.fdiv.f64(double,double,metadata,metadata)
-declare hidden void @ir_zero_divide(ptr) cold
+declare void @ir_zero_divide(ptr) cold
 
 define internal double @ir_convert(double %v, i32 %truncate) alwaysinline strictfp {
   %trunc = icmp ne i32 %truncate, 0
@@ -314,7 +328,7 @@ done:
   ret i8 %eq
 }
 
-declare hidden void @ir_quant_int(ptr, i32, i32) cold
+declare void @ir_quant_int(ptr, i32, i32) cold
 define internal i32 @psq_single(double %v) alwaysinline strictfp memory(none) {
   %bits = bitcast double %v to i64
   %shift = lshr i64 %bits, 52

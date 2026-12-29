@@ -50,11 +50,11 @@ are built together with the clients in this repository.
 
 ## Build time
 
-![RPX and RPL files and the decrypted fw.img body become LLVM IR and C, then set.so and iosu.so, which cafe loads.](architecture-build.svg)
+![RPX and RPL files and the decrypted fw.img body become LLVM IR, then set.so and iosu.so, which cafe loads.](architecture-build.svg)
 
 A [bundle](usage.md#what-a-bundle-holds) contains a compiled program and the files it needs.
-The recompiler writes a Makefile for each bundle, with C for the ARM processes and LLVM IR or C
-([`--backend`](usage.md#options)) for PowerPC programs. Clang and the C compiler build:
+The recompiler writes a Makefile for each bundle, and the program as LLVM IR.
+Clang builds:
 
 | Output | Holds |
 |---|---|

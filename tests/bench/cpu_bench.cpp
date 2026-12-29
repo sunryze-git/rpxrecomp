@@ -1,20 +1,14 @@
 // Recompiled PowerPC loops (bench_kernels.rs), one per kind of work that games spend their time on. A model of each
 // loop in C++ gives the result it has to have, so work that the compilers drop or get wrong fails.
 #include "bench.h"
-#include "ppc.h"
+#include "../ir_host.h"
 #include <bit>
 #include <cmath>
 #include <cstdlib>
-#include <sys/mman.h>
 
-__thread uint8_t *ppc_mem;
-void ppc_no_process(const char *) { abort(); }
-
-extern "C" {
-extern const char bench_backend[];
-// Whether the backend compiled the kernel itself. One it leaves to C is measured with that backend.
-extern const bool bench_own[4];
+extern const RecompFunc bench_functions[];
 extern const uint32_t bench_image_base, bench_image[512];
+extern "C" {
 ppc_func_t bench_int_alu, bench_paired_single, bench_branch_dispatch, bench_atomic_sync;
 }
 
@@ -124,17 +118,15 @@ const Kernel kKernels[] = {
 } // namespace
 
 int main(int argc, char **argv) {
-    // Recompiled code has this address built in.
-    ppc_mem = (uint8_t *)mmap((void *)PPC_DEFAULT_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (ppc_mem == MAP_FAILED) {
-        perror("cpu_bench: cannot map guest memory");
-        return 1;
-    }
+    map_guest_memory();
+    static ppc_func_t *functions[std::size(bench_image)];
+    for (const RecompFunc *f = bench_functions; f->fn; f++) functions[(f->addr - bench_image_base) / 4] = f->fn;
+    ppc_code_table = functions;
+    ppc_code_base = bench_image_base;
+    ppc_code_size = sizeof bench_image;
     for (uint32_t n = 0; n < std::size(bench_image); n++) st32(bench_image_base + 4 * n, bench_image[n]);
     const int count = bench::quick(argc, argv) ? 3 : 101, warm_up = 2;
     for (const Kernel &kernel : kKernels) {
-        if (!bench_own[&kernel - kKernels]) continue;
         const std::string expected = bench::hex(kernel.model(kernel.iterations));
         std::string check = expected;
         std::vector<double> samples;
@@ -150,7 +142,7 @@ int main(int argc, char **argv) {
             // Every pass has to be right. One that is not stays in the report.
             if (const std::string result = bench::hex(kernel.result(c)); result != expected) check = result;
         }
-        bench::report(std::string("cpu.") + bench_backend + "." + kernel.name, kernel.operation, samples, check, expected);
+        bench::report(std::string("cpu.") + kernel.name, kernel.operation, samples, check, expected);
     }
     return bench::failed;
 }

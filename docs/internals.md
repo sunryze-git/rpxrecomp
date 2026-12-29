@@ -40,8 +40,8 @@ ends up in one function.
 
 After analysis:
 
-- [ppc.rs](../src/ppc.rs) translates instructions into C statements.
-- [emit.rs](../src/emit.rs) writes those statements and the tables the loader needs.
+- [emit_llvm.rs](../src/emit_llvm.rs) translates each function to LLVM IR.
+- [emit.rs](../src/emit.rs) writes those functions and the tables the loader needs.
 - At run time, `bind_imports` in [core.cpp](../runtime/core.cpp) looks for a function export in the named module first, then checks the host function registry.
   coreinit's `memcpy`, `memmove`, `memset`, `OSBlockMove` and `OSBlockSet` use the host function even when coreinit is recompiled.
 
@@ -59,11 +59,12 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 | `platform/` | Share the title catalog, settings, storage jobs, mod management and shader cache between clients |
 | `src/rpx.rs` | Loads the RPX: inflates sections, reads imports, applies relocations |
 | `src/analysis.rs` | Finds functions and jump tables |
-| `src/ppc.rs` | Decodes instructions and translates them to C statements |
-| `src/emit.rs` | Writes the C or LLVM IR sources and the import, function and section tables |
+| `src/ppc.rs` | Decodes instructions |
+| `src/emit_llvm.rs`, `src/llvm_helpers.ll` | Translate PowerPC functions to LLVM IR, with the helpers that the IR calls |
+| `src/emit.rs`, `src/emit_tables.rs` | Write the LLVM IR files, and the import, function and section tables |
 | `src/title.rs` | Finds a title's program, libraries and ID, and copies its `vol` directory |
 | `src/nand.rs` | Creates, checks and fills the virtual NAND (`rpxrecomp nand`) |
-| `src/arm.rs` | Decodes ARMv5TE and Thumb instructions and translates them to C |
+| `src/arm.rs` | Decodes ARMv5TE and Thumb instructions and translates them to LLVM IR |
 | `src/iosu.rs` | Loads the IOSU image, finds the functions and writes the bundle (`rpxrecomp iosu`) |
 
 ### Runtime
@@ -104,7 +105,7 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
   - It keeps FEX and VX as summaries of the exception and enable bits.
   - It applies FPSCR[RN] as the host rounding mode.
   - FPSCR[NI] enables flush-to-zero for underflowing results. On x86-64, SSE leaves denormal inputs readable.
-- A write that can change RN or NI is a call boundary: registers are saved before it and reloaded after it. The C compiler reuses floating-point results across mode changes even with `-frounding-math`.
+- A write that can change RN or NI is a call boundary: registers are saved before it and reloaded after it.
 
 ### Single-precision loads and stores
 
@@ -147,30 +148,27 @@ interpreter in [ppc_interpreter.cpp](../runtime/ppc_interpreter.cpp).
 
 ### Guest setjmp and longjmp
 
-Guest code that saves a stack pointer and return address and later restores them unwinds several guest frames at once. Each guest function is a C function, so the restoring function's `return` would land in its own C caller. The translator handles this pattern without knowing the library.
+Guest code that saves a stack pointer and return address and later restores them unwinds several guest frames at once. Each guest function is a host function, so the restoring function's return would land in its own host caller. The translator handles this pattern without knowing the library.
 
 **setjmp.** A setjmp is a leaf function that reads LR (`mflr`) and stores it and r1 through r3.
 
-- Each direct call to one becomes the following, with a host `jmp_buf` per call site in the calling function's frame:
-
-  ```c
-  if (!_setjmp(buf)) { ppc_guest_setjmp(c, &buf, frame); setjmp(c); }
-  ```
+- Each direct call to one gets a jump buffer in the calling function's frame. The function saves the host
+  registers there with `ppc_save_jump`, which returns twice, records the buffer and calls the setjmp.
 
 **longjmp.** A longjmp is a function that loads r1 from memory through a register other than r1.
 
 - It records LR and r1 on entry, and each of its returns checks them.
 - Its tail transfers, fall-through included, become plain calls that check them when the callee returns, since the callee starts from the restored values.
-- When either differs, `ppc_guest_longjmp` looks for the newest call site recorded with that r1 and LR whose C frame is above its own on the host stack, and `_longjmp`s to it.
+- When either differs, `ppc_guest_longjmp` looks for the newest call site recorded with that r1 and LR whose host frame is above its own on the host stack, and `_longjmp`s to it.
 - Execution continues after the setjmp call with the registers the guest restored.
 
 **Records.**
 
-- Records are per host thread and per bundle (`PPC_BUNDLE_STATE` in `recomp_tables.c`).
-- Recording a call site drops the records of deeper C frames, which have returned.
-- A function with a call site drops its records as it returns: a jump buffer is only used while its C frame is live.
-- A jump that pops C frames without returning through them drops their records too: the guest longjmp itself, and the runtime when a context load resumes or restarts a host stack. The same holds for the jump buffers of `OSSaveContext`, so loading a context whose calling function has returned starts afresh at its SRR0 instead of resuming the frame.
-- If nothing matches, the runtime prints a warning once and the function returns to its C caller.
+- Records are per host thread or fiber (`runtime/ppc_support.cpp`).
+- Recording a call site drops the records of deeper host frames, which have returned.
+- A function with a call site drops its records as it returns: a jump buffer is only used while its host frame is live.
+- A jump that pops host frames without returning through them drops their records too: the guest longjmp itself, and the runtime when a context load resumes or restarts a host stack. The same holds for the jump buffers of `OSSaveContext`, so loading a context whose calling function has returned starts afresh at its SRR0 instead of resuming the frame.
+- If nothing matches, the runtime prints a warning once and the function returns to its caller.
 
 **Not handled:**
 

@@ -49,9 +49,9 @@ fn devkitppc_programs() {
                     .values()
                     .all(|pad| program.entries.contains(pad))
             );
-            let (_, code, _) = rpxrecomp::emit::emit_mixed(&image, None);
-            assert!(code.contains("ppc_guest_invoke(c,"));
-            assert!(code.contains("ppc_guest_longjmp(c);"));
+            let (_, code) = rpxrecomp::emit::emit_image(&image);
+            assert!(code.contains("@ppc_guest_invoke("));
+            assert!(code.contains("@ppc_guest_longjmp("));
         } else {
             assert!(
                 program.switches.values().any(|cases| cases.len() == 10),

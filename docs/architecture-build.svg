@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="278" viewBox="0 0 860 278" role="img" aria-labelledby="title desc">
   <title id="title">From console files to native code</title>
-  <desc id="desc">rpxrecomp generates LLVM IR and C for PowerPC and C for ARM. Clang and the C compiler build the two shared objects that cafe loads.</desc>
+  <desc id="desc">rpxrecomp generates LLVM IR for PowerPC and ARM. Clang builds the two shared objects that cafe loads.</desc>
   <style>
     svg { --page: #ffffff; --ink: #1f2328; --muted: #59636e; --line: #818b98; --band: #f6f8fa; --edge: #d1d9e0;
           --card: #ffffff; --guest: #e8f0fe; --guest-edge: #316ee8; --guest-ink: #17448f; --host: #fff1e0; --host-edge: #c2690f; --host-ink: #7a3e00 }
@@ -30,14 +30,14 @@
   <rect class="host" x="140" y="17" width="14" height="14" rx="3"/><text x="162" y="29">Host code</text>
   <text x="18" y="72" class="label">Input</text>
   <text x="200" y="72" class="label">rpxrecomp</text>
-  <text x="438" y="72" class="label">Clang and cc</text>
+  <text x="438" y="72" class="label">Clang</text>
   <text x="694" y="72" class="label">Runtime</text>
   <rect class="plain" x="18" y="90" width="144" height="74" rx="8"/>
   <text x="90" y="123" class="name mid">RPX / RPL</text>
   <text x="90" y="145" class="mid">PowerPC</text>
   <rect class="plain" x="200" y="90" width="200" height="74" rx="8"/>
-  <text x="300" y="123" class="name mid">PowerPC to IR, C</text>
-  <text x="300" y="145" class="mid">Generate sources</text>
+  <text x="300" y="123" class="name mid">PowerPC to IR</text>
+  <text x="300" y="145" class="mid">Generate LLVM IR</text>
   <rect class="guest" x="438" y="90" width="190" height="74" rx="8"/>
   <text x="533" y="123" class="name mid guest-ink">set.so</text>
   <text x="533" y="145" class="mid guest-ink">Title and libraries</text>
@@ -48,8 +48,8 @@
   <text x="90" y="217" class="name mid">fw.img</text>
   <text x="90" y="239" class="mid">Decrypted body</text>
   <rect class="plain" x="200" y="184" width="200" height="74" rx="8"/>
-  <text x="300" y="217" class="name mid">ARM / Thumb to C</text>
-  <text x="300" y="239" class="mid">Generate C sources</text>
+  <text x="300" y="217" class="name mid">ARM / Thumb to IR</text>
+  <text x="300" y="239" class="mid">Generate LLVM IR</text>
   <rect class="guest" x="438" y="184" width="190" height="74" rx="8"/>
   <text x="533" y="217" class="name mid guest-ink">iosu.so</text>
   <text x="533" y="239" class="mid guest-ink">IOSU processes</text>

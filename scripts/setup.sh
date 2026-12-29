@@ -17,9 +17,8 @@
 #                        together with --title or --only for the same one
 #   --part <name>        Build exactly these parts (iosu, root or an app); may be repeated
 #   --only <name>        Rebuild just this bundle on an existing setup, retaining intermediates
-#   --keep-build         Keep intermediate generated C/object files in each bundle
+#   --keep-build         Keep intermediate generated code and object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
-#   --backend <c|llvm>   How PowerPC programs are compiled (default: rpxrecomp's, see docs/usage.md)
 #   --jobs <n>           Parallel build jobs (default: $JOBS or capped by available RAM)
 #
 # Environment: CAFE_DEBUG (default: cafe-debug), RECOMP_NAND, FW_BODY, JOBS. RPX_SKIP_HOST=1 keeps the
@@ -37,7 +36,7 @@ if [[ -f $repo/bin/rpxrecomp && ! -e $repo/Cargo.toml ]]; then
     packaged=1
     # The launcher can name the package by a link.
     repo=${CAFE_PACKAGE_ROOT:-$repo}
-    export CAFE_PACKAGE_ROOT=$repo PATH=$repo/toolchain/bin:$PATH CC=cc CXX=c++ RPX_SKIP_HOST=1
+    export CAFE_PACKAGE_ROOT=$repo PATH=$repo/toolchain/bin:$PATH RPX_SKIP_HOST=1
 elif [[ -z ${RECOMP_IN_SHELL-} ]] && { [[ -z ${RPX_SETUP_TOOL-} ]] || command -v nix >/dev/null; }; then
     exec "$repo/scripts/shell.sh" "$0" "$@"
 fi
@@ -61,7 +60,6 @@ fw_body=${FW_BODY:-$local_dumps/fw/fw-body.bin}
 nand=${RECOMP_NAND:-$data/nand}
 build=1
 keep_flag=()
-backend_flag=()
 jobs=${JOBS:-}
 only=0
 selected_titles=()
@@ -80,9 +78,6 @@ while (($#)); do
         --only) only=1; keep_flag=(--keep-build); selected_titles+=("$2"); shift 2 ;;
         --skip) skipped+=("$2"); shift 2 ;;
         --title) selected_titles+=("$2"); shift 2 ;;
-        --backend)
-            [[ ${2-} == c || ${2-} == llvm ]] || { echo "setup: --backend requires c or llvm" >&2; exit 2; }
-            backend_flag=(--backend "$2"); shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
         --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
@@ -90,7 +85,7 @@ while (($#)); do
             sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--part <name>] [--backend c|llvm] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--part <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
@@ -119,7 +114,7 @@ for name in "${selected_titles[@]}"; do
     ! skips "$name" || die "$name is both asked for and skipped"
 done
 
-# Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
+# Peak compile RSS measured at ~624 MiB for host C++, more than for generated code; budget 1 GiB/job.
 default_jobs() {
     local cpus mem_kib mem_jobs
     cpus=$(nproc)
@@ -332,7 +327,7 @@ announce() {
 # give it), and the record of the original files, with this one among them and all unchanged. An earlier
 # build that still fits is as good as a new one.
 suffix=so
-[[ $(${CC:-cc} -dumpmachine 2>/dev/null || true) != *mingw* ]] || suffix=dll
+[[ ${RPX_TARGET-} != *windows* ]] || suffix=dll
 build_id() { (cd "$repo/runtime" && sha256sum "$@") | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1; }
 usable() {
     local library=$1.$suffix sources=$1.sources program=$2 id=$3 table entry count
@@ -354,7 +349,7 @@ export HOST=$out/host
 ((!packaged)) || HOST=$repo/bin
 # As host.mk names it.
 cafe=$HOST/cafe
-[[ $(${CXX:-c++} -dumpmachine 2>/dev/null || true) != *mingw* ]] || cafe+=.exe
+[[ $suffix != dll ]] || cafe+=.exe
 
 if ((!only)); then
     if [[ -z ${RPX_SKIP_HOST-} ]]; then
@@ -377,7 +372,7 @@ if ((!only)); then
         root=$dumps/system/$os_code/root.rpx
         # The NAND keeps it when the dump is gone.
         [[ -f $root ]] || root=$nand/slc/$os_code/root.rpx
-        "$rpxrecomp" "$root" -o "$out/root" --coreinit all "${backend_flag[@]}" "${keep_flag[@]}"
+        "$rpxrecomp" "$root" -o "$out/root" --coreinit all "${keep_flag[@]}"
         usable "$out/root/app" "$root" "$(build_id recomp_abi.h ppc.h)" || unusable root "$out/root"
     fi
 fi
@@ -405,7 +400,7 @@ for bundle in "${bundles[@]}"; do
         done
     fi
     # shellcheck disable=SC2086
-    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all "${libs[@]}" "${backend_flag[@]}" "${keep_flag[@]}" $options
+    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all "${libs[@]}" "${keep_flag[@]}" $options
     # The library is named after the title's program.
     file=${program##*/}
     usable "$out/bundles/$name/${file%.*}" "$program" "$(build_id recomp_abi.h ppc.h)" || unusable "$name" "$out/bundles/$name"

@@ -23,6 +23,7 @@
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/threads.cpp"
 #include "../runtime/contexts.cpp"
+#include "../runtime/ppc_support.cpp"
 // The kernel copies the 64 MiB bucket on each handover. A page of it is enough here. kError is also
 // an OSContext offset in contexts.cpp.
 constexpr uint32_t kTestBucketSize = 0x1000;

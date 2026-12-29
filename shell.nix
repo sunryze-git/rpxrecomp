@@ -7,7 +7,7 @@ pkgs.mkShell {
     (python3.withPackages (ps: [ ps.pillow ]))
   ] ++
     lib.optionals stdenv.hostPlatform.isLinux [ mold weston xwayland openbox xauth xprop ] ++
-    # Compiles the LLVM backend's IR. Unwrapped, so that it adds no flags and leaves cc alone.
+    # Compiles the recompiled programs. Unwrapped, so that it adds no flags and leaves cc alone.
     lib.optionals (stdenv.hostPlatform.isLinux && (stdenv.hostPlatform.isx86_64 || stdenv.hostPlatform.isAarch64)) [ llvmPackages_latest.clang-unwrapped ];
   buildInputs = with pkgs; [
     sdl3

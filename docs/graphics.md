@@ -684,7 +684,7 @@ Included in `scripts/check.sh`. It does this:
    (`src/bin/ppc_diff_gen.rs`).
 2. Compiles them with `runtime/recomp.mk` flags.
 3. Compares full register, flag, FPSCR and memory state against an independent PowerPC 750CL
-   reference interpreter (`tests/ppc_diff_test.c`).
+   reference interpreter (`tests/ppc_reference.h`).
 
 Covered families:
 

@@ -39,10 +39,10 @@ class Selection(unittest.TestCase):
     def test_recompiler_and_shared_ui_header(self):
         for path in ["src/emit_llvm.rs", "src/bin/tool.rs", "Cargo.toml", "Cargo.lock"]:
             with self.subTest(path=path):
-                self.assertEqual(select([path]), {"test-core", "check-recompiler-extra"})
+                self.assertEqual(select([path]), {"test-core", "check-ppc-interpreter"})
         for name in ["commands", "compiler", "emit", "main", "mods", "platform"]:
             with self.subTest(name=name):
-                self.assertEqual(select([f"src/{name}.rs"]), {"test-core", "check-recompiler-extra", "check-console-cli"})
+                self.assertEqual(select([f"src/{name}.rs"]), {"test-core", "check-ppc-interpreter", "check-console-cli"})
         for path in ["ui/cafe_ui.h", "runtime/frontend.h", "runtime/title_source.h"]:
             self.assertEqual(select([path]), {"check-ui", "check-vulkan-hle"})
         self.assertEqual(select(["tests/bench/bench.h"]), {"check-microbench", "check-microbench-gpu"})
@@ -67,7 +67,7 @@ class Selection(unittest.TestCase):
         docs = ["docs/usage.md", "README.md", "AGENTS.md", "CONTRIBUTING.md"]
         self.assertEqual(select(docs), set())
         self.assertEqual(select(docs + ["ui/Main.qml", "src/lib.rs", "Cargo.lock", "scripts/bench.py"]),
-                         {"check-ui", "test-core", "check-recompiler-extra", "check-bench"})
+                         {"check-ui", "test-core", "check-ppc-interpreter", "check-bench"})
 
     def test_unknown_or_shared_wins(self):
         for path in ["runtime/core.h", "runtime/ppc.h", "runtime/host.mk", "runtime/latte_pipe.h",
@@ -81,7 +81,7 @@ class Selection(unittest.TestCase):
         makefile = (REPO / "tests/Makefile").read_text()
         defined = set(re.findall(r"^([A-Za-z0-9_.-]+)\s*:", makefile, re.MULTILINE))
         referenced = set(TESTS.values()) | GRAPHICS | {
-            "check", "check-ui", "check-vulkan-hle", "check-bench", "check-shell", "check-recompiler-extra",
+            "check", "check-ui", "check-vulkan-hle", "check-bench", "check-shell", "check-ppc-interpreter",
             "check-microbench", "check-microbench-gpu",
         }
         missing = sorted(referenced - defined)
@@ -117,7 +117,7 @@ class GitSelection(unittest.TestCase):
         (self.repo / "scripts/shell.sh").touch()
         self.git("add", "scripts/shell.sh")
         targets, reasons = self.run_selector()
-        self.assertCountEqual(targets, ["test-core", "check-recompiler-extra", "check-ui", "check-shell"])
+        self.assertCountEqual(targets, ["test-core", "check-ppc-interpreter", "check-ui", "check-shell"])
         self.assertIn("ui/a file.qml", reasons)
         self.assertIn("Cargo.toml", reasons)
 
@@ -125,7 +125,7 @@ class GitSelection(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.git("mv", "Cargo.toml", "CONTRIBUTING.md")
         self.git("commit", "-qm", "rename")
-        self.assertEqual(self.run_selector()[0], ["test-core", "check-recompiler-extra"])
+        self.assertEqual(self.run_selector()[0], ["test-core", "check-ppc-interpreter"])
         targets, reason = self.run_selector("HEAD")
         self.assertEqual(targets, [])
         self.assertIn("no changes", reason)
@@ -141,7 +141,7 @@ class GitSelection(unittest.TestCase):
         self.git("switch", "-qc", "topic", base)
         (self.repo / "Cargo.toml").write_text("local")
         self.git("commit", "-qam", "topic")
-        self.assertEqual(self.run_selector()[0], ["test-core", "check-recompiler-extra"])
+        self.assertEqual(self.run_selector()[0], ["test-core", "check-ppc-interpreter"])
 
     def test_check_script_runs_both_makefiles_and_keeps_going(self):
         (self.repo / "scripts").mkdir()
@@ -155,7 +155,7 @@ class GitSelection(unittest.TestCase):
             "\t@$(if $(FAIL_CORE),exit 2,true)\n"
         )
         (self.repo / "tests/Makefile").write_text(
-            "check-recompiler-extra:\n\t@echo extra > ../extra.out\n"
+            "check-ppc-interpreter:\n\t@echo extra > ../extra.out\n"
             "check-ui:\n\t@echo $(BUILD) > ../ui.out\n"
         )
         self.git("add", ".")

@@ -94,12 +94,11 @@ make -C tests check-vulkan          # on lavapipe, Mesa's CPU driver
 
 `make test-core` uses the tools on your PATH and needs no GPU, Qt installation or console dump.
 
-- **Needs:** current stable Rust with Cargo (edition 2024), GCC 15 or newer, G++ with C++20 support,
-  Clang (for the default LLVM backend tests on Linux x86-64/ARM64), GNU Make, binutils, Python 3 and Pillow.
-- **Compiler:** the Rust tests invoke `cc` directly to compile generated C that uses `musttail`.
+- **Needs:** current stable Rust with Cargo (edition 2024), Clang, a C++20 compiler, GNU Make, binutils, Python 3 and Pillow.
+- **Compilers:** the Rust tests compile the generated LLVM IR with `clang` and what runs it with `c++`.
 - **Nix:** run `make shell` first.
 - **Not needed:** console files, a Vulkan driver or a display.
-- **Smaller first run:** `cargo test --locked` runs the Rust tests, some of which compile C.
+- **Smaller first run:** `cargo test --locked` runs the Rust tests, some of which compile and run generated code.
 - **Graphical host:** to build it without a dump, run `make host`. See the
   [build guide](docs/usage.md) for host dependencies and instructions for running titles.
 
@@ -155,7 +154,7 @@ below run from the repository root. Use `make shell` for host and graphics tests
 | Change | Focused check |
 | --- | --- |
 | RPX loader, analysis, code generation or command line | `cargo test --locked` |
-| PowerPC instructions or helpers | `make -C tests check-ppc-helpers check-ppc-diff check-recomp-flags` |
+| PowerPC instructions or helpers | `make -C tests check-ppc-helpers check-ppc-diff` |
 | Texture hashing | `make -C tests check-hash` |
 | Image comparisons or renderer test scripts | `make -C tests check-shot-diff check-render-gate` |
 | Console behavior test or its comparison | `make -C tests check-behavior` |

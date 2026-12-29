@@ -269,9 +269,7 @@ Vehicle *self(const char *what) {
 
 // The host frames below `below` on the vehicle's stack are gone without having returned: drops the
 // guest setjmps in them. Runs on the vehicle.
-void forget_jumps(Vehicle *v, uintptr_t below) {
-    if (auto forget = current_bundle().forget_jumps) forget(&v->ctx, below);
-}
+void forget_jumps(Vehicle *v, uintptr_t below) { ppc_forget_jumps(&v->ctx, below); }
 
 #ifdef PPC_FIBERS
 static_assert(sizeof(jmp_buf) >= 70);

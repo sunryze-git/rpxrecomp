@@ -176,64 +176,36 @@ fn program(words: &[u32], copies: u32) -> Rpx {
     rpx
 }
 
-fn generate(c_file: &str, ir_file: Option<&str>) {
+fn generate(table_file: &str, ir_file: &str) {
     let words = assemble();
-    let mut ir = ir_file.map(|_| emit_llvm::header(false));
-    let (entries, code, lowered) = emit::emit_mixed(&program(&words, 1), ir.as_mut());
-    let mut out = String::from("#include \"cpu_bundle.h\"\n");
-    if ir.is_some() {
-        out.push_str("#include \"llvm_bridge.h\"\n");
-    }
+    let (entries, code) = emit::emit_image(&program(&words, 1));
+    let mut out = String::from("#include \"ir_host.h\"\n\nextern \"C\" {\n");
     for entry in &entries {
         writeln!(out, "void fn_{entry:08X}(PPCContext *c);").unwrap();
     }
-    out.push_str(&code);
-    writeln!(out, "static ppc_func_t *functions[{}] = {{", SIZE / 4).unwrap();
+    out.push_str("}\n\nextern const RecompFunc bench_functions[] = {\n");
     for entry in &entries {
-        writeln!(out, "[{}] = fn_{entry:08X},", (entry - BASE) / 4).unwrap();
+        writeln!(out, "    {{{entry:#x}, fn_{entry:08X}}},").unwrap();
     }
-    writeln!(out, "}};\nppc_func_t **ppc_code_table = functions;").unwrap();
+    out.push_str("    {},\n};\n");
+    let image: Vec<_> = words.iter().map(|word| format!("{word:#x}")).collect();
     writeln!(
         out,
-        "uint32_t ppc_code_base = {BASE:#x}, ppc_code_size = {SIZE:#x};"
+        "extern const uint32_t bench_image_base = {BASE:#x}, bench_image[{}] = {{{}}};",
+        SIZE / 4,
+        image.join(", ")
     )
     .unwrap();
-    let backend = if ir.is_some() { "llvm" } else { "c" };
-    out.push_str("#define SHOWN __attribute__((visibility(\"default\")))\n");
-    writeln!(out, "SHOWN const char bench_backend[] = \"{backend}\";").unwrap();
-    writeln!(
-        out,
-        "SHOWN const uint32_t bench_image_base = {BASE:#x}, bench_image[{}] = {{",
-        SIZE / 4
-    )
-    .unwrap();
-    for word in &words {
-        write!(out, "{word:#x},").unwrap();
-    }
-    out.push_str("};\n");
     for (name, offset) in KERNELS {
         writeln!(
             out,
-            "SHOWN void bench_{name}(PPCContext *c) {{ fn_{:08X}(c); }}",
+            "extern \"C\" void bench_{name}(PPCContext *c) {{ fn_{:08X}(c); }}",
             BASE + offset
         )
         .unwrap();
     }
-    // The LLVM backend leaves functions with some instructions to C.
-    let own: Vec<_> = KERNELS
-        .iter()
-        .map(|kernel| ir.is_none() || lowered.contains(&(BASE + kernel.1)))
-        .collect();
-    writeln!(
-        out,
-        "SHOWN const _Bool bench_own[] = {{{}}};",
-        own.iter().map(|own| format!("{own},")).collect::<String>()
-    )
-    .unwrap();
-    fs::write(c_file, out).expect("write the C code");
-    if let (Some(file), Some(ir)) = (ir_file, ir) {
-        fs::write(file, ir).expect("write the LLVM code");
-    }
+    fs::write(table_file, out).expect("write the table");
+    fs::write(ir_file, emit_llvm::header(false) + &code).expect("write the LLVM IR");
 }
 
 fn time(quick: bool) {
@@ -243,35 +215,30 @@ fn time(quick: bool) {
     let code = &words[..TABLE as usize / 4];
     let instructions = f64::from(COPIES) * code.iter().filter(|&&word| word != BLR).count() as f64;
     let functions = COPIES as usize * (KERNELS.len() + HANDLERS.len());
-    for llvm in [false, true] {
-        let mut samples = Vec::new();
-        let mut outputs = Vec::new();
-        for n in 0..if quick { 4 } else { 21 } {
-            let mut ir = String::new();
-            let start = Instant::now();
-            let (entries, code, lowered) = emit::emit_mixed(&rpx, llvm.then_some(&mut ir));
-            let elapsed = start.elapsed().as_nanos() as f64;
-            let mut hash = DefaultHasher::new();
-            (&code, &ir).hash(&mut hash);
-            outputs.push((entries.len(), lowered.len(), hash.finish()));
-            // The first pass warms up.
-            if n > 0 {
-                samples.push(format!("{:.3}", elapsed / instructions));
-            }
+    let mut samples = Vec::new();
+    let mut outputs = Vec::new();
+    for n in 0..if quick { 4 } else { 21 } {
+        let start = Instant::now();
+        let (entries, ir) = emit::emit_image(&rpx);
+        let elapsed = start.elapsed().as_nanos() as f64;
+        let mut hash = DefaultHasher::new();
+        ir.hash(&mut hash);
+        outputs.push((entries.len(), hash.finish()));
+        // The first pass warms up.
+        if n > 0 {
+            samples.push(format!("{:.3}", elapsed / instructions));
         }
-        // The hash and the functions left to C change with the recompiler, so only the passes are compared.
-        let repeatable =
-            outputs.iter().all(|output| *output == outputs[0]) && (outputs[0].1 > 0) == llvm;
-        let check = format!("functions={} repeatable={repeatable}", outputs[0].0);
-        let expected = format!("functions={functions} repeatable=true");
-        println!(
-            "{{\"name\":\"cpu.recompile_{}\",\"operation\":\"PowerPC instruction\",\"valid\":{},\"check\":\"{check}\",\
-             \"expected\":\"{expected}\",\"samples\":[{}]}}",
-            if llvm { "llvm" } else { "c" },
-            check == expected,
-            samples.join(",")
-        );
     }
+    // The hash changes with the recompiler, so only the passes are compared.
+    let repeatable = outputs.iter().all(|output| *output == outputs[0]);
+    let check = format!("functions={} repeatable={repeatable}", outputs[0].0);
+    let expected = format!("functions={functions} repeatable=true");
+    println!(
+        "{{\"name\":\"cpu.recompile\",\"operation\":\"PowerPC instruction\",\"valid\":{},\"check\":\"{check}\",\
+         \"expected\":\"{expected}\",\"samples\":[{}]}}",
+        check == expected,
+        samples.join(",")
+    );
 }
 
 fn main() {
@@ -279,8 +246,7 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--time"] => time(false),
         ["--time", "--quick"] => time(true),
-        [c_file] => generate(c_file, None),
-        [c_file, ir_file] => generate(c_file, Some(ir_file)),
-        _ => panic!("usage: bench_kernels --time [--quick] | OUT.c [OUT.ll]"),
+        [table_file, ir_file] => generate(table_file, ir_file),
+        _ => panic!("usage: bench_kernels --time [--quick] | OUT.cpp OUT.ll"),
     }
 }

@@ -627,7 +627,7 @@ impl<'a> Program<'a> {
                 false
             }
             Flow::Return => false,
-            Flow::Next => ppc::translate(word, addr).is_some(),
+            Flow::Next => crate::emit_llvm::supports(word),
             _ => true,
         }
     }
@@ -1484,7 +1484,7 @@ mod tests {
             }
             let ends = match ppc::flow(word, addr) {
                 Flow::Jump(_) | Flow::IndirectJump | Flow::Return => true,
-                Flow::Next => ppc::translate(word, addr).is_none(),
+                Flow::Next => !crate::emit_llvm::supports(word),
                 _ => false,
             };
             if !ends {

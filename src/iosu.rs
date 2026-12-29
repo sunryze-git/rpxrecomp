@@ -836,8 +836,7 @@ pub struct Stats {
     pub unsupported: usize,
 }
 
-/// Writes code_*.ll, a Makefile and iosu_tables.ll,
-/// which has the file offsets of the processes' segments and of CRYPTO's read-only data in fw.img.
+/// Writes code_*.ll, a Makefile and iosu_tables.ll, which has the file offsets of the processes' segments and of CRYPTO's read-only data in fw.img.
 pub fn write(
     image: &Image,
     pids: &BTreeSet<u32>,
@@ -848,7 +847,7 @@ pub fn write(
     output.check("iosu.dll")?;
     let program = Program::analyze(image, pids);
     let mut emitter = Emitter::new(&program);
-    let mut files = Vec::new();
+    let mut files = 0;
     let mut defined = BTreeSet::new();
     let mut chunk = String::from(arm::HEADER);
     let mut stats = Stats {
@@ -870,11 +869,8 @@ pub fn write(
         defined.insert(f.entry);
         if chunk.len() >= CHUNK_BYTES || index + 1 == program.functions.len() {
             emitter.finish_chunk(&mut chunk, &defined);
-            let stem = format!("code_{:03}", files.len());
-            output.check(&format!("{stem}.o"))?;
-            let file = format!("{stem}.ll");
-            output.write(&file, chunk.as_bytes())?;
-            files.push(file);
+            output.code(&format!("code_{files:03}"), chunk.as_bytes())?;
+            files += 1;
             defined.clear();
             chunk.clear();
             chunk.push_str(arm::HEADER);
@@ -947,16 +943,12 @@ pub fn write(
         .split_whitespace()
         .next()
         .unwrap();
-    let build_id = format!("{:_<64}", "IOSU_BUILD_ID");
     writeln!(tables,"@fw = private constant [{} x i8] c\"{}\\00\"
-@iosu_build_id = constant [65 x i8] c\"{build_id}\\00\"
-@iosu_bundle = constant %Bundle {{ i32 {version}, ptr @fw, ptr @processes, i32 {}, ptr @segments, i32 {}, ptr @funcs, i32 {} }}",image.fw_sha256.len()+1,image.fw_sha256,processes.len(),segments.len(),funcs.len()).unwrap();
-    output.write("iosu_tables.ll", tables.as_bytes())?;
+@iosu_build_id = dllexport constant [65 x i8] c\"@BUILD_ID@\\00\"
+@iosu_bundle = dllexport constant %Bundle {{ i32 {version}, ptr @fw, ptr @processes, i32 {}, ptr @segments, i32 {}, ptr @funcs, i32 {} }}",image.fw_sha256.len()+1,image.fw_sha256,processes.len(),segments.len(),funcs.len()).unwrap();
+    output.code("iosu_tables", tables.as_bytes())?;
     let runtime = output.runtime(runtime)?;
-    output.makefile(
-        &format!("RUNTIME := {runtime}\nLLVM_CODE := {}\n", files.join(" ")),
-        "iosu",
-    )?;
+    output.makefile(&format!("RUNTIME := {runtime}\n"), "iosu")?;
     Ok(stats)
 }
 
@@ -1131,7 +1123,7 @@ mod tests {
         generate(BTreeSet::from([1]));
         let makefile = fs::read_to_string(dir.join("Makefile")).unwrap();
         assert!(
-            makefile.contains("LLVM_CODE := code_000.ll\n"),
+            makefile.contains("CODE := code_000.ll iosu_tables.ll\n"),
             "{makefile}"
         );
         crate::run_make(dir, "all").unwrap();
@@ -1492,7 +1484,7 @@ mod tests {
         for f in &program.functions {
             emitter.function(f, &mut ir);
         }
-        fs::write(dir.join("code.ll"), ir).unwrap();
+        fs::write(dir.join("code.ll"), ir.replace("@IOS_BASE@", "34359738368")).unwrap();
         let mut driver = format!(
             "declare ptr @mmap(ptr, i64, i32, i32, i32, i64)
 declare i32 @alarm(i32)

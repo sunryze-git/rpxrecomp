@@ -17,6 +17,7 @@
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/threads.cpp"
 #include "../runtime/contexts.cpp"
+#include "../runtime/ppc_support.cpp"
 #include "process_stubs.h"
 
 __thread Process *tls_process;

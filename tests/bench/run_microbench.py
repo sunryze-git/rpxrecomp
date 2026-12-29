@@ -10,7 +10,6 @@ import json
 import math
 import os
 from pathlib import Path
-import platform
 import shutil
 import statistics
 import subprocess
@@ -86,11 +85,7 @@ def programs(suite, build):
         if not found:
             return [], [], "SDL3, Vulkan, shaderc, zlib or libcrypto is missing (use make bench-micro or make shell)"
         return ["bench-gpu"], [[build / "gpu_bench"]], None
-    targets, commands = ["bench-cpu"], [[build / "cpu_bench"]]
-    if shutil.which("clang") and (platform.system(), platform.machine()) == ("Linux", "x86_64"):
-        targets.append("bench-cpu-llvm")
-        commands.append([build / "cpu_bench_llvm"])
-    return targets, [*commands, [build / "bench_kernels", "--time"]], None
+    return ["bench-cpu"], [[build / "cpu_bench"], [build / "bench_kernels", "--time"]], None
 
 
 def run_suites(suites, quick):

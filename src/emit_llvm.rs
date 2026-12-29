@@ -1,4 +1,4 @@
-//! Textual LLVM backend for x86-64 and ARM64 Linux, which get the same IR (@arm64 in llvm_helpers.ll). Reject an entire function before publishing any IR.
+//! Lowers PowerPC functions to textual LLVM IR, which is the same for every target (@arm64 in llvm_helpers.ll).
 use crate::analysis::{Function, Program};
 use crate::ir::{Address, Binary, Instruction, Leaf, Op, Operand};
 use crate::ppc::{self, Flow, Insn};
@@ -10,7 +10,10 @@ pub fn header(gather: bool) -> String {
     ir.push_str(if gather {
         include_str!("llvm_gather.ll")
     } else {
-        "define internal i1 @try_gather(i32, i64, i32) alwaysinline { ret i1 false }\n"
+        concat!(
+            "define internal i1 @try_gather(i32, i64, i32) alwaysinline { ret i1 false }\n",
+            "define internal i32 @gather_status(ptr) alwaysinline { ret i32 0 }\n"
+        )
     });
     // Stores that miss the fast path. One helper per width and address kind keeps the call
     // sites small. Stack addresses are never remapped, but can target the gather pipe.
@@ -99,6 +102,17 @@ pub struct Body {
     builder: Builder,
     helpers: String,
     promoted: BTreeSet<u32>,
+    /// The function goes through a slot, so that a hook can replace it.
+    hooked: bool,
+}
+impl Body {
+    pub fn bad_branches(&self) -> usize {
+        self.builder.bad_branches
+    }
+    /// The instructions that end the program if it reaches them.
+    pub fn unsupported(&self) -> &[u32] {
+        &self.builder.unsupported
+    }
 }
 
 struct Rendered {
@@ -262,7 +276,7 @@ impl Chunk {
         self.bodies.insert(entry, body);
     }
 
-    /// Resolve bl after fallback decisions for the whole module. A function with
+    /// Resolve bl after lowering the whole module. A function with
     /// musttail exits needs the same single-argument signature as its tail targets.
     pub fn direct_entries(chunks: &[Self]) -> DirectEntries {
         let mut callers = BTreeMap::<u32, Vec<u32>>::new();
@@ -271,7 +285,7 @@ impl Chunk {
         for chunk in chunks {
             for (&entry, body) in &chunk.bodies {
                 let b = &body.builder;
-                if !b.tail {
+                if !b.tail && !body.hooked {
                     let mut effects = b.effects;
                     // A conditional definition may pass the old value through.
                     effects.inputs |= effects.clobbers & !b.defined;
@@ -296,7 +310,7 @@ impl Chunk {
             }
         }
         // Propagate to a fixed point, including recursive components. Missing
-        // targets (C fallback, tail transfers) can observe and change any slot.
+        // targets (hooks, tail transfers) can observe and change any slot.
         let mut work: Vec<_> = callers.keys().copied().collect();
         while let Some(t) = work.pop() {
             let callee = summaries.get(&t).copied().unwrap_or(Effects::ALL);
@@ -328,8 +342,23 @@ impl Chunk {
         let mut refs = BTreeSet::new();
         let mut defs = BTreeSet::new();
         let mut external = BTreeSet::new();
+        let mut hosts = BTreeSet::new();
         for (entry, body) in self.bodies {
             let my_sig = direct.0.get(&entry);
+            let scope = body.builder.scope;
+            let mut prefix = "fn";
+            if body.hooked {
+                prefix = "fn_orig";
+                writeln!(
+                    code,
+                    "@hook_slot_{entry:08X} = hidden global ptr @fn_orig_{entry:08X}\n\
+                     define hidden void @fn_{entry:08X}(ptr noalias %c) {{\n  \
+                     %hook = load ptr, ptr @hook_slot_{entry:08X}\n  \
+                     musttail call void %hook(ptr %c)\n  ret void\n}}"
+                )
+                .unwrap();
+            }
+            hosts.extend(body.builder.hosts.iter().cloned());
             let body = body
                 .builder
                 .finish(body.helpers, body.promoted, direct, my_sig);
@@ -337,7 +366,8 @@ impl Chunk {
             refs.extend(body.refs);
             external.extend(body.direct_refs);
             let attr = if body.fp { " strictfp" } else { "" };
-            writeln!(code,"define hidden void @fn_{entry:08X}(ptr noalias %c){attr} {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
+            let inline = if scope { " noinline" } else { "" };
+            writeln!(code,"define hidden void @{prefix}_{entry:08X}(ptr noalias %c){inline}{attr} {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
             if let Some(sig) = my_sig {
                 let mut args = String::from("ptr %c, ptr %mem");
                 for &off in &sig.in_regs {
@@ -383,6 +413,9 @@ impl Chunk {
                 code.push_str(&body.code.replace(" strictfp", ""));
             }
         }
+        for name in hosts {
+            writeln!(code, "declare void @{name}(ptr)").unwrap();
+        }
         for name in refs.difference(&defs) {
             writeln!(code, "declare hidden void @{name}(ptr)").unwrap();
         }
@@ -420,6 +453,8 @@ struct Builder {
     code: String,
     next: u32,
     refs: BTreeSet<String>,
+    /// Host functions, which are not in the bundle.
+    hosts: BTreeSet<String>,
     regs: BTreeMap<u32, bool>,
     reads: BTreeMap<u32, usize>,
     // Calls and exits need only the registers modified since the last reload.
@@ -433,6 +468,14 @@ struct Builder {
     fp: bool,
     pairs: bool,
     polls: usize,
+    /// Allocations of the entry block.
+    prelude: String,
+    /// The frame holds jump buffers, so tail calls are plain calls and each exit drops its records.
+    scope: bool,
+    /// LR and r1 on entry to a function that may longjmp.
+    longjmp: Option<(String, String)>,
+    bad_branches: usize,
+    unsupported: Vec<u32>,
 }
 // A read of a context slot, with what every writer guarantees about the byte.
 fn load(off: u32, ptr: char) -> String {
@@ -549,6 +592,10 @@ impl Builder {
         let mut out = String::new();
         let mut direct_refs = BTreeSet::new();
         let attr = if self.fp { " strictfp" } else { "" };
+        out.push_str(&self.prelude);
+        if self.scope {
+            out.push_str("  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n");
+        }
         for &off in self.regs.keys() {
             if !promoted.contains(&off) {
                 writeln!(out, "  %r{off} = getelementptr i8, ptr %c, i64 {off}").unwrap();
@@ -1077,6 +1124,127 @@ impl Builder {
         writeln!(self.code, "  br label %resume{pc}{tag}\nresume{pc}{tag}:").unwrap();
         self.joins = true;
     }
+    /// A call that never returns. What follows it in the body is dead code, in a block of its own.
+    fn stop(&mut self, pc: u32, call: String) {
+        self.effects = Effects::ALL;
+        self.sync(false);
+        self.next += 1;
+        writeln!(
+            self.code,
+            "  call void {call} strictfp\n  unreachable\ndead{pc}_{}:",
+            self.next
+        )
+        .unwrap();
+        self.joins = true;
+    }
+    fn bad_branch(&mut self, pc: u32, target: u32) {
+        self.bad_branches += 1;
+        self.stop(
+            pc,
+            format!("@ppc_bad_branch(ptr %c, i32 {pc}, i32 {target})"),
+        );
+    }
+    /// Runs `call` with every register in the context, where it may read and change them.
+    fn runtime_call(&mut self, call: String) {
+        self.effects = Effects::ALL;
+        self.sync(false);
+        writeln!(self.code, "  call void {call} strictfp").unwrap();
+        self.sync(true);
+    }
+    /// Continues in `callee`, a symbol or a pointer. The context is up to date.
+    fn leave_for(&mut self, callee: &str) {
+        self.tail = true;
+        if self.longjmp.is_none() && !self.scope {
+            writeln!(
+                self.code,
+                "  musttail call void {callee}(ptr %c) strictfp\n  ret void"
+            )
+            .unwrap();
+            return;
+        }
+        writeln!(self.code, "  call void {callee}(ptr %c) strictfp").unwrap();
+        self.leave();
+    }
+    /// Returns to the caller. In a function that may longjmp, an LR or r1 other than the one it was
+    /// entered with resumes the setjmp that saved them.
+    fn leave(&mut self) {
+        if let Some((lr, r1)) = self.longjmp.clone() {
+            let mut differs = Vec::new();
+            for (offset, entered) in [(640, lr), (4, r1)] {
+                let p = self.ptr(offset);
+                let v = self.value(format!("load i32, ptr {p}"));
+                differs.push(self.value(format!("icmp ne i32 {v}, {entered}")));
+            }
+            let jumps = self.value(format!("or i1 {}, {}", differs[0], differs[1]));
+            let n = self.next;
+            writeln!(
+                self.code,
+                "  br i1 {jumps}, label %jump{n}, label %return{n}, !prof !0\njump{n}:\n  \
+                 call void @ppc_guest_longjmp(ptr %c) strictfp\n  br label %return{n}\nreturn{n}:"
+            )
+            .unwrap();
+        }
+        self.end_scope();
+    }
+    /// Returns without that check. No record of this frame outlives it.
+    fn end_scope(&mut self) {
+        if self.scope {
+            self.code
+                .push_str("  call void @ppc_scope_end(ptr %c, ptr %frame) strictfp\n");
+        }
+        self.code.push_str("  ret void\n");
+    }
+    fn return_to_caller(&mut self) {
+        if self.longjmp.is_none() && !self.scope {
+            self.boundary(false, Boundary::Return);
+        } else {
+            self.tail = true;
+            self.sync(false);
+            self.leave();
+        }
+    }
+    /// Calls `callee`, which a C++ exception can leave for the landing pad.
+    fn invoke(&mut self, pc: u32, callee: &str, pad: u32) {
+        self.effects = Effects::ALL;
+        self.sync(false);
+        let landed = self.value(format!(
+            "call i32 @ppc_guest_invoke(ptr %c, ptr {callee}, i32 {pad}) strictfp"
+        ));
+        let landed = self.value(format!("icmp ne i32 {landed}, 0"));
+        writeln!(
+            self.code,
+            "  br i1 {landed}, label %pad{pc}, label %landed{pc}, !prof !0\npad{pc}:"
+        )
+        .unwrap();
+        let pad = format!("fn_{pad:08X}");
+        self.leave_for(&format!("@{pad}"));
+        self.refs.insert(pad);
+        writeln!(self.code, "landed{pc}:").unwrap();
+        self.sync(true);
+    }
+    /// Calls a setjmp or save point, which `record` registers with this call's jump buffer. Resuming
+    /// it later continues after the call, with the registers in the context.
+    fn call_setjmp(&mut self, pc: u32, record: &str, target: u32) {
+        self.scope = true;
+        self.tail = true;
+        self.effects = Effects::ALL;
+        self.sync(false);
+        writeln!(self.prelude, "  %jump{pc} = alloca [512 x i8], align 16").unwrap();
+        let resumed = self.value(format!(
+            "call i32 @ppc_save_jump(ptr %c, ptr %jump{pc}) returns_twice strictfp"
+        ));
+        let first = self.value(format!("icmp eq i32 {resumed}, 0"));
+        let name = format!("fn_{target:08X}");
+        writeln!(
+            self.code,
+            "  br i1 {first}, label %first{pc}, label %resumed{pc}\nfirst{pc}:\n  \
+             call void @{record}(ptr %c, ptr %jump{pc}, ptr %frame) strictfp\n  \
+             call void @{name}(ptr %c) strictfp\n  br label %resumed{pc}\nresumed{pc}:"
+        )
+        .unwrap();
+        self.refs.insert(name);
+        self.sync(true);
+    }
     /// Leaves for the function whose address is in CTR.
     fn tail_indirect(&mut self, pc: u32, polls: bool) {
         let ctr = self.read(644, "i32");
@@ -1090,24 +1258,14 @@ impl Builder {
             self.poll_label(pc, "_i");
             writeln!(self.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
         }
-        self.tail = true;
         self.effects = Effects::ALL;
         self.sync(false);
         let target = self.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
-        writeln!(
-            self.code,
-            "  musttail call void {target}(ptr %c) strictfp\n  ret void"
-        )
-        .unwrap();
+        self.leave_for(&target);
     }
     fn tail(&mut self, name: String) {
-        self.tail = true;
         self.sync(false);
-        writeln!(
-            self.code,
-            "  musttail call void @{name}(ptr %c) strictfp\n  ret void"
-        )
-        .unwrap();
+        self.leave_for(&format!("@{name}"));
         self.refs.insert(name);
     }
     fn value(&mut self, expr: String) -> String {
@@ -1186,9 +1344,161 @@ impl Builder {
         writeln!(self.code, "  br label %done{pc}\ndone{pc}:").unwrap();
         self.boundary(true, boundary);
     }
+    /// lswi and stswi: `count` bytes to or from the registers from `first`, four in each.
+    fn string(&mut self, pc: u32, i: Insn) {
+        let (first, store) = (i.d(), i.xo() == 725);
+        let count = if i.b() == 0 { 32 } else { i.b() };
+        let ea = if i.a() == 0 {
+            "0".to_string()
+        } else {
+            let base = self.read(4 * i.a(), "i32");
+            self.value(format!("call i32 @ir_core(ptr %c, i32 {base}) strictfp"))
+        };
+        let registers = (0..count.div_ceil(4)).fold(0u128, |m, n| m | 1 << ((first + n) & 31));
+        let boundary = Boundary::Helper(Effects::transfer(registers, store));
+        self.boundary(false, boundary);
+        let high = self.value(format!("icmp ugt i32 {ea}, {}", 0xfc2a0000u32 - count));
+        writeln!(
+            self.code,
+            "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:\n  \
+             call void @ir_string(ptr %c, i32 {first}, i32 {ea}, i32 {count}, i32 {}) strictfp\n  \
+             br label %done{pc}\nfast{pc}:",
+            store as u8
+        )
+        .unwrap();
+        let ix = self.value(format!("zext i32 {ea} to i64"));
+        let base = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
+        for at in (0..count).step_by(4) {
+            let register = self.ptr(4 * ((first + at / 4) & 31));
+            let word = self.value(format!("getelementptr i8, ptr {base}, i64 {at}"));
+            if at + 4 <= count {
+                let (from, to) = if store {
+                    (register, word)
+                } else {
+                    (word, register)
+                };
+                let v = self.value(format!("load i32, ptr {from}, align 1"));
+                let v = self.value(format!("call i32 @llvm.bswap.i32(i32 {v})"));
+                writeln!(self.code, "  store i32 {v}, ptr {to}, align 1").unwrap();
+                continue;
+            }
+            // The last register holds the rest in its upper bytes, and a load clears the others.
+            let mut v = if store {
+                self.value(format!("load i32, ptr {register}"))
+            } else {
+                "0".to_string()
+            };
+            for byte in 0..count - at {
+                let shift = 24 - 8 * byte;
+                let p = self.value(format!("getelementptr i8, ptr {word}, i64 {byte}"));
+                if store {
+                    let part = self.value(format!("lshr i32 {v}, {shift}"));
+                    let part = self.value(format!("trunc i32 {part} to i8"));
+                    writeln!(self.code, "  store i8 {part}, ptr {p}").unwrap();
+                } else {
+                    let part = self.value(format!("load i8, ptr {p}"));
+                    let part = self.value(format!("zext i8 {part} to i32"));
+                    let part = self.value(format!("shl i32 {part}, {shift}"));
+                    v = self.value(format!("or i32 {v}, {part}"));
+                }
+            }
+            if !store {
+                writeln!(self.code, "  store i32 {v}, ptr {register}").unwrap();
+            }
+        }
+        writeln!(self.code, "  br label %done{pc}\ndone{pc}:").unwrap();
+        self.boundary(true, boundary);
+    }
+    /// tw and twi: ends the program if a condition in `to` holds.
+    fn trap(&mut self, pc: u32, to: u32, l: &str, r: &str) {
+        let mut any = "false".to_string();
+        for (bit, predicate) in [(16, "slt"), (8, "sgt"), (4, "eq"), (2, "ult"), (1, "ugt")] {
+            if to & bit != 0 {
+                let test = self.value(format!("icmp {predicate} i32 {l}, {r}"));
+                any = self.value(format!("or i1 {any}, {test}"));
+            }
+        }
+        writeln!(
+            self.code,
+            "  br i1 {any}, label %trap{pc}, label %pass{pc}, !prof !0\ntrap{pc}:"
+        )
+        .unwrap();
+        self.stop(pc, format!("@ppc_trap(ptr %c, i32 {pc})"));
+        writeln!(self.code, "  br label %pass{pc}\npass{pc}:").unwrap();
+        self.joins = true;
+    }
+    /// OV and SO for the overflow form of the instruction with the extended opcode `x`.
+    fn set_overflow(&mut self, x: u32, a: u32, b: u32) {
+        let l = self.read(4 * a, "i32");
+        let is_min = |s: &mut Self| s.value(format!("icmp eq i32 {l}, -2147483648"));
+        let overflow = match x {
+            104 => is_min(self),
+            459 | 491 => {
+                let r = self.read(4 * b, "i32");
+                let zero = self.value(format!("icmp eq i32 {r}, 0"));
+                if x == 459 {
+                    zero
+                } else {
+                    let min = is_min(self);
+                    let negative = self.value(format!("icmp eq i32 {r}, -1"));
+                    let wraps = self.value(format!("and i1 {min}, {negative}"));
+                    self.value(format!("or i1 {zero}, {wraps}"))
+                }
+            }
+            _ => {
+                let l = if matches!(x, 8 | 40 | 136 | 200 | 232) {
+                    self.value(format!("xor i32 {l}, -1"))
+                } else {
+                    l
+                };
+                let r = match x {
+                    200 | 202 => "0".to_string(),
+                    232 | 234 => "-1".to_string(),
+                    _ => self.read(4 * b, "i32"),
+                };
+                let l = self.value(format!("sext i32 {l} to i64"));
+                let r = self.value(format!("sext i32 {r} to i64"));
+                let wide = if x == 235 {
+                    self.value(format!("mul i64 {l}, {r}"))
+                } else {
+                    let carry = match x {
+                        8 | 40 => "1".to_string(),
+                        10 | 266 => "0".to_string(),
+                        _ => {
+                            let ca = self.read(710, "i8");
+                            self.value(format!("zext i8 {ca} to i64"))
+                        }
+                    };
+                    let sum = self.value(format!("add i64 {l}, {r}"));
+                    self.value(format!("add i64 {sum}, {carry}"))
+                };
+                let low = self.value(format!("trunc i64 {wide} to i32"));
+                let low = self.value(format!("sext i32 {low} to i64"));
+                self.value(format!("icmp ne i64 {low}, {wide}"))
+            }
+        };
+        let ov = self.value(format!("zext i1 {overflow} to i8"));
+        let so = self.read(708, "i8");
+        let so = self.value(format!("or i8 {so}, {ov}"));
+        self.write(709, "i8", &ov);
+        self.write(708, "i8", &so);
+    }
+    /// Lowers what `Instruction::decode` leaves. Returns None for an instruction that is not
+    /// supported, before it writes any code.
     fn extra(&mut self, pc: u32, i: Insn) -> Option<()> {
         let (d, a, b, x) = (i.d(), i.a(), i.b(), i.xo());
         let op = i.op();
+        // The overflow forms, whose opcodes are 512 higher.
+        if op == 31
+            && x >= 512
+            && matches!(
+                x - 512,
+                8 | 10 | 40 | 104 | 136 | 138 | 200 | 202 | 232 | 234 | 235 | 266 | 459 | 491
+            )
+        {
+            self.set_overflow(x - 512, a, b);
+            return self.extra(pc, Insn(i.0 & !0x400));
+        }
         let g = |s: &mut Self, n: u32| s.read(4 * n, "i32");
         let fp = |s: &mut Self, n: u32| s.read(128 + 8 * n, "double");
         match op {
@@ -1297,6 +1607,39 @@ impl Builder {
                     self.write(off, "i8", &byte);
                 }
             }
+            3 => {
+                let l = g(self, a);
+                self.trap(pc, d, &l, &i.simm().to_string());
+            }
+            31 if x == 4 => {
+                let l = g(self, a);
+                let r = g(self, b);
+                self.trap(pc, d, &l, &r);
+            }
+            31 if matches!(x, 597 | 725) => self.string(pc, i),
+            // mcrxr moves SO, OV and CA to a condition field.
+            31 if x == 512 => {
+                let mut v = "0".to_string();
+                for (off, shift) in [(708, 3), (709, 2), (710, 1)] {
+                    let byte = self.read(off, "i8");
+                    let byte = self.value(format!("shl i8 {byte}, {shift}"));
+                    v = self.value(format!("or i8 {v}, {byte}"));
+                    self.write(off, "i8", "0");
+                }
+                self.write(700 + i.crf(), "i8", &v);
+            }
+            31 if x == 339 && i.spr() == 1007 => {
+                let p = self.ptr(688);
+                let v = self.value(format!("load i32, ptr {p}"));
+                self.write(4 * d, "i32", &v);
+            }
+            31 if x == 339 && i.spr() == 905 => {
+                let v = self.value("call i32 @gather_status(ptr %c)".into());
+                self.write(4 * d, "i32", &v);
+            }
+            // UHID2: its DMA queue length reads 0, since locked cache DMA completes at once here.
+            // UMMCR0, UPMC1-4, USIA and UMMCR1: the performance monitor never runs.
+            31 if x == 339 && matches!(i.spr(), 904 | 936..=942) => self.write(4 * d, "i32", "0"),
             // The GQRs and their user-mode copies, from 896.
             31 if matches!(x, 339 | 467) && matches!(i.spr(), 896..=903 | 912..=919) => {
                 let gqr = self.ptr(652 + 4 * (i.spr() & 7));
@@ -1596,6 +1939,30 @@ impl Builder {
                 let v = self.value(format!("trunc i32 {v} to i8"));
                 self.write(700 + i.crf(), "i8", &v);
             }
+            // mcrfs clears the exception bits that it copies.
+            63 if x == 64 => {
+                let shift = 28 - 4 * (i.0 >> 18 & 7);
+                let p = self.ptr(684);
+                let old = self.value(format!("load i32, ptr {p}"));
+                let v = self.value(format!("lshr i32 {old}, {shift}"));
+                let v = self.value(format!("trunc i32 {v} to i8"));
+                let v = self.value(format!("and i8 {v}, 15"));
+                writeln!(
+                    self.code,
+                    "  call void @ir_fpscr(ptr %c, i32 {}, i32 0, i32 0) strictfp",
+                    0x9ff8_0700u32 & (0xf << shift)
+                )
+                .unwrap();
+                self.write(700 + i.crf(), "i8", &v);
+            }
+            63 if x == 583 => {
+                let p = self.ptr(684);
+                let v = self.value(format!("load i32, ptr {p}"));
+                let v = self.value(format!("zext i32 {v} to i64"));
+                let v = self.value(format!("or i64 {v}, -2251799813685248"));
+                let v = self.value(format!("bitcast i64 {v} to double"));
+                self.write(128 + 8 * d, "double", &v);
+            }
             63 if matches!(x, 40 | 72 | 136 | 264) && !i.rc() => {
                 let mut v = fp(self, b);
                 if matches!(x, 136 | 264) {
@@ -1638,6 +2005,15 @@ impl Builder {
                 let v = self.value(format!(r#"call double @llvm.experimental.constrained.fdiv.f64(double 1.0, double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
                 let v = self.round(&v);
                 self.write(384 + 8 * d, "double", &v);
+                self.write(128 + 8 * d, "double", &v);
+            }
+            59 | 63 if x & 31 == 22 => {
+                let r = self.arithmetic(128 + 8 * b);
+                let mut v = self.value(format!(r#"call double @llvm.experimental.constrained.sqrt.f64(double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                if op == 59 {
+                    v = self.round(&v);
+                    self.write(384 + 8 * d, "double", &v);
+                }
                 self.write(128 + 8 * d, "double", &v);
             }
             63 if x & 31 == 26 && !i.rc() => {
@@ -2120,15 +2496,25 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
     let mut later = 0;
     let mut out = BTreeMap::new();
     for &pc in f.body.iter().rev() {
-        let i = Insn(program.word(pc).unwrap());
+        let (i, _) = split_fp_record(Insn(program.word(pc).unwrap()));
         let insn = Instruction::decode(i.0, pc);
         let writes = match insn.op {
             Op::Return | Op::Branch(_) | Op::Bdnz(_) | Op::Syscall => {
                 later = 0;
                 0
             }
+            // It stops the program with the context as it is.
+            Op::Unknown if !supports(i.0) => {
+                later = 0;
+                0
+            }
             Op::Unknown => match i.op() {
-                46 | 47 => {
+                // Traps, and transfers of several registers through the context.
+                3 | 46 | 47 => {
+                    later = 0;
+                    0
+                }
+                31 if matches!(i.xo(), 4 | 597 | 725) => {
                     later = 0;
                     0
                 }
@@ -2137,7 +2523,7 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
                     0
                 }
                 4 | 56 | 57 | 59 => (1u64 << i.d()) | (1u64 << (i.d() + 32)),
-                63 if !matches!(i.xo(), 0 | 32) => 1u64 << i.d(),
+                63 if !matches!(i.xo(), 0 | 32 | 64) => 1u64 << i.d(),
                 _ => 0,
             },
             _ => (insn.writes.0 >> 32) as u64,
@@ -2153,38 +2539,119 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
     out
 }
 
-pub fn lower(
-    program: &Program<'_>,
-    f: &Function,
-    polls: bool,
-    prefix: &str,
-    can_call: impl Fn(u32) -> bool,
-    can_specialize: impl Fn(u32) -> bool,
-) -> Option<Body> {
-    let entry = f.entry;
-    if !f.body.contains(&entry) {
-        return None;
+/// What lowering needs to know about the functions of a module besides their code.
+pub struct Module<'a> {
+    pub program: &'a Program<'a>,
+    /// Test for a pending interrupt on each backward branch.
+    pub polls: bool,
+    /// Keep the address of the running instruction in the context.
+    pub trace_pc: bool,
+    pub import_prefix: &'a str,
+    /// Functions that call a host function instead of their own code.
+    pub host_functions: &'a BTreeMap<u32, String>,
+    pub hooks: &'a BTreeSet<u32>,
+    pub save_points: &'a BTreeSet<u32>,
+    pub setjmps: &'a BTreeSet<u32>,
+    pub longjmps: &'a BTreeSet<u32>,
+}
+impl Module<'_> {
+    /// The runtime function that records the jump buffer of a call to `target`.
+    fn jump_record(&self, target: u32) -> Option<&'static str> {
+        if self.save_points.contains(&target) {
+            Some("ppc_save_point")
+        } else if self.setjmps.contains(&target) {
+            Some("ppc_guest_setjmp")
+        } else {
+            None
+        }
     }
+    /// A leaf copied into its caller would bypass the function that replaces or checks it.
+    fn can_specialize(&self, target: u32) -> bool {
+        !self.trace_pc
+            && self.jump_record(target).is_none()
+            && !self.hooks.contains(&target)
+            && !self.host_functions.contains_key(&target)
+            && !self.longjmps.contains(&target)
+    }
+    /// GCC's __builtin_eh_return adjusts the restored stack by r10, right before it returns.
+    fn is_eh_return(&self, f: &Function, pc: u32) -> bool {
+        !self.program.rpx.landing_pads.is_empty()
+            && f.body.contains(&pc.wrapping_sub(4))
+            && self.program.word(pc.wrapping_sub(4)) == Some(0x7c21_5214)
+    }
+}
+
+/// The instruction without its record bit, and whether that bit copies FPSCR's summary to CR1.
+fn split_fp_record(i: Insn) -> (Insn, bool) {
+    let records = match i.op() {
+        59 | 63 => i.rc(),
+        // The bit is reserved in the compares, indexed loads and stores and dcbz_l.
+        4 => {
+            i.rc()
+                && !matches!(i.xo(), 0 | 32 | 64 | 96 | 1014)
+                && !matches!(i.xo() & 63, 6 | 7 | 38 | 39)
+        }
+        _ => false,
+    };
+    (if records { Insn(i.0 & !1) } else { i }, records)
+}
+
+/// Whether an instruction that does not branch has a translation. The program ends at any other.
+pub fn supports(word: u32) -> bool {
+    let (i, _) = split_fp_record(Insn(word));
+    Instruction::decode(i.0, 0).op != Op::Unknown || Builder::default().extra(0, i).is_some()
+}
+
+/// Lowers a function. A function that calls a setjmp or a save point keeps the jump buffers in its
+/// frame, and one that may longjmp checks where it returns to: neither can make a tail call.
+/// See "Guest setjmp and longjmp" in docs/internals.md.
+pub fn lower(module: &Module<'_>, f: &Function) -> Body {
+    let (program, polls, prefix) = (module.program, module.polls, module.import_prefix);
+    let entry = f.entry;
     let mut b = Builder::default();
+    if let Some(host) = module.host_functions.get(&entry) {
+        writeln!(
+            b.code,
+            "  musttail call void @host_{host}(ptr %c)\n  ret void"
+        )
+        .unwrap();
+        b.hosts.insert(format!("host_{host}"));
+        b.tail = true;
+        b.effects = Effects::ALL;
+        return Body {
+            builder: b,
+            helpers: String::new(),
+            promoted: BTreeSet::new(),
+            hooked: false,
+        };
+    }
+    assert!(
+        f.body.contains(&entry),
+        "{entry:08X} is outside its function"
+    );
     b.cold_stores =
         !prefix.eq_ignore_ascii_case("mod_gx2_") && !prefix.eq_ignore_ascii_case("gx2_");
     let mut helpers = String::new();
+    b.scope = f.body.iter().any(|&pc| {
+        !program.rpx.import_branches.contains_key(&pc)
+            && matches!(ppc::flow(program.word(pc).unwrap(), pc),
+                Flow::Call(t) | Flow::CondCall(t) if t != pc + 4 && module.jump_record(t).is_some())
+    });
     b.boundary(true, Boundary::Entry);
+    if module.longjmps.contains(&entry) {
+        b.longjmp = Some((b.read(640, "i32"), b.read(4, "i32")));
+    }
     writeln!(b.code, "  br label %L{entry}").unwrap();
     let replaced = replaced_lanes(program, f);
     let mut fall = None;
     for &pc in &f.body {
-        let i = Insn(program.word(pc)?);
+        let (i, records) = split_fp_record(Insn(program.word(pc).unwrap()));
         b.replaced = replaced.get(&pc).copied().unwrap_or_default();
         let op = Instruction::decode(i.0, pc).op;
         b.fp |= matches!(i.op(), 4 | 48..=63) || matches!(op, Op::Memory { float: true, .. });
         let next = pc + 4;
         let label = pc == entry || f.labels.contains(&pc);
-        if let Some(prev) = fall
-            && prev != pc
-        {
-            return None;
-        }
+        debug_assert!(fall.is_none_or(|prev| prev == pc));
         let transfer = matches!(op, Op::Branch(_) | Op::Bdnz(_) | Op::Return);
         if label || transfer {
             b.past_entry_block |= pc != entry || transfer;
@@ -2199,9 +2666,15 @@ pub fn lower(
             // registers are dirty there, whatever those blocks stored.
             b.joins = f.body.first() != Some(&pc) || f.labels.contains(&pc);
         } else if fall.is_none() {
-            return None;
+            // Only reached if an instruction that never continues did.
+            writeln!(b.code, "after{pc}:").unwrap();
+            b.joins = true;
         }
         fall = Some(next);
+        if module.trace_pc {
+            let p = b.ptr(648);
+            writeln!(b.code, "  store volatile i32 {pc}, ptr {p}").unwrap();
+        }
         let import = program
             .rpx
             .import_branches
@@ -2235,9 +2708,6 @@ pub fn lower(
                 .unwrap();
             }
             Op::Branch(Flow::IndirectCall) => {
-                if program.rpx.landing_pads.contains_key(&pc) {
-                    return None;
-                }
                 // bclrl goes to the LR from before the call sets it.
                 let lr = (i.xo() == 16).then(|| b.read(640, "i32"));
                 b.write(640, "i32", &next.to_string());
@@ -2253,8 +2723,12 @@ pub fn lower(
                 let address = lr.unwrap_or_else(|| b.read(644, "i32"));
                 b.sync(false);
                 let target = b.value(format!("call ptr @ir_lookup(i32 {address}) strictfp"));
-                writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
-                b.sync(true);
+                if let Some(&pad) = program.rpx.landing_pads.get(&pc) {
+                    b.invoke(pc, &target, pad);
+                } else {
+                    writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
+                    b.sync(true);
+                }
                 if pred.is_some() {
                     writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
                     b.joins = true;
@@ -2300,7 +2774,7 @@ pub fn lower(
                     let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
                     writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
                     b.sync(true);
-                    b.boundary(false, Boundary::Return);
+                    b.return_to_caller();
                 } else {
                     b.tail_indirect(pc, polls);
                 }
@@ -2343,7 +2817,7 @@ pub fn lower(
             Op::Branch(Flow::Call(t))
                 if import.is_none()
                     && t != next
-                    && can_specialize(t)
+                    && module.can_specialize(t)
                     && program.entries.contains(&t)
                     && !program.rpx.landing_pads.contains_key(&pc)
                     && let Some(leaf) = Leaf::analyze(program, t) =>
@@ -2386,15 +2860,9 @@ pub fn lower(
                 b.write(644, "i32", &v)
             }
             Op::Branch(Flow::Call(t) | Flow::CondCall(t)) => {
-                if program.rpx.landing_pads.contains_key(&pc) {
-                    return None;
-                }
                 b.write(640, "i32", &next.to_string());
                 let pred = b.cond(i);
                 if import.is_some() || t != next {
-                    if import.is_none() && (!can_call(t) || !program.entries.contains(&t)) {
-                        return None;
-                    }
                     if let Some(ref test) = pred {
                         writeln!(
                             b.code,
@@ -2402,18 +2870,26 @@ pub fn lower(
                         )
                         .unwrap()
                     }
-                    let boundary = if import.is_some() {
-                        b.effects = Effects::ALL;
-                        Boundary::Full
-                    } else {
-                        Boundary::Direct(t)
-                    };
-                    b.boundary(false, boundary);
+                    let pad = program.rpx.landing_pads.get(&pc);
                     if let Some(name) = import {
-                        writeln!(b.code, "  call void @{name}(ptr %c) strictfp").unwrap();
+                        if let Some(&pad) = pad {
+                            b.invoke(pc, &format!("@{name}"), pad);
+                        } else {
+                            b.runtime_call(format!("@{name}(ptr %c)"));
+                        }
                         b.refs.insert(name);
+                    } else if let Some(record) = module.jump_record(t) {
+                        b.call_setjmp(pc, record, t);
+                    } else if !program.entries.contains(&t) {
+                        b.bad_branch(pc, t);
+                    } else if let Some(&pad) = pad {
+                        let name = format!("fn_{t:08X}");
+                        b.invoke(pc, &format!("@{name}"), pad);
+                        b.refs.insert(name);
+                    } else {
+                        b.boundary(false, Boundary::Direct(t));
+                        b.boundary(true, Boundary::Direct(t));
                     }
-                    b.boundary(true, boundary);
                     if pred.is_some() {
                         writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
                         b.joins = true
@@ -2433,14 +2909,8 @@ pub fn lower(
                 }
                 let target = match ppc::flow(i.0, pc) {
                     Flow::Jump(t) | Flow::CondJump(t) => Some(t),
-                    _ => {
-                        if !program.rpx.landing_pads.is_empty()
-                            && program.word(pc.wrapping_sub(4)) == Some(0x7c215214)
-                        {
-                            return None;
-                        }
-                        program.lr_entry(f, pc)
-                    }
+                    // mtlr of a function's address before a blr goes to that function, not back.
+                    _ => program.lr_entry(f, pc),
                 };
                 if let Some(name) = import {
                     if polls {
@@ -2483,10 +2953,17 @@ pub fn lower(
                     } else if program.entries.contains(&t) {
                         b.tail(format!("fn_{t:08X}"))
                     } else {
-                        return None;
+                        b.bad_branch(pc, t);
+                        b.code.push_str("  unreachable\n");
                     }
+                } else if pred.is_none() && module.is_eh_return(f, pc) {
+                    b.tail = true;
+                    b.sync(false);
+                    b.code
+                        .push_str("  call void @ppc_guest_longjmp(ptr %c) strictfp\n");
+                    b.end_scope();
                 } else {
-                    b.boundary(false, Boundary::Return);
+                    b.return_to_caller();
                 }
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
@@ -2495,28 +2972,49 @@ pub fn lower(
                     fall = None
                 }
             }
-            Op::Unknown => b.extra(pc, i)?,
-            _ => return None,
+            Op::Syscall => b.runtime_call(format!("@ppc_syscall(ptr %c, i32 {pc})")),
+            Op::Unknown => {
+                if b.extra(pc, i).is_none() {
+                    b.unsupported.push(i.0);
+                    b.stop(
+                        pc,
+                        format!("@ppc_unsupported(ptr %c, i32 {pc}, i32 {})", i.0),
+                    );
+                }
+            }
+            Op::Branch(Flow::Next) => unreachable!("not a branch"),
+        }
+        if records {
+            let fpscr = b.ptr(684);
+            let v = b.value(format!("load i32, ptr {fpscr}"));
+            let v = b.value(format!("lshr i32 {v}, 28"));
+            let v = b.value(format!("trunc i32 {v} to i8"));
+            b.write(701, "i8", &v);
         }
         if fall.is_some() && !f.body.contains(&next) {
-            if !program.entries.contains(&next) {
-                return None;
+            if program.entries.contains(&next) {
+                b.tail(format!("fn_{next:08X}"));
+            } else {
+                b.bad_branch(pc, next);
+                b.code.push_str("  unreachable\n");
             }
-            b.tail(format!("fn_{next:08X}"));
             fall = None;
         }
     }
-    Some(Body {
+    Body {
         promoted: b.promoted(),
         builder: b,
         helpers,
-    })
+        hooked: module.hooks.contains(&entry),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::tests::Image;
     use crate::rpx::Rpx;
+    use crate::tests::{run_ir, run_ir_at};
     use std::process::Command;
 
     // The middle function only calls the inner function. The latter reads
@@ -2530,22 +3028,14 @@ mod tests {
     fn recursive_call_effects() {
         // Two mutually recursive functions. Each reads and writes a different
         // GPR before its call. A third caller must see both sets of effects.
-        let rpx = Rpx::from_code(
-            0x13000,
+        let image = Image::new(
             0x13000,
             &[
                 0x48000009, 0x4e800020, 0x38630001, 0x48000009, 0x4e800020, 0x38840001, 0x4bfffff1,
                 0x4e800020,
             ],
         );
-        let program = Program::analyze(&rpx, &Default::default());
-        let mut chunk = Chunk::default();
-        for f in &program.functions {
-            chunk.add(
-                f.entry,
-                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
-            );
-        }
+        let chunk = image.polling().chunk(&[]);
         let direct = Chunk::direct_entries(&[chunk]);
         for target in [0x13008, 0x13014] {
             let sig = &direct.0[&target];
@@ -2559,17 +3049,17 @@ mod tests {
 
     #[test]
     fn cross_chunk_liveness() {
-        let rpx = Rpx::from_code(0x11000, 0x11000, NESTED);
-        let program = Program::analyze(&rpx, &Default::default());
-        let mut chunks = Vec::new();
-        for f in &program.functions {
-            let mut chunk = Chunk::default();
-            chunk.add(
-                f.entry,
-                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
-            );
-            chunks.push(chunk);
-        }
+        let split = |image: Image, omit: u32| -> Vec<Chunk> {
+            let mut chunks = Vec::new();
+            for (entry, body) in image.polling().bodies() {
+                if entry != omit {
+                    chunks.push(Chunk::default());
+                    chunks.last_mut().unwrap().add(entry, body);
+                }
+            }
+            chunks
+        };
+        let mut chunks = split(Image::new(0x11000, NESTED), 0);
         assert_eq!(chunks.len(), 3);
         let resolved = Chunk::direct_entries(&chunks);
         let middle = &resolved.0[&0x1101c];
@@ -2582,9 +3072,9 @@ mod tests {
         );
         assert_eq!(middle.in_regs, vec![12, 16, 20]);
         assert_eq!(middle.out_regs, vec![16]);
-        // Omitting the innermost definition simulates a C fallback.
-        let fallback = Chunk::direct_entries(&chunks[..2]);
-        assert!(fallback.0[&0x1101c].effects == Effects::ALL);
+        // Nothing is known of a function that another module or a hook defines.
+        let unknown = Chunk::direct_entries(&chunks[..2]);
+        assert!(unknown.0[&0x1101c].effects == Effects::ALL);
         let text = chunks.remove(0).finish(&resolved);
         let (before, after) = text.split_once("call fastcc i32 @direct_0001101C").unwrap();
         // r4 (%p16) is passed and returned in registers: only its entry load touches %p16 before the call.
@@ -2592,41 +3082,28 @@ mod tests {
         assert_eq!(before.matches(", ptr %p28\n").count(), 1);
         assert_eq!(text.matches("load i32, ptr %p28\n").count(), 1);
         assert!(after.contains(", ptr %p28\n"));
-        // Verify callee-side flushing when a register-passed input reaches a C fallback.
-        let rpx_fb = Rpx::from_code(
-            0x14000,
+        // Verify callee-side flushing when a register-passed input reaches an unknown function.
+        let image = Image::new(
             0x14000,
             &[
                 0x3860002a, // li r3, 42
                 0x48000009, // bl 0x1400c
                 0x4e800020, // blr
                 0x38830001, // addi r4, r3, 1 (reads r3 locally, does not write r3)
-                0x48000009, // bl 0x14018 (omitted -> C fallback)
+                0x48000009, // bl 0x14018 (omitted)
                 0x4e800020, // blr
-                0x4e800421, // 0x14018: bctrl (non-leaf omitted target)
+                0x4e800421, // 0x14018: bctrl
                 0x4e800020,
             ],
         );
-        let prog_fb = Program::analyze(&rpx_fb, &Default::default());
-        let mut fb_chunks = Vec::new();
-        for f in &prog_fb.functions {
-            if f.entry == 0x14018 {
-                continue;
-            }
-            let mut c = Chunk::default();
-            c.add(
-                f.entry,
-                lower(&prog_fb, f, true, "", |_| true, |_| true).unwrap(),
-            );
-            fb_chunks.push(c);
-        }
-        let fb_direct = Chunk::direct_entries(&fb_chunks);
-        // 0x1400c reads r3 locally, so r3 is passed in a register even with C fallback.
-        assert!(fb_direct.0[&0x1400c].in_regs.contains(&12));
-        let callee_ir = fb_chunks.remove(1).finish(&fb_direct);
-        let (before_fb, _) = callee_ir.split_once("call void @fn_00014018").unwrap();
-        // r3 was never written locally, yet must be flushed to %p12 before the C fallback.
-        assert!(before_fb.contains("store i32") && before_fb.contains(", ptr %p12\n"));
+        let mut chunks = split(image, 0x14018);
+        let direct = Chunk::direct_entries(&chunks);
+        // 0x1400c reads r3 locally, so r3 is passed in a register even so.
+        assert!(direct.0[&0x1400c].in_regs.contains(&12));
+        let callee_ir = chunks.remove(1).finish(&direct);
+        let (before, _) = callee_ir.split_once("call void @fn_00014018").unwrap();
+        // r3 was never written locally, yet must be flushed to %p12 before the call.
+        assert!(before.contains("store i32") && before.contains(", ptr %p12\n"));
     }
 
     /// A block below the entry leaves nothing dirty behind it, but the entry itself still holds
@@ -2644,11 +3121,11 @@ mod tests {
             0x2c03_0000, // cmpwi r3, 0
             0x4182_ffec, // beq 0x1500c
             0x4e80_0020, // blr
-            0x4e80_0421, // 0x15028: bctrl (omitted, as for a C fallback)
+            0x4e80_0421, // 0x15028: bctrl (omitted)
             0x4e80_0020, // blr
         ];
-        let rpx = Rpx::from_code(0x15000, 0x15000, &words);
-        let program = Program::analyze(&rpx, &Default::default());
+        let image = Image::new(0x15000, &words).polling();
+        let program = Program::analyze(&image.rpx, &Default::default());
         let f = program
             .functions
             .iter()
@@ -2656,13 +3133,7 @@ mod tests {
             .unwrap();
         assert_eq!(f.body.first(), Some(&0x1500c));
         assert!(!f.labels.contains(&f.entry));
-        let mut chunk = Chunk::default();
-        for f in program.functions.iter().filter(|f| f.entry != 0x15028) {
-            chunk.add(
-                f.entry,
-                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
-            );
-        }
+        let chunk = image.chunk(&[0x15028]);
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         assert!(direct.0[&0x15014].in_regs.contains(&12));
         let text = chunk.finish(&direct);
@@ -2695,51 +3166,23 @@ mod tests {
         rpx.code_pointers.push(0x1020);
         let program = Program::analyze(&rpx, &Default::default());
         assert_eq!(program.switches[&0x101c], [0x1020, 0x1024]);
-        let mut chunk = Chunk::default();
-        let f = program
-            .functions
-            .iter()
-            .find(|f| f.entry == 0x1000)
-            .unwrap();
-        let body = lower(&program, f, true, "", |_| true, |_| true).unwrap();
-        assert!(!body.builder.tail);
-        chunk.add(f.entry, body);
-        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
-        let text = chunk.finish(&direct);
+        let image = Image::from(rpx).polling();
+        assert!(!image.bodies()[0].1.builder.tail);
+        let text = image.code();
         assert!(text.contains("switch i32 "));
         assert!(text.contains("i32 4128, label %L4128"));
         assert!(text.contains("i32 4132, label %L4132"));
         assert!(text.contains("call ptr @ir_lookup(i32 "));
 
         // Non-switch bctr tail thunk: mtctr r3; bctr
-        let rpx_tail = Rpx::from_code(0x2000, 0x2000, &[0x7c6903a6, ppc::BCTR]);
-        let prog_tail = Program::analyze(&rpx_tail, &Default::default());
-        assert!(prog_tail.switches.is_empty());
-        let mut tchunk = Chunk::default();
-        let tf = &prog_tail.functions[0];
-        let tbody = lower(&prog_tail, tf, true, "", |_| true, |_| true).unwrap();
-        assert!(tbody.builder.tail);
-        tchunk.add(tf.entry, tbody);
-        let tdirect = Chunk::direct_entries(std::slice::from_ref(&tchunk));
-        assert!(!tdirect.0.contains_key(&0x2000));
-        let ttext = tchunk.finish(&tdirect);
-        assert!(ttext.contains("musttail call void "));
+        let image = Image::new(0x2000, &[0x7c6903a6, ppc::BCTR]).polling();
+        let chunk = image.chunk(&[]);
+        assert!(chunk.bodies[&0x2000].builder.tail);
+        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+        assert!(!direct.0.contains_key(&0x2000));
+        assert!(chunk.finish(&direct).contains("musttail call void "));
     }
 
-    /// Whether a function with only this instruction and a return stays out of C.
-    fn lowers(word: u32) -> bool {
-        let rpx = Rpx::from_code(0x1000, 0x1000, &[word, 0x4e800020]);
-        let program = Program::analyze(&rpx, &Default::default());
-        lower(
-            &program,
-            &program.functions[0],
-            true,
-            "",
-            |_| true,
-            |_| true,
-        )
-        .is_some()
-    }
     fn x_form(op: u32, d: u32, a: u32, b: u32, xo: u32) -> u32 {
         op << 26 | d << 21 | a << 16 | b << 11 | xo << 1
     }
@@ -2755,63 +3198,58 @@ mod tests {
     }
 
     #[test]
-    fn time_base_special_registers_and_quantized_instructions_do_not_fall_back_to_c() {
-        let mut words = vec![
-            spr_form(3, 268, 371),     // mftb
-            spr_form(3, 269, 371),     // mftbu
-            spr_form(3, 1, 339),       // mfxer
-            spr_form(3, 1, 467),       // mtxer
-            x_form(31, 0, 3, 4, 1014), // dcbz
-            x_form(4, 0, 3, 4, 1014),  // dcbz_l
-            x_form(59, 1, 0, 2, 24),   // fres
-            x_form(63, 1, 0, 2, 26),   // frsqrte
-        ];
-        for spr in [896, 903, 912, 919] {
-            words.extend([spr_form(3, spr, 339), spr_form(3, spr, 467)]);
-        }
-        // ps_cmpu0, ps_cmpo0, ps_cmpu1 and ps_cmpo1
-        words.extend([0, 32, 64, 96].map(|xo| x_form(4, 4, 1, 2, xo)));
-        // psq_lx, psq_stx, psq_lux and psq_stux
-        words.extend([6, 7, 38, 39].map(|xo| x_form(4, 1, 3, 4, xo)));
-        for word in words {
-            assert!(lowers(word), "{word:08x}");
-        }
+    fn an_unsupported_instruction_stops_the_program_only_when_it_runs() {
+        let mtmsr = 0x7c600124;
+        assert!(!supports(0) && !supports(mtmsr) && supports(0x38600001));
+        // cmpwi r3, 0; beq 0x100c; mtmsr r3; li r3, 5; blr
+        let words = [0x2c030000, 0x41820008, mtmsr, 0x38600005, 0x4e800020];
+        let image = Image::new(0x1000, &words);
+        assert_eq!(image.bodies()[0].1.unsupported(), [mtmsr]);
+        image.run(
+            "extern \"C\" void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word) {
+                exit(addr != 0x1008 || word != 0x7c600124 || c->r[3] != 1);
+            }
+            int main() {
+                PPCContext c = {};
+                fn_00001000(&c);
+                if (c.r[3] != 5) return 2;
+                c.r[3] = 1;
+                fn_00001000(&c);
+                return 3;
+            }",
+        );
     }
 
     #[test]
-    fn common_instructions_do_not_fall_back_to_c() {
-        for xo in LOGIC.into_iter().chain(CARRY).chain([792]) {
-            for record in [0, 1] {
-                assert!(
-                    lowers(x_form(31, 3, 4, 5, xo) | record),
-                    "{xo}, record {record}"
-                );
-            }
-        }
-        for xo in CR_LOGIC.into_iter().chain([0]) {
-            assert!(lowers(x_form(19, 9, 14, 27, xo)), "CR {xo}");
-        }
-        // The cache hints, sync, eieio and mfcr
-        for xo in INDEXED
-            .into_iter()
-            .chain([54, 86, 246, 278, 470, 982, 598, 854, 19])
-        {
-            assert!(lowers(x_form(31, 6, 3, 4, xo)), "{xo}");
-        }
-        for mask in 0..256 {
-            assert!(
-                lowers(x_form(31, 3, 0, 0, 144) | mask << 12),
-                "mtcrf {mask:#x}"
-            );
-        }
-        assert!(lowers(0xacc30006)); // lhau r6, 6(r3)
-        assert!(lowers(0x7ca902a6)); // mfctr r5
-        assert!(lowers(x_form(63, 1, 0, 2, 136))); // fnabs f1, f2
-        // The overflow forms, and the record form that copies FPSCR, stay in C.
-        for xo in CARRY {
-            assert!(!lowers(x_form(31, 3, 4, 5, xo + 512)), "{xo}");
-        }
-        assert!(!lowers(x_form(63, 1, 0, 2, 136) | 1));
+    fn an_unsupported_instruction_sees_the_registers_written_before_it() {
+        // fmr f1, f2, and a form of opcode 63 that names f1 as its target
+        Image::new(0x1000, &[0xfc20_1090, 0xfc20_0002, 0x4e80_0020]).run(
+            "extern \"C\" void ppc_unsupported(PPCContext *c, uint32_t, uint32_t) { exit(c->f[1] != 2); }
+            int main() {
+                PPCContext c = {};
+                c.f[1] = 1, c.f[2] = 2;
+                fn_00001000(&c);
+                return 3;
+            }",
+        );
+    }
+
+    #[test]
+    fn user_monitor_registers_read_zero_or_the_gather_pipe() {
+        // mfspr r4, 0x388 (LCGetDMAQueueLength); mfspr r5, 0x3a9 (OSSaveContext); mfspr r6, 0x3a9 + 4
+        let words = [0x7c88e2a6, 0x7ca9e2a6, 0x7ccdeaa6, 0x4e800020];
+        let ir = header(true) + &Image::new(0x1000, &words).code();
+        run_ir(
+            &ir,
+            "extern \"C\" uint32_t ppc_read_pipe_status(uint32_t core) { return 40 + core; }
+            int main() {
+                PPCContext c = {};
+                c.core = 2;
+                c.r[4] = c.r[5] = c.r[6] = 9;
+                fn_00001000(&c);
+                return c.r[4] || c.r[5] != 42 || c.r[6];
+            }",
+        );
     }
 
     #[test]
@@ -2834,15 +3272,7 @@ mod tests {
             0x38210010, // addi r1, r1, 16
             0x4e800020, // blr
         ];
-        let rpx = Rpx::from_code(0x1000, 0x1000, &words);
-        let program = Program::analyze(&rpx, &Default::default());
-        let mut chunk = Chunk::default();
-        for f in &program.functions {
-            chunk.add(
-                f.entry,
-                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
-            );
-        }
+        let chunk = Image::new(0x1000, &words).polling().chunk(&[]);
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         let sig = &direct.0[&0x1008];
         assert!(sig.in_regs.starts_with(&[12, 16, 20, 24]) && sig.out_regs == [12, 16]);
@@ -2853,12 +3283,11 @@ mod tests {
         );
     }
 
-    /// Both backends' barriers must reach the machine code, on x86-64 and on ARM64.
+    /// Barriers must reach the machine code, on x86-64 and on ARM64.
     #[test]
-    #[ignore = "requires clang, run by check-ppc-diff-llvm"]
-    fn llvm_edges_guest_barriers() {
+    fn guest_barriers_reach_the_machine_code() {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("barriers")).unwrap();
-        let assembly = |target: &str, language: &str, source: &str| {
+        let assembly = |target: &str, source: &str| {
             let file = scratch.path.join("source");
             std::fs::write(&file, source).unwrap();
             let out = Command::new("clang")
@@ -2870,7 +3299,7 @@ mod tests {
                     "-o",
                     "-",
                     "-x",
-                    language,
+                    "ir",
                 ])
                 .arg(&file)
                 .output()
@@ -2885,45 +3314,22 @@ mod tests {
         const ARM: &str = "--target=aarch64-linux-gnu";
         const X86: &str = "--target=x86_64-linux-gnu";
         let (sync, eieio, isync) = (0x7c0004ac, 0x7c0006ac, 0x4c00012c);
-        let helpers: String = include_str!("../runtime/ppc.h")
-            .lines()
-            .filter(|line| {
-                ["sync", "eieio", "isync"]
-                    .iter()
-                    .any(|n| line.contains(&format!("void ppc_{n}(")))
-            })
-            .map(|line| format!("{line}\n"))
-            .collect();
-        let c = |word| {
-            format!(
-                "{helpers}void f(void) {{ {} }}\n",
-                ppc::translate(word, 0).unwrap()
-            )
-        };
-        assert!(assembly(ARM, "c", &c(sync)).contains("dmb\tish\n"));
-        assert!(assembly(ARM, "c", &c(eieio)).contains("dmb\tish\n"));
-        assert!(assembly(ARM, "c", &c(isync)).contains("dmb\tishld\n"));
-        for word in [sync, eieio] {
-            let x86 = assembly(X86, "c", &c(word));
-            assert!(x86.contains("mfence") || x86.contains("lock"), "{x86}");
-        }
-
-        let llvm = |word| {
+        let code = |word| {
             let mut ir = header(true);
             add_function(&mut ir, 0x1000, &[word, 0x4e800020], "");
             ir
         };
-        let arm = |word| function(&assembly(ARM, "ir", &llvm(word)), "fn_00001000").to_string();
+        let arm = |word| function(&assembly(ARM, &code(word)), "fn_00001000").to_string();
         assert!(arm(isync).contains("dmb\tishld\n"));
         for word in [sync, eieio] {
             assert!(arm(word).contains("dmb\tish\n"));
-            let x86 = assembly(X86, "ir", &llvm(word));
+            let x86 = assembly(X86, &code(word));
             let x86 = function(&x86, "fn_00001000");
             assert!(x86.contains("mfence") || x86.contains("lock"), "{x86}");
         }
     }
 
-    /// The functions that tests/llvm_edges.c calls.
+    /// The functions that tests/ir_edges_test.cpp calls.
     fn edges() -> String {
         let mut ir = header(true);
         let blr = 0x4e800020;
@@ -3007,9 +3413,8 @@ mod tests {
             if entry == 0x6000 {
                 rpx.import_branches.insert(0x600c, 0);
             }
-            let program = Program::analyze(&rpx, &Default::default());
-            let f = &program.functions[0];
-            let body = lower(&program, f, true, "", |_| true, |_| true).unwrap();
+            let mut bodies = Image::from(rpx).polling().bodies();
+            let body = bodies.remove(0).1;
             if entry == 0xd000 {
                 assert!(body.builder.code.contains("call fastcc {double,double}"))
             }
@@ -3022,47 +3427,24 @@ mod tests {
                 assert!(!body.builder.code.contains("~{memory}"));
                 assert!(body.builder.code.contains("load atomic"));
             }
-            if entry == 0x3000 {
-                assert!(lower(&program, f, true, "", |_| false, |_| false).is_none());
-            }
             if entry == 0x5000 {
                 assert!(body.builder.code.contains("call fastcc {i32,i32}"))
             }
             let mut chunk = Chunk::default();
             chunk.add(entry, body);
+            for (entry, body) in bodies {
+                chunk.add(entry, body);
+            }
             ir.push_str(&chunk.finish(&DirectEntries::default()));
         }
         // Three results exceed the return budget. Exercise a direct bl through
         // the two-argument entry, with the canonical entry still callable.
-        let rpx = Rpx::from_code(
-            0xa000,
-            0xa000,
-            &[0x48000009, blr, 0x2c030000, 0x80830000, 0x38a00001, blr],
-        );
-        let program = Program::analyze(&rpx, &Default::default());
-        let mut chunk = Chunk::default();
-        for f in &program.functions {
-            chunk.add(
-                f.entry,
-                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
-            );
-        }
-        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
-        let text = chunk.finish(&direct);
+        let words = [0x48000009, blr, 0x2c030000, 0x80830000, 0x38a00001, blr];
+        let text = Image::new(0xa000, &words).polling().code();
         assert!(text.contains("call fastcc i32 @direct_0000A008(ptr %c, ptr %mem, i32"));
         assert!(!text.contains("strictfp"));
         ir.push_str(&text);
-        let rpx = Rpx::from_code(0x11000, 0x11000, NESTED);
-        let program = Program::analyze(&rpx, &Default::default());
-        let mut chunk = Chunk::default();
-        for f in &program.functions {
-            chunk.add(
-                f.entry,
-                lower(&program, f, true, "", |_| true, |_| true).unwrap(),
-            );
-        }
-        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
-        ir.push_str(&chunk.finish(&direct));
+        ir.push_str(&Image::new(0x11000, NESTED).polling().code());
         ir
     }
 
@@ -3179,23 +3561,10 @@ mod tests {
             ),
         ]
     }
-    fn add_function(ir: &mut String, entry: u32, words: &[u32], prefix: &str) {
-        let rpx = Rpx::from_code(entry, entry, words);
-        let program = Program::analyze(&rpx, &Default::default());
-        let mut chunk = Chunk::default();
-        chunk.add(
-            entry,
-            lower(
-                &program,
-                &program.functions[0],
-                true,
-                prefix,
-                |_| true,
-                |_| true,
-            )
-            .unwrap(),
-        );
-        ir.push_str(&chunk.finish(&DirectEntries::default()));
+    fn add_function(ir: &mut String, entry: u32, words: &[u32], prefix: &'static str) {
+        let mut image = Image::new(entry, words).polling();
+        image.prefix = prefix;
+        ir.push_str(&image.code());
     }
     fn function<'a>(asm: &'a str, name: &str) -> &'a str {
         let (_, body) = asm
@@ -3219,8 +3588,7 @@ mod tests {
 
     /// ARM64 code from the rule that builds bundles, which has to give the IR its ARM64 paths.
     #[test]
-    #[ignore = "requires clang, run by check-ppc-diff-llvm"]
-    fn llvm_edges_arm64() {
+    fn arm64_code_uses_its_own_instructions() {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-arm64")).unwrap();
         let mut ir = edges();
         for (entry, words) in [
@@ -3260,7 +3628,7 @@ mod tests {
             // Native Linux Clang may outline atomics. Inspect the Armv8-A LL/SC sequence here.
             .arg("OPT=-O2 -S -mno-outline-atomics -Wno-unused-command-line-argument")
             .args([
-                "TARGET_MACHINE=aarch64-linux-gnu",
+                "RPX_TARGET=aarch64-linux-gnu",
                 "MARCH=-march=armv8-a",
                 "RPX_INNER=1",
                 "edges.o",
@@ -3334,24 +3702,8 @@ mod tests {
         }
     }
 
-    // Use the same ARM64 paths as recomp.mk when linking a native test executable.
-    fn native_ir(ir: String) -> String {
-        if cfg!(target_arch = "aarch64") {
-            ir.replacen(
-                "@arm64 = internal unnamed_addr constant i1 false",
-                "@arm64 = internal unnamed_addr constant i1 true",
-                1,
-            )
-            .replace("\"target-features\"=\"-vzeroupper\"", "")
-        } else {
-            ir
-        }
-    }
-
     #[test]
-    #[ignore = "requires Linux and clang, run by check-ppc-diff-llvm"]
-    fn llvm_edges() {
-        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-edges")).unwrap();
+    fn edge_cases_have_their_exact_results() {
         let mut ir = edges();
         for (entry, words, ..) in pairs() {
             add_function(&mut ir, entry, &words, "");
@@ -3376,38 +3728,16 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
 }
 "#,
         );
-        let ll = scratch.path.join("edges.ll");
-        let exe = scratch.path.join("edges");
-        std::fs::write(&ll, native_ir(ir)).unwrap();
-        let mut cmd = Command::new("clang");
-        cmd.args([
-            "-O2",
-            "-frounding-math",
-            "-ffp-contract=off",
-            "-Wno-override-module",
-            "-Iruntime",
-        ]);
+        run_ir(&ir, include_str!("../tests/ir_edges_test.cpp"));
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            cmd.arg("-march=x86-64-v3");
-        }
-        assert!(
-            cmd.arg("tests/llvm_edges.c")
-                .arg(&ll)
-                .arg("-lm")
-                .arg("-o")
-                .arg(&exe)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(Command::new(exe).status().unwrap().success());
-        #[cfg(target_arch = "x86_64")]
-        check_x86_assembly(&ll);
+        check_x86_assembly(&ir);
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn check_x86_assembly(ll: &std::path::Path) {
+    fn check_x86_assembly(ir: &str) {
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("x86")).unwrap();
+        let ll = scratch.path.join("edges.ll");
+        std::fs::write(&ll, ir).unwrap();
         let asm = Command::new("clang")
             .args([
                 "-O2",
@@ -3461,256 +3791,77 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
         }
     }
 
-    /// What comes before the code of both backends in llvm_edges_paired_singles.
-    const PAIRS_TEST: &str = r##"#include <stdbool.h>
-#include <sys/mman.h>
-#define PPC_MEM_BASE 0x200000000ull
-#define PPC_GATHER_PIPE 1
-#define PPC_BUNDLE_STATE 1
-#include "llvm_bridge.h"
+    /// Programs for tests/ir_programs.h: their IR, and the C++ that names them.
+    struct Programs {
+        ir: String,
+        tables: String,
+        rows: Vec<String>,
+    }
 
-// Compilers fold arithmetic on the 1.0 that W sets, and give a zero the sign that rounding to nearest does.
-static void psq_l_hidden(double *ps0, double *ps1, uint32_t ea, uint32_t one, uint32_t gqr) {
-    psq_l_(ps0, ps1, ea, one, gqr);
-    __asm__("" : "+m"(*ps1));
-}
-#define psq_l_ psq_l_hidden
+    impl Programs {
+        fn new() -> Programs {
+            Programs {
+                ir: header(true),
+                tables: String::from("#include \"ir_programs.h\"\n"),
+                rows: Vec::new(),
+            }
+        }
 
-typedef struct { ppc_func_t *llvm, *c; } Pair;
-extern const Pair programs[];
-extern const unsigned count;
-extern const Pair reg_wrap, reg_ni_denorm, reg_nan_bits, reg_interrupt, reg_psq_r0_update;
+        /// The C++ initializer of a program that starts at `entry`.
+        fn program(&mut self, entry: u32, words: &[u32], prefix: &'static str) -> String {
+            add_function(&mut self.ir, entry, words, prefix);
+            let list: String = words.iter().map(|word| format!("{word}u,")).collect();
+            writeln!(
+                self.tables,
+                "static const uint32_t words_{entry:X}[] = {{{list}}};"
+            )
+            .unwrap();
+            format!(
+                "{{fn_{entry:08X}, {entry}, words_{entry:X}, {}}}",
+                words.len()
+            )
+        }
 
-static struct { uint32_t ea, value, size; } gathered[2][256];
-static unsigned gathers[2], side;
-void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
-    if (gathers[side] == 256) abort();
-    gathered[side][gathers[side]].ea = ea;
-    gathered[side][gathers[side]].size = size;
-    gathered[side][gathers[side]++].value = (uint32_t)value;
-}
-static bool interrupt_check;
-static double interrupt_seen[2];
-void ppc_interrupt(PPCContext *c, uint32_t pc) {
-    c->attention = 0;
-    if (interrupt_check) {
-        interrupt_seen[0] = c->f[1];
-        interrupt_seen[1] = c->p1[1];
-        c->f[1] = 7.5;
-        c->p1[1] = -3.25;
-    }
-}
-ppc_func_t *ppc_lookup_slow(uint32_t addr) { abort(); }
-void ppc_unwound(uintptr_t below) {}
-void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word) { abort(); }
+        /// Adds one to the array `programs`, half of them as code that sends stores to the gather pipe.
+        fn add(&mut self, words: &[u32]) {
+            let n = self.rows.len();
+            let prefix = ["", "gx2_"][n / 2 % 2];
+            let row = self.program(0x10000 + 0x100 * n as u32, words, prefix);
+            self.rows.push(row);
+        }
 
-static uint32_t random_state = 1;
-static uint32_t next(void) {
-    random_state ^= random_state << 13;
-    random_state ^= random_state >> 17;
-    return random_state ^= random_state << 5;
-}
-// Integer loads would turn a NaN that may differ into a number, so their rounds start without any.
-static bool numbers;
-static uint32_t any_single(void) {
-    static const uint32_t edges[] = {0, 0x80000000, 1, 0x80000001, 0x7fffff, 0x800000, 0x80800000, 0x3f800000,
-        0xbf800000, 0x3f800001, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc01234};
-    const uint32_t kind = next() % 4;
-    // Mostly numbers of similar size, so that results are finite and round.
-    return kind == 0 ? edges[next() % 16] : kind == 1 ? next() : (next() & 0x81ffffff) | 0x3e000000;
-}
-static uint32_t single(void) {
-    uint32_t bits;
-    do bits = any_single();
-    while (numbers && (bits & 0x7fffffff) > 0x7f800000);
-    return bits;
-}
-// Which NaN arithmetic returns for two of them depends on the compiler.
-static bool same_single(uint32_t a, uint32_t b) {
-    return a == b || ((a & 0x7fffffff) > 0x7f800000 && (b & 0x7fffffff) > 0x7f800000);
-}
-static bool same_double(double a, double b) { return f64_bits(a) == f64_bits(b) || (a != a && b != b); }
+        fn name(&mut self, name: &str, words: &[u32]) {
+            let row = self.program(0x80000 + self.tables.len() as u32 / 4 * 4, words, "");
+            writeln!(self.tables, "static const Program {name} = {row};").unwrap();
+        }
 
-int main(void) {
-    enum { WINDOW = 64 };
-    // Ordinary, up to and inside the gather pipe, after it, and the per-core page.
-    static const uint32_t bases[] = {0x4000, 0x4002, 0xfc29ffdc, 0xfc2a0000, 0xfc300000, 0xfffffee0, 0xffffff20};
-    uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (mem != (void *)PPC_MEM_BASE) return 1;
-    for (unsigned n = 0; n < count; n++) {
-        for (unsigned round = 0; round < 140; round++) {
-            PPCContext start = {.core = 1, .attention = round % 3 == 0, .fpscr = round % 8};
-            start.r[3] = bases[round % 7];
-            start.r[10] = 4 * (next() % 4);
-            static const uint32_t types[] = {0, 4, 5, 6, 7};
-            start.gqr[2] = (next() & 0x3f003f00) | types[next() % 5] << 16 | types[next() % 5];
-            numbers = start.gqr[2] >> 16 & 4;
-            for (unsigned i = 1; i < 6; i++) {
-                const bool raw = next() % 8 == 0;
-                const double any = bits_f64((uint64_t)next() << 32 | next());
-                start.f[i] = raw && (any == any || !numbers) ? any : f32_load_(single());
-                start.p1[i] = raw ? 1.0 + 0x1p-30 : f32_load_(single());
-            }
-            uint8_t *windows[] = {mem + start.r[3] - WINDOW, mem + ppc_ea(&start, 0xffffff00)};
-            uint32_t before[WINDOW], after[2][2][WINDOW];
-            for (unsigned i = 0; i < WINDOW; i++) before[i] = __builtin_bswap32(single());
-            PPCContext end[2];
-            for (side = 0; side < 2; side++) {
-                gathers[side] = 0;
-                for (unsigned w = 0; w < 2; w++) memcpy(windows[w], before, sizeof before);
-                end[side] = start;
-                ppc_apply_rounding(start.fpscr);
-                (side ? programs[n].c : programs[n].llvm)(&end[side]);
-                ppc_apply_rounding(0);
-                for (unsigned w = 0; w < 2; w++) memcpy(after[side][w], windows[w], sizeof before);
-            }
-            bool ok = end[0].r[3] == end[1].r[3] && end[0].fpscr == end[1].fpscr && gathers[0] == gathers[1] &&
-                      !memcmp(end[0].cr, end[1].cr, sizeof end[0].cr);
-            for (unsigned i = 0; i < 32; i++) {
-                ok &= same_double(end[0].f[i], end[1].f[i]) && same_double(end[0].p1[i], end[1].p1[i]);
-            }
-            for (unsigned i = 0; i < 2 * WINDOW; i++) {
-                const uint32_t a = after[0][i / WINDOW][i % WINDOW], b = after[1][i / WINDOW][i % WINDOW];
-                ok &= a == b || same_single(__builtin_bswap32(a), __builtin_bswap32(b));
-            }
-            for (unsigned i = 0; ok && i < gathers[0]; i++) {
-                ok &= gathered[0][i].ea == gathered[1][i].ea && gathered[0][i].size == gathered[1][i].size &&
-                       same_single(gathered[0][i].value, gathered[1][i].value);
-            }
-            if (!ok) {
-                fprintf(stderr, "program %u round %u differs\n", n, round);
-                for (unsigned i = 1; i < 6; i++) {
-                    fprintf(stderr, "f%u llvm %a %a c %a %a\n", i, end[0].f[i], end[0].p1[i], end[1].f[i], end[1].p1[i]);
-                }
-                for (unsigned i = 0; i < 2 * WINDOW; i++) {
-                    const uint32_t a = after[0][i / WINDOW][i % WINDOW], b = after[1][i / WINDOW][i % WINDOW];
-                    if (a != b) fprintf(stderr, "word %u llvm %08x c %08x\n", i, __builtin_bswap32(a), __builtin_bswap32(b));
-                }
-                return 1;
-            }
+        fn run(self, march: &str, test: &str) {
+            let rows = self.rows.join(",\n");
+            let source = format!(
+                "{}static const Program programs[] = {{{rows}}};\n{test}",
+                self.tables
+            );
+            run_ir_at(march, &self.ir, &source);
         }
     }
-    // Deterministic regressions: 4 GiB stack wrap, FPSCR.NI denormal load, exact-bit NaN moves/signs/stores,
-    // and promoted FP lane sync across an interrupt.
-    {
-        // 1. 4 GiB wrap on W=0 stack psq_st at ea = 0xfffffffc (r1 = 0xfffffef0, d = 0x10c).
-        PPCContext end[2];
-        uint32_t words[2][2];
-        for (side = 0; side < 2; side++) {
-            memset(mem + 0xfffffff8, 0, 8);
-            memset(mem, 0, 8);
-            end[side] = (PPCContext){.core = 3};
-            end[side].r[1] = 0xfffffef0u;
-            end[side].f[1] = 1.0;
-            end[side].p1[1] = 2.0;
-            (side ? reg_wrap.c : reg_wrap.llvm)(&end[side]);
-            memcpy(&words[side][0], mem + 0xfffffffc, 4);
-            memcpy(&words[side][1], mem, 4);
-        }
-        if (words[0][0] != words[1][0] || words[0][1] != words[1][1] ||
-            __builtin_bswap32(words[0][0]) != 0x3f800000u || __builtin_bswap32(words[0][1]) != 0x40000000u) {
-            fprintf(stderr, "4 GiB wrap regression failed\n");
-            return 1;
-        }
-    }
-    {
-        // 2. FPSCR.NI set: psq_l of single denormal 0x00000001 must keep 2^-149, not flush to 0.
-        PPCContext end[2];
-        for (side = 0; side < 2; side++) {
-            uint32_t raw[2] = {__builtin_bswap32(0x00000001u), __builtin_bswap32(0x80000001u)};
-            memcpy(mem + 0x4000, raw, sizeof raw);
-            end[side] = (PPCContext){.core = 1, .fpscr = 4};
-            end[side].r[3] = 0x4000;
-            ppc_apply_rounding(4);
-            (side ? reg_ni_denorm.c : reg_ni_denorm.llvm)(&end[side]);
-            ppc_apply_rounding(0);
-        }
-        if (f64_bits(end[0].f[1]) != f64_bits(end[1].f[1]) || f64_bits(end[0].p1[1]) != f64_bits(end[1].p1[1]) ||
-            end[0].f[1] != 0x1p-149 || end[0].p1[1] != -0x1p-149) {
-            fprintf(stderr, "NI denormal regression failed: %a %a vs %a %a\n",
-                    end[0].f[1], end[0].p1[1], end[1].f[1], end[1].p1[1]);
-            return 1;
-        }
-    }
-    {
-        // 3. Exact-bit NaN preservation across ps_mr, ps_neg, ps_abs, ps_nabs, ps_merge01, and psq_st.
-        PPCContext end[2];
-        uint32_t stored[2][2];
-        for (side = 0; side < 2; side++) {
-            memset(mem + 0x4000, 0, 8);
-            end[side] = (PPCContext){.core = 1};
-            end[side].r[3] = 0x4000;
-            end[side].f[1] = f32_load_(0x7fc01234u);
-            end[side].p1[1] = f32_load_(0xffc05678u);
-            (side ? reg_nan_bits.c : reg_nan_bits.llvm)(&end[side]);
-            memcpy(stored[side], mem + 0x4000, 8);
-        }
-        for (unsigned i = 1; i <= 6; i++) {
-            if (f64_bits(end[0].f[i]) != f64_bits(end[1].f[i]) ||
-                f64_bits(end[0].p1[i]) != f64_bits(end[1].p1[i])) {
-                fprintf(stderr, "exact-bit NaN f%u differs: %016llx/%016llx vs %016llx/%016llx\n", i,
-                        (unsigned long long)f64_bits(end[0].f[i]), (unsigned long long)f64_bits(end[0].p1[i]),
-                        (unsigned long long)f64_bits(end[1].f[i]), (unsigned long long)f64_bits(end[1].p1[i]));
-                return 1;
-            }
-        }
-        if (stored[0][0] != stored[1][0] || stored[0][1] != stored[1][1]) {
-            fprintf(stderr, "exact-bit NaN store differs\n");
-            return 1;
-        }
-    }
-    {
-        // 4. Promoted FP lanes must flush before ppc_interrupt and reload after it modifies them.
-        interrupt_check = true;
-        interrupt_seen[0] = interrupt_seen[1] = 0.0;
-        PPCContext ctx = {.core = 1, .attention = 1};
-        ctx.f[1] = 2.0;
-        ctx.p1[1] = 4.0;
-        ctx.f[2] = 1.5;
-        ctx.p1[2] = 0.5;
-        reg_interrupt.llvm(&ctx);
-        interrupt_check = false;
-        if (ctx.attention != 0 || interrupt_seen[0] != 3.5 || interrupt_seen[1] != 4.5 ||
-            ctx.f[1] != 9.0 || ctx.p1[1] != -2.75) {
-            fprintf(stderr, "interrupt sync regression failed: seen (%a,%a) end (%a,%a)\n",
-                    interrupt_seen[0], interrupt_seen[1], ctx.f[1], ctx.p1[1]);
-            return 1;
-        }
-    }
-    {
-        // 5. psq_lux / psq_stux with rA == 0 write back EA into r0, matching the C backend.
-        PPCContext end[2];
-        uint32_t words[2][2];
-        for (side = 0; side < 2; side++) {
-            PPCContext ctx = {.core = 1};
-            ctx.r[0] = 0x12345678;
-            ctx.r[3] = 0x00102000;
-            ctx.f[2] = 3.25;
-            ctx.p1[2] = -1.5;
-            uint32_t seed[2] = {__builtin_bswap32(0x3fc00000u), __builtin_bswap32(0xc0200000u)};
-            memcpy(mem + ctx.r[3], seed, sizeof seed);
-            (side ? reg_psq_r0_update.c : reg_psq_r0_update.llvm)(&ctx);
-            memcpy(words[side], mem + ctx.r[3], sizeof words[side]);
-            end[side] = ctx;
-        }
-        if (end[0].r[0] != end[1].r[0] || end[0].r[0] != 0x00102000 ||
-            !same_double(end[0].f[1], end[1].f[1]) || !same_double(end[0].p1[1], end[1].p1[1]) ||
-            words[0][0] != words[1][0] || words[0][1] != words[1][1]) {
-            fprintf(stderr, "psq r0 update regression failed: r0=%08x/%08x\n", end[0].r[0], end[1].r[0]);
-            return 1;
-        }
-    }
-    return 0;
-}
-"##;
 
-    /// Runs random paired-single code from both backends on the same registers and memory.
+    /// Runs random paired-single code and the interpreter on the same registers and memory.
     #[test]
-    #[ignore = "requires Linux and clang, run by check-ppc-diff-llvm"]
-    fn llvm_edges_paired_singles() {
-        const PROGRAMS: u32 = 240;
-        const C_CODE: u32 = 0x100_0000;
+    fn random_paired_singles_match_the_interpreter() {
+        // x86-64 without FMA instructions calls the C library's fma.
+        let levels = if cfg!(target_arch = "x86_64") {
+            &["", "x86-64"][..]
+        } else {
+            &[""]
+        };
+        std::thread::scope(|scope| {
+            for level in levels {
+                scope.spawn(|| run_random_paired_singles(level));
+            }
+        });
+    }
+
+    fn run_random_paired_singles(march: &str) {
         let mut seed = 0x9e37_79b9u32;
         let mut below = |n: u32| {
             seed ^= seed << 13;
@@ -3718,10 +3869,8 @@ int main(void) {
             seed ^= seed << 5;
             (seed >> 8) % n
         };
-        let mut ir = header(true);
-        let mut c = String::from(PAIRS_TEST);
-        let mut table = String::new();
-        for n in 0..PROGRAMS {
+        let mut programs = Programs::new();
+        for n in 0..240 {
             // li r5, 3; mtctr r5. Half of the programs are loops.
             let looped = n % 2 != 0;
             let mut words = if looped {
@@ -3776,36 +3925,16 @@ int main(void) {
                 words.push(0x42000000 | (length * 4).wrapping_neg() & 0xfffc);
             }
             words.push(0x4e800020);
-            let entry = 0x10000 + 0x100 * n;
-            add_function(&mut ir, entry, &words, ["", "gx2_"][(n / 2 % 2) as usize]);
-            let copy = entry + C_CODE;
-            let (_, code, _) = crate::emit::emit_mixed(&Rpx::from_code(copy, copy, &words), None);
-            c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
-            table.push_str(&format!("{{fn_{entry:08X}, fn_{copy:08X}}},\n"));
+            programs.add(&words);
         }
-        c.push_str(&format!(
-            "const Pair programs[] = {{\n{table}}};\nconst unsigned count = {PROGRAMS};\n"
-        ));
-        // Deterministic regressions: 4 GiB wrap, FPSCR.NI denormal, exact-bit NaN moves/signs/stores, interrupt sync.
-        let mut add_reg = |name: &str, entry: u32, words: &[u32]| {
-            add_function(&mut ir, entry, words, "");
-            let copy = entry + C_CODE;
-            let (_, code, _) = crate::emit::emit_mixed(&Rpx::from_code(copy, copy, words), None);
-            c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
-            c.push_str(&format!(
-                "const Pair {name} = {{fn_{entry:08X}, fn_{copy:08X}}};\n"
-            ));
-        };
         // psq_st f1, 0x10c(r1), 0, qr0; blr
-        add_reg(
+        programs.name(
             "reg_wrap",
-            0x50000,
             &[60 << 26 | 1 << 21 | 1 << 16 | 0x10c, 0x4e800020],
         );
         // psq_l f1, 0(r3), 0, qr0; ps_mr f1, f1; blr
-        add_reg(
+        programs.name(
             "reg_ni_denorm",
-            0x50100,
             &[
                 56 << 26 | 1 << 21 | 3 << 16,
                 4 << 26 | 1 << 21 | 1 << 11 | 72 << 1,
@@ -3813,9 +3942,8 @@ int main(void) {
             ],
         );
         // ps_mr f2, f1; ps_neg f3, f1; ps_abs f4, f1; ps_nabs f5, f1; ps_merge01 f6, f3, f4; psq_st f6, 0(r3), 0, qr0; blr
-        add_reg(
+        programs.name(
             "reg_nan_bits",
-            0x50200,
             &[
                 4 << 26 | 2 << 21 | 1 << 11 | 72 << 1,
                 4 << 26 | 3 << 21 | 1 << 11 | 40 << 1,
@@ -3827,9 +3955,8 @@ int main(void) {
             ],
         );
         // li r5, 2; mtctr r5; loop: ps_add f1, f1, f2; bdnz loop; blr (attention fires on back-edge after first ps_add)
-        add_reg(
+        programs.name(
             "reg_interrupt",
-            0x50300,
             &[
                 0x38a00002,
                 0x7ca903a6,
@@ -3839,179 +3966,35 @@ int main(void) {
             ],
         );
         // psq_lux f1, r0, r3, 0, qr0; psq_stux f2, r0, r3, 0, qr0; blr
-        add_reg(
+        programs.name(
             "reg_psq_r0_update",
-            0x50400,
             &[x_form(4, 1, 0, 3, 38), x_form(4, 2, 0, 3, 39), 0x4e800020],
         );
-        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-pairs")).unwrap();
-        let [ll, source, exe] =
-            ["pairs.ll", "pairs.c", "pairs"].map(|name| scratch.path.join(name));
-        std::fs::write(&ll, native_ir(ir)).unwrap();
-        std::fs::write(&source, c).unwrap();
-        let mut cmd = Command::new("clang");
-        cmd.args([
-            "-O2",
-            "-w",
-            "-frounding-math",
-            "-ffp-contract=off",
-            "-fno-strict-aliasing",
-            "-Iruntime",
-        ]);
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            cmd.arg("-march=x86-64-v3");
-        }
-        let built = cmd
-            .args([&source, &ll])
-            .arg("-lm")
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(built.success());
-        let out = Command::new(&exe).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
+        // A squared length that is subnormal passes the check for zero. Squaring its reciprocal overflows,
+        // and multiplying the zero lane by that would give a NaN.
+        // fmadds f2,f1,f1,f0; fcmpu cr0,f2,f0; beqlr; frsqrte f3,f2; fmuls f4,f3,f3; fmuls f5,f3,f7;
+        // fnmsubs f4,f4,f2,f6; fmuls f3,f4,f5; ps_muls0 f1,f1,f3; blr
+        programs.name(
+            "reg_normalize",
+            &[
+                x_form(59, 2, 1, 0, 29) | 1 << 6,
+                x_form(63, 0, 2, 0, 0),
+                0x4d820020,
+                x_form(63, 3, 0, 2, 26),
+                x_form(59, 4, 3, 0, 25) | 3 << 6,
+                x_form(59, 5, 3, 0, 25) | 7 << 6,
+                x_form(59, 4, 4, 6, 30) | 2 << 6,
+                x_form(59, 3, 4, 0, 25) | 5 << 6,
+                x_form(4, 1, 1, 0, 12) | 3 << 6,
+                0x4e800020,
+            ],
         );
-        // On AVX2 hosts also verify the baseline x86-64 codegen path (libm fma fallback).
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            let base_exe = scratch.path.join("pairs-base");
-            let built = Command::new("clang")
-                .args([
-                    "-O2",
-                    "-march=x86-64",
-                    "-w",
-                    "-frounding-math",
-                    "-ffp-contract=off",
-                    "-fno-strict-aliasing",
-                    "-Iruntime",
-                ])
-                .args([&source, &ll])
-                .arg("-lm")
-                .arg("-o")
-                .arg(&base_exe)
-                .status()
-                .unwrap();
-            assert!(built.success());
-            let out = Command::new(&base_exe).output().unwrap();
-            assert!(
-                out.status.success(),
-                "{}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+        programs.run(march, include_str!("../tests/ir_pairs_test.cpp"));
     }
 
-    /// What comes before the code of both backends in llvm_edges_integer.
-    const INTEGER_TEST: &str = r##"#include <stdbool.h>
-#include <sys/mman.h>
-#define PPC_MEM_BASE 0x200000000ull
-#define PPC_GATHER_PIPE 1
-#define PPC_BUNDLE_STATE 1
-#include "llvm_bridge.h"
-
-typedef struct { ppc_func_t *llvm, *c; } Pair;
-extern const Pair programs[];
-extern const unsigned count;
-
-typedef struct {
-    PPCContext c;
-    uint8_t near[1024], core[1024];
-    struct { uint32_t ea, value, size; } gathered[64];
-    unsigned gathers;
-} State;
-static State states[2], *state;
-void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
-    if (state->gathers == 64) abort();
-    state->gathered[state->gathers].ea = ea;
-    state->gathered[state->gathers].size = size;
-    state->gathered[state->gathers++].value = size == 2 ? (uint16_t)value : (uint32_t)value;
-}
-// Only the LLVM code tests for interrupts. It loads its registers again after one, which shows any it did not store.
-void ppc_interrupt(PPCContext *c, uint32_t pc) { c->attention = 0; }
-static uint64_t ticks;
-uint64_t ppc_timebase(void) { return ticks += 0x123456789; }
-ppc_func_t *ppc_lookup_slow(uint32_t addr) { abort(); }
-void ppc_unwound(uintptr_t below) {}
-void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word) { abort(); }
-
-static uint32_t random_state = 1;
-static uint32_t next(void) {
-    random_state ^= random_state << 13;
-    random_state ^= random_state >> 17;
-    return random_state ^= random_state << 5;
-}
-static uint32_t word(void) {
-    static const uint32_t edges[] = {0, 1, 15, 31, 32, 33, 63, 64, 0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff};
-    return next() % 2 ? edges[next() % 12] : next();
-}
-
-int main(void) {
-    // Ordinary, up to and inside the gather pipe, after it, and up to and inside the per-core page.
-    static const uint32_t bases[] = {0x4000, 0xfc29ffe0, 0xfc2a0000, 0xfc2fffe0, 0xfc300000, 0xfffffee0, 0xffffff20};
-    uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (mem != (void *)PPC_MEM_BASE) return 1;
-    for (unsigned n = 0; n < count; n++) {
-        for (unsigned round = 0; round < 280; round++) {
-            PPCContext start;
-            memset(&start, 0, sizeof start);
-            start.core = round % 4;
-            start.attention = round % 3 == 0;
-            start.so = next() & 1;
-            start.ca = next() & 1;
-            start.ov = next() & 1;
-            start.xer_count = next() & 127;
-            for (unsigned i = 0; i < 8; i++) start.gqr[i] = next();
-            for (unsigned i = 0; i < 32; i++) start.r[i] = word();
-            for (unsigned i = 0; i < 8; i++) start.cr[i] = next() & 15;
-            for (unsigned i = 1; i < 6; i++) start.f[i] = bits_f64((uint64_t)word() << 32 | word());
-            start.ctr = word();
-            start.r[3] = bases[round % 7];
-            start.r[10] = 4 * (next() % 3);
-            // Random programs move r3 up, and past the end of the address space it starts again at 0.
-            const uint32_t near = start.r[3] - 256;
-            uint8_t before[2048];
-            for (unsigned i = 0; i < sizeof before; i++) before[i] = next();
-            memset(states, 0, sizeof states);
-            for (unsigned side = 0; side < 2; side++) {
-                state = &states[side];
-                memcpy(&state->c, &start, sizeof start);
-                for (unsigned i = 0; i < 1024; i++) mem[(uint32_t)(near + i)] = before[i];
-                memcpy(mem + PPC_CORE_AREA, before + 1024, 1024);
-                ticks = 0;
-                (side ? programs[n].c : programs[n].llvm)(&state->c);
-                state->c.attention = 0;
-                for (unsigned i = 0; i < 1024; i++) state->near[i] = mem[(uint32_t)(near + i)];
-                memcpy(state->core, mem + PPC_CORE_AREA, 1024);
-            }
-            if (memcmp(&states[0], &states[1], sizeof states[0])) {
-                fprintf(stderr, "program %u round %u differs\n", n, round);
-                for (unsigned i = 0; i < sizeof states[0] / 4; i++) {
-                    uint32_t a, b;
-                    memcpy(&a, (const uint8_t *)&states[0] + 4 * i, 4);
-                    memcpy(&b, (const uint8_t *)&states[1] + 4 * i, 4);
-                    if (a != b) fprintf(stderr, "offset %u llvm %08x c %08x\n", 4 * i, a, b);
-                }
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-"##;
-
-    /// Runs random integer, CR and load and store code from both backends on the same registers and memory.
+    /// Runs random integer, CR and load and store code and the interpreter on the same registers and memory.
     #[test]
-    #[ignore = "requires Linux and clang, run by check-ppc-diff-llvm"]
-    fn llvm_edges_integer() {
-        const C_CODE: u32 = 0x100_0000;
+    fn random_integer_code_matches_the_interpreter() {
         let mut seed = 0x9e37_79b9u32;
         let mut below = |n: u32| {
             seed ^= seed << 13;
@@ -4028,7 +4011,7 @@ int main(void) {
         programs.extend([
             vec![0xacc30006, blr],                // lhau r6, 6(r3)
             vec![0xac630006, blr],                // lhau r3, 6(r3)
-            vec![0xacc0ff40, blr],                // lhau r6, -192(0)
+            vec![0xa8c0ff40, blr],                // lha r6, -192(0)
             vec![0xacc04010, blr],                // lhau r6, 0x4010(0)
             vec![x_form(31, 3, 3, 10, 375), blr], // lhaux r3, r3, r10
             vec![x_form(31, 6, 0, 3, 375), blr],  // lhaux r6, 0, r3
@@ -4055,7 +4038,9 @@ int main(void) {
                 let (d, a, b) = (reg(), reg(), reg());
                 let record = below(2);
                 words.push(match below(17) {
-                    0..=2 => x_form(31, d, a, b, CARRY[below(8) as usize]) | record,
+                    0..=2 => {
+                        x_form(31, d, a, b, CARRY[below(8) as usize]) | below(2) << 10 | record
+                    }
                     3 => x_form(31, d, a, b, LOGIC[below(4) as usize]) | record,
                     4 => x_form(31, d, a, b, 792) | record,
                     5 | 6 => x_form(
@@ -4095,49 +4080,10 @@ int main(void) {
             words.push(blr);
             programs.push(words);
         }
-        let mut ir = header(true);
-        let mut c = String::from(INTEGER_TEST);
-        let mut table = String::new();
-        for (n, words) in programs.iter().enumerate() {
-            let entry = 0x10000 + 0x100 * n as u32;
-            add_function(&mut ir, entry, words, ["", "gx2_"][n / 2 % 2]);
-            let copy = entry + C_CODE;
-            let (_, code, _) = crate::emit::emit_mixed(&Rpx::from_code(copy, copy, words), None);
-            c.push_str(&format!("void fn_{entry:08X}(PPCContext *);\n{code}\n"));
-            table.push_str(&format!("{{fn_{entry:08X}, fn_{copy:08X}}},\n"));
+        let mut tested = Programs::new();
+        for words in &programs {
+            tested.add(words);
         }
-        c.push_str(&format!(
-            "const Pair programs[] = {{\n{table}}};\nconst unsigned count = {};\n",
-            programs.len()
-        ));
-        let scratch =
-            crate::title::Staging::new(&std::env::temp_dir().join("llvm-integer")).unwrap();
-        let [ll, source, exe] =
-            ["integer.ll", "integer.c", "integer"].map(|name| scratch.path.join(name));
-        std::fs::write(&ll, native_ir(ir)).unwrap();
-        std::fs::write(&source, c).unwrap();
-        let built = Command::new("clang")
-            .args([
-                "-O2",
-                "-w",
-                "-frounding-math",
-                "-ffp-contract=off",
-                "-fno-strict-aliasing",
-                "-Iruntime",
-            ])
-            .args([&source, &ll])
-            .arg("-lm")
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(built.success());
-        let out = Command::new(&exe).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        tested.run("", include_str!("../tests/ir_integer_test.cpp"));
     }
 }

@@ -24,13 +24,13 @@ def check(tool, scratch):
     (source / "lib.rpl").write_bytes(rpx().replace(b"\x38\x60\x00\x00", b"\x38\x60\x00\x07"))
     runtime = scratch / "runtime"
     runtime.mkdir()
-    for name in ("recomp.mk", "ppc.h", "recomp_abi.h", "llvm_bridge.h", "bundle_build.py", "object_cache.py"):
+    for name in ("recomp.mk", "march.mk", "target.mk", "ppc.h", "recomp_abi.h", "bundle_build.py", "object_cache.py"):
         shutil.copy(repo / "runtime" / name, runtime)
     output = scratch / "bundle"
     cache = scratch / "cache/rpxrecomp/objects"
     env = {k: v for k, v in os.environ.items() if k not in (
-        "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "PGO", "OPT", "MARCH", "CCACHE", "RECOMP_NO_CACHE",
-        "CAFE_PACKAGE_ROOT", "RPX_LLVM", "RPX_INNER", "RPX_OBJECT_BUILD")}
+        "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "OPT", "MARCH", "CLANG", "RECOMP_NO_CACHE",
+        "CAFE_PACKAGE_ROOT", "RPX_TARGET", "RPX_INNER", "RPX_OBJECT_BUILD")}
     env.update(XDG_CACHE_HOME=str(scratch / "cache"), RPX_PROGRESS="1")
 
     def build(*args, executable=tool, **changes):
@@ -79,42 +79,35 @@ def check(tool, scratch):
     manifest = mod / "mod.toml"
     manifest.write_text('[mod]\ntitle_ids="0005000012345678"\ncode_hooks=["02000000"]\n')
     hooked, compiled = matches_clean("--mods-dir", mod.parent)
-    assert hooked["code_mods"] and sorted(compiled) == ["mod_game_000.o", "recomp_tables.o"]
+    assert hooked["code_mods"] and sorted(compiled) == ["mod_game_02000000.o", "recomp_tables.o"]
     checksum = subprocess.check_output([tool, "checksum", program], text=True).split()[0]
     manifest.write_text('[mod]\ntitle_ids="0005000012345678"\npatches=["patch.txt"]\n')
     (mod / "patch.txt").write_text(f"[patch]\nmoduleMatches={checksum}\n0x02000000=li r3,42\n")
     patched, compiled = matches_clean("--mods-dir", mod.parent)
     assert patched["code_mods"] != hooked["code_mods"]
-    assert sorted(compiled) == ["mod_game_ir_02000000.o", "recomp_tables.o"], compiled
+    assert sorted(compiled) == ["mod_game_02000000.o", "recomp_tables.o"], compiled
     assert build()[0] == original
-
-    bridge = runtime / "llvm_bridge.h"
-    bridge.write_text(bridge.read_text() + "\nint changed_bridge(void) { return 3; }\n")
-    assert matches_clean()[1] == ["llvm_bridge.o"]
-    shutil.copy(repo / "runtime/llvm_bridge.h", bridge)
 
     # A same-size change with the original timestamp must affect code and the source hash table.
     before = program.stat()
     program.write_bytes(rpx().replace(b"\x38\x60\x00\x00", b"\x38\x60\x00\x09"))
     os.utime(program, ns=(before.st_atime_ns, before.st_mtime_ns))
     _, compiled = matches_clean()
-    assert sorted(compiled) == ["mod_game_ir_02000000.o", "recomp_tables.o"]
+    assert sorted(compiled) == ["mod_game_02000000.o", "recomp_tables.o"]
     assert len(build(OPT="-O1")[2]) == 4
     # Options with extra inputs are deliberately outside the cache's contract.
     _, custom, compiled = build(OPT="-O1 -fno-inline")
     assert len(compiled) == 4 and "objects_reused" not in custom
     assert len(build("--slot", "root")[2]) == 4
-    assert len(build("--backend", "c")[2]) == 3
-    assert build("--backend", "c")[2] == []
 
     # A replacement driver can print exactly the same version.
-    driver = scratch / "cc"
-    driver.write_text('#!/bin/sh\nexec cc "$@"\n')
+    driver = scratch / "clang"
+    driver.write_text('#!/bin/sh\nexec clang "$@"\n')
     driver.chmod(0o755)
-    assert len(build(CC=str(driver))[2]) == 4
-    assert build(CC=str(driver))[2] == []
+    assert len(build(CLANG=str(driver))[2]) == 4
+    assert build(CLANG=str(driver))[2] == []
     driver.write_text(driver.read_text() + "# changed\n")
-    assert len(build(CC=str(driver))[2]) == 4
+    assert len(build(CLANG=str(driver))[2]) == 4
 
     # The driver and its version stay identical when only a linked library changes.
     library = scratch / "libtestdriver.so"
@@ -130,15 +123,15 @@ def check(tool, scratch):
         int marker(void);
         int main(int argc, char **argv) {
             if (marker() < 0) return 1;
-            argv[0] = "cc";
-            execvp("cc", argv);
+            argv[0] = "clang";
+            execvp("clang", argv);
             return 1;
         }
     """, text=True, check=True)
-    assert len(build(CC=str(driver))[2]) == 4
-    assert build(CC=str(driver))[2] == []
+    assert len(build(CLANG=str(driver))[2]) == 4
+    assert build(CLANG=str(driver))[2] == []
     replace_library(2)
-    assert len(build(CC=str(driver))[2]) == 4
+    assert len(build(CLANG=str(driver))[2]) == 4
     for name in ("ppc.h", "recomp_abi.h"):
         header = runtime / name
         header.write_text(header.read_text() + "\n")

@@ -38,6 +38,8 @@ fi
 environment=$(nix build --no-link --print-out-paths --file "$tools" environment)
 source "$environment"
 export CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++
+# Clang compiles the programs, and CXX links their DLLs.
+export RPX_TARGET=x86_64-w64-windows-gnu
 unset PKG_CONFIG_PATH CAFE_QML_DIR
 export PKG_CONFIG_LIBDIR=$root/ucrt64/lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=$root
 # CMake builds Cafe's interface with the same compiler and libraries. Qt's build tools (moc, rcc,

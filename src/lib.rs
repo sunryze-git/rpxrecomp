@@ -8,6 +8,7 @@ pub mod cemu_patch;
 pub mod compiler;
 pub mod emit;
 pub mod emit_llvm;
+mod emit_tables;
 mod exception;
 pub mod iosu;
 pub mod ir;
@@ -42,7 +43,7 @@ pub fn handle_interrupts() {
     }
 }
 
-// Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
+// Peak compile RSS measured at ~624 MiB for host C++, more than for generated code; budget 1 GiB/job.
 const KIB_PER_JOB: u64 = 1024 * 1024;
 
 fn parse_meminfo_kib(text: &str) -> Option<u64> {
@@ -110,7 +111,6 @@ fn make_bundle(
         let path = package::tools_path(&root, std::env::var_os("PATH"));
         command
             .env("PATH", path)
-            .env("CC", "cc")
             .env("RPX_SKIP_HOST", "1")
             .env("CAFE", package::program(&root));
     }
@@ -169,23 +169,59 @@ pub(crate) mod tests {
         assert_eq!(cap_jobs(8, None), 8);
     }
 
-    pub(crate) fn run_c(source: &str) {
-        let scratch = title::Staging::new(&std::env::temp_dir().join("test")).unwrap();
-        let file = scratch.path.join("test.c");
-        let binary = scratch.path.join("test");
-        std::fs::write(&file, source).unwrap();
-        assert!(
-            Command::new("cc")
-                .args(["-std=gnu2x", "-O1", "-w", "-I"])
-                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
-                .arg(file)
-                .arg("-o")
-                .arg(&binary)
-                .arg("-lm")
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(Command::new(binary).status().unwrap().success());
+    /// Builds `ir` as bundles are built, links it with tests/ir_host.cpp and the C++ `source`, which can call
+    /// every fn_ function of the IR, and runs the program. `march` is empty for this machine's best level.
+    pub(crate) fn run_ir_at(march: &str, ir: &str, source: &str) {
+        const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+        let scratch = title::Staging::new(&std::env::temp_dir().join("ir")).unwrap();
+        let dir = &scratch.path;
+        std::fs::write(dir.join("code.ll"), ir).unwrap();
+        let mut text = String::from("#include \"ir_host.h\"\nextern \"C\" {\n");
+        for line in ir.lines().filter(|line| line.starts_with("define ")) {
+            let name = line.split_once('@').unwrap().1.split_once('(').unwrap().0;
+            if name.starts_with("fn_") {
+                text += &format!("void {name}(PPCContext *c);\n");
+            }
+        }
+        text += "}\n";
+        text += source;
+        std::fs::write(dir.join("main.cpp"), text).unwrap();
+        let run = |command: &mut Command| {
+            let out = command.current_dir(dir).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{command:?}: {}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mut make = Command::new("make");
+        make.env_remove("MAKEFLAGS").args([
+            "-f",
+            &format!("{ROOT}/runtime/recomp.mk"),
+            &format!("RUNTIME={ROOT}/runtime"),
+            "RPX_INNER=1",
+            "code.o",
+        ]);
+        if !march.is_empty() {
+            make.arg(format!("MARCH=-march={march}"));
+        }
+        run(&mut make);
+        run(Command::new("c++")
+            .args([
+                "-std=c++20",
+                "-O1",
+                "-w",
+                "-frounding-math",
+                "-ffp-contract=off",
+            ])
+            .arg(format!("-I{ROOT}/tests"))
+            .args(["main.cpp", &format!("{ROOT}/tests/ir_host.cpp"), "code.o"])
+            .args(["-pthread", "-o", "test"]));
+        run(Command::new("timeout").arg("60").arg(dir.join("test")));
+    }
+
+    pub(crate) fn run_ir(ir: &str, source: &str) {
+        run_ir_at("", ir, source);
     }
 }

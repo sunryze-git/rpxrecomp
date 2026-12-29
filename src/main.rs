@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> [-o <output-dir>] [--mods-dir <dir> ...] [--storage <dir>] [--no-build | --keep-build] [--nand]
        rpxrecomp <program.rpx> [library.rpl ...] [-o <output-dir>] [--no-build | --keep-build]
-options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--backend c|llvm] [--coreinit <export,...> | all | none] [--slot <process>]
+options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--coreinit <export,...> | all | none] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp setup [setup.sh options]
        rpxrecomp title list [--json] | build <game-id> | import <title-dir> [--nand <dir>] [--out <build-root>]
@@ -25,9 +25,9 @@ options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-p
        rpxrecomp checksum <module.rpx|.rpl> ...
        rpxrecomp program <title-dir>
        rpxrecomp mod <mod-dir>
-Defaults: --backend llvm on x86-64 and ARM64 Linux, c elsewhere; titles with an OS title use --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
+Defaults: titles with an OS title use --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
---nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated C and objects in the output.";
+--nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated LLVM IR and objects in the output.";
 
 #[cfg(test)]
 mod tests {
@@ -123,14 +123,20 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rpx-library-{}", std::process::id()));
         let runtime = root.join("runtime");
         fs::create_dir_all(&runtime).unwrap();
-        for file in ["ppc.h", "recomp_abi.h", "recomp.mk", "bundle_build.py"] {
+        for file in [
+            "ppc.h",
+            "recomp_abi.h",
+            "recomp.mk",
+            "march.mk",
+            "target.mk",
+            "bundle_build.py",
+        ] {
             fs::copy(package::runtime().join(file), runtime.join(file)).unwrap();
         }
         let input = root.join("test.rpx");
         fs::write(&input, minimal_rpx()).unwrap();
         let output = root.join("bundle");
         PowerPc {
-            llvm: false,
             runtime,
             ..Default::default()
         }
@@ -141,8 +147,6 @@ mod tests {
         let second = root.join("command-line");
         run([
             root.join("test.rpx").to_str().unwrap(),
-            "--backend",
-            "c",
             "--runtime",
             root.join("runtime").to_str().unwrap(),
             "-o",
@@ -191,8 +195,6 @@ mod tests {
                 out.to_str().unwrap(),
                 "--runtime",
                 runtime,
-                "--backend",
-                "c",
                 "--nand",
                 "--no-build",
             ];
@@ -235,8 +237,6 @@ mod tests {
             out.to_str().unwrap(),
             "--runtime",
             runtime,
-            "--backend",
-            "c",
             "--no-build",
         ];
         run(good_args.into_iter().map(String::from)).unwrap();
@@ -250,8 +250,6 @@ mod tests {
             out.to_str().unwrap(),
             "--runtime",
             runtime,
-            "--backend",
-            "c",
             "--no-build",
             "--strict",
         ];
@@ -460,13 +458,6 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             "--patch" => add_patch(&mut options.patches, args.next().as_deref())?,
             "--hook" | "--hooks" => {
                 add_hooks(&mut options.hooks, &arg, &args.next().ok_or(USAGE)?)?
-            }
-            "--backend" => {
-                options.llvm = match args.next().as_deref() {
-                    Some("c") => false,
-                    Some("llvm") => true,
-                    _ => return Err("--backend requires c or llvm".into()),
-                }
             }
             "-h" | "--help" => {
                 println!("{USAGE}");

@@ -191,12 +191,8 @@ per frame as well as CPU time, which can vary more between launches than between
 
 ### Reuse and ABI changes
 
-Generated PowerPC modules have their own chunks, declarations and import names.
-The table maps each local import to its bundle index. The development shell already
-uses ccache. Outside it, use `CC=clang CCACHE=ccache` or `CC=gcc CCACHE=sccache`.
-A shared compiler cache reuses identical generated code across titles. Relocations,
-different slots, declarations or flags can prevent reuse. ccache also hashes the
-ABI header. Changing the compiler, ABI, slot, OPT, MARCH or PGO forces the bundle
+Generated PowerPC modules have their own chunks and import names.
+The table maps each local import to its bundle index. Changing the compiler, ABI, slot, OPT or MARCH forces the bundle
 submake to rebuild. Existing bundles without a `.build.json` manifest also rebuild
 once to record it. Default optimization is unchanged.
 

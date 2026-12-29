@@ -459,23 +459,19 @@ $(BUILD)/threads_test: threads_test.cpp process_stubs.h ../runtime/threads.cpp .
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp -lpthread
 
-$(BUILD)/fiber_bundle.o: fiber_bundle.c ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CC) -O2 -fPIC -I../runtime -c -o $@ $<
-
 check: check-contexts
 .PHONY: check-contexts
 check-contexts: $(BUILD)/contexts_test
 	$<
-$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/host_cores.h
+$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/ppc.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/platform_posix.cpp -lpthread
+	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp ../runtime/platform_posix.cpp -lpthread
 
 check: check-sched-races
 .PHONY: check-sched-races
 check-sched-races: $(BUILD)/sched_race_test
 	$<
-$(BUILD)/sched_race_test: sched_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/sched_race_test: sched_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ sched_race_test.cpp ../runtime/platform_posix.cpp -lpthread
 
@@ -483,7 +479,7 @@ check: check-switch-races
 .PHONY: check-switch-races
 check-switch-races: $(BUILD)/switch_race_test
 	$<
-$(BUILD)/switch_race_test: switch_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.cpp ../runtime/platform_posix.cpp ../runtime/avm.h ../runtime/frame_timeline.h ../runtime/gx2.h ../runtime/ios.h ../runtime/iosu.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/switch_race_test: switch_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/kernel.cpp ../runtime/platform_posix.cpp ../runtime/avm.h ../runtime/frame_timeline.h ../runtime/gx2.h ../runtime/ios.h ../runtime/iosu.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -MMD -MP -o $@ switch_race_test.cpp ../runtime/platform_posix.cpp -lpthread
 -include $(BUILD)/switch_race_test.d
@@ -675,7 +671,7 @@ $(BUILD)/latte_capture_test: latte_capture_test.cpp ../runtime/latte_capture.cpp
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ latte_capture_test.cpp ../runtime/latte_capture.cpp ../runtime/latte_cp.cpp ../runtime/platform_posix.cpp -lpthread
 
-RUNTIME := ../runtime
+RUNTIME := $(abspath ../runtime)
 
 .PHONY: check-fs
 check: check-fs
@@ -747,121 +743,62 @@ $(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h ../runtime/platform.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ clock_test.cpp
 
-# ppc.h as recompiled code includes it: C, with the flags of recomp.mk.
-.PHONY: check-ppc-helpers check-ppc-diff
-check: check-ppc-helpers check-ppc-diff
-check-ppc-diff: $(BUILD)/ppc_diff_test
-	$(BUILD)/ppc_diff_test
-
-PPC_DIFF_GEN_SOURCES = ../Cargo.toml ../src/lib.rs ../src/ppc.rs ../src/emit.rs \
-    ../src/analysis.rs ../src/rpx.rs ../src/exception.rs ../src/cemu_patch.rs $(wildcard ../src/cemu_patch/*.rs) \
-    ../src/bin/ppc_diff_gen.rs
-$(BUILD)/ppc_diff_cases.c: $(PPC_DIFF_GEN_SOURCES)
+# Guest code compiled as recomp.mk does, at the level this machine gets and at each older one that it still
+# supports. One target per level, so that make -j runs them side by side.
+include ../runtime/march.mk
+OLDER_LEVELS := $(filter-out %+rcpc,$(wordlist 2,9,$(CPU_LEVELS)) $(if $(filter aarch64-%,$(TARGET_MACHINE)),armv8-a))
+GUEST_LEVELS := default $(OLDER_LEVELS)
+# Guest arithmetic in C++, as host.mk compiles it. The reference changes rounding modes too.
+GUEST_CXXFLAGS := $(CXXFLAGS) -O2 -ffp-contract=off -fno-math-errno -frounding-math -I.
+# $(call GUEST_MARCH,level)
+GUEST_MARCH = $(if $(filter-out default,$(1)),-march=$(1))
+IR_HOST := $(BUILD)/ir_host.o
+$(BUILD)/ir_host.o: ir_host.cpp ir_host.h ../runtime/ppc_support.cpp ../runtime/ppc.h ../runtime/recomp_abi.h
 	mkdir -p $(BUILD)
-	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $@
+	$(CXX) $(GUEST_CXXFLAGS) -c -o $@ $<
 
-$(BUILD)/ppc_diff_cases.o: $(BUILD)/ppc_diff_cases.c ppc_diff_cases.h ../runtime/ppc.h ../runtime/recomp.mk
-	flags="$(FLAGS_NEW)"; \
-	test -n "$$flags" || { echo "ppc_diff_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
-	$(CC) $$flags -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c -o $@ $<
+RECOMPILER_SOURCES := ../Cargo.toml ../Cargo.lock $(wildcard ../src/*.rs ../src/*/*.rs ../src/cemu_patch/encodings.txt ../src/llvm_*.ll)
 
-# The reference changes rounding modes. Negating an FMA before rounding changes its result.
-$(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Makefile
-	mkdir -p $(BUILD)
-	$(CC) -O1 $(DEBUG_FLAGS) -std=gnu2x -ffp-contract=off -frounding-math -Wall -Wextra -I../runtime -I. -c -o $@ $<
+# What the recompiler makes of each instruction against an interpreter written from the manual.
+PPC_DIFF := $(BUILD)/ppc-diff
+.PHONY: check-ppc-diff $(addprefix check-ppc-diff-,$(GUEST_LEVELS))
+check: check-ppc-diff
+check-ppc-diff: $(addprefix check-ppc-diff-,$(GUEST_LEVELS))
+$(addprefix check-ppc-diff-,$(GUEST_LEVELS)): check-ppc-diff-%: $(PPC_DIFF)/%/test
+	$<
+$(PPC_DIFF)/cases.cpp: $(RECOMPILER_SOURCES)
+	mkdir -p $(PPC_DIFF)
+	cargo run --quiet --locked --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $@ $(PPC_DIFF)/cases.ll
+$(PPC_DIFF)/%/code.o: $(PPC_DIFF)/cases.cpp ../runtime/recomp.mk
+	mkdir -p $(@D)
+	cp $(PPC_DIFF)/cases.ll $(@D)/code.ll
+	$(MAKE) -C $(@D) -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) RPX_INNER=1 $(addprefix MARCH=,$(call GUEST_MARCH,$*)) code.o
+$(PPC_DIFF)/cases.o: $(PPC_DIFF)/cases.cpp ppc_diff_cases.h ir_host.h ../runtime/ppc.h
+	$(CXX) $(GUEST_CXXFLAGS) -c -o $@ $<
+$(PPC_DIFF)/test.o: ppc_diff_test.cpp ppc_reference.h ppc_diff_cases.h ir_host.h ../runtime/ppc.h
+	mkdir -p $(@D)
+	$(CXX) $(GUEST_CXXFLAGS) -c -o $@ $<
+$(PPC_DIFF)/%/test: $(PPC_DIFF)/%/code.o $(PPC_DIFF)/test.o $(PPC_DIFF)/cases.o $(IR_HOST)
+	$(CXX) -o $@ $^
+.SECONDARY: $(foreach level,$(GUEST_LEVELS),$(PPC_DIFF)/$(level)/code.o $(PPC_DIFF)/$(level)/test)
 
-$(BUILD)/ppc_diff_test: $(BUILD)/ppc_diff_test.o $(BUILD)/ppc_diff_cases.o
-	$(CC) -o $@ $^ -lm
-
-# The same cases through the interpreter for generated code, compiled as host.mk compiles it.
+# The same cases through the interpreter for generated code.
 .PHONY: check-ppc-interpreter
 check: check-ppc-interpreter
 check-ppc-interpreter: $(BUILD)/ppc_interpreter_test
 	$<
-$(BUILD)/ppc_interpreter_diff.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Makefile
-	mkdir -p $(BUILD)
-	$(CC) -O1 $(DEBUG_FLAGS) -std=gnu2x -ffp-contract=off -frounding-math -w -DDIFF_INTERPRET -I../runtime -I. -c -o $@ $<
-$(BUILD)/ppc_interpreter_test: ppc_interpreter_test.cpp process_stubs.h ../runtime/ppc_interpreter.cpp ../runtime/runtime.h $(BUILD)/ppc_interpreter_diff.o $(BUILD)/ppc_diff_cases.o
-	$(CXX) $(CXXFLAGS) -O2 -ffp-contract=off -fno-math-errno -frounding-math -I. -o $@ $< $(filter %.o,$^) -lm
+$(BUILD)/ppc_interpreter_test: ppc_interpreter_test.cpp ppc_diff_test.cpp ppc_reference.h ppc_diff_cases.h process_stubs.h ../runtime/ppc_interpreter.cpp ../runtime/runtime.h $(PPC_DIFF)/default/code.o $(PPC_DIFF)/cases.o $(IR_HOST)
+	$(CXX) $(GUEST_CXXFLAGS) -o $@ $< $(filter %.o,$^)
 
-# The differential cases compiled with $(2), linked as recomp.mk links a PGO=$(1) bundle, then run.
-define PPC_DIFF_PGO
-link="$(call RECOMP_PGO_VAR,$(1),PGO_LINK)"; \
-case " $$link " in *" -fprofile-$(1) "*) ;; *) echo "check-ppc-diff-pgo: recomp.mk gave no PGO=$(1) flags (its error is above)"; exit 1;; esac; \
-$(CC) $(2) -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c -o $(BUILD)/pgo/ppc_diff_cases.o $< \
-	2>$(BUILD)/pgo/$(1).log || { cat $(BUILD)/pgo/$(1).log; exit 1; }; \
-$(CC) $$link -o $(BUILD)/pgo/ppc_diff_test $(BUILD)/ppc_diff_test.o $(BUILD)/pgo/ppc_diff_cases.o -lm && \
-$(BUILD)/pgo/ppc_diff_test
-endef
-
-# check-ppc-diff for profile-guided builds: instrumented, run, then rebuilt from that profile. -w
-# hides a missing or mismatched profile, so the rebuild drops it and makes a missing one an error.
-.PHONY: check-ppc-diff-pgo
-check: check-ppc-diff-pgo
-ifneq ($(findstring clang,$(shell $(CC) --version)),)
-check-ppc-diff-pgo:
-	@echo "check-ppc-diff-pgo: skipped, PGO builds need GCC"
-else
-check-ppc-diff-pgo: $(BUILD)/ppc_diff_cases.c $(BUILD)/ppc_diff_test.o ../runtime/recomp.mk
-	mkdir -p $(BUILD)/pgo
-	rm -f $(BUILD)/pgo/ppc_diff_cases.gcda
-	$(call PPC_DIFF_PGO,generate,$(call RECOMP_PGO_VAR,generate,CFLAGS))
-	$(call PPC_DIFF_PGO,use,$(filter-out -w,$(call RECOMP_PGO_VAR,use,CFLAGS)) -Werror=missing-profile)
-endif
-
-# The test maps guest memory at the default base, so it drops the base FLAGS_NEW gives.
-$(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp.mk
-	mkdir -p $(BUILD)
-	flags="$(FLAGS_NEW)"; \
-	test -n "$$flags" || { echo "ppc_helpers_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
-	$(CC) $$flags -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 -o $@ ppc_helpers_test.c -lm
-	$(foreach level,$(OLDER_LEVELS),$(CC) $(call FLAGS_AT,-march=$(level)) -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 \
-		-o $@-$(level) ppc_helpers_test.c -lm && ) true
-
-# Keep the original libm baseline even when the compiler defaults to hardware FMA.
-PPC_TEST_ARCH := $(firstword $(subst -, ,$(shell $(CC) -dumpmachine)))
-ifeq ($(PPC_TEST_ARCH),x86_64)
-OLDER_LEVELS := x86-64 x86-64-v2
-else ifeq ($(PPC_TEST_ARCH),aarch64)
-OLDER_LEVELS := armv8-a
-FLAGS_BASELINE_CPP := -DPPC_ARM64_BASELINE
-else
-OLDER_LEVELS :=
-endif
-# One target per level, so that make -j runs them side by side.
-PPC_HELPERS_LEVELS := $(addprefix check-ppc-helpers-,$(OLDER_LEVELS))
-.PHONY: check-ppc-helpers-default $(PPC_HELPERS_LEVELS)
-check-ppc-helpers: check-ppc-helpers-default $(PPC_HELPERS_LEVELS)
-check-ppc-helpers-default: $(BUILD)/ppc_helpers_test
+# The helpers of ppc.h, which the host shares with recompiled code's rare paths.
+.PHONY: check-ppc-helpers $(addprefix check-ppc-helpers-,$(GUEST_LEVELS))
+check: check-ppc-helpers
+check-ppc-helpers: $(addprefix check-ppc-helpers-,$(GUEST_LEVELS))
+$(addprefix check-ppc-helpers-,$(GUEST_LEVELS)): check-ppc-helpers-%: $(BUILD)/ppc-helpers/%
 	$<
-$(PPC_HELPERS_LEVELS): check-ppc-helpers-%: $(BUILD)/ppc_helpers_test
-	$<-$*
-
-FLAGS_OLD := -O1 $(addprefix -march=,$(firstword $(OLDER_LEVELS))) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
-FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 PGO= --eval='flags:; @echo $$(CFLAGS)' flags)
-FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) PGO= --eval='flags:; @echo $$(CFLAGS)' flags)
-RECOMP_PGO_VAR = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 PGO=$(1) --eval='flags:; @echo $$($(2))' flags)
-
-.PHONY: check-recomp-flags
-check: check-recomp-flags
-# Always rebuilt, so a stale binary cannot skip the PLT gate.
-check-recomp-flags:
-	mkdir -p $(BUILD)
-	$(CC) $(FLAGS_OLD) $(FLAGS_BASELINE_CPP) -o $(BUILD)/recomp_flags_old recomp_flags_test.c -lm
-	flags="$(FLAGS_NEW)"; \
-	test -n "$$flags" || { echo "check-recomp-flags: recomp.mk gave no flags (its error is above)"; exit 1; }; \
-	$(CC) $$flags -o $(BUILD)/recomp_flags_new recomp_flags_test.c -lm || exit 1; \
-	case "$(PPC_TEST_ARCH):$$flags" in \
-	x86_64:*x86-64-v3*|aarch64:*) \
-		objdump -d $(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.dis || exit 1; \
-		! grep -E '<(fma|nearbyint|sqrt)@plt>' $(BUILD)/recomp_flags_new.dis || exit 1;; \
-	*) echo "check-recomp-flags: PLT gate skipped for $(PPC_TEST_ARCH) with $$flags";; \
-	esac
-	$(BUILD)/recomp_flags_old >$(BUILD)/recomp_flags_old.out
-	$(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.out
-	cmp $(BUILD)/recomp_flags_old.out $(BUILD)/recomp_flags_new.out
-	$(foreach level,$(OLDER_LEVELS),$(CC) $(call FLAGS_AT,-march=$(level)) -o $(BUILD)/recomp_flags_$(level) recomp_flags_test.c -lm && \
-		$(BUILD)/recomp_flags_$(level) | cmp - $(BUILD)/recomp_flags_old.out && ) true
+$(BUILD)/ppc-helpers/%: ppc_helpers_test.cpp ir_host.cpp ir_host.h ../runtime/ppc_support.cpp ../runtime/ppc.h
+	mkdir -p $(@D)
+	$(CXX) $(GUEST_CXXFLAGS) $(or $(call GUEST_MARCH,$*),$(addprefix -march=,$(firstword $(CPU_LEVELS)))) -o $@ $< ir_host.cpp
 
 # Scope 4: draw address lookups (latte_render.cpp), a case of gx2_vk_raster_test.
 .PHONY: check-draw-lookups
@@ -936,8 +873,8 @@ $(BUILD)/gx2_renderer_test: gx2_renderer_test.cpp process_stubs.h ../runtime/gx2
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_renderer_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 
-.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell
-check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell
+.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-compile check-shell
+check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-compile check-shell
 .PHONY: check-changed-select
 check: check-changed-select
 check-changed-select:
@@ -948,9 +885,9 @@ check-host-header:
 	python3 host_header_test.py
 check-setup:
 	python3 setup_test.py
-check-backend: $(BUILD)/bundle_status_test
+check-compile: $(BUILD)/bundle_status_test
 	$<
-	python3 backend_test.py
+	python3 compile_test.py
 $(BUILD)/bundle_status_test: bundle_status_test.cpp check.h ../runtime/bundle_status.h ../runtime/recomp_abi.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $<
@@ -1046,30 +983,9 @@ $(BUILD)/latte_test_asan: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latt
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp -lpthread
 
-.PHONY: check-ppc-diff-llvm check-recompiler-extra
-check-recompiler-extra: check-ppc-interpreter
-ifneq ($(filter Linux-x86_64 Linux-aarch64,$(shell uname -s)-$(PPC_TEST_ARCH)),)
-check: check-ppc-diff-llvm
-check-recompiler-extra: check-ppc-diff-llvm
-endif
-check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
-	@command -v clang >/dev/null || { echo "error: clang is required for check-ppc-diff-llvm" >&2; exit 1; }
-	mkdir -p $(BUILD)
-	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $(BUILD)/mixed.c $(BUILD)/mixed.ll
-ifeq ($(PPC_TEST_ARCH),aarch64)
-	sed -e '/^@arm64 = /s/false/true/' -e 's/"target-features"="-vzeroupper"//' $(BUILD)/mixed.ll | \
-		clang -O2 $(filter -march=%,$(FLAGS_NEW)) -Wno-override-module -x ir -c - -o $(BUILD)/mixed_ir.o
-else
-	clang -O2 $(filter -march=%,$(FLAGS_NEW)) -Wno-override-module -x ir -c $(BUILD)/mixed.ll -o $(BUILD)/mixed_ir.o
-endif
-	$(CC) $(FLAGS_NEW) -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c $(BUILD)/mixed.c -o $(BUILD)/mixed.o
-	$(CC) -o $(BUILD)/ppc_diff_llvm $< $(BUILD)/mixed.o $(BUILD)/mixed_ir.o -lm
-	$(BUILD)/ppc_diff_llvm
-	cargo test --quiet --manifest-path ../Cargo.toml --lib llvm_edges -- --ignored
-
 # Micro-benchmarks (bench/run_microbench.py). run_microbench.py skips gpu if no Vulkan device is present (exit 77);
 # check-microbench-gpu is part of check-vulkan, where a Vulkan device is mandatory and exit 77 fails.
-.PHONY: check-microbench check-microbench-gpu bench-cpu bench-cpu-llvm bench-sched bench-gpu bench-vk-native
+.PHONY: check-microbench check-microbench-gpu bench-cpu bench-sched bench-gpu bench-vk-native
 BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -ffp-contract=off -I.
 check: check-microbench
 check-microbench: bench-cpu bench-sched
@@ -1078,33 +994,21 @@ check-vulkan: check-microbench-gpu
 check-microbench-gpu: bench-gpu
 	$(BUILD)/bench/gpu_bench --quick
 bench-cpu: $(BUILD)/bench/cpu_bench $(BUILD)/bench/bench_kernels
-bench-cpu-llvm: $(BUILD)/bench/cpu_bench_llvm
 bench-sched: $(BUILD)/bench/sched_bench
 bench-gpu: $(BUILD)/bench/gpu_bench
 bench-vk-native: $(BUILD)/bench/vk_native_bench
 
-$(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(wildcard ../src/*.rs ../src/*/*.rs ../src/cemu_patch/encodings.txt ../src/llvm_*.ll) ../Cargo.toml ../Cargo.lock
+$(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(RECOMPILER_SOURCES)
 	mkdir -p $(@D)
 	cargo build --quiet --locked --manifest-path ../Cargo.toml --example bench_kernels --message-format=json-render-diagnostics | \
 	    python3 -c 'import json, shutil, sys; shutil.copy(*[json.loads(l)["executable"] for l in sys.stdin if "\"executable\":\"" in l], sys.argv[1])' $@
-$(BUILD)/bench/kernels.c: $(BUILD)/bench/bench_kernels
-	$< $@
-$(BUILD)/bench/kernels_llvm.c: $(BUILD)/bench/bench_kernels
-	$< $@ $(BUILD)/bench/kernels_llvm.ll
-$(BUILD)/bench/%.o: $(BUILD)/bench/%.c bench/cpu_bundle.h ../runtime/ppc.h ../runtime/llvm_bridge.h ../runtime/recomp.mk
-	flags="$(FLAGS_NEW)"; \
-	test -n "$$flags" || { echo "bench: recomp.mk gave no flags (its error is above)"; exit 1; }; \
-	$(CC) $$flags -UPPC_MEM_BASE -Ibench -c -o $@ $<
-$(BUILD)/bench/kernels_ir.o: $(BUILD)/bench/kernels_llvm.c
-	clang -O2 $(filter -march=%,$(FLAGS_NEW)) -Wno-override-module -x ir -c -o $@ $(BUILD)/bench/kernels_llvm.ll
-$(BUILD)/bench/cpu_bench.o: bench/cpu_bench.cpp bench/bench.h ../runtime/ppc.h
-	mkdir -p $(@D)
-	$(CXX) $(BENCH_CXXFLAGS) -c -o $@ $<
-$(BUILD)/bench/cpu_bench: $(BUILD)/bench/cpu_bench.o $(BUILD)/bench/kernels.o
-	$(CXX) -o $@ $^ -lm
-$(BUILD)/bench/cpu_bench_llvm: $(BUILD)/bench/cpu_bench.o $(BUILD)/bench/kernels_llvm.o $(BUILD)/bench/kernels_ir.o
-	$(CXX) -o $@ $^ -lm
-$(BUILD)/bench/sched_bench: bench/sched_bench.cpp bench/bench.h process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/clock.h ../runtime/ppc.h
+$(BUILD)/bench/kernels.cpp: $(BUILD)/bench/bench_kernels
+	$< $@ $(BUILD)/bench/code.ll
+$(BUILD)/bench/code.o: $(BUILD)/bench/kernels.cpp ../runtime/recomp.mk
+	$(MAKE) -C $(@D) -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) RPX_INNER=1 code.o
+$(BUILD)/bench/cpu_bench: bench/cpu_bench.cpp bench/bench.h ir_host.h ../runtime/ppc.h $(BUILD)/bench/kernels.cpp $(BUILD)/bench/code.o $(IR_HOST)
+	$(CXX) $(BENCH_CXXFLAGS) -o $@ $< $(filter %.cpp %.o,$(wordlist 2,9,$^))
+$(BUILD)/bench/sched_bench: bench/sched_bench.cpp bench/bench.h process_stubs.h ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/clock.h ../runtime/ppc.h
 	mkdir -p $(@D)
 	$(CXX) $(BENCH_CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< ../runtime/platform_posix.cpp -lpthread
 

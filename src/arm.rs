@@ -68,7 +68,7 @@ const C: u32 = 18;
 const V: u32 = 19;
 const Q: u32 = 20;
 
-pub const HEADER: &str = r#"@ios_mem_base = internal constant i64 34359738368
+pub const HEADER: &str = r#"@ios_mem_base = internal constant i64 @IOS_BASE@
 declare i16 @llvm.bswap.i16(i16)
 declare i32 @llvm.bswap.i32(i32)
 declare i32 @llvm.fshr.i32(i32, i32, i32)

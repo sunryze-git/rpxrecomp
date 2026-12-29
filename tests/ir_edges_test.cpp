@@ -1,17 +1,15 @@
-// Synthetic guest memory. Only the touched pages of the 4 GiB mapping are committed.
+// Exact results of the functions that `edges` in src/emit_llvm.rs lowers.
+#undef NDEBUG
 #include <assert.h>
-#include <sys/mman.h>
-#define PPC_MEM_BASE 0x200000000ull
-#define PPC_GATHER_PIPE 1
-#include "llvm_bridge.h"
+#include <math.h>
+#if defined(__x86_64__)
+extern "C" uint32_t check_preserve_all_ymm(PPCContext *, uint8_t *, const double *, double *, uint32_t);
+#endif
 
-uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
-ppc_func_t **ppc_code_table;
-uint32_t ppc_code_base, ppc_code_size;
 static unsigned gathers, interrupts;
 static uint32_t expected_pipe;
 static unsigned mixed; // stores gathered from the functions that store every width
-void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
+extern "C" void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
     if (ea >= 0xfc2b0000 && ea < 0xfc2b0100) {
         static const unsigned offsets[] = {0, 2, 4, 8};
         const uint64_t values[] = {0x78, 0x5678, 0x12345678, f64_bits(-2.5)};
@@ -29,43 +27,16 @@ void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
     else assert(gathers == 2 && ea == 0xfc2ffffc && value == 0xc0000000);
     gathers++;
 }
-void ppc_interrupt(PPCContext *c, uint32_t pc) {
+extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) {
     assert(pc == 0x2004 && c->ctr == 2 && c->r[3] == 1);
     c->attention = 0;
     c->r[3] = 10;
     interrupts++;
 }
-ppc_func_t *ppc_lookup_slow(uint32_t addr) { (void)addr; __builtin_trap(); }
 static void indirect(PPCContext *c) { assert(c->lr == 0x4004); c->r[4] = 42; }
-void fn_00001000(PPCContext *);
-void fn_00002000(PPCContext *);
-void fn_00003000(PPCContext *);
-void fn_00004000(PPCContext *);
-void fn_00005000(PPCContext *);
-void fn_00006000(PPCContext *);
-void fn_00007000(PPCContext *);
-void fn_00008000(PPCContext *);
-void fn_00009000(PPCContext *);
-void fn_0000A000(PPCContext *);
-void fn_0000A008(PPCContext *);
-void fn_0000B000(PPCContext *);
-void fn_0000C000(PPCContext *);
-void fn_0000D000(PPCContext *);
-void fn_0000E000(PPCContext *);
-void fn_0000F000(PPCContext *);
-void fn_00010000(PPCContext *);
-void fn_00011000(PPCContext *);
-void fn_00012000(PPCContext *);
-void fn_00013000(PPCContext *);
-void fn_00014000(PPCContext *);
-void fn_00015000(PPCContext *);
-void fn_00016000(PPCContext *);
-void fn_00017000(PPCContext *);
-void imp_0(PPCContext *c) { c->r[7] = 77; }
-int main(void) {
-    uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    assert(mem == (void *)PPC_MEM_BASE);
+extern "C" void imp_0(PPCContext *c) { c->r[7] = 77; }
+int main() {
+    uint8_t *mem = map_guest_memory();
     PPCContext c = {.core = 1};
     for (unsigned i = 0; i < 2; ++i) {
         c.r[3] = i - 1;
@@ -243,9 +214,8 @@ int main(void) {
     assert(ld32(ppc_ea(&c, 0xfffffff8)) == c.r[4] && ld32(ppc_ea(&c, 0xfffffffc)) == c.r[5]);
     assert(ld32(0) == c.r[4]);
 #if defined(__x86_64__)
-    extern uint32_t check_preserve_all_ymm(PPCContext *, uint8_t *, const double *, double *, uint32_t);
-    _Alignas(32) const double ymm_in[4] = {1.25, 2.5, 3.75, 5.5};
-    _Alignas(32) double ymm_out[4] = {0, 0, 0, 0};
+    alignas(32) const double ymm_in[4] = {1.25, 2.5, 3.75, 5.5};
+    alignas(32) double ymm_out[4] = {0, 0, 0, 0};
     (void)check_preserve_all_ymm(&c, mem, ymm_in, ymm_out, 0x3008);
     assert(ymm_out[0] == 1.25 && ymm_out[1] == 2.5 && ymm_out[2] == 3.75 && ymm_out[3] == 5.5);
     assert(ld32(0x3008) == 0xdeadbeefu);

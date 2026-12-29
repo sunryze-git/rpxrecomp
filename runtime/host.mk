@@ -16,32 +16,11 @@ CMAKE_LINKER_TYPE ?= MOLD
 endif
 endif
 
-# The best level that this CPU, by the features Linux lists, and the compiler both have. Set MARCH to build
-# for another machine: cafe does not check its own level.
+# The best level that this CPU and the compiler both have. Set MARCH to build for another machine: cafe does
+# not check its own level.
 ifeq ($(origin MARCH),undefined)
-MARCH :=
-HOST_OS := $(shell uname -s 2>/dev/null)
-HOST_ARCH := $(shell uname -m 2>/dev/null)
-ifneq ($(findstring linux,$(TARGET_MACHINE)),)
-ifeq ($(HOST_OS),Linux)
-# $(call MARCH_IF,level,features)
-MARCH_IF = $(if $(filter-out $(CPU_FEATURES),$(2)),,$(shell $(CXX) -march=$(1) -E -o - -x c++ /dev/null >/dev/null 2>&1 && echo -march=$(1)))
-ifneq ($(filter aarch64-%,$(TARGET_MACHINE)),)
-ifeq ($(HOST_ARCH),aarch64)
-CPU_FEATURES := $(shell grep -m1 -E '^(flags|Features)' /proc/cpuinfo 2>/dev/null)
-# Linux calls LSE atomics. With LRCPC, an acquire load does not wait for earlier release stores.
-MARCH := $(or $(call MARCH_IF,armv8-a+lse+rcpc,atomics lrcpc),$(call MARCH_IF,armv8-a+lse,atomics))
-endif
-else ifneq ($(filter x86_64-%,$(TARGET_MACHINE)),)
-ifeq ($(HOST_ARCH),x86_64)
-CPU_FEATURES := $(shell grep -m1 -E '^(flags|Features)' /proc/cpuinfo 2>/dev/null)
-X86_64_V2 := cx16 lahf_lm pni popcnt sse4_1 sse4_2 ssse3
-X86_64_V3 := $(X86_64_V2) abm avx avx2 bmi1 bmi2 f16c fma movbe xsave
-MARCH := $(or $(call MARCH_IF,x86-64-v3,$(X86_64_V3)),$(call MARCH_IF,x86-64-v2,$(X86_64_V2)),-march=x86-64)
-endif
-endif
-endif
-endif
+include $(RUNTIME)/march.mk
+MARCH := $(firstword $(foreach level,$(CPU_LEVELS),$(shell $(CXX) -march=$(level) -E -o - -x c++ /dev/null >/dev/null 2>&1 && echo -march=$(level))))
 endif
 
 # -ffp-contract=off: GCC would use fma where MARCH has it, and results would then depend on the build machine.
@@ -119,8 +98,8 @@ $(HOST)/version.o: $(HOST)/version.cpp $(HOST)/cxxflags.stamp
 # tiling and message queues a little, so the other files keep -O2.
 $(HOST)/gx2_vk_raster.o: CXXFLAGS += -O3
 
-# Guest arithmetic, with the rules recomp.mk gives recompiled code.
-$(HOST)/ppc_interpreter.o: CXXFLAGS += -ffp-contract=off -fno-math-errno -frounding-math
+# Guest arithmetic. The guest sets the rounding mode, and fused operations round once only where it asks.
+$(HOST)/ppc_interpreter.o $(HOST)/ppc_support.o: CXXFLAGS += -ffp-contract=off -fno-math-errno -frounding-math
 
 RECOMP_ABI_SOURCES := $(RUNTIME)/recomp_abi.h $(RUNTIME)/ppc.h
 $(HOST)/core.o: $(RECOMP_ABI_SOURCES)

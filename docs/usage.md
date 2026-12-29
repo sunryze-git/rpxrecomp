@@ -13,7 +13,7 @@ first time, start with [Getting started](getting-started.md).
 | [Performance overlay](#performance-overlay) | FPS, frame time and GPU time while a game runs |
 | [Audio](#audio) | Latency, resampling, play mix and output device |
 | [Discord Rich Presence](#discord-rich-presence) | Sharing the running game |
-| [Using `rpxrecomp` by hand](#using-rpxrecomp-by-hand) | Bundles, CPU levels, PGO, title directories, homebrew and run-time libraries |
+| [Using `rpxrecomp` by hand](#using-rpxrecomp-by-hand) | Bundles, CPU levels, title directories, homebrew and run-time libraries |
 | [Options](#options) | The `rpxrecomp` flags |
 | [Windows](#windows) | Cross-compiling Cafe and bundles from Linux |
 
@@ -91,7 +91,7 @@ The host build needs:
 - Rust (`cargo`)
 - A C++20 compiler
 
-Building titles from source on x86-64 or ARM64 Linux also needs Clang, for the default [LLVM backend](#options).
+Building titles from source also needs Clang, which compiles the LLVM IR that the recompiler writes.
 
 The `Makefile` and `scripts/*.sh` enter `shell.nix` automatically through `scripts/shell.sh` when Nix is
 installed. On Linux systems without Nix, `scripts/shell.sh` runs directly when the required build tools and
@@ -272,7 +272,7 @@ you stop playing.
 | **Prioritize** | Moves a task to the front of the queue, after the active task |
 | **Cancel launch** | Keeps the build and clears the request to start the game |
 | **Play now** | Ends shader preparation early and starts the game after the helper exits. Finished shaders are kept |
-| **Show progress** | Opens details for the active build. The time estimate appears after a few generated C files have compiled |
+| **Show progress** | Opens details for the active build. The time estimate appears after a few generated files have compiled |
 | **Hide** | Closes the details. The build and any automatic launch continue |
 | **Cancel** | Removes a queued task or stops the active one. Finished system files and apps stay. An unfinished game starts over next time |
 | Quit, or the window's close button | Asks before stopping an active build. Queued tasks last only until you quit Cafe |
@@ -297,7 +297,6 @@ setting.
 | Pull fresh dumps from a live console, with [cafe-debug](#pull-from-console). It never runs unless you ask for it | `scripts/setup.sh --pull` |
 | Name the console, if it needs an address | `--console <address>` |
 | Build only some titles, or keep the sources and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
-| Compile PowerPC programs from C, for example without Clang | `--backend c` |
 | Build exactly the named parts, repeating the option as needed | `--part <name>` for `iosu`, `root` or a system app. Use it on its own, without `--title`, `--only` or `--skip` |
 | Rebuild the installed HOME Menu without a dump | `scripts/setup.sh --part hbm` |
 | Leave a part as it is (`iosu`, `root`, `menu` or another title) | `--skip <name>` |
@@ -554,7 +553,7 @@ the same game. They regenerate the sources with the current updates and mods, ve
 object against its checksum and link a fresh bundle. The build record (`*.so.build.json`) reports
 `objects_reused` when the cache was used. A new recompiler, ABI, compiler or build flags can force
 a full rebuild. Set `RECOMP_NO_CACHE=1` to skip reuse. The cache is disposable and contains compiled
-game code. Keep it private. PGO, Windows and `--keep-build` builds use their existing build directories
+game code. Keep it private. Windows and `--keep-build` builds use their existing build directories
 without this cache.
 
 Cafe skips a bundle that was built for another version of the runtime, and one it cannot load. The log
@@ -603,64 +602,6 @@ On arm64 Linux, including the Steam Frame:
 - Otherwise bundles use `-march=armv8-a` and the host uses the compiler default.
 - For machines without LSE, build both from scratch with `MARCH=-march=armv8-a`.
 - Set `MARCH=` to use compiler defaults for both.
-
-### Profile-guided optimization
-
-With GCC on Linux, a bundle can be rebuilt from a profile of how the title runs. The `.so` is named
-after the RPX, and the host must already be built. Objects do not depend on `PGO`, so both builds
-take `-B`.
-
-1. Generate the bundle with `--no-build` and the C backend:
-
-   ```sh
-   target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
-       -o build/recomp/bundles/set --nand --no-build --backend c
-   ```
-
-2. Build it instrumented:
-
-   ```sh
-   make -C build/recomp/bundles/set/build -j$(nproc) -B PGO=generate ../set.so
-   ```
-
-3. Run the parts that matter and quit normally:
-
-   ```sh
-   build/recomp/host/cafe build/recomp/bundles/set
-   ```
-
-4. Rebuild from the profile:
-
-   ```sh
-   make -C build/recomp/bundles/set/build -j$(nproc) -B PGO=use ../set.so
-   ```
-
-To go back, rebuild `../set.so` with `-B` and without `PGO`.
-
-The profile files:
-
-- The instrumented program writes `.gcda` files into the `build` directory it was built in when it
-  exits, so do not move the bundle in between.
-- Each further run adds to them. Delete them to start a fresh profile.
-- `PGO=use` stops if it finds none.
-
-> [!WARNING]
-> GCC silently ignores the profile of a function whose code changed. Delete the `.gcda` files and
-> train again after regenerating the bundle or changing the compiler or `OPT`.
-
-Cost and gain, for the Wii U Menu:
-
-| Item | Result |
-|---|---|
-| Instrumented build | 6 minutes and up to 5.2 GiB of memory |
-| Rebuild | 4 minutes |
-| `-O2` build with `--backend c` | 5 minutes |
-| Training and measurement | Trained on one Menu run from startup to frame 1,500 and measured on frames 1,200-1,499 of other runs, the rebuilt Menu used 7% less guest CPU time than the default build |
-
-- Both builds use link-time optimization.
-- The instrumented program runs slower.
-- Code the profile never reached is optimized for size, so parts of the title the profile run did
-  not reach can get slower.
 
 ### Title directories
 
@@ -745,10 +686,9 @@ rpxrecomp set.rpx erreula.rpl -o out
 | `--no-build` | Generate the sources and stop before `make`. Needs `-o` |
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |
-| `--backend c\|llvm` | `llvm` compiles most functions from LLVM IR with Clang and the rest from C. It is the default on x86-64 and ARM64 Linux, the only platforms it builds for. The generated files are the same for both, so either can build them. `c` writes only C, and is the default elsewhere. Windows and profile-guided builds need `c` |
 | `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
-| `--trace-pc` | Make the generated code record the guest address of each instruction in the context. Uses the C backend |
+| `--trace-pc` | Make the generated code record the guest address of each instruction in the context |
 | `--strict` | Fail with a non-zero exit status if any relocations are skipped, branches leave known code, or unsupported instructions are encountered |
 | `--process <name> ...` | With `rpxrecomp iosu`: which IOSU processes to build. See [IOSU processes](runtime.md#iosu-processes) |
 | `--listing <file>` | With `rpxrecomp iosu`: write the instructions the analysis reached, and build nothing |
@@ -761,8 +701,9 @@ Cafe and bundles cross-compile for Windows x86-64 from Linux. The recompiler and
 still run on Linux. Use Nix with `nix-command` enabled, CMake 3.24 or newer, Ninja, Make,
 curl, GNU tar and zstd. Packaging also needs Python 3.11 or newer.
 
-`scripts/windows.sh` pairs Nix's MinGW-w64 UCRT compiler with MSYS2's `ucrt64` libraries.
-[tools.nix](../packaging/windows/tools.nix) pins the compiler, pkgconf and Linux Qt tools. Both sides
+`scripts/windows.sh` pairs Nix's Clang and MinGW-w64 UCRT compiler with MSYS2's `ucrt64` libraries.
+Clang compiles the bundles (`RPX_TARGET=x86_64-w64-windows-gnu`), and MinGW's GCC builds the host and links.
+[tools.nix](../packaging/windows/tools.nix) pins the compilers, pkgconf and Linux Qt tools. Both sides
 use Qt 6.12.1 so `qmlcachegen` can compile the interface ahead of time. The first run downloads
 the [locked packages](../packaging/windows/ucrt64.lock) into `build/windows/packages` and
 checks their SHA-256 sums before unpacking them under `build/windows/sysroot/<lock hash>`.
@@ -776,7 +717,7 @@ scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host JOB
 # A bundle: recompile without building, then link app.dll against the Windows host
 target/release/rpxrecomp demo.rpx --coreinit all \
     --system-libs build/dumps/console/system/title/00050010/1000400a/code \
-    -o build/windows/bundles/demo --no-build --backend c
+    -o build/windows/bundles/demo --no-build
 scripts/windows.sh make -C build/windows/bundles/demo HOST=$PWD/build/windows/host app.dll
 
 # Run it under Nix's Wine, with the MSYS2 DLLs on its path
@@ -796,7 +737,7 @@ scripts/windows.sh wine build/windows/tests/platform_test.exe
 System titles build the same way:
 
 1. Generate IOSU, root and each title's sources with `--no-build` next to the host, as in
-   `build/recomp`. Pass `--backend c` for root and the titles.
+   `build/recomp`.
 2. Run `scripts/windows.sh make -C <directory> HOST=$PWD/build/windows/host` in each.
 
 With no argument, `cafe.exe` lists the titles in `bundles` beside its own folder.

@@ -66,8 +66,8 @@ Or build the host directly from source (`make host`) using Nix (`shell.nix`) or 
 
 Blue is the console's own software, recompiled. Orange is code written for this project.
 
-- **Compile.** rpxrecomp discovers functions in the console's binaries and emits LLVM IR (default on x86-64 and ARM64
-  Linux) and C, which Clang/GCC compile into native shared libraries.
+- **Compile.** rpxrecomp discovers functions in the console's binaries and emits LLVM IR, which Clang
+  compiles into native shared libraries.
 - **Play.** The host runtime loads the compiled libraries and implements both kernels, storage, audio, input
   and Vulkan graphics. Cafe supplies the desktop interface. The command line can run the same code with SDL3.
 

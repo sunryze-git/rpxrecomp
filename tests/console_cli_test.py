@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory() as scratch:
     (code / "test.rpx").write_bytes(rpx())
     bundle = build / "bundles" / game
     (build / "host/rpx-runtime").touch(mode=0o755)
-    compile_game = [tool, code.parent, "--nand", "--no-host", "--backend", "c", "--mods-dir", nand / "mods", "-o", bundle]
+    compile_game = [tool, code.parent, "--nand", "--no-host", "--mods-dir", nand / "mods", "-o", bundle]
     (mod / "mod.toml").write_text(f'[mod]\ntitle_ids="{game}"\ncode_hooks=["02000000"]\npatches=["patch.txt"]\n[presets]\n$fps=60\n')
     (mod / "patch.txt").write_text("[test]\nmoduleMatches=0\n0x02000000=.uint 1\n")
     console("mods", "import", mod)

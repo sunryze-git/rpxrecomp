@@ -14,10 +14,12 @@
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/threads.cpp"
 #include "../runtime/contexts.cpp"
+#include "../runtime/ppc_support.cpp"
 #include "process_stubs.h"
 
 __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
+extern "C" int ppc_save_jump(PPCContext *, jmp_buf *) __attribute__((returns_twice));
 static void (*on_fatal)();
 void fatal(const char *, ...) {
     if (on_fatal) on_fatal();
@@ -491,8 +493,6 @@ bool test_exited_process_vehicles(Process &process, int before) {
 } // namespace
 
 #ifdef PPC_FIBERS
-extern "C" void ppc_guest_longjmp(PPCContext *);
-extern "C" int ppc_guest_invoke(PPCContext *, ppc_func_t *, uint32_t);
 constexpr uint32_t kCallbackContext = 0x10001800;
 struct Stress {
     Vehicle *pair[2]{};
@@ -555,8 +555,7 @@ static void stress_switch(PPCContext *c) {
     assert(current_fiber() == &v->state && current_fiber()->socket_error == int(c->fpscr));
 }
 
-extern "C" void fiber_test_call(PPCContext *);
-extern "C" void fiber_test_callback(PPCContext *c) {
+static void fiber_test_callback(PPCContext *c) {
     host_function(c) = "outer";
     sched_enter();
     Core &core = g_cores->core[c->core];
@@ -570,6 +569,21 @@ extern "C" void fiber_test_callback(PPCContext *c) {
     assert(host_function(c) && !strcmp(host_function(c), "outer"));
     host_function(c) = nullptr;
     c->lr = 0x2222;
+    ppc_guest_longjmp(c);
+    abort();
+}
+
+// Keep an explicit guest setjmp live inside an exception landing pad. Both
+// continuations must still be reachable after the callback changes carriers.
+static void fiber_test_call(PPCContext *c) {
+    jmp_buf point;
+    c->lr = 0x2222;
+    if (!ppc_save_jump(c, &point)) {
+        ppc_guest_setjmp(c, &point, __builtin_frame_address(0));
+        fiber_test_callback(c);
+        abort();
+    }
+    c->lr = 0x3333;
     ppc_guest_longjmp(c);
     abort();
 }
@@ -590,10 +604,42 @@ static void stress_entry(PPCContext *c) {
     while (true) sched_wait(&stress->finished);
 }
 
-extern "C" size_t bundle_jump_count(PPCContext *);
-extern "C" void bundle_save_point_call(PPCContext *, uint32_t, ppc_func_t *, ppc_func_t *);
-extern "C" void bundle_setjmp_call(PPCContext *, ppc_func_t *, ppc_func_t *);
-extern "C" void ppc_forget_jumps(PPCContext *, uintptr_t);
+static size_t jump_count(PPCContext *c) { return records_of(c)->count; }
+
+// Stand-ins for generated functions with a save point and with a guest setjmp. `body` runs as the
+// guest code after the call does the first time, `resumed` as it does after a load or longjmp.
+struct JumpScope {
+    PPCContext *c;
+    void *frame;
+    ~JumpScope() { ppc_scope_end(c, frame); }
+};
+#define JUMP_SCOPE(c) JumpScope scope{c, __builtin_frame_address(0)}
+
+static __attribute__((noinline)) void save_point_call(PPCContext *c, uint32_t context, ppc_func_t *body, ppc_func_t *resumed) {
+    JUMP_SCOPE(c);
+    jmp_buf point;
+    c->r[3] = context;
+    c->lr = 0x2230;
+    if (!ppc_save_jump(c, &point)) {
+        ppc_save_point(c, &point, (uintptr_t)scope.frame);
+        body(c);
+    } else {
+        resumed(c);
+    }
+}
+
+static __attribute__((noinline)) void setjmp_call(PPCContext *c, ppc_func_t *body, ppc_func_t *resumed) {
+    JUMP_SCOPE(c);
+    jmp_buf point;
+    c->r[1] = 0x10000;
+    c->lr = 0x2222;
+    if (!ppc_save_jump(c, &point)) {
+        ppc_guest_setjmp(c, &point, scope.frame);
+        body(c);
+    } else {
+        resumed(c);
+    }
+}
 
 // Host frames that hold jump buffers, popped in every way they can be: nothing keeps one.
 struct Frames {
@@ -640,13 +686,13 @@ static void load_interrupted(PPCContext *c) {
 }
 
 static void setjmp_in_callback(PPCContext *c) {
-    bundle_setjmp_call(c, load_interrupted, do_nothing);
+    setjmp_call(c, load_interrupted, do_nothing);
     abort();
 }
 
 static void interrupt_and_return(PPCContext *c) {
     interrupt(c, 0x2018);
-    check(bundle_jump_count(c) == 1, c, "a load of the interrupted context keeps the wrong setjmps");
+    check(jump_count(c) == 1, c, "a load of the interrupted context keeps the wrong setjmps");
 }
 
 static void load_saved_context(PPCContext *c) {
@@ -655,7 +701,7 @@ static void load_saved_context(PPCContext *c) {
     load(c, kThread);
 }
 
-static void setjmp_then_load(PPCContext *c) { bundle_setjmp_call(c, load_saved_context, do_nothing); }
+static void setjmp_then_load(PPCContext *c) { setjmp_call(c, load_saved_context, do_nothing); }
 
 // Leaves the core to another context, which loads the first one.
 static void load_other_context(PPCContext *c) {
@@ -671,14 +717,14 @@ static void load_first_context(PPCContext *c) {
     load(c, kThread);
 }
 
-static void setjmp_then_switch(PPCContext *c) { bundle_setjmp_call(c, load_other_context, do_nothing); }
+static void setjmp_then_switch(PPCContext *c) { setjmp_call(c, load_other_context, do_nothing); }
 
 static void after_load(PPCContext *c) {
-    check(!bundle_jump_count(c), c, "a setjmp deeper than a resumed save point is still live");
+    check(!jump_count(c), c, "a setjmp deeper than a resumed save point is still live");
 }
 
 static void save_then_longjmp(PPCContext *c) {
-    bundle_save_point_call(c, kThread, longjmp_from_interrupt, do_nothing);
+    save_point_call(c, kThread, longjmp_from_interrupt, do_nothing);
 }
 
 static void after_longjmp_past_interrupt(PPCContext *c) {
@@ -695,8 +741,8 @@ static void after_longjmp_below_save(PPCContext *c) {
 
 static void longjmp_under_save_point(PPCContext *c) {
     Vehicle *v = self("longjmp");
-    bundle_setjmp_call(c, do_nothing, do_nothing);
-    bundle_setjmp_call(c, longjmp_from_interrupt, after_longjmp_below_save);
+    setjmp_call(c, do_nothing, do_nothing);
+    setjmp_call(c, longjmp_from_interrupt, after_longjmp_below_save);
     check(v->point, c, "a function's return drops a live save point above it");
 }
 
@@ -712,11 +758,11 @@ static void restart_stack(PPCContext *c) {
     abort();
 }
 
-static void setjmp_then_restart(PPCContext *c) { bundle_setjmp_call(c, restart_stack, do_nothing); }
+static void setjmp_then_restart(PPCContext *c) { setjmp_call(c, restart_stack, do_nothing); }
 
 static void frames_restarted(PPCContext *c) {
     check(!self("restarted")->point, c, "a save point survives a restart");
-    check(!bundle_jump_count(c), c, "a setjmp survives a restart");
+    check(!jump_count(c), c, "a setjmp survives a restart");
     sched_enter();
     frames.finished = true;
     while (true) sched_wait(&frames.finished);
@@ -724,17 +770,17 @@ static void frames_restarted(PPCContext *c) {
 
 static void frames_entry(PPCContext *c) {
     Vehicle *v = self("frames");
-    bundle_save_point_call(c, kThread, do_nothing, do_nothing);
+    save_point_call(c, kThread, do_nothing, do_nothing);
     check(!v->point, c, "a save point survives the return of its function");
-    bundle_setjmp_call(c, do_nothing, do_nothing);
-    check(!bundle_jump_count(c), c, "a setjmp survives the return of its function");
-    bundle_setjmp_call(c, interrupt_and_longjmp, after_longjmp_past_interrupt);
-    bundle_setjmp_call(c, save_then_longjmp, after_longjmp_past_save);
-    bundle_save_point_call(c, kThread, longjmp_under_save_point, do_nothing);
-    bundle_setjmp_call(c, interrupt_and_return, do_nothing);
-    bundle_save_point_call(c, kThread, setjmp_then_load, after_load);
-    bundle_save_point_call(c, kThread, setjmp_then_switch, after_load);
-    bundle_save_point_call(c, kOtherContext, setjmp_then_restart, do_nothing);
+    setjmp_call(c, do_nothing, do_nothing);
+    check(!jump_count(c), c, "a setjmp survives the return of its function");
+    setjmp_call(c, interrupt_and_longjmp, after_longjmp_past_interrupt);
+    setjmp_call(c, save_then_longjmp, after_longjmp_past_save);
+    save_point_call(c, kThread, longjmp_under_save_point, do_nothing);
+    setjmp_call(c, interrupt_and_return, do_nothing);
+    save_point_call(c, kThread, setjmp_then_load, after_load);
+    save_point_call(c, kThread, setjmp_then_switch, after_load);
+    save_point_call(c, kOtherContext, setjmp_then_restart, do_nothing);
     abort();
 }
 
@@ -745,7 +791,6 @@ static bool test_popped_frames(bool fibers) {
     assert(process.mem != MAP_FAILED);
     ProcessScope scope(&process);
     RecompBundle bundle{};
-    bundle.forget_jumps = ppc_forget_jumps;
     process.bundle = &bundle;
     frames.finished = false;
     frames.failed = false;
@@ -776,7 +821,6 @@ static void stress_carriers(Process &process) {
     assert(process.mem != MAP_FAILED);
     ProcessScope scope(&process);
     RecompBundle bundle{};
-    bundle.forget_jumps = ppc_forget_jumps;
     process.bundle = &bundle;
     sched_enter();
     Cores &cores = *g_cores;
@@ -827,27 +871,15 @@ static bool test_load_of_running_context(uint32_t context) {
     return false;
 }
 
-extern "C" uint32_t bundle_reserve(PPCContext *, uint32_t);
-extern "C" int bundle_conditional(PPCContext *, uint32_t, uint32_t);
-extern "C" uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
-
-// The C helper resolves MEM only after checking the version. Try a competing
-// same-value store at that exact point, before the first core exchanges the word.
-static PPCContext *contender;
-extern "C" uintptr_t bundle_mem_base() {
-    if (auto *other = std::exchange(contender, nullptr))
-        assert(!bundle_conditional(other, other->reserve_addr, __builtin_bswap32(other->reserve_value)));
-    return (uintptr_t)ppc_mem;
-}
-
 static void test_host_atomics(Process &process) {
-    RecompBundle bundle{.reserve_versions = ppc_reserve_versions};
+    static uint32_t versions[PPC_RESERVE_SLOTS];
+    RecompBundle bundle{.reserve_versions = versions};
     process.bundle = &bundle;
     constexpr uint32_t word = 0x1000;
     PPCContext reader{}, writer{};
     writer.core = 1;
     st32(word, 0);
-    assert(bundle_reserve(&reader, word) == 0);
+    assert(lwarx_(&reader, word) == 0);
     writer.r[3] = word;
     writer.r[4] = 1;
     impl_OSSwapAtomic(&writer);
@@ -856,40 +888,39 @@ static void test_host_atomics(Process &process) {
     writer.r[4] = 0;
     impl_OSSwapAtomic(&writer);
     assert(writer.r[3] == 1);
-    assert(!bundle_conditional(&reader, word, 2) && ld32(word) == 0);
+    assert(!stwcx_(&reader, word, 2) && ld32(word) == 0);
 
     // Another word on the same line also cancels the reservation.
-    assert(bundle_reserve(&reader, word) == 0);
+    assert(lwarx_(&reader, word) == 0);
     writer.r[3] = word + 4;
     writer.r[4] = 1;
     impl_OSAddAtomic(&writer);
     assert(writer.r[3] == 0 && ld32(word + 4) == 1);
-    assert(!bundle_conditional(&reader, word, 2));
+    assert(!stwcx_(&reader, word, 2));
 
     // A failed compare makes no store. A successful one counts even if it stores the same value.
-    assert(bundle_reserve(&reader, word) == 0);
+    assert(lwarx_(&reader, word) == 0);
     writer.r[3] = word;
     writer.r[4] = 1;
     writer.r[5] = 3;
     writer.r[6] = word + 32;
     impl_OSCompareAndSwapAtomicEx(&writer);
-    assert(!writer.r[3] && ld32(word + 32) == 0 && bundle_conditional(&reader, word, 2));
-    assert(bundle_reserve(&reader, word) == 2);
+    assert(!writer.r[3] && ld32(word + 32) == 0 && stwcx_(&reader, word, 2));
+    assert(lwarx_(&reader, word) == 2);
     writer.r[3] = word;
     writer.r[4] = writer.r[5] = 2;
     impl_OSCompareAndSwapAtomic(&writer);
-    assert(writer.r[3] && !bundle_conditional(&reader, word, 3) && ld32(word) == 2);
+    assert(writer.r[3] && !stwcx_(&reader, word, 3) && ld32(word) == 2);
 
     // Stop the writer after claiming the line and before changing the value.
-    assert(bundle_reserve(&reader, word) == 2);
+    assert(lwarx_(&reader, word) == 2);
     atomic_write(word, [&] {
-        assert(!bundle_conditional(&reader, word, 3));
+        assert(!stwcx_(&reader, word, 3));
         st32(word, 4);
         return true;
     });
-    assert(bundle_reserve(&reader, word) == 4 && bundle_reserve(&writer, word) == 4);
-    contender = &writer;
-    assert(bundle_conditional(&reader, word, 5) && !contender && ld32(word) == 5);
+    assert(lwarx_(&reader, word) == 4 && lwarx_(&writer, word) == 4);
+    assert(stwcx_(&reader, word, 5) && !stwcx_(&writer, word, 6) && ld32(word) == 5);
     process.bundle = nullptr;
 }
 

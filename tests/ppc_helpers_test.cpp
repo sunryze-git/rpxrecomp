@@ -1,20 +1,18 @@
 // Equivalence test of the load and store helpers in ppc.h against a frozen copy of the helpers as they
-// were before they were made branch-light and force-inlined (the ref_ functions). Built as C with the
-// flags of recomp.mk, which is how recompiled code includes ppc.h. Run: make -C tests check-ppc-helpers
-#include <fenv.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/mman.h>
-
-#define PPC_BUNDLE_STATE 1
-#include "ppc.h"
+// were before they were made branch-light and force-inlined (the ref_ functions), and tests of the guest
+// jumps in ppc_support.cpp. Built with the flags that host.mk gives that file. Run: make -C tests check-ppc-helpers
+#include "ir_host.h"
+#include <cfenv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 // ppc_gather_store records its calls, so the sequence of gathered writes can be compared.
-typedef struct { uint32_t ea; uint64_t value; unsigned size; } GatherCall;
+struct GatherCall { uint32_t ea; uint64_t value; unsigned size; };
 static GatherCall gather_log[16];
 static unsigned gather_count;
-void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
-    if (gather_count < 16) gather_log[gather_count] = (GatherCall){ea, value, size};
+extern "C" void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
+    if (gather_count < 16) gather_log[gather_count] = {ea, value, size};
     gather_count++;
 }
 
@@ -400,7 +398,8 @@ static void test_rounding(void) {
             ppc_apply_rounding(from | upper);
             if (fegetround() != rounding_modes[from & 3]) FAIL("FPSCR %u left mode %x", from, fegetround());
             check_underflow(from);
-            PPCContext c = {.fpscr = from};
+            PPCContext c = {};
+            c.fpscr = from;
             mtfpscr_(&c, to | (upper & 0x000FFFF8u));
             if (fegetround() != rounding_modes[to & 3] || (c.fpscr & 7) != to)
                 FAIL("mtfpscr_ from %u to %u left mode %x, fpscr %08x", from, to, fegetround(), c.fpscr);
@@ -429,17 +428,19 @@ static void nested_invoke(PPCContext *c) {
 }
 
 static void test_nested_invoke(void) {
-    PPCContext ctx = {0};
+    PPCContext ctx = {};
     ctx.r[1] = 0x1000;
     if (!ppc_guest_invoke(&ctx, nested_invoke, 0x2000)) ++failures;
-    if (ppc_thread_records.count || ppc_thread_records.extra) ++failures;
+    if (live_guest_jumps()) ++failures;
 }
 
-void ppc_unwound(uintptr_t below) { (void)below; }
-
-// Functions shaped as emit.rs writes them around guest setjmp calls.
-#define JUMP_SCOPE(c) \
-    PPCJumpScope ppc_scope __attribute__((cleanup(ppc_scope_end))) = {c, (uintptr_t)__builtin_frame_address(0)}
+// Functions shaped as src/emit_llvm.rs writes them around guest setjmp calls.
+struct JumpScope {
+    PPCContext *c;
+    void *frame;
+    ~JumpScope() { ppc_scope_end(c, frame); }
+};
+#define JUMP_SCOPE(c) JumpScope scope{c, __builtin_frame_address(0)}
 #define GUEST_SETJMP(c, point, sp, link)                                 \
     do {                                                                 \
         (c)->r[1] = (sp);                                                \
@@ -460,7 +461,7 @@ static __attribute__((noinline)) void setjmp_and_return(PPCContext *c) {
     JUMP_SCOPE(c);
     jmp_buf point;
     GUEST_SETJMP(c, point, 0x700, 0x30);
-    if (ppc_thread_records.count != 2) ++failures;
+    if (live_guest_jumps() != 2) ++failures;
 }
 
 static __attribute__((noinline)) void inner_setjmp(PPCContext *c) {
@@ -468,8 +469,8 @@ static __attribute__((noinline)) void inner_setjmp(PPCContext *c) {
     jmp_buf point;
     volatile int landed = 0;
     GUEST_SETJMP(c, point, 0x800, 0x20);
-    if (ppc_thread_records.count != 2) ++failures;
-    if (++landed < 4) deep_longjmp(c, 0x800, 0x20, 4);
+    if (live_guest_jumps() != 2) ++failures;
+    if ((landed = landed + 1) < 4) deep_longjmp(c, 0x800, 0x20, 4);
     deep_longjmp(c, 0x900, 0x10, 4);
 }
 
@@ -477,13 +478,13 @@ static __attribute__((noinline)) void outer_setjmp(PPCContext *c) {
     JUMP_SCOPE(c);
     jmp_buf point;
     volatile int round, landed = 0;
-    for (round = 0; round < 100; round++) {
+    for (round = 0; round < 100; round = round + 1) {
         GUEST_SETJMP(c, point, 0x900, 0x10);
-        if (ppc_thread_records.count != 1) ++failures;
+        if (live_guest_jumps() != 1) ++failures;
     }
-    if (++landed == 1) {
+    if ((landed = landed + 1) == 1) {
         setjmp_and_return(c);
-        if (ppc_thread_records.count != 1) ++failures;
+        if (live_guest_jumps() != 1) ++failures;
         inner_setjmp(c);
     }
     if (landed != 2) ++failures;
@@ -494,21 +495,21 @@ static __attribute__((noinline)) void recursive_setjmp(PPCContext *c, int depth)
     jmp_buf point;
     volatile int landed = 0;
     GUEST_SETJMP(c, point, 0x1000u - depth, 0x40);
-    if (ppc_thread_records.count != (size_t)depth + 1) ++failures;
+    if (live_guest_jumps() != (size_t)depth + 1) ++failures;
     if (depth < PPC_INLINE_JUMPS + 4) recursive_setjmp(c, depth + 1);
-    if (depth == 2 && !landed++) deep_longjmp(c, 0x1000u - depth, 0x40, 2);
+    if (depth == 2 && !landed) landed = 1, deep_longjmp(c, 0x1000u - depth, 0x40, 2);
 }
 
 static void test_guest_setjmp_scopes(void) {
-    PPCContext ctx = {0};
+    PPCContext ctx = {};
     outer_setjmp(&ctx);
-    if (ppc_thread_records.count) ++failures;
+    if (live_guest_jumps()) ++failures;
     recursive_setjmp(&ctx, 0);
-    if (ppc_thread_records.count || ppc_thread_records.extra) ++failures;
+    if (live_guest_jumps()) ++failures;
 }
 
 static void test_reservations(void) {
-    PPCContext ctx = {0};
+    PPCContext ctx = {};
     const uint32_t ea = 0x200;
     uint32_t *slot = reserve_slot_(ea);
     *slot = 1; // Another core has claimed the granule but has yet to store.
@@ -521,10 +522,8 @@ static void test_reservations(void) {
     if (lwarx_(&ctx, ea) != 7 || !stwcx_(&ctx, ea, 8) || ld32(ea) != 8) ++failures;
 }
 
-int main(void) {
-    void *mem = mmap((void *)PPC_DEFAULT_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (mem != (void *)PPC_DEFAULT_MEM_BASE) { perror("mmap"); return 1; }
+int main() {
+    map_guest_memory();
     test_reservations();
     test_nested_invoke();
     test_guest_setjmp_scopes();

@@ -11,7 +11,7 @@ TESTS = {
     for extension, names in {
         "cpp": "contexts fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
                "package platform ppc_interpreter rpx_source shader_files surface threads",
-        "py": "backend bench clean_stale console_cli compare_vtx guard_tool host_header render_gate setup shell "
+        "py": "bench clean_stale compile console_cli compare_vtx guard_tool host_header render_gate setup shell "
               "shot_diff skip_host spike",
     }.items()
     for name in names.split()
@@ -44,7 +44,7 @@ def checks_for(path):
     if path.startswith("docs/") or path in {"README.md", "AGENTS.md", "CONTRIBUTING.md"}:
         return set()
     if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock"}:
-        checks = {"test-core", "check-recompiler-extra"}
+        checks = {"test-core", "check-ppc-interpreter"}
         # The CLI also checks that the compiler and the console agree on which mods went into a game.
         if path in {"src/commands.rs", "src/compiler.rs", "src/emit.rs", "src/main.rs", "src/mods.rs", "src/platform.rs"}:
             checks.add("check-console-cli")

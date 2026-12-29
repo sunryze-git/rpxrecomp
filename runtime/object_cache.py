@@ -46,9 +46,9 @@ def libraries(path):
 
 def compiler(driver, flags, runtime):
     # Ask the driver which programs and flags it actually uses, including those
-    # added by wrappers. -pipe keeps GCC's random assembly filename out of the key.
+    # added by wrappers.
     probe = subprocess.check_output(
-        [driver, *flags, "-###", "-pipe", "-c", "-o", "probe.o", "-"],
+        [driver, *flags, "-###", "-c", "-o", "probe.o", "-"],
         cwd=runtime, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT, text=True)
     programs = [shlex.split(line)[0] for line in probe.splitlines()
                 if line.startswith(" ") and line.strip() and not line.lstrip().startswith("(")]
@@ -79,25 +79,17 @@ def directory():
 
 
 def keys(runtime, config):
-    cc = config["compiler"]
-    cflags = shlex.split(os.environ["RPX_OBJECT_CFLAGS"])
-    llvm = shlex.split(os.environ["RPX_OBJECT_LLVM_FLAGS"])
-    common = [os.environ["RPX_OBJECT_BUILD"], config, cflags, llvm,
+    flags = shlex.split(os.environ["RPX_OBJECT_LLVM_FLAGS"])
+    common = [os.environ["RPX_OBJECT_BUILD"], config, flags,
               digest(runtime / "recomp.mk"), digest(runtime / "recomp_abi.h"),
-              digest(runtime / "ppc.h"), compiler(cc, [*cflags, "-x", "c"], runtime)]
-    ir = list(Path().glob("*.ll"))
-    if ir:
-        common.append(compiler("clang", llvm, runtime))
+              digest(runtime / "ppc.h"), compiler(config["compiler"], flags, runtime)]
     prefix = hashlib.sha256(json.dumps(common, sort_keys=True).encode())
     # The generated inputs include the effects of every patch, hook and option.
     # Hashing the global mod list would discard unrelated modules on every edit.
-    for source in [*ir, *Path().glob("*.c")]:
+    for source in Path().glob("*.ll"):
         key = prefix.copy()
         key.update(source.name.encode() + b"\0")
         key.update(digest(source).encode())
-        if source.suffix == ".c":
-            # Include the actual system and generated headers selected by this compiler.
-            key.update(subprocess.check_output([cc, *cflags, "-E", "-P", source]))
         yield source.with_suffix(".o"), key.hexdigest()
 
 
@@ -130,11 +122,11 @@ def restore(entry, obj):
 
 
 def prepare(runtime, config):
-    if (config["pgo"] or any(Path().glob("*.o"))
+    if (any(Path().glob("*.o"))
             or not re.fullmatch(r"-O[0123sgz]", config["opt"])
             or not re.fullmatch(r"-march=(x86-64(-v[234])?|armv8-a(\+lse)?)", config["march"])
             or len(shlex.split(config["compiler"])) != 1
-            or os.getenv("CCC_OVERRIDE_OPTIONS") or os.getenv("CCACHE_PREFIX")
+            or os.getenv("CCC_OVERRIDE_OPTIONS")
             or os.getenv("RECOMP_NO_CACHE") == "1"):
         return None
     try:

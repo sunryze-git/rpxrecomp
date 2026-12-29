@@ -23,7 +23,6 @@ jobs:
             runner: ubuntu-26.04
           - arch: arm64
             runner: ubuntu-26.04-arm
-    # Generated C uses musttail, which requires GCC 15 or newer.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:

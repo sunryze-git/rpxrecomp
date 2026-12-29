@@ -1,11 +1,8 @@
-// Shared declarations between the generated recompiled PPC cases and the reference interpreter.
+// The recompiled PowerPC cases that ppc_diff_gen writes, for the reference interpreter.
 #pragma once
-#include <stdint.h>
+#include "ir_host.h"
 
 #define DIFF_MEM_SIZE 0x10000u
-extern uint8_t g_recomp_mem[DIFF_MEM_SIZE];
-
-#include "ppc.h"
 
 enum {
     DIFF_FLAG_NONE       = 0,
@@ -18,7 +15,7 @@ enum {
     DIFF_FLAG_SINGLE_IN  = 1u << 6, // Use single-precision-representable FPR inputs.
 };
 
-typedef struct {
+struct DiffCase {
     const char *name;
     const char *family;
     ppc_func_t *fn;
@@ -27,21 +24,9 @@ typedef struct {
     const uint32_t *words;
     uint32_t word_count;
     uint32_t flags;
-    uint32_t llvm;
-} DiffCase;
+};
 
 extern const DiffCase g_diff_cases[];
 extern const uint32_t g_diff_case_count;
-
-// Standalone recompiled helpers for multi-context lwarx/stwcx interleaving checks.
-extern ppc_func_t *const g_diff_lwarx_fn;
-extern ppc_func_t *const g_diff_stwcx_fn;
-extern ppc_func_t *const g_diff_stw_fn;
-extern const uint32_t g_diff_lwarx_words[];
-extern const uint32_t g_diff_stwcx_words[];
-extern const uint32_t g_diff_stw_words[];
-extern const uint32_t g_diff_lwarx_entry;
-extern const uint32_t g_diff_stwcx_entry;
-extern const uint32_t g_diff_stw_entry;
-
-extern const int g_diff_llvm_reserve;
+// Single instructions on several contexts, for lwarx and stwcx. interleaving checks.
+extern const DiffCase g_diff_lwarx, g_diff_stwcx, g_diff_stw;

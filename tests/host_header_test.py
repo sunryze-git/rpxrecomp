@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as scratch:
     scratch = pathlib.Path(scratch)
     runtime = scratch / "runtime"
     runtime.mkdir()
-    for name in ("host.mk", "texel-shaders.mk"):
+    for name in ("host.mk", "march.mk", "texel-shaders.mk"):
         (runtime / name).symlink_to(RUNTIME / name)
     for name in ("probe.cpp", "probe.h"):
         (runtime / name).touch()

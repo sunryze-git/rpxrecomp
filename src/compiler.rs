@@ -188,7 +188,6 @@ fn load_mods(
 /// By default a library caller builds just the bundle. The CLI also builds Cafe.
 pub struct PowerPc {
     pub runtime: PathBuf,
-    pub llvm: bool,
     pub trace_pc: bool,
     pub strict: bool,
     pub slot: Option<emit::Slot>,
@@ -211,10 +210,6 @@ impl Default for PowerPc {
     fn default() -> Self {
         Self {
             runtime: package::runtime(),
-            llvm: cfg!(all(
-                any(target_arch = "x86_64", target_arch = "aarch64"),
-                target_os = "linux"
-            )),
             trace_pc: false,
             strict: false,
             slot: None,
@@ -240,8 +235,6 @@ impl PowerPc {
         }
         Ok(emit::Options {
             runtime: self.runtime.clone(),
-            // Only C records the addresses.
-            llvm: self.llvm && !self.trace_pc,
             trace_pc: self.trace_pc,
             strict: self.strict,
             slot: self.slot,

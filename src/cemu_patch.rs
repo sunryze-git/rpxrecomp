@@ -738,8 +738,12 @@ mod tests {
         assert_eq!(cave.addr, 0x2000);
         assert_eq!(cave.data, [0x38, 0x60, 0, 42, 0x4b, 0xff, 0xf0, 0]);
         assert_eq!(&r.sections[0].data[..4], &[0x48, 0, 0x10, 0]);
-        let (_, c, _) = emit::emit_mixed(&r, None);
-        assert!(c.contains("00002000") && c.contains("0x2a"), "{c}");
+        let (entries, ir) = emit::emit_image(&r);
+        assert_eq!(entries, [0x1000]);
+        crate::tests::run_ir(
+            &(crate::emit_llvm::header(false) + &ir),
+            "int main() { PPCContext c = {}; fn_00001000(&c); return c.r[3] != 42; }",
+        );
     }
 
     #[test]
@@ -1035,10 +1039,7 @@ li $d,$c
     fn the_compiler_translates_every_instruction() {
         for (word, text) in encodings() {
             let next = matches!(ppc::flow(word, 0x0400_0000), ppc::Flow::Next);
-            assert!(
-                !next || ppc::translate(word, 0x0400_0000).is_some(),
-                "{text}"
-            );
+            assert!(!next || crate::emit_llvm::supports(word), "{text}");
         }
     }
 

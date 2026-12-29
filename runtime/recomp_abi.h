@@ -73,12 +73,7 @@ typedef struct {
 
 // Changes whenever RecompBundle or the tables it points to change layout, or when older generated
 // code is no longer safe to run.
-#define RECOMP_ABI_VERSION 8
-
-// Generated sources name the version they were translated for.
-#if defined(PPC_BUNDLE_STATE) && RECOMP_SOURCE_ABI != RECOMP_ABI_VERSION
-#error "These sources come from another version of rpxrecomp. Translate the program again."
-#endif
+#define RECOMP_ABI_VERSION 9
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {
@@ -112,9 +107,6 @@ typedef struct {
     ppc_func_t ***code_table;
     uint32_t *code_base;
     uint32_t *code_size;
-    // Drops the guest setjmps of the calling thread or `c`'s fiber in the host frames below
-    // `below`, which the runtime popped without returning through them.
-    void (*forget_jumps)(PPCContext *c, uintptr_t below);
     // The bundle and host atomics must claim the same reservation granules.
     uint32_t *reserve_versions;
 } RecompBundle;
