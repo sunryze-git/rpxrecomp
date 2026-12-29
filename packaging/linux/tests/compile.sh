@@ -6,7 +6,7 @@ out="$XDG_CACHE_HOME/rpxrecomp/recomp"
 [[ ${CAFE_PACKAGE_ROOT-} == "$root" && ${CAFE_BUILD_ROOT-} == "$out" &&
    ${RECOMP_ROOT-} == "$out/root" && ${RECOMP_IOSU-} == "$out/iosu" &&
    ${RECOMP_BUNDLES-} == "$out/bundles" ]] || fail "incorrect AppRun package or build paths"
-for tool in cc c++ clang make bash python3; do
+for tool in clang ld make bash python3; do
     path=$(command -v "$tool") || fail "missing packaged $tool"
     [[ $path == "$root/toolchain/bin/$tool" ]] || fail "$tool resolved outside toolchain: $path"
     "$tool" --version >/dev/null
@@ -22,7 +22,7 @@ grep -q 'rpx-progress: stage .* iosu' /tmp/setup.log || fail "missing IOSU progr
 "$root/bin/rpxrecomp" "$inputs/dump/system/title/00050010/1000400a/code/root.rpx" -o "$RECOMP_ROOT"
 "$root/bin/rpxrecomp" "$inputs/Game Folder" --nand -o "$RECOMP_BUNDLES/game"
 for program in "$RECOMP_ROOT/app" "$RECOMP_BUNDLES/game/game"; do
-    grep -q '"llvm_compiler": "clang version' "$program.so.build.json" || fail "not built with the LLVM backend: $program.so"
+    grep -q '"version": "clang version' "$program.so.build.json" || fail "not built by Clang: $program.so"
 done
 save="$nand/mlc/usr/save/00050000/12345678/user/common"
 mkdir -p "$save"

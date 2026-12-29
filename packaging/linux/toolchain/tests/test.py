@@ -1,7 +1,8 @@
 """test.py <root> [<system>]: whether <root>/toolchain, from ../../toolchain.sh, builds and runs recompiled
 programs on a system without developer tools or network. <system> is the root directory of one, such as an
-extracted container image; without it, one is made up of the host's glibc alone. Needs Cargo, bwrap and
-readelf. The programs are made up, no console files are used."""
+extracted container image; without it, one is made up of the host's glibc alone. The recompiler is the package's
+<root>/bin/rpxrecomp, or without one Cargo builds it, for systems with at least the host's glibc. Needs Cargo, Make,
+a C++ compiler, bwrap and readelf. The programs are made up, no console files are used."""
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,7 @@ GLIBC = (2, 28)
 GLIBC_LIBRARIES = ("libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libutil.so.1")
 LOADER = "ld-linux-x86-64.so.2"
 # What scripts/setup.sh, the generated Makefiles and runtime/*.mk run.
-TOOLS = """awk bash basename c++ cat cc chmod clang cp cut dirname du env find grep head make mkdir mktemp mv nproc od printf python3 readlink realpath
+TOOLS = """awk bash basename cat chmod clang cp cut dirname du env find grep head ld make mkdir mktemp mv nproc od printf python3 readlink realpath
 rm sed sha256sum size sort stat tail test touch tr uname wc xargs"""
 
 
@@ -68,7 +69,7 @@ def check_elf(path, where):
 
 def elf_files(directory):
     for path in directory.rglob("*"):
-        if path.is_file() and not path.is_symlink() and path.suffix != ".o" and "sysroot" not in path.parts:
+        if path.is_file() and not path.is_symlink():
             with path.open("rb") as file:
                 if file.read(4) == b"\x7fELF":
                     yield path
@@ -92,17 +93,14 @@ def main():
         cafe, work = scratch / "cafe", scratch / "work"
         for directory in (cafe / "bin", cafe / "tests", work):
             directory.mkdir(parents=True)
-        # The payload links it, for the same oldest glibc.
-        target = os.environ.get("CARGO_TARGET_DIR", str(scratch / "target"))
-        environment = os.environ | {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": str(toolchain / "bin/cc"), "CARGO_TARGET_DIR": target}
-        subprocess.run(["cargo", "build", "--release", "--locked", "-j2", "--bins", "--target", "x86_64-unknown-linux-gnu", "--manifest-path", REPO / "Cargo.toml"],
-                       env=environment, check=True)
-        built = Path(target) / "x86_64-unknown-linux-gnu/release"
-        shutil.copy(built / "rpxrecomp", cafe / "bin")
-        subprocess.run([built / "ppc_diff_gen", cafe / "tests/ppc_diff_cases.c"], check=True)
+        recompiler = toolchain.parent / "bin/rpxrecomp"
+        if not recompiler.exists():
+            target = os.environ.get("CARGO_TARGET_DIR", str(scratch / "target"))
+            subprocess.run(["cargo", "build", "--locked", "-j2", "--bin", "rpxrecomp", "--target-dir", target, "--manifest-path", REPO / "Cargo.toml"], check=True)
+            recompiler = Path(target) / "debug/rpxrecomp"
+        shutil.copy(recompiler, cafe / "bin")
         shutil.copytree(REPO / "runtime", cafe / "runtime")
-        for file in (HERE / "inside.sh", HERE / "run.c", *(REPO / "tests" / name for name in ("ppc_diff_cases.h", "ppc_diff_test.c", "ppc_helpers_test.c"))):
-            shutil.copy(file, cafe / "tests")
+        shutil.copy(HERE / "inside.sh", cafe / "tests")
         (cafe / "tests/tools.txt").write_text(TOOLS)
         (cafe / "tests/program.rpx").write_bytes(program())
         (cafe / "tests/fw-body.bin").write_bytes(firmware())
@@ -124,11 +122,17 @@ def main():
         command += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", toolchain, place, "--ro-bind", cafe, "/cafe", "--bind", work, "/work",
                     f"{place}/bin/bash", "/cafe/tests/inside.sh", place]
         subprocess.run(command, check=True)
-        for path in (work / "my program/app.so", work / "my iosu/iosu.so", work / "run"):
+        bundles = work / "my program/app.so", work / "my iosu/iosu.so"
+        for path in bundles:
             paths, libraries = check_elf(path, work)
-            assert not paths and libraries <= {LOADER, *GLIBC_LIBRARIES}, f"{path.name} needs {libraries} in {paths}"
+            assert not paths and not libraries, f"{path.name} needs {libraries} in {paths}"
             for leak in (b"moved here", b"/nonexistent"):
                 assert leak not in path.read_bytes(), f"{path.name} has {leak.decode()}"
+        # What the payload compiled works, for each level that this CPU runs.
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", f"-I{REPO}/runtime", f"-I{REPO}/tests", "-rdynamic", "-o", scratch / "run",
+                        HERE / "run.cpp", REPO / "tests/ir_host.cpp"], check=True)
+        subprocess.run([scratch / "run", *bundles], check=True)
+        subprocess.run(["make", "-C", REPO / "tests", "check-ppc-diff", f"CLANG={toolchain}/bin/clang", f"BUILD={scratch}/tests"], check=True)
     print("toolchain: ok")
 
 
