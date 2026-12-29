@@ -10108,12 +10108,10 @@ void cpu_color_read(latte::Processor &cp) {
             auto from = fixture_surface(src);
             from.tile_mode = 4;
             gx2::calc_surface(from);
-            *host<gx2::Surface>(0x8000) = from;
             auto to = fixture_surface(dst);
             to.tile_mode = 16;
             gx2::calc_surface(to);
-            *host<gx2::Surface>(0x8100) = to;
-            gx2::renderer().copy_surface(0x8000,0,0,0x8100,0,0);
+            assert(gx2::renderer().resolve_color(from,to,32,32));
             latte::wait_work();
         }
         const uint32_t image = tiled ? dst : src;
@@ -10129,46 +10127,6 @@ void cpu_color_read(latte::Processor &cp) {
         gx2::renderer().store_color_range(image,bytes);
         expect_rgba({MEM(image),MEM(image+bytes)},{0,255,0,255});
     }
-}
-
-void copy_drawn_target(latte::Processor &cp, bool gpu_source) {
-    constexpr uint32_t src = 0x18000, dst = 0x1a000, src_desc = 0x8000, dst_desc = 0x8100;
-    auto from = fixture_surface(src), to = fixture_surface(dst);
-    *host<gx2::Surface>(src_desc) = from;
-    *host<gx2::Surface>(dst_desc) = to;
-    if (gpu_source) submit_triangle(cp, true, 0, src, false);
-    else std::fill_n(MEM(src), uint32_t(from.image_size), uint8_t(61));
-    submit_triangle(cp, false, 0, dst, false);
-    MEM(dst)[-1] = 0xc9;
-    MEM(dst)[to.image_size] = 0x5b;
-    uint32_t width, height;
-    gx2::write_level(to, 0, 0, gx2::read_level(from, 0, 0, width, height));
-    gx2::renderer().copy_surface(src_desc, 0, 0, dst_desc, 0, 0);
-    sample_texel(cp, dst, target);
-    expect_scan(fixture_surface(target), gpu_source ? std::array<uint8_t,4>{0,255,0,255}
-                                                     : std::array<uint8_t,4>{61,61,61,61});
-    assert(MEM(dst)[-1] == 0xc9 && MEM(dst)[to.image_size] == 0x5b);
-}
-
-void copy_narrow_mip() {
-    auto &device = display::open_vulkan().device;
-    gx2::vk::Recorder recorder(device);
-    gx2::vk::Resources resources(device,recorder);
-    auto from = fixture_surface(0x18000), to = fixture_surface(0x1a000);
-    from.width = to.width = 1;
-    from.height = 8;
-    from.mip_levels = 2;
-    from.mipmaps = 0x23000;
-    to.height = 4;
-    gx2::calc_surface(from);
-    gx2::calc_surface(to);
-    std::memset(MEM(from.mipmaps),23,from.mipmap_size);
-    const std::vector<uint8_t> expected{255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255};
-    auto mip = resources.color(from,1);
-    recorder.upload_plane(mip.image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,expected);
-    resources.written(from,1);
-    assert(resources.copy_surface(from,1,0,to,0,0));
-    assert(recorder.readback(resources.drawn_color(to)) == expected);
 }
 
 void color_resolve(latte::Processor &cp) {
@@ -12603,8 +12561,6 @@ struct StateBackend : gx2::Backend {
     }
     void clear_color(uint32_t, const float[4]) override {}
     void clear_depth(uint32_t, float, uint32_t, uint32_t) override {}
-    void copy_to_scan(uint32_t, uint32_t) override {}
-    void copy_surface(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
     void invalidate(uint32_t, uint32_t, uint32_t) override {}
     void swap() override {}
     std::vector<uint8_t> read_image(const display::Image &) override { return {}; }
@@ -12826,28 +12782,6 @@ void draw_address_lookups(latte::Processor &cp) {
     mem1_alias = true;
     expected_vs = 0xF4001000;
     for (unsigned i = 0; i < 2; ++i) submit(cp, {0xC0012D00, 3, 2}, false);
-}
-
-void hle_saved_frames() {
-    auto tv = fixture_surface(0x18000), drc = fixture_surface(0x1a000);
-    std::fill_n(MEM(tv.image),uint32_t(tv.image_size),uint8_t(0x71));
-    std::fill_n(MEM(drc.image),uint32_t(drc.image_size),uint8_t(0x93));
-    auto &backend = gx2::renderer();
-    backend.scan_surface(tv,display::kTv,32,32);
-    backend.scan_surface(drc,display::kDrc,32,32);
-    backend.swap();
-    assert(display::save_frame(tls_process,display::kTv,display::kSavedA,16,16));
-    assert(display::save_frame(tls_process,display::kDrc,display::kSavedB,32,32));
-    backend.scan_surface(drc,display::kTv,32,32);
-    backend.swap();
-    auto first = display::saved_frame(display::kTv,display::kSavedA);
-    auto second = display::saved_frame(display::kDrc,display::kSavedB);
-    const auto tv_pixels = backend.read_image(first);
-    assert(first.width == 16 && first.height == 16 && tv_pixels == std::vector<uint8_t>(16*16*4,0x71));
-    expect_rgba(backend.read_image(second),{0x93,0x93,0x93,0x93});
-    display::reset_saved_frame(display::kTv,display::kSavedA);
-    assert(!display::saved_frame(display::kTv,display::kSavedA).texture);
-    assert(display::saved_frame(display::kDrc,display::kSavedB).texture);
 }
 
 #ifdef GX2_TEST_WRAP_PIPELINE
@@ -22054,8 +21988,6 @@ int main(int argc, char **argv) {
             else if (name == "masked-target-store") masked_target_store();
             else if (name == "cpu-overlap-write") cpu_overlap_write(cp);
             else if (name == "cpu-color-read") cpu_color_read(cp);
-            else if (name == "cpu-surface-copy" || name == "gpu-surface-copy") copy_drawn_target(cp,name == "gpu-surface-copy");
-            else if (name == "narrow-mip-copy") copy_narrow_mip();
             else if (name == "tiled-texture-upload") tiled_texture_upload();
             else if (name == "dirty-texture-levels") dirty_texture_levels();
             else if (name == "device-capabilities") device_capabilities();
@@ -22099,7 +22031,6 @@ int main(int argc, char **argv) {
             else if (name == "foreground-surfaces") foreground_surfaces();
             else if (name == "foreground-msaa-raw-depth") foreground_msaa_raw_depth();
             else if (name == "foreground-msaa") foreground_msaa(cp);
-            else if (name == "hle-saved-frames") hle_saved_frames();
             else if (name == "draw-address-lookups") draw_address_lookups(cp);
             else if (name == "osscreen") osscreen();
             else if (name == "render-scale") render_scale(cp);

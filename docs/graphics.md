@@ -1,7 +1,7 @@
 # Graphics
 
 Wii U titles draw through GX2, the graphics API for the console's Latte GPU.
-The [GX2 mode](#gx2-modes) determines how those calls reach the [Vulkan renderer](#renderer).
+[Recompiled GX2](#gx2) passes those calls to the [Vulkan renderer](#renderer).
 A scan buffer holds the image to display on the TV or GamePad (DRC).
 
 | Section | Covers |
@@ -16,7 +16,7 @@ A scan buffer holds the image to display on the TV or GamePad (DRC).
 | [Debug views](#debug-views) | Wireframe and drawing without color |
 | [Hacks](#hacks) | An option that trades accuracy for speed |
 | [Cube map reuse](#cube-map-reuse) | Copying drawn cube faces on the GPU while guest memory still matches |
-| [GX2 modes](#gx2-modes) | Real and HLE GX2 |
+| [GX2](#gx2) | How GX2 calls reach the renderer |
 | [Renderer](#renderer) | Pipeline flow, compile stalls and the pipeline cache |
 | [Diagnostics](#diagnostics) | Frame statistics and the unsupported feature report |
 | [Tests](#tests) | Vulkan tests, the renderer regression gate and the PowerPC differential harness |
@@ -433,21 +433,20 @@ version whose Performance mode reused faces without a check:
 | Splatoon title, 1501 frames | Accurate | 689 | 283 | 3895-3987 MB | 2993-3050 MB |
 | Splatoon title, 1501 frames | Performance | 283-285 | 283-285 | 3047-3082 MB | 2975-3087 MB |
 
-## GX2 modes
+## GX2
 
-| Mode | Behavior |
-|---|---|
-| `--gx2 real` | The default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. GX2 and TCL's AddrLib run as recompiled PowerPC, and TCL's hardware calls go to the host's Latte command processor and Vulkan renderer |
-| `--gx2 hle` | Uses the HLE GX2 layer instead |
+GX2 and TCL's AddrLib run as recompiled PowerPC from the OS title's `gx2.rpl` and `tcl.rpl`. TCL's
+hardware calls go to the host's Latte command processor and Vulkan renderer. A program that uses GX2
+does not build without both files.
 
 Rendering is on by default. `RECOMP_LATTE_RENDER=0` records the command processor packets without
 drawing them.
 
 ## Renderer
 
-![In real mode, the Latte command processor decodes draw state. Shader stages, vertex buffers and texture views feed a Vulkan draw. A scan copy supplies the TV or GamePad image.](graphics-pipeline.svg)
+![The Latte command processor decodes draw state. Shader stages, vertex buffers and texture views feed a Vulkan draw. A scan copy supplies the TV or GamePad image.](graphics-pipeline.svg)
 
-In [real GX2 mode](#gx2-modes), the [Latte command processor](../runtime/latte_cp.cpp)
+The [Latte command processor](../runtime/latte_cp.cpp)
 decodes the packets that GX2 writes. To draw a textured surface, the renderer needs a Vulkan pipeline
 for the active shaders and an image for the texture.
 

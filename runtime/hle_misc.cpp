@@ -1,6 +1,5 @@
-// gx2 timing and last-frame gamma queries, and sysapp: a console that cannot launch other system apps.
+// sysapp: a console that cannot launch other system apps.
 #include "runtime.h"
-#include <bit>
 
 static HleData uvd_root_run("UVD_RootRun", [](uint32_t addr) { st32(addr, 0); });
 
@@ -13,31 +12,6 @@ constexpr uint64_t kSystemAppTitles[kSystemAppCount] = {
 };
 
 } // namespace
-
-// GPU time uses the same ticks as os_ticks(), as GX2GetSwapStatus reports it.
-HLE_UNLOCKED(GX2GPUTimeToCPUTime) { return_u64(c, arg_u64(c, 3)); }
-HLE_UNLOCKED(GX2CPUTimeToGPUTime) { return_u64(c, arg_u64(c, 3)); }
-
-HLE_UNLOCKED(GX2SampleTopGPUCycle) {
-    if (ARG(0)) st64(ARG(0), os_ticks());
-}
-HLE_UNLOCKED(GX2SampleBottomGPUCycle) {
-    if (ARG(0)) st64(ARG(0), os_ticks());
-}
-
-// The gamma of a saved frame (gx2.cpp) is not tracked, so report the default. The A and B sets are
-// called by frd and the HOME Menu (inferred from their call sites, which assert on a zero result).
-#define GX2_LAST_FRAME_GAMMA(name)                                    \
-    HLE_UNLOCKED(name) {                                              \
-        if (ARG(1)) st32(ARG(1), std::bit_cast<uint32_t>(2.2f));      \
-        RETURN(1);                                                    \
-    }
-GX2_LAST_FRAME_GAMMA(GX2GetLastFrameGamma)
-GX2_LAST_FRAME_GAMMA(GX2GetLastFrameGammaA)
-GX2_LAST_FRAME_GAMMA(GX2GetLastFrameGammaB)
-
-// One GamePad is connected (GX2_DRC_RENDER_MODE_SINGLE).
-HLE_UNLOCKED(GX2GetSystemDRCMode) { RETURN(1); }
 
 // (result, data, size). No system app supplied a result block.
 HLE_UNLOCKED(SYSGetStandardResult) {

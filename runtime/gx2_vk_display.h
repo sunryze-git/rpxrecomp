@@ -78,7 +78,6 @@ private:
     std::atomic<double> gamepad_scale{1};
     std::unordered_map<uint64_t, Frame> fronts;
     std::unordered_set<uint64_t> closed_producers;
-    std::array<std::array<ImagePtr,2>,2> saved;
     void prune_fronts();
     void collect();
     void drain();
@@ -138,9 +137,6 @@ public:
     Frame snapshot() const;
     Frame front(Process *process) const;
     void reset_front(Process *process);
-    bool save_frame(Process *, display::Output, unsigned set, uint32_t max_width, uint32_t max_height);
-    void reset_saved_frame(display::Output, unsigned set);
-    ImagePtr saved_frame(display::Output, unsigned set) const;
     // screens holds the bits 1 << display::kTv and 1 << display::kDrc. Both, the main window's, draw
     // the GamePad only while it is in the window (show_gamepad); the GamePad alone always draws it.
     void compose_offscreen(const ImagePtr &target, unsigned screens = 3) {

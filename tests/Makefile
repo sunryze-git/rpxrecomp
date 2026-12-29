@@ -177,9 +177,6 @@ define RASTER_CASES
 	RECOMP_VK_VALIDATION=1 $< masked-target-store
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-overlap-write
 	RECOMP_VK_VALIDATION=1 $< cpu-color-read
-	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
-	RECOMP_VK_VALIDATION=1 $< gpu-surface-copy
-	RECOMP_VK_VALIDATION=1 $< narrow-mip-copy
 	env -u RECOMP_VK_GPU_DETILE RECOMP_VK_VALIDATION=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
@@ -205,7 +202,6 @@ define RASTER_CASES
 	RECOMP_VK_VALIDATION=1 $< foreground-surfaces
 	RECOMP_VK_VALIDATION=1 $< foreground-msaa
 	RECOMP_VK_VALIDATION=1 $< foreground-msaa-raw-depth
-	RECOMP_VK_VALIDATION=1 $< hle-saved-frames
 	RECOMP_VK_VALIDATION=1 $< osscreen
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-after-draw
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-reuse
@@ -898,8 +894,8 @@ $(BUILD)/gx2_page_table_test: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h 
 
 .PHONY: check-surface
 check: check-surface
-check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan $(BUILD)/gx2_hle_test $(BUILD)/render_lock_test $(BUILD)/render_lock_test_tsan
-	$(BUILD)/gx2_hle_test
+check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan $(BUILD)/gx2_renderer_test $(BUILD)/render_lock_test $(BUILD)/render_lock_test_tsan
+	$(BUILD)/gx2_renderer_test
 	$(BUILD)/render_lock_test
 	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/render_lock_test_tsan
 	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test > $(BUILD)/surface_serial.txt
@@ -933,9 +929,9 @@ $(BUILD)/render_lock_test: render_lock_test.cpp ../runtime/render_lock.h
 $(BUILD)/render_lock_test_tsan: render_lock_test.cpp ../runtime/render_lock.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ render_lock_test.cpp -lpthread
-$(BUILD)/gx2_hle_test: gx2_hle_test.cpp process_stubs.h ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/gx2_fetch.h ../runtime/runtime.h
+$(BUILD)/gx2_renderer_test: gx2_renderer_test.cpp process_stubs.h ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/gx2_fetch.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_hle_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
+	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_renderer_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
 
 .PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell
 check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-backend check-shell

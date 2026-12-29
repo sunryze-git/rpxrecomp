@@ -32,7 +32,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_TRACE_DIR` | directory | Enable asynchronous import tracing to a new directory. An [isolated](runtime.md#isolation) title can write to the folder it is in, so that must not be your home folder or one above it. Combine with `RECOMP_TRACE` to delay capture |
 | `RECOMP_TRACE_ASYNC` | `1` | Create a trace directory beside the crash reports. An explicit `RECOMP_TRACE_DIR` takes precedence |
 | `RECOMP_SUMMARY` | set | Print call counts per imported function at exit |
-| `RECOMP_FAIL_ON_UNIMPLEMENTED` | `1` | Abort immediately when a guest calls an unresolved static import, dynamic export stub, or logged no-op HLE stub |
+| `RECOMP_FAIL_ON_UNIMPLEMENTED` | `1` | Abort immediately when a guest calls an unresolved static import, or dynamic export stub |
 | `RECOMP_CRASH_DIR` | directory | Directory for crash reports, the default IOSU log and screenshots. Default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs` |
 | `RECOMP_PPC_LOG` | file, or `-` | File for the PowerPC side's system log (`OSReport` and the kernel's messages). Default stdout, `-` for stderr |
 | `RECOMP_KERNEL_LOG` | set | Log each system call of the recompiled coreinit with its arguments and results, kernel messages and rendezvous arrivals |
@@ -49,9 +49,7 @@ A value of **set** means any value turns the variable on, `0` included.
 
 | Variable | Value | Effect |
 |---|---|---|
-| `RECOMP_GX2_LOG` | set | Log every GX2 command and surface size query |
-| `RECOMP_GX2_LISTS` | set | Log display lists as they are recorded and replayed |
-| `RECOMP_LATTE_RENDER` | `0` | Enabled by default for `--gx2 real` bundles. `0` records Latte CP packets without rendering |
+| `RECOMP_LATTE_RENDER` | `0` | Enabled by default. `0` records Latte CP packets without rendering |
 | `RECOMP_LATTE_RENDERER_MODE` | `accurate` / `0`, `performance` / `1` | Overrides the Renderer mode setting (default `performance`). Performance mode enables tighter feedback snapshots and bounded frame-ahead sync |
 | `RECOMP_LATTE_FRAME_AHEAD` | `0`, `1` | `1` enables bounded frame-ahead GPU submission retirement, `0` disables it, overriding Renderer mode |
 | `RECOMP_LATTE_FRAME_STATS` | set | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), guest execution CPU (`guest`), swapchain acquire/present time (`present`), vsync sleep time (`vsync`), wakes (`wakes`), context handovers (`handovers`), whole-process CPU (`process`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation, `stopgaps` those drawn with a stopgap pipeline. While stopgaps are on for a title with a prepared set, an `unprepared` line says why a draw that needs a new pipeline has no stopgap |

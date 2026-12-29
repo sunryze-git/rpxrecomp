@@ -136,8 +136,6 @@ int32_t launch_title(uint64_t title_id, std::string_view args = {});
 int32_t launch_title_by_path(uint32_t path, uint32_t length, std::string_view args);
 // OSSendAppSwitchRequest (0x2A00): 0 accepted, 2 no such process, negative refused.
 int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size);
-// The pending switch request's target, -1 when none is pending (system call 0x6900).
-int32_t switch_target();
 // OSReleaseForeground on one core (0x2800).
 void release_foreground(uint32_t core);
 // OSGetCallArgs (0x2F00): reports the caller's UPID even if the destination is refused.

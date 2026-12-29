@@ -188,20 +188,6 @@ void test_ui_frames(gx2::vk::Device &device) {
     CHECK(presenter.take_activity().submissions == 8);
 }
 
-// After test_scan_buffers: the app shows a 32x32 TV frame and no GamePad frame.
-void test_saved_frames() {
-    CHECK(!display::saved_frame(display::kTv, display::kSavedA).texture);
-    CHECK(!display::save_frame(menu, display::kTv, display::kSavedA, 1280, 720));
-    CHECK(!display::save_frame(app, display::kDrc, display::kSavedA, 1280, 720));
-    // Scaled down to fit, keeping its shape.
-    CHECK(display::save_frame(app, display::kTv, display::kSavedA, 16, 720));
-    display::Image saved = display::saved_frame(display::kTv, display::kSavedA);
-    CHECK(saved.texture && saved.width == 16 && saved.height == 16);
-    CHECK(!display::saved_frame(display::kTv, display::kSavedB).texture);
-    display::reset_saved_frame(display::kTv, display::kSavedA);
-    CHECK(!display::saved_frame(display::kTv, display::kSavedA).texture);
-}
-
 void push(const SDL_Event &event) {
     SDL_Event copy = event;
     CHECK(SDL_PushEvent(&copy));
@@ -392,7 +378,6 @@ int main(int argc, char **argv) {
             return;
         }
         test_scan_buffers(graphics);
-        test_saved_frames();
         test_reused_process(graphics.device);
         test_ui_frames(graphics.device);
         test_events();

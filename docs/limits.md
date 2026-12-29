@@ -52,11 +52,9 @@ Other builds use the host coreinit, for example a single RPX file by default. Th
 ## Textures and shaders
 
 - Vertex and pixel shaders can sample tiled textures and rendered mip levels.
-- In the HLE GX2 path (`--gx2 hle`), `GX2SetTVScale`, `GX2SetDRCScale`, `GX2SetTVGamma` and `GX2SetDRCGamma` are
-  no-ops that log once when called.
-- Other unimplemented static imports and dynamic export stubs log once and return `0` (except FS calls, which return
-  unsupported status). Set `RECOMP_FAIL_ON_UNIMPLEMENTED=1` to abort on the first unimplemented static import, dynamic
-  export stub, or logged no-op HLE stub instead.
+- Unimplemented static imports and dynamic export stubs log once and return `0` (except FS calls, which return
+  unsupported status). Set `RECOMP_FAIL_ON_UNIMPLEMENTED=1` to abort on the first unimplemented static import or dynamic
+  export stub instead.
 - Guest-memory texture uploads include the mip chain, volume textures included.
 - After a draw or copy completes, `DCInvalidateRange` copies the requested color buffer bytes back to guest memory.
   CPU reads without this call can still see old pixels. Rebuild bundles that use recompiled coreinit to pick up
@@ -71,7 +69,7 @@ Border colors:
 | A custom color without `VK_EXT_custom_border_color` | Not native |
 | A texture view with a swizzle on a device without `borderColorSwizzleFromImage` | Not native |
 
-For the cases that are not native, the real GX2 path emulates the border of 2D textures in the shader, and other cases clamp to the edge.
+For the cases that are not native, the renderer emulates the border of 2D textures in the shader, and other cases clamp to the edge.
 
 Device features:
 
@@ -104,7 +102,7 @@ Device features:
 
 ## Internet Browser
 
-- The Internet Browser reaches its start page from HOME on HLE and real GX2.
+- The Internet Browser reaches its start page from HOME.
 - The GamePad opens Settings and returns to the Wii U Menu when Close is tapped.
 - Its page engine compiles all JavaScript to PowerPC code, which the runtime [interprets](internals.md#generated-code). It has no other way to run a script, and stops at start without the area.
 - Started from the Wii U Menu, it loads `https://example.com` after its own certificate prompt (112-1820).

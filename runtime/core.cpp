@@ -244,10 +244,15 @@ bool is_mapped_string(uint32_t addr) {
 
 } // namespace
 
-int module_by_name(const char *text) {
-    std::string name = text;
+// A library's name without its directory and .rpl.
+static std::string library_name(std::string name) {
     if (size_t slash = name.find_last_of("/\\"); slash != std::string::npos) name.erase(0, slash + 1);
     if (name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".rpl") == 0) name.resize(name.size() - 4);
+    return name;
+}
+
+int module_by_name(const char *text) {
+    const std::string name = library_name(text);
     const RecompBundle &bundle = current_bundle();
     for (uint32_t n = 0; n < bundle.module_count; n++)
         if (strcasecmp(bundle.modules[n].name, name.c_str()) == 0) return (int)n;
@@ -980,6 +985,15 @@ const RecompBundle *check_program(void *handle, const std::string &path, std::st
         return error = text, nullptr;
     }
 #endif
+    // Older bundles could leave gx2 to the runtime.
+    const auto is_gx2 = [](const char *name) { return !strcasecmp(library_name(name).c_str(), "gx2"); };
+    bool uses = false, has = false;
+    for (uint32_t i = 0; i < bundle->import_count; i++) uses |= is_gx2(bundle->imports[i].lib);
+    for (uint32_t i = 1; i < bundle->module_count; i++) has |= is_gx2(bundle->modules[i].name);
+    if (uses && !has) {
+        snprintf(text, sizeof text, "%s was compiled without the console's gx2.rpl. Rebuild this bundle.", path.c_str());
+        return error = text, nullptr;
+    }
     return bundle;
 }
 

@@ -491,38 +491,6 @@ void Display::reset_front(Process *process) {
     if (it != fronts.end()) it->second = {};
 }
 
-bool Display::save_frame(Process *process, display::Output output, unsigned set, uint32_t max_width, uint32_t max_height) {
-    auto frame = front(process);
-    auto image = frame.images.at(output);
-    if (!image || !max_width || !max_height) return false;
-    auto extent = frame.native[output];
-    if (extent.width > max_width || extent.height > max_height) {
-        const double scale = std::min(double(max_width)/extent.width,double(max_height)/extent.height);
-        extent = {uint32_t(std::max(1l,std::lround(extent.width*scale))),
-                  uint32_t(std::max(1l,std::lround(extent.height*scale)))};
-    }
-    if (!same(extent, image->extent)) {
-        auto scaled = std::make_shared<Image>(device,extent);
-        Recorder copy(device);
-        copy.blit(image,scaled,{{},extent});
-        copy.submit();
-        image = std::move(scaled);
-    }
-    std::lock_guard guard(scan_lock);
-    saved.at(set).at(output) = std::move(image);
-    return true;
-}
-
-void Display::reset_saved_frame(display::Output output, unsigned set) {
-    std::lock_guard guard(scan_lock);
-    saved.at(set).at(output).reset();
-}
-
-ImagePtr Display::saved_frame(display::Output output, unsigned set) const {
-    std::lock_guard guard(scan_lock);
-    return saved.at(set).at(output);
-}
-
 Display::Composition Display::composition(unsigned screens) const {
     // Fronts were submitted to this graphics queue before publication. Taking
     // references under the lock keeps the producer from reusing them as backs.

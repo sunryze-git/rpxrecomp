@@ -82,7 +82,7 @@ Parts of `runtime/*.cpp`:
 
 | File | Does |
 |---|---|
-| `gx2.cpp` | GX2 command layer |
+| `gx2.cpp` | Owner of the renderer |
 | `gx2_surface.cpp` | Surface layout and untiling |
 | `gx2_shader.cpp` | Shader translator |
 | `gx2_vk_renderer.cpp` | Vulkan renderer |

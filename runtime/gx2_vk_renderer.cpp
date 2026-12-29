@@ -244,10 +244,6 @@ public:
         RenderGuard guard(render_lock);
         context();
     }
-    void run_batch(const std::function<void()> &commands) override {
-        RenderGuard guard(render_lock);
-        commands();
-    }
     std::weak_ptr<DisplayListTracker> display_list_tracker() override {
         RenderGuard guard(render_lock);
         return context().resources.display_list_tracker(render_lock);
@@ -304,13 +300,6 @@ public:
     bool resolve_color(const Surface &from, const Surface &to, uint32_t width, uint32_t height) override {
         RenderGuard guard(render_lock);
         return context().raster.resolve_color(from,to,{width,height});
-    }
-    void copy_to_scan(uint32_t buffer, uint32_t target) override {
-        RenderGuard guard(render_lock);
-        display::Output output;
-        ColorBuffer cb;
-        if (!buffer || !scan_target_output(target, output) || !load_surface(buffer, cb)) return;
-        scan_surface(cb.surface, output, cb.surface.width, cb.surface.height);
     }
     void scan_surface(const Surface &s, display::Output output, uint32_t width, uint32_t height, bool cpu = false) override {
         RenderGuard guard(render_lock);
@@ -463,19 +452,6 @@ public:
         }
         processes.erase(it);
     }
-    void copy_surface(uint32_t src, uint32_t src_mip, uint32_t src_layer,
-                      uint32_t dst, uint32_t dst_mip, uint32_t dst_layer) override {
-        RenderGuard guard(render_lock);
-        Surface from, to;
-        if (!src || !dst || !load_surface(src, from) || !load_surface(dst, to) || !to.image) return;
-        NoReadbackScope gpu_only(gpu_readbacks());
-        auto &c = context();
-        if (c.resources.drawn_color(from) || c.resources.drawn_color(to)) c.raster.flush();
-        const bool copied = c.resources.copy_surface(from,src_mip,src_layer,to,dst_mip,dst_layer);
-        const uint32_t keep = copied ? uint32_t(to.image) : 0;
-        if (!dst_mip) c.resources.guest_changed(to.image,to.image_size,keep);
-        else if (to.mipmaps && to.mipmap_size) c.resources.guest_changed(to.mipmaps,to.mipmap_size,keep);
-    }
     void invalidate(uint32_t mode, uint32_t address, uint32_t size) override {
         RenderGuard guard(render_lock);
         if (!(mode & (kInvalidateTexture | kInvalidateCpu))) return;
@@ -498,14 +474,6 @@ public:
     void begin_batch(bool pages_synced) override {
         RenderGuard guard(render_lock);
         if (auto *c = existing_context()) c->resources.begin_batch(pages_synced);
-    }
-    void end_batch() override {
-        RenderGuard guard(render_lock);
-        if (auto *c = existing_context()) c->resources.end_batch();
-    }
-    void bump_batch() override {
-        RenderGuard guard(render_lock);
-        if (auto *c = existing_context()) c->resources.bump_batch();
     }
     void submission_draw() override {
         RenderGuard guard(render_lock);

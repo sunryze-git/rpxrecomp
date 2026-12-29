@@ -19,7 +19,7 @@ class Selection(unittest.TestCase):
             "check-shell": ["scripts/shell.sh", "tests/shell_test.py"],
             "check-bench": ["scripts/bench.py", "tests/bench_test.py", "tests/bench_monitor_test.py"],
             "check-hash": ["tests/hash_test.cpp", "tests/gx2_page_table_test.cpp"],
-            "check-surface": ["tests/surface_test.cpp", "tests/gx2_hle_test.cpp"],
+            "check-surface": ["tests/surface_test.cpp", "tests/gx2_renderer_test.cpp"],
             "check-modstore": ["tests/modstore_test.cpp"],
             "check-shot-diff": ["tests/shot_diff_test.py"],
             "check-vulkan-plan": ["tests/gx2_vk_plan_test.cpp"],

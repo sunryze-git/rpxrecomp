@@ -1576,48 +1576,6 @@ void Resources::copy_aspect(const ImagePtr &from, VkImageAspectFlagBits from_asp
     vkCmdCopyBufferToImage(cmd,aspect_scratch->handle,to->handle,dst,layers,regions.data());
 }
 
-bool Resources::copy_surface(const Surface &from, uint32_t src_mip, uint32_t src_layer, const Surface &to,
-                             uint32_t dst_mip, uint32_t dst_layer) {
-    if (stream_out.dirty) {
-        const auto a = surface_spans(from), b = surface_spans(to);
-        materialize_stream_outputs(std::array{a[0],a[1],b[0],b[1]});
-    }
-    if (!from.image || !to.image || from.dim == 2 || to.dim == 2 || is_block_compressed(from.format) ||
-        is_block_compressed(to.format) || src_mip >= from.mip_levels || dst_mip >= to.mip_levels ||
-        src_mip >= 14 || dst_mip >= 14 || (src_mip && !from.mipmaps) || (dst_mip && !to.mipmaps))
-        return false;
-    VkExtent2D size{std::max(1u,uint32_t(from.width) >> src_mip),std::max(1u,uint32_t(from.height) >> src_mip)};
-    auto source = drawn_color(from);
-    if (!source && !drawn_color(to)) return false;
-    if (source && (src_mip >= source->info.mips || src_layer >= source->info.layers ||
-                   size.width > std::max(1u,source->extent.width >> src_mip) ||
-                   size.height > std::max(1u,source->extent.height >> src_mip)))
-        return false;
-    const auto format = guest_format(to.format);
-    const auto source_format = source ? source->format : guest_format(from.format);
-    if (size.width != std::max(1u,uint32_t(to.width) >> dst_mip) ||
-        size.height != std::max(1u,uint32_t(to.height) >> dst_mip) ||
-        (source_format != format && alternate(source_format) != format))
-        return false;
-    if (!source) {
-        const uint32_t base = from.format & 63;
-        if (from.aa || src_layer >= from.depth || latte::packed_widths(base)[0] ||
-            (base >= 0x2c && base <= 0x2e) || base == 0x30 || base == 0x11 || base == 0x12 || base == 0x13 || base == 0x1c)
-            return false;
-        source = std::make_shared<Image>(device,size,source_format);
-        if (!gpu_upload(from,src_mip,src_layer,source,color_aspect,0,0,false)) {
-            recorder.upload_plane(source,color_aspect,0,0,color_rows(from,src_mip,src_layer));
-        }
-        src_mip = src_layer = 0;
-    }
-    const auto info = info_for(to,format,sampled,color_aspect);
-    if (dst_mip >= info.mips || dst_layer >= info.layers) return false;
-    auto dest = color(to,dst_mip,dst_layer);
-    if (!copy_color(source,dest.image,src_mip,src_layer,dst_mip,dst_layer,size)) return false;
-    written(to,dst_mip,dst_layer);
-    return true;
-}
-
 bool Resources::resolve_color(const Surface &from, const Surface &to, VkExtent2D size) {
     auto source = drawn_color(from);
     if (!source || !size.width || !size.height || size.width > std::min(source->extent.width,uint32_t(to.width)) ||

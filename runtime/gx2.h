@@ -135,7 +135,7 @@ struct ShaderRegisters {
 };
 
 struct State {
-    // Zero leaves standalone and HLE draws uncached. Texture stages are VS, PS.
+    // Zero leaves a draw uncached. Texture stages are VS, PS.
     uint64_t targets_gen{}, program_gen{}, draw_state_gen{}, textures_gen[2]{}, samplers_gen[2]{}, vbs_gen{};
     // The value of textures_gen or samplers_gen that last set each slot, so a draw can tell which bindings of a changed
     // stage are new. These only grow.
@@ -202,10 +202,6 @@ struct State {
 constexpr uint32_t kInvalidateTexture = 2;
 constexpr uint32_t kInvalidateCpu = 0x40;
 
-// Marks a fetch shader whose buffer holds attribute stream descriptions written by
-// GX2InitFetchShaderEx here. Without it the buffer holds GPU fetch bytecode the program built.
-constexpr uint32_t kOwnFetchShader = 0x52454350;
-
 // Layout of one mip level in guest memory, as the console's GPU address rules define it.
 struct LevelInfo {
     uint32_t tile_mode, bpp, element_bpp;
@@ -240,14 +236,6 @@ void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data);
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order);
 
-// The output of one of GX2's scan targets (1 TV, 4 DRC), as GX2CopyColorBufferToScanBuffer,
-// GX2ProtectLastFrame and GX2GetLastFrame number them. False for any other target.
-inline bool scan_target_output(uint32_t target, display::Output &output) {
-    if (target != 1 && target != 4) return false;
-    output = target == 1 ? display::kTv : display::kDrc;
-    return true;
-}
-
 struct OcclusionSample {
     uint64_t work = 0;
     uint64_t samples = 0;
@@ -261,22 +249,15 @@ struct Backend {
     virtual void prepare_shutdown() {}
     virtual void prepare_startup() {}
     virtual std::weak_ptr<DisplayListTracker> display_list_tracker() { return {}; }
-    // Runs commands without letting another thread's renderer calls in between. They must not wait for the guest.
-    virtual void run_batch(const std::function<void()> &commands) { commands(); }
     virtual void draw(const State &state, uint32_t mode, uint32_t count, uint32_t index_type, uint32_t indices,
                       uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate = {}) = 0;
     virtual void clear_color(uint32_t buffer, const float rgba[4]) = 0;
     virtual void clear_depth(uint32_t buffer, float depth, uint32_t stencil, uint32_t mode) = 0;
-    virtual void copy_to_scan(uint32_t buffer, uint32_t target) = 0;
-    virtual void copy_surface(uint32_t src, uint32_t src_level, uint32_t src_slice, uint32_t dst,
-                              uint32_t dst_level, uint32_t dst_slice) = 0;
     virtual void invalidate(uint32_t mode, uint32_t addr, uint32_t size) = 0;
     virtual void invalidate_texture_cache() { invalidate(kInvalidateTexture,0,UINT32_MAX); }
     // A bounded flush of guest memory for caches that are not textures or render targets.
     virtual void invalidate_host_range(uint32_t, uint32_t) {}
     virtual void begin_batch(bool = false) {}
-    virtual void end_batch() {}
-    virtual void bump_batch() {}
     // The command processor's current submission draws for the first time.
     virtual void submission_draw() {}
     virtual void swap() = 0;

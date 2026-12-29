@@ -744,21 +744,4 @@ Frame flip(Process *process) {
     return result;
 }
 
-bool save_frame(Process *process, Output output, SavedSet set, uint32_t max_width, uint32_t max_height) {
-    std::lock_guard guard(loop.mutex);
-    return loop.session && loop.session->display.save_frame(process,output,set,max_width,max_height);
-}
-
-void reset_saved_frame(Output output, SavedSet set) {
-    std::lock_guard guard(loop.mutex);
-    if (loop.session) loop.session->display.reset_saved_frame(output,set);
-}
-
-Image saved_frame(Output output, SavedSet set) {
-    std::lock_guard guard(loop.mutex);
-    if (!loop.session) return {};
-    auto image = loop.session->display.saved_frame(output,set);
-    return image ? Image{image,image->extent.width,image->extent.height} : Image{};
-}
-
 } // namespace display

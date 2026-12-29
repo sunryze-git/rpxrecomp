@@ -288,11 +288,7 @@ void sched_leave();
 bool sched_unlock_raw();
 void sched_relock_raw(bool was_locked);
 bool sched_holds_lock();
-struct DisplayListRecording {
-    uint32_t start = 0, size = 0, used = 0;
-};
 struct FiberState : PPCFiberState {
-    DisplayListRecording recording{};
     int32_t socket_error = 0;
 };
 // Used only by non-suspending helpers. Callers spanning guest code use c->fiber.

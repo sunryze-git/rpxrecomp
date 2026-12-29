@@ -110,15 +110,4 @@ kernel::Compiled compile_title(uint64_t title);
 // Ends the run as the interface's stop does, so that a title still running can save first. Any thread.
 void leave();
 
-// The saved frames, which GX2 keeps for the next process to draw (GX2GetLastFrame): two sets, as
-// coreinit keeps them in the foreground bucket (__OSGetSavedFrameA and B, 0x02015BC4), each with a
-// frame per output. The textures belong to the display.
-enum SavedSet { kSavedA, kSavedB };
-// Copies the process's front scan buffer of the output into the saved frame, scaled down to at most
-// max_width x max_height. False when the process has not shown a frame on the output.
-bool save_frame(Process *process, Output output, SavedSet set, uint32_t max_width, uint32_t max_height);
-void reset_saved_frame(Output output, SavedSet set);
-// The saved frame, or an empty image.
-Image saved_frame(Output output, SavedSet set);
-
 } // namespace display

@@ -83,7 +83,7 @@ Further reading:
 |---|---|---|
 | PowerPC programs | The title, root, the HOME Menu, system applets and the libraries they use | Library exports not bound to a recompiled library |
 | coreinit | The exports named by `--coreinit` (`all` for every export) | The remaining exports (`runtime/coreinit.cpp`, `runtime/hle_*.cpp`) |
-| GX2 and TCL | GX2 and TCL’s address library (AddrLib) with `--gx2 real` | TCL hardware calls in real mode, or the GX2 layer in `runtime/gx2.cpp` with `--gx2 hle` |
+| GX2 and TCL | GX2 and TCL’s address library (AddrLib) | TCL hardware calls |
 | IOSU processes | MCP, ACP, FPD and AUXIL by default, others with `--process` | Processes the bundle leaves out, such as NET, PAD, FS and NIM |
 | Kernels | None | The PowerPC kernel and the IOSU kernel |
 | Devices | None | `/dev/fsa`, `/dev/bsp`, `/dev/crypto`, `/dev/socket`, the offline nodes and the rest of `runtime/ios_*.cpp` |
@@ -119,16 +119,13 @@ Further reading:
 
 ## Graphics, audio and input
 
-![The graphics path: with --gx2 real, recompiled GX2 writes Latte packets for the command processor and Vulkan renderer. With --gx2 hle, the host GX2 layer feeds the renderer.](architecture-graphics.svg)
+![The graphics path: the title calls recompiled GX2, which writes Latte packets for the host's command processor and Vulkan renderer.](architecture-graphics.svg)
 
 GX2 is the Wii U graphics API. Latte is the Wii U GPU.
 
-| Mode | Path |
-|---|---|
-| `--gx2 real` | Recompiled GX2 generates commands for Latte. The host handles [TCL hardware calls](../runtime/latte_tcl.cpp) and decodes the commands. |
-| `--gx2 hle` | The host implements GX2 calls directly. |
-
-Both paths use the [Vulkan renderer](graphics.md#renderer).
+Recompiled GX2 generates commands for Latte. The host handles
+[TCL hardware calls](../runtime/latte_tcl.cpp), decodes the commands and draws them with the
+[Vulkan renderer](graphics.md#renderer).
 
 The host mixes [AX audio](audio.md) for the TV and GamePad and takes [input](runtime.md#window-and-input)
 from the Qt Quick or SDL3 window.

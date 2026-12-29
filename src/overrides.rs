@@ -284,7 +284,6 @@ impl Overrides {
             overrides.functions.insert(export.addr, host.into());
         }
         overrides.functions.insert(rpx.entry, "TCLEntry".into());
-        overrides.links.push(("RealGX2".into(), rpx.entry));
         for (name, addr) in [
             ("AddrCreate", 0x0200_1F84u32),
             ("AddrAlloc", 0x0200_E900),

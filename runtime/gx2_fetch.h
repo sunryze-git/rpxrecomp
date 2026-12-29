@@ -33,30 +33,7 @@ inline bool set_data_format(Stream &stream, uint32_t format) {
     return format < 64 && abi::fetch_format_desc(format).bytes;
 }
 
-// Streams of a fetch shader made by GX2InitFetchShaderEx: 0x20-byte descriptions.
-inline void read_own_streams(uint32_t shader, std::vector<Stream> &streams) {
-    // GX2 attribute format type (low byte) to GPU data format.
-    static const uint8_t formats[0x14] = {0x01, 0x02, 0x05, 0x06, 0x07, 0x0D, 0x0E, 0x0F, 0x10, 0x16, 0x1A, 0x1B, 0x1D, 0x1E, 0x1F, 0x20, 0x2F, 0x30, 0x22, 0x23};
-    uint32_t count = ld32(shader + 0x10), base = ld32(shader + 0x0C);
-    if (count > abi::kMaxAttributes) return;
-    streams.reserve(streams.size() + count);
-    for (uint32_t n = 0; n < count; n++) {
-        uint32_t entry = base + n * 0x20, format = ld32(entry + 0x0C), select = ld32(entry + 0x18);
-        Stream stream;
-        stream.location = ld32(entry);
-        stream.buffer = ld32(entry + 4);
-        stream.offset = ld32(entry + 8);
-        if (ld32(entry + 0x10) == 1) stream.divisor = std::max(ld32(entry + 0x14), 1u);
-        if ((format & 0xFF) >= 0x14 || !set_data_format(stream, formats[format & 0xFF])) continue;
-        stream.integer = format & 0x100;
-        stream.is_signed = format & 0x200;
-        stream.scaled = format & 0x800;
-        for (int k = 0; k < 4; k++) stream.select[k] = (uint8_t)std::min<uint32_t>((select >> (24 - 8 * k)) & 0xFF, 5);
-        streams.push_back(stream);
-    }
-}
-
-// Streams of a fetch shader the program assembled itself: vertex-fetch instructions.
+// Streams of a fetch shader: vertex-fetch instructions.
 inline void read_fetch_program(uint32_t program, uint32_t size, std::vector<Stream> &streams,
                         const ShaderRegisters *regs, bool &unsupported_fetch) {
     // The most the command processor takes for a program, and inside guest memory.
@@ -164,7 +141,6 @@ inline std::vector<Stream> read_streams(const State &state, bool &unsupported_fe
     std::vector<Stream> streams;
     uint32_t shader = state.fetch_shader;
     if (state.shader_regs) read_fetch_program(shader, state.shader_regs->fs_size, streams, state.shader_regs, unsupported_fetch);
-    else if (ld32(shader + 0x04) == kOwnFetchShader) read_own_streams(shader, streams);
     else read_fetch_program(ld32(shader + 0x0C), ld32(shader + 0x08), streams, nullptr, unsupported_fetch);
     return streams;
 }

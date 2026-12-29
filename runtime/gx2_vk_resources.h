@@ -777,8 +777,6 @@ public:
     uint64_t target_coverage_version() const noexcept { return target_coverage_epoch; }
     // Null for a target the CPU claimed bytes of. Its remaining pixels are stored first.
     ImagePtr drawn_color(const Surface &surface);
-    bool copy_surface(const Surface &from, uint32_t src_mip, uint32_t src_layer, const Surface &to,
-                      uint32_t dst_mip, uint32_t dst_layer);
     bool resolve_color(const Surface &from, const Surface &to, VkExtent2D size);
     // Memory, when given, holds the destination in place of guest memory.
     bool copy_depth(const Surface &, uint32_t src_layer, const Surface &, uint32_t dst_layer,

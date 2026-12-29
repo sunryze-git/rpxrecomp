@@ -20,7 +20,7 @@ TESTS.update({
     "tests/bench_monitor_test.py": "check-bench",
     "tests/check_changed_test.py": "check-changed-select",
     "tests/display_test.cpp": "check-vulkan-hle",
-    "tests/gx2_hle_test.cpp": "check-surface",
+    "tests/gx2_renderer_test.cpp": "check-surface",
     "tests/gx2_page_table_test.cpp": "check-hash",
     "tests/gx2_vk_plan_test.cpp": "check-vulkan-plan",
     "tests/gx2_vk_upload_test.cpp": "check-vulkan-upload",

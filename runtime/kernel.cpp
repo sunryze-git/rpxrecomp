@@ -977,7 +977,6 @@ void register_host_drivers(PPCContext *c, KProcess &p) {
     p.driver_names.resize(drivers.size());
     for (uint32_t index = 0; index < drivers.size(); index++) {
         const char *name = drivers[index].name;
-        if (!strcmp(name, "GX2") && bundle_link_or_zero("RealGX2")) continue;
         uint32_t text = system_arena().alloc(strlen(name) + 1, 4);
         uint32_t functions = system_arena().alloc(kFunctions * 4, 4);
         if (!text || !functions) fatal("no memory for the host drivers");
@@ -1153,7 +1152,6 @@ bool get_call_args(uint32_t buffer, uint32_t size, uint32_t &caller) {
 
 bool in_foreground() { return g_state.foreground == &find(current_process()); }
 
-int32_t switch_target() { return g_state.switching ? g_state.pending.target : -1; }
 
 uint64_t master_title() {
     KProcess *master = find_master();
