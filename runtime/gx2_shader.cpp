@@ -152,7 +152,7 @@ bool tex_supported(uint32_t op) {
 
 using detail::tex_compare_level;
 
-const char *tex_view_error(uint32_t op, const abi::ViewClass &vc, bool vertex) {
+const char *tex_view_error(uint32_t op, const abi::ViewClass &vc) {
     if (op == 0x03 && vc.is_cube()) return "texel fetch from a cube texture";
     if (op == 0x0F && (vc.dim == abi::ViewDim::D3 || vc.msaa)) return "texture gather on 3D or multisample texture";
     if (tex_gradients(op) && (vc.is_cube() || vc.msaa)) return "gradients for cube or multisample texture";
@@ -162,6 +162,14 @@ const char *tex_view_error(uint32_t op, const abi::ViewClass &vc, bool vertex) {
     }
     return nullptr;
 }
+
+struct ShaderUse {
+    uint32_t blocks = 0, params = 0, colors = 0, streams = 0;
+    uint32_t block_entries[abi::kMaxBlocks]{};
+    bool ring_read = false, flow_constants = false, registers = false;
+    // How many uniform registers and working registers the shader can touch.
+    uint32_t register_count = 0, working_registers = 1;
+};
 
 struct Translator {
     const uint8_t *code = nullptr;
@@ -177,7 +185,6 @@ struct Translator {
     std::array<StreamCaptureKernel::StaticExports,4> exports{};
     RingStage ring_stage = RingStage::None;
     bool defers_kill = false;
-    bool vulkan_abi = false;
     bool vertex_point_size = false;
     ClipExports clip_exports{};
     bool emit_glsl = true;
@@ -348,8 +355,7 @@ struct Translator {
             if (indexed) entry_index += loop_window ? " + (aL & 15)" : " + aL";
             std::string addr = std::to_string(kcache_addr[set] * 16) + " + " + entry_index;
             if (loop_window) addr += " + (aL & ~15)";
-            auto value = vulkan_abi ? format("read_block(%uu, %s).%c", block, addr.c_str(), chan)
-                                    : format("%cB%u(%s).%c", vertex ? 'V' : 'P', block, addr.c_str(), chan);
+            auto value = format("read_block(%uu, %s).%c", block, addr.c_str(), chan);
             if (indexed || loop_window)
                 value = format("(uint(%s) < %uu && uint(%s) < 4096u ? %s : uintBitsToFloat(0x7fffffffu))",
                                entry_index.c_str(), mode == 1 ? 16 : 32, addr.c_str(), value.c_str());
@@ -362,14 +368,12 @@ struct Translator {
                 if (relative) index(true);
                 return {};
             }
-            if (vulkan_abi && !relative) {
+            if (!relative) {
                 static_alu_regs.try_emplace(select - 256, false);
                 return format("alu_reg_%u.%c", select - 256, chan);
             }
-            std::string address = std::to_string(select - 256) + (relative ? index(true) : "");
-            if (vulkan_abi) return format("read_alu_reg(%s).%c", address.c_str(), chan);
-            std::string value = format("%cR(%s).%c", vertex ? 'V' : 'P', address.c_str(), chan);
-            return relative && register_draw ? "(uint(" + address + ") < 256u ? " + value + " : uintBitsToFloat(0x7fffffffu))" : value;
+            std::string address = std::to_string(select - 256) + index(true);
+            return format("read_alu_reg(%s).%c", address.c_str(), chan);
         }
         if (!emit_glsl) {
             if (select < 248) fail(format("source select %u", select));
@@ -545,7 +549,7 @@ struct Translator {
             auto from_int = [](const std::string &expr) { return "intBitsToFloat(" + expr + ")"; };
             auto from_uint = [](const std::string &expr) { return "uintBitsToFloat(" + expr + ")"; };
             auto multiplier_mask = [&]() -> std::string {
-                if (!vulkan_abi || !detail::static_alu_multiplier(w0)) return {};
+                if (!detail::static_alu_multiplier(w0)) return {};
                 const uint32_t reg = (w0 >> 13) & 255u;
                 static_alu_regs[reg] = true;
                 return format(", alu_mask_%u.%c", reg, kChannels[(w0 >> 23) & 3u]);
@@ -887,7 +891,7 @@ struct Translator {
 
     void vertex_clause(uint32_t addr, uint32_t count) {
         if (use_ring_fetch()) return tex_clause(addr, count);
-        if (!vertex || !register_draw || !vulkan_abi || uint64_t(addr) * 8 + uint64_t(count) * 16 > size) {
+        if (!vertex || !register_draw || uint64_t(addr) * 8 + uint64_t(count) * 16 > size) {
             fail("unsupported vertex fetch clause");
             return;
         }
@@ -931,8 +935,7 @@ struct Translator {
                 line(format("if (act) { uint addr = floatBitsToUint(R[%u].%c) + %uu; vec4 fetched;",
                             src,kChannels[(w0 >> 24) & 3],(w2 & 65535)/4));
                 for (unsigned k = 0; k < 4; k++)
-                    line(vulkan_abi ? format("fetched.%c = read_block(15u, int((addr+%uu)/4u))[(addr+%uu)%%4u];",kChannels[k],k,k)
-                                    : format("fetched.%c = VB15(int((addr+%uu)/4u))[(addr+%uu)%%4u];",kChannels[k],k,k));
+                    line(format("fetched.%c = read_block(15u, int((addr+%uu)/4u))[(addr+%uu)%%4u];", kChannels[k], k, k));
                 for (unsigned k = 0; k < 4; k++) {
                     unsigned sel = (w1 >> (9 + k*3)) & 7;
                     if (sel < 6) line(format("R[%u].%c = ",dst,kChannels[k]) +
@@ -952,10 +955,8 @@ struct Translator {
                 touch(dst);
                 if (!emit_glsl) continue;
                 line("if (act) {");
-                line(vulkan_abi ? format("    vec4 t = read_block(%uu, floatBitsToInt(R[%u].%c) + %u);",
-                                         block, src, kChannels[src_sel], offset)
-                                : format("    vec4 t = %cB%u(floatBitsToInt(R[%u].%c) + %u);",
-                                         vertex ? 'V' : 'P', block, src, kChannels[src_sel], offset));
+                line(format("    vec4 t = read_block(%uu, floatBitsToInt(R[%u].%c) + %u);",
+                            block, src, kChannels[src_sel], offset));
                 for (uint32_t k = 0; k < 4; k++) {
                     uint32_t select = (w1 >> (9 + 3 * k)) & 7;
                     if (select == 7) continue;
@@ -966,7 +967,7 @@ struct Translator {
                 continue;
             }
             if (vertex && unit >= 160 && unit < 176) unit -= 160;
-            const bool zero = vulkan_abi && register_draw && !vertex && detail::tex_zero_result(op, w0, w1);
+            const bool zero = register_draw && !vertex && detail::tex_zero_result(op, w0, w1);
             if (op == 0x0E) {
                 if (unit >= 16) { fail(format("texture unit %u out of range", unit)); continue; }
                 uint32_t select = (w2 >> 20) & 7;
@@ -1003,85 +1004,29 @@ struct Translator {
                 fail(format("texture unit %u out of range", unit));
                 continue;
             }
-            if (!gradient) use.samplers |= 1u << unit;
             touch(src);
             touch(dst);
             bool load = op == 0x03, query = detail::tex_size_query(op);
             // GATHER4 ignores the instruction bias for both signs.
-            const bool gradient_lod = op == 0x06 && !vertex && vulkan_abi && resolve_view_class(unit, false).gradient_lod();
+            const bool gradient_lod = op == 0x06 && !vertex && resolve_view_class(unit, false).gradient_lod();
             if (((w1 >> 21) & 0x7F) && op != 0x0F && !gradient_lod && !detail::tex_measured_bias(op))
                 approximate("TEX instruction LOD bias");
             if ((w0 & (1 << 23)) || (w1 & (1 << 7))) approximate("TEX relative register");
             bool compare = op >= 0x18 && op <= 0x1F;
-            if (!vulkan_abi && !gradient && !query) {
-                (compare ? use.compare_samplers : use.plain_samplers) |= 1u << unit;
-                if (use.compare_samplers & use.plain_samplers) fail(format("mixed shadow and data sampler %u", unit));
-            } else if (!gradient && !query) {
-                (compare ? use.compare_samplers : use.plain_samplers) |= 1u << unit;
-            }
             uint32_t sampler_unit = abi::kSamplerlessSlot;
             if (!gradient && !load && !query) {
                 if (register_draw) {
                     sampler_unit = (w2 >> 15) & 31;
-                    if (sampler_unit >= 16 || (!vulkan_abi && (use.sampled & (1u << unit)) && use.sampler_ids[unit] != sampler_unit)) {
+                    if (sampler_unit >= 16) {
                         fail(format("resource %u requires sampler %u", unit, sampler_unit));
                         continue;
                     }
-                    use.sampled |= 1u << unit;
-                    use.sampler_ids[unit] = sampler_unit;
                 } else {
                     sampler_unit = unit;
                 }
             }
             const bool native_texels = load || query || op == 0x0F || ((w1 >> 28) & 3u) != 3u ||
                                        (register_draw && (w2 & 0x7fff));
-            if (!emit_glsl) {
-                if (gradient) {
-                    if (!set_gradient && vertex) fail("gradient query in vertex stage");
-                    continue;
-                }
-                if (vulkan_abi) {
-                    abi::ViewClass vc = resolve_view_class(unit, compare).instruction_view(op);
-                    if (!vc.is_valid()) {
-                        fail(format("invalid view class on texture unit %u", unit));
-                        continue;
-                    }
-                    if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query)
-                        vc.msaa = false;
-                    if (vc.dim == abi::ViewDim::D2Array && vc.msaa && !load && !query) {
-                        fail("filtered multisample array");
-                        continue;
-                    }
-                    if (vc.dim == abi::ViewDim::D2 && vc.msaa && !load && !query) {
-                        fail("filtered multisample depth/stencil");
-                        continue;
-                    }
-                    if (const char *error = tex_view_error(op, vc, vertex)) {
-                        fail(error);
-                        continue;
-                    }
-                    bool half_offset = false;
-                    if (register_draw && !query && (w2 & 0x7FFF)) {
-                        auto texel_offset = [&](unsigned shift) {
-                            int bits = (w2 >> shift) & 31;
-                            return bits >= 16 ? bits - 32 : bits;
-                        };
-                        int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                        if (vc.is_cube()) approximate("cube TEX offset");
-                        half_offset = !vc.is_cube() && !load && (((x | y | z) & 1) ||
-                                      (vc.dim == abi::ViewDim::D3 && (op == 0x13 || op == 0x17)));
-                    }
-                    const auto idx = record_vk_texture(unit, sampler_unit, vc, compare, op, w1);
-                    vk_textures[idx].native_texels |= native_texels || (vc.dim == abi::ViewDim::D3 && !(w1 & (1u << 30)));
-                    vk_textures[idx].level_zero_only &= (op == 0x13 || op == 0x17) && detail::tex_lod_bias(op, w1) == 0;
-                    vk_textures[idx].half_offset |= half_offset;
-                    vk_textures[idx].size_query |= query && !vc.msaa && vc.dim == abi::ViewDim::D2;
-                    vk_textures[idx].lod_query |= gradient_lod;
-                    if (!tex_supported(op)) fail(format("texture instruction %02X", op));
-                    else if (tex_gradients(op) && !((w1 >> 28) & 1)) approximate("unnormalized user gradients");
-                    continue;
-                }
-            }
             auto source_component = [&](uint32_t component, bool integer) -> std::string {
                 uint32_t select = (w2 >> (20 + 3 * component)) & 7;
                 if (select < 4)
@@ -1089,18 +1034,22 @@ struct Translator {
                 if (integer) return select == 5 ? "1" : "0";
                 return select == 5 ? "1.0" : "0.0";
             };
-            std::string coords = load ? "ivec4(" : "vec4(";
-            for (uint32_t k = 0; k < 4; k++) {
-                coords += (k ? ", " : "");
-                coords += source_component(k, load);
-            }
-            coords += ")";
+            auto coordinates = [&] {
+                std::string coords = load ? "ivec4(" : "vec4(";
+                for (uint32_t k = 0; k < 4; k++) {
+                    if (k) coords += ", ";
+                    coords += source_component(k, load);
+                }
+                return coords + ")";
+            };
             if (gradient) {
+                if (!set_gradient && vertex) { fail("gradient query in vertex stage"); continue; }
+                if (!emit_glsl) continue;
+                const auto coords = coordinates();
                 bool horizontal = op == 7 || op == 11;
                 if (set_gradient)
                     line(std::string("if (act) ") + (horizontal ? "gradH" : "gradV") + " = " + coords + ";");
                 else {
-                    if (vertex) { fail("gradient query in vertex stage"); continue; }
                     // The console's coarse derivative is the fine one of the quad's top-left pixel, which
                     // Vulkan's coarse derivative need not be. Without quad operations, the fine derivative across
                     // the quad's other axis of the first row's (column's) negated value and 0 elsewhere moves it
@@ -1121,49 +1070,54 @@ struct Translator {
                 }
                 continue;
             }
-            if (vulkan_abi) {
-                abi::ViewClass vc = resolve_view_class(unit, compare).instruction_view(op);
-                if (!vc.is_valid()) {
-                    fail(format("invalid view class on texture unit %u", unit));
-                    continue;
-                }
-                // Filtered reads of 2D multisample color use a single-sample view, as the control did.
-                if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query)
-                    vc.msaa = false;
-                if (vc.dim == abi::ViewDim::D2Array && vc.msaa && !load && !query) {
-                    fail("filtered multisample array");
-                    continue;
-                }
-                if (vc.dim == abi::ViewDim::D2 && vc.msaa && !load && !query) {
-                    fail("filtered multisample depth/stencil");
-                    continue;
-                }
-                if (const char *error = tex_view_error(op, vc, vertex)) {
-                    fail(error);
-                    continue;
-                }
-                std::string offset;
-                // Offsets are in half texels. Odd ones cannot be a constant offset and shift the coordinates instead,
-                // except for LD, which reads offset >> 1 texels away.
-                int half_x = 0, half_y = 0, half_z = 0;
-                if (register_draw && !query && (w2 & 0x7FFF)) {
-                    auto texel_offset = [&](unsigned shift) {
-                        int bits = (w2 >> shift) & 31;
-                        return bits >= 16 ? bits - 32 : bits;
-                    };
-                    int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                    if (vc.is_cube()) approximate("cube TEX offset");
-                    else if (!load && (((x | y | z) & 1) || (vc.dim == abi::ViewDim::D3 && (op == 0x13 || op == 0x17))))
-                        half_x = x, half_y = y, half_z = z;
-                    else offset = vc.dim == abi::ViewDim::D3 ? format("ivec3(%d,%d,%d)", x >> 1, y >> 1, z >> 1)
-                                                             : format("ivec2(%d,%d)", x >> 1, y >> 1);
-                }
-                uint32_t rec_idx = record_vk_texture(unit, sampler_unit, vc, compare, op, w1);
-                vk_textures[rec_idx].native_texels |= native_texels || (vc.dim == abi::ViewDim::D3 && !(w1 & (1u << 30)));
-                vk_textures[rec_idx].level_zero_only &= (op == 0x13 || op == 0x17) && detail::tex_lod_bias(op, w1) == 0;
-                vk_textures[rec_idx].half_offset |= (half_x | half_y | half_z) != 0;
-                vk_textures[rec_idx].size_query |= query && !vc.msaa && vc.dim == abi::ViewDim::D2;
-                vk_textures[rec_idx].lod_query |= gradient_lod;
+            abi::ViewClass vc = resolve_view_class(unit, compare).instruction_view(op);
+            if (!vc.is_valid()) {
+                fail(format("invalid view class on texture unit %u", unit));
+                continue;
+            }
+            // Filtered reads of 2D multisample color use a single-sample view.
+            if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query)
+                vc.msaa = false;
+            if (vc.dim == abi::ViewDim::D2Array && vc.msaa && !load && !query) {
+                fail("filtered multisample array");
+                continue;
+            }
+            if (vc.dim == abi::ViewDim::D2 && vc.msaa && !load && !query) {
+                fail("filtered multisample depth/stencil");
+                continue;
+            }
+            if (const char *error = tex_view_error(op, vc)) {
+                fail(error);
+                continue;
+            }
+            std::string offset;
+            // Offsets are in half texels. Odd ones cannot be a constant offset and shift the coordinates instead,
+            // except for LD, which reads offset >> 1 texels away.
+            int half_x = 0, half_y = 0, half_z = 0;
+            if (register_draw && !query && (w2 & 0x7FFF)) {
+                auto texel_offset = [&](unsigned shift) {
+                    int bits = (w2 >> shift) & 31;
+                    return bits >= 16 ? bits - 32 : bits;
+                };
+                int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
+                if (vc.is_cube()) approximate("cube TEX offset");
+                else if (!load && (((x | y | z) & 1) || (vc.dim == abi::ViewDim::D3 && (op == 0x13 || op == 0x17))))
+                    half_x = x, half_y = y, half_z = z;
+                else if (emit_glsl)
+                    offset = vc.dim == abi::ViewDim::D3 ? format("ivec3(%d,%d,%d)", x >> 1, y >> 1, z >> 1)
+                                                        : format("ivec2(%d,%d)", x >> 1, y >> 1);
+            }
+            uint32_t rec_idx = record_vk_texture(unit, sampler_unit, vc, compare, op, w1);
+            vk_textures[rec_idx].native_texels |= native_texels || (vc.dim == abi::ViewDim::D3 && !(w1 & (1u << 30)));
+            vk_textures[rec_idx].level_zero_only &= (op == 0x13 || op == 0x17) && detail::tex_lod_bias(op, w1) == 0;
+            vk_textures[rec_idx].half_offset |= (half_x | half_y | half_z) != 0;
+            vk_textures[rec_idx].size_query |= query && !vc.msaa && vc.dim == abi::ViewDim::D2;
+            vk_textures[rec_idx].lod_query |= gradient_lod;
+            if (!emit_glsl) {
+                if (!tex_supported(op)) fail(format("texture instruction %02X", op));
+                else if (tex_gradients(op) && !((w1 >> 28) & 1)) approximate("unnormalized user gradients");
+            } else {
+                const auto coords = coordinates();
                 const bool broadcast_depth = compare && vc.unorm_shadow_rrrr && !vk_textures[rec_idx].half_offset;
                 const char *arr = vk_image_array_name(vc);
                 std::string img_slot_expr = format("%s[tr.image_slot]", arr);
@@ -1597,153 +1551,7 @@ struct Translator {
                 }
                 if (implicit) line("    }");
                 line("}");
-                continue;
             }
-            uint32_t dim = sampler_dims ? sampler_dims[unit] : kSampler2D;
-            if (op == 0x05 && dim != kSampler2D) {
-                fail("sample count query on unmeasured texture type");
-                continue;
-            }
-            if (dim == kSamplerCubeArray) cube_index_mask |= 1u << unit;
-            if (dim == kSampler2DArrayMSAA && !load && !query) {
-                fail("filtered multisample array");
-                continue;
-            }
-            const char *prefix = vertex ? "vtex" : "tex";
-            std::string offset;
-            if (register_draw && !query && (w2 & 0x7FFF)) {
-                auto texel_offset = [&](unsigned shift) {
-                    int bits = (w2 >> shift) & 31;
-                    return bits >= 16 ? bits - 32 : bits;
-                };
-                int x = texel_offset(0), y = texel_offset(5), z = dim == kSampler3D ? texel_offset(10) : 0;
-                if (dim == kSamplerCube || dim == kSamplerCubeArray || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
-                else offset = dim == kSampler3D ? format("ivec3(%d,%d,%d)", x/2, y/2, z/2)
-                                                : format("ivec2(%d,%d)", x/2, y/2);
-            }
-            const char *suffix = offset.empty() ? "" : "Offset";
-            std::string offset_arg = offset.empty() ? "" : ", " + offset;
-            // Cube coordinates arrive in the hardware's (s, t, face) form.
-            bool msaa = dim == kSampler2DMSAA || dim == kSampler2DMSAARead;
-            const char *swizzle = dim == kSampler2D || msaa ? "xy" : dim == kSamplerCube ? "xyz)" : "xyz";
-            const char *cube = dim == kSamplerCube ? "cube_direction(" : "";
-            std::string args = format("%s%u, %sc.%s", prefix, unit, cube, swizzle);
-            if (dim == kSamplerCubeArray)
-                args = format("%s%u, vec4(cube_direction(c.xyz), cubeIndex%u)", prefix, unit, unit);
-            auto lod = [&](const char *level) {
-                return std::string("textureLod") + suffix + "(" + args + ", " + level + offset_arg + ")";
-            };
-            std::string fetch;
-            switch (op) {
-            case 0x03: // LD
-                if (dim == kSamplerCube || dim == kSamplerCubeArray) {
-                    fail("texel fetch from a cube texture");
-                    continue;
-                }
-                if (dim == kSampler2DMSAARead) {
-                    use.sample_loads |= 1u << unit;
-                    std::string xy = offset.empty() ? "c.xy" : "c.xy + " + offset;
-                    fetch = format("texelFetch(ms%u, %s, c.w)", unit, xy.c_str());
-                    break;
-                }
-                if (dim == kSampler2DArrayMSAA) {
-                    std::string xy = offset.empty() ? "c.xy" : "c.xy + " + offset;
-                    fetch = format("texelFetch(%s%u, ivec3(%s, (c.z << int(Map[%u].w >> 8)) + c.w), 0)",
-                                   prefix, unit, xy.c_str(), unit);
-                    break;
-                }
-                if (dim == kSampler2DMSAA) approximate("MSAA texel load from resolved color");
-                fetch = std::string("texelFetch") + suffix + "(" + args +
-                        (dim == kSampler2DMSAA ? ", 0" : ", c.w") + offset_arg + ")";
-                break;
-            case 0x04: case 0x05: break;
-            case 0x0F: break;
-            case 0x10:
-                fetch = vertex ? lod("0.0") : std::string("texture") + suffix + "(" + args + offset_arg + ")";
-                break;
-            case 0x11: fetch = lod("c.w"); break;
-            case 0x12:
-                fetch = vertex ? lod("c.w") : std::string("texture") + suffix + "(" + args + offset_arg + ", c.w)";
-                break;
-            case 0x13: fetch = lod("0.0"); break;
-            case 0x14:
-                if (dim == kSamplerCube || dim == kSamplerCubeArray || msaa) { fail("gradients for cube or multisample texture"); continue; }
-                {
-                    std::string axes = dim == kSampler3D ? "xyz" : "xy";
-                    fetch = "textureGrad" + std::string(suffix) + "(" + args + ", gradH." + axes + ", gradV." + axes + offset_arg + ")";
-                    if (!((w1 >> 28) & 1)) approximate("unnormalized user gradients");
-                }
-                break;
-            case 0x18: case 0x1B:
-                if (dim != kSampler2D || (op == 0x18 && vertex)) { fail("shadow sampler dimension or stage"); continue; }
-                args = format("%s%u, vec3(c.xy, clamp(c.w, 0.0, 1.0))", prefix, unit);
-                fetch = op == 0x18 ? "texture" + std::string(suffix) + "(" + args + offset_arg + ")" : lod("0.0");
-                fetch = "vec4(" + fetch + ")";
-                break;
-            default:
-                fail(format("texture instruction %02X", op));
-                continue;
-            }
-            // Evaluate implicit gradients with all four raster lanes present.
-            // Only the lanes selected by the guest clause update their GPRs.
-            bool implicit = register_draw && !vertex && (op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
-            line(implicit ? "{" : "if (act) {");
-            if (query) {
-                line(format("    int levels = textureQueryLevels(%s%u);", prefix, unit));
-                line("    int raw_mip = " + source_component(3, true) + ";");
-                const char *depth = dim == kSampler3D || dim == kSampler2DArray || dim == kSampler2DArrayMSAA || dim == kSamplerCubeArray ? "" : ", 0";
-                line(format("    ivec4 info = ivec4(textureSize(%s%u, clamp(raw_mip, 0, levels - 1))%s, levels);", prefix, unit, depth));
-                line("    if (uint(raw_mip) >= uint(levels)) info.xyz = ivec3(0);");
-                if (dim == kSampler2DArrayMSAA) line(format("info.z >>= int(Map[%u].w >> 8);", unit));
-                if (op == 0x05) line("    info.w = 1;");
-                line("    vec4 t = intBitsToFloat(info);");
-            } else {
-                line(std::string(load ? "    ivec4 c = " : "    vec4 c = ") + coords + ";");
-                // Unnormalized coordinates are in texels.
-                if (!load && !((w1 >> 28) & 1) && dim != kSamplerCube && dim != kSamplerCubeArray)
-                    line(format("    c.xy /= vec2(textureSize(%s%u, 0).xy);", prefix, unit));
-            }
-            // SDL GPU has no texture-view swizzle. Apply the GX2 map after sampling.
-            if (op == 0x0F) {
-                line(format("    vec4 t;\n    switch (Map[%u].x & 7u) {", unit));
-                for (uint32_t k = 0; k < 4; k++)
-                    line(format("    case %u: t = textureGather%s(%s%s, %u).zxyw; break;",
-                                k, suffix, args.c_str(), offset_arg.c_str(), k));
-                line("    case 4: t = vec4(0); break;\n    default: t = vec4(1); break;\n    }");
-            } else if (!query) {
-                line("    vec4 t = " + fetch + ";");
-                if (register_draw && dim == kSampler2D && !load && !compare) {
-                    line(format("    uint wrap = Map[%u].x >> 8; if (wrap != 0u) {", unit));
-                    std::string sampler = format("%s%u", prefix, unit);
-                    std::string level = "0.0";
-                    if (op == 0x11 || (op == 0x12 && vertex)) level = "c.w";
-                    if ((op == 0x10 || op == 0x12) && !vertex)
-                        level = "textureQueryLod(" + sampler + ", c.xy).y" + (op == 0x12 ? " + c.w" : "");
-                    if (op == 0x14)
-                        level = "log2(max(length(gradH.xy * vec2(textureSize(" + sampler + ",0))), "
-                                "length(gradV.xy * vec2(textureSize(" + sampler + ",0)))))";
-                    line(format("        uint limits = Map[%u].y >> 8; float lo = float(limits & 1023u) / 64.0;", unit));
-                    line("        float level = clamp(" + level + ", lo, max(lo,float(limits >> 10)/64.0));");
-                    line("        if (level > 0.0) wrap = (wrap & ~64u) | ((wrap >> 3) & 64u);");
-                    line("        level = min(level, float(textureQueryLevels(" + sampler + ")-1));");
-                    line("        if (((wrap >> 7) & 3u) == 0u) level = 0.0; else if (((wrap >> 7) & 3u) == 1u) level = floor(level + 0.5);");
-                    std::string tap = offset.empty() ? "ivec2(0)" : offset;
-                    std::string params = sampler + ", c.xy, " + tap + ", wrap, " + format("Border[%u]", unit);
-                    line("        t = border_level(" + params + ", int(level));");
-                    line("        if (fract(level) > 0.0) t = mix(t, border_level(" + params + ", int(ceil(level))), fract(level)); }");
-                }
-                if (!compare) line(format("    t = map_components(t, Map[%u]);", unit));
-            }
-            if (implicit) line("    if (act) {");
-            for (uint32_t k = 0; k < 4; k++) {
-                uint32_t select = (w1 >> (9 + 3 * k)) & 7;
-                if (select >= 6) continue;
-                std::string value = select < 4 ? format("t.%c", kChannels[select])
-                                  : select == 5 ? (query ? "intBitsToFloat(1)" : "1.0") : "0.0";
-                line(format("    R[%u].%c = %s;", dst, kChannels[k], value.c_str()));
-            }
-            if (implicit) line("    }");
-            line("}");
         }
     }
 
@@ -1773,7 +1581,7 @@ struct Translator {
                 value += select < 4 ? format("R[%u].%c", reg + n, kChannels[select]) : select == 5 ? "1.0" : "0.0";
             }
             value += ")";
-            if (vertex && type == 1 && index == 60) line(vulkan_abi ? "exported_position = " + value + ";" : "gl_Position = " + value + ";");
+            if (vertex && type == 1 && index == 60) line("exported_position = " + value + ";");
             else if (vertex && type == 1 && index == 61 && vertex_point_size) line("point_extent = " + value + ".x;");
             else if (vertex && type == 1 && clip_exports.handles(index)) {
                 for (unsigned bank = 0; bank < 2; ++bank)
@@ -1939,8 +1747,7 @@ struct Translator {
                     if (op == 6) line("int left = -1, step = 0;");
                     else {
                         use.flow_constants = true;
-                        line(format(vulkan_abi ? "uint cfg = read_loop(%uu).%c; int left = int(cfg & 4095u), step = %s;"
-                                               : "uint cfg = Loop[%u].%c; int left = int(cfg & 4095u), step = %s;",
+                        line(format("uint cfg = read_loop(%uu).%c; int left = int(cfg & 4095u), step = %s;",
                                     cf_const/4, kChannels[cf_const%4], op == 7 ? "0" : "int(cfg) >> 24"));
                     }
                     line("if (left == 0 || !(" + condition + ")) {"); pops(pop); target();
@@ -2109,7 +1916,7 @@ struct Translator {
                     if (op == 6) line("for (; loop_steps < 1048576u; loop_steps++) {");
                     else {
                         use.flow_constants = true;
-                        line(format(vulkan_abi ? "uint cfg = read_loop(%uu).%c;" : "uint cfg = Loop[%u].%c;",
+                        line(format("uint cfg = read_loop(%uu).%c;",
                                     cf_const/4, kChannels[cf_const%4]));
                         line("for (int i = 0; i < int(cfg & 4095u); ++i) {");
                         if (op == 4)
@@ -2423,313 +2230,6 @@ std::string cube_index_state(uint32_t mask, bool declare) {
         if (mask & (1u << unit)) text += format("%scubeIndex%u = 0.0;\n", declare ? "float " : "", unit);
     return text;
 }
-
-std::string preamble(uint32_t registers, bool dispatched, uint32_t cube_indices) {
-    return "#version 450 core\n#extension GL_EXT_samplerless_texture_functions : enable\n" + format("vec4 R[%u];\n", registers) +
-           cube_index_state(cube_indices, true) + "vec4 PV = vec4(0.0);\n"
-           "float PS = 0.0;\n"
-           "vec4 gradH = vec4(0), gradV = vec4(0);\n"
-           "ivec4 AR = ivec4(0); int aL = 0;\n"
-           "bool act = true, pred = false;\n"
-           + format("bool stk[%u];\n", dispatched ? 256 : 16) +
-           "int sp = 0;\n"
-           "uint loop_steps = 0u;\n"
-           "int mul_high(int a, int b) { int hi, lo; imulExtended(a, b, hi, lo); return hi; }\n"
-           "uint mul_high(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n" +
-           std::string(kAluHelpers) +
-           "vec4 map_components(vec4 color, uvec4 selectors) {\n"
-           "    selectors &= 7u;\n"
-           "    float c[6] = float[](color.r, color.g, color.b, color.a, 0.0, 1.0);\n"
-           "    return vec4(c[selectors.r], c[selectors.g], c[selectors.b], c[selectors.a]);\n"
-           "}\n"
-           "int border_index(int i, int size, uint mode) {\n"
-           "    if (mode == 0u) return (i % size + size) % size;\n"
-           "    if (mode == 1u) { int p = (i % (2*size) + 2*size) % (2*size); return min(p, 2*size-1-p); }\n"
-           // Modes 3, 5 and 7 mirror once before they clamp.
-           "    if ((mode & 1u) != 0u && i < 0) i = -1 - i;\n"
-           "    return mode == 2u || mode == 3u ? clamp(i, 0, size-1) : i;\n"
-           "}\n"
-           "vec4 border_tap(sampler2D tex, ivec2 pos, ivec2 size, uint wrap, vec4 border, int mip) {\n"
-           "    pos = ivec2(border_index(pos.x,size.x,wrap & 7u), border_index(pos.y,size.y,(wrap >> 3) & 7u));\n"
-           "    if (any(lessThan(pos,ivec2(0))) || any(greaterThanEqual(pos,size))) return border;\n"
-           "    return texelFetch(tex,pos,mip);\n"
-           "}\n"
-           "vec4 border_level(sampler2D tex, vec2 uv, ivec2 offset, uint wrap, vec4 border, int mip) {\n"
-           "    ivec2 size = textureSize(tex,mip); vec2 p = uv * vec2(size) + vec2(offset);\n"
-           // Half borders (modes 4 and 5) clamp to the outer texel edge, where linear taps take half the border.
-           "    uvec2 mode = uvec2(wrap & 7u, (wrap >> 3) & 7u);\n"
-           "    p = mix(p, abs(p), equal(mode, uvec2(5u)));\n"
-           "    p = mix(p, clamp(p,vec2(0.0),vec2(size)), equal(mode | 1u, uvec2(5u)));\n"
-           "    if ((wrap & 64u) == 0u) return border_tap(tex,ivec2(floor(p)),size,wrap,border,mip);\n"
-           "    p -= 0.5; ivec2 i = ivec2(floor(p)); vec2 f = fract(p);\n"
-           "    vec4 a = mix(border_tap(tex,i,size,wrap,border,mip),border_tap(tex,i+ivec2(1,0),size,wrap,border,mip),f.x);\n"
-           "    vec4 b = mix(border_tap(tex,i+ivec2(0,1),size,wrap,border,mip),border_tap(tex,i+ivec2(1),size,wrap,border,mip),f.x);\n"
-           "    return mix(a,b,f.y);\n"
-           "}\n"
-           // The hardware's cube map form: (t, s, 2 * major axis, face), each scaled by the major axis. Ties go to z, then y, then x.
-           "vec4 cube_address(vec3 d, vec4 p) {\n"
-           "    d = mix(d, vec3(0.0), equal(floatBitsToUint(d) & 0x7f800000u, uvec3(0u)));\n"
-           "    vec3 a = abs(d);\n"
-           "    vec4 n = uintBitsToFloat(floatBitsToUint(p) ^ 0x80000000u);\n"
-           "    if (a.z >= a.x && a.z >= a.y) return floatBitsToInt(d.z) >= 0 ? vec4(n.y, p.w, 2.0 * d.z, 4.0) : vec4(n.y, n.w, 2.0 * d.z, 5.0);\n"
-           "    if (a.y >= a.x) return floatBitsToInt(d.y) >= 0 ? vec4(p.x, p.w, 2.0 * d.y, 2.0) : vec4(n.x, p.w, 2.0 * d.y, 3.0);\n"
-           "    return d.x < 0.0 ? vec4(n.y, p.z, 2.0 * d.x, 1.0) : vec4(n.y, n.z, 2.0 * d.x, 0.0);\n"
-           "}\n"
-           // The reverse, from the (s, t, face) a cube fetch receives, with s and t in 1 to 2.
-           "vec3 cube_direction(vec3 c) {\n"
-           "    float s = (c.x - 1.5) * 2.0, t = (c.y - 1.5) * 2.0;\n"
-           // Keep the face's axis strictly longest, since Vulkan picks tied faces as it likes.
-           "    s *= 0.99999994; t *= 0.99999994;\n"
-           "    int face = int(clamp(c.z + 1.0 / 128.0, 0.0, 5.0));\n"
-           "    if (face == 0) return vec3(1.0, -t, -s);\n"
-           "    if (face == 1) return vec3(-1.0, -t, s);\n"
-           "    if (face == 2) return vec3(s, 1.0, t);\n"
-           "    if (face == 3) return vec3(s, -1.0, -t);\n"
-           "    if (face == 4) return vec3(s, -t, 1.0);\n"
-           "    return vec3(-s, -t, -1.0);\n"
-           "}\n";
-}
-
-std::string uniforms(const ShaderUse &use, char stage) {
-    std::string text;
-    const bool compute = stage == 'C', vertex = stage != 'P';
-    if (compute) stage = 'V';
-    unsigned binding = std::popcount(use.samplers);
-    for (unsigned unit = 0; unit < 16; unit++)
-        if (use.sample_loads & (1u << unit))
-            text += format("layout(set = %u, binding = %u) uniform texture2DMS ms%u;\n",
-                           vertex ? 0 : 2, binding++, unit);
-    text += format("layout(std140, set = %u, binding = 0) uniform Params { vec4 Alpha; vec4 Viewport; "
-                   "uvec4 Base; uvec4 Map[16]; uvec4 Loop[8]; uint Bools; vec4 Border[16]; };\n",
-                   compute ? 2 : vertex ? 1 : 3);
-    if (!use.registers && !use.blocks) return text;
-    // The draw starts with its constant registers and one offset/length per block.
-    text += format("layout(std430, set = %u, binding = %u) readonly buffer %cUniforms { vec4 Data[]; };\n",
-                   vertex ? 0 : 2, binding, stage);
-    if (use.registers) text += format("#define %cR(i) Data[Base.x + uint(i)]\n", stage);
-    uint32_t descriptor = use.registers ? use.register_count : 0;
-    for (uint32_t block = 0; block < std::size(use.block_entries); block++) {
-        if (!(use.blocks & (1u << block))) continue;
-        text += format("vec4 %cB%u(int i) { uvec2 d = floatBitsToUint(Data[Base.x + %uu]).xy; "
-                       "return uint(i) < d.y ? Data[Base.x + d.x + uint(i)] : vec4(0); }\n",
-                       stage, block, descriptor++);
-    }
-    return text;
-}
-
-} // namespace
-
-TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSource &pixel,
-                                    const uint32_t sampler_dims[16], const uint32_t vertex_sampler_dims[16],
-                                    uint32_t unsigned_color_targets) {
-    TranslatedProgram out;
-
-    Translator vs;
-    vs.code = vertex.code;
-    vs.size = vertex.size;
-    vs.vertex = true;
-    vs.sampler_dims = vertex_sampler_dims;
-    vs.register_draw = vertex.vertex_id;
-    vs.ring_stage = vertex.ring_stage;
-    vs.run();
-    if (vs.use.ring_read) {
-        if (vs.use.blocks & (1u << 15)) vs.fail("ring fetch and uniform block 15");
-        vs.use.blocks |= 1u << 15;
-        vs.use.block_entries[15] = 1u << 20;
-    }
-    Translator ps;
-    ps.code = pixel.code;
-    ps.size = pixel.size;
-    ps.vertex = false;
-    ps.sampler_dims = sampler_dims;
-    ps.register_draw = vertex.vertex_id;
-    ps.run();
-    std::copy_n(vs.use.block_entries, std::size(vs.use.block_entries), vs.use.referenced_entries);
-    std::copy_n(ps.use.block_entries, std::size(ps.use.block_entries), ps.use.referenced_entries);
-    if (!vertex.vertex_id) {
-        for (unsigned block = 0; block < 16; block++) {
-            vs.use.block_entries[block] = std::max((vertex.block_sizes[block] + 15) / 16, 16u);
-            ps.use.block_entries[block] = std::max((pixel.block_sizes[block] + 15) / 16, 16u);
-        }
-    }
-    out.error = !vs.error.empty() ? "vertex shader: " + vs.error : !ps.error.empty() ? "pixel shader: " + ps.error : "";
-    for (const Translator *stage : {&vs, &ps})
-        for (const auto &feature : stage->approximations)
-            out.unsupported.push_back((stage->vertex ? "VS " : "PS ") + feature);
-    out.vertex_use = vs.use;
-    out.pixel_use = ps.use;
-
-    // Vertex outputs and pixel inputs are matched by semantic number.
-    uint32_t param_semantics[32];
-    for (uint32_t n = 0; n < 32; n++) param_semantics[n] = (vertex.regs[4 + n / 4] >> (8 * (n % 4))) & 0xFF;
-
-    uint32_t attribute_count = std::min<uint32_t>(vertex.regs[16], 32);
-    uint32_t input_count = std::min<uint32_t>(pixel.regs[4], 32);
-    // Inputs land in the low registers before the program runs.
-    vs.use.working_registers = std::max(vs.use.working_registers, attribute_count + 1);
-    bool geometry = vertex.ring_stage == RingStage::Geometry;
-    if (geometry) vs.use.working_registers = std::max(vs.use.working_registers, 2u);
-    const bool ps_front_face = ((pixel.regs[3] >> 8) & 1u) != 0u;
-    const uint32_t ps_ff_addr = (pixel.regs[3] >> 12) & 31u;
-    ps.use.working_registers = std::max({ps.use.working_registers, input_count,
-                                         ((pixel.regs[2] >> 10) & 31) + 1,
-                                         ps_front_face ? (ps_ff_addr + 1u) : 0u});
-    out.vertex_use = vs.use;
-    out.pixel_use = ps.use;
-    std::string text = preamble(vs.use.working_registers, vs.dispatched, vs.cube_index_mask) + uniforms(vs.use, 'V');
-    size_t sampler_start = text.size();
-    for (uint32_t unit = 0; unit < 16; unit++) {
-        if (!(vs.use.samplers & (1u << unit))) continue;
-        uint32_t dim = vertex_sampler_dims ? vertex_sampler_dims[unit] : kSampler2D;
-        const char *type = dim == kSamplerCubeArray ? "samplerCubeArray" : dim == kSamplerCube ? "samplerCube" : (dim == kSampler2DArray || dim == kSampler2DArrayMSAA) ? "sampler2DArray" : dim == kSampler3D ? "sampler3D" : "sampler2D";
-        if (vs.use.compare_samplers & (1u << unit)) type = "sampler2DShadow";
-        text += format("layout(set = 0, binding = %u) uniform %s vtex%u;\n",
-                       std::popcount(vs.use.samplers & ((1u << unit) - 1)), type, unit);
-    }
-    if (vs.use.streams) {
-        unsigned inputs = std::popcount(vs.use.samplers) + std::popcount(vs.use.sample_loads) + bool(vs.use.registers || vs.use.blocks);
-        auto &compute = out.stream_compute;
-        compute = preamble(vs.use.working_registers, vs.dispatched, vs.cube_index_mask) + "#define GX2_CAPTURE\n" + uniforms(vs.use, 'C');
-        compute += text.substr(sampler_start);
-        compute += format("layout(std430,set=0,binding=%u) readonly buffer Vertices { vec4 inputs[]; };\n", inputs);
-        compute += "layout(std430,set=1,binding=0) buffer Capture { uint words[]; };\n"
-                   "layout(std140,set=2,binding=1) uniform Streams { uvec4 start, stride; uint vertices; };\n"
-                   "layout(local_size_x=64) in;\n"
-                   "void stream_word(uint slot, uint offset, uint value) {\n"
-                   "    if (offset < stride[slot]) words[start[slot] + gl_GlobalInvocationID.x * stride[slot] + offset] = value;\n"
-                   "}\nuint emitted = 0u; vec4 captured_position;\n#define gl_Position captured_position\n";
-        for (unsigned i = 0; i < 32; i++)
-            if (vs.use.params & (1u << i)) compute += format("vec4 param%u;\n", i);
-        compute += "void fetch_attributes() {\n";
-        for (unsigned i = 0; i < attribute_count; i++)
-            compute += format("R[%u] = inputs[gl_GlobalInvocationID.x * %uu + %uu];\n", i+1, attribute_count+1, i+1);
-        compute += format("}\nvoid main() { if (gl_GlobalInvocationID.x >= vertices) return;\n"
-                          "for (int i=0; i<%u; i++) R[i]=vec4(0);\nR[0]=inputs[gl_GlobalInvocationID.x * %uu];\n",
-                          vs.use.working_registers, geometry ? 2 : attribute_count+1);
-        if (geometry) compute += "R[1]=inputs[gl_GlobalInvocationID.x * 2u + 1u];\n";
-        compute += vs.body + "}\n";
-    }
-    for (uint32_t n = 0; n < attribute_count; n++) text += format("layout(location = %u) in vec4 attr%u;\n", n, n);
-    for (uint32_t n = 0; n < 32; n++) {
-        if (!(vs.use.params & (1u << n))) continue;
-        text += format("vec4 param%u;\nlayout(location = %u) out vec4 varying%u;\n", n, n, n);
-    }
-    text += "void fetch_attributes() {\n";
-    for (uint32_t n = 0; n < attribute_count; n++) {
-        out.attribute_semantics.push_back(vertex.regs[17 + n] & 0xFF);
-        text += format("    R[%u] = attr%u;\n", n + 1, n);
-    }
-    text += "}\nvoid run_vertex(int index) {\n";
-    text += cube_index_state(vs.cube_index_mask, false);
-    text += format("    for (int i = 0; i < %u; i++) R[i] = vec4(0.0);\n", vs.use.working_registers);
-    if (vertex.vertex_id)
-        text += "    uint id = uint(gl_InstanceIndex);\n"
-                "    R[0] = uintBitsToFloat(uvec4(uint(index), Base.y == 0u ? 0u : id / Base.y,"
-                " Base.z == 0u ? 0u : id / Base.z, id));\n";
-    if (vertex.ring_stage == RingStage::Copy)
-        text += format("R[0].x = uintBitsToFloat(uint(index) * %uu);\n",vertex.copy_stride);
-    if (vertex.rectangle)
-        text += "    AR = ivec4(0); sp = aL = 0; act = true; pred = false; PV = vec4(0); PS = 0.0; loop_steps = 0u;\n";
-    text += vs.body + "}\nvoid main() {\n";
-    if (vertex.rectangle) {
-        // Each generated index encodes the first guest vertex and a corner.
-        text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"
-                "    if (corner != 3) { run_vertex(base + corner); } else {\n"
-                "        run_vertex(base); vec4 pos = gl_Position;\n";
-        for (unsigned n = 0; n < 32; n++)
-            if (vs.use.params & (1u << n)) text += format("        vec4 p%u = param%u;\n", n, n);
-        text += "        run_vertex(base + 1); pos -= gl_Position;\n";
-        for (unsigned n = 0; n < 32; n++)
-            if (vs.use.params & (1u << n)) text += format("        p%u -= param%u;\n", n, n);
-        text += "        run_vertex(base + 2); gl_Position += pos;\n";
-        for (unsigned n = 0; n < 32; n++)
-            if (vs.use.params & (1u << n)) text += format("        param%u += p%u;\n", n, n);
-        text += "    }\n";
-    } else if (vertex.points) text += "    run_vertex(gl_VertexIndex >> 2);\n";
-    else text += "    run_vertex(gl_VertexIndex);\n";
-    for (uint32_t n = 0; n < 32; n++)
-        if (vs.use.params & (1u << n)) text += format("    varying%u = param%u;\n", n, n);
-    text += "    gl_Position.xy = gl_Position.xy * Viewport.xy + gl_Position.w * Viewport.zw;\n";
-    if (vertex.points)
-        text += "    vec2 corner[4] = vec2[](vec2(-1,-1), vec2(1,-1), vec2(1,1), vec2(-1,1));\n"
-                "    gl_Position.xy += corner[gl_VertexIndex & 3] * Alpha.zw * gl_Position.w;\n";
-    if (!vertex.zero_to_one) text += "    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n";
-    if (vertex.clip_disabled) text += "    gl_Position.z = clamp(gl_Position.z, 0.0, gl_Position.w);\n";
-    text += "    gl_PointSize = 1.0;\n}\n";
-    out.vertex = text;
-
-    text = preamble(ps.use.working_registers, ps.dispatched, ps.cube_index_mask) + uniforms(ps.use, 'P');
-    if (ps.register_draw && (ps.defers_kill || ps.body.find("!killed") != std::string::npos)) text += "bool killed = false;\n";
-    if (ps.body.find("quad_active(") != std::string::npos)
-        text += "bool quad_active(bool activeLane) {\n"
-                "    float lane = float(activeLane);\n"
-                "    float row = max(lane, abs(dFdxFine(lane)));\n"
-                "    return max(row, abs(dFdyFine(row))) != 0.0;\n}\n";
-    for (uint32_t unit = 0; unit < 16; unit++) {
-        if (!(ps.use.samplers & (1u << unit))) continue;
-        uint32_t dim = sampler_dims[unit];
-        const char *type = dim == kSamplerCubeArray ? "samplerCubeArray" : dim == kSamplerCube ? "samplerCube" : (dim == kSampler2DArray || dim == kSampler2DArrayMSAA) ? "sampler2DArray" : dim == kSampler3D ? "sampler3D" : "sampler2D";
-        if (ps.use.compare_samplers & (1u << unit)) type = "sampler2DShadow";
-        text += format("layout(set = 2, binding = %u) uniform %s tex%u;\n",
-                       std::popcount(ps.use.samplers & ((1u << unit) - 1)), type, unit);
-    }
-    std::string inputs;
-    uint32_t declared[8] = {};
-    for (uint32_t n = 0; n < input_count; n++) {
-        uint32_t semantic = pixel.regs[5 + n] & 0xFF;
-        uint32_t location = 0;
-        while (location < 32 && (!(vs.use.params & (1u << location)) || param_semantics[location] != semantic))
-            location++;
-        if (location == 32) {
-            inputs += format("    R[%u] = vec4(0.0, 0.0, 0.0, 1.0);\n", n);
-            continue;
-        }
-        bool flat = vertex.vertex_id && (pixel.regs[5 + n] & (1 << 10));
-        out.pixel_use.flat |= flat;
-        if (!(declared[semantic / 32] & (1u << (semantic % 32))))
-            text += format("layout(location = %u) %sin vec4 sem%u;\n", location, flat ? "flat " : "", semantic);
-        declared[semantic / 32] |= 1u << (semantic % 32);
-        inputs += format("    R[%u] = sem%u;\n", n, semantic);
-    }
-    // The fragment position can be requested in a register of its own.
-    if ((pixel.regs[2] >> 8) & 1)
-        inputs += format("    R[%u] = vec4(gl_FragCoord.xyz, 1.0 / gl_FragCoord.w);\n", (pixel.regs[2] >> 10) & 31);
-    if (ps_front_face) {
-        static constexpr char kChan[4] = {'x', 'y', 'z', 'w'};
-        const uint32_t ff_chan = (pixel.regs[3] >> 9) & 3u;
-        const bool ff_all_bits = ((pixel.regs[3] >> 11) & 1u) != 0u;
-        inputs += format("    R[%u].%c = %s;\n", ps_ff_addr, kChan[ff_chan],
-                         ff_all_bits ? "uintBitsToFloat(gl_FrontFacing ? 1u : 0u)"
-                                     : "(gl_FrontFacing ? 1.0 : -1.0)");
-    }
-    for (uint32_t n = 0; n < 8; n++) {
-        if (!(ps.use.colors & (1u << n))) continue;
-        uint32_t location = std::popcount(ps.use.colors & ((1u << n) - 1));
-        if (unsigned_color_targets & (1u << n))
-            text += format("vec4 color%u;\nlayout(location = %u) out uvec4 uintColor%u;\n", n, location, n);
-        else
-            text += format("layout(location = %u) out vec4 color%u;\n", location, n);
-    }
-    text += "bool alpha_passes(float a) {\n"
-            "    float alpha_ref = Alpha.y;\n"
-            "    switch (int(Alpha.x)) {\n"
-            "    case 0: return false;\n    case 1: return a < alpha_ref;\n    case 2: return a == alpha_ref;\n"
-            "    case 3: return a <= alpha_ref;\n    case 4: return a > alpha_ref;\n    case 5: return a != alpha_ref;\n"
-            "    case 6: return a >= alpha_ref;\n    default: return true;\n    }\n}\n";
-    text += format("void main() {\n    for (int i = 0; i < %u; i++) R[i] = vec4(0.0);\n", ps.use.working_registers) + inputs;
-    if (ps.body.find("gl_FragDepth =") != std::string::npos) text += "    gl_FragDepth = gl_FragCoord.z;\n";
-    text += ps.body;
-    if (ps.defers_kill) text += "    if (killed) discard;\n";
-    if (ps.use.colors & 1) text += "    if (!alpha_passes(color0.a)) discard;\n";
-    for (uint32_t n = 0; n < 8; n++)
-        if ((ps.use.colors & unsigned_color_targets) & (1u << n))
-            text += format("    uintColor%u = floatBitsToUint(color%u);\n", n, n);
-    text += "}\n";
-    out.pixel = text;
-    return out;
-}
-
-namespace {
 
 std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs, bool is_compute,
                         uint32_t attribute_count) {
@@ -3245,7 +2745,6 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     vs.sampler_dims = input.sampler_dims;
     vs.register_draw = input.register_draw;
     vs.ring_stage = input.ring_stage;
-    vs.vulkan_abi = true;
     vs.emit_glsl = emit_glsl;
     vs.vertex_point_size = input.vertex_point_size;
     vs.clip_exports = input.clip_exports;
@@ -3437,7 +2936,6 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     ps.vertex = false;
     ps.sampler_dims = input.sampler_dims;
     ps.register_draw = input.register_draw;
-    ps.vulkan_abi = true;
     ps.emit_glsl = emit_glsl;
     ps.vk_texture_classes = input.texture_classes;
     ps.run();
@@ -3643,7 +3141,6 @@ StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input,
     cs.sampler_dims = input.sampler_dims;
     cs.register_draw = input.register_draw;
     cs.ring_stage = input.ring_stage;
-    cs.vulkan_abi = true;
     cs.emit_glsl = emit_glsl;
     cs.vk_texture_classes = input.texture_classes;
     cs.run();

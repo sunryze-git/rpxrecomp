@@ -96,51 +96,6 @@ enum class RingStage { None, Export, Geometry, Copy };
 
 enum SamplerDim : uint32_t { kSampler2D, kSampler2DArray, kSamplerCube, kSampler3D, kSampler2DMSAA, kSampler2DMSAARead, kSampler2DArrayMSAA, kSamplerCubeArray, kSamplerCount };
 
-// Legacy SDL GPU path structs (kept until V5 cutover).
-struct ShaderSource {
-    const uint8_t *code;
-    uint32_t size;
-    // The shader structure's register words, in host byte order.
-    const uint32_t *regs;
-    // Byte size of each uniform block the shader declares.
-    uint32_t block_sizes[16];
-    bool vertex_id = false, rectangle = false, clip_disabled = false, zero_to_one = false;
-    bool points = false;
-    RingStage ring_stage = RingStage::None;
-    uint32_t copy_stride = 0;
-};
-
-struct ShaderUse {
-    uint32_t samplers = 0, blocks = 0, params = 0, colors = 0;
-    uint32_t sampled = 0;
-    uint32_t compare_samplers = 0, plain_samplers = 0;
-    uint32_t sample_loads = 0;
-    uint32_t streams = 0;
-    bool ring_read = false;
-    bool flow_constants = false;
-    uint32_t block_entries[32]{};
-    uint32_t referenced_entries[32]{};
-    uint8_t sampler_ids[16]{};
-    bool registers = false;
-    bool flat = false;
-    // How many uniform registers and working registers the shader can touch.
-    uint32_t register_count = 0, working_registers = 1;
-};
-
-struct TranslatedProgram {
-    std::string vertex, pixel, stream_compute;
-    // Empty when the whole program translated.
-    std::string error;
-    std::vector<std::string> unsupported;
-    ShaderUse vertex_use, pixel_use;
-    // Attribute input n of the vertex shader takes the stream with this location.
-    std::vector<uint32_t> attribute_semantics;
-};
-
-TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSource &pixel,
-                                    const uint32_t sampler_dims[16], const uint32_t vertex_sampler_dims[16] = nullptr,
-                                    uint32_t unsigned_color_targets = 0);
-
 // Vulkan 1.3 ABI v1 separate stage translation inputs and outputs.
 // POS1..3 pack the enabled miscellaneous and distance vectors in order.
 struct ClipExports {
