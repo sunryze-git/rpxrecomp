@@ -70,14 +70,12 @@ Column {
         return NandStore.lastJob === job && !NandStore.succeeded && NandStore.job !== job ? NandStore.result : ""
     }
 
-    Row {
+    Text {
         width: parent.width
         bottomPadding: Theme.s1
-        Text {
-            text: "Step " + guide.activeStep + " of 3"
-            color: Theme.muted
-            font.pixelSize: Theme.tLabel
-        }
+        text: "Step " + guide.activeStep + " of 3"
+        color: Theme.muted
+        font.pixelSize: Theme.tLabel
     }
 
     // A problem with its remedy first, then the path it is about.
