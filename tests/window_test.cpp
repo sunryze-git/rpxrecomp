@@ -1411,7 +1411,7 @@ int main(int argc, char **argv) {
     hold_build(false);
     CHECK(QTest::qWaitFor([&] { return nand->progressPercent() == 32; }, 5000));
     CHECK(find("Part 2 of 2: shaders") && find("Preparing shaders, 1 of 4") && find("32%"));
-    CHECK(find("The game starts when this is done. You can hide this meanwhile. If you cancel, the game stays compiled."));
+    CHECK(find("If you cancel, the game stays compiled."));
     press(Qt::Key_Left);
     CHECK(focused() == "Cancel");
     press(Qt::Key_Return);

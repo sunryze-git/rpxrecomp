@@ -172,11 +172,8 @@ CafeDialog {
             Text {
                 width: parent.width
                 topPadding: Theme.s2
-                text: (NandStore.held ? "The game starts when this is done. You can hide this meanwhile."
-                    : NandStore.pendingPlay && NandStore.pendingPlay === NandStore.rebuildingId ? "The game starts when this is done. Hide keeps the launch scheduled."
-                    : NandStore.job === "import" ? "You can hide this and keep using Cafe. The game will be in your library."
-                    : "You can hide this and keep using Cafe.")
-                    + (NandStore.preparingShaders ? " If you cancel, the game stays compiled." : "")
+                visible: NandStore.preparingShaders
+                text: "If you cancel, the game stays compiled."
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
                 wrapMode: Text.WordWrap
