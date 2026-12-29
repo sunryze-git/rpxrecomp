@@ -199,7 +199,6 @@ pub struct PowerPc {
     pub patches: PatchFiles,
     /// Infer from the OS title when absent. Some(None) disables coreinit.
     pub coreinit: Option<Option<Coreinit>>,
-    pub real_gx2: Option<bool>,
     pub use_nand: bool,
     pub build: bool,
     pub keep: bool,
@@ -225,7 +224,6 @@ impl Default for PowerPc {
             hooks: BTreeSet::new(),
             patches: Vec::new(),
             coreinit: None,
-            real_gx2: None,
             use_nand: false,
             build: true,
             keep: false,
@@ -265,12 +263,11 @@ impl PowerPc {
             .system_libraries
             .or_else(|| storage.and_then(title::system_libraries_of));
         let system_libraries = system_libraries.as_deref();
-        let has_real_gx2 = system_libraries
+        let has_gx2 = system_libraries
             .is_some_and(|d| d.join("gx2.rpl").is_file() && d.join("tcl.rpl").is_file());
-        options.real_gx2 = self.real_gx2.unwrap_or(has_real_gx2);
         let coreinit = match self.coreinit {
             Some(explicit) => explicit,
-            None if options.real_gx2
+            None if has_gx2
                 && system_libraries.is_some_and(|d| d.join("coreinit.rpl").is_file()) =>
             {
                 Some(Coreinit::All)
@@ -303,15 +300,12 @@ impl PowerPc {
                     all_of_coreinit,
                     &mut discovered,
                 )?);
-                if options.real_gx2 {
-                    title::add_graphics(&mut inputs, dir)?;
+                if has_gx2 {
+                    title::add_graphics(&mut inputs, dir);
                 }
                 if coreinit.is_some() {
                     inputs.push(title::coreinit(dir)?);
                 }
-            }
-            None if options.real_gx2 => {
-                return Err("--gx2 real needs the OS title or --system-libs".into());
             }
             None if coreinit.is_some() => {
                 return Err("--coreinit needs the OS title or --system-libs".into());
@@ -388,20 +382,18 @@ impl PowerPc {
             return Err("missing RPX program".into());
         }
         let output = output.map_or_else(|| cache::program_dir(&inputs[0]), Ok)?;
-        options.real_gx2 = self.real_gx2.unwrap_or(false);
         let coreinit = self.coreinit.flatten();
         options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
-        if coreinit.is_some() || options.real_gx2 {
-            let dir = self
-                .system_libraries
-                .or_else(|| inputs[0].parent().map(Path::to_path_buf))
-                .unwrap_or_default();
-            if options.real_gx2 {
-                title::add_graphics(&mut inputs, &dir)?;
-            }
-            if coreinit.is_some() {
-                inputs.push(title::coreinit(&dir)?);
-            }
+        let dir = self
+            .system_libraries
+            .or_else(|| inputs[0].parent().map(Path::to_path_buf))
+            .unwrap_or_default();
+        let mut discovered = HashMap::new();
+        if title::uses_graphics(&inputs, &mut discovered)? {
+            title::add_graphics(&mut inputs, &dir);
+        }
+        if coreinit.is_some() {
+            inputs.push(title::coreinit(&dir)?);
         }
         let target = new_build(&output, self.keep || !self.build)?;
         check(&target, &options.app, false, &inputs)?;
@@ -412,7 +404,7 @@ impl PowerPc {
             coreinit.as_ref(),
             &self.hooks,
             &self.patches,
-            HashMap::new(),
+            discovered,
             inputs.len(),
         )?;
         if !self.build {
@@ -564,6 +556,7 @@ fn recompile(
     }
 
     let mut loaded = load(inputs, coreinit, discovered)?;
+    title::check_graphics(&loaded)?;
     for (file, patch) in patches {
         let applied = patch.apply(&mut loaded)?;
         if applied.is_empty() {
@@ -582,9 +575,7 @@ fn recompile(
             _ if index >= first_system_module && name.eq_ignore_ascii_case("snd_core") => {
                 overrides::Overrides::snd_core(rpx)?
             }
-            _ if options.real_gx2 && name.eq_ignore_ascii_case("tcl") => {
-                overrides::Overrides::tcl(rpx)?
-            }
+            _ if index > 0 && name.eq_ignore_ascii_case("tcl") => overrides::Overrides::tcl(rpx)?,
             Some(coreinit) if is_coreinit(name) => overrides::Overrides::coreinit(rpx, coreinit)?,
             _ => overrides::Overrides::default(),
         };

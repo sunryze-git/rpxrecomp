@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> [-o <output-dir>] [--mods-dir <dir> ...] [--storage <dir>] [--no-build | --keep-build] [--nand]
        rpxrecomp <program.rpx> [library.rpl ...] [-o <output-dir>] [--no-build | --keep-build]
-options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
+options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--backend c|llvm] [--coreinit <export,...> | all | none] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp setup [setup.sh options]
        rpxrecomp title list [--json] | build <game-id> | import <title-dir> [--nand <dir>] [--out <build-root>]
@@ -25,7 +25,7 @@ options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-p
        rpxrecomp checksum <module.rpx|.rpl> ...
        rpxrecomp program <title-dir>
        rpxrecomp mod <mod-dir>
-Defaults: --backend llvm on x86-64 and ARM64 Linux, c elsewhere; titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
+Defaults: --backend llvm on x86-64 and ARM64 Linux, c elsewhere; titles with an OS title use --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
 --nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated C and objects in the output.";
 
@@ -486,13 +486,6 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             "--no-build" => options.build = false,
             "--keep-build" => options.keep = true,
             "--nand" => options.use_nand = true,
-            "--gx2" => {
-                options.real_gx2 = Some(match args.next().as_deref() {
-                    Some("hle") => false,
-                    Some("real") => true,
-                    _ => return Err("--gx2 expects hle or real".into()),
-                })
-            }
             "--coreinit" => {
                 let value = args.next().ok_or(USAGE)?;
                 options.coreinit = Some(if value == "none" {

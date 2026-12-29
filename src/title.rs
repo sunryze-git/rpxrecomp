@@ -302,16 +302,65 @@ pub fn coreinit(dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-pub fn add_graphics(inputs: &mut Vec<PathBuf>, dir: &Path) -> Result<(), String> {
-    for name in ["gx2", "tcl"] {
-        if inputs.iter().any(|p| stem(p).eq_ignore_ascii_case(name)) {
+/// GX2 and the GPU driver library it calls. The first module is the program, whatever its name.
+pub const GRAPHICS_LIBRARIES: [&str; 2] = ["gx2", "tcl"];
+
+/// Adds the graphics libraries in `dir`, leaving out those already given.
+pub fn add_graphics(inputs: &mut Vec<PathBuf>, dir: &Path) {
+    for name in GRAPHICS_LIBRARIES {
+        let path = dir.join(format!("{name}.rpl"));
+        if !inputs
+            .iter()
+            .skip(1)
+            .any(|p| stem(p).eq_ignore_ascii_case(name))
+            && path.is_file()
+        {
+            inputs.push(path);
+        }
+    }
+}
+
+/// Whether any of the modules uses GX2.
+pub fn uses_graphics(
+    inputs: &[PathBuf],
+    discovered: &mut HashMap<PathBuf, Rpx>,
+) -> Result<bool, String> {
+    let mut found = false;
+    for input in inputs {
+        let mut rpx = Rpx::read(input)?;
+        rpx.discover_imports()
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+        found |= uses(&rpx, "gx2");
+        discovered.insert(input.clone(), rpx);
+    }
+    Ok(found)
+}
+
+/// The host has no GX2 of its own, so a program that imports one needs the console's.
+pub fn check_graphics(modules: &[(String, Rpx)]) -> Result<(), String> {
+    for library in GRAPHICS_LIBRARIES {
+        if modules
+            .iter()
+            .skip(1)
+            .any(|(name, _)| name.eq_ignore_ascii_case(library))
+        {
+            // Imports bind to a module by name.
+            if modules[0].0.eq_ignore_ascii_case(library) {
+                return Err(format!(
+                    "the program has the name of {library}.rpl, which it needs. Rename it"
+                ));
+            }
             continue;
         }
-        let path = dir.join(format!("{name}.rpl"));
-        if !path.is_file() {
-            return Err(format!("--gx2 real needs {}", path.display()));
+        if let Some((name, _)) = modules.iter().find(|(_, rpx)| {
+            rpx.imports
+                .iter()
+                .any(|i| library_name_matches(&i.lib, library))
+        }) {
+            return Err(format!(
+                "{name} needs {library}.rpl from the OS title. Name the directory that has it with --system-libs"
+            ));
         }
-        inputs.push(path);
     }
     Ok(())
 }
@@ -746,21 +795,54 @@ mod tests {
     }
 
     #[test]
-    fn real_gx2_requires_both_libraries_and_reuses_explicit_inputs() {
-        let dir = std::env::temp_dir().join(format!("rpxrecomp-gx2-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let mut inputs = vec![PathBuf::from("title.rpx"), PathBuf::from("local/GX2.rpl")];
-        assert!(
-            add_graphics(&mut inputs, &dir)
-                .unwrap_err()
-                .contains("tcl.rpl")
-        );
-        fs::write(dir.join("tcl.rpl"), []).unwrap();
-        add_graphics(&mut inputs, &dir).unwrap();
-        add_graphics(&mut inputs, &dir).unwrap();
+    fn graphics_libraries_are_added_once_and_required_by_their_importers() {
+        use crate::rpx::tests::module_with_import;
+        let scratch = Staging::new(&std::env::temp_dir().join("graphics")).unwrap();
+        let dir = &scratch.path;
+        let program = dir.join("title.rpx");
+        let own = dir.join("local/GX2.rpl");
+        for (path, import) in [
+            (&program, "gx2"),
+            (&own, "tcl"),
+            (&dir.join("other.rpx"), "vpad"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, module_with_import(import)).unwrap();
+        }
+        assert!(uses_graphics(std::slice::from_ref(&program), &mut HashMap::new()).unwrap());
+        assert!(!uses_graphics(&[dir.join("other.rpx")], &mut HashMap::new()).unwrap());
+
+        let missing = |inputs: &[PathBuf]| {
+            let modules: Vec<_> = inputs
+                .iter()
+                .map(|path| {
+                    let mut rpx = Rpx::read(path).unwrap();
+                    rpx.discover_imports().unwrap();
+                    (stem(path), rpx)
+                })
+                .collect();
+            check_graphics(&modules).err()
+        };
+        let mut inputs = vec![program];
+        assert!(missing(&inputs).unwrap().contains("title needs gx2.rpl"));
+        inputs.push(own);
+        add_graphics(&mut inputs, dir);
+        assert_eq!(inputs.len(), 2);
+        assert!(missing(&inputs).unwrap().contains("GX2 needs tcl.rpl"));
+        fs::write(dir.join("tcl.rpl"), module_with_import("coreinit")).unwrap();
+        add_graphics(&mut inputs, dir);
+        add_graphics(&mut inputs, dir);
+        assert_eq!(inputs[2..], [dir.join("tcl.rpl")]);
+        assert_eq!(missing(&inputs), None);
+
+        // The program is not the library, whatever its name.
+        let mut inputs = vec![dir.join("gx2.rpx")];
+        fs::write(&inputs[0], module_with_import("gx2")).unwrap();
+        assert!(missing(&inputs).unwrap().contains("gx2 needs gx2.rpl"));
+        fs::write(dir.join("gx2.rpl"), module_with_import("tcl")).unwrap();
+        add_graphics(&mut inputs, dir);
         assert_eq!(inputs.len(), 3);
-        assert_eq!(inputs[2], dir.join("tcl.rpl"));
-        fs::remove_dir_all(dir).unwrap();
+        assert!(missing(&inputs).unwrap().contains("Rename it"));
     }
 
     #[test]

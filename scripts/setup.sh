@@ -405,7 +405,7 @@ for bundle in "${bundles[@]}"; do
         done
     fi
     # shellcheck disable=SC2086
-    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${libs[@]}" "${backend_flag[@]}" "${keep_flag[@]}" $options
+    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all "${libs[@]}" "${backend_flag[@]}" "${keep_flag[@]}" $options
     # The library is named after the title's program.
     file=${program##*/}
     usable "$out/bundles/$name/${file%.*}" "$program" "$(build_id recomp_abi.h ppc.h)" || unusable "$name" "$out/bundles/$name"

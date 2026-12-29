@@ -32,7 +32,6 @@ pub struct Options {
     pub slot: Option<Slot>,
     /// Tests for a pending interrupt at loop back-edges, for a program that runs all of coreinit.
     pub interrupt_tests: bool,
-    pub real_gx2: bool,
     /// Reject incomplete translations before publishing generated files.
     pub strict: bool,
 }
@@ -1142,8 +1141,13 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         } else {
             Slot::Master
         });
+    // GX2 writes commands through the write-gather pipe that TCL sets up.
+    let gather_pipe = modules
+        .iter()
+        .skip(1)
+        .any(|m| m.name.eq_ignore_ascii_case("tcl"));
     if options.llvm {
-        let gather = if options.real_gx2 {
+        let gather = if gather_pipe {
             "#define PPC_GATHER_PIPE 1\n"
         } else {
             ""
@@ -1217,7 +1221,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
                 let stem = format!("{name}_ir_{:08x}", chunk.start());
                 let text = format!(
                     "{}{}",
-                    crate::emit_llvm::header(options.real_gx2),
+                    crate::emit_llvm::header(gather_pipe),
                     chunk.finish(&direct)
                 );
                 output.check(&format!("{stem}.o"))?;
@@ -1227,7 +1231,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         }
         // Direct calls stay inside one module. Only the tables need all declarations.
         let mut declarations = String::from("#pragma once\n");
-        if options.real_gx2 {
+        if gather_pipe {
             declarations.push_str("#define PPC_GATHER_PIPE 1\n");
         }
         declarations.push_str("#include \"ppc.h\"\n#pragma GCC visibility push(hidden)\n");

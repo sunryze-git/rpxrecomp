@@ -481,7 +481,7 @@ field names the game to compile. IDs are lowercase hexadecimal strings with 16 d
 Run it inside `scripts/shell.sh` (or `make shell`).
 
 ```sh
-# Build one title directory. Title directories default to --gx2 real --coreinit all
+# Build one title directory. Title directories default to --coreinit all
 # when the OS title is present.
 target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
     -o build/recomp/bundles/set --nand
@@ -676,7 +676,7 @@ Cost and gain, for the Wii U Menu:
 Build a standalone devkitPPC or wut RPX into its own bundle directory.
 
 - For OSScreen, include the dumped coreinit library with `--coreinit all`.
-- For programs using GX2, add `--gx2 real`.
+- Programs using GX2 also get `gx2.rpl` and `tcl.rpl` from the `--system-libs` directory.
 
 ```sh
 target/release/rpxrecomp demo.rpx --coreinit all \
@@ -730,7 +730,6 @@ rpxrecomp set.rpx erreula.rpl -o out
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |
 | `--backend c\|llvm` | `llvm` compiles most functions from LLVM IR with Clang and the rest from C. It is the default on x86-64 and ARM64 Linux, the only platforms it builds for. The generated files are the same for both, so either can build them. `c` writes only C, and is the default elsewhere. Windows and profile-guided builds need `c` |
-| `--gx2 real\|hle` | `real` runs GX2 and TCL's AddrLib as recompiled PowerPC and sends the hardware's command packets to the host. It is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. `hle` uses the HLE GX2 layer. See [Graphics](graphics.md) |
 | `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
 | `--trace-pc` | Make the generated code record the guest address of each instruction in the context. Uses the C backend |

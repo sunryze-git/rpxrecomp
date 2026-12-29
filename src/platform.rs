@@ -77,7 +77,6 @@ impl Console {
                 .into_iter()
                 .collect(),
             coreinit: Some(Some(Coreinit::All)),
-            real_gx2: Some(true),
             use_nand: true,
             ..PowerPc::default()
         };
