@@ -1020,17 +1020,27 @@ li $d,$c
             "powerpc-eabi-as",
             &["-m750cl", "-mregnames", "-o", "list.o", "list.s"],
         );
-        if let Ok(status) = &assembled {
-            assert!(status.success());
-            let copy = ["-O", "binary", "-j", ".text", "list.o", "list.bin"];
-            assert!(run("powerpc-eabi-objcopy", &copy).unwrap().success());
-            let words = std::fs::read(dir.join("list.bin")).unwrap();
-            let expected: Vec<u8> = encodings()
-                .flat_map(|(word, _)| word.to_be_bytes())
-                .collect();
-            assert!(words == expected);
-        } else {
-            println!("skipped: powerpc-eabi-as is not installed");
+        match assembled {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // NotFound can also mean the assembler's interpreter is missing.
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let exe = format!("powerpc-eabi-as{}", std::env::consts::EXE_SUFFIX);
+                assert!(
+                    !std::env::split_paths(&path).any(|dir| dir.join(&exe).is_file()),
+                    "powerpc-eabi-as is on PATH but could not start: {error}"
+                );
+                println!("skipped: powerpc-eabi-as is not installed");
+            }
+            result => {
+                assert!(result.expect("could not run powerpc-eabi-as").success());
+                let copy = ["-O", "binary", "-j", ".text", "list.o", "list.bin"];
+                assert!(run("powerpc-eabi-objcopy", &copy).unwrap().success());
+                let words = std::fs::read(dir.join("list.bin")).unwrap();
+                let expected: Vec<u8> = encodings()
+                    .flat_map(|(word, _)| word.to_be_bytes())
+                    .collect();
+                assert!(words == expected);
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
