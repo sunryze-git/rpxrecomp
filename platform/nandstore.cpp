@@ -1243,8 +1243,7 @@ void NandStore::startBuild() {
             return finish(blocked + ".", false);
         }
     }
-    forgetTarget();
-    buildParts("build", parts, {}, "Could not build the system apps", [this, parts] { finishApps(parts); });
+    buildParts("build", parts, "Could not build the system apps", [this, parts] { finishApps(parts); });
 }
 
 void NandStore::finishApps(const QStringList &parts) {
@@ -1265,12 +1264,11 @@ void NandStore::finishApps(const QStringList &parts) {
     finish("System apps are ready.", true);
 }
 
-void NandStore::buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,
-                           std::function<void()> then) {
+void NandStore::buildParts(const QString &job, const QStringList &parts, const QString &failed, std::function<void()> then) {
     QStringList arguments{"--dumps", dumps, "--fw", firmware, "--nand", root, "--out", output_directory()};
     for (const QString &part : parts) arguments << "--part" << part;
     system_apps_only = !parts.contains("iosu") && !parts.contains("root");
-    run(job, setup, arguments, done, failed, std::move(then));
+    run(job, setup, arguments, {}, failed, std::move(then));
 }
 
 bool NandStore::swapFolders(const QString &one, const QString &other) {
@@ -1458,7 +1456,7 @@ void NandStore::startPlay(const JobManager::Job &job) {
         needed << title->name;
     }
     if (const QString blocked = partsBlocked(needed); !blocked.isEmpty()) return finish(failed + ". " + blocked + ".", false);
-    buildParts("play", needed, {}, failed, launch);
+    buildParts("play", needed, failed, launch);
 }
 
 void NandStore::buildGame(const QString &job, const QString &id, const QString &name, bool compiled, std::function<void()> then) {
@@ -1480,7 +1478,7 @@ void NandStore::buildGame(const QString &job, const QString &id, const QString &
     }
     parts = compiled ? 1 : shadersFor(id) ? 3 : 2;
     part = 1;
-    buildParts(job, core, {}, "Could not build Cafe's system files", [this, job, id, name, compiled, then] {
+    buildParts(job, core, "Could not build Cafe's system files", [this, job, id, name, compiled, then] {
         if (compiled) return then();
         part = 2;
         buildTitleBundle(job, id, name, then);
@@ -1505,7 +1503,6 @@ void NandStore::importTitle(const QString &location) {
 
 void NandStore::startImport(const QString &source) {
     if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked + ".", false);
-    forgetTarget();
     run("import", tool, {"nand", "install", source, root, "--json"}, {}, "Could not add the game",
         {}, {}, "Copying the game to the console storage");
 }

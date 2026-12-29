@@ -313,8 +313,7 @@ private:
     // without them.
     void prepareShaders(const QString &job, const QString &id, std::function<void()> then);
     // Runs setup.sh for the parts named in `parts` (iosu, root or a system title's name).
-    void buildParts(const QString &job, const QStringList &parts, const QString &done, const QString &failed,
-                    std::function<void()> then);
+    void buildParts(const QString &job, const QStringList &parts, const QString &failed, std::function<void()> then);
     // The parts every title needs that cannot run yet, and why setup.sh cannot build parts, or empty.
     QStringList missingCore() const;
     // place: where the page that shows this has the dump and the firmware.

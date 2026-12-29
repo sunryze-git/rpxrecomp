@@ -59,7 +59,6 @@ Item {
         }
         SetupGuide {
             visible: page.setupIncomplete && !page.running
-            showHeading: false
         }
 
         SettingGroup { text: "Console storage"; topPadding: page.setupIncomplete && !page.running ? Theme.s5 : 0 }

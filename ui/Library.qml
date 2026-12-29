@@ -260,7 +260,6 @@ Item {
         SetupGuide {
             id: guide
             running: page.running
-            showHeading: false
         }
     }
 

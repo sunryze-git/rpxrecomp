@@ -9,7 +9,6 @@ import Cafe.Ui
 Column {
     id: guide
     property bool running: false
-    property bool showHeading: true
     readonly property bool locked: running || NandStore.busy
     readonly property bool step1Done: NandStore.hasDump && NandStore.hasFirmware
     readonly property bool step2Done: NandStore.complete
@@ -74,17 +73,7 @@ Column {
     Row {
         width: parent.width
         bottomPadding: Theme.s1
-        spacing: Theme.s3
         Text {
-            id: heading
-            visible: guide.showHeading
-            text: "Set up Cafe"
-            color: Theme.ink
-            font.pixelSize: Theme.tTitle
-            font.weight: Font.DemiBold
-        }
-        Text {
-            y: guide.showHeading ? heading.baselineOffset - baselineOffset : 0
             text: "Step " + guide.activeStep + " of 3"
             color: Theme.muted
             font.pixelSize: Theme.tLabel
