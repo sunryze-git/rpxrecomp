@@ -259,10 +259,16 @@ converted in one more compute pass:
 HDR needs VK_EXT_swapchain_colorspace, so safe mode (`RECOMP_VK_DISABLE_OPTIONAL=1`) stays SDR.
 
 > [!NOTE]
-> Cafe's own window does not do HDR, and Settings has no HDR option. Qt Quick 6.12 can request an HDR
-> swapchain (`QSG_RHI_HDR` or the window's `_qt_sg_hdr_format` property), but it does not convert its
-> SDR content for it. The library, the menus and the GamePad window would each need a full-window
-> conversion pass of their own.
+> Cafe's Qt windows stay SDR. Settings has no HDR option ([#14](https://github.com/sunryze-git/rpxrecomp/issues/14)).
+> `QSG_RHI_HDR` requests an HDR swapchain. It leaves the library, menus and GamePad picture
+> encoded as SDR, so their colors and brightness can be wrong.
+>
+> Qt Quick 6.12.1 [keeps SDR when a format is missing](https://github.com/qt/qtdeclarative/blob/v6.12.1/src/quick/scenegraph/qsgrhisupport.cpp#L1583-L1593).
+> If Vulkan advertises HDR but rejects the swapchain, Qt's
+> [basic render loop](https://github.com/qt/qtdeclarative/blob/v6.12.1/src/quick/scenegraph/qsgrenderloop.cpp#L644-L676)
+> logs the failure and starts a frame anyway. Cafe gets no error signal to retry in SDR before
+> [Vulkan tries to acquire an image](https://github.com/qt/qtbase/blob/v6.12.1/src/gui/rhi/qrhivulkan.cpp#L2769-L2775).
+> The main and GamePad windows each need that fallback before Cafe can offer HDR.
 
 ## Fast shader math
 
