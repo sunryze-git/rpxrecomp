@@ -114,10 +114,11 @@ public:
     using QueueOcclusion = std::optional<OcclusionSample> (*)(bool begin);
     using SubmitWork = uint64_t (*)(bool wait);
     using CompletedWork = uint64_t (*)();
-    Processor(Map map, Clock clock, DrawSink draw_sink = nullptr, TextureInvalidate invalidate = nullptr);
-    Processor(Map, Clock, DrawSink, TextureInvalidate, WaitWork, SampleOcclusion,
-              SubmitWork = nullptr, CompletedWork = nullptr, TextureCacheInvalidate = nullptr,
-              QueueOcclusion = nullptr, StreamCallbacks = {});
+    Processor(Map map, Clock clock, DrawSink draw_sink = nullptr, TextureInvalidate invalidate = nullptr,
+              WaitWork wait_work = nullptr, SampleOcclusion sample_occlusion = nullptr,
+              SubmitWork submit_work = nullptr, CompletedWork completed_work = nullptr,
+              TextureCacheInvalidate invalidate_texture_cache = nullptr, QueueOcclusion queue_occlusion = nullptr,
+              StreamCallbacks stream_callbacks = {});
     ~Processor();
     void set_display_list_tracker(std::weak_ptr<gx2::DisplayListTracker> tracker);
     uint64_t display_list_hits() const { return list_hits; }
@@ -130,7 +131,7 @@ public:
     Result pump(unsigned budget);
     // A worker can combine several bursts and assign all deferred writes at its submission boundary.
     // Once `stop` is set, it returns before starting another submission, but always works on one.
-    Result run(unsigned budget, bool sync_pages = true, const std::atomic<bool> *stop = nullptr);
+    Result run(unsigned budget, const std::atomic<bool> *stop = nullptr);
     void assign_unsubmitted(uint64_t work);
     void submit_unsubmitted();
     uint32_t read(uint32_t offset) const;

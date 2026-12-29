@@ -400,7 +400,7 @@ template <bool Capturing> void cp_worker(Process *process) {
             if (process->exiting.load(std::memory_order_acquire)) break;
             auto &cp = d.cp;
             const uint64_t before = cp.retired;
-            bool drained = drain();
+            drain();
             d.begin_recording();
             // Drivers can compile internally even for clears and copies. Let ordinary recording
             // run in real time, but don't let guest timers race a stalled burst by many refreshes.
@@ -419,7 +419,7 @@ template <bool Capturing> void cp_worker(Process *process) {
                     break;
                 }
                 d.pumping = true;
-                state = cp.run(budget,bursts == 0 || drained,render && !Capturing ? &d.scans_changed : nullptr);
+                state = cp.run(budget, render && !Capturing ? &d.scans_changed : nullptr);
                 if constexpr (Capturing) {
                     while (state == latte::Result::Waiting && cp.wait_reason == latte::Processor::Wait::Writeback) {
                         settle(cp);
@@ -437,17 +437,13 @@ template <bool Capturing> void cp_worker(Process *process) {
                     fatal("Latte CP %s at %08X, header %08X, retired %llu", cp.error, cp.fault_address,
                           cp.fault_header, (unsigned long long)cp.retired);
                 }
-                if (state == latte::Result::Idle) {
-                    if (d.flip_pending_atomic.load(std::memory_order_acquire)) break;
-                    drained = drain();
-                    if (!drained) break;
-                } else if (state == latte::Result::Waiting) {
+                if (state == latte::Result::Waiting) {
                     waiting = true;
                     break;
-                } else {
-                    if (d.flip_pending_atomic.load(std::memory_order_acquire)) break;
-                    drained = drain();
                 }
+                if (d.flip_pending_atomic.load(std::memory_order_acquire)) break;
+                const bool drained = drain();
+                if (state == latte::Result::Idle && !drained) break;
             }
             busy = state == latte::Result::Busy;
             if (trace && cp.retired != before)

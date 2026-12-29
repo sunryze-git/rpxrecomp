@@ -68,10 +68,9 @@ inline void store_shadow_words(uint8_t *dst, const uint8_t *src, uint32_t words)
     }
 }
 
-template<bool Disjoint = false>
 inline void copy_shadow(Processor &cp, uint32_t address, uint8_t *dst, const uint8_t *src, uint32_t words) {
     if (cp.stream_save_range().overlaps(address,words*4)) cp.resolve_stream_save(address,words*4);
-    store_shadow_words<Disjoint>(dst, src, words);
+    store_shadow_words<false>(dst, src, words);
 }
 
 struct Bank { uint32_t start, end; };
@@ -191,9 +190,6 @@ inline void clear_vertex_semantics(Processor::DirtyState &dirty, uint32_t *regis
 uint64_t current_submission() { return running_submission; }
 void set_current_submission(uint64_t submission) { running_submission = submission; }
 uint64_t memory_wait_epoch() { return running_memory_wait; }
-
-Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate invalidate)
-    : Processor(map,clock,sink,invalidate,nullptr,nullptr) {}
 
 Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate invalidate,
                      WaitWork wait_work, SampleOcclusion sample_occlusion, SubmitWork submit_work,
@@ -2083,7 +2079,7 @@ Result Processor::pump(unsigned budget) {
     return result;
 }
 
-Result Processor::run(unsigned budget, bool, const std::atomic<bool> *stop) {
+Result Processor::run(unsigned budget, const std::atomic<bool> *stop) {
     ++run_seq;
     wait_reason = Wait::Writeback;
     blocked_work = 0;
