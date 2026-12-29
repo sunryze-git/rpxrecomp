@@ -14,6 +14,9 @@ These are the extra rules for coding agents.
 - Keep daytime bench slots for builds, unit tests and short `shots` runs. Leave solo `timed` benchmarks
   and long stress loops for nights or an idle queue.
 - Assume no local console files are available. Use synthetic inputs for tests.
+- Before calling a feature or fix done, check each place it applies: Cafe and the command line; Linux
+  x86-64, ARM64 and Windows; desktop and Steam Frame GPU drivers. In the PR, say which you tested, which
+  don't apply and which are missing.
 - When a CLI tool bypasses the `.github/` templates for an issue or PR, fill in the matching sections
   and labels by hand.
 - Record open work as GitHub issues. Add a `docs/plans/<scope>.md` file only for large architecture work
