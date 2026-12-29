@@ -1280,8 +1280,6 @@ int main() {
         }
     }
 
-    /// Functions 0x40 apart, from 0x1000: `returner` calls setjmp(0x100) and returns, setjmp,
-    /// longjmp, `outer` calls `inner`, and `inner` calls longjmp(0x100) with that stale buffer.
     #[test]
     fn only_an_unconditional_exception_return_goes_to_the_landing_pad() {
         // r3 = 1 after the call or 2 at its landing pad, 0x1014. The callee takes that address in LR and
@@ -1321,6 +1319,8 @@ int main() {
         );
     }
 
+    /// Functions 0x40 apart, from 0x1000: `returner` calls setjmp(0x100) and returns, setjmp,
+    /// longjmp, `outer` calls `inner`, and `inner` calls longjmp(0x100) with that stale buffer.
     #[test]
     fn a_longjmp_cannot_resume_a_setjmp_function_that_returned() {
         // mflr r0; stwu r1,-16(r1); stw r0,20(r1) ... lwz r0,20(r1); mtlr r0; addi r1,r1,16; blr

@@ -184,14 +184,9 @@ impl DirectSig {
             }
         }
         if !all {
-            let mut fp_count = 0;
             for off in FP_IN {
-                if fp_count == 4 {
-                    break;
-                }
                 if effects.inputs & slot(off) != 0 {
                     in_regs.push(off);
-                    fp_count += 1;
                 }
             }
         }
