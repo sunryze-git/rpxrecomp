@@ -33,6 +33,116 @@ void measure(const char *name, const char *operation, double operations, const s
     bench::report(name, operation, samples, check, expected);
 }
 
+// Alternate two lists that set resources, samplers and constants before a draw.
+// Consume the registers here so this measures command processing without Vulkan draw work.
+void display_lists() {
+    constexpr uint32_t base = 0x40000, ring = 0x3000, count = 2048;
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t n = i + 1, address = base + i*4096;
+        const uint32_t list[] = {
+            0xC0076D00,0,1,2,3,4,5,6,n, 0xC0036E00,0,7,n,8,
+            0xC0076D00,7,9,10,11,12,13,14,15, 0xC0036E00,3,16,17,18,
+            0xC0046A00,0,n,0,0,0, 0xC0012D00,3,2,
+        };
+        for (unsigned j = 0; j < std::size(list); ++j) st32(address + 4*j,list[j]);
+        for (unsigned j = i; j < count; j += 2) {
+            st32(ring + 16*j,0xC0023200);
+            st32(ring + 16*j + 4,address);
+            st32(ring + 16*j + 8,0);
+            st32(ring + 16*j + 12,std::size(list));
+        }
+    }
+    gx2::GuestPageTable pages;
+    gx2::WriteTracker writes(ram,&pages);
+    gx2::RenderLock lock;
+    auto tracker = std::make_shared<gx2::DisplayListTracker>(pages,writes,lock);
+    // Each list contributes three copies of n and a vertex count of three, hence 6 then 9.
+    static uint64_t sum;
+    latte::Processor cp(mapped_memory,[] { return uint64_t(0); },[](latte::Processor &p) {
+        sum += p.resource(0)[6] + p.sampler(0)[1] + p.alu_constants(false)[0] + p.last_draw.count;
+    });
+    cp.set_display_list_tracker(tracker);
+    auto prepare = [&] {
+        sum = 0;
+        uint64_t stamp;
+        if (!cp.submit({ram + ring,count*16},0x20200000,stamp)) throw std::runtime_error("display list submission failed");
+    };
+    auto run = [&] {
+        if (cp.run(65536) != latte::Result::Idle) throw std::runtime_error("display list did not finish");
+    };
+    prepare();
+    run();
+    const bool compiled = cp.display_list_hits() != 0;
+    uint64_t hits = 0, draws = 0, generation = 0;
+    measure(compiled ? "gpu.display_list_compiled" : "gpu.display_list_interpreted","list",count,
+            std::to_string(count / 2 * (6 + 9)),[&] {
+        prepare();
+        hits = cp.display_list_hits();
+        draws = cp.draws;
+        generation = cp.dirty.alu_gen[1];
+    },run,[&] {
+        if (cp.draws - draws != count || cp.dirty.alu_gen[1] - generation != count ||
+            cp.display_list_hits() - hits != (compiled ? count : 0)) return std::string("wrong work");
+        return std::to_string(sum);
+    });
+}
+
+// A long list shares its first page with frequently updated data. Once the
+// page is disarmed, the processor checks the list itself for guest edits.
+void long_display_list() {
+    constexpr uint32_t base = 0x28004, ring = 0x3000, count = 256, words = 128;
+    static_assert(base + 4*count*words <= sizeof low_ram);
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t at = base + 4*words*i;
+        st32(at,0xC07B6A00);
+        st32(at+4,0);
+        for (unsigned j = 0; j < 123; ++j) st32(at+8+4*j,i+j);
+        st32(at+4*125,0xC0012D00);
+        st32(at+4*126,i+1);
+        st32(at+4*127,2);
+    }
+    st32(ring,0xC0023200);
+    st32(ring+4,base);
+    st32(ring+8,0);
+    st32(ring+12,count*words);
+    gx2::GuestPageTable pages;
+    gx2::WriteTracker writes(ram,&pages);
+    gx2::RenderLock lock;
+    auto tracker = std::make_shared<gx2::DisplayListTracker>(pages,writes,lock);
+    static uint64_t sum;
+    latte::Processor cp(mapped_memory,[] { return uint64_t(0); },[](latte::Processor &p) {
+        sum += p.alu_constants(false)[0] + p.alu_constants(false)[122] + p.last_draw.count;
+    });
+    cp.set_display_list_tracker(tracker);
+    uint64_t hits, draws;
+    auto prepare = [&] {
+        sum = 0;
+        hits = cp.display_list_hits();
+        draws = cp.draws;
+        uint64_t stamp;
+        if (!cp.submit({ram+ring,16},0x20200000,stamp)) throw std::runtime_error("long list submission failed");
+    };
+    auto run = [&] {
+        if (cp.run(65536) != latte::Result::Idle) throw std::runtime_error("long list did not finish");
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i >= 2) {
+            writes.set_frame(i);
+            st32(base-4,i);
+        }
+        prepare();
+        run();
+    }
+    const bool compiled = cp.display_list_hits() != 0;
+    const bool hot = compiled && !pages.range_has_armed_static(base,4);
+    const char *name = hot ? "gpu.display_list_hot" : compiled ? "gpu.display_list_long" : "gpu.display_list_long_interpreted";
+    // Draw i contributes i, i+122 and i+1.
+    measure(name,"draw",count,std::to_string(3*count*(count-1)/2 + 123*count),prepare,run,[&] {
+        if (cp.draws - draws != count || cp.display_list_hits() - hits != unsigned(compiled)) return std::string("wrong work");
+        return std::to_string(sum);
+    });
+}
+
 // Draws that each add 1/255 to the red of the target they cover, so a target counts its draws.
 void draws(const char *name, unsigned targets) {
     using namespace gx2::vk;
@@ -272,6 +382,8 @@ int main(int argc, char **argv) {
         gpu_word(fs+24,2u<<16);
         unsigned n = 0;
         for (float pos : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions + 4*n++,std::bit_cast<uint32_t>(pos));
+        display_lists();
+        long_display_list();
         draws("gpu.draw",1);
         draws("gpu.draw_target_switch",2);
         plans("gpu.plan_independent",true);

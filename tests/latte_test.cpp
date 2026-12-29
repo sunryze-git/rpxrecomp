@@ -135,7 +135,11 @@ void nested_lists(ListFixture &f) {
         0xC0046A00,1022,1,2,3,4, 0xC0016B00,0,17, 0xC0026C00,31,1,2,
         0xC0046D00,5,1,2,3,4, 0xC0026E00,2,5,6, 0xC0026F00,0,7,8,
         0x10000+0x28380/4,9,10, 0xC0016900,0x238,1, 0xC0016900,0x10F,77,
-        0xC0042700,12,0x800,0,9,0, 0xC0032B00,0x400,0,6,0,
+        // Full resource and sampler descriptors. Only their last words differ across the draw.
+        0xC0076D00,14,1,2,3,4,5,6,7, 0xC0036E00,6,8,9,10,
+        0xC0042700,12,0x800,0,9,0,
+        0xC0076D00,14,1,2,3,4,5,6,77, 0xC0036E00,6,8,9,100,
+        0xC0032B00,0x400,0,6,0,
         0x28B28/4,4, 0x28B2C/4,28, 0x28B30/4,2, 0xC0012D00,0,64,
     });
     for (uint32_t i = 6; i; --i)
@@ -869,6 +873,66 @@ void hot_list_stream_save() {
     memset(ram+0x400,0,0x80);
 }
 
+// Stream-out made visible by a draw can patch the next draw, a later one,
+// or a NOP that the compiled list would otherwise skip.
+void hot_list_draw_edits() {
+    constexpr uint32_t base = 0x18000;
+    static unsigned after, index;
+    static uint32_t value;
+    ListFixture f;
+    latte::Processor cp(list_map,clock_value,[](latte::Processor &p) {
+        record_draw(p);
+        if (p.last_draw.count == after) put(base+4*index,{value});
+    });
+    cp.set_display_list_tracker(f.tracker);
+    const auto child = put(0x19000,{0xC0012D00,4,2});
+    const auto n = put(base,{0xC0012D00,1,2, 0xC0001000,5, 0xC0012D00,2,2, 0xC0012D00,3,2,
+                             0xC0023200,0x19000,0,child, 0xC0012D00,5,2, 0xC0001000,7});
+    auto run = [&] {
+        draw_stream.clear();
+        submit(cp,{0xC0023200,base,0,n});
+        assert(cp.run(30) == Result::Idle && draw_stream.size() == 5);
+    };
+    run();
+    run();
+    for (unsigned frame : {2,3}) {
+        f.writes.set_frame(frame);
+        put(base+0xF00,{frame});
+        run();
+    }
+    assert(!f.pages.range_has_armed_static(base,n*4));
+    auto patch = [&](unsigned draw, unsigned word, uint32_t replacement) {
+        after = draw;
+        index = word;
+        value = replacement;
+        const auto hits = cp.display_list_hits();
+        run();
+        assert(cp.display_list_hits() == hits+2);
+    };
+    patch(1,6,22);
+    assert(draw_stream[1].args[2] == 22);
+    put(base+4*6,{2});
+    patch(1,9,33);
+    assert(draw_stream[2].args[2] == 33);
+    put(base+4*9,{3});
+    patch(1,3,0x8958/4);
+    assert(draw_stream[1].args[1] == 5);
+    put(base+4*3,{0xC0001000});
+    // The child edits the suspended parent's next draw.
+    patch(4,16,55);
+    assert(cp.last_draw.count == 55);
+    put(base+4*16,{5});
+    patch(5,18,0x8958/4);
+    assert(cp.reg(0x8958) == 7);
+    put(base+4*18,{0xC0001000});
+    // Editing an executed command takes effect on the next call.
+    patch(2,1,11);
+    assert(draw_stream[0].args[2] == 1);
+    after = 0;
+    run();
+    assert(draw_stream[0].args[2] == 11 && cp.display_list_invalidations() == 1);
+}
+
 // Hot-disarmed (needs_verify) display lists, nested CallIB targets on hot pages, and Dynamic-page
 // display lists must resolve on the CP fast path without taking tracker->lock, while still
 // noticing byte patches, late mark_dynamic(), and reset_dynamic().
@@ -988,6 +1052,7 @@ void display_list_cache() {
         shadow_bounds();
         shadow_stream_saves();
         hot_list_stream_save();
+        hot_list_draw_edits();
         hot_list_lockfree_and_cached_call();
     }
     f.writes.close();

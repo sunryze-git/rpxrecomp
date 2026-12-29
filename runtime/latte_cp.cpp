@@ -542,6 +542,21 @@ struct Processor::CompiledDisplayList {
     std::vector<Call> calls;
     std::vector<uint8_t> source;
 
+    // A draw can write StreamOut into later commands. Check all bytes we can
+    // consume through the next draw, including folded NOPs. That draw checks
+    // again, and a fresh call still validates the whole list.
+    [[gnu::noinline]] bool changed_after_draw(const Cursor &cursor, uint32_t pos, uint32_t next) const {
+        uint32_t end = cursor.words;
+        for (; next < ops.size(); ++next) {
+            const auto &op = ops[next];
+            if (op.kind == Kind::Draw) {
+                end = op.pos + op.words;
+                break;
+            }
+        }
+        return pos < end && memcmp(source.data()+4*pos,cursor.data+4*pos,4*(end-pos)) != 0;
+    }
+
     size_t bytes() const {
         return ops.capacity()*sizeof(Op) + values.capacity()*4 + changes.capacity()*sizeof(RegisterChange) +
                calls.capacity()*sizeof(Call) + source.capacity();
@@ -1946,14 +1961,20 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             const auto *src = list.values.data()+range.values;
             if (op.flags & CompiledDisplayList::kSingleChange) {
                 // One descriptor or bank covers the whole run: one change test, one dirty mark.
-                if (range.count <= 16) {
+                bool changed;
+                if (range.count == 7) {
+                    // A complete resource descriptor can be compared and copied in fixed-width chunks.
+                    changed = memcmp(dst,src,7*sizeof(*src)) != 0;
+                    memcpy(dst,src,7*sizeof(*src));
+                } else if (range.count <= 16) {
                     uint32_t diff = 0;
                     for (uint32_t i = 0; i < range.count; ++i) diff |= std::exchange(dst[i],src[i]) ^ src[i];
-                    if (diff) list.changes[range.changes].apply(dirty);
-                } else if (memcmp(dst,src,range.count*4u)) {
-                    memcpy(dst,src,range.count*4u);
-                    list.changes[range.changes].apply(dirty);
+                    changed = diff != 0;
+                } else {
+                    changed = memcmp(dst,src,range.count*4u) != 0;
+                    if (changed) memcpy(dst,src,range.count*4u);
                 }
+                if (changed) list.changes[range.changes].apply(dirty);
             } else if (range.count <= 16 || memcmp(dst,src,range.count*4u)) {
                 const auto *change = list.changes.data()+range.changes;
                 for (uint32_t i = 0; i < range.count; ++change) {
@@ -1979,8 +2000,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             if (draw(op.bank,d.count,d.initiator,d.address,indices) == Result::Fault) return leave(Result::Fault);
             pos = op.pos+op.words;
             ++op_pos;
-            // A draw can materialize StreamOut into commands that follow it.
-            if (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0) [[unlikely]] {
+            if (list.needs_verify && list.changed_after_draw(cursor,pos,op_pos)) [[unlikely]] {
                 cursor.compiled = nullptr;
                 return leave(Result::Busy);
             }
