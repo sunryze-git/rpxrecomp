@@ -1,4 +1,5 @@
 #pragma once
+#include "gx2_hash.h"
 #include "gx2_page_table.h"
 #include "host_cores.h"
 #include "host_workers.h"
@@ -49,36 +50,9 @@ constexpr uint64_t kLaneKeys[8] = {0x27D4EB2F165667C5ull, 0x165667B19E3779F9ull,
                                    0x94D049BB133111EBull, 0xC4CEB9FE1A85EC53ull, 0xFF51AFD7ED558CCDull, 0x85EBCA77C2B2AE63ull};
 constexpr uint64_t kStripeStep = 0x9E3779B97F4A7C15ull;
 
-// Four independent lanes keep the multiplies from waiting on each other.
-inline uint64_t hash_small(const uint8_t *data, uint32_t size, uint64_t seed) {
-    auto mix = [](uint64_t hash, uint64_t word) {
-        hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
-        return hash ^ (hash >> 29);
-    };
-    uint64_t a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full, c = 0x165667B19E3779F9ull, d = 0x27D4EB2F165667C5ull;
-    a ^= seed;
-    size_t n = 0;
-    for (; n + 32 <= size; n += 32) {
-        uint64_t words[4];
-        memcpy(words, data + n, 32);
-        a = mix(a, words[0]);
-        b = mix(b, words[1]);
-        c = mix(c, words[2]);
-        d = mix(d, words[3]);
-    }
-    uint64_t hash = mix(mix(mix(a, b), c), d);
-    for (; n + 8 <= size; n += 8) {
-        uint64_t word;
-        memcpy(&word, data + n, 8);
-        hash = mix(hash, word);
-    }
-    for (; n < size; n++) hash = (hash ^ data[n]) * 0x100000001B3ull;
-    return hash;
-}
-
 inline uint64_t fold_stripes(const uint64_t (&lanes)[8], const uint8_t *tail, uint32_t tail_size, uint32_t size) {
-    const uint64_t hash = hash_small(reinterpret_cast<const uint8_t *>(lanes),sizeof lanes,size);
-    return tail_size ? hash_small(tail,tail_size,hash) : hash;
+    const uint64_t hash = hash_words(reinterpret_cast<const uint8_t *>(lanes),sizeof lanes,size);
+    return tail_size ? hash_words(tail,tail_size,hash) : hash;
 }
 
 // The lanes and keys a seed starts from.
@@ -235,7 +209,7 @@ inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) 
 // A quick hash of guest memory.
 // Hash values never leave the process.
 inline uint64_t hash_bytes(const uint8_t *data, uint32_t size, uint64_t seed = 0) {
-    return size < 64 ? hash_impl::hash_small(data,size,seed) : hash_impl::hash_stripes(data,size,seed);
+    return size < 64 ? hash_words(data,size,seed) : hash_impl::hash_stripes(data,size,seed);
 }
 
 inline uint64_t hash_image(uint32_t addr, uint32_t size) {

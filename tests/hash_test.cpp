@@ -29,7 +29,7 @@ StripeHash simd_hash() {
 }
 
 uint64_t reference(const uint8_t *data, uint32_t size, uint64_t seed) {
-    return size < 64 ? gx2::hash_impl::hash_small(data,size,seed) : gx2::hash_impl::hash_stripes_scalar(data,size,seed);
+    return size < 64 ? gx2::hash_words(data,size,seed) : gx2::hash_impl::hash_stripes_scalar(data,size,seed);
 }
 
 // hash_bytes, checked against the scalar emulation.
@@ -84,9 +84,11 @@ int main() {
     for (const uint32_t size : {64u,100u,4096u}) {
         std::vector<uint8_t> data(buffer.begin(),buffer.begin()+size);
         const auto original = hash(data.data(),size);
+        const auto words = gx2::hash_words(data.data(),size);
         for (uint32_t bit = 0; bit < size*8; ++bit) {
             data[bit/8] ^= uint8_t(1u << (bit%8));
             assert(hash(data.data(),size) != original);
+            assert(gx2::hash_words(data.data(),size) != words);
             data[bit/8] ^= uint8_t(1u << (bit%8));
         }
     }

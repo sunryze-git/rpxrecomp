@@ -657,7 +657,8 @@ $(BUILD)/ucdb_test: ucdb_test.cpp check.h files.h ../runtime/ucdb.cpp ../runtime
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
 
-$(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h ../runtime/render_lock.h \
+$(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
+    ../runtime/gx2_hash.h ../runtime/render_lock.h \
     ../runtime/gx2_page_table.h ../runtime/host_workers.h ../runtime/host_cores.h
 
 $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../runtime/performance.h
@@ -981,7 +982,8 @@ check-bench:
 check-guard-tool:
 	python3 guard_tool_test.py
 
-$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/render_lock.h ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h ../runtime/host_cores.h
+$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/gx2_hash.h ../runtime/render_lock.h \
+    ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h ../runtime/host_cores.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread
 

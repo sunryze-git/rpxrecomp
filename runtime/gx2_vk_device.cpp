@@ -1,5 +1,6 @@
 #include "gx2_vk_device.h"
 #include "gx2_vk_bindings.h"
+#include "gx2_hash.h"
 #include "gx2_shader_abi.h"
 #include "platform.h"
 #include <SDL3/SDL_vulkan.h>
@@ -322,15 +323,6 @@ std::filesystem::path resolve_pipeline_cache_path(const VkPhysicalDeviceProperti
     char suffix[32];
     std::snprintf(suffix, sizeof(suffix), "-%04x-%04x.vkcache", properties.vendorID, properties.deviceID);
     return base / "vulkan" / (pipeline_cache_uuid_hex(properties) + suffix);
-}
-
-uint64_t hash_cache_bytes(const std::vector<uint8_t> &bytes) {
-    uint64_t h = 14695981039346656037ull;
-    for (uint8_t b : bytes) {
-        h ^= b;
-        h *= 1099511628211ull;
-    }
-    return h;
 }
 
 std::vector<uint8_t> load_pipeline_cache_file(const std::filesystem::path &path) {
@@ -938,7 +930,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     if (size && vkGetPipelineCacheData(handle, pipelines_cache, &size, initial_cache.data()) != VK_SUCCESS) size = 0;
     initial_cache.resize(size);
     last_saved_cache_size = initial_cache.size();
-    last_saved_cache_hash = hash_cache_bytes(initial_cache);
+    last_saved_cache_hash = hash_words(initial_cache.data(),initial_cache.size());
     bindings = std::make_unique<Bindings>(*this, capacity);
     std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
                  bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
@@ -979,7 +971,7 @@ void Device::save_pipeline_cache() {
     std::vector<uint8_t> data(size);
     if (vkGetPipelineCacheData(handle, pipelines_cache, &size, data.data()) != VK_SUCCESS || size == 0) return;
     data.resize(size);
-    const uint64_t digest = hash_cache_bytes(data);
+    const uint64_t digest = hash_words(data.data(),data.size());
     if (data.size() == last_saved_cache_size && digest == last_saved_cache_hash) return;
     std::error_code ec;
     std::filesystem::create_directories(pipeline_cache_path.parent_path(), ec);
