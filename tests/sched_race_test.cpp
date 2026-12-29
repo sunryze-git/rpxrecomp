@@ -1124,12 +1124,22 @@ void test_switching() {
         guest_set_paused(false);
     }
     spin_until([&] { return state.switches >= 600; });
+    // One busy carrier can reach the switch quota before another core gets a turn.
+    // Keep the workers alive for the events we check, with a deadline for a missing event.
+    const auto deadline = clock_ns(CLOCK_MONOTONIC) + 2'000'000'000;
+    spin_until([&] {
+        return (state.migrations && state.preemptions && state.owner_flushes && state.saved_flushes) ||
+               clock_ns(CLOCK_MONOTONIC) >= deadline;
+    });
     state.drain = true;
     spin_until([&] { return !state.live.load(); });
     // Threads that exit leave their vehicles to the next ones.
     CHECK(state.lives > 2 * kSlots);
     CHECK(locked([&] { return run.machine.cores().vehicles.size() <= 3 + kSlots + 3; }));
-    CHECK(state.migrations && state.preemptions && state.owner_flushes && state.saved_flushes);
+    CHECK(state.migrations);
+    CHECK(state.preemptions);
+    CHECK(state.owner_flushes);
+    CHECK(state.saved_flushes);
 }
 
 // The process exits with its contexts anywhere: also while the guest is paused, and while they loop
