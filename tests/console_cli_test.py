@@ -164,5 +164,8 @@ with tempfile.TemporaryDirectory() as scratch:
     cache.write_bytes(b"not a directory")
     assert "Could not clear the cache" in console("cache", "clear", fail=True)
     assert cache.read_bytes() == b"not a directory"
-    assert (fallback / "shaders").read_bytes() == b"abc"
+    cache.unlink()
+    cache.symlink_to(fallback, target_is_directory=True)
+    assert "Could not clear the cache" in console("cache", "clear", fail=True)
+    assert cache.is_symlink() and (fallback / "shaders").read_bytes() == b"abc"
 print("console CLI: ok")

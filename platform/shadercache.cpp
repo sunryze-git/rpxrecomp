@@ -37,8 +37,9 @@ void ShaderCache::refresh() {
 
 bool ShaderCache::clear() {
     const QFileInfo path(directory);
-    const bool cleared = !relocated && !directory.isEmpty() &&
-                         (!path.exists() || (path.isDir() && QDir(directory).removeRecursively()));
+    // removeRecursively follows a link at the root and empties its target.
+    const bool local = !relocated && !directory.isEmpty() && !path.isSymLink() && !path.isJunction();
+    const bool cleared = local && (!path.exists() || (path.isDir() && QDir(directory).removeRecursively()));
     refresh();
     return cleared;
 }
