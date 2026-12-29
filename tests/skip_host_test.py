@@ -9,7 +9,7 @@ RUNTIME = pathlib.Path(__file__).resolve().parent.parent / "runtime"
 
 with tempfile.TemporaryDirectory() as scratch:
     scratch = pathlib.Path(scratch)
-    for name in ("recomp_funcs.h", "recomp_tables.c", "decls.h", "iosu_tables.c"):
+    for name in ("recomp_funcs.h", "recomp_tables.c", "iosu_tables.ll"):
         (scratch / name).touch()
     host = scratch / "host"
     host.mkdir()

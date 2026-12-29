@@ -3,7 +3,7 @@
 //! The body holds an ARM ELF at 0x604: one program header per segment, the owning process in
 //! bits 20 and up of the segment flags, and a note (type 6) with each process's launch record.
 //! Functions are found from the launch entries, calls, interworking veneers, jump tables and code
-//! addresses in data and literal pools, and written as C over `ARMContext` (runtime/arm.h).
+//! addresses in data and literal pools, and lowered to LLVM IR over `ARMContext` (runtime/arm.h).
 
 use crate::arm::{self, Code, Flow, Insn};
 use crate::output::Output;
@@ -590,8 +590,6 @@ impl<'a> Program<'a> {
                 }
             }
             let mut cursor = addr;
-            let written = format!("c->r[{r}] =");
-            let saved_lr = format!("c->r[{r}] = c->r[14];");
             for (&at, prev) in f.lines.range(..addr).rev().take(4) {
                 if cursor == entry & !1
                     || f.labels.contains(&cursor)
@@ -601,7 +599,7 @@ impl<'a> Program<'a> {
                 {
                     break;
                 }
-                if prev.popped >> r & 1 != 0 || prev.text == saved_lr {
+                if prev.popped >> r & 1 != 0 || prev.ops.saves_lr(r) {
                     // A linked call resumes at the next instruction, so it is not a return.
                     if f.linked.contains(&addr) {
                         break;
@@ -621,7 +619,7 @@ impl<'a> Program<'a> {
                     }
                     break;
                 }
-                if prev.text.contains(&written) {
+                if prev.ops.writes(r) {
                     break;
                 }
                 cursor = at;
@@ -634,134 +632,199 @@ impl<'a> Program<'a> {
 struct Emitter<'a> {
     program: &'a Program<'a>,
     bad_branches: usize,
+    references: BTreeSet<u32>,
 }
 
-impl Emitter<'_> {
+impl<'a> Emitter<'a> {
+    fn new(program: &'a Program<'a>) -> Self {
+        Self {
+            program,
+            bad_branches: 0,
+            references: BTreeSet::new(),
+        }
+    }
+    fn bad(&mut self, addr: u32, target: u32) -> String {
+        self.bad_branches += 1;
+        format!("  call void @arm_bad_branch(ptr %c, i32 {addr}, i32 {target})\n  unreachable")
+    }
     fn transfer(&mut self, f: &Function, addr: u32, target: u32) -> String {
         if thumb_bit(target) == thumb_bit(f.entry)
             && f.labels.contains(&(target & !1))
             && (target == f.entry || !self.program.entries.contains(&target))
         {
-            format!("goto L_{:08X};", target & !1)
+            format!("  br label %L{:08X}", target & !1)
         } else if self.program.entries.contains(&target) {
+            self.references.insert(target);
             format!(
-                "__attribute__((musttail)) return {}_body(c, return_address);",
+                "  musttail call void @{}_body(ptr %c, i32 %return_address)\n  ret void",
                 function_name(target)
             )
         } else {
-            self.bad_branches += 1;
-            format!("arm_bad_branch(c, {addr:#x}, {target:#x});")
+            self.bad(addr, target)
         }
     }
 
-    fn call(&mut self, addr: u32, target: u32, ret: u32) -> String {
-        if self.program.entries.contains(&target) {
-            format!(
-                "c->r[14] = {ret:#x}u; {}(c); if (c->r[15] != {ret:#x}u) return;",
-                function_name(target)
-            )
+    // A linked jump must have the expected LR on entry as well as the
+    // expected PC on return. A mismatched return unwinds through the caller.
+    fn call(out: &mut String, addr: u32, ret: u32, callee: &str, linked: bool) {
+        if linked {
+            writeln!(out,"  %link{addr} = load i32, ptr %lr\n  %linked{addr} = icmp eq i32 %link{addr}, {ret}").unwrap();
         } else {
-            self.bad_branches += 1;
-            format!("arm_bad_branch(c, {addr:#x}, {target:#x});")
+            writeln!(out, "  store i32 {ret}, ptr %lr").unwrap();
         }
+        writeln!(out,"  call void {callee}\n  %returned{addr} = load i32, ptr %pc\n  %match{addr} = icmp eq i32 %returned{addr}, {ret}").unwrap();
+        let ok = if linked {
+            writeln!(out, "  %resume{addr} = and i1 %match{addr}, %linked{addr}").unwrap();
+            "resume"
+        } else {
+            "match"
+        };
+        writeln!(out, "  br i1 %{ok}{addr}, label %next{addr}, label %exit").unwrap();
     }
 
     fn function(&mut self, f: &Function, out: &mut String) {
         let mode = thumb_bit(f.entry);
         let name = function_name(f.entry);
-        // A split block shares the original return address even after BL has changed LR.
-        writeln!(out, "void {name}_body(ARMContext *restrict c, uint32_t return_address) {{\n    uint32_t t; (void)t;").unwrap();
-        if f.lines.contains_key(&(f.entry & !1)) && f.entry & !1 != *f.lines.keys().next().unwrap()
-        {
-            writeln!(out, "    goto L_{:08X};", f.entry & !1).unwrap();
-        }
-        for (&addr, insn) in &f.lines {
-            if f.labels.contains(&addr)
-                || (addr == f.entry & !1 && f.entry & !1 != *f.lines.keys().next().unwrap())
-            {
-                writeln!(out, "L_{addr:08X}:;").unwrap();
-            }
-            let ret = (addr + insn.len) | mode;
-            // Without interworking, a write to PC stays in the current state.
-            let indirect = |interworks: bool| {
-                if interworks {
-                    "t"
-                } else if mode != 0 {
-                    "t | 1"
-                } else {
-                    "t & ~3u"
-                }
-            };
-            let action = match &insn.flow {
-                Flow::Next | Flow::Stop => String::new(),
-                Flow::Jump(t) | Flow::CondJump(t) => self.transfer(f, addr, *t),
-                Flow::Call(t) | Flow::CondCall(t) => self.call(addr, *t, ret),
-                Flow::Return | Flow::CondReturn => "c->r[15] = t; return;".into(),
-                Flow::IndirectCall | Flow::CondIndirectCall => {
-                    format!(
-                        "c->r[14] = {ret:#x}u; arm_call(c, t); if (c->r[15] != {ret:#x}u) return;"
-                    )
-                }
-                Flow::Indirect { interworks } | Flow::CondIndirect { interworks } => {
-                    if let Some(cases) = f.switches.get(&addr) {
-                        let mut text = format!("switch ({}) {{", indirect(*interworks));
-                        for case in cases.iter().collect::<BTreeSet<_>>() {
-                            write!(text, " case {case:#x}u: {}", self.transfer(f, addr, *case))
-                                .unwrap();
-                        }
-                        write!(text, " default: arm_bad_branch(c, {addr:#x}, t); }}").unwrap();
-                        text
-                    } else if f.linked.contains(&addr) {
-                        format!(
-                            "int linked = c->r[14] == {ret:#x}u; arm_call(c, {}); if (!linked || c->r[15] != {ret:#x}u) return;",
-                            indirect(*interworks)
-                        )
-                    } else if let Some(target) = insn.literal {
-                        self.transfer(f, addr, target)
-                    } else if insn.branch_reg.is_some() {
-                        "if (t == return_address || t == c->r[14]) { c->r[15] = t; return; } arm_call(c, t); return;".into()
-                    } else {
-                        format!("arm_call(c, {}); return;", indirect(*interworks))
-                    }
-                }
-            };
-            let body = format!(
-                "{}{}{}",
-                insn.text,
-                if insn.text.is_empty() || action.is_empty() {
-                    ""
-                } else {
-                    " "
-                },
-                action
-            );
-            let line = arm::guarded(insn, &body);
-            if !line.is_empty() {
-                writeln!(out, "    {line}").unwrap();
-            }
-            let falls_through = matches!(
-                insn.flow,
-                Flow::Next
-                    | Flow::CondJump(_)
-                    | Flow::Call(_)
-                    | Flow::CondCall(_)
-                    | Flow::CondReturn
-                    | Flow::CondIndirect { .. }
-                    | Flow::IndirectCall
-                    | Flow::CondIndirectCall
-            ) || f.linked.contains(&addr);
-            if falls_through
-                && !f.lines.contains_key(&(ret & !1))
-                && self.program.entries.contains(&ret)
-            {
-                writeln!(out, "    {}", self.transfer(f, addr, ret)).unwrap();
-            }
-        }
         writeln!(
             out,
-            "}}\nvoid {name}(ARMContext *restrict c) {{ {name}_body(c, c->r[14]); }}\n"
+            "define hidden void @{name}(ptr noalias %c) {{
+  %lr = getelementptr i32, ptr %c, i32 14
+  %saved = load i32, ptr %lr
+  tail call void @{name}_body(ptr %c, i32 %saved)
+  ret void
+}}
+define hidden void @{name}_body(ptr noalias %c, i32 %return_address) {{
+  %lr = getelementptr i32, ptr %c, i32 14
+  %pc = getelementptr i32, ptr %c, i32 15"
         )
         .unwrap();
+        if f.lines.is_empty() {
+            out.push_str("  ret void\n}\n");
+            return;
+        }
+        writeln!(out, "  br label %L{:08X}", f.entry & !1).unwrap();
+        let mut next = 0;
+        for (&addr, insn) in &f.lines {
+            writeln!(out, "L{addr:08X}:").unwrap();
+            if let Some(cond) = insn.cond {
+                let mut guard = arm::Ops::default();
+                let test = guard.condition(cond);
+                let test = guard.append(out, &mut next, Some(test)).unwrap();
+                writeln!(
+                    out,
+                    "  br i1 {test}, label %run{addr}, label %next{addr}\nrun{addr}:"
+                )
+                .unwrap();
+            }
+            let target = insn.ops.append(out, &mut next, insn.target);
+            let ret = (addr + insn.len) | mode;
+            let mut resumes = false;
+            match insn.flow {
+                Flow::Next if !insn.ops.traps() => {
+                    writeln!(out, "  br label %next{addr}").unwrap();
+                    resumes = true;
+                }
+                Flow::Next | Flow::Stop => {}
+                Flow::Jump(t) | Flow::CondJump(t) => {
+                    writeln!(out, "{}", self.transfer(f, addr, t)).unwrap()
+                }
+                Flow::Call(t) | Flow::CondCall(t) => {
+                    if self.program.entries.contains(&t) {
+                        self.references.insert(t);
+                        Self::call(
+                            out,
+                            addr,
+                            ret,
+                            &format!("@{}(ptr %c)", function_name(t)),
+                            false,
+                        );
+                        resumes = true;
+                    } else {
+                        writeln!(out, "{}", self.bad(addr, t)).unwrap();
+                    }
+                }
+                Flow::Return | Flow::CondReturn => {
+                    writeln!(out, "  store i32 {}, ptr %pc\n  ret void", target.unwrap()).unwrap()
+                }
+                Flow::IndirectCall | Flow::CondIndirectCall => {
+                    Self::call(
+                        out,
+                        addr,
+                        ret,
+                        &format!("@arm_call(ptr %c, i32 {})", target.unwrap()),
+                        false,
+                    );
+                    resumes = true;
+                }
+                Flow::Indirect { interworks } | Flow::CondIndirect { interworks } => {
+                    let raw = target.unwrap();
+                    let t = if interworks {
+                        raw.to_string()
+                    } else {
+                        let (op, mask) = if mode != 0 { ("or", 1) } else { ("and", -4) };
+                        writeln!(out, "  %dest{addr} = {op} i32 {raw}, {mask}").unwrap();
+                        format!("%dest{addr}")
+                    };
+                    if let Some(cases) = f.switches.get(&addr) {
+                        let cases = cases.iter().copied().collect::<BTreeSet<_>>();
+                        writeln!(out, "  switch i32 {t}, label %bad{addr} [").unwrap();
+                        for case in &cases {
+                            writeln!(out, "    i32 {case}, label %case{addr}_{case}").unwrap();
+                        }
+                        writeln!(out,"  ]\nbad{addr}:\n  call void @arm_bad_branch(ptr %c, i32 {addr}, i32 {raw})\n  unreachable").unwrap();
+                        for case in cases {
+                            writeln!(out, "case{addr}_{case}:\n{}", self.transfer(f, addr, case))
+                                .unwrap();
+                        }
+                    } else if f.linked.contains(&addr) {
+                        Self::call(out, addr, ret, &format!("@arm_call(ptr %c, i32 {t})"), true);
+                        resumes = true;
+                    } else if let Some(dest) = insn.literal {
+                        writeln!(out, "{}", self.transfer(f, addr, dest)).unwrap();
+                    } else {
+                        if insn.branch_reg.is_some() {
+                            writeln!(
+                                out,
+                                "  %current{addr} = load i32, ptr %lr
+  %saved{addr} = icmp eq i32 {raw}, %return_address
+  %same{addr} = icmp eq i32 {raw}, %current{addr}
+  %return{addr} = or i1 %saved{addr}, %same{addr}
+  br i1 %return{addr}, label %ret{addr}, label %call{addr}
+ret{addr}:
+  store i32 {raw}, ptr %pc
+  ret void
+call{addr}:"
+                            )
+                            .unwrap();
+                        }
+                        writeln!(out, "  call void @arm_call(ptr %c, i32 {t})\n  ret void")
+                            .unwrap();
+                    }
+                }
+            }
+            if resumes || insn.cond.is_some() {
+                writeln!(out, "next{addr}:").unwrap();
+                if f.lines.contains_key(&(ret & !1)) {
+                    writeln!(out, "  br label %L{:08X}", ret & !1).unwrap();
+                } else if self.program.entries.contains(&ret) {
+                    writeln!(out, "{}", self.transfer(f, addr, ret)).unwrap();
+                } else {
+                    out.push_str("  ret void\n");
+                }
+            }
+        }
+        out.push_str("exit:\n  ret void\n}\n");
+    }
+    fn finish_chunk(&mut self, chunk: &mut String, defined: &BTreeSet<u32>) {
+        for &entry in self.references.difference(defined) {
+            let name = function_name(entry);
+            writeln!(
+                chunk,
+                "declare hidden void @{name}(ptr)\ndeclare hidden void @{name}_body(ptr, i32)"
+            )
+            .unwrap();
+        }
+        self.references.clear();
     }
 }
 
@@ -773,7 +836,7 @@ pub struct Stats {
     pub unsupported: usize,
 }
 
-/// Writes the C for `pids` into `out`: code_*.c, decls.h, a Makefile and iosu_tables.c,
+/// Writes code_*.ll, a Makefile and iosu_tables.ll,
 /// which has the file offsets of the processes' segments and of CRYPTO's read-only data in fw.img.
 pub fn write(
     image: &Image,
@@ -782,31 +845,12 @@ pub fn write(
     runtime: &Path,
 ) -> std::io::Result<Stats> {
     output.check("iosu.so")?;
+    output.check("iosu.dll")?;
     let program = Program::analyze(image, pids);
-    let mut emitter = Emitter {
-        program: &program,
-        bad_branches: 0,
-    };
-    let mut decls = String::from(
-        "#pragma once\n#include \"arm.h\"\n#define HIDDEN __attribute__((visibility(\"hidden\")))\n",
-    );
-    for &entry in &program.entries {
-        writeln!(
-            decls,
-            "HIDDEN void {}(ARMContext *restrict c);",
-            function_name(entry)
-        )
-        .unwrap();
-        writeln!(
-            decls,
-            "HIDDEN void {}_body(ARMContext *restrict c, uint32_t return_address);",
-            function_name(entry)
-        )
-        .unwrap();
-    }
-    output.write("decls.h", decls.as_bytes())?;
-    let mut chunk = String::new();
-    let header = "#include \"decls.h\"\n\n";
+    let mut emitter = Emitter::new(&program);
+    let mut files = Vec::new();
+    let mut defined = BTreeSet::new();
+    let mut chunk = String::from(arm::HEADER);
     let mut stats = Stats {
         functions: program.functions.len(),
         instructions: 0,
@@ -814,7 +858,7 @@ pub fn write(
         bad_branches: 0,
         unsupported: 0,
     };
-    for f in &program.functions {
+    for (index, f) in program.functions.iter().enumerate() {
         stats.instructions += f.lines.len();
         stats.switches += f.switches.len();
         stats.unsupported += f
@@ -823,69 +867,96 @@ pub fn write(
             .filter(|i| i.mnemonic == "unsupported")
             .count();
         emitter.function(f, &mut chunk);
-        if chunk.len() >= CHUNK_BYTES {
-            output.chunk(format!("{header}{chunk}").as_bytes())?;
+        defined.insert(f.entry);
+        if chunk.len() >= CHUNK_BYTES || index + 1 == program.functions.len() {
+            emitter.finish_chunk(&mut chunk, &defined);
+            let stem = format!("code_{:03}", files.len());
+            output.check(&format!("{stem}.o"))?;
+            let file = format!("{stem}.ll");
+            output.write(&file, chunk.as_bytes())?;
+            files.push(file);
+            defined.clear();
             chunk.clear();
+            chunk.push_str(arm::HEADER);
         }
     }
-    if !chunk.is_empty() {
-        output.chunk(format!("{header}{chunk}").as_bytes())?;
-    }
     stats.bad_branches = emitter.bad_branches;
-
-    let mut tables = String::from("#include \"decls.h\"\n#include \"iosu_abi.h\"\n\n");
-    // CRYPTO's read-only data goes along for the host's /dev/crypto, which reads the root key there.
+    let mut tables = String::from(
+        "%Segment = type { i32, i32, i32, i32, i32 }
+%Process = type { i32, ptr, i32, i32, i32, i32 }
+%Func = type { i32, ptr }
+%Bundle = type { i32, ptr, ptr, i32, ptr, i32, ptr, i32 }
+",
+    );
+    // CRYPTO's read-only data accompanies the selected processes for /dev/crypto.
     let crypto = image.pid_of("CRYPTO");
-    let segments: Vec<(usize, &Segment)> = image
+    let segments = image
         .segments
         .iter()
-        .enumerate()
-        .filter(|(_, s)| pids.contains(&s.pid()) || (Some(s.pid()) == crypto && s.flags & 7 == 4))
-        .collect();
-    tables.push_str("\nstatic const IosuSegment segments[] = {\n");
-    for (_, s) in &segments {
+        .filter(|s| pids.contains(&s.pid()) || Some(s.pid()) == crypto && s.flags & 7 == 4);
+    let segments = segments
+        .map(|s| {
+            format!(
+                "%Segment {{ i32 {}, i32 {}, i32 {}, i32 {}, i32 {} }}",
+                s.vaddr,
+                s.memsz,
+                s.flags,
+                s.data.len(),
+                s.file_offset
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut processes = Vec::new();
+    for l in image.launches.iter().filter(|l| pids.contains(&l.pid)) {
+        let name = PROCESS_NAMES[l.pid as usize];
+        let index = processes.len();
         writeln!(
             tables,
-            "    {{{:#x}, {:#x}, {:#x}, {:#x}, {:#x}}},",
-            s.vaddr,
-            s.memsz,
-            s.flags,
-            s.data.len(),
-            s.file_offset
+            "@name{index} = private constant [{} x i8] c\"{name}\\00\"",
+            name.len() + 1
         )
         .unwrap();
+        processes.push(format!(
+            "%Process {{ i32 {}, ptr @name{}, i32 {}, i32 {}, i32 {}, i32 {} }}",
+            l.pid, index, l.entry, l.priority, l.stack_size, l.stack_bottom
+        ));
     }
-    tables.push_str("};\n\nstatic const IosuProcess processes[] = {\n");
-    let launches: Vec<&Launch> = image
-        .launches
-        .iter()
-        .filter(|l| pids.contains(&l.pid))
-        .collect();
-    for l in &launches {
-        writeln!(
-            tables,
-            "    {{{}, \"{}\", {:#x}, {}, {:#x}, {:#x}}},",
-            l.pid, PROCESS_NAMES[l.pid as usize], l.entry, l.priority, l.stack_size, l.stack_bottom
-        )
-        .unwrap();
-    }
-    tables.push_str("};\n\nstatic const IosuFunc funcs[] = {\n");
+    let mut funcs = Vec::new();
     for &entry in &program.entries {
-        writeln!(tables, "    {{{entry:#x}, {}}},", function_name(entry)).unwrap();
+        let name = function_name(entry);
+        writeln!(tables, "declare hidden void @{name}(ptr)").unwrap();
+        funcs.push(format!("%Func {{ i32 {entry}, ptr @{name} }}"));
     }
-    writeln!(
-        tables,
-        "}};\n\n#ifdef IOSU_BUILD_ID\nIOSU_EXPORT const char iosu_build_id[] = IOSU_BUILD_ID;\n#endif\n\
-         IOSU_EXPORT const IosuBundle iosu_bundle = {{\n    IOSU_ABI_VERSION, \"{}\", processes, {}, segments, {}, funcs, {},\n}};",
-        image.fw_sha256,
-        launches.len(),
-        segments.len(),
-        program.entries.len()
-    )
-    .unwrap();
-    output.write("iosu_tables.c", tables.as_bytes())?;
+    for (name, ty, rows) in [
+        ("segments", "Segment", &segments),
+        ("processes", "Process", &processes),
+        ("funcs", "Func", &funcs),
+    ] {
+        writeln!(
+            tables,
+            "@{name} = private constant [{} x %{ty}] [{}]",
+            rows.len(),
+            rows.join(",\n")
+        )
+        .unwrap();
+    }
+    let version = include_str!("../runtime/iosu_abi.h")
+        .split_once("#define IOSU_ABI_VERSION ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let build_id = format!("{:_<64}", "IOSU_BUILD_ID");
+    writeln!(tables,"@fw = private constant [{} x i8] c\"{}\\00\"
+@iosu_build_id = constant [65 x i8] c\"{build_id}\\00\"
+@iosu_bundle = constant %Bundle {{ i32 {version}, ptr @fw, ptr @processes, i32 {}, ptr @segments, i32 {}, ptr @funcs, i32 {} }}",image.fw_sha256.len()+1,image.fw_sha256,processes.len(),segments.len(),funcs.len()).unwrap();
+    output.write("iosu_tables.ll", tables.as_bytes())?;
     let runtime = output.runtime(runtime)?;
-    output.makefile(&format!("RUNTIME := {runtime}\n"), "iosu")?;
+    output.makefile(
+        &format!("RUNTIME := {runtime}\nLLVM_CODE := {}\n", files.join(" ")),
+        "iosu",
+    )?;
     Ok(stats)
 }
 
@@ -1056,14 +1127,25 @@ mod tests {
             write(&img, &pids, output, runtime).unwrap();
         };
         generate(BTreeSet::from([1, 10]));
-        assert!(dir.join("code_001.c").exists());
+        assert!(dir.join("code_001.ll").exists());
         generate(BTreeSet::from([1]));
         let makefile = fs::read_to_string(dir.join("Makefile")).unwrap();
-        assert!(makefile.contains("CODE := code_000.c\n"), "{makefile}");
+        assert!(
+            makefile.contains("LLVM_CODE := code_000.ll\n"),
+            "{makefile}"
+        );
         crate::run_make(dir, "all").unwrap();
         crate::run_make(dir, "clean-intermediates").unwrap();
         assert!(dir.join("iosu.so").exists());
-        assert!(!dir.join("code_000.o").exists());
+        for name in [
+            "code_000.o",
+            "code_000.ll",
+            "iosu_tables.ll",
+            "iosu_tables.o",
+            "Makefile",
+        ] {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
         for file in sentinels {
             assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), "keep");
         }
@@ -1073,14 +1155,19 @@ mod tests {
 
     #[test]
     fn add_pc_tables_become_switches() {
-        // cmp r0, #1; addls pc, pc, r0, lsl #2; b default; b case0; b case1; case0/1/default: bx lr
+        // CMP and ADDLS select one of two branches. Default and cases write distinct values.
         let img = image(
             &[
                 0xE350_0001,
                 0x908F_F100,
                 0xEA00_0001,
-                0xEA00_0000,
-                0xEAFF_FFFF,
+                0xEA00_0002,
+                0xEA00_0003,
+                0xE3A0_1009,
+                0xE12F_FF1E,
+                0xE3A0_100A,
+                0xE12F_FF1E,
+                0xE3A0_100B,
                 0xE12F_FF1E,
             ],
             &[],
@@ -1088,13 +1175,24 @@ mod tests {
         let program = Program::analyze(&img, &BTreeSet::from([10]));
         let f = &program.functions[0];
         assert_eq!(f.switches[&0x1004], vec![0x100C, 0x1010]);
-        let mut emitter = Emitter {
-            program: &program,
-            bad_branches: 0,
-        };
+        let mut emitter = Emitter::new(&program);
         let mut out = String::new();
         emitter.function(f, &mut out);
-        assert!(out.contains("switch (t & ~3u) { case 0x100cu: goto L_0000100C; case 0x1010u: goto L_00001010; default:"), "{out}");
+        assert!(
+            out.contains("switch i32")
+                && out.contains("i32 4108, label %case")
+                && out.contains("i32 4112, label %case"),
+            "{out}"
+        );
+        execute(
+            &program,
+            TRAP,
+            &[
+                (0x1000, &[(0, 0), (14, 5)], &[(15, 5), (1, 10)]),
+                (0x1000, &[(0, 1), (14, 6)], &[(15, 6), (1, 11)]),
+                (0x1000, &[(0, 2), (14, 7)], &[(15, 7), (1, 9)]),
+            ],
+        );
         assert_eq!(emitter.bad_branches, 0);
     }
 
@@ -1269,30 +1367,22 @@ mod tests {
             let f = &program.functions[0];
             assert_eq!(f.lines[&0x1008].literal, None);
             assert!(matches!(f.lines[&0x1008].flow, Flow::Indirect { .. }));
-            let mut emitter = Emitter {
-                program: &program,
-                bad_branches: 0,
-            };
-            let mut out = String::new();
-            emitter.function(f, &mut out);
-            crate::tests::run_c(&format!(
-                r#"
-#include "arm.h"
-void arm_call(ARMContext *c, uint32_t target) {{ c->r[0] = target; }}
-{out}
-int main(void) {{
-    ARMContext c = {{0}};
-    c.r[1] = 0x4000;
-    c.r[14] = 0x3000;
-    a_00001000(&c);
-    if (c.r[0] != 0x4000) return 1;
-    c.z = 1;
-    c.r[0] = 0;
-    a_00001000(&c);
-    return (c.r[0] | c.r[15]) != {expected};
-}}
-"#
-            ));
+            execute(
+                &program,
+                "store i32 %t, ptr %c ret void",
+                &[
+                    (0x1000, &[(1, 0x4000), (14, 0x3000)], &[(0, 0x4000)]),
+                    (
+                        0x1000,
+                        &[(1, 0x4000), (14, 0x3000), (17, 1)],
+                        if expected == 0x3000 {
+                            &[(15, 0x3000), (0, 0)]
+                        } else {
+                            &[(0, 0x2000), (15, 0)]
+                        },
+                    ),
+                ],
+            );
         }
     }
 
@@ -1324,14 +1414,11 @@ int main(void) {{
                 .sum::<usize>(),
             5
         );
-        let mut emitter = Emitter {
-            program: &program,
-            bad_branches: 0,
-        };
+        let mut emitter = Emitter::new(&program);
         let mut out = String::new();
         emitter.function(&program.functions[1], &mut out);
         assert!(
-            out.contains("musttail)) return a_00001010_body(c, return_address);"),
+            out.contains("musttail call void @a_00001010_body(ptr %c, i32 %return_address)"),
             "{out}"
         );
         assert_eq!(emitter.bad_branches, 0);
@@ -1383,45 +1470,97 @@ int main(void) {{
             });
         }
         let program = Program::analyze(&img, &BTreeSet::from([10]));
-        let mut out = emit_all(&program, "#include <stdlib.h>\n#include <unistd.h>\n");
-        out.push_str(
-            r#"
-void arm_call(ARMContext *c, uint32_t target) { abort(); }
-int main(void) {
-    ARMContext c = {0};
-    c.r[14] = 0x3000;
-    a_00001000(&c);
-    if (c.r[15] != 0x3000 || c.r[14] != 0x1008) return 1;
-    alarm(3);
-    c.r[0] = 2000000;
-    a_00001010(&c);
-    return c.r[0] != 0;
-}
-"#,
+        execute(
+            &program,
+            TRAP,
+            &[
+                (0x1000, &[(14, 0x3000)], &[(15, 0x3000), (14, 0x1008)]),
+                (0x1010, &[(0, 2_000_000)], &[(0, 0)]),
+            ],
         );
-        crate::tests::run_c(&out);
     }
 
-    /// Every function of the program as C, after the includes.
-    fn emit_all(program: &Program, includes: &str) -> String {
-        let mut emitter = Emitter {
-            program,
-            bad_branches: 0,
-        };
-        let mut out = format!("#include \"arm.h\"\n{includes}");
-        for &entry in &program.entries {
-            let name = function_name(entry);
-            writeln!(
-                out,
-                "void {name}(ARMContext *); void {name}_body(ARMContext *, uint32_t);"
-            )
-            .unwrap();
-        }
+    // Link the translated functions with a separate IR test driver. Each case
+    // starts with a zeroed ARMContext and checks architectural register values.
+    type Case<'a> = (u32, &'a [(u32, u32)], &'a [(u32, u32)]);
+    fn execute(program: &Program, indirect: &str, cases: &[Case<'_>]) {
+        use std::process::Command;
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("iosu-ir")).unwrap();
+        let dir = &scratch.path;
+        let mut emitter = Emitter::new(program);
+        let mut ir = String::from(arm::HEADER);
         for f in &program.functions {
-            emitter.function(f, &mut out);
+            emitter.function(f, &mut ir);
         }
-        out
+        fs::write(dir.join("code.ll"), ir).unwrap();
+        let mut driver = format!(
+            "declare ptr @mmap(ptr, i64, i32, i32, i32, i64)
+declare i32 @alarm(i32)
+declare void @llvm.trap()
+define void @arm_bad_branch(ptr %c, i32 %addr, i32 %t) {{ call void @llvm.trap() unreachable }}
+define void @arm_unsupported(ptr %c, i32 %addr, i32 %w) {{ call void @llvm.trap() unreachable }}
+define void @arm_call(ptr %c, i32 %t) {{ {indirect} }}
+"
+        );
+        for &entry in &program.entries {
+            writeln!(driver, "declare void @{}(ptr)", function_name(entry)).unwrap();
+        }
+        driver.push_str("define i32 @main() {
+  call i32 @alarm(i32 5)
+  %mem = call ptr @mmap(ptr inttoptr (i64 34359738368 to ptr), i64 65536, i32 3, i32 1048610, i32 -1, i64 0)
+  %mapped = icmp eq ptr %mem, inttoptr (i64 34359738368 to ptr)
+  br i1 %mapped, label %start, label %fail
+fail:
+  ret i32 255
+start:
+  %c = alloca [24 x i32], align 8
+");
+        for r in 0..21 {
+            writeln!(driver, "  %r{r} = getelementptr i32, ptr %c, i32 {r}").unwrap();
+        }
+        let mut check = 0;
+        for &(entry, inputs, expected) in cases {
+            driver.push_str("  store [24 x i32] zeroinitializer, ptr %c\n");
+            for (r, v) in inputs {
+                writeln!(driver, "  store i32 {v}, ptr %r{r}").unwrap();
+            }
+            writeln!(driver, "  call void @{}(ptr %c)", function_name(entry)).unwrap();
+            for (r, v) in expected {
+                check += 1;
+                writeln!(
+                    driver,
+                    "  %v{check} = load i32, ptr %r{r}
+  %ok{check} = icmp eq i32 %v{check}, {v}
+  br i1 %ok{check}, label %pass{check}, label %err{check}
+err{check}:
+  ret i32 {check}
+pass{check}:"
+                )
+                .unwrap();
+            }
+        }
+        driver.push_str("  ret i32 0\n}\n");
+        fs::write(dir.join("driver.ll"), driver).unwrap();
+        let status = Command::new("clang")
+            .current_dir(dir)
+            .args([
+                "-O1",
+                "-Wno-override-module",
+                "-x",
+                "ir",
+                "code.ll",
+                "driver.ll",
+                "-o",
+                "test",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new(dir.join("test")).status().unwrap();
+        assert!(status.success(), "IR check failed: {status}");
     }
+
+    const TRAP: &str = "call void @llvm.trap() unreachable";
 
     // push {lr}; <define r3>; mov lr, pc; bx r3; add r0, r0, #1; pop {pc}. callee: mov r0, #41; bx lr.
     fn linked_bx(define: &[u32]) -> Image {
@@ -1460,21 +1599,18 @@ int main(void) {
         let img = linked_bx(&[0xE59F_3014, 0xE92D_0008, 0xE8BD_0008]);
         let program = Program::analyze(&img, &BTreeSet::from([10]));
         assert!(program.entries.contains(&0x1024));
-        let mut out = emit_all(&program, "#include <sys/mman.h>\n");
-        out.push_str(
-            r#"
-void arm_call(ARMContext *c, uint32_t target) { if (target != 0x1024u) __builtin_trap(); a_00001024(c); }
-int main(void) {
-    if (mmap((void *)IOS_MEM_BASE, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) return 9;
-    ARMContext c = {0};
-    c.r[13] = 0x8000;
-    c.r[14] = 0x3000;
-    a_00001000(&c);
-    return c.r[0] != 42 || c.r[15] != 0x3000 || c.r[13] != 0x8000;
-}
-"#,
+        execute(
+            &program,
+            " %ok = icmp eq i32 %t, 4132
+            br i1 %ok, label %call, label %fail
+            fail: call void @llvm.trap() unreachable
+            call: call void @a_00001024(ptr %c) ret void",
+            &[(
+                0x1000,
+                &[(13, 0x8000), (14, 0x3000)],
+                &[(0, 42), (15, 0x3000), (13, 0x8000)],
+            )],
         );
-        crate::tests::run_c(&out);
     }
 
     #[test]

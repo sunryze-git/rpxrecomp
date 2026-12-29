@@ -1,8 +1,8 @@
-//! ARMv5TE and Thumb instructions (IOSU's ARM926EJ-S, big-endian) translated to C.
-//!
-//! Each instruction becomes C over an `ARMContext *c` (runtime/arm.h): registers `c->r[n]`, flags
-//! `c->n`, `c->z`, `c->c`, `c->v`, `c->q`. Control flow is returned as `Flow` for the emitter. A
-//! target address with bit 0 set is Thumb code. Reads of PC are constants of the address.
+//! ARMv5TE and Thumb instructions for the big-endian ARM926EJ-S.
+//! Decode into local SSA operations and a separate control transfer. Bit 0
+//! of branch targets selects Thumb state. Reads of PC are constants.
+
+use std::fmt::Write as _;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Flow {
@@ -13,20 +13,20 @@ pub enum Flow {
     /// A call that returns to the next instruction.
     Call(u32),
     CondCall(u32),
-    /// Leaves the function through the link register, its value in `t` when the instruction loads it.
+    /// Leaves the function through the link register, its value in `target` when the instruction loads it.
     Return,
     CondReturn,
-    /// Continues at the address in `t`, with its mode in bit 0 when `interworks`.
+    /// Continues at the address in `target`, with its mode in bit 0 when `interworks`.
     Indirect {
         interworks: bool,
     },
     CondIndirect {
         interworks: bool,
     },
-    /// Calls the address in `t` (BLX register), returning to the next instruction.
+    /// Calls the address in `target` (BLX register), returning to the next instruction.
     IndirectCall,
     CondIndirectCall,
-    /// An instruction the translator does not handle; its C reports it.
+    /// An instruction the translator does not handle; reports a fault if reached.
     Stop,
 }
 
@@ -35,10 +35,9 @@ pub struct Insn {
     pub len: u32,
     /// Canonical mnemonic, without condition or flag suffixes, for checks against a disassembler.
     pub mnemonic: &'static str,
-    /// C condition the instruction runs under, if any.
-    pub cond: Option<&'static str>,
-    /// C for everything but the transfer of control.
-    pub text: String,
+    pub cond: Option<u32>,
+    pub ops: Ops,
+    pub target: Option<Value>,
     pub flow: Flow,
     /// The literal a PC-relative load reads, so the analysis can find code addresses in it.
     pub literal: Option<u32>,
@@ -57,76 +56,357 @@ pub trait Code {
     fn code_word(&self, addr: u32) -> Option<u32>;
 }
 
-const CONDS: [Option<&str>; 16] = [
-    Some("c->z"),
-    Some("!c->z"),
-    Some("c->c"),
-    Some("!c->c"),
-    Some("c->n"),
-    Some("!c->n"),
-    Some("c->v"),
-    Some("!c->v"),
-    Some("(c->c && !c->z)"),
-    Some("(!c->c || c->z)"),
-    Some("(c->n == c->v)"),
-    Some("(c->n != c->v)"),
-    Some("(!c->z && c->n == c->v)"),
-    Some("(c->z || c->n != c->v)"),
-    None,
-    None,
-];
-
 fn sext(value: u32, bits: u32) -> u32 {
     let shift = 32 - bits;
     (((value << shift) as i32) >> shift) as u32
 }
 
-fn reg(n: u32, pc: u32) -> String {
-    if n == 15 {
-        format!("{pc:#x}u")
-    } else {
-        format!("c->r[{n}]")
-    }
-}
+// ARMContext starts with 16 registers followed by five 32-bit flags.
+const N: u32 = 16;
+const Z: u32 = 17;
+const C: u32 = 18;
+const V: u32 = 19;
+const Q: u32 = 20;
 
-/// The C lvalue a load of register `r` writes; a load of PC goes to `t`.
-fn load_target(r: u32) -> String {
-    if r == 15 {
-        "t".to_string()
-    } else {
-        format!("c->r[{r}]")
-    }
-}
+pub const HEADER: &str = r#"@ios_mem_base = internal constant i64 34359738368
+declare i16 @llvm.bswap.i16(i16)
+declare i32 @llvm.bswap.i32(i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+declare i32 @llvm.sadd.sat.i32(i32, i32)
+declare i32 @llvm.ssub.sat.i32(i32, i32)
+declare void @ios_syscall(ptr, i32)
+declare void @arm_call(ptr, i32)
+declare void @arm_bad_branch(ptr, i32, i32) cold noreturn
+declare void @arm_unsupported(ptr, i32, i32) cold noreturn
+"#;
 
-/// The address setup of a single load or store, and the base writeback that follows the access.
-fn address(
-    rn: u32,
-    pc: u32,
-    pre: bool,
-    up: bool,
-    offset: &str,
-    writeback: bool,
-) -> (String, String) {
-    let sign = if up { "+" } else { "-" };
-    let head = format!(
-        "uint32_t b = {}; uint32_t a = {}; ",
-        reg(rn, pc),
-        if pre {
-            format!("b {sign} {offset}")
-        } else {
-            "b".into()
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value {
+    Imm(u32),
+    Temp(u32),
+}
+use Value::*;
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Imm(n) => write!(f, "{n}"),
+            Temp(n) => write!(f, "%v{n}"),
         }
-    );
-    let update = if writeback && rn != 15 {
-        format!("c->r[{rn}] = b {sign} {offset}; ")
-    } else {
-        String::new()
-    };
-    (head, update)
+    }
 }
 
-fn list(mask: u32) -> impl Iterator<Item = u32> {
-    (0..16).filter(move |n| mask >> n & 1 != 0)
+// SSA names are local to a function. Instructions record their operations before
+// analysis, then emit with the function's current numbering.
+#[derive(Clone, Debug)]
+enum Op {
+    Read(u32),
+    Write(u32, Value),
+    Binary(&'static str, u32, Value, Value),
+    Cast(&'static str, u32, Value, u32),
+    Select(Value, Value, Value),
+    Load(Value, u32),
+    Store(Value, u32, Value),
+    Intrinsic(&'static str, Value, Value),
+    Syscall(u32),
+    Unsupported(u32, u32),
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Ops(Vec<Op>);
+
+impl Ops {
+    fn push(&mut self, op: Op) -> Value {
+        let value = Temp(self.0.len() as u32);
+        self.0.push(op);
+        value
+    }
+    fn read(&mut self, r: u32) -> Value {
+        self.push(Op::Read(r))
+    }
+    fn reg(&mut self, r: u32, pc: u32) -> Value {
+        if r == 15 { Imm(pc) } else { self.read(r) }
+    }
+    fn write(&mut self, r: u32, v: Value) {
+        self.push(Op::Write(r, v));
+    }
+    fn bin(&mut self, op: &'static str, a: Value, b: Value) -> Value {
+        self.push(Op::Binary(op, 32, a, b))
+    }
+    fn wide(&mut self, op: &'static str, a: Value, b: Value) -> Value {
+        self.push(Op::Binary(op, 64, a, b))
+    }
+    fn cast(&mut self, op: &'static str, from: u32, v: Value, to: u32) -> Value {
+        self.push(Op::Cast(op, from, v, to))
+    }
+    fn extend(&mut self, v: Value, signed: bool) -> Value {
+        self.cast(if signed { "sext" } else { "zext" }, 32, v, 64)
+    }
+    fn low(&mut self, v: Value) -> Value {
+        self.cast("trunc", 64, v, 32)
+    }
+    fn select(&mut self, cond: Value, a: Value, b: Value) -> Value {
+        self.push(Op::Select(cond, a, b))
+    }
+    fn load(&mut self, a: Value, bits: u32, signed: bool) -> Value {
+        let v = self.push(Op::Load(a, bits));
+        if bits == 32 {
+            v
+        } else {
+            self.cast(if signed { "sext" } else { "zext" }, bits, v, 32)
+        }
+    }
+    fn store(&mut self, a: Value, bits: u32, v: Value) {
+        let v = if bits == 32 {
+            v
+        } else {
+            self.cast("trunc", 32, v, bits)
+        };
+        self.push(Op::Store(a, bits, v));
+    }
+    pub fn writes(&self, r: u32) -> bool {
+        self.0
+            .iter()
+            .any(|op| matches!(op, Op::Write(rd, _) if *rd == r))
+    }
+    pub fn saves_lr(&self, r: u32) -> bool {
+        matches!(self.0.as_slice(), [Op::Read(14), Op::Write(rd, Temp(0))] if *rd == r)
+    }
+    pub fn traps(&self) -> bool {
+        matches!(self.0.last(), Some(Op::Unsupported(..)))
+    }
+
+    fn emit(&self, out: &mut String, base: u32) {
+        let val = |v| match v {
+            Temp(i) => Temp(base + i),
+            imm => imm,
+        };
+        for (i, op) in self.0.iter().enumerate() {
+            let id = base + i as u32;
+            let dst = Temp(id);
+            let line = match *op {
+                Op::Read(r) => writeln!(
+                    out,
+                    "  %p{id} = getelementptr i32, ptr %c, i32 {r}\n  {dst} = load i32, ptr %p{id}"
+                ),
+                Op::Write(r, v) => writeln!(
+                    out,
+                    "  %p{id} = getelementptr i32, ptr %c, i32 {r}\n  store i32 {}, ptr %p{id}",
+                    val(v)
+                ),
+                Op::Binary(op, bits, a, b) => {
+                    writeln!(out, "  {dst} = {op} i{bits} {}, {}", val(a), val(b))
+                }
+                Op::Cast(op, from, v, to) => {
+                    writeln!(out, "  {dst} = {op} i{from} {} to i{to}", val(v))
+                }
+                Op::Select(cond, a, b) => writeln!(
+                    out,
+                    "  {dst} = select i1 {}, i32 {}, i32 {}",
+                    val(cond),
+                    val(a),
+                    val(b)
+                ),
+                Op::Load(a, bits) | Op::Store(a, bits, _) => {
+                    writeln!(out,"  %base{id} = load i64, ptr @ios_mem_base\n  %off{id} = zext i32 {} to i64\n  %addr{id} = add i64 %base{id}, %off{id}\n  %p{id} = inttoptr i64 %addr{id} to ptr",val(a)).unwrap();
+                    if let Op::Store(_, _, v) = *op {
+                        let v = val(v);
+                        if bits != 8 {
+                            writeln!(
+                                out,
+                                "  {dst} = call i{bits} @llvm.bswap.i{bits}(i{bits} {v})"
+                            )
+                            .unwrap();
+                        }
+                        writeln!(
+                            out,
+                            "  store i{bits} {}, ptr %p{id}, align 1",
+                            if bits == 8 { v } else { dst }
+                        )
+                    } else if bits == 8 {
+                        writeln!(out, "  {dst} = load i8, ptr %p{id}, align 1")
+                    } else {
+                        writeln!(
+                            out,
+                            "  %raw{id} = load i{bits}, ptr %p{id}, align 1\n  {dst} = call i{bits} @llvm.bswap.i{bits}(i{bits} %raw{id})"
+                        )
+                    }
+                }
+                Op::Intrinsic("ctlz", a, _) => writeln!(
+                    out,
+                    "  {dst} = call i32 @llvm.ctlz.i32(i32 {}, i1 false)",
+                    val(a)
+                ),
+                Op::Intrinsic("fshr", a, b) => writeln!(
+                    out,
+                    "  {dst} = call i32 @llvm.fshr.i32(i32 {0}, i32 {0}, i32 {1})",
+                    val(a),
+                    val(b)
+                ),
+                Op::Intrinsic(name, a, b) => writeln!(
+                    out,
+                    "  {dst} = call i32 @llvm.{name}.i32(i32 {}, i32 {})",
+                    val(a),
+                    val(b)
+                ),
+                Op::Syscall(n) => writeln!(out, "  call void @ios_syscall(ptr %c, i32 {n})"),
+                Op::Unsupported(addr, word) => writeln!(
+                    out,
+                    "  call void @arm_unsupported(ptr %c, i32 {addr}, i32 {word})\n  unreachable"
+                ),
+            };
+            line.unwrap();
+        }
+    }
+    fn len(&self) -> u32 {
+        self.0.len() as u32
+    }
+    fn bit(&mut self, a: Value, n: u32) -> Value {
+        let x = self.bin("lshr", a, Imm(n));
+        self.bin("and", x, Imm(1))
+    }
+    fn nz(&mut self, r: Value) {
+        let n = self.bin("lshr", r, Imm(31));
+        let z = self.bin("icmp eq", r, Imm(0));
+        let z = self.cast("zext", 1, z, 32);
+        self.write(N, n);
+        self.write(Z, z);
+    }
+    fn overflow(&mut self, a: Value, b: Value, r: Value) -> Value {
+        let x = self.bin("xor", a, r);
+        let y = self.bin("xor", b, r);
+        let both = self.bin("and", x, y);
+        self.bin("lshr", both, Imm(31))
+    }
+    fn add(&mut self, a: Value, b: Value, carry: Value, set: bool) -> Value {
+        if !set {
+            let sum = self.bin("add", a, b);
+            return if carry == Imm(0) {
+                sum
+            } else {
+                self.bin("add", sum, carry)
+            };
+        }
+        let x = self.extend(a, false);
+        let y = self.extend(b, false);
+        let c = self.extend(carry, false);
+        let sum = self.wide("add", x, y);
+        let sum = self.wide("add", sum, c);
+        let r = self.low(sum);
+        self.nz(r);
+        let hi = self.wide("lshr", sum, Imm(32));
+        let hi = self.low(hi);
+        self.write(C, hi);
+        let v = self.overflow(a, b, r);
+        self.write(V, v);
+        r
+    }
+    fn alu(&mut self, op: u32, a: Value, b: Value, set: bool) -> Value {
+        let inverted = |s: &mut Self, x| s.bin("xor", x, Imm(u32::MAX));
+        let r = match op {
+            0 | 8 => self.bin("and", a, b),
+            1 | 9 => self.bin("xor", a, b),
+            2..=7 | 10 | 11 => {
+                let (a, b) = if matches!(op, 3 | 7) { (b, a) } else { (a, b) };
+                let sub = matches!(op, 2 | 3 | 6 | 7 | 10);
+                let b = if sub { inverted(self, b) } else { b };
+                let c = if matches!(op, 5..=7) {
+                    self.read(C)
+                } else {
+                    Imm(sub as u32)
+                };
+                return self.add(a, b, c, set);
+            }
+            12 => self.bin("or", a, b),
+            13 => b,
+            14 => {
+                let inv = inverted(self, b);
+                self.bin("and", a, inv)
+            }
+            15 => inverted(self, b),
+            _ => unreachable!(),
+        };
+        if set {
+            self.nz(r);
+        }
+        r
+    }
+    // Mask every variable shift before executing it. The architectural result
+    // and carry still distinguish 0, 32, and larger register amounts.
+    fn shift(&mut self, kind: u32, v: Value, n: Value, carry: bool) -> Value {
+        if n == Imm(0) {
+            return v;
+        }
+        let masked = self.bin("and", n, Imm(31));
+        let r = if kind == 3 {
+            self.push(Op::Intrinsic("fshr", v, masked))
+        } else {
+            let shifted = self.bin(["shl", "lshr", "ashr"][kind as usize], v, masked);
+            let small = self.bin("icmp ult", n, Imm(32));
+            let high = if kind == 2 {
+                self.bin("ashr", v, Imm(31))
+            } else {
+                Imm(0)
+            };
+            self.select(small, shifted, high)
+        };
+        if carry {
+            let idx = if kind == 0 {
+                self.bin("sub", Imm(32), n)
+            } else {
+                self.bin("sub", n, Imm(1))
+            };
+            let idx = self.bin("and", idx, Imm(31));
+            let shifted = self.bin("lshr", v, idx);
+            let mut cy = self.bin("and", shifted, Imm(1));
+            if kind != 3 {
+                let valid = self.bin("icmp ule", n, Imm(32));
+                let high = if kind == 2 {
+                    self.bin("lshr", v, Imm(31))
+                } else {
+                    Imm(0)
+                };
+                cy = self.select(valid, cy, high);
+            }
+            let zero = self.bin("icmp eq", n, Imm(0));
+            let old = self.read(C);
+            let cy = self.select(zero, old, cy);
+            self.write(C, cy);
+        }
+        r
+    }
+    fn shifter(&mut self, word: u32, addr: u32, carry: bool) -> Value {
+        if word >> 25 & 1 != 0 {
+            let rotate = (word >> 8 & 15) * 2;
+            let value = (word & 255).rotate_right(rotate);
+            if carry && rotate != 0 {
+                self.write(C, Imm(value >> 31));
+            }
+            return Imm(value);
+        }
+        let by_reg = word & 16 != 0;
+        let pc = addr.wrapping_add(if by_reg { 12 } else { 8 });
+        let v = self.reg(word & 15, pc);
+        let k = word >> 5 & 3;
+        let n = word >> 7 & 31;
+        if by_reg {
+            let rs = self.reg(word >> 8 & 15, pc);
+            let amount = self.bin("and", rs, Imm(255));
+            return self.shift(k, v, amount, carry);
+        }
+        if k == 3 && n == 0 {
+            let old = self.read(C);
+            let hi = self.bin("shl", old, Imm(31));
+            let lo = self.bin("lshr", v, Imm(1));
+            if carry {
+                let cy = self.bin("and", v, Imm(1));
+                self.write(C, cy);
+            }
+            return self.bin("or", hi, lo);
+        }
+        self.shift(k, v, Imm(if k != 0 && n == 0 { 32 } else { n }), carry)
+    }
 }
 
 struct Builder {
@@ -140,7 +420,8 @@ impl Builder {
                 len,
                 mnemonic,
                 cond: None,
-                text: String::new(),
+                ops: Ops::default(),
+                target: None,
                 flow: Flow::Next,
                 literal: None,
                 links_next: false,
@@ -150,10 +431,6 @@ impl Builder {
             },
         }
     }
-    fn text(mut self, text: impl AsRef<str>) -> Builder {
-        self.insn.text.push_str(text.as_ref());
-        self
-    }
     fn flow(mut self, flow: Flow) -> Builder {
         self.insn.flow = flow;
         self
@@ -161,90 +438,20 @@ impl Builder {
     fn done(self) -> Insn {
         self.insn
     }
+    fn result(mut self, rd: u32, v: Value) -> Self {
+        if rd == 15 {
+            self.insn.target = Some(v);
+        } else {
+            self.insn.ops.write(rd, v);
+        }
+        self
+    }
 }
 
 fn unsupported(len: u32, addr: u32, word: u32) -> Insn {
-    Builder::new(len, "unsupported")
-        .text(format!("arm_unsupported(c, {addr:#x}, {word:#x}); return;"))
-        .flow(Flow::Stop)
-        .done()
-}
-
-/// Shifter operand of a data-processing instruction: (value expression, carry-out statement or
-/// none). With `carry`, the carry out goes to the local `cy`.
-fn shifter(word: u32, addr: u32, carry: bool) -> (String, Option<String>) {
-    if word >> 25 & 1 != 0 {
-        let rotate = (word >> 8 & 0xF) * 2;
-        let value = (word & 0xFF).rotate_right(rotate);
-        let out = (carry && rotate != 0).then(|| format!("cy = {};", value >> 31));
-        return (format!("{value:#x}u"), out);
-    }
-    let rm = word & 0xF;
-    let kind = word >> 5 & 3;
-    if word >> 4 & 1 != 0 {
-        // Register-specified shift: PC reads as the address + 12.
-        let value = reg(rm, addr.wrapping_add(12));
-        let amount = format!("({} & 0xFF)", reg(word >> 8 & 0xF, addr.wrapping_add(12)));
-        let name = ["lsl", "lsr", "asr", "ror"][kind as usize];
-        return if carry {
-            (format!("arm_{name}_c({value}, {amount}, &cy)"), None)
-        } else {
-            (format!("arm_{name}({value}, {amount})"), None)
-        };
-    }
-    let value = reg(rm, addr.wrapping_add(8));
-    let amount = word >> 7 & 0x1F;
-    // An immediate LSR or ASR of 0 means 32.
-    let wide = if amount == 0 { 32 } else { amount };
-    match (kind, amount) {
-        (0, 0) => (value, None),
-        (0, n) if carry => (format!("arm_lsl_c({value}, {n}, &cy)"), None),
-        (0, n) => (format!("({value} << {n})"), None),
-        (1, _) if carry => (format!("arm_lsr_c({value}, {wide}, &cy)"), None),
-        (1, 0) => ("0u".into(), None),
-        (1, n) => (format!("({value} >> {n})"), None),
-        (2, _) if carry => (format!("arm_asr_c({value}, {wide}, &cy)"), None),
-        (2, _) => (format!("arm_asr({value}, {wide})"), None),
-        (3, 0) if carry => (format!("arm_rrx_c({value}, c->c, &cy)"), None),
-        (3, 0) => (format!("({value} >> 1 | c->c << 31)"), None),
-        (3, n) if carry => (format!("arm_ror_c({value}, {n}, &cy)"), None),
-        (3, n) => (format!("arm_ror({value}, {n})"), None),
-        _ => unreachable!(),
-    }
-}
-
-/// The C expressions of the ALU operation `op` on `a` and `b`: one that also sets the flags if `set`,
-/// and one that never does.
-fn alu(op: u32, a: &str, b: &str, set: bool) -> (String, String) {
-    let logical = |expr: String| {
-        if set {
-            (format!("arm_logic(c, {expr}, cy)"), expr)
-        } else {
-            (expr.clone(), expr)
-        }
-    };
-    let arith = |a: &str, b: String, carry: &str, plain: String| {
-        if set {
-            (format!("arm_add(c, {a}, {b}, {carry})"), plain)
-        } else {
-            (plain.clone(), plain)
-        }
-    };
-    match op {
-        0x0 | 0x8 => logical(format!("({a} & {b})")),
-        0x1 | 0x9 => logical(format!("({a} ^ {b})")),
-        0x2 | 0xA => arith(a, format!("~({b})"), "1", format!("({a} - {b})")),
-        0x3 => arith(b, format!("~({a})"), "1", format!("({b} - {a})")),
-        0x4 | 0xB => arith(a, b.to_string(), "0", format!("({a} + {b})")),
-        0x5 => arith(a, b.to_string(), "c->c", format!("({a} + {b} + c->c)")),
-        0x6 => arith(a, format!("~({b})"), "c->c", format!("({a} - {b} - !c->c)")),
-        0x7 => arith(b, format!("~({a})"), "c->c", format!("({b} - {a} - !c->c)")),
-        0xC => logical(format!("({a} | {b})")),
-        0xD => logical(b.to_string()),
-        0xE => logical(format!("({a} & ~({b}))")),
-        0xF => logical(format!("~({b})")),
-        _ => unreachable!(),
-    }
+    let mut b = Builder::new(len, "unsupported");
+    b.insn.ops.push(Op::Unsupported(addr, word));
+    b.flow(Flow::Stop).done()
 }
 
 const DP_NAMES: [&str; 16] = [
@@ -253,251 +460,334 @@ const DP_NAMES: [&str; 16] = [
 ];
 
 fn data_processing(word: u32, addr: u32) -> Insn {
-    let op = word >> 21 & 0xF;
+    let op = word >> 21 & 15;
     let set = word >> 20 & 1 != 0;
-    let rn = word >> 16 & 0xF;
-    let rd = word >> 12 & 0xF;
+    let rn = word >> 16 & 15;
+    let rd = word >> 12 & 15;
     let immediate = word >> 25 & 1 != 0;
-    let compare = (0x8..=0xB).contains(&op);
-    let logical = matches!(op, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF);
-    let carry = set && logical;
-    let (operand, carry_out) = shifter(word, addr, carry);
-    let register_shift = !immediate && word >> 4 & 1 != 0;
-    let a = reg(rn, addr.wrapping_add(if register_shift { 12 } else { 8 }));
+    let compare = (8..=11).contains(&op);
+    let logical = matches!(op, 0 | 1 | 8 | 9 | 12..=15);
     let mut b = Builder::new(4, DP_NAMES[op as usize]);
-    let mut text = String::new();
-    if carry {
-        text.push_str("uint32_t cy = c->c; ");
-    }
-    let operand = if carry && carry_out.is_none() && operand.contains("&cy") {
-        // Evaluate the shift (and its carry) before the operation reads cy.
-        text.push_str(&format!("uint32_t o = {operand}; "));
-        "o".to_string()
+    let s = &mut b.insn.ops;
+    let operand = s.shifter(word, addr, set && logical);
+    let pc = addr.wrapping_add(if !immediate && word & 16 != 0 { 12 } else { 8 });
+    let a = if matches!(op, 13 | 15) {
+        Imm(0)
     } else {
-        operand
+        s.reg(rn, pc)
     };
-    if let Some(out) = carry_out {
-        text.push_str(&out);
-        text.push(' ');
-    }
-    let (expr, plain) = alu(op, &a, &operand, set);
+    let r = s.alu(op, a, operand, set);
     if compare {
-        // Flags only; the S bit is always set here.
-        text.push_str(&format!("{expr};"));
-        return b.text(text).done();
+        return b.done();
     }
     if rd == 15 {
         if set {
             return unsupported(4, addr, word);
         }
-        // A write to PC without interworking. `mov pc, lr` returns.
-        if op == 0xD && !immediate && word & 0xFF0 == 0 && word & 0xF == 14 {
-            return b.text("t = c->r[14];").flow(Flow::Return).done();
+        let flow = if op == 13 && !immediate && word & 0xfff == 14 {
+            Flow::Return
+        } else {
+            Flow::Indirect { interworks: false }
+        };
+        return b.result(rd, r).flow(flow).done();
+    }
+    b.insn.links_next = op == 13 && !immediate && word & 0xfff == 15 && rd == 14 && !set;
+    b.result(rd, r).done()
+}
+
+impl Ops {
+    fn long_product(
+        &mut self,
+        word: u32,
+        a: Value,
+        b: Value,
+        signed: bool,
+        accumulate: bool,
+        set: bool,
+    ) {
+        let hi = word >> 16 & 15;
+        let lo = word >> 12 & 15;
+        let a = self.extend(a, signed);
+        let b = self.extend(b, signed);
+        let mut p = self.wide("mul", a, b);
+        if accumulate {
+            let h = self.read(hi);
+            let l = self.read(lo);
+            let h = self.extend(h, false);
+            let l = self.extend(l, false);
+            let h = self.wide("shl", h, Imm(32));
+            let sum = self.wide("or", h, l);
+            p = self.wide("add", p, sum);
         }
-        text.push_str(&format!("t = {plain};"));
-        return b
-            .text(text)
-            .flow(Flow::Indirect { interworks: false })
-            .done();
+        let l = self.low(p);
+        let h = self.wide("lshr", p, Imm(32));
+        let h = self.low(h);
+        self.write(lo, l);
+        self.write(hi, h);
+        if set {
+            let n = self.bin("lshr", h, Imm(31));
+            let z = self.wide("icmp eq", p, Imm(0));
+            let z = self.cast("zext", 1, z, 32);
+            self.write(N, n);
+            self.write(Z, z);
+        }
     }
-    if op == 0xD && !immediate && word & 0xFFF == 0xF && rd == 14 && !set {
-        b.insn.links_next = true;
+    fn qadd(&mut self, a: Value, b: Value, sub: bool, saturate: bool) -> Value {
+        let r = self.bin(if sub { "sub" } else { "add" }, a, b);
+        let rhs = if sub {
+            self.bin("xor", b, Imm(u32::MAX))
+        } else {
+            b
+        };
+        let overflow = self.overflow(a, rhs, r);
+        let old = self.read(Q);
+        let q = self.bin("or", old, overflow);
+        self.write(Q, q);
+        if saturate {
+            self.push(Op::Intrinsic(
+                if sub { "ssub.sat" } else { "sadd.sat" },
+                a,
+                b,
+            ))
+        } else {
+            r
+        }
     }
-    text.push_str(&format!("c->r[{rd}] = {expr};"));
-    b.text(text).done()
+    fn half(&mut self, r: u32, top: bool) -> Value {
+        let v = self.read(r);
+        if top {
+            self.bin("ashr", v, Imm(16))
+        } else {
+            let v = self.cast("trunc", 32, v, 16);
+            self.cast("sext", 16, v, 32)
+        }
+    }
+    fn set_flags(&mut self, v: Value) {
+        for r in N..=Q {
+            let bit = self.bit(v, 31 - (r - N));
+            self.write(r, bit);
+        }
+    }
 }
 
 fn multiply(word: u32) -> Insn {
     let set = word >> 20 & 1 != 0;
-    let rd = word >> 16 & 0xF;
-    let rn = word >> 12 & 0xF;
-    let rs = word >> 8 & 0xF;
-    let rm = word & 0xF;
-    if word >> 23 & 1 == 0 {
-        let accumulate = word >> 21 & 1 != 0;
-        let mut text = format!(
-            "c->r[{rd}] = c->r[{rm}] * c->r[{rs}]{};",
-            if accumulate {
-                format!(" + c->r[{rn}]")
-            } else {
-                String::new()
-            }
-        );
-        if set {
-            text.push_str(&format!(" arm_nz(c, c->r[{rd}]);"));
-        }
-        return Builder::new(4, if accumulate { "mla" } else { "mul" })
-            .text(text)
-            .done();
-    }
-    let signed = word >> 22 & 1 != 0;
     let accumulate = word >> 21 & 1 != 0;
-    let (hi, lo) = (rd, rn);
-    let product = if signed {
-        format!("(uint64_t)((int64_t)(int32_t)c->r[{rm}] * (int32_t)c->r[{rs}])")
+    let signed = word >> 22 & 1 != 0;
+    let long = word >> 23 & 1 != 0;
+    let name = if long {
+        ["umull", "umlal", "smull", "smlal"][(word >> 21 & 3) as usize]
+    } else if accumulate {
+        "mla"
     } else {
-        format!("((uint64_t)c->r[{rm}] * c->r[{rs}])")
+        "mul"
     };
-    let mut text = format!(
-        "uint64_t p = {product}{}; c->r[{lo}] = (uint32_t)p; c->r[{hi}] = (uint32_t)(p >> 32);",
+    let mut b = Builder::new(4, name);
+    let s = &mut b.insn.ops;
+    let a = s.read(word & 15);
+    let m = s.read(word >> 8 & 15);
+    if long {
+        s.long_product(word, a, m, signed, accumulate, set);
+    } else {
+        let mut p = s.bin("mul", a, m);
         if accumulate {
-            format!(" + ((uint64_t)c->r[{hi}] << 32 | c->r[{lo}])")
-        } else {
-            String::new()
+            let n = s.read(word >> 12 & 15);
+            p = s.bin("add", p, n);
         }
-    );
-    if set {
-        text.push_str(" c->n = (uint32_t)(p >> 63); c->z = p == 0;");
+        s.write(word >> 16 & 15, p);
+        if set {
+            s.nz(p);
+        }
     }
-    let name = match (signed, accumulate) {
-        (false, false) => "umull",
-        (false, true) => "umlal",
-        (true, false) => "smull",
-        (true, true) => "smlal",
-    };
-    Builder::new(4, name).text(text).done()
+    b.done()
 }
 
-/// LDRH, STRH, LDRSB, LDRSH, LDRD and STRD.
-fn extra_load_store(word: u32, addr: u32) -> Insn {
-    let pre = word >> 24 & 1 != 0;
-    let up = word >> 23 & 1 != 0;
-    let immediate = word >> 22 & 1 != 0;
-    let writeback = word >> 21 & 1 != 0 || !pre;
-    let load = word >> 20 & 1 != 0;
-    let rn = word >> 16 & 0xF;
-    let rd = word >> 12 & 0xF;
-    let kind = word >> 5 & 3;
-    let pc = addr.wrapping_add(8);
-    let offset = if immediate {
-        format!("{:#x}u", (word >> 4 & 0xF0) | (word & 0xF))
+fn dsp_multiply(word: u32) -> Insn {
+    let rd = word >> 16 & 15;
+    let rn = word >> 12 & 15;
+    let x = word & 32 != 0;
+    let y = word & 64 != 0;
+    let op = word >> 21 & 3;
+    let name = match op {
+        0 => "smla",
+        1 if x => "smulw",
+        1 => "smlaw",
+        2 => "smlal",
+        _ => "smul",
+    };
+    let mut b = Builder::new(4, name);
+    let s = &mut b.insn.ops;
+    let a = if op == 1 {
+        s.read(word & 15)
     } else {
-        reg(word & 0xF, pc)
+        s.half(word & 15, x)
     };
-    let (mut text, update) = address(rn, pc, pre, up, &offset, writeback);
-    let name;
-    match (load, kind) {
-        (true, 1) | (true, 2) | (true, 3) => {
-            let value = match kind {
-                1 => "ild16(a)",
-                2 => "(uint32_t)(int32_t)(int8_t)ild8(a)",
-                _ => "(uint32_t)(int32_t)(int16_t)ild16(a)",
-            };
-            name = ["", "ldrh", "ldrsb", "ldrsh"][kind as usize];
-            if rd == 15 {
-                return unsupported(4, addr, word);
-            }
-            text.push_str(&format!("uint32_t v = {value}; "));
-            text.push_str(&update);
-            text.push_str(&format!("c->r[{rd}] = v;"));
-        }
-        (false, 1) => {
-            name = "strh";
-            text.push_str(&format!("ist16(a, {}); ", reg(rd, addr.wrapping_add(12))));
-            text.push_str(&update);
-        }
-        (false, 2) => {
-            name = "ldrd";
-            if rd & 1 != 0 || rd == 14 {
-                return unsupported(4, addr, word);
-            }
-            text.push_str("uint32_t v0 = ild32(a), v1 = ild32(a + 4); ");
-            text.push_str(&update);
-            text.push_str(&format!("c->r[{rd}] = v0; c->r[{}] = v1;", rd + 1));
-        }
-        (false, 3) => {
-            name = "strd";
-            if rd & 1 != 0 || rd == 14 {
-                return unsupported(4, addr, word);
-            }
-            text.push_str(&format!(
-                "ist32(a, c->r[{rd}]); ist32(a + 4, c->r[{}]); ",
-                rd + 1
-            ));
-            text.push_str(&update);
-        }
-        _ => return unsupported(4, addr, word),
-    }
-    Builder::new(4, name).text(text.trim_end()).done()
-}
-
-fn load_store(word: u32, addr: u32, code: &dyn Code) -> Insn {
-    let register = word >> 25 & 1 != 0;
-    let pre = word >> 24 & 1 != 0;
-    let up = word >> 23 & 1 != 0;
-    let byte = word >> 22 & 1 != 0;
-    let writeback = word >> 21 & 1 != 0 || !pre;
-    let load = word >> 20 & 1 != 0;
-    let rn = word >> 16 & 0xF;
-    let rd = word >> 12 & 0xF;
-    let pc = addr.wrapping_add(8);
-    let name = match (load, byte) {
-        (true, false) => "ldr",
-        (true, true) => "ldrb",
-        (false, false) => "str",
-        (false, true) => "strb",
-    };
-    // A literal load from read-only code is a constant.
-    if !register && rn == 15 && pre && !writeback && load && !byte {
-        let at = if up {
-            pc.wrapping_add(word & 0xFFF)
-        } else {
-            pc.wrapping_sub(word & 0xFFF)
-        };
-        if let Some(value) = code.code_word(at) {
-            let mut b = Builder::new(4, name);
-            b.insn.literal = Some(value);
-            b.insn.literal_reg = Some(rd);
-            if rd == 15 {
-                return b
-                    .text(format!("t = {value:#x}u;"))
-                    .flow(Flow::Indirect { interworks: true })
-                    .done();
-            }
-            return b.text(format!("c->r[{rd}] = {value:#x}u;")).done();
-        }
-    }
-    let offset = if register {
-        if word >> 4 & 1 != 0 {
-            return unsupported(4, addr, word);
-        }
-        // Scaled register offset: an immediate shift of Rm, without carry.
-        shifter(word & !0x0200_0000 & !0x10, addr, false).0
-    } else {
-        format!("{:#x}u", word & 0xFFF)
-    };
-    let (mut text, update) = address(rn, pc, pre, up, &offset, writeback);
-    if load {
-        text.push_str(&format!(
-            "uint32_t v = {}; ",
-            if byte { "ild8(a)" } else { "ild32(a)" }
-        ));
-        text.push_str(&update);
-        if rd == 15 {
-            text.push_str("t = v;");
-            // `ldr pc, [sp], #4` pops the return address.
-            let pops = rn == 13 && !pre && up && !register && word & 0xFFF == 4;
-            let flow = if pops {
-                Flow::Return
-            } else {
-                Flow::Indirect { interworks: true }
-            };
-            return Builder::new(4, name).text(text).flow(flow).done();
-        }
-        text.push_str(&format!("c->r[{rd}] = v;"));
-        let mut b = Builder::new(4, name).text(text.trim_end());
-        if rn == 13 && !pre && up && !register && word & 0xFFF == 4 {
-            b.insn.popped = 1 << rd;
-        }
+    let m = s.half(word >> 8 & 15, y);
+    if op == 2 {
+        s.long_product(word, a, m, true, true, false);
         return b.done();
     }
-    let value = reg(rd, addr.wrapping_add(12));
-    text.push_str(&format!(
-        "{}(a, {value}); ",
-        if byte { "ist8" } else { "ist32" }
-    ));
-    text.push_str(&update);
-    Builder::new(4, name).text(text.trim_end()).done()
+    let mut p = if op == 1 {
+        let a = s.extend(a, true);
+        let m = s.extend(m, true);
+        let p = s.wide("mul", a, m);
+        let p = s.wide("ashr", p, Imm(16));
+        s.low(p)
+    } else {
+        s.bin("mul", a, m)
+    };
+    if op == 0 || op == 1 && !x {
+        let n = s.read(rn);
+        p = s.qadd(p, n, false, false);
+    }
+    s.write(rd, p);
+    b.done()
+}
+
+// Snapshot both the address and the store operands before writeback. On loads
+// the destination wins when it aliases the base.
+fn single(word: u32, addr: u32, extra: bool, code: Option<&dyn Code>) -> Insn {
+    let pre = word >> 24 & 1 != 0;
+    let up = word >> 23 & 1 != 0;
+    let writeback = word >> 21 & 1 != 0 || !pre;
+    let load = word >> 20 & 1 != 0;
+    let rn = word >> 16 & 15;
+    let rd = word >> 12 & 15;
+    let pc = addr.wrapping_add(8);
+    let register = if extra {
+        word >> 22 & 1 == 0
+    } else {
+        word >> 25 & 1 != 0
+    };
+    let (name, bits, signed, load) = if extra {
+        match (load, word >> 5 & 3) {
+            (true, 1) => ("ldrh", 16, false, true),
+            (true, 2) => ("ldrsb", 8, true, true),
+            (true, 3) => ("ldrsh", 16, true, true),
+            (false, 1) => ("strh", 16, false, false),
+            (false, 2) => ("ldrd", 64, false, true),
+            (false, 3) => ("strd", 64, false, false),
+            _ => return unsupported(4, addr, word),
+        }
+    } else {
+        let byte = word >> 22 & 1 != 0;
+        let name = match (load, byte) {
+            (true, true) => "ldrb",
+            (true, false) => "ldr",
+            (false, true) => "strb",
+            _ => "str",
+        };
+        (name, if byte { 8 } else { 32 }, false, load)
+    };
+    if extra && (load && rd == 15 || bits == 64 && (rd & 1 != 0 || rd == 14))
+        || !extra && register && word & 16 != 0
+    {
+        return unsupported(4, addr, word);
+    }
+    let mut b = Builder::new(4, name);
+    let imm = if extra {
+        (word >> 4 & 0xf0) | (word & 15)
+    } else {
+        word & 0xfff
+    };
+    if !register
+        && rn == 15
+        && pre
+        && !writeback
+        && load
+        && bits == 32
+        && let Some(value) = code.and_then(|c| {
+            c.code_word(if up {
+                pc.wrapping_add(imm)
+            } else {
+                pc.wrapping_sub(imm)
+            })
+        })
+    {
+        b.insn.literal = Some(value);
+        b.insn.literal_reg = Some(rd);
+        if rd == 15 {
+            b.insn.flow = Flow::Indirect { interworks: true };
+        }
+        return b.result(rd, Imm(value)).done();
+    }
+    let s = &mut b.insn.ops;
+    let base = s.reg(rn, pc);
+    let off = if !register {
+        Imm(imm)
+    } else if extra {
+        s.reg(word & 15, pc)
+    } else {
+        s.shifter(word & !0x0200_0000, addr, false)
+    };
+    let end = s.bin(if up { "add" } else { "sub" }, base, off);
+    let a = if pre { end } else { base };
+    let size = bits.min(32);
+    let mut values = Vec::new();
+    for i in 0..if bits == 64 { 2 } else { 1 } {
+        let at = if i == 0 { a } else { s.bin("add", a, Imm(4)) };
+        if load {
+            values.push(s.load(at, size, signed));
+        } else {
+            let v = s.reg(rd + i, addr.wrapping_add(12));
+            s.store(at, size, v);
+        }
+    }
+    if writeback && rn != 15 {
+        s.write(rn, end);
+    }
+    for (i, v) in values.into_iter().enumerate() {
+        b = b.result(rd + i as u32, v);
+    }
+    let pop = !extra && rn == 13 && !pre && up && !register && imm == 4;
+    if load && rd == 15 {
+        b.insn.flow = if pop {
+            Flow::Return
+        } else {
+            Flow::Indirect { interworks: true }
+        };
+    } else if load && pop {
+        b.insn.popped = 1 << rd;
+    }
+    b.done()
+}
+
+impl Ops {
+    fn block(
+        &mut self,
+        rn: u32,
+        mask: u32,
+        load: bool,
+        pre: bool,
+        up: bool,
+        writeback: bool,
+        pc: u32,
+    ) -> Option<Value> {
+        let bytes = 4 * mask.count_ones();
+        let base = self.read(rn);
+        let end = self.bin(if up { "add" } else { "sub" }, base, Imm(bytes));
+        let start = if up { base } else { end };
+        let mut target = None;
+        for (i, r) in (0..16).filter(|r| mask >> r & 1 != 0).enumerate() {
+            let offset = 4 * (i as u32 + u32::from(pre == up));
+            let a = self.bin("add", start, Imm(offset));
+            if load {
+                let v = self.load(a, 32, false);
+                if r == 15 {
+                    target = Some(v);
+                } else {
+                    self.write(r, v);
+                }
+            } else {
+                let v = self.reg(r, pc);
+                self.store(a, 32, v);
+            }
+        }
+        if writeback && (!load || mask >> rn & 1 == 0) {
+            self.write(rn, end);
+        }
+        target
+    }
 }
 
 fn block_transfer(word: u32, addr: u32) -> Insn {
@@ -506,194 +796,92 @@ fn block_transfer(word: u32, addr: u32) -> Insn {
     let user = word >> 22 & 1 != 0;
     let writeback = word >> 21 & 1 != 0;
     let load = word >> 20 & 1 != 0;
-    let rn = word >> 16 & 0xF;
-    let mask = word & 0xFFFF;
-    if mask == 0 || rn == 15 || (user && load && mask & 0x8000 != 0) {
+    let rn = word >> 16 & 15;
+    let mask = word & 0xffff;
+    if mask == 0 || rn == 15 || user && load && mask & 0x8000 != 0 {
         return unsupported(4, addr, word);
     }
-    let count = mask.count_ones();
-    let start = match (pre, up) {
-        (false, true) => "b".to_string(),
-        (true, true) => "b + 4".to_string(),
-        (false, false) => format!("b - {}", 4 * count - 4),
-        (true, false) => format!("b - {}", 4 * count),
-    };
-    let end = if up {
-        format!("b + {}", 4 * count)
-    } else {
-        format!("b - {}", 4 * count)
-    };
-    let mut text = format!("uint32_t b = c->r[{rn}]; uint32_t a = {start}; ");
-    let name;
-    let mut flow = Flow::Next;
-    if load {
-        name = "ldm";
-        for (n, r) in list(mask).enumerate() {
-            text.push_str(&format!("{} = ild32(a + {}); ", load_target(r), 4 * n));
+    let mut b = Builder::new(4, if load { "ldm" } else { "stm" });
+    b.insn.target = b
+        .insn
+        .ops
+        .block(rn, mask, load, pre, up, writeback, addr.wrapping_add(12));
+    let pop = load && rn == 13 && writeback && up && !pre;
+    if pop {
+        b.insn.popped = mask & 0x7fff;
+    }
+    if b.insn.target.is_some() {
+        b.insn.flow = if pop || mask & 0x2000 != 0 {
+            Flow::Return
+        } else {
+            Flow::Indirect { interworks: true }
+        };
+    }
+    b.done()
+}
+
+fn misc(word: u32, addr: u32) -> Option<Insn> {
+    let rd = word >> 12 & 15;
+    let rm = word & 15;
+    let mut b = Builder::new(4, "mrs");
+    let s = &mut b.insn.ops;
+    if word & 0x0fbf_0fff == 0x010f_0000 {
+        if word >> 22 & 1 != 0 {
+            return Some(unsupported(4, addr, word));
         }
-        if writeback && mask >> rn & 1 == 0 {
-            text.push_str(&format!("c->r[{rn}] = {end}; "));
+        let mut value = Imm(16);
+        for r in N..=Q {
+            let v = s.read(r);
+            let shifted = s.bin("shl", v, Imm(31 - (r - N)));
+            value = s.bin("or", value, shifted);
         }
-        // A pop, or an APCS frame epilogue (`ldmdb fp, {.., sp, pc}`), which restores sp with pc.
-        if mask & 0x8000 != 0 {
-            let returns = rn == 13 && writeback && up && !pre || mask & 0x2000 != 0;
-            flow = if returns {
+        s.write(rd, value);
+    } else if word & 0x0fb0_fff0 == 0x0120_f000 {
+        if word >> 22 & 1 != 0 {
+            return Some(unsupported(4, addr, word));
+        }
+        b.insn.mnemonic = "msr";
+        if word >> 19 & 1 != 0 {
+            let v = s.read(rm);
+            s.set_flags(v);
+        }
+    } else if matches!(word & 0x0fff_fff0, 0x012f_ff10 | 0x012f_ff30) {
+        b.insn.target = Some(s.reg(rm, addr.wrapping_add(8)));
+        if word & 32 != 0 {
+            b.insn.mnemonic = "blx";
+            b.insn.flow = Flow::IndirectCall;
+        } else {
+            b.insn.mnemonic = "bx";
+            b.insn.branch_reg = Some(rm);
+            b.insn.flow = if rm == 14 {
                 Flow::Return
             } else {
                 Flow::Indirect { interworks: true }
             };
         }
-    } else {
-        name = "stm";
-        for (n, r) in list(mask).enumerate() {
-            text.push_str(&format!(
-                "ist32(a + {}, {}); ",
-                4 * n,
-                reg(r, addr.wrapping_add(12))
-            ));
-        }
-        if writeback {
-            text.push_str(&format!("c->r[{rn}] = {end}; "));
-        }
-    }
-    let mut b = Builder::new(4, name).text(text.trim_end()).flow(flow);
-    if load && rn == 13 && writeback && up && !pre {
-        b.insn.popped = mask & 0x7FFF;
-    }
-    b.done()
-}
-
-/// The v5TE signed multiplies (SMLAxy, SMLAWy, SMULWy, SMLALxy, SMULxy).
-fn dsp_multiply(word: u32) -> Insn {
-    let rd = word >> 16 & 0xF;
-    let rn = word >> 12 & 0xF;
-    let rs = word >> 8 & 0xF;
-    let rm = word & 0xF;
-    let x = word >> 5 & 1;
-    let y = word >> 6 & 1;
-    let half = |r: u32, top: u32| format!("(int32_t)(int16_t)(c->r[{r}] >> {})", top * 16);
-    match word >> 21 & 3 {
-        0 => {
-            let text = format!(
-                "int32_t p = {} * {}; c->r[{rd}] = arm_qadd_flag(c, p, (int32_t)c->r[{rn}]);",
-                half(rm, x),
-                half(rs, y)
-            );
-            Builder::new(4, "smla").text(text).done()
-        }
-        1 => {
-            let product = format!(
-                "(int32_t)(((int64_t)(int32_t)c->r[{rm}] * {}) >> 16)",
-                half(rs, y)
-            );
-            if x == 0 {
-                let text =
-                    format!("c->r[{rd}] = arm_qadd_flag(c, {product}, (int32_t)c->r[{rn}]);");
-                Builder::new(4, "smlaw").text(text).done()
-            } else {
-                Builder::new(4, "smulw")
-                    .text(format!("c->r[{rd}] = (uint32_t){product};"))
-                    .done()
-            }
-        }
-        2 => {
-            let (hi, lo) = (rd, rn);
-            let text = format!(
-                "int64_t p = (int64_t)({} * {}) + (int64_t)((uint64_t)c->r[{hi}] << 32 | c->r[{lo}]); c->r[{lo}] = (uint32_t)p; c->r[{hi}] = (uint32_t)((uint64_t)p >> 32);",
-                half(rm, x),
-                half(rs, y)
-            );
-            Builder::new(4, "smlal").text(text).done()
-        }
-        _ => {
-            let text = format!(
-                "c->r[{rd}] = (uint32_t)({} * {});",
-                half(rm, x),
-                half(rs, y)
-            );
-            Builder::new(4, "smul").text(text).done()
-        }
-    }
-}
-
-/// Miscellaneous instructions in the data-processing space with opcode 10xx and S clear.
-fn misc(word: u32, addr: u32) -> Option<Insn> {
-    if word & 0x0FBF_0FFF == 0x010F_0000 {
-        let rd = word >> 12 & 0xF;
-        if word >> 22 & 1 != 0 {
-            return Some(unsupported(4, addr, word));
-        }
-        return Some(
-            Builder::new(4, "mrs")
-                .text(format!("c->r[{rd}] = arm_cpsr(c);"))
-                .done(),
-        );
-    }
-    if word & 0x0FB0_FFF0 == 0x0120_F000 {
-        if word >> 22 & 1 != 0 {
-            return Some(unsupported(4, addr, word));
-        }
-        let fields = word >> 16 & 0xF;
-        let text = if fields & 8 != 0 {
-            format!("arm_set_flags(c, c->r[{}]);", word & 0xF)
-        } else {
-            String::new()
-        };
-        return Some(Builder::new(4, "msr").text(text).done());
-    }
-    if word & 0x0FFF_FFF0 == 0x012F_FF10 {
-        let rm = word & 0xF;
-        let mut b = Builder::new(4, "bx");
-        b.insn.branch_reg = Some(rm);
-        return Some(if rm == 14 {
-            b.text("t = c->r[14];").flow(Flow::Return).done()
-        } else {
-            b.text(format!("t = {};", reg(rm, addr.wrapping_add(8))))
-                .flow(Flow::Indirect { interworks: true })
-                .done()
-        });
-    }
-    if word & 0x0FFF_FFF0 == 0x012F_FF30 {
-        let rm = word & 0xF;
-        return Some(
-            Builder::new(4, "blx")
-                .text(format!("t = {};", reg(rm, addr.wrapping_add(8))))
-                .flow(Flow::IndirectCall)
-                .done(),
-        );
-    }
-    if word & 0x0FFF_0FF0 == 0x016F_0F10 {
-        let text = format!(
-            "c->r[{}] = arm_clz(c->r[{}]);",
-            word >> 12 & 0xF,
-            word & 0xF
-        );
-        return Some(Builder::new(4, "clz").text(text).done());
-    }
-    if word & 0x0F90_00F0 == 0x0100_0050 {
-        let (rd, rn, rm) = (word >> 12 & 0xF, word >> 16 & 0xF, word & 0xF);
+    } else if word & 0x0fff_0ff0 == 0x016f_0f10 {
+        b.insn.mnemonic = "clz";
+        let v = s.read(rm);
+        let r = s.push(Op::Intrinsic("ctlz", v, Imm(0)));
+        s.write(rd, r);
+    } else if word & 0x0f90_00f0 == 0x0100_0050 {
         let op = word >> 21 & 3;
-        let doubled = if op >= 2 {
-            format!("arm_qadd_sat(c, (int32_t)c->r[{rn}], (int32_t)c->r[{rn}])")
+        b.insn.mnemonic = ["qadd", "qsub", "qdadd", "qdsub"][op as usize];
+        let m = s.read(rm);
+        let n = s.read(word >> 16 & 15);
+        let n = if op >= 2 {
+            s.qadd(n, n, false, true)
         } else {
-            format!("(int32_t)c->r[{rn}]")
+            n
         };
-        let expr = if op & 1 == 0 {
-            format!("arm_qadd_sat(c, (int32_t)c->r[{rm}], {doubled})")
-        } else {
-            format!("arm_qsub_sat(c, (int32_t)c->r[{rm}], {doubled})")
-        };
-        let name = ["qadd", "qsub", "qdadd", "qdsub"][op as usize];
-        return Some(
-            Builder::new(4, name)
-                .text(format!("c->r[{rd}] = (uint32_t){expr};"))
-                .done(),
-        );
-    }
-    if word & 0x0F90_0090 == 0x0100_0080 {
+        let r = s.qadd(m, n, op & 1 != 0, true);
+        s.write(rd, r);
+    } else if word & 0x0f90_0090 == 0x0100_0080 {
         return Some(dsp_multiply(word));
+    } else {
+        return None;
     }
-    None
+    Some(b.done())
 }
 
 /// The ARM instruction `word` at `addr`.
@@ -716,9 +904,9 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
     // IOSU's syscalls are permanently undefined instructions with the number in bits 8-15.
     if word & 0xFFF0_00FF == 0xE7F0_00F0 {
         let number = word >> 8 & 0xFFF;
-        return Builder::new(4, "udf")
-            .text(format!("ios_syscall(c, {number:#x});"))
-            .done();
+        let mut b = Builder::new(4, "udf");
+        b.insn.ops.push(Op::Syscall(number));
+        return b.done();
     }
     let mut insn = match word >> 25 & 7 {
         0 => {
@@ -727,19 +915,17 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
             } else if word & 0x0FB0_0FF0 == 0x0100_0090 {
                 let byte = word >> 22 & 1 != 0;
                 let (rn, rd, rm) = (word >> 16 & 0xF, word >> 12 & 0xF, word & 0xF);
-                let (load, store) = if byte {
-                    ("ild8", "ist8")
-                } else {
-                    ("ild32", "ist32")
-                };
-                let text = format!(
-                    "uint32_t a = c->r[{rn}], v = {load}(a); {store}(a, c->r[{rm}]); c->r[{rd}] = v;"
-                );
-                Builder::new(4, if byte { "swpb" } else { "swp" })
-                    .text(text)
-                    .done()
+                let mut b = Builder::new(4, if byte { "swpb" } else { "swp" });
+                let s = &mut b.insn.ops;
+                let bits = if byte { 8 } else { 32 };
+                let a = s.read(rn);
+                let v = s.load(a, bits, false);
+                let m = s.read(rm);
+                s.store(a, bits, m);
+                s.write(rd, v);
+                b.done()
             } else if word & 0x90 == 0x90 && word & 0x60 != 0 {
-                extra_load_store(word, addr)
+                single(word, addr, true, None)
             } else if word & 0x0190_0000 == 0x0100_0000 {
                 misc(word, addr).unwrap_or_else(|| unsupported(4, addr, word))
             } else {
@@ -751,12 +937,11 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
                 if word & 0x0FB0_F000 == 0x0320_F000 {
                     let fields = word >> 16 & 0xF;
                     let value = (word & 0xFF).rotate_right((word >> 8 & 0xF) * 2);
-                    let text = if fields & 8 != 0 && word >> 22 & 1 == 0 {
-                        format!("arm_set_flags(c, {value:#x}u);")
-                    } else {
-                        String::new()
-                    };
-                    Builder::new(4, "msr").text(text).done()
+                    let mut b = Builder::new(4, "msr");
+                    if fields & 8 != 0 && word >> 22 & 1 == 0 {
+                        b.insn.ops.set_flags(Imm(value));
+                    }
+                    b.done()
                 } else {
                     unsupported(4, addr, word)
                 }
@@ -764,7 +949,7 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
                 data_processing(word, addr)
             }
         }
-        2 | 3 => load_store(word, addr, code),
+        2 | 3 => single(word, addr, false, Some(code)),
         4 => block_transfer(word, addr),
         5 => {
             let target = addr
@@ -779,7 +964,7 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
         _ => unsupported(4, addr, word),
     };
     if cond != 0xE {
-        insn.cond = CONDS[cond as usize];
+        insn.cond = Some(cond);
         insn.flow = match insn.flow {
             Flow::Jump(t) => Flow::CondJump(t),
             Flow::Call(t) => Flow::CondCall(t),
@@ -797,319 +982,224 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
     insn
 }
 
-/// Thumb ALU operations (format 4), on low registers `rd` and `rm`.
 fn thumb_alu(op: u32, rd: u32, rm: u32) -> Insn {
-    let (d, m) = (format!("c->r[{rd}]"), format!("c->r[{rm}]"));
-    let (name, text) = match op {
-        0x0 => ("and", format!("{d} = {d} & {m}; arm_nz(c, {d});")),
-        0x1 => ("eor", format!("{d} = {d} ^ {m}; arm_nz(c, {d});")),
-        0x2 => (
-            "lsl",
-            format!(
-                "uint32_t cy = c->c; {d} = arm_lsl_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
-            ),
-        ),
-        0x3 => (
-            "lsr",
-            format!(
-                "uint32_t cy = c->c; {d} = arm_lsr_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
-            ),
-        ),
-        0x4 => (
-            "asr",
-            format!(
-                "uint32_t cy = c->c; {d} = arm_asr_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
-            ),
-        ),
-        0x5 => ("adc", format!("{d} = arm_add(c, {d}, {m}, c->c);")),
-        0x6 => ("sbc", format!("{d} = arm_add(c, {d}, ~{m}, c->c);")),
-        0x7 => (
-            "ror",
-            format!(
-                "uint32_t cy = c->c; {d} = arm_ror_c({d}, {m} & 0xFF, &cy); c->c = cy; arm_nz(c, {d});"
-            ),
-        ),
-        0x8 => ("tst", format!("arm_nz(c, {d} & {m});")),
-        0x9 => ("rsb", format!("{d} = arm_add(c, 0, ~{m}, 1);")),
-        0xA => ("cmp", format!("arm_add(c, {d}, ~{m}, 1);")),
-        0xB => ("cmn", format!("arm_add(c, {d}, {m}, 0);")),
-        0xC => ("orr", format!("{d} = {d} | {m}; arm_nz(c, {d});")),
-        0xD => ("mul", format!("{d} = {d} * {m}; arm_nz(c, {d});")),
-        0xE => ("bic", format!("{d} = {d} & ~{m}; arm_nz(c, {d});")),
-        _ => ("mvn", format!("{d} = ~{m}; arm_nz(c, {d});")),
+    let name = [
+        "and", "eor", "lsl", "lsr", "asr", "adc", "sbc", "ror", "tst", "rsb", "cmp", "cmn", "orr",
+        "mul", "bic", "mvn",
+    ][op as usize];
+    let mut b = Builder::new(2, name);
+    let s = &mut b.insn.ops;
+    let d = s.read(rd);
+    let m = s.read(rm);
+    let r = match op {
+        2..=4 | 7 => {
+            let n = s.bin("and", m, Imm(255));
+            let r = s.shift(if op == 7 { 3 } else { op - 2 }, d, n, true);
+            s.nz(r);
+            r
+        }
+        9 => s.alu(2, Imm(0), m, true),
+        13 => {
+            let v = s.bin("mul", d, m);
+            s.nz(v);
+            v
+        }
+        _ => s.alu(op, d, m, true),
     };
-    Builder::new(2, name).text(text).done()
+    if !matches!(op, 8 | 10 | 11) {
+        s.write(rd, r);
+    }
+    b.done()
 }
 
-/// The Thumb instruction at `addr`: `half`, and `next` the halfword after it, for BL and BLX.
+fn thumb_memory(op: u32, rd: u32, rn: u32, offset: Option<u32>, imm: u32) -> Insn {
+    let name = [
+        "str", "strh", "strb", "ldrsb", "ldr", "ldrh", "ldrb", "ldrsh",
+    ][op as usize];
+    let bits = [32, 16, 8, 8, 32, 16, 8, 16][op as usize];
+    let mut b = Builder::new(2, name);
+    let s = &mut b.insn.ops;
+    let base = s.read(rn);
+    let off = if let Some(r) = offset {
+        s.read(r)
+    } else {
+        Imm(imm)
+    };
+    let a = s.bin("add", base, off);
+    if op < 3 {
+        let v = s.read(rd);
+        s.store(a, bits, v);
+    } else {
+        let v = s.load(a, bits, matches!(op, 3 | 7));
+        s.write(rd, v);
+    }
+    b.done()
+}
+
+/// The Thumb instruction at `addr`, with the next halfword for BL and BLX.
 pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
     let pc = addr.wrapping_add(4);
     let lo = |shift: u32| half >> shift & 7;
-    match half >> 11 {
-        0x00..=0x02 => {
-            let (rd, rm, amount) = (lo(0), lo(3), half >> 6 & 0x1F);
-            let m = format!("c->r[{rm}]");
-            // An LSR or ASR of 0 means 32.
-            let wide = if amount == 0 { 32 } else { amount };
-            let (name, expr) = match (half >> 11, amount) {
-                (0, 0) => ("mov", m.clone()),
-                (0, n) => ("lsl", format!("arm_lsl_c({m}, {n}, &cy)")),
-                (1, _) => ("lsr", format!("arm_lsr_c({m}, {wide}, &cy)")),
-                (_, _) => ("asr", format!("arm_asr_c({m}, {wide}, &cy)")),
+    let group = half >> 11;
+    let (rd, rn) = (lo(0), lo(3));
+    match group {
+        0..=2 => {
+            let n = half >> 6 & 31;
+            let name = if group == 0 && n == 0 {
+                "mov"
+            } else {
+                ["lsl", "lsr", "asr"][group as usize]
             };
-            let text = format!(
-                "uint32_t cy = c->c; c->r[{rd}] = {expr}; c->c = cy; arm_nz(c, c->r[{rd}]);"
+            let mut b = Builder::new(2, name);
+            let s = &mut b.insn.ops;
+            let m = s.read(rn);
+            let r = s.shift(
+                group,
+                m,
+                Imm(if group != 0 && n == 0 { 32 } else { n }),
+                true,
             );
-            Builder::new(2, name).text(text).done()
+            s.nz(r);
+            b.result(rd, r).done()
         }
-        0x03 => {
-            let (rd, rn) = (lo(0), lo(3));
-            let operand = if half >> 10 & 1 != 0 {
-                format!("{}u", half >> 6 & 7)
+        3..=7 => {
+            let (op, rd, rn) = if group == 3 {
+                (if half & 512 != 0 { 2 } else { 4 }, rd, rn)
             } else {
-                format!("c->r[{}]", half >> 6 & 7)
+                ([13, 10, 4, 2][(group - 4) as usize], lo(8), lo(8))
             };
-            let (name, text) = if half >> 9 & 1 != 0 {
-                (
-                    "sub",
-                    format!("c->r[{rd}] = arm_add(c, c->r[{rn}], ~{operand}, 1);"),
-                )
+            let mut b = Builder::new(2, DP_NAMES[op as usize]);
+            let s = &mut b.insn.ops;
+            let a = s.read(rn);
+            let m = if group != 3 {
+                Imm(half & 255)
+            } else if half & 1024 != 0 {
+                Imm(lo(6))
             } else {
-                (
-                    "add",
-                    format!("c->r[{rd}] = arm_add(c, c->r[{rn}], {operand}, 0);"),
-                )
+                s.read(lo(6))
             };
-            Builder::new(2, name).text(text).done()
-        }
-        0x04..=0x07 => {
-            let (rd, imm) = (lo(8), half & 0xFF);
-            let (name, text) = match half >> 11 & 3 {
-                0 => ("mov", format!("c->r[{rd}] = {imm}u; arm_nz(c, {imm}u);")),
-                1 => ("cmp", format!("arm_add(c, c->r[{rd}], ~{imm}u, 1);")),
-                2 => (
-                    "add",
-                    format!("c->r[{rd}] = arm_add(c, c->r[{rd}], {imm}u, 0);"),
-                ),
-                _ => (
-                    "sub",
-                    format!("c->r[{rd}] = arm_add(c, c->r[{rd}], ~{imm}u, 1);"),
-                ),
-            };
-            Builder::new(2, name).text(text).done()
-        }
-        0x08 => {
-            if half >> 10 & 1 == 0 {
-                return thumb_alu(half >> 6 & 0xF, lo(0), lo(3));
+            let r = s.alu(op, a, m, true);
+            if op != 10 {
+                s.write(rd, r);
             }
-            // High register operations and BX/BLX.
+            b.done()
+        }
+        8 => {
+            if half & 1024 == 0 {
+                return thumb_alu(half >> 6 & 15, rd, rn);
+            }
             let op = half >> 8 & 3;
-            let rd = (half & 7) | (half >> 4 & 8);
-            let rm = half >> 3 & 0xF;
-            let m = reg(rm, pc);
-            match op {
-                0 => {
-                    if rd == 15 {
-                        return Builder::new(2, "add")
-                            .text(format!("t = {pc:#x}u + {m};"))
-                            .flow(Flow::Indirect { interworks: false })
-                            .done();
-                    }
-                    Builder::new(2, "add")
-                        .text(format!("c->r[{rd}] = {} + {m};", reg(rd, pc)))
-                        .done()
+            let rd = rd | (half >> 4 & 8);
+            let rm = half >> 3 & 15;
+            let mut b = Builder::new(2, ["add", "cmp", "mov", "bx"][op as usize]);
+            let s = &mut b.insn.ops;
+            let m = s.reg(rm, pc);
+            if op == 3 {
+                if rm == 15 && half & 128 == 0 {
+                    // BX PC switches back to ARM at the next word.
+                    return b.flow(Flow::Jump(pc & !3)).done();
                 }
-                1 => Builder::new(2, "cmp")
-                    .text(format!("arm_add(c, {}, ~{m}, 1);", reg(rd, pc)))
-                    .done(),
-                2 => {
-                    if rd == 15 {
-                        return if rm == 14 {
-                            Builder::new(2, "mov")
-                                .text("t = c->r[14] | 1;")
-                                .flow(Flow::Return)
-                                .done()
-                        } else {
-                            Builder::new(2, "mov")
-                                .text(format!("t = {m};"))
-                                .flow(Flow::Indirect { interworks: false })
-                                .done()
-                        };
-                    }
-                    let mut b = Builder::new(2, "mov").text(format!("c->r[{rd}] = {m};"));
-                    b.insn.links_next = rd == 14 && rm == 15;
-                    b.done()
+                b.insn.target = Some(m);
+                if half & 128 != 0 {
+                    b.insn.mnemonic = "blx";
+                    return b.flow(Flow::IndirectCall).done();
                 }
-                _ => {
-                    if half >> 7 & 1 != 0 {
-                        return Builder::new(2, "blx")
-                            .text(format!("t = {m};"))
-                            .flow(Flow::IndirectCall)
-                            .done();
-                    }
-                    if rm == 14 {
-                        return Builder::new(2, "bx")
-                            .text("t = c->r[14];")
-                            .flow(Flow::Return)
-                            .done();
-                    }
-                    if rm == 15 {
-                        // `bx pc` continues in ARM state at the next word: an interworking veneer.
-                        return Builder::new(2, "bx").flow(Flow::Jump(pc & !3)).done();
-                    }
-                    let mut b = Builder::new(2, "bx")
-                        .text(format!("t = {m};"))
-                        .flow(Flow::Indirect { interworks: true });
-                    b.insn.branch_reg = Some(rm);
-                    b.done()
+                if rm == 14 {
+                    return b.flow(Flow::Return).done();
                 }
+                b.insn.branch_reg = Some(rm);
+                return b.flow(Flow::Indirect { interworks: true }).done();
             }
-        }
-        0x09 => {
-            let at = (pc & !3).wrapping_add((half & 0xFF) * 4);
-            let rd = lo(8);
-            let mut b = Builder::new(2, "ldr");
-            match code.code_word(at) {
-                Some(value) => {
-                    b.insn.literal = Some(value);
-                    b.insn.literal_reg = Some(rd);
-                    b.text(format!("c->r[{rd}] = {value:#x}u;")).done()
+            let r = if op == 2 {
+                b.insn.links_next = rd == 14 && rm == 15;
+                if rd == 15 && rm == 14 {
+                    let r = s.bin("or", m, Imm(1));
+                    return b.result(rd, r).flow(Flow::Return).done();
                 }
-                None => b.text(format!("c->r[{rd}] = ild32({at:#x}u);")).done(),
-            }
-        }
-        0x0A | 0x0B => {
-            let (rd, rn, rm) = (lo(0), lo(3), lo(6));
-            let a = format!("uint32_t a = c->r[{rn}] + c->r[{rm}]; ");
-            let (name, text) = match half >> 9 & 7 {
-                0 => ("str", format!("ist32(a, c->r[{rd}]);")),
-                1 => ("strh", format!("ist16(a, c->r[{rd}]);")),
-                2 => ("strb", format!("ist8(a, c->r[{rd}]);")),
-                3 => (
-                    "ldrsb",
-                    format!("c->r[{rd}] = (uint32_t)(int32_t)(int8_t)ild8(a);"),
-                ),
-                4 => ("ldr", format!("c->r[{rd}] = ild32(a);")),
-                5 => ("ldrh", format!("c->r[{rd}] = ild16(a);")),
-                6 => ("ldrb", format!("c->r[{rd}] = ild8(a);")),
-                _ => (
-                    "ldrsh",
-                    format!("c->r[{rd}] = (uint32_t)(int32_t)(int16_t)ild16(a);"),
-                ),
-            };
-            Builder::new(2, name).text(format!("{a}{text}")).done()
-        }
-        0x0C..=0x11 => {
-            let (rd, rn, imm) = (lo(0), lo(3), half >> 6 & 0x1F);
-            let (name, text) = match half >> 11 {
-                0x0C => (
-                    "str",
-                    format!("ist32(c->r[{rn}] + {}u, c->r[{rd}]);", imm * 4),
-                ),
-                0x0D => (
-                    "ldr",
-                    format!("c->r[{rd}] = ild32(c->r[{rn}] + {}u);", imm * 4),
-                ),
-                0x0E => ("strb", format!("ist8(c->r[{rn}] + {imm}u, c->r[{rd}]);")),
-                0x0F => ("ldrb", format!("c->r[{rd}] = ild8(c->r[{rn}] + {imm}u);")),
-                0x10 => (
-                    "strh",
-                    format!("ist16(c->r[{rn}] + {}u, c->r[{rd}]);", imm * 2),
-                ),
-                _ => (
-                    "ldrh",
-                    format!("c->r[{rd}] = ild16(c->r[{rn}] + {}u);", imm * 2),
-                ),
-            };
-            Builder::new(2, name).text(text).done()
-        }
-        0x12 | 0x13 => {
-            let (rd, imm) = (lo(8), (half & 0xFF) * 4);
-            if half >> 11 & 1 != 0 {
-                Builder::new(2, "ldr")
-                    .text(format!("c->r[{rd}] = ild32(c->r[13] + {imm}u);"))
-                    .done()
+                m
             } else {
-                Builder::new(2, "str")
-                    .text(format!("ist32(c->r[13] + {imm}u, c->r[{rd}]);"))
-                    .done()
+                let a = s.reg(rd, pc);
+                if op == 1 {
+                    s.alu(10, a, m, true);
+                    return b.done();
+                }
+                s.bin("add", a, m)
+            };
+            if rd == 15 {
+                b.insn.flow = Flow::Indirect { interworks: false };
             }
+            b.result(rd, r).done()
         }
-        0x14 => Builder::new(2, "add")
-            .text(format!(
-                "c->r[{}] = {:#x}u;",
-                lo(8),
-                (pc & !3).wrapping_add((half & 0xFF) * 4)
-            ))
-            .done(),
-        0x15 => Builder::new(2, "add")
-            .text(format!(
-                "c->r[{}] = c->r[13] + {}u;",
-                lo(8),
-                (half & 0xFF) * 4
-            ))
-            .done(),
-        0x16 | 0x17 => match half >> 8 & 0xF {
-            0x0 => {
-                let imm = (half & 0x7F) * 4;
-                let (name, sign) = if half >> 7 & 1 != 0 {
-                    ("sub", "-")
-                } else {
-                    ("add", "+")
-                };
-                Builder::new(2, name)
-                    .text(format!("c->r[13] = c->r[13] {sign} {imm}u;"))
-                    .done()
+        9 => {
+            let at = (pc & !3).wrapping_add((half & 255) * 4);
+            let mut b = Builder::new(2, "ldr");
+            let v = if let Some(value) = code.code_word(at) {
+                b.insn.literal = Some(value);
+                b.insn.literal_reg = Some(lo(8));
+                Imm(value)
+            } else {
+                b.insn.ops.load(Imm(at), 32, false)
+            };
+            b.result(lo(8), v).done()
+        }
+        10 | 11 => thumb_memory(half >> 9 & 7, rd, rn, Some(lo(6)), 0),
+        12..=17 => {
+            let (op, scale) =
+                [(0, 4), (4, 4), (2, 1), (6, 1), (1, 2), (5, 2)][(group - 12) as usize];
+            thumb_memory(op, rd, rn, None, (half >> 6 & 31) * scale)
+        }
+        18 | 19 => thumb_memory(
+            if group == 18 { 0 } else { 4 },
+            lo(8),
+            13,
+            None,
+            (half & 255) * 4,
+        ),
+        20 | 21 => {
+            let mut b = Builder::new(2, "add");
+            let s = &mut b.insn.ops;
+            let imm = (half & 255) * 4;
+            let v = if group == 20 {
+                Imm((pc & !3).wrapping_add(imm))
+            } else {
+                let sp = s.read(13);
+                s.bin("add", sp, Imm(imm))
+            };
+            b.result(lo(8), v).done()
+        }
+        22 | 23 => match half >> 8 & 15 {
+            0 => {
+                let sub = half & 128 != 0;
+                let mut b = Builder::new(2, if sub { "sub" } else { "add" });
+                let s = &mut b.insn.ops;
+                let sp = s.read(13);
+                let r = s.bin(b.insn.mnemonic, sp, Imm((half & 127) * 4));
+                b.result(13, r).done()
             }
-            0x4 | 0x5 => {
-                let mask = (half & 0xFF) | (half >> 8 & 1) << 14;
-                let count = mask.count_ones();
-                let mut text = format!("uint32_t a = c->r[13] - {}u; ", 4 * count);
-                for (n, r) in list(mask).enumerate() {
-                    text.push_str(&format!("ist32(a + {}u, c->r[{r}]); ", 4 * n));
+            4 | 5 | 12 | 13 => {
+                let pop = half & 2048 != 0;
+                let mask = (half & 255) | ((half >> 8 & 1) << if pop { 15 } else { 14 });
+                let mut b = Builder::new(2, if pop { "pop" } else { "push" });
+                b.insn.target = b.insn.ops.block(13, mask, pop, !pop, pop, true, pc);
+                if pop {
+                    b.insn.popped = mask & 0x7fff;
                 }
-                text.push_str("c->r[13] = a;");
-                Builder::new(2, "push").text(text).done()
-            }
-            0xC | 0xD => {
-                let mask = (half & 0xFF) | (half >> 8 & 1) << 15;
-                let count = mask.count_ones();
-                let mut text = String::from("uint32_t a = c->r[13]; ");
-                for (n, r) in list(mask).enumerate() {
-                    text.push_str(&format!("{} = ild32(a + {}u); ", load_target(r), 4 * n));
+                if b.insn.target.is_some() {
+                    b.insn.flow = Flow::Return;
                 }
-                text.push_str(&format!("c->r[13] = a + {}u;", 4 * count));
-                let flow = if mask & 0x8000 != 0 {
-                    Flow::Return
-                } else {
-                    Flow::Next
-                };
-                let mut b = Builder::new(2, "pop").text(text).flow(flow);
-                b.insn.popped = mask & 0x7FFF;
                 b.done()
             }
             _ => unsupported(2, addr, half),
         },
-        0x18 | 0x19 => {
-            let (rn, mask) = (lo(8), half & 0xFF);
+        24 | 25 => {
+            let mask = half & 255;
             if mask == 0 {
                 return unsupported(2, addr, half);
             }
-            let mut text = format!("uint32_t a = c->r[{rn}]; ");
-            let load = half >> 11 & 1 != 0;
-            for (n, r) in list(mask).enumerate() {
-                if load {
-                    text.push_str(&format!("c->r[{r}] = ild32(a + {}u); ", 4 * n));
-                } else {
-                    text.push_str(&format!("ist32(a + {}u, c->r[{r}]); ", 4 * n));
-                }
-            }
-            if !load || mask >> rn & 1 == 0 {
-                text.push_str(&format!("c->r[{rn}] = a + {}u;", 4 * mask.count_ones()));
-            }
-            Builder::new(2, if load { "ldm" } else { "stm" })
-                .text(text.trim_end())
-                .done()
+            let load = group == 25;
+            let mut b = Builder::new(2, if load { "ldm" } else { "stm" });
+            b.insn.ops.block(lo(8), mask, load, false, true, true, pc);
+            b.done()
         }
         0x1A | 0x1B => {
             let cond = half >> 8 & 0xF;
@@ -1123,7 +1213,7 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             }
             let target = pc.wrapping_add(sext(half & 0xFF, 8) << 1);
             let mut insn = Builder::new(2, "b").flow(Flow::CondJump(target | 1)).done();
-            insn.cond = CONDS[cond as usize];
+            insn.cond = Some(cond);
             insn
         }
         0x1C => Builder::new(2, "b")
@@ -1145,12 +1235,48 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
     }
 }
 
-/// Writes C that runs `insn`'s condition around `body`.
-pub fn guarded(insn: &Insn, body: &str) -> String {
-    match insn.cond {
-        Some(cond) => format!("if ({cond}) {{ {body} }}"),
-        None if body.is_empty() => String::new(),
-        None => format!("{{ {body} }}"),
+impl Ops {
+    // Odd condition codes negate the preceding even condition.
+    pub fn condition(&mut self, cond: u32) -> Value {
+        let positive = match cond >> 1 {
+            0 => self.read(Z),
+            1 => self.read(C),
+            2 => self.read(N),
+            3 => self.read(V),
+            4 => {
+                let c = self.read(C);
+                let z = self.read(Z);
+                let nz = self.bin("xor", z, Imm(1));
+                self.bin("and", c, nz)
+            }
+            5 | 6 => {
+                let n = self.read(N);
+                let v = self.read(V);
+                let lt = self.bin("xor", n, v);
+                let le = if cond >> 1 == 6 {
+                    let z = self.read(Z);
+                    self.bin("or", lt, z)
+                } else {
+                    lt
+                };
+                self.bin("xor", le, Imm(1))
+            }
+            _ => unreachable!(),
+        };
+        self.bin(
+            if cond & 1 == 0 { "icmp ne" } else { "icmp eq" },
+            positive,
+            Imm(0),
+        )
+    }
+    pub fn append(&self, out: &mut String, next: &mut u32, result: Option<Value>) -> Option<Value> {
+        let base = *next;
+        self.emit(out, base);
+        *next += self.len();
+        result.map(|v| match v {
+            Temp(i) => Temp(base + i),
+            imm => imm,
+        })
     }
 }
 
@@ -1168,7 +1294,7 @@ mod tests {
     #[test]
     fn syscall_stubs_call_the_kernel() {
         let insn = arm(0xE7F0_33F0, 0x1000, &NoCode);
-        assert_eq!(insn.text, "ios_syscall(c, 0x33);");
+        assert!(matches!(insn.ops.0.as_slice(), [Op::Syscall(0x33)]));
         assert_eq!(arm(0xE12F_FF1E, 0x1004, &NoCode).flow, Flow::Return);
     }
 
@@ -1197,8 +1323,8 @@ mod tests {
     fn conditions_wrap_the_instruction() {
         // addne r0, r1, #1
         let insn = arm(0x1281_0001, 0, &NoCode);
-        assert_eq!(insn.cond, Some("!c->z"));
-        assert_eq!(insn.text, "c->r[0] = (c->r[1] + 0x1u);");
+        assert_eq!(insn.cond, Some(1));
+        assert!(insn.ops.writes(0));
         // pop {r4, pc}
         assert_eq!(thumb(0xBD10, None, 0, &NoCode).flow, Flow::Return);
         // ldmfd sp!, {r4, pc}
@@ -1206,7 +1332,7 @@ mod tests {
         // ldmdb fp, {r4-r11, sp, pc}
         assert_eq!(arm(0xE91B_AFF0, 0, &NoCode).flow, Flow::Return);
         // svc 0xAB
-        assert_eq!(thumb(0xDFAB, None, 0, &NoCode).text, "");
+        assert_eq!(thumb(0xDFAB, None, 0, &NoCode).ops.len(), 0);
         assert_eq!(thumb(0xDFAB, None, 0, &NoCode).flow, Flow::Next);
         // ldm r0, {r4, pc}
         assert_eq!(
@@ -1225,13 +1351,14 @@ mod tests {
         }
         // ldr r0, [pc, #8] at 0x1000 (ARM, pc = 0x1008) and ldr r1, [pc, #12] at 0x1002 (Thumb).
         let insn = arm(0xE59F_0008, 0x1000, &Literal);
-        assert_eq!(
-            (insn.text.as_str(), insn.literal),
-            ("c->r[0] = 0xe5000001u;", Some(0xE500_0001))
-        );
-        assert_eq!(
-            thumb(0x4903, None, 0x1002, &Literal).text,
-            "c->r[1] = 0xe5000001u;"
-        );
+        assert_eq!(insn.literal, Some(0xe5000001));
+        assert!(matches!(
+            insn.ops.0.as_slice(),
+            [Op::Write(0, Imm(0xe5000001))]
+        ));
+        assert!(matches!(
+            thumb(0x4903, None, 0x1002, &Literal).ops.0.as_slice(),
+            [Op::Write(1, Imm(0xe5000001))]
+        ));
     }
 }
