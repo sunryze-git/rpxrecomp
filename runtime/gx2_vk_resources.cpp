@@ -9,6 +9,7 @@
 #include <SDL3/SDL_timer.h>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <utility>
 
@@ -3818,6 +3819,49 @@ int view_type_slot(VkImageViewType t) {
 }
 }
 
+void Resources::find_drawn_targets(const std::array<TextureSpan,2> &spans) {
+    auto &drawn = scratch_drawn;
+    drawn.clear();
+    // SlabMap keeps target addresses stable across rehashes. Removing a
+    // target or changing its covered spans advances that index's version.
+    const OverlapKey query{color_index.version,depth_index.version,
+                           spans[0].addr,spans[0].size,spans[1].addr,spans[1].size};
+    const auto hash = (spans[0].addr * 0x9e3779b97f4a7c15ull) >> 32;
+    auto &slot = sample_overlaps[hash & (sample_overlaps.size()-1)];
+    if (query == slot.key) {
+        for (unsigned i = 0; i < slot.count; ++i)
+            if (slot.targets[i]->revision) drawn.emplace_back(slot.targets[i],i >= slot.colors);
+        return;
+    }
+
+    auto &keys = scratch_keys;
+    auto find = [&](auto &index, auto &targets, bool depth) {
+        for (auto span : spans) {
+            if (!span.size) continue;
+            index.find(span,keys);
+            for (auto key : keys) {
+                auto &target = targets.at(key);
+                const auto hit = std::pair{&target,depth};
+                // Each index lookup already returns unique keys. Only the separate
+                // mip allocation can introduce a duplicate from the base level.
+                if (!spans[1].size || std::ranges::find(drawn,hit) == drawn.end()) drawn.push_back(hit);
+            }
+        }
+    };
+    find(color_index,colors,false);
+    const auto color_count = drawn.size();
+    find(depth_index,depths,true);
+    // Retain even targets that are not drawn yet. Their first write can
+    // promote them without changing the index.
+    if (drawn.size() <= slot.targets.size()) {
+        slot.key = query;
+        slot.colors = uint8_t(color_count);
+        slot.count = uint8_t(drawn.size());
+        for (size_t i = 0; i < drawn.size(); ++i) slot.targets[i] = drawn[i].first;
+    }
+    std::erase_if(drawn,[](const auto &entry) { return !entry.first->revision; });
+}
+
 BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool scaled_crop, SampleCopy *queued) {
     const Surface &s = tex.surface;
     if (stream_out.dirty || stream_out.pending) {
@@ -3837,18 +3881,12 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                        (tex.view_first_slice.raw * 0x165667B1u) ^ uint32_t(comparison);
     sc_hash ^= sc_hash >> 16;
     auto &sc_set = sample_cache[sc_hash & 511u];
-    const uint32_t *sh = reinterpret_cast<const uint32_t *>(&s);
     const Cached *failed_ack = nullptr;
     for (auto &sc : sc_set) {
-        if (sc.live(static_sample_epoch,rt_sample_epoch) && sc.comparison == comparison && sc.hdr_raw[7] == sh[7] &&
-            sc.component_map_raw == tex.component_map.raw &&
-            sc.hdr_raw[9] == sh[9] && sc.hdr_raw[5] == sh[5] &&
-            sc.hdr_raw[1] == sh[1] && sc.hdr_raw[2] == sh[2] &&
-            sc.hdr_raw[8] == sh[8] && sc.hdr_raw[10] == sh[10] &&
-            sc.hdr_raw[12] == sh[12] && sc.hdr_raw[13] == sh[13] &&
-            sc.hdr_raw[15] == sh[15] && sc.hdr_raw[0] == sh[0] &&
-            sc.hdr_raw[3] == sh[3] && sc.hdr_raw[4] == sh[4] &&
-            sc.hdr_raw[6] == sh[6] && sc.hdr_raw[11] == sh[11] &&
+        // Alignment only describes allocation. Pitch still determines how texels are laid out.
+        if (sc.live(static_sample_epoch,rt_sample_epoch) && sc.comparison == comparison &&
+            sc.component_map_raw == tex.component_map.raw && sc.hdr_raw.back() == s.pitch.raw &&
+            std::memcmp(sc.hdr_raw.data(), &s, offsetof(Surface,alignment)) == 0 &&
             sc.view_first_mip_raw == tex.view_first_mip.raw && sc.view_num_mips_raw == tex.view_num_mips.raw &&
             sc.view_first_slice_raw == tex.view_first_slice.raw && sc.view_num_slices_raw == tex.view_num_slices.raw &&
             (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
@@ -3911,39 +3949,15 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     return view_borrowed(extra.image, extra.view_memos, extra.view_memo_pos, tex, extra.view_format, color_aspect);
         }
     }
-    auto &drawn = scratch_drawn;
-    auto &keys = scratch_keys;
-    drawn.clear();
     const auto spans = surface_spans(s);
-    auto find = [&](auto &index, auto &targets, bool depth) {
-        for (auto span : spans) {
-            if (!span.size) continue;
-            index.find(span,keys);
-            for (auto key : keys) {
-                auto &target = targets.at(key);
-                if (!target.revision) continue;
-                const auto hit = std::pair{&target,depth};
-                // Each index lookup already returns unique keys. Only the separate
-                // mip allocation can introduce a duplicate from the base level.
-                if (!spans[1].size || std::ranges::find(drawn,hit) == drawn.end()) drawn.push_back(hit);
-            }
-        }
-    };
-    find(color_index,colors,false);
-    find(depth_index,depths,true);
+    find_drawn_targets(spans);
+    const auto &drawn = scratch_drawn;
     const auto order = [](const auto &entry) { return entry.first->revision; };
     const auto latest = std::ranges::max_element(drawn,{},order);
     const bool offset_alias = latest != drawn.end() && latest->first->layout.image != s.image;
     // A target at another address decides by its next draw whether this one is read. The color and the depth target
     // that share an address do not.
     const bool one_address = std::ranges::all_of(drawn,[&](const auto &entry) { return entry.first->layout.image == s.image; });
-    // Producers still own bytes this texture reads.
-    auto &producers = scratch_producers;
-    producers.clear();
-    for (auto entry : drawn)
-        if ((spans[0].size && entry.first->owned.overlaps(spans[0])) ||
-            (spans[1].size && entry.first->owned.overlaps(spans[1])))
-            producers.push_back(entry);
     auto *ds = depths.get(s.image);
     // The descriptor reads only levels and layers the depth target drew, in a shape its image can view.
     const auto depth_view = [&] {
@@ -4081,6 +4095,14 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if (one_address && (drawn.size() == 1 || !wants_depth) && matches(rt->layout, s)) store_sc(&rt->layout, bv, rt);
         return bv;
     }
+    // Direct views need only the latest draw. For copies, find all targets
+    // that still own bytes this texture reads.
+    auto &producers = scratch_producers;
+    producers.clear();
+    for (auto entry : drawn)
+        if ((spans[0].size && entry.first->owned.overlaps(spans[0])) ||
+            (spans[1].size && entry.first->owned.overlaps(spans[1])))
+            producers.push_back(entry);
     // Pending draws can write a cube that this sample reads without a copy.
     const bool in_place = queued && !comparison && type == VK_IMAGE_VIEW_TYPE_CUBE && !color_pixels &&
         std::ranges::any_of(producers,[](const auto &producer) { return bool(producer.first->home.image); });

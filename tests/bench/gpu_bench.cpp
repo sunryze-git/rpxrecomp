@@ -268,6 +268,39 @@ std::string check_plan(const gx2::vk::Plan &plan, unsigned draw_count, unsigned 
     return "";
 }
 
+// Sample the latest draw both with and without older overlapping targets.
+// A draw to another address can change which view to use in the overlap case.
+template<bool Overlap> void sample_targets(const char *name) {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    constexpr unsigned count = 8, rounds = 256;
+    std::array<gx2::Texture,count> textures{};
+    std::array<ImagePtr,count> newest;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t base = 0x400000 + i * 0x2000;
+        for (unsigned j = Overlap ? 8 : 1; j--;) {
+            const auto s = fixture_surface(base + j * 0x100);
+            newest[i] = resources.color(s).image;
+            recorder.clear(newest[i],{j ? 0.f : 1.f,0,0,1});
+            resources.written(s);
+        }
+        textures[i].surface = fixture_surface(base);
+        textures[i].view_num_mips = textures[i].view_num_slices = 1;
+    }
+    recorder.finish(true);
+    bool valid;
+    measure(name,"sample",count*rounds,"latest target",
+            [&] { valid = true; },[&] {
+                for (unsigned r = 0; r < rounds; ++r)
+                    for (unsigned i = 0; i < count; ++i) {
+                        const auto view = resources.sample_fast(textures[i]);
+                        valid &= view.image() == newest[i].get() && view.view && view.reusable == !Overlap;
+                    }
+            },[&] { return valid ? "latest target" : "wrong target or reuse"; });
+}
+
 // 256 draws to one target with a copy after every fourth. Independent copies all move to the front, and copies of
 // what was just drawn all stay.
 void plans(const char *name, bool independent) {
@@ -451,6 +484,8 @@ int main(int argc, char **argv) {
         draws<VertexChange::Base>("gpu.draw_base_vertex",1);
         draws<VertexChange::Count>("gpu.draw_auto_index_count",1);
         draws<VertexChange::Quads>("gpu.draw_auto_quads",1);
+        sample_targets<true>("gpu.sample_overlapping_targets");
+        sample_targets<false>("gpu.sample_cached_target");
         plans("gpu.plan_independent",true);
         plans("gpu.plan_dependent",false);
         for (uint32_t mode : {3u,4u,7u}) volumes(mode);

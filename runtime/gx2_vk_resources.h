@@ -530,6 +530,18 @@ private:
     SlabMap<uint32_t,TextureBucket> textures;
     std::vector<std::pair<Target *,bool>> scratch_drawn, scratch_producers;
     std::vector<uint32_t> scratch_keys;
+    struct OverlapKey {
+        uint64_t colors{}, depths{};
+        uint32_t image{}, size{}, mipmaps{}, mip_size{};
+        bool operator==(const OverlapKey &) const = default;
+    };
+    struct SampleOverlaps {
+        OverlapKey key;
+        std::array<Target *,32> targets{};
+        uint8_t colors{}, count{};
+    };
+    std::array<SampleOverlaps,64> sample_overlaps{};
+    void find_drawn_targets(const std::array<TextureSpan,2> &spans);
     std::vector<uint8_t> texture_rows, converted_rows;
     uint64_t target_coverage_epoch = 1;
     mutable uint64_t target_version_epoch = 1;

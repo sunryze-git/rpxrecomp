@@ -6351,6 +6351,23 @@ void static_sample_epoch() {
     const std::array<std::array<uint8_t,4>,10> expected{{red,red,red,red,green,red,blue,green,blue,blue}};
     assert(images.size() == expected.size());
     for (size_t i = 0; i < expected.size(); ++i) expect_rgba(rec.readback(images[i]),expected[i]);
+
+    // Same allocation and dimensions. Doubling the pitch selects only the red rows.
+    gx2::Texture stripes{};
+    stripes.surface = fixture_surface(0x38000);
+    stripes.surface.image_size = 64*32*4;
+    stripes.surface.pitch = 32;
+    stripes.view_num_mips = stripes.view_num_slices = 1;
+    for (unsigned i = 0; i < 64*32; ++i) {
+        const auto &color = (i/32)%2 ? green : red;
+        std::memcpy(ram+stripes.surface.image+i*4,color.data(),4);
+    }
+    const auto narrow = resources.sample(stripes).image;
+    const auto pixels = rec.readback(narrow);
+    assert(pixels.size() == 32*32*4);
+    assert(std::equal(green.begin(),green.end(),pixels.begin()+32*4));
+    stripes.surface.pitch = 64;
+    expect_rgba(rec.readback(resources.sample(stripes).image),red);
 }
 
 // Target coverage changes invalidate only overlapping cached textures, leaving unrelated static
@@ -10029,6 +10046,19 @@ void render_to_mip() {
     draw(fixture_surface(level_target(1).image+0x100),{1,1,0,1});
     for (uint32_t level = 0; level < 3; ++level)
         draw(level_target(level),{colors[level][0]/255.f,colors[level][1]/255.f,colors[level][2]/255.f,1});
+    // Two textures share a base image, but their mip allocations have different producers.
+    auto other = level_target(1);
+    other.image = 0x50000;
+    draw(other,{0,0,1,1});
+    sample(3);
+    auto alternate = tex;
+    alternate.surface.mipmaps = other.image;
+    alternate.view_num_mips = 2;
+    const auto alt = resources.sample(alternate);
+    const auto blue = recorder.readback_plane(alt.image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4);
+    assert(blue.size() == 32*32*4);
+    for (size_t i = 0; i < blue.size(); i += 4)
+        assert(std::equal(colors[2].begin(),colors[2].end(),blue.begin()+i));
     sample(3);
     // A cropped sample alternates between the base target and the rebuilt mip chain.
     auto cropped = tex;
