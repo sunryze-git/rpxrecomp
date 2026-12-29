@@ -123,6 +123,35 @@ struct IndexScratch {
     std::vector<uint32_t> converted, run, restarted;
 };
 
+// A list advances four vertices and a strip shares two. Rotate each quad so
+// both triangles start with its provoking vertex.
+inline void expand_quads(std::vector<uint32_t> &triangles, size_t count, bool strip, bool last, auto vertex) {
+    const size_t stride = strip ? 2 : 4;
+    triangles.resize(count < 4 ? 0 : ((count - 4) / stride + 1) * 6);
+    auto out = triangles.begin();
+    const unsigned p = last ? (strip ? 2 : 3) : 0;
+    const unsigned p1 = (p + 1) & 3, p2 = (p + 2) & 3, p3 = (p + 3) & 3;
+    for (size_t i = 0; i + 3 < count; i += stride) {
+        const size_t q[4] = {i, i + 1, i + (strip ? 3 : 2), i + (strip ? 2 : 3)};
+        const uint32_t a = vertex(q[p]), b = vertex(q[p1]), c = vertex(q[p2]), d = vertex(q[p3]);
+        *out++ = a;
+        *out++ = b;
+        *out++ = c;
+        *out++ = a;
+        *out++ = c;
+        *out++ = d;
+    }
+}
+
+// Return the largest input vertex, including the tail of an incomplete quad.
+inline uint32_t assemble_auto_quads(std::vector<uint32_t> &indices, uint32_t count, uint32_t offset,
+                                    bool strip, bool last) {
+    expand_quads(indices,count,strip,last,[offset](size_t i) { return offset + uint32_t(i); });
+    // A wrapping sequence passes through UINT32_MAX before it reaches the end.
+    const uint32_t end = offset + count - 1;
+    return end < offset ? UINT32_MAX : end;
+}
+
 // Rotate triangles without changing their winding to put the flat vertex first.
 inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last, IndexScratch &scratch) {
     size_t count = indices.size();
@@ -158,34 +187,27 @@ inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, 
     }
     if (mode != 5 && mode != 0x13 && mode != 0x14 && mode != 0x15 && !(mode == 6 && last)) return mode;
     auto &triangles = scratch.converted;
-    triangles.clear();
+    if (mode == 0x13 || mode == 0x14) {
+        expand_quads(triangles,count,mode == 0x14,last,[&](size_t i) { return indices[i]; });
+        indices.swap(triangles);
+        return 4;
+    }
+    triangles.resize(count < 3 ? 0 : (count - 2) * 3);
+    auto out = triangles.begin();
     auto tri = [&](size_t a, size_t b, size_t c) {
-        triangles.push_back(indices[a]);
-        triangles.push_back(indices[b]);
-        triangles.push_back(indices[c]);
+        *out++ = indices[a];
+        *out++ = indices[b];
+        *out++ = indices[c];
     };
     if (mode == 5 || mode == 0x15) {
-        if (count >= 3) triangles.reserve((count - 2) * 3);
         for (size_t i = 1; i + 1 < count; i++) {
             if (mode == 5 && !last) tri(i, i + 1, 0);
             else if (mode == 5) tri(i + 1, 0, i);
             else if (last) tri(count - 1, i - 1, i);
             else tri(0, i, i + 1);
         }
-    } else if (mode == 6) {
-        if (count >= 3) triangles.reserve((count - 2) * 3);
-        for (size_t i = 0; i + 2 < count; i++) tri(i + 2, i + (i & 1), i + 1 - (i & 1));
     } else {
-        const bool strip = mode == 0x14;
-        const size_t stride = strip ? 2 : 4;
-        if (count >= 4) triangles.reserve(((count - 4) / stride + 1) * 6);
-        const unsigned p = last ? (strip ? 2 : 3) : 0;
-        const unsigned p1 = (p + 1) & 3, p2 = (p + 2) & 3, p3 = (p + 3) & 3;
-        for (size_t i = 0; i + 3 < count; i += stride) {
-            const size_t q[4] = {i, i + 1, i + (strip ? 3 : 2), i + (strip ? 2 : 3)};
-            tri(q[p], q[p1], q[p2]);
-            tri(q[p], q[p2], q[p3]);
-        }
+        for (size_t i = 0; i + 2 < count; i++) tri(i + 2, i + (i & 1), i + 1 - (i & 1));
     }
     indices.swap(triangles);
     return 4;

@@ -1106,6 +1106,10 @@ const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratc
         result.max_vertex = offset + count - 1;
         return result;
     }
+    if ((mode == 0x13 || mode == 0x14) && !address && immediate.empty() && !restart && !(regs && regs->points)) {
+        result.max_vertex = latte::assemble_auto_quads(index,count,offset,mode == 0x14,last);
+        return result;
+    }
     index.resize(count);
     if (!immediate.empty()) {
         // PM4 packs the first 16-bit index in the low half of a big-endian word.

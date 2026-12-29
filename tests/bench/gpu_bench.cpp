@@ -143,12 +143,12 @@ void long_display_list() {
     });
 }
 
-enum class VertexChange { None, Buffer, TrackedBuffer, Base, Count };
+enum class VertexChange { None, Buffer, TrackedBuffer, Base, Count, Quads };
 
 // Draws that each add 1/255 to the red of the target they cover, so a target counts its draws.
 template<VertexChange Change = VertexChange::None> void draws(const char *name, unsigned targets) {
     using namespace gx2::vk;
-    constexpr unsigned count = 240;
+    constexpr unsigned count = Change == VertexChange::Quads ? 16 : 240;
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder);
@@ -165,7 +165,17 @@ template<VertexChange Change = VertexChange::None> void draws(const char *name, 
         state.attrib_buffers[0] = {positions,left-positions+24,8};
     if constexpr (Change == VertexChange::Count)
         write_floats(left+32,{0,-1,0,3,-4,-1, 0,-1,4,-1,0,3});
-    if constexpr (Change == VertexChange::Base || Change == VertexChange::TrackedBuffer || Change == VertexChange::Count) {
+    unsigned quad = 0;
+    if constexpr (Change == VertexChange::Quads) {
+        // A fresh index buffer for each draw. Every window includes one full-screen
+        // quad and 1023 degenerate ones, so only that quad can contribute a pixel.
+        constexpr uint32_t base = 0x20000;
+        assert((samples_wanted+2)*count <= 1024);
+        std::memset(ram+base,0,8192*8);
+        write_floats(base+4092*8,{-1,-1, 1,-1, 1,1, -1,1});
+        state.attrib_buffers[0] = {base,8192*8,8};
+    }
+    if constexpr (Change != VertexChange::None && Change != VertexChange::Buffer) {
         state.vbs_gen = 1;
         for (unsigned st = 0; st < 2; ++st) state.textures_gen[st] = state.samplers_gen[st] = 1;
     }
@@ -205,7 +215,9 @@ template<VertexChange Change = VertexChange::None> void draws(const char *name, 
                 state.attrib_buffers[0] = {i & 1 ? left : left+32,vertices*8,8};
                 ++state.vbs_gen;
             }
-            raster.draw(state,4,vertices,0,0,0,1);
+            if constexpr (Change == VertexChange::Quads)
+                raster.draw(state,0x13,4096,0,0,4*quad++,1);
+            else raster.draw(state,4,vertices,0,0,0,1);
         }
         raster.flush();
         resources.end_batch();
@@ -215,7 +227,8 @@ template<VertexChange Change = VertexChange::None> void draws(const char *name, 
             const auto pixels = recorder.readback(resources.drawn_color(surface));
             bool same = pixels.size() == 32*32*4;
             for (size_t i = 0; i < pixels.size(); ++i) {
-                const auto red = Change != VertexChange::None && (i/4)%32 >= 16 ? count/2 : pixels[0];
+                constexpr bool half = Change != VertexChange::None && Change != VertexChange::Quads;
+                const auto red = half && (i/4)%32 >= 16 ? count/2 : pixels[0];
                 same &= pixels[i] == (i%4 ? 0 : red);
             }
             drawn += (same ? std::to_string(pixels[0]) : "uneven") + "/";
@@ -276,6 +289,21 @@ void plans(const char *name, bool independent) {
                     return bad;
                 return std::to_string(steps) + " steps";
             });
+}
+
+// A quad list with the last vertex provoking both of its triangles.
+void assemble_quads() {
+    constexpr uint32_t count = 4096;
+    std::vector<uint32_t> input(4*count), expected, indices;
+    for (uint32_t i = 0; i < input.size(); ++i) input[i] = i * 73 % 16381;
+    for (uint32_t i = 0; i < input.size(); i += 4)
+        for (unsigned j : {3,0,1,3,1,2}) expected.push_back(input[i+j]);
+    latte::IndexScratch scratch;
+    uint32_t primitive{};
+    measure("gpu.assemble_quads","quad",count,"8192 triangles",
+            [&] { indices = input; },
+            [&] { primitive = latte::assemble_indices(indices,0x13,true,scratch); },
+            [&] { return primitive == 4 && indices == expected ? "8192 triangles" : "wrong indices"; });
 }
 
 gx2::Surface volume(uint32_t mode) {
@@ -415,12 +443,14 @@ int main(int argc, char **argv) {
         for (float pos : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions + 4*n++,std::bit_cast<uint32_t>(pos));
         display_lists();
         long_display_list();
+        assemble_quads();
         draws("gpu.draw",1);
         draws("gpu.draw_target_switch",2);
         draws<VertexChange::Buffer>("gpu.draw_vertex_switch",1);
         draws<VertexChange::TrackedBuffer>("gpu.draw_tracked_vertex_switch",1);
         draws<VertexChange::Base>("gpu.draw_base_vertex",1);
         draws<VertexChange::Count>("gpu.draw_auto_index_count",1);
+        draws<VertexChange::Quads>("gpu.draw_auto_quads",1);
         plans("gpu.plan_independent",true);
         plans("gpu.plan_dependent",false);
         for (uint32_t mode : {3u,4u,7u}) volumes(mode);

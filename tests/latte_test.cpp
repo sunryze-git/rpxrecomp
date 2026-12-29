@@ -1,5 +1,6 @@
 // Big-endian guest packet streams, including a CPU-owned fence inside a display list.
 #include "latte_cp.h"
+#include "latte_indices.h"
 #include "latte_stats.h"
 #include "gx2_frame_stats.h"
 #include "gx2_texture_tracker.h"
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -20,6 +22,21 @@ using latte::Result;
 __thread uint8_t *ppc_mem;
 void ppc_no_process(const char *) { std::abort(); }
 namespace {
+void automatic_quads() {
+    latte::IndexScratch scratch;
+    std::vector<uint32_t> generated;
+    for (bool strip : {false,true}) for (bool last : {false,true}) {
+        for (uint32_t offset : {0u,7u,UINT32_MAX-3}) for (uint32_t count = 1; count <= 13; ++count) {
+            std::vector<uint32_t> input(count);
+            std::iota(input.begin(),input.end(),offset);
+            const auto largest = *std::max_element(input.begin(),input.end());
+            latte::assemble_indices(input,strip ? 0x14 : 0x13,last,scratch);
+            assert(latte::assemble_auto_quads(generated,count,offset,strip,last) == largest);
+            assert(generated == input);
+        }
+    }
+}
+
 void performance_overlay() {
     gx2::vk::FrameStats stats;
     CafeUiPerformance sample;
@@ -1730,6 +1747,7 @@ void unsupported_feature_totals() {
 }
 
 int main() {
+    automatic_quads();
     assert(latte::feature_stats_enabled() == (std::getenv("RECOMP_LATTE_STATS") != nullptr));
     display_list_cache();
     noop_semantic_clear();

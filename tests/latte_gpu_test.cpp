@@ -2515,6 +2515,27 @@ void reused_indices(bool hle) {
     draw(0,1,"new draw batch");
     rig.check("flushed indices");
 
+    // Two automatic quads cover the right and left halves. An incomplete
+    // second quad must leave the left half untouched.
+    constexpr uint32_t quads = 0x6080;
+    write_floats(quads,{0,-1, 1,-1, 1,1, 0,1, -1,-1, 0,-1, 0,1, -1,1});
+    state.attrib_buffers[0] = {quads,64,8};
+    state.vbs_gen = ++rig.gen;
+    rig.mode = 0x13;
+    rig.address = 0;
+    rig.count = 8;
+    draw(0,1,"automatic quads");
+    rig.count = 7;
+    draw(16,1,"incomplete quad");
+    rig.check("automatic quads");
+    rig.count = 4;
+    rig.offset = 4;
+    draw(32,1,"offset quad");
+    std::fill_n(rig.columns.begin(),16,ReuseRig::Color{shade,0});
+    rig.check("offset quad");
+    rig.offset = 0;
+    rig.mode = 4;
+
     // A mid-draw geometry cache eviction drops the index buffer's page watch, so the next draw must not reuse it.
     constexpr uint32_t evict_indices = 0x34000, evict_vertices = 0x36000;
     std::memcpy(ram+evict_vertices,ram+rig.vertices,48);
@@ -20368,9 +20389,10 @@ void formats_and_indices() {
         }
     }
     tiled_level_copies();
-    auto assemble = [](unsigned mode, bool last, std::vector<uint32_t> in, unsigned expected_mode,
-                       const std::vector<uint32_t> &expected) {
-        assert(latte::assemble_indices(in, mode, last) == expected_mode && in == expected);
+    latte::IndexScratch scratch;
+    auto assemble = [&](unsigned mode, bool last, std::vector<uint32_t> in, unsigned expected_mode,
+                        const std::vector<uint32_t> &expected) {
+        assert(latte::assemble_indices(in, mode, last, scratch) == expected_mode && in == expected);
     };
     assemble(5, true, {8,4,9,2}, 4, {9,8,4,2,8,9});
     assemble(5, false, {8,4,9,2}, 4, {4,9,8,9,2,8});
@@ -20380,6 +20402,12 @@ void formats_and_indices() {
     assemble(0x15, true, {0,1,2,3,4}, 4, {4,0,1,4,1,2,4,2,3});
     assemble(0x12, false, {7,4,1}, 3, {7,4,1,7});
     assemble(6, true, {0,1,2,3}, 4, {2,0,1,3,2,1});
+    // Reuse the previous draw's storage for incomplete primitives and empty output.
+    assemble(0x13, false, {8,4,9,2,5,3,7}, 4, {8,4,9,8,9,2});
+    assemble(0x14, true, {7,6,5,4,3}, 4, {4,5,7,4,7,6});
+    assemble(5, true, {7,4}, 4, {});
+    assemble(0x13, true, {7,4,1}, 4, {});
+    assemble(6, true, {}, 4, {});
     using V = std::vector<uint32_t>;
     assert(latte::geometry_vertices({9,8,7,6,5},10) == V({9,8,7,6}));
     assert(latte::geometry_vertices({9,8,7,6,5},11) == V({9,8,7,6,8,7,6,5}));

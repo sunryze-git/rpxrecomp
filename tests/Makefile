@@ -657,6 +657,7 @@ $(BUILD)/ucdb_test: ucdb_test.cpp check.h files.h ../runtime/ucdb.cpp ../runtime
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
 
+$(BUILD)/latte_test $(BUILD)/latte_test_asan: ../runtime/latte_indices.h
 $(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
     ../runtime/gx2_hash.h ../runtime/render_lock.h \
     ../runtime/gx2_page_table.h ../runtime/host_workers.h ../runtime/host_cores.h
