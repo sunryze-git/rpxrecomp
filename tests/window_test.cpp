@@ -1538,8 +1538,17 @@ int main(int argc, char **argv) {
     CHECK(shell->property("selectedId") == kSecond && find("Play") && find("Play")->isEnabled() && !find("Hide"));
     click(find("Play"));
     CHECK(session->starting() && started.size() == 3 && started.last() == kSecond && nand->job() == "rebuild");
+    guest->show(true);
+    QTest::qWait(50);
+    hold_build(false);
+    CHECK(started.size() == 3 && started.last() == kSecond && find("First is ready to play.") && find("Play"));
+    click(find("Play"));
+    CHECK(find("Play First?") && focused() == "Cancel");
+    press(Qt::Key_Escape);
     end({});
     started.removeLast();
+    hold_build(true);
+    nand->rebuildTitle(kFirst, "First");
 
     // Canceling a queued launch leaves its build in the queue. Progress is optional for the active build.
     nand->play(kSecond, "Second", true);
@@ -1958,6 +1967,7 @@ int main(int argc, char **argv) {
     started.clear();
     QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
     CHECK(nand->pendingPlay() == kFirst && !find("Hide"));
+    CHECK(find("First needs compiling. It’s in the queue and will start automatically when ready."));
     nand->showProgress();
     CHECK(focused() == "Hide");
     press(Qt::Key_Return);

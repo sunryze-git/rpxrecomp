@@ -56,12 +56,19 @@ Item {
         if (!mayLaunch(name)) return
         ModStore.refresh() // Another open Cafe can have changed the mods.
         NandStore.play(id, name, ModStore.titleNeedsRebuild(id))
+        if (NandStore.pendingPlay === id && !shell.warming(id))
+            toast.show(name + " needs compiling. It’s in the queue and will start automatically when ready.")
     }
     Connections {
         target: NandStore
         function onLaunchReady(id, name) {
             if (compile.visible) compile.close()
             root.launch(id, name)
+        }
+        function onTitlePrepared(id, name) {
+            toast.show(name + " is ready to play.")
+            toast.readyId = id
+            toast.readyName = name
         }
         function onGuestReady(ok) { session.compiled(ok) }
     }
@@ -649,6 +656,8 @@ Item {
     Rectangle {
         id: toast
         // It shows how to open the menu, which only helps while a title runs without it.
+        property string readyId
+        property string readyName
         property bool hint: false
         function showHint(message) {
             show(message)
@@ -665,6 +674,7 @@ Item {
         }
         function dropHint() { if (hint) opacity = 0 }
         function show(message) {
+            readyId = ""
             hint = result = false
             toastText.text = message
             opacity = 1
@@ -675,15 +685,16 @@ Item {
         anchors.bottom: parent.bottom
         // Above the Library's dock.
         anchors.bottomMargin: Theme.s5 + shell.dockHeight
-        width: Math.min(toastText.implicitWidth, root.width - shell.contentX - 4 * Theme.s5) + 2 * Theme.s4
-        height: 36
+        readonly property real actionWidth: playReady.visible ? playReady.width + Theme.s3 : 0
+        width: Math.min(toastText.implicitWidth + actionWidth, root.width - shell.contentX - 4 * Theme.s5) + 2 * Theme.s4
+        height: Math.max(52, toastText.implicitHeight + 2 * Theme.s3)
         radius: Math.min(height / 2, Theme.rControl)
         color: Theme.raised
         border.color: Theme.hairlineStrong
         opacity: 0
         visible: opacity > 0
         Behavior on opacity { id: fade; NumberAnimation { duration: 300 } }
-        Timer { id: hide; interval: 4000; onTriggered: toast.opacity = 0 }
+        Timer { id: hide; interval: 6000; onTriggered: toast.opacity = 0 }
         Connections {
             target: NandStore
             function onFinished(message) {
@@ -692,15 +703,33 @@ Item {
                 toast.result = true
             }
         }
+        CafeButton {
+            id: playReady
+            visible: !!toast.readyId && root.running && !session.stopping
+            enabled: !root.dialogOpen
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.s4
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Play"
+            primary: true
+            onClicked: {
+                gameQuestion.ask("switch", toast.readyId, toast.readyName)
+                toast.readyId = ""
+                toast.opacity = 0
+            }
+        }
         Text {
             id: toastText
-            anchors.centerIn: parent
-            width: parent.width - 2 * Theme.s4
+            anchors.verticalCenter: parent.verticalCenter
+            x: Theme.s4
+            width: parent.width - 2 * Theme.s4 - toast.actionWidth
             horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideMiddle
+            wrapMode: Text.Wrap
+            maximumLineCount: 4
+            elide: Text.ElideRight
             textFormat: Text.PlainText
             color: Theme.ink
-            font.pixelSize: Theme.tBody
+            font.pixelSize: Theme.tTitle
         }
     }
 }

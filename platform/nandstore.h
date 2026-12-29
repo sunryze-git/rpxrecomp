@@ -267,6 +267,7 @@ signals:
     // Only the job the running title requested can answer it.
     void guestReady(bool ok);
     // Everything play() needs is there.
+    void titlePrepared(const QString &id, const QString &name);
     void launchReady(const QString &id, const QString &name);
 
 private:

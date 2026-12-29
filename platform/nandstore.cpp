@@ -775,7 +775,14 @@ void NandStore::finish(const QString &message, bool ok) {
     emit changed();
     emit finished(outcome, launch || guest);
     if (guest) emit guestReady(success && !canceled);
-    if (launch && success && !canceled) emit launchReady(completed.id, completed.name);
+    if (!guest && success && !canceled && !completed.id.isEmpty()) {
+        if (session_active) {
+            if ((!isRunning || !isRunning(completed.id)) && (!isReady || isReady(completed.id)) && missingCore().isEmpty())
+                emit titlePrepared(completed.id, completed.name);
+        } else if (launch) {
+            emit launchReady(completed.id, completed.name);
+        }
+    }
     dispatch();
 }
 
