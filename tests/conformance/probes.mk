@@ -19,4 +19,4 @@ $(BUILD)/gx2_format_probe: conformance/native_formats.cpp conformance/native_dev
 $(BUILD)/gx2_float_probe: conformance/float_modes.cpp $(BUILD)/vk-objects/latte_gpu_test.o \
                          $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_LDFLAGS) -Wl,--wrap=vkCreateShaderModule \
-	    -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
+	    -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES)) -lpthread

@@ -12,7 +12,7 @@ TEXEL_SPV := $(TEXEL_OBJDIR)/gx2_texel_spv.inc
 
 $(TEXEL_GENERATOR): $(TEXEL_DIR)../scripts/compile-texel-shaders.cpp $(TEXEL_DIR)gx2_vk_texel_shaders.h \
                     $(TEXEL_OBJDIR)/gx2_shader.o $(TEXEL_OBJDIR)/gx2_shader_vk.o $(TEXEL_MK)
-	$(CXX) $(CXXFLAGS) -o $(call shell_quote,$@) $(foreach file,$(filter %.cpp %.o,$^),$(call shell_quote,$(file))) $(shell pkg-config --libs shaderc)
+	$(CXX) $(CXXFLAGS) -o $(call shell_quote,$@) $(foreach file,$(filter %.cpp %.o,$^),$(call shell_quote,$(file))) $(shell pkg-config --libs shaderc libcrypto)
 
 $(TEXEL_SPV): $(TEXEL_GENERATOR)
 	$(call shell_quote,$<) >$(call shell_quote,$@.tmp) && mv $(call shell_quote,$@.tmp) $(call shell_quote,$@)

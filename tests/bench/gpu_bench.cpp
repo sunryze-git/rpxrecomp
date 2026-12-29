@@ -143,6 +143,19 @@ void long_display_list() {
     });
 }
 
+// Cache reads verify complete shader modules before passing them to the driver.
+void shader_digest() {
+    std::vector<uint32_t> words(16384);
+    for (uint32_t i = 0; i < words.size(); ++i) words[i] = i * 0x9E3779B9u;
+    std::array<uint32_t,8> hash{};
+    measure("gpu.shader_cache_digest","64 KiB",1,"924774868b6702ab7f72cbaf6e90465baa446dd9e301b087b13b5eab8406b8f4",
+            [] {},[&] { hash = gx2::hash_spirv_words(words); },[&] {
+                std::string result;
+                for (size_t i = 0; i < hash.size(); i += 2) result += bench::hex((uint64_t(hash[i])<<32) | hash[i+1]);
+                return result;
+            });
+}
+
 enum class VertexChange { None, Buffer, TrackedBuffer, Base, Count, Quads };
 
 // Draws that each add 1/255 to the red of the target they cover, so a target counts its draws.
@@ -476,6 +489,7 @@ int main(int argc, char **argv) {
         for (float pos : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions + 4*n++,std::bit_cast<uint32_t>(pos));
         display_lists();
         long_display_list();
+        shader_digest();
         assemble_quads();
         draws("gpu.draw",1);
         draws("gpu.draw_target_switch",2);

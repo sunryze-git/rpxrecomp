@@ -82,9 +82,9 @@ def programs(suite, build):
         return ["bench-sched"], [[build / "sched_bench"]], None
     if suite == "gpu":
         found = shutil.which("pkg-config") and not subprocess.run(
-            ["pkg-config", "--exists", "sdl3", "vulkan", "shaderc", "zlib"], stderr=subprocess.DEVNULL).returncode
+            ["pkg-config", "--exists", "sdl3", "vulkan", "shaderc", "zlib", "libcrypto"], stderr=subprocess.DEVNULL).returncode
         if not found:
-            return [], [], "SDL3, Vulkan or shaderc is missing (use make bench-micro or make shell)"
+            return [], [], "SDL3, Vulkan, shaderc, zlib or libcrypto is missing (use make bench-micro or make shell)"
         return ["bench-gpu"], [[build / "gpu_bench"]], None
     targets, commands = ["bench-cpu"], [[build / "cpu_bench"]]
     if shutil.which("clang") and (platform.system(), platform.machine()) == ("Linux", "x86_64"):

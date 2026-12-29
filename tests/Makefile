@@ -258,7 +258,8 @@ VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_sur
     ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp \
     ../runtime/logs.cpp ../runtime/mods.cpp ../runtime/platform_posix.cpp ../runtime/shader_files.cpp ../runtime/title_link.cpp
 VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
-VK_RASTER_CFLAGS = $(shell pkg-config --cflags sdl3 vulkan shaderc)
+VK_RASTER_PACKAGES = sdl3 vulkan shaderc libcrypto
+VK_RASTER_CFLAGS = $(shell pkg-config --cflags $(VK_RASTER_PACKAGES))
 TEXEL_OBJDIR := $(BUILD)/vk-objects
 include ../runtime/texel-shaders.mk
 TEXEL_TEST_FLAGS := $(if $(TEXEL_SPV),-DGX2_PRECOMPILED_TEXELS -I$(TEXEL_OBJDIR))
@@ -291,20 +292,20 @@ $(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
-	$(CXX) $(CXXFLAGS) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
 check-vulkan: check-vulkan-replay
 .PHONY: check-vulkan-replay
 check-vulkan-replay: $(BUILD)/latte_replay_test
 	RECOMP_VK_VALIDATION=1 $<
 $(BUILD)/latte_replay_test: latte_replay_test.cpp gpu_host_stubs.h process_stubs.h ../runtime/latte_tcl.cpp $(BUILD)/vk-objects/latte_capture.o $(BUILD)/vk-objects/latte_replay.o $(VK_RASTER_OBJECTS)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $< $(filter %.o,$^) $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $< $(filter %.o,$^) $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
 -include $(BUILD)/vk-objects/latte_capture.d $(BUILD)/vk-objects/latte_replay.d
 check-vulkan: check-vulkan-zero-alloc
 .PHONY: check-vulkan-zero-alloc
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $<
 $(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gpu_host_stubs.h process_stubs.h gx2_zero_alloc.map $(VK_RASTER_OBJECTS)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(ZERO_ALLOC_FLAGS) -o $@ $< $(VK_RASTER_OBJECTS) $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(ZERO_ALLOC_FLAGS) -o $@ $< $(VK_RASTER_OBJECTS) $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
 VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
@@ -320,12 +321,12 @@ check-vulkan: check-vulkan-upload
 check-vulkan-upload: $(BUILD)/gx2_vk_upload_test
 	RECOMP_VK_VALIDATION=1 $<
 $(BUILD)/gx2_vk_upload_test: gx2_vk_upload_test.cpp $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES)) -lpthread
 
 ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv
 $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES) $(TEXEL_SPV)
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(TEXEL_TEST_FLAGS) -o $@ $< $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(shell pkg-config --cflags --libs shaderc vulkan)
+	$(CXX) $(CXXFLAGS) $(TEXEL_TEST_FLAGS) -o $@ $< $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(shell pkg-config --cflags --libs shaderc vulkan libcrypto)
 
 ifeq ($(shell uname -s),Linux)
 VK_WSI_TEST_FLAGS = -DGX2_TEST_WRAP_WSI -Wl,--wrap=vkAcquireNextImageKHR,--wrap=vkQueuePresentKHR,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
@@ -333,7 +334,7 @@ endif
 VK_FIXTURES = gx2_vk_display_test.cpp gx2_vk_bindings_test.cpp gx2_vk_scan_test.cpp
 $(BUILD)/gx2_vk_display_test: $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/gx2_shader_abi.h ../runtime/display_selection.h ../runtime/display_geometry.h Makefile
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(VK_WSI_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_WSI_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(shell pkg-config --cflags --libs $(VK_RASTER_PACKAGES)) -lpthread
 
 .PHONY: check-vulkan-hle
 check-vulkan: check-vulkan-hle
@@ -1117,11 +1118,11 @@ $(BUILD)/bench/gpu_bench.o: bench/gpu_bench.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(BENCH_CXXFLAGS) -Wno-unused-function -Wno-unused-variable $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_CPPFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/bench/gpu_bench: $(BUILD)/bench/gpu_bench.o $(BENCH_VK_OBJECTS)
-	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
 # The frames of homebrew/gx2_bench.c in plain Vulkan.
 $(BUILD)/bench/vk_native_bench.o: bench/vk_native_bench.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(BENCH_CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/bench/vk_native_bench: $(BUILD)/bench/vk_native_bench.o $(patsubst ../runtime/%.cpp,$(BUILD)/bench/vk/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
-	$(CXX) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc zlib) -lpthread
+	$(CXX) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
 -include $(BENCH_VK_OBJECTS:.o=.d) $(BUILD)/bench/gpu_bench.d $(BUILD)/bench/vk_native_bench.d

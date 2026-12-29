@@ -82,7 +82,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config mold python3-pil spirv-tools \
-            libsdl3-dev libvulkan-dev libvulkan-memory-allocator-dev libshaderc-dev zlib1g-dev \
+            libsdl3-dev libvulkan-dev libvulkan-memory-allocator-dev libshaderc-dev libssl-dev zlib1g-dev \
             mesa-vulkan-drivers vulkan-validationlayers
       - name: Run Vulkan tests
         run: make -k -j"$(nproc)" --output-sync=target -C tests check-vulkan

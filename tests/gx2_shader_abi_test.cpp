@@ -823,6 +823,26 @@ void test_dual_source_flag() {
     std::puts("gx2_shader_abi_test: explicit dual-source flag passed");
 }
 
+void test_shader_cache_digests() {
+    // Existing cache keys are SHA-256 of the words in big-endian order. Include the
+    // padding boundary and a buffer large enough to require several updates.
+    std::array<uint32_t, 1025> words;
+    for (uint32_t i = 0; i < words.size(); ++i) words[i] = i + 1;
+    const auto check = [&](size_t n, std::array<uint32_t, 8> expected) {
+        assert(gx2::hash_spirv_words(std::span(words).first(n)) == expected);
+    };
+    check(0, {0xE3B0C442u, 0x98FC1C14u, 0x9AFBF4C8u, 0x996FB924u,
+              0x27AE41E4u, 0x649B934Cu, 0xA495991Bu, 0x7852B855u});
+    check(4, {0xBAC02613u, 0xB6F9456Cu, 0x3B486CBDu, 0x9E93E575u,
+              0xC8A054A7u, 0xA6784AF9u, 0xE1669950u, 0xBAD5F6E2u});
+    check(13, {0x8A86417Eu, 0x98EB2CBEu, 0x49440785u, 0x1DC18351u,
+               0x326F155Du, 0x54E10994u, 0x75C120BAu, 0xBE9DFD4Bu});
+    check(14, {0xDD482152u, 0x2337506Fu, 0xA727F0C8u, 0xDE421DFBu,
+               0x5BE9F9C4u, 0x3B868DA3u, 0x2704869Fu, 0xEEE2B93Bu});
+    check(1025, {0xF454877Bu, 0xC93BCB70u, 0xA5E98553u, 0xE18124ACu,
+                 0xF9D135CDu, 0x8C308094u, 0x34B4062Eu, 0xEB5A5241u});
+}
+
 void test_compute_kernels_and_gpl_keys() {
     // StreamCapture kernel with attribute pulling + bounded capture writes + guest publication ranges.
     ProgramBuilder cs_pb;
@@ -6382,6 +6402,7 @@ int main(int argc, char **argv) {
     test_interpolation_and_conflicts();
     test_duplicate_vs_semantics_and_bindless_views();
     test_dual_source_flag();
+    test_shader_cache_digests();
     test_compute_kernels_and_gpl_keys();
     test_bc_decode_execution();
     test_conversion_kernels_execution();
