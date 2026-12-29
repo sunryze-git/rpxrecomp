@@ -1021,7 +1021,7 @@ int main(int argc, char **argv) {
     const auto drop = [&](const QString &folder = "/new") {
         QMimeData data;
         data.setUrls({QUrl::fromLocalFile(base + folder)});
-        QDragEnterEvent enter(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QDragEnterEvent enter(QPoint(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
         QCoreApplication::sendEvent(&window, &enter);
         QDropEvent event(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
         QCoreApplication::sendEvent(&window, &event);

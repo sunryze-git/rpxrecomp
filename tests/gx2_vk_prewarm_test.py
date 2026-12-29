@@ -20,13 +20,20 @@ def run(mode, env):
     return result.stderr
 
 
-run("prewarm-disabled", dict(os.environ, RECOMP_LATTE_CACHE_DIR="", RECOMP_VK_VALIDATION="1"))
+log = run("prewarm-disabled", dict(os.environ, RECOMP_LATTE_CACHE_DIR="", RECOMP_VK_VALIDATION="1"))
+# Lavapipe's pipeline cache is only a header. The host never saves it and cannot prepare shaders from it.
+driver_cache = "Vulkan llvmpipe " not in log
+if not driver_cache:
+    print("driver cache and prepared shaders: SKIP (lavapipe has no driver cache)")
 
 with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
     run("prewarm-priority", dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir,
                                  RECOMP_VK_VALIDATION="1", RECOMP_VK_DISABLE_OPTIONAL="1"))
 
-for mode in ("prewarm-capture", "archive-size", "prepared-shaders", "stopgap-pipelines", "pipeline-lookups"):
+modes = ["prewarm-capture", "archive-size"]
+if driver_cache:
+    modes += ["prepared-shaders", "stopgap-pipelines", "pipeline-lookups"]
+for mode in modes:
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         run(mode, dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1"))
 
@@ -35,12 +42,13 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
     env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_TEST_SMALL_DRIVER_CACHE="1")
     full = "Vulkan driver cache is full"
     assert full not in run("prewarm-seed", env)
-    vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
-    assert vkcache.stat().st_size > 16
-    with vkcache.open("ab") as file:
-        file.write(bytes(1 << 20))
-    assert full in run("prewarm-hit", env)
-    assert 16 < vkcache.stat().st_size < 1 << 20
+    if driver_cache:
+        vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
+        assert vkcache.stat().st_size > 16
+        with vkcache.open("ab") as file:
+            file.write(bytes(1 << 20))
+        assert full in run("prewarm-hit", env)
+        assert 16 < vkcache.stat().st_size < 1 << 20
 
 for emitter in (None, "shaderc", "direct"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
@@ -54,13 +62,14 @@ for emitter in (None, "shaderc", "direct"):
         assert f"Latte {emitter or 'direct'} VS " in cold, cold
         recipe, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
         assert emitter_id in recipe.name, recipe.name
-        vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
-        assert vkcache.stat().st_size > 0, vkcache
+        vkcaches = list(pathlib.Path(cache_dir).glob("vulkan/*.vkcache"))
+        assert len(vkcaches) == driver_cache, vkcaches
+        assert all(path.stat().st_size > 0 for path in vkcaches), vkcaches
         original = recipe.read_bytes()
         run("prewarm-device-failure", env)
         run("prewarm-hit", env)
         assert recipe.read_bytes() == original
-        assert vkcache.stat().st_size > 0, vkcache
+        assert all(path.stat().st_size > 0 for path in vkcaches), vkcaches
         recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
         cold = run("prewarm-seed", env)
         assert f"Latte {emitter or 'direct'} VS " in cold, cold

@@ -10962,22 +10962,28 @@ void array_prefix_samples() {
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder);
-    auto array = fixture_surface(0x4c000,5);
-    array.dim = 5;
-    array.depth = 4;
-    array.tile_mode = 4;
-    array.use = 4;
-    gx2::calc_surface(array);
-    const auto *layered = resources.depth_fast(array).image();
-    auto view = array;
-    view.depth = 2;
-    gx2::calc_surface(view);
-    assert(resources.depth_fast(view).image() == layered);
-    view.aa = 1;
-    view.dim = 7;
-    gx2::calc_surface(view);
-    const auto *msaa = resources.depth_fast(view).image();
-    assert(msaa != layered && msaa->info.samples == VK_SAMPLE_COUNT_2_BIT);
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(device.gpu(),&properties);
+    // Every device has 4x. Lavapipe has no 2x.
+    for (uint32_t aa : {1u,2u}) {
+        if (!(properties.limits.framebufferDepthSampleCounts & (1u << aa))) continue;
+        auto array = fixture_surface(0x4c000,5);
+        array.dim = 5;
+        array.depth = 4;
+        array.tile_mode = 4;
+        array.use = 4;
+        gx2::calc_surface(array);
+        const auto *layered = resources.depth_fast(array).image();
+        auto view = array;
+        view.depth = 2;
+        gx2::calc_surface(view);
+        assert(resources.depth_fast(view).image() == layered);
+        view.aa = aa;
+        view.dim = 7;
+        gx2::calc_surface(view);
+        const auto *msaa = resources.depth_fast(view).image();
+        assert(msaa != layered && msaa->info.samples == VkSampleCountFlagBits(1u << aa));
+    }
     recorder.finish(true);
 }
 
@@ -13377,7 +13383,11 @@ void prewarm_capture() {
         assert(compute_pipelines_created == before + 1);
         if (!warm) {
             std::memcpy(expected.data(),ram+output,expected.size());
-            fail_archive_save(device,raster,title);
+            // Lavapipe has no driver cache to save, so nothing would mark the end of the failed save.
+            VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&driver};
+            vkGetPhysicalDeviceProperties2(device.gpu(),&properties);
+            if (driver.driverID != VK_DRIVER_ID_MESA_LLVMPIPE) fail_archive_save(device,raster,title);
         }
         assert(std::ranges::any_of(expected,[](uint8_t byte) { return byte != 0x55; }));
         assert(!std::memcmp(expected.data(),ram+output,expected.size()));
@@ -21045,7 +21055,9 @@ void rectangle(latte::Processor &cp) {
         }
         submit(cp, {0x28040/4,target >> 8, 0x280A0/4,0, 0x28D0C/4,0});
     }
+    // The copies used the buffer in other formats, which keep its contents only where they share an image.
     submit(cp, {0x28010/4,3});
+    submit(cp, commands);
     for (uint32_t z : {0u, 1u, 0xFFFFFu, 0x100000u, 0xD00000u, 0xE80000u, 0xF00000u})
         assert(latte::pack_depth24_float(latte::unpack_depth24_float(z)) == z);
     assert(latte::unpack_depth24_float(1) == 0x1p-34f);

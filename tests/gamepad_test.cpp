@@ -852,7 +852,9 @@ void test_types() {
         {0x057e, 0x2006, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT, kB, kA, kY, kX, "B", "ZL"},
         {0x057e, 0x2007, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT, kB, kA, kY, kX, "B", "ZL"},
         {0x057e, 0x0337, SDL_GAMEPAD_TYPE_GAMECUBE, kA, kX, kB, kY, "A", "L"},
+#if SDL_VERSION_ATLEAST(3, 6, 0)
         {0x28de, 0x1142, SDL_GAMEPAD_TYPE_STEAM, kA, kB, kX, kY, "A", "LT"},
+#endif
     };
     for (const auto &type : types) {
         Gamepads pads;
@@ -877,7 +879,7 @@ void test_types() {
         CHECK(pad->sources[0] && std::string(pad->sources[0]) == type.bottom);
         CHECK(pad->sources[kLeftTrigger] && std::string(pad->sources[kLeftTrigger]) == type.trigger);
         // A thumb that rests on a Steam controller's stick presses nothing.
-        const bool steam = type.type == SDL_GAMEPAD_TYPE_STEAM;
+        const bool steam = type.vendor == 0x28de;
         device.press(SDL_GAMEPAD_BUTTON_MISC3);
         const auto touched = pads.list({});
         CHECK(bool(info(touched, device)->held) == !steam && bool(pad->sources[SDL_GAMEPAD_BUTTON_MISC3]) == !steam);
