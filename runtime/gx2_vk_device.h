@@ -131,7 +131,6 @@ public:
     Device(const Device &) = delete;
     Device &operator=(const Device &) = delete;
     VkInstance vulkan_instance() const { return instance; }
-    VkQueue graphics_queue() const { return graphics; }
     // A host that submits to the graphics queue itself holds this around its use of the queue.
     void lock_queue() { queue_lock.lock(); }
     void unlock_queue() { queue_lock.unlock(); }

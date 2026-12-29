@@ -839,9 +839,6 @@ struct StageInput {
     std::shared_ptr<ShaderBlob> code;
     std::array<uint32_t, 52> regs{};
     std::array<abi::ViewClass, 16> views{};
-    bool matches(const StageInput &other) const {
-        return (code == other.code || code->bytes == other.code->bytes) && regs == other.regs && views == other.views;
-    }
 };
 // What the instructions of a stored shader say about the draws that will use it.
 struct ShaderUse {

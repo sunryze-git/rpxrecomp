@@ -9,7 +9,7 @@ public:
     struct Counts { uint64_t programs{}, pipelines{}, stages{}, deferred{}, stopgaps{}, flushes{}, flush_ns{}, cached{}, shader_wait_ns{};
         // Searches that a draw skips when the last one already had the answer.
         uint64_t program_lookups{}, stage_lookups{}, index_lookups{}, pipeline_lookups{}, sampler_lookups{};
-        // Draws that only needed new ALU constants.
+        // Draws that reused the previous draw's setup.
         uint64_t repeated{}; };
     Raster(Device &, Recorder &, Resources &, uint64_t title = 0);
     ~Raster();
