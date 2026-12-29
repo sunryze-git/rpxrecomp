@@ -1584,6 +1584,8 @@ int main(int argc, char **argv) {
     qunsetenv("CAFE_DUMPS");
     qunsetenv("FW_BODY");
     QFile::remove(scratch.path() + "/repo/build/dumps/fw/fw-body.bin");
+    // An existing iosu.sources beside the test can point to firmware outside the fixture.
+    qputenv("CAFE_BUILD_ROOT", (scratch.path() + "/empty-build").toUtf8());
     NandStore setupStore;
     assert(!setupStore.hasDump() && !setupStore.hasFirmware() && !setupStore.restartNeeded());
     const QString customDump = scratch.path() + "/my-dump";
@@ -1702,6 +1704,7 @@ int main(int argc, char **argv) {
     assert(reloaded.dumpsPath() == scratch.path() + "/repo/build/dumps/console");
     assert(reloaded.firmwarePath() == scratch.path() + "/repo/build/dumps/fw/fw-body.bin");
 
+    qunsetenv("CAFE_BUILD_ROOT");
     system_apps();
     packaged();
     added_program();
