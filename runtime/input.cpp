@@ -267,12 +267,21 @@ struct Reports {
         uint32_t callback = 0;
         if (!recorded && next != Clock::time_point{} && now >= next) {
             auto missed = (now - next) / period;
-            if (missed < int64_t(ring.size())) {
-                for (int64_t i = 0; i < missed; ++i) {
-                    push(last);
-                    if (auto fn = calibration_sample()) callback = fn;
-                }
+            auto held = last;
+            if (missed >= int64_t(ring.size())) {
+                // The last snapshot is older than the whole ring: repeat the current one instead. Leave
+                // the button edges and acceleration change to the newest sample, the only one many games read.
+                missed = ring.size() - 1;
+                held = pad;
+                held.buttons = previous &= pad.buttons;
+                g_motion->previous_acc = pad.motion.acc;
             }
+            for (int64_t i = 0; i < missed; ++i) {
+                push(held);
+                if (auto fn = calibration_sample()) callback = fn;
+            }
+            previous = last.buttons;
+            g_motion->previous_acc = last.motion.acc;
             next = now + period - (now - next) % period;
         } else {
             next = now + period;

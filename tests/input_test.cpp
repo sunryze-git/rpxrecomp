@@ -136,6 +136,47 @@ void check_reports() {
     assert(ld32(out + kStatusSize) == 0 && ld32(out + 2 * kStatusSize) == 0);
     g_input.buttons = 0;
     assert(read(16) == 1 && ld32(out + 8) == 0x8000);
+    // Up to 15 missed samples repeat the state before the pause. After that it is older than all 16,
+    // so they show the current state. Button and acceleration changes always reach a game that reads one sample.
+    constexpr uint32_t kHeld = 0x4000, kReleased = 0x8000, kPressed = 0x2000;
+    for (int missed : {15, 16, 17, 40, 12000}) {
+        for (uint32_t count : {16, 1}) {
+            display::pad::Sample pad;
+            auto set = [&](uint32_t buttons, float stick, float gyro, Vec3 acc, bool touched) {
+                g_input.buttons = buttons;
+                pad.pad.left_x = stick;
+                pad.motion.gyro.x = gyro;
+                pad.motion.acc = acc;
+                g_input.touched = touched;
+                g_input.controller.update(pad);
+            };
+            set(kHeld | kReleased, 1, 2, {0, 1, 0}, true);
+            reports.next = {};
+            reports.sample(now);
+            read(1);
+            set(kHeld | kPressed, 0, 0, {1, 0, 0}, false);
+            reports.sample(now + (missed + 1) * Reports::period);
+            reports.next = Reports::Clock::time_point::max();
+            assert(read(count) == count);
+            assert(ld32(out) == (kHeld | kPressed) && ld32(out + 4) == kPressed && ld32(out + 8) == kReleased);
+            assert(ldf32(out + 0x0C) == 0 && ldf32(out + 0x38) == 0);
+            assert(std::abs(ldf32(out + 0x2C) - std::sqrt(2.f)) < 1e-6f && !ld16(out + kTouchOffset + 4));
+            const bool old = missed < 16;
+            for (uint32_t i = 1; i < count; ++i) {
+                const uint32_t at = out + i * kStatusSize;
+                assert(ld32(at) == (old ? kHeld | kReleased : kHeld) && !ld32(at + 4) && !ld32(at + 8));
+                assert(ldf32(at + 0x0C) == (old ? 1 : 0) && (ldf32(at + 0x38) != 0) == old);
+                assert(ldf32(at + 0x1C) == (old ? 0 : 1) && ldf32(at + 0x2C) == 0);
+                assert(ld16(at + kTouchOffset + 4) == old);
+            }
+            assert(!read(16) && ld32(error) == UINT32_MAX);
+        }
+    }
+    g_input.buttons = 0;
+    g_input.controller.update({});
+    reports.next = {};
+    read(1);
+    reports.next = Reports::Clock::time_point::max();
     // Reading an unconnected channel must not consume channel 0's buffered sample.
     push(24);
     assert(!call(impl_VPADRead, {1, out, 1, error}) && ld32(error) == UINT32_MAX);

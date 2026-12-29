@@ -14,7 +14,7 @@ the console.
 | [Display rate](#display-rate) | 59.94 Hz | 60000/1001 Hz by default | Console measured |
 | [Audio frames](#audio-frames) | 3 ms | 3 ms, adjusted by up to 10% | Measured |
 | [Sleeps and alarms](#sleeps-and-alarms) | About 3 us late | About 70 us late | Measured |
-| [GamePad samples](#gamepad-samples) | Not known | A new sample at each read | None |
+| [GamePad samples](#gamepad-samples) | Usually 3 per frame at 60 Hz, up to 16 | Held input every 5 ms, up to 16 | Measured |
 | [GPU completion](#gpu-completion) | Not known | Up to two submissions reported early | None |
 | [Free space and quotas](#free-space-and-quotas) | Not known | Fixed values | None |
 | [Volume tiling](#volume-tiling) | Four slices per tile in modes 3 and 7 | Same | Measured |
@@ -22,7 +22,7 @@ the console.
 
 ## How the numbers were measured
 
-"Measured" means, except for [volume tiling](#volume-tiling), that `tests/homebrew/cafe_behavior.c` ran on a retail Wii
+"Measured" means, except for [volume tiling](#volume-tiling) and [GamePad samples](#gamepad-samples), that `tests/homebrew/cafe_behavior.c` ran on a retail Wii
 U on 2026-12-25. Results are the range over four runs: two with log version 3 and two with version 4. The file results
 come only from the two with version 4, because no GamePad was paired and version 3 stops without one. "Not known" means
 that nobody has measured it.
@@ -140,11 +140,18 @@ here. Our code: `timer_main` in `runtime/contexts.cpp`.
 
 ## GamePad samples
 
-Not known: how often the console has a new sample, and how many a late reader gets. Without a paired GamePad, `VPADRead`
-reports `VPAD_READ_INVALID_CONTROLLER` on every read.
+On 2026-12-28 the vpad-timing homebrew probe polled a connected GamePad every 500 us on a Wii U.
+Three two-second runs gave median gaps of 5.56 ms between successful reads, with occasional gaps up to
+82 ms. After waiting 16.667 ms, 52 of 60 reads returned three samples. After 200 ms all ten returned
+16, even with room for 32. Requesting one sample emptied the queue. Requesting zero left it intact.
+Without a paired GamePad the earlier console test saw `VPAD_READ_INVALID_CONTROLLER` on every read.
 
-Ours buffers up to 16 reports in a newest-first ring (`VPADRead` returns `0` with `-1` when no new sample is ready) and
-approximates held live input at 5 ms intervals (`runtime/input.cpp`).
+Our live input in `runtime/input.cpp` approximates a held GamePad at 5 ms intervals. A late read repeats the
+previous snapshot for up to 15 missed samples and ends with the current one. When more were missed, the previous
+snapshot is older than all 16 samples, so the 15 repeats show the current sticks, motion and touch, and only the
+buttons held both before and after the pause. Presses, releases and the change in acceleration are always in the newest
+sample. We cannot reconstruct input changes between host snapshots, and have not measured where a real change during a
+pause appears.
 
 ## GPU completion
 
