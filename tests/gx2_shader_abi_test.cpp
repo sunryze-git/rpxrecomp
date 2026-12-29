@@ -33,6 +33,12 @@ namespace fs = std::filesystem;
 
 namespace {
 
+bool float_matches(float got, float want) {
+    if (std::isnan(want)) return std::isnan(got);
+    if (std::isinf(want)) return got == want;
+    return got == want || std::fabs(got - want) <= std::fabs(want) * 1e-6f;
+}
+
 #ifdef GX2_PRECOMPILED_TEXELS
 #include "gx2_texel_spv.inc"
 #endif
@@ -2264,6 +2270,17 @@ void test_physical_pointer_parameter_alignment() {
     assert(reflected.invalid_alignment_physical_mem_ops == 1);
 }
 
+void test_float_expectation_edges() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    assert(float_matches(inf, inf));
+    assert(!float_matches(0.0f, inf));
+    assert(!float_matches(-inf, inf));
+    assert(float_matches(nan, nan));
+    assert(!float_matches(0.0f, nan));
+    assert(float_matches(1.0000005f, 1.0f));
+}
+
 void test_fetch_and_constant_blocks() {
     // Verify ABI pack helpers for packed/endian-swapped/integer/signed-base/step-rate/missing fetches.
     uint32_t f_packed = gx2::abi::pack_fetch_format(0x1Bu, gx2::abi::FetchNumFormat::Integer, true, 2u, true,
@@ -4258,7 +4275,7 @@ void test_stream_capture_and_geometry_execution() {
             const float want[3] = {rows[r].recip, rows[r].log, rows[r].rsq};
             for (uint32_t c = 0; c < 3; ++c) {
                 float got = out[r * 4u + c];
-                bool same = std::isnan(want[c]) ? std::isnan(got) : got == want[c] || std::fabs(got - want[c]) <= std::fabs(want[c]) * 1e-6f;
+                bool same = float_matches(got, want[c]);
                 if (!same)
                     std::fprintf(stderr, "clamped %s: op %u of %g = %g, want %g\n", emitter ? "direct" : "shaderc", c, rows[r].in, got, want[c]);
                 assert(same);
@@ -6416,6 +6433,7 @@ int main(int argc, char **argv) {
     }
 
     test_physical_pointer_parameter_alignment();
+    test_float_expectation_edges();
     test_sample_vs_and_ps();
     test_interpolation_and_conflicts();
     test_duplicate_vs_semantics_and_bindless_views();
