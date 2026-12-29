@@ -241,7 +241,6 @@ struct StreamCapturePlan {
 TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl = true);
 TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl = true);
 StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input, bool emit_glsl = true);
-std::string translate_stream_compute_glsl(const VsTranslateInput &input, abi::KernelRecipe &recipe);
 
 // Stream capture dispatch layout and guest publication targets (host-side metadata).
 struct StreamCaptureTarget {
@@ -304,9 +303,6 @@ TranslatedPs translate_ps(const PsTranslateInput &input, const abi::StageCompile
 StreamCaptureKernel translate_stream_capture_program(const VsTranslateInput &input, uint32_t vertex_count = 0,
                                                      uint32_t input_words_per_vertex = 0,
                                                      const StreamCaptureTarget *target = nullptr);
-abi::KernelRecipe translate_stream_capture_kernel(const VsTranslateInput &input, uint32_t vertex_count = 0,
-                                                  uint32_t input_words_per_vertex = 0,
-                                                  const StreamCaptureTarget *target = nullptr);
 StreamCapturePlan plan_stream_capture(uint32_t shader_stream_mask, uint64_t vertex_count,
                                       uint32_t per_primitive,
                                       const std::array<uint32_t, 4> &buffer_size_bytes,

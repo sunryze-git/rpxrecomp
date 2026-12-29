@@ -867,16 +867,16 @@ void test_compute_kernels_and_gpl_keys() {
     sc_target.guest_address = {0x12000000ull, 0ull, 0ull, 0ull}; // stream 0 guest, stream 1 host-only
     sc_target.written_words = {32u, 8u, 0ull, 0ull};
 
-    gx2::abi::KernelRecipe glsl_check_recipe;
-    std::string stream_glsl = gx2::translate_stream_compute_glsl(vs_in, glsl_check_recipe);
-    assert(glsl_check_recipe.error.empty());
-    assert(glsl_check_recipe.active_stream_mask == 0x3u);
+    auto stream = gx2::translate_stream_capture_glsl(vs_in);
+    assert(stream.recipe.error.empty());
+    assert(stream.recipe.active_stream_mask == 0x3u);
+    const auto &stream_glsl = stream.glsl;
     assert(stream_glsl.find("int(row0.x)") != std::string::npos);
     assert(stream_glsl.find("row0.w") != std::string::npos);
     assert(stream_glsl.find("pull_attribute(FetchRecordSpan(push.fetch_records).recs[n], local_vertex, local_instance)") != std::string::npos);
     assert(stream_glsl.find("(job.active_mask & (1u << slot)) == 0u") != std::string::npos);
 
-    auto stream_recipe = gx2::translate_stream_capture_kernel(vs_in, 128, 4, &sc_target);
+    auto stream_recipe = gx2::translate_stream_capture_program(vs_in, 128, 4, &sc_target).recipe;
     assert(stream_recipe.error.empty());
     run_spirv_val(stream_recipe.spirv, "stream_capture_kernel");
     assert(stream_recipe.abi_version == gx2::abi::kShaderAbiVersion);

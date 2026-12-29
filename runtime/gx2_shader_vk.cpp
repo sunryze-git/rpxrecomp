@@ -367,7 +367,7 @@ bool init_conversion_recipe(abi::KernelRecipe &recipe, abi::KernelId id, const a
     recipe.buffer_ranges.clear();
 
     if (id == abi::KernelId::StreamCapture) {
-        recipe.error = "use translate_stream_capture_kernel for StreamCapture";
+        recipe.error = "use translate_stream_capture_program for StreamCapture";
         return false;
     }
 
@@ -516,12 +516,6 @@ StreamCaptureKernel translate_stream_capture_program(const VsTranslateInput &inp
     populate_stream_capture_recipe(out.recipe, out.recipe.active_stream_mask, vertex_count, input_words_per_vertex, target);
     compile_stage(out);
     return out;
-}
-
-abi::KernelRecipe translate_stream_capture_kernel(const VsTranslateInput &input, uint32_t vertex_count,
-                                                  uint32_t input_words_per_vertex,
-                                                  const StreamCaptureTarget *target) {
-    return translate_stream_capture_program(input, vertex_count, input_words_per_vertex, target).recipe;
 }
 
 StreamCapturePlan plan_stream_capture(uint32_t shader_stream_mask, uint64_t vertex_count,

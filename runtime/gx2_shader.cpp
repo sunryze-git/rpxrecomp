@@ -3279,10 +3279,4 @@ StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input,
     return out;
 }
 
-std::string translate_stream_compute_glsl(const VsTranslateInput &input, abi::KernelRecipe &recipe) {
-    auto kernel = translate_stream_capture_glsl(input);
-    recipe = std::move(kernel.recipe);
-    return kernel.glsl;
-}
-
 } // namespace gx2
