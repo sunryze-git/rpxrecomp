@@ -144,6 +144,6 @@ distributed under GPL-3.0-or-later terms due to Apache-2.0 OpenSSL and LGPL-3.0 
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 AI coding tools are used heavily during development for code generation, refactoring and review. Pull requests run
-automated Rust, C++, ASan/UBSan and host-build checks in CI (`make test-core` and `make host`), while Vulkan suites
-(`make test`) and retail-console behavior comparisons are run locally as needed. See
+automated Rust, C++, ASan/UBSan, UI and host-build checks in CI, and the Vulkan suite on Mesa's CPU driver. Vulkan runs
+on real GPUs (`make test`) and retail-console behavior comparisons are run locally as needed. See
 [AI-assisted contributions](CONTRIBUTING.md#ai-assisted-contributions) for the review bar.

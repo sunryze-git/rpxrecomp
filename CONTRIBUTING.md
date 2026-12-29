@@ -85,6 +85,13 @@ make test-core
 make host
 ```
 
+On x86_64 it also runs the other suites, which need the host's build dependencies:
+
+```sh
+make test-host                      # runtime and UI
+make -C tests check-vulkan          # on lavapipe, Mesa's CPU driver
+```
+
 `make test-core` uses the tools on your PATH and needs no GPU, Qt installation or console dump.
 
 - **Needs:** current stable Rust with Cargo (edition 2024), GCC 15 or newer, G++ with C++20 support,
@@ -179,7 +186,8 @@ a source file, rebuild with `RECOMP_NO_CACHE=1` set before entering the shell.
 - **Before submitting code:** run `make test` if you have a Vulkan driver. This includes the host
   and graphics tests and writes a detailed log under `build/run-output/`.
 - **No full suite:** run the core checks and say what remains untested. The core checks do not
-  exercise the renderer or the graphical host.
+  exercise the renderer or the graphical host. CI covers both without a real GPU, so it cannot show faults
+  of a GPU or its driver.
 
 ### Fixes and performance changes
 

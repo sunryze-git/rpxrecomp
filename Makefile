@@ -69,7 +69,12 @@ CORE_RUST_CHECKS := check-ppc-diff check-ppc-diff-pgo check-setup check-backend 
 ifneq ($(filter Linux-x86_64 Linux-aarch64,$(shell uname -s)-$(shell uname -m)),)
 CORE_RUST_CHECKS += check-ppc-diff-llvm
 endif
-.PHONY: core-build core-rust core-checks core-rust-checks
+# The rest of `check` except check-vulkan. These need the host's libraries, but no GPU.
+HOST_CHECKS := check-units check-ui check-latte check-rpx-source check-import-trace check-input check-fs check-h264 check-ndm check-offline \
+	check-package check-ppc-interpreter check-shader-files check-surface check-host-workers check-compare-vtx check-shell
+.PHONY: core-build core-rust core-checks core-rust-checks test-host
+test-host:
+	@$(MAKE) --no-print-directory -k -j$(JOBS) --output-sync=target -C tests $(HOST_CHECKS)
 test-core core-build core-rust: export CARGO_BUILD_JOBS ?= $(JOBS)
 test-core:
 	@$(MAKE) --no-print-directory -j$(JOBS) --output-sync=target core-rust core-checks core-rust-checks

@@ -47,6 +47,16 @@ class Selection(unittest.TestCase):
             self.assertEqual(select([path]), {"check-ui", "check-vulkan-hle"})
         self.assertEqual(select(["tests/bench/bench.h"]), {"check-microbench", "check-microbench-gpu"})
 
+    def test_ci_runs_every_check(self):
+        text = (REPO / "tests/Makefile").read_text()
+        text = text.replace("\\\n", " ")
+        checks = {name for line in re.findall(r"^check\s*:(?!=)(.*)$", text, re.M) for name in line.split()}
+        root = (REPO / "Makefile").read_text().replace("\\\n", " ")
+        # The groups that test-core and test-host run.
+        groups = [set(names.split()) for names in re.findall(r"^(?:CORE|CORE_RUST|HOST)_CHECKS\s*[+:]?=(.*)$", root, re.M)]
+        self.assertGreater(len(checks), 30)
+        self.assertEqual(checks - set().union(*groups), {"check-vulkan"})
+
     def test_graphics(self):
         for path in ["runtime/gx2_vk_device.cpp", "runtime/latte_cp.h", "runtime/shader_files.cpp"]:
             with self.subTest(path=path):

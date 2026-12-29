@@ -44,6 +44,49 @@ jobs:
       - name: Run core tests
         run: make test-core
 
+  host-tests:
+    name: Runtime and UI tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config mold python3-pil \
+            qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools \
+            libwayland-dev libwayland-bin \
+            libsdl3-dev libvulkan-dev libvulkan-memory-allocator-dev \
+            libshaderc-dev libssl-dev libavcodec-dev libavutil-dev zlib1g-dev
+      - name: Run runtime and UI tests
+        run: make test-host JOBS="$(nproc)"
+
+  vulkan:
+    name: Vulkan tests (lavapipe)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      # Mesa's CPU driver. It cannot show faults of a real GPU or its driver.
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+      # The shader fixtures come from another shaderc version than Ubuntu's.
+      RECOMP_TEST_ANY_SHADERC: 1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config mold python3-pil spirv-tools \
+            libsdl3-dev libvulkan-dev libvulkan-memory-allocator-dev libshaderc-dev zlib1g-dev \
+            mesa-vulkan-drivers vulkan-validationlayers
+      - name: Run Vulkan tests
+        run: make -k -j"$(nproc)" --output-sync=target -C tests check-vulkan
+
   host:
     name: Build host (Linux ${{ matrix.arch }})
     strategy:
