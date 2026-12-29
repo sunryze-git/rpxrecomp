@@ -282,6 +282,18 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
             if (view.visibility() == QWindow::Windowed) now.setValue("window/size", view.size());
         });
     }
+    // Qt adopts the guest device and queue. Check the actual surface before
+    // Qt tries to build a swapchain on a GPU that cannot present to it.
+    view.create();
+    const auto surface = QVulkanInstance::surfaceForWindow(&view);
+    const auto support = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
+        instance.getInstanceProcAddr("vkGetPhysicalDeviceSurfaceSupportKHR"));
+    VkBool32 supported = VK_FALSE;
+    if (!surface || !support || support(host->gpu, host->queue_family, surface, &supported) != VK_SUCCESS || !supported) {
+        std::fprintf(stderr, "Cafe cannot present to this display with the selected Vulkan driver. "
+                             "Select a GPU and driver that support this window system.\n");
+        return 1;
+    }
     // Qt.quit() only emits this signal; a QQuickView does not quit by itself.
     QObject::connect(view.engine(), &QQmlEngine::quit, &app, &QCoreApplication::quit);
     view.engine()->addImageProvider("title", new TitleIcons);
