@@ -26,7 +26,8 @@ with tempfile.TemporaryDirectory() as scratch:
            ("DISPLAY", "WAYLAND_DISPLAY", "RECOMP_MODS_DIR", "RECOMP_LATTE_CACHE_DIR", "CAFE_PACKAGE_ROOT", "FW_BODY",
             "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "HOST", "CAFE")}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"),
-               CAFE_REPO=str(repo), CAFE_DUMPS=str(home / "dump"), RECOMP_NAND=str(nand), CAFE_BUILD_ROOT=str(build))
+               LOCALAPPDATA=str(home / "cache"), CAFE_REPO=str(repo), CAFE_DUMPS=str(home / "dump"),
+               RECOMP_NAND=str(nand), CAFE_BUILD_ROOT=str(build))
 
     def console(*args, fail=False, **changes):
         result = subprocess.run([tool, "console", *args], text=True, env=env | changes, capture_output=True, timeout=20)
@@ -159,5 +160,9 @@ with tempfile.TemporaryDirectory() as scratch:
     assert "left alone" in console("cache", "clear", fail=True, RECOMP_LATTE_CACHE_DIR=str(home / "custom"))
     assert cache.exists()
     assert console("cache", "clear")["defaultBytes"] == 0 and not cache.exists()
+    assert console("cache", "clear")["defaultBytes"] == 0
+    cache.write_bytes(b"not a directory")
+    assert "Could not clear the cache" in console("cache", "clear", fail=True)
+    assert cache.read_bytes() == b"not a directory"
     assert (fallback / "shaders").read_bytes() == b"abc"
 print("console CLI: ok")

@@ -5,6 +5,7 @@ Column {
     id: page
     property bool running: false
     property bool confirming: false
+    property bool clearFailed: false
     property bool preparingShaders: NandStore.preparingShaders
     function endClear() {
         confirming = false
@@ -161,6 +162,7 @@ Column {
         title: "Compiled shaders"
         detail: ShaderCache.custom ? "Custom cache folder set by RECOMP_LATTE_CACHE_DIR"
               : page.confirming ? "Games may stutter while shaders rebuild."
+              : page.clearFailed ? "Could not clear the shader cache."
               : ShaderCache.size
         Row {
             spacing: Theme.s2
@@ -173,7 +175,7 @@ Column {
                 KeyNavigation.right: keepButton
                 onClicked: {
                     page.endClear()
-                    ShaderCache.clear()
+                    page.clearFailed = !ShaderCache.clear()
                 }
             }
             // It takes the place and the focus of the button that asked, so that pressing twice changes nothing.

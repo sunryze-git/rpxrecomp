@@ -2,6 +2,7 @@
 #include "../runtime/platform.h"
 #include <QDir>
 #include <QDirIterator>
+#include <QFileInfo>
 #include <QLocale>
 
 namespace {
@@ -35,7 +36,9 @@ void ShaderCache::refresh() {
 }
 
 bool ShaderCache::clear() {
-    const bool cleared = !relocated && !directory.isEmpty() && QDir(directory).removeRecursively();
+    const QFileInfo path(directory);
+    const bool cleared = !relocated && !directory.isEmpty() &&
+                         (!path.exists() || (path.isDir() && QDir(directory).removeRecursively()));
     refresh();
     return cleared;
 }

@@ -246,13 +246,15 @@ void link(const QByteArray &data) {
 
 int main(int argc, char **argv) {
     QTemporaryDir scratch;
+    if (!scratch.isValid()) return 1;
     const QString base = scratch.path();
     for (const char *name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"})
         qputenv(name, (base + "/" + name).toUtf8());
+    qputenv("LOCALAPPDATA", (base + "/XDG_CACHE_HOME").toUtf8());
     qputenv("RECOMP_NAND", (base + "/nand").toUtf8());
     qputenv("CAFE_REPO", (base + "/repo").toUtf8());
     qputenv("CAFE_DEBUG", (base + "/missing").toUtf8());
-    for (const char *name : {"CAFE_DUMPS", "FW_BODY", "RECOMP_MODS_DIR"}) qunsetenv(name);
+    for (const char *name : {"CAFE_DUMPS", "FW_BODY", "RECOMP_MODS_DIR", "RECOMP_LATTE_CACHE_DIR"}) qunsetenv(name);
     write(base + "/nand/nand.json", "{}");
     write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
     const auto mod = [&](const char *name, const char *title) {
@@ -654,6 +656,17 @@ int main(int argc, char **argv) {
     };
     section(6);
     confirms("Clear…", "Clear cache");
+    const QString cachePath = base + "/XDG_CACHE_HOME/rpxrecomp/latte/vulkan";
+    write(cachePath, "not a directory");
+    press(Qt::Key_Left);
+    press(Qt::Key_Return);
+    CHECK(find("Could not clear the shader cache.") && focused() == "Clear…" && QFileInfo(cachePath).isFile());
+    QFile::remove(cachePath);
+    write(cachePath + "/shader", "compiled data");
+    press(Qt::Key_Return);
+    press(Qt::Key_Left);
+    press(Qt::Key_Return);
+    CHECK(!find("Could not clear the shader cache.") && find("Empty") && !QFileInfo::exists(cachePath));
     settings(kFirst);
     const auto modFolders = [&] { return QDir(base + "/nand/mods").entryList(QDir::Dirs | QDir::NoDotAndDotDot); };
     confirms("Remove…", "Remove");
