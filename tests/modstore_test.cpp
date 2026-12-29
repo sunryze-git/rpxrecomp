@@ -38,6 +38,7 @@ int main(int argc, char **argv) {
     QTemporaryDir scratch;
     assert(scratch.isValid());
     qputenv("RECOMP_NAND", scratch.path().toUtf8());
+    qputenv("CAFE_BUILD_ROOT", scratch.path().toUtf8());
     qputenv("XDG_CONFIG_HOME", (scratch.path() + "/config").toUtf8());
     qunsetenv("RECOMP_MODS_DIR");
     ModStore store;
@@ -455,7 +456,6 @@ int main(int argc, char **argv) {
     const QByteArray ours(64, 'a'), theirs(64, 'b');
     assert(store.importMod(release("other", "2.0.0", "programs = [\"" + theirs + "\"]\n")));
     qputenv("CAFE_PACKAGE_ROOT", scratch.path().toUtf8());
-    qputenv("CAFE_BUILD_ROOT", scratch.path().toUtf8());
     assert(!findMod(store, game, "high-fps")["otherVersion"].toBool());
     write(scratch.path() + "/bundles/" + game + "/another.sources", theirs + "  /game.rpx\n");
     write(scratch.path() + "/bundles/" + game + "/game.so", "");
