@@ -71,8 +71,8 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 
 | Path | Does |
 |---|---|
-| `runtime/frontend.h`, `runtime/title_source.h` | Describe the callbacks between a frontend and the runtime, and the inventory of titles and bundles |
-| `runtime/sdl/main.cpp` | Start the runtime with its built-in SDL event loop |
+| `runtime/frontend.h`, `runtime/title_source.h` | Describe the callbacks between Cafe and the runtime, and the inventory of titles and bundles |
+| `ui/cafe_ui.cpp` | Start Cafe and its Qt event loop |
 | `runtime/ppc.h` | Guest CPU state and the helpers the generated code calls |
 | `runtime/arm.h` | The same for IOSU code |
 | `runtime/iosu_abi.h` | Describes the IOSU bundle's tables |
@@ -87,7 +87,7 @@ Parts of `runtime/*.cpp`:
 | `gx2_surface.cpp` | Surface layout and untiling |
 | `gx2_shader.cpp` | Shader translator |
 | `gx2_vk_renderer.cpp` | Vulkan renderer |
-| `gx2_vk_host.cpp` | Window |
+| `gx2_vk_host.cpp` | Vulkan session, Cafe callbacks and headless display loop |
 | `audio.cpp` | Audio |
 | `input.cpp` | Input |
 | `ppc_interpreter.cpp` | Runs the code a title generates ([generated code](#generated-code)) |

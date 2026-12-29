@@ -111,9 +111,9 @@ jobs:
             libwayland-dev libwayland-bin \
             libsdl3-dev libvulkan-dev libvulkan-memory-allocator-dev \
             libshaderc-dev libssl-dev libavcodec-dev libavutil-dev zlib1g-dev
-      - name: Build Cafe and the standalone runtime
-        run: make host runtime JOBS="$(nproc)"
-      - name: Check the command-line frontends
+      - name: Build Cafe
+        run: make host JOBS="$(nproc)"
+      - name: Check the Cafe launcher and console services
         run: |
           target/release/rpxrecomp run --version
           python3 tests/console_cli_test.py build/recomp/host/rpx-services

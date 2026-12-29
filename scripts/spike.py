@@ -34,7 +34,7 @@ def phase(rows):
     if not rows:
         return None
     out = {"frames": len(rows), "cold_stages": sum(int(r["stages"]) for r in rows)}
-    for key in ("interval", "guest", "cpu", "gpu", "present", "vsync", "wait", "shader_wait"):
+    for key in ("interval", "guest", "cpu", "gpu", "vsync", "wait", "shader_wait"):
         values = [float(r[key]) for r in rows if key != "gpu" or int(r["gpu_batches"])]
         name = {"cpu": "cp", "wait": "recorder_wait"}.get(key, key)
         out[name + "_ms"] = round(sum(values) / len(values), 3) if values else None

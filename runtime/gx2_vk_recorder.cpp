@@ -121,10 +121,6 @@ VkDeviceAddress TransferBuffer::address() const {
 
 TransferBuffer::~TransferBuffer() { vmaDestroyBuffer(device.vma(), handle, allocation); }
 
-Image::Image(Device &device, VkExtent2D size, VkFormat fmt, VkImage borrowed)
-    : device(device), committed(1), handle(borrowed), extent(size), format(fmt), info{{size.width,size.height,1},fmt,0},
-      writes(1) {}
-
 Image::Image(Device &device, VkExtent2D size, VkFormat fmt) : Image(device, size, fmt, VkImageUsageFlags{}) {}
 
 Image::Image(Device &device, VkExtent2D size, VkFormat fmt, VkImageUsageFlags extra_usage)
@@ -132,7 +128,9 @@ Image::Image(Device &device, VkExtent2D size, VkFormat fmt, VkImageUsageFlags ex
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | extra_usage}) {}
 
 Image::Image(Device &device, const ImageInfo &desc)
-    : Image(device, VkExtent2D{desc.extent.width, desc.extent.height}, desc.format, VkImage{}) {
+    : Image(device) {
+    extent = {desc.extent.width, desc.extent.height};
+    format = desc.format;
     info = desc;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = info.type == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
@@ -320,7 +318,6 @@ struct Recorder::Slot {
     Device &device;
     VkCommandPool pool{};
     VkCommandBuffer commands{};
-    VkSemaphore acquired{};
     VkQueryPool timestamps{};
     std::unique_ptr<Chunk> timing_results;
     bool timing_recorded{};
@@ -380,7 +377,6 @@ struct Recorder::Slot {
     ~Slot() {
         if (pool) vkDestroyCommandPool(device.logical(), pool, nullptr);
         if (timestamps) vkDestroyQueryPool(device.logical(), timestamps, nullptr);
-        if (acquired) vkDestroySemaphore(device.logical(), acquired, nullptr);
     }
     Slice allocate(size_t bytes, bool read, VkDeviceSize alignment = 0, bool batch_writes = true) {
         const bool bulk = !read && !batch_writes && !device.hardware.is_uma;
@@ -442,7 +438,6 @@ void Recorder::harvest_timing(Slot &slot) {
     std::memcpy(ticks, slot.timing_results->mapped, sizeof(ticks));
     auto mask = UINT64_MAX >> (64 - device.timestamp_bits);
     const double ms = ((ticks[1] - ticks[0]) & mask) * double(device.properties.limits.timestampPeriod) / 1e6;
-    last_timing = ms;
     activity.gpu_ms += ms;
     ++activity.gpu_batches;
     slot.timing_recorded = false;
@@ -1233,49 +1228,6 @@ std::vector<uint8_t> Recorder::readback_storage(BufferSlice input, size_t bytes,
     throw;
 }
 
-VkSemaphore Recorder::acquire_semaphore() try {
-    auto &slot = prepare();
-    if (recording) throw std::logic_error("presentation needs a fresh recording");
-    if (!slot.acquired) {
-        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        check(vkCreateSemaphore(device.logical(), &info, nullptr, &slot.acquired), "create acquire semaphore");
-    }
-    return slot.acquired;
-} catch (const Error &) {
-    discard();
-    throw;
-}
-
-VkSemaphore Recorder::abandon_acquire() noexcept {
-    discard();
-    return std::exchange(frames[index]->acquired, {});
-}
-
-void Recorder::acquired_image(const ImagePtr &image, VkPipelineStageFlags2 wait_stage) try {
-    validate(image);
-    if (!wait_stage) throw std::invalid_argument("empty acquire wait stage");
-    auto &slot = begin();
-    std::lock_guard guard(image->lock);
-    auto state = image->committed[0];
-    state.stage = wait_stage;
-    state.access = 0;
-    state.avail_stage = 0;
-    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
-    entry.single = {state, false, true};
-    entry.settled = {};
-} catch (const Error &) {
-    discard();
-    throw;
-}
-
-void Recorder::to_present(const ImagePtr &image) try {
-    validate(image);
-    use(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, 0);
-} catch (const Error &) {
-    discard();
-    throw;
-}
-
 void Recorder::scan_source(const ImagePtr &image) try {
     validate(image);
     use(image, src, transfer, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1545,10 +1497,10 @@ void Recorder::flush_descriptors() {
     if (recording && (!frames[index]->descriptors.empty() || !used_slots.empty())) submit();
 }
 
-uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t wait_value, VkPipelineStageFlags2 wait_stage) try {
+uint64_t Recorder::submit(VkSemaphore wait, uint64_t wait_value) try {
     assert(!has_draws || !has_draws());
-    if ((acquired && !wait_stage) || (!acquired && wait_value) || (finished && finished == acquired))
-        throw std::invalid_argument("invalid submission semaphores");
+    if (!wait && wait_value)
+        throw std::invalid_argument("timeline value without wait semaphore");
     auto &slot = begin();
     const uint64_t start = profile ? SDL_GetTicksNS() : 0;
     if (slot.timestamps && slot.timing_recorded) {
@@ -1575,7 +1527,7 @@ uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t w
     };
     flush_uploads(slot.uploads);
     flush_uploads(slot.bulk_uploads);
-    slot.submitted = device.submit(slot.commands, acquired, finished, wait_value, wait_stage);
+    slot.submitted = device.submit(slot.commands, wait, wait_value);
     slot.scaled.clear();
     last_submission = slot.submitted;
     device.descriptors().finish_slots(*this,slot.submitted);

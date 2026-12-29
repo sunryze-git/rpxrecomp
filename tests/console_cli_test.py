@@ -116,14 +116,20 @@ with tempfile.TemporaryDirectory() as scratch:
     (code / "app.xml").write_text(f"<app><title_id>{game}</title_id></app>")
     (code / "test.rpx").write_bytes(rpx())
     bundle = build / "bundles" / game
-    (build / "host/rpx-runtime").touch(mode=0o755)
+    # Capture Cafe's argument list without opening a window or running a guest.
+    cafe = build / "host/cafe"
+    cafe.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    cafe.chmod(0o755)
+    for args in ([], [str(bundle)], ["--prepare-shaders", str(bundle), "2"], ["--version"]):
+        output = subprocess.check_output([tool, "run", *args], env=env, text=True, timeout=10)
+        assert output.splitlines() == (args or ["--boot"]), output
     compile_game = [tool, code.parent, "--nand", "--no-host", "--mods-dir", nand / "mods", "-o", bundle]
     (mod / "mod.toml").write_text(f'[mod]\ntitle_ids="{game}"\ncode_hooks=["02000000"]\npatches=["patch.txt"]\n[presets]\n$fps=60\n')
     (mod / "patch.txt").write_text("[test]\nmoduleMatches=0\n0x02000000=.uint 1\n")
     console("mods", "import", mod)
     assert console("mods", "list")["rebuild"] == [game]
     subprocess.run(compile_game, check=True, env=env, stdout=subprocess.PIPE, timeout=60)
-    assert str(build / "host/rpx-runtime") in (bundle / "test").read_text()
+    assert str(build / "host/cafe") in (bundle / "test").read_text()
     assert console("mods", "list")["rebuild"] == []
     # Editing a patch outside either frontend is visible even with no per-user rebuild history.
     patch = nand / "mods/example/patch.txt"

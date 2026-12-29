@@ -7,7 +7,7 @@
 #include "gx2_vk_recorder.h"
 #include "latte_cp.h"
 #include "latte_render.h"
-#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_stdinc.h>
 #include <bit>
 #include <cassert>
 #include <chrono>
@@ -349,7 +349,7 @@ public:
     // Returns the timeline value that nothing can pass before release().
     uint64_t hold() {
         set(held,++value);
-        return device.submit({},gate,{},value,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        return device.submit({}, gate, value);
     }
     void release() {
         VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
@@ -550,7 +550,6 @@ int main() {
     SDL_setenv_unsafe("RECOMP_LATTE_SYNC_SHADERS","1",1);
     SDL_setenv_unsafe("RECOMP_LATTE_CACHE_DIR","",1);
     SDL_setenv_unsafe("RECOMP_VK_PUSH_DESCRIPTORS","0",1);
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"offscreen");
     Process process;
     process.mem = ram;
     procs.push_back(&process);

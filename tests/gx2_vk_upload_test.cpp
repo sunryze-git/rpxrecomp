@@ -70,7 +70,7 @@ static void check_bulk_wc_upload(Device &device) {
 
     // Discarding an in-progress recording after a bulk upload resets bulk chunks cleanly for the next submission.
     recorder.upload_plane(bulk_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, bulk_pixels);
-    (void)recorder.abandon_acquire();
+    recorder.discard();
     for (auto &b : bulk_pixels) b ^= 0xa5u;
     recorder.take_activity();
     recorder.upload_plane(bulk_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, bulk_pixels);
@@ -84,7 +84,7 @@ static void check_bulk_wc_upload(Device &device) {
 int main() {
     Diagnostics diagnostics;
     {
-        Device device(nullptr, {}, diagnostics);
+        Device device({}, diagnostics);
         check_bulk_wc_upload(device);
         std::puts("upload staging passed");
     }

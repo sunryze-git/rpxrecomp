@@ -410,10 +410,10 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         return commands::setup(args);
     }
     if args.next_if(|arg| arg == "run").is_some() {
-        return commands::run_helper("runtime", args);
+        return commands::run_cafe(args);
     }
     if args.next_if(|arg| arg == "console").is_some() {
-        return commands::run_helper("services", args);
+        return commands::console(args);
     }
     if args.next_if(|arg| arg == "nand").is_some() {
         return nand::run(args.collect());

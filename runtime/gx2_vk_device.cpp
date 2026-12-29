@@ -3,9 +3,7 @@
 #include "gx2_hash.h"
 #include "gx2_shader_abi.h"
 #include "platform.h"
-#include <SDL3/SDL_vulkan.h>
 #include <algorithm>
-#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,24 +83,6 @@ void Diagnostics::print() const {
                  warnings.load(), errors.load(), unused_exports.load());
 }
 
-VkSurfaceFormatKHR display_format(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
-    auto formats = enumerate<VkSurfaceFormatKHR>([&](auto n, auto p) {
-        return vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, n, p);
-    }, "enumerate surface formats");
-    for (auto preferred : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
-                           VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB}) {
-        auto linear = preferred == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM :
-                      preferred == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : preferred;
-        VkFormatProperties props;
-        vkGetPhysicalDeviceFormatProperties(gpu, linear, &props);
-        if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) continue;
-        for (auto f : formats)
-            if ((f.format == preferred || f.format == VK_FORMAT_UNDEFINED) && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-                return {preferred, f.colorSpace};
-    }
-    return {};
-}
-
 namespace {
 
 bool extension(const std::vector<VkExtensionProperties> &list, const char *name) {
@@ -138,8 +118,6 @@ struct Candidate {
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     VkPhysicalDeviceLineRasterizationFeaturesEXT lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
-    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     VkPhysicalDeviceHostImageCopyFeaturesEXT hic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT};
@@ -156,9 +134,9 @@ struct Candidate {
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
     std::vector<VkExtensionProperties> extensions;
-    uint32_t api = 0, graphics = UINT32_MAX, present = UINT32_MAX, timestamp_bits = 0;
+    uint32_t api = 0, graphics = UINT32_MAX, timestamp_bits = 0;
 
-    Candidate(VkPhysicalDevice gpu, VkSurfaceKHR surface) : physical(gpu) {
+    explicit Candidate(VkPhysicalDevice gpu) : physical(gpu) {
         extensions = enumerate<VkExtensionProperties>([&](auto n, auto p) {
             return vkEnumerateDeviceExtensionProperties(gpu, nullptr, n, p);
         }, "enumerate device extensions");
@@ -180,8 +158,7 @@ struct Candidate {
         demote.pNext = &eds1;
         eds1.pNext = &provoking;
         provoking.pNext = &lines;
-        lines.pNext = &maintenance;
-        maintenance.pNext = &gpl;
+        lines.pNext = &gpl;
         gpl.pNext = &eds;
         eds.pNext = &eds2;
         eds2.pNext = &hic;
@@ -200,17 +177,13 @@ struct Candidate {
         std::vector<VkQueueFamilyProperties> families(n);
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families.data());
         for (uint32_t i = 0; i < n; ++i) {
-            VkBool32 can_present = false;
-            if (surface) check(vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, surface, &can_present), "surface support");
-            if (can_present && present == UINT32_MAX) present = i;
             constexpr auto both = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-            if ((families[i].queueFlags & both) == both && (graphics == UINT32_MAX || can_present)) {
+            if ((families[i].queueFlags & both) == both) {
                 graphics = i;
                 timestamp_bits = families[i].timestampValidBits;
-                if (can_present) { present = i; break; }
+                break;
             }
         }
-        if (!surface) present = graphics;
     }
 
     void hide_features() {
@@ -265,7 +238,7 @@ struct Candidate {
         return feature && (core13(api) || extension(extensions, name));
     }
 
-    std::string missing(VkSurfaceKHR surface) const {
+    std::string missing(bool host_swapchain) const {
         std::string result;
         auto need = [&](bool ok, const char *name) {
             if (!ok) { if (!result.empty()) result += ", "; result += name; }
@@ -273,14 +246,7 @@ struct Candidate {
         need(api >= VK_API_VERSION_1_2, "Vulkan 1.2");
         if (!result.empty()) return result;
         need(graphics != UINT32_MAX, "graphics+compute queue");
-        need(present != UINT32_MAX, "present queue");
-        need(!surface || extension(extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME), "VK_KHR_swapchain");
-        if (surface && present != UINT32_MAX) {
-            VkSurfaceCapabilitiesKHR caps;
-            check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps), "query candidate surface");
-            need(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT, "transfer destination swapchain");
-            need(display_format(physical, surface).format != VK_FORMAT_UNDEFINED, "SDR display format");
-        }
+        need(!host_swapchain || extension(extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME), "VK_KHR_swapchain");
         need(promoted(dynamic_rendering.dynamicRendering, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME), "dynamicRendering");
         need(promoted(sync2.synchronization2, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME), "synchronization2");
         need(core13(api) || promoted(eds1.extendedDynamicState, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME),
@@ -346,20 +312,8 @@ std::vector<uint8_t> load_pipeline_cache_file(const std::filesystem::path &path)
 
 } // namespace
 
-struct Device::Surface {
-    VkInstance instance;
-    SDL_Window *window;
-    VkSurfaceKHR value{};
-    Surface(VkInstance instance, SDL_Window *window) : instance(instance), window(window) {
-        if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &value)) throw std::runtime_error(SDL_GetError());
-    }
-    ~Surface() { SDL_Vulkan_DestroySurface(instance, value, nullptr); }
-};
-
-VkSurfaceKHR Device::surface() const { return surface_owner ? surface_owner->value : VK_NULL_HANDLE; }
-
 Device::Capabilities Device::capabilities() const {
-    const Candidate selected(physical, surface());
+    const Candidate selected(physical);
     const auto depth_attachment = [&](VkFormat format) {
         return (optimal_features(format) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     };
@@ -384,26 +338,13 @@ Device::Capabilities Device::capabilities() const {
     };
 }
 
-std::string Device::missing() const { return Candidate(physical, surface()).missing(surface()); }
+std::string Device::missing() const { return Candidate(physical).missing(false); }
 
-void Device::replace_surface() {
-    if (!surface_owner) throw std::logic_error("cannot replace an offscreen surface");
-    SDL_Window *window = surface_owner->window;
-    surface_owner.reset();
-    surface_owner = std::make_unique<Surface>(instance, window);
-}
-
-Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : Device() {
+Device::Device(Options options, Diagnostics &diagnostics) : Device() {
     auto available = enumerate<VkExtensionProperties>([](auto n, auto p) {
         return vkEnumerateInstanceExtensionProperties(nullptr, n, p);
     }, "enumerate instance extensions");
     std::vector<const char *> extensions;
-    if (window) {
-        uint32_t count;
-        auto names = SDL_Vulkan_GetInstanceExtensions(&count);
-        if (!names) throw std::runtime_error(SDL_GetError());
-        extensions.assign(names, names + count);
-    }
     auto enable = [&](const char *name) {
         if (!extension(available, name)) return false;
         if (!std::ranges::any_of(extensions, [&](const char *s) { return !std::strcmp(name, s); }))
@@ -412,10 +353,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     };
     for (auto *name : options.host_instance_extensions) enable(name);
     const bool portability = enable(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-    const bool caps2 = window && !options.disable_optional && enable(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
-    const bool khr_maintenance = caps2 && enable(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
-    const bool ext_maintenance = caps2 && enable(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
-    swapchain_colorspace = window && !options.disable_optional && enable(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "rpxrecomp";
     app.apiVersion = hidden_by_environment("Vulkan1.3") ? VK_API_VERSION_1_2 : VK_API_VERSION_1_3;
@@ -456,7 +393,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         if (!create || !destroy_messenger) throw std::runtime_error("missing Vulkan debug messenger entry point");
         check(create(instance, &debug, nullptr, &messenger), "create debug messenger");
     }
-    if (window) surface_owner = std::make_unique<Surface>(instance, window);
     auto devices = enumerate<VkPhysicalDevice>([&](auto n, auto p) {
         return vkEnumeratePhysicalDevices(instance, n, p);
     }, "enumerate physical devices");
@@ -464,17 +400,17 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     std::string rejected;
     std::unique_ptr<Candidate> winner; // Feature query chains point into their Candidate.
     for (auto gpu : devices) {
-        auto storage = std::make_unique<Candidate>(gpu, surface());
+        auto storage = std::make_unique<Candidate>(gpu);
         auto &candidate = *storage;
-        auto reasons = candidate.missing(surface());
+        auto reasons = candidate.missing(options.host_swapchain);
         auto &p = candidate.props.properties;
         if (!reasons.empty()) {
             std::fprintf(stderr, "Vulkan rejecting %s: %s\n", p.deviceName, reasons.c_str());
             rejected += std::string(rejected.empty() ? "" : "; ") + p.deviceName + " lacks " + reasons;
             continue;
         }
-        int score = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4 :
-                     p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 0) + (candidate.present == candidate.graphics);
+        int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 :
+                    p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0;
         if (score > best) { best = score; winner = std::move(storage); }
     }
     if (!winner) throw std::runtime_error(rejected.empty() ? "no Vulkan device found" : rejected);
@@ -515,18 +451,11 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     linear_small_targets = !options.disable_optional && selected.limits.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA &&
                            properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     family = selected.graphics;
-    present_family = selected.present;
     timestamp_bits = options.gpu_timing && !options.disable_optional ? selected.timestamp_bits : 0;
-    const char *maintenance_ext = nullptr;
-    if (khr_maintenance && extension(selected.extensions, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
-        maintenance_ext = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
-    else if (ext_maintenance && extension(selected.extensions, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
-        maintenance_ext = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
-    present_fences = maintenance_ext && selected.maintenance.swapchainMaintenance1;
-    std::fprintf(stderr, "Vulkan %s (%s), API %u.%u, queues %u/%u, timestamp bits %u, present fences %u; "
+    std::fprintf(stderr, "Vulkan %s (%s), API %u.%u, queue %u, timestamp bits %u; "
         "available GPL/fast-link %u/%u, EDS3 blend enable %u, host image copy %u\n",
         properties.deviceName, selected.limits.driverInfo, VK_API_VERSION_MAJOR(api_version),
-        VK_API_VERSION_MINOR(api_version), family, present_family, selected.timestamp_bits, present_fences,
+        VK_API_VERSION_MINOR(api_version), family, selected.timestamp_bits,
         selected.gpl.graphicsPipelineLibrary, selected.gpl_props.graphicsPipelineLibraryFastLinking,
         selected.eds.extendedDynamicState3ColorBlendEnable, selected.hic.hostImageCopy);
 
@@ -554,18 +483,13 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
                                fits_push_textures(selected.limits, capacity) &&
                                prefer_push_descriptors(selected.limits.driverID, descriptors ? descriptors : "");
     if (push_textures) extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-    if (window || options.host_swapchain) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    if (present_fences) extensions.push_back(maintenance_ext);
-    const bool hdr_metadata = swapchain_colorspace && extension(selected.extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME);
-    if (hdr_metadata) extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (options.host_swapchain) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (extension(selected.extensions, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueFamilyIndex = family;
     q.queueCount = 1;
     q.pQueuePriorities = &priority;
-    std::array queues{q, q};
-    queues[1].queueFamilyIndex = present_family;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.bufferDeviceAddress = f12.timelineSemaphore = VK_TRUE;
     f12.descriptorIndexing = f12.runtimeDescriptorArray = VK_TRUE;
@@ -576,10 +500,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     rendering.dynamicRendering = VK_TRUE;
     VkPhysicalDeviceSynchronization2Features sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
     sync2.synchronization2 = VK_TRUE;
-    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
-    maintenance.swapchainMaintenance1 = present_fences;
-    sync2.pNext = present_fences ? &maintenance : nullptr;
     rendering.pNext = &sync2;
     f12.pNext = &rendering;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1_features{
@@ -831,16 +751,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.pEnabledFeatures = &enabled;
     di.pNext = &f12;
-    di.queueCreateInfoCount = family == present_family ? 1 : 2;
-    di.pQueueCreateInfos = queues.data();
+    di.queueCreateInfoCount = 1;
+    di.pQueueCreateInfos = &q;
     di.enabledExtensionCount = extensions.size();
     di.ppEnabledExtensionNames = extensions.data();
     check(vkCreateDevice(physical, &di, nullptr, &handle), "create logical device");
     load_promoted_commands();
     if (push_textures)
         cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(handle, "vkCmdPushDescriptorSetKHR"));
-    if (hdr_metadata)
-        set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(handle, "vkSetHdrMetadataEXT"));
     if (eds3_features.extendedDynamicState3AlphaToCoverageEnable) {
         cmd_set_alpha_to_coverage_enable = reinterpret_cast<PFN_vkCmdSetAlphaToCoverageEnableEXT>(
             vkGetDeviceProcAddr(handle, "vkCmdSetAlphaToCoverageEnableEXT"));
@@ -897,7 +815,6 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     std::fprintf(stderr, "Vulkan memory=%s push_descriptors=%d host_image_copy=%d\n",
                  hardware.is_uma ? "Uma" : "Discrete", cmd_push_descriptor_set != nullptr, host_image_copy);
     vkGetDeviceQueue(handle, family, 0, &graphics);
-    vkGetDeviceQueue(handle, present_family, 0, &present_queue);
     VmaAllocatorCreateInfo ai{};
     ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     ai.instance = instance;
@@ -932,8 +849,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     last_saved_cache_size = initial_cache.size();
     last_saved_cache_hash = hash_words(initial_cache.data(),initial_cache.size());
     bindings = std::make_unique<Bindings>(*this, capacity);
-    std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
-                 bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
+    std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers\n",
+                 bindings->capacity.images, bindings->capacity.samplers);
     std::fprintf(stderr, "Vulkan active extensions: depth_clip_ctl=%u(dyn=%u) depth_clip_enable=%u demote=%u host_copy=%u 4444=%u "
                  "mirror_clamp=%u maint5=%u custom_border=%u\n",
                  depth_clip_control, eds3_depth_clip_neg1_to_1, depth_clip_enable, shader_demote, host_image_copy,
@@ -1002,39 +919,30 @@ Device::~Device() {
     if (timeline) vkDestroySemaphore(handle, timeline, nullptr);
     if (allocator) vmaDestroyAllocator(allocator);
     if (handle) vkDestroyDevice(handle, nullptr);
-    surface_owner.reset();
     if (messenger) destroy_messenger(instance, messenger, nullptr);
     if (instance) vkDestroyInstance(instance, nullptr);
 }
 
-uint64_t Device::submit(VkCommandBuffer commands, VkSemaphore acquired, VkSemaphore finished, uint64_t wait_value,
-                        VkPipelineStageFlags2 wait_stage) {
+uint64_t Device::submit(VkCommandBuffer commands, VkSemaphore wait, uint64_t wait_value) {
     std::lock_guard lock(queue_lock);
     VkCommandBufferSubmitInfo cmd{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     cmd.commandBuffer = commands;
     VkSemaphoreSubmitInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    std::array signals{semaphore, semaphore};
-    signals[0].semaphore = timeline;
-    signals[0].value = submitted.load(std::memory_order_relaxed) + 1;
-    signals[1].semaphore = finished;
-    semaphore.semaphore = acquired;
+    VkSemaphoreSubmitInfo signal = semaphore;
+    signal.semaphore = timeline;
+    signal.value = submitted.load(std::memory_order_relaxed) + 1;
+    semaphore.semaphore = wait;
     semaphore.value = wait_value;
-    semaphore.stageMask = wait_stage;
     VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     submit.commandBufferInfoCount = commands ? 1 : 0;
     submit.pCommandBufferInfos = commands ? &cmd : nullptr;
-    submit.waitSemaphoreInfoCount = acquired ? 1 : 0;
+    submit.waitSemaphoreInfoCount = wait ? 1 : 0;
     submit.pWaitSemaphoreInfos = &semaphore;
-    submit.signalSemaphoreInfoCount = finished ? 2 : 1;
-    submit.pSignalSemaphoreInfos = signals.data();
+    submit.signalSemaphoreInfoCount = 1;
+    submit.pSignalSemaphoreInfos = &signal;
     check(queue_submit2(graphics, 1, &submit, {}), "submit commands");
     return submitted.fetch_add(1, std::memory_order_release) + 1;
-}
-
-VkResult Device::present(const VkPresentInfoKHR &info) {
-    std::lock_guard lock(queue_lock);
-    return vkQueuePresentKHR(present_queue, &info);
 }
 
 VkResult Device::idle() noexcept {

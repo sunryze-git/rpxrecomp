@@ -468,7 +468,6 @@ int main(int argc, char **argv) {
     samples_wanted = bench::quick(argc,argv) ? 3 : 40;
     setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
     setenv("RECOMP_LATTE_CACHE_DIR","",1);
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"offscreen");
     ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0));
     if (ram == MAP_FAILED) return 1;
     Process process;

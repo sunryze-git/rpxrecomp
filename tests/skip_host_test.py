@@ -37,11 +37,7 @@ with tempfile.TemporaryDirectory() as scratch:
         status, output = commands(rules, "x86_64-w64-windows-gnu", "")
         assert "host.mk RUNTIME" in output, output
     status, output = commands("recomp.mk", "x86_64-linux-gnu", "1")
-    assert status == 0 and "host.mk RUNTIME" not in output, output
-    for app in ("rpx-runtime", "cafe"):
-        (host / app).touch(mode=0o755)
-        status, output = commands("recomp.mk", "x86_64-linux-gnu", "1")
-        assert status == 0 and str(host / app) in output, output
+    assert status == 0 and "host.mk RUNTIME" not in output and str(host / "cafe") in output, output
     status, output = commands("recomp.mk", "x86_64-linux-gnu", "")
     assert "host.mk RUNTIME" in output, output
 print("skip host: ok")

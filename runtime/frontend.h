@@ -175,5 +175,5 @@ struct CafeFrontend {
     void (*returned)(const char *message, const char *report);
 };
 
-// Called once on the main thread. With no frontend the runtime owns the SDL event loop.
-int runtime_main(int argc, char **argv, const CafeFrontend *frontend);
+// Called once on the main thread. Headless runs skip the Cafe callbacks.
+int runtime_main(int argc, char **argv, const CafeFrontend &frontend);

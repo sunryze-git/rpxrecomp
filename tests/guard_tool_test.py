@@ -18,12 +18,12 @@ env = dict(os.environ, RECOMP_NAND="nand", RECOMP_GX2_SHOT="600")
 subprocess.run(["build/recomp/host/cafe", "x.so"], env=env)
 """
 BLOCKED = """
-build/recomp/host/rpx-runtime
-timeout 90 ./rpx-runtime game.so
+build/recomp/host/cafe --boot
+timeout 90 ./cafe.exe --boot
 target/release/rpxrecomp run
 target/release/rpxrecomp run game.so
 ./Cafe-x86_64.AppImage --cli run game.so
-python3 -c 'import subprocess; subprocess.run(["build/host/rpx-runtime"])'
+python3 -c 'import subprocess; subprocess.run(["build/host/cafe", "--boot"])'
 python3 -c 'import subprocess; subprocess.run(["target/release/rpxrecomp", "run", "game.so"])'
 build/recomp/host/cafe x.so
 cd build && RECOMP_NAND=/n timeout -k 5 90 recomp/host/cafe bundles/menu/men.so >log 2>&1
@@ -43,7 +43,7 @@ bash series.sh
 timeout 10 cafe x.so
 SDL_VIDEO_DRIVER=offscreen ./cafe
 export RECOMP_COLDBOOT_TITLE=123; ./cafe
-export CAFE_UI=sdl && ./cafe
+make run ARGS=--boot
 make run ARGS=foo.so
 bash -c "scripts/bench.py status; ./cafe x.so"
 """.strip().splitlines() + [
@@ -56,9 +56,9 @@ bash -c "scripts/bench.py status; ./cafe x.so"
 ALLOWED = """
 target/release/rpxrecomp title build 0005000012345678
 target/release/rpxrecomp run --version
-./rpx-runtime --help
+./cafe --help
 ./Cafe-x86_64.AppImage --cli console status
-nm -D host/rpx-runtime
+nm -D host/cafe
 python3 -c 'import subprocess; subprocess.run(["target/release/rpxrecomp", "run", "--help"])'
 python3 -c 'import subprocess; subprocess.run(["target/release/rpxrecomp", "title", "list"])'
 build/recomp/host/cafe
@@ -76,9 +76,9 @@ pgrep -x cafe
 make host && make test
 make run
 make run ARGS=--help
-export CAFE_UI=sdl; unset CAFE_UI; ./cafe
+export SDL_VIDEO_DRIVER=offscreen; unset SDL_VIDEO_DRIVER; ./cafe
 SDL_VIDEO_DRIVER=offscreen ./cafe --version
-export CAFE_UI=sdl; ls
+export SDL_VIDEO_DRIVER=offscreen; ls
 scripts/check.sh
 python3 scripts/bench.py submit time menu --host a/host/cafe --base b/host/cafe --env RECOMP_VOL=0 --wait
 scripts/bench.py debug --reason look -- build/recomp/host/cafe x.so

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <SDL3/SDL_video.h>
 #include <vulkan/vulkan.h>
 #include "latte_render.h"
 #define VMA_VULKAN_VERSION 1003000
@@ -31,7 +30,6 @@ struct Error : std::runtime_error {
     Error(VkResult result, const char *operation);
 };
 void check(VkResult result, const char *operation);
-VkSurfaceFormatKHR display_format(VkPhysicalDevice gpu, VkSurfaceKHR surface);
 
 template<class T, class Query>
 std::vector<T> enumerate(Query query, const char *operation) {
@@ -74,8 +72,8 @@ struct Options {
 // the fallback paths of a capable driver can be tested.
 bool hidden_by_environment(std::string_view name);
 
-// Owns the surface (if any), logical device, allocator and queue timeline.
-// The caller owns the SDL window and diagnostics until device destruction.
+// Owns the logical device, allocator and queue timeline.
+// The caller owns diagnostics until device destruction.
 class Device {
     friend class PipelineArchive;
     std::atomic<std::shared_ptr<PipelinePrefetch>> prefetch;
@@ -90,8 +88,6 @@ class Device {
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger{};
     VkSemaphore timeline{};
     VkInstance instance{};
-    struct Surface;
-    std::unique_ptr<Surface> surface_owner;
     VkPhysicalDevice physical{};
     std::array<VkFormatFeatureFlags, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> optimal_formats{};
     std::array<VkFormatFeatureFlags2, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> optimal_formats2{};
@@ -101,7 +97,7 @@ class Device {
     VkFormatFeatureFlags2 a1b5g5r5_features2{};
     bool format_flags2 = false;
     VkDevice handle{};
-    VkQueue graphics{}, present_queue{};
+    VkQueue graphics{};
     VmaAllocator allocator{};
     VkPipelineCache pipelines_cache{};
     std::filesystem::path pipeline_cache_path;
@@ -130,7 +126,7 @@ public:
     // The baseline requirements the selected GPU lacks, empty when it meets them.
     std::string missing() const;
 
-    Device(SDL_Window *window, Options options, Diagnostics &diagnostics);
+    Device(Options options, Diagnostics &diagnostics);
     ~Device();
     Device(const Device &) = delete;
     Device &operator=(const Device &) = delete;
@@ -175,15 +171,9 @@ public:
     VkPipelineCache pipeline_cache() const { return pipelines_cache; }
     void save_pipeline_cache();
     Bindings &descriptors() const { return *bindings; }
-    VkSurfaceKHR surface() const;
-    void replace_surface();
-    uint32_t family{}, present_family{};
+    uint32_t family{};
     // The device's Vulkan version as used: 1.2 drivers reach the 1.3 commands through their extensions.
     uint32_t api_version = VK_API_VERSION_1_3;
-    bool present_fences = false;
-    // VK_EXT_swapchain_colorspace for a window's surface, and VK_EXT_hdr_metadata when the device has it.
-    bool swapchain_colorspace = false;
-    PFN_vkSetHdrMetadataEXT set_hdr_metadata{};
     VkPhysicalDeviceFeatures enabled{};
     bool provoking_last = false;
     bool bresenham_lines = false;
@@ -258,9 +248,7 @@ public:
     uint32_t timestamp_bits = 0;
     VkPhysicalDeviceProperties properties{};
 
-    uint64_t submit(VkCommandBuffer commands, VkSemaphore wait = {}, VkSemaphore finished = {}, uint64_t wait_value = 0,
-                    VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-    VkResult present(const VkPresentInfoKHR &info);
+    uint64_t submit(VkCommandBuffer commands, VkSemaphore wait = {}, uint64_t wait_value = 0);
     void wait(uint64_t value) const;
     std::unique_ptr<latte::WorkWait> make_work_wait() const;
     uint64_t completed() const;

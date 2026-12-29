@@ -1,9 +1,5 @@
-// Host test of the window's main thread with SDL's offscreen video driver and a real GPU device:
-// injected SDL events reach the GamePad input and a quit event (what closing the window sends)
-// ends the run; scan buffers flip as a double buffer; the shown process follows the display owner
-// and the system scan buffers. With the argument "stop", checks that an exit on another thread
-// stops the main thread's use of SDL.
-//
+// Synthetic Cafe callbacks and headless device creation, scan buffers and shutdown.
+#include "frontend.h"
 #include "display.h"
 #include "display_controls.h"
 #include "gx2_vk_display.h"
@@ -91,7 +87,7 @@ void test_selection() {
 void test_reused_process(gx2::vk::Device &device) {
     using namespace gx2::vk;
     Recorder presenter(device), guest(device);
-    Display display(device, presenter, nullptr);
+    Display display(device, presenter);
     std::optional<Process> title(std::in_place);
     auto source = std::make_shared<Image>(device, VkExtent2D{32, 32});
     guest.clear(source, {1, 0, 0, 1});
@@ -144,7 +140,7 @@ void test_scan_buffers(display::Graphics graphics) {
 void test_ui_frames(gx2::vk::Device &device) {
     using namespace gx2::vk;
     Recorder presenter(device), guest(device);
-    Display display(device, presenter, nullptr);
+    Display display(device, presenter);
     Display::Producer scans(display, guest, *app);
     constexpr VkExtent2D extent{120, 60};
     CHECK(!display.ui_frame(3, extent));
@@ -191,48 +187,27 @@ void test_ui_frames(gx2::vk::Device &device) {
     CHECK(presenter.take_activity().submissions == 8);
 }
 
-void push(const SDL_Event &event) {
-    SDL_Event copy = event;
-    CHECK(SDL_PushEvent(&copy));
-}
-
-void push_key(SDL_Keycode key, bool down) {
-    SDL_Event event{};
-    event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
-    event.key.key = key;
-    event.key.down = down;
-    push(event);
-}
-
-bool buttons_become(uint32_t buttons) {
-    for (int n = 0; n < 200; n++) {
-        if (g_input.buttons == buttons) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return false;
-}
-
 // The stylus in a window that shows the GamePad alone, and in one that shows only the TV.
 void test_pointer() {
-    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500, 1.0f);
+    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500);
     display::on_pointer(gamepad, 500, 250, 1000, 500, true);
     CHECK(g_input.touched && std::abs(g_input.touch_x - 640) <= 2 && std::abs(g_input.touch_y - 360) <= 2);
     display::on_pointer(gamepad, 10, 10, 1000, 500, true); // in the bars beside the picture
     CHECK(!g_input.touched);
-    const auto tv = display::screen_layout({1280, 720}, {0, 0}, 1000, 500, 1.0f);
+    const auto tv = display::screen_layout({1280, 720}, {0, 0}, 1000, 500);
     display::on_pointer(tv, 500, 250, 1000, 500, true);
     CHECK(!g_input.touched);
 }
 
 // The mouse as mods get it: a place in the TV picture, from 0 to 1, and nothing beside it.
 void test_tv_position() {
-    const auto both = display::screen_layout({1280, 720}, {854, 480}, 1000, 500, 1.0f);
+    const auto both = display::screen_layout({1280, 720}, {854, 480}, 1000, 500);
     const auto &tv = both.tv;
     float x = (tv.x + tv.w / 2.0f) / 2, y = (tv.y + tv.h / 4.0f) / 2; // a window with two pixels to a unit
     CHECK(display::tv_position(both, x, y, 500, 250) && std::abs(x - 0.5f) < 0.01f && std::abs(y - 0.25f) < 0.01f);
     x = both.drc.x + both.drc.w / 2.0f, y = both.drc.y + both.drc.h / 2.0f;
     CHECK(!display::tv_position(both, x, y, 1000, 500));
-    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500, 1.0f);
+    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500);
     x = 500, y = 250;
     CHECK(!display::tv_position(gamepad, x, y, 1000, 500));
     CHECK(!display::tv_position(both, x, y, 0, 0));
@@ -241,43 +216,43 @@ void test_tv_position() {
 // The Qt keys of the application window: the defaults, a rebinding, and the stylus switched off.
 void test_bindings() {
     g_input.buttons = 0;
-    display::on_qt_key(0x5a, true); // Z
-    display::on_qt_key(0x01000005, true); // the keypad's Enter is Return
+    display::on_key(0x5a, true); // Z
+    display::on_key(0x01000005, true); // the keypad's Enter is Return
     CHECK(g_input.buttons == (0x8000 | 0x0008));
-    display::on_qt_key(0x5a, false);
-    display::on_qt_key(0x01000005, false);
+    display::on_key(0x5a, false);
+    display::on_key(0x01000005, false);
     CHECK(g_input.buttons == 0);
 
     CHECK(display::g_keys.set("a", 0x4d) == display::KeyBindings::Result::Changed); // M
     CHECK(display::g_keys.set("a", 0x4d) == display::KeyBindings::Result::Same);
-    display::on_qt_key(0x5a, true);
+    display::on_key(0x5a, true);
     CHECK(g_input.buttons == 0); // Z no longer presses anything
-    display::on_qt_key(0x4d, true);
+    display::on_key(0x4d, true);
     CHECK(g_input.buttons == 0x8000);
-    display::on_qt_key(0x4d, false);
-    display::on_qt_key(0x45, true);
+    display::on_key(0x4d, false);
+    display::on_key(0x45, true);
     CHECK(g_input.buttons == 0x0080);
-    display::on_qt_key(0x45, false);
+    display::on_key(0x45, false);
     // A key that is bound as it is wins over its Latin meaning, here the Russian letter on E.
-    display::on_qt_key(0x423, true, 0x45);
+    display::on_key(0x423, true, 0x45);
     CHECK(g_input.buttons == 0x0080);
-    display::on_qt_key(0x423, false, 0x45);
+    display::on_key(0x423, false, 0x45);
     display::g_keys.set("b", 0x423);
-    display::on_qt_key(0x423, true, 0x45);
+    display::on_key(0x423, true, 0x45);
     CHECK(g_input.buttons == 0x4000);
-    display::on_qt_key(0x423, false, 0x45);
+    display::on_key(0x423, false, 0x45);
     CHECK(g_input.buttons == 0);
     CHECK(display::g_keys.set("nothing", 1) == display::KeyBindings::Result::Unknown);
     CHECK(display::g_keys.set("zl", 0) == display::KeyBindings::Result::Changed); // unbinding leaves key 0 pressing nothing
-    display::on_qt_key(0, true);
+    display::on_key(0, true);
     CHECK(g_input.buttons == 0);
     display::g_keys.reset();
-    display::on_qt_key(0x5a, true);
+    display::on_key(0x5a, true);
     CHECK(g_input.buttons == 0x8000);
-    display::on_qt_key(0x5a, false);
+    display::on_key(0x5a, false);
 
     display::g_stylus = false;
-    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500, 1.0f);
+    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500);
     display::on_pointer(gamepad, 500, 250, 1000, 500, true);
     CHECK(!g_input.touched);
     display::g_stylus = true;
@@ -287,28 +262,30 @@ void test_bindings() {
     CHECK(!g_input.touched);
 }
 
-void test_events() {
-    push_key(SDLK_Z, true);
-    CHECK(buttons_become(0x8000));
-    push_key(SDLK_RETURN, true);
-    CHECK(buttons_become(0x8008));
-    push_key(SDLK_Z, false);
-    push_key(SDLK_RETURN, false);
-    CHECK(buttons_become(0));
+// Drive the same callbacks as GuestView without opening a real window.
+int test_cafe(const CafeUiHost *host) {
+    CHECK(!SDL_WasInit(SDL_INIT_VIDEO));
+    CHECK(host->device && host->instance);
+    host->key(host->user, 'Z', 'Z', 0, true);
+    CHECK(g_input.buttons == display::pad::kA);
+    host->key(host->user, 'Z', 'Z', 0, false);
+    CHECK(g_input.buttons == 0);
+
     app->keyboard = std::make_shared<swkbd::Input>();
     app->keyboard->open();
     display::set_owner(app, 1);
-    push_key(SDLK_Z, true);
-    SDL_Event text{};
-    text.type = SDL_EVENT_TEXT_INPUT;
-    text.text.text = "я😀";
-    push(text);
-    push_key(SDLK_BACKSPACE, true);
-    push_key(SDLK_RETURN, true);
-    push_key(SDLK_ESCAPE, true);
-    SDL_Event quit{};
-    quit.type = SDL_EVENT_QUIT;
-    push(quit);
+    const auto form = host->text_form(host->user);
+    CHECK(form);
+    host->key(host->user, 'Z', 'Z', 0, true);
+    CHECK(!g_input.buttons);
+    for (char32_t key : std::u32string_view(U"я😀\b\r\x1b")) host->character(host->user, form, key);
+    CHECK(app->keyboard->take() == U"я😀\b\r\x1b");
+
+    test_scan_buffers(display::open_vulkan());
+    CafeUiFrame frame{};
+    CHECK(host->frame(host->user, CAFE_UI_SCREEN_TV, 640, 360, &frame));
+    CHECK(frame.image && frame.width == 640 && frame.height == 360);
+    return 0;
 }
 
 void test_reexec() {
@@ -365,34 +342,49 @@ int main(int argc, char **argv) {
         display::reexec_self(path, args);
         return 94;
     }
-    setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
-    bool stop = argc > 1 && !strcmp(argv[1], "stop");
-    test_selection();
-    test_pointer();
-    test_tv_position();
-    test_bindings();
-    if (!stop) test_reexec();
-    std::thread worker([stop] {
-        auto graphics = display::open_vulkan();
-        if (stop) {
-            auto begin = std::chrono::steady_clock::now();
-            display::stop();
-            CHECK(std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(500));
-            return;
-        }
-        test_scan_buffers(graphics);
-        test_reused_process(graphics.device);
-        test_ui_frames(graphics.device);
-        test_events();
-    });
+    const bool ui = argc > 1 && !strcmp(argv[1], "ui");
+    const bool stop = argc > 1 && !strcmp(argv[1], "stop");
+    CafeFrontend frontend{};
+    frontend.environment = [](auto) {};
+    frontend.extensions = [](uint32_t *count) {
+        static const char *const names[] = {VK_KHR_SURFACE_EXTENSION_NAME};
+        *count = 1;
+        return names;
+    };
+    frontend.run = test_cafe;
+    unsetenv("SDL_VIDEODRIVER");
+    if (ui) unsetenv("SDL_VIDEO_DRIVER");
+    else setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
+    CHECK(display::set_frontend(frontend, "test") == ui);
     bool user_quit = false;
-    int status = display::run(&user_quit);
-    worker.join();
-    CHECK(status == 0);
-    CHECK(user_quit == !stop);
-    if (!stop) {
-        CHECK(!g_input.buttons);
-        CHECK(app->keyboard->take() == U"я😀\b\r\x1b");
+    if (ui) {
+        CHECK(display::run(&user_quit) == 0);
+        CHECK(user_quit);
+    } else {
+        test_selection();
+        test_pointer();
+        test_tv_position();
+        test_bindings();
+        if (!stop) test_reexec();
+        std::thread worker([stop] {
+            auto graphics = display::open_vulkan();
+            CHECK(!SDL_WasInit(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD));
+            if (stop) {
+                auto begin = std::chrono::steady_clock::now();
+                display::stop();
+                CHECK(std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(500));
+                return;
+            }
+            test_scan_buffers(graphics);
+            test_reused_process(graphics.device);
+            test_ui_frames(graphics.device);
+            display::frame_ready();
+            display::quit(0);
+        });
+        int status = display::run(&user_quit);
+        worker.join();
+        CHECK(status == 0);
+        CHECK(!user_quit);
     }
     display::close();
     CHECK(display::validation_results().clean());

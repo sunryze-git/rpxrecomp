@@ -1,6 +1,5 @@
 #include "gx2_vk_display.h"
 #include "runtime.h"
-#include <SDL3/SDL.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -8,7 +7,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
-#include <thread>
 #include <string_view>
 #include <utility>
 
@@ -22,100 +20,36 @@ void check_scan_transfer(Device &, Display &, Process &, Process &);
 void check_bindless(Device &device, Recorder &recorder);
 void check_graphics_layout(Device &device);
 
-#ifdef GX2_TEST_WRAP_WSI
-// Acquire errors and present allocation failures do not enqueue. Out-of-date
-// and surface-lost present errors enqueue waits, so submit the real present.
+#ifdef GX2_TEST_WRAP_SUBMIT
 namespace {
-thread_local VkResult next_acquire = VK_SUCCESS, next_present = VK_SUCCESS, next_submit = VK_SUCCESS, next_begin = VK_SUCCESS;
-thread_local unsigned beginnings = 0;
-thread_local VkImage acquired_image{};
-thread_local VkSemaphore acquired_signal{};
-thread_local VkPipelineStageFlags2 acquire_barrier{}, acquire_wait{};
-thread_local bool trace_acquire = false;
+thread_local VkResult next_submit = VK_SUCCESS, next_begin = VK_SUCCESS;
 }
 extern "C" VkResult __real_vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo *);
 extern "C" VkResult __wrap_vkBeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
-    ++beginnings;
     if (next_begin != VK_SUCCESS) return std::exchange(next_begin, VK_SUCCESS);
     return __real_vkBeginCommandBuffer(cmd, info);
 }
-namespace {
-void trace_barrier(const VkDependencyInfo *info) {
-    for (unsigned i = 0; acquired_image && i < info->imageMemoryBarrierCount; ++i) {
-        const auto &b = info->pImageMemoryBarriers[i];
-        if (b.image == acquired_image) {
-            acquire_barrier = b.srcStageMask;
-            acquired_image = {};
-            break;
-        }
-    }
-}
-// Returns false for an injected failure.
-bool trace_submit(uint32_t count, const VkSubmitInfo2 *submits) {
-    if (next_submit != VK_SUCCESS) return false;
-    for (unsigned n = 0; n < count; ++n)
-        for (unsigned i = 0; i < submits[n].waitSemaphoreInfoCount; ++i) {
-            const auto &wait = submits[n].pWaitSemaphoreInfos[i];
-            if (wait.semaphore == acquired_signal) acquire_wait = wait.stageMask;
-        }
-    return true;
-}
-}
-extern "C" void __real_vkCmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
-extern "C" void __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
-    trace_barrier(info);
-    __real_vkCmdPipelineBarrier2(cmd, info);
-}
 extern "C" VkResult __real_vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence);
 extern "C" VkResult __wrap_vkQueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) {
-    if (!trace_submit(count, submits)) return std::exchange(next_submit, VK_SUCCESS);
+    if (next_submit != VK_SUCCESS) return std::exchange(next_submit, VK_SUCCESS);
     return __real_vkQueueSubmit2(q, count, submits, fence);
 }
 namespace {
 // A Vulkan 1.2 device (RECOMP_VK_HIDE=Vulkan1.3) loads the extension commands instead of the linked ones.
-PFN_vkCmdPipelineBarrier2 barrier2_khr;
 PFN_vkQueueSubmit2 submit2_khr;
-void traced_barrier2_khr(VkCommandBuffer cmd, const VkDependencyInfo *info) {
-    trace_barrier(info);
-    barrier2_khr(cmd, info);
-}
 VkResult traced_submit2_khr(VkQueue q, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) {
-    if (!trace_submit(count, submits)) return std::exchange(next_submit, VK_SUCCESS);
+    if (next_submit != VK_SUCCESS) return std::exchange(next_submit, VK_SUCCESS);
     return submit2_khr(q, count, submits, fence);
 }
 }
 extern "C" PFN_vkVoidFunction __real_vkGetDeviceProcAddr(VkDevice, const char *);
 extern "C" PFN_vkVoidFunction __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
     auto function = __real_vkGetDeviceProcAddr(device, name);
-    if (function && !std::strcmp(name, "vkCmdPipelineBarrier2KHR")) {
-        barrier2_khr = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(function);
-        return reinterpret_cast<PFN_vkVoidFunction>(traced_barrier2_khr);
-    }
     if (function && !std::strcmp(name, "vkQueueSubmit2KHR")) {
         submit2_khr = reinterpret_cast<PFN_vkQueueSubmit2>(function);
         return reinterpret_cast<PFN_vkVoidFunction>(traced_submit2_khr);
     }
     return function;
-}
-extern "C" VkResult __real_vkAcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t *);
-extern "C" VkResult __wrap_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKHR s, uint64_t t, VkSemaphore sem, VkFence f, uint32_t *i) {
-    auto fault = std::exchange(next_acquire, VK_SUCCESS);
-    if (fault != VK_SUCCESS) return fault;
-    auto result = __real_vkAcquireNextImageKHR(d,s,t,sem,f,i);
-    if (trace_acquire && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
-        auto images = enumerate<VkImage>([&](auto n, auto p) { return vkGetSwapchainImagesKHR(d, s, n, p); }, "test acquire");
-        acquired_image = images.at(*i);
-        acquired_signal = sem;
-        acquire_barrier = acquire_wait = 0;
-    }
-    return result;
-}
-extern "C" VkResult __real_vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR *);
-extern "C" VkResult __wrap_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *p) {
-    auto fault = std::exchange(next_present, VK_SUCCESS);
-    if (fault == VK_ERROR_OUT_OF_HOST_MEMORY) return fault;
-    auto r = __real_vkQueuePresentKHR(q,p);
-    return r == VK_SUCCESS ? fault : r;
 }
 #endif
 
@@ -424,102 +358,8 @@ void effects(Device &device, Recorder &recorder, Display &display, Process &proc
     display.set_saturation(1);
 }
 
-float half_float(const uint8_t *p) {
-    const uint16_t h = uint16_t(p[0] | p[1] << 8);
-    const int exponent = h >> 10 & 31, mantissa = h & 1023;
-    const float magnitude = exponent ? std::ldexp(float(1024 + mantissa), exponent - 25) : std::ldexp(float(mantissa), -24);
-    return h & 0x8000 ? -magnitude : magnitude;
-}
-
-double pq(double nits) {
-    const double y = std::pow(std::clamp(nits / 10000, 0.0, 1.0), 0.1593017578125);
-    return std::pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
-}
-
-// The SDR to HDR conversion against values worked out from the sRGB, BT.2020 and PQ (SMPTE ST 2084)
-// definitions, and the Qt view's images, which stay SDR whatever the HDR setting says.
-void hdr(Device &device, Recorder &recorder, Display &display, Process &process) {
-    const std::vector<uint8_t> texels{0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255, 255, 0, 0, 255};
-    auto source = std::make_shared<Image>(device, VkExtent2D{4, 1});
-    recorder.upload(source, texels, 4);
-    OutputFilter filter(device);
-    auto encode = [&](HdrOutput output) {
-        auto target = std::make_shared<Image>(device, VkExtent2D{4, 1}, VK_FORMAT_R16G16B16A16_SFLOAT);
-        filter.encode_hdr(recorder, source, target, output);
-        const auto bytes = recorder.readback_plane(target, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 8);
-        std::array<std::array<float, 3>, 4> rgb;
-        for (size_t i = 0; i < 4; ++i)
-            for (size_t c = 0; c < 3; ++c) rgb[i][c] = half_float(&bytes[8 * i + 2 * c]);
-        return rgb;
-    };
-    auto close = [](float got, double want, double tolerance, const char *what) {
-        if (std::abs(got - want) > tolerance) {
-            std::fprintf(stderr, "%s: expected %.5f got %.5f\n", what, want, got);
-            throw std::runtime_error("HDR conversion mismatch");
-        }
-    };
-    const double gray = std::pow((128 / 255.0 + 0.055) / 1.055, 2.4);
-
-    // scRGB: 1.0 is 80 nits, so SDR white sits at paper white / 80.
-    const auto scrgb = encode({false, 203, 0});
-    for (size_t c = 0; c < 3; ++c) {
-        close(scrgb[0][c], 0, 1e-6, "scRGB black");
-        close(scrgb[1][c], gray * 203 / 80, 2e-3, "scRGB mid gray");
-        close(scrgb[2][c], 203 / 80.0, 2e-3, "scRGB white");
-    }
-    close(scrgb[3][0], 203 / 80.0, 2e-3, "scRGB red");
-    close(scrgb[3][1], 0, 1e-6, "scRGB red green");
-    close(encode({false, 300, 0})[2][1], 300 / 80.0, 3e-3, "scRGB white at 300 nits");
-
-    // HDR10: PQ of nits in BT.2020. PQ(203 nits) is 58% (ITU-R BT.2408).
-    auto hdr10 = encode({true, 203, 0});
-    for (size_t c = 0; c < 3; ++c) {
-        close(hdr10[0][c], pq(0), 1e-3, "PQ black");
-        close(hdr10[1][c], pq(gray * 203), 1e-3, "PQ mid gray");
-        close(hdr10[2][c], 0.5807, 1e-3, "PQ white");
-    }
-    close(hdr10[3][0], pq(0.627404 * 203), 1e-3, "PQ red in BT.2020");
-    close(hdr10[3][1], pq(0.069097 * 203), 1e-3, "PQ red's green in BT.2020");
-    close(hdr10[3][2], pq(0.016391 * 203), 1e-3, "PQ red's blue in BT.2020");
-
-    // Highlight expansion doubles SDR white at full strength and leaves mid gray within 1%.
-    const auto boosted = encode({false, 203, 1});
-    close(boosted[2][0], 2 * 203 / 80.0, 4e-3, "expanded white");
-    require(boosted[1][0] > scrgb[1][0] && boosted[1][0] < scrgb[1][0] * 1.01, "expansion moved mid gray");
-    close(boosted[0][0], 0, 1e-6, "expanded black");
-
-    Display::Producer output(display, recorder, process);
-    display.set_owner(&process);
-    output.copy_scan(::display::kTv, source);
-    output.flip();
-    auto compose = [&] {
-        auto target = std::make_shared<Image>(device, VkExtent2D{12, 3});
-        display.compose_offscreen(target, 1);
-        return recorder.readback(target);
-    };
-    const auto sdr = compose();
-    display.set_hdr(true, 300, 0.5f);
-    require(compose() == sdr, "HDR setting changed the Qt view's image");
-    require(!display.hdr_output(), "HDR without a swapchain");
-    display.set_hdr(false);
-}
-
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-}
-
-void show(Display &display) {
-    auto start = Clock::now();
-    do {
-        SDL_Event event{};
-        for (unsigned i = 0; i < 64 && SDL_PollEvent(&event); ++i) {
-            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-                throw std::runtime_error("display closed during presentation");
-        }
-        if (display.present()) return;
-        SDL_Delay(1);
-    } while (elapsed(start) < 5000);
-    throw std::runtime_error("swapchain did not present in five seconds");
 }
 
 // Reuse the same device and display across play sessions, including a resize.
@@ -549,7 +389,7 @@ void library_frames(Device &device, Recorder &main, Display &display) {
     }
 }
 
-void threaded_flip(Device &device, Recorder &main, Display &display, Process &process, bool windowed) {
+void threaded_flip(Device &device, Recorder &main, Display &display, Process &process) {
     display.set_owner(&process);
     std::promise<void> published, sampled;
     auto publication = published.get_future();
@@ -574,7 +414,6 @@ void threaded_flip(Device &device, Recorder &main, Display &display, Process &pr
         throw std::runtime_error("renderer thread did not publish");
     }
     require(display.snapshot().ready > 0, "missing scan submission");
-    if (windowed) show(display);
     auto image = std::make_shared<Image>(device, VkExtent2D{8, 8});
     display.compose_offscreen(image);
     sampled.set_value(); // Leave this read recorded while the producer flips past its frame ring.
@@ -582,7 +421,6 @@ void threaded_flip(Device &device, Recorder &main, Display &display, Process &pr
     pixels(main, image, [](auto, auto) { return red; }, "renderer-thread publication");
     display.compose_offscreen(image);
     pixels(main, image, [](auto, auto) { return Pixel{0, 255, 0, 255}; }, "later publication");
-    if (windowed) show(display);
 }
 
 void format_change(Device &device, Recorder &recorder, Display &display, Process &process) {
@@ -615,7 +453,7 @@ void rollback(Device &device, Recorder &recorder) {
         throw std::runtime_error("missing operation failure");
     } catch (const std::invalid_argument &) {}
     pixels(recorder, image, [](auto, auto) { return Pixel{0, 255, 0, 255}; }, "preserved pending clear");
-#ifdef GX2_TEST_WRAP_WSI
+#ifdef GX2_TEST_WRAP_SUBMIT
     recorder.clear(image, {0, 0, 1, 1});
     next_submit = VK_ERROR_OUT_OF_HOST_MEMORY;
     try {
@@ -626,7 +464,7 @@ void rollback(Device &device, Recorder &recorder) {
 #endif
 }
 
-#ifdef GX2_TEST_WRAP_WSI
+#ifdef GX2_TEST_WRAP_SUBMIT
 void scan_receipt(Device &device, Display &display, Process &process) {
     Recorder producer(device);
     Display::Producer output(display, producer, process);
@@ -670,137 +508,16 @@ void scan_receipt(Device &device, Display &display, Process &process) {
     output.copy_scan(display::kTv, image, size, size);
     pixels(producer, output.flip().images[0], [](auto, auto) { return red; }, "stale prepared scan");
 }
-
-void acquire_failures(Display &display) {
-    trace_acquire = true;
-    show(display);
-    for (auto result : {VK_TIMEOUT, VK_NOT_READY, VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_SURFACE_LOST_KHR}) {
-        auto previous = beginnings;
-        next_acquire = result;
-        require(!display.present(), "ignored acquisition failure");
-        require(beginnings == previous, "failed acquire began recording");
-        show(display);
-    }
-    next_submit = VK_ERROR_OUT_OF_HOST_MEMORY;
-    try {
-        display.present();
-        throw std::runtime_error("missing post-acquire failure");
-    } catch (const Error &e) { require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected post-acquire failure"); }
-    require(acquire_wait != 0, "abandoned acquire signal did not get a consuming submit");
-    for (int i = 0; i < 6; ++i) show(display);
-    trace_acquire = false;
-    acquired_signal = {};
-}
-
-void acquire_stages(Display &display) {
-    trace_acquire = true;
-    show(display);
-    require(acquire_wait == VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, "WSI semaphore did not wait at transfer");
-    require(acquire_barrier == acquire_wait, "first WSI barrier did not chain from the acquire wait");
-    trace_acquire = false;
-    acquired_signal = {};
-}
 #endif
-
-void window_cases(Device &device, Recorder &recorder, Display &display, SDL_Window *window, bool minimize, bool faults) {
-#ifdef GX2_TEST_WRAP_WSI
-    if (faults) {
-        for (auto failure : {VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_SURFACE_LOST_KHR}) {
-            next_acquire = failure;
-            require(!display.present(), "ignored acquire failure");
-            show(display);
-            next_present = failure;
-            require(!display.present(), "ignored queued present failure");
-            show(display);
-        }
-        next_present = VK_ERROR_OUT_OF_HOST_MEMORY;
-        try {
-            display.present();
-            throw std::runtime_error("ignored unqueued present failure");
-        } catch (const Error &e) {
-            require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected present error");
-        }
-        show(display);
-        std::puts("recovered injected acquire/present out-of-date, surface loss and unqueued allocation failure");
-    }
-#else
-    require(!faults, "fixture needs GNU linker wrapping for injected WSI errors");
-#endif
-    for (int size : {192, 224, 256, 288}) {
-        require(SDL_SetWindowSize(window, size, size / 2), SDL_GetError());
-        require(SDL_SyncWindow(window), SDL_GetError());
-        show(display);
-        int w, h;
-        require(SDL_GetWindowSizeInPixels(window, &w, &h), SDL_GetError());
-        require(display.layout.pixel_width == w && display.layout.pixel_height == h, "stale composition extent");
-    }
-    auto minimize_window = [&] {
-        require(SDL_MinimizeWindow(window), SDL_GetError());
-        require(SDL_SyncWindow(window), SDL_GetError());
-        require(SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED, "window manager did not minimize");
-        require(!display.present(), "presented a minimized window");
-    };
-    // Wayland's xdg-shell has no client request to restore a minimized window.
-    // Exercise minimized teardown there and automated restore on X11.
-    bool wayland = std::string_view(SDL_GetCurrentVideoDriver()) == "wayland";
-    if (minimize && !wayland) {
-        minimize_window();
-        require(SDL_RestoreWindow(window), SDL_GetError());
-        require(SDL_SyncWindow(window), SDL_GetError());
-        show(display);
-    }
-    // HDR follows the setting on the next present, or stays SDR on a surface without HDR formats.
-    require(!display.hdr_output(), "HDR swapchain while HDR is off");
-    display.set_hdr(true);
-    show(display);
-    const auto output = display.hdr_output();
-    std::printf("HDR swapchain: %s\n", !output ? "not offered, SDR" : output->pq ? "HDR10 PQ" : "scRGB");
-    display.set_hdr(true, 250, 0.5f);
-    show(display);
-    require(display.hdr_output() == (output ? std::optional(HdrOutput{output->pq, 250, 0.5f}) : std::nullopt),
-            "HDR brightness ignored");
-    display.set_hdr(false);
-    show(display);
-    require(!display.hdr_output(), "HDR swapchain kept after HDR was turned off");
-    require(SDL_HideWindow(window), SDL_GetError());
-    require(!display.present(), "presented a hidden window");
-    require(SDL_ShowWindow(window), SDL_GetError());
-    recorder.enable_timings();
-    for (int i = 0; i < 4; ++i) show(display);
-    std::vector<double> times, gpu_times;
-    for (int i = 0; i < 64; ++i) {
-        auto start = Clock::now();
-        show(display);
-        times.push_back(elapsed(start));
-        if (recorder.last_timing) gpu_times.push_back(*recorder.last_timing);
-    }
-    check(device.idle(), "fixture idle");
-    show(display);
-    require(display.retired_generations() == 0, "retired swapchains were not reclaimed");
-    std::ranges::sort(times);
-    auto median = [](const std::vector<double> &t) { return (t[(t.size()-1)/2] + t[t.size()/2]) / 2; };
-    auto p95 = [](const std::vector<double> &t) { return t[(t.size()*95 + 99)/100 - 1]; };
-    std::printf("FIFO present host elapsed, 64 frames: median %.3f ms, p95 %.3f ms\n", median(times), p95(times));
-    if (!gpu_times.empty()) {
-        std::ranges::sort(gpu_times);
-        std::printf("GPU composition, %zu batches: median %.3f ms, p95 %.3f ms\n",
-                    gpu_times.size(), median(gpu_times), p95(gpu_times));
-    }
-    if (minimize && wayland) minimize_window();
-}
 } // namespace
 
 int main(int argc, char **argv) try {
     Options options{true, false, true};
-    bool wsi = false, minimize = false, faults = false, inject_warning = false;
+    bool inject_warning = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
-        if (arg == "--window") wsi = true;
-        else if (arg == "--minimize") minimize = wsi = true;
-        else if (arg == "--wsi-errors") faults = wsi = true;
-        else if (arg == "--no-optional") options.disable_optional = true;
+        if (arg == "--no-optional") options.disable_optional = true;
         else if (arg == "--unexpected-warning") inject_warning = true;
-        else if (arg == "--timing") { options.validation = false; options.gpu_timing = true; }
         else throw std::invalid_argument("unknown fixture argument");
     }
     Diagnostics diagnostics;
@@ -808,20 +525,15 @@ int main(int argc, char **argv) try {
     require(Options{}.validation == (diagnostic_switch && std::string_view(diagnostic_switch) == "1"),
             "unexpected default validation setting");
     {
-        Window window(nullptr, SDL_DestroyWindow);
-        if (wsi) {
-            require(SDL_Init(SDL_INIT_VIDEO), SDL_GetError());
-            window = create_window(160, 96);
-        }
         auto start = Clock::now();
-        Device device(window.get(), options, diagnostics);
+        Device device(options, diagnostics);
         {
             auto progress = device.make_work_wait();
             const auto target = device.last_submitted() + 1;
             require(!progress->wait(target, 1, 0), "CP wait passed without a signal");
             progress->signal(1);
             require(progress->wait(target, 1, 0) && device.completed() < target, "lost host wake before CP parked");
-            device.submit({}, {}, {});
+            device.submit({});
             require(progress->wait(target, 2, 2000000000ull), "GPU completion did not wake CP");
         }
         Recorder recorder(device);
@@ -843,7 +555,7 @@ int main(int argc, char **argv) try {
             timed.enter_guest_thread([] {});
             require(timed.take_activity().gpu_batches == 0, "GPU timing repeated on thread resume");
         }
-        Display display(device, recorder, window.get());
+        Display display(device, recorder);
         std::printf("device/recorder setup %.3f ms\n", elapsed(start));
         Process title, overlay;
         auto linker = std::async(std::launch::async, [&] { check_graphics_layout(device); });
@@ -852,37 +564,23 @@ int main(int argc, char **argv) try {
         filters(device, recorder, display, filtered);
         Process effected;
         effects(device, recorder, display, effected);
-        Process converted;
-        hdr(device, recorder, display, converted);
         Process root, home;
         check_scan_transfer(device, display, root, home);
         linker.get();
         check_bindless(device, recorder);
-        if (wsi) {
-            auto first = Clock::now();
-            show(display);
-            std::printf("first swapchain/present %.3f ms\n", elapsed(first));
-        }
         Process other, reformatted;
         library_frames(device, recorder, display);
-        threaded_flip(device, recorder, display, other, wsi);
+        threaded_flip(device, recorder, display, other);
         rollback(device, recorder);
         format_change(device, recorder, display, reformatted);
         std::puts("threaded publication, held scan, operation/submit rollback and BGRA scan passed");
-#ifdef GX2_TEST_WRAP_WSI
+#ifdef GX2_TEST_WRAP_SUBMIT
         scan_receipt(device, display, reformatted);
-        if (wsi) {
-            acquire_failures(display);
-            acquire_stages(display);
-            std::puts("failed acquire, abandoned signal and transfer-stage acquire chain passed");
-        }
 #endif
-        if (wsi) window_cases(device, recorder, display, window.get(), minimize, faults);
         auto pending = std::make_shared<Image>(device, VkExtent2D{32, 8});
         recorder.clear(pending, {0, 0, 1, 1});
         recorder.submit(); // Tear down with guest resources still in a frame slot.
     }
-    if (wsi) SDL_Quit();
     if (inject_warning) {
         // The same text under a different validation rule must still fail this gate.
         VkDebugUtilsMessengerCallbackDataEXT warning{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT};
@@ -892,8 +590,8 @@ int main(int argc, char **argv) try {
     }
     diagnostics.print();
     require(diagnostics.clean(), "Vulkan validation diagnostics during run or teardown");
-    std::printf("exact dual-scan RGBA passed; validation=%d, optional=%d, window=%d\n",
-        options.validation, !options.disable_optional, wsi);
+    std::printf("exact dual-scan RGBA passed; validation=%d, optional=%d\n",
+        options.validation, !options.disable_optional);
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "gx2_vk_display_test: %s\n", e.what());

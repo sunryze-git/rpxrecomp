@@ -27,8 +27,7 @@ The host renders with Vulkan.
 
 | Variable | Value | Effect |
 |---|---|---|
-| `CAFE_UI` | `sdl` | Opens the SDL3 window instead of the Qt interface. A Qt-enabled build opens the Qt interface by default. Builds without Qt use the SDL3 window |
-| `SDL_VIDEO_DRIVER` | `offscreen` | Skips both windows |
+| `SDL_VIDEO_DRIVER` | `offscreen` | Runs without a window |
 | `RECOMP_SHADER_EMITTER` | `shaderc` | Compiles GLSL with shaderc for comparison. Shader stages with a source snapshot emit SPIR-V directly by default. Stages without a snapshot use shaderc in either mode |
 | `RECOMP_VK_PUSH_DESCRIPTORS` | `0`, `1` | `0` uses packed slots, `1` requests push descriptors. The extension and descriptor limits still have to support them |
 | `RECOMP_VK_PUSH_REGISTERS` | `0`, `1` | `0` forces stage data, `1` is the default behavior |
@@ -206,14 +205,14 @@ in the window. A valid `RECOMP_OUTPUT_FILTER` sets the same filter and overrides
 
 | Filter | Behavior |
 |---|---|
-| Nearest | Normally blits straight into the window |
-| Bilinear (default) | Normally blits straight into the window. When shrinking a picture rendered above native resolution, it averages the source pixels by how much of the output pixel they cover. An exact 2:1 reduction gets that average from the blit itself. Other reductions use a compute shader, in stages for reductions larger than 4:1 |
+| Nearest | Normally blits straight into the image Qt displays |
+| Bilinear (default) | Normally blits straight into the image Qt displays. When shrinking a picture rendered above native resolution, it averages the source pixels by how much of the output pixel they cover. An exact 2:1 reduction gets that average from the blit itself. Other reductions use a compute shader, in stages for reductions larger than 4:1 |
 | Sharp bilinear | Scales by the largest whole multiple that fits as Nearest would, then blends only across pixel boundaries, so pixels stay crisp and even at any size |
 | Bicubic | Uses Catmull-Rom weights |
 | FSR | Runs AMD FidelityFX Super Resolution 1: EASU upscales and RCAS sharpens. It only helps when the picture grows. A picture shown at its size, or smaller on either axis, uses Bilinear |
 
 - Sharp bilinear, Bicubic and FSR run as a compute shader into a scratch image, which is then copied
-  into the window's image. Swapchain images and the interface's images need no storage support.
+  into the image Qt displays. That image needs no storage support.
 - The filter applies to the composed output only. Internal resolution changes what the guest draws.
 
 ### Picture effects
@@ -237,32 +236,7 @@ Each override replaces the matching setting.
 
 ### HDR output
 
-The guest draws SDR: its scan buffers hold sRGB-coded 8-bit color. HDR output is off by default.
-`RECOMP_OUTPUT_HDR=on` (or a paper white such as `RECOMP_OUTPUT_HDR=250`) asks the `CAFE_UI=sdl`
-window for an HDR swapchain. The composed picture, after scaling and the picture effects, is then
-converted in one more compute pass:
-
-- **Decoding.** Each pixel is decoded from sRGB to linear light, and SDR white is placed at the paper
-  white, 203 nits unless set (the ITU-R BT.2408 reference white). Black stays black, and mid gray
-  (128) lands at 21.6% of paper white, 44 nits at 203.
-- **Highlight boost.** An optional boost (`250,0.5` is paper white 250 with a boost of 0.5) multiplies
-  each pixel by `1 + boost * luma^4`, so SDR white reaches up to twice paper white while mid gray
-  moves by under 1%. It is off by default.
-- **Swapchain format.** HDR10 (PQ, BT.2020 primaries, 10 bits) is preferred. scRGB (16-bit float, 1.0
-  is 80 nits) is the other choice.
-  - A surface that offers neither keeps the SDR swapchain without a message.
-  - If creating the HDR swapchain fails anyway, the window logs it and stays SDR until the next
-    start.
-  - With VK_EXT_hdr_metadata the swapchain also gets BT.709 mastering primaries, peak luminance of
-    paper white times one plus the boost and an average light level of paper white.
-
-HDR needs VK_EXT_swapchain_colorspace, so safe mode (`RECOMP_VK_DISABLE_OPTIONAL=1`) stays SDR.
-
-> [!NOTE]
-> Cafe's own window does not do HDR, and Settings has no HDR option. Qt Quick 6.12 can request an HDR
-> swapchain (`QSG_RHI_HDR` or the window's `_qt_sg_hdr_format` property), but it does not convert its
-> SDR content for it. The library, the menus and the GamePad window would each need a full-window
-> conversion pass of their own.
+Cafe currently outputs SDR. HDR support is tracked in [#14](https://github.com/sunryze-git/rpxrecomp/issues/14).
 
 ## Fast shader math
 
@@ -527,7 +501,6 @@ Frame statistics fields:
 | `cached_pipelines` | Pipeline requests found in the recipe cache |
 | `shader_wait` | Time blocked on compilation, including stream-out kernels, in milliseconds |
 | `guest` | Guest execution thread CPU time (including HLE) on Linux, in milliseconds |
-| `present` | Swapchain acquire and present call time, in milliseconds |
 | `vsync` | Time spent sleeping in the vsync thread, in milliseconds |
 | `wakes` | Number of vsync thread wakes since the previous flip |
 | `handovers` | Context handovers across recompiled-coreinit vehicles since the previous flip |
@@ -616,14 +589,6 @@ Checks shader ABI reflection, raster readbacks, descriptor lifetimes and both sc
 - Set `VK_DRIVER_FILES` to one ICD manifest to test a particular driver.
 - CI runs this suite on lavapipe. In a container, allow `userfaultfd`: a default seccomp profile blocks it,
   and the cases that need write tracking then fail.
-
-```sh
-make -C tests check-vulkan-wsi
-```
-
-On a Wayland desktop, this exercises FIFO presentation, resize, minimize, error recovery and teardown on
-native Wayland and on X11, through a private Weston/Xwayland instance. Set the make variable `VK_ICDS`
-to a space-separated list of manifest paths to repeat it on each driver.
 
 ### Renderer regression gate
 

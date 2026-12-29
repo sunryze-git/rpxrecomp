@@ -262,7 +262,7 @@ void repeated_reads(Device &device, Recorder &recorder) {
 void completion_tracking() {
     Diagnostics diagnostics;
     {
-        Device device(nullptr, Options{true}, diagnostics);
+        Device device(Options{true}, diagnostics);
         Probe probe(device);
         probe.init();
         const auto expect = [](bool ok, const char *message) { if (!ok) throw std::runtime_error(message); };
@@ -279,7 +279,7 @@ void completion_tracking() {
         device.wait(first);
         expect(known(first), "timeline queried again after a wait");
 
-        const auto second = device.submit({}, probe.gate, {}, 1);
+        const auto second = device.submit({}, probe.gate, 1);
         const auto before = device.timeline_queries();
         expect(device.completed() == first && device.completed() == first && device.timeline_queries() == before + 2,
                "pending work was not queried");
@@ -410,7 +410,7 @@ void check_bindless(Device &device, Recorder &recorder) {
     const auto layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const auto raw = heap.acquire_image_slot(source->view,layout,recorder);
     probe.record(recorder, 0, old, blue);
-    auto held = recorder.submit(probe.gate, {}, 1);
+    auto held = recorder.submit(probe.gate, 1);
     heap.mark_image_slot_used(raw,held);
     heap.release_image_slot(raw);
     heap.collect(device.completed());

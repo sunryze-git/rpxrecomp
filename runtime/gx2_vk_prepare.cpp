@@ -37,7 +37,7 @@ int gx2::prepare_shaders(uint64_t title, const std::vector<std::filesystem::path
     std::signal(SIGTERM,[](int) { stop = true; });
     if (vk::latte_cache_directory().empty()) throw std::runtime_error("the disk cache is off (RECOMP_LATTE_CACHE_DIR)");
     vk::Diagnostics diagnostics;
-    vk::Device device(nullptr,{},diagnostics);
+    vk::Device device({}, diagnostics);
     // Without it draws build whole pipelines, which depend on state that is not in the files.
     if (!device.fast_pipeline_link) throw std::runtime_error("the graphics driver does not support fast pipeline linking");
     const auto files = read_shader_files(directories,workers,stop,report("read"));

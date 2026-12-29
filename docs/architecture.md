@@ -17,10 +17,10 @@ data or build steps.
 [System boot](system.md#booting-the-whole-system) · [Process memory](memory.md) ·
 [Guest threads](threading.md) · [IOSU and IPC](iosu.md) · [AX audio](audio.md)
 
-## Frontends and shared services
+## Cafe and shared services
 
-Cafe is the official desktop frontend. A second frontend should be able to install, compile and run
-a title without starting Cafe. The [command line](usage.md#using-the-platform-without-cafe) does this today.
+Cafe runs all titles. The [command line](usage.md#command-line-tools) can install and compile titles
+independently. Its `run` command launches Cafe.
 
 | Component | Responsibility | Entry point |
 |---|---|---|
@@ -33,7 +33,7 @@ a title without starting Cafe. The [command line](usage.md#using-the-platform-wi
 For example, when you add an update, the installer reports the base game that needs compiling, if
 one is present. The [console service](../src/platform.rs) selects its installed code, overlay, system
 libraries, enabled mods and output directory. Cafe can show progress and offer to cancel. Neither
-frontend needs to select the libraries or infer an ID from a log message. On Linux the compiler
+client needs to select the libraries or infer an ID from a log message. On Linux the compiler
 records the selected code mods in the bundle's build report. Both clients can tell when the
 patches, hooks or presets have changed since the last successful build.
 
@@ -42,11 +42,11 @@ supports the original combined build for raw RPX files and title directories. Th
 library uses Qt Core and Network. Only the desktop client registers its services with QML and opens
 folders in the file manager.
 
-The runtime accepts a [frontend callback table](../runtime/frontend.h) for the window, input and
-event loop. Cafe supplies it at startup. With a null table the runtime uses SDL3 and has no Qt
-dependency. [Title and bundle information](../runtime/title_source.h) is available separately from
-graphics. Both hosts export the runtime functions that compiled bundles call. The callback headers
-are built together with the clients in this repository.
+Cafe exports the runtime functions that compiled bundles call. Its [callbacks](../runtime/frontend.h)
+connect the runtime to the Qt event loop, input and windows. Qt presents the images the runtime
+composes on their shared Vulkan device. Headless runs skip the window callbacks and create the
+device on demand. [Title and bundle information](../runtime/title_source.h) is available separately
+from graphics.
 
 ## Build time
 
@@ -128,7 +128,7 @@ Recompiled GX2 generates commands for Latte. The host handles
 [Vulkan renderer](graphics.md#renderer).
 
 The host mixes [AX audio](audio.md) for the TV and GamePad and takes [input](runtime.md#window-and-input)
-from the Qt Quick or SDL3 window.
+from Qt Quick for the keyboard and pointer and SDL3 for controllers.
 
 ## Storage
 

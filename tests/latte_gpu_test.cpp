@@ -10,7 +10,6 @@
 #include "latte_render.h"
 #include "latte_stats.h"
 #include "avm.h"
-#include <SDL3/SDL_hints.h>
 #include <cassert>
 #include <bit>
 #include <chrono>
@@ -978,7 +977,7 @@ void initial_color_clear() {
         if (first == Discard) {
             raster.draw(state,4,3,0,0,0,1);
             raster.flush();
-            rec.abandon_acquire();
+            rec.discard();
         }
         if (first == Read || first == Discard) expect_rgba(rec.readback(image),clear);
         if (first == Copy) {
@@ -1297,7 +1296,7 @@ void tbdr_extended() {
         raster.clear_depth(depth,0,1,0x33,2);
         rec.finish(false);
         raster.clear_depth(depth,0,1,0x44,2);
-        rec.abandon_acquire();
+        rec.discard();
         assert(std::ranges::all_of(stencil(), [](uint8_t x) { return x == 0x33; }));
 #ifdef GX2_TEST_WRAP_PIPELINE
         assert(transfer_depth_clears == clears+1 && last_clear_aspects == VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -22039,7 +22038,6 @@ int main(int argc, char **argv) {
     setenv("RECOMP_LATTE_CACHE_DIR","",0);
     if (argc == 2 && !strcmp(argv[1],"prewarm-hit")) setenv("RECOMP_VK_TEST_SMALL_CACHE","1",1);
     formats_and_indices();
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (argc == 2 && !strcmp(argv[1],"prewarm-device-failure")) {
         struct StartupFailure {};
         std::thread request([] {

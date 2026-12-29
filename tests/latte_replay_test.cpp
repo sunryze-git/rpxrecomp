@@ -8,7 +8,7 @@
 #include "latte_cp.h"
 #include "latte_render.h"
 #include "latte_replay.h"
-#include <SDL3/SDL_hints.h>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -344,9 +344,8 @@ bool start_host_worker(const char *, void (*body)(Process *), void (*wake)(Proce
 }
 
 int main() {
-    SDL_setenv_unsafe("RECOMP_LATTE_SYNC_SHADERS","1",1);
-    SDL_setenv_unsafe("RECOMP_LATTE_CACHE_DIR","",1);
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"offscreen");
+    setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
+    setenv("RECOMP_LATTE_CACHE_DIR","",1);
     Process recorded, replayed;
     recorded.mem = live_ram;
     replayed.mem = replay_ram;

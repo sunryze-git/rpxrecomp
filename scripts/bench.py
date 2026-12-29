@@ -582,7 +582,7 @@ def launch(job, spec, host, out, cache, timed):
         env = {k: os.environ[k] for k in ("PATH", "LANG", "USER") if k in os.environ} | spec["shell"] | dict(
             HOME=home / "home", XDG_CONFIG_HOME=home / "config", XDG_DATA_HOME=home / "data", TMPDIR=home / "tmp",
             XDG_STATE_HOME=home / "state", XDG_RUNTIME_DIR=home / "run", XDG_CACHE_HOME=cache,
-            SDL_VIDEO_DRIVER="offscreen", SDL_AUDIO_DRIVER="dummy", CAFE_UI="sdl", RECOMP_NETWORK="0",
+            SDL_VIDEO_DRIVER="offscreen", SDL_AUDIO_DRIVER="dummy", RECOMP_NETWORK="0",
             RECOMP_MODS_DIR=home / "mods", RECOMP_NAND=home / "nand", RECOMP_ROOT=recomp / "root",
             RECOMP_IOSU=recomp / "iosu/iosu.so", RECOMP_BUNDLES=recomp / "bundles", RECOMP_LATTE_FRAME_STATS="1",
             RECOMP_SHOT_DIR=out, RECOMP_CRASH_DIR=out, RECOMP_IOSU_LOG=out / "iosu.log",

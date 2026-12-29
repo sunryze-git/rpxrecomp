@@ -22,7 +22,6 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_ROOT` | directory | The bundle of the console's `root` program, instead of `root` beside the host program's directory |
 | `RECOMP_MODS_DIR` | directory | Mods, instead of `mods` in the virtual NAND |
 | `RECOMP_ISOLATION` | `0` | Disable Linux guest-thread restrictions. They are defense in depth, not a security boundary. Games are offline when restrictions are unavailable or disabled |
-| `CAFE_UI` | `sdl` | A bare SDL window instead of Cafe's interface |
 
 ## Tracing, logs and reports
 
@@ -52,7 +51,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_LATTE_RENDER` | `0` | Enabled by default. `0` records Latte CP packets without rendering |
 | `RECOMP_LATTE_RENDERER_MODE` | `accurate` / `0`, `performance` / `1` | Overrides the Renderer mode setting (default `performance`). Performance mode enables tighter feedback snapshots and bounded frame-ahead sync |
 | `RECOMP_LATTE_FRAME_AHEAD` | `0`, `1` | `1` enables bounded frame-ahead GPU submission retirement, `0` disables it, overriding Renderer mode |
-| `RECOMP_LATTE_FRAME_STATS` | set | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), guest execution CPU (`guest`), swapchain acquire/present time (`present`), vsync sleep time (`vsync`), wakes (`wakes`), context handovers (`handovers`), whole-process CPU (`process`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation, `stopgaps` those drawn with a stopgap pipeline. While stopgaps are on for a title with a prepared set, an `unprepared` line says why a draw that needs a new pipeline has no stopgap |
+| `RECOMP_LATTE_FRAME_STATS` | set | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), guest execution CPU (`guest`), vsync sleep time (`vsync`), wakes (`wakes`), context handovers (`handovers`), whole-process CPU (`process`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation, `stopgaps` those drawn with a stopgap pipeline. While stopgaps are on for a title with a prepared set, an `unprepared` line says why a draw that needs a new pipeline has no stopgap |
 | `RECOMP_LATTE_CAPTURE` | file | Record GPU command work for [replay](graphics.md#capture-and-replay). This file contains title data. Keep it out of the repository and do not share it |
 | `RECOMP_LATTE_CAPTURE_START` | frame | First frame to record, counted in shown frames. Default 0 |
 | `RECOMP_LATTE_CAPTURE_FRAMES` | count | Number of frames to record. Default 300 |
@@ -76,7 +75,6 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_OUTPUT_AA` | `off`, `fxaa` | Anti-aliasing on each picture before scaling, overriding the Anti-aliasing setting ([picture effects](graphics.md#picture-effects)) |
 | `RECOMP_OUTPUT_SHARPEN` | `0` (off) to `1` | AMD CAS sharpening after scaling, overriding the Sharpening setting |
 | `RECOMP_OUTPUT_COLOR` | `brightness,contrast,saturation` | Such as `1.1,1,1.2`. Ranges 0.5 to 1.5, 0.5 to 1.5 and 0 to 2; 1 is neutral. Overrides the color settings |
-| `RECOMP_OUTPUT_HDR` | `off`, `on`, or `<nits>[,<boost>]` | HDR output for the `CAFE_UI=sdl` window: paper white in nits (80 to 480) with an optional highlight boost (0 to 1), such as `203` or `250,0.5` ([HDR output](graphics.md#hdr-output)) |
 
 ## Vulkan
 

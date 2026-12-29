@@ -30,23 +30,6 @@ namespace display {
 namespace {
 using namespace gx2::vk;
 
-Window open_window() {
-    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
-    if (std::string_view(SDL_GetCurrentVideoDriver()) == "offscreen") return Window(nullptr, SDL_DestroyWindow);
-    SDL_Point size{2 * 854 + kScreenGap, 480};
-    SDL_Rect area;
-    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &area)) {
-        const double scale = std::min({1.0, area.w * 0.9 / size.x, area.h * 0.9 / size.y});
-        size = {std::max(1, int(std::lround(size.x * scale))), std::max(1, int(std::lround(size.y * scale)))};
-    }
-    return create_window(size.x, size.y);
-}
-
-void follow_screen(SDL_Window *window) {
-    const auto *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-    guest_clock::set_screen_rate(mode ? mode->refresh_rate : 0);
-}
-
 // The variables set from the user's saved engine settings, which a restart takes back out so that a
 // setting turned off since does not linger in the inherited environment.
 std::vector<std::string> &exported_variables() {
@@ -60,14 +43,11 @@ void export_variable(const char *name, const char *value) {
     exported_variables().push_back(name);
 }
 
-// Construct and destroy all SDL window and WSI objects on the thread running display::run.
 struct Session {
-    Window window;
     Device device;
     Recorder presenter{device};
-    Display display{device, presenter, window.get()};
-    // The lock refuses controllers to a headless run, and SDL would look for them again on every pass.
-    pad::Gamepads pads{!offscreen()};
+    Display display{device, presenter};
+    pad::Gamepads pads;
     pad::Router router;
     pad::SharedTuning tuning;
     std::vector<pad::Gamepads::Info> controllers;
@@ -75,10 +55,8 @@ struct Session {
     std::string setup_mapping;
 
     Session(Diagnostics &diagnostics, const CafeFrontend *ui, Options opts)
-        : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
-          device(window.get(), std::move(opts), diagnostics) {
-        if (window) follow_screen(window.get());
-    }
+        : device(std::move(opts), diagnostics), pads(ui != nullptr) {}
+
     static Options options(const CafeFrontend *ui) {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
@@ -92,8 +70,7 @@ struct Session {
         }
         return result;
     }
-    // Hands the controller to its target: the guest's input, or keys for the menu through send.
-    template<class Send> void route_pads(pad::Target target, Send send) {
+    void route_pads(const CafeFrontend &ui, pad::Target target) {
         std::vector<pad::MenuKey> keys;
         const pad::Tuning tuned = tuning.load();
         const auto [menu, guest] = pads.states(target, tuned);
@@ -101,7 +78,7 @@ struct Session {
         auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
         on_pad(state, motion);
         pads.rumble(target == pad::Target::Guest && g_input.rumble.on());
-        for (const auto &key : keys) send(key);
+        for (const auto &key : keys) ui.key(key.key, key.down, key.repeat);
     }
 };
 
@@ -109,9 +86,8 @@ struct EventLoop {
     std::mutex mutex;
     std::condition_variable changed;
     std::thread::id main;
-    bool requested{}, redraw{}, quit{}, user_quit{}, closing{}, returned{}, stopping{};
+    bool requested{}, quit{}, user_quit{}, closing{}, returned{}, stopping{};
     int status{};
-    Uint32 wake_event{};
     Process *owner{};
     std::weak_ptr<swkbd::Input> keyboard;
     // The running title, read by the interface from its own thread.
@@ -132,22 +108,11 @@ struct EventLoop {
     std::function<void(Device &)> on_device;
     std::exception_ptr failure;
 
-    void wake() {
-        changed.notify_all();
-        if (ui) return;
-        if (wake_event) {
-            SDL_Event event{};
-            event.type = wake_event;
-            SDL_PushEvent(&event);
-        }
-    }
     void release() {
         if (!session) return;
         session.reset();
         if (Options::diagnostic_validation()) diagnostics.print();
         if (!diagnostics.clean()) status = 1;
-        if (!ui) SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        wake_event = 0;
     }
 };
 
@@ -299,7 +264,7 @@ void request_quit(int status, bool user_quit) {
         loop.user_quit = user_quit;
     }
     loop.quit = true;
-    loop.wake();
+    loop.changed.notify_all();
     if (loop.ui) loop.ui->quit();
 }
 
@@ -399,7 +364,7 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         loop.compiled = outcome == CAFE_UI_COMPILED      ? kernel::Compiled::Yes
                         : outcome == CAFE_UI_NOT_OFFERED ? kernel::Compiled::NotOffered
                                                          : kernel::Compiled::No;
-        loop.wake();
+        loop.changed.notify_all();
     };
     host.library.user = host.user = &session;
     host.instance = session.device.vulkan_instance();
@@ -424,7 +389,7 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
     host.key = [](void *, int key, int latin, uint32_t position, bool down) {
         if (down && text_form()) return; // the window may not have heard about the form yet
         const bool taken = position && mods::dispatch_input(loop.shown_title, {RECOMP_MOD_KEY, position, down, 0, 0});
-        if (!taken || !down) on_qt_key(key, down, latin);
+        if (!taken || !down) on_key(key, down, latin);
     };
     host.mouse = [](void *user, const CafeUiMouse *mouse) {
         RecompModInput input{0, mouse->button, mouse->down, mouse->x, mouse->y};
@@ -460,9 +425,7 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         }
         const auto &ui = *loop.ui;
         const auto target = pad::Target(ui.input_target());
-        session.route_pads(target, [&](const pad::MenuKey &key) {
-            ui.key(key.key, key.down, key.repeat);
-        });
+        session.route_pads(ui, target);
         return session.pads.connected() || target == pad::Target::Guest ? 16 : 250;
     };
     const int status = ui.run(&host);
@@ -473,60 +436,16 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
     on_pad({});
     return status;
 }
-
-void handle(const SDL_Event &e, Session &session) {
-    session.pads.handle(e);
-    switch (e.type) {
-    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-    case SDL_EVENT_QUIT: request_quit(0, true); break;
-    case SDL_EVENT_TEXT_INPUT:
-        if (const auto form = text_form()) {
-            const char *text = e.text.text;
-            while (uint32_t key = SDL_StepUTF8(&text, nullptr))
-                if (key >= 0x20) character(form, key);
-        }
-        break;
-    case SDL_EVENT_KEY_DOWN:
-        if (const auto form = text_form()) {
-            if (e.key.key == SDLK_BACKSPACE) character(form, '\b');
-            if (!e.key.repeat && (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER)) character(form, '\r');
-            if (!e.key.repeat && e.key.key == SDLK_ESCAPE) character(form, 0x1b);
-        } else if (!e.key.repeat) on_key(e.key.key, true);
-        break;
-    case SDL_EVENT_KEY_UP: on_key(e.key.key, false); break;
-    case SDL_EVENT_MOUSE_MOTION:
-        if (e.motion.state & SDL_BUTTON_RMASK) session.pads.drag(e.motion.xrel, e.motion.yrel);
-        if (session.window)
-            on_mouse(session.window.get(),session.display.layout,e.motion.x,e.motion.y,e.motion.state & SDL_BUTTON_LMASK);
-        break;
-    case SDL_EVENT_MOUSE_BUTTON_DOWN:
-    case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (session.window && e.button.button == SDL_BUTTON_LEFT)
-            on_mouse(session.window.get(), session.display.layout, e.button.x, e.button.y, e.button.down);
-        break;
-    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
-    case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
-        if (session.window) follow_screen(session.window.get());
-        break;
-    case SDL_EVENT_WINDOW_EXPOSED:
-    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: frame_ready(); break;
-    }
-}
 }
 
-bool set_frontend(const CafeFrontend *frontend, const char *version) {
-    const char *choice = std::getenv("CAFE_UI");
-    if (!frontend || (choice && std::string_view(choice) == "sdl") || offscreen()) return false;
-    frontend->environment(export_variable);
-    loop.ui = frontend;
-    loop.version = version;
-    return true;
-}
-
-bool offscreen() {
+bool set_frontend(const CafeFrontend &frontend, const char *version) {
     const char *driver = std::getenv("SDL_VIDEO_DRIVER");
     if (!driver) driver = std::getenv("SDL_VIDEODRIVER");
-    return driver && std::string_view(driver) == "offscreen";
+    if (driver && std::string_view(driver) == "offscreen") return false;
+    frontend.environment(export_variable);
+    loop.ui = &frontend;
+    loop.version = version;
+    return true;
 }
 
 void set_library(Library library) {
@@ -539,7 +458,7 @@ Graphics open_vulkan(std::function<void(Device &)> on_device) {
     if (loop.session) return {loop.session->device, loop.session->display};
     if (!loop.requested) loop.on_device = std::move(on_device);
     loop.requested = true;
-    loop.wake();
+    loop.changed.notify_all();
     loop.changed.wait(guard, [] { return loop.session || loop.failure || loop.returned; });
     if (loop.failure) std::rethrow_exception(loop.failure);
     if (!loop.session) throw std::runtime_error("display closed during graphics initialization");
@@ -559,10 +478,6 @@ int run(bool *user_quit) {
                 options.on_device = std::move(loop.on_device);
                 loop.session = std::make_unique<Session>(loop.diagnostics, ui, std::move(options));
                 loop.session->display.set_owner(loop.owner);
-                if (!loop.ui) {
-                    loop.wake_event = SDL_RegisterEvents(1);
-                    if (!loop.wake_event) throw std::runtime_error(SDL_GetError());
-                }
             } catch (...) {
                 loop.failure = std::current_exception();
                 loop.status = 1;
@@ -587,37 +502,8 @@ int run(bool *user_quit) {
             loop.quit = true;
             break;
         }
-        if (!loop.session) {
-            loop.changed.wait(guard);
-            continue;
-        }
-        auto &session = *loop.session;
-        bool redraw = std::exchange(loop.redraw, false);
-        guard.unlock();
-        try {
-            if (const bool typing = session.window && text_form();
-                session.window && SDL_TextInputActive(session.window.get()) != typing) {
-                if (typing) {
-                    g_input.buttons = 0;
-                    SDL_StartTextInput(session.window.get());
-                } else SDL_StopTextInput(session.window.get());
-            }
-            if (redraw && session.window && !session.display.present() && !(SDL_GetWindowFlags(session.window.get()) &
-                                                        (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)))
-                frame_ready();
-            SDL_Event e;
-            if (SDL_WaitEventTimeout(&e, 100)) {
-                handle(e, session);
-                for (unsigned i = 0; i < 64 && SDL_PollEvent(&e); ++i) handle(e, session);
-            }
-            // Like the keyboard, the controller drives the guest only while the window has the focus.
-            const bool focused = !session.window || (SDL_GetWindowFlags(session.window.get()) & SDL_WINDOW_INPUT_FOCUS);
-            session.route_pads(focused ? pad::Target::Guest : pad::Target::None, [](const pad::MenuKey &) {});
-        } catch (const std::exception &e) {
-            log_line("Vulkan presentation failed: %s", e.what());
-            quit(1);
-        }
-        guard.lock();
+        // Headless runs only need the main thread for device creation and teardown.
+        loop.changed.wait(guard);
     }
     // A normal quit returns control to the scheduler while the renderer still
     // owns device resources. Its close releases the session after guest teardown.
@@ -648,7 +534,7 @@ void close() {
         return;
     }
     loop.closing = true;
-    loop.wake();
+    loop.changed.notify_all();
     if (loop.ui) loop.ui->quit();
     loop.changed.wait(guard, [] { return loop.returned; });
 }
@@ -660,7 +546,7 @@ void leave() {
     std::lock_guard guard(loop.mutex);
     loop.stopping = true;
     if (loop.wanted_title) loop.compiled = kernel::Compiled::Stopped;
-    loop.wake();
+    loop.changed.notify_all();
 }
 
 void returned(const char *message, const char *report) {
@@ -697,7 +583,7 @@ void stop() {
     std::unique_lock guard(loop.mutex);
     if (!loop.session) return;
     loop.quit = true;
-    loop.wake();
+    loop.changed.notify_all();
     if (loop.ui) loop.ui->quit();
     if (std::this_thread::get_id() != loop.main)
         loop.changed.wait(guard, [] { return loop.returned; });
@@ -707,10 +593,7 @@ const gx2::vk::Diagnostics &validation_results() { return loop.diagnostics; }
 
 void frame_ready() {
     std::lock_guard guard(loop.mutex);
-    if (loop.ui) return loop.ui->frame_ready();
-    if (loop.redraw) return;
-    loop.redraw = true;
-    loop.wake();
+    if (loop.ui) loop.ui->frame_ready();
 }
 
 void set_owner(Process *process, uint64_t title) {
@@ -719,8 +602,6 @@ void set_owner(Process *process, uint64_t title) {
     loop.keyboard = process ? process->keyboard : nullptr;
     loop.shown_title = title;
     if (loop.session) loop.session->display.set_owner(process);
-    loop.redraw = true;
-    loop.wake();
 }
 
 void reset_front(Process *process) { open_vulkan().display.reset_front(process); }

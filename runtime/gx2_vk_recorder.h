@@ -99,6 +99,8 @@ public:
 private:
     Device &device;
     VmaAllocation memory{};
+    // Delegate construction so a failed view creation also releases the image.
+    explicit Image(Device &device) : device(device) {}
     struct State {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageAspectFlags clear_aspects{};
@@ -138,7 +140,6 @@ public:
     bool no_scale = false;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);
-    Image(Device &device, VkExtent2D extent, VkFormat format, VkImage borrowed);
     Image(Device &device, const ImageInfo &info);
     VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range,
                         VkImageUsageFlags usage = 0, uint32_t swizzle = 0x00010203u, ViewSlots **slots = nullptr);
@@ -211,7 +212,6 @@ private:
     Slot &prepare();
     Slot &begin();
     std::shared_ptr<void> *retain_slot(const void *ptr);
-    void discard() noexcept;
     void validate(const ImagePtr &image) const;
     SlotImage &tracked(const ImagePtr &image);
     bool transition(SlotImage &entry, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
@@ -237,6 +237,7 @@ public:
     // holds exclusive access to the process during the drain and pool change.
     void enter_guest_thread(const std::function<void()> &finish);
     uint64_t finish(bool wait);
+    void discard() noexcept;
     uint64_t submitted_work() const { return last_submission; }
     void wait_for(uint64_t value) { wait_for(value,activity.wait_ns); }
     bool is_recording() const { return recording; }
@@ -265,14 +266,9 @@ public:
     // Reads planes of single-sample images back in one submission.
     struct PlaneRead { ImagePtr image; VkImageAspectFlagBits aspect; uint32_t mip, layer, texel_bytes; };
     std::vector<std::vector<uint8_t>> readback_planes(std::span<const PlaneRead>, ReadbackReason reason, const char *label);
-    VkSemaphore acquire_semaphore();
-    // Transfer ownership of an acquired signal to the failed swapchain generation.
-    VkSemaphore abandon_acquire() noexcept;
-    void acquired_image(const ImagePtr &image, VkPipelineStageFlags2 wait_stage);
     void scan_source(const ImagePtr &image);
     std::shared_ptr<const uint64_t> submission_receipt();
     size_t frame_count() const { return frames.size(); }
-    void to_present(const ImagePtr &image);
     void sampled(const ImagePtr &image, VkPipelineStageFlags2 stage);
     BufferSlice upload_data(std::span<const std::byte> bytes, VkDeviceSize alignment);
     ImmutableSlice immutable_data(std::span<const std::byte> bytes, VkDeviceSize alignment = 4);
@@ -353,11 +349,8 @@ public:
     void on_resource_completion(std::function<void(bool)> finish) { finish_resources = std::move(finish); }
     void on_before_submit(std::function<void()> hook) { before_submit = std::move(hook); }
     void on_before_wait(std::function<bool()> sync) { before_wait = std::move(sync); }
-    uint64_t submit(VkSemaphore wait = {}, VkSemaphore finished = {}, uint64_t wait_value = 0,
-                    VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    uint64_t submit(VkSemaphore wait = {}, uint64_t wait_value = 0);
     void enable_timings();
-    // Completed batch from the most recently recycled frame slot.
-    std::optional<double> last_timing;
 };
 
 } // namespace gx2::vk

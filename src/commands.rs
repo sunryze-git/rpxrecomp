@@ -1,4 +1,4 @@
-//! CLI bindings for console operations and the standalone runtime.
+//! CLI bindings for console operations and Cafe launches.
 use rpxrecomp::{
     package,
     platform::{self, Console},
@@ -40,7 +40,7 @@ pub fn title(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let console = Console::open(nand, output)?;
     match (operation.as_str(), value.as_deref()) {
         ("list", None) => {
-            let mut command = helper("services")?;
+            let mut command = helper("rpx-services", "services")?;
             command.env("RECOMP_NAND", &console.nand).arg("titles");
             if json {
                 command.arg("--json");
@@ -78,15 +78,15 @@ pub fn setup(args: impl Iterator<Item = String>) -> Result<(), String> {
     Err(format!("{}: {error}", script.display()))
 }
 
-fn helper(name: &str) -> Result<Command, String> {
+fn helper(name: &str, target: &str) -> Result<Command, String> {
     let directory = match package::root() {
         Some(root) => root.join("bin"),
         None => platform::build_root()?.join("host"),
     };
-    let path = directory.join(format!("rpx-{name}"));
+    let path = directory.join(name);
     if !path.is_file() {
         return Err(format!(
-            "{} is missing (build with make {name})",
+            "{} is missing (build with make {target})",
             path.display()
         ));
     }
@@ -101,8 +101,19 @@ fn execute(mut command: Command) -> Result<(), String> {
     ))
 }
 
-pub fn run_helper(name: &str, args: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut command = helper(name)?;
+pub fn console(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut command = helper("rpx-services", "services")?;
     command.args(args);
+    execute(command)
+}
+
+pub fn run_cafe(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut command = helper("cafe", "host")?;
+    let mut args = args.peekable();
+    if args.peek().is_none() {
+        command.arg("--boot");
+    } else {
+        command.args(args);
+    }
     execute(command)
 }

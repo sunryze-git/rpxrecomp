@@ -8,33 +8,6 @@
 
 namespace display {
 
-inline void on_button(uint32_t button, bool down) {
-    if (down) g_input.buttons |= button;
-    else g_input.buttons &= ~button;
-}
-
-inline void on_key(SDL_Keycode key, bool down) {
-    uint32_t button = 0;
-    switch (key) {
-    case SDLK_Z: button = 0x8000; break;
-    case SDLK_X: button = 0x4000; break;
-    case SDLK_A: button = 0x2000; break;
-    case SDLK_S: button = 0x1000; break;
-    case SDLK_LEFT: button = 0x0800; break;
-    case SDLK_RIGHT: button = 0x0400; break;
-    case SDLK_UP: button = 0x0200; break;
-    case SDLK_DOWN: button = 0x0100; break;
-    case SDLK_Q: button = 0x0020; break;
-    case SDLK_W: button = 0x0010; break;
-    case SDLK_E: button = 0x0080; break;
-    case SDLK_R: button = 0x0040; break;
-    case SDLK_RETURN: button = 0x0008; break;
-    case SDLK_BACKSPACE: button = 0x0004; break;
-    case SDLK_H: button = 0x0002; break;
-    }
-    on_button(button, down);
-}
-
 // The controller's buttons and sticks, which the keyboard's buttons add to.
 inline void on_pad(const pad::PadState &state, const pad::Motion &motion = {}) {
     g_input.controller.update({state, motion});
@@ -90,7 +63,11 @@ public:
 inline KeyBindings g_keys;
 
 // The keys as Qt::Key values, with the Latin meaning of a letter of another alphabet.
-inline void on_qt_key(int key, bool down, int latin = 0) { on_button(g_keys.buttons(key, latin), down); }
+inline void on_key(int key, bool down, int latin = 0) {
+    const uint32_t buttons = g_keys.buttons(key, latin);
+    if (down) g_input.buttons |= buttons;
+    else g_input.buttons &= ~buttons;
+}
 
 // Whether the mouse over the GamePad picture works as the stylus.
 inline std::atomic<bool> g_stylus{true};
@@ -111,12 +88,6 @@ inline void on_pointer(const ScreenLayout &layout, float x, float y, float windo
     } else {
         g_input.touched = false;
     }
-}
-
-inline void on_mouse(SDL_Window *window, const ScreenLayout &layout, float x, float y, bool pressed) {
-    int window_width = 0, window_height = 0;
-    if (window && SDL_GetWindowSize(window, &window_width, &window_height))
-        on_pointer(layout, x, y, window_width, window_height, pressed);
 }
 
 // The mouse, as mods get it. False for a place outside the TV's picture.

@@ -1,6 +1,5 @@
-// The window and its presentation thread. The host process's main thread owns the SDL window: it
-// pumps the window's events and shows the scan buffers of one guest process, which that process's
-// renderer fills and flips from its own thread.
+// The main thread owns the Vulkan device and runs Cafe's event loop. Guest renderers
+// fill and flip scan buffers on their own threads, including during headless runs.
 #pragma once
 #include "display_selection.h"
 #include <cstdint>
@@ -43,38 +42,32 @@ struct Library {
     // The bundles the last scan found, usable or not.
     std::function<std::vector<Bundle>()> bundles;
 };
-// Selects the frontend before starting any guest threads. False selects SDL.
-bool set_frontend(const CafeFrontend *frontend, const char *version);
+// Registers Cafe before starting any guest threads. Returns false for a headless run.
+bool set_frontend(const CafeFrontend &frontend, const char *version);
 // Before run: what the window offers or runs.
 void set_library(Library library);
 
-// Runs on the main thread until quit is called, then returns the exit status. It opens the window
-// when a renderer asks for it and presents each frame the shown process flips.
+// Runs Cafe or waits for headless graphics requests on the main thread.
 // Reports window and user quits separately from guest exits and completed captures.
 int run(bool *user_quit = nullptr);
 // Makes run return this status. Any thread.
 void quit(int status);
 
-// Initializes SDL video and creates the GPU device and, unless the video driver is offscreen, the
-// window, all on the main thread. Returns the device.
 struct Graphics {
     gx2::vk::Device &device;
     gx2::vk::Display &display;
 };
-// Only the first request can schedule work alongside driver cache creation.
+// Requests the device on the main thread. Only the first request can schedule work alongside driver cache creation.
 Graphics open_vulkan(std::function<void(gx2::vk::Device &)> on_device = {});
 void frame_ready();
 const gx2::vk::Diagnostics &validation_results();
-// For exit handlers on another thread than the main one: stops presenting and waits until the
-// main thread no longer uses SDL.
+// For exit handlers on another thread: wait for the main loop to return.
 void stop();
 // Releases the scan buffers, the window and the device.
 void close();
 
 // Canonical path of the host executable captured at startup, or empty if unavailable.
 const std::string &startup_executable_path();
-// Whether SDL shows no window.
-bool offscreen();
 // Re-executes the executable at original_path when it still names an executable regular file on
 // disk (picking up a rebuild), falling back to /proc/self/exe if the path is gone or fails to exec.
 void reexec_self(const std::string &original_path, char *const *arguments);

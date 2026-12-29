@@ -204,7 +204,6 @@ def run_title(
             {
                 "SDL_VIDEO_DRIVER": "offscreen",
                 "SDL_AUDIODRIVER": "dummy",
-                "CAFE_UI": "sdl",
                 # Online, Menu opens on first-connection prompts instead of the plaza.
                 "RECOMP_NETWORK": "0",
                 "RECOMP_NAND": str(nand_copy),

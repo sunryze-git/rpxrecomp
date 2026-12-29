@@ -8,7 +8,7 @@ first time, start with [Getting started](getting-started.md).
 | [Linux AppImage](#linux-appimage) | Installing and updating the packaged Cafe, and where it keeps files |
 | [Inputs](#inputs) | The dumps and the console storage a build needs, and the host's build requirements |
 | [Make targets](#make-targets) | Building and running from `make`, the Cafe interface, the Storage page and adding a game |
-| [Using the platform without Cafe](#using-the-platform-without-cafe) | Setup, titles, console services and the SDL runtime |
+| [Command-line tools](#command-line-tools) | Setup, titles, console services and launching Cafe |
 | [Settings](#settings) | The seven sections of the Settings page |
 | [Performance overlay](#performance-overlay) | FPS, frame time and GPU time while a game runs |
 | [Audio](#audio) | Latency, resampling, play mix and output device |
@@ -116,7 +116,6 @@ make
 # Build the individual Linux components without the desktop
 make recompiler             # Rust compiler and command line
 make services               # Console management, Qt Core and Network
-make runtime                # SDL3 and Vulkan, no Qt
 
 # Rust, C++ and Vulkan tests
 make test
@@ -176,8 +175,7 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 | A game stops because of an error | A dialog says why, with **Open Logs** and **Copy**. **Restart game** (**Try again** if it never started) is there when the library can start that game, which leaves out the HOME Menu, and the console software did not just refuse it |
 | **Restart** in the sidebar | Opens Cafe again on the same page and game. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting game |
 | `make` built another Cafe while one is open | No game starts until you restart Cafe, since games run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
-| Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly. Stop game asks, then exits |
-| `CAFE_UI=sdl` | A bare SDL window |
+| Pass `--boot`, a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly. Stop game asks, then exits |
 | `SDL_VIDEO_DRIVER=offscreen` | A headless run |
 
 ### First-time setup
@@ -427,13 +425,12 @@ Discord shows the game's Wii U icon with a small Cafe badge when the title ID is
 The library and unlisted titles use the Cafe icon. Discord loads the images from GitHub. The game
 icon URL includes the title ID. Cafe never uploads your local icons or screenshots.
 
-## Using the platform without Cafe
+## Command-line tools
 
-On Linux, `make services runtime` builds the command line and both helpers without Qt Quick,
-a window system or a desktop session. The runtime still needs the graphics, audio and media
-libraries listed under [Inputs](#inputs). Use `make recompiler` alone for compilation with
+On Linux, `make services` builds the command line and console services without Qt Quick.
+Use `make host` to build Cafe for running games. Use `make recompiler` alone for compilation with
 `--no-host`. A source build puts the command in `target/release/rpxrecomp`. The AppImage bundles
-both helpers and its compiler.
+Cafe, console services and the compiler.
 
 Run the following from a checkout with your own [inputs](#inputs). For other locations, pass
 `--dumps` and `--fw` to `setup`. Set `RECOMP_NAND` to use another console across commands.
@@ -461,12 +458,13 @@ use the 16-digit game ID from `title list`, for example `0005000012345678`.
 `title build` uses the installed update and enabled code mods. `--out` on `setup`, `title import`
 and `title build` names the build root, which holds `iosu`, `root` and `bundles`. It differs from
 `-o` on a raw RPX build, which names one bundle. The source build defaults to `build/recomp`.
-For a custom source build, use `make OUT=/path/to/build services runtime` and set
+For a custom source build, use `make OUT=/path/to/build host` and set
 `CAFE_BUILD_ROOT=/path/to/build` for the CLI and Cafe to use the same helpers and bundles.
 `title list` prints one ID per line. With `--json` it includes names, product codes, update
 versions and DLC presence.
 
-`run` boots the system when given no bundle. It uses SDL3 and skips the library. Set `SDL_VIDEO_DRIVER=offscreen` for a windowless run. To prepare shaders separately,
+`run` starts Cafe with the named bundle. Without a bundle it runs `cafe --boot` to start the system
+directly. Set `SDL_VIDEO_DRIVER=offscreen` for a windowless run. To prepare shaders separately,
 use `run --prepare-shaders <bundle> [workers]`.
 
 ### Console commands
@@ -527,9 +525,7 @@ target/release/rpxrecomp mod path/to/mod
 | `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
 | `build` | A list of the files the recompiler made, so it never replaces others. With `--keep-build`, also the generated LLVM IR and C, objects and Makefile |
 
-The desktop and SDL hosts share the runtime built by `runtime/host.mk` in `build/recomp/host`
-(or `HOST=...`). Both take a bundle directory or a `.so`. When a build skips the host and only
-the SDL host is installed, the launcher uses it.
+Cafe is built by `runtime/host.mk` in `build/recomp/host` (or `HOST=...`). It accepts a bundle directory or a `.so`.
 
 ### Where bundles go
 
@@ -743,7 +739,7 @@ With no argument, `cafe.exe` lists the titles in `bundles` beside its own folder
 ### Running under Wine
 
 - Qt's Windows platform plugin calls `WcsCreateIccProfile`, which Wine's `mscms.dll` does not
-  implement, so Cafe's window needs a stand-in for it. The bare SDL window (`CAFE_UI=sdl`) does not.
+  implement, so Cafe's window needs a stand-in for it.
 - Nix's Wine does not pass `SDL_*` or `QT_*` variables to the program, so
   `SDL_VIDEO_DRIVER=offscreen` has no effect there. For a headless run, use a virtual compositor.
 

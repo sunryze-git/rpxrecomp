@@ -22,9 +22,6 @@ endif
 CHECK_VULKAN_TARGETS := check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-upload check-vulkan-hle \
     check-draw-lookups check-vulkan-resources check-vulkan-replay
 $(CHECK_VULKAN_TARGETS): export RECOMP_VK_READBACK_STRICT := 1
-.PHONY: check-vulkan-wsi
-check-vulkan-wsi: $(BUILD)/gx2_vk_display_test
-	python3 gx2_vk_wsi.py $< $(VK_ICDS)
 check: check-vulkan
 check-vulkan: $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_shader_abi_test
 	$(BUILD)/gx2_shader_abi_test
@@ -329,18 +326,19 @@ $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_OBJECTS) $(BUILD)
 	$(CXX) $(CXXFLAGS) $(TEXEL_TEST_FLAGS) -o $@ $< $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(shell pkg-config --cflags --libs shaderc vulkan libcrypto)
 
 ifeq ($(shell uname -s),Linux)
-VK_WSI_TEST_FLAGS = -DGX2_TEST_WRAP_WSI -Wl,--wrap=vkAcquireNextImageKHR,--wrap=vkQueuePresentKHR,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
+VK_SUBMIT_TEST_FLAGS = -DGX2_TEST_WRAP_SUBMIT -Wl,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkGetDeviceProcAddr
 endif
 VK_FIXTURES = gx2_vk_display_test.cpp gx2_vk_bindings_test.cpp gx2_vk_scan_test.cpp
 $(BUILD)/gx2_vk_display_test: $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/gx2_shader_abi.h ../runtime/display_selection.h ../runtime/display_geometry.h Makefile
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(VK_WSI_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(shell pkg-config --cflags --libs $(VK_RASTER_PACKAGES)) -lpthread
+	$(CXX) $(CXXFLAGS) $(VK_SUBMIT_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(shell pkg-config --cflags --libs $(VK_RASTER_PACKAGES)) -lpthread
 
 .PHONY: check-vulkan-hle
 check-vulkan: check-vulkan-hle
 check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
+	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test ui
 
 check: check-ui check-latte check-units
 .PHONY: check-units

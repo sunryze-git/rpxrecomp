@@ -268,8 +268,7 @@ also run on the unrestricted host side. Only run bundles and native mods you tru
 The restricted guest thread is limited to the files and devices named by `runtime/title_rules.cpp` and the environment variables documented
 in [the environment reference](environment.md). The system-call filter blocks starting programs and accessing other processes. Linux isolation
 requires kernel 6.2 or newer with Landlock enabled. Where it is unavailable, Cafe refuses to start a game unless you opt into
-**Run games without isolation** or set `RECOMP_ISOLATION=0`. Both options disable guest networking. The SDL window runs unrestricted
-and offline. Headless runs apply the restrictions to the whole process by default.
+**Run games without isolation** or set `RECOMP_ISOLATION=0`. Both options disable guest networking. Headless runs apply the restrictions to the whole process by default.
 
 Thread restrictions cannot revoke descriptors opened before the guest starts, and do not prevent other threads in Cafe from accessing the same
 resources. `cafe --prepare-shaders` still uses the full process lock because it runs without the Qt interface.
@@ -295,7 +294,7 @@ gives them more room.
 
 In the application window, **Settings → Controls** rebinds each button. The
 sticks need a controller. With a layout for another alphabet, a letter key counts as the Latin
-letter on it, unless it is bound as it is, as older versions did. The bare SDL window keeps these keys.
+letter on it, unless it is bound as it is, as older versions did.
 
 When a title opens a system keyboard input form, type with the PC's current layout in either window.
 Backspace deletes the last character, Enter confirms if the title allows it, and Escape cancels.
@@ -325,7 +324,7 @@ Guide button opens the menu, and switching windows works too. `RECOMP_MOD_MOUSE_
 
 `ui/mousecapture.cpp` holds the pointer with the pointer constraints and relative pointer protocols on
 Wayland. Elsewhere it moves the pointer back to the middle. A Wayland compositor without these
-protocols never captures it. The bare SDL window has none of this.
+protocols never captures it.
 
 ### Controllers
 
@@ -428,8 +427,8 @@ RECOMP_PRESS='0040,150' build/recomp/host/cafe build/recomp/bundles/example
 
 ### Where controller input goes
 
-Qt does not see SDL's events. In Qt mode, the window's process reads the controllers on its main thread, every
-4 ms while a game has them, and asks `cafe_ui_input_target` where they go:
+Cafe polls SDL for controllers on the main thread and asks `cafe_ui_input_target` where their input goes.
+It polls every 16 ms while a controller is connected or the guest has focus, and every 250 ms otherwise.
 
 | State | Controller input goes to |
 |---|---|
@@ -456,13 +455,10 @@ Back steps from the page's controls to the tab bar, and from there closes the me
 when the guest gets the controller back, such as the B that closed the menu, stays unpressed until
 released.
 
-In SDL mode, the main loop handles the same events and drives the guest only while the SDL window
-has the focus.
-
 ### Window thread and quitting
 
-The host program's main thread owns the window (`runtime/gx2_vk_host.cpp`). It pumps the window's
-events and presents the scan buffers. The program's drawing thread fills them with
+Qt runs the window event loop on the main thread (`ui/cafe_ui.cpp`) and presents the composed
+image. The guest's drawing thread fills the scan buffers with
 `GX2CopyColorBufferToScanBuffer` and flips them with `GX2SwapScanBuffers`. The guest program runs
 on other threads.
 
@@ -485,7 +481,6 @@ throughout its frame, so submissions never overlap.
 | Variable | Window |
 |---|---|
 | (unset) | The Qt interface |
-| `CAFE_UI=sdl` | A bare SDL window, without [isolation](#isolation) |
 | `SDL_VIDEO_DRIVER=offscreen` | No window |
 
 #### Pausing
@@ -515,8 +510,7 @@ are replaced. Stop waits for guest threads and GPU work before releasing the gam
 and releases the storage lock. The next launch takes the lock before resuming IOSU. If IOSU is still busy after two seconds, Cafe keeps
 the lock to protect saves. In that case, close Cafe before changing console storage.
 
-`cafe BUNDLE` and `RECOMP_COLDBOOT_TITLE` boot directly without the library and exit with the guest. `CAFE_UI=sdl` and headless mode retain their
-existing runtime paths.
+`cafe --boot`, `cafe BUNDLE` and `RECOMP_COLDBOOT_TITLE` boot directly without the library and exit with the guest. Headless mode skips the window.
 
 | Event | From the library | Direct boot |
 |---|---|---|
@@ -589,7 +583,6 @@ with the layout of the view's own screens, so the stylus works in either window.
   refuses, as KWin does after a controller's button, the GamePad's window hides while the menu is open.
 - Closing the GamePad's window sets the placement to Hidden. Quitting does not change it.
 - The layout setting (Automatic, Side by side, Stacked) applies only to the in-window placement.
-- The SDL fallback window has no settings and keeps the GamePad beside the TV.
 
 #### Typeface
 
@@ -672,8 +665,7 @@ IOSU processes also see the system volumes as MCP binds them:
   of the storage.
 
 The router is `runtime/nand.cpp`. `make -C tests check` runs its host tests, and those of the IOS
-layer, the kernel stand-in and the window's main thread (the last with SDL's offscreen driver and
-injected events).
+layer, the kernel stand-in and the display loop, including headless device creation and Cafe callbacks.
 
 ### Following a save request
 

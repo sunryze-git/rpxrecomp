@@ -22,9 +22,9 @@ Experimental Wii U execution platform for Linux, built around static recompilati
 rpxrecomp translates Wii U PowerPC executables (`RPX`/`RPL`) and IOSU ARM firmware into native libraries before you
 run them. The same runtime runs games, the Wii U Menu and the HOME Menu.
 
-**Cafe** is the official desktop frontend. Use its game library and setup guide, or use the
-[`rpxrecomp` command line](docs/usage.md#using-the-platform-without-cafe) to set up a console, install and compile
-titles, manage saves and mods, and run bundles. Both use the same console storage and compiled programs.
+**Cafe** runs the compiled programs and provides the game library and setup guide. You can also use the
+[`rpxrecomp` command line](docs/usage.md#command-line-tools) to set up a console, install and compile titles,
+manage saves and mods, and launch a bundle in Cafe.
 
 > [!NOTE]
 > rpxrecomp is early and experimental. Out of seven commercial games tried so far, three reach gameplay (a tutorial,
@@ -69,7 +69,7 @@ Blue is the console's own software, recompiled. Orange is code written for this 
 - **Compile.** rpxrecomp discovers functions in the console's binaries and emits LLVM IR, which Clang
   compiles into native shared libraries.
 - **Play.** The host runtime loads the compiled libraries and implements both kernels, storage, audio, input
-  and Vulkan graphics. Cafe supplies the desktop interface. The command line can run the same code with SDL3.
+  and Vulkan graphics. Cafe provides the desktop interface and runs the compiled code.
 
 See [Architecture](docs/architecture.md) for the full breakdown of each component.
 

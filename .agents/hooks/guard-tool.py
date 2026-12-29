@@ -242,7 +242,7 @@ WRAPPERS = {"env", "timeout", "nice", "ionice", "taskset", "nohup", "time", "set
             "flock", "gamescope", "dbus-run-session", "bwrap", "devrun", "heavy", "timed", "shell.sh", "do", "then", "else", "!", "{", "chrt", "systemd-run"}
 INTERPRETERS = {"python", "python3", "bash", "sh", "zsh"}
 # Settings that a title run needs, unlike a program that only mentions cafe.
-WINDOWLESS_RE = re.compile(r"\b(?:RECOMP_COLDBOOT_TITLE=|SDL_VIDEO_?DRIVER=offscreen|CAFE_UI=sdl)")
+WINDOWLESS_RE = re.compile(r"\b(?:RECOMP_COLDBOOT_TITLE=|SDL_VIDEO_?DRIVER=offscreen)")
 LAUNCH_SETTING_RE = re.compile(r"\bRECOMP_(?:NAND|GX2_SHOT|LATTE_FRAME_STATS|COLDBOOT_TITLE)\b")
 STARTS_PROCESS_RE = re.compile(r"run|Popen|call|check_call|check_output|system|(?:exec|spawn)[lv]\w*|create_subprocess_\w+")
 HEREDOC_RE = re.compile(r"^([^\n]*?)<<(-?)[ \t]*(['\"]?)(\w+)\3([^\n]*)\n(.*?)^(?(2)\t*)\4$", re.S | re.M)
@@ -290,7 +290,7 @@ def runs_title(words: list[str]) -> bool:
             skip = False
         elif re.search(r"[<>]", word):
             skip = word.endswith((">", "<"))
-        elif not word.startswith("-"):
+        elif word == "--boot" or not word.startswith("-"):
             return True
     return False
 
@@ -317,12 +317,12 @@ def known_script(path: str) -> bool:
 
 
 def starts_runtime(name: str, args: list[str]) -> bool:
-    """The SDL runtime boots the system even when no bundle was named."""
+    """The run command boots the system even when no bundle was named."""
     if name == "rpxrecomp" and args[:1] == ["run"]:
         args = args[1:]
     elif (name == "AppRun" or name.endswith(".AppImage")) and args[:2] == ["--cli", "run"]:
         args = args[2:]
-    elif name != "rpx-runtime":
+    else:
         return False
     return not args or args[0] not in ("--help", "-h", "--version")
 
@@ -333,7 +333,7 @@ def expand(word: str, variables: dict[str, str]) -> str:
 
 def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
     """What starts a title without the bench in a shell command, or None."""
-    if depth > 3 or not (depth or any(s in command for s in ("cafe", "ARGS=", "rpx-runtime", "rpxrecomp", "--cli"))
+    if depth > 3 or not (depth or any(s in command for s in ("cafe", "ARGS=", "rpxrecomp", "--cli"))
                          or re.search(r"\.(?:py|sh)\b|\b(?:ba|z)?sh\b|python", command)):
         return None
     inline = []
@@ -444,7 +444,7 @@ def script_launch(text: str, interpreter: str, cwd: str, depth: int) -> bool:
         if at is None:
             continue
         rest = [strings(e) for e in command.elts[at + 1:]]
-        if any(r and all(s.startswith("-") for s in r) for r in rest[:1]):
+        if any(r and all(s.startswith("-") and s != "--boot" for s in r) for r in rest[:1]):
             harmless += 1  # Such as --help.
         elif rest and wraps_only(command.elts[:at]):
             return True

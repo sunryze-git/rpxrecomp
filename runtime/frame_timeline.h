@@ -11,7 +11,7 @@
 
 namespace frame_timeline {
 inline const bool enabled = std::getenv("RECOMP_LATTE_FRAME_STATS");
-inline std::atomic<uint64_t> present_ns{}, vsync_ns{}, wakes{}, handovers{};
+inline std::atomic<uint64_t> vsync_ns{}, wakes{}, handovers{};
 
 #ifdef __linux__
 inline uint64_t process_cpu() {

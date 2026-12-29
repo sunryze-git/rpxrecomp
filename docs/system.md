@@ -61,7 +61,7 @@ With no arguments, `build/recomp/host/cafe` shows a library of titles from `buil
 |---|---|
 | Standalone RPX bundle | Has no installed title ID and starts directly |
 | Installed title chosen in the library | Boots `build/recomp/root` on the user's NAND and overrides the initial title |
-| SDL or offscreen run | Boots immediately |
+| `cafe --boot` or a headless run without a bundle | Boots immediately |
 | `RECOMP_COLDBOOT_TITLE` set | Boots immediately |
 
 Root then starts two programs:

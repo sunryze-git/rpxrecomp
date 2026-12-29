@@ -18,7 +18,7 @@ import os, sys, time
 assert os.environ["RECOMP_LATTE_FRAME_STATS"] == "1"
 assert os.path.isdir(os.environ["RECOMP_LATTE_CACHE_DIR"])
 for frame in range(3):
-    print(f"Latte frame {frame} interval=16.6 guest=9 cpu=2 present=1 vsync=15 wakes=3 "
+    print(f"Latte frame {frame} interval=16.6 guest=9 cpu=2 vsync=15 wakes=3 "
           "handovers=100 process=14 gpu_batches=0 gpu=0 wait=2 shader_wait=0 stages=2", file=sys.stderr)
 time.sleep(10)
 """)

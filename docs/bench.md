@@ -175,9 +175,9 @@ Use disposable save data for experiments.
   `--loading` for the title and input sequence. Empty phases are null.
   `--cold` uses a fresh Latte cache per run. It holds the driver's cache too. The OS cache remains intact.
 - Each phase reports mean wall interval, Linux guest execution thread CPU including
-  HLE, CP thread CPU, GPU time on frames with completed timestamp batches, acquire
-  and present call time, vsync thread sleep time, wakes per flip, recorder waits
-  and shader waits. These overlap. GPU completion and presentation can lag a flip.
+  HLE, CP thread CPU, GPU time on frames with completed timestamp batches,
+  vsync thread sleep time, wakes per flip, recorder waits and shader waits. These
+  overlap. GPU completion can lag a flip.
   Cold stages count shader compile requests after prewarm lookup. The first flip's
   stage count is separate because it has no preceding interval.
 - Use `RECOMP_FRAME_CLOCK=1` to investigate frame-clock wakes. Keep the same clock,

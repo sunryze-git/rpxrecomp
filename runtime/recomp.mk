@@ -7,12 +7,6 @@ OPT ?= -O2
 # What the script runs. A package names its image, whose files are mounted somewhere else each time.
 ifndef CAFE
 CAFE := $(HOST)/cafe
-# A desktop-free installation may have only the SDL host.
-ifneq ($(RPX_SKIP_HOST),)
-ifeq ($(shell test ! -x $(call shell_quote,$(CAFE)) && test -x $(call shell_quote,$(HOST)/rpx-runtime) && echo sdl),sdl)
-CAFE := $(HOST)/rpx-runtime
-endif
-endif
 endif
 
 # The highest level that this CPU runs. x86-64-v3 (AVX2, FMA, BMI2) inlines fma and nearbyint and x86-64-v2

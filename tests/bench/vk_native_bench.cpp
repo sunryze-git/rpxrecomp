@@ -7,12 +7,12 @@
 #include "bench.h"
 #include "gx2_vk_device.h"
 #include "ppc.h"
-#include <SDL3/SDL_hints.h>
-#include <SDL3/SDL_init.h>
 #include <shaderc/shaderc.hpp>
 #include <zlib.h>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 // The device's descriptor code can read guest memory. Nothing here has any.
 __thread uint8_t *ppc_mem;
@@ -629,18 +629,15 @@ struct Bench {
 } // namespace
 
 int main() try {
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
-    if (!SDL_Init(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
     Diagnostics diagnostics;
     {
         Options options;
         options.gpu_timing = true;
-        Device device(nullptr, options, diagnostics);
+        Device device(options, diagnostics);
         if (!device.timestamp_bits) throw std::runtime_error("no timestamps on this device");
         std::printf("VKBENCH device=%s\n", device.properties.deviceName);
         Bench(device).run_all();
     }
-    SDL_Quit();
     std::puts("VKBENCH DONE");
     if (!diagnostics.clean()) diagnostics.print();
     return !diagnostics.clean();

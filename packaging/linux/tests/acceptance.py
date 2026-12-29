@@ -51,7 +51,7 @@ def main():
                      "extract", image])
             package = extract / "squashfs-root"
         for path in ("AppRun", "usr/lib/cafe/bin/cafe", "usr/lib/cafe/bin/rpxrecomp",
-                     "usr/lib/cafe/bin/rpx-services", "usr/lib/cafe/bin/rpx-runtime",
+                     "usr/lib/cafe/bin/rpx-services",
                      "usr/lib/cafe/scripts/setup.sh", "usr/lib/cafe/scripts/system-titles.txt",
                      "usr/lib/cafe/runtime/recomp.mk", "usr/lib/cafe/runtime/iosu.mk"):
             if not (package / path).is_file():

@@ -11,7 +11,7 @@ parallelism = $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS)))
 JOBS ?= $(or $(parallelism),$(shell nproc))
 requested_jobs = $(if $(filter file,$(origin JOBS)),$(parallelism),$(JOBS))
 
-.PHONY: all host runtime services recompiler system run package bench-micro test test-ui test-core shell clean-intermediates help
+.PHONY: all host services recompiler system run package bench-micro test test-ui test-core shell clean-intermediates help
 
 all: host
 
@@ -19,7 +19,6 @@ help:
 	@printf '%s\n' \
 	  'Targets (run as `make <target>`):' \
 	  '  host                 Build rpxrecomp and the graphical host $(HOST)/cafe' \
-	  '  runtime              Build the SDL runtime $(HOST)/rpx-runtime without Qt' \
 	  '  services             Build the console management CLI without the desktop frontend' \
 	  '  recompiler           Build only the Rust rpxrecomp binary' \
 	  '  system               Build host, IOSU, root, and system titles into $(OUT)' \
@@ -39,17 +38,14 @@ recompiler:
 host: recompiler
 	@$(SHELL_WRAP) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS)
 
-# The two submakes write the same objects when both frontends are requested together.
+# A host build already provides the services executable.
 ifneq ($(filter all host run,$(MAKECMDGOALS)),)
-runtime services: host
+services: host
 else
 services: recompiler
 	@$(COMPONENT_SHELL) cmake -S $(REPO)/platform -B $(HOST)/services -G Ninja -DCMAKE_BUILD_TYPE=Release
 	@$(COMPONENT_SHELL) cmake --build $(HOST)/services --parallel $(JOBS)
 endif
-runtime:
-	@$(COMPONENT_SHELL) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS) runtime
-
 system:
 	@$(REPO)/scripts/setup.sh --out $(OUT) $(SETUP_ARGS)
 

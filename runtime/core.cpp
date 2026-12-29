@@ -1484,7 +1484,7 @@ std::vector<display::Title> installed_titles() {
     return titles;
 }
 
-std::string isolate_title(const std::string &program, bool opens_window, bool worker = false);
+std::string isolate_title(const std::string &program, bool worker = false);
 
 // The scheduler lock is held. Keep all guest memory mapped until every
 // guest worker and the renderer have finished using it.
@@ -1544,7 +1544,7 @@ struct PlaySession {
         g_coldboot_choice = program ? 0 : id;
         worker = std::thread([this, program] {
             const std::string path = bundle_file(program);
-            auto problem = isolate_title(path, false, true);
+            auto problem = isolate_title(path, true);
             if (problem.empty() && !parked && !iosu::park()) problem = "The console is still busy. Try again.";
             if (problem.empty()) problem = acquire_console_storage(path);
             if (!problem.empty()) {
@@ -1645,14 +1645,11 @@ display::Library make_library() {
 
 // Restrict the library's launch worker and its descendants, or the entire
 // headless process. An explicitly unrestricted launch must run offline.
-std::string isolate_title(const std::string &program, bool opens_window, bool worker) {
+std::string isolate_title(const std::string &program, bool worker) {
     const char *choice = getenv("RECOMP_ISOLATION");
-    std::string reason;
-    if (choice && !strcmp(choice, "0")) reason = "isolation is turned off";
-    else if (opens_window) reason = "CAFE_UI=sdl opens the window in the title's process";
-    if (!reason.empty()) {
+    if (choice && !strcmp(choice, "0")) {
         if (!worker) setenv("RECOMP_NETWORK", "0", 1);
-        log_line("Titles are not isolated from this computer, and have no network: %s", reason.c_str());
+        log_line("Title isolation is turned off. Titles have no network.");
         return {};
     }
     TitleFolders folders;
@@ -1681,7 +1678,6 @@ std::string isolate_title(const std::string &program, bool opens_window, bool wo
 
 // Replays a capture in a process that has the title's memory and ID, but none of its code.
 int replay_capture(const char *path, const latte::ReplayOptions &options) {
-    setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
     // Creates the device with GPU timing. The per-frame log line reads the variable before main.
     setenv("RECOMP_LATTE_FRAME_STATS", "1", 0);
     // Skipped draws would make a pass depend on how fast shaders compile.
@@ -1735,24 +1731,24 @@ bool parse_replay(int argc, char **argv, latte::ReplayOptions &options) {
 
 } // namespace
 
-int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
+int runtime_main(int argc, char **argv, const CafeFrontend &frontend) {
     if (argc == 2 && !strcmp(argv[1], "--version")) {
-        printf("%s %s\n", frontend ? "Cafe" : "rpx-runtime", cafe_version);
+        printf("Cafe %s\n", cafe_version);
         return 0;
     }
     bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
+    const bool boot = argc == 2 && !strcmp(argv[1], "--boot");
     const bool replay = argc > 1 && !strcmp(argv[1], "--latte-replay");
     latte::ReplayOptions replay_options;
     const bool prepare = (argc == 3 || argc == 4) && !strcmp(argv[1], "--prepare-shaders");
     const unsigned long workers = argc == 4 ? strtoul(argv[3], nullptr, 10) : std::max(1u, std::thread::hardware_concurrency() / 2);
     if (help || (replay ? !parse_replay(argc, argv, replay_options) : argc > 2 && !prepare) || (prepare && (workers < 1 || workers > 64))) {
-        fprintf(help ? stdout : stderr, "usage: %s [--version | bundle directory or program .so]\n"
+        fprintf(help ? stdout : stderr, "usage: %s [--version | --boot | bundle directory or program .so]\n"
                 "       %s --prepare-shaders <bundle directory or program .so> [workers]\n"
                 "       %s --latte-replay <capture> [--passes <count>] [--hash]\n"
-                "%s", argv[0], argv[0], argv[0],
-                frontend ? "Open the title library or run the specified bundle directly.\n"
-                           "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n"
-                         : "Boot the system or run a bundle with SDL. Set SDL_VIDEO_DRIVER=offscreen for headless use.\n");
+                "Open the library, boot the system with --boot, or run a bundle directly.\n"
+                "SDL_VIDEO_DRIVER=offscreen runs without a window and skips the library.\n",
+                argv[0], argv[0], argv[0]);
         return help ? 0 : 2;
     }
     clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
@@ -1760,7 +1756,7 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
     package::export_environment(platform::executable_path(), platform::user_directory(platform::UserDirectory::Cache));
     if (prepare) {
         const std::string program = program_path(argv[2]);
-        isolate_title(program, false);
+        isolate_title(program);
         const uint64_t title = load_program(program)->title_id;
         return gx2::prepare_shaders(title, title_directories(title), unsigned(workers));
     }
@@ -1777,8 +1773,8 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
         return 2;
     }
     // Found before the lock, which does not let a title list the folder.
-    const std::string bundle = argc == 1 ? "" : program_path(argv[1]);
-    if (!window) isolate_title(bundle, !display::offscreen());
+    const std::string bundle = argc == 1 || boot ? "" : program_path(argv[1]);
+    if (!window) isolate_title(bundle);
     else if (const auto *choice = getenv("RECOMP_ISOLATION"); choice && !strcmp(choice, "0"))
         setenv("RECOMP_NETWORK", "0", 1);
     else configure_driver_cache(gx2::vk::latte_cache_directory().string());
@@ -1796,7 +1792,7 @@ int runtime_main(int argc, char **argv, const CafeFrontend *frontend) {
         library.isolation_problem = isolation::problem();
         library.boot = [program, bundle] {
             std::thread([program, bundle] {
-                if (const auto error = isolate_title(bundle, false, true); !error.empty()) fatal("%s", error.c_str());
+                if (const auto error = isolate_title(bundle, true); !error.empty()) fatal("%s", error.c_str());
                 start_console(program());
             }).detach();
         };
