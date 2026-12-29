@@ -48,15 +48,18 @@ export CMAKE_TOOLCHAIN_FILE=$repo/build/windows/toolchain.cmake
 cat >"$CMAKE_TOOLCHAIN_FILE.new" <<EOF
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
-set(CMAKE_C_COMPILER $CC)
-set(CMAKE_CXX_COMPILER $CXX)
-set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+# Full paths, or the prefix below finds a MinGW in the build machine's /bin first.
+set(CMAKE_C_COMPILER $(type -P $CC))
+set(CMAKE_CXX_COMPILER $(type -P $CXX))
+set(CMAKE_RC_COMPILER $(type -P x86_64-w64-mingw32-windres))
 set(CMAKE_CXX_FLAGS_INIT "$CPPFLAGS")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "$LDFLAGS")
 set(CMAKE_FIND_ROOT_PATH "$root/ucrt64")
 # Search the top of each root, including Qt's Linux root when it looks for build tools.
 set(CMAKE_PREFIX_PATH "/")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+# The prefix above would also add the packages in the build machine's /lib/pkgconfig.
+set(PKG_CONFIG_USE_CMAKE_PREFIX_PATH OFF)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
