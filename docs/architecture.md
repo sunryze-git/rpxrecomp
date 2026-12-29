@@ -4,7 +4,7 @@ A Wii U title runs on the PowerPC side of the console, under Cafe OS. It asks IO
 the software on the ARM processor, for services such as opening files and launching
 other titles.
 
-rpxrecomp translates the title, its libraries and selected IOSU processes into LLVM IR and C.
+rpxrecomp translates the title, its libraries and selected IOSU processes into LLVM IR.
 The runtime loads the compiled code and implements both kernels. For example,
 the console's own management process (MCP) handles title launches, while host code
 handles filesystem requests.
@@ -53,7 +53,7 @@ from graphics.
 ![RPX and RPL files and the decrypted fw.img body become LLVM IR, then set.so and iosu.so, which cafe loads.](architecture-build.svg)
 
 A [bundle](usage.md#what-a-bundle-holds) contains a compiled program and the files it needs.
-The recompiler writes a Makefile for each bundle, and the program as LLVM IR.
+For each bundle, the recompiler writes a Makefile and emits the program as LLVM IR.
 Clang builds:
 
 | Output | Holds |

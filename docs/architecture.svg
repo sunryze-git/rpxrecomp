@@ -39,7 +39,7 @@
   <text x="660" y="138" class="mid guest-ink">MCP, ACP, FPD and AUXIL by default</text>
   <rect class="guest" x="18" y="164" width="364" height="68" rx="8"/>
   <text x="200" y="194" class="name mid guest-ink">Recompiled libraries</text>
-  <text x="200" y="216" class="mid guest-ink">coreinit, and GX2 in real mode</text>
+  <text x="200" y="216" class="mid guest-ink">coreinit, GX2 and AddrLib</text>
   <rect class="host" x="478" y="164" width="364" height="68" rx="8"/>
   <text x="660" y="194" class="name mid host-ink">Host services</text>
   <text x="660" y="216" class="mid host-ink">File system, sockets and offline services</text>

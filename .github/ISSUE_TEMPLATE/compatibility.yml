@@ -37,7 +37,7 @@ body:
     id: environment
     attributes:
       label: Host and settings
-      description: Include OS, CPU, GPU, driver, GX2 mode and any settings you changed.
+      description: Include OS, CPU, GPU, driver, Renderer mode and any settings you changed.
     validations:
       required: true
   - type: textarea

@@ -523,7 +523,7 @@ target/release/rpxrecomp mod path/to/mod
 | `set.sources` | The SHA-256 and path of each RPX and RPL the bundle was built from |
 | `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
 | `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
-| `build` | A list of the files the recompiler made, so it never replaces others. With `--keep-build`, also the generated LLVM IR and C, objects and Makefile |
+| `build` | A list of the files the recompiler made, so it never replaces others. With `--keep-build`, also the generated LLVM IR, objects and Makefile |
 
 Cafe is built by `runtime/host.mk` in `build/recomp/host` (or `HOST=...`). It accepts a bundle directory or a `.so`.
 
@@ -618,9 +618,9 @@ On arm64 Linux, including the Steam Frame:
   from `snd_core.rpl` alongside the host mixer. Rebuild existing bundles to include these libraries.
 - **`vol` without `--nand`.** An existing `vol` is kept, because the program writes its saves there.
   Delete it to copy fresh data. On btrfs and XFS the copies share data with the dump.
-- **Rebuilds.** Every build compiles everything again, unless you pass `--keep-build` with `-o`. It keeps
-  the generated files in the output, and the next build with it recompiles only the objects that changed.
-  `--no-build` stops before `make`.
+- **Rebuilds.** With `--keep-build` and `-o`, generated LLVM IR, objects and the Makefile stay in the
+  output, so the next build can recompile only changed objects. Linux game builds also reuse verified
+  objects from the shared cache described above. `--no-build` stops before `make`.
 
 ### Homebrew
 

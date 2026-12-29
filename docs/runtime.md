@@ -89,8 +89,9 @@ Saves stay, and a failure keeps the installed one. The same files again copy not
 what `nand.json` lacks. The dump cannot overlap the installed title. The title's folder and those
 above it, up to the NAND's own, cannot be links. The NAND itself can be one.
 
-**Input.** A game, update or DLC dump with `code`, `content` and `meta`. It needs `code/app.xml`
-and, except for DLC, an RPX. `code/title.tmd` is optional.
+**Input.** A game, update or DLC dump with `code`, `content` and `meta`. Its title ID comes from
+`code/app.xml` or the title-directory path (`<high>/<low>`). Except for DLC, it also needs an RPX.
+`code/title.tmd` is optional.
 
 **Ticket.** `install` requires the title's ES ticket to already exist in `slc/rights/ticket/apps`
 (from the console dump) and adds the title to `slc/rights/sys/title.list`. A title without a ticket

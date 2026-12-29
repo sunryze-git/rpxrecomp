@@ -594,7 +594,7 @@ Checks shader ABI reflection, raster readbacks, descriptor lifetimes and both sc
 
 `scripts/render-gate.py` does this:
 
-1. Boots the HOME Menu and Mario Kart 8 sequentially for fixed frame counts with the frame-locked
+1. Boots the Wii U Menu and Mario Kart 8 sequentially for fixed frame counts with the frame-locked
    clock (`RECOMP_FRAME_CLOCK=1`) and `RECOMP_LATTE_FRAME_STATS=1`, on reflinked copies of the virtual
    NAND.
 2. Captures TV and GamePad PNGs at fixed frames.
@@ -645,7 +645,7 @@ make -C tests check-ppc-diff
 
 Included in `scripts/check.sh`. It does this:
 
-1. Generates recompiled C functions from raw 32-bit PowerPC machine code through the real translator
+1. Generates LLVM IR functions from raw 32-bit PowerPC machine code through the real translator
    (`src/bin/ppc_diff_gen.rs`).
 2. Compiles them with `runtime/recomp.mk` flags.
 3. Compares full register, flag, FPSCR and memory state against an independent PowerPC 750CL

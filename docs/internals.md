@@ -92,7 +92,9 @@ Parts of `runtime/*.cpp`:
 | `input.cpp` | Input |
 | `ppc_interpreter.cpp` | Runs the code a title generates ([generated code](#generated-code)) |
 
-The rest of `runtime/*.cpp` covers guest memory, threads, heaps, the filesystem and the implemented library functions. An import with no implementation logs once and returns 0.
+The rest of `runtime/*.cpp` covers guest memory, threads, heaps, the filesystem and the implemented library functions. By default, the runtime logs each missing import once.
+Filesystem calls that return a status report an unsupported command. Other missing imports return 0.
+Set `RECOMP_FAIL_ON_UNIMPLEMENTED=1` to abort on the first missing import. See [known limits](limits.md).
 
 ## Instruction semantics
 
