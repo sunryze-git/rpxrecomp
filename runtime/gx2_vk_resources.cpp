@@ -2431,10 +2431,7 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
     // As a store would, give up the bytes the CPU wrote since the last check. That can add planes.
     for (auto span : surface_spans(s))
         if (span.size)
-            for (auto part : claim_written(span,nullptr)) {
-                target.owned.remove(part);
-                cpu_claims.push_back(part);
-            }
+            for (auto part : claim_written(span,nullptr)) target.owned.remove(part);
     const uint64_t planes = target.reload;
     collect();
     if (!covered) return false;
