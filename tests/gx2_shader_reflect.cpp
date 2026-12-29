@@ -24,6 +24,7 @@ constexpr uint16_t kOpTypeArray = 28;
 constexpr uint16_t kOpTypeRuntimeArray = 29;
 constexpr uint16_t kOpTypeStruct = 30;
 constexpr uint16_t kOpTypePointer = 32;
+constexpr uint16_t kOpFunctionParameter = 55;
 constexpr uint16_t kOpVariable = 59;
 constexpr uint16_t kOpLoad = 61;
 constexpr uint16_t kOpStore = 62;
@@ -238,7 +239,7 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
         if (op == kOpVariable && wc >= 4) {
             value_types[insn[2]] = insn[1];
         } else if ((op == 65 /* OpAccessChain */ || op == 124 /* OpBitcast */ || op == kOpLoad ||
-                    op == 54 /* OpFunctionParameter */) && wc >= 3) {
+                    op == kOpFunctionParameter) && wc >= 3) {
             value_types[insn[2]] = insn[1];
         }
         if (op == kOpLoad && wc >= 4) {

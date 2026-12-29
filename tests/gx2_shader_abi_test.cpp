@@ -2247,6 +2247,23 @@ void test_negative_mismatched_offset() {
     std::puts("gx2_shader_abi_test: negative mismatched-offset check failed as intended");
 }
 
+void test_physical_pointer_parameter_alignment() {
+    // Only the instruction sequence the reflector needs. Both accesses use parameter %3 directly.
+    const uint32_t words[] = {
+        0x07230203u, 0x00010500u, 0, 6, 0,
+        (4u << 16) | 32, 2, 5349, 1,     // %2 = OpTypePointer PhysicalStorageBuffer %1
+        (3u << 16) | 55, 2, 3,           // %3 = OpFunctionParameter %2
+        (4u << 16) | 61, 1, 4, 3,        // %4 = OpLoad %1 %3 without Aligned
+        (5u << 16) | 62, 3, 4, 2, 2,     // OpStore %3 %4 Aligned 2
+        (6u << 16) | 61, 1, 5, 3, 2, 4,  // %5 = OpLoad %1 %3 Aligned 4
+        (5u << 16) | 62, 3, 5, 2, 4,     // OpStore %3 %5 Aligned 4
+    };
+    const auto reflected = gx2::abi::reflect_spirv_module(words);
+    assert(reflected.error.empty());
+    assert(reflected.unaligned_physical_mem_ops == 1);
+    assert(reflected.invalid_alignment_physical_mem_ops == 1);
+}
+
 void test_fetch_and_constant_blocks() {
     // Verify ABI pack helpers for packed/endian-swapped/integer/signed-base/step-rate/missing fetches.
     uint32_t f_packed = gx2::abi::pack_fetch_format(0x1Bu, gx2::abi::FetchNumFormat::Integer, true, 2u, true,
@@ -6398,6 +6415,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    test_physical_pointer_parameter_alignment();
     test_sample_vs_and_ps();
     test_interpolation_and_conflicts();
     test_duplicate_vs_semantics_and_bindless_views();
