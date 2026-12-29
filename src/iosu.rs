@@ -1562,6 +1562,149 @@ pass{check}:"
 
     const TRAP: &str = "call void @llvm.trap() unreachable";
 
+    #[test]
+    fn register_shifts_use_the_low_byte_and_preserve_carry_at_zero() {
+        // MOVS r0, r1, <shift> r2. Each column is (result, carry).
+        let mut img = image(
+            &[
+                0xe1b00211, 0xe12fff1e, 0xe1b00231, 0xe12fff1e, 0xe1b00251, 0xe12fff1e, 0xe1b00271,
+                0xe12fff1e,
+            ],
+            &[],
+        );
+        for entry in [0x1008, 0x1010, 0x1018] {
+            img.launches.push(Launch {
+                pid: 10,
+                entry,
+                ..Launch::default()
+            });
+        }
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        let x = 0x80000001;
+        let rows = [
+            (0, [(x, 1); 4]),
+            (
+                1,
+                [(2, 1), (0x40000000, 1), (0xc0000000, 1), (0xc0000000, 1)],
+            ),
+            (31, [(0x80000000, 0), (1, 0), (u32::MAX, 0), (3, 0)]),
+            (32, [(0, 1), (0, 1), (u32::MAX, 1), (x, 1)]),
+            (33, [(0, 0), (0, 0), (u32::MAX, 1), (0xc0000000, 1)]),
+            (255, [(0, 0), (0, 0), (u32::MAX, 1), (3, 0)]),
+            (256, [(x, 1); 4]),
+        ];
+        let mut states = Vec::new();
+        for (amount, results) in rows {
+            for (k, (value, carry)) in results.into_iter().enumerate() {
+                states.push((
+                    0x1000 + 8 * k as u32,
+                    [(1, x), (2, amount), (18, 1)],
+                    [(0, value), (18, carry)],
+                ));
+            }
+        }
+        let cases = states
+            .iter()
+            .map(|(entry, input, expected)| (*entry, input.as_slice(), expected.as_slice()))
+            .collect::<Vec<_>>();
+        execute(&program, TRAP, &cases);
+    }
+
+    #[test]
+    fn arithmetic_shifts_saturation_and_unaligned_memory() {
+        // ADDS, MOVS with a register LSL, QADD, STR, LDRSB, LDRH, BX LR.
+        let img = image(
+            &[
+                0xe0910002, 0xe1b03411, 0xe1025051, 0xe5865001, 0xe1d670d1, 0xe1d680b3, 0xe12fff1e,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        execute(
+            &program,
+            TRAP,
+            &[
+                (
+                    0x1000,
+                    &[(1, 0x7fffffff), (2, 1), (4, 32), (6, 0x2000)],
+                    &[
+                        (0, 0x80000000),
+                        (3, 0),
+                        (5, 0x7fffffff),
+                        (7, 127),
+                        (8, 65535),
+                        (16, 0),
+                        (17, 1),
+                        (18, 1),
+                        (19, 1),
+                        (20, 1),
+                    ],
+                ),
+                (
+                    0x1000,
+                    &[(1, 0x80000000), (2, 0xffffffff), (4, 33), (6, 0x2000)],
+                    &[
+                        (0, 0x7fffffff),
+                        (3, 0),
+                        (5, 0x80000000),
+                        (7, 0xffffff80),
+                        (8, 0),
+                        (18, 0),
+                        (19, 1),
+                        (20, 1),
+                    ],
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn thumb_shift_carry_and_conditional_return() {
+        // LSLS r0,r1,#1; ADCS r0,r2; BX LR.
+        let mut img = image(&[], &[0x0048, 0x4150, 0x4770]);
+        img.launches[0].entry = 0x1001;
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        execute(
+            &program,
+            TRAP,
+            &[(
+                0x1001,
+                &[(1, 0x80000001), (2, 4), (14, 0x5001)],
+                &[(0, 7), (15, 0x5001), (18, 0)],
+            )],
+        );
+        let img = image(&[0x012fff1e, 0xe3a0002a, 0xe12fff1e], &[]);
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        execute(
+            &program,
+            TRAP,
+            &[
+                (0x1000, &[(17, 1), (14, 9)], &[(0, 0), (15, 9)]),
+                (0x1000, &[], &[(0, 42)]),
+            ],
+        );
+    }
+
+    #[test]
+    fn mismatched_return_skips_the_callers_continuation() {
+        // The callee replaces LR, so the caller must not execute MOV r0,#42.
+        let img = image(
+            &[0xeb000001, 0xe3a0002a, 0xe12fff1e, 0xe3a0e080, 0xe12fff1e],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        execute(&program, TRAP, &[(0x1000, &[], &[(0, 0), (15, 128)])]);
+    }
+
+    #[test]
+    fn false_predicates_skip_unsupported_instructions_and_bad_branches() {
+        // EQ guards an unsupported coprocessor instruction and an out-of-image branch.
+        let img = image(&[0x0e000000, 0x0a000100, 0xe3a0002a, 0xe12fff1e], &[]);
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert!(program.functions[0].lines[&0x1000].ops.traps());
+        execute(&program, TRAP, &[(0x1000, &[(14, 8)], &[(0, 42), (15, 8)])]);
+    }
+
     // push {lr}; <define r3>; mov lr, pc; bx r3; add r0, r0, #1; pop {pc}. callee: mov r0, #41; bx lr.
     fn linked_bx(define: &[u32]) -> Image {
         let mut code = vec![0xE92D_4000];
