@@ -26,6 +26,7 @@
 #else
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -838,12 +839,14 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     // Titles are built for the Cafe that is open. Replacing it would make the user restart it.
     values.insert("RPX_SKIP_HOST", "1");
     for (const QString &entry : environment) values.insert(entry.section('=', 0, 0), entry.section('=', 1));
+    const bool playing = compiling() && session_active && !for_running;
+    if (playing) values.insert("JOBS", "1");
     process->setProcessEnvironment(values);
     // In a process group of their own, so that cancel reaches everything they start.
 #ifndef Q_OS_WIN
-    process->setChildProcessModifier([isolated = preparing, background = compiling()] {
+    process->setChildProcessModifier([isolated = preparing, background = compiling(), playing] {
         if (background) {
-            [[maybe_unused]] const int priority = nice(10);
+            [[maybe_unused]] const int priority = nice(playing ? 19 : 10);
         }
         setpgid(0, 0);
 #ifdef Q_OS_LINUX
@@ -852,10 +855,12 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
 #endif
     });
 #else
-    if (compiling()) process->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
-        args->flags |= BELOW_NORMAL_PRIORITY_CLASS;
+    if (compiling()) process->setCreateProcessArgumentsModifier([playing](QProcess::CreateProcessArguments *args) {
+        args->flags |= playing ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS;
     });
 #endif
+    // Play can arrive before the child has created its process group.
+    connect(process, &QProcess::started, this, &NandStore::deprioritizeBuild);
     connect(process, &QProcess::readyRead, this, [this] {
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
@@ -1305,9 +1310,25 @@ std::optional<QString> NandStore::compiledMods(const QString &id) {
     return mods.toString();
 }
 
+void NandStore::deprioritizeBuild() {
+    if (!session_active || for_running || !compiling() || !process || process->state() != QProcess::Running) return;
+    const auto pid = process->processId();
+    if (pid <= 0) return;
+#ifdef Q_OS_WIN
+    if (HANDLE child = OpenProcess(PROCESS_SET_INFORMATION, FALSE, DWORD(pid))) {
+        SetPriorityClass(child, IDLE_PRIORITY_CLASS);
+        CloseHandle(child);
+    }
+#else
+    // Include compiler children already running. Raising priority again can require privileges.
+    if (setpriority(PRIO_PGRP, id_t(pid), 19) != 0) report("Could not lower build priority during play.");
+#endif
+}
+
 void NandStore::setSessionActive(bool active) {
     if (session_active == active) return;
     session_active = active;
+    if (active) deprioritizeBuild();
     emit changed();
     // Give a title switch its chance to launch before resuming queued imports.
     if (!active) QMetaObject::invokeMethod(this, &NandStore::dispatch, Qt::QueuedConnection);

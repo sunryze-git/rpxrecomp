@@ -274,6 +274,7 @@ private:
     static QString describePhase(const QString &word);
     JobManager jobs;
     bool session_active = false, dispatching = false, skip_shaders = false, system_apps_only = false;
+    void deprioritizeBuild();
     void dispatch();
     void tryLaunchReady();
     void startPlay(const JobManager::Job &job);

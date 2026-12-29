@@ -259,8 +259,13 @@ each game's progress. Cafe runs one build at a time. A game that is ready can st
 game compiles. Copying into console storage and replacing shared system files must finish first.
 
 Press **Play** to move a waiting game to the front or use its build in progress. Only the last game
-you requested starts automatically. Other builds stay in the queue. Cafe runs builds at lower CPU
-priority and waits until you stop playing before starting another import.
+you requested starts automatically. If another game is running, Cafe offers **Play** when the build
+finishes and asks before switching games.
+
+During play, Cafe lowers the CPU priority of background builds and starts new ones with one compiler
+job. A build already in progress keeps its worker count. The lower priority lasts until that command
+ends. Builds requested by the running game can start with the usual parallelism. Imports wait until
+you stop playing.
 
 | Item | Behavior |
 |---|---|

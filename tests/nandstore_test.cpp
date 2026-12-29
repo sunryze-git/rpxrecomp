@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cassert>
 #ifndef Q_OS_WIN
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -984,6 +985,7 @@ int main(int argc, char **argv) {
 )sh"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
                 "  [ \"$RPX_SKIP_HOST\" = 1 ] || { echo 'this would replace the open Cafe'; exit 1; }\n"
+                "  [ -z \"$FAKE_PRIORITY\" ] || exec sleep 30\n"
                 "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
                 "fi\n");
     // What every title needs is compiled.
@@ -1205,6 +1207,24 @@ int main(int argc, char **argv) {
     waiting.exec();
     assert(message == "Gambit: The Game is ready to play." && importer.rebuildingName() == "Gambit: The Game");
     NandStore::nameOf = {};
+
+#ifdef Q_OS_LINUX
+    // A build already running drops priority when play starts. New builds also limit make.
+    qputenv("FAKE_PRIORITY", "1");
+    for (bool alreadyPlaying : {false, true}) {
+        importer.setSessionActive(alreadyPlaying);
+        importer.rebuildTitle("0005000012345600", "Gambit");
+        auto *child = importer.findChildren<QProcess *>().last();
+        assert(child->waitForStarted(5000) && child->processId() > 0);
+        importer.setSessionActive(true);
+        assert(getpriority(PRIO_PROCESS, child->processId()) == 19);
+        if (alreadyPlaying) assert(child->processEnvironment().value("JOBS") == "1");
+        importer.cancel();
+        waiting.exec();
+    }
+    importer.setSessionActive(false);
+    qunsetenv("FAKE_PRIORITY");
+#endif
 
     // Play starts a title that can run, without running anything.
     QStringList launched;
