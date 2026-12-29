@@ -3269,7 +3269,8 @@ Resources::TargetWatch::TargetWatch(WriteTracker &tracker, const Surface &s, uin
         } else {
             for (size_t i = 0; i < count; ++i) {
                 const auto part = plane.page(i);
-                plane.pages[i] = {tracker.hash_page(part,MEM(part.addr),false,hashed_bytes), 0};
+                hashed_bytes += part.size;
+                plane.pages[i] = {hash_bytes(MEM(part.addr),part.size), 0};
             }
         }
     }
@@ -3373,7 +3374,8 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
                 continue;
             }
             auto &old = plane.pages[i];
-            const auto hash = tracker.hash_page(part,bytes,false,hashed_bytes);
+            hashed_bytes += part.size;
+            const auto hash = hash_bytes(bytes,part.size);
             if (hash != old.hash) {
                 if (patch_layers(part,bytes)) {
                     old.hash = hash;

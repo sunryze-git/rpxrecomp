@@ -8,6 +8,7 @@
 #include <bit>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 namespace gx2::vk {
@@ -434,9 +435,6 @@ class Resources {
         } transcode;
         std::array<ViewMemo, 2> view_memos{};
         uint8_t view_memo_pos{};
-        uint32_t cached_fmt_raw{};
-        VkFormat cached_fmt_vk = VK_FORMAT_UNDEFINED;
-        uint64_t fast_written_epoch{};
     };
     struct TextureBucket {
         Cached primary;

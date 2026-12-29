@@ -18,7 +18,6 @@
 #include <mutex>
 #include <span>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 #if defined(__x86_64__) && defined(__GNUC__)
@@ -406,8 +405,6 @@ class WriteTracker {
     std::vector<uint64_t> page_write;
     std::vector<uint64_t> page_observed_write;
     std::vector<uint64_t> group_write;
-    struct Fingerprint { uint64_t epoch = UINT64_MAX, hash{}; };
-    std::unordered_map<uint32_t,Fingerprint> fingerprints;
     uint64_t generation{};
     uint64_t scans{};
     std::atomic<uint64_t> current_frame{1};
@@ -1892,7 +1889,6 @@ public:
                 baseline_valid[p] = 0;
                 stable_frames[p] = 0;
                 stable_last_frame[p] = 0;
-                fingerprints.erase(uint32_t(p));
             }
 #ifdef __linux__
             if (sync_mode) {
@@ -2248,19 +2244,6 @@ public:
         }
         return last;
     }
-    uint64_t hash_page(TextureSpan part, const uint8_t *data, bool tracked, uint64_t &hashed_bytes) {
-        if (tracked && part.size == kBlockBytes) {
-            auto &fingerprint = fingerprints[part.addr/kBlockBytes];
-            const auto epoch = page_epoch(part.addr);
-            if (fingerprint.epoch != epoch) {
-                hashed_bytes += part.size;
-                fingerprint = {epoch,hash_bytes(data,part.size)};
-            }
-            return fingerprint.hash;
-        }
-        hashed_bytes += part.size;
-        return hash_bytes(data,part.size);
-    }
 
 #ifdef __linux__
     void invalidate_texture_checks() { ++texture_epoch; }
@@ -2578,10 +2561,6 @@ public:
     std::span<uint8_t> baseline_pages() { return {}; }
     size_t next_written_page(size_t, size_t last, uint64_t) const { return last; }
     size_t next_written_or_hot_page(size_t, size_t last, uint64_t) const { return last; }
-    uint64_t hash_page(TextureSpan part, const uint8_t *data, bool, uint64_t &hashed_bytes) {
-        hashed_bytes += part.size;
-        return hash_bytes(data,part.size);
-    }
     Dirty written(TextureSpan, uint64_t * = nullptr, bool *scan_ok = nullptr) {
         if (scan_ok) *scan_ok = false;
         return Dirty::Image;
