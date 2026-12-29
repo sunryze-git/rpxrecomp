@@ -587,7 +587,7 @@ $(BUILD)/crashreport_test: crashreport_test.cpp ../ui/crashreport.cpp ../ui/cras
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core)
 
-$(BUILD)/session_test: session_test.cpp qt_write.h ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
+$(BUILD)/session_test: session_test.cpp qt_write.h ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/discord_icons.h ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan) -lpthread -ldl
 
 .PHONY: check-console-cli
@@ -605,7 +605,7 @@ $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
 	{ echo "module Cafe.Ui"; for file in $(basename $(notdir $^)); do \
 	    case $$file in Theme|GameOptionList) printf 'singleton ' ;; esac; echo "$$file 1.0 $$file.qml"; done; } > $@
 
-$(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h ../ui/stores.cpp $(BUILD)/moc_stores.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/modcatalog.cpp ../platform/consolestore.cpp ../platform/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore modcatalog consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
+$(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h ../ui/stores.cpp $(BUILD)/moc_stores.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/discord_icons.h ../ui/titles.cpp ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/modcatalog.cpp ../platform/consolestore.cpp ../platform/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore modcatalog consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6QuickTest Qt6Test vulkan) -lpthread -ldl
 
 $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir
@@ -614,7 +614,7 @@ $(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUI
 $(BUILD)/guestview_test: guestview_test.cpp ../ui/guestview.cpp ../ui/mousecapture.cpp ../ui/mousecapture.h ../ui/remote.cpp $(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp ../runtime/performance.h
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network Qt6Test vulkan)
 
-$(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h
+$(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord_icons.h ../ui/discord.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Network)
 

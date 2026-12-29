@@ -128,7 +128,7 @@ void Session::forgetCompile() {
 
 void Session::started() {
     refresh();
-    discord.play(title());
+    discord.play(title(), shown ? shown : launched_id);
     if (!std::exchange(waiting, false)) return;
     emit startingChanged();
 }
@@ -142,7 +142,7 @@ void Session::refresh() {
     shown = id;
     shown_name = TitleLibrary::name(id);
     emit titleChanged();
-    if (changed) discord.play(title());
+    if (changed) discord.play(title(), id);
 }
 
 bool Session::failedUncompiled() const { return !uncompiled_title(failure).isEmpty(); }

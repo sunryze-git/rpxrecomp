@@ -47,21 +47,36 @@ int main(int argc, char **argv) {
         assert(args["pid"].toInteger() == app.applicationPid());
         return args["activity"].toObject();
     };
-    assert(activity()["details"] == "Browsing the library");
+    const auto library = activity();
+    assert(library["name"] == "Cafe" && library["details"] == "Browsing the library" && !library.contains("timestamps"));
+    const auto fallback = library["assets"].toObject();
+    assert(fallback["large_image"] == "https://raw.githubusercontent.com/sunryze-git/rpxrecomp/main/docs/discord/cafe.png"
+           && !fallback.contains("small_image"));
     peer->write(QByteArray::fromHex("03000000 02000000") + "{}");
     readFrame(peer, 4);
-    presence.play("Test 🎮");
+    presence.play("Test 🎮", 0x000500001010ec00);
     const auto playing = activity();
     assert(playing["details"] == "Test 🎮" && playing["timestamps"].toObject()["start"].toInteger() > 0);
+    const auto assets = playing["assets"].toObject();
+    assert(assets["large_image"].toString().endsWith("/icons/000500001010EC00.png") && assets["large_text"] == "Test 🎮");
+    assert(assets["small_image"] == fallback["large_image"] && assets["small_text"] == "Cafe");
     peer->abort();
     peer = accept();
     assert(activity() == playing);
-    presence.play({});
+    presence.play("Second game", 0x0005000010176900);
+    assert(activity()["assets"].toObject()["large_image"].toString().endsWith("/icons/0005000010176900.png"));
+    presence.play("Unlisted game", 0x0005000010ffffff);
+    assert(activity()["assets"].toObject() == fallback);
+    presence.play("Other title type", 0x0005000e1010ec00);
+    assert(activity()["assets"].toObject() == fallback);
+    presence.play({}, 0);
     assert(activity()["details"] == "Playing a Wii U game");
     // Back in the library, the title and its time go.
+    presence.play("Test", 0x000500001010ec00);
+    assert(activity()["assets"].toObject().contains("small_image"));
     presence.browse();
     const auto browsing = activity();
-    assert(browsing["details"] == "Browsing the library" && !browsing.contains("timestamps"));
+    assert(browsing == library);
     presence.setEnabled(false);
     assert(QTest::qWaitFor([&] { return peer->state() == QLocalSocket::UnconnectedState; }, 2000));
 }

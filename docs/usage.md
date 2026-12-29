@@ -412,6 +412,11 @@ Cafe connects to the local Discord desktop client and retries if it is closed.
 | The game ends | "Browsing the library" |
 | **Share activity** turned off | Disconnects immediately |
 
+Discord shows the game's Wii U icon with a small Cafe badge when the title ID is in the
+[WiiUPresence-Icons collection](https://github.com/gamalamzizz-dev/WiiUPresence-Icons/tree/363f357397b7/icons).
+The library and unlisted titles use the Cafe icon. Discord loads the images from GitHub. The game
+icon URL includes the title ID. Cafe never uploads your local icons or screenshots.
+
 ## Using the platform without Cafe
 
 On Linux, `make services runtime` builds the command line and both helpers without Qt Quick,

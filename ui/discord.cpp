@@ -1,4 +1,5 @@
 #include "discord.h"
+#include "discord_icons.h"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -8,10 +9,17 @@
 #include <QSignalBlocker>
 #include <QUuid>
 #include <QtEndian>
+#include <algorithm>
 
 namespace {
 QByteArray json(const QJsonObject &object) {
     return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+QString gameIcon(quint64 id) {
+    if ((id >> 32) != 0x00050000 || !std::ranges::binary_search(discordIcons, quint32(id))) return {};
+    return QStringLiteral("https://raw.githubusercontent.com/gamalamzizz-dev/WiiUPresence-Icons/363f357397b7/icons/%1.png")
+        .arg(QString::number(id, 16).rightJustified(16, '0').toUpper());
 }
 } // namespace
 
@@ -77,12 +85,14 @@ void DiscordPresence::retry() {
 }
 
 void DiscordPresence::browse() {
+    game = 0;
     started = 0;
     details = "Browsing the library";
     if (ready) publish();
 }
 
-void DiscordPresence::play(const QString &title) {
+void DiscordPresence::play(const QString &title, quint64 titleId) {
+    game = titleId;
     started = QDateTime::currentSecsSinceEpoch();
     details = title.isEmpty() ? "Playing a Wii U game" : title;
     if (details.size() < 2) details.prepend("Playing ");
@@ -92,7 +102,14 @@ void DiscordPresence::play(const QString &title) {
 }
 
 void DiscordPresence::publish() {
-    QJsonObject activity{{"details", details}};
+    const QString cafe = "https://raw.githubusercontent.com/sunryze-git/rpxrecomp/main/docs/discord/cafe.png";
+    const QString image = gameIcon(game);
+    QJsonObject assets{{"large_image", cafe}, {"large_text", "Cafe"}};
+    if (!image.isEmpty()) {
+        assets = {{"large_image", image}, {"large_text", details},
+                  {"small_image", cafe}, {"small_text", "Cafe"}};
+    }
+    QJsonObject activity{{"name", "Cafe"}, {"details", details}, {"assets", assets}};
     if (started) activity["timestamps"] = QJsonObject{{"start", started}};
     QJsonObject args{{"pid", QCoreApplication::applicationPid()}, {"activity", activity}};
     send(1, json({{"cmd", "SET_ACTIVITY"}, {"args", args}, {"nonce", QUuid::createUuid().toString(QUuid::WithoutBraces)}}));

@@ -11,7 +11,7 @@ public:
     bool enabled() const { return on; }
     void setEnabled(bool value);
     void browse();
-    void play(const QString &title);
+    void play(const QString &title, quint64 titleId);
 
 private:
     void connectNext();
@@ -24,6 +24,7 @@ private:
     QTimer timer;
     QByteArray input;
     QString details;
+    quint64 game = 0;
     qint64 started = 0;
     int endpoint = 0;
     bool on = false, ready = false;
