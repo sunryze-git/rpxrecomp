@@ -177,6 +177,53 @@ static void test_read_write(const fs::path &base) {
     CHECK(db.read("demo.count", 4) == std::vector<uint8_t>(4, 0));
 }
 
+static void test_failed_save_retries(const fs::path &base) {
+    const uint8_t value[] = {7};
+    const std::string name = "demo.value";
+    for (bool batch : {false, true}) {
+        const auto slc = base / (batch ? "retry-batch" : "retry");
+        const auto file = slc / "proc/prefs/demo.xml", temporary = slc / "proc/prefs/tmp/demo.xml";
+        UcDb db(slc.string());
+        auto write = [&] {
+            if (!batch) return db.write(name, UcType::UnsignedByte, 1, value);
+            UcDb::WriteOp op{name, UcType::UnsignedByte, 1, value};
+            bool result = false;
+            db.write_batch(&op, 1, &result);
+            return result;
+        };
+
+        // A directory in place of the temporary file blocks saves even when running as root.
+        fs::create_directories(temporary);
+        CHECK(!write());
+        CHECK(be(db.read(name, 1)) == 7);
+        CHECK(!write() && !fs::exists(file));
+        fs::remove(temporary);
+        CHECK(write() && slurp(file).find(">7</value>") != std::string::npos);
+
+        fs::create_directory(temporary);
+        CHECK(!db.remove(name));
+        if (batch) db.remove_batch(&name, 1);
+        else CHECK(!db.remove(name));
+        CHECK(slurp(file).find(">7</value>") != std::string::npos);
+        fs::remove(temporary);
+        if (batch) db.remove_batch(&name, 1);
+        else CHECK(db.remove(name));
+        CHECK(fs::is_regular_file(file) && slurp(file).find("<value") == std::string::npos);
+    }
+
+    // An unsuccessful unlink must leave the pending value available for retry.
+    const auto slc = base / "retry-root", file = slc / "proc/prefs/demo.xml";
+    UcDb db(slc.string());
+    fs::create_directories(slc / "proc/prefs/tmp/demo.xml");
+    CHECK(!db.write(name, UcType::UnsignedByte, 1, value));
+    fs::create_directory(file);
+    CHECK(!db.remove("demo"));
+    CHECK(be(db.read(name, 1)) == 7);
+    fs::remove(file);
+    CHECK(db.remove("demo"));
+    CHECK(!db.contains(name));
+}
+
 static void test_volumes(const fs::path &base) {
     fs::path slc = base / "volumes";
     UcDb db(slc.string());
@@ -421,6 +468,7 @@ int main() {
     fs::path base = pattern;
     test_xml(base);
     test_read_write(base);
+    test_failed_save_retries(base);
     test_volumes(base);
     test_defaults_and_overrides(base);
     test_bad_files(base);

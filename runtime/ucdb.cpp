@@ -597,7 +597,10 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
     const std::string *length = node->attribute("length");
     std::vector<uint8_t> bytes = fit(node_type(*node), length ? (uint32_t)strtoul(length->c_str(), nullptr, 10) : 0, data, size);
     if (!seed) overrides_.erase(name);
-    if (!created && bytes == node_bytes(*node)) return true;
+    if (!created && bytes == node_bytes(*node)) {
+        if (file.unsaved) dirty_file = &file;
+        return true;
+    }
     if (created) {
         node->text = render(node_type(*node), bytes, "");
         node->self_closing = node->text.empty();
@@ -642,12 +645,15 @@ bool UcDb::remove_locked(const std::string &name, File *&dirty_file, File *&remo
     removed_file = nullptr;
     ItemName item = split(name);
     if (!item.valid) return false;
+    File &file = open_file(item);
+    if (item.path.empty() && !file.path.empty() && !file.unreadable && unlink(file.path.c_str()) != 0 && errno != ENOENT) {
+        fprintf(stderr, "UC: cannot remove %s: %s\n", file.path.c_str(), strerror(errno));
+        return false;
+    }
     std::erase_if(overrides_, [&](const auto &entry) {
         return entry.first == name || entry.first.compare(0, name.size() + 1, name + ".") == 0;
     });
-    File &file = open_file(item);
     if (item.path.empty()) {
-        if (!file.path.empty() && !file.unreadable) unlink(file.path.c_str());
         file.stamp = file.path.empty() ? Stamp{} : stamp_of(file.path);
         file.unsaved = false;
         file.document = UcXml{};
@@ -658,7 +664,10 @@ bool UcDb::remove_locked(const std::string &name, File *&dirty_file, File *&remo
     }
     UcNode *parent = file.present ? walk(file.document.root, std::vector<std::string>(item.path.begin(), item.path.end() - 1)) : nullptr;
     UcNode *node = parent ? find_child(*parent, item.path.back()) : nullptr;
-    if (!node) return true;
+    if (!node) {
+        if (file.unsaved) dirty_file = &file;
+        return true;
+    }
     auto position = std::find_if(parent->children.begin(), parent->children.end(), [&](const auto &child) { return child.get() == node; });
     std::string closing = node->tail;
     bool was_last = position + 1 == parent->children.end();
