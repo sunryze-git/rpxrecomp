@@ -48,6 +48,7 @@ fn source(url: &str) -> Source {
         server: Server::new(url).unwrap(),
         signer: sha256::digest(&certificate[0x1C8..0x2CC]),
         common: COMMON,
+        meter: None,
     }
 }
 
@@ -147,13 +148,16 @@ fn metadata(version: u16, contents: &[(u16, u64, [u8; 20])]) -> Vec<u8> {
 
 fn ticket() -> Vec<u8> {
     let mut ticket = vec![0; 0x350];
+    ticket[0x1BC] = 1;
+    ticket[0x2A8..0x2AC].copy_from_slice(&0xACu32.to_be_bytes());
     let mut key = TITLE_KEY;
     let mut iv = [0; 16];
     iv[..8].copy_from_slice(&ID.to_be_bytes());
     aes::tests::encrypt(&COMMON, &mut key, iv);
     ticket[0x1BF..0x1CF].copy_from_slice(&key);
     ticket[0x1DC..0x1E4].copy_from_slice(&ID.to_be_bytes());
-    ticket
+    sign(&mut ticket, "XS");
+    [ticket, certificate("XS")].concat()
 }
 
 struct Package {
@@ -165,8 +169,15 @@ struct Package {
 
 /// A title with a plain content and a hashed one, which is longer than one table of hashes covers.
 fn package(version: u16) -> Package {
-    let app = format!("<app><title_version type=\"hexBinary\">{version:04X}</title_version></app>")
-        .into_bytes();
+    let app = format!(
+        "<app><title_id type=\"hexBinary\">{ID:016X}</title_id>\
+         <title_version type=\"hexBinary\">{version:04X}</title_version></app>"
+    )
+    .into_bytes();
+    let program_at = app.len().next_multiple_of(0x20);
+    let mut code = app.clone();
+    code.resize(program_at, 0);
+    code.extend(b"a program");
     let sound: Vec<u8> = (0..17 * 0xFC00u32).map(|i| (i ^ (i >> 8)) as u8).collect();
     let tail = b"at the end".to_vec();
     let mut data = sound.clone();
@@ -174,25 +185,28 @@ fn package(version: u16) -> Package {
     data.resize(tail_at, 0);
     data.extend(&tail);
     let list = fst(&[
-        (1, "code", 0, 3, 0, 0),
+        (1, "code", 0, 4, 0, 0),
         (0, "app.xml", 0, app.len() as u32, 0, 1),
-        (1, "content", 0, 10, 0, 0),
-        (1, "sound", 3, 7, 0, 0),
+        (0, "game.rpx", program_at as u32, 9, 4, 1),
+        (1, "content", 0, 11, 0, 0),
+        (1, "sound", 4, 8, 0, 0),
         (0, "big.bin", 0, sound.len() as u32, 0, 2),
         (0, "tail.bin", tail_at as u32, tail.len() as u32, 4, 2),
         (0x80, "in-the-game.bin", 0, 99, 0, 2),
-        (1, "mount", 3, 9, 0, 0),
-        (0x81, "in-the-game", 3, 10, 0, 0),
+        (1, "mount", 4, 10, 0, 0),
+        (0x81, "in-the-game", 4, 11, 0, 0),
     ]);
     let (list_data, list_hash) = simple(0, &list);
-    let (app_data, app_hash) = simple(1, &app);
+    let (app_data, app_hash) = simple(1, &code);
     let (big_data, tree) = hashed(&data);
     let tmd = metadata(
         version,
         &[
             (0x2001, list.len() as u64, list_hash),
-            (0x2001, app.len() as u64, app_hash),
+            (0x2001, code.len() as u64, app_hash),
             (0x2003, big_data.len() as u64, sha1::digest(&tree)),
+            // No file is in this one, so nothing asks for it.
+            (0x2001, 16, [0; 20]),
         ],
     );
     let files = [
@@ -275,6 +289,101 @@ fn a_title_is_downloaded_decrypted_and_later_updated() {
     assert!(error.contains("older than version 32"), "{error}");
     assert_eq!(title::version_of(&directory), Some(32));
     assert_eq!(entries(&work), [work.join("0005000e")]);
+}
+
+#[test]
+fn a_games_update_is_installed_with_its_ticket() {
+    let game = 0x0005_0000_1234_5600;
+    let scratch = scratch("nus-update");
+    let root = scratch.path.join("nand");
+    let write = |path: &str, data: &[u8]| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    };
+    write(
+        "nand.json",
+        br#"{"layout":2,"seed":{"from":"","files":{}},"migrated":{},"conflicts":{}}"#,
+    );
+    write("slc/rights/sys/cert.sys", &certificate("XS"));
+    let good = package(16).files;
+    let (url, files, requests) = serve(good.clone());
+    let mut source = source(&url);
+    let installed = root.join("mlc/usr/title/0005000e/12345600");
+    let tickets = root.join("slc/rights/ticket");
+    let failed = |reason: &str| {
+        let error = update(&source, game, &root).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert!(!installed.exists() && !tickets.exists());
+        // Nothing stays of the download.
+        let left = entries(&root).into_iter().filter(|path| path.is_dir());
+        assert!(left.eq(["mlc", "slc"].map(|name| root.join(name))));
+    };
+    fs::create_dir(root.join("mlc")).unwrap();
+    failed("not in the console storage");
+    write("mlc/usr/title/00050000/12345600/code/app.xml", b"<app/>");
+    failed("not in the console storage");
+    write("mlc/usr/title/00050000/12345600/code/game.rpx", b"rpx");
+    // While the game runs, nothing is downloaded.
+    requests.lock().unwrap().clear();
+    let lock = nand::lock(&root).unwrap();
+    failed("in use");
+    assert!(requests.lock().unwrap().is_empty());
+    drop(lock);
+    // The server's ticket is checked, since the network can change the parts that the download does not need.
+    files
+        .lock()
+        .unwrap()
+        .get_mut(&format!("{ID:016x}/cetk"))
+        .unwrap()[0x1D8] = 0x41;
+    failed("Nintendo's signature");
+    files.lock().unwrap().clear();
+    failed("no update for this game");
+    assert!(source.newest(ID).unwrap().is_none());
+
+    *files.lock().unwrap() = good;
+    requests.lock().unwrap().clear();
+    source.meter = Some(Meter::default());
+    let first = update(&source, game, &root).unwrap();
+    let meter = source.meter.take().unwrap();
+    assert!(meter.total.get() > 0 && meter.before == meter.total);
+    assert_eq!(
+        (first.id, first.game, first.action),
+        (ID, Some(game), nand::InstallAction::Installed)
+    );
+    assert_eq!(title::version_of(&installed), Some(16));
+    let file = crate::nand::files_under(&tickets).unwrap();
+    assert_eq!(fs::read(&file[0]).unwrap(), ticket()[..0x350]);
+    // One answer gives the version, so that the server cannot send an older one after it.
+    let mut asked = std::mem::take(&mut *requests.lock().unwrap());
+    let all = asked.len();
+    asked.sort();
+    asked.dedup();
+    assert_eq!((asked.len(), all), (6, 6));
+    // The same version is not downloaded again.
+    requests.lock().unwrap().clear();
+    let again = update(&source, game, &root).unwrap();
+    assert_eq!(again.action, nand::InstallAction::Unchanged);
+    assert_eq!(*requests.lock().unwrap(), [format!("{ID:016x}/tmd")]);
+    // A newer one replaces it, and an older one does not come back.
+    *files.lock().unwrap() = package(32).files;
+    let (_, metadata) = source.newest(ID).unwrap().unwrap();
+    let sizes = files.lock().unwrap();
+    let contents =
+        ["00000100", "00000101", "00000102"].map(|name| sizes[&format!("{ID:016x}/{name}")].len());
+    drop(sizes);
+    assert_eq!(metadata.size(), contents.iter().sum::<usize>() as u64 + 16);
+    let newer = update(&source, game, &root).unwrap();
+    assert_eq!(newer.action, nand::InstallAction::Replaced);
+    *files.lock().unwrap() = package(16).files;
+    update(&source, game, &root).unwrap();
+    assert_eq!(title::version_of(&installed), Some(32));
+    // The update's own program does not stand in for the game's.
+    let program = root.join("mlc/usr/title/00050000/12345600/code/game.rpx");
+    fs::remove_file(&program).unwrap();
+    let error = update(&source, game, &root).unwrap_err();
+    assert!(error.contains("not in the console storage"), "{error}");
+    assert_eq!(crate::nand::files_under(&tickets).unwrap(), file);
 }
 
 #[test]

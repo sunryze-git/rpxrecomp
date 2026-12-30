@@ -20,10 +20,11 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 mod install;
+pub(crate) use install::install_locked;
 pub use install::{InstallAction, Installation, install_title};
 mod saves;
 pub(crate) mod signature;
-mod tickets;
+pub(crate) mod tickets;
 
 pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
        rpxrecomp nand install <title-dir> [<nand>] [--json]
@@ -132,7 +133,16 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             install_title(&paths[0], &root)?.report(&root, json);
             Ok(())
         }
-        ("tickets", 1 | 2) => tickets::add_tickets(&paths[0], &root(1)?),
+        ("tickets", 1 | 2) => {
+            let root = root(1)?;
+            let games = tickets::add_tickets(&paths[0], &root)?;
+            if std::env::var_os("RPX_PROGRESS").is_some() {
+                println!("rpx-progress: tickets {games}");
+            }
+            let s = if games == 1 { "" } else { "s" };
+            println!("{}: added tickets for {games} game{s}", root.display());
+            Ok(())
+        }
         ("migrate", 1 | 2) => migrate(&paths[0], &root(1)?),
         ("verify", 0 | 1) => verify(&root(0)?),
         ("upgrade", 0 | 1) => upgrade(&root(0)?, from.as_deref()),
@@ -289,7 +299,7 @@ impl StagedManifest {
 }
 
 /// The lock on a tree, released when dropped.
-struct Lock(File);
+pub(crate) struct Lock(File);
 
 impl Drop for Lock {
     /// A child forked meanwhile shares the open file until it execs, and closing this one alone
@@ -300,7 +310,7 @@ impl Drop for Lock {
 }
 
 /// Takes the lock the runtime takes, so no program runs on the tree meanwhile.
-fn lock(root: &Path) -> Result<Lock, String> {
+pub(crate) fn lock(root: &Path) -> Result<Lock, String> {
     let path = root.join(LOCK);
     let file = File::options()
         .create(true)

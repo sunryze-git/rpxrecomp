@@ -2,7 +2,7 @@
 //! tickets` adds those of games, updates and DLC from another copy of the console's rights, such as one
 //! made after the player bought something. It only adds: whatever the NAND may start before, it may after.
 
-use super::{error, files_under, lock, signature, stage_file};
+use super::{Lock, error, files_under, lock, signature, stage_file};
 use crate::sha1;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -69,6 +69,19 @@ fn console_of(record: &[u8]) -> Option<u32> {
     (id & 0xE000_0000 == 0x4000_0000).then_some(id)
 }
 
+/// The ticket of a title from Nintendo's server, without the certificates after it. A console that installs an
+/// update gets this ticket too. It arrives without TLS, so the storage's certificates have to confirm it.
+pub(crate) fn public_ticket<'a>(file: &'a [u8], id: u64, root: &Path) -> Result<&'a [u8], String> {
+    let path = root.join("slc/rights/sys/cert.sys");
+    let certificates = fs::read(&path).map_err(error(&path))?;
+    tickets(file)
+        .into_iter()
+        .next()
+        .filter(|ticket| ticket_id(ticket) == Some(id) && console_of(ticket).is_none())
+        .filter(|ticket| trust(ticket, &certificates) == 2)
+        .ok_or_else(|| "the ticket from the server does not have Nintendo's signature".into())
+}
+
 /// How far a ticket can be trusted: 0 if it is cut off or the console's software refuses it, 1 if nobody can
 /// tell without its certificate, and 2 if its signature is right.
 fn trust(record: &[u8], certificates: &[u8]) -> u8 {
@@ -112,6 +125,32 @@ fn add(records: &mut Vec<Vec<u8>>, new: &[u8], certificates: &[u8]) -> bool {
     true
 }
 
+/// The records of a ticket file in the NAND, which need not exist.
+fn stored(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(file) => Ok(tickets(&file).into_iter().map(<[u8]>::to_vec).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(error(path)(e)),
+    }
+}
+
+fn store(path: &Path, records: &[Vec<u8>]) -> Result<(), String> {
+    let file = records.concat();
+    stage_file(path, |out| std::io::Write::write_all(out, &file)).map_err(error(path))
+}
+
+/// Adds a ticket from `public_ticket`.
+pub(crate) fn add_public(ticket: &[u8], id: u64, root: &Path, _: &Lock) -> Result<(), String> {
+    let rights = root.join("slc/rights");
+    let certificates = fs::read(rights.join("sys/cert.sys")).unwrap_or_default();
+    let path = ticket_path(&rights, id);
+    let mut records = stored(&path)?;
+    if add(&mut records, ticket, &certificates) {
+        store(&path, &records)?;
+    }
+    Ok(())
+}
+
 /// The rights in what the player chose: a console dump, its `system` or `system/rights` folder, or a NAND.
 fn rights_in(source: &Path) -> Option<PathBuf> {
     ["system/rights", "rights", "slc/rights", ""]
@@ -120,8 +159,8 @@ fn rights_in(source: &Path) -> Option<PathBuf> {
         .find(|rights| rights.join("ticket/apps").is_dir())
 }
 
-/// Adds the tickets in `source`, and says for how many games there were new ones.
-pub(super) fn add_tickets(source: &Path, root: &Path) -> Result<(), String> {
+/// Adds the tickets in `source`. Returns for how many games there were new ones.
+pub(super) fn add_tickets(source: &Path, root: &Path) -> Result<usize, String> {
     let nothing = || {
         format!(
             "{}: this folder has no game tickets. Choose the one that contains system/rights",
@@ -174,13 +213,7 @@ pub(super) fn add_tickets(source: &Path, root: &Path) -> Result<(), String> {
             found = true;
             let target = ticket_path(&rights, id);
             if !files.contains_key(&target) {
-                let old = match fs::read(&target) {
-                    Ok(old) => old,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                    Err(e) => return Err(error(&target)(e)),
-                };
-                let old = tickets(&old).into_iter().map(<[u8]>::to_vec).collect();
-                files.insert(target.clone(), old);
+                files.insert(target.clone(), stored(&target)?);
             }
             let records = files.get_mut(&target).unwrap();
             if add(records, record, &certificates) {
@@ -201,19 +234,9 @@ pub(super) fn add_tickets(source: &Path, root: &Path) -> Result<(), String> {
         return Err(nothing());
     }
     for target in &changed {
-        let file = files[target].concat();
-        stage_file(target, |out| std::io::Write::write_all(out, &file)).map_err(error(target))?;
+        store(target, &files[target])?;
     }
-    if std::env::var_os("RPX_PROGRESS").is_some() {
-        println!("rpx-progress: tickets {}", games.len());
-    }
-    let s = if games.len() == 1 { "" } else { "s" };
-    println!(
-        "{}: added tickets for {} game{s}",
-        root.display(),
-        games.len()
-    );
-    Ok(())
+    Ok(games.len())
 }
 
 #[cfg(test)]
@@ -266,7 +289,7 @@ mod tests {
         fn read(&self, id: u64) -> Vec<u8> {
             fs::read(self.stored(id)).unwrap()
         }
-        fn add(&self) -> Result<(), String> {
+        fn add(&self) -> Result<usize, String> {
             add_tickets(&self.path("dump"), &self.path("nand"))
         }
     }

@@ -113,6 +113,11 @@ impl Metadata {
         })
     }
 
+    /// The bytes to download.
+    pub fn size(&self) -> u64 {
+        self.contents.iter().map(Content::encrypted_size).sum()
+    }
+
     pub fn content(&self, index: u16) -> Result<&Content, String> {
         self.contents
             .iter()

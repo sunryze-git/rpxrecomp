@@ -6,8 +6,8 @@
 use super::signature;
 use super::tickets::{ADD_ON, GAME, UPDATE, record_size, ticket_id, ticket_path, tickets};
 use super::{
-    Manifest, StagedManifest, error, files_under, lock, relative, sha256, stage_file, sync_dir,
-    sync_file_system,
+    Lock, Manifest, StagedManifest, error, files_under, lock, relative, sha256, stage_file,
+    sync_dir, sync_file_system,
 };
 use crate::title;
 use std::collections::BTreeMap;
@@ -54,7 +54,7 @@ impl std::fmt::Display for Installation {
 }
 
 impl Installation {
-    pub(super) fn report(&self, root: &Path, json: bool) {
+    pub(crate) fn report(&self, root: &Path, json: bool) {
         if !json {
             println!("{}: {self}", root.display());
             return;
@@ -79,7 +79,11 @@ pub fn install_title(source: &Path, root: &Path) -> Result<Installation, String>
     if let Some(reason) = title::not_a_title(source) {
         return Err(format!("{}: {reason}", source.display()));
     }
-    let _lock = lock(root)?;
+    install_locked(source, root, &lock(root)?)
+}
+
+/// The same for a caller that has the storage's lock.
+pub(crate) fn install_locked(source: &Path, root: &Path, _: &Lock) -> Result<Installation, String> {
     let mut manifest = Manifest::load(root)?;
     let id = title::id_of(source)?;
     let (high, low) = ((id >> 32) as u32, id as u32);

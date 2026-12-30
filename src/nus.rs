@@ -8,9 +8,11 @@ mod aes;
 mod http;
 mod package;
 
+use crate::nand::{self, Installation};
 use crate::{sha1, title};
 use http::{Failure, Server};
 use package::{Content, Damage, Entry, Listing, Metadata};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -18,8 +20,12 @@ use std::path::{Component, Path, PathBuf};
 
 const USAGE: &str = "usage: rpxrecomp nus system --otp <otp.bin> --to <dump> [--region jpn|usa|eur] [--settings <dump>] [--fw <fw-body.bin>] [--server <url>]
        rpxrecomp nus title <title-id> --otp <otp.bin> --to <dir> [--server <url>]
+       rpxrecomp nus newest <title-id> [--server <url>]
+       rpxrecomp nus update <game-id> --otp <otp.bin> [--nand <nand>] [--json] [--server <url>]
 system downloads the newest system titles into a console dump and decrypts the firmware body.
 title downloads one title, such as a game's update, to <dir>/<high>/<low>.
+newest prints the newest version of a title and its size in bytes, or none.
+update installs the newest update of a game that is in the console storage.
 otp.bin is the dump of your own console's OTP memory. It is only read.
 --settings copies the console's settings, tickets and preferences from another dump first.
 --region defaults to that of the Wii U Menu in the dump. --fw defaults to fw-body.bin in the dump.";
@@ -179,6 +185,46 @@ fn progress(step: std::fmt::Arguments) {
     }
 }
 
+/// Counts the bytes of a download, in MB for Cafe.
+#[derive(Default)]
+struct Meter {
+    total: Cell<u64>,
+    /// In the contents that are complete.
+    before: Cell<u64>,
+}
+
+impl Meter {
+    /// On the error output, since the other one has the result.
+    fn show(&self, bytes: u64) {
+        const MB: u64 = 1_000_000;
+        if std::env::var_os("RPX_PROGRESS").is_some() {
+            let total = self.total.get().div_ceil(MB);
+            eprintln!("rpx-progress: download {} {total}", bytes.div_ceil(MB));
+        }
+    }
+}
+
+struct Metered<'a, R> {
+    body: R,
+    meter: Option<&'a Meter>,
+    read: u64,
+    shown: u64,
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let size = self.body.read(buffer)?;
+        self.read += size as u64;
+        if let Some(meter) = self.meter
+            && self.read - self.shown >= 1_000_000
+        {
+            self.shown = self.read;
+            meter.show(meter.before.get() + self.read);
+        }
+        Ok(size)
+    }
+}
+
 /// Why a download failed for good.
 struct Problem {
     text: String,
@@ -209,6 +255,7 @@ struct Source {
     server: Server,
     signer: [u8; 32],
     common: [u8; 16],
+    meter: Option<Meter>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -283,7 +330,13 @@ impl Source {
         } else {
             Vec::new()
         };
-        self.attempt(&file, |size, mut body| {
+        self.attempt(&file, |size, body| {
+            let mut body = Metered {
+                body,
+                meter: self.meter.as_ref(),
+                read: 0,
+                shown: 0,
+            };
             if size != content.encrypted_size() {
                 return Err(Damage::Format(format!(
                     "{file}: the server has another size"
@@ -292,16 +345,30 @@ impl Source {
             to.seek(SeekFrom::Start(0))?;
             content.decrypt(key, &tree, &mut body, to)
         })?
-        .ok_or_else(|| format!("{file}: not on the server").into())
+        .ok_or_else(|| format!("{file}: not on the server"))?;
+        if let Some(meter) = &self.meter {
+            meter
+                .before
+                .update(|bytes| bytes + content.encrypted_size());
+            meter.show(meter.before.get());
+        }
+        Ok(())
+    }
+
+    /// The metadata of a title's newest version, or nothing when the server has no such title.
+    fn newest(&self, id: u64) -> Result<Option<(Vec<u8>, Metadata)>, String> {
+        let Some(tmd) = self.small(&format!("{id:016x}/tmd"))? else {
+            return Ok(None);
+        };
+        let metadata = Metadata::parse(&tmd, id, &self.signer)?;
+        Ok(Some((tmd, metadata)))
     }
 
     /// Brings the title in `directory` to the newest version. Its files are complete at any time. The new
     /// ones are collected in `work`, which has to be on the same file system.
     fn title(&self, id: u64, directory: &Path, work: &Path) -> Result<Outcome, String> {
-        let tmd = self
-            .small(&format!("{id:016x}/tmd"))?
-            .ok_or("not on Nintendo's server")?;
-        let metadata = Metadata::parse(&tmd, id, &self.signer)?;
+        let newest = self.newest(id)?.ok_or("not on Nintendo's server")?;
+        let metadata = &newest.1;
         // An old version has a valid signature too.
         if let Some(present) = title::version_of(directory)
             && present > metadata.version
@@ -312,10 +379,29 @@ impl Source {
                 directory.display()
             ));
         }
-        let ticket = self.small(&format!("{id:016x}/cetk"))?.ok_or(
-            "Nintendo's server gives out no ticket for it, as for games and DLC that were sold. Dump your own copy",
-        )?;
-        let key = package::title_key(&ticket, id, &self.common)?;
+        let ticket = self.ticket(id)?;
+        self.download(id, &newest, &ticket, directory, work)
+    }
+
+    fn ticket(&self, id: u64) -> Result<Vec<u8>, String> {
+        self.small(&format!("{id:016x}/cetk"))?.ok_or_else(|| {
+            "Nintendo's server gives out no ticket for it, as for games and DLC that were sold. Dump your own copy".into()
+        })
+    }
+
+    /// The rest of `title`, for this version.
+    fn download(
+        &self,
+        id: u64,
+        (tmd, metadata): &(Vec<u8>, Metadata),
+        ticket: &[u8],
+        directory: &Path,
+        work: &Path,
+    ) -> Result<Outcome, String> {
+        if let Some(meter) = &self.meter {
+            meter.total.set(metadata.size());
+        }
+        let key = package::title_key(ticket, id, &self.common)?;
         let list = metadata.content(0)?;
         if list.size > SMALL {
             return Err("the title's list of files is too large".into());
@@ -333,7 +419,7 @@ impl Source {
         let fst = fst.into_inner();
         let listing = package::listing(&fst)?;
         let files = &listing.files;
-        if is_current(directory, &metadata, &listing) {
+        if is_current(directory, metadata, &listing) {
             return Ok(Outcome::Current(metadata.version));
         }
 
@@ -342,8 +428,15 @@ impl Source {
             contents.entry(file.content).or_default().push(file);
         }
         let mut largest = 0;
+        let mut needed = list.encrypted_size();
         for &index in contents.keys() {
-            largest = largest.max(metadata.content(index)?.size);
+            let content = metadata.content(index)?;
+            largest = largest.max(content.size);
+            needed += content.encrypted_size();
+        }
+        if let Some(meter) = &self.meter {
+            // Without the contents that no file is in.
+            meter.total.set(needed);
         }
         let size = files.iter().map(|file| file.size).sum::<u64>();
         title::require_space(work, size + largest)?;
@@ -378,7 +471,7 @@ impl Source {
             fs::remove_file(&plain).map_err(error(&plain))?;
         }
         // The console keeps these two with the title.
-        for (name, data) in [("title.tmd", &tmd), ("title.fst", &fst)] {
+        for (name, data) in [("title.tmd", tmd), ("title.fst", &fst)] {
             let path = staging.path.join("code").join(name);
             fs::write(&path, data).map_err(error(&path))?;
         }
@@ -420,6 +513,45 @@ fn is_current(directory: &Path, metadata: &Metadata, listing: &Listing) -> bool 
             fs::metadata(directory.join(&file.path))
                 .is_ok_and(|found| found.is_file() && found.len() == file.size)
         })
+}
+
+/// Downloads the newest update of a game in the console storage, adds the ticket that belongs to it, and installs it
+/// in place of an older one.
+fn update(source: &Source, game: u64, root: &Path) -> Result<Installation, String> {
+    const GAME: u64 = 0x0005_0000;
+    const UPDATE: u64 = 0x0005_000E;
+    let directory = |kind: u64| root.join(format!("mlc/usr/title/{kind:08x}/{:08x}", game as u32));
+    // Not Title::open, which also takes a program from the installed update.
+    let has_program = title::list(&directory(GAME).join("code")).is_ok_and(|files| {
+        files.iter().any(|path| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rpx"))
+        })
+    });
+    if game >> 32 != GAME || !has_program {
+        return Err("this game is not in the console storage".into());
+    }
+    // Held to the end, so that nothing starts the game or installs something else meanwhile.
+    let lock = nand::lock(root)?;
+    title::remove_abandoned(root).map_err(error(root))?;
+    let id = UPDATE << 32 | u64::from(game as u32);
+    let newest = source
+        .newest(id)?
+        .ok_or("Nintendo's server has no update for this game")?;
+    let installed = directory(UPDATE);
+    if title::version_of(&installed).is_some_and(|version| version >= newest.1.version) {
+        return nand::install_locked(&installed, root, &lock);
+    }
+    let file = source.ticket(id)?;
+    let ticket = nand::tickets::public_ticket(&file, id, root)?;
+    let work = title::Staging::new(&root.join("update")).map_err(error(root))?;
+    let title = work.path.join("title");
+    source.download(id, &newest, &file, &title, &work.path)?;
+    if crate::interrupted() {
+        return Err("canceled".into());
+    }
+    nand::tickets::add_public(ticket, id, root, &lock)?;
+    nand::install_locked(&title, root, &lock)
 }
 
 /// Where a system title is in a dump: the OS title on the system volume, the others on the MLC.
@@ -708,28 +840,63 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let command = args.next().ok_or(USAGE)?;
     let mut options = BTreeMap::new();
     let mut ids = Vec::new();
+    let mut json = false;
     while let Some(arg) = args.next() {
         match (arg.as_str(), command.as_str()) {
-            ("--otp" | "--to" | "--server", _) | ("--region" | "--settings" | "--fw", "system") => {
+            ("--json", "update") => json = true,
+            ("--server", _)
+            | ("--otp", "system" | "title" | "update")
+            | ("--to", "system" | "title")
+            | ("--nand", "update")
+            | ("--region" | "--settings" | "--fw", "system") => {
                 let value = args.next().filter(|v| !v.is_empty()).ok_or(USAGE)?;
                 if options.insert(arg, value).is_some() {
                     return Err(USAGE.into());
                 }
             }
-            (id, "title") if ids.is_empty() => ids.push(parse_title_id(id).ok_or(USAGE)?),
+            (id, "title" | "newest" | "update") if ids.is_empty() => {
+                ids.push(parse_title_id(id).ok_or(USAGE)?)
+            }
             _ => return Err(USAGE.into()),
         }
     }
-    let to = PathBuf::from(options.get("--to").ok_or(USAGE)?);
+    let server = Server::new(options.get("--server").map_or(SERVER, String::as_str))?;
+    if let ("newest", &[id]) = (command.as_str(), &ids[..]) {
+        let source = Source {
+            server,
+            signer: SIGNER,
+            common: [0; 16],
+            meter: None,
+        };
+        match source
+            .newest(id)
+            .map_err(|why| format!("{id:016x}: {why}"))?
+        {
+            Some((_, metadata)) => println!("{} {}", metadata.version, metadata.size()),
+            None => println!("none"),
+        }
+        return Ok(());
+    }
     let otp = Path::new(options.get("--otp").ok_or(USAGE)?);
     let keys = Keys::read(otp).inspect_err(|_| {
         progress(format_args!("keys-rejected"));
     })?;
     let source = Source {
-        server: Server::new(options.get("--server").map_or(SERVER, String::as_str))?,
+        server,
         signer: SIGNER,
         common: keys.common,
+        meter: (command == "update").then(Meter::default),
     };
+    if let ("update", &[id]) = (command.as_str(), &ids[..]) {
+        let root = match options.get("--nand") {
+            Some(path) => PathBuf::from(path),
+            None => nand::default_root()?,
+        };
+        let installed = update(&source, id, &root).map_err(|why| format!("{id:016x}: {why}"))?;
+        installed.report(&root, json);
+        return Ok(());
+    }
+    let to = PathBuf::from(options.get("--to").ok_or(USAGE)?);
     match (command.as_str(), &ids[..]) {
         ("system", []) => {
             let region = match options.get("--region") {

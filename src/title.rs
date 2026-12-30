@@ -577,6 +577,9 @@ fn free_space(_: &Path) -> Option<u64> {
 pub(crate) fn copy_title_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for path in list(from)? {
+        if crate::interrupted() {
+            return Err(io::Error::other("canceled"));
+        }
         refuse_link(&path)?;
         let target = to.join(path.file_name().unwrap_or_default());
         if path.is_dir() {
