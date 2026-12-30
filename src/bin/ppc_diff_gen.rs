@@ -162,6 +162,12 @@ impl Builder {
         self.add(name, words.collect(), flags);
     }
 
+    fn singles(&mut self, flags: u32, cases: &[(&str, u32)]) {
+        for &(name, word) in cases {
+            self.single(name, word, flags);
+        }
+    }
+
     fn single(&mut self, name: impl Into<String>, word: u32, flags: u32) {
         self.add(name, vec![word, BLR], flags);
     }
@@ -662,11 +668,16 @@ fn build_all_cases() -> Builder {
     let mut b = Builder::new();
 
     // ---- 1. FPSCR control & rounding ----
-    b.single("mtfsf_fm00_rc1", mtfsf(0x00, 2, 1), FLAG_FP_EXACT);
-    b.single("mtfsf_fm01_rc0", mtfsf(0x01, 2, 0), FLAG_FP_EXACT);
-    b.single("mtfsf_fm81_rc1", mtfsf(0x81, 2, 1), FLAG_FP_EXACT);
-    b.single("mtfsf_fm24_rc0", mtfsf(0x24, 2, 0), FLAG_FP_EXACT);
-    b.single("mtfsf_fmff_rc1", mtfsf(0xFF, 2, 1), FLAG_FP_EXACT);
+    b.singles(
+        FLAG_FP_EXACT,
+        &[
+            ("mtfsf_fm00_rc1", mtfsf(0x00, 2, 1)),
+            ("mtfsf_fm01_rc0", mtfsf(0x01, 2, 0)),
+            ("mtfsf_fm81_rc1", mtfsf(0x81, 2, 1)),
+            ("mtfsf_fm24_rc0", mtfsf(0x24, 2, 0)),
+            ("mtfsf_fmff_rc1", mtfsf(0xFF, 2, 1)),
+        ],
+    );
     for rn in 0..4 {
         b.single(format!("mtfsfi_7_{rn}"), mtfsfi(7, rn, 1), FLAG_FP_EXACT);
     }
@@ -680,24 +691,39 @@ fn build_all_cases() -> Builder {
     for crfs in [0u32, 1, 2, 3, 5, 7] {
         b.single(format!("mcrfs_2_{crfs}"), mcrfs(2, crfs), FLAG_FP_EXACT);
     }
-    b.single("mffs_rc0", x_form(63, 1, 0, 0, 583, 0), FLAG_FP_EXACT);
-    b.single("mffs_rc1", x_form(63, 1, 0, 0, 583, 1), FLAG_FP_EXACT);
-    b.single("fctiw", x_form(63, 1, 0, 2, 14, 1), FLAG_FP_EXACT);
-    b.single("fctiwz", x_form(63, 1, 0, 2, 15, 1), FLAG_FP_EXACT);
-    b.single("fadd", a_form(63, 1, 2, 3, 0, 21, 1), FLAG_FP_ARITH);
-    b.single("fsub", a_form(63, 1, 2, 3, 0, 20, 0), FLAG_FP_ARITH);
-    b.single("fmul", a_form(63, 1, 2, 0, 3, 25, 0), FLAG_FP_ARITH);
-    b.single("fdiv", a_form(63, 1, 2, 3, 0, 18, 0), FLAG_FP_ARITH);
-    b.single("fmadd", a_form(63, 1, 2, 4, 3, 29, 0), FLAG_FP_ARITH);
-    b.single("fmsub", a_form(63, 1, 2, 4, 3, 28, 0), FLAG_FP_ARITH);
-    b.single("fnmadd", a_form(63, 1, 2, 4, 3, 31, 0), FLAG_FP_ARITH);
-    b.single("fnmsub", a_form(63, 1, 2, 4, 3, 30, 0), FLAG_FP_ARITH);
-    b.single("fsqrt", a_form(63, 1, 0, 2, 0, 22, 0), FLAG_FP_ARITH);
-    b.single("fsel", a_form(63, 1, 2, 4, 3, 23, 0), FLAG_FP_EXACT);
-    b.single("fneg", x_form(63, 1, 0, 2, 40, 0), FLAG_FP_EXACT);
-    b.single("fmr", x_form(63, 1, 0, 2, 72, 0), FLAG_FP_EXACT);
-    b.single("fnabs", x_form(63, 1, 0, 2, 136, 0), FLAG_FP_EXACT);
-    b.single("fabs", x_form(63, 1, 0, 2, 264, 0), FLAG_FP_EXACT);
+    b.singles(
+        FLAG_FP_EXACT,
+        &[
+            ("mffs_rc0", x_form(63, 1, 0, 0, 583, 0)),
+            ("mffs_rc1", x_form(63, 1, 0, 0, 583, 1)),
+            ("fctiw", x_form(63, 1, 0, 2, 14, 1)),
+            ("fctiwz", x_form(63, 1, 0, 2, 15, 1)),
+        ],
+    );
+    b.singles(
+        FLAG_FP_ARITH,
+        &[
+            ("fadd", a_form(63, 1, 2, 3, 0, 21, 1)),
+            ("fsub", a_form(63, 1, 2, 3, 0, 20, 0)),
+            ("fmul", a_form(63, 1, 2, 0, 3, 25, 0)),
+            ("fdiv", a_form(63, 1, 2, 3, 0, 18, 0)),
+            ("fmadd", a_form(63, 1, 2, 4, 3, 29, 0)),
+            ("fmsub", a_form(63, 1, 2, 4, 3, 28, 0)),
+            ("fnmadd", a_form(63, 1, 2, 4, 3, 31, 0)),
+            ("fnmsub", a_form(63, 1, 2, 4, 3, 30, 0)),
+            ("fsqrt", a_form(63, 1, 0, 2, 0, 22, 0)),
+        ],
+    );
+    b.singles(
+        FLAG_FP_EXACT,
+        &[
+            ("fsel", a_form(63, 1, 2, 4, 3, 23, 0)),
+            ("fneg", x_form(63, 1, 0, 2, 40, 0)),
+            ("fmr", x_form(63, 1, 0, 2, 72, 0)),
+            ("fnabs", x_form(63, 1, 0, 2, 136, 0)),
+            ("fabs", x_form(63, 1, 0, 2, 264, 0)),
+        ],
+    );
     b.add(
         "fpscr_rounding_seq",
         fpscr_rounding_seq_words(),
@@ -711,212 +737,94 @@ fn build_all_cases() -> Builder {
 
     // ---- 2. Single-precision conversions & paired singles ----
     b.single("frsp", x_form(63, 1, 0, 2, 12, 1), FLAG_FP_ARITH);
-    b.single(
-        "fadds",
-        a_form(59, 1, 2, 3, 0, 21, 1),
+    b.singles(
         FLAG_FP_ARITH | FLAG_SINGLE_IN,
+        &[
+            ("fadds", a_form(59, 1, 2, 3, 0, 21, 1)),
+            ("fsubs", a_form(59, 1, 2, 3, 0, 20, 0)),
+            ("fmuls", a_form(59, 1, 2, 0, 3, 25, 0)),
+            ("fdivs", a_form(59, 1, 2, 3, 0, 18, 0)),
+            ("fmadds", a_form(59, 1, 2, 4, 3, 29, 0)),
+            ("fmsubs", a_form(59, 1, 2, 4, 3, 28, 0)),
+            ("fnmadds", a_form(59, 1, 2, 4, 3, 31, 0)),
+            ("fnmsubs", a_form(59, 1, 2, 4, 3, 30, 0)),
+            ("fsqrts", a_form(59, 1, 0, 2, 0, 22, 0)),
+        ],
     );
-    b.single(
-        "fsubs",
-        a_form(59, 1, 2, 3, 0, 20, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "fmuls",
-        a_form(59, 1, 2, 0, 3, 25, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "fdivs",
-        a_form(59, 1, 2, 3, 0, 18, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "fmadds",
-        a_form(59, 1, 2, 4, 3, 29, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "fmsubs",
-        a_form(59, 1, 2, 4, 3, 28, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "fnmadds",
-        a_form(59, 1, 2, 4, 3, 31, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "fnmsubs",
-        a_form(59, 1, 2, 4, 3, 30, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "fsqrts",
-        a_form(59, 1, 0, 2, 0, 22, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single("lfs", d_form(48, 1, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
-    b.single("lfsu", d_form(49, 1, 3, 12), FLAG_FP_EXACT | FLAG_MEM);
-    b.single(
-        "lfsx",
-        x_form(31, 1, 3, 4, 535, 0),
+    b.singles(
         FLAG_FP_EXACT | FLAG_MEM,
-    );
-    b.single(
-        "lfsux",
-        x_form(31, 1, 3, 4, 567, 0),
-        FLAG_FP_EXACT | FLAG_MEM,
-    );
-    b.single("stfs", d_form(52, 2, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
-    b.single("stfsu", d_form(53, 2, 3, 12), FLAG_FP_EXACT | FLAG_MEM);
-    b.single(
-        "stfsx",
-        x_form(31, 2, 3, 4, 663, 0),
-        FLAG_FP_EXACT | FLAG_MEM,
-    );
-    b.single(
-        "stfsux",
-        x_form(31, 2, 3, 4, 695, 0),
-        FLAG_FP_EXACT | FLAG_MEM,
+        &[
+            ("lfs", d_form(48, 1, 3, 8)),
+            ("lfsu", d_form(49, 1, 3, 12)),
+            ("lfsx", x_form(31, 1, 3, 4, 535, 0)),
+            ("lfsux", x_form(31, 1, 3, 4, 567, 0)),
+            ("stfs", d_form(52, 2, 3, 8)),
+            ("stfsu", d_form(53, 2, 3, 12)),
+            ("stfsx", x_form(31, 2, 3, 4, 663, 0)),
+            ("stfsux", x_form(31, 2, 3, 4, 695, 0)),
+        ],
     );
 
     // Quantized paired-single loads/stores
-    b.single(
-        "psq_l_w0",
-        psq_d(56, 1, 3, 0, 2, 8),
+    b.singles(
         FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_l_w1",
-        psq_d(56, 1, 3, 1, 2, 8),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_lu_w0",
-        psq_d(57, 1, 3, 0, 2, -8),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_lx_w0",
-        psq_x(1, 3, 4, 0, 2, 6),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_lux_w1",
-        psq_x(1, 3, 4, 1, 2, 38),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_st_w0",
-        psq_d(60, 2, 3, 0, 2, 8),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_st_w1",
-        psq_d(60, 2, 3, 1, 2, 8),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_stu_w0",
-        psq_d(61, 2, 3, 0, 2, 16),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_stx_w0",
-        psq_x(2, 3, 4, 0, 2, 7),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
-    );
-    b.single(
-        "psq_stux_w1",
-        psq_x(2, 3, 4, 1, 2, 39),
-        FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ,
+        &[
+            ("psq_l_w0", psq_d(56, 1, 3, 0, 2, 8)),
+            ("psq_l_w1", psq_d(56, 1, 3, 1, 2, 8)),
+            ("psq_lu_w0", psq_d(57, 1, 3, 0, 2, -8)),
+            ("psq_lx_w0", psq_x(1, 3, 4, 0, 2, 6)),
+            ("psq_lux_w1", psq_x(1, 3, 4, 1, 2, 38)),
+            ("psq_st_w0", psq_d(60, 2, 3, 0, 2, 8)),
+            ("psq_st_w1", psq_d(60, 2, 3, 1, 2, 8)),
+            ("psq_stu_w0", psq_d(61, 2, 3, 0, 2, 16)),
+            ("psq_stx_w0", psq_x(2, 3, 4, 0, 2, 7)),
+            ("psq_stux_w1", psq_x(2, 3, 4, 1, 2, 39)),
+        ],
     );
 
     // Paired-single moves, merges, arithmetic, compares
-    b.single("ps_mr", x_form(4, 1, 0, 2, 72, 1), FLAG_FP_EXACT);
-    b.single("ps_neg", x_form(4, 1, 0, 2, 40, 0), FLAG_FP_EXACT);
-    b.single("ps_abs", x_form(4, 1, 0, 2, 264, 0), FLAG_FP_EXACT);
-    b.single("ps_nabs", x_form(4, 1, 0, 2, 136, 0), FLAG_FP_EXACT);
-    b.single("ps_sel", a_form(4, 1, 2, 4, 3, 23, 0), FLAG_FP_EXACT);
-    b.single("ps_merge00", x_form(4, 1, 2, 3, 528, 0), FLAG_FP_EXACT);
-    b.single("ps_merge01", x_form(4, 1, 2, 3, 560, 0), FLAG_FP_EXACT);
-    b.single("ps_merge10", x_form(4, 1, 2, 3, 592, 0), FLAG_FP_EXACT);
-    b.single("ps_merge11", x_form(4, 1, 2, 3, 624, 1), FLAG_FP_EXACT);
-    b.single(
-        "ps_add",
-        a_form(4, 1, 2, 3, 0, 21, 1),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
+    b.singles(
+        FLAG_FP_EXACT,
+        &[
+            ("ps_mr", x_form(4, 1, 0, 2, 72, 1)),
+            ("ps_neg", x_form(4, 1, 0, 2, 40, 0)),
+            ("ps_abs", x_form(4, 1, 0, 2, 264, 0)),
+            ("ps_nabs", x_form(4, 1, 0, 2, 136, 0)),
+            ("ps_sel", a_form(4, 1, 2, 4, 3, 23, 0)),
+            ("ps_merge00", x_form(4, 1, 2, 3, 528, 0)),
+            ("ps_merge01", x_form(4, 1, 2, 3, 560, 0)),
+            ("ps_merge10", x_form(4, 1, 2, 3, 592, 0)),
+            ("ps_merge11", x_form(4, 1, 2, 3, 624, 1)),
+        ],
     );
-    b.single(
-        "ps_sub",
-        a_form(4, 1, 2, 3, 0, 20, 0),
+    b.singles(
         FLAG_FP_ARITH | FLAG_SINGLE_IN,
+        &[
+            ("ps_add", a_form(4, 1, 2, 3, 0, 21, 1)),
+            ("ps_sub", a_form(4, 1, 2, 3, 0, 20, 0)),
+            ("ps_mul", a_form(4, 1, 2, 0, 3, 25, 0)),
+            ("ps_div", a_form(4, 1, 2, 3, 0, 18, 0)),
+            ("ps_madd", a_form(4, 1, 2, 4, 3, 29, 0)),
+            ("ps_msub", a_form(4, 1, 2, 4, 3, 28, 0)),
+            ("ps_nmadd", a_form(4, 1, 2, 4, 3, 31, 0)),
+            ("ps_nmsub", a_form(4, 1, 2, 4, 3, 30, 0)),
+            ("ps_muls0", a_form(4, 1, 2, 0, 3, 12, 0)),
+            ("ps_muls1", a_form(4, 1, 2, 0, 3, 13, 0)),
+            ("ps_madds0", a_form(4, 1, 2, 4, 3, 14, 0)),
+            ("ps_madds1", a_form(4, 1, 2, 4, 3, 15, 0)),
+            ("ps_sum0", a_form(4, 1, 2, 4, 3, 10, 0)),
+            ("ps_sum1", a_form(4, 1, 2, 4, 3, 11, 0)),
+        ],
     );
-    b.single(
-        "ps_mul",
-        a_form(4, 1, 2, 0, 3, 25, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
+    b.singles(
+        FLAG_FP_EXACT,
+        &[
+            ("ps_cmpu0", x_form(4, 3 << 2, 2, 3, 0, 0)),
+            ("ps_cmpo0", x_form(4, 4 << 2, 2, 3, 32, 0)),
+            ("ps_cmpu1", x_form(4, 5 << 2, 2, 3, 64, 0)),
+            ("ps_cmpo1", x_form(4, 6 << 2, 2, 3, 96, 0)),
+        ],
     );
-    b.single(
-        "ps_div",
-        a_form(4, 1, 2, 3, 0, 18, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_madd",
-        a_form(4, 1, 2, 4, 3, 29, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_msub",
-        a_form(4, 1, 2, 4, 3, 28, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_nmadd",
-        a_form(4, 1, 2, 4, 3, 31, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_nmsub",
-        a_form(4, 1, 2, 4, 3, 30, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_muls0",
-        a_form(4, 1, 2, 0, 3, 12, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_muls1",
-        a_form(4, 1, 2, 0, 3, 13, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_madds0",
-        a_form(4, 1, 2, 4, 3, 14, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_madds1",
-        a_form(4, 1, 2, 4, 3, 15, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_sum0",
-        a_form(4, 1, 2, 4, 3, 10, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single(
-        "ps_sum1",
-        a_form(4, 1, 2, 4, 3, 11, 0),
-        FLAG_FP_ARITH | FLAG_SINGLE_IN,
-    );
-    b.single("ps_cmpu0", x_form(4, 3 << 2, 2, 3, 0, 0), FLAG_FP_EXACT);
-    b.single("ps_cmpo0", x_form(4, 4 << 2, 2, 3, 32, 0), FLAG_FP_EXACT);
-    b.single("ps_cmpu1", x_form(4, 5 << 2, 2, 3, 64, 0), FLAG_FP_EXACT);
-    b.single("ps_cmpo1", x_form(4, 6 << 2, 2, 3, 96, 0), FLAG_FP_EXACT);
 
     // ---- 3. Reservations (single-context sequences; multi-context tested separately too) ----
     b.add(
@@ -984,59 +892,65 @@ fn build_all_cases() -> Builder {
     b.add("exception_return", exception_words(), FLAG_SETJMP);
 
     // ---- 5. Integer ----
-    b.single("add", xo_form(31, 3, 4, 5, 0, 266, 0), FLAG_NONE);
-    b.single("add_rc", xo_form(31, 3, 4, 5, 0, 266, 1), FLAG_NONE);
-    b.single("addi_ra0", d_form(14, 3, 0, 0x8001), FLAG_NONE);
-    b.single("addi", d_form(14, 3, 4, 0xFF80), FLAG_NONE);
-    b.single("addis_ra0", d_form(15, 3, 0, 0x8001), FLAG_NONE);
-    b.single("addis", d_form(15, 3, 4, 0x7FFF), FLAG_NONE);
-    b.single("subf", xo_form(31, 3, 4, 5, 0, 40, 0), FLAG_NONE);
-    b.single("subf_rc", xo_form(31, 3, 4, 5, 0, 40, 1), FLAG_NONE);
-    b.single("neg", xo_form(31, 3, 4, 0, 0, 104, 0), FLAG_NONE);
-    b.single("neg_rc", xo_form(31, 3, 4, 0, 0, 104, 1), FLAG_NONE);
-    b.single("mulli", d_form(7, 3, 4, 0x8001), FLAG_NONE);
-    b.single("mullw", xo_form(31, 3, 4, 5, 0, 235, 0), FLAG_NONE);
-    b.single("mullw_rc", xo_form(31, 3, 4, 5, 0, 235, 1), FLAG_NONE);
-    b.single("mulhw", x_form(31, 3, 4, 5, 75, 1), FLAG_NONE);
-    b.single("mulhwu", x_form(31, 3, 4, 5, 11, 1), FLAG_NONE);
-    b.single("divw", xo_form(31, 3, 4, 5, 0, 491, 1), FLAG_NONE);
-    b.single("divwu", xo_form(31, 3, 4, 5, 0, 459, 1), FLAG_NONE);
-    b.single("and_rc", x_form(31, 4, 3, 5, 28, 1), FLAG_NONE);
-    b.single("andi_rc", d_form(28, 4, 3, 0xA55A), FLAG_NONE);
-    b.single("andis_rc", d_form(29, 4, 3, 0x8001), FLAG_NONE);
-    b.single("or_rc", x_form(31, 4, 3, 5, 444, 1), FLAG_NONE);
-    b.single("ori", d_form(24, 4, 3, 0x5AA5), FLAG_NONE);
-    b.single("oris", d_form(25, 4, 3, 0x8001), FLAG_NONE);
-    b.single("xor_rc", x_form(31, 4, 3, 5, 316, 1), FLAG_NONE);
-    b.single("xori", d_form(26, 4, 3, 0xF00F), FLAG_NONE);
-    b.single("xoris", d_form(27, 4, 3, 0xF00F), FLAG_NONE);
-    b.single("nand_rc", x_form(31, 4, 3, 5, 476, 1), FLAG_NONE);
-    b.single("nor_rc", x_form(31, 4, 3, 5, 124, 1), FLAG_NONE);
-    b.single("eqv_rc", x_form(31, 4, 3, 5, 284, 1), FLAG_NONE);
-    b.single("andc_rc", x_form(31, 4, 3, 5, 60, 1), FLAG_NONE);
-    b.single("orc_rc", x_form(31, 4, 3, 5, 412, 1), FLAG_NONE);
-    b.single("extsb_rc", x_form(31, 4, 3, 0, 954, 1), FLAG_NONE);
-    b.single("extsh_rc", x_form(31, 4, 3, 0, 922, 1), FLAG_NONE);
-    b.single("cntlzw_rc", x_form(31, 4, 3, 0, 26, 1), FLAG_NONE);
+    b.singles(
+        FLAG_NONE,
+        &[
+            ("add", xo_form(31, 3, 4, 5, 0, 266, 0)),
+            ("add_rc", xo_form(31, 3, 4, 5, 0, 266, 1)),
+            ("addi_ra0", d_form(14, 3, 0, 0x8001)),
+            ("addi", d_form(14, 3, 4, 0xFF80)),
+            ("addis_ra0", d_form(15, 3, 0, 0x8001)),
+            ("addis", d_form(15, 3, 4, 0x7FFF)),
+            ("subf", xo_form(31, 3, 4, 5, 0, 40, 0)),
+            ("subf_rc", xo_form(31, 3, 4, 5, 0, 40, 1)),
+            ("neg", xo_form(31, 3, 4, 0, 0, 104, 0)),
+            ("neg_rc", xo_form(31, 3, 4, 0, 0, 104, 1)),
+            ("mulli", d_form(7, 3, 4, 0x8001)),
+            ("mullw", xo_form(31, 3, 4, 5, 0, 235, 0)),
+            ("mullw_rc", xo_form(31, 3, 4, 5, 0, 235, 1)),
+            ("mulhw", x_form(31, 3, 4, 5, 75, 1)),
+            ("mulhwu", x_form(31, 3, 4, 5, 11, 1)),
+            ("divw", xo_form(31, 3, 4, 5, 0, 491, 1)),
+            ("divwu", xo_form(31, 3, 4, 5, 0, 459, 1)),
+            ("and_rc", x_form(31, 4, 3, 5, 28, 1)),
+            ("andi_rc", d_form(28, 4, 3, 0xA55A)),
+            ("andis_rc", d_form(29, 4, 3, 0x8001)),
+            ("or_rc", x_form(31, 4, 3, 5, 444, 1)),
+            ("ori", d_form(24, 4, 3, 0x5AA5)),
+            ("oris", d_form(25, 4, 3, 0x8001)),
+            ("xor_rc", x_form(31, 4, 3, 5, 316, 1)),
+            ("xori", d_form(26, 4, 3, 0xF00F)),
+            ("xoris", d_form(27, 4, 3, 0xF00F)),
+            ("nand_rc", x_form(31, 4, 3, 5, 476, 1)),
+            ("nor_rc", x_form(31, 4, 3, 5, 124, 1)),
+            ("eqv_rc", x_form(31, 4, 3, 5, 284, 1)),
+            ("andc_rc", x_form(31, 4, 3, 5, 60, 1)),
+            ("orc_rc", x_form(31, 4, 3, 5, 412, 1)),
+            ("extsb_rc", x_form(31, 4, 3, 0, 954, 1)),
+            ("extsh_rc", x_form(31, 4, 3, 0, 922, 1)),
+            ("cntlzw_rc", x_form(31, 4, 3, 0, 26, 1)),
+        ],
+    );
     b.add("int_loop_locals", int_loop_locals_words(), FLAG_MEM);
 
     // ---- 6. Rotate / mask / shift ----
-    b.single("rlwinm_norm", m_form(21, 4, 3, 7, 4, 23, 1), FLAG_NONE);
-    b.single("rlwinm_wrap", m_form(21, 4, 3, 13, 25, 6, 1), FLAG_NONE);
-    b.single("rlwinm_full", m_form(21, 4, 3, 0, 0, 31, 0), FLAG_NONE);
-    b.single("rlwinm_single", m_form(21, 4, 3, 31, 31, 31, 1), FLAG_NONE);
-    b.single("rlwimi_norm", m_form(20, 4, 3, 9, 8, 23, 1), FLAG_NONE);
-    b.single("rlwimi_wrap", m_form(20, 4, 3, 21, 28, 3, 1), FLAG_NONE);
-    b.single(
-        "rlwimi_same_reg",
-        m_form(20, 4, 4, 16, 16, 31, 1),
+    b.singles(
         FLAG_NONE,
+        &[
+            ("rlwinm_norm", m_form(21, 4, 3, 7, 4, 23, 1)),
+            ("rlwinm_wrap", m_form(21, 4, 3, 13, 25, 6, 1)),
+            ("rlwinm_full", m_form(21, 4, 3, 0, 0, 31, 0)),
+            ("rlwinm_single", m_form(21, 4, 3, 31, 31, 31, 1)),
+            ("rlwimi_norm", m_form(20, 4, 3, 9, 8, 23, 1)),
+            ("rlwimi_wrap", m_form(20, 4, 3, 21, 28, 3, 1)),
+            ("rlwimi_same_reg", m_form(20, 4, 4, 16, 16, 31, 1)),
+            ("rlwnm_norm", m_form(23, 4, 3, 5, 5, 26, 1)),
+            ("rlwnm_wrap", m_form(23, 4, 3, 5, 26, 5, 1)),
+            ("slw_rc", x_form(31, 4, 3, 5, 24, 1)),
+            ("srw_rc", x_form(31, 4, 3, 5, 536, 1)),
+            ("sraw_rc", x_form(31, 4, 3, 5, 792, 1)),
+        ],
     );
-    b.single("rlwnm_norm", m_form(23, 4, 3, 5, 5, 26, 1), FLAG_NONE);
-    b.single("rlwnm_wrap", m_form(23, 4, 3, 5, 26, 5, 1), FLAG_NONE);
-    b.single("slw_rc", x_form(31, 4, 3, 5, 24, 1), FLAG_NONE);
-    b.single("srw_rc", x_form(31, 4, 3, 5, 536, 1), FLAG_NONE);
-    b.single("sraw_rc", x_form(31, 4, 3, 5, 792, 1), FLAG_NONE);
     for sh in [0u32, 1, 7, 15, 31] {
         b.single(
             format!("srawi_{sh}"),
@@ -1046,124 +960,129 @@ fn build_all_cases() -> Builder {
     }
 
     // ---- 7. Carry / overflow ----
-    b.single("addc", xo_form(31, 3, 4, 5, 0, 10, 1), FLAG_NONE);
-    b.single("addco", xo_form(31, 3, 4, 5, 1, 10, 1), FLAG_NONE);
-    b.single("adde", xo_form(31, 3, 4, 5, 0, 138, 1), FLAG_NONE);
-    b.single("addeo", xo_form(31, 3, 4, 5, 1, 138, 1), FLAG_NONE);
-    b.single("addic", d_form(12, 3, 4, 0x8001), FLAG_NONE);
-    b.single("addic_rc", d_form(13, 3, 4, 0x7FFF), FLAG_NONE);
-    b.single("addme", xo_form(31, 3, 4, 0, 0, 234, 1), FLAG_NONE);
-    b.single("addmeo", xo_form(31, 3, 4, 0, 1, 234, 1), FLAG_NONE);
-    b.single("addze", xo_form(31, 3, 4, 0, 0, 202, 1), FLAG_NONE);
-    b.single("addzeo", xo_form(31, 3, 4, 0, 1, 202, 1), FLAG_NONE);
-    b.single("subfc", xo_form(31, 3, 4, 5, 0, 8, 1), FLAG_NONE);
-    b.single("subfco", xo_form(31, 3, 4, 5, 1, 8, 1), FLAG_NONE);
-    b.single("subfe", xo_form(31, 3, 4, 5, 0, 136, 1), FLAG_NONE);
-    b.single("subfeo", xo_form(31, 3, 4, 5, 1, 136, 1), FLAG_NONE);
-    b.single("subfic", d_form(8, 3, 4, 0x8001), FLAG_NONE);
-    b.single("subfme", xo_form(31, 3, 4, 0, 0, 232, 1), FLAG_NONE);
-    b.single("subfmeo", xo_form(31, 3, 4, 0, 1, 232, 1), FLAG_NONE);
-    b.single("subfze", xo_form(31, 3, 4, 0, 0, 200, 1), FLAG_NONE);
-    b.single("subfzeo", xo_form(31, 3, 4, 0, 1, 200, 1), FLAG_NONE);
-    b.single("addo", xo_form(31, 3, 4, 5, 1, 266, 1), FLAG_NONE);
-    b.single("subfo", xo_form(31, 3, 4, 5, 1, 40, 1), FLAG_NONE);
-    b.single("nego", xo_form(31, 3, 4, 0, 1, 104, 1), FLAG_NONE);
-    b.single("mullwo", xo_form(31, 3, 4, 5, 1, 235, 1), FLAG_NONE);
-    b.single("divwo", xo_form(31, 3, 4, 5, 1, 491, 1), FLAG_NONE);
-    b.single("divwuo", xo_form(31, 3, 4, 5, 1, 459, 1), FLAG_NONE);
-    b.single("mfxer", spr_insn(3, 1, 339), FLAG_NONE);
-    b.single("mtxer", spr_insn(4, 1, 467), FLAG_NONE);
-    b.single("mcrxr", x_form(31, 3 << 2, 0, 0, 512, 0), FLAG_NONE);
+    b.singles(
+        FLAG_NONE,
+        &[
+            ("addc", xo_form(31, 3, 4, 5, 0, 10, 1)),
+            ("addco", xo_form(31, 3, 4, 5, 1, 10, 1)),
+            ("adde", xo_form(31, 3, 4, 5, 0, 138, 1)),
+            ("addeo", xo_form(31, 3, 4, 5, 1, 138, 1)),
+            ("addic", d_form(12, 3, 4, 0x8001)),
+            ("addic_rc", d_form(13, 3, 4, 0x7FFF)),
+            ("addme", xo_form(31, 3, 4, 0, 0, 234, 1)),
+            ("addmeo", xo_form(31, 3, 4, 0, 1, 234, 1)),
+            ("addze", xo_form(31, 3, 4, 0, 0, 202, 1)),
+            ("addzeo", xo_form(31, 3, 4, 0, 1, 202, 1)),
+            ("subfc", xo_form(31, 3, 4, 5, 0, 8, 1)),
+            ("subfco", xo_form(31, 3, 4, 5, 1, 8, 1)),
+            ("subfe", xo_form(31, 3, 4, 5, 0, 136, 1)),
+            ("subfeo", xo_form(31, 3, 4, 5, 1, 136, 1)),
+            ("subfic", d_form(8, 3, 4, 0x8001)),
+            ("subfme", xo_form(31, 3, 4, 0, 0, 232, 1)),
+            ("subfmeo", xo_form(31, 3, 4, 0, 1, 232, 1)),
+            ("subfze", xo_form(31, 3, 4, 0, 0, 200, 1)),
+            ("subfzeo", xo_form(31, 3, 4, 0, 1, 200, 1)),
+            ("addo", xo_form(31, 3, 4, 5, 1, 266, 1)),
+            ("subfo", xo_form(31, 3, 4, 5, 1, 40, 1)),
+            ("nego", xo_form(31, 3, 4, 0, 1, 104, 1)),
+            ("mullwo", xo_form(31, 3, 4, 5, 1, 235, 1)),
+            ("divwo", xo_form(31, 3, 4, 5, 1, 491, 1)),
+            ("divwuo", xo_form(31, 3, 4, 5, 1, 459, 1)),
+            ("mfxer", spr_insn(3, 1, 339)),
+            ("mtxer", spr_insn(4, 1, 467)),
+            ("mcrxr", x_form(31, 3 << 2, 0, 0, 512, 0)),
+        ],
+    );
 
     // ---- 8. Compare & CR ----
-    b.single("cmpw", x_form(31, 2 << 2, 4, 5, 0, 0), FLAG_NONE);
-    b.single("cmplw", x_form(31, 5 << 2, 4, 5, 32, 0), FLAG_NONE);
-    b.single("cmpwi_neg", d_form(11, 3 << 2, 4, 0xFFFB), FLAG_NONE);
-    b.single("cmplwi", d_form(10, 6 << 2, 4, 0x8001), FLAG_NONE);
+    b.singles(
+        FLAG_NONE,
+        &[
+            ("cmpw", x_form(31, 2 << 2, 4, 5, 0, 0)),
+            ("cmplw", x_form(31, 5 << 2, 4, 5, 32, 0)),
+            ("cmpwi_neg", d_form(11, 3 << 2, 4, 0xFFFB)),
+            ("cmplwi", d_form(10, 6 << 2, 4, 0x8001)),
+        ],
+    );
     b.single("fcmpu", x_form(63, 2 << 2, 2, 3, 0, 0), FLAG_FP_EXACT);
     b.single("fcmpo", x_form(63, 5 << 2, 2, 3, 32, 0), FLAG_FP_EXACT);
-    b.single("crand", x_form(19, 10, 3, 19, 257, 0), FLAG_NONE);
-    b.single("cror", x_form(19, 11, 3, 19, 449, 0), FLAG_NONE);
-    b.single("crxor", x_form(19, 12, 5, 22, 193, 0), FLAG_NONE);
-    b.single("crnand", x_form(19, 13, 6, 25, 225, 0), FLAG_NONE);
-    b.single("crnor", x_form(19, 14, 7, 26, 33, 0), FLAG_NONE);
-    b.single("creqv", x_form(19, 15, 1, 29, 289, 0), FLAG_NONE);
-    b.single("crandc", x_form(19, 16, 2, 30, 129, 0), FLAG_NONE);
-    b.single("crorc", x_form(19, 17, 4, 31, 417, 0), FLAG_NONE);
-    b.single("mcrf", x_form(19, 4 << 2, 6 << 2, 0, 0, 0), FLAG_NONE);
-    b.single("mfcr", x_form(31, 3, 0, 0, 19, 0), FLAG_NONE);
-    b.single("mtcrf_partial", mtcrf(0xA5, 4), FLAG_NONE);
-    b.single("mtcrf_all", mtcrf(0xFF, 4), FLAG_NONE);
+    b.singles(
+        FLAG_NONE,
+        &[
+            ("crand", x_form(19, 10, 3, 19, 257, 0)),
+            ("cror", x_form(19, 11, 3, 19, 449, 0)),
+            ("crxor", x_form(19, 12, 5, 22, 193, 0)),
+            ("crnand", x_form(19, 13, 6, 25, 225, 0)),
+            ("crnor", x_form(19, 14, 7, 26, 33, 0)),
+            ("creqv", x_form(19, 15, 1, 29, 289, 0)),
+            ("crandc", x_form(19, 16, 2, 30, 129, 0)),
+            ("crorc", x_form(19, 17, 4, 31, 417, 0)),
+            ("mcrf", x_form(19, 4 << 2, 6 << 2, 0, 0, 0)),
+            ("mfcr", x_form(31, 3, 0, 0, 19, 0)),
+            ("mtcrf_partial", mtcrf(0xA5, 4)),
+            ("mtcrf_all", mtcrf(0xFF, 4)),
+        ],
+    );
 
     // ---- 9. Load / store ----
-    b.single("lbz", d_form(34, 6, 3, 5), FLAG_MEM);
-    b.single("lbzu", d_form(35, 6, 3, 5), FLAG_MEM);
-    b.single("lbzx", x_form(31, 6, 3, 4, 87, 0), FLAG_MEM);
-    b.single("lbzux", x_form(31, 6, 3, 4, 119, 0), FLAG_MEM);
-    b.single("lhz", d_form(40, 6, 3, 6), FLAG_MEM);
-    b.single("lhzu", d_form(41, 6, 3, 6), FLAG_MEM);
-    b.single("lhzx", x_form(31, 6, 3, 4, 279, 0), FLAG_MEM);
-    b.single("lhzux", x_form(31, 6, 3, 4, 311, 0), FLAG_MEM);
-    b.single("lha", d_form(42, 6, 3, 6), FLAG_MEM);
-    b.single("lhau", d_form(43, 6, 3, 6), FLAG_MEM);
-    b.single("lhax", x_form(31, 6, 3, 4, 343, 0), FLAG_MEM);
-    b.single("lhaux", x_form(31, 6, 3, 4, 375, 0), FLAG_MEM);
-    b.single("lwz", d_form(32, 6, 3, 8), FLAG_MEM);
-    b.single("lwzu", d_form(33, 6, 3, -4i32 as u32), FLAG_MEM);
-    b.single("lwzx", x_form(31, 6, 3, 4, 23, 0), FLAG_MEM);
-    b.single("lwzux", x_form(31, 6, 3, 4, 55, 0), FLAG_MEM);
-    b.single("lhbrx", x_form(31, 6, 3, 4, 790, 0), FLAG_MEM);
-    b.single("lwbrx", x_form(31, 6, 3, 4, 534, 0), FLAG_MEM);
-    b.single("stb", d_form(38, 5, 3, 5), FLAG_MEM);
-    b.single("stbu", d_form(39, 5, 3, 5), FLAG_MEM);
-    b.single("stbx", x_form(31, 5, 3, 4, 215, 0), FLAG_MEM);
-    b.single("stbux", x_form(31, 5, 3, 4, 247, 0), FLAG_MEM);
-    b.single("sth", d_form(44, 5, 3, 6), FLAG_MEM);
-    b.single("sthu", d_form(45, 5, 3, 6), FLAG_MEM);
-    b.single("sthx", x_form(31, 5, 3, 4, 407, 0), FLAG_MEM);
-    b.single("sthux", x_form(31, 5, 3, 4, 439, 0), FLAG_MEM);
-    b.single("stw", d_form(36, 5, 3, 8), FLAG_MEM);
-    b.single("stwu", d_form(37, 5, 3, -8i32 as u32), FLAG_MEM);
-    b.single("stwx", x_form(31, 5, 3, 4, 151, 0), FLAG_MEM);
-    b.single("stwux", x_form(31, 5, 3, 4, 183, 0), FLAG_MEM);
-    b.single("sthbrx", x_form(31, 5, 3, 4, 918, 0), FLAG_MEM);
-    b.single("stwbrx", x_form(31, 5, 3, 4, 662, 0), FLAG_MEM);
-    b.single("lmw", d_form(46, 26, 3, 4), FLAG_MEM);
-    b.single("stmw", d_form(47, 26, 3, 4), FLAG_MEM);
-    b.single("lswi_7", x_form(31, 6, 3, 7, 597, 0), FLAG_MEM);
-    b.single("lswi_0", x_form(31, 28, 3, 0, 597, 0), FLAG_MEM);
-    b.single("stswi_7", x_form(31, 6, 3, 7, 725, 0), FLAG_MEM);
-    b.single("stswi_0", x_form(31, 28, 3, 0, 725, 0), FLAG_MEM);
-    b.single("dcbz", x_form(31, 0, 3, 4, 1014, 0), FLAG_MEM);
-    b.single("dcbz_l", x_form(4, 0, 3, 4, 1014, 0), FLAG_MEM);
-    b.single("lfd", d_form(50, 1, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
-    b.single("lfdu", d_form(51, 1, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
-    b.single(
-        "lfdx",
-        x_form(31, 1, 3, 4, 599, 0),
-        FLAG_FP_EXACT | FLAG_MEM,
+    b.singles(
+        FLAG_MEM,
+        &[
+            ("lbz", d_form(34, 6, 3, 5)),
+            ("lbzu", d_form(35, 6, 3, 5)),
+            ("lbzx", x_form(31, 6, 3, 4, 87, 0)),
+            ("lbzux", x_form(31, 6, 3, 4, 119, 0)),
+            ("lhz", d_form(40, 6, 3, 6)),
+            ("lhzu", d_form(41, 6, 3, 6)),
+            ("lhzx", x_form(31, 6, 3, 4, 279, 0)),
+            ("lhzux", x_form(31, 6, 3, 4, 311, 0)),
+            ("lha", d_form(42, 6, 3, 6)),
+            ("lhau", d_form(43, 6, 3, 6)),
+            ("lhax", x_form(31, 6, 3, 4, 343, 0)),
+            ("lhaux", x_form(31, 6, 3, 4, 375, 0)),
+            ("lwz", d_form(32, 6, 3, 8)),
+            ("lwzu", d_form(33, 6, 3, -4i32 as u32)),
+            ("lwzx", x_form(31, 6, 3, 4, 23, 0)),
+            ("lwzux", x_form(31, 6, 3, 4, 55, 0)),
+            ("lhbrx", x_form(31, 6, 3, 4, 790, 0)),
+            ("lwbrx", x_form(31, 6, 3, 4, 534, 0)),
+            ("stb", d_form(38, 5, 3, 5)),
+            ("stbu", d_form(39, 5, 3, 5)),
+            ("stbx", x_form(31, 5, 3, 4, 215, 0)),
+            ("stbux", x_form(31, 5, 3, 4, 247, 0)),
+            ("sth", d_form(44, 5, 3, 6)),
+            ("sthu", d_form(45, 5, 3, 6)),
+            ("sthx", x_form(31, 5, 3, 4, 407, 0)),
+            ("sthux", x_form(31, 5, 3, 4, 439, 0)),
+            ("stw", d_form(36, 5, 3, 8)),
+            ("stwu", d_form(37, 5, 3, -8i32 as u32)),
+            ("stwx", x_form(31, 5, 3, 4, 151, 0)),
+            ("stwux", x_form(31, 5, 3, 4, 183, 0)),
+            ("sthbrx", x_form(31, 5, 3, 4, 918, 0)),
+            ("stwbrx", x_form(31, 5, 3, 4, 662, 0)),
+            ("lmw", d_form(46, 26, 3, 4)),
+            ("stmw", d_form(47, 26, 3, 4)),
+            ("lswi_7", x_form(31, 6, 3, 7, 597, 0)),
+            ("lswi_0", x_form(31, 28, 3, 0, 597, 0)),
+            ("stswi_7", x_form(31, 6, 3, 7, 725, 0)),
+            ("stswi_0", x_form(31, 28, 3, 0, 725, 0)),
+            ("dcbz", x_form(31, 0, 3, 4, 1014, 0)),
+            ("dcbz_l", x_form(4, 0, 3, 4, 1014, 0)),
+        ],
     );
-    b.single(
-        "lfdux",
-        x_form(31, 1, 3, 4, 631, 0),
+    b.singles(
         FLAG_FP_EXACT | FLAG_MEM,
-    );
-    b.single("stfd", d_form(54, 2, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
-    b.single("stfdu", d_form(55, 2, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
-    b.single(
-        "stfdx",
-        x_form(31, 2, 3, 4, 727, 0),
-        FLAG_FP_EXACT | FLAG_MEM,
-    );
-    b.single(
-        "stfdux",
-        x_form(31, 2, 3, 4, 759, 0),
-        FLAG_FP_EXACT | FLAG_MEM,
-    );
-    b.single(
-        "stfiwx",
-        x_form(31, 2, 3, 4, 983, 0),
-        FLAG_FP_EXACT | FLAG_MEM,
+        &[
+            ("lfd", d_form(50, 1, 3, 8)),
+            ("lfdu", d_form(51, 1, 3, 8)),
+            ("lfdx", x_form(31, 1, 3, 4, 599, 0)),
+            ("lfdux", x_form(31, 1, 3, 4, 631, 0)),
+            ("stfd", d_form(54, 2, 3, 8)),
+            ("stfdu", d_form(55, 2, 3, 8)),
+            ("stfdx", x_form(31, 2, 3, 4, 727, 0)),
+            ("stfdux", x_form(31, 2, 3, 4, 759, 0)),
+            ("stfiwx", x_form(31, 2, 3, 4, 983, 0)),
+        ],
     );
 
     // ---- 10. Cemu patches ----
@@ -1318,10 +1237,15 @@ fn build_all_cases() -> Builder {
         vec![spr_insn(4, 9, 467), spr_insn(5, 9, 339), BLR],
         FLAG_NONE,
     );
-    b.single("lhau_ra0", d_form(43, 6, 0, 0x1006), FLAG_MEM);
-    b.single("lhau_same_reg", d_form(43, 3, 3, 6), FLAG_MEM);
-    b.single("lhau_stack", d_form(43, 6, 1, 0xFFF0), FLAG_MEM);
-    b.single("lhaux_same_reg", x_form(31, 3, 3, 4, 375, 0), FLAG_MEM);
+    b.singles(
+        FLAG_MEM,
+        &[
+            ("lhau_ra0", d_form(43, 6, 0, 0x1006)),
+            ("lhau_same_reg", d_form(43, 3, 3, 6)),
+            ("lhau_stack", d_form(43, 6, 1, 0xFFF0)),
+            ("lhaux_same_reg", x_form(31, 3, 3, 4, 375, 0)),
+        ],
+    );
     for (name, xo) in [
         ("lhax", 343),
         ("lhaux", 375),
