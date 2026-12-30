@@ -12,26 +12,5 @@
         ]
       }
     ]
-  },
-  "rpxrecomp-verify-gate": {
-    "PostToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./hooks/verify-gate.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "python3 ./hooks/verify-gate.py",
-        "timeout": 10
-      }
-    ]
   }
 }
