@@ -54,8 +54,6 @@ constexpr bool tex_zero_result(uint32_t op, uint32_t w0, uint32_t w1) {
     return (op == 0x09 || op == 0x0a || op == 0x0d || op == 0x0e) && !(w0 & (1u << 23)) && !(w1 & (1u << 7));
 }
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
-// SRC1_SEL 256..511 with SRC1_REL clear. NEG and ABS leave the exponent unchanged.
-constexpr bool static_alu_multiplier(uint32_t w0) { return ((w0 >> 13) & 0x300u) == 0x100u; }
 // GET_LERP_FACTORS always writes float one. The other zero-result operations use the texture type.
 constexpr bool tex_typed_one(uint32_t op, uint32_t w1) {
     if (op == 9) return false;
@@ -133,7 +131,7 @@ struct VsTranslateInput {
     bool zero_to_one = false;
     RingStage ring_stage = RingStage::None;
     uint32_t copy_stride = 0;
-    // As abi::StageCompileOptions, which must match for the direct emitter.
+    // As abi::StageCompileOptions, which must match.
     uint32_t clip_distances = 0;
     bool fragment_clip = false;
     bool native_points = false;
@@ -161,7 +159,7 @@ struct PsTranslateInput {
     uint32_t clip_distances = 0;
 };
 
-// Immutable snapshot of stage translation inputs used by deferred direct SPIR-V emission.
+// Immutable snapshot of stage translation inputs used by deferred SPIR-V emission.
 struct StageSourceSnapshot {
     std::vector<uint8_t> code;
     std::array<uint32_t, 52> regs{};
@@ -234,7 +232,6 @@ struct StreamCaptureKernel {
     };
     std::array<StaticExports, 4> exports{};
     std::vector<std::string> unsupported;
-    std::string glsl;
 };
 
 struct StreamCapturePlan {
@@ -247,10 +244,17 @@ struct StreamCapturePlan {
     uint32_t total_capture_words = 0;
 };
 
-// Stage GLSL + reflection builders (no shaderc dependency; implemented in gx2_shader.cpp).
-TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl = true);
-TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl = true);
-StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input, bool emit_glsl = true);
+// Reflection and the snapshot that compile_stage needs. No SPIR-V yet.
+TranslatedVs analyze_vs(const VsTranslateInput &input);
+TranslatedPs analyze_ps(const PsTranslateInput &input);
+StreamCaptureKernel analyze_capture(const VsTranslateInput &input);
+
+// The names gx2_vk_raster.cpp calls the analyzers by. It also reads the empty `glsl` of the stages.
+inline TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool) { return analyze_vs(input); }
+inline TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool) { return analyze_ps(input); }
+inline StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input, bool) {
+    return analyze_capture(input);
+}
 
 // Stream capture dispatch layout and guest publication targets (host-side metadata).
 struct StreamCaptureTarget {
@@ -326,8 +330,7 @@ enum class TexelDepthOut : uint32_t {
 abi::KernelRecipe build_texel_kernel(TexelKernel kernel);
 FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric = abi::NumericClass::Float);
 
-// Versioned module key, hash, job record packers, and GPL stage key/recipe builders (implemented in gx2_shader_vk.cpp).
-std::vector<uint32_t> make_stage_module_key(std::string_view glsl, const abi::StageCompileOptions &options = {});
+// Versioned module digests, job record packers, and GPL stage key/recipe builders (implemented in gx2_shader_vk.cpp).
 std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage,
                                                  const abi::StageCompileOptions &options = {});
 std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage,

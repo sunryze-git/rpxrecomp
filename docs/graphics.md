@@ -6,7 +6,7 @@ A scan buffer holds the image to display on the TV or GamePad (DRC).
 
 | Section | Covers |
 |---|---|
-| [Host setup](#host-setup) | Windows, shader emitter, descriptor binding and texture uploads |
+| [Host setup](#host-setup) | Windows, descriptor binding and texture uploads |
 | [Requirements](#requirements) | Vulkan features, tested drivers, running without a GPU, testing the fallbacks |
 | [Internal resolution](#internal-resolution) | Drawing guest render targets at a multiple of their size |
 | [Anisotropic filtering](#anisotropic-filtering) | Extra samples along a texture's slope |
@@ -28,17 +28,16 @@ The host renders with Vulkan.
 | Variable | Value | Effect |
 |---|---|---|
 | `SDL_VIDEO_DRIVER` | `offscreen` | Runs without a window |
-| `RECOMP_SHADER_EMITTER` | `shaderc` | Compiles GLSL with shaderc for comparison. Shader stages with a source snapshot emit SPIR-V directly by default. Stages without a snapshot use shaderc in either mode |
 | `RECOMP_VK_PUSH_DESCRIPTORS` | `0`, `1` | `0` uses packed slots, `1` requests push descriptors. The extension and descriptor limits still have to support them |
 | `RECOMP_VK_PUSH_REGISTERS` | `0`, `1` | `0` forces stage data, `1` is the default behavior |
 | `RECOMP_VK_GPU_DETILE` | `0`, `1` | `1` forces the compute path wherever supported, `0` the CPU reference path. Only `0` also disables GPU conversions between render targets and textures |
 
 ### Descriptor binding
 
-- For eligible fragment shaders with up to eight textures, the direct emitter packs bindless slot
-  indices into push constants on RADV and Turnip.
+- For eligible fragment shaders with up to eight textures, the shader translator packs bindless
+  slot indices into push constants on RADV and Turnip.
 - Other drivers use push descriptors when available.
-- Direct shaders normally read register addresses from push constants, even without push
+- Shaders normally read register addresses from push constants, even without push
   descriptors.
 - Packed slots occupy those addresses, so both stages then read them from stage data instead.
 - A draw that differs from the last one only in its register constants repeats that draw's packet. Anything else
@@ -254,8 +253,6 @@ both operands of each of these multiplies to match.
 It is off by default because a title that multiplies an infinity or NaN by 0 then gets NaN where the
 console gets 0.
 
-- It covers the shaders emitted directly as SPIR-V, the default, and those compiled through shaderc
-  (`RECOMP_SHADER_EMITTER=shaderc`).
 - Exact and fast shaders have different stage keys and separate pipeline cache files, so neither
   prewarms the other.
 - On an RX 9070 XT at 4x internal resolution it took 2% to 3% off the GPU time of the Mario Kart 8
@@ -308,7 +305,7 @@ so results can differ from the console in the last bit and the driver may fuse t
 
 The cost is ALU work, all branch free:
 
-| Operation | Exact | Native, direct SPIR-V emitter |
+| Operation | Exact | Native |
 |---|---|---|
 | MULADD | about 170 instructions | 2 to 10 |
 | DOT4 | about 460 instructions | about 40 |
@@ -323,7 +320,6 @@ On an RX 9070 XT it took 3 to 4 times the GPU time. That is why it is not the de
 
 ### Other notes
 
-- It covers both shader emitters.
 - Exact and native shaders have different stage keys and separate pipeline cache files, so neither
   prewarms the other.
 - With exact multiply-add on, Fast shader math only changes the zero and special operand cases that
@@ -608,7 +604,7 @@ make -C tests check-shader-hashes
 
 Translates the cases of the [conformance](../tests/conformance/README.md) suites, which the scripts there generate,
 and compares a hash of each case's SPIR-V with [tests/shader_hashes.txt](../tests/shader_hashes.txt). It needs no GPU
-and no console results. A change in what the direct emitter writes fails it and names the cases. It does not say
+and no console results. A change in what the emitter writes fails it and names the cases. It does not say
 whether the output is right.
 
 After an intended change, update the table and commit it with the change:

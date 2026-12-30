@@ -44,7 +44,7 @@
   <path class="wire" d="M731 156V182"/>
   <rect class="host" x="18" y="188" width="248" height="66" rx="8"/>
   <text x="142" y="217" class="name mid host-ink">Shader stages</text>
-  <text x="142" y="239" class="mid host-ink">SPIR-V directly or via shaderc</text>
+  <text x="142" y="239" class="mid host-ink">Translated to SPIR-V</text>
   <rect class="host" x="306" y="188" width="248" height="66" rx="8"/>
   <text x="430" y="217" class="name mid host-ink">Vertex buffers</text>
   <text x="430" y="239" class="mid host-ink">Fetch vertex attributes</text>

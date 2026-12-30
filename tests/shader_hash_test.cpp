@@ -1,4 +1,4 @@
-// Translates every case of the generated conformance suites with the direct emitter and compares a hash of its SPIR-V
+// Translates every case of the generated conformance suites and compares a hash of its SPIR-V
 // with the committed table. It needs no device and no console results, and it does not say whether the output is right.
 //   shader_hash_test TABLE SUITE_DIR [--update]
 #include "gx2_shader.h"
@@ -50,7 +50,6 @@ struct Case {
 // For a driver without the optional features the emitter can use, then for one with them.
 std::array<abi::StageCompileOptions, 2> option_sets() {
     abi::StageCompileOptions plain;
-    plain.emitter = abi::SpirvEmitter::Direct;
     auto full = plain;
     full.use_demote = full.float_controls2 = full.quad_derivatives = true;
     return {plain, full};
@@ -81,18 +80,18 @@ void compile(Case &out, const Stage &translated, Reflection Stage::*reflection, 
 }
 
 std::vector<abi::VaryingDesc> vertex(Case &out, const gx2::VsTranslateInput &input) {
-    const auto stage = gx2::translate_vs_glsl(input, false);
+    const auto stage = gx2::analyze_vs(input);
     compile(out, stage, &gx2::TranslatedVs::reflection, input.clip_distances);
     return stage.reflection.varyings;
 }
 
 void pixel(Case &out, const gx2::PsTranslateInput &input) {
-    compile(out, gx2::translate_ps_glsl(input, false), &gx2::TranslatedPs::reflection, input.clip_distances);
+    compile(out, gx2::analyze_ps(input), &gx2::TranslatedPs::reflection, input.clip_distances);
 }
 
 // Vertex and geometry shaders that write guest memory run as compute kernels.
 void capture(Case &out, const gx2::VsTranslateInput &input) {
-    const auto translated = gx2::translate_stream_capture_glsl(input, false);
+    const auto translated = gx2::analyze_capture(input);
     if (!translated.recipe.active_stream_mask && translated.recipe.error.empty()) return;
     for (const auto &options : option_sets()) {
         auto kernel = translated;
@@ -131,9 +130,8 @@ std::vector<Case> pixel_suite(Reader &suite, uint32_t version, uint32_t blob_cou
                                 0x28u << 23 | 1u << 21 | 1 << 3 | 4 << 6 | 5 << 9};
     std::array<uint32_t, 52> vs_regs{};
     vs_regs[4] = 0xffffff8a;
-    const auto varyings =
-        gx2::translate_vs_glsl({reinterpret_cast<const uint8_t *>(vs_code), sizeof vs_code, vs_regs.data()}, false)
-            .reflection.varyings;
+    const auto varyings = gx2::analyze_vs({reinterpret_cast<const uint8_t *>(vs_code), sizeof vs_code, vs_regs.data()})
+                              .reflection.varyings;
 
     std::vector<Case> out(case_count);
     for (auto &c : out) {

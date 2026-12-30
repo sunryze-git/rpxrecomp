@@ -373,12 +373,6 @@ void destroy_conversion_bindings(VkDevice dev, const ConversionBindings &b) {
     vkDestroyDescriptorSetLayout(dev, b.set_layouts[0], nullptr);
 }
 
-gx2::abi::StageCompileOptions direct_options() {
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    return options;
-}
-
 // Build a sample VS that pulls 2 attributes, reads kcache block 0 + uniform reg 0,
 // exports gl_Position, PARAM0 (semantic 0), and PARAM2 (semantic 5).
 gx2::TranslatedVs build_sample_vs(bool compile = true) {
@@ -434,7 +428,7 @@ gx2::TranslatedVs build_sample_vs(bool compile = true) {
     in.reg_count = 52;
     in.register_draw = true;
     in.vertex_id = true;
-    return compile ? gx2::translate_vs(in, direct_options()) : gx2::translate_vs_glsl(in);
+    return compile ? gx2::translate_vs(in) : gx2::analyze_vs(in);
 }
 
 // Build a sample PS paired with build_sample_vs():
@@ -499,7 +493,7 @@ gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool com
     in.sampler_dims = dims;
     in.color_output_classes = color_classes;
     in.register_draw = true;
-    return compile ? gx2::translate_ps(in, direct_options()) : gx2::translate_ps_glsl(in);
+    return compile ? gx2::translate_ps(in) : gx2::analyze_ps(in);
 }
 
 void test_sample_vs_and_ps() {
@@ -547,9 +541,8 @@ void test_sample_vs_and_ps() {
     assert(ps.reflection.caps.uses_frag_depth);
 
     auto sampled = build_sample_ps(vs.reflection, false);
-    gx2::abi::StageCompileOptions direct{};
-    direct.emitter = gx2::abi::SpirvEmitter::Direct;
-    gx2::compile_stage(sampled, direct);
+    gx2::abi::StageCompileOptions options{};
+    gx2::compile_stage(sampled, options);
     assert(sampled.error.empty());
     // A color and a depth view share a module only when they get the same code, which all but multisampled views do.
     unsigned compiled = 0, separate = 0;
@@ -564,37 +557,37 @@ void test_sample_vs_and_ps() {
                     views[0].msaa = msaa;
                     views[0].aspect = depth ? gx2::abi::ViewAspect::Depth : gx2::abi::ViewAspect::Color;
                     stages[depth] = build_sample_ps(vs.reflection, false, false, op, views.data());
-                    gx2::compile_stage(stages[depth], direct);
+                    gx2::compile_stage(stages[depth], options);
                 }
                 const auto &[color, depth] = stages;
                 if (!msaa) assert(color.error == depth.error);
                 if (!color.error.empty() || !depth.error.empty()) continue;
                 ++compiled;
                 const bool same =
-                    gx2::make_stage_module_digest(color, direct) == gx2::make_stage_module_digest(depth, direct);
+                    gx2::make_stage_module_digest(color, options) == gx2::make_stage_module_digest(depth, options);
                 assert(same || msaa);
                 assert(!same || color.spirv == depth.spirv);
                 separate += color.spirv != depth.spirv;
             }
     assert(compiled > 50 && separate);
-    const auto with_border = gx2::make_stage_module_digest(sampled, direct);
+    const auto with_border = gx2::make_stage_module_digest(sampled, options);
     const auto words = sampled.spirv.size();
-    direct.omit_soft_border = true;
-    assert(gx2::make_stage_module_digest(sampled, direct) != with_border);
-    gx2::compile_stage(sampled, direct);
+    options.omit_soft_border = true;
+    assert(gx2::make_stage_module_digest(sampled, options) != with_border);
+    gx2::compile_stage(sampled, options);
     assert(sampled.error.empty() && sampled.spirv.size() < words);
     run_spirv_val(sampled.spirv, "hardware_border_ps");
-    const auto table_key = gx2::make_stage_module_digest(sampled, direct);
+    const auto table_key = gx2::make_stage_module_digest(sampled, options);
     const auto table_words = sampled.spirv;
-    direct.texture_binding = gx2::abi::TextureBinding::PackedSlots;
-    const auto packed_key = gx2::make_stage_module_digest(sampled, direct);
+    options.texture_binding = gx2::abi::TextureBinding::PackedSlots;
+    const auto packed_key = gx2::make_stage_module_digest(sampled, options);
     assert(packed_key != table_key);
-    gx2::compile_stage(sampled, direct);
+    gx2::compile_stage(sampled, options);
     assert(sampled.error.empty() && sampled.spirv != table_words);
     run_spirv_val(sampled.spirv, "push_texture_slots_ps");
     auto combined = build_sample_ps(vs.reflection, false, true);
     assert(combined.reflection.caps.alu_vector_count == 1);
-    auto combined_options = direct;
+    auto combined_options = options;
     combined_options.register_binding = gx2::abi::RegisterBinding::Push;
     gx2::compile_stage(combined, combined_options);
     assert(combined.error.empty());
@@ -605,45 +598,45 @@ void test_sample_vs_and_ps() {
         return s.name == "Push" && s.members.size() == 12 && s.members[10].offset == 64 && s.members[11].offset == 72;
     }));
     const auto packed_words = sampled.spirv;
-    direct.texture_binding = gx2::abi::TextureBinding::PushDescriptors;
-    const auto fixed_key = gx2::make_stage_module_digest(sampled, direct);
+    options.texture_binding = gx2::abi::TextureBinding::PushDescriptors;
+    const auto fixed_key = gx2::make_stage_module_digest(sampled, options);
     assert(fixed_key != table_key && fixed_key != packed_key);
-    gx2::compile_stage(sampled, direct);
+    gx2::compile_stage(sampled, options);
     assert(sampled.error.empty() && sampled.spirv != table_words && sampled.spirv != packed_words);
     run_spirv_val(sampled.spirv, "push_descriptors_ps");
-    direct.texture_binding = gx2::abi::TextureBinding::Records;
-    gx2::compile_stage(sampled, direct);
+    options.texture_binding = gx2::abi::TextureBinding::Records;
+    gx2::compile_stage(sampled, options);
     // Fast math has its own module key, so exact and fast stages never share a cache entry.
-    const auto exact = gx2::make_stage_module_digest(sampled, direct);
+    const auto exact = gx2::make_stage_module_digest(sampled, options);
     const auto exact_words = sampled.spirv;
-    direct.fast_math = true;
-    assert(gx2::make_stage_module_digest(sampled, direct) != exact);
-    gx2::compile_stage(sampled, direct);
+    options.fast_math = true;
+    assert(gx2::make_stage_module_digest(sampled, options) != exact);
+    gx2::compile_stage(sampled, options);
     assert(sampled.error.empty() && sampled.spirv != exact_words);
     run_spirv_val(sampled.spirv, "fast_math_ps");
-    direct.fast_math = false;
+    options.fast_math = false;
     // So do per-instruction NaN rules.
-    direct.float_controls2 = true;
-    assert(gx2::make_stage_module_digest(sampled, direct) != exact);
-    gx2::compile_stage(sampled, direct);
+    options.float_controls2 = true;
+    assert(gx2::make_stage_module_digest(sampled, options) != exact);
+    gx2::compile_stage(sampled, options);
     assert(sampled.error.empty() && sampled.spirv != exact_words);
     run_spirv_val(sampled.spirv, "float_controls2_ps");
-    direct.float_controls2 = false;
+    options.float_controls2 = false;
     std::vector<uint32_t> exact_key;
     gx2::abi::StageCompileOptions{}.serialize(exact_key);
-    assert(exact_key.size() == 3);
+    assert(exact_key.size() == 1);
     auto vertex = build_sample_vs(false);
-    direct.omit_soft_border = false;
-    const auto generic = gx2::make_stage_module_digest(vertex, direct);
-    direct.fetch_formats = {{0xc1e, 0xb08}, {0xc0e, 0xb20}};
-    const auto fixed = gx2::make_stage_module_digest(vertex, direct);
+    options.omit_soft_border = false;
+    const auto generic = gx2::make_stage_module_digest(vertex, options);
+    options.fetch_formats = {{0xc1e, 0xb08}, {0xc0e, 0xb20}};
+    const auto fixed = gx2::make_stage_module_digest(vertex, options);
     assert(fixed != generic);
-    direct.fetch_formats[0].selectors = 0x688;
-    assert(gx2::make_stage_module_digest(vertex, direct) != fixed);
-    gx2::compile_stage(vertex, direct);
+    options.fetch_formats[0].selectors = 0x688;
+    assert(gx2::make_stage_module_digest(vertex, options) != fixed);
+    gx2::compile_stage(vertex, options);
     assert(vertex.error.empty());
     run_spirv_val(vertex.spirv, "fixed_fetch_vs");
-    const auto refs = gx2::make_stage_module_digest(vertex, direct);
+    const auto refs = gx2::make_stage_module_digest(vertex, options);
     const auto ref_words = vertex.spirv;
     assert(gx2::abi::inline_blocks(vertex.reflection.caps).vectors == 1);
     auto banks = vertex.reflection.caps;
@@ -652,25 +645,25 @@ void test_sample_vs_and_ps() {
     assert(gx2::abi::inline_blocks(banks).vectors == 256);
     ++banks.block_entries[7];
     assert(!gx2::abi::inline_blocks(banks).mask);
-    direct.inline_blocks = true;
-    assert(gx2::make_stage_module_digest(vertex, direct) != refs);
-    gx2::compile_stage(vertex, direct);
+    options.inline_blocks = true;
+    assert(gx2::make_stage_module_digest(vertex, options) != refs);
+    gx2::compile_stage(vertex, options);
     assert(vertex.error.empty() && vertex.spirv != ref_words);
     run_spirv_val(vertex.spirv, "inline_blocks_vs");
     assert(vertex.reflection.caps.alu_vector_count == 1);
-    const auto checked_key = gx2::make_stage_module_digest(vertex, direct);
+    const auto checked_key = gx2::make_stage_module_digest(vertex, options);
     const auto checked_words = vertex.spirv;
-    direct.register_binding = gx2::abi::RegisterBinding::Stage;
-    const auto stage_key = gx2::make_stage_module_digest(vertex, direct);
+    options.register_binding = gx2::abi::RegisterBinding::Stage;
+    const auto stage_key = gx2::make_stage_module_digest(vertex, options);
     assert(stage_key != checked_key);
-    gx2::compile_stage(vertex, direct);
+    gx2::compile_stage(vertex, options);
     assert(vertex.error.empty() && vertex.spirv != checked_words);
     run_spirv_val(vertex.spirv, "stage_registers_vs");
     const auto stage_words = vertex.spirv;
-    direct.register_binding = gx2::abi::RegisterBinding::Push;
-    const auto push_key = gx2::make_stage_module_digest(vertex, direct);
+    options.register_binding = gx2::abi::RegisterBinding::Push;
+    const auto push_key = gx2::make_stage_module_digest(vertex, options);
     assert(push_key != stage_key && push_key != checked_key);
-    gx2::compile_stage(vertex, direct);
+    gx2::compile_stage(vertex, options);
     assert(vertex.error.empty() && vertex.spirv != checked_words && vertex.spirv != stage_words);
     run_spirv_val(vertex.spirv, "push_registers_vs");
 
@@ -680,7 +673,7 @@ void test_sample_vs_and_ps() {
         assert(false);
     }
 
-    // Deferred compile_stage: translate_*_glsl + compile_stage matches translate_vs/ps byte-for-byte,
+    // Deferred compile_stage: analyze_* + compile_stage matches translate_vs/ps byte-for-byte,
     // preserves upstream errors, and is safe across concurrent worker threads.
     auto vs_deferred = build_sample_vs(false);
     auto ps_deferred = build_sample_ps(vs_deferred.reflection, false);
@@ -689,8 +682,8 @@ void test_sample_vs_and_ps() {
 
     auto vs_single = vs_deferred;
     auto ps_single = ps_deferred;
-    gx2::compile_stage(vs_single, direct_options());
-    gx2::compile_stage(ps_single, direct_options());
+    gx2::compile_stage(vs_single);
+    gx2::compile_stage(ps_single);
     assert(vs_single.error.empty() && vs_single.spirv == vs.spirv);
     assert(ps_single.error.empty() && ps_single.spirv == ps.spirv);
 
@@ -703,8 +696,8 @@ void test_sample_vs_and_ps() {
         for (int i = 0; i < iters; ++i) {
             auto tv = vs_deferred;
             auto tp = ps_deferred;
-            gx2::compile_stage(tv, direct_options());
-            gx2::compile_stage(tp, direct_options());
+            gx2::compile_stage(tv);
+            gx2::compile_stage(tp);
             assert(tv.error.empty() && tv.spirv == vs.spirv);
             assert(tp.error.empty() && tp.spirv == ps.spirv);
         }
@@ -1091,16 +1084,6 @@ void test_compute_kernels_and_gpl_keys() {
            key_words(gx2::make_fragment_shader_gpl_key(ps_ref, hash, 0, 0, 0, 0, dither90)));
     assert(key_words(gx2::make_fragment_output_gpl_key(ps_ref, 1, fo_atts, 0, 0, 4, false, 0.0f, false, 0, 0, true)) !=
            key_words(gx2::make_fragment_output_gpl_key(ps_ref, 1, fo_atts, 0, 0, 4, false, 0.0f, false, 0, 0, false)));
-
-    auto mod_k0 =
-        gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Zero,
-                                                     gx2::abi::SpirvEmitter::Shaderc});
-    auto mod_k1 =
-        gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Performance,
-                                                     gx2::abi::SpirvEmitter::Shaderc});
-    auto mod_k2 = gx2::make_stage_module_key(
-        "void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Zero, gx2::abi::SpirvEmitter::Direct});
-    assert(mod_k0[0] == gx2::abi::kShaderAbiVersion && mod_k0 != mod_k1 && mod_k0 != mod_k2);
 
     auto compat_ok = gx2::check_gpl_pair_compatibility(vs_ref, ps_ref, false, 128, 128);
     assert(compat_ok.interface_valid && compat_ok.gpl_linkable && !compat_ok.needs_monolithic_for_interpolation);
@@ -2409,13 +2392,12 @@ void test_fetch_and_constant_blocks() {
     std::string diag;
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(rect_vs.spirv), diag, &rect_vs.reflection));
 
-    gx2::abi::StageCompileOptions direct{};
-    direct.emitter = gx2::abi::SpirvEmitter::Direct;
-    gx2::compile_stage(rect_vs, direct);
+    gx2::abi::StageCompileOptions options{};
+    gx2::compile_stage(rect_vs, options);
     assert(rect_vs.error.empty());
     const auto checked = rect_vs.spirv;
-    direct.inline_blocks = true;
-    gx2::compile_stage(rect_vs, direct);
+    options.inline_blocks = true;
+    gx2::compile_stage(rect_vs, options);
     assert(rect_vs.error.empty() && rect_vs.spirv != checked);
     run_spirv_val(rect_vs.spirv, "mixed_blocks_rect_vs");
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(rect_vs.spirv), diag, &rect_vs.reflection));
@@ -2539,9 +2521,7 @@ void test_array_shadow_and_cube_index() {
     in.reg_count = 41;
     in.texture_classes = vc;
     in.register_draw = true;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    auto ps = gx2::translate_ps(in, options);
+    auto ps = gx2::translate_ps(in);
     assert(ps.error.empty());
     assert(ps.reflection.textures.size() == 2);
     assert(ps.reflection.textures[1].comparison);
@@ -2588,9 +2568,7 @@ void test_mova_without_register_draw() {
     in.regs = vs_regs;
     in.reg_count = 52;
     in.register_draw = false;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    const auto vs = gx2::translate_vs(in, options);
+    const auto vs = gx2::translate_vs(in);
     assert(vs.error.empty());
     run_spirv_val(vs.spirv, "mova_without_register_draw");
     // The old path loaded AR.x from floor(x) and skipped the AR clamp of MOVA_INT.
@@ -2728,9 +2706,7 @@ void test_static_alu_registers() {
     uint32_t regs[52]{};
     gx2::VsTranslateInput in{code.data(), uint32_t(code.size()), regs, 52};
     in.register_draw = true;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    const auto vs = gx2::translate_vs(in, options);
+    const auto vs = gx2::translate_vs(in);
     assert(vs.error.empty() && vs.reflection.caps.alu_vector_count == 256);
     run_spirv_val(vs.spirv, "static_alu_registers");
 }
@@ -2750,8 +2726,6 @@ void test_alu_contraction() {
     const auto dot4 = alu_clause_vs(dot4_alu(0x50), 4);
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
     const auto compile = [&](const std::vector<uint8_t> &code) {
         gx2::VsTranslateInput in{};
         in.code = code.data();
@@ -2759,7 +2733,7 @@ void test_alu_contraction() {
         in.regs = vs_regs;
         in.reg_count = 52;
         in.register_draw = true;
-        auto vs = gx2::translate_vs(in, options);
+        auto vs = gx2::translate_vs(in);
         assert(vs.error.empty());
         run_spirv_val(vs.spirv, "alu_contraction");
         return vs.spirv;
@@ -2801,7 +2775,6 @@ void test_exact_muladd_option() {
         size_t count[2]{};
         for (bool exact : {false, true}) {
             gx2::abi::StageCompileOptions options{};
-            options.emitter = gx2::abi::SpirvEmitter::Direct;
             options.exact_muladd = exact;
             gx2::VsTranslateInput in{};
             in.code = code.data();
@@ -2837,7 +2810,6 @@ void test_constant_multiplies() {
     vs_regs[16] = 1;
     for (bool float_controls2 : {false, true}) {
         gx2::abi::StageCompileOptions options{};
-        options.emitter = gx2::abi::SpirvEmitter::Direct;
         options.float_controls2 = float_controls2;
         const auto count = [&](const std::vector<uint32_t> &alu) {
             const auto code = alu_clause_vs(alu, uint32_t(alu.size() / 2));
@@ -2990,9 +2962,7 @@ void test_sin_cos_reduction() {
     in.regs = vs_regs;
     in.reg_count = 52;
     in.register_draw = true;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    const auto vs = gx2::translate_vs(in, options);
+    const auto vs = gx2::translate_vs(in);
     assert(vs.error.empty());
     run_spirv_val(vs.spirv, "sin_cos_reduction");
     const SpvValues values(vs.spirv);
@@ -3060,16 +3030,14 @@ void test_vertex_depth_invariance() {
         }
         return d;
     };
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    auto vs = gx2::translate_vs(in, options);
+    auto vs = gx2::translate_vs(in);
     assert(vs.error.empty());
     run_spirv_val(vs.spirv, "vertex_depth_invariance");
     const auto d = scan(vs.spirv);
     assert(d.invariant_position && d.fmul && d.fadd);
 }
 
-// Check every Direct Dref uses the optional clamp without rounding to a depth code.
+// Check every Dref uses the optional clamp without rounding to a depth code.
 std::map<spv::Op, unsigned> count_texture_ops(const std::vector<uint32_t> &spirv) {
     std::map<spv::Op, unsigned> counts;
     const auto from = clamp_floor_sources(spirv);
@@ -3116,8 +3084,6 @@ void test_shadow_lod_and_query_ops() {
     uint32_t regs[52]{};
     auto translate = [&](std::span<const Op> ops, bool vertex) {
         auto code = program(ops, vertex);
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = gx2::abi::SpirvEmitter::Direct;
         if (vertex) {
             gx2::VsTranslateInput in{};
             in.code = code.data();
@@ -3125,7 +3091,7 @@ void test_shadow_lod_and_query_ops() {
             in.regs = regs;
             in.reg_count = 52;
             in.texture_classes = vc;
-            auto vs = gx2::translate_vs(in, options);
+            auto vs = gx2::translate_vs(in);
             return std::pair{vs.error, vs.spirv};
         }
         gx2::PsTranslateInput in{};
@@ -3135,7 +3101,7 @@ void test_shadow_lod_and_query_ops() {
         in.reg_count = 41;
         in.texture_classes = vc;
         in.register_draw = true;
-        auto ps = gx2::translate_ps(in, options);
+        auto ps = gx2::translate_ps(in);
         return std::pair{ps.error, ps.spirv};
     };
     const Op pixel_ops[] = {
@@ -3152,13 +3118,12 @@ void test_shadow_lod_and_query_ops() {
     in.reg_count = 41;
     in.texture_classes = vc;
     in.register_draw = true;
-    auto general = gx2::translate_ps_glsl(in);
+    auto general = gx2::analyze_ps(in);
     vc[0].unorm_shadow_rrrr = true;
-    auto native = gx2::translate_ps_glsl(in);
+    auto native = gx2::analyze_ps(in);
     vc[0].unorm_shadow_rrrr = false;
     assert(general.error.empty() && native.error.empty());
     gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
     options.omit_soft_border = true;
     options.texture_binding = gx2::abi::TextureBinding::PackedSlots;
     assert(gx2::make_stage_module_digest(general, options) != gx2::make_stage_module_digest(native, options));
@@ -3235,7 +3200,6 @@ void test_half_texel_offsets() {
         auto code = pb.bytes();
         uint32_t regs[41]{};
         gx2::abi::StageCompileOptions options{};
-        options.emitter = gx2::abi::SpirvEmitter::Direct;
         options.minor_axis = minor;
         gx2::PsTranslateInput in{};
         in.code = code.data();
@@ -3333,8 +3297,6 @@ void test_border_position_contraction() {
     pb.words[1] = cf_tex(1);
     auto code = pb.bytes();
     uint32_t regs[41]{};
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
     gx2::PsTranslateInput in{};
     in.code = code.data();
     in.size = uint32_t(code.size());
@@ -3342,7 +3304,7 @@ void test_border_position_contraction() {
     in.reg_count = 41;
     in.texture_classes = vc;
     in.register_draw = true;
-    const auto ps = gx2::translate_ps(in, options);
+    const auto ps = gx2::translate_ps(in);
     assert(ps.error.empty());
     const auto border = functions_named(ps.spirv, {"border_coord", "border_level_vk"});
     assert(border.size() > ps.spirv.size() / 8 && !SpvValues(border).add_of_product(false));
@@ -3365,8 +3327,6 @@ void test_integer_soft_border() {
     pb.words[1] = cf_tex(2);
     auto code = pb.bytes();
     uint32_t regs[41]{};
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
     gx2::PsTranslateInput in{};
     in.code = code.data();
     in.size = uint32_t(code.size());
@@ -3374,7 +3334,7 @@ void test_integer_soft_border() {
     in.reg_count = 41;
     in.texture_classes = vc;
     in.register_draw = true;
-    const auto ps = gx2::translate_ps(in, options);
+    const auto ps = gx2::translate_ps(in);
     assert(ps.error.empty());
     run_spirv_val(ps.spirv, "integer_soft_border");
     for (const char *name : {"border_level_vk_U", "border_level_vk_S"})
@@ -3403,8 +3363,6 @@ void test_gather4_modes() {
     pb.words[1] = cf_tex(4);
     auto code = pb.bytes();
     uint32_t regs[41]{};
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
     gx2::PsTranslateInput in{};
     in.code = code.data();
     in.size = uint32_t(code.size());
@@ -3412,7 +3370,7 @@ void test_gather4_modes() {
     in.reg_count = 41;
     in.texture_classes = vc;
     in.register_draw = true;
-    auto ps = gx2::translate_ps(in, options);
+    auto ps = gx2::translate_ps(in);
     if (!ps.error.empty()) std::fprintf(stderr, "gather4 modes: %s\n", ps.error.c_str());
     assert(ps.error.empty());
     const auto &uses = ps.reflection.textures;
@@ -3464,11 +3422,9 @@ void test_cube_array_sampling() {
     in.regs = regs;
     in.reg_count = 41;
     in.texture_classes = vc;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
     for (auto numeric : {gx2::abi::NumericClass::Float, gx2::abi::NumericClass::SInt, gx2::abi::NumericClass::UInt}) {
         vc[1].numeric = numeric;
-        auto ps = gx2::translate_ps(in, options);
+        auto ps = gx2::translate_ps(in);
         if (!ps.error.empty()) std::fprintf(stderr, "cube array: %s\n", ps.error.c_str());
         assert(ps.error.empty() && ps.unsupported.empty());
         assert(ps.reflection.textures.size() == 2);
@@ -3490,7 +3446,7 @@ void test_cube_array_sampling() {
     vin.sampler_dims = dims;
     for (bool typed : {true, false}) {
         vin.texture_classes = typed ? vc : nullptr;
-        auto vs = gx2::translate_vs(vin, options);
+        auto vs = gx2::translate_vs(vin);
         assert(vs.error.empty() && vs.unsupported.empty());
         run_spirv_val(vs.spirv, "cube_array_vertex_sampling");
     }
@@ -3525,9 +3481,7 @@ void test_msaa_depth_fetch_sample_zero() {
     in.color_output_classes = color_classes;
     in.register_draw = true;
 
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    const auto ps = gx2::translate_ps(in, options);
+    const auto ps = gx2::translate_ps(in);
     assert(ps.error.empty());
     run_spirv_val(ps.spirv, "msaa_depth_fetch_ps");
     std::map<uint32_t, uint32_t> constants;
@@ -3653,7 +3607,7 @@ void test_stream_capture_plan_and_reflection() {
     es_in.regs = es_regs;
     es_in.reg_count = 52;
     es_in.ring_stage = gx2::RingStage::Export;
-    auto es_k = gx2::translate_stream_capture_glsl(es_in);
+    auto es_k = gx2::analyze_capture(es_in);
     assert(es_k.recipe.error.empty() && es_k.recipe.spirv.empty());
     assert(es_k.recipe.active_stream_mask == 1u);
     assert(es_k.caps.stream_mask == 1u);
@@ -4054,9 +4008,8 @@ void test_stream_capture_and_geometry_execution() {
         vin.texture_classes = texture_classes;
         vin.register_draw = true;
         vin.vertex_id = true;
-        auto sc = gx2::translate_stream_capture_glsl(vin);
+        auto sc = gx2::analyze_capture(vin);
         gx2::abi::StageCompileOptions options{};
-        options.emitter = gx2::abi::SpirvEmitter::Direct;
         options.fast_math = math == Math::Fast;
         options.float_controls2 = math == Math::FloatControls2;
         gx2::compile_stage(sc, options);
@@ -5517,10 +5470,7 @@ void test_vertex_fetch_and_dispatch_draws() {
     ps_b_regs[5] = 0u;
     auto ps_b_code = ps_b_pb.bytes();
 
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-
-    auto vs_a = gx2::translate_vs(vs_a_in, options);
+    auto vs_a = gx2::translate_vs(vs_a_in);
     assert(vs_a.error.empty());
     run_spirv_val(vs_a.spirv, "draw_vs_a");
     std::string diag;
@@ -5535,12 +5485,12 @@ void test_vertex_fetch_and_dispatch_draws() {
                                   nullptr,
                                   cc_a,
                                   true};
-    auto ps_a = gx2::translate_ps(ps_a_in, options);
+    auto ps_a = gx2::translate_ps(ps_a_in);
     assert(ps_a.error.empty());
     run_spirv_val(ps_a.spirv, "draw_ps_a");
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_a.spirv), diag, nullptr, &ps_a.reflection));
 
-    auto vs_b = gx2::translate_vs(vs_b_in, options);
+    auto vs_b = gx2::translate_vs(vs_b_in);
     assert(vs_b.error.empty() && vs_b.source_snapshot->dispatched);
     run_spirv_val(vs_b.spirv, "draw_vs_b");
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_b.spirv), diag, &vs_b.reflection));
@@ -5554,7 +5504,7 @@ void test_vertex_fetch_and_dispatch_draws() {
                                   nullptr,
                                   cc_a,
                                   true};
-    auto ps_b = gx2::translate_ps(ps_b_in, options);
+    auto ps_b = gx2::translate_ps(ps_b_in);
     assert(ps_b.error.empty());
     run_spirv_val(ps_b.spirv, "draw_ps_b");
 
@@ -5748,7 +5698,7 @@ void test_vertex_fetch_and_dispatch_draws() {
 
     auto compare_fetch = [&](int32_t base = 0, uint32_t start = 0, uint32_t instances = 1) {
         std::memcpy(mapped + 0x0900, frecs, sizeof(frecs));
-        auto fixed = options;
+        gx2::abi::StageCompileOptions fixed{};
         for (const auto &rec : frecs) fixed.fetch_formats.push_back({rec.format, rec.selectors});
         auto stage = gx2::translate_vs(vs_a_in, fixed);
         assert(stage.error.empty() && stage.spirv.size() < vs_a.spirv.size());
@@ -5798,9 +5748,7 @@ void test_control_flow_draws() {
         vs_code.data(), uint32_t(vs_code.size()), vs_regs, 52u, nullptr, nullptr, true, false, false, false, false,
         false,          gx2::RingStage::None,     0u};
 
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    const auto vs = gx2::translate_vs(vs_in, options);
+    const auto vs = gx2::translate_vs(vs_in);
     assert(vs.error.empty());
 
     auto make_ps_base = [&](ProgramBuilder &pb, const char *label) {
@@ -5809,7 +5757,7 @@ void test_control_flow_draws() {
         auto code = pb.bytes();
         gx2::PsTranslateInput pin{
             code.data(), uint32_t(code.size()), ps_regs, 41u, vs.reflection.varyings, nullptr, nullptr, cc, true};
-        auto ps = gx2::translate_ps(pin, options);
+        auto ps = gx2::translate_ps(pin);
         assert(ps.error.empty());
         run_spirv_val(ps.spirv, label);
         std::string diag;
@@ -6188,9 +6136,7 @@ gx2::TranslatedPs translate_program(const ProgramBuilder &pb, const gx2::abi::Vi
     in.texture_classes = views;
     in.color_output_classes = classes;
     in.register_draw = true;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    return gx2::translate_ps(in, options);
+    return gx2::translate_ps(in);
 }
 
 // Number of instructions with opcode `op` that take an integer constant equal to `value` as an operand.
@@ -6368,7 +6314,7 @@ void test_filtered_msaa_depth_sample_is_rejected() {
     std::puts("gx2_shader_abi_test: filtered multisample depth/stencil sample rejected");
 }
 
-void test_direct_step_rate_division_is_guarded() {
+void test_step_rate_division_is_guarded() {
     // R0.yz of a register-draw VS hold instance_id / step_rate. SPIR-V leaves OpUDiv by zero undefined, so the
     // divisor must be forced non-zero before the division instead of selecting the result afterwards.
     ProgramBuilder pb;
@@ -6382,11 +6328,9 @@ void test_direct_step_rate_division_is_guarded() {
     in.reg_count = 52;
     in.register_draw = true;
     in.vertex_id = true;
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    auto vs = gx2::translate_vs(in, options);
+    auto vs = gx2::translate_vs(in);
     assert(vs.error.empty());
-    run_spirv_val(vs.spirv, "step_rate_direct");
+    run_spirv_val(vs.spirv, "step_rate");
 
     auto defining_op = [&](uint32_t id) {
         spv::Op found = spv::Op::OpNop;
@@ -6405,7 +6349,7 @@ void test_direct_step_rate_division_is_guarded() {
         assert(defining_op(inst[4]) != spv::Op::OpLoad);
     });
     assert(divisions == 2);
-    std::puts("gx2_shader_abi_test: Direct step-rate division guard passed");
+    std::puts("gx2_shader_abi_test: step-rate division guard passed");
 }
 
 void test_export_burst_past_last_register_is_rejected() {
@@ -6468,9 +6412,7 @@ void test_spirv_stays_lean() {
     vs_in.register_draw = true;
     vs_in.vertex_id = true;
 
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-    const auto vs = gx2::translate_vs(vs_in, options);
+    const auto vs = gx2::translate_vs(vs_in);
     assert(vs.error.empty() && vs.has_spirv_hash);
     run_spirv_val(vs.spirv, "lean_vs");
 
@@ -6497,7 +6439,7 @@ void test_spirv_stays_lean() {
     ps_in.vs_varyings = vs.reflection.varyings;
     ps_in.register_draw = true;
 
-    const auto ps = gx2::translate_ps(ps_in, options);
+    const auto ps = gx2::translate_ps(ps_in);
     assert(ps.error.empty() && ps.has_spirv_hash && ps.reflection.caps.uses_frag_depth);
     run_spirv_val(ps.spirv, "lean_ps");
 
@@ -6550,7 +6492,7 @@ void test_spirv_stays_lean() {
     auto vs_big_code = vs_big_pb.bytes();
     vs_in.code = vs_big_code.data();
     vs_in.size = static_cast<uint32_t>(vs_big_code.size());
-    const auto vs_big = gx2::translate_vs(vs_in, options);
+    const auto vs_big = gx2::translate_vs(vs_in);
     assert(vs_big.error.empty());
     run_spirv_val(vs_big.spirv, "lean_vs_8groups");
     auto [big_structs, big_merges, big_calls] = scan(vs_big.spirv);
@@ -6558,7 +6500,7 @@ void test_spirv_stays_lean() {
     std::puts("gx2_shader_abi_test: lean SPIR-V passed");
 }
 
-void test_direct_cube_address_folding() {
+void test_cube_address_folding() {
     auto has_op_name = [](const std::vector<uint32_t> &spv, const char *want) {
         bool found = false;
         for_each_inst(spv, [&](spv::Op op, const uint32_t *inst) {
@@ -6674,11 +6616,10 @@ void test_direct_cube_address_folding() {
         in.texture_classes = vc;
         in.register_draw = true;
         gx2::abi::StageCompileOptions opts{};
-        opts.emitter = gx2::abi::SpirvEmitter::Direct;
         opts.fast_math = cfg.fast_math;
         auto ps = gx2::translate_ps(in, opts);
         assert(ps.error.empty() && ps.unsupported.empty());
-        run_spirv_val(ps.spirv, "direct_cube_fold");
+        run_spirv_val(ps.spirv, "cube_fold");
         return ps.spirv;
     };
 
@@ -6704,7 +6645,7 @@ void test_direct_cube_address_folding() {
     assert(has_op_name(build_cube_ps({.overwrite_u = true}), "cube_direction"));
     assert(has_op_name(build_cube_ps({.swap_tex_swizzle = true}), "cube_direction"));
 
-    std::puts("gx2_shader_abi_test: direct cube address folding passed");
+    std::puts("gx2_shader_abi_test: cube address folding passed");
 }
 
 void test_ps_front_face_input() {
@@ -6750,7 +6691,7 @@ void test_ps_front_face_input() {
         in.reg_count = 41;
         in.vs_varyings = vs.reflection.varyings;
         in.register_draw = true;
-        return gx2::translate_ps_glsl(in);
+        return gx2::analyze_ps(in);
     };
 
     const uint32_t ff_float_r8_w = (1u << 8) | (3u << 9) | (0u << 11) | (8u << 12);
@@ -6772,17 +6713,14 @@ void test_ps_front_face_input() {
     assert(ps_int.reflection.caps.uses_front_face);
     assert(ps_int.reflection.caps.built_in_components == 1u);
 
-    gx2::abi::StageCompileOptions options{};
-    options.emitter = gx2::abi::SpirvEmitter::Direct;
-
-    const auto d_off = gx2::make_stage_module_digest(ps_off, options);
-    const auto d_float = gx2::make_stage_module_digest(ps_float, options);
-    const auto d_int = gx2::make_stage_module_digest(ps_int, options);
-    const auto d_chan = gx2::make_stage_module_digest(ps_chan, options);
+    const auto d_off = gx2::make_stage_module_digest(ps_off);
+    const auto d_float = gx2::make_stage_module_digest(ps_float);
+    const auto d_int = gx2::make_stage_module_digest(ps_int);
+    const auto d_chan = gx2::make_stage_module_digest(ps_chan);
     assert(d_off != d_float && d_float != d_int && d_float != d_chan);
 
     for (auto *st : {&ps_float, &ps_int}) {
-        gx2::compile_stage(*st, options);
+        gx2::compile_stage(*st);
         assert(st->error.empty() && !st->spirv.empty());
         run_spirv_val(st->spirv, "ps_front_face");
         std::string diag;
@@ -6841,10 +6779,10 @@ int main(int argc, char **argv) {
     test_loop_crossing_jump_target_falls_back();
     test_unsupported_pixel_double_ops();
     test_filtered_msaa_depth_sample_is_rejected();
-    test_direct_step_rate_division_is_guarded();
+    test_step_rate_division_is_guarded();
     test_export_burst_past_last_register_is_rejected();
     test_spirv_stays_lean();
-    test_direct_cube_address_folding();
+    test_cube_address_folding();
     test_ps_front_face_input();
     test_negative_mismatched_offset();
 

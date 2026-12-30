@@ -57,7 +57,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_LATTE_CAPTURE_START` | frame | First frame to record, counted in shown frames. Default 0 |
 | `RECOMP_LATTE_CAPTURE_FRAMES` | count | Number of frames to record. Default 300 |
 | `RECOMP_LATTE_GENERIC_FIRST` | `0` | `0` uses exact pipelines (still compiled asynchronously unless `RECOMP_LATTE_SYNC_SHADERS=1`). By default a draw uses a stopgap pipeline, which reads any vertex layout and always tests alpha, until the exact one is ready. Only stopgaps that `cafe --prepare-shaders <bundle directory or program .so> [workers]` compiled from the title's files are used, so without that this changes nothing. Cafe's window runs it after compiling a game. `RECOMP_LATTE_SYNC_SHADERS=1` turns them off too |
-| `RECOMP_LATTE_SHADER_TIMES` | set | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module |
+| `RECOMP_LATTE_SHADER_TIMES` | set | Log translation time and SPIR-V byte count once for each newly compiled vertex or fragment module |
 | `RECOMP_LATTE_SYNC_SHADERS` | `1` | Wait for shader and pipeline creation at each draw. The default records pending draws in guest order |
 | `RECOMP_LATTE_CACHE_DIR` | directory | Where compiled shaders and pipelines are kept. An empty value turns the disk cache off ([pipeline cache](graphics.md#pipeline-cache)) |
 | `RECOMP_LATTE_FAST_MATH` | `1` | Multiply with IEEE rules in shaders, as the Fast shader math setting does ([fast shader math](graphics.md#fast-shader-math)) |
@@ -84,7 +84,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_VK_VALIDATION` | `1` | Enable Vulkan validation and synchronization validation |
 | `RECOMP_VK_GPU_DETILE` | `0`, `1` | `1` forces compute GPU detiling wherever supported. `0` forces the CPU reference path and disables GPU-to-GPU texel conversions. Unset selects GPU detiling for full slices on discrete GPUs, and CPU detiling on shared-memory devices and for partial row reloads ([graphics](graphics.md)) |
 | `RECOMP_VK_PUSH_DESCRIPTORS` | `0`, `1` | `0` forces packed bindless texture slots in push constants. `1` requests Vulkan push descriptors when supported. Unset defaults to packed slots on RADV and Turnip and push descriptors on other drivers ([graphics](graphics.md)) |
-| `RECOMP_VK_PUSH_REGISTERS` | `0`, `1` | `0` reads direct shader register addresses from stage data. `1` (the default) uses push constants whenever packed texture slots leave those fields free ([graphics](graphics.md)) |
+| `RECOMP_VK_PUSH_REGISTERS` | `0`, `1` | `0` reads shader register addresses from stage data. `1` (the default) uses push constants whenever packed texture slots leave those fields free ([graphics](graphics.md)) |
 | `RECOMP_VK_HIDE` | list | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_VK_DISABLE_OPTIONAL` | `1` | Leave optional device features unused, as the Compatibility mode setting does |
 | `RECOMP_VK_DISABLE_COMPATIBLE_VIEWS` | `1` | Disable `VK_KHR_image_format_list` / mutable format-compatible image views |

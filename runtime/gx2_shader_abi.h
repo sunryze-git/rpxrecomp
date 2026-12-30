@@ -796,16 +796,7 @@ struct KernelRecipe {
     bool operator==(const KernelRecipe &) const = default;
 };
 
-enum class ShaderOptLevel : uint8_t {
-    Zero = 0,
-    Performance = 1,
-    Size = 2,
-};
-
-enum class SpirvEmitter : uint8_t {
-    Shaderc = 0,
-    Direct = 1,
-};
+enum class SpirvEmitter : uint8_t { Direct };
 
 struct FetchLayout {
     uint32_t format{}, selectors{};
@@ -817,8 +808,7 @@ enum class RegisterBinding : uint8_t { Checked, Stage, Push };
 
 struct StageCompileOptions {
     uint32_t abi_version = kShaderAbiVersion;
-    ShaderOptLevel opt_level = ShaderOptLevel::Zero;
-    SpirvEmitter emitter = SpirvEmitter::Shaderc;
+    SpirvEmitter emitter = SpirvEmitter::Direct;
     bool use_demote = false;
     bool omit_soft_border = false;
     bool minor_axis = false;
@@ -935,8 +925,6 @@ inline void append_u32(std::vector<uint32_t> &out, uint32_t v) { out.push_back(v
 
 inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, abi_version);
-    append_u32(out, static_cast<uint32_t>(opt_level));
-    append_u32(out, static_cast<uint32_t>(emitter));
     const uint32_t flags = (use_demote ? 1u : 0u) | (omit_soft_border ? 2u : 0u) | (!fetch_formats.empty() ? 4u : 0u) |
                            (fast_math ? 8u : 0u) | (texture_binding == TextureBinding::PackedSlots ? 16u : 0u) |
                            (inline_blocks ? 32u : 0u) |

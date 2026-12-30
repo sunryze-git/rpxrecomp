@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <openssl/evp.h>
@@ -17,32 +16,17 @@ namespace gx2 {
 namespace {
 
 std::vector<uint32_t> compile_glsl_to_spv(const std::string &glsl, shaderc_shader_kind kind, const char *label,
-                                          const abi::StageCompileOptions &opts, std::string &error) {
+                                          std::string &error) {
     if (glsl.empty()) return {};
     thread_local shaderc::Compiler compiler;
     shaderc::CompileOptions options;
     options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
     options.SetTargetSpirv(shaderc_spirv_version_1_5);
-    switch (opts.opt_level) {
-    case abi::ShaderOptLevel::Performance: options.SetOptimizationLevel(shaderc_optimization_level_performance); break;
-    case abi::ShaderOptLevel::Size: options.SetOptimizationLevel(shaderc_optimization_level_size); break;
-    default: options.SetOptimizationLevel(shaderc_optimization_level_zero); break;
-    }
-    if (opts.fast_math) options.AddMacroDefinition("RECOMP_FAST_MATH");
-    if (opts.exact_muladd) options.AddMacroDefinition("RECOMP_EXACT_MULADD");
-    if (opts.quad_derivatives) options.AddMacroDefinition("RECOMP_QUAD_DERIVATIVES");
-    if (opts.minor_axis) options.AddMacroDefinition("RECOMP_MINOR_AXIS");
+    options.SetOptimizationLevel(shaderc_optimization_level_zero);
     auto result = compiler.CompileGlslToSpv(glsl, kind, label, options);
-    if (result.GetCompilationStatus() != shaderc_compilation_status_success) {
-        error = result.GetErrorMessage();
-        return {};
-    }
-    return {result.cbegin(), result.cend()};
-}
-
-std::vector<uint32_t> compile_glsl_to_spv(const std::string &glsl, shaderc_shader_kind kind, const char *label,
-                                          std::string &error) {
-    return compile_glsl_to_spv(glsl, kind, label, abi::StageCompileOptions{}, error);
+    if (result.GetCompilationStatus() == shaderc_compilation_status_success) return {result.cbegin(), result.cend()};
+    error = result.GetErrorMessage();
+    return {};
 }
 
 const char *conv_src_type(const abi::ViewClass &vc) {
@@ -371,97 +355,51 @@ bool init_conversion_recipe(abi::KernelRecipe &recipe, abi::KernelId id, const a
 } // namespace
 
 namespace {
-
-abi::SpirvEmitter resolve_emitter(const abi::StageCompileOptions &options, bool has_snapshot) {
-    if (options.emitter == abi::SpirvEmitter::Direct) return abi::SpirvEmitter::Direct;
-    if (has_snapshot) {
-        if (const char *env = std::getenv("RECOMP_SHADER_EMITTER")) {
-            if (std::strcmp(env, "direct") == 0) return abi::SpirvEmitter::Direct;
-        }
+template<class Stage>
+void compile_translated(Stage &stage, const abi::StageCompileOptions &options, const abi::VsReflection *vs,
+                        const abi::PsReflection *ps) {
+    if (!stage.error.empty()) return;
+    stage.compile_options = options;
+    if (!stage.source_snapshot) {
+        stage.error = "missing StageSourceSnapshot";
+        return;
     }
-    return abi::SpirvEmitter::Shaderc;
+    stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, vs, ps, nullptr, stage.error, options);
+    if (stage.spirv.empty()) return;
+    stage.spirv_hash = hash_spirv_words(stage.spirv);
+    stage.has_spirv_hash = true;
 }
-
 } // namespace
 
 void compile_stage(TranslatedVs &stage, const abi::StageCompileOptions &options) {
-    if (!stage.error.empty()) return;
-    stage.compile_options = options;
-    stage.compile_options.emitter = resolve_emitter(options, stage.source_snapshot != nullptr);
-    if (stage.compile_options.emitter == abi::SpirvEmitter::Direct) {
-        if (!stage.source_snapshot) {
-            stage.error = "missing StageSourceSnapshot for Direct SPIR-V emission";
-            return;
-        }
-        stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, &stage.reflection, nullptr, nullptr,
-                                                      stage.error, stage.compile_options);
-    } else {
-        if (stage.glsl.empty()) {
-            stage.error = "empty VS GLSL";
-            return;
-        }
-        stage.spirv = compile_glsl_to_spv(stage.glsl, shaderc_vertex_shader, "GX2_VS", options, stage.error);
-    }
-    if (!stage.spirv.empty()) {
-        stage.spirv_hash = hash_spirv_words(stage.spirv);
-        stage.has_spirv_hash = true;
-    }
+    compile_translated(stage, options, &stage.reflection, nullptr);
 }
 
 void compile_stage(TranslatedPs &stage, const abi::StageCompileOptions &options) {
-    if (!stage.error.empty()) return;
-    stage.compile_options = options;
-    stage.compile_options.emitter = resolve_emitter(options, stage.source_snapshot != nullptr);
-    if (stage.compile_options.emitter == abi::SpirvEmitter::Direct) {
-        if (!stage.source_snapshot) {
-            stage.error = "missing StageSourceSnapshot for Direct SPIR-V emission";
-            return;
-        }
-        stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, nullptr, &stage.reflection, nullptr,
-                                                      stage.error, stage.compile_options);
-    } else {
-        if (stage.glsl.empty()) {
-            stage.error = "empty PS GLSL";
-            return;
-        }
-        stage.spirv = compile_glsl_to_spv(stage.glsl, shaderc_fragment_shader, "GX2_PS", options, stage.error);
-    }
-    if (!stage.spirv.empty()) {
-        stage.spirv_hash = hash_spirv_words(stage.spirv);
-        stage.has_spirv_hash = true;
-    }
+    compile_translated(stage, options, nullptr, &stage.reflection);
 }
 
 void compile_stage(StreamCaptureKernel &kernel, const abi::StageCompileOptions &options) {
-    if (!kernel.recipe.error.empty()) return;
+    auto &recipe = kernel.recipe;
+    if (!recipe.error.empty()) return;
     kernel.compile_options = options;
-    kernel.compile_options.emitter = resolve_emitter(options, kernel.source_snapshot != nullptr);
-    if (kernel.compile_options.emitter == abi::SpirvEmitter::Direct) {
-        if (!kernel.source_snapshot) {
-            kernel.recipe.error = "missing StageSourceSnapshot for Direct SPIR-V emission";
-            return;
-        }
-        kernel.recipe.spirv = detail::emit_stage_spirv_direct(*kernel.source_snapshot, nullptr, nullptr, &kernel,
-                                                              kernel.recipe.error, options);
+    if (!kernel.source_snapshot) {
+        recipe.error = "missing StageSourceSnapshot";
         return;
     }
-    if (kernel.glsl.empty()) {
-        kernel.recipe.error = "empty stream capture GLSL";
-        return;
-    }
-    kernel.recipe.spirv =
-        compile_glsl_to_spv(kernel.glsl, shaderc_compute_shader, "GX2_STREAM_CS", options, kernel.recipe.error);
+    recipe.spirv =
+        detail::emit_stage_spirv_direct(*kernel.source_snapshot, nullptr, nullptr, &kernel, recipe.error, options);
 }
 
 TranslatedVs translate_vs(const VsTranslateInput &input, const abi::StageCompileOptions &options) {
-    TranslatedVs out = translate_vs_glsl(input);
+    TranslatedVs out = analyze_vs(input);
     if (!out.error.empty()) return out;
     compile_stage(out, options);
     return out;
 }
 
 TranslatedPs translate_ps(const PsTranslateInput &input, const abi::StageCompileOptions &options) {
-    TranslatedPs out = translate_ps_glsl(input);
+    TranslatedPs out = analyze_ps(input);
     if (!out.error.empty()) return out;
     compile_stage(out, options);
     return out;
@@ -470,7 +408,7 @@ TranslatedPs translate_ps(const PsTranslateInput &input, const abi::StageCompile
 StreamCaptureKernel translate_stream_capture_program(const VsTranslateInput &input, uint32_t vertex_count,
                                                      uint32_t input_words_per_vertex,
                                                      const StreamCaptureTarget *target) {
-    StreamCaptureKernel out = translate_stream_capture_glsl(input);
+    StreamCaptureKernel out = analyze_capture(input);
     if (!out.recipe.error.empty()) return out;
     populate_stream_capture_recipe(out.recipe, out.recipe.active_stream_mask, vertex_count, target);
     compile_stage(out);
@@ -1141,21 +1079,6 @@ ConversionDispatch pack_conversion_dispatch(abi::KernelId id, uint32_t width, ui
     return out;
 }
 
-std::vector<uint32_t> make_stage_module_key(std::string_view glsl, const abi::StageCompileOptions &options) {
-    std::vector<uint32_t> out;
-    out.reserve(4 + (glsl.size() + 3) / 4);
-    options.serialize(out);
-    out.push_back(static_cast<uint32_t>(glsl.size()));
-    for (size_t i = 0; i < glsl.size(); i += 4) {
-        uint32_t w = 0;
-        for (size_t b = 0; b < 4 && i + b < glsl.size(); ++b) {
-            w |= static_cast<uint32_t>(static_cast<uint8_t>(glsl[i + b])) << (8u * b);
-        }
-        out.push_back(w);
-    }
-    return out;
-}
-
 namespace {
 void append_code_words(std::vector<uint32_t> &out, const std::vector<uint8_t> &code) {
     out.push_back(static_cast<uint32_t>(code.size()));
@@ -1200,16 +1123,11 @@ void append_used_textures(std::vector<uint32_t> &out, const StageSourceSnapshot 
 } // namespace
 
 std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage, const abi::StageCompileOptions &options) {
-    abi::StageCompileOptions resolved = options;
-    resolved.emitter = resolve_emitter(options, stage.source_snapshot != nullptr);
-    if (resolved.emitter != abi::SpirvEmitter::Direct || !stage.source_snapshot) {
-        return hash_spirv_words(make_stage_module_key(stage.glsl, resolved));
-    }
     const auto &snap = *stage.source_snapshot;
     std::vector<uint32_t> out;
     out.reserve(64 + (snap.code.size() + 3) / 4);
     out.push_back(0x53505631u);
-    resolved.serialize(out);
+    options.serialize(out);
     const uint32_t flags = (snap.is_vertex ? 1u : 0u) | (snap.register_draw ? 2u : 0u) | (snap.dispatched ? 4u : 0u) |
                            (snap.vertex_id ? 8u : 0u) | (snap.rectangle ? 16u : 0u) | (snap.points ? 32u : 0u) |
                            (static_cast<uint32_t>(snap.ring_stage) << 6u) | (snap.native_points ? 256u : 0u) |
@@ -1233,16 +1151,11 @@ std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage, cons
 }
 
 std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage, const abi::StageCompileOptions &options) {
-    abi::StageCompileOptions resolved = options;
-    resolved.emitter = resolve_emitter(options, stage.source_snapshot != nullptr);
-    if (resolved.emitter != abi::SpirvEmitter::Direct || !stage.source_snapshot) {
-        return hash_spirv_words(make_stage_module_key(stage.glsl, resolved));
-    }
     const auto &snap = *stage.source_snapshot;
     std::vector<uint32_t> out;
     out.reserve(96 + (snap.code.size() + 3) / 4);
     out.push_back(0x53505632u);
-    resolved.serialize(out);
+    options.serialize(out);
     const uint32_t flags =
         (snap.register_draw ? 2u : 0u) | (snap.dispatched ? 4u : 0u) | (snap.sample_shading ? 8u : 0u);
     out.push_back(flags);
