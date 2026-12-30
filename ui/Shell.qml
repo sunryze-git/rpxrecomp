@@ -75,6 +75,11 @@ Item {
         return pending ? status + " · Launch queued" : status
     }
     function warming(id) { return NandStore.preparingShaders && !!taskFor(id)?.active }
+    function titleState(entry, needsRebuild) {
+        return entry.state === TitleLibrary.NotCompiled ? "Not compiled yet"
+            : entry.state === TitleLibrary.Outdated ? "Needs compiling again"
+            : needsRebuild ? "Needs compiling again for its mods" : "Ready to play"
+    }
     signal launch(string titleId, string name)
     signal switchTitle(string titleId, string name)
     signal resume
@@ -354,16 +359,6 @@ Item {
             // keeps the last selection.
             onCurrentIdChanged: if (selectionReady && currentId.length > 0) shell.selectedId = currentId
             onSelectionReadyChanged: if (currentId.length > 0) shell.selectedId = currentId
-            running: shell.running
-            runningId: shell.runningId
-            runningTitle: shell.runningTitle
-            starting: shell.starting
-            onLaunch: (id, name) => shell.launch(id, name)
-            onSwitchTitle: (id, name) => shell.switchTitle(id, name)
-            onResume: shell.resume()
-            onStop: shell.stop()
-            onOpenStorage: shell.openStorage()
-            onOpenGame: id => shell.openGame(id)
         }
     }
     Component {
@@ -372,16 +367,6 @@ Item {
             host: shell
             titleId: shell.selectedId
             entry: shell.lookUp(shell.selectedId)
-            running: shell.running
-            runningId: shell.runningId
-            runningTitle: shell.runningTitle
-            runningName: shell.runningName
-            starting: shell.starting
-            onLaunch: (id, name) => shell.launch(id, name)
-            onSwitchTitle: (id, name) => shell.switchTitle(id, name)
-            onResume: shell.resume()
-            onStop: shell.stop()
-            onBack: shell.closeGame()
         }
     }
     Component { id: tasksPageView; Tasks { host: shell } }

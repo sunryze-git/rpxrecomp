@@ -7,23 +7,12 @@ Item {
     property string titleId
     // TitleLibrary's entry for it, empty once the title is gone.
     property var entry: ({})
-    property bool running: false
-    property bool starting: false
-    property string runningId
-    property string runningTitle
-    // How to name the running game in a sentence.
-    property string runningName
-    signal launch(string titleId, string name)
-    signal switchTitle(string titleId, string name)
-    signal resume
-    signal stop
-    signal back
     readonly property string name: entry.name ?? ""
-    readonly property bool isRunning: running && runningId === titleId
+    readonly property bool isRunning: host.running && host.runningId === titleId
     // count's signal follows every change of the mods.
     readonly property bool needsRebuild: ModStore.count >= 0 && ModStore.titleNeedsRebuild(titleId)
     readonly property string taskStatus: host.taskStatus(titleId)
-    readonly property bool canPlay: !host.stopping && (isRunning || !starting && host.canRequestPlay && titleId.length > 0)
+    readonly property bool canPlay: !host.stopping && (isRunning || !host.starting && host.canRequestPlay && titleId.length > 0)
     readonly property int gutter: Theme.gutter(width)
     property int section: 0
     // Its Mods show the catalog's instead of the installed ones.
@@ -60,9 +49,9 @@ Item {
         return true
     }
     function play() {
-        if (isRunning) resume()
-        else if (running) switchTitle(titleId, name)
-        else launch(titleId, name)
+        if (isRunning) host.resume()
+        else if (host.running) host.switchTitle(titleId, name)
+        else host.launch(titleId, name)
     }
 
     // The Shell.
@@ -79,7 +68,7 @@ Item {
             from: page.finding ? page.name : "Library"
             text: page.finding ? "Find mods" : "Game settings"
             below: page.finding ? null : stopButton.visible ? stopButton : playButton
-            onBack: page.finding ? page.closeFind() : page.back()
+            onBack: page.finding ? page.closeFind() : page.host.closeGame()
         }
     }
 
@@ -120,12 +109,10 @@ Item {
                     width: parent.width
                     text: page.host.stopStatus ? page.host.stopStatus
                         : page.isRunning ? "Running"
-                        : page.starting ? "Starting " + page.runningName + "…"
-                        : page.running ? (page.runningTitle || "Another game") + " is running"
+                        : page.host.starting ? "Starting " + page.host.runningName + "…"
+                        : page.host.running ? (page.host.runningTitle || "Another game") + " is running"
                         : page.taskStatus ? page.taskStatus
-                        : page.entry.state === TitleLibrary.NotCompiled ? "Not compiled yet"
-                        : page.entry.state === TitleLibrary.Outdated ? "Needs compiling again"
-                        : page.needsRebuild ? "Needs compiling again for its mods" : "Ready to play"
+                        : page.host.titleState(page.entry, page.needsRebuild)
                     textFormat: Text.PlainText
                     color: Theme.muted
                     font.pixelSize: Theme.tBody
@@ -139,21 +126,21 @@ Item {
                 spacing: Theme.s2
                 CafeButton {
                     id: stopButton
-                    visible: page.isRunning || (page.starting && (page.host.canCancel || page.host.stopping))
+                    visible: page.isRunning || (page.host.starting && (page.host.canCancel || page.host.stopping))
                     symbol: page.isRunning ? "stop" : ""
                     text: page.isRunning ? "Stop game" : "Cancel"
                     quiet: page.isRunning
                     danger: page.isRunning
                     enabled: !page.host.stopping
                     KeyNavigation.right: playButton
-                    onClicked: page.stop()
+                    onClicked: page.host.stop()
                 }
                 CafeButton {
                     id: playButton
-                    symbol: page.starting ? "" : "play"
-                    text: page.isRunning ? "Resume" : page.starting ? "Starting…"
+                    symbol: page.host.starting ? "" : "play"
+                    text: page.isRunning ? "Resume" : page.host.starting ? "Starting…"
                         : page.host.warming(page.titleId) ? "Play now" : "Play"
-                    primary: !page.running || page.isRunning
+                    primary: !page.host.running || page.isRunning
                     KeyNavigation.left: stopButton.visible ? stopButton : null
                     enabled: page.canPlay
                     onClicked: page.play()
@@ -188,8 +175,8 @@ Item {
         Mods {
             titleId: page.titleId
             name: page.name
-            running: page.running || page.starting
-            runningName: page.runningName
+            running: page.host.running || page.host.starting
+            runningName: page.host.runningName
             onFind: {
                 page.finding = true
                 crumb.button.forceActiveFocus(Qt.TabFocusReason)
@@ -201,8 +188,8 @@ Item {
         FindMods {
             titleId: page.titleId
             name: page.name
-            running: page.running || page.starting
-            runningName: page.runningName
+            running: page.host.running || page.host.starting
+            runningName: page.host.runningName
             onFocusLost: page.focusFirst()
         }
     }
@@ -212,12 +199,12 @@ Item {
             id: savePage
             // A backup, a stopped game and another title can all change the answer.
             readonly property bool present: {
-                void [NandStore.busy, page.running]
+                void [NandStore.busy, page.host.running]
                 return NandStore.hasSaves(page.titleId)
             }
             readonly property bool ownRestore: NandStore.backupId === page.titleId
             readonly property bool restoreEnded: ownRestore && NandStore.lastJob === "restore" && !NandStore.busy
-            readonly property bool canRestore: !page.running && !page.starting && !NandStore.busy
+            readonly property bool canRestore: !page.host.running && !page.host.starting && !NandStore.busy
             readonly property string listed: page.titleId
             onListedChanged: NandStore.listBackups(listed)
             Component.onCompleted: NandStore.listBackups(listed)
@@ -228,10 +215,10 @@ Item {
                 detail: own && NandStore.job === "backup" ? (NandStore.step || "Working") + "…"
                       : own && NandStore.lastJob === "backup" && NandStore.result.length > 0 ? NandStore.result
                       : !savePage.present ? "This game has no saves yet"
-                      : page.running ? "Stop " + page.runningName + " to back up saves" : "Copy this game's saves into a dated archive"
+                      : page.host.running ? "Stop " + page.host.runningName + " to back up saves" : "Copy this game's saves into a dated archive"
                 CafeButton {
                     text: "Back up"
-                    enabled: savePage.present && !page.running && !page.starting && !NandStore.busy
+                    enabled: savePage.present && !page.host.running && !page.host.starting && !NandStore.busy
                     onClicked: NandStore.backupSaves(page.titleId, page.name)
                 }
             }
@@ -252,7 +239,7 @@ Item {
                 bottomPadding: Theme.s2
                 text: !NandStore.canVerify ? ""
                     : savePage.ownRestore && NandStore.job === "restore" ? "Restoring…"
-                    : (page.running || page.starting) && backupList.count > 0 ? "Stop " + page.runningName + " to restore a backup"
+                    : (page.host.running || page.host.starting) && backupList.count > 0 ? "Stop " + page.host.runningName + " to restore a backup"
                     : NandStore.busy && backupList.count > 0 ? "You can restore a backup when the current task finishes"
                     : savePage.restoreEnded ? NandStore.result
                     : NandStore.backupsListed && backupList.count === 0 ? "No backups yet. Backups of this game appear here, and you can go back to any of them." : ""
@@ -345,7 +332,7 @@ Item {
             GameUpdate {
                 titleId: page.titleId
                 name: page.name
-                locked: page.running || page.starting || NandStore.importBlocked.length > 0
+                locked: page.host.running || page.host.starting || NandStore.importBlocked.length > 0
             }
             SettingRow {
                 title: "Installed"

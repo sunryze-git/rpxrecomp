@@ -10,17 +10,7 @@ Item {
     // The Shell.
     required property var host
     property alias pageHeader: header
-    signal launch(string titleId, string name)
-    signal switchTitle(string titleId, string name)
-    signal resume
-    signal stop
-    signal openStorage
-    signal openGame(string titleId)
-    property bool running: false
-    property string runningId
-    property string runningTitle
-    readonly property bool canResume: running && runningId === currentTitle.titleId
-    property bool starting: false
+    readonly property bool canResume: host.running && host.runningId === currentTitle.titleId
     property int current: 0
     // The title to select when the page opens. currentId follows the selection once selectionReady.
     property string initialId
@@ -57,7 +47,7 @@ Item {
     }
 
     // Y on a controller. Down from most covers goes to other games, not to the button.
-    Keys.onMenuPressed: if (dockHasSettings) openGame(dockTitle.titleId)
+    Keys.onMenuPressed: if (dockHasSettings) host.openGame(dockTitle.titleId)
 
     Component.onCompleted: {
         select(initialId)
@@ -108,7 +98,7 @@ Item {
         state: titles.data(titles.index(current, 0), TitleLibrary.StateRole) ?? TitleLibrary.Ready
     })
     // The strip is about the title that starts, whichever is selected.
-    readonly property var dockTitle: starting && host.runningEntry.titleId ? host.runningEntry : currentTitle
+    readonly property var dockTitle: host.starting && host.runningEntry.titleId ? host.runningEntry : currentTitle
     readonly property bool dockHasSettings: dockTitle.titleId.length > 0 && !dockTitle.standalone
 
     property int modRevision: 0
@@ -120,8 +110,8 @@ Item {
     readonly property bool currentNeedsRebuild: modRevision >= 0 && hasSettings && ModStore.titleNeedsRebuild(currentTitle.titleId)
     // What the strip says under the title: what Cafe is doing, else how the title stands.
     readonly property string dockStatusMessage: {
-        if (host.stopping && !page.running) return host.stopStatus
-        if (page.starting) return "Starting " + (page.runningTitle || page.currentTitle.name) + "…"
+        if (host.stopping && !host.running) return host.stopStatus
+        if (host.starting) return "Starting " + (host.runningTitle || page.currentTitle.name) + "…"
         const status = host.taskStatus(currentTitle.titleId)
         if (status) return status
         if (!host.canRequestPlay) return (NandStore.step || "Working") + "…"
@@ -130,18 +120,15 @@ Item {
             return NandStore.result
         return ""
     }
-    readonly property string titleStatus: currentTitle.state === TitleLibrary.NotCompiled ? "Not compiled yet"
-        : currentTitle.state === TitleLibrary.Outdated ? "Needs compiling again"
-        : currentNeedsRebuild ? "Needs compiling again for its mods" : "Ready to play"
 
     Column {
         anchors.centerIn: parent
-        visible: !page.hasTitles && (page.running || page.starting)
+        visible: !page.hasTitles && (page.host.running || page.host.starting)
         spacing: Theme.s2
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: page.running ? page.runningTitle || "A game is running"
-                : page.runningTitle ? "Starting " + page.runningTitle + "…" : "Starting…"
+            text: page.host.running ? page.host.runningTitle || "A game is running"
+                : page.host.runningTitle ? "Starting " + page.host.runningTitle + "…" : "Starting…"
             textFormat: Text.PlainText
             color: Theme.ink
             font.pixelSize: Theme.tTitle
@@ -149,7 +136,7 @@ Item {
         }
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            visible: !page.starting
+            visible: !page.host.starting
             text: "Open Cafe on its own to choose from your library."
             color: Theme.muted
             font.pixelSize: Theme.tBody
@@ -254,12 +241,12 @@ Item {
         y: header.height
         width: parent.width
         height: parent.height - y
-        visible: !page.hasTitles && !page.running && !page.starting
+        visible: !page.hasTitles && !page.host.running && !page.host.starting
         maxWidth: 760
 
         SetupGuide {
             id: guide
-            running: page.running
+            running: page.host.running
             onOpenLogs: page.host.openLogs()
         }
     }
@@ -277,7 +264,7 @@ Item {
         id: setupBanner
         readonly property int games: titles.outdatedGames
         readonly property int unbuilt: NandStore.systemTotal - NandStore.systemBuilt - NandStore.systemOutdated
-        visible: page.hasTitles && !page.running && !page.starting && !NandStore.busy && !Preferences.setupDismissed
+        visible: page.hasTitles && !page.host.running && !page.host.starting && !NandStore.busy && !Preferences.setupDismissed
                  && (games > 0 || NandStore.systemBuilt < NandStore.systemTotal && NandStore.systemBuilt + NandStore.systemOutdated > 0)
         x: page.gutter
         y: header.height
@@ -321,7 +308,7 @@ Item {
                 readonly property bool blocked: (setupBanner.games > 0 ? NandStore.playBlocked : NandStore.buildBlocked).length > 0
                 visible: blocked || setupBanner.games === 0
                 text: blocked ? "Open Storage" : setupBanner.unbuilt > 0 ? "Resume building apps" : "Rebuild apps"
-                onClicked: blocked ? page.openStorage() : NandStore.build()
+                onClicked: blocked ? page.host.openStorage() : NandStore.build()
             }
         }
     }
@@ -495,11 +482,11 @@ Item {
         }
     }
 
-    readonly property bool canPlay: !starting && !host.stopping && host.canRequestPlay && currentTitle.titleId.length > 0
+    readonly property bool canPlay: !host.starting && !host.stopping && host.canRequestPlay && currentTitle.titleId.length > 0
     function play() {
-        if (canResume) resume()
-        else if (running && canPlay) switchTitle(currentTitle.titleId, currentTitle.name)
-        else if (!running && canPlay) launch(currentTitle.titleId, currentTitle.name)
+        if (canResume) host.resume()
+        else if (host.running && canPlay) host.switchTitle(currentTitle.titleId, currentTitle.name)
+        else if (!host.running && canPlay) host.launch(currentTitle.titleId, currentTitle.name)
     }
 
     function focusPlay() {
@@ -575,7 +562,7 @@ Item {
             Text {
                 width: parent.width
                 elide: Text.ElideRight
-                text: page.dockStatusMessage || page.titleStatus
+                text: page.dockStatusMessage || page.host.titleState(page.currentTitle, page.currentNeedsRebuild)
                 textFormat: Text.PlainText
                 color: Theme.muted
                 font.pixelSize: Theme.tSmall
@@ -597,24 +584,24 @@ Item {
                 quiet: true
                 enabled: page.dockHasSettings
                 KeyNavigation.right: cancelButton.visible ? cancelButton : playButton
-                onClicked: page.openGame(page.dockTitle.titleId)
+                onClicked: page.host.openGame(page.dockTitle.titleId)
             }
             Item { width: Theme.s1; height: 1 }
             CafeButton {
                 id: cancelButton
-                visible: page.starting && (page.host.canCancel || page.host.stopping)
+                visible: page.host.starting && (page.host.canCancel || page.host.stopping)
                 text: "Cancel"
                 enabled: page.host.canCancel
                 KeyNavigation.left: settingsButton
-                onClicked: page.stop()
+                onClicked: page.host.stop()
             }
             // It stays where it was, so that pressing it twice does not cancel.
             CafeButton {
                 id: playButton
-                symbol: page.starting ? "" : "play"
-                text: page.starting ? "Starting…" : page.host.warming(page.currentTitle.titleId) ? "Play now" : "Play"
+                symbol: page.host.starting ? "" : "play"
+                text: page.host.starting ? "Starting…" : page.host.warming(page.currentTitle.titleId) ? "Play now" : "Play"
                 // Starting this one ends the running one, so Resume comes first.
-                primary: !page.running
+                primary: !page.host.running
                 enabled: page.canPlay
                 KeyNavigation.left: cancelButton.visible ? cancelButton : settingsButton
                 onClicked: page.play()
