@@ -45,13 +45,9 @@ Column {
         }
     }
 
-    Text {
-        width: parent.width
+    BodyText {
         topPadding: Theme.s4
         text: "Shared follows Settings. Any other choice is only for this game."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.Wrap
     }
     SettingGroup { text: "Graphics"; topPadding: Theme.s4 }
     Repeater {

@@ -20,14 +20,10 @@ Column {
         else ShaderCache.refresh()
     }
 
-    Text {
-        width: parent.width
+    BodyText {
         topPadding: Theme.s2
         bottomPadding: Theme.s2
         text: "Restart Cafe to apply changes to rendering, network access, isolation or traces."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
     }
 
     SettingGroup { text: "Rendering"; topPadding: Theme.s3 }

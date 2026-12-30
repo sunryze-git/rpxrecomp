@@ -88,13 +88,8 @@ Column {
                 wrapMode: Text.Wrap
                 Accessible.role: Accessible.AlertMessage
             }
-            Text {
-                width: parent.width
+            BodyText {
                 text: ModCatalog.loadError + (ModCatalog.loaded ? ". This is the list from before." : ". Your installed mods still work.")
-                textFormat: Text.PlainText
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.Wrap
             }
         }
         CafeButton {
@@ -173,18 +168,13 @@ Column {
                     font.weight: Font.Medium
                     elide: Text.ElideRight
                 }
-                Text {
-                    width: parent.width
+                BodyText {
                     text: entry.downloading ? "Downloading, " + page.sizeText(ModCatalog.received) + " of " + page.sizeText(ModCatalog.total)
                         : entry.mod.otherVersion ? "Made for another version of this game"
                         : entry.mod.needsCafe ? "Needs Cafe " + entry.mod.minCafe + " or newer"
                         : entry.mod.summary + (entry.update ? (entry.mod.summary.endsWith(".") ? " " : ". ") + "Version " + entry.mod.version
                                                + (entry.own.version ? ", you have " + entry.own.version : "") : "")
-                    textFormat: Text.PlainText
-                    color: Theme.muted
-                    font.pixelSize: Theme.tBody
                     font.features: { "tnum": 1 }
-                    wrapMode: Text.Wrap
                     maximumLineCount: 3
                     elide: Text.ElideRight
                 }
@@ -301,15 +291,11 @@ Column {
             }
         }
     }
-    Text {
+    BodyText {
         visible: ModCatalog.skipped > 0 && ModCatalog.loadError.length === 0
-        width: parent.width
         topPadding: Theme.s4
         text: ModCatalog.skipped + (ModCatalog.skipped === 1 ? " mod in the list is" : " mods in the list are")
               + " damaged and not shown. The list is for all games."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.Wrap
     }
     function sizeText(bytes) { return Qt.locale().formattedDataSize(bytes, 1, Locale.DataSizeSIFormat) }
 }

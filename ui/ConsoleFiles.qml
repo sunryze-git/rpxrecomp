@@ -93,14 +93,10 @@ Column {
         }
     }
 
-    Text {
+    BodyText {
         visible: files.network
-        width: parent.width
         bottomPadding: Theme.s2
         text: "Cafe adds the game tickets to your console storage. Games, saves and settings stay. The Wii U has to run the console agent."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.Wrap
     }
     SettingRow {
         visible: files.network
@@ -115,15 +111,11 @@ Column {
             onTextEdited: Preferences.set("consoleAddress", text)
         }
     }
-    Text {
+    BodyText {
         visible: files.network && text.length > 0
-        width: parent.width
         topPadding: Theme.s4
         text: files.outcome || (NandStore.pullBlocked ? NandStore.pullBlocked + "." : "")
-        textFormat: Text.PlainText
         color: !files.copying && files.outcome && !NandStore.succeeded ? Theme.danger : Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.Wrap
     }
     Item { visible: files.network; width: 1; height: Theme.s4 }
     Row {

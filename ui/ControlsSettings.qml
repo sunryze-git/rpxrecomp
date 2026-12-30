@@ -18,16 +18,9 @@ Column {
     Component.onCompleted: Controllers.watching = true
     Component.onDestruction: Controllers.watching = false
 
-    component Note: Text {
-        width: parent.width
-        bottomPadding: Theme.s2
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
-    }
-
     SettingGroup { text: "Controller"; topPadding: Theme.s2 }
-    Note {
+    BodyText {
+        bottomPadding: Theme.s2
         // A keyboard or another device may report a joystick too, so one that is not set up does not count.
         visible: !Controllers.list.some(pad => pad.ready)
         text: "No controller is connected. Connect one with USB or Bluetooth."
@@ -125,7 +118,8 @@ Column {
         }
 
         SettingGroup { text: "Controller buttons" }
-        Note {
+        BodyText {
+            bottomPadding: Theme.s2
             text: "Each GamePad button can have two buttons on your controller. Select one, then press the new button. If it is in use, the two swap. Press the same button again to clear it, or wait to cancel. The menu always uses the standard buttons."
         }
         SettingRow {
@@ -182,13 +176,9 @@ Column {
     ResetRow { group: "controls" }
 
     SettingGroup { text: "Keyboard" }
-    Text {
-        width: parent.width
+    BodyText {
         bottomPadding: Theme.s2
         text: "Select a button and press a key. If the key is in use, the two bindings swap. Press Esc or B to cancel. The sticks need a controller."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
     }
     Repeater {
         model: page.buttons

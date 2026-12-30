@@ -14,14 +14,7 @@ CafeDialog {
             id: title
             textFormat: Text.PlainText
         }
-        Text {
-            id: message
-            width: parent.width
-            color: Theme.muted
-            font.pixelSize: Theme.tBody
-            wrapMode: Text.Wrap
-            textFormat: Text.PlainText
-        }
+        BodyText { id: message }
         DialogButtons { id: actions }
     }
 }

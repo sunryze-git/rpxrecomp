@@ -258,14 +258,10 @@ Column {
         }
     }
 
-    Text {
+    BodyText {
         visible: page.items.length === 0 && !page.locked
-        width: parent.width
         topPadding: Theme.s3
         text: "Find mods on the internet, or add a mod folder or a Cemu graphic pack. You can also drop one on this window."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
     }
 
     // Installed mod list.
@@ -326,13 +322,8 @@ Column {
                     font.weight: Font.Medium
                     elide: Text.ElideRight
                 }
-                Text {
-                    width: parent.width
+                BodyText {
                     text: page.summary(entry.mod)
-                    textFormat: Text.PlainText
-                    color: Theme.muted
-                    font.pixelSize: Theme.tBody
-                    wrapMode: Text.Wrap
                     maximumLineCount: 2
                     elide: Text.ElideRight
                 }
@@ -489,14 +480,10 @@ Column {
         }
     }
 
-    Text {
+    BodyText {
         visible: page.items.length > 0 && !page.locked
-        width: parent.width
         topPadding: Theme.s4
         text: "Changes apply the next time you start this game."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
     }
 
     // Styled invalid-manifest warning callout.

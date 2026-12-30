@@ -301,35 +301,21 @@ Item {
                                 : gameQuestion.action === "quit" ? "Quit Cafe?" : "Stop " + shell.runningName + "?"
                             textFormat: Text.PlainText
                         }
-                        Text {
+                        BodyText {
                             visible: gameQuestion.action !== "stop"
-                            width: parent.width
                             text: gameQuestion.compiling
                                 ? "The game's files changed since it was added, or Cafe has no record of them."
                                 : "This stops " + (session.title || "the running game") + "."
-                            textFormat: Text.PlainText
-                            color: Theme.muted
-                            font.pixelSize: Theme.tBody
-                            wrapMode: Text.Wrap
                         }
-                        Text {
+                        BodyText {
                             visible: gameQuestion.action === "quit" && root.working
-                            width: parent.width
                             text: quitQuestion.loss
-                            textFormat: Text.PlainText
-                            color: Theme.muted
-                            font.pixelSize: Theme.tBody
-                            wrapMode: Text.Wrap
                         }
                     }
                 }
-                Text {
+                BodyText {
                     id: switchWarning
-                    width: parent.width
                     text: gameQuestion.compiling ? "Compile it only if you changed them yourself." : "Progress that is not saved is lost."
-                    color: Theme.muted
-                    font.pixelSize: Theme.tBody
-                    wrapMode: Text.Wrap
                 }
             }
             DialogButtons {
@@ -458,15 +444,10 @@ Item {
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
             }
-            Text {
-                width: parent.width
+            BodyText {
                 text: session.failureCause
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.Wrap
                 maximumLineCount: 3
                 elide: Text.ElideRight
-                textFormat: Text.PlainText
             }
             CafeButton {
                 id: detailsButton

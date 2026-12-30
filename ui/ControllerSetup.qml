@@ -31,13 +31,9 @@ CafeDialog {
         DialogHeading {
             text: dialog.prompt
         }
-        Text {
-            width: parent.width
+        BodyText {
             text: "Step " + Math.min((dialog.progress.step ?? 0) + 1, dialog.progress.count ?? 20) + " of " + (dialog.progress.count ?? 20)
                   + ". If this controller does not have it, choose Skip or press a button you already used."
-            color: Theme.muted
-            font.pixelSize: Theme.tBody
-            wrapMode: Text.Wrap
         }
         Row {
             anchors.right: parent.right

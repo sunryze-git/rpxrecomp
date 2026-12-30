@@ -88,14 +88,7 @@ Column {
     function startDownload() { engaged = true; NandStore.download() }
     readonly property string tickets: "Tickets for " + NandStore.ticketGames + (NandStore.ticketGames === 1 ? " game" : " games")
 
-    component Copy: Text {
-        width: parent.width
-        visible: text.length > 0
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.Wrap
-        textFormat: Text.PlainText
-    }
+    component Copy: BodyText { visible: text.length > 0 }
 
     // Whether something is there or done: ok, no, now (in progress) or wait.
     component Mark: Item {

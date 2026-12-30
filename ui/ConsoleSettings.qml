@@ -28,16 +28,12 @@ Column {
         }
     }
 
-    Text {
-        width: parent.width
+    BodyText {
         topPadding: Theme.s2
         bottomPadding: Theme.s2
         text: !ConsoleStore.exists ? "Create the console storage on the Storage page to change these settings."
             : page.running ? "Stop the running game to change these settings."
             : "Games read these settings when they start. Each file is copied to the backups folder before it changes."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
     }
 
     SettingGroup { text: "System"; topPadding: Theme.s3 }
