@@ -1,6 +1,7 @@
 #include "consolestore.h"
 #include "../runtime/platform.h"
 #include "../runtime/ucdb.h"
+#include "fileio.h"
 #include "nandstore.h"
 #include <QDateTime>
 #include <QDir>
@@ -112,8 +113,6 @@ uint32_t read_number(UcDb &db, const Item &item) {
     return value;
 }
 
-QString stamp() { return QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss"); }
-
 } // namespace
 
 ConsoleStore::ConsoleStore(QObject *parent)
@@ -197,7 +196,7 @@ bool ConsoleStore::set(const QString &key, int value) {
         return true;
     }
     if (file.exists()) {
-        const QString backup = backupsPath() + "/" + file_key + " " + stamp() + ".xml";
+        const QString backup = backupsPath() + "/" + file_key + " " + fileio::stamp() + ".xml";
         // A backup from the same second already holds the file as it was before.
         if (!QFileInfo::exists(backup) && (!QDir().mkpath(backupsPath()) || !QFile::copy(path, backup)))
             return refuse("Could not back up " + file_key + ".xml to " + backupsPath());

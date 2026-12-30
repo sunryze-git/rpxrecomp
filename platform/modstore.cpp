@@ -2,6 +2,7 @@
 #include "../runtime/mods.h"
 #include "../runtime/platform.h"
 #include "cemurules.h"
+#include "fileio.h"
 #include "nandstore.h"
 #include "titlecatalog.h"
 #include <QCryptographicHash>
@@ -13,16 +14,10 @@
 #include <QSet>
 #include <QSettings>
 #include <QTemporaryDir>
-#include <QUrl>
 #include <algorithm>
 #include <optional>
 
 namespace {
-QString localPath(const QString &location) {
-    const QUrl url(location);
-    return url.isLocalFile() ? url.toLocalFile() : location;
-}
-
 bool regular(const QString &path) {
     const QFileInfo file(path);
     return !file.isSymLink() && file.isFile();
@@ -468,12 +463,10 @@ QString writeEnabled(const QString &path, bool enabled) {
 
 // Keeps the replaced manifest beside a new one that differs, because it can hold the user's settings.
 bool keepManifest(const QString &old, const QString &staged) {
-    const auto read = [](const QString &path) {
-        QFile file(path);
-        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
-    };
     const QString previous = "/mod.toml.previous";
-    const QString source = read(old + "/mod.toml") != read(staged + "/mod.toml") ? old + "/mod.toml" : old + previous;
+    const QString source = fileio::contents(old + "/mod.toml") != fileio::contents(staged + "/mod.toml")
+                               ? old + "/mod.toml"
+                               : old + previous;
     if (!QFileInfo::exists(source)) return true;
     QFile::remove(staged + previous);
     return QFile::copy(source, staged + previous);
@@ -517,7 +510,7 @@ bool ModStore::choose(const QString &modId, int option, int preset) {
 }
 
 bool ModStore::isModFolder(const QString &location) const {
-    const QString path = localPath(location);
+    const QString path = fileio::localPath(location);
     return QFileInfo(path).isDir() && (regular(path + "/mod.toml") || regular(path + "/rules.txt"));
 }
 
@@ -591,7 +584,7 @@ QString importPack(const QString &source, const QString &destination, const QStr
 
 bool ModStore::importMod(const QString &location, const QString &fallbackTitleId) {
     if (!isModFolder(location)) return finish("Choose a mod folder containing mod.toml or rules.txt");
-    const QString source = QFileInfo(localPath(location)).canonicalFilePath();
+    const QString source = QFileInfo(fileio::localPath(location)).canonicalFilePath();
     if (source.isEmpty()) return finish("Could not locate the mod folder");
     const bool native = regular(source + "/mod.toml");
     mods::Mod mod;

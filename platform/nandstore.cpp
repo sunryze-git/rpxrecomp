@@ -1,5 +1,6 @@
 #include "nandstore.h"
 #include "../runtime/platform.h"
+#include "fileio.h"
 #include "titlecatalog.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -15,7 +16,6 @@
 #include <QScopedValueRollback>
 #include <QSettings>
 #include <QStandardPaths>
-#include <QUrl>
 #include <QUuid>
 #include <QtEndian>
 #include <algorithm>
@@ -74,8 +74,6 @@ QString day_and_time(const QDateTime &time) {
                 : QLocale::c().toString(time.date(), time.date().year() == today.year() ? "MMMM d" : "MMMM d, yyyy")) +
            time.toString(", HH:mm");
 }
-
-QString stamp() { return QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss"); }
 
 // Part of a name that no other open Cafe uses.
 QString unique() { return QUuid::createUuid().toString(QUuid::Id128).left(12); }
@@ -136,11 +134,6 @@ bool arm_program_at(const QByteArray &data, qsizetype offset) {
 // Whether this is a decrypted fw.img body.
 bool is_firmware(const QString &path) { return arm_program_at(head(path, 0x820), 0x604); }
 
-QByteArray contents(const QString &path) {
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
-}
-
 // The hash and the path of the firmware that IOSU was last compiled from, as sha256sum writes them: the hash,
 // two characters and the path.
 std::pair<QByteArray, QString> compiled_firmware() {
@@ -170,7 +163,7 @@ int count_ticket_games(const QString &tickets) {
     constexpr qsizetype base = 0x2A4, version = 0x1BC, title = 0x1DC, extension = 0x2A8;
     QSet<QByteArray> games;
     for (QDirIterator each(tickets, QDir::Files, QDirIterator::Subdirectories); each.hasNext();) {
-        const QByteArray file = contents(each.next());
+        const QByteArray file = fileio::contents(each.next());
         for (qsizetype at = 0; at + base <= file.size();) {
             if (const QByteArray id = file.mid(at + title, 8); id.startsWith(QByteArray::fromHex("00050000")))
                 games << id;
@@ -189,7 +182,7 @@ const QStringList regions{"jpn", "usa", "eur"};
 // number, so nothing else is taken from them.
 QString console_region(const QString &dump) {
     static const QRegularExpression area(R"(<product_area[^>]*>\s*(\d+)\s*</product_area>)");
-    switch (area.match(QString::fromUtf8(contents(dump + "/system/config/sys_prod.xml"))).captured(1).toInt()) {
+    switch (area.match(QString::fromUtf8(fileio::contents(dump + "/system/config/sys_prod.xml"))).captured(1).toInt()) {
     case 1: return regions[0];
     case 2: return regions[1];
     case 4: return regions[2];
@@ -250,9 +243,8 @@ const char *const verified_folders[] = {
 // The entries of scripts/system-titles.txt, whether the console has those titles or not.
 std::vector<QStringList> system_title_fields() {
     std::vector<QStringList> entries;
-    QFile list(repository() + "/scripts/system-titles.txt");
-    if (!list.open(QIODevice::ReadOnly)) return entries;
-    for (const QString &line : QString::fromUtf8(list.readAll()).split('\n'))
+    const QByteArray list = fileio::contents(repository() + "/scripts/system-titles.txt");
+    for (const QString &line : QString::fromUtf8(list).split('\n'))
         if (const QStringList fields = line.trimmed().split(':'); !line.startsWith('#') && fields.size() >= 4)
             entries.push_back(fields);
     return entries;
@@ -265,11 +257,10 @@ bool has_program(const QString &titles, const QString &title) {
 
 // The low half of the ID of the Wii U Menu that the NAND starts, or empty. setup.sh builds only that one.
 QString configured_menu(const QString &nand) {
-    QFile settings(nand + "/slc/config/system.xml");
-    if (!settings.open(QIODevice::ReadOnly)) return {};
     static const QRegularExpression menu(
         R"(<default_title_id[^>]*>\s*00050010(10040[0-9a-fA-F]00)\s*</default_title_id>)");
-    return menu.match(QString::fromUtf8(settings.readAll())).captured(1).toLower();
+    const QByteArray settings = fileio::contents(nand + "/slc/config/system.xml");
+    return menu.match(QString::fromUtf8(settings)).captured(1).toLower();
 }
 
 QString first_names(const QStringList &names) {
@@ -402,9 +393,9 @@ QString NandStore::missingSystemProgram(const QString &id) {
     const QString code = "mlc/sys/title/" + id.left(8).toLower() + "/" + id.mid(8).toLower() + "/code/";
     static const QRegularExpression program(R"(<argstr[^>]*>\s*([^/<>]+\.rpx)\s*</argstr>)",
                                             QRegularExpression::CaseInsensitiveOption);
-    const auto match = program.match(QString::fromUtf8(contents(location() + "/" + code + "cos.xml")));
+    const auto match = program.match(QString::fromUtf8(fileio::contents(location() + "/" + code + "cos.xml")));
     if (match.hasMatch()) return code + match.captured(1);
-    const auto files = QJsonDocument::fromJson(contents(location() + "/nand.json"))["seed"]["files"].toObject();
+    const auto files = QJsonDocument::fromJson(fileio::contents(location() + "/nand.json"))["seed"]["files"].toObject();
     for (auto it = files.begin(); it != files.end(); ++it)
         if (it.key().startsWith(code) && it.key().endsWith(".rpx", Qt::CaseInsensitive)) return it.key();
     return code + "*.rpx";
@@ -745,12 +736,12 @@ void NandStore::keepFirmware() {
     }
     const QByteArray both = file_identity(firmware) + ' ' + file_identity(copy);
     if (both == compared_copy) return;
-    copy_differs = is_firmware(copy) && contents(firmware) != contents(copy);
+    copy_differs = is_firmware(copy) && fileio::contents(firmware) != fileio::contents(copy);
     compared_copy = both;
 }
 
 bool NandStore::writeFirmwareCopy() {
-    const QByteArray data = contents(firmware);
+    const QByteArray data = fileio::contents(firmware);
     if (QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() != firmwareHash()) return false;
     if (!QDir().mkpath(QFileInfo(firmwareCopy()).path())) return false;
     QSaveFile file(firmwareCopy());
@@ -893,8 +884,7 @@ void NandStore::recheck() {
 
 void NandStore::setDumpPath(const QString &location) {
     if (busy()) return;
-    const QUrl url(location);
-    QString chosen = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
+    QString chosen = fileio::localPath(location).trimmed();
     if (!chosen.isEmpty()) {
         chosen = QDir::cleanPath(chosen);
         // Qt's own folder picker returns the first folder in the dump when the player opens the dump itself.
@@ -921,16 +911,14 @@ void NandStore::useDump(const QString &chosen) {
 }
 
 bool NandStore::isDump(const QString &location) const {
-    const QUrl url(location);
-    const QString chosen = QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : location);
+    const QString chosen = QDir::cleanPath(fileio::localPath(location));
     return QFileInfo(chosen + "/storage_mlc01/sys/title").isDir() ||
            (QFileInfo(chosen).fileName() == "storage_mlc01" && QFileInfo(chosen + "/sys/title").isDir());
 }
 
 void NandStore::setFirmwarePath(const QString &location) {
     if (busy()) return;
-    const QUrl url(location);
-    QString chosen = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
+    QString chosen = fileio::localPath(location).trimmed();
     if (!chosen.isEmpty()) chosen = QDir::cleanPath(chosen);
     useFirmware(chosen);
     refresh();
@@ -945,8 +933,7 @@ void NandStore::useFirmware(const QString &chosen) {
 
 void NandStore::setKeysPath(const QString &location) {
     if (busy()) return;
-    const QUrl url(location);
-    keys = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
+    keys = fileio::localPath(location).trimmed();
     QSettings saved("cafe", "cafe");
     if (keys.isEmpty()) saved.remove("console/keysPath");
     else saved.setValue("console/keysPath", keys = QDir::cleanPath(keys));
@@ -1335,7 +1322,8 @@ void NandStore::replaceStorage() {
         return finish("Cannot reset this storage. Check its path and close other sessions.", false);
     }
     // The current one stays in place until the new one is complete.
-    const QString now = stamp(), fresh = root + ".new " + now + " " + unique(), backup = root + ".backup " + now;
+    const QString now = fileio::stamp(), fresh = root + ".new " + now + " " + unique(),
+                  backup = root + ".backup " + now;
     command.unfinished = fresh;
     run("reset", tool, {"nand", "init", "--from", dumps, fresh}, {},
         "Nothing was changed. Could not create new storage", [this, fresh, backup] {
@@ -1394,10 +1382,8 @@ QByteArray NandStore::storageState() const {
         files << each.next();
     files.sort();
     for (const QString &file : files) add(file, file_identity(file));
-    QFile manifest(root + "/nand.json");
-    const bool readable = manifest.open(QIODevice::ReadOnly);
     const QJsonObject recorded =
-        readable ? QJsonDocument::fromJson(manifest.readAll())["seed"]["files"].toObject() : QJsonObject();
+        QJsonDocument::fromJson(fileio::contents(root + "/nand.json"))["seed"]["files"].toObject();
     for (const QString &file : recorded.keys()) {
         if (file.startsWith("mlc/sys/title/")) continue;
         const QString path = root + "/" + file;
@@ -1425,9 +1411,8 @@ QString NandStore::titleDirectory(const QString &id) const { return catalog::dir
 bool NandStore::hasSaves(const QString &id) const { return id.size() == 16 && QFileInfo(saveDirectory(id)).isDir(); }
 
 bool NandStore::programAsAdded(const QString &id) const {
-    QFile manifest(root + "/nand.json");
-    if (!manifest.open(QIODevice::ReadOnly)) return false;
-    const QJsonObject recorded = QJsonDocument::fromJson(manifest.readAll())["seed"]["files"].toObject();
+    const QJsonObject recorded =
+        QJsonDocument::fromJson(fileio::contents(root + "/nand.json"))["seed"]["files"].toObject();
     const QStringList names = recorded.keys();
     for (const QString group : {"00050000", "0005000e"}) {
         const QString code = "mlc/usr/title/" + group + "/" + id.mid(8).toLower() + "/code/";
@@ -1466,7 +1451,7 @@ QDateTime NandStore::savesChanged(const QString &id) const {
 QString NandStore::backupFile(const QString &label) const {
     QString name = label;
     for (const QChar bad : QStringLiteral("/\\:*?\"<>|")) name.remove(bad);
-    return backupsPath() + "/" + name.simplified() + " " + stamp();
+    return backupsPath() + "/" + name.simplified() + " " + fileio::stamp();
 }
 
 void NandStore::listBackups(const QString &id) {
@@ -1570,10 +1555,9 @@ void NandStore::pull(const QString &console) {
 
 void NandStore::addTickets(const QString &location) {
     if (busy() || session_active || tool.isEmpty() || !initialized) return;
-    const QUrl url(location);
     run(
-        "tickets", tool, {"nand", "tickets", QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : location), root},
-        {}, "Could not add the tickets", [this] { finishTickets(); }, {}, "Adding the tickets");
+        "tickets", tool, {"nand", "tickets", QDir::cleanPath(fileio::localPath(location)), root}, {},
+        "Could not add the tickets", [this] { finishTickets(); }, {}, "Adding the tickets");
 }
 
 void NandStore::pullTickets(const QString &console) {
@@ -1688,7 +1672,7 @@ QString NandStore::programHash(const QString &id) {
 std::optional<QString> NandStore::compiledMods(const QString &id) {
     const QString program = game_program(id);
     if (program.isEmpty()) return {};
-    const auto record = QJsonDocument::fromJson(contents(program + ".so.build.json")).object();
+    const auto record = QJsonDocument::fromJson(fileio::contents(program + ".so.build.json")).object();
     const auto mods = record.value("code_mods");
     if (!mods.isString()) return {};
     return mods.toString();
@@ -1880,8 +1864,7 @@ void NandStore::buildGame(const QString &job, const QString &id, const QString &
 
 void NandStore::importTitle(const QString &location) {
     if (!importBlocked().isEmpty()) return;
-    const QUrl url(location);
-    QString source = QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : location);
+    QString source = QDir::cleanPath(fileio::localPath(location));
     // As in setDumpPath: one of the folders in the game stands for the game.
     // A game without an app.xml has its title ID in its path instead.
     const QFileInfo chosen(source);
