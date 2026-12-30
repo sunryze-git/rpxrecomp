@@ -225,6 +225,9 @@ endef
 ifeq ($(shell uname -s),Linux)
 define RASTER_CASES_LINUX
 
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PARALLEL_RECORD=1 $< parallel-draw-recording
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PARALLEL_RECORD=1 $< async-occlusion
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PARALLEL_RECORD=1 $< draw-reuse
 	RECOMP_VK_VALIDATION=1 $< small-target-tiling
 	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< shader-failure
 	RECOMP_VK_VALIDATION=1 $< pipeline-libraries
@@ -273,6 +276,7 @@ VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline,--wrap=fsync,--wrap=fwr
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetBlendConstants,--wrap=vkCmdSetDepthBias,--wrap=vkCmdSetStencilReference
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetStencilCompareMask,--wrap=vkCmdSetStencilWriteMask
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkUpdateDescriptorSets,--wrap=vkCmdPushConstants
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDrawIndexed
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch,--wrap=vkCmdClearDepthStencilImage,--wrap=vkCmdClearColorImage,--wrap=vkCmdResolveImage
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr,--wrap=vkCmdCopyImage
 endif

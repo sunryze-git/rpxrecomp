@@ -433,6 +433,20 @@ for the active shaders and an image for the texture.
 The renderer pulls vertex data from GPU buffers and binds sampled images by index. A render target can
 feed another draw as a texture before anything reaches the [display](#output-scaling).
 
+### Recording draws
+
+With `RECOMP_VK_PARALLEL_RECORD=1`, the command processor can hand the last group of a batch
+to a worker. The command processor sets up the attachments and assigns query slots. The worker
+records the draw commands and ends rendering while the command processor prepares more packets.
+The two threads take turns owning the same Vulkan command buffer. The next barrier, copy or
+queue submission on that buffer waits for the worker. Uploads and packet preparation can continue
+without that wait.
+
+The option leaves the GPU submission cadence and Accurate timestamp rules in place. A guest
+waiting for a timestamp still waits for the corresponding GPU work and its memory writes. Compare
+frame intervals and total CPU use when testing this option. Moving work to another thread can
+lower the command processor's CPU time even when frame intervals increase.
+
 ### When compilation blocks a draw
 
 ![A worker builds a missing pipeline while the renderer retains draw inputs. A dependent scan copy waits for the draw. Reusing a ready pipeline skips the compile.](graphics-draw.svg)

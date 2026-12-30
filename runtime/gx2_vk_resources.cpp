@@ -729,7 +729,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             uint32_t word = depth_clear_color(s,t.drawn);
             for (unsigned c = 0; c < 4; ++c) initial.float32[c] = ((word >> (8*c)) & 255) / 255.f;
         }
-        (void)recorder.commands();
+        recorder.ensure_recording();
         image->initialize_clear({.color = initial}, discard_reload ? size_t(layer) * info.mips + mip : SIZE_MAX);
         if (compatible && t.revision) {
             if (consume) consume();
@@ -998,7 +998,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             throw;
         }
         const VkClearValue initial{.depthStencil = {1,0}};
-        (void)recorder.commands();
+        recorder.ensure_recording();
         next->initialize_clear(initial, discard_reload ? size_t(layer) * info.mips : SIZE_MAX);
         // A new host format at the same coverage keeps the drawn depth through its guest bytes.
         const bool transcoded = !compatible && t.image && t.layout.width == s.width && t.layout.height == s.height &&

@@ -171,6 +171,8 @@ public:
         double gpu_ms{};
     };
 private:
+    struct Encoder;
+    std::unique_ptr<Encoder> encoder;
     struct Slot;
     struct SlotImage;
     struct ImmutablePage;
@@ -236,6 +238,10 @@ public:
     // Only the host scheduler may transfer a guest process between threads. It
     // holds exclusive access to the process during the drain and pool change.
     void enter_guest_thread(const std::function<void()> &finish);
+    // Hand the open command buffer to a draw encoder. Preparing uploads and resource state can
+    // continue, but the next command on the buffer must first take ownership back.
+    void encode_draws(void (*record)(void *) noexcept, void *context);
+    void finish_draws() noexcept;
     uint64_t finish(bool wait);
     void discard() noexcept;
     uint64_t submitted_work() const { return last_submission; }
@@ -296,6 +302,10 @@ public:
                           VkPipelineStageFlags2 feedback = 0);
     void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void flush_barriers();
+    // Uploads and cache keys need an active slot, but no access to its command buffer.
+    void ensure_recording() {
+        if (!recording || !is_owner_thread()) (void)commands();
+    }
     VkCommandBuffer commands();
     template <class T>
     void retain(const std::shared_ptr<T> &resource) {

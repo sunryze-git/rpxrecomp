@@ -1,4 +1,5 @@
 #include "gx2_vk_recorder.h"
+#include "host_cores.h"
 #include "gx2_frame_arena.h"
 #include "gx2_vk_scale.h"
 #include "gx2_frame_stats.h"
@@ -314,10 +315,56 @@ struct Recorder::SlotImage {
     }
 };
 
+// One outstanding pass per recorder. Only the owner hands work off and takes it back.
+// The worker never touches the recorder's slot bookkeeping or calls into the guest.
+struct Recorder::Encoder {
+    enum class State { Idle, Recording, Stop };
+    std::atomic<State> state{State::Idle};
+    void (*record)(void *) noexcept = nullptr;
+    void *context{};
+    std::thread worker{[this] {
+        host_cores::use_all();
+        for (;;) {
+            state.wait(State::Idle, std::memory_order_acquire);
+            if (state.load(std::memory_order_acquire) == State::Stop) break;
+            record(context);
+            state.store(State::Idle, std::memory_order_release);
+            state.notify_one();
+        }
+    }};
+    void start(void (*fn)(void *) noexcept, void *data) {
+        record = fn;
+        context = data;
+        state.store(State::Recording, std::memory_order_release);
+        state.notify_one();
+    }
+    void finish() noexcept {
+        state.wait(State::Recording, std::memory_order_acquire);
+    }
+    ~Encoder() {
+        finish();
+        state.store(State::Stop, std::memory_order_release);
+        state.notify_one();
+        worker.join();
+    }
+};
+
 struct Recorder::Slot {
     Device &device;
     VkCommandPool pool{};
-    VkCommandBuffer commands{};
+private:
+    VkCommandBuffer buffer{};
+public:
+    Encoder *encoding{};
+    void finish_draws() noexcept {
+        if (!encoding) return;
+        encoding->finish();
+        encoding = nullptr;
+    }
+    VkCommandBuffer commands() {
+        finish_draws();
+        return buffer;
+    }
     VkQueryPool timestamps{};
     std::unique_ptr<Chunk> timing_results;
     bool timing_recorded{};
@@ -363,7 +410,7 @@ struct Recorder::Slot {
         ai.commandPool = pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
-        check(vkAllocateCommandBuffers(device.logical(), &ai, &commands), "allocate command buffer");
+        check(vkAllocateCommandBuffers(device.logical(), &ai, &buffer), "allocate command buffer");
         if (want_timings && device.timestamp_bits) init_timings();
     }
     void init_timings() {
@@ -420,7 +467,19 @@ void Recorder::enable_timings() {
         for (auto &slot : state.first) slot->init_timings();
 }
 
+void Recorder::encode_draws(void (*record)(void *) noexcept, void *context) {
+    assert(recording && is_owner_thread() && !frames[index]->encoding);
+    if (!encoder) encoder = std::make_unique<Encoder>();
+    frames[index]->encoding = encoder.get();
+    encoder->start(record,context);
+}
+
+void Recorder::finish_draws() noexcept {
+    if (recording) frames[index]->finish_draws();
+}
+
 Recorder::~Recorder() {
+    finish_draws();
     device.descriptors().finish_slots(*this,0);
     uint64_t last = 0;
     for (auto &slot : frames) last = std::max(last, slot->submitted);
@@ -547,6 +606,7 @@ void Recorder::preserve_scaled(const ImagePtr &image) {
 }
 
 void Recorder::discard() noexcept {
+    finish_draws();
     device.descriptors().finish_slots(*this,0);
     if (prepared) {
         recording = prepared = false;
@@ -619,10 +679,10 @@ Recorder::Slot &Recorder::begin() {
     if (!recording) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(slot.commands, &bi), "begin commands");
+        check(vkBeginCommandBuffer(slot.commands(), &bi), "begin commands");
         if (slot.timestamps) {
-            vkCmdResetQueryPool(slot.commands, slot.timestamps, 0, 2);
-            device.cmd_write_timestamp2(slot.commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot.timestamps, 0);
+            vkCmdResetQueryPool(slot.commands(), slot.timestamps, 0, 2);
+            device.cmd_write_timestamp2(slot.commands(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot.timestamps, 0);
             slot.timing_recorded = true;
         }
         recording = true;
@@ -704,13 +764,13 @@ bool Recorder::transition(SlotImage &entry, VkImageLayout layout, VkPipelineStag
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = 1;
         dep.pImageMemoryBarriers = &prepare;
-        device.cmd_pipeline_barrier2(slot.commands, &dep);
+        device.cmd_pipeline_barrier2(slot.commands(), &dep);
         auto range = prepare.subresourceRange;
         range.aspectMask = clear;
         if (clear & VK_IMAGE_ASPECT_COLOR_BIT)
-            vkCmdClearColorImage(slot.commands, image->handle, prepare.newLayout, &use.state.clear.color, 1, &range);
+            vkCmdClearColorImage(slot.commands(), image->handle, prepare.newLayout, &use.state.clear.color, 1, &range);
         else
-            vkCmdClearDepthStencilImage(slot.commands, image->handle, prepare.newLayout, &use.state.clear.depthStencil, 1, &range);
+            vkCmdClearDepthStencilImage(slot.commands(), image->handle, prepare.newLayout, &use.state.clear.depthStencil, 1, &range);
         barrier.oldLayout = prepare.newLayout;
         barrier.srcStageMask = prepare.dstStageMask;
         barrier.srcAccessMask = prepare.dstAccessMask;
@@ -728,7 +788,7 @@ void Recorder::use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageF
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = 1;
     dep.pImageMemoryBarriers = &barrier;
-    device.cmd_pipeline_barrier2(begin().commands, &dep);
+    device.cmd_pipeline_barrier2(begin().commands(), &dep);
 }
 
 void Recorder::transfer_pair(const ImagePtr &from, const ImagePtr &to) {
@@ -740,7 +800,7 @@ void Recorder::transfer_pair(const ImagePtr &from, const ImagePtr &to) {
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = count;
     dep.pImageMemoryBarriers = barriers.data();
-    device.cmd_pipeline_barrier2(begin().commands, &dep);
+    device.cmd_pipeline_barrier2(begin().commands(), &dep);
 }
 
 void Recorder::clear(const ImagePtr &image, const std::array<float, 4> &rgba) try {
@@ -748,7 +808,7 @@ void Recorder::clear(const ImagePtr &image, const std::array<float, 4> &rgba) tr
     use(image, dst, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkClearColorValue value{};
     std::ranges::copy(rgba, value.float32);
-    vkCmdClearColorImage(begin().commands, image->handle, dst, &value, 1, &color);
+    vkCmdClearColorImage(begin().commands(), image->handle, dst, &value, 1, &color);
 } catch (const Error &) {
     discard();
     throw;
@@ -905,7 +965,7 @@ void Recorder::upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint
     region.bufferRowLength = pitch_pixels;
     region.imageSubresource = layer;
     region.imageExtent = {image->extent.width, image->extent.height, 1};
-    vkCmdCopyBufferToImage(begin().commands, chunk.buffer, image->handle, dst, 1, &region);
+    vkCmdCopyBufferToImage(begin().commands(), chunk.buffer, image->handle, dst, 1, &region);
 } catch (const Error &) {
     discard();
     throw;
@@ -924,7 +984,7 @@ void Recorder::copy(const ImagePtr &from, const ImagePtr &to) try {
     VkImageCopy region{};
     region.srcSubresource = region.dstSubresource = layer;
     region.extent = {from->extent.width, from->extent.height, 1};
-    vkCmdCopyImage(begin().commands, from->handle, src, to->handle, dst, 1, &region);
+    vkCmdCopyImage(begin().commands(), from->handle, src, to->handle, dst, 1, &region);
 } catch (const Error &) {
     discard();
     throw;
@@ -959,7 +1019,7 @@ void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect, VkF
     region.srcOffsets[1] = {int32_t(from->extent.width), int32_t(from->extent.height), 1};
     region.dstOffsets[0] = {rect.offset.x, rect.offset.y, 0};
     region.dstOffsets[1] = {rect.offset.x + int32_t(rect.extent.width), rect.offset.y + int32_t(rect.extent.height), 1};
-    vkCmdBlitImage(begin().commands, from->handle, src, to->handle, dst, 1, &region, filter);
+    vkCmdBlitImage(begin().commands(), from->handle, src, to->handle, dst, 1, &region, filter);
 } catch (const Error &) {
     discard();
     throw;
@@ -1118,8 +1178,8 @@ std::vector<std::vector<uint8_t>> Recorder::readback_planes(std::span<const Plan
         region.bufferOffset = offset;
         region.imageSubresource = {aspect,mip,layer_index,1};
         region.imageExtent = {width,height,1};
-        vkCmdCopyImageToBuffer(begin().commands, image->handle, src, chunk.buffer, 1, &region);
-        make_host_visible(device, begin().commands, chunk.buffer, offset, bytes);
+        vkCmdCopyImageToBuffer(begin().commands(), image->handle, src, chunk.buffer, 1, &region);
+        make_host_visible(device, begin().commands(), chunk.buffer, offset, bytes);
         activity.readback_bytes += bytes;
         activity.readback_reason_bytes[size_t(reason)] += bytes;
     }
@@ -1310,7 +1370,7 @@ Recorder::BufferSlice Recorder::upload_bytes(std::span<const std::byte> bytes, V
 }
 
 VkCommandBuffer Recorder::commands() try {
-    return begin().commands;
+    return begin().commands();
 } catch (const Error &) {
     discard();
     throw;
@@ -1382,7 +1442,7 @@ void Recorder::flush_barriers() try {
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = uint32_t(slot.pending_barriers.size());
     dep.pImageMemoryBarriers = slot.pending_barriers.data();
-    device.cmd_pipeline_barrier2(slot.commands, &dep);
+    device.cmd_pipeline_barrier2(slot.commands(), &dep);
     slot.pending_barriers.clear();
 } catch (const Error &) {
     discard();
@@ -1431,13 +1491,13 @@ void Recorder::image_access(const ImagePtr &image, VkImageSubresourceRange range
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = uint32_t(slot.pending_barriers.size());
         dep.pImageMemoryBarriers = slot.pending_barriers.data();
-        device.cmd_pipeline_barrier2(slot.commands, &dep);
+        device.cmd_pipeline_barrier2(slot.commands(), &dep);
         slot.pending_barriers.clear();
     } else if (local_count) {
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = local_count;
         dep.pImageMemoryBarriers = local;
-        device.cmd_pipeline_barrier2(slot.commands, &dep);
+        device.cmd_pipeline_barrier2(slot.commands(), &dep);
     }
 } catch (const Error &) {
     discard();
@@ -1467,11 +1527,11 @@ VkCommandBuffer Recorder::bind(VkPipelineBindPoint point, VkPipelineLayout layou
     }
     bool &bound = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? slot.graphics_bindless_bound : slot.compute_bindless_bound;
     if (!bound) {
-        vkCmdBindDescriptorSets(slot.commands, point, layout,
+        vkCmdBindDescriptorSets(slot.commands(), point, layout,
                                 abi::kBindlessSet, 1, &device.descriptors().set, 0, nullptr);
         bound = true;
     }
-    return slot.commands;
+    return slot.commands();
 } catch (const Error &) {
     discard();
     throw;
@@ -1483,6 +1543,9 @@ VkCommandBuffer Recorder::bind_compute(std::span<const Bindings::Ref> resources)
 }
 
 void Recorder::bind_graphics_bindless() {
+    // No command is needed when the set is already bound. Keep planning the next
+    // batch while the previous one is still recording.
+    if (recording && is_owner_thread() && frames[index]->graphics_bindless_bound) return;
     bind(VK_PIPELINE_BIND_POINT_GRAPHICS, device.descriptors().graphics, {});
 }
 
@@ -1504,13 +1567,13 @@ uint64_t Recorder::submit(VkSemaphore wait, uint64_t wait_value) try {
     auto &slot = begin();
     const uint64_t start = profile ? SDL_GetTicksNS() : 0;
     if (slot.timestamps && slot.timing_recorded) {
-        device.cmd_write_timestamp2(slot.commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.timestamps, 1);
-        vkCmdCopyQueryPoolResults(slot.commands, slot.timestamps, 0, 2, slot.timing_results->buffer, 0,
+        device.cmd_write_timestamp2(slot.commands(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.timestamps, 1);
+        vkCmdCopyQueryPoolResults(slot.commands(), slot.timestamps, 0, 2, slot.timing_results->buffer, 0,
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        make_host_visible(device, slot.commands, slot.timing_results->buffer, 0, slot.timing_results->size);
+        make_host_visible(device, slot.commands(), slot.timing_results->buffer, 0, slot.timing_results->size);
     }
     if (before_submit) before_submit();
-    check(vkEndCommandBuffer(slot.commands), "end commands");
+    check(vkEndCommandBuffer(slot.commands()), "end commands");
     // All mapped writes to this slot are contiguous in each chunk. Make them
     // visible together before the queue can consume the first BDA or copy.
     auto flush_uploads = [&](const std::vector<std::unique_ptr<Chunk>> &chunks) {
@@ -1527,7 +1590,7 @@ uint64_t Recorder::submit(VkSemaphore wait, uint64_t wait_value) try {
     };
     flush_uploads(slot.uploads);
     flush_uploads(slot.bulk_uploads);
-    slot.submitted = device.submit(slot.commands, wait, wait_value);
+    slot.submitted = device.submit(slot.commands(), wait, wait_value);
     slot.scaled.clear();
     last_submission = slot.submitted;
     device.descriptors().finish_slots(*this,slot.submitted);

@@ -55,6 +55,13 @@ long long profile_ns(ProfileClock::time_point start) {
 #include <shaderc/shaderc.h>
 
 namespace {
+std::mutex draw_gate_mutex;
+std::condition_variable draw_gate_cv;
+std::thread::id draw_gate_owner;
+std::atomic<bool> draw_gate_armed{};
+unsigned draw_gate_calls{};
+bool draw_gate_release{};
+
 std::mutex pipeline_mutex;
 std::condition_variable pipeline_ready;
 bool hold_pipeline{}, entered_pipeline{};
@@ -332,6 +339,20 @@ extern "C" VkResult __wrap_vmaCreateImage(VmaAllocator allocator, const VkImageC
         ++tiling.optimal;
     }
     return __real_vmaCreateImage(allocator,info,allocation,image,memory,mapping);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkCmdDrawIndexed(VkCommandBuffer,uint32_t,uint32_t,uint32_t,int32_t,uint32_t);
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDrawIndexed(VkCommandBuffer cmd, uint32_t count,
+    uint32_t instances, uint32_t first, int32_t vertex, uint32_t instance) {
+    if (draw_gate_armed.load(std::memory_order_acquire)) {
+        std::unique_lock guard(draw_gate_mutex);
+        assert(std::this_thread::get_id() != draw_gate_owner);
+        if (++draw_gate_calls == 1) {
+            draw_gate_cv.notify_one();
+            const bool released = draw_gate_cv.wait_for(guard,std::chrono::seconds(5),[] { return draw_gate_release; });
+            assert(released);
+        }
+    }
+    __real_vkCmdDrawIndexed(cmd,count,instances,first,vertex,instance);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkCmdBeginRendering(VkCommandBuffer,const VkRenderingInfo *);
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRendering(VkCommandBuffer cmd,const VkRenderingInfo *info) {
@@ -5371,7 +5392,9 @@ void repeated_draws(bool hle) {
         ready(0,"before the query");
         draw(0,true,"before the query");
         const auto begin = rig.raster.queue_occlusion(true);
-        for (unsigned i = 0; i < 3; ++i) {
+        // Exercise a worker-sized group with a query that starts and ends inside it.
+        constexpr unsigned query_draws = 24;
+        for (unsigned i = 0; i < query_draws; ++i) {
             next();
             draw(0,false,"query");
         }
@@ -5384,7 +5407,7 @@ void repeated_draws(bool hle) {
             return sample.resolve ? sample.resolve(sample.state) : sample.samples;
         };
         const auto from = samples(*begin);
-        assert(samples(*end)-from == 3*32*32);
+        assert(samples(*end)-from == query_draws*32*32);
     }
 
     // A texture read of the target sees the last repeated draw, also when it saw an earlier one before.
@@ -5699,6 +5722,42 @@ void replaced_textures(bool hle) {
     rig.check("attachment");
     rig.resources.end_batch();
 }
+
+#ifdef GX2_TEST_WRAP_PIPELINE
+void parallel_draw_recording() {
+    constexpr unsigned first = 48, second = 32;
+    ReuseRig rig(false);
+    rig.color_constants(4,9);
+    rig.settle(0,{4,9});
+    rig.raster.flush();
+    rig.rec.finish(true);
+    rig.color_constants(31,127);
+    for (unsigned i = 0; i < first; ++i) rig.draw(0,{31,127});
+    draw_gate_owner = std::this_thread::get_id();
+    draw_gate_armed = true;
+    rig.raster.flush();
+    {
+        std::unique_lock guard(draw_gate_mutex);
+        const bool entered = draw_gate_cv.wait_for(guard,std::chrono::seconds(5),[] { return draw_gate_calls != 0; });
+        assert(entered);
+    }
+    // The second batch overwrites only the right half, so readback checks draw order.
+    rig.shift(16);
+    rig.color_constants(64,16);
+    for (unsigned i = 0; i < second; ++i) rig.draw(16,{64,16});
+    {
+        std::lock_guard guard(draw_gate_mutex);
+        draw_gate_release = true;
+        draw_gate_cv.notify_one();
+    }
+    rig.raster.flush();
+    rig.rec.finish(true);
+    draw_gate_armed = false;
+    assert(draw_gate_calls == first + second);
+    rig.check("parallel draw recording");
+    rig.resources.end_batch();
+}
+#endif
 
 // Keep submitting every 128 draws so tile/mobile GPUs stay overlapped with CPU recording.
 void submission_cadence() {
@@ -22242,6 +22301,9 @@ int main(int argc, char **argv) {
             else if (name == "inline-uniform-blocks") { inline_uniform_blocks(); ubo_range_invalidation(); staged_constant_dedup(); }
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();
+#ifdef GX2_TEST_WRAP_PIPELINE
+            else if (name == "parallel-draw-recording") hw::parallel_draw_recording();
+#endif
             else if (name == "draw-reuse") {
                 for (bool hle : {false,true}) { reused_stages(hle); reused_indices(hle); hw::reused_pipelines(hle);
                                                hw::repeated_draws(hle); hw::reused_samplers(hle);

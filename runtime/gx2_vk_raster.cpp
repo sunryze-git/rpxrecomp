@@ -1779,6 +1779,27 @@ struct Raster::Impl {
     const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
     // Draw with a stopgap pipeline that was compiled in advance until the exact one is ready. Only with a prepared set.
     bool generic_first{};
+    // Only the last rendering scope of a flush can overlap the next batch. Swap its backing
+    // vectors with the previous job so encoding need not copy packets or borrow arena storage.
+    struct DrawJob {
+        VkCommandBuffer cmd{};
+        VkQueryPool pool{};
+        uint32_t first_slot{};
+        std::span<const Packet> draws;
+        std::vector<Packet> packets;
+        std::vector<DrawState> states;
+        std::vector<Packet::TextureUse> textures;
+    };
+    struct DrawStorage {
+        std::vector<Packet> &packets;
+        std::vector<DrawState> &states;
+        std::vector<Packet::TextureUse> &textures;
+    };
+    const bool parallel_record = [] {
+        const char *value = std::getenv("RECOMP_VK_PARALLEL_RECORD");
+        return value && std::string_view(value) == "1";
+    }();
+    DrawJob job;
     std::vector<Packet> pending;
     unsigned recorded_draws{};
     std::vector<AttachmentSet> batch_attachments;
@@ -1806,7 +1827,6 @@ struct Raster::Impl {
     VkDeviceSize last_ib_off{};
     bool has_last_dynamic{};
     DrawState last_dynamic{};
-    uint16_t last_dynamic_idx{UINT16_MAX};
     uint64_t staged_cb_epoch{}, staged_batch{};
     uint64_t ubo_cache_epoch{1}, stage_dedup_epoch{1};
     struct UboCacheEntry { uint64_t epoch{}, key{}; VkDeviceAddress addr{}; };
@@ -2292,6 +2312,7 @@ struct Raster::Impl {
         }
     }
     ~Impl() {
+        r.finish_draws();
         if (occlusion_counter) {
             std::lock_guard guard(occlusion_counter->lock);
             occlusion_counter->queue.clear();
@@ -3028,8 +3049,8 @@ struct Raster::Impl {
     }
     void issue(std::span<Packet> group, const AttachmentSet &att, std::span<const DrawState> draw_states,
                std::span<const Packet::TextureUse> all_textures, std::span<const ImagePtr> images,
-               std::span<const QueuedPipeline> futures, std::span<const OcclusionInterval> queries, uint16_t dead = 0,
-               std::span<const Crop *const> resolves = {}) {
+               std::span<const QueuedPipeline> futures, std::span<const OcclusionInterval> queries, uint16_t dead,
+               std::span<const Crop *const> resolves, DrawStorage *storage) {
         if (!++scope) {
             std::ranges::fill(image_scope,0);
             ++scope;
@@ -3174,7 +3195,6 @@ struct Raster::Impl {
             last_ib = VK_NULL_HANDLE;
             last_ib_off = 0;
             has_last_dynamic = false;
-            last_dynamic_idx = UINT16_MAX;
         }
         // Compute commands also push with Bindings::stages and can overwrite the graphics prefix.
         if (last_compute_epoch != r.compute_push_epoch()) {
@@ -3182,31 +3202,63 @@ struct Raster::Impl {
             last_push_valid = false;
         }
         auto &ring = occlusion_counter->ring;
+        // Assign query slots and receipts on the owner. The encoder only emits the matching
+        // begin/end commands and never reads the mutable query ring.
+        const uint32_t first = ring ? ring->head % OcclusionQueryRing::capacity : 0;
         uint32_t scopes = 0;
-        for (uint16_t open = UINT16_MAX; const auto &draw : group)
-            if (draw.ready && std::exchange(open,draw.query) != draw.query && draw.query != UINT16_MAX) ++scopes;
-        if (scopes) {
+        for (uint16_t open = UINT16_MAX; const auto &draw : group) {
+            if (!draw.ready || std::exchange(open,draw.query) == draw.query || draw.query == UINT16_MAX) continue;
             if (!ring) ring = std::make_shared<OcclusionQueryRing>(device);
+            const uint32_t slot = ring->head++ % OcclusionQueryRing::capacity;
+            queries[draw.query]->push_back({r.submission_receipt(),att.scale*att.scale,slot});
+            ++scopes;
+        }
+        if (scopes) {
             r.retain(ring);
-            // Reset every slot this pass uses; a pass cannot reset queries itself.
-            const uint32_t first = ring->head % OcclusionQueryRing::capacity;
+            ring->used += scopes;
             const uint32_t tail = std::min(scopes,OcclusionQueryRing::capacity - first);
             vkCmdResetQueryPool(cmd,ring->pool,first,tail);
             if (tail < scopes) vkCmdResetQueryPool(cmd,ring->pool,0,scopes - tail);
         }
+        const auto pool = scopes ? ring->pool : VK_NULL_HANDLE;
+        device.cmd_begin_rendering(cmd, &rendering);
+        if (storage && group.size() >= 16) {
+            job.cmd = cmd;
+            job.pool = pool;
+            job.first_slot = first;
+            job.draws = group;
+            job.packets.swap(storage->packets);
+            job.states.swap(storage->states);
+            job.textures.swap(storage->textures);
+            r.encode_draws([](void *context) noexcept {
+                auto &self = *static_cast<Impl *>(context);
+                const auto &j = self.job;
+                self.record_draws(j.cmd,j.pool,j.first_slot,j.draws,j.states,j.textures);
+            },this);
+        } else {
+            record_draws(cmd,pool,first,group,draw_states,all_textures);
+        }
+        if (att.scale != 1) {
+            for (unsigned i = 0; i < att.color_count; ++i)
+                if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
+            if (att.depth.image && (ds_writes || depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                (rendering.pStencilAttachment && stencil.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)))
+                scaled_drawn(images[att.depth.batch_idx], att.depth.range);
+        }
+    }
+    void record_draws(VkCommandBuffer cmd, VkQueryPool pool, uint32_t next_slot, std::span<const Packet> group,
+                      std::span<const DrawState> draw_states, std::span<const Packet::TextureUse> all_textures) noexcept {
+        uint16_t last_dynamic_idx = UINT16_MAX;
         uint16_t query = UINT16_MAX;
         uint32_t slot = 0;
         const auto count_samples = [&](uint16_t next) {
             if (next == query) return;
-            if (query != UINT16_MAX) vkCmdEndQuery(cmd,ring->pool,slot);
+            if (query != UINT16_MAX) vkCmdEndQuery(cmd,pool,slot);
             query = next;
             if (next == UINT16_MAX) return;
-            slot = ring->head++ % OcclusionQueryRing::capacity;
-            queries[next]->push_back({r.submission_receipt(),att.scale*att.scale,slot});
-            ++ring->used;
-            vkCmdBeginQuery(cmd,ring->pool,slot,VK_QUERY_CONTROL_PRECISE_BIT);
+            slot = next_slot++ % OcclusionQueryRing::capacity;
+            vkCmdBeginQuery(cmd,pool,slot,VK_QUERY_CONTROL_PRECISE_BIT);
         };
-        device.cmd_begin_rendering(cmd, &rendering);
         for (const auto &draw : group) {
             if (!draw.ready) continue;
             count_samples(draw.query);
@@ -3256,13 +3308,6 @@ struct Raster::Impl {
         }
         count_samples(UINT16_MAX);
         device.cmd_end_rendering(cmd);
-        if (att.scale != 1) {
-            for (unsigned i = 0; i < att.color_count; ++i)
-                if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
-            if (att.depth.image && (ds_writes || depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-                (rendering.pStencilAttachment && stencil.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)))
-                scaled_drawn(images[att.depth.batch_idx], att.depth.range);
-        }
     }
     // Texture uploads and descriptor pressure can flush while a draw is still collecting textures.
     // Only completed packets consume their bindings. Carry the unfinished draw into the next batch.
@@ -3402,7 +3447,7 @@ struct Raster::Impl {
         }
         copy_queued();
     }
-    void flush(size_t carry_first = SIZE_MAX) {
+    void flush(size_t carry_first = SIZE_MAX, bool overlap = true) {
         previous.source = nullptr;
         if (pending.empty()) return;
         const auto start = profile ? SDL_GetTicksNS() : 0;
@@ -3411,6 +3456,7 @@ struct Raster::Impl {
         auto attachments = std::move(batch_attachments);
         auto draw_states = std::move(batch_draw_states);
         auto textures = std::move(pending_textures);
+        const bool carry = carry_first < textures.size();
         auto images = std::move(batch_images);
         auto pipelines = std::move(batch_pipelines);
         auto owners = std::move(batch_owners);
@@ -3420,7 +3466,6 @@ struct Raster::Impl {
         pending_stream_reads.clear();
         pending_writes_lo = UINT64_MAX;
         pending_writes_hi = 0;
-        last_dynamic_idx = UINT16_MAX;
         reset_retention();
         for (const auto &pipe : pipelines) r.retain(pipe);
         for (const auto &owner : owners) r.retain(owner);
@@ -3443,9 +3488,11 @@ struct Raster::Impl {
                 for (size_t i = next.first; i < next.first + next.count; ++i)
                     if (steps.inlined[steps.crop_order[i]]) resolves.push_back(&crops[steps.crop_order[i]]);
             }
+            DrawStorage storage{group,draw_states,textures};
+            const bool handoff = parallel_record && overlap && !carry && k+1 == steps.steps.size();
             try {
                 issue(std::span(group).subspan(step.first, step.count), attachments[step.attachment_idx],
-                      draw_states, textures, images, futures, queries, dead[k], resolves);
+                      draw_states, textures, images, futures, queries, dead[k], resolves, handoff ? &storage : nullptr);
             } catch (const std::invalid_argument &e) {
                 // This failure belongs to previously accepted packets, even
                 // when allocation during the current draw triggered the flush.
@@ -3460,7 +3507,7 @@ struct Raster::Impl {
         crops.clear(); pending_crops.swap(crops);
         attachments.clear(); batch_attachments.swap(attachments);
         draw_states.clear(); batch_draw_states.swap(draw_states);
-        if (carry_first < textures.size()) {
+        if (carry) {
             // Compact in place. A texture can occur more than once in the unfinished packet.
             textures.erase(textures.begin(),textures.begin()+carry_first);
             auto remap = arena.span<uint32_t>(images.size());
@@ -4441,7 +4488,7 @@ struct Raster::Impl {
             auto &capture_images = capture_images_scratch;
             capture_textures.clear();
             capture_images.clear();
-            (void)r.commands();
+            r.ensure_recording();
             sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
             vs_tex_records.resize(kernel.recipe.textures.size());
             capture_uses.resize(kernel.recipe.textures.size());
@@ -4955,7 +5002,8 @@ struct Raster::Impl {
     void submit_recorded() {
         constexpr unsigned draws_per_submission = 128;
         if (++recorded_draws < draws_per_submission || !std::ranges::all_of(batch_futures,&QueuedPipeline::ready)) return;
-        flush();
+        // Ending this command buffer immediately would just stall on the worker.
+        flush(SIZE_MAX,false);
         r.finish(false);
         recorded_draws = 0;
     }
@@ -5425,7 +5473,7 @@ struct Raster::Impl {
         }
         auto &slot = *chosen;
         if (pending.size() >= max_pending_draws) flush();
-        (void)r.commands();
+        r.ensure_recording();
         sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
         const uint64_t draw_batch_epoch = batch_retain_epoch;
         const uint64_t graphics_epoch = r.graphics_state_epoch();
@@ -5527,7 +5575,7 @@ struct Raster::Impl {
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         push.start_instance = regs ? regs->start_instance : 0;
         // Sampling or a partial StreamOut fetch may submit the previous command slot.
-        (void)r.commands();
+        r.ensure_recording();
         sync_cb_caches(r.graphics_state_epoch(),resources.current_batch());
         if (continuous && same_layout && s.vbs_gen && previous.vbs_gen == s.vbs_gen &&
             previous.dedup == stage_dedup_epoch &&
