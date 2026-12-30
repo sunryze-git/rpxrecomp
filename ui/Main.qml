@@ -69,6 +69,8 @@ Item {
             toast.readyName = name
         }
         function onGuestReady(ok) { session.compiled(ok) }
+        // The compile can end while quitQuestion asks.
+        function onFinished() { quitQuestion.close() }
     }
     // Compiles the game that the running title waits for.
     function compileHeld(id, name) {
@@ -174,7 +176,7 @@ Item {
             else root.quit()
         }
     }
-    CafeDialog {
+    QuestionDialog {
         id: quitQuestion
         property Item returnFocus
         readonly property bool copying: NandStore.job === "import" && !NandStore.rebuildingName
@@ -194,44 +196,18 @@ Item {
         onAboutToShow: returnFocus = root.Window.window.activeFocusItem
         onOpened: keepButton.forceActiveFocus()
         onClosed: if (returnFocus) returnFocus.forceActiveFocus()
-        contentItem: Column {
-            spacing: Theme.s4
-            Keys.onBackPressed: quitQuestion.close()
-            // The compile can end while this asks.
-            Connections {
-                target: NandStore
-                function onFinished() { quitQuestion.close() }
-            }
-            DialogHeading {
-                text: quitQuestion.compiling ? "Stop compiling and quit?" : "Stop and quit?"
-            }
-            Text {
-                width: parent.width
-                text: quitQuestion.loss
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.Wrap
-                textFormat: Text.PlainText
-            }
-            Row {
-                width: parent.width
-                spacing: Theme.s2
-                layoutDirection: Qt.RightToLeft
-                CafeButton {
-                    id: keepButton
-                    text: quitQuestion.compiling ? "Keep compiling" : "Keep going"
-                    primary: true
-                    KeyNavigation.left: stopButton
-                    onClicked: quitQuestion.close()
-                }
-                CafeButton {
-                    id: stopButton
-                    text: "Quit"
-                    danger: true
-                    KeyNavigation.right: keepButton
-                    onClicked: Qt.quit()
-                }
-            }
+        heading: compiling ? "Stop compiling and quit?" : "Stop and quit?"
+        body: loss
+        CafeButton {
+            id: keepButton
+            text: quitQuestion.compiling ? "Keep compiling" : "Keep going"
+            primary: true
+            onClicked: quitQuestion.close()
+        }
+        CafeButton {
+            text: "Quit"
+            danger: true
+            onClicked: Qt.quit()
         }
     }
 
@@ -356,18 +332,13 @@ Item {
                     wrapMode: Text.Wrap
                 }
             }
-            Row {
+            DialogButtons {
                 id: switchActions
-                width: parent.width
-                spacing: Theme.s2
-                layoutDirection: Qt.RightToLeft
                 CafeButton {
-                    id: switchConfirm
                     text: gameQuestion.switching ? "Switch game" : gameQuestion.compiling ? "Compile anyway"
                         : gameQuestion.action === "quit" ? "Quit" : "Stop game"
                     primary: gameQuestion.switching
                     danger: !gameQuestion.switching
-                    KeyNavigation.left: switchCancel
                     onClicked: {
                         if (gameQuestion.action === "quit") return Qt.quit()
                         if (gameQuestion.compiling) {
@@ -383,7 +354,6 @@ Item {
                     id: switchCancel
                     text: gameQuestion.switching ? "Cancel" : gameQuestion.compiling ? "Don't compile" : "Keep playing"
                     primary: !gameQuestion.switching
-                    KeyNavigation.right: switchConfirm
                     onClicked: gameQuestion.close()
                 }
             }
@@ -528,17 +498,13 @@ Item {
                     font.pixelSize: Theme.tBody
                 }
             }
-            Row {
-                width: parent.width
-                spacing: Theme.s2
-                layoutDirection: Qt.RightToLeft
+            DialogButtons {
+                KeyNavigation.up: detailsButton
                 CafeButton {
                     id: retry
                     visible: runtimeError.canRetry
                     text: session.failedToStart ? "Try again" : "Restart game"
                     primary: true
-                    KeyNavigation.left: dismiss
-                    KeyNavigation.up: detailsButton
                     onClicked: {
                         const id = session.failedTitleId
                         const name = session.failedTitle || id
@@ -551,30 +517,20 @@ Item {
                     id: dismiss
                     text: "Close"
                     primary: !runtimeError.canRetry
-                    KeyNavigation.left: logsButton
-                    KeyNavigation.up: detailsButton
-                    KeyNavigation.right: retry.visible ? retry : null
                     onClicked: runtimeError.close()
                 }
                 CafeButton {
-                    id: logsButton
                     visible: detailsButton.visible
                     text: "Open Logs"
-                    KeyNavigation.left: copyButton
-                    KeyNavigation.up: detailsButton
-                    KeyNavigation.right: dismiss
                     onClicked: {
                         runtimeError.close()
                         shell.openLogs()
                     }
                 }
                 CafeButton {
-                    id: copyButton
                     visible: detailsButton.visible
                     text: "Copy"
                     quiet: true
-                    KeyNavigation.right: logsButton
-                    KeyNavigation.up: detailsButton
                     onClicked: {
                         LogModel.copyText(runtimeError.report)
                         toast.show("Copied")
@@ -585,47 +541,26 @@ Item {
     }
 
     // Shown instead of a start when this window is older than the Cafe on disk.
-    CafeDialog {
+    QuestionDialog {
         id: updateNotice
         property string title
         onOpened: (updateRestart.enabled ? updateRestart : updateClose).forceActiveFocus()
         onClosed: root.focusShell()
-        contentItem: Column {
-            spacing: Theme.s4
-            Keys.onBackPressed: updateNotice.close()
-            DialogHeading {
-                text: "Restart Cafe to play"
-                wrapMode: Text.NoWrap
-            }
-            Text {
-                width: parent.width
-                text: "Cafe was updated while it was open. "
-                    + (NandStore.busy ? "When the running task ends, restart Cafe, then start " : "Restart it, then start ")
-                    + updateNotice.title + " again."
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.Wrap
-                textFormat: Text.PlainText
-            }
-            Row {
-                width: parent.width
-                spacing: Theme.s2
-                layoutDirection: Qt.RightToLeft
-                CafeButton {
-                    id: updateRestart
-                    text: "Restart Cafe"
-                    primary: true
-                    enabled: !NandStore.busy
-                    KeyNavigation.left: updateClose
-                    onClicked: Preferences.restart()
-                }
-                CafeButton {
-                    id: updateClose
-                    text: "Not now"
-                    KeyNavigation.right: updateRestart
-                    onClicked: updateNotice.close()
-                }
-            }
+        heading: "Restart Cafe to play"
+        body: "Cafe was updated while it was open. "
+              + (NandStore.busy ? "When the running task ends, restart Cafe, then start " : "Restart it, then start ")
+              + title + " again."
+        CafeButton {
+            id: updateRestart
+            text: "Restart Cafe"
+            primary: true
+            enabled: !NandStore.busy
+            onClicked: Preferences.restart()
+        }
+        CafeButton {
+            id: updateClose
+            text: "Not now"
+            onClicked: updateNotice.close()
         }
     }
 

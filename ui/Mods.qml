@@ -106,7 +106,7 @@ Column {
             : NandStore.busy && NandStore.job !== "rebuild" ? "You can add or change mods when the current task finishes." : ""
     }
 
-    CafeDialog {
+    QuestionDialog {
         id: nativeQuestion
         property string modId
         property string modName
@@ -121,41 +121,20 @@ Column {
         }
         onOpened: nativeCancel.forceActiveFocus()
         onClosed: if (asker) asker.forceActiveFocus(Qt.TabFocusReason)
-        contentItem: Column {
-            spacing: Theme.s4
-            Keys.onBackPressed: nativeQuestion.close()
-            DialogHeading {
-                text: "Turn on " + nativeQuestion.modName + "?"
-                textFormat: Text.PlainText
+        heading: "Turn on " + modName + "?"
+        body: "This mod runs native code inside Cafe and can access your files, including other games’ saves. Only enable it if you trust its source."
+        CafeButton {
+            text: "Turn on"
+            enabled: !page.locked
+            onClicked: {
+                ModStore.setEnabled(nativeQuestion.modId, true, nativeQuestion.pluginHash)
+                nativeQuestion.close()
             }
-            Text {
-                width: parent.width
-                text: "This mod runs native code inside Cafe and can access your files, including other games’ saves. Only enable it if you trust its source."
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.Wrap
-            }
-            Row {
-                width: parent.width
-                spacing: Theme.s2
-                layoutDirection: Qt.RightToLeft
-                CafeButton {
-                    id: nativeConfirm
-                    text: "Turn on"
-                    enabled: !page.locked
-                    KeyNavigation.left: nativeCancel
-                    onClicked: {
-                        ModStore.setEnabled(nativeQuestion.modId, true, nativeQuestion.pluginHash)
-                        nativeQuestion.close()
-                    }
-                }
-                CafeButton {
-                    id: nativeCancel
-                    text: "Leave off"
-                    KeyNavigation.right: nativeConfirm
-                    onClicked: nativeQuestion.close()
-                }
-            }
+        }
+        CafeButton {
+            id: nativeCancel
+            text: "Leave off"
+            onClicked: nativeQuestion.close()
         }
     }
 
