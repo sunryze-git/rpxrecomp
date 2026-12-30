@@ -110,9 +110,9 @@ folder of one game, not `Games` itself. Images (`.wud`, `.wux`) and encrypted `.
 **Each game needs its ticket**, the console's record that you may play it. Cafe looks for it only in
 `system/rights` of the system dump:
 
-- Make the system dump after the game was installed on the console. For a game installed later, make a new
-  dump, choose it on the Storage page and use **Reset** there. Reset starts with empty storage and keeps the
-  old one as a backup.
+- Make the system dump after the game was installed on the console. For a game installed later, copy
+  `system/rights` again and choose it under **Storage**, **Console files…**, **Game tickets**. Games, saves and
+  settings stay.
 - A `title.tik` in the game's folder is not used.
 - Updates and DLC need tickets of their own.
 - For a game you only have on disc, the console may not keep a ticket there. This has not been checked. If
@@ -149,7 +149,7 @@ Keep a backup of the dump if you want to reset the storage or restore missing fi
 Games also read the firmware when they start. Cafe keeps its own copy, `firmware/fw-body.bin` in the console
 storage, and uses it when your file is gone. It makes the copy once the firmware is known to work: it is the
 tested one, or Cafe has compiled it. If you choose another firmware later, the copy stays until you press
-**Replace copy** on the Storage page. Cafe sends it nowhere and leaves it out of save
+**Replace copy** under **Console files…** on the Storage page. Cafe sends it nowhere and leaves it out of save
 backups. Like the dump, do not share it, or a console storage that has it.
 
 [Building and running](usage.md#first-time-setup) has the details of each step.

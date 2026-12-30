@@ -1095,9 +1095,9 @@ int main(int argc, char **argv) {
     CHECK(!find("Backed up the saves of First") && !find("Backed up the saves of Second"));
     // Nor is it the outcome of backing up every title's saves.
     open(2);
-    CHECK(detail("Back up saves") == "Copy every game's saves into a dated archive");
+    CHECK(detail("Saves") == "Not backed up yet");
     nand->backupSaves();
-    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && detail("Back up saves") == nand->result());
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) && detail("Saves") == nand->result());
     // The row says it, so no message does.
     CHECK(!find("Backed up every game's saves"));
     saves(kFirst);
@@ -1207,20 +1207,19 @@ int main(int argc, char **argv) {
             QAccessibleInterface *interface = item ? QAccessible::queryAccessibleInterface(item) : nullptr;
             return interface ? interface->text(QAccessible::Name) : QString();
         };
-        find("Recheck")->forceActiveFocus(Qt::TabFocusReason);
+        find("Back up")->forceActiveFocus(Qt::TabFocusReason);
         press(Qt::Key_Down, true);
-        CHECK(named() == "Choose firmware");
+        CHECK(named() == "Show in files, console storage");
         press(Qt::Key_Up, true);
-        CHECK(named() == "Choose dump folder");
+        CHECK(focused() == "Show backups");
         press(Qt::Key_Right, true);
-        CHECK(named() == "Show in files, dump folder");
+        CHECK(focused() == "Back up");
         press(Qt::Key_Right, true);
-        press(Qt::Key_Right, true);
-        CHECK(focused() == "Recheck");
+        CHECK(focused() == "Back up");
         press(Qt::Key_Left, true);
-        CHECK(named() == "Show in files, dump folder");
+        CHECK(focused() == "Show backups");
         press(Qt::Key_Up, true);
-        CHECK(named() == "Show in files, backups");
+        CHECK(focused() == "Open Library");
         press(Qt::Key_Left, true);
         CHECK(inSidebar());
         // A row that is scrolled under the tabs is not beside them.
@@ -1689,10 +1688,11 @@ int main(int argc, char **argv) {
     const QString confirm = "Back up and reset";
     click(find("Storage"));
 
-    // The status row and the guide agree on whether the storage is complete.
+    // The system software's row and the guide agree on whether the storage is complete.
     preferences->set("vsync", !preferences->values().value("vsync").toBool());
     CHECK(!preferences->restartNeeded() && !nand->restartNeeded());
-    const auto status = [&] { return find("Status")->parentItem()->childItems()[1]->property("text").toString(); };
+    const auto status = [&] { return detail("System software"); };
+    const auto check = [&] { return detail("Check for damage"); };
     // As when the user comes back to the window.
     const auto comeBack = [&] {
         preferences->setAppActive(false);
@@ -1700,16 +1700,16 @@ int main(int argc, char **argv) {
     };
     const QString lacks = "Incomplete. Missing: system libraries, console settings, game tickets.", sys = base + "/nand/mlc/sys/title/00050010/";
     CHECK(nand->exists() && !nand->complete() && status() == lacks && find("Set up your console") && find("Reset storage…"));
-    CHECK(find("0 system apps copied from your dump"));
+    CHECK(!find("Console files…"));
     // Verifying looks at the files that are there, so its outcome does not hide what is missing.
     nand->verify();
     CHECK(!nand->busy() && nand->lastJob() == "verify" && status() == lacks);
     // No storage, also after creating it failed.
     CHECK(QDir().rename(base + "/nand", base + "/aside"));
     comeBack();
-    CHECK(status() == "Not created yet" && find("Set up your console") && find("Create storage"));
+    CHECK(!find("System software") && !find("Reset…") && find("Set up your console") && find("Create storage"));
     nand->initialize();
-    CHECK(!nand->busy() && nand->lastJob() == "init" && !nand->succeeded() && status() == nand->result() && find("Set up your console"));
+    CHECK(!nand->busy() && nand->lastJob() == "init" && !nand->succeeded() && find(nand->result()) && find("Set up your console"));
     CHECK(QDir().rename(base + "/aside", base + "/nand"));
     comeBack();
     CHECK(status() == lacks && find("Set up your console"));
@@ -1734,61 +1734,81 @@ int main(int argc, char **argv) {
         comeBack();
     }
     CHECK(nand->complete() && nand->systemTotal() == 1 && nand->systemBuilt() == 0);
-    CHECK(status() == "Ready" && !find("Set up your console") && !find("Reset storage…"));
+    CHECK(status().isEmpty() && !find("Set up your console") && !find("Reset storage…"));
     // A failed verify stays while nothing changed, and goes once the files did, without another command.
     const QString failed = "Problems found: simulated storage failure", unsure = "Changed since the last check. Verify it again.";
     write(sys + "10040000/code/app.xml", "broken");
     nand->verify();
-    CHECK(!nand->busy() && !nand->succeeded() && status() == failed);
+    CHECK(!nand->busy() && !nand->succeeded() && check() == failed && status() == "1 title, 6 bytes");
     comeBack();
-    CHECK(!nand->busy() && status() == failed && find("Verify"));
+    CHECK(!nand->busy() && check() == failed && find("Verify"));
     write(sys + "10040000/code/app.xml", "<app/>");
     comeBack();
-    CHECK(!nand->busy() && nand->complete() && status() == unsure && find("Verify"));
+    CHECK(!nand->busy() && nand->complete() && check() == unsure && find("Verify"));
     // The Reset row says what it needs.
     const QString program = base + "/repo/build/dumps/console/system/title/00050010/1000400a/code/root.rpx";
     CHECK(QFile::remove(program));
     nand->recheck();
-    CHECK(nand->complete() && find("Choose a complete console dump first.") && !find(confirm));
+    CHECK(nand->complete() && find("Choose a complete console dump first under Console files.") && !find(confirm));
     CHECK(!find("Creating is unavailable: Choose a complete console dump first."));
     write(program, "x");
     nand->recheck();
-    CHECK(!find("Choose a complete console dump first.") && status() == unsure);
+    CHECK(!find("Choose a complete console dump first under Console files.") && check() == unsure);
     nand->verify();
-    CHECK(!nand->busy() && status() == failed);
+    CHECK(!nand->busy() && check() == failed);
     CHECK(QDir(sys + "10040000").removeRecursively());
     comeBack();
-    CHECK(status() == unsure);
+    CHECK(check() == unsure);
     // Folders that verifying requires are noticed too, inside one that is there.
     const QString kept = base + "/nand/mlc/usr/save/system/no_delete/";
     for (const char *folder : {"group", "pairing"}) CHECK(QDir().mkpath(kept + folder));
     for (const char *folder : {"group", "pairing"}) {
         CHECK(QDir(kept).rmdir(folder));
         nand->verify();
-        CHECK(!nand->busy() && status() == failed);
+        CHECK(!nand->busy() && check() == failed);
         comeBack();
-        CHECK(status() == failed);
+        CHECK(check() == failed);
         CHECK(QDir(kept).mkdir(folder));
         comeBack();
-        CHECK(!nand->busy() && status() == unsure);
+        CHECK(!nand->busy() && check() == unsure);
     }
     // The same after another program had the storage in use.
     {
         QFile lock(base + "/nand/.lock");
         CHECK(lock.open(QIODevice::ReadWrite) && flock(lock.handle(), LOCK_EX | LOCK_NB) == 0);
         nand->verify();
-        CHECK(!nand->busy() && status() == failed);
+        CHECK(!nand->busy() && check() == failed);
         comeBack();
-        CHECK(status() == failed);
+        CHECK(check() == failed);
     }
     comeBack();
-    CHECK(status() == unsure);
+    CHECK(check() == unsure);
     CHECK(QDir().mkpath(sys + "10040100"));
     nand->recheck();
-    CHECK(find("1 system app copied from your dump") && nand->complete());
+    CHECK(status().startsWith("1 title, ") && nand->complete());
     CHECK(QDir().mkpath(sys + "10047100"));
     nand->recheck();
-    CHECK(find("2 system apps copied from your dump"));
+    CHECK(status() == "2 titles, 0 bytes");
+
+    // The console's files have a page of their own, and so has copying tickets over the network. Back leads out again.
+    click(find("Console files…"));
+    CHECK(focused() == "Storage" && find("Console dump") && find("Game tickets") && !find("Maintenance"));
+    for (const bool controller : {false, true}) {
+        find("Copy over network…")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return, controller);
+        CHECK(find("Copy from your Wii U") && find("Console address") && !find("Console dump") && focused() == "Cancel");
+        press(controller ? Qt::Key_Back : Qt::Key_Escape, controller);
+        CHECK(focused() == "Copy over network…");
+        press(controller ? Qt::Key_Back : Qt::Key_Escape, controller);
+        CHECK(focused() == "Console files…" && find("Maintenance") && !find("Game tickets"));
+        press(Qt::Key_Return, controller);
+    }
+    // How adding tickets went stays in their row.
+    nand->addTickets(base + "/repo");
+    CHECK(!nand->busy() && !nand->succeeded() && detail("Game tickets") == "Could not add the tickets: simulated storage failure");
+    // No message repeats it there.
+    CHECK(find(nand->result()) == find("Game tickets")->parentItem()->childItems()[1]);
+    // A storage that is no longer complete needs the guide.
     for (const char *file : needed) QFile::remove(base + "/nand/slc/" + file);
     nand->recheck();
     CHECK(status() == lacks && find("Set up your console") && find("Reset storage…"));
@@ -1859,11 +1879,11 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(shell, "focusTab");
     for (int i = 0; i < 40; ++i) press(i ? Qt::Key_Down : Qt::Key_Right);
     QTest::qWait(400);
-    QQuickItem *rows = find("HOME Menu and system apps");
+    QQuickItem *rows = find("Reset");
     CHECK(!inSidebar() && rows && rows->mapRectToScene(QRectF(0, 0, 1, rows->height())).bottom() < 720);
     // Buttons with the same label say what they are for.
     const auto name = [](QQuickItem *item) { return QAccessible::queryAccessibleInterface(item)->text(QAccessible::Name); };
-    CHECK(name(find("Show in files")) == "Show in files, console storage" && name(find("Choose…")) == "Choose dump folder");
+    CHECK(name(find("Show in files")) == "Show in files, console storage");
 
     // What the overlay shows can be chosen only while it is on. The rows open and close in steps.
     open(3);

@@ -575,7 +575,7 @@ Other actions:
 |---|---|
 | `restart` | Re-executes the host with its own arguments |
 | Shader cache → Clear | Deletes `~/.cache/rpxrecomp/latte/vulkan` (not a directory moved with `RECOMP_LATTE_CACHE_DIR`) |
-| Storage page | Runs `rpxrecomp nand verify\|init` and `rpxrecomp nus system`, and checks the NAND lock before resetting |
+| Storage page | Runs `rpxrecomp nand verify\|init\|tickets` and `rpxrecomp nus system`, and checks the NAND lock before resetting |
 | Reset | Creates a fresh NAND in a sibling named `nand.new <date> <time>` and checks that it is complete. Only then moves the existing tree to `nand.backup <date> <time>` and the new one into its place |
 | Pull, Build | Run `scripts/setup.sh` in their own process group, which Cancel stops |
 | Logs page | Shows stderr |

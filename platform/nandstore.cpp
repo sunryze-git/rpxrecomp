@@ -63,6 +63,15 @@ const CafeTitleSource *host;
 
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
 
+// "today, 21:14", "yesterday, 08:02" or "December 23, 08:02", with the year of another one.
+QString day_and_time(const QDateTime &time) {
+    const QDate today = QDate::currentDate();
+    const qint64 days = time.date().daysTo(today);
+    return (days == 0 ? QString("today") : days == 1 ? QString("yesterday")
+                      : QLocale::c().toString(time.date(), time.date().year() == today.year() ? "MMMM d" : "MMMM d, yyyy"))
+        + time.toString(", HH:mm");
+}
+
 QString stamp() { return QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss"); }
 
 // Part of a name that no other open Cafe uses.
@@ -290,8 +299,10 @@ QString NandStore::describeStep(const QString &line) {
 }
 
 QString NandStore::describePhase(const QString &word) {
+    if (word == "pull /vol/system_slc/rights") return "Copying the game tickets";
     if (word.startsWith("pull ")) return "Pulling " + word.mid(5);
     if (word == "rpxrecomp") return "Building the recompiler";
+    if (word == "tickets") return "Adding the tickets";
     if (word == "nand") return "Updating the console storage";
     if (word == "host") return "Building the runtime";
     if (word == "iosu" || word == "root") return "Building the console's system files";
@@ -480,7 +491,7 @@ QString NandStore::missingTools() const {
 
 QString NandStore::pullBlocked() const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
-    if (agent.isEmpty()) return "Copying straight from a Wii U needs the cafe-debug tool. Without it, choose a dump folder above";
+    if (agent.isEmpty()) return "Copying straight from a Wii U needs the cafe-debug tool. Without it, choose a folder";
     return {};
 }
 
@@ -501,7 +512,7 @@ QString NandStore::partsBlocked(const QStringList &parts, const QString &place) 
     return {};
 }
 
-QString NandStore::buildBlocked() const { return partsBlocked(missingCore(), "above"); }
+QString NandStore::buildBlocked() const { return partsBlocked(missingCore(), "under Console files"); }
 
 QString NandStore::playBlocked() const {
     const QStringList core = missingCore();
@@ -691,6 +702,43 @@ void NandStore::readNand() {
     installed = 0;
     for (const char *group : {"00050010", "0005001b", "00050030"})
         installed += int(QDir(root + "/mlc/sys/title/" + group).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size());
+    game_count = int(QDir(root + "/mlc/usr/title/00050000").entryList(QDir::Dirs | QDir::NoDotAndDotDot).size());
+}
+
+QString NandStore::systemDetail() const {
+    if (!installed) return {};
+    const QString titles = root + "/mlc/sys/title";
+    QStringList words;
+    // The version title of each region has "VER", three numbers and the region's letter.
+    for (const QString &title : QDir(titles + "/00050010").entryList({"10041[012]00"}, QDir::Dirs)) {
+        const QByteArray version = head(titles + "/00050010/" + title + "/content/version.bin", 17);
+        if (version.size() < 17 || !version.startsWith("VER")) continue;
+        const auto part = [&](int index) { return QString::number(qFromBigEndian<quint32>(version.constData() + 4 * index)); };
+        words << "Version " + part(1) + "." + part(2) + "." + part(3);
+        const qsizetype region = QByteArray("JUE").indexOf(version[16]);
+        if (region >= 0) words << QStringList{"Japan", "America", "Europe"}[region];
+        break;
+    }
+    // Counting takes a moment, and only what changes nand.json changes these titles.
+    if (const QByteArray nand = file_identity(root + "/nand.json") + QByteArray::number(installed); nand != sized_nand) {
+        sized_nand = nand;
+        system_size = 0;
+        for (QDirIterator each(titles, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories); each.hasNext();) {
+            each.next();
+            system_size += each.fileInfo().size();
+        }
+    }
+    return (words.isEmpty() ? QString() : words.join(", ") + ". ") + QString::number(installed) + (installed == 1 ? " title, " : " titles, ")
+        + QLocale().formattedDataSize(system_size, 0, QLocale::DataSizeSIFormat);
+}
+
+QString NandStore::lastBackup() const {
+    static const QRegularExpression dated(R"(^All saves (\d{4}-\d\d-\d\d \d\d-\d\d-\d\d)(?: \(\d+\))?\.tar\.gz$)");
+    QDateTime last;
+    for (const QString &file : QDir(backupsPath()).entryList({"All saves *.tar.gz"}, QDir::Files))
+        if (const auto date = QDateTime::fromString(dated.match(file).captured(1), "yyyy-MM-dd HH-mm-ss"); date.isValid() && (!last.isValid() || date > last))
+            last = date;
+    return last.isValid() ? day_and_time(last) : QString();
 }
 
 void NandStore::readBundles() {
@@ -947,9 +995,7 @@ void NandStore::finish(const QString &message, bool ok) {
 // A row that shows it already says what was backed up, so there it is only when.
 QString NandStore::result() const {
     if (outcome.isEmpty() || !success || ended != "backup") return outcome;
-    const qint64 days = backed_up.date().daysTo(QDate::currentDate());
-    return "Backed up " + (days == 0 ? "today" : days == 1 ? "yesterday" : QLocale::c().toString(backed_up.date(), "MMMM d"))
-        + backed_up.toString(", HH:mm");
+    return "Backed up " + day_and_time(backed_up);
 }
 
 QString NandStore::canceledMessage() const {
@@ -1023,6 +1069,10 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
             if (running == "download" && feedDownload(line)) continue;
+            if (const QString tickets = "rpx-progress: tickets "; running == "tickets" && line.startsWith(tickets)) {
+                new_tickets = line.mid(tickets.size()).toInt();
+                continue;
+            }
             if (preparing ? progress.feedShaders(line.toStdString(), clock.elapsed()) : progress.feed(line.toStdString(), clock.elapsed())) {
                 if (!subject && line.startsWith("rpx-progress: stage ")) {
                     status = describePhase(QString::fromStdString(progress.stageName()));
@@ -1046,7 +1096,10 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     connect(process, &QProcess::errorOccurred, this, [this, failed, then](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart) return;
         const QString message = failed + ": " + process->errorString();
-        if (!preparing || canceled) return finish(canceled ? QString() : message, false);
+        if (!preparing || canceled) {
+            removeUnfinished();
+            return finish(canceled ? QString() : message, false);
+        }
         report(message);
         process->deleteLater();
         process = nullptr;
@@ -1107,6 +1160,11 @@ void NandStore::removeUnfinished() {
         return;
     }
     if (running == "init" || running == "reset") return clear(QFileInfo(root).absolutePath());
+    if (running == "tickets") {
+        const QString apps = root + "/slc/rights/ticket/apps";
+        for (const QString &shard : QDir(apps).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) clear(apps + "/" + shard);
+        return;
+    }
     if (running == "restore") return clear(QFileInfo(saveDirectory(backup_id)).absolutePath());
     if (running != "import" || !building.isEmpty()) return;
     const QString titles = root + "/mlc/usr/title";
@@ -1388,6 +1446,35 @@ void NandStore::pull(const QString &console) {
     QStringList arguments{"--pull", "--no-build", "--dumps", dumps, "--nand", root};
     if (!console.trimmed().isEmpty()) arguments << "--console" << console.trimmed();
     run("pull", setup, arguments, "Pulled a fresh dump and updated the console storage", "Could not pull from the console");
+}
+
+void NandStore::addTickets(const QString &location) {
+    if (busy() || session_active || tool.isEmpty() || !initialized) return;
+    const QUrl url(location);
+    new_tickets = 0;
+    run("tickets", tool, {"nand", "tickets", QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : location), root}, {},
+        "Could not add the tickets", [this] { finishTickets(); }, {}, "Adding the tickets");
+}
+
+void NandStore::pullTickets(const QString &console) {
+    if (busy() || session_active || !initialized || !pullBlocked().isEmpty()) return;
+    // The chosen dump stays as it is.
+    const QString copy = kept + "/.tickets-" + unique();
+    running = "tickets";
+    if (!QDir().mkpath(copy)) return finish("Could not create " + copy, false);
+    QStringList arguments{"--pull", "--tickets", "--dumps", copy, "--nand", root};
+    if (!console.trimmed().isEmpty()) arguments << "--console" << console.trimmed();
+    new_tickets = 0;
+    unfinished = copy;
+    run("tickets", setup, arguments, {}, "Could not copy the tickets", [this, copy] {
+        QDir(copy).removeRecursively();
+        finishTickets();
+    });
+}
+
+void NandStore::finishTickets() {
+    finish(new_tickets == 0 ? QString("Your console storage already has these tickets.")
+         : new_tickets == 1 ? QString("Added tickets for 1 game.") : QString("Added tickets for %1 games.").arg(new_tickets), true);
 }
 
 void NandStore::build() {

@@ -295,6 +295,107 @@ QByteArray ticket(uint64_t id, int extra = 0) {
 }
 
 // Setup from otp.bin and a folder with the settings and tickets. A script stands in for rpxrecomp.
+// New tickets go to a storage that is in use, from a folder or straight from the console.
+void tickets() {
+    QTemporaryDir scratch;
+    const QString base = scratch.path(), nand = base + "/nand", dumps = base + "/repo/build/dumps", apps = nand + "/slc/rights/ticket/apps";
+    for (const char *name : {"CAFE_DUMPS", "FW_BODY", "CAFE_PACKAGE_ROOT"}) qunsetenv(name);
+    qputenv("RECOMP_NAND", nand.toUtf8());
+    qputenv("CAFE_REPO", (base + "/repo").toUtf8());
+    qputenv("XDG_CONFIG_HOME", (base + "/config").toUtf8());
+    writeExecutable(base + "/agent", "#!/bin/sh\n");
+    qputenv("CAFE_DEBUG", (base + "/agent").toUtf8());
+    const QString log = base + "/log";
+    const auto answer = [&](const QByteArray &text) {
+        for (const char *tool : {"/repo/target/release/rpxrecomp", "/repo/scripts/setup.sh"}) script(base + tool, "echo \"$*\" > '" + log.toUtf8() + "'\n" + text);
+    };
+    const QByteArray three = "echo 'rpx-progress: tickets 3'\n";
+    answer(three);
+    {
+        NandStore store;
+        store.addTickets(base);
+        assert(!store.busy() && !QFile::exists(log)); // there is no storage yet
+    }
+    write(nand + "/nand.json", "{}");
+    NandStore store;
+    const auto wait = [&] {
+        assert(store.busy() && store.job() == "tickets");
+        QEventLoop waiting;
+        const auto ended = QObject::connect(&store, &NandStore::finished, &waiting, &QEventLoop::quit);
+        waiting.exec();
+        QObject::disconnect(ended);
+        assert(!store.busy() && store.lastJob() == "tickets");
+        return store.result();
+    };
+    const auto copies = [&] { return QDir(dumps).entryList({".tickets-*"}, QDir::Dirs | QDir::Hidden).size(); };
+    store.setSessionActive(true);
+    store.addTickets(base);
+    store.pullTickets({});
+    assert(!store.busy());
+    store.setSessionActive(false);
+    store.addTickets(QUrl::fromLocalFile(base + "/my dump").toString());
+    assert(wait() == "Added tickets for 3 games." && store.succeeded());
+    assert(contents(log) == QString("nand tickets %1/my dump %2\n").arg(base, nand).toUtf8());
+    answer("echo 'rpx-progress: tickets 1'\n");
+    store.addTickets(base);
+    assert(wait() == "Added tickets for 1 game.");
+    // The count is not left from the last time.
+    answer({});
+    store.addTickets(base);
+    assert(wait() == "Your console storage already has these tickets." && store.succeeded());
+    answer("echo '/x: this folder has no game tickets'\nexit 1\n");
+    store.addTickets(base);
+    assert(wait() == "Could not add the tickets: this folder has no game tickets" && !store.succeeded());
+
+    // A copy from the console goes to a folder of its own, which does not stay, however it ends.
+    const QString chosen = store.dumpsPath();
+    answer("[ -d \"$4\" ] || exit 1\necho x > \"$4/ticket\"\n" + three);
+    store.pullTickets(" wiiu ");
+    assert(copies() == 1 && wait() == "Added tickets for 3 games." && copies() == 0);
+    static const QRegularExpression arguments("^--pull --tickets --dumps (.*/build/dumps/\\.tickets-[0-9a-f]+) --nand (.*) --console wiiu\n$");
+    const auto match = arguments.match(QString::fromUtf8(contents(log)));
+    assert(match.hasMatch() && match.captured(2) == nand && store.dumpsPath() == chosen);
+    answer("exit 1\n");
+    store.pullTickets({});
+    assert(wait().startsWith("Could not copy the tickets") && copies() == 0);
+    answer("sleep 30\n");
+    store.pullTickets({});
+    store.cancel();
+    assert(wait() == "Canceled" && copies() == 0);
+    // Also if the script is gone since Cafe started.
+    const QString script_file = base + "/repo/scripts/setup.sh";
+    assert(QFile::rename(script_file, script_file + ".gone"));
+    store.pullTickets({});
+    if (store.busy()) wait();
+    assert(store.result().startsWith("Could not copy the tickets") && copies() == 0);
+    assert(QFile::rename(script_file + ".gone", script_file));
+
+    // What the Storage page says about the rest.
+    assert(store.systemDetail().isEmpty() && store.games() == 0 && store.lastBackup().isEmpty());
+    const QString titles = nand + "/mlc/sys/title/00050010/";
+    write(titles + "10041200/content/version.bin", QByteArray("VER\0\0\0\0\5\0\0\0\5\0\0\0\6E", 17) + QByteArray(983, '\0'));
+    write(titles + "1004a200/code/mii.rpx", QByteArray(4000, 'x'));
+    for (const char *game : {"00050000/10101d00", "00050000/10101e00", "0005000e/10101d00"}) assert(QDir().mkpath(nand + "/mlc/usr/title/" + game));
+    store.recheck();
+    assert(store.systemDetail() == "Version 5.5.6, Europe. 2 titles, " + QLocale().formattedDataSize(5000, 0, QLocale::DataSizeSIFormat));
+    assert(store.games() == 2);
+    write(titles + "10041200/content/version.bin", "VER");
+    assert(store.systemDetail().startsWith("2 titles, "));
+    // Only archives of every game's saves count, the newest by its name.
+    const QDateTime now = QDateTime::currentDateTime(), last = now.addDays(-1);
+    const auto archive = [&](const QString &label, const QDateTime &time) {
+        write(store.backupsPath() + "/" + label + " " + time.toString("yyyy-MM-dd HH-mm-ss") + ".tar.gz", "x");
+    };
+    archive("Gambit", now);
+    assert(store.lastBackup().isEmpty());
+    archive("All saves", last);
+    archive("All saves", QDateTime(QDate(2020, 12, 23), QTime(8, 2)));
+    assert(store.lastBackup() == "yesterday, " + last.toString("HH:mm"));
+    assert(QFile::remove(store.backupsPath() + "/All saves " + last.toString("yyyy-MM-dd HH-mm-ss") + ".tar.gz"));
+    assert(store.lastBackup() == "December 23, 2020, 08:02");
+    qunsetenv("CAFE_DEBUG");
+}
+
 void downloading() {
     QTemporaryDir scratch;
     const QString base = scratch.path(), nand = base + "/nand", tool = base + "/repo/target/release/rpxrecomp";
@@ -975,6 +1076,7 @@ int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
 
     assert(NandStore::describeStep("rpx-progress: phase pull /vol/system/config") == "Pulling /vol/system/config");
+    assert(NandStore::describeStep("rpx-progress: phase pull /vol/system_slc/rights") == "Copying the game tickets");
     assert(NandStore::describeStep("rpx-progress: phase rpxrecomp") == "Building the recompiler");
     assert(NandStore::describeStep("rpx-progress: phase nand") == "Updating the console storage");
     assert(NandStore::describeStep("== nand init (/a/nand)").isEmpty());
@@ -1765,9 +1867,9 @@ int main(int argc, char **argv) {
     const QString customDump = scratch.path() + "/my-dump";
     const QString customFw = scratch.path() + "/my-fw/fw-body.bin";
     write(customDump + "/readme.txt", "x");
-    // The Storage page has the dump above what needs it. Other pages name the page.
+    // The Storage page has the dump under Console files. Other pages name the page.
     setupStore.setDumpPath(customDump);
-    assert(setupStore.buildBlocked() == "Choose your console dump above");
+    assert(setupStore.buildBlocked() == "Choose your console dump under Console files");
     assert(setupStore.playBlocked() == "Choose your console dump on the Storage page");
     QString refused;
     QObject::connect(&setupStore, &NandStore::finished, [&](const QString &text) { refused = text; });
@@ -1882,6 +1984,7 @@ int main(int argc, char **argv) {
     system_apps();
     packaged();
     added_program();
+    tickets();
     downloading();
     restoring();
     shaders();

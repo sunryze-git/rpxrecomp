@@ -208,27 +208,30 @@ games can be added.
 
 ### Storage page
 
-The Storage page does these:
-
-- Verifies, creates and resets the console storage.
-- Backs up saves.
-- Pulls a fresh dump from the console. See [Pull from console](#pull-from-console).
-- Builds the HOME Menu and the other system apps.
+The Storage page shows what is in the console storage. It adds games, backs up saves, checks the storage for damage,
+resets it, and builds the HOME Menu and the other system apps. **Console files…** opens the page for the dump, the
+firmware body and the game tickets.
 
 | Item | Behavior |
 |---|---|
 | Reset | Needs a complete dump, including `system/title/00050010/1000400a/code/root.rpx`. Asks first, and another button confirms. Creates and checks the new storage, then keeps the old one next to it as a dated backup |
+| Console files, Console dump and Firmware | The dump folder and firmware body that Cafe uses. A storage made from another dump changes only after a reset |
+| Console files, Game tickets | Adds the tickets of games, updates and DLC that you got after the dump was made, from the same Wii U. Choose a dump, its `system` or its `system/rights` folder, or [copy them over the network](#pull-from-console). It runs [`rpxrecomp nand tickets`](runtime.md#nand-tickets). Games, saves and settings stay |
 | Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the console storage |
 | Backing up one game's saves | Game settings, under Save data |
 | Restoring a game's saves | Game settings, under Save data, lists the backups that hold saves of that game, also those of every game. **Restore…** replaces all saves of the game, for every user. Cafe first makes a backup of the current ones, which is then in the list too. Stop the running game first. If a restore is interrupted, the game has either its old saves or the restored ones, complete |
-| Tool and dump | The release build of `rpxrecomp`, and the dump folder chosen here ([default](#inputs)) |
+| Tool and dump | The release build of `rpxrecomp`, and the dump folder chosen under Console files ([default](#inputs)) |
 | `CAFE_DUMPS` | Use a different dump directory when Cafe starts |
 | `CAFE_REPO` | Set to the repository root if you built outside the default output tree, so Cafe can find the tool and dump |
 
 #### Pull from console
 
-**Pull** copies the system files over the network, without the firmware body. It needs
-[cafe-debug](https://github.com/sunryze-git/cafe-debug) on your PATH, or its path in `CAFE_DEBUG`, and
+**Copy over network…** copies files from the console:
+
+- In the setup guide, it copies the system files, without the firmware body.
+- Under Console files, it copies only the game tickets and adds them to the storage. Your dump does not change.
+
+It needs [cafe-debug](https://github.com/sunryze-git/cafe-debug) on your PATH, or its path in `CAFE_DEBUG`, and
 cafe-debug's agent running on a console with Aroma. It uses the `cafe-debug sd pull` command, which cafe-debug
 0.4.1 does not have. Without it, [copy the folders yourself](getting-started.md#system-files).
 

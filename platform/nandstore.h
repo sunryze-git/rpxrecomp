@@ -29,6 +29,12 @@ class NandStore : public QObject {
     Q_PROPERTY(bool hasDump READ hasDump NOTIFY changed)
     Q_PROPERTY(bool hasFirmware READ hasFirmware NOTIFY changed)
     Q_PROPERTY(int titles READ titles NOTIFY changed)
+    // The version, region, number of titles and size of the system software in the NAND, or empty without any.
+    Q_PROPERTY(QString systemDetail READ systemDetail NOTIFY changed)
+    // How many games the NAND has, not counting their updates and DLC.
+    Q_PROPERTY(int games READ games NOTIFY changed)
+    // When every game's saves were last backed up, as in "today, 21:14", or empty.
+    Q_PROPERTY(QString lastBackup READ lastBackup NOTIFY changed)
     // Why the first bundle that has to be built again cannot be used, or empty, with the name of what it holds
     // and the ID of a game.
     Q_PROPERTY(QString staleBundle READ staleBundle NOTIFY changed)
@@ -43,6 +49,8 @@ class NandStore : public QObject {
     // Another dump was chosen since the storage was created.
     Q_PROPERTY(bool dumpChanged READ dumpChanged NOTIFY changed)
     Q_PROPERTY(bool firmwareWrong READ firmwareWrong NOTIFY changed)
+    // The firmware is the one that Cafe downloaded.
+    Q_PROPERTY(bool firmwareDownloaded READ firmwareDownloaded NOTIFY changed)
     // The player's otp.bin, which only the download reads, and what is wrong with the chosen one.
     Q_PROPERTY(QString keys READ keysPath NOTIFY changed)
     Q_PROPERTY(bool hasKeys READ hasKeys NOTIFY changed)
@@ -85,7 +93,7 @@ class NandStore : public QObject {
     Q_PROPERTY(QVariantList tasks READ tasks NOTIFY changed)
     Q_PROPERTY(QString pendingPlay READ pendingPlay NOTIFY changed)
     Q_PROPERTY(bool sessionActive READ sessionActive WRITE setSessionActive NOTIFY changed)
-    // The running command (verify, init, reset, backup, restore, pull, download, build, rebuild, import or play), or empty.
+    // The running command (verify, init, reset, backup, restore, tickets, pull, download, build, rebuild, import or play), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
     // The title whose saves the running or last backup or restore is about, or empty for every title's.
     Q_PROPERTY(QString backupId READ backupId NOTIFY changed)
@@ -190,6 +198,7 @@ public:
     bool downloadFirmware() const { return download_firmware; }
     bool dumpChanged() const { return !storage_dump.isEmpty() && storage_dump != dumps; }
     bool firmwareWrong() const { return firmware_wrong; }
+    bool firmwareDownloaded() const { return firmware_ready && firmware.startsWith(QDir::cleanPath(kept) + "/download-"); }
     bool firmwareCopyDiffers() const { return copy_differs; }
     QString nandProblem() const { return nand_problem; }
     int systemTotal() const { return system_total; }
@@ -198,6 +207,9 @@ public:
     QString systemUnavailable() const { return system_unavailable; }
     bool hasFirmware() const { return firmware_ready; }
     int titles() const { return installed; }
+    QString systemDetail() const;
+    int games() const { return game_count; }
+    QString lastBackup() const;
     QString staleBundle() const { return stale_bundle; }
     QString staleName() const { return stale_name; }
     QString staleId() const { return stale_id; }
@@ -286,6 +298,10 @@ public:
     // Pulls a fresh dump from the console agent (console: its address, or empty to find it), then
     // brings the NAND up to date with it.
     Q_INVOKABLE void pull(const QString &console);
+    // Adds the game tickets of a folder (a path or file URL), or of the console as in pull(), to the NAND. Nothing
+    // else in it changes.
+    Q_INVOKABLE void addTickets(const QString &location);
+    Q_INVOKABLE void pullTickets(const QString &console);
     // Builds missing system files and apps, or all of them when all can run.
     Q_INVOKABLE void build();
     // Starts a title (id in hex) with launchReady, after compiling what it lacks, or also a game whose build
@@ -333,6 +349,7 @@ private:
     void useDump(const QString &chosen);
     void useFirmware(const QString &chosen);
     void createStorage(const QString &done);
+    void finishTickets();
     void replaceStorage();
     // Forgets how the last download went.
     void forgetDownload();
@@ -402,7 +419,7 @@ private:
     QString keys, keys_status, settings_status, chosen_region, found_region, download_state, download_title, download_to;
     QStringList download_missing;
     QSet<QString> saved_titles; // the IDs of those that are in download_to
-    int ticket_games = 0, download_total = 0;
+    int ticket_games = 0, download_total = 0, new_tickets = 0;
     bool keys_ready = false, settings_ready = false, download_firmware = false,
          keys_rejected = false, keys_fit = false; // what the running download found
     QByteArray firmware_identity, firmware_hash, compared_copy;
@@ -418,7 +435,10 @@ private:
     QByteArray program_identity, verified_state; // the storage when the last verify started
     QFile started_program;
     std::unique_ptr<QFile> checked_program;
-    int installed = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
+    // The size of the system titles, and what nand.json was when they were counted.
+    mutable qint64 system_size = 0;
+    mutable QByteArray sized_nand;
+    int installed = 0, game_count = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
     QProcess *process = nullptr, *lister = nullptr;
     qint64 process_id = 0; // of the last command
     QString unfinished; // a file or folder that is complete only when the running command ends well

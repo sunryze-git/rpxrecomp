@@ -150,7 +150,8 @@ Item {
     function showsResult() {
         return visible && (nav.current === libraryPage && pages.item?.dockStatusMessage === NandStore.result
                            || nav.current === gamePage && !!pages.item?.showsSaveResult
-                           || nav.current === storagePage && NandStore.lastJob === "backup" && !NandStore.backupId)
+                           || nav.current === storagePage && (NandStore.lastJob === "backup" && !NandStore.backupId
+                                                                   || NandStore.lastJob === "tickets" && !!pages.item?.view))
     }
     function open(page) {
         nav.current = page
