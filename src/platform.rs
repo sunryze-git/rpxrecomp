@@ -1,7 +1,7 @@
 //! Operations on an installed console, shared by Cafe and the command line.
 //! The compiler also accepts standalone inputs without a console or a runtime build.
 
-use crate::{compiler::PowerPc, nand, overrides::Coreinit, package, title};
+use crate::{compiler::PowerPc, nand, package, title};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -76,7 +76,6 @@ impl Console {
                 .then(|| self.mods.clone())
                 .into_iter()
                 .collect(),
-            coreinit: Some(Some(Coreinit::All)),
             use_nand: true,
             ..PowerPc::default()
         };
@@ -87,7 +86,7 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overrides::tests::{all_coreinit_exports, tcl_exports};
+    use crate::overrides::tests::{coreinit_exports, tcl_exports};
     use crate::rpx::tests::module_with_exports;
     use std::fs;
 
@@ -110,7 +109,7 @@ mod tests {
         fs::write(base.join("game.rpx"), b"superseded").unwrap();
         fs::write(update.join("game.rpx"), &program).unwrap();
         fs::write(system.join("gx2.rpl"), &program).unwrap();
-        for (name, module) in [("coreinit", all_coreinit_exports()), ("tcl", tcl_exports())] {
+        for (name, module) in [("coreinit", coreinit_exports()), ("tcl", tcl_exports())] {
             fs::write(
                 system.join(format!("{name}.rpl")),
                 module_with_exports(&module.exports),

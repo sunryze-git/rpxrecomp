@@ -53,7 +53,7 @@ typedef struct PPCContext {
     uint8_t cr[8]; // per field: LT=8 GT=4 EQ=2 SO=1
     uint8_t so, ov, ca, xer_count;
     // Set by the kernel stand-in, from other host threads, while an interrupt is pending on the
-    // core this context runs on (rpxrecomp --coreinit all).
+    // core this context runs on.
     uint8_t attention;
     // The granule's version when lwarx_ took the reservation. It sits in what was
     // tail padding, so the size and every other offset stay as they were.
@@ -124,7 +124,7 @@ __attribute__((cold)) ppc_func_t *ppc_lookup_slow(uint32_t addr);
 uint64_t ppc_timebase(void);
 __attribute__((noreturn, cold)) void ppc_trap(PPCContext *c, uint32_t addr);
 void ppc_syscall(PPCContext *c, uint32_t addr);
-// Generated code calls ppc_save_jump before OSSaveContext (rpxrecomp --coreinit all). If that returns 0, it
+// Generated code calls ppc_save_jump before OSSaveContext. If that returns 0, it
 // registers the jump buffer here and calls the function. Loading the context that OSSaveContext saves
 // returns from ppc_save_jump again, in the caller's frame. Once that frame is gone, the save point is
 // dropped (ppc_unwound).

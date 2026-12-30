@@ -30,7 +30,7 @@ pub struct Options {
     pub app: String,
     /// The guest process the program runs as; root for root.rpx and the master otherwise.
     pub slot: Option<Slot>,
-    /// Tests for a pending interrupt at loop back-edges, for a program that runs all of coreinit.
+    /// Tests for a pending interrupt at loop back-edges, as coreinit's scheduler needs.
     pub interrupt_tests: bool,
     /// Reject incomplete translations before publishing generated files.
     pub strict: bool,

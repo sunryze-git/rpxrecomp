@@ -1,7 +1,5 @@
-// Host side of the coreinit overrides (src/overrides.rs). With rpxrecomp --coreinit, the
-// real coreinit's OSProc, OSDrivers and launch code runs recompiled, and the functions it calls
-// for scheduling, synchronization, IPC and logging come here. Most use the host implementation of
-// the export of the same name, so recompiled and host callers share one state.
+// Host side of the coreinit overrides (src/overrides.rs). Most use the host implementation of the
+// export of the same name, so recompiled and host callers share one state.
 #include "kernel.h"
 #include "runtime.h"
 #include <cstring>
@@ -57,7 +55,6 @@ FORWARD(IPCBufPoolFree)
 FORWARD(IOS_Open)
 FORWARD(IOS_Close)
 FORWARD(IOS_Ioctl)
-// The further exports that stay on the host with rpxrecomp --coreinit all.
 FORWARD(OSDynLoad_Acquire)
 FORWARD(OSDynLoad_AcquireContainingModule)
 FORWARD(OSDynLoad_IsModuleLoaded)

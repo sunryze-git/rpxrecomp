@@ -1,6 +1,5 @@
-// Context switching for a process that runs all of coreinit recompiled (rpxrecomp --coreinit all):
-// the kernel's system calls that set, save and load OSContexts, its timers and interrupt callbacks,
-// and the start of the process on its three cores (kernel.h).
+// Context switching for the recompiled coreinit: the kernel's system calls that set, save and load OSContexts, its
+// timers and interrupt callbacks, and the start of the process on its three cores (kernel.h).
 //
 // Recompiled code calls with C calls and returns with C returns, so loading a context cannot be a
 // jump. Each context that runs gets a host stack of its own (a vehicle), and per core one vehicle

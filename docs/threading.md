@@ -2,10 +2,10 @@
 
 [Architecture](architecture.md) / [PowerPC process memory](memory.md)
 
-This page describes the host coreinit in `threads.cpp`. Builds with `--coreinit all` use the
-recompiled coreinit instead ([which builds](limits.md#threads)): the console's own scheduler picks the thread there, and
+Programs run the recompiled coreinit: the console's own scheduler picks the thread, and
 [contexts.cpp](../runtime/contexts.cpp) supplies the interrupts that let a higher-priority thread take over.
-[Console behavior](console-behavior.md#thread-order) compares the result with a Wii U.
+[Console behavior](console-behavior.md#thread-order) compares the result with a Wii U. The core ownership described
+below is that of the host coreinit in `threads.cpp`, which no program runs on.
 
 When thread A waits for an event, it gives up its PowerPC core. Thread B can take
 that core while A sleeps. If the event fires while B is running, A must wait for B to

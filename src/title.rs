@@ -120,15 +120,11 @@ pub(crate) fn remove_abandoned(parent: &Path) -> io::Result<()> {
 const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
 /// Recompile a library when one of the title's modules imports it or names it as `<name>` or
 /// `<name>.rpl`. Its IOSU requests still need a host device or a recompiled IOSU process.
-const ON_DEMAND_LIBRARIES: [&str; 21] = [
+const ON_DEMAND_LIBRARIES: [&str; 31] = [
     "proc_ui", "sysapp", "nn_sl", "nn_olv", "zlib125", "nsysuvd", "drmapp", "nn_idbe", "nn_act",
     "nn_acp", "nn_spm", "nn_pdm", "nn_nim", "nn_boss", "nn_fp", "snd_user", "nn_vctl", "nn_uds",
-    "nn_aoc", "nn_ec", "nlibnss2",
-];
-/// Libraries sharing coreinit's FS clients, IPC handles or asynchronous I/O with their callers.
-const REAL_COREINIT_LIBRARIES: [&str; 10] = [
-    "nn_save", "nn_temp", "nn_nfp", "nfc", "ntag", "nlibcurl", "nsysnet", "nsyshid", "nn_cmpt",
-    "snd_core",
+    "nn_aoc", "nn_ec", "nlibnss2", "nn_save", "nn_temp", "nn_nfp", "nfc", "ntag", "nlibcurl",
+    "nsysnet", "nsyshid", "nn_cmpt", "snd_core",
 ];
 const OS_TITLE: &str = "sys/title/00050010/1000400a/code";
 const SYSTEM_DATA: &str = "sys/title/0005001b";
@@ -307,22 +303,14 @@ pub fn system_libraries_of(storage: &Path) -> Option<PathBuf> {
     .find(|dir| dir.is_dir())
 }
 
-/// coreinit.rpl in the OS title's `code` directory `dir`.
-pub fn coreinit(dir: &Path) -> Result<PathBuf, String> {
-    let path = dir.join("coreinit.rpl");
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!("{}: not found", path.display()))
-    }
-}
+/// The OS libraries that run only as the console's own code: GX2, the GPU driver library it calls,
+/// and the OS kernel library.
+pub const CONSOLE_LIBRARIES: [&str; 3] = ["gx2", "tcl", "coreinit"];
 
-/// GX2 and the GPU driver library it calls. The first module is the program, whatever its name.
-pub const GRAPHICS_LIBRARIES: [&str; 2] = ["gx2", "tcl"];
-
-/// Adds the graphics libraries in `dir`, leaving out those already given.
-pub fn add_graphics(inputs: &mut Vec<PathBuf>, dir: &Path) {
-    for name in GRAPHICS_LIBRARIES {
+/// Adds those of the `names` that `dir` has, leaving out those already given. The first module is
+/// the program, whatever its name.
+pub fn add_libraries(inputs: &mut Vec<PathBuf>, dir: &Path, names: &[&str]) {
+    for name in names {
         let path = dir.join(format!("{name}.rpl"));
         if !inputs
             .iter()
@@ -351,9 +339,10 @@ pub fn uses_graphics(
     Ok(found)
 }
 
-/// The host has no GX2 of its own, so a program that imports one needs the console's.
-pub fn check_graphics(modules: &[(String, Rpx)]) -> Result<(), String> {
-    for library in GRAPHICS_LIBRARIES {
+/// The host cannot stand in for these libraries, so a program that imports one needs the console's.
+/// nn_save is one of them: its handles go to coreinit's own filesystem client.
+pub fn check_console_libraries(modules: &[(String, Rpx)]) -> Result<(), String> {
+    for library in CONSOLE_LIBRARIES.into_iter().chain(["nn_save"]) {
         if modules
             .iter()
             .skip(1)
@@ -372,8 +361,14 @@ pub fn check_graphics(modules: &[(String, Rpx)]) -> Result<(), String> {
                 .iter()
                 .any(|i| library_name_matches(&i.lib, library))
         }) {
+            // --system-libs brings only the console libraries to a program built alone.
+            let remedy = if CONSOLE_LIBRARIES.contains(&library) {
+                "Name the directory that has it with --system-libs"
+            } else {
+                "Name the directory that has it with --system-libs, or list it after a program built alone"
+            };
             return Err(format!(
-                "{name} needs {library}.rpl from the OS title. Name the directory that has it with --system-libs"
+                "{name} needs {library}.rpl from the OS title. {remedy}"
             ));
         }
     }
@@ -384,7 +379,6 @@ pub fn check_graphics(modules: &[(String, Rpx)]) -> Result<(), String> {
 pub fn system_libraries(
     dir: &Path,
     title: &Title,
-    all_of_coreinit: bool,
     discovered: &mut HashMap<PathBuf, Rpx>,
 ) -> Result<Vec<PathBuf>, String> {
     let path = |name: &str| dir.join(format!("{name}.rpl"));
@@ -399,16 +393,11 @@ pub fn system_libraries(
     let mut pending: Vec<PathBuf> = chosen.iter().map(|n| path(n)).collect();
     pending.push(title.program.clone());
     pending.extend(title.libraries.iter().cloned());
-    let real_coreinit: &[&str] = if all_of_coreinit {
-        &REAL_COREINIT_LIBRARIES
-    } else {
-        &[]
-    };
     while let Some(module) = pending.pop() {
         let mut rpx = Rpx::read(&module)?;
         rpx.discover_imports()
             .map_err(|e| format!("{}: {e}", module.display()))?;
-        for &name in ON_DEMAND_LIBRARIES.iter().chain(real_coreinit) {
+        for name in ON_DEMAND_LIBRARIES {
             if !chosen.contains(&name) && wanted(name) && uses(&rpx, name) {
                 chosen.push(name);
                 pending.push(path(name));
@@ -806,16 +795,16 @@ mod tests {
             fs::write(&program, module_with_import(import)).unwrap();
             let title = Title::open(&app).unwrap();
             let mut modules = HashMap::new();
-            let chosen = system_libraries(&scratch.path, &title, true, &mut modules).unwrap();
+            let chosen = system_libraries(&scratch.path, &title, &mut modules).unwrap();
             assert_eq!(modules[&program].imports[0].lib, import);
             assert_eq!(chosen.contains(&library), import == "nlibnss2");
         }
     }
 
     #[test]
-    fn graphics_libraries_are_added_once_and_required_by_their_importers() {
+    fn console_libraries_are_added_once_and_required_by_their_importers() {
         use crate::rpx::tests::module_with_import;
-        let scratch = Staging::new(&std::env::temp_dir().join("graphics")).unwrap();
+        let scratch = Staging::new(&std::env::temp_dir().join("libraries")).unwrap();
         let dir = &scratch.path;
         let program = dir.join("title.rpx");
         let own = dir.join("local/GX2.rpl");
@@ -839,17 +828,17 @@ mod tests {
                     (stem(path), rpx)
                 })
                 .collect();
-            check_graphics(&modules).err()
+            check_console_libraries(&modules).err()
         };
         let mut inputs = vec![program];
         assert!(missing(&inputs).unwrap().contains("title needs gx2.rpl"));
         inputs.push(own);
-        add_graphics(&mut inputs, dir);
+        add_libraries(&mut inputs, dir, &CONSOLE_LIBRARIES);
         assert_eq!(inputs.len(), 2);
         assert!(missing(&inputs).unwrap().contains("GX2 needs tcl.rpl"));
-        fs::write(dir.join("tcl.rpl"), module_with_import("coreinit")).unwrap();
-        add_graphics(&mut inputs, dir);
-        add_graphics(&mut inputs, dir);
+        fs::write(dir.join("tcl.rpl"), module_with_import("vpad")).unwrap();
+        add_libraries(&mut inputs, dir, &CONSOLE_LIBRARIES);
+        add_libraries(&mut inputs, dir, &CONSOLE_LIBRARIES);
         assert_eq!(inputs[2..], [dir.join("tcl.rpl")]);
         assert_eq!(missing(&inputs), None);
 
@@ -858,9 +847,22 @@ mod tests {
         fs::write(&inputs[0], module_with_import("gx2")).unwrap();
         assert!(missing(&inputs).unwrap().contains("gx2 needs gx2.rpl"));
         fs::write(dir.join("gx2.rpl"), module_with_import("tcl")).unwrap();
-        add_graphics(&mut inputs, dir);
+        add_libraries(&mut inputs, dir, &CONSOLE_LIBRARIES);
         assert_eq!(inputs.len(), 3);
         assert!(missing(&inputs).unwrap().contains("Rename it"));
+
+        for (library, remedy) in [
+            ("coreinit", "--system-libs"),
+            ("nn_save", "after a program built alone"),
+        ] {
+            fs::write(dir.join("other.rpx"), module_with_import(library)).unwrap();
+            let error = missing(&[dir.join("other.rpx")]).unwrap();
+            assert!(
+                error.starts_with(&format!("other needs {library}.rpl")),
+                "{error}"
+            );
+            assert!(error.ends_with(remedy), "{error}");
+        }
     }
 
     #[test]

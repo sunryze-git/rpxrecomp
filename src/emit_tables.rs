@@ -152,8 +152,7 @@ pub fn write(modules: &[Module], hooks: &BTreeSet<u32>, title_id: u64) -> String
     for (index, module) in modules.iter().enumerate() {
         let rpx = module.program.rpx;
         let (name, hash) = (t.text(&module.name), t.text(&rpx.sha256));
-        let start = module.overrides.start.unwrap_or(rpx.entry);
-        module_rows.push(format!("{name}, i32 {start}, {hash}"));
+        module_rows.push(format!("{name}, i32 {}, {hash}", rpx.entry));
         for export in rpx
             .exports
             .iter()

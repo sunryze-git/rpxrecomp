@@ -3,9 +3,7 @@ mod commands;
 
 use rpxrecomp::{
     compiler::{self, PatchFiles, PowerPc, read_patch},
-    emit, mods, nand, nus,
-    overrides::Coreinit,
-    package, rpx, title,
+    emit, mods, nand, nus, package, rpx, title,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +11,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> [-o <output-dir>] [--mods-dir <dir> ...] [--storage <dir>] [--no-build | --keep-build] [--nand]
        rpxrecomp <program.rpx> [library.rpl ...] [-o <output-dir>] [--no-build | --keep-build]
-options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--coreinit <export,...> | all | none] [--slot <process>]
+options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--strict] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp setup [setup.sh options]
        rpxrecomp title list [--json] | build <game-id> | import <title-dir> [--nand <dir>] [--out <build-root>]
@@ -26,7 +24,7 @@ options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-p
        rpxrecomp checksum <module.rpx|.rpl> ...
        rpxrecomp program <title-dir>
        rpxrecomp mod <mod-dir>
-Defaults: titles with an OS title use --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
+Without --process, iosu translates MCP, ACP, FPD and AUXIL.
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
 --nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated LLVM IR and objects in the output.";
 
@@ -482,14 +480,6 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             "--no-build" => options.build = false,
             "--keep-build" => options.keep = true,
             "--nand" => options.use_nand = true,
-            "--coreinit" => {
-                let value = args.next().ok_or(USAGE)?;
-                options.coreinit = Some(if value == "none" {
-                    None
-                } else {
-                    Some(Coreinit::parse(&value))
-                });
-            }
             _ if !arg.starts_with('-') => inputs.push(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
         }

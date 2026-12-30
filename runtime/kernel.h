@@ -1,7 +1,7 @@
 // Host stand-in for the Cafe OS PowerPC kernel's process and foreground management: the system
-// calls that the recompiled coreinit makes (rpxrecomp --coreinit) for its process, title-switch and
-// driver code. Nintendo's kernel is not available as code, so what each call does is inferred from
-// coreinit's callers and the console's logs; the handlers in kernel.cpp name the code they rely on.
+// calls that the recompiled coreinit makes for its process, title-switch and driver code. Nintendo's kernel is not
+// available as code, so what each call does is inferred from coreinit's callers and the console's logs; the handlers in
+// kernel.cpp name the code they rely on.
 //
 // One process owns the foreground, which here means the 64 MiB foreground bucket. A switch request
 // posts the release message to the owner; when all three of its cores have released, the kernel
@@ -159,9 +159,8 @@ void run_host_drivers(bool acquired);
 // queue as coreinit's message pump does.
 void deliver_message(uint32_t code);
 
-// A process that runs all of coreinit recompiled (rpxrecomp --coreinit all) starts at coreinit's
-// own entry point and switches its contexts through the kernel's system calls (contexts.cpp).
-// runs_coreinit says whether the calling process's program is one.
+// A process on the recompiled coreinit starts at coreinit's own entry point and switches its contexts through the
+// kernel's system calls (contexts.cpp). runs_coreinit says whether the calling process's program is one.
 bool runs_coreinit();
 // Maps the data area coreinit's heaps take, from `start` to the end of the process's data area,
 // and MEM1. Called at process creation in place of the host heaps.

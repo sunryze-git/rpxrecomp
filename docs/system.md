@@ -10,14 +10,9 @@ These programs use the console's coreinit library and [IOSU services](runtime.md
 
 ## Recompiled coreinit
 
-`--coreinit <export,...>` recompiles the OS title's `coreinit.rpl` and binds the listed exports to it.
-
-- Every other export stays a host function.
-- `--coreinit all` binds them all.
-- This is how coreinit's own process and title-switch code runs.
-
-Functions it calls that need the host scheduler, heaps or logging (`src/overrides.rs`) become calls to
-`host_*` functions in `runtime/coreinit_host.cpp`.
+Every build takes the OS title's `coreinit.rpl`, so coreinit's own scheduler, process and title-switch
+code runs recompiled. The loader, the system arena, logging, CPU cache invalidation and register
+access stay on the host (`src/overrides.rs`, `runtime/coreinit_host.cpp`).
 
 The [host PowerPC kernel](../runtime/kernel.cpp) handles coreinit's system calls. It:
 
@@ -31,15 +26,11 @@ The implementation follows the behavior inferred from how coreinit uses each cal
 
 ### Running root on its own
 
-To build root without the rest of the system, select the coreinit exports it uses.
+To build root without the rest of the system:
 
 ```sh
 C=build/dumps/console/system/title/00050010/1000400a/code
-target/debug/rpxrecomp $C/root.rpx -o build/recomp/root --coreinit \
-    OSGetSystemMessageQueue,OSReceiveMessage,OSSendAppSwitchRequest,OSReleaseForeground,\
-OSSavesDone_ReadyToRelease,OSGetCallArgs,OSEnableHomeButtonMenu,OSLaunchTitlel,OSGetTitleID,\
-__OSRecycle,__OSRootLoadShared,__OSZeroProcessMemory,__KernelGetInfo,__OSGetTransitionAudioBuffer,\
-__OSSetTransitionAudioSize,OSDriver_Register,OSDriver_Deregister
+target/debug/rpxrecomp $C/root.rpx -o build/recomp/root
 ```
 
 Root draws its splash, starts the error display and the HOME Menu, then waits for the master title.
@@ -72,15 +63,12 @@ Root then starts two programs:
 Close Software returns to `system.default_title_id` even when the library or
 `RECOMP_COLDBOOT_TITLE` selected a different title at startup.
 
-The system bundles built by `scripts/setup.sh` run the recompiled coreinit. For titles built with
-the host coreinit, its process functions (`runtime/coreinit_proc.cpp`) make the same kernel requests:
+coreinit's process functions make these requests of the kernel, and Nintendo's `proc_ui` runs on top:
 
 - the system message queue
 - releasing and acquiring the foreground on all three cores, with the OSDriver callbacks
 - switch requests and call arguments
 - the copy data in region 7 of the foreground bucket, which moves with the foreground
-
-Nintendo's `proc_ui` runs on top.
 
 ## Launching titles
 

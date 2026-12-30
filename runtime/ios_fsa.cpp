@@ -1,5 +1,4 @@
-// /dev/fsa, IOSU's filesystem server, over the virtual NAND (nand.h). Processes that run coreinit's
-// own FS client (rpxrecomp --coreinit all) reach it; the others call the FS functions in fs.cpp.
+// /dev/fsa, IOSU's filesystem server, over the virtual NAND (nand.h), for coreinit's FS client.
 // Each open is an FSA client with a working directory and its own open files and directories.
 //
 // A title's requests are kept and answered by a host worker of the process, one at a time in the order they

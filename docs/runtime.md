@@ -695,12 +695,8 @@ layer, the kernel stand-in and the display loop, including headless device creat
 Two titles can open `/vol/save/common/settings.bin` and get different files. The `common`
 directory belongs to one title and all its users.
 
-| Caller | Path |
-|---|---|
-| Recompiled coreinit filesystem client | Sends the request to [the FSA server](../runtime/ios_fsa.cpp) over [IPC](iosu.md) |
-| Host filesystem functions | [fs.cpp](../runtime/fs.cpp) |
-
-Both paths use the caller's title ID:
+coreinit's filesystem client sends each request to [the FSA server](../runtime/ios_fsa.cpp) over [IPC](iosu.md).
+The server uses the caller's title ID:
 
 - **By default**, the runtime splits the title ID into two eight-digit hexadecimal directory
   names. In the example, `1122334455667788` becomes `11223344/55667788`. Changing just the last
@@ -718,10 +714,10 @@ Both paths use the caller's title ID:
 The system configuration is UC and the settings services built on it: eco mode, input manager,
 GamePad audio mode and message LED.
 
-| Build | Served by |
+| Caller | Served by |
 |---|---|
-| Recompiled coreinit (`--coreinit all`) | Recompiled AUXIL's `/dev/usr_cfg` and `/dev/im` ([IOSU processes](#iosu-processes)), which read and write the same files themselves |
-| Otherwise | `runtime/ucdb.cpp` |
+| The recompiled coreinit | Recompiled AUXIL's `/dev/usr_cfg` and `/dev/im` ([IOSU processes](#iosu-processes)), which read and write the same files themselves |
+| The runtime's own libraries | `runtime/ucdb.cpp` |
 
 ### `ucdb.cpp` files
 
@@ -851,7 +847,7 @@ process's request:
 | Host (offline) | `/dev/boss` | The recompiled `nn_boss` |
 
 > [!IMPORTANT]
-> Titles on the recompiled coreinit need MCP and AUXIL. A title that uses one of the libraries
+> Titles need MCP and AUXIL. A title that uses one of the libraries
 > above needs the process that serves it: without it in the bundle, the nodes do not exist.
 
 ### Preferences after a format
@@ -965,7 +961,7 @@ the time zone and the file.
 The HLE `nn_ac` connects when the network is on. It reports the host's address, netmask, gateway
 and DNS servers, with a fixed stand-in MAC address, and reads and writes the same profiles.
 
-These devices serve the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`). The HLE sockets and
+These devices serve the recompiled `nsysnet` and `nlibcurl`. The HLE sockets and
 curl stay offline.
 
 When the network is off, an `nn_ac` connection fails with the result NET gives most failures.

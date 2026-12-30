@@ -43,7 +43,7 @@ After analysis:
 - [emit_llvm.rs](../src/emit_llvm.rs) translates each function to LLVM IR.
 - [emit.rs](../src/emit.rs) writes those functions and the tables the loader needs.
 - At run time, `bind_imports` in [core.cpp](../runtime/core.cpp) looks for a function export in the named module first, then checks the host function registry.
-  coreinit's `memcpy`, `memmove`, `memset`, `OSBlockMove` and `OSBlockSet` use the host function even when coreinit is recompiled.
+  coreinit's `memcpy`, `memmove`, `memset`, `OSBlockMove` and `OSBlockSet` use the host function in place of the recompiled one.
 
 See [how guest addresses reach native functions](memory.md) and the [two build paths](architecture.md#build-time).
 

@@ -82,7 +82,7 @@ Further reading:
 | Layer | Recompiled | Host code |
 |---|---|---|
 | PowerPC programs | The title, root, the HOME Menu, system applets and the libraries they use | Library exports not bound to a recompiled library |
-| coreinit | The exports named by `--coreinit` (`all` for every export) | The remaining exports (`runtime/coreinit.cpp`, `runtime/hle_*.cpp`) |
+| coreinit | Everything else, with its own scheduler and IPC driver | The loader, system arena, logging, cache invalidation and register access (`runtime/coreinit_host.cpp`) |
 | GX2 and TCL | GX2 and TCL’s address library (AddrLib) | TCL hardware calls |
 | IOSU processes | MCP, ACP, FPD and AUXIL by default, others with `--process` | Processes the bundle leaves out, such as NET, PAD, FS and NIM |
 | Kernels | None | The PowerPC kernel and the IOSU kernel |

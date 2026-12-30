@@ -6,7 +6,7 @@ lists how far each title gets, and [Console behavior](console-behavior.md) has t
 | Area | Covers |
 |---|---|
 | [Control flow](#control-flow) | Indirect jumps |
-| [Threads](#threads) | Scheduling and the audio interrupt thread |
+| [Threads](#threads) | Preemption and file requests |
 | [Timing](#timing) | Files, display, sleeps and audio frames |
 | [Textures and shaders](#textures-and-shaders) | Sampling, border colors, device features |
 | [Audio](#audio) | AX mixing and resampling |
@@ -24,22 +24,12 @@ lists how far each title gets, and [Console behavior](console-behavior.md) has t
 
 ## Threads
 
-A build with `--coreinit all` runs the recompiled coreinit, which schedules threads with the console's own code. That is
-the default for a title directory when the system libraries include `coreinit.rpl`, `gx2.rpl` and `tcl.rpl`:
+The recompiled coreinit schedules threads with the console's own code:
 
 - A higher-priority thread preempts a running one, but only at a point where the running code checks for
   interrupts: the end of a loop pass, or when it enables interrupts again. Straight code runs on until then.
 - File requests run on a per-process host worker thread so the calling core stays free, though host reads finish in tens
   of microseconds rather than the milliseconds seen on the console's SD card ([file requests](console-behavior.md#file-requests)).
-
-Other builds use the host coreinit, for example a single RPX file by default. They are more limited:
-
-- Guest threads run in parallel, and threads pinned to one core take turns.
-- A thread gives up its core only when it blocks or yields, so a higher-priority thread does not preempt a running one.
-- The only exception is an interrupt thread, which today means the audio thread:
-  - Like snd_core's AX thread, it runs at priority 14 on the core that called `AXInit`.
-  - A lower-priority thread of that core hands it the core at its next runtime call and gets it back first.
-- `OSSetThreadRunQuantum` is not implemented, and a mutex does not raise the priority of the thread that holds it.
 
 ## Timing
 
@@ -57,7 +47,7 @@ Other builds use the host coreinit, for example a single RPX file by default. Th
   export stub instead.
 - Guest-memory texture uploads include the mip chain, volume textures included.
 - After a draw or copy completes, `DCInvalidateRange` copies the requested color buffer bytes back to guest memory.
-  CPU reads without this call can still see old pixels. Rebuild bundles that use recompiled coreinit to pick up
+  CPU reads without this call can still see old pixels. Rebuild older bundles to pick up
   the host override ([#244](https://github.com/sunryze-git/rpxrecomp/issues/244)).
 
 Border colors:
@@ -91,7 +81,7 @@ Device features:
 
 ## HOME Menu and overlay applets
 
-- The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running. Otherwise only sysapp requests reach it.
+- The HOME button opens the HOME Menu only while AUXIL is running. Otherwise only sysapp requests reach it.
 - Without a HOME Menu bundle, or in a program run without the whole system, the HOME button opens Cafe's menu instead.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
 - Miiverse starts, but its online features need Nintendo Network ([title compatibility](titles.md#system-titles)).

@@ -554,8 +554,7 @@ field names the game to compile. IDs are lowercase hexadecimal strings with 16 d
 Run it inside `scripts/shell.sh` (or `make shell`).
 
 ```sh
-# Build one title directory. Title directories default to --coreinit all
-# when the OS title is present.
+# Build one title directory
 target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
     -o build/recomp/bundles/set --nand
 build/recomp/bundles/set/set
@@ -666,18 +665,19 @@ On arm64 Linux, including the Steam Frame:
   `--storage <dir>` names another.
 - **Title libraries.** The title's own `.rpl` files are recompiled with the program. The exception is
   the OS title, whose `.rpl` files are the system libraries the runtime implements.
+- **Console libraries.** A build takes `coreinit.rpl` from the OS title's `code` directory, and for
+  a title that uses GX2 also `gx2.rpl` and `tcl.rpl`. It stops with a message if one is missing.
 - **Keyboard libraries.** `erreula.rpl`, `swkbd.rpl` and `nsyskbd.rpl` come from the OS title's `code`
   directory. The build looks in the storage, then beside it on the system volume (`system` in the
   dumps, `slc` in a virtual NAND). `--system-libs <dir>` names another place.
 - **Other OS libraries.** Other libraries from there are recompiled when the title uses them, if they
   are PowerPC code over coreinit or send their IOSU requests to devices the runtime emulates
-  (`proc_ui`, `sysapp`, `nn_act` and the rest of the list in `src/title.rs`).
+  (`proc_ui`, `sysapp`, `nn_act` and the rest of the list in `src/title.rs`). These include the
+  libraries for saves, temporary files, NFC, USB HID, network sockets, curl and Wii compatibility.
+  Network and device availability still depend on the emulated IOSU services.
 - **Sound.** `snd_user.rpl` supplies the AXFX effects and uses the host's AX mixer for `snd_core`
-  imports.
-- **`--coreinit all`.** Titles can also use the OS libraries for temporary files, NFC, USB HID,
-  network sockets, curl and Wii compatibility. Network and device availability still depend on
-  the emulated IOSU services. Titles importing GamePad virtual surround use the `DRCVS_` functions
-  from `snd_core.rpl` alongside the host mixer. Rebuild existing bundles to include these libraries.
+  imports. Titles importing GamePad virtual surround use the `DRCVS_` functions from `snd_core.rpl`
+  alongside that mixer.
 - **`vol` without `--nand`.** An existing `vol` is kept, because the program writes its saves there.
   Delete it to copy fresh data. On btrfs and XFS the copies share data with the dump.
 - **Rebuilds.** With `--keep-build` and `-o`, generated LLVM IR, objects and the Makefile stay in the
@@ -688,11 +688,12 @@ On arm64 Linux, including the Steam Frame:
 
 Build a standalone devkitPPC or wut RPX into its own bundle directory.
 
-- For OSScreen, include the dumped coreinit library with `--coreinit all`.
-- Programs using GX2 also get `gx2.rpl` and `tcl.rpl` from the `--system-libs` directory.
+- The build takes the dumped `coreinit.rpl`, and for a program that uses GX2 also `gx2.rpl` and
+  `tcl.rpl`, from the `--system-libs` directory, or else from the RPX's own.
+- A program that uses `nn_save` needs `nn_save.rpl` [listed after it](#libraries-loaded-at-run-time).
 
 ```sh
-target/release/rpxrecomp demo.rpx --coreinit all \
+target/release/rpxrecomp demo.rpx \
     --system-libs build/dumps/console/system/title/00050010/1000400a/code \
     -o build/recomp/bundles/demo
 build/recomp/host/cafe build/recomp/bundles/demo
@@ -742,7 +743,6 @@ rpxrecomp set.rpx erreula.rpl -o out
 | `--no-build` | Generate the sources and stop before `make`. Needs `-o` |
 | `--storage <dir>` | Storage root, if it is not four levels above the title |
 | `--system-libs <dir>` | Where to find the OS title's libraries |
-| `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
 | `--trace-pc` | Make the generated code record the guest address of each instruction in the context |
 | `--strict` | Fail with a non-zero exit status if any relocations are skipped, branches leave known code, or unsupported instructions are encountered |
@@ -771,7 +771,7 @@ and retry.
 scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host JOBS=8 -j8
 
 # A bundle: recompile without building, then link app.dll against the Windows host
-target/release/rpxrecomp demo.rpx --coreinit all \
+target/release/rpxrecomp demo.rpx \
     --system-libs build/dumps/console/system/title/00050010/1000400a/code \
     -o build/windows/bundles/demo --no-build
 scripts/windows.sh make -C build/windows/bundles/demo HOST=$PWD/build/windows/host app.dll

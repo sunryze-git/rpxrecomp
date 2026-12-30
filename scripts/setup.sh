@@ -409,7 +409,7 @@ if ((!only)); then
         root=$dumps/system/$os_code/root.rpx
         # The NAND keeps it when the dump is gone.
         [[ -f $root ]] || root=$nand/slc/$os_code/root.rpx
-        "$rpxrecomp" "$root" -o "$out/root" --coreinit all "${keep_flag[@]}"
+        "$rpxrecomp" "$root" -o "$out/root" "${keep_flag[@]}"
         usable "$out/root/app" "$root" "$(build_id recomp_abi.h ppc.h)" || unusable root "$out/root"
     fi
 fi
@@ -437,7 +437,7 @@ for bundle in "${bundles[@]}"; do
         done
     fi
     # shellcheck disable=SC2086
-    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand --coreinit all "${libs[@]}" "${keep_flag[@]}" $options
+    "$rpxrecomp" "$app" -o "$out/bundles/$name" --nand "${libs[@]}" "${keep_flag[@]}" $options
     # The library is named after the title's program.
     file=${program##*/}
     usable "$out/bundles/$name/${file%.*}" "$program" "$(build_id recomp_abi.h ppc.h)" || unusable "$name" "$out/bundles/$name"

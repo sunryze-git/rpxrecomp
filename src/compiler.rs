@@ -3,7 +3,6 @@ use crate::{
     analysis, bundle::Build, cache, cemu_patch, emit, iosu, mods, output, overrides, package, rpx,
     sha256, title,
 };
-use overrides::Coreinit;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,6 @@ const DEFAULT_IOSU_PROCESSES: [&str; 4] = ["MCP", "ACP", "FPD", "AUXIL"];
 /// Place each module once. Bind imported data after all the exports have final addresses.
 fn load(
     inputs: &[PathBuf],
-    coreinit: Option<&Coreinit>,
     mut discovered: HashMap<PathBuf, rpx::Rpx>,
 ) -> Result<Vec<(String, rpx::Rpx)>, String> {
     let mut modules: Vec<(String, rpx::Rpx)> = Vec::new();
@@ -42,11 +40,7 @@ fn load(
         placed.add(&module);
         module.tls_index = tls_modules;
         tls_modules += module.has_tls() as u32;
-        let bound = |export: &rpx::Export| match coreinit {
-            Some(coreinit) if is_coreinit(&name) => coreinit.binds(&export.name),
-            _ => true,
-        };
-        for export in module.exports.iter().filter(|e| !e.is_func && bound(e)) {
+        for export in module.exports.iter().filter(|e| !e.is_func) {
             data_exports.insert((name.to_lowercase(), export.name.clone()), export.addr);
         }
         modules.push((name, module));
@@ -57,10 +51,6 @@ fn load(
             .map_err(|e| format!("{}: {e}", input.display()))?;
     }
     Ok(modules)
-}
-
-fn is_coreinit(module: &str) -> bool {
-    module.eq_ignore_ascii_case("coreinit")
 }
 
 /// The highest code and data addresses the modules placed so far occupy.
@@ -196,8 +186,6 @@ pub struct PowerPc {
     pub mods_dirs: Vec<PathBuf>,
     pub hooks: BTreeSet<u32>,
     pub patches: PatchFiles,
-    /// Infer from the OS title when absent. Some(None) disables coreinit.
-    pub coreinit: Option<Option<Coreinit>>,
     pub use_nand: bool,
     pub build: bool,
     pub keep: bool,
@@ -218,7 +206,6 @@ impl Default for PowerPc {
             mods_dirs: Vec::new(),
             hooks: BTreeSet::new(),
             patches: Vec::new(),
-            coreinit: None,
             use_nand: false,
             build: true,
             keep: false,
@@ -239,6 +226,7 @@ impl PowerPc {
             strict: self.strict,
             slot: self.slot,
             app: "app".into(),
+            interrupt_tests: true,
             ..Default::default()
         })
     }
@@ -256,20 +244,6 @@ impl PowerPc {
             .system_libraries
             .or_else(|| storage.and_then(title::system_libraries_of));
         let system_libraries = system_libraries.as_deref();
-        let has_gx2 = system_libraries
-            .is_some_and(|d| d.join("gx2.rpl").is_file() && d.join("tcl.rpl").is_file());
-        let coreinit = match self.coreinit {
-            Some(explicit) => explicit,
-            None if has_gx2
-                && system_libraries.is_some_and(|d| d.join("coreinit.rpl").is_file()) =>
-            {
-                Some(Coreinit::All)
-            }
-            None => None,
-        };
-        options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
-
-        let coreinit = coreinit.as_ref();
         let mut hooks = self.hooks;
         let mut patches = self.patches;
         println!("{}: title {:016x}", title.name, title.id);
@@ -286,22 +260,8 @@ impl PowerPc {
         let first_system_module = inputs.len();
         match system_libraries {
             Some(dir) => {
-                let all_of_coreinit = matches!(coreinit, Some(Coreinit::All));
-                inputs.extend(title::system_libraries(
-                    dir,
-                    title,
-                    all_of_coreinit,
-                    &mut discovered,
-                )?);
-                if has_gx2 {
-                    title::add_graphics(&mut inputs, dir);
-                }
-                if coreinit.is_some() {
-                    inputs.push(title::coreinit(dir)?);
-                }
-            }
-            None if coreinit.is_some() => {
-                return Err("--coreinit needs the OS title or --system-libs".into());
+                inputs.extend(title::system_libraries(dir, title, &mut discovered)?);
+                title::add_libraries(&mut inputs, dir, &title::CONSOLE_LIBRARIES);
             }
             None => {
                 println!(
@@ -325,7 +285,6 @@ impl PowerPc {
             &inputs,
             &sources,
             &options,
-            coreinit,
             &hooks,
             &patches,
             discovered,
@@ -367,7 +326,7 @@ impl PowerPc {
 
     /// Build a standalone RPX followed by its RPLs, in load order.
     pub fn program(self, mut inputs: Vec<PathBuf>, output: Option<PathBuf>) -> Result<(), String> {
-        let mut options = self.options(output.as_deref())?;
+        let options = self.options(output.as_deref())?;
         if !self.mods_dirs.is_empty() {
             return Err("--mods-dir requires a title directory".into());
         }
@@ -375,26 +334,23 @@ impl PowerPc {
             return Err("missing RPX program".into());
         }
         let output = output.map_or_else(|| cache::program_dir(&inputs[0]), Ok)?;
-        let coreinit = self.coreinit.flatten();
-        options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
         let dir = self
             .system_libraries
             .or_else(|| inputs[0].parent().map(Path::to_path_buf))
             .unwrap_or_default();
         let mut discovered = HashMap::new();
-        if title::uses_graphics(&inputs, &mut discovered)? {
-            title::add_graphics(&mut inputs, &dir);
-        }
-        if coreinit.is_some() {
-            inputs.push(title::coreinit(&dir)?);
-        }
+        let libraries: &[&str] = if title::uses_graphics(&inputs, &mut discovered)? {
+            &title::CONSOLE_LIBRARIES
+        } else {
+            &["coreinit"]
+        };
+        title::add_libraries(&mut inputs, &dir, libraries);
         let target = new_build(&output, self.keep || !self.build)?;
         check(&target, &options.app, false, &inputs)?;
         recompile(
             &inputs,
             &target.dir,
             &options,
-            coreinit.as_ref(),
             &self.hooks,
             &self.patches,
             discovered,
@@ -531,14 +487,12 @@ fn write_sources<'a>(
     std::fs::write(&path, text).map_err(|e| format!("{}: {e}", Path::new(&path).display()))
 }
 
-/// Recompiles the modules. With `coreinit`, the module named coreinit gets its host overrides and
-/// imports bind only to the exports of it that `coreinit` names.
+/// Recompiles the modules. The system libraries among them get their host overrides.
 #[allow(clippy::too_many_arguments)]
 fn recompile(
     inputs: &[PathBuf],
     output: &Path,
     options: &emit::Options,
-    coreinit: Option<&Coreinit>,
     hooks: &BTreeSet<u32>,
     patches: &[(String, cemu_patch::Patch)],
     discovered: HashMap<PathBuf, rpx::Rpx>,
@@ -548,8 +502,8 @@ fn recompile(
         return Err("at most 64 modules".into());
     }
 
-    let mut loaded = load(inputs, coreinit, discovered)?;
-    title::check_graphics(&loaded)?;
+    let mut loaded = load(inputs, discovered)?;
+    title::check_console_libraries(&loaded)?;
     for (file, patch) in patches {
         let applied = patch.apply(&mut loaded)?;
         if applied.is_empty() {
@@ -564,12 +518,10 @@ fn recompile(
     let mut import_base = 0;
     let mut skipped_relocs = 0usize;
     for (index, (name, rpx)) in loaded.iter().enumerate() {
-        let mut overrides = match coreinit {
-            _ if index >= first_system_module && name.eq_ignore_ascii_case("snd_core") => {
-                overrides::Overrides::snd_core(rpx)?
-            }
-            _ if index > 0 && name.eq_ignore_ascii_case("tcl") => overrides::Overrides::tcl(rpx)?,
-            Some(coreinit) if is_coreinit(name) => overrides::Overrides::coreinit(rpx, coreinit)?,
+        let mut overrides = match name.to_ascii_lowercase().as_str() {
+            "snd_core" if index >= first_system_module => overrides::Overrides::snd_core(rpx)?,
+            "tcl" if index > 0 => overrides::Overrides::tcl(rpx)?,
+            "coreinit" if index > 0 => overrides::Overrides::coreinit(rpx)?,
             _ => overrides::Overrides::default(),
         };
         if index == 0 {
@@ -649,7 +601,7 @@ mod tests {
             }
             discovered.insert(input.clone(), module);
         }
-        let loaded = load(&inputs, None, discovered).unwrap();
+        let loaded = load(&inputs, discovered).unwrap();
         let numbers: Vec<_> = loaded
             .iter()
             .map(|(_, module)| module.has_tls().then_some(module.tls_index))

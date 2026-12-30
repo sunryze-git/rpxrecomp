@@ -246,7 +246,7 @@ bool atomic_write(uint32_t ea, Write write) {
         return stored;
     }
 }
-// A function address rpxrecomp --coreinit named for the host, in the current process's program.
+// A function address the recompiler named for the host, in the current process's program.
 uint32_t bundle_link(const char *name);
 // As bundle_link, but 0 when the program has no such address.
 uint32_t bundle_link_or_zero(const char *name);
@@ -454,8 +454,8 @@ struct GuestThread {
 void threads_for_each(void (*visit)(GuestThread *thread, const char *state));
 // Starts a system thread, host code that calls guest code, on the given core or any at a guest
 // priority. On the host coreinit it is a host thread with a guest thread of its own. On the
-// recompiled coreinit (rpxrecomp --coreinit all) it is a coreinit thread, created through coreinit
-// on the calling context, whose argument registers it keeps. Needs the runtime lock.
+// recompiled coreinit it is a coreinit thread, created through coreinit on the calling context, whose argument
+// registers it keeps. Needs the runtime lock.
 void start_system_thread(const char *name, void (*body)(PPCContext *c), int core = -1, uint32_t priority = 16);
 // Starts a host worker thread owned by the current process (tracked by wait_threads_stopped) that
 // does not occupy an emulated PPC core or run guest code. Returns false in single-threaded tests.

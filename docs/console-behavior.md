@@ -83,7 +83,7 @@ scheduler from the recompiled coreinit.
 | A thread of another core | 4.1 to 4.3 us | 2.0 to 14 us |
 
 Our code takes a core away only at the end of a loop pass or when interrupts are enabled again (`ppc_interrupt` in
-`runtime/contexts.cpp`). [Known limits](limits.md#threads) lists what the host coreinit lacks.
+`runtime/contexts.cpp`).
 
 ## Thread wake-up
 
