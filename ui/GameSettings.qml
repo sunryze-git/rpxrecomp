@@ -50,7 +50,7 @@ Item {
               : Qt.formatDate(date, date.getFullYear() === now.getFullYear() ? "MMMM d" : "MMMM d, yyyy")) + time
     }
     function focusFirst() {
-        (finding ? backButton : tabs).forceActiveFocus(Qt.TabFocusReason)
+        (finding ? crumb.button : tabs).forceActiveFocus(Qt.TabFocusReason)
         return true
     }
     function focusPlay() {
@@ -71,40 +71,14 @@ Item {
     PageHeader {
         id: header
         shell: page.host
-        CafeButton {
+        Breadcrumb {
+            id: crumb
             parent: header.line
-            id: backButton
-            // The label, not the hover fill, stands at the page's margin.
-            x: page.gutter - leftPadding - 3
-            anchors.verticalCenter: parent.verticalCenter
-            symbol: "back"
-            width: Math.min(implicitWidth, page.width / 2)
-            text: page.finding ? page.name : "Library"
-            quiet: true
-            link: true
-            KeyNavigation.down: page.finding ? null : stopButton.visible ? stopButton : playButton
-            onClicked: page.finding ? page.closeFind() : page.back()
-        }
-        ControlLabel {
-            id: slash
-            parent: header.line
-            // Clear of the focus outline, which is outside the button.
-            x: backButton.x + backButton.width + Theme.s2
-            anchors.verticalCenter: parent.verticalCenter
-            text: "/"
-            color: Theme.muted
-            font.pixelSize: Theme.tLabel
-            Accessible.ignored: true
-        }
-        ControlLabel {
-            parent: header.line
-            x: slash.x + slash.width + Theme.s3
-            anchors.verticalCenter: parent.verticalCenter
+            gutter: page.gutter
+            from: page.finding ? page.name : "Library"
             text: page.finding ? "Find mods" : "Game settings"
-            color: Theme.ink
-            font.pixelSize: Theme.tBody
-            font.weight: Font.Medium
-            Accessible.role: Accessible.Heading
+            below: page.finding ? null : stopButton.visible ? stopButton : playButton
+            onBack: page.finding ? page.closeFind() : page.back()
         }
     }
 
@@ -217,7 +191,7 @@ Item {
             runningName: page.runningName
             onFind: {
                 page.finding = true
-                backButton.forceActiveFocus(Qt.TabFocusReason)
+                crumb.button.forceActiveFocus(Qt.TabFocusReason)
             }
         }
     }
