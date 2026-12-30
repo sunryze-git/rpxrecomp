@@ -568,10 +568,7 @@ fn grid_words(op: u32, left: &[u32], right: &[u32]) -> Vec<u32> {
     words
 }
 
-fn build_all_cases() -> Builder {
-    let mut b = Builder::new();
-
-    // ---- 1. FPSCR control & rounding ----
+fn fpscr_cases(b: &mut Builder) {
     b.singles(
         FLAG_FP_EXACT,
         &[
@@ -638,8 +635,9 @@ fn build_all_cases() -> Builder {
         fpscr_rounding_loop_words(),
         FLAG_FP_ARITH | FLAG_MEM | FLAG_FPSCR_LOOP,
     );
+}
 
-    // ---- 2. Single-precision conversions & paired singles ----
+fn single_precision_cases(b: &mut Builder) {
     b.single("frsp", x_form(63, 1, 0, 2, 12, 1), FLAG_FP_ARITH);
     b.singles(
         FLAG_FP_ARITH | FLAG_SINGLE_IN,
@@ -729,8 +727,9 @@ fn build_all_cases() -> Builder {
             ("ps_cmpo1", x_form(4, 6 << 2, 2, 3, 96, 0)),
         ],
     );
+}
 
-    // ---- 3. Reservations (single-context sequences; multi-context tested separately too) ----
+fn reservation_cases(b: &mut Builder) {
     b.add(
         "lwarx_stwcx_ok",
         vec![
@@ -771,8 +770,9 @@ fn build_all_cases() -> Builder {
         ],
         FLAG_MEM,
     );
+}
 
-    // ---- 4. Guest setjmp / longjmp ----
+fn unwind_cases(b: &mut Builder) {
     b.add(
         "setjmp_two_frame",
         setjmp_two_frame_words(),
@@ -794,8 +794,9 @@ fn build_all_cases() -> Builder {
         FLAG_MEM | FLAG_SETJMP,
     );
     b.add("exception_return", exception_words(), FLAG_SETJMP);
+}
 
-    // ---- 5. Integer ----
+fn integer_cases(b: &mut Builder) {
     b.singles(
         FLAG_NONE,
         &[
@@ -836,8 +837,9 @@ fn build_all_cases() -> Builder {
         ],
     );
     b.add("int_loop_locals", int_loop_locals_words(), FLAG_MEM);
+}
 
-    // ---- 6. Rotate / mask / shift ----
+fn rotate_cases(b: &mut Builder) {
     b.singles(
         FLAG_NONE,
         &[
@@ -862,8 +864,9 @@ fn build_all_cases() -> Builder {
             FLAG_NONE,
         );
     }
+}
 
-    // ---- 7. Carry / overflow ----
+fn carry_cases(b: &mut Builder) {
     b.singles(
         FLAG_NONE,
         &[
@@ -897,8 +900,9 @@ fn build_all_cases() -> Builder {
             ("mcrxr", x_form(31, 3 << 2, 0, 0, 512, 0)),
         ],
     );
+}
 
-    // ---- 8. Compare & CR ----
+fn compare_cases(b: &mut Builder) {
     b.singles(
         FLAG_NONE,
         &[
@@ -927,8 +931,9 @@ fn build_all_cases() -> Builder {
             ("mtcrf_all", mtcrf(0xFF, 4)),
         ],
     );
+}
 
-    // ---- 9. Load / store ----
+fn memory_cases(b: &mut Builder) {
     b.singles(
         FLAG_MEM,
         &[
@@ -988,8 +993,9 @@ fn build_all_cases() -> Builder {
             ("stfiwx", x_form(31, 2, 3, 4, 983, 0)),
         ],
     );
+}
 
-    // ---- 10. Cemu patches ----
+fn patch_form_cases(b: &mut Builder) {
     // Some packs restore the base register along with the others.
     b.single("lmw_base_in_range", d_form(46, 3, 3, 4), FLAG_MEM);
     // The forms that the cases above leave out, with or without the record bit.
@@ -1069,7 +1075,9 @@ fn build_all_cases() -> Builder {
         ];
         b.add(name, words, FLAG_NONE);
     }
-    // ---- 11. Operand grids, CR transfers, and the forms that have no base or write it ----
+}
+
+fn grid_cases(b: &mut Builder) {
     const EDGES: &[u32] = &[0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
     for (name, xo) in [
         ("subfc", 8),
@@ -1192,7 +1200,21 @@ fn build_all_cases() -> Builder {
         ];
         b.add(name, words, FLAG_MEM);
     }
+}
 
+fn build_all_cases() -> Builder {
+    let mut b = Builder::new();
+    fpscr_cases(&mut b);
+    single_precision_cases(&mut b);
+    reservation_cases(&mut b);
+    unwind_cases(&mut b);
+    integer_cases(&mut b);
+    rotate_cases(&mut b);
+    carry_cases(&mut b);
+    compare_cases(&mut b);
+    memory_cases(&mut b);
+    patch_form_cases(&mut b);
+    grid_cases(&mut b);
     // The shared code is in a group of its own, and an absolute branch goes each way.
     b.patched(
         "patch_absolute_branches",
