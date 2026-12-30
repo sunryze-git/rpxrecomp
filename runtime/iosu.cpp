@@ -696,9 +696,31 @@ void trace(const ARMContext *c, uint32_t number, int32_t result) {
              c->r[0], c->r[1], c->r[2], c->r[3], (uint32_t)result);
 }
 
+// The calls that take no lock and never wait.
+[[gnu::always_inline]] inline std::optional<int32_t> simple_syscall(const Thread *self, const ARMContext *c,
+                                                                    uint32_t number) {
+    switch (number) {
+    case 0x03: return (int32_t)self->id;
+    case 0x04: return (int32_t)kTlsSlot;
+    case 0x05: return (int32_t)self->pid;
+    case 0x17: return (int32_t)(uint32_t)uptime_us();
+    case 0x18: // The hardware counter at 0x0d800010: the IOP bus clock, 248.625 MHz, over 128.
+        return (int32_t)(uint32_t)(uptime_us() * 248625 / 128000);
+    case 0x51: // InvalidateDCache and FlushDCache: one coherent address space here.
+    case 0x52: return kOk;
+    case 0x5E: // Whether (address, size) lies in one of the PowerPC's memory windows.
+        return check_ppc_range(c->r[0], c->r[1]);
+    case 0x7A: return (int32_t)g_security_level.load(std::memory_order_relaxed);
+    case 0x7E: // Whether (address, size) is mapped for the process; one address space here.
+        return c->r[0] + c->r[1] > c->r[0] ? kOk : kAccess;
+    default: return std::nullopt;
+    }
+}
+
 int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     Thread *self = (Thread *)c->thread;
     uint32_t pid = self->pid;
+    if (auto result = simple_syscall(self, c, number)) return *result;
     auto a = [c](uint32_t n) { return arg(c, n); };
     int32_t error = kOk;
     switch (number) {
@@ -720,9 +742,6 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         end_thread(target, a(1));
         return kOk;
     }
-    case 0x03: return (int32_t)self->id;
-    case 0x04: return (int32_t)kTlsSlot;
-    case 0x05: return (int32_t)pid;
     case 0x06: { // GetProcessName(pid, out): 32 bytes
         if (a(0) >= kProcessCount || !a(1)) return kInvalid;
         memset(IMEM(a(1)), 0, 32);
@@ -808,9 +827,6 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         *timer = Timer{};
         return kOk;
     }
-    case 0x17: return (int32_t)(uint32_t)uptime_us();
-    case 0x18: // The hardware counter at 0x0d800010: the IOP bus clock, 248.625 MHz, over 128.
-        return (int32_t)(uint32_t)(uptime_us() * 248625 / 128000);
     case 0x19: // (out): {microseconds, seconds} of uptime
         return write_seconds(a(0), uptime_us());
     case 0x1A: return write_time(a(0), uptime_us());
@@ -871,10 +887,6 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         if (a(0) >= 64 || !(kDevices >> a(0) & 1)) return kInvalid;
         return (a(0) == 10 || a(0) == 29) && pid != 0 ? kAccess : kOk;
     }
-    case 0x51: // InvalidateDCache and FlushDCache: one coherent address space here.
-    case 0x52: return kOk;
-    case 0x5E: // Whether (address, size) lies in one of the PowerPC's memory windows.
-        return check_ppc_range(a(0), a(1));
     case 0x57: { // CreateSemaphore(maximum, initial)
         for (uint32_t slot = 0; slot < kSemaphoreCount; slot++) {
             Semaphore &semaphore = g_semaphores[slot];
@@ -935,9 +947,6 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     case 0x79: // SetSecurityLevel(level): MCP's only; a no-op that succeeds for the others.
         if (pid == 1) g_security_level.store(a(0), std::memory_order_relaxed);
         return kOk;
-    case 0x7A: return (int32_t)g_security_level.load(std::memory_order_relaxed);
-    case 0x7E: // Whether (address, size) is mapped for the process; one address space here.
-        return a(0) + a(1) > a(0) ? kOk : kAccess;
     }
     static std::array<bool, 0x100> reported;
     if (!reported[number & 0xFF]) {
@@ -1105,18 +1114,9 @@ extern "C" void ios_syscall(ARMContext *c, uint32_t number) {
     if (__builtin_expect(!g_trace && !self->cancelled.load(std::memory_order_acquire) &&
                              g_top_ready_priority.load(std::memory_order_acquire) <= (int32_t)self->priority,
                          1)) {
-        switch (number) {
-        case 0x03: c->r[0] = self->id; return;
-        case 0x04: c->r[0] = kTlsSlot; return;
-        case 0x05: c->r[0] = self->pid; return;
-        case 0x17: c->r[0] = (uint32_t)uptime_us(); return;
-        case 0x18: c->r[0] = (uint32_t)(uptime_us() * 248625 / 128000); return;
-        case 0x51:
-        case 0x52: c->r[0] = (uint32_t)kOk; return;
-        case 0x5E: c->r[0] = (uint32_t)check_ppc_range(c->r[0], c->r[1]); return;
-        case 0x7A: c->r[0] = g_security_level.load(std::memory_order_relaxed); return;
-        case 0x7E: c->r[0] = (uint32_t)(c->r[0] + c->r[1] > c->r[0] ? kOk : kAccess); return;
-        default: break;
+        if (auto result = simple_syscall(self, c, number)) {
+            c->r[0] = (uint32_t)*result;
+            return;
         }
     }
     {
