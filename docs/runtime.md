@@ -21,6 +21,7 @@ One tree can hold the storage of every title, instead of a `vol` per bundle.
 ```sh
 target/debug/rpxrecomp nand init --from build/dumps/console [<nand>]
 target/debug/rpxrecomp nand install <title-dir> [<nand>]
+target/debug/rpxrecomp nand tickets <dump> [<nand>]
 target/debug/rpxrecomp nand migrate build/recomp/bundles [<nand>]
 target/debug/rpxrecomp nand verify [<nand>]
 target/debug/rpxrecomp nand upgrade [--from <dumps>] [<nand>]
@@ -119,6 +120,23 @@ MCP lists and opens DLC only for a game that meets both conditions:
 
 - Its `meta.xml` names the add-on's unique ID (`add_on_unique_id0` and on).
 - Its `cos.xml` permissions include the AOC capability (`0x80`).
+
+### `nand tickets`
+
+`tickets` adds the tickets of games, updates and DLC from another copy of the console's `system/rights`, such as one
+made after you bought something. It takes a dump, its `system` or `system/rights` folder, or another NAND. Games,
+saves and settings stay, and so does everything that the NAND could already start:
+
+| Ticket | Result |
+|---|---|
+| For a title without one | Added |
+| For a game that has one | Left out, unless the stored one is cut off or has a wrong signature |
+| The same ticket for DLC, with more contents | Replaces the stored one |
+| Another ticket for an update or DLC | Added next to the stored one |
+| Cut off, or for a system title | Left out |
+| Bound to another console than the NAND's tickets | Nothing is added, since the NAND's own would stop working |
+
+`scripts/setup.sh --tickets` runs it with the dumps, and with `--pull` it copies only the tickets from the console first.
 
 ### `nand migrate`
 

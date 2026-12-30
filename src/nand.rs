@@ -23,9 +23,11 @@ mod install;
 pub use install::{InstallAction, Installation, install_title};
 mod saves;
 pub(crate) mod signature;
+mod tickets;
 
 pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
        rpxrecomp nand install <title-dir> [<nand>] [--json]
+       rpxrecomp nand tickets <dump> [<nand>]
        rpxrecomp nand migrate <bundles-dir> [<nand>]
        rpxrecomp nand verify [<nand>]
        rpxrecomp nand upgrade [--from <dumps>] [<nand>]
@@ -130,6 +132,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             install_title(&paths[0], &root)?.report(&root, json);
             Ok(())
         }
+        ("tickets", 1 | 2) => tickets::add_tickets(&paths[0], &root(1)?),
         ("migrate", 1 | 2) => migrate(&paths[0], &root(1)?),
         ("verify", 0 | 1) => verify(&root(0)?),
         ("upgrade", 0 | 1) => upgrade(&root(0)?, from.as_deref()),

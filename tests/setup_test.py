@@ -66,6 +66,18 @@ with tempfile.TemporaryDirectory() as scratch:
     # The other apps do not need it either.
     status, output, calls = setup("--skip", "menu")
     assert status == 0 and f"-o {out}/bundles/set" in calls, output
+    # Tickets alone are pulled from the console and added, and nothing else is touched.
+    agent, pulled = scratch / "bin/agent", scratch / "pulled"
+    agent.write_text(f'#!/bin/sh\necho "$@" >>"{pulled}"\n')
+    agent.chmod(0o755)
+    status, output, calls = setup("--pull", "--tickets", "--console", "wiiu", CAFE_DEBUG=str(agent))
+    assert status == 0 and calls == f"nand tickets {dump} {nand}\n", output
+    assert pulled.read_text() == f"--console wiiu sd pull /vol/system_slc/rights {dump}/system/rights\n"
+    status, output, calls = setup("--tickets")
+    assert status == 0 and calls == f"nand tickets {dump} {nand}\n", output
+    for extra in (("--otp", firmware), ("--part", "set"), ("--only", "set")):
+        assert setup("--tickets", *extra)[0], extra
+    assert setup("--tickets", nand=scratch / "none")[0]
     # Asked for, it is missed, before anything is built.
     for arguments in ((), ("--title", "menu"), ("--title", "set")):
         status, output, calls = setup(*arguments)

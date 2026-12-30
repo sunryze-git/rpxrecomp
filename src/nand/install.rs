@@ -4,25 +4,18 @@
 //! no program, only `content`.
 
 use super::signature;
+use super::tickets::{ADD_ON, GAME, UPDATE, record_size, ticket_id, ticket_path, tickets};
 use super::{
     Manifest, StagedManifest, error, files_under, lock, relative, sha256, stage_file, sync_dir,
     sync_file_system,
 };
-use crate::{sha1, title};
+use crate::title;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Games, their updates and their add-on content.
 const INSTALLABLE: [u32; 3] = [GAME, UPDATE, ADD_ON];
-const UPDATE: u32 = 0x0005_000e;
-const GAME: u32 = 0x0005_0000;
-const ADD_ON: u32 = 0x0005_000c;
-
-/// A version 1 ticket is this long before its extension header, whose size is at `EXTENSION_SIZE`.
-const TICKET_BASE: usize = 0x2A4;
-const EXTENSION_SIZE: usize = 0x2A8;
-const TICKET_TITLE_ID: usize = 0x1DC;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InstallAction {
@@ -264,45 +257,6 @@ fn replace(
     Err(error)
 }
 
-/// Where ES keeps the tickets of a title: a shard and file chosen from the title ID's SHA-1.
-fn ticket_path(rights: &Path, id: u64) -> PathBuf {
-    let digest = sha1::digest(&id.to_be_bytes());
-    rights.join(format!(
-        "ticket/apps/{:04x}/{:08x}.tik",
-        digest[2] & 0xF,
-        digest[3] & 0x1F
-    ))
-}
-
-/// The size that a ticket gives for itself, which is more than there is when it is cut off.
-fn record_size(record: &[u8]) -> usize {
-    if record[0x1BC] == 0 {
-        return TICKET_BASE;
-    }
-    record
-        .get(EXTENSION_SIZE..EXTENSION_SIZE + 4)
-        .map_or(usize::MAX, |size| {
-            TICKET_BASE + u32::from_be_bytes(size.try_into().unwrap()) as usize
-        })
-}
-
-/// The records of a ticket file, which can hold several tickets one after another.
-fn tickets(file: &[u8]) -> Vec<&[u8]> {
-    let mut records = Vec::new();
-    let mut rest = file;
-    while rest.len() >= TICKET_BASE {
-        let length = record_size(rest).min(rest.len());
-        records.push(&rest[..length]);
-        rest = &rest[length..];
-    }
-    records
-}
-
-fn ticket_id(record: &[u8]) -> Option<u64> {
-    let id = record.get(TICKET_TITLE_ID..TICKET_TITLE_ID + 8)?;
-    Some(u64::from_be_bytes(id.try_into().unwrap()))
-}
-
 /// Checks that `slc/rights` already holds an ES ticket for `id` from the user's console dump. MCP does not start
 /// a title when the signature on its ticket is wrong, so such a title is refused here. An update or DLC does not
 /// start by itself, so only the ticket's presence is checked for those.
@@ -332,7 +286,7 @@ fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
         return Err(format!(
             "{}: the signature is wrong on your console storage's ticket for it ({id:016x}), so the console's \
              software would refuse to start it. If your console has a valid ticket for it, make a new dump of \
-             system/rights, choose it on the Storage page, then use Reset there",
+             system/rights and add its tickets under Console files on the Storage page",
             source.display()
         ));
     }
@@ -342,12 +296,12 @@ fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
 fn no_ticket(source: &Path, rights: &Path, id: u64) -> String {
     let reason = if super::has_tickets(rights) {
         format!(
-            "your console storage has no ticket for it ({id:016x}). If your console has it, make a new dump \
-             that includes system/rights, choose it on the Storage page, then use Reset there"
+            "your console storage has no ticket for it ({id:016x}). If your console has it, copy the tickets \
+             again under Console files on the Storage page"
         )
     } else {
-        "your console storage has no game tickets. They come from system/rights in the dump. Choose a dump that \
-         has it on the Storage page, then use Reset there"
+        "your console storage has no game tickets. They come from system/rights on your console. Add them under \
+         Console files on the Storage page"
             .into()
     };
     format!("{}: {reason}", source.display())
@@ -396,41 +350,5 @@ mod tests {
         assert_eq!(fs::read_to_string(title.join("file")).unwrap(), "old");
         let files = Manifest::load(root).unwrap().files;
         assert!(files.contains_key("before"));
-    }
-
-    #[test]
-    fn tickets_go_where_es_looks_for_them() {
-        let path = |id| ticket_path(Path::new("r"), id);
-        assert_eq!(
-            path(0x0005_0000_1017_6900),
-            Path::new("r/ticket/apps/0008/00000002.tik")
-        );
-        assert_eq!(
-            path(0x0005_0000_1010_EC00),
-            Path::new("r/ticket/apps/000a/00000014.tik")
-        );
-    }
-
-    #[test]
-    fn a_ticket_file_holds_several_records() {
-        let record = |id: u64, ext_size: u32| {
-            let mut bytes = vec![0; TICKET_BASE + ext_size as usize];
-            bytes[TICKET_TITLE_ID..TICKET_TITLE_ID + 8].copy_from_slice(&id.to_be_bytes());
-            if ext_size > 0 {
-                bytes[0x1BC] = 1;
-                bytes[EXTENSION_SIZE..EXTENSION_SIZE + 4].copy_from_slice(&ext_size.to_be_bytes());
-            }
-            bytes
-        };
-        let mut file = record(1, 0);
-        file.extend(record(2, 0x14));
-        let records = tickets(&file);
-        assert_eq!(records.len(), 2);
-        assert_eq!(
-            records.iter().map(|r| ticket_id(r)).collect::<Vec<_>>(),
-            [Some(1), Some(2)]
-        );
-        assert_eq!(records[0].len(), TICKET_BASE);
-        assert_eq!(records[1].len(), TICKET_BASE + 0x14);
     }
 }

@@ -7,6 +7,7 @@
 #
 # Options:
 #   --pull               Pull fresh system files from a live console via cafe-debug first
+#   --tickets            Only add the game tickets of the dumps, or with --pull of the console, to the NAND
 #   --console <address>  Console address for --pull (passed to cafe-debug)
 #   --otp <file>         Download the newest system titles and firmware from Nintendo's update server into the
 #                        dumps first, decrypted with the keys in this dump of your console's OTP memory
@@ -45,6 +46,7 @@ elif [[ -z ${RECOMP_IN_SHELL-} ]] && { [[ -z ${RPX_SETUP_TOOL-} ]] || command -v
 fi
 
 pull=0
+tickets=0
 cli=("${CAFE_DEBUG:-cafe-debug}")
 otp=
 region_option=()
@@ -74,6 +76,7 @@ skipped=()
 while (($#)); do
     case $1 in
         --pull) pull=1; shift ;;
+        --tickets) tickets=1; shift ;;
         --console) cli+=(--console "$2"); shift 2 ;;
         --otp) otp=${2:?--otp needs a file}; shift 2 ;;
         --region) region_option=(--region "${2:?--region needs a name}"); shift 2 ;;
@@ -89,10 +92,10 @@ while (($#)); do
         --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
-            sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "usage: setup.sh [--pull [--console <addr>]] [--otp <file> [--region <name>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--part <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: setup.sh [--pull [--console <addr>]] [--tickets] [--otp <file> [--region <name>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--part <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
@@ -152,6 +155,10 @@ if [[ -z $dumps ]]; then
 fi
 
 ((!only)) || [[ -f $nand/nand.json ]] || die "--only needs an initialized NAND"
+((!tickets)) || [[ -f $nand/nand.json ]] || die "--tickets needs an initialized NAND"
+if ((tickets && (only || ${#parts[@]} || ${#selected_titles[@]}))) || { ((tickets)) && [[ -n $otp ]]; }; then
+    die "--tickets cannot be combined with --otp, --title, --only or --part"
+fi
 
 checksums() {
     (cd "$dumps" && find . -type f -not -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
@@ -170,6 +177,7 @@ if ((pull)); then
         /vol/system/proc/prefs:system/proc/prefs
         /vol/system_slc/rights:system/rights
     )
+    ((!tickets)) || pulls=("${pulls[-1]}")
     for item in "${pulls[@]}"; do
         phase "pull ${item%%:*}"
         echo "== pull ${item%%:*}"
@@ -190,6 +198,12 @@ else
     target_dir=${CARGO_TARGET_DIR:-$repo/target}
     cargo build --release -j "$jobs" --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
     rpxrecomp=$target_dir/release/rpxrecomp
+fi
+
+if ((tickets)); then
+    phase "tickets"
+    echo "== nand: adding tickets to $nand"
+    exec "$rpxrecomp" nand tickets "$dumps" "$nand"
 fi
 
 if [[ -n $otp ]]; then

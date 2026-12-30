@@ -22,6 +22,7 @@ if [ "$1" = nus ]; then
 fi
 if [ "$1" = nand ]; then
     [ "$FAKE_BREAK" != nand ] || exit 0
+    [ "$2" != tickets ] || exit 0
     [ "$2" != upgrade ] || [ -d "$4/storage_mlc01/sys/title" ] || exit 0
     mkdir -p "$5/mlc/sys/title"
     cp -R "$4/storage_mlc01/sys/title/." "$5/mlc/sys/title"
