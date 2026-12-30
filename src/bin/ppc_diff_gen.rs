@@ -195,260 +195,190 @@ fn exception_words() -> Vec<u32> {
     ]
 }
 
-fn put(buf: &mut [u32], byte_off: usize, insns: &[u32]) {
-    buf[byte_off / 4..][..insns.len()].copy_from_slice(insns);
-}
-
-/// Enters a 32-byte frame.
-fn prologue() -> [u32; 3] {
-    [
+/// A function with a 32-byte frame around `body`.
+fn framed(body: &[u32]) -> Vec<u32> {
+    let prologue = [
         spr_insn(0, 8, 339),      // mflr r0
         d_form(36, 0, 1, 4),      // stw r0, 4(r1)
         d_form(37, 1, 1, 0xFFE0), // stwu r1, -32(r1)
-    ]
-}
-
-fn epilogue() -> [u32; 4] {
-    [
+    ];
+    let epilogue = [
         d_form(14, 1, 1, 32), // addi r1, r1, 32
         d_form(32, 0, 1, 4),  // lwz r0, 4(r1)
         spr_insn(0, 8, 467),  // mtlr r0
         BLR,
-    ]
+    ];
+    [&prologue, body, &epilogue].concat()
 }
 
-/// Builds a synthetic multi-function setjmp/longjmp program.
-/// Layout:
-///   entry + 0x00: caller(r3=jb, r4=val, r5=throw_flag)
-///   entry + 0x60: setjmp(r3=jb) -> saves lr, r1, r14, r15
-///   entry + 0x80: thrower(r3=jb, r4=val) -> clobbers r14, r15, calls longjmp
-///   entry + 0xC0: longjmp(r3=jb, r4=val) -> restores r14, r15, lr, r1, returns val in r3
+/// Saves lr, r1 and `saved` registers from r14 up in the buffer at r3, and returns 0.
+fn setjmp_words(saved: u32) -> Vec<u32> {
+    let mut words = vec![
+        spr_insn(0, 8, 339), // mflr r0
+        d_form(36, 0, 3, 0), // stw r0, 0(r3)
+        d_form(36, 1, 3, 4), // stw r1, 4(r3)
+    ];
+    words.extend((0..saved).map(|n| d_form(36, 14 + n, 3, 8 + 4 * n))); // stw
+    words.extend([d_form(14, 3, 0, 0), BLR]); // li r3, 0
+    words
+}
+
+/// Restores what setjmp saved in the buffer at r3, and returns r4 from that setjmp.
+fn longjmp_words(saved: u32) -> Vec<u32> {
+    let mut words: Vec<_> = (0..saved)
+        .map(|n| d_form(32, 14 + n, 3, 8 + 4 * n)) // lwz
+        .collect();
+    words.extend([
+        d_form(32, 0, 3, 0),         // lwz r0, 0(r3)
+        spr_insn(0, 8, 467),         // mtlr r0
+        d_form(32, 1, 3, 4),         // lwz r1, 4(r3)
+        x_form(31, 4, 3, 4, 444, 0), // mr r3, r4
+        BLR,
+    ]);
+    words
+}
+
+/// `len` words with each function at its byte offset and nops between them.
+fn program(len: usize, functions: &[(usize, Vec<u32>)]) -> Vec<u32> {
+    let mut words = vec![0x6000_0000; len];
+    for (offset, function) in functions {
+        words[offset / 4..][..function.len()].copy_from_slice(function);
+    }
+    words
+}
+
+/// caller(r3 = jb, r4 = val, r5 = throw) calls setjmp, then thrower(jb, val), which longjmps, if `throw` is set.
+/// It returns what setjmp returned, or 0x1234 + r14 without the throw.
 fn setjmp_two_frame_words() -> Vec<u32> {
-    let mut w = vec![0x6000_0000; 0x38];
-
-    // caller at 0x00:
-    // Save r3 (jb), r4 (val), r5 (flag) on stack, call setjmp(jb).
-    // If setjmp returned != 0, jump to done (return that value in r3).
-    // If flag == 0, return 0x1234 + r14. Else call thrower(jb, val).
-    let mut caller = Vec::new();
-    caller.extend_from_slice(&prologue()); // 0x00..0x0C
-    caller.extend_from_slice(&[
-        d_form(36, 3, 1, 8),          // 0x0C: stw r3, 8(r1)
-        d_form(36, 4, 1, 12),         // 0x10: stw r4, 12(r1)
-        d_form(36, 5, 1, 16),         // 0x14: stw r5, 16(r1)
-        b_rel(0x60 - 0x18, 1),        // 0x18: bl setjmp (0x60)
-        d_form(11, 0, 3, 0),          // 0x1C: cmpwi r3, 0
-        bc_rel(4, 2, 0x44 - 0x20, 0), // 0x20: bne done (0x44)
-        d_form(32, 5, 1, 16),         // 0x24: lwz r5, 16(r1)
-        d_form(11, 0, 5, 0),          // 0x28: cmpwi r5, 0
-        bc_rel(4, 2, 0x38 - 0x2C, 0), // 0x2C: bne do_throw (0x38)
-        d_form(14, 3, 14, 0x1234),    // 0x30: addi r3, r14, 0x1234
-        b_rel(0x44 - 0x34, 0),        // 0x34: b done (0x44)
-        // 0x38 do_throw:
-        d_form(32, 3, 1, 8),  // 0x38: lwz r3, 8(r1)
-        d_form(32, 4, 1, 12), // 0x3C: lwz r4, 12(r1)
-        b_rel(0x80 - 0x40, 1), // 0x40: bl thrower (0x80)
-                              // 0x44 done:
-    ]);
-    caller.extend_from_slice(&epilogue()); // 0x44..0x54
-    put(&mut w, 0x00, &caller);
-
-    // setjmp at 0x60: leaf saving lr, r1, r14, r15 into r3[0..16], returning 0
-    put(
-        &mut w,
-        0x60,
+    program(
+        0x38,
         &[
-            spr_insn(0, 8, 339), // mflr r0
-            d_form(36, 0, 3, 0), // stw r0, 0(r3)
-            d_form(36, 1, 3, 4), // stw r1, 4(r3)
-            d_form(36, 14, 3, 8),
-            d_form(36, 15, 3, 12),
-            d_form(14, 3, 0, 0), // li r3, 0
-            BLR,
+            (
+                0x00,
+                framed(&[
+                    d_form(36, 3, 1, 8),          // 0x0C: stw r3, 8(r1)
+                    d_form(36, 4, 1, 12),         // 0x10: stw r4, 12(r1)
+                    d_form(36, 5, 1, 16),         // 0x14: stw r5, 16(r1)
+                    b_rel(0x60 - 0x18, 1),        // 0x18: bl setjmp (0x60)
+                    d_form(11, 0, 3, 0),          // 0x1C: cmpwi r3, 0
+                    bc_rel(4, 2, 0x44 - 0x20, 0), // 0x20: bne done (0x44)
+                    d_form(32, 5, 1, 16),         // 0x24: lwz r5, 16(r1)
+                    d_form(11, 0, 5, 0),          // 0x28: cmpwi r5, 0
+                    bc_rel(4, 2, 0x38 - 0x2C, 0), // 0x2C: bne do_throw (0x38)
+                    d_form(14, 3, 14, 0x1234),    // 0x30: addi r3, r14, 0x1234
+                    b_rel(0x44 - 0x34, 0),        // 0x34: b done (0x44)
+                    // 0x38 do_throw:
+                    d_form(32, 3, 1, 8),   // 0x38: lwz r3, 8(r1)
+                    d_form(32, 4, 1, 12),  // 0x3C: lwz r4, 12(r1)
+                    b_rel(0x80 - 0x40, 1), // 0x40: bl thrower (0x80)
+                ]),
+            ),
+            (0x60, setjmp_words(2)),
+            (
+                0x80,
+                framed(&[
+                    d_form(14, 14, 0, 0x7777), // 0x8C: li r14, 0x7777
+                    d_form(14, 15, 0, 0x6666), // 0x90: li r15, 0x6666
+                    b_rel(0xC0 - 0x94, 1),     // 0x94: bl longjmp (0xC0)
+                    d_form(14, 3, 0, 0x55),    // 0x98: unreachable sentinel
+                ]),
+            ),
+            (0xC0, longjmp_words(2)),
         ],
-    );
-
-    // thrower at 0x80: clobbers r14, r15, calls longjmp(r3, r4)
-    let mut thrower = Vec::new();
-    thrower.extend_from_slice(&prologue()); // 0x80..0x8C
-    thrower.extend_from_slice(&[
-        d_form(14, 14, 0, 0x7777), // 0x8C: li r14, 0x7777
-        d_form(14, 15, 0, 0x6666), // 0x90: li r15, 0x6666
-        b_rel(0xC0 - 0x94, 1),     // 0x94: bl longjmp (0xC0)
-        d_form(14, 3, 0, 0x55),    // 0x98: unreachable sentinel
-    ]);
-    thrower.extend_from_slice(&epilogue());
-    put(&mut w, 0x80, &thrower);
-
-    // longjmp at 0xC0: restores r14, r15, lr, r1, mr r3, r4, blr
-    put(
-        &mut w,
-        0xC0,
-        &[
-            d_form(32, 14, 3, 8),
-            d_form(32, 15, 3, 12),
-            d_form(32, 0, 3, 0),
-            spr_insn(0, 8, 467),
-            d_form(32, 1, 3, 4),
-            x_form(31, 4, 3, 4, 444, 0), // mr r3, r4
-            BLR,
-        ],
-    );
-    w
+    )
 }
 
 /// 3-frame unwind: caller -> mid -> thrower -> longjmp, restoring r14..r17.
 fn setjmp_three_frame_words() -> Vec<u32> {
-    let mut w = vec![0x6000_0000; 0x50];
-
-    // caller at 0x00
-    let mut caller = Vec::new();
-    caller.extend_from_slice(&prologue());
-    caller.extend_from_slice(&[
-        d_form(36, 3, 1, 8),          // 0x0C
-        d_form(36, 4, 1, 12),         // 0x10
-        b_rel(0x60 - 0x14, 1),        // 0x14: bl setjmp (0x60)
-        d_form(11, 0, 3, 0),          // 0x18: cmpwi r3, 0
-        bc_rel(4, 2, 0x2C - 0x1C, 0), // 0x1C: bne done (0x2C)
-        d_form(32, 3, 1, 8),          // 0x20
-        d_form(32, 4, 1, 12),         // 0x24
-        b_rel(0x90 - 0x28, 1),        // 0x28: bl mid (0x90)
-                                      // 0x2C done:
-    ]);
-    caller.extend_from_slice(&epilogue());
-    put(&mut w, 0x00, &caller);
-
-    // setjmp at 0x60
-    put(
-        &mut w,
-        0x60,
+    program(
+        0x50,
         &[
-            spr_insn(0, 8, 339),
-            d_form(36, 0, 3, 0),
-            d_form(36, 1, 3, 4),
-            d_form(36, 14, 3, 8),
-            d_form(36, 15, 3, 12),
-            d_form(36, 16, 3, 16),
-            d_form(36, 17, 3, 20),
-            d_form(14, 3, 0, 0),
-            BLR,
+            (
+                0x00,
+                framed(&[
+                    d_form(36, 3, 1, 8),
+                    d_form(36, 4, 1, 12),
+                    b_rel(0x60 - 0x14, 1),        // 0x14: bl setjmp (0x60)
+                    d_form(11, 0, 3, 0),          // 0x18: cmpwi r3, 0
+                    bc_rel(4, 2, 0x2C - 0x1C, 0), // 0x1C: bne done (0x2C)
+                    d_form(32, 3, 1, 8),
+                    d_form(32, 4, 1, 12),
+                    b_rel(0x90 - 0x28, 1), // 0x28: bl mid (0x90)
+                ]),
+            ),
+            (0x60, setjmp_words(4)),
+            (
+                0x90,
+                framed(&[
+                    d_form(14, 14, 0, 0x1111),
+                    d_form(14, 16, 0, 0x3333),
+                    d_form(14, 4, 4, 1),   // 0xA4: addi r4, r4, 1
+                    b_rel(0xC0 - 0xA8, 1), // 0xA8: bl thrower (0xC0)
+                ]),
+            ),
+            (
+                0xC0,
+                framed(&[
+                    d_form(14, 15, 0, 0x2222),
+                    d_form(14, 17, 0, 0x4444),
+                    b_rel(0x100 - 0xD4, 1), // 0xD4: bl longjmp (0x100)
+                ]),
+            ),
+            (0x100, longjmp_words(4)),
         ],
-    );
-
-    // mid at 0x90: clobbers r14 and r16, adjusts r4 by +1, calls thrower (0xC0)
-    let mut mid = Vec::new();
-    mid.extend_from_slice(&prologue()); // 0x90..0x9C
-    mid.extend_from_slice(&[
-        d_form(14, 14, 0, 0x1111), // 0x9C
-        d_form(14, 16, 0, 0x3333), // 0xA0
-        d_form(14, 4, 4, 1),       // 0xA4: addi r4, r4, 1
-        b_rel(0xC0 - 0xA8, 1),     // 0xA8: bl thrower (0xC0)
-    ]);
-    mid.extend_from_slice(&epilogue());
-    put(&mut w, 0x90, &mid);
-
-    // thrower at 0xC0: clobbers r15, r17, calls longjmp (0x100)
-    let mut thrower = Vec::new();
-    thrower.extend_from_slice(&prologue()); // 0xC0..0xCC
-    thrower.extend_from_slice(&[
-        d_form(14, 15, 0, 0x2222), // 0xCC
-        d_form(14, 17, 0, 0x4444), // 0xD0
-        b_rel(0x100 - 0xD4, 1),    // 0xD4: bl longjmp (0x100)
-    ]);
-    thrower.extend_from_slice(&epilogue());
-    put(&mut w, 0xC0, &thrower);
-
-    // longjmp at 0x100
-    put(
-        &mut w,
-        0x100,
-        &[
-            d_form(32, 14, 3, 8),
-            d_form(32, 15, 3, 12),
-            d_form(32, 16, 3, 16),
-            d_form(32, 17, 3, 20),
-            d_form(32, 0, 3, 0),
-            spr_insn(0, 8, 467),
-            d_form(32, 1, 3, 4),
-            x_form(31, 4, 3, 4, 444, 0),
-            BLR,
-        ],
-    );
-    w
+    )
 }
 
 /// Repeated setjmp/longjmp at the same call site in a loop (r5 iterations, 0..=5).
 /// Accumulates returned values in stack slot 20(r1) and returns the sum in r3.
 fn setjmp_repeated_loop_words() -> Vec<u32> {
-    let mut w = vec![0x6000_0000; 0x44];
-
-    // 0x00: caller, 0xA0: setjmp, 0xC0: thrower, 0xE0: longjmp
-    let mut caller = Vec::new();
-    caller.extend_from_slice(&prologue()); // 0x00..0x0C
-    caller.extend_from_slice(&[
-        d_form(36, 3, 1, 8),  // 0x0C: jb
-        d_form(36, 4, 1, 12), // 0x10: val
-        d_form(36, 5, 1, 16), // 0x14: count
-        d_form(14, 6, 0, 0),  // 0x18: li r6, 0
-        d_form(36, 6, 1, 20), // 0x1C: acc = 0
-        // 0x20 loop:
-        d_form(32, 5, 1, 16),          // 0x20
-        d_form(11, 0, 5, 0),           // 0x24: cmpwi r5, 0
-        bc_rel(12, 2, 0x70 - 0x28, 0), // 0x28: beq finish (0x70)
-        d_form(32, 3, 1, 8),           // 0x2C
-        b_rel(0xA0 - 0x30, 1),         // 0x30: bl setjmp (0xA0)
-        d_form(11, 0, 3, 0),           // 0x34: cmpwi r3, 0
-        bc_rel(4, 2, 0x48 - 0x38, 0),  // 0x38: bne caught (0x48)
-        d_form(32, 3, 1, 8),           // 0x3C
-        d_form(32, 4, 1, 12),          // 0x40
-        b_rel(0xC0 - 0x44, 1),         // 0x44: bl thrower (0xC0)
-        // 0x48 caught:
-        d_form(32, 6, 1, 20),            // 0x48
-        xo_form(31, 6, 6, 3, 0, 266, 0), // 0x4C: add r6, r6, r3
-        d_form(36, 6, 1, 20),            // 0x50
-        d_form(32, 4, 1, 12),            // 0x54
-        d_form(14, 4, 4, 3),             // 0x58
-        d_form(36, 4, 1, 12),            // 0x5C
-        d_form(32, 5, 1, 16),            // 0x60
-        d_form(14, 5, 5, 0xFFFF),        // 0x64: addi r5, r5, -1
-        d_form(36, 5, 1, 16),            // 0x68
-        b_rel(0x20 - 0x6C, 0),           // 0x6C: b loop (0x20)
-        // 0x70 finish:
-        d_form(32, 3, 1, 20), // 0x70
-    ]);
-    caller.extend_from_slice(&epilogue()); // 0x74..0x84
-    put(&mut w, 0x00, &caller);
-
-    put(
-        &mut w,
-        0xA0,
+    program(
+        0x44,
         &[
-            spr_insn(0, 8, 339),
-            d_form(36, 0, 3, 0),
-            d_form(36, 1, 3, 4),
-            d_form(14, 3, 0, 0),
-            BLR,
+            (
+                0x00,
+                framed(&[
+                    d_form(36, 3, 1, 8),  // 0x0C: jb
+                    d_form(36, 4, 1, 12), // 0x10: val
+                    d_form(36, 5, 1, 16), // 0x14: count
+                    d_form(14, 6, 0, 0),  // 0x18: li r6, 0
+                    d_form(36, 6, 1, 20), // 0x1C: acc = 0
+                    // 0x20 loop:
+                    d_form(32, 5, 1, 16),
+                    d_form(11, 0, 5, 0),           // 0x24: cmpwi r5, 0
+                    bc_rel(12, 2, 0x70 - 0x28, 0), // 0x28: beq finish (0x70)
+                    d_form(32, 3, 1, 8),
+                    b_rel(0xA0 - 0x30, 1),        // 0x30: bl setjmp (0xA0)
+                    d_form(11, 0, 3, 0),          // 0x34: cmpwi r3, 0
+                    bc_rel(4, 2, 0x48 - 0x38, 0), // 0x38: bne caught (0x48)
+                    d_form(32, 3, 1, 8),
+                    d_form(32, 4, 1, 12),
+                    b_rel(0xC0 - 0x44, 1), // 0x44: bl thrower (0xC0)
+                    // 0x48 caught:
+                    d_form(32, 6, 1, 20),
+                    xo_form(31, 6, 6, 3, 0, 266, 0), // 0x4C: add r6, r6, r3
+                    d_form(36, 6, 1, 20),
+                    d_form(32, 4, 1, 12),
+                    d_form(14, 4, 4, 3),
+                    d_form(36, 4, 1, 12),
+                    d_form(32, 5, 1, 16),
+                    d_form(14, 5, 5, 0xFFFF), // 0x64: addi r5, r5, -1
+                    d_form(36, 5, 1, 16),
+                    b_rel(0x20 - 0x6C, 0), // 0x6C: b loop (0x20)
+                    // 0x70 finish:
+                    d_form(32, 3, 1, 20),
+                ]),
+            ),
+            (0xA0, setjmp_words(0)),
+            (
+                0xC0,
+                framed(&[
+                    b_rel(0xE0 - 0xCC, 1), // 0xCC: bl longjmp (0xE0)
+                ]),
+            ),
+            (0xE0, longjmp_words(0)),
         ],
-    );
-
-    let mut thrower = Vec::new();
-    thrower.extend_from_slice(&prologue()); // 0xC0..0xCC
-    thrower.extend_from_slice(&[b_rel(0xE0 - 0xCC, 1)]); // 0xCC: bl longjmp (0xE0)
-    thrower.extend_from_slice(&epilogue());
-    put(&mut w, 0xC0, &thrower);
-
-    put(
-        &mut w,
-        0xE0,
-        &[
-            d_form(32, 0, 3, 0),
-            spr_insn(0, 8, 467),
-            d_form(32, 1, 3, 4),
-            x_form(31, 4, 3, 4, 444, 0),
-            BLR,
-        ],
-    );
-    w
+    )
 }
 
 /// Nested setjmp frames:
@@ -463,83 +393,57 @@ fn setjmp_repeated_loop_words() -> Vec<u32> {
 ///       else: longjmp(jb_outer, 99)
 ///     return r3 + 1
 fn setjmp_nested_words() -> Vec<u32> {
-    let mut w = vec![0x6000_0000; 0x58];
-
-    // outer at 0x00
-    let mut outer = Vec::new();
-    outer.extend_from_slice(&prologue()); // 0x00..0x0C
-    outer.extend_from_slice(&[
-        d_form(36, 3, 1, 8),          // 0x0C: jb_outer
-        d_form(36, 4, 1, 12),         // 0x10: jb_inner
-        d_form(36, 5, 1, 16),         // 0x14: mode
-        b_rel(0xD0 - 0x18, 1),        // 0x18: bl setjmp (0xD0)
-        d_form(11, 0, 3, 0),          // 0x1C: cmpwi r3, 0
-        bc_rel(4, 2, 0x40 - 0x20, 0), // 0x20: bne done (0x40)
-        d_form(32, 3, 1, 8),          // 0x24
-        d_form(32, 4, 1, 12),         // 0x28
-        d_form(32, 5, 1, 16),         // 0x2C
-        b_rel(0x60 - 0x30, 1),        // 0x30: bl inner (0x60)
-        // returned from inner in mode == 0: now throw to jb_outer with r3 + 100
-        d_form(14, 4, 3, 100), // 0x34: addi r4, r3, 100
-        d_form(32, 3, 1, 8),   // 0x38: lwz r3, 8(r1)
-        b_rel(0x100 - 0x3C, 1), // 0x3C: bl longjmp (0x100)
-                               // 0x40 done:
-    ]);
-    outer.extend_from_slice(&epilogue()); // 0x40..0x50
-    put(&mut w, 0x00, &outer);
-
-    // inner at 0x60
-    let mut inner = Vec::new();
-    inner.extend_from_slice(&prologue()); // 0x60..0x6C
-    inner.extend_from_slice(&[
-        d_form(36, 3, 1, 8),          // 0x6C: jb_outer
-        d_form(36, 4, 1, 12),         // 0x70: jb_inner
-        d_form(36, 5, 1, 16),         // 0x74: mode
-        x_form(31, 4, 3, 4, 444, 0),  // 0x78: mr r3, r4
-        b_rel(0xD0 - 0x7C, 1),        // 0x7C: bl setjmp (0xD0)
-        d_form(11, 0, 3, 0),          // 0x80: cmpwi r3, 0
-        bc_rel(4, 2, 0xB0 - 0x84, 0), // 0x84: bne inner_caught (0xB0)
-        d_form(32, 5, 1, 16),         // 0x88
-        d_form(11, 0, 5, 0),          // 0x8C: cmpwi r5, 0
-        bc_rel(4, 2, 0xA0 - 0x90, 0), // 0x90: bne skip_to_outer (0xA0)
-        d_form(32, 3, 1, 12),         // 0x94: jb_inner
-        d_form(14, 4, 0, 42),         // 0x98: li r4, 42
-        b_rel(0x100 - 0x9C, 1),       // 0x9C: bl longjmp (0x100)
-        // 0xA0 skip_to_outer:
-        d_form(32, 3, 1, 8),    // 0xA0: jb_outer
-        d_form(14, 4, 0, 99),   // 0xA4: li r4, 99
-        b_rel(0x100 - 0xA8, 1), // 0xA8: bl longjmp (0x100)
-        0x6000_0000,            // 0xAC: nop
-        // 0xB0 inner_caught:
-        d_form(14, 3, 3, 1), // 0xB0: addi r3, r3, 1
-    ]);
-    inner.extend_from_slice(&epilogue()); // 0xB4..0xC4
-    put(&mut w, 0x60, &inner);
-
-    put(
-        &mut w,
-        0xD0,
+    program(
+        0x58,
         &[
-            spr_insn(0, 8, 339),
-            d_form(36, 0, 3, 0),
-            d_form(36, 1, 3, 4),
-            d_form(14, 3, 0, 0),
-            BLR,
+            (
+                0x00,
+                framed(&[
+                    d_form(36, 3, 1, 8),          // 0x0C: jb_outer
+                    d_form(36, 4, 1, 12),         // 0x10: jb_inner
+                    d_form(36, 5, 1, 16),         // 0x14: mode
+                    b_rel(0xD0 - 0x18, 1),        // 0x18: bl setjmp (0xD0)
+                    d_form(11, 0, 3, 0),          // 0x1C: cmpwi r3, 0
+                    bc_rel(4, 2, 0x40 - 0x20, 0), // 0x20: bne done (0x40)
+                    d_form(32, 3, 1, 8),
+                    d_form(32, 4, 1, 12),
+                    d_form(32, 5, 1, 16),
+                    b_rel(0x60 - 0x30, 1), // 0x30: bl inner (0x60)
+                    // returned from inner in mode == 0: now throw to jb_outer with r3 + 100
+                    d_form(14, 4, 3, 100),  // 0x34: addi r4, r3, 100
+                    d_form(32, 3, 1, 8),    // 0x38: lwz r3, 8(r1)
+                    b_rel(0x100 - 0x3C, 1), // 0x3C: bl longjmp (0x100)
+                ]),
+            ),
+            (
+                0x60,
+                framed(&[
+                    d_form(36, 3, 1, 8),          // 0x6C: jb_outer
+                    d_form(36, 4, 1, 12),         // 0x70: jb_inner
+                    d_form(36, 5, 1, 16),         // 0x74: mode
+                    x_form(31, 4, 3, 4, 444, 0),  // 0x78: mr r3, r4
+                    b_rel(0xD0 - 0x7C, 1),        // 0x7C: bl setjmp (0xD0)
+                    d_form(11, 0, 3, 0),          // 0x80: cmpwi r3, 0
+                    bc_rel(4, 2, 0xB0 - 0x84, 0), // 0x84: bne inner_caught (0xB0)
+                    d_form(32, 5, 1, 16),
+                    d_form(11, 0, 5, 0),          // 0x8C: cmpwi r5, 0
+                    bc_rel(4, 2, 0xA0 - 0x90, 0), // 0x90: bne skip_to_outer (0xA0)
+                    d_form(32, 3, 1, 12),         // 0x94: jb_inner
+                    d_form(14, 4, 0, 42),         // 0x98: li r4, 42
+                    b_rel(0x100 - 0x9C, 1),       // 0x9C: bl longjmp (0x100)
+                    // 0xA0 skip_to_outer:
+                    d_form(32, 3, 1, 8),    // 0xA0: jb_outer
+                    d_form(14, 4, 0, 99),   // 0xA4: li r4, 99
+                    b_rel(0x100 - 0xA8, 1), // 0xA8: bl longjmp (0x100)
+                    0x6000_0000,            // 0xAC: nop
+                    // 0xB0 inner_caught:
+                    d_form(14, 3, 3, 1), // 0xB0: addi r3, r3, 1
+                ]),
+            ),
+            (0xD0, setjmp_words(0)),
+            (0x100, longjmp_words(0)),
         ],
-    );
-
-    put(
-        &mut w,
-        0x100,
-        &[
-            d_form(32, 0, 3, 0),
-            spr_insn(0, 8, 467),
-            d_form(32, 1, 3, 4),
-            x_form(31, 4, 3, 4, 444, 0),
-            BLR,
-        ],
-    );
-    w
+    )
 }
 
 /// A backward-branch loop that switches FPSCR[RN] through all 4 modes on each iteration while
