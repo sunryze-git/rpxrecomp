@@ -1,9 +1,10 @@
 //! LLVM IR generation for an analyzed program.
 
-use crate::analysis::Program;
+use crate::analysis::{Function, Program};
 use crate::emit_llvm::{self, Body, Chunk};
 use crate::output::Output;
 use crate::overrides::Overrides;
+use crate::parallel::in_order;
 use crate::ppc::{self, Flow, Insn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -217,6 +218,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         .skip(1)
         .any(|m| m.name.eq_ignore_ascii_case("tcl"));
     let header = emit_llvm::header(gather_pipe);
+    let threads = crate::build_jobs();
     for (module, name) in modules.iter().zip(module_names(modules)) {
         let overrides = &module.overrides;
         let jumps = GuestJumps::find(&module.program);
@@ -233,12 +235,14 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             longjmps: &jumps.longjmps,
         };
         let mut chunks = Vec::<Chunk>::new();
-        for function in &module.program.functions {
+        let functions = &module.program.functions;
+        let lower = |f: &Function| emit_llvm::lower(&lowering, f);
+        let bodies = in_order(threads, functions, lower, |_| false);
+        for (function, body) in functions.iter().zip(bodies) {
             let addr = function.entry;
             if overrides.hooks.contains(&addr) && !overrides.functions.contains_key(&addr) {
                 hooks.insert(addr);
             }
-            let body = emit_llvm::lower(&lowering, function);
             stats.count(function.body.len(), &body);
             if chunks.last().is_none_or(|chunk| {
                 chunk.bytes >= CHUNK_BYTES || chunk.start() / IR_RANGE != addr / IR_RANGE
@@ -248,10 +252,14 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             chunks.last_mut().unwrap().add(addr, body);
         }
         let direct = Chunk::direct_entries(&chunks);
-        for chunk in chunks {
-            let stem = format!("{name}_{:08x}", chunk.start());
-            let text = format!("{header}{}", chunk.finish(&direct));
-            output.code(&stem, text.as_bytes())?;
+        // In batches, so that only a few finished files are in memory.
+        for batch in chunks.chunks(threads) {
+            let render = |chunk: &Chunk| format!("{header}{}", chunk.finish(&direct));
+            let texts = in_order(threads, batch, render, |_| false);
+            for (chunk, text) in batch.iter().zip(texts) {
+                let stem = format!("{name}_{:08x}", chunk.start());
+                output.code(&stem, text.as_bytes())?;
+            }
         }
     }
     let text = crate::emit_tables::write(modules, &hooks, options.title_id);

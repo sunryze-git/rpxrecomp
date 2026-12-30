@@ -18,6 +18,7 @@ pub mod nus;
 pub mod output;
 pub mod overrides;
 pub mod package;
+mod parallel;
 pub mod platform;
 pub mod ppc;
 pub mod rpx;
