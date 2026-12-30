@@ -20,6 +20,7 @@ pub mod package;
 pub mod platform;
 pub mod ppc;
 pub mod rpx;
+mod sha1;
 pub mod sha256;
 pub mod title;
 

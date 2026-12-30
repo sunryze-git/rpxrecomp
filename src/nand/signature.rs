@@ -2,8 +2,7 @@
 //! MCP checks the whole chain up to its root key when a title starts. This finds a ticket that cannot
 //! pass before anything is copied or compiled.
 
-use super::install::sha1;
-use crate::sha256;
+use crate::{sha1, sha256};
 
 const RSA_4096_SHA1: u32 = 0x10000;
 const RSA_2048_SHA1: u32 = 0x10001;
@@ -21,7 +20,7 @@ pub(super) fn verify(ticket: &[u8], certificates: &[u8]) -> Option<bool> {
     let kind = be32(ticket, 0)?;
     let body = ticket.get(TICKET_BODY..)?;
     let hash = match kind {
-        RSA_2048_SHA1 => sha1(body).to_vec(),
+        RSA_2048_SHA1 => sha1::digest(body).to_vec(),
         RSA_2048_SHA256 => sha256::digest(body).to_vec(),
         _ => return None,
     };
@@ -215,7 +214,7 @@ pub(super) mod tests {
         let modulus = unhex(MODULUS);
         for (signature, hash) in [
             (WITH_SHA256, sha256::digest(MESSAGE).to_vec()),
-            (WITH_SHA1, sha1(MESSAGE).to_vec()),
+            (WITH_SHA1, sha1::digest(MESSAGE).to_vec()),
         ] {
             let mut signature = unhex(signature);
             assert_eq!(power(&signature, 0x10001, &modulus), padded(&hash));
