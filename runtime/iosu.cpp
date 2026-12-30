@@ -25,9 +25,9 @@
 #include <ctime>
 #include <map>
 #include <optional>
+#include <span>
 #include <thread>
 #include <unistd.h>
-#include <unordered_map>
 
 namespace iosu {
 
@@ -41,21 +41,29 @@ const char *const kProcessNames[kProcessCount] = {"KERNEL", "MCP", "BSP",  "CRYP
                                                   "NET",    "ACP", "NSEC", "AUXIL",  "NIM-BOSS", "FPD", "TEST"};
 
 const bool g_trace = getenv("RECOMP_IOSU_TRACE") != nullptr;
-std::unordered_map<uint32_t, arm_func_t *> &g_functions = *new std::unordered_map<uint32_t, arm_func_t *>;
-struct FuncEntry {
-    uint32_t addr = 0;
-    arm_func_t *fn = nullptr;
-};
-FuncEntry *g_func_table = nullptr;
-uint32_t g_func_mask = 0;
+// The recompiled functions by address, in an open-addressed table at most half full.
+IosuFunc *g_funcs;
+uint32_t g_func_mask;
 
-inline uint32_t hash_arm_addr(uint32_t addr) {
+// The slot that holds `addr`, or the empty one where it goes.
+inline IosuFunc &func_slot(uint32_t addr) {
     uint32_t h = addr >> 1;
     h ^= h >> 16;
     h *= 0x85EBCA6Bu;
     h ^= h >> 13;
-    return h;
+    for (;; h++) {
+        IosuFunc &slot = g_funcs[h & g_func_mask];
+        if (__builtin_expect(slot.addr == addr || !slot.fn, 1)) return slot;
+    }
 }
+
+void set_functions(std::span<const IosuFunc> functions) {
+    const size_t capacity = std::bit_ceil(std::max<size_t>(64, 2 * functions.size()));
+    g_funcs = new IosuFunc[capacity]{};
+    g_func_mask = (uint32_t)capacity - 1;
+    for (const IosuFunc &function : functions) func_slot(function.addr) = function;
+}
+
 const auto g_boot = std::chrono::steady_clock::now();
 
 int64_t raw_uptime_us() {
@@ -1048,17 +1056,7 @@ void start(const std::string &path, const std::function<void(uint32_t)> &before_
             memcpy(IMEM(segment.vaddr), fw.data() + segment.file_offset, segment.filesz);
         }
     }
-    for (uint32_t i = 0; i < bundle->func_count; i++) g_functions[bundle->funcs[i].addr] = bundle->funcs[i].fn;
-    uint32_t cap = 64;
-    while (cap < bundle->func_count * 2) cap <<= 1;
-    g_func_table = new FuncEntry[cap]{};
-    g_func_mask = cap - 1;
-    for (uint32_t i = 0; i < bundle->func_count; i++) {
-        uint32_t addr = bundle->funcs[i].addr;
-        uint32_t idx = hash_arm_addr(addr) & g_func_mask;
-        while (g_func_table[idx].fn && g_func_table[idx].addr != addr) idx = (idx + 1) & g_func_mask;
-        g_func_table[idx] = {addr, bundle->funcs[i].fn};
-    }
+    set_functions({bundle->funcs, bundle->func_count});
 
     Lock lock(g_kernel);
     g_local_heaps.fill(-4);
@@ -1134,25 +1132,13 @@ extern "C" void ios_syscall(ARMContext *c, uint32_t number) {
 }
 
 extern "C" void arm_call(ARMContext *c, uint32_t target) {
-    if (__builtin_expect(g_func_table != nullptr, 1)) {
-        uint32_t idx = hash_arm_addr(target) & g_func_mask;
-        for (;;) {
-            const FuncEntry &e = g_func_table[idx];
-            if (__builtin_expect(e.addr == target && e.fn != nullptr, 1)) {
-                e.fn(c);
-                return;
-            }
-            if (!e.fn) break;
-            idx = (idx + 1) & g_func_mask;
-        }
-    }
-    auto found = g_functions.find(target);
-    if (found == g_functions.end()) {
+    arm_func_t *fn = func_slot(target).fn;
+    if (__builtin_expect(!fn, 0)) {
         const Thread *t = (const Thread *)c->thread;
         fatal("IOSU %s calls 0x%08x, which is not a recompiled function (from 0x%08x)", process_name(t->pid), target,
               c->r[14]);
     }
-    found->second(c);
+    fn(c);
 }
 
 extern "C" void arm_unsupported(ARMContext *c, uint32_t addr, uint32_t word) {

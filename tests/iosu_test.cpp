@@ -244,8 +244,8 @@ int run_threads(void (*a)(), void (*b)()) {
     if (auto status = fork_child()) return *status;
     g_case_a = a;
     g_case_b = b;
-    iosu::g_functions[kEntryA] = entry_a;
-    iosu::g_functions[kEntryB] = entry_b;
+    const IosuFunc functions[] = {{kEntryA, entry_a}, {kEntryB, entry_b}};
+    iosu::set_functions(functions);
     {
         iosu::Lock lock(iosu::g_kernel);
         int32_t id_a = iosu::create_thread(1, 120, kEntryA, 0, kStackA, 0x1000, 100, kDetached);
