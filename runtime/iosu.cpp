@@ -1121,8 +1121,8 @@ extern "C" void ios_syscall(ARMContext *c, uint32_t number) {
     }
     {
         Lock lock(g_kernel);
-        int32_t result;
-        if (!ipc_syscall(lock, c, number, result)) result = kernel_syscall(lock, c, number);
+        const std::optional<int32_t> handled = ipc_syscall(lock, c, number);
+        const int32_t result = handled ? *handled : kernel_syscall(lock, c, number);
         if (!self->cancelled.load(std::memory_order_acquire)) reschedule(lock, self, false);
         if (g_trace) trace(c, number, result);
         c->r[0] = (uint32_t)result;

@@ -180,6 +180,16 @@ inline void mark_request_used(uint32_t index) { g_request_free[index >> 6] &= ~(
 
 uint32_t request_address(uint32_t index) { return kRequestBase + index * kRequestSize; }
 
+// Visits each request in use; `visit` may free the one it gets.
+template<typename Visit>
+void for_each_request(Visit visit) {
+    for (uint32_t w = 0; w < 4; w++)
+        for (uint64_t used = ~g_request_free[w]; used; used &= used - 1) {
+            const uint32_t index = w * 64 + (uint32_t)std::countr_zero(used);
+            visit(index, g_requests[index]);
+        }
+}
+
 void complete(Lock &lock, Completion &completion, int32_t result) {
     if (completion.waiter) {
         wake(completion.waiter, result);
@@ -990,15 +1000,9 @@ void ipc_init(uint32_t recompiled) {
 
 // The reply still does the open and close bookkeeping.
 void ipc_forget_waiter(Thread *thread) {
-    for (uint32_t w = 0; w < 4; w++) {
-        uint64_t used = ~g_request_free[w];
-        while (used) {
-            uint32_t index = w * 64 + (uint32_t)std::countr_zero(used);
-            used &= used - 1;
-            Request &request = g_requests[index];
-            if (request.completion.waiter == thread) request.completion.waiter = nullptr;
-        }
-    }
+    for_each_request([thread](uint32_t, Request &request) {
+        if (request.completion.waiter == thread) request.completion.waiter = nullptr;
+    });
 }
 
 void log_line_for(uint32_t pid, const std::string &text) {
@@ -1007,14 +1011,16 @@ void log_line_for(uint32_t pid, const std::string &text) {
     iosu_log_write(line);
 }
 
-bool ipc_syscall(Lock &lock, ARMContext *c, uint32_t number, int32_t &result) {
+std::optional<int32_t> ipc_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     Thread *self = current();
     uint32_t pid = self->pid;
     auto a = [c](uint32_t n) { return arg(c, n); };
-    int32_t error = kOk;
-    // The synchronous calls wait on the calling thread; the asynchronous ones take a queue and a
-    // message after their arguments.
-    auto completion = [&](bool async, uint32_t first) {
+    // The synchronous calls wait on the calling thread. Each has an asynchronous one, which takes a
+    // queue and a message after the arguments.
+    bool async = false;
+    if (number >= 0x3A && number <= 0x40) async = true, number -= 7;
+    else if (number >= 0x46 && number <= 0x48) async = true, number -= 3;
+    auto completion = [&](uint32_t first) {
         Completion completion;
         if (async) {
             completion.queue = a(first);
@@ -1024,176 +1030,114 @@ bool ipc_syscall(Lock &lock, ARMContext *c, uint32_t number, int32_t &result) {
         }
         return completion;
     };
-    auto on_handle = [&](uint32_t command, std::array<uint32_t, 5> args, bool async, uint32_t first) {
+    auto on_handle = [&](uint32_t command, std::array<uint32_t, 5> args, uint32_t first) {
+        int32_t error = kOk;
         Handle *handle = find_handle(pid, (int32_t)a(0), error);
         if (!handle) return error;
-        return request(lock, pid, handle, command, args, completion(async, first));
+        return request(lock, pid, handle, command, args, completion(first));
     };
     switch (number) {
     case 0x2C: { // RegisterResourceManager(path, queue)
         std::string path = read_path(a(0));
-        if (path.empty()) {
-            result = kInvalid;
-            return true;
-        }
+        if (path.empty()) return kInvalid;
         g_managers[path] = Manager{pid, a(1)};
         log_line("iosu: %s registers %s", process_name(pid), path.c_str());
         if (g_bridged.insert(path).second)
             outside(lock, [&] { ios::register_device(path.c_str(), std::make_unique<Bridge>()); });
         if (pid == 1 && path == "/dev/pm") register_host_services();
-        result = kOk;
-        return true;
+        return kOk;
     }
     case 0x2D: { // SetResourceManagerMetadata(path, policy key), the owner's only (0x08127f28)
         auto found = g_managers.find(read_path(a(0)));
-        if (found == g_managers.end()) {
-            result = kNotFound;
-        } else if (found->second.pid != pid) {
-            result = kAccess;
-        } else {
-            found->second.key = a(1);
-            result = kOk;
-        }
-        return true;
-    }
-    case 0x2F: // SetClientPolicy(client, key, two words), MCP's only (0x081261ac)
-        result = pid == 1 ? set_policy(a(0), a(1), ild32(a(2)), ild32(a(2) + 4)) : kAccess;
-        return true;
-    case 0x30: // ResetClientPolicies(client), MCP's only (0x08126278)
-        if (pid != 1) {
-            result = kAccess;
-        } else if (a(0) >= kClientCount) {
-            result = kInvalidArgument;
-        } else {
-            reset_policies(a(0));
-            result = kOk;
-        }
-        return true;
-    case 0x31: { // GetClientPolicy(client, key, two words out) (0x0812583c)
-        // An invalid client or key succeeds without writing, as the kernel's does.
-        if (a(0) >= kClientCount || (int32_t)a(1) < 0) {
-            result = kOk;
-            return true;
-        }
-        const Policy *policy = find_policy(a(0), a(1));
-        if (!policy) {
-            result = kNotFound;
-        } else {
-            ist32(a(2), policy->high);
-            ist32(a(2) + 4, policy->low);
-            result = kOk;
-        }
-        return true;
+        if (found == g_managers.end()) return kNotFound;
+        if (found->second.pid != pid) return kAccess;
+        found->second.key = a(1);
+        return kOk;
     }
     case 0x2E: { // SetVectorLimit(path, limit)
         auto found = g_managers.find(read_path(a(0)));
-        if (found == g_managers.end()) {
-            result = kNotFound;
-        } else {
-            found->second.vector_limit = a(1);
-            result = kOk;
-        }
-        return true;
+        if (found == g_managers.end()) return kNotFound;
+        found->second.vector_limit = a(1);
+        return kOk;
+    }
+    case 0x2F: // SetClientPolicy(client, key, two words), MCP's only (0x081261ac)
+        return pid == 1 ? set_policy(a(0), a(1), ild32(a(2)), ild32(a(2) + 4)) : kAccess;
+    case 0x30: // ResetClientPolicies(client), MCP's only (0x08126278)
+        if (pid != 1) return kAccess;
+        if (a(0) >= kClientCount) return kInvalidArgument;
+        reset_policies(a(0));
+        return kOk;
+    case 0x31: { // GetClientPolicy(client, key, two words out) (0x0812583c)
+        // An invalid client or key succeeds without writing, as the kernel's does.
+        if (a(0) >= kClientCount || (int32_t)a(1) < 0) return kOk;
+        const Policy *policy = find_policy(a(0), a(1));
+        if (!policy) return kNotFound;
+        ist32(a(2), policy->high);
+        ist32(a(2) + 4, policy->low);
+        return kOk;
     }
     case 0x83: { // UnregisterResourceManager(path): the handles to it stop working.
         auto found = g_managers.find(read_path(a(0)));
-        if (found == g_managers.end() || found->second.pid != pid) {
-            result = kNotFound;
-            return true;
-        }
-        result = 0;
+        if (found == g_managers.end() || found->second.pid != pid) return kNotFound;
+        int32_t handles = 0;
         for (auto &slots : g_handles)
             for (Handle &handle : slots)
                 if (handle.manager == &found->second) {
                     if (&handle == g_ppc_mcp) g_ppc_mcp = nullptr;
                     handle = Handle{};
-                    result++;
+                    handles++;
                 }
         // Its pending requests end with -41 (0x08128304). A completion may leave the kernel lock, so
         // they are taken out before any completes.
         std::vector<Request> pending;
-        for (uint32_t w = 0; w < 4; w++) {
-            uint64_t used = ~g_request_free[w];
-            while (used) {
-                uint32_t index = w * 64 + (uint32_t)std::countr_zero(used);
-                used &= used - 1;
-                Request &request = g_requests[index];
-                if (request.manager != &found->second) continue;
-                pending.push_back(std::move(request));
-                request = Request{};
-                mark_request_free(index);
-            }
-        }
+        for_each_request([&](uint32_t index, Request &request) {
+            if (request.manager != &found->second) return;
+            pending.push_back(std::move(request));
+            request = Request{};
+            mark_request_free(index);
+        });
         g_managers.erase(found);
         ipc_retry_closes();
         for (Request &request : pending) complete(lock, request.completion, kUnregistered);
-        return true;
+        return handles;
     }
-    case 0x33:
-    case 0x3A: // Open(path, mode)
-        result = open(lock, pid, read_path(a(0)), a(0), a(1), completion(number == 0x3A, 2));
-        return true;
-    case 0x34:
-    case 0x3B: // Close(handle)
-        result = on_handle(kClose, {}, number == 0x3B, 1);
-        return true;
-    case 0x35:
-    case 0x3C: // Read(handle, buffer, size)
-    case 0x36:
-    case 0x3D: { // Write(handle, buffer, size)
-        bool read = number == 0x35 || number == 0x3C;
-        result = on_handle(read ? kRead : kWrite, {a(1), a(2)}, number >= 0x3A, 3);
-        return true;
-    }
-    case 0x37:
-    case 0x3E: // Seek(handle, offset, origin)
-        result = on_handle(kSeek, {a(1), a(2)}, number == 0x3E, 3);
-        return true;
-    case 0x38:
-    case 0x3F: // Ioctl(handle, command, in, in size, out, out size)
-        result = on_handle(kIoctl, {a(1), a(2), a(3), a(4), a(5)}, number == 0x3F, 6);
-        return true;
-    case 0x39:
-    case 0x40: // Ioctlv(handle, command, in count, out count, vectors)
-        result = on_handle(kIoctlv, {a(1), a(2), a(3), a(4)}, number == 0x40, 5);
-        return true;
-    case 0x43:
-    case 0x46: // Resume(handle, system mode, boot flags), MCP's and ACP's only (0x08128ed4, 0x08128794)
-    case 0x44:
-    case 0x47: // Suspend(handle, system mode, boot flags)
-        if (pid != 1 && pid != 8) {
-            result = kAccess;
-        } else {
-            bool resume = number == 0x43 || number == 0x46;
-            result = on_handle(resume ? kResume : kSuspend, {a(1), a(2)}, number >= 0x46, 3);
-        }
-        return true;
-    case 0x45:
-    case 0x48: // ServiceMessage(handle, four words), MCP's only (0x08128e20, 0x081286f4)
-        result = pid == 1 ? on_handle(kServiceMessage, {a(1), a(2), a(3), a(4)}, number == 0x48, 5) : kAccess;
-        return true;
+    case 0x33: // Open(path, mode)
+        return open(lock, pid, read_path(a(0)), a(0), a(1), completion(2));
+    case 0x34: // Close(handle)
+        return on_handle(kClose, {}, 1);
+    case 0x35: // Read(handle, buffer, size)
+        return on_handle(kRead, {a(1), a(2)}, 3);
+    case 0x36: // Write(handle, buffer, size)
+        return on_handle(kWrite, {a(1), a(2)}, 3);
+    case 0x37: // Seek(handle, offset, origin)
+        return on_handle(kSeek, {a(1), a(2)}, 3);
+    case 0x38: // Ioctl(handle, command, in, in size, out, out size)
+        return on_handle(kIoctl, {a(1), a(2), a(3), a(4), a(5)}, 6);
+    case 0x39: // Ioctlv(handle, command, in count, out count, vectors)
+        return on_handle(kIoctlv, {a(1), a(2), a(3), a(4)}, 5);
+    case 0x43: // Resume(handle, system mode, boot flags), MCP's and ACP's only (0x08128ed4, 0x08128794)
+    case 0x44: // Suspend(handle, system mode, boot flags)
+        if (pid != 1 && pid != 8) return kAccess;
+        return on_handle(number == 0x43 ? kResume : kSuspend, {a(1), a(2)}, 3);
+    case 0x45: // ServiceMessage(handle, four words), MCP's only (0x08128e20, 0x081286f4)
+        return pid == 1 ? on_handle(kServiceMessage, {a(1), a(2), a(3), a(4)}, 5) : kAccess;
     case 0x49: // ResourceReply(request, result)
-        result = reply(lock, pid, a(0), (int32_t)a(1));
-        return true;
+        return reply(lock, pid, a(0), (int32_t)a(1));
     case 0x4A: // SetClientTitle(client, title high, title low, group), MCP's only (0x08125758)
     case 0x4B: // GetClientTitle(client, title out, group out), MCP's only (0x081257a8)
-        if (pid != 1) {
-            result = kAccess;
-        } else if (a(0) >= kClientCount) {
-            result = kInvalidArgument;
-        } else if (number == 0x4A) {
+        if (pid != 1) return kAccess;
+        if (a(0) >= kClientCount) return kInvalidArgument;
+        if (number == 0x4A) {
             g_client_titles[a(0)] = (uint64_t)a(1) << 32 | a(2);
             g_client_groups[a(0)] = a(3);
-            result = kOk;
         } else {
             ist32(a(1), (uint32_t)(g_client_titles[a(0)] >> 32));
             ist32(a(1) + 4, (uint32_t)g_client_titles[a(0)]);
             ist32(a(2), g_client_groups[a(0)]);
-            result = kOk;
         }
-        return true;
+        return kOk;
     }
-    return false;
+    return std::nullopt;
 }
 
 } // namespace iosu
