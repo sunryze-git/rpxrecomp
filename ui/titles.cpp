@@ -84,8 +84,7 @@ static bool startable(const CafeUiTitle &title) {
 }
 
 bool TitleLibrary::installed(uint64_t title) {
-    const QString id = QStringLiteral("%1").arg(title, 16, 16, QLatin1Char('0'));
-    return !catalog::directory(NandStore::location(), id).isEmpty();
+    return !catalog::directory(NandStore::location(), catalog::titleId(title)).isEmpty();
 }
 
 TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
@@ -134,11 +133,11 @@ TitleLibrary::Entry TitleLibrary::offered(const CafeUiTitle &title) {
     // The image cache goes by URL, so a replaced icon needs a new one.
     if (!entry.meta.isEmpty())
         entry.icon = QStringLiteral("image://title/%1/%2")
-                         .arg(entry.id, 16, 16, QLatin1Char('0'))
+                         .arg(catalog::titleId(entry.id))
                          .arg(QFileInfo(entry.meta + "/iconTex.tga").metadataChangeTime().toMSecsSinceEpoch());
     entry.detail = title_detail(entry.id, entry.code, entry.standalone);
     if (entry.name.isEmpty()) entry.name = QString::fromUtf8(title.name);
-    if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
+    if (entry.name.isEmpty()) entry.name = catalog::titleId(entry.id);
     return entry;
 }
 
@@ -182,8 +181,7 @@ bool TitleLibrary::contains(uint64_t id) {
 QString TitleLibrary::name(uint64_t id) {
     for (const Entry &entry : entries())
         if (entry.id == id) return entry.name;
-    const QString title = QStringLiteral("%1").arg(id, 16, 16, QLatin1Char('0'));
-    return catalog::metadata(catalog::directory(NandStore::location(), title, "/meta")).name;
+    return catalog::metadata(catalog::directory(NandStore::location(), catalog::titleId(id), "/meta")).name;
 }
 
 QImage TitleLibrary::icon(uint64_t id) {
@@ -225,9 +223,8 @@ void TitleLibrary::rebuildFiltered() {
             continue;
         }
         const Entry &entry = list[i];
-        const QString id = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
         if (entry.name.contains(needle, Qt::CaseInsensitive) || entry.code.contains(needle, Qt::CaseInsensitive) ||
-            id.contains(needle, Qt::CaseInsensitive))
+            catalog::titleId(entry.id).contains(needle, Qt::CaseInsensitive))
             visible.push_back(i);
     }
 }
@@ -252,11 +249,10 @@ QVariantMap TitleLibrary::find(const QString &titleId) const {
 }
 
 QVariant TitleLibrary::value(const Entry &entry, int role) {
-    const QString id = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
     switch (role) {
     case NameRole: return entry.name;
     case CodeRole: return entry.code;
-    case IdRole: return id;
+    case IdRole: return catalog::titleId(entry.id);
     case IconRole: return entry.icon;
     case StandaloneRole: return entry.standalone;
     case DetailRole: return entry.detail;

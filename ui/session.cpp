@@ -8,8 +8,6 @@
 namespace {
 const CafeUiHost *host;
 
-QString hex(uint64_t id) { return QStringLiteral("%1").arg(id, 16, 16, QLatin1Char('0')); }
-
 // Every region's HOME Menu.
 bool is_home_menu(uint64_t id) { return (id & ~uint64_t(0xF00)) == 0x000500301001000A; }
 
@@ -20,7 +18,7 @@ QString name_of(uint64_t id) {
     if (is_wii_u_menu(id)) return QStringLiteral("Wii U Menu");
     QString name = TitleLibrary::name(id);
     if (name.isEmpty()) name = NandStore::systemName(id);
-    return name.isEmpty() ? hex(id) : name;
+    return name.isEmpty() ? catalog::titleId(id) : name;
 }
 
 // Why a title without a program did not open, and how to get it.
@@ -40,10 +38,10 @@ void Session::setHost(const CafeUiHost *value) { host = value; }
 
 QString Session::title() const {
     if (!shown_name.isEmpty()) return shown_name;
-    return shown && (launched.isEmpty() || shown != launched_id) ? hex(shown) : launched;
+    return shown && (launched.isEmpty() || shown != launched_id) ? catalog::titleId(shown) : launched;
 }
 
-QString Session::titleId() const { return shown ? hex(shown) : QString(); }
+QString Session::titleId() const { return shown ? catalog::titleId(shown) : QString(); }
 
 bool Session::hasLibrary() const { return host->launch != nullptr; }
 
@@ -77,9 +75,9 @@ void Session::returned(const QString &error, const QString &report, const QStrin
         failure_file.clear();
     } else if (!error.isEmpty()) {
         failed_title = title();
-        failed_id = shown ? titleId() : hex(launched_id);
+        failed_id = shown ? titleId() : catalog::titleId(launched_id);
         if (const uint64_t id = crashed.toULongLong(nullptr, 16); id && crashed != failed_id) {
-            failed_id = hex(id);
+            failed_id = catalog::titleId(id);
             failed_title = TitleLibrary::name(id);
             if (failed_title.isEmpty()) failed_title = failed_id;
         }
@@ -114,7 +112,7 @@ void Session::compile(uint64_t id) {
         return host->compiled(host->user, id, CAFE_UI_NOT_OFFERED);
     compiling_id = id;
     emit compilingChanged();
-    emit compileRequested(hex(id), name_of(id));
+    emit compileRequested(catalog::titleId(id), name_of(id));
 }
 
 void Session::compiled(bool ok) {

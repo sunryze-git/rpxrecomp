@@ -1,6 +1,7 @@
 #include "modcatalog.h"
 #include "../runtime/mods.h"
 #include "nandstore.h"
+#include "titlecatalog.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -255,7 +256,7 @@ void ModCatalog::finishDownload() {
     std::string error;
     QStringList titles;
     if (mods::parse_manifest((folder + "/mod.toml").toStdString(), folder.toStdString(), mod, error))
-        for (const auto title : mod.title_ids) titles << QString::number(title, 16).rightJustified(16, '0');
+        for (const auto title : mod.title_ids) titles << catalog::titleId(title);
     // The list says what the person agreed to install.
     if (titles.isEmpty() || titles != entry->shown["titleIds"].toStringList() ||
         QString::fromStdString(mod.package) != current ||

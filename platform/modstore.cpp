@@ -3,6 +3,7 @@
 #include "../runtime/platform.h"
 #include "cemurules.h"
 #include "nandstore.h"
+#include "titlecatalog.h"
 #include <QCryptographicHash>
 #include <QDirIterator>
 #include <QFile>
@@ -29,7 +30,7 @@ bool regular(const QString &path) {
 
 QStringList titleIds(const mods::Mod &mod) {
     QStringList ids;
-    for (auto id : mod.title_ids) ids << QString::number(id, 16).rightJustified(16, '0');
+    for (auto id : mod.title_ids) ids << catalog::titleId(id);
     return ids;
 }
 

@@ -411,7 +411,7 @@ QString NandStore::missingSystemProgram(const QString &id) {
 }
 
 QString NandStore::systemName(uint64_t id) {
-    const QString title = QString("%1").arg(id, 16, 16, QLatin1Char('0'));
+    const QString title = catalog::titleId(id);
     for (const QStringList &fields : system_title_fields()) {
         const QString pattern = QString(fields[1]).remove('/').replace('?', "[0-9a-f]");
         if (QRegularExpression(QRegularExpression::anchoredPattern(pattern)).match(title).hasMatch()) return fields[3];

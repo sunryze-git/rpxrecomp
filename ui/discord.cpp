@@ -1,5 +1,6 @@
 #include "discord.h"
 #include "discord_icons.h"
+#include "titlecatalog.h"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -18,7 +19,7 @@ QString gameIcon(quint64 id) {
     if ((id >> 32) != 0x00050000 || !std::ranges::binary_search(discordIcons, quint32(id))) return {};
     return QStringLiteral(
                "https://raw.githubusercontent.com/gamalamzizz-dev/WiiUPresence-Icons/363f357397b7/icons/%1.png")
-        .arg(QString::number(id, 16).rightJustified(16, '0').toUpper());
+        .arg(catalog::titleId(id).toUpper());
 }
 } // namespace
 
