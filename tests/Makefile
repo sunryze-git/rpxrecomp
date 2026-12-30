@@ -283,8 +283,8 @@ $(BUILD)/latte_test_asan: $(call asan,latte_test runtime/latte_cp)
 # color_fast.
 check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-replay check-vulkan-zero-alloc check-vulkan-upload \
     check-vulkan-hle check-draw-lookups check-vulkan-resources: override export RECOMP_VK_READBACK_STRICT := 1
-check-vulkan-replay check-vulkan-zero-alloc check-vulkan-upload check-vulkan-hle check-draw-lookups \
-    check-vulkan-resources: private export RECOMP_VK_VALIDATION := 1
+check-vulkan-raster check-vulkan-replay check-vulkan-zero-alloc check-vulkan-upload check-vulkan-hle \
+    check-draw-lookups check-vulkan-resources: private override export RECOMP_VK_VALIDATION := 1
 
 check-vulkan: $(addprefix $(BUILD)/,gx2_vk_display_test gx2_shader_abi_test) check-vulkan-plan \
     check-vulkan-raster check-vulkan-replay check-vulkan-zero-alloc check-vulkan-upload check-vulkan-hle \
@@ -321,210 +321,155 @@ check-vulkan-raster: private export VULKAN_RASTER_CASES = $(RASTER_CASES)$(RASTE
 check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	python3 run_cases.py $(VULKAN_JOBS) VULKAN_RASTER_CASES
 define RASTER_CASES
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $<
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_OPTIONAL=1 $<
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_LATTE_RENDER_SCALE=2 $<
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< cpu-target-rebind
-	RECOMP_VK_VALIDATION=1 $< render-scale
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< render-scale
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=0.5 $< render-scale
-	RECOMP_VK_VALIDATION=1 $< anisotropy
-	RECOMP_VK_VALIDATION=1 $< wireframe
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_WIREFRAME=1 $< wireframe
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_WIREFRAME=0 $< wireframe
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=fillModeNonSolid $< wireframe
-	RECOMP_VK_VALIDATION=1 $< draw-mask
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_MASK_DRAWS=0-1 $< draw-mask
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_MASK_DRAWS=2 $< draw-mask
-	RECOMP_VK_VALIDATION=1 $< scaled-depth
-	RECOMP_VK_VALIDATION=1 $< fetch-formats
-	RECOMP_VK_VALIDATION=1 $< dirty-draw
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 $< dirty-draw
-	RECOMP_VK_VALIDATION=1 $< long-draw-batch
-	RECOMP_VK_VALIDATION=1 $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=0 $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=largeBindlessHeap $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=graphicsPushConstants $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_PUSH_REGISTERS=0 $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 $< blend-switch
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 $< blend-switch
-	RECOMP_VK_VALIDATION=1 $< initial-color-clear
-	RECOMP_VK_VALIDATION=1 $< tbdr-render-passes
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< tbdr-render-passes
-	RECOMP_VK_VALIDATION=1 $< tbdr-extended
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< tbdr-extended
-	RECOMP_VK_VALIDATION=1 $< inline-uniform-blocks
-	RECOMP_VK_VALIDATION=1 $< cube-address-fold
-	RECOMP_VK_VALIDATION=1 $< raster-registers
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_REGISTERS=0 $< raster-registers
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< raster-registers
-	RECOMP_VK_VALIDATION=1 $< draw-reuse
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_REGISTERS=0 $< draw-reuse
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap $< draw-reuse
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 $< draw-reuse
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< draw-reuse
-	RECOMP_VK_VALIDATION=1 $< signed-viewport
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_HIDE=depthClipEnable $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_EDS3=1 $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_EDS3=1 RECOMP_VK_HIDE=depthClipEnable $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_HIDE=depthClamp $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_HIDE=shaderClipDistance $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_SHADER_EMITTER=shaderc $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_SHADER_EMITTER=shaderc RECOMP_VK_HIDE=shaderClipDistance,depthClamp $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_OPTIONAL=1 $< clip-control
-	RECOMP_VK_VALIDATION=1 $< shadow-lod-ops
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=direct $< shadow-lod-ops
-	RECOMP_VK_VALIDATION=1 $< hardware-measurements
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< hardware-measurements
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< hardware-measurements
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderFloatControls2 $< hardware-measurements
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_EXACT_MULADD=1 $< exact-muladd
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_EXACT_MULADD=1 RECOMP_SHADER_EMITTER=shaderc $< exact-muladd
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< depth-readback
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
-	RECOMP_VK_VALIDATION=1 $< sync-icon
-	RECOMP_VK_VALIDATION=1 $< async
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< async-full
-	RECOMP_VK_VALIDATION=1 $< surface-cache
-	RECOMP_VK_VALIDATION=1 $< bucket-cache
-	RECOMP_VK_VALIDATION=1 $< srgb-resolve
-	RECOMP_VK_VALIDATION=1 $< srgb-scan
-	RECOMP_VK_VALIDATION=1 $< degamma-srgb
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-target-write
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-target-same-value
-	RECOMP_VK_VALIDATION=1 $< cpu-restored-byte
-	RECOMP_VK_VALIDATION=1 $< cpu-target-rebind
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-pending
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-resident
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-readback
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-latest
-	RECOMP_VK_VALIDATION=1 $< offset-target-reverse
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-alternating
-	RECOMP_VK_VALIDATION=1 $< target-format-alias
-	RECOMP_VK_VALIDATION=1 $< shared-page-layers
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< shared-page-layers
-	RECOMP_VK_VALIDATION=1 $< unannounced-cpu-write
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< subpage-cpu-write
-	RECOMP_VK_VALIDATION=1 $< shared-page-cpu-write
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< adjacent-target-store
-	RECOMP_VK_VALIDATION=1 $< store-races-cpu-writes
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< store-races-cpu-writes
-	RECOMP_VK_VALIDATION=1 $< shrunk-target-coverage
-	RECOMP_VK_VALIDATION=1 $< foreground-free-area-discard
-	RECOMP_VK_VALIDATION=1 $< release-exited-process
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< global-uniform-sync
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< guest-thread-invalidate
-	RECOMP_VK_VALIDATION=1 $< bounded-target-hash
-	RECOMP_VK_VALIDATION=1 $< coalesced-target-scan
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< coalesced-target-scan
-	RECOMP_VK_VALIDATION=1 $< replaced-target-mips
-	RECOMP_VK_VALIDATION=1 $< remapped-target-mips
-	RECOMP_VK_VALIDATION=1 $< retained-target-pages
-	RECOMP_VK_VALIDATION=1 $< render-to-mip
-	RECOMP_VK_VALIDATION=1 $< cube-mips
-	RECOMP_VK_VALIDATION=1 $< binding-reuse
-	RECOMP_VK_VALIDATION=1 $< cube-map-reuse
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< cube-map-reuse
-	RECOMP_VK_VALIDATION=1 $< cube-redraw
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< cube-redraw
-	RECOMP_VK_VALIDATION=1 $< cube-array
-	RECOMP_VK_VALIDATION=1 $< cube-view-types
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< cube-view-types
-	RECOMP_VK_VALIDATION=1 $< alpha-compare
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< cube-array
-	RECOMP_VK_VALIDATION=1 $< array-slice-2d-view
-	RECOMP_VK_VALIDATION=1 $< depth-clear-layers
-	RECOMP_VK_VALIDATION=1 $< depth-array-views
-	RECOMP_VK_VALIDATION=1 $< color-array-views
-	RECOMP_VK_VALIDATION=1 $< sparse-color-exports
-	RECOMP_VK_VALIDATION=1 $< polygon-offset
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< polygon-offset
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< polygon-offset
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=floatRepresentation $< polygon-offset
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=floatRepresentation,VK_FORMAT_D24_UNORM_S8_UINT $< polygon-offset
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< depth-array-views
-	RECOMP_VK_VALIDATION=1 $< masked-target-store
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-overlap-write
-	RECOMP_VK_VALIDATION=1 $< cpu-color-read
-	env -u RECOMP_VK_GPU_DETILE RECOMP_VK_VALIDATION=1 $< tiled-texture-upload
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
-	RECOMP_VK_VALIDATION=1 $< dirty-texture-levels
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< dirty-texture-levels
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< dirty-texture-levels
-	RECOMP_VK_VALIDATION=1 $< device-capabilities
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< device-capabilities
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderClipDistance $< device-capabilities
-	RECOMP_VK_VALIDATION=1 $< tiling-parity
-	RECOMP_VK_VALIDATION=1 $< texel-pipe-parity
-	RECOMP_VK_VALIDATION=1 $< depth-transcode
-	RECOMP_VK_VALIDATION=1 $< strict-readback
-	RECOMP_VK_VALIDATION=1 $< color-resolve
-	RECOMP_VK_VALIDATION=1 $< depth-readback
-	RECOMP_VK_VALIDATION=1 $< msaa-depth-readback
-	RECOMP_VK_VALIDATION=1 $< depth-clear-words
-	RECOMP_VK_VALIDATION=1 $< layered-depth-reconcile-clear
-	RECOMP_VK_VALIDATION=1 $< db-clear-discards-reload
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< by-level-mip-uploads
-	RECOMP_VK_VALIDATION=1 $< foreground-depth-words
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< depth-clear-replaced-target
-	RECOMP_VK_VALIDATION=1 $< foreground-surfaces
-	RECOMP_VK_VALIDATION=1 $< foreground-msaa
-	RECOMP_VK_VALIDATION=1 $< foreground-msaa-raw-depth
-	RECOMP_VK_VALIDATION=1 $< osscreen
-	RECOMP_VK_VALIDATION=1 $< cpu-scan-after-draw
-	RECOMP_VK_VALIDATION=1 $< cpu-scan-reuse
-	RECOMP_VK_VALIDATION=1 $< tracked-page-ranges
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< tracked-page-ranges
-	RECOMP_VK_VALIDATION=1 $< tracked-arena
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< tracked-arena
-	RECOMP_VK_VALIDATION=1 $< ordered-texture-watches
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< ordered-texture-watches
-	RECOMP_VK_VALIDATION=1 $< lazy-uniform-invalidation
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< lazy-uniform-invalidation
-	RECOMP_VK_VALIDATION=1 $< hot-page-disarmament
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< hot-page-disarmament
-	RECOMP_VK_VALIDATION=1 $< staged-guest-read
-	RECOMP_VK_VALIDATION=1 $< tiered-sync-uffd
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< tiered-sync-uffd
-	RECOMP_VK_VALIDATION=1 $< stream-capture
-	RECOMP_VK_VALIDATION=1 $< async-stream-capture
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $< stream-out-gpu-resident
-	RECOMP_VK_VALIDATION=1 $< stream-statistics
-	RECOMP_VK_VALIDATION=1 $< geometry-rings
-	RECOMP_VK_VALIDATION=1 $< geometry-high-ring
+	RECOMP_VK_READBACK_STRICT=0 $< | RECOMP_VK_DISABLE_OPTIONAL=1 | RECOMP_LATTE_RENDER_SCALE=2
+	$< cpu-target-rebind | RECOMP_LATTE_RENDER_SCALE=2
+	$< render-scale | RECOMP_LATTE_RENDER_SCALE=2 | RECOMP_LATTE_RENDER_SCALE=0.5
+	$< anisotropy
+	$< wireframe | RECOMP_LATTE_WIREFRAME=1 | RECOMP_LATTE_WIREFRAME=0 | RECOMP_VK_HIDE=fillModeNonSolid
+	$< draw-mask | RECOMP_LATTE_MASK_DRAWS=0-1 | RECOMP_LATTE_MASK_DRAWS=2
+	$< scaled-depth
+	$< fetch-formats
+	$< dirty-draw | RECOMP_VK_DISABLE_EDS3=1
+	$< long-draw-batch
+	$< fragment-texture-slots | RECOMP_VK_PUSH_DESCRIPTORS=0 | RECOMP_SHADER_EMITTER=shaderc
+	    | RECOMP_VK_PUSH_DESCRIPTORS=1 | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap
+	    | RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=largeBindlessHeap
+	    | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=graphicsPushConstants
+	    | RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_PUSH_REGISTERS=0
+	    | RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor
+	$< blend-switch | RECOMP_VK_DISABLE_EDS3=1
+	$< initial-color-clear
+	$< tbdr-render-passes | RECOMP_LATTE_RENDER_SCALE=2
+	$< tbdr-extended | RECOMP_VK_DISABLE_OPTIONAL=1
+	$< inline-uniform-blocks
+	$< cube-address-fold
+	$< raster-registers | RECOMP_VK_PUSH_REGISTERS=0 | RECOMP_VK_HIDE=VK_KHR_push_descriptor
+	$< draw-reuse | RECOMP_VK_PUSH_REGISTERS=0 | RECOMP_VK_PUSH_DESCRIPTORS=1 | RECOMP_SHADER_EMITTER=shaderc
+	    | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap
+	$< signed-viewport
+	RECOMP_VK_READBACK_STRICT=0 $< clip-control | RECOMP_VK_HIDE=depthClipEnable | RECOMP_VK_DISABLE_EDS3=1
+	    | RECOMP_VK_DISABLE_EDS3=1 RECOMP_VK_HIDE=depthClipEnable | RECOMP_VK_HIDE=depthClamp
+	    | RECOMP_VK_HIDE=shaderClipDistance | RECOMP_SHADER_EMITTER=shaderc
+	    | RECOMP_SHADER_EMITTER=shaderc RECOMP_VK_HIDE=shaderClipDistance,depthClamp | RECOMP_VK_DISABLE_OPTIONAL=1
+	$< shadow-lod-ops | RECOMP_SHADER_EMITTER=direct
+	$< hardware-measurements | RECOMP_SHADER_EMITTER=shaderc | RECOMP_VK_HIDE=VK_KHR_push_descriptor
+	    | RECOMP_VK_HIDE=shaderFloatControls2
+	RECOMP_LATTE_EXACT_MULADD=1 $< exact-muladd | RECOMP_SHADER_EMITTER=shaderc
+	$< depth-readback | RECOMP_LATTE_RENDER_SCALE=2
+	RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
+	$< sync-icon
+	$< async
+	RECOMP_VK_READBACK_STRICT=0 $< async-full
+	$< surface-cache
+	$< bucket-cache
+	$< srgb-resolve
+	$< srgb-scan
+	$< degamma-srgb
+	RECOMP_VK_READBACK_STRICT=0 $< cpu-target-write
+	RECOMP_VK_READBACK_STRICT=0 $< cpu-target-same-value
+	$< cpu-restored-byte
+	RECOMP_VK_READBACK_STRICT=0 $< offset-target-pending
+	RECOMP_VK_READBACK_STRICT=0 $< offset-target-resident
+	RECOMP_VK_READBACK_STRICT=0 $< offset-target-readback
+	RECOMP_VK_READBACK_STRICT=0 $< offset-target-latest
+	$< offset-target-reverse
+	RECOMP_VK_READBACK_STRICT=0 $< offset-target-alternating
+	$< target-format-alias
+	$< shared-page-layers | RECOMP_WRITE_TRACKER=async
+	$< unannounced-cpu-write
+	RECOMP_VK_READBACK_STRICT=0 $< subpage-cpu-write
+	$< shared-page-cpu-write
+	RECOMP_VK_READBACK_STRICT=0 $< adjacent-target-store
+	$< store-races-cpu-writes | RECOMP_WRITE_TRACKER=async
+	$< shrunk-target-coverage
+	$< foreground-free-area-discard
+	$< release-exited-process
+	RECOMP_VK_READBACK_STRICT=0 $< global-uniform-sync
+	RECOMP_VK_READBACK_STRICT=0 $< guest-thread-invalidate
+	$< bounded-target-hash
+	$< coalesced-target-scan | RECOMP_WRITE_TRACKER=async
+	$< replaced-target-mips
+	$< remapped-target-mips
+	$< retained-target-pages
+	$< render-to-mip
+	$< cube-mips
+	$< binding-reuse
+	$< cube-map-reuse | RECOMP_WRITE_TRACKER=async
+	$< cube-redraw | RECOMP_WRITE_TRACKER=async
+	$< cube-array | RECOMP_VK_DISABLE_OPTIONAL=1
+	$< cube-view-types | RECOMP_SHADER_EMITTER=shaderc
+	$< alpha-compare
+	$< array-slice-2d-view
+	$< depth-clear-layers
+	$< depth-array-views | RECOMP_VK_HIDE=depthBiasControl
+	$< color-array-views
+	$< sparse-color-exports
+	$< polygon-offset | RECOMP_VK_DISABLE_OPTIONAL=1 | RECOMP_VK_HIDE=depthBiasControl
+	    | RECOMP_VK_HIDE=floatRepresentation | RECOMP_VK_HIDE=floatRepresentation,VK_FORMAT_D24_UNORM_S8_UINT
+	$< masked-target-store
+	RECOMP_VK_READBACK_STRICT=0 $< cpu-overlap-write
+	$< cpu-color-read
+	env -u RECOMP_VK_GPU_DETILE $< tiled-texture-upload
+	RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
+	RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
+	$< dirty-texture-levels | RECOMP_VK_GPU_DETILE=0 | RECOMP_VK_GPU_DETILE=1
+	$< device-capabilities | RECOMP_VK_DISABLE_OPTIONAL=1 | RECOMP_VK_HIDE=shaderClipDistance
+	$< tiling-parity
+	$< texel-pipe-parity
+	$< depth-transcode
+	$< strict-readback
+	$< color-resolve
+	$< msaa-depth-readback
+	$< depth-clear-words
+	$< layered-depth-reconcile-clear
+	$< db-clear-discards-reload
+	RECOMP_VK_GPU_DETILE=1 $< by-level-mip-uploads
+	$< foreground-depth-words
+	RECOMP_VK_READBACK_STRICT=0 $< depth-clear-replaced-target
+	$< foreground-surfaces
+	$< foreground-msaa
+	$< foreground-msaa-raw-depth
+	$< osscreen
+	$< cpu-scan-after-draw
+	$< cpu-scan-reuse
+	$< tracked-page-ranges | RECOMP_WRITE_TRACKER=async
+	$< tracked-arena | RECOMP_WRITE_TRACKER=async
+	$< ordered-texture-watches | RECOMP_WRITE_TRACKER=async
+	$< lazy-uniform-invalidation | RECOMP_WRITE_TRACKER=async
+	$< hot-page-disarmament | RECOMP_WRITE_TRACKER=async
+	$< staged-guest-read
+	$< tiered-sync-uffd | RECOMP_WRITE_TRACKER=async
+	$< stream-capture
+	$< async-stream-capture
+	$< stream-out-gpu-resident
+	$< stream-statistics
+	$< geometry-rings
+	$< geometry-high-ring
 endef
 ifeq ($(shell uname -s),Linux)
 define RASTER_CASES_LINUX
 
-	RECOMP_VK_VALIDATION=1 $< small-target-tiling
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< shader-failure
-	RECOMP_VK_VALIDATION=1 $< pipeline-libraries
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< pipeline-libraries
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_TEST_SMALL_CACHE=1 $< program-retention
-	python3 gx2_vk_prewarm_test.py $<
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< async-shader-failure
-	RECOMP_VK_VALIDATION=1 $< discarded-recording
-	RECOMP_VK_VALIDATION=1 $< discarded-ownership
-	RECOMP_VK_VALIDATION=1 $< discarded-face-redraw
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< discarded-face-redraw
-	RECOMP_VK_VALIDATION=1 $< interrupted-flush
-	RECOMP_VK_VALIDATION=1 $< ordered-crops
-	RECOMP_VK_VALIDATION=1 $< completion-event
-	RECOMP_VK_VALIDATION=1 $< foreground-completion
-	RECOMP_VK_VALIDATION=1 $< occlusion-event
-	RECOMP_VK_VALIDATION=1 $< async-occlusion
-	RECOMP_VK_VALIDATION=1 $< occlusion-reset
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< occlusion-unavailable
-	RECOMP_VK_VALIDATION=1 $< pending-shutdown
-	RECOMP_VK_VALIDATION=1 $< pending-shutdown-write
-	RECOMP_VK_VALIDATION=1 $< shutdown-owner
-	RECOMP_VK_VALIDATION=1 $< shutdown-tracked-watches
+	$< small-target-tiling
+	RECOMP_SHADER_EMITTER=shaderc $< shader-failure
+	$< pipeline-libraries | RECOMP_VK_DISABLE_OPTIONAL=1
+	RECOMP_VK_TEST_SMALL_CACHE=1 $< program-retention
+	RECOMP_VK_VALIDATION=0 python3 gx2_vk_prewarm_test.py $<
+	RECOMP_SHADER_EMITTER=shaderc $< async-shader-failure
+	$< discarded-recording
+	$< discarded-ownership
+	$< discarded-face-redraw | RECOMP_WRITE_TRACKER=async
+	$< interrupted-flush
+	$< ordered-crops
+	$< completion-event
+	$< foreground-completion
+	$< occlusion-event
+	$< async-occlusion
+	$< occlusion-reset
+	RECOMP_VK_DISABLE_OPTIONAL=1 $< occlusion-unavailable
+	$< pending-shutdown
+	$< pending-shutdown-write
+	$< shutdown-owner
+	$< shutdown-tracked-watches
 endef
 endif
 
