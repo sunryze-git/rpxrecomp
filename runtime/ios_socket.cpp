@@ -435,26 +435,31 @@ int32_t run_blocking(const std::shared_ptr<Waits> &waits, std::function<int32_t(
     return ios::kKeep;
 }
 
-// Waits until the socket is ready for `events` (poll's), for at most timeout_ms (negative: no
-// limit). Returns the events that are ready, 0 on timeout, or -1 once the socket is closed.
-int wait_ready(const net::HostSocket &socket, short events, int timeout_ms) {
-    auto start = std::chrono::steady_clock::now();
-    for (;;) {
-        if (socket.closed) return -1;
-        int slice = 100;
-        if (timeout_ms >= 0) {
-            auto spent =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-            if (spent >= timeout_ms) return 0;
-            slice = std::min<int>(slice, timeout_ms - spent);
-        }
+// Waits until the socket is ready for `events` (poll's) or has failed; false once it is closed.
+bool wait_ready(const net::HostSocket &socket, short events) {
+    while (!socket.closed) {
         pollfd entry{};
         entry.fd = socket.fd;
         entry.events = events;
-        int ready = net::poll(&entry, 1, slice);
-        if (ready > 0) return entry.revents;
-        if (ready < 0 && net::socket_errno() != EINTR) return POLLERR;
+        // A short poll, so that a close is noticed.
+        int ready = net::poll(&entry, 1, 100);
+        if (ready > 0 || (ready < 0 && net::socket_errno() != EINTR)) return true;
     }
+    return false;
+}
+
+// Has a host thread repeat `attempt` as the socket gets ready, until it no longer answers -EAGAIN.
+int32_t retry_when_ready(const Session &session, std::shared_ptr<net::HostSocket> socket, short events, auto attempt,
+                         std::function<int32_t(int32_t)> finish) {
+    return run_blocking(
+        session.waits,
+        [socket = std::move(socket), events, attempt] {
+            for (;;) {
+                if (!wait_ready(*socket, events)) return kWaitAborted;
+                if (int32_t result = attempt(); result != -EAGAIN) return result;
+            }
+        },
+        std::move(finish));
 }
 
 class Socket : public ios::Device {
@@ -517,7 +522,7 @@ class Socket : public ios::Device {
         return run_blocking(
             session.waits,
             [socket] {
-                if (wait_ready(*socket, POLLOUT, -1) < 0) return kWaitAborted;
+                if (!wait_ready(*socket, POLLOUT)) return kWaitAborted;
                 int error = 0;
                 socklen_t length = sizeof error;
                 ::getsockopt(socket->fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length);
@@ -551,16 +556,7 @@ class Socket : public ios::Device {
         };
         int32_t result = attempt();
         if (result != -EAGAIN || socket->nonblocking) return finish(result);
-        return run_blocking(
-            session.waits,
-            [socket, attempt] {
-                for (;;) {
-                    if (wait_ready(*socket, POLLIN, -1) < 0) return kWaitAborted;
-                    int32_t result = attempt();
-                    if (result != -EAGAIN) return result;
-                }
-            },
-            finish);
+        return retry_when_ready(session, socket, POLLIN, attempt, finish);
     }
 
     int32_t bind(Session &session, uint32_t block) {
@@ -616,16 +612,7 @@ class Socket : public ios::Device {
         };
         int32_t result = attempt();
         if (result != -EAGAIN || socket->nonblocking || (flags & kMsgDontWait)) return finish(result);
-        return run_blocking(
-            session.waits,
-            [socket, attempt] {
-                for (;;) {
-                    if (wait_ready(*socket, POLLIN, -1) < 0) return kWaitAborted;
-                    int32_t result = attempt();
-                    if (result != -EAGAIN) return result;
-                }
-            },
-            finish);
+        return retry_when_ready(session, socket, POLLIN, attempt, finish);
     }
 
     // send and sendto: the request {fd, flags[, sockaddr, address length]}, then three data vectors.
@@ -673,16 +660,7 @@ class Socket : public ios::Device {
         int32_t result = attempt();
         bool done = result != -EAGAIN || state->sent == state->data.size();
         if (done || socket->nonblocking || (flags & kMsgDontWait)) return finish(result);
-        return run_blocking(
-            session.waits,
-            [socket, attempt] {
-                for (;;) {
-                    if (wait_ready(*socket, POLLOUT, -1) < 0) return kWaitAborted;
-                    int32_t result = attempt();
-                    if (result != -EAGAIN) return result;
-                }
-            },
-            finish);
+        return retry_when_ready(session, socket, POLLOUT, attempt, finish);
     }
 
     int32_t select(Session &session, uint32_t block, uint32_t answer) {
