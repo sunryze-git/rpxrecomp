@@ -159,7 +159,7 @@ below run from the repository root. Use `make shell` for host and graphics tests
 | Image comparisons or renderer test scripts | `make -C tests check-shot-diff check-conformance-tools` |
 | Console behavior test or its comparison | `make -C tests check-behavior` |
 | Test bench and agent hooks | `make -C tests check-bench check-guard-tool` |
-| Vulkan renderer or shader translation | `make -C tests check-vulkan` and the [graphics tests](docs/graphics.md#tests) |
+| Vulkan renderer or shader translation | `make -C tests check-vulkan check-shader-hashes` and the [graphics tests](docs/graphics.md#tests) |
 | Runtime or UI | `make test` and a manual check of the affected behavior |
 
 For local iteration, `scripts/check.sh --changed` checks the diff from the merge base with

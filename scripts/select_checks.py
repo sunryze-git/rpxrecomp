@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 
-GRAPHICS = {"check-vulkan", "check-surface", "check-hash", "check-latte", "check-shader-files"}
+GRAPHICS = {"check-vulkan", "check-surface", "check-hash", "check-latte", "check-shader-files", "check-shader-hashes"}
 # Only map tests with a known run recipe. A binary target alone would just build the test.
 TESTS = {
     f"tests/{name}_test.{extension}": "check-" + name.replace("_", "-")
@@ -22,6 +22,8 @@ TESTS.update(
         "tests/bench_monitor_test.py": "check-bench",
         "tests/check_changed_test.py": "check-changed-select",
         "tests/display_test.cpp": "check-vulkan-hle",
+        "tests/shader_hash_test.cpp": "check-shader-hashes",
+        "tests/shader_hashes.txt": "check-shader-hashes",
         "tests/gx2_renderer_test.cpp": "check-surface",
         "tests/gx2_page_table_test.cpp": "check-hash",
         "tests/gx2_vk_plan_test.cpp": "check-vulkan-plan",

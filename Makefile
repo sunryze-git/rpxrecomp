@@ -64,7 +64,8 @@ CORE_CHECKS := check-ppc-helpers check-hash check-asan check-shot-diff check-con
 CORE_RUST_CHECKS := check-ppc-diff check-setup check-compile check-microbench
 # The rest of `check` except check-vulkan. These need the host's libraries, but no GPU.
 HOST_CHECKS := check-units check-ui check-latte check-rpx-source check-import-trace check-input check-fs check-h264 check-ndm check-offline \
-	check-package check-ppc-interpreter check-shader-files check-surface check-host-workers check-compare-vtx check-shell
+	check-package check-ppc-interpreter check-shader-files check-shader-hashes check-surface check-host-workers check-compare-vtx \
+	check-shell
 .PHONY: core-build core-rust core-checks core-rust-checks test-host
 test-host:
 	@$(MAKE) --no-print-directory -k -j$(JOBS) --output-sync=target -C tests $(HOST_CHECKS)

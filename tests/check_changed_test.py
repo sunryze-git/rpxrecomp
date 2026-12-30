@@ -21,6 +21,7 @@ class Selection(unittest.TestCase):
             "check-bench": ["scripts/bench.py", "tests/bench_test.py", "tests/bench_monitor_test.py"],
             "check-hash": ["tests/hash_test.cpp", "tests/gx2_page_table_test.cpp"],
             "check-surface": ["tests/surface_test.cpp", "tests/gx2_renderer_test.cpp"],
+            "check-shader-hashes": ["tests/shader_hash_test.cpp", "tests/shader_hashes.txt"],
             "check-modstore": ["tests/modstore_test.cpp"],
             "check-shot-diff": ["tests/shot_diff_test.py"],
             "check-vulkan-plan": ["tests/gx2_vk_plan_test.cpp"],
@@ -65,9 +66,7 @@ class Selection(unittest.TestCase):
     def test_graphics(self):
         for path in ["runtime/gx2_vk_device.cpp", "runtime/latte_cp.h", "runtime/shader_files.cpp"]:
             with self.subTest(path=path):
-                self.assertEqual(
-                    select([path]), {"check-vulkan", "check-surface", "check-hash", "check-latte", "check-shader-files"}
-                )
+                self.assertEqual(select([path]), GRAPHICS)
 
     def test_union_and_docs(self):
         docs = ["docs/usage.md", "README.md", "AGENTS.md", "CONTRIBUTING.md"]

@@ -590,6 +590,30 @@ Checks shader ABI reflection, raster readbacks, descriptor lifetimes and both sc
 - CI runs this suite on lavapipe. In a container, allow `userfaultfd`: a default seccomp profile blocks it,
   and the cases that need write tracking then fail.
 
+### Translator output check
+
+```sh
+make -C tests check-shader-hashes
+```
+
+Translates the cases of the [conformance](../tests/conformance/README.md) suites, which the scripts there generate,
+and compares a hash of each case's SPIR-V with [tests/shader_hashes.txt](../tests/shader_hashes.txt). It needs no GPU
+and no console results. A change in what the direct emitter writes fails it and names the cases. It does not say
+whether the output is right.
+
+After an intended change, update the table and commit it with the change:
+
+```sh
+make -C tests update-shader-hashes
+```
+
+- Each case is translated twice, without and with the optional driver features the emitter uses. Fast math, exact
+  multiply-add, minor-axis texture coordinates and specialized fetch formats stay off.
+- The table holds what GCC for x86-64 builds write, as CI does. GCC for ARM64 and Clang order the same SPIR-V
+  differently, so the check skips there.
+- It hashes SPIR-V because drawn pixels differ between drivers and CPUs, and the vertex suites cannot be drawn
+  without console results.
+
 ### Screenshot comparison
 
 Compare the screenshots of two builds with the [test bench](bench.md):

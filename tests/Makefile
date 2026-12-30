@@ -24,7 +24,7 @@ $(BUILD)/%_test $(BUILD)/%_test_tsan: private LIBS += -fuse-ld=mold
 endif
 endif
 
-CHECKS := vulkan ui latte units fsa-races threads contexts sched-races switch-races shader-files rpx-source \
+CHECKS := vulkan ui latte units fsa-races threads contexts sched-races switch-races shader-files shader-hashes rpx-source \
     import-trace input fs h264 ndm offline platform package ppc-diff ppc-interpreter ppc-helpers hash surface \
     host-workers shot-diff conformance-tools compare-vtx clean-stale spike bench guard-tool behavior skip-host \
     host-header setup compile shell changed-select windows asan microbench
@@ -32,7 +32,7 @@ check: $(CHECKS:%=check-%)
 .PHONY: check $(CHECKS:%=check-%) check-vulkan-plan check-vulkan-raster check-vulkan-replay \
     check-vulkan-zero-alloc check-vulkan-upload check-vulkan-hle check-draw-lookups check-vulkan-resources \
     check-microbench-gpu check-mods check-modstore check-modcatalog check-console-cli check-latte-menu \
-    check-conformance bench-cpu bench-sched bench-gpu bench-vk-native
+    check-conformance update-shader-hashes bench-cpu bench-sched bench-gpu bench-vk-native
 
 # What each variant of the objects adds to CXXFLAGS.
 SECTIONS := -ffunction-sections -fdata-sections
@@ -536,6 +536,18 @@ $(BUILD)/gx2_vk_display_test: $(call vk,$(DISPLAY_FIXTURES) runtime/gx2_vk_scan 
     $(call obj,runtime/gx2_surface $(PLATFORM))
 $(BUILD)/display_test: $(call vk,display_test runtime/gx2_vk_host $(DEVICE)) $(call obj,$(MODS))
 $(BUILD)/gx2_shader_abi_test: $(call vk,gx2_shader_abi_test gx2_shader_reflect $(SHADERS))
+
+# A hash of the SPIR-V of every conformance case (docs/graphics.md#translator-output-check).
+SHADER_SUITES := $(BUILD)/shader-hashes
+SHADER_HASHES = $(RM) $(SHADER_SUITES)/*.suite && \
+    $(foreach g,alu tex vtx coverage attachments geometry,python3 conformance/gen_$(g).py $(SHADER_SUITES) >/dev/null &&) \
+    $< shader_hashes.txt $(SHADER_SUITES)
+check-shader-hashes: $(BUILD)/shader_hash_test
+	$(SHADER_HASHES)
+update-shader-hashes: $(BUILD)/shader_hash_test
+	$(SHADER_HASHES) --update
+$(BUILD)/shader_hash_test: $(call vk,shader_hash_test $(SHADERS))
+$(BUILD)/shader_hash_test: private LIBS += $(call pkg-libs,shaderc libcrypto)
 
 # UI and storage.
 
