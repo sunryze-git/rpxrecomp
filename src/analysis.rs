@@ -1,8 +1,9 @@
 //! Function discovery: entry points, jump tables and per-function instruction sets.
 
 use crate::ppc::{self, Flow};
-use crate::rpx::{Rpx, SHT_PROGBITS, Section};
+use crate::rpx::{Rpx, SHT_PROGBITS};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 pub struct Function {
     pub entry: u32,
@@ -12,8 +13,53 @@ pub struct Function {
     pub labels: BTreeSet<u32>,
 }
 
+/// The words of the code sections, one section after another.
+struct Code {
+    /// Each section's address and the indices of its words.
+    sections: Vec<(u32, Range<usize>)>,
+    words: Vec<u32>,
+}
+
+impl Code {
+    fn new(rpx: &Rpx) -> Code {
+        let mut code = Code {
+            sections: Vec::new(),
+            words: Vec::new(),
+        };
+        for section in rpx.sections.iter().filter(|s| s.is_code()) {
+            let start = code.words.len();
+            let addr = section.addr.next_multiple_of(4);
+            let aligned = section.data.get((addr - section.addr) as usize..);
+            let words = aligned.unwrap_or_default().as_chunks::<4>().0;
+            code.words
+                .extend(words.iter().map(|word| u32::from_be_bytes(*word)));
+            code.sections.push((addr, start..code.words.len()));
+        }
+        code
+    }
+
+    fn index(&self, addr: u32) -> Option<usize> {
+        if addr & 3 != 0 {
+            return None;
+        }
+        self.sections.iter().find_map(|(start, words)| {
+            let at = words.start + (addr.checked_sub(*start)? / 4) as usize;
+            (at < words.end).then_some(at)
+        })
+    }
+
+    /// Each word's address and value, in the order of the indices.
+    fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.sections.iter().flat_map(|(start, words)| {
+            let words = self.words[words.clone()].iter().enumerate();
+            words.map(move |(n, &word)| (start + 4 * n as u32, word))
+        })
+    }
+}
+
 pub struct Program<'a> {
     pub rpx: &'a Rpx,
+    code: Code,
     pub entries: BTreeSet<u32>,
     /// Address of a `bctr` to its possible destinations.
     pub switches: HashMap<u32, Vec<u32>>,
@@ -22,14 +68,10 @@ pub struct Program<'a> {
 
 impl<'a> Program<'a> {
     pub fn word(&self, addr: u32) -> Option<u32> {
-        self.word_in(addr, Section::is_code)
+        self.code.index(addr).map(|at| self.code.words[at])
     }
 
     fn data_word(&self, addr: u32) -> Option<u32> {
-        self.word_in(addr, |s| s.is_loaded() && s.kind == SHT_PROGBITS)
-    }
-
-    fn word_in(&self, addr: u32, holds: impl Fn(&Section) -> bool) -> Option<u32> {
         if addr & 3 != 0 {
             return None;
         }
@@ -37,21 +79,10 @@ impl<'a> Program<'a> {
             .rpx
             .sections
             .iter()
-            .find(|s| holds(s) && s.contains(addr))?;
+            .find(|s| s.is_loaded() && s.kind == SHT_PROGBITS && s.contains(addr))?;
         let at = (addr - section.addr) as usize;
         let bytes = section.data.get(at..at + 4)?;
         Some(u32::from_be_bytes(bytes.try_into().unwrap()))
-    }
-
-    fn code_addresses(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.rpx
-            .sections
-            .iter()
-            .filter(|s| s.is_code())
-            .flat_map(|s| {
-                let words = s.data.as_chunks::<4>().0.iter().enumerate();
-                words.map(move |(n, bytes)| (s.addr + 4 * n as u32, u32::from_be_bytes(*bytes)))
-            })
     }
 
     /// `host_entries` are addresses the host calls or replaces, which must start functions even
@@ -59,6 +90,7 @@ impl<'a> Program<'a> {
     pub fn analyze(rpx: &'a Rpx, host_entries: &BTreeSet<u32>) -> Program<'a> {
         let mut program = Program {
             rpx,
+            code: Code::new(rpx),
             entries: BTreeSet::new(),
             switches: HashMap::new(),
             functions: Vec::new(),
@@ -87,13 +119,20 @@ impl<'a> Program<'a> {
             .iter()
             .map(|&entry| (entry, Default::default()))
             .collect();
-        for (&addr, owner) in &reach.owners {
-            functions.get_mut(&owner.unwrap()).unwrap().0.insert(addr);
+        for ((addr, _), &owner) in self.code.iter().zip(&reach.owners) {
+            match owner {
+                Owner::Unreached => {}
+                Owner::One(entry) => {
+                    functions.get_mut(&entry).unwrap().0.insert(addr);
+                }
+                Owner::Shared => unreachable!("shared code without a shared label"),
+            }
         }
-        for (from, to) in reach.branches {
-            let owner = reach.owners[&from];
-            if reach.owners.get(&to) == Some(&owner) {
-                functions.get_mut(&owner.unwrap()).unwrap().1.insert(to);
+        for &(from, to) in &reach.branches {
+            if let Owner::One(entry) = reach.owner(from)
+                && reach.owner(to) == Owner::One(entry)
+            {
+                functions.get_mut(&entry).unwrap().1.insert(to);
             }
         }
         self.functions = functions
@@ -116,7 +155,8 @@ impl<'a> Program<'a> {
         let mut inline_tables = BTreeSet::new();
         let mut matched = BTreeSet::new();
         let sites: Vec<u32> = self
-            .code_addresses()
+            .code
+            .iter()
             .filter(|&(_, w)| w == ppc::BCTR)
             .map(|(a, _)| a)
             .collect();
@@ -579,7 +619,7 @@ impl<'a> Program<'a> {
                 .map(|e| e.addr),
         );
         entries.extend(self.rpx.landing_pads.values());
-        for (addr, word) in self.code_addresses() {
+        for (addr, word) in self.code.iter() {
             if let Flow::Call(target) | Flow::CondCall(target) = ppc::flow(word, addr)
                 && target != addr + 4
                 && !self.rpx.import_branches.contains_key(&addr)
@@ -636,20 +676,30 @@ impl<'a> Program<'a> {
     /// on the function, except that one can pass its own entry, which it has already visited. So
     /// all that follows shared code is shared too, and a walk can stop there: no address is
     /// followed more than twice.
-    fn reach(&self) -> Reach {
-        let mut reach = Reach::default();
+    fn reach(&self) -> Reach<'_> {
+        let mut reach = Reach {
+            code: &self.code,
+            owners: vec![Owner::Unreached; self.code.words.len()],
+            branches: Vec::new(),
+        };
+        let mut is_entry = vec![false; self.code.words.len()];
+        for &entry in &self.entries {
+            is_entry[self.code.index(entry).unwrap()] = true;
+        }
         for &entry in &self.entries {
             let mut pending = vec![entry];
             while let Some(start) = pending.pop() {
                 let mut addr = start;
-                while addr == entry || !self.entries.contains(&addr) {
-                    let Some(word) = self.word(addr) else { break };
-                    match reach.owners.get(&addr) {
-                        None => reach.owners.insert(addr, Some(entry)),
-                        Some(&Some(owner)) if owner != entry => reach.owners.insert(addr, None),
+                while let Some(at) = self.code.index(addr) {
+                    if addr != entry && is_entry[at] {
+                        break;
+                    }
+                    reach.owners[at] = match reach.owners[at] {
+                        Owner::Unreached => Owner::One(entry),
+                        Owner::One(other) if other != entry => Owner::Shared,
                         _ => break,
                     };
-                    let falls_through = self.step(addr, word, |target| {
+                    let falls_through = self.step(addr, self.code.words[at], |target| {
                         reach.branches.push((addr, target));
                         pending.push(target);
                     });
@@ -664,16 +714,29 @@ impl<'a> Program<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Owner {
+    Unreached,
+    /// The only entry that reaches the word.
+    One(u32),
+    Shared,
+}
+
 /// The code a program's entries reach.
-#[derive(Default)]
-struct Reach {
-    /// The only entry that reaches an address, or None when several do.
-    owners: HashMap<u32, Option<u32>>,
+struct Reach<'a> {
+    code: &'a Code,
+    /// Who reaches each word of the code.
+    owners: Vec<Owner>,
     /// Branches inside functions: the address of each and its target.
     branches: Vec<(u32, u32)>,
 }
 
-impl Reach {
+impl Reach<'_> {
+    fn owner(&self, addr: u32) -> Owner {
+        let at = self.code.index(addr);
+        at.map_or(Owner::Unreached, |at| self.owners[at])
+    }
+
     /// Labels whose code is also part of another function. Promoting them to
     /// functions keeps each instruction in one function. A label branched to only from
     /// shared code waits for a later round, since promoting the shared code's own entry
@@ -682,9 +745,9 @@ impl Reach {
         let mut shared = BTreeSet::new();
         let mut entered = BTreeSet::new();
         for (from, to) in &self.branches {
-            if self.owners.get(to) == Some(&None) {
+            if self.owner(*to) == Owner::Shared {
                 shared.insert(*to);
-                if self.owners[from].is_some() {
+                if self.owner(*from) != Owner::Shared {
                     entered.insert(*to);
                 }
             }
@@ -1513,6 +1576,7 @@ mod tests {
     ) -> Program<'a> {
         Program {
             rpx,
+            code: Code::new(rpx),
             entries: entries.clone(),
             switches: switches.clone(),
             functions: Vec::new(),
@@ -1521,6 +1585,17 @@ mod tests {
 
     fn branch(from: u32, to: u32) -> u32 {
         0x4800_0000 | to.wrapping_sub(from) & 0x03FF_FFFC
+    }
+
+    #[test]
+    fn code_in_an_unaligned_section_is_found() {
+        const BLR: u32 = 0x4E80_0020;
+        let mut rpx = Rpx::from_code(0x1001, 0x1004, &[0]);
+        rpx.sections[0].data = [&[0; 3][..], &BLR.to_be_bytes()].concat();
+        rpx.sections[0].size = 7;
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        assert_eq!(program.word(0x1004), Some(BLR));
+        assert_eq!(program.functions[0].body, BTreeSet::from([0x1004]));
     }
 
     /// Dense random branches cover shared tails, loops to an entry, nested shared labels and code
