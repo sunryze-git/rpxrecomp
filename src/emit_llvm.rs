@@ -1,6 +1,6 @@
 //! Lowers PowerPC functions to textual LLVM IR, which is the same for every target (@arm64 in llvm_helpers.ll).
 use crate::analysis::{Function, Program};
-use crate::ir::{Address, Binary, Instruction, Leaf, Op, Operand};
+use crate::ir::{Address, Binary, Op, Operand};
 use crate::ppc::{self, Flow, Insn};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -101,8 +101,9 @@ struct SyncPoint {
 
 pub struct Body {
     builder: Builder,
-    helpers: String,
     promoted: BTreeSet<u32>,
+    /// A few instructions that only enter and return.
+    small: bool,
     /// The function goes through a slot, so that a hook can replace it.
     hooked: bool,
 }
@@ -118,7 +119,13 @@ impl Body {
         let b = &self.builder;
         let mut refs = b.refs.clone();
         let mut direct_refs = BTreeSet::new();
-        let attr = if b.fp { " strictfp" } else { "" };
+        // What a strictfp function is inlined into must be strictfp too.
+        let fp = b.fp
+            || b.events.iter().any(|point| {
+                matches!(point.boundary, Boundary::Direct(t)
+                    if direct.inline.get(&t).is_some_and(|callee| callee.fp))
+            });
+        let attr = if fp { " strictfp" } else { "" };
         let mut r = Render {
             out: b.prelude.clone(),
             next: b.next,
@@ -149,7 +156,7 @@ impl Body {
             .fold(in_mask, |m, (&o, _)| m | slot(o));
         for point in &b.events {
             if let Boundary::Direct(t) = point.boundary
-                && let Some(sig) = direct.0.get(&t)
+                && let Some(sig) = direct.sigs.get(&t)
             {
                 written_mask |= sig.out_mask;
             }
@@ -182,7 +189,7 @@ impl Body {
                     r.save(dirty & written_mask & !out_mask, false);
                     r.ret(my_sig);
                 }
-                Boundary::Direct(t) => match (direct.0.get(&t), reload) {
+                Boundary::Direct(t) => match (direct.sigs.get(&t), reload) {
                     (Some(sig), false) => {
                         direct_refs.insert(t);
                         let flush = dirty & sig.effects.inputs & !sig.in_mask;
@@ -233,12 +240,15 @@ impl Body {
         }
         r.out.push_str(&b.code[prev..]);
         r.out.push_str("}\n");
-        r.out.push_str(&self.helpers);
         Rendered {
-            code: r.out,
+            code: if fp {
+                r.out
+            } else {
+                r.out.replace(" strictfp", "")
+            },
             refs,
             direct_refs,
-            fp: b.fp,
+            fp,
         }
     }
 }
@@ -257,16 +267,6 @@ struct DirectSig {
     out_regs: Vec<u32>,
     in_mask: u128,
     out_mask: u128,
-}
-
-/// The type a function returns these registers in.
-fn return_type(registers: &[u32]) -> String {
-    match registers {
-        [] => "void".to_string(),
-        [one] => ty(*one).to_string(),
-        [a, b] => format!("{{{},{}}}", ty(*a), ty(*b)),
-        _ => unreachable!(),
-    }
 }
 
 impl DirectSig {
@@ -315,7 +315,25 @@ impl DirectSig {
     }
 
     fn ret_ty(&self) -> String {
-        return_type(&self.out_regs)
+        match self.out_regs[..] {
+            [] => "void".to_string(),
+            [one] => ty(one).to_string(),
+            [a, b] => format!("{{{},{}}}", ty(a), ty(b)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Whether all that the function may read or change travels in the call.
+    fn carries_all(&self) -> bool {
+        self.effects.inputs & !self.in_mask == 0 && self.effects.clobbers & !self.out_mask == 0
+    }
+
+    /// The direct entry's `define` line after its linkage.
+    fn definition(&self, entry: u32, inline: bool, fp: bool) -> String {
+        let inline = if inline { " alwaysinline" } else { "" };
+        let attr = if fp { " strictfp" } else { "" };
+        let (ret, params) = (self.ret_ty(), self.param_defs());
+        format!("fastcc {ret} @direct_{entry:08X}({params}){inline}{attr} {{")
     }
 
     fn param_types(&self) -> String {
@@ -463,8 +481,11 @@ impl<'a> Render<'a> {
     }
 }
 
-#[derive(Default)]
-pub struct DirectEntries(BTreeMap<u32, DirectSig>);
+pub struct DirectEntries {
+    sigs: BTreeMap<u32, DirectSig>,
+    /// The entries that each file calling them defines too, for LLVM to inline.
+    inline: BTreeMap<u32, Rendered>,
+}
 
 #[derive(Default)]
 pub struct Chunk {
@@ -492,11 +513,7 @@ impl Chunk {
                 }
             })
             .sum();
-        self.bytes += b.code.len()
-            + body.helpers.len()
-            + 48 * b.regs.len()
-            + 20 * body.promoted.len()
-            + 60 * transfers;
+        self.bytes += b.code.len() + 48 * b.regs.len() + 20 * body.promoted.len() + 60 * transfers;
         self.bodies.insert(entry, body);
     }
 
@@ -559,7 +576,21 @@ impl Chunk {
                 (entry, DirectSig::from_effects(effects, regs, written))
             })
             .collect();
-        DirectEntries(sigs)
+        let mut direct = DirectEntries {
+            sigs,
+            inline: BTreeMap::new(),
+        };
+        for (&entry, body) in chunks.iter().flat_map(|chunk| &chunk.bodies) {
+            // Inlining a function that passes values through the context grows the code.
+            if body.small
+                && let Some(sig) = direct.sigs.get(&entry)
+                && sig.carries_all()
+            {
+                let rendered = body.render(&direct, Some(sig));
+                direct.inline.insert(entry, rendered);
+            }
+        }
+        direct
     }
     pub fn finish(&self, direct: &DirectEntries) -> String {
         let mut code = String::with_capacity(self.bytes);
@@ -568,7 +599,7 @@ impl Chunk {
         let mut external = BTreeSet::new();
         let mut hosts = BTreeSet::new();
         for (&entry, body) in &self.bodies {
-            let my_sig = direct.0.get(&entry);
+            let my_sig = direct.sigs.get(&entry);
             let scope = body.builder.scope;
             let mut prefix = "fn";
             if body.hooked {
@@ -622,18 +653,11 @@ impl Chunk {
                     }
                     code.push_str("  ret void\n}\n");
                 }
-                writeln!(
-                    code,
-                    "define hidden fastcc {ret_ty} @direct_{entry:08X}({}){attr} {{",
-                    sig.param_defs()
-                )
-                .unwrap();
+                let inline = direct.inline.contains_key(&entry);
+                let definition = sig.definition(entry, inline, body.fp);
+                writeln!(code, "define hidden {definition}").unwrap();
             }
-            if body.fp {
-                code.push_str(&body.code);
-            } else {
-                code.push_str(&body.code.replace(" strictfp", ""));
-            }
+            code.push_str(&body.code);
         }
         for name in hosts {
             writeln!(code, "declare void @{name}(ptr)").unwrap();
@@ -643,7 +667,13 @@ impl Chunk {
         }
         for t in external {
             if !defs.contains(&format!("fn_{t:08X}")) {
-                let sig = &direct.0[&t];
+                let sig = &direct.sigs[&t];
+                if let Some(callee) = direct.inline.get(&t) {
+                    let definition = sig.definition(t, true, callee.fp);
+                    writeln!(code, "define available_externally hidden {definition}").unwrap();
+                    code.push_str(&callee.code);
+                    continue;
+                }
                 writeln!(
                     code,
                     "declare hidden fastcc {} @direct_{t:08X}({})",
@@ -1444,7 +1474,7 @@ impl Builder {
         self.write(709, "i8", &ov);
         self.write(708, "i8", &so);
     }
-    /// Lowers what `Instruction::decode` leaves. Returns None for an instruction that is not
+    /// Lowers what `Op::decode` leaves. Returns None for an instruction that is not
     /// supported, before it writes any code.
     fn extra(&mut self, pc: u32, i: Insn) -> Option<()> {
         let (d, a, b, x) = (i.d(), i.a(), i.b(), i.xo());
@@ -2205,98 +2235,6 @@ impl Builder {
             _ => unreachable!(),
         }
     }
-    fn specialize(&mut self, leaf: Leaf, name: &str, helpers: &mut String) {
-        let mut callee = Builder::default();
-        self.fp |= leaf.fp;
-        let attr = if leaf.fp { " strictfp" } else { "" };
-        let stores = leaf
-            .ops
-            .iter()
-            .any(|(_, _, op)| matches!(op, Op::Memory { store: true, .. }));
-        let mut params = String::from(if stores {
-            "ptr noalias %c, ptr %mem"
-        } else {
-            "ptr noalias %c, ptr noalias %mem"
-        });
-        let mut args = String::from("ptr %c, ptr %mem");
-        for &off in &leaf.live_in {
-            let t = ty(off);
-            write!(params, ", {t} %in{off}").unwrap();
-            write!(args, ", {t} {}", self.read(off, t)).unwrap();
-            callee.write_slot(off, t, &format!("%in{off}"));
-        }
-        writeln!(callee.code, "  br label %L{}", leaf.ops[0].0).unwrap();
-        for (pc, i, op) in leaf.ops {
-            // Each instruction starts a block, so no local facts cross a join.
-            callee.reset_block_facts();
-            writeln!(callee.code, "L{pc}:").unwrap();
-            match op {
-                Op::Return => {
-                    callee.code.push_str("  br label %exit\n");
-                    continue;
-                }
-                Op::Branch(Flow::CondReturn) => {
-                    let test = callee.cond(i).unwrap();
-                    writeln!(
-                        callee.code,
-                        "  br i1 {test}, label %exit, label %L{}",
-                        pc + 4
-                    )
-                    .unwrap();
-                    continue;
-                }
-                Op::Branch(Flow::Jump(t) | Flow::CondJump(t)) => {
-                    if let Some(test) = callee.cond(i) {
-                        writeln!(
-                            callee.code,
-                            "  br i1 {test}, label %L{t}, label %L{}",
-                            pc + 4
-                        )
-                        .unwrap();
-                    } else {
-                        writeln!(callee.code, "  br label %L{t}").unwrap()
-                    }
-                    continue;
-                }
-                Op::Unknown => callee.extra(pc, i).unwrap(),
-                Op::Float { .. } | Op::Round(..) => callee.float(op),
-                _ => callee.integer(pc, op),
-            }
-            writeln!(callee.code, "  br label %L{}", pc + 4).unwrap();
-        }
-        callee.reset_block_facts();
-        callee.code.push_str("exit:\n");
-        let ret = return_type(&leaf.live_out);
-        writeln!(
-            helpers,
-            "define internal fastcc {ret} @{name}({params}){attr} {{"
-        )
-        .unwrap();
-        for off in callee.regs.keys() {
-            writeln!(helpers, "  %r{off} = alloca {}", ty(*off)).unwrap()
-        }
-        let call = format!("call fastcc {ret} @{name}({args}) strictfp");
-        let mut result = "poison".to_string();
-        if leaf.live_out.is_empty() {
-            writeln!(self.code, "  {call}").unwrap();
-            result.clear();
-        } else {
-            let value = self.value(call);
-            for (k, &off) in leaf.live_out.iter().enumerate() {
-                let t = ty(off);
-                let v = callee.read(off, t);
-                let part = if leaf.live_out.len() == 1 {
-                    result = v;
-                    value.clone()
-                } else {
-                    result = callee.value(format!("insertvalue {ret} {result}, {t} {v}, {k}"));
-                    self.value(format!("extractvalue {ret} {value}, {k}"))
-                };
-                self.write(off, t, &part);
-            }
-        }
-        writeln!(helpers, "{}  ret {ret} {result}\n}}", callee.code).unwrap();
-    }
     // An unchanged base dominates every use up to the next label, transfer,
     // reload or register definition. D-form offsets are signed 16-bit. Reject
     // low bases as well for non-stack accesses that can wrap into the core page.
@@ -2458,8 +2396,8 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
     let mut out = BTreeMap::new();
     for &pc in f.body.iter().rev() {
         let (i, _) = split_fp_record(Insn(program.word(pc).unwrap()));
-        let insn = Instruction::decode(i.0, pc);
-        let writes = match insn.op {
+        let op = Op::decode(i.0, pc);
+        let writes = match op {
             Op::Return | Op::Branch(_) | Op::Bdnz(_) | Op::Syscall => {
                 later = 0;
                 0
@@ -2487,7 +2425,7 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
                 63 if !matches!(i.xo(), 0 | 32 | 64) => 1u64 << i.d(),
                 _ => 0,
             },
-            _ => (insn.writes.0 >> 32) as u64,
+            _ => op.fp_writes(),
         };
         if later & writes != 0 {
             out.insert(pc, later & writes);
@@ -2526,14 +2464,6 @@ impl Module<'_> {
             None
         }
     }
-    /// A leaf copied into its caller would bypass the function that replaces or checks it.
-    fn can_specialize(&self, target: u32) -> bool {
-        !self.trace_pc
-            && self.jump_record(target).is_none()
-            && !self.hooks.contains(&target)
-            && !self.host_functions.contains_key(&target)
-            && !self.longjmps.contains(&target)
-    }
     /// GCC's __builtin_eh_return adjusts the restored stack by r10, right before it returns.
     fn is_eh_return(&self, f: &Function, pc: u32) -> bool {
         !self.program.rpx.landing_pads.is_empty()
@@ -2560,7 +2490,7 @@ fn split_fp_record(i: Insn) -> (Insn, bool) {
 /// Whether an instruction that does not branch has a translation. The program ends at any other.
 pub fn supports(word: u32) -> bool {
     let (i, _) = split_fp_record(Insn(word));
-    Instruction::decode(i.0, 0).op != Op::Unknown || extra_lowers(i)
+    Op::decode(i.0, 0) != Op::Unknown || extra_lowers(i)
 }
 
 fn extra_lowers(i: Insn) -> bool {
@@ -2590,8 +2520,8 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
         b.effects = Effects::ALL;
         return Body {
             builder: b,
-            helpers: String::new(),
             promoted: BTreeSet::new(),
+            small: false,
             hooked: false,
         };
     }
@@ -2601,7 +2531,6 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
     );
     b.cold_stores =
         !prefix.eq_ignore_ascii_case("mod_gx2_") && !prefix.eq_ignore_ascii_case("gx2_");
-    let mut helpers = String::new();
     b.scope = f.body.iter().any(|&pc| {
         !program.rpx.import_branches.contains_key(&pc)
             && matches!(ppc::flow(program.word(pc).unwrap(), pc),
@@ -2617,7 +2546,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
     for &pc in &f.body {
         let (i, records) = split_fp_record(Insn(program.word(pc).unwrap()));
         b.replaced = replaced.get(&pc).copied().unwrap_or_default();
-        let op = Instruction::decode(i.0, pc).op;
+        let op = Op::decode(i.0, pc);
         b.fp |= matches!(i.op(), 4 | 48..=63) || matches!(op, Op::Memory { float: true, .. });
         let next = pc + 4;
         let label = pc == entry || f.labels.contains(&pc);
@@ -2784,17 +2713,6 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     b.write(4 * d, "i32", &v);
                 }
             }
-            Op::Branch(Flow::Call(t))
-                if import.is_none()
-                    && t != next
-                    && module.can_specialize(t)
-                    && program.entries.contains(&t)
-                    && !program.rpx.landing_pads.contains_key(&pc)
-                    && let Some(leaf) = Leaf::analyze(program, t) =>
-            {
-                b.write(640, "i32", &next.to_string());
-                b.specialize(leaf, &format!("leaf_{entry}_{pc}"), &mut helpers);
-            }
             Op::Link(n, set) => {
                 let (src, dst) = if set { (4 * n, 640) } else { (640, 4 * n) };
                 let v = b.read(src, "i32");
@@ -2891,7 +2809,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     if t <= pc {
                         let memory = f.body.range(t..=pc).any(|&a| {
                             !matches!(
-                                Instruction::decode(program.word(a).unwrap(), a).op,
+                                Op::decode(program.word(a).unwrap(), a),
                                 Op::Alu(..) | Op::Rotate { .. } | Op::Bdnz(_) | Op::Mtctr(_)
                             )
                         });
@@ -2973,8 +2891,11 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
     }
     Body {
         promoted: b.promoted(),
+        small: f.body.len() <= 24
+            && b.events
+                .iter()
+                .all(|p| matches!(p.boundary, Boundary::Entry | Boundary::Return)),
         builder: b,
-        helpers,
         hooked: module.hooks.contains(&entry),
     }
 }
@@ -3008,7 +2929,7 @@ mod tests {
         let chunk = image.polling().chunk(&[]);
         let direct = Chunk::direct_entries(&[chunk]);
         for target in [0x13008, 0x13014] {
-            let sig = &direct.0[&target];
+            let sig = &direct.sigs[&target];
             let e = sig.effects;
             assert_eq!(e.inputs & 0xffff_ffff, slot(12) | slot(16));
             assert_eq!(e.clobbers, slot(12) | slot(16) | slot(640));
@@ -3032,7 +2953,7 @@ mod tests {
         let mut chunks = split(Image::new(0x11000, NESTED), 0);
         assert_eq!(chunks.len(), 3);
         let resolved = Chunk::direct_entries(&chunks);
-        let middle = &resolved.0[&0x1101c];
+        let middle = &resolved.sigs[&0x1101c];
         assert_ne!(middle.effects.inputs & slot(12), 0);
         assert_ne!(middle.effects.inputs & slot(16), 0);
         assert_ne!(middle.effects.clobbers & slot(16), 0);
@@ -3044,7 +2965,7 @@ mod tests {
         assert_eq!(middle.out_regs, vec![16]);
         // Nothing is known of a function that another module or a hook defines.
         let unknown = Chunk::direct_entries(&chunks[..2]);
-        assert!(unknown.0[&0x1101c].effects == Effects::ALL);
+        assert!(unknown.sigs[&0x1101c].effects == Effects::ALL);
         let text = chunks.remove(0).finish(&resolved);
         let (before, after) = text.split_once("call fastcc i32 @direct_0001101C").unwrap();
         // r4 (%p16) is passed and returned in registers: only its entry load touches %p16 before the call.
@@ -3069,7 +2990,7 @@ mod tests {
         let mut chunks = split(image, 0x14018);
         let direct = Chunk::direct_entries(&chunks);
         // 0x1400c reads r3 locally, so r3 is passed in a register even so.
-        assert!(direct.0[&0x1400c].in_regs.contains(&12));
+        assert!(direct.sigs[&0x1400c].in_regs.contains(&12));
         let callee_ir = chunks.remove(1).finish(&direct);
         let (before, _) = callee_ir.split_once("call void @fn_00014018").unwrap();
         // r3 was never written locally, yet must be flushed to %p12 before the call.
@@ -3105,7 +3026,7 @@ mod tests {
         assert!(!f.labels.contains(&f.entry));
         let chunk = image.chunk(&[0x15028]);
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
-        assert!(direct.0[&0x15014].in_regs.contains(&12));
+        assert!(direct.sigs[&0x15014].in_regs.contains(&12));
         let text = chunk.finish(&direct);
         let (_, body) = text.split_once("@direct_00015014(ptr noalias %c").unwrap();
         let (_, entry) = body.split_once(&format!("\nL{}:\n", 0x15014)).unwrap();
@@ -3149,7 +3070,7 @@ mod tests {
         let chunk = image.chunk(&[]);
         assert!(chunk.bodies[&0x2000].builder.tail);
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
-        assert!(!direct.0.contains_key(&0x2000));
+        assert!(!direct.sigs.contains_key(&0x2000));
         assert!(chunk.finish(&direct).contains("musttail call void "));
     }
 
@@ -3244,13 +3165,60 @@ mod tests {
         ];
         let chunk = Image::new(0x1000, &words).polling().chunk(&[]);
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
-        let sig = &direct.0[&0x1008];
+        let sig = &direct.sigs[&0x1008];
         assert!(sig.in_regs.starts_with(&[12, 16, 20, 24]) && sig.out_regs == [12, 16]);
         assert!(
             chunk
                 .finish(&direct)
                 .contains("call fastcc {i32,i32} @direct_00001008(")
         );
+    }
+
+    #[test]
+    fn small_functions_are_inlined_into_callers_in_other_files() {
+        let words = [
+            0x4800000d, // bl 0x100c
+            0x48000011, // bl 0x1014
+            0x4e800020, // blr
+            0xfc21102a, // fadd f1, f1, f2
+            0x4e800020, // blr
+            0x38a30007, // addi r5, r3, 7
+            0x4e800020, // blr
+        ];
+        let chunks: Vec<Chunk> = Image::new(0x1000, &words)
+            .bodies()
+            .into_iter()
+            .map(|(entry, body)| {
+                let mut chunk = Chunk::default();
+                chunk.add(entry, body);
+                chunk
+            })
+            .collect();
+        let direct = Chunk::direct_entries(&chunks);
+        let caller = chunks[0].finish(&direct);
+        assert!(
+            caller.contains("define available_externally hidden fastcc double @direct_0000100C(")
+        );
+        assert!(caller.contains("define hidden void @fn_00001000(ptr noalias %c) strictfp {"));
+        // r5 is returned through the context.
+        assert!(caller.contains("declare hidden fastcc void @direct_00001014("));
+
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("inline")).unwrap();
+        let file = scratch.path.join("caller.ll");
+        std::fs::write(&file, header(false) + &caller).unwrap();
+        let out = Command::new("clang")
+            .args(["-O2", "-Wno-override-module", "-S", "-emit-llvm", "-o", "-"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let optimized = String::from_utf8(out.stdout).unwrap();
+        assert!(!optimized.contains("@direct_0000100C("), "{optimized}");
+        assert!(optimized.contains("@direct_00001014("), "{optimized}");
     }
 
     /// Barriers must reach the machine code, on x86-64 and on ARM64.
@@ -3310,7 +3278,9 @@ mod tests {
             (0x4000, vec![0x4e800421, blr]),
             // fctiw f1, f2
             (0x17000, vec![0xfc20101c, blr]),
-            // Both sides of the diamond feed a two-result specialized call.
+            // A call of fadd f1, f1, f2, which is inlined.
+            (0x18000, vec![0x48000009, blr, 0xfc21102a, blr]),
+            // Both sides of the diamond feed a call.
             (
                 0x5000,
                 vec![
@@ -3385,9 +3355,6 @@ mod tests {
             }
             let mut bodies = Image::from(rpx).polling().bodies();
             let body = bodies.remove(0).1;
-            if entry == 0xd000 {
-                assert!(body.builder.code.contains("call fastcc {double,double}"))
-            }
             if entry == 0xf000 {
                 assert!(
                     !body.builder.code.contains("@widen(") && !body.builder.code.contains("@cut(")
@@ -3397,15 +3364,13 @@ mod tests {
                 assert!(!body.builder.code.contains("~{memory}"));
                 assert!(body.builder.code.contains("load atomic"));
             }
-            if entry == 0x5000 {
-                assert!(body.builder.code.contains("call fastcc {i32,i32}"))
-            }
             let mut chunk = Chunk::default();
             chunk.add(entry, body);
             for (entry, body) in bodies {
                 chunk.add(entry, body);
             }
-            ir.push_str(&chunk.finish(&DirectEntries::default()));
+            let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+            ir.push_str(&chunk.finish(&direct));
         }
         // Three results exceed the return budget. Exercise a direct bl through
         // the two-argument entry, with the canonical entry still callable.

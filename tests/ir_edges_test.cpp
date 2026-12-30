@@ -170,6 +170,10 @@ int main() {
         c.f[2] = bits_f64(0x8000000000000001ull);
         fn_00017000(&c);
         assert(f64_bits(c.f[1]) == ((mode & 3) == 3 ? 0xfff80000ffffffffull : 0xfff8000000000000ull));
+        c.f[1] = 1;
+        c.f[2] = 0x1p-60;
+        fn_00018000(&c);
+        assert(c.f[1] == ((mode & 3) == 2 ? 1 + 0x1p-52 : 1));
         c.f[2] = -0.0;
         c.p1[2] = NAN;
         c.p1[1] = f32_load_(0x7f800001);
