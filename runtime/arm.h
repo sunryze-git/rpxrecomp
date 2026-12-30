@@ -27,8 +27,15 @@ typedef void arm_func_t(ARMContext *c);
 #endif
 #define IMEM(addr) ((uint8_t *)(IOS_MEM_BASE + (uint32_t)(addr)))
 
-static inline uint32_t ild32(uint32_t a) { uint32_t v; memcpy(&v, IMEM(a), 4); return __builtin_bswap32(v); }
-static inline void ist32(uint32_t a, uint32_t v) { v = __builtin_bswap32(v); memcpy(IMEM(a), &v, 4); }
+static inline uint32_t ild32(uint32_t a) {
+    uint32_t v;
+    memcpy(&v, IMEM(a), 4);
+    return __builtin_bswap32(v);
+}
+static inline void ist32(uint32_t a, uint32_t v) {
+    v = __builtin_bswap32(v);
+    memcpy(IMEM(a), &v, 4);
+}
 
 // The host's side (iosu.cpp).
 void ios_syscall(ARMContext *c, uint32_t number);

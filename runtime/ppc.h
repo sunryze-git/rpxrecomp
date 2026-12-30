@@ -86,8 +86,8 @@ PPC_LAYOUT(offsetof(PPCContext, fiber) == 0x2D0);
 #define PPC_FIBERS 1
 PPC_LAYOUT(sizeof(jmp_buf) >= 70);
 
-#define PPC_FIBER_SAVE \
-    "mov %rbx,0(%rdi); mov %rbp,8(%rdi); mov %r12,16(%rdi); mov %r13,24(%rdi);" \
+#define PPC_FIBER_SAVE                                                           \
+    "mov %rbx,0(%rdi); mov %rbp,8(%rdi); mov %r12,16(%rdi); mov %r13,24(%rdi);"  \
     "mov %r14,32(%rdi); mov %r15,40(%rdi); lea 8(%rsp),%rax; mov %rax,48(%rdi);" \
     "mov (%rsp),%rax; mov %rax,56(%rdi); stmxcsr 64(%rdi); fnstcw 68(%rdi); xor %eax,%eax; ret"
 __attribute__((naked, noinline, returns_twice, unused)) static int ppc_fiber_save(jmp_buf *point) {
@@ -172,28 +172,59 @@ ppc_func_t *ppc_lookup(uint32_t addr);
 uint32_t *ppc_reservation_table(void);
 
 static inline uint8_t ld8(uint32_t ea) { return *MEM(ea); }
-static inline uint16_t ld16(uint32_t ea) { uint16_t v; memcpy(&v, MEM(ea), 2); return __builtin_bswap16(v); }
-static inline uint32_t ld32(uint32_t ea) { uint32_t v; memcpy(&v, MEM(ea), 4); return __builtin_bswap32(v); }
-static inline uint64_t ld64(uint32_t ea) { uint64_t v; memcpy(&v, MEM(ea), 8); return __builtin_bswap64(v); }
+static inline uint16_t ld16(uint32_t ea) {
+    uint16_t v;
+    memcpy(&v, MEM(ea), 2);
+    return __builtin_bswap16(v);
+}
+static inline uint32_t ld32(uint32_t ea) {
+    uint32_t v;
+    memcpy(&v, MEM(ea), 4);
+    return __builtin_bswap32(v);
+}
+static inline uint64_t ld64(uint32_t ea) {
+    uint64_t v;
+    memcpy(&v, MEM(ea), 8);
+    return __builtin_bswap64(v);
+}
 void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size);
 #ifdef PPC_GATHER_PIPE
 uint32_t ppc_read_pipe_status(uint32_t core);
 static inline uint32_t ppc_gather_status(uint32_t core) { return ppc_read_pipe_status(core); }
-#define PPC_GATHER(ea, value, size) do {                           \
-    if (__builtin_expect((ea) - 0xFC2A0000u < 0x60000u, 0)) {      \
-        ppc_gather_store((ea), (value), (size));                   \
-        return;                                                   \
-    }                                                             \
-} while (0)
+#define PPC_GATHER(ea, value, size)                               \
+    do {                                                          \
+        if (__builtin_expect((ea) - 0xFC2A0000u < 0x60000u, 0)) { \
+            ppc_gather_store((ea), (value), (size));              \
+            return;                                               \
+        }                                                         \
+    } while (0)
 #else
-static inline uint32_t ppc_gather_status(uint32_t core) { (void)core; return 0; }
+static inline uint32_t ppc_gather_status(uint32_t core) {
+    (void)core;
+    return 0;
+}
 #define PPC_GATHER(ea, value, size) ((void)0)
 #endif
 
-static inline void st8(uint32_t ea, uint32_t v) { PPC_GATHER(ea, v, 1); *MEM(ea) = (uint8_t)v; }
-static inline void st16(uint32_t ea, uint32_t v) { PPC_GATHER(ea, v, 2); uint16_t x = __builtin_bswap16((uint16_t)v); memcpy(MEM(ea), &x, 2); }
-static inline void st32(uint32_t ea, uint32_t v) { PPC_GATHER(ea, v, 4); v = __builtin_bswap32(v); memcpy(MEM(ea), &v, 4); }
-static inline void st64(uint32_t ea, uint64_t v) { PPC_GATHER(ea, v, 8); v = __builtin_bswap64(v); memcpy(MEM(ea), &v, 8); }
+static inline void st8(uint32_t ea, uint32_t v) {
+    PPC_GATHER(ea, v, 1);
+    *MEM(ea) = (uint8_t)v;
+}
+static inline void st16(uint32_t ea, uint32_t v) {
+    PPC_GATHER(ea, v, 2);
+    uint16_t x = __builtin_bswap16((uint16_t)v);
+    memcpy(MEM(ea), &x, 2);
+}
+static inline void st32(uint32_t ea, uint32_t v) {
+    PPC_GATHER(ea, v, 4);
+    v = __builtin_bswap32(v);
+    memcpy(MEM(ea), &v, 4);
+}
+static inline void st64(uint32_t ea, uint64_t v) {
+    PPC_GATHER(ea, v, 8);
+    v = __builtin_bswap64(v);
+    memcpy(MEM(ea), &v, 8);
+}
 #undef PPC_GATHER
 
 // A compiler barrier. Recompiled code has one at every backward branch, so a loop that waits for
@@ -214,8 +245,16 @@ static inline void ppc_spin_wait(void) {
 #endif
 }
 
-static inline uint64_t f64_bits(double v) { uint64_t b; memcpy(&b, &v, 8); return b; }
-static inline double bits_f64(uint64_t b) { double v; memcpy(&v, &b, 8); return v; }
+static inline uint64_t f64_bits(double v) {
+    uint64_t b;
+    memcpy(&b, &v, 8);
+    return b;
+}
+static inline double bits_f64(uint64_t b) {
+    double v;
+    memcpy(&v, &b, 8);
+    return v;
+}
 // Single to double as lfs does it, which keeps a signalling NaN signalling (PEM appendix D.6). The
 // host conversion is exact for everything else.
 // The rare paths stay out of line to keep the code of each load and store small.
@@ -261,7 +300,10 @@ static inline double ldf64(uint32_t ea) { return bits_f64(ld64(ea)); }
 static inline void stf32(uint32_t ea, double v) { st32(ea, f32_store_(v)); }
 static inline void stf64(uint32_t ea, double v) { st64(ea, f64_bits(v)); }
 
-static inline uint32_t rotl32(uint32_t v, uint32_t n) { n &= 31; return (v << n) | (v >> ((32 - n) & 31)); }
+static inline uint32_t rotl32(uint32_t v, uint32_t n) {
+    n &= 31;
+    return (v << n) | (v >> ((32 - n) & 31));
+}
 static inline uint32_t cntlzw_(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32; }
 static inline uint32_t slw_(uint32_t v, uint32_t n) { return n & 32 ? 0 : v << (n & 31); }
 static inline uint32_t srw_(uint32_t v, uint32_t n) { return n & 32 ? 0 : v >> (n & 31); }
@@ -274,18 +316,28 @@ static inline uint32_t divw_(uint32_t a, uint32_t b) {
 static inline uint32_t sraw_(uint8_t *ca, uint32_t v, uint32_t n) {
     n &= 63;
     int32_t s = (int32_t)v;
-    if (n > 31) { *ca = s < 0; return (uint32_t)(s >> 31); }
+    if (n > 31) {
+        *ca = s < 0;
+        return (uint32_t)(s >> 31);
+    }
     *ca = s < 0 && (v & ((1u << n) - 1)) != 0;
     return (uint32_t)(s >> n);
 }
-static inline uint32_t addc_(uint8_t *ca, uint32_t a, uint32_t b) { uint32_t r = a + b; *ca = r < a; return r; }
+static inline uint32_t addc_(uint8_t *ca, uint32_t a, uint32_t b) {
+    uint32_t r = a + b;
+    *ca = r < a;
+    return r;
+}
 static inline uint32_t adde_(uint8_t *ca, uint32_t a, uint32_t b) {
     uint64_t r = (uint64_t)a + b + *ca;
     *ca = (uint8_t)(r >> 32);
     return (uint32_t)r;
 }
 // b - a, with the carry PowerPC defines for subtract-from.
-static inline uint32_t subfc_(uint8_t *ca, uint32_t a, uint32_t b) { *ca = b >= a; return b - a; }
+static inline uint32_t subfc_(uint8_t *ca, uint32_t a, uint32_t b) {
+    *ca = b >= a;
+    return b - a;
+}
 static inline int word_overflow_(int64_t value) { return value < INT32_MIN || value > INT32_MAX; }
 static inline int add_overflow_(uint32_t a, uint32_t b, uint8_t carry) {
     return word_overflow_((int64_t)(int32_t)a + (int32_t)b + carry);
@@ -293,7 +345,8 @@ static inline int add_overflow_(uint32_t a, uint32_t b, uint8_t carry) {
 
 // Condition field values without the summary overflow bit: LT=8 GT=4 EQ=2.
 static inline uint8_t cmps_(uint32_t a, uint32_t b) {
-    return (int32_t)a < (int32_t)b ? 8 : (int32_t)a > (int32_t)b ? 4 : 2;
+    int32_t x = (int32_t)a, y = (int32_t)b;
+    return x < y ? 8 : x > y ? 4 : 2;
 }
 static inline uint8_t cmpl_(uint32_t a, uint32_t b) { return a < b ? 8 : a > b ? 4 : 2; }
 static inline uint8_t fcmp_(double a, double b) { return a < b ? 8 : a > b ? 4 : a == b ? 2 : 1; }
@@ -302,10 +355,10 @@ static inline uint8_t scalar_fcmp_(PPCContext *c, double a, double b) {
     c->fpscr = (c->fpscr & ~0x0000F000u) | (fpcc << 12);
     return fpcc;
 }
-static inline uint32_t mfcr_(uint8_t cr0, uint8_t cr1, uint8_t cr2, uint8_t cr3, uint8_t cr4, uint8_t cr5,
-                             uint8_t cr6, uint8_t cr7) {
-    return (uint32_t)cr0 << 28 | (uint32_t)cr1 << 24 | (uint32_t)cr2 << 20 | (uint32_t)cr3 << 16 |
-           (uint32_t)cr4 << 12 | (uint32_t)cr5 << 8 | (uint32_t)cr6 << 4 | cr7;
+static inline uint32_t mfcr_(uint8_t cr0, uint8_t cr1, uint8_t cr2, uint8_t cr3, uint8_t cr4, uint8_t cr5, uint8_t cr6,
+                             uint8_t cr7) {
+    return (uint32_t)cr0 << 28 | (uint32_t)cr1 << 24 | (uint32_t)cr2 << 20 | (uint32_t)cr3 << 16 | (uint32_t)cr4 << 12 |
+           (uint32_t)cr5 << 8 | (uint32_t)cr6 << 4 | cr7;
 }
 // The summary overflow and carry are locals; the overflow bit and byte count stay in the context.
 static inline uint32_t mfxer_(PPCContext *c, uint8_t so, uint8_t ca) {
@@ -316,8 +369,8 @@ static inline void mtxer_(PPCContext *c, uint32_t v) {
     c->xer_count = v & 0x7F;
 }
 static inline int tw_(uint32_t to, uint32_t a, uint32_t b) {
-    return ((to & 16) && (int32_t)a < (int32_t)b) || ((to & 8) && (int32_t)a > (int32_t)b) ||
-           ((to & 4) && a == b) || ((to & 2) && a < b) || ((to & 1) && a > b);
+    return ((to & 16) && (int32_t)a < (int32_t)b) || ((to & 8) && (int32_t)a > (int32_t)b) || ((to & 4) && a == b) ||
+           ((to & 2) && a < b) || ((to & 1) && a > b);
 }
 
 static inline void lswi_(PPCContext *c, uint32_t reg, uint32_t ea, uint32_t count) {
@@ -352,11 +405,10 @@ static inline int stwcx_(PPCContext *c, uint32_t ea, uint32_t v) {
     uint32_t version = c->reserve_version, expected = c->reserve_value;
     uint32_t *slot = reserve_slot_(ea);
     int stored = 0;
-    if (c->reserve_addr == ea && !(version & 1) &&
-        __atomic_load_n(slot, __ATOMIC_RELAXED) == version &&
+    if (c->reserve_addr == ea && !(version & 1) && __atomic_load_n(slot, __ATOMIC_RELAXED) == version &&
         __atomic_compare_exchange_n(slot, &version, version + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        stored = __atomic_compare_exchange_n((uint32_t *)MEM(ea), &expected, __builtin_bswap32(v), 0,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        stored = __atomic_compare_exchange_n((uint32_t *)MEM(ea), &expected, __builtin_bswap32(v), 0, __ATOMIC_ACQ_REL,
+                                             __ATOMIC_RELAXED);
         __atomic_store_n(slot, version + 2u * stored, __ATOMIC_RELEASE);
     } else if (version & 1) ppc_spin_wait();
     c->reserve_addr = 0xFFFFFFFFu;
@@ -468,20 +520,38 @@ static inline int32_t psq_exponent_(uint32_t scale) { return (int32_t)(scale << 
 static inline __attribute__((noinline, cold)) double psq_read_int_(uint32_t *ea, uint32_t type, uint32_t scale) {
     double v;
     switch (type) {
-    case 4: v = ld8(*ea); *ea += 1; break;
-    case 5: v = ld16(*ea); *ea += 2; break;
-    case 6: v = (int8_t)ld8(*ea); *ea += 1; break;
-    default: v = (int16_t)ld16(*ea); *ea += 2; break;
+    case 4:
+        v = ld8(*ea);
+        *ea += 1;
+        break;
+    case 5:
+        v = ld16(*ea);
+        *ea += 2;
+        break;
+    case 6:
+        v = (int8_t)ld8(*ea);
+        *ea += 1;
+        break;
+    default:
+        v = (int16_t)ld16(*ea);
+        *ea += 2;
+        break;
     }
     return v * psq_pow2_(-psq_exponent_(scale));
 }
-static inline __attribute__((noinline, cold)) void psq_write_int_(uint32_t *ea, uint32_t type, uint32_t scale, double v) {
+static inline __attribute__((noinline, cold)) void psq_write_int_(uint32_t *ea, uint32_t type, uint32_t scale,
+                                                                  double v) {
     v *= psq_pow2_(psq_exponent_(scale));
     double low = type == 4 || type == 5 ? 0 : type == 6 ? -128 : -32768;
     double high = type == 4 ? 255 : type == 5 ? 65535 : type == 6 ? 127 : 32767;
     int32_t q = (int32_t)(v != v ? 0 : v < low ? low : v > high ? high : v);
-    if (type == 4 || type == 6) { st8(*ea, (uint32_t)q); *ea += 1; }
-    else { st16(*ea, (uint32_t)q); *ea += 2; }
+    if (type == 4 || type == 6) {
+        st8(*ea, (uint32_t)q);
+        *ea += 1;
+    } else {
+        st16(*ea, (uint32_t)q);
+        *ea += 2;
+    }
 }
 // The single passes through unchanged, except that a denormal stores 0.0 (750CL, p. 108).
 static inline uint32_t psq_single_(double v) {

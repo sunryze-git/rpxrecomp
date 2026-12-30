@@ -1,6 +1,1 @@
 runtime/gx2_shader_spv.h
-# Compiled titles carry a hash of these. Format them with the next change that needs a rebuild anyway.
-runtime/arm.h
-runtime/iosu_abi.h
-runtime/ppc.h
-runtime/recomp_abi.h
