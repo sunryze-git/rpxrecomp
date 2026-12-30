@@ -65,11 +65,17 @@ const MLC_DIRECTORIES: [&str; 21] = [
     "usr/save/system/no_delete/group",
     "usr/save/system/no_delete/pairing",
 ];
-/// Where games create the Mii database. Mii Maker makes it on a console, and without it games that use
+/// Where the Mii database is. A console has one before any game runs, and without this folder games that use
 /// Miis stop as they start. The runtime gives every program the title IDs of the USA region
 /// (`runtime/hle_misc.cpp`), so this is that region's Mii Maker for a dump of any region. The runtime adds
-/// it to an older NAND when a program starts (`runtime/nand.cpp`).
+/// what is missing, with an empty database, when a program starts (`runtime/nand.cpp`).
 const MII_DATABASE: &str = "mlc/usr/save/00050010/1004a100/user/common/db";
+/// The sha256 of an empty Mii database's files, `FFL_HDB.dat` and the two `FFL_ODB`, as the runtime and games
+/// write them.
+const EMPTY_MII_FILES: [&str; 2] = [
+    "a1a76d41336671a0e3944dd0d2028d15d5dc5cc05203a357cca84fd9d60d0d5f",
+    "f1a72a46454e7ed644364c8ad2af6befef9dddb3106812bcf6f9f67599ffc4ce",
+];
 const SLC_DIRECTORIES: [&str; 11] = [
     "logs",
     "rights/ticket",
@@ -999,7 +1005,7 @@ struct Candidate {
 }
 
 /// Carries saves a bundle's `vol` holds over to the NAND. A file the NAND lacks, or still holds as
-/// seeded, is taken from the bundle with the newest copy; other differing copies go to
+/// seeded or as an empty Mii database, is taken from the bundle with the newest copy; other differing copies go to
 /// `migrated-conflicts/<bundle>/`. Nothing is written into a bundle, and a second run copies nothing.
 fn migrate(bundles: &Path, root: &Path) -> Result<(), String> {
     let _lock = lock(root)?;
@@ -1053,7 +1059,10 @@ fn migrate(bundles: &Path, root: &Path) -> Result<(), String> {
             .filter(|c| Some(&c.sha256) != live.as_ref() && Some(&c.sha256) != seeded)
             .collect();
         news.sort_by_key(|c| c.modified);
-        let untouched = live.is_none() || live.as_ref() == seeded;
+        let empty = live
+            .as_deref()
+            .is_some_and(|hash| EMPTY_MII_FILES.contains(&hash));
+        let untouched = live.is_none() || live.as_ref() == seeded || empty;
         let winner = if untouched { news.pop() } else { None };
         if let Some(winner) = winner {
             install(&winner.path, &target, winner.modified).map_err(error(&target))?;
@@ -2464,6 +2473,33 @@ mod tests {
                 .exists()
         );
         assert!(Manifest::load(&nand).unwrap().migrated.is_empty());
+    }
+
+    #[test]
+    fn migrate_replaces_an_empty_mii_database() {
+        let scratch = Scratch::new("migrate-miis");
+        let nand = init_in(&scratch, true);
+        // As the runtime writes them when a title starts.
+        let mut empty = vec![0; 0x43840];
+        empty[..4].copy_from_slice(b"FFOC");
+        empty[0x4383E..].copy_from_slice(&[0x85, 0x6D]);
+        let mut hidden = vec![0; 0xAC00];
+        hidden[4..2008].fill(0xFF);
+        hidden[..4].copy_from_slice(b"FFHA");
+        hidden[0xABFE..].copy_from_slice(&[0xA7, 0x7A]);
+        for (name, data) in [("FFL_ODB.dat", empty), ("FFL_HDB.dat", hidden)] {
+            fs::write(nand.join(MII_DATABASE).join(name), data).unwrap();
+            let save = MII_DATABASE.strip_prefix("mlc/").unwrap();
+            bundle_save(&scratch, "mk8", &format!("{save}/{name}"), "miis");
+        }
+        migrate_in(&scratch, &nand).unwrap();
+        for name in ["FFL_ODB.dat", "FFL_HDB.dat"] {
+            assert_eq!(
+                fs::read(nand.join(MII_DATABASE).join(name)).unwrap(),
+                b"miis"
+            );
+        }
+        assert!(Manifest::load(&nand).unwrap().conflicts.is_empty());
     }
 
     #[test]

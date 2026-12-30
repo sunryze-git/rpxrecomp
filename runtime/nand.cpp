@@ -136,6 +136,16 @@ constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "pro
 // Where titles create the Mii database, as MII_DATABASE in src/nand.rs. Titles that use Miis stop without it.
 constexpr const char *kMiiDirectories[] = {"mlc", "usr", "save", "00050010", "1004a100", "user", "common", "db"};
 
+// An empty Mii database, as a library in the titles writes it: a mark, filled entries, zeros and a CRC-16. The
+// console has one before any title runs, and Minecraft: Wii U Edition crashes on the start that creates it.
+struct MiiFile {
+    const char *name, *mark;
+    size_t size, filled;
+    uint16_t checksum;
+};
+constexpr MiiFile kMiiFiles[] = {
+    {"FFL_HDB.dat", "FFHA", 0xAC00, 2004, 0xA77A}, {"FFL_ODB.dat", "FFOC", 0x43840, 0, 0x856D}, {"FFL_ODB_OLD.dat", "FFOC", 0x43840, 0, 0x856D}};
+
 // The mode for the host's fopen: a console mode is r, w or a with '+' and 'b'. Anything else is
 // refused, as glibc takes more, such as ",ccs=" which loads a character set converter.
 bool host_mode(const char *mode, char (&out)[4]) {
@@ -223,12 +233,12 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
             return nullptr;
         }
     }
-    nand->make_mii_directory(error);
+    nand->make_mii_database(error);
     return nand;
 }
 
-// Only adds directories: what is there stays, also under names in another letter case, which guests find too.
-void Nand::make_mii_directory(std::string &error) {
+// Only adds: what is there stays, also under names in another letter case, which guests find too.
+void Nand::make_mii_database(std::string &error) {
     std::string path = root_;
     for (const char *name : kMiiDirectories) {
         path += "/" + find_name(path, name);
@@ -240,6 +250,36 @@ void Nand::make_mii_directory(std::string &error) {
         }
         changed(path);
         sync_parent(path);
+    }
+    // Part of a database is the titles' to mend, and a folder that cannot be listed may hold one.
+    std::error_code failed;
+    for (std::filesystem::directory_iterator entry(path, failed), end; !failed && entry != end; entry.increment(failed)) {
+        const std::u8string name = entry->path().filename().u8string();
+        for (const MiiFile &file : kMiiFiles)
+            if (lower({reinterpret_cast<const char *>(name.data()), name.size()}) == lower(file.name)) return;
+    }
+    if (failed) {
+        error = "cannot list " + path + ", which games that use Miis need: " + failed.message();
+        return;
+    }
+    for (const MiiFile &file : kMiiFiles) {
+        std::string data(file.size, '\0');
+        data.replace(0, 4, file.mark);
+        data.replace(4, file.filled, file.filled, '\xFF');
+        data[file.size - 2] = char(file.checksum >> 8);
+        data[file.size - 1] = char(file.checksum & 0xFF);
+        const std::string target = path + "/" + file.name;
+        FILE *out = fopen(target.c_str(), "wbx");
+        bool written = out && fwrite(data.data(), 1, data.size(), out) == data.size() && fflush(out) == 0;
+        const int reason = errno;
+        if (out && fclose(out) != 0) written = false;
+        if (!written) {
+            error = "cannot create " + target + ", which games that use Miis need: " + strerror(reason);
+            if (out) remove(target.c_str());
+            return;
+        }
+        changed(target);
+        sync_parent(target);
     }
 }
 

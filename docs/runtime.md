@@ -127,7 +127,7 @@ MCP lists and opens DLC only for a game that meets both conditions:
 
 | The NAND's copy of a file | Result |
 |---|---|
-| Missing, or still as seeded | Taken from the bundle with the newest copy |
+| Missing, still as seeded, or an empty Mii database | Taken from the bundle with the newest copy |
 | Different | Kept, and the bundle's copy goes under `migrated-conflicts/<bundle>/` |
 
 Running it again copies nothing.
@@ -140,7 +140,8 @@ free of running programs.
 
 It also reports a NAND without the folder for the Mii database,
 `mlc/usr/save/00050010/1004a100/user/common/db`. Games that use Miis stop as they start without it. `init`
-makes it, and the runtime adds it to an older NAND each time a title starts. Nothing else changes, and it
+makes it. Each time a title starts, the runtime adds the folder to a NAND without it, and an empty database
+if there is none: Minecraft: Wii U Edition crashes on the start that creates it. Nothing else changes, and it
 needs neither a dump nor a reset. If something else has the name of one of its folders, the runtime logs that
 and leaves it alone.
 

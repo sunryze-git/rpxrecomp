@@ -13,6 +13,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -125,8 +126,28 @@ static std::set<std::string> listing(const fs::path &root) {
     return found;
 }
 
-// A tree from before `nand init` made the Mii database's directory gets it, and nothing else changes.
-static void test_mii_directory(const fs::path &base) {
+// The checksum of a Mii database: CRC-16 with the polynomial 0x1021.
+static unsigned crc16(const std::string &data) {
+    unsigned crc = 0;
+    for (unsigned char byte : data) {
+        crc ^= byte << 8;
+        for (int bit = 0; bit < 8; bit++) crc = (crc << 1 ^ (crc & 0x8000 ? 0x1021 : 0)) & 0xFFFF;
+    }
+    return crc;
+}
+
+// Takes the empty Mii database in the directory out of the listing, if it is whole.
+static bool take_empty_miis(std::set<std::string> &listing, const fs::path &root, const std::string &db) {
+    for (const auto &[name, mark, size] : {std::tuple("FFL_HDB.dat", "FFHA", 44032u), {"FFL_ODB.dat", "FFOC", 276544u}, {"FFL_ODB_OLD.dat", "FFOC", 276544u}}) {
+        const std::string data = slurp((root / db / name).string());
+        // Over the data and its own checksum, the CRC is zero.
+        if (data.size() != size || data.compare(0, 4, mark) != 0 || crc16(data) != 0 || listing.erase(db + "/" + name + "=" + data) != 1) return false;
+    }
+    return true;
+}
+
+// A tree without a Mii database gets an empty one, and nothing else changes.
+static void test_mii_database(const fs::path &base) {
     const std::string guest = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_HDB.dat", db = "mlc/usr/save/00050010/1004a100/user/common/db";
     const auto legacy = [&](const char *name) {
         const fs::path root = make_tree(base / name);
@@ -147,6 +168,7 @@ static void test_mii_directory(const fs::path &base) {
         auto nand = Nand::open(root.string(), error);
         CHECK(nand && error.empty() && fs::is_directory(root / db));
         auto now = listing(root);
+        CHECK(take_empty_miis(now, root, db));
         for (fs::path path = db; path != "mlc/usr/save"; path = path.parent_path()) CHECK(now.erase(path.generic_string()) == 1);
         CHECK(now == before);
         CHECK(writes(*nand));
@@ -155,6 +177,10 @@ static void test_mii_directory(const fs::path &base) {
         std::string other;
         CHECK(!Nand::open(root.string(), other) && listing(root) == before);
     }
+    // The folder alone, as `nand init` makes it, gets the files too.
+    fs::create_directories(root / db);
+    CHECK(Nand::open(root.string(), error) && error.empty() && fs::file_size(root / db / "FFL_ODB.dat") == 276544);
+    fs::remove_all(root / db);
     // A database that is there stays, and so do its files and times.
     touch(root / db / "FFL_ODB.dat", "miis");
     before = listing(root);
@@ -168,8 +194,23 @@ static void test_mii_directory(const fs::path &base) {
     {
         auto nand = Nand::open(root.string(), error);
         auto now = listing(root);
-        CHECK(nand && error.empty() && now.erase("mlc/usr/save/00050010/1004A100/user/Common/db") == 1 && now == before);
+        const std::string other = "mlc/usr/save/00050010/1004A100/user/Common/db";
+        CHECK(nand && error.empty() && take_empty_miis(now, root, other) && now.erase(other) == 1 && now == before);
         CHECK(nand && writes(*nand));
+    }
+    // So are the files'.
+    root = legacy("filecase");
+    touch(root / db / "ffl_odb_old.DAT", "miis");
+    before = listing(root);
+    CHECK(Nand::open(root.string(), error) && error.empty() && listing(root) == before);
+    // A directory that cannot be listed may hold a database.
+    if (geteuid() != 0) {
+        fs::permissions(root / db, fs::perms::owner_write | fs::perms::owner_exec);
+        error.clear();
+        CHECK(Nand::open(root.string(), error) && error.find("Miis") != std::string::npos);
+        fs::permissions(root / db, fs::perms::owner_all);
+        CHECK(listing(root) == before);
+        error.clear();
     }
     // A link to a directory is one. The saves can be on another disk.
     root = legacy("linked");
@@ -178,10 +219,11 @@ static void test_mii_directory(const fs::path &base) {
     CHECK(Nand::open(root.string(), error) && error.empty() && fs::is_directory(root / db) && fs::is_symlink(root / "mlc/usr/save"));
 
     // What is in the way stays, and the tree opens for the titles that need no Miis.
-    for (const char *way : {"file", "nowhere", "sealed"}) {
-        if (way == std::string("sealed") && geteuid() == 0) continue; // nothing is sealed for root
+    for (const char *way : {"file", "nowhere", "sealed", "sealed db"}) {
+        const bool sealed = !strncmp(way, "sealed", 6);
+        if (sealed && geteuid() == 0) continue; // nothing is sealed for root
         root = legacy(way);
-        const fs::path parent = root / "mlc/usr/save/00050010/1004a100";
+        const fs::path parent = way == std::string("sealed db") ? root / db : root / "mlc/usr/save/00050010/1004a100";
         if (way == std::string("file")) touch(parent, "mine");
         else if (way == std::string("nowhere")) fs::create_directories(parent.parent_path()), fs::create_symlink("nowhere", parent);
         else fs::create_directories(parent), fs::permissions(parent, fs::perms::owner_read | fs::perms::owner_exec);
@@ -191,7 +233,7 @@ static void test_mii_directory(const fs::path &base) {
         CHECK(nand && error.find("1004a100") != std::string::npos && error.find("Miis") != std::string::npos);
         CHECK(listing(root) == before);
         CHECK(nand && read(*nand, NandView{}, "/vol/storage_mlc01/usr/save/00050000/10145000/user/80000001/save.dat").status == NandStatus::Ok);
-        if (way == std::string("sealed")) fs::permissions(parent, fs::perms::owner_all);
+        if (sealed) fs::permissions(parent, fs::perms::owner_all);
     }
 }
 
@@ -830,7 +872,7 @@ int main() {
     }
     fs::path base = pattern;
     test_open(base);
-    test_mii_directory(base);
+    test_mii_database(base);
     test_device_id(base);
     test_update_content(base);
     test_content_overlays(base);
