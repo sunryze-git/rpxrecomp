@@ -56,8 +56,9 @@ bool latte::present_scans(Processor &, const avm::ScanBuffer (&)[2]) {
 }
 void latte::swap_frame() {
     ++frames_shown;
+    const auto swap = ++swaps; // Before in_swap, whose waiters read the count.
     in_swap = true;
-    for (const auto swap = ++swaps; request_swap && swap > released_swaps;) std::this_thread::yield();
+    while (request_swap && swap > released_swaps) std::this_thread::yield();
     in_swap = false;
 }
 void latte::present(Processor &) {}
