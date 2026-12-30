@@ -2,7 +2,8 @@
 
 import unittest
 
-from check_texture_use import CONFIGS, control, measure, summarize
+from check_texture_use import control, measure, summarize
+from matrix import CONFIGS
 from latte import f32
 
 

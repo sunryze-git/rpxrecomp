@@ -9,7 +9,7 @@ from statistics import median
 
 from compare import read_notes
 from latte import read_suite
-from matrix import CONFIGS, DRIVERS, results
+from matrix import DRIVERS, configurations, recorded, results
 from stability import digest
 from timings import SUITES, read_times
 
@@ -23,7 +23,7 @@ def references(base):
     if not names:
         raise ValueError("no runnable suites")
     hashes = {}
-    for cfg in CONFIGS:
+    for cfg in recorded(base):
         folder = base / cfg.split("_")[0] / cfg.replace("_", "-")
         hashes[folder.name] = {name: [digest(folder / (name + ext)) for ext in (".result", ".notes")] for name in names}
     return hashes
@@ -121,11 +121,12 @@ def main():
         args.folder.mkdir(parents=True, exist_ok=True)
         (args.folder / "references.json").write_text(json.dumps(hashes, indent=1))
         return
+    measured = configurations(path.name for path in args.folder.glob("*/round-*/*/*"))
     builds, cases = [], []
     for name in args.suite or sorted(next(iter(hashes.values()))):
         suite = read_suite(args.base / "console" / (name + ".suite"))
         for cfg, refs in hashes.items():
-            if args.driver and cfg.split("-")[0] not in args.driver:
+            if cfg.replace("-", "_") not in measured or args.driver and cfg.split("-")[0] not in args.driver:
                 continue
             b, c = measure(args, name, cfg, refs[name], suite)
             builds.extend(b)

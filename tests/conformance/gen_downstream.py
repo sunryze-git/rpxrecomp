@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import gen_alu as alu
 from holdout import arithmetic_cases
 from latte import FMT_RGBA32F, FMT_RGBA32UI, f32, gpr, group, lit, op2, write_suite
-from matrix import CONFIGS
+from matrix import configurations
 
 
 def vector(op, value=None, clamp=False):
@@ -74,6 +74,7 @@ def selection(gate):
 
 def generate(gate, out):
     scores = selection(gate)
+    configs = configurations(cfg for _, _, cfg in scores)
     out.mkdir(parents=True)
     names = []
     for source, header, inputs, cases in sources():
@@ -85,7 +86,7 @@ def generate(gate, out):
                 raise ValueError(f"{source}: original programs or inputs changed")
         batches = {"use_": ([], []), "check_": ([], [])}
         for i, case in enumerate(cases):
-            rows = [scores[source, i, cfg] for cfg in CONFIGS]
+            rows = [scores[source, i, cfg] for cfg in configs]
             if any(row["name"] != case.name for row in rows):
                 raise ValueError(f"{source} {i}: case name changed")
             verdicts = {row["after"] for row in rows}

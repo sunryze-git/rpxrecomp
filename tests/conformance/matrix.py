@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build an offline GX2 comparison from BASE/console/*.{suite,json,result} and
-BASE/<driver>/<driver>-{direct,shaderc}/*.result. Keep matrix-data beside matrix.html.
+BASE/<driver>/<driver>-direct/*.result. A run recorded while there was a GLSL emitter also holds
+<driver>-shaderc, which is read too. Keep matrix-data beside matrix.html.
 """
 
 import argparse
@@ -20,7 +21,18 @@ import compare_vtx
 import latte
 
 DRIVERS = ("radv", "anv", "turnip", "lavapipe")
-CONFIGS = [f"{d}_{e}" for d in DRIVERS for e in ("direct", "shaderc")]
+EMITTERS = ("direct", "shaderc")
+CONFIGS = [f"{d}_{e}" for d in DRIVERS for e in EMITTERS]
+
+
+def configurations(names=()):
+    """The configurations of a run, given any names in it. Only older runs have shaderc ones."""
+    emitters = EMITTERS if any(name.endswith("shaderc") for name in names) else EMITTERS[:1]
+    return [f"{d}_{e}" for d in DRIVERS for e in emitters]
+
+
+def recorded(root):
+    return configurations(path.name for path in root.glob("*/*"))
 
 
 def results(path, suite):
@@ -76,22 +88,24 @@ def samples(suite, case, meta, outputs):
             yield desc, [readback_text(c[offset : offset + 16]) if c else None for c in chunks]
 
 
-def setup(db):
+def setup(db, configs):
     db.execute(
         "CREATE TABLE cases(id INTEGER PRIMARY KEY, suite, case_index, case_name, category, manifest, "
         "inputs, statuses, notes, UNIQUE(suite, case_index))"
     )
     db.execute("CREATE TABLE resources(suite, blob, data BLOB, PRIMARY KEY(suite, blob))")
-    db.execute(f"CREATE TABLE samples(case_id, input, gx2, {', '.join(CONFIGS)})")
-    flags = [f"{cfg} = gx2 AS {cfg}_equals_gx2" for cfg in CONFIGS]
-    flags.extend(f"({d}_direct = gx2 AND {d}_shaderc = gx2) AS {d}_equals_gx2" for d in DRIVERS)
+    db.execute(f"CREATE TABLE samples(case_id, input, gx2, {', '.join(configs)})")
+    flags = [f"{cfg} = gx2 AS {cfg}_equals_gx2" for cfg in configs]
+    for d in DRIVERS:
+        matches = " AND ".join(f"{cfg} = gx2" for cfg in configs if cfg.startswith(d + "_"))
+        flags.append(f"({matches}) AS {d}_equals_gx2")
     db.execute(
         f"CREATE VIEW matrix AS SELECT cases.*, samples.*, {', '.join(flags)} "
         "FROM samples JOIN cases ON cases.id = samples.case_id"
     )
 
 
-def add_suite(db, base, path, index):
+def add_suite(db, base, path, index, configs):
     name = path.stem
     suite = latte.read_suite(path)
     manifest = json.loads(path.with_suffix(".json").read_text())
@@ -101,7 +115,7 @@ def add_suite(db, base, path, index):
         blobs = suite["blobs"] if "blobs" in suite else [t.data for t in suite["textures"]]
         db.executemany("INSERT INTO resources VALUES (?,?,?)", ((name, i, b) for i, b in enumerate(blobs)))
     paths = [path.with_suffix(".result")]
-    for cfg in CONFIGS:
+    for cfg in configs:
         driver, emitter = cfg.split("_")
         paths.append(base / driver / f"{driver}-{emitter}" / paths[0].name)
     data = [results(p, suite) for p in paths]
@@ -125,7 +139,7 @@ def add_suite(db, base, path, index):
         outputs = [d[n] for d in data]
         statuses = [r["status"] if r else None for r in outputs]
         outputs = [r if r and not r["status"] else None for r in outputs]
-        messages = {cfg: log[n] for cfg, log in zip(CONFIGS, notes) if n in log}
+        messages = {cfg: log[n] for cfg, log in zip(configs, notes) if n in log}
         ident = len(index)
         db.execute(
             "INSERT INTO cases VALUES (?,?,?,?,?,?,?,?,?)",
@@ -142,7 +156,7 @@ def add_suite(db, base, path, index):
             ),
         )
         rows = []
-        counts = [0] * len(CONFIGS)
+        counts = [0] * len(configs)
         for desc, values in samples(suite, case, meta, outputs):
             gx2 = values[0]
             for i, value in enumerate(values[1:]):
@@ -151,14 +165,14 @@ def add_suite(db, base, path, index):
             rows.append((ident, desc, *values))
         if not rows:
             rows.append((ident, "case", *([None] * len(outputs))))
-        db.executemany("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+        db.executemany(f"INSERT INTO samples VALUES ({','.join('?' * (3 + len(configs)))})", rows)
         payload = json.dumps([meta, messages, rows, inputs], separators=(",", ":")).encode()
         encoded = base64.b64encode(gzip.compress(payload, compresslevel=1)).decode()
         (base / "matrix-data" / f"{ident}.js").write_text(f'loadCase({ident},"{encoded}")')
         index.append([ident, name, category, case["name"], counts, statuses, len(rows)])
 
 
-def summary(index, hangs):
+def summary(index, hangs, configs):
     groups = defaultdict(list)
     for row in index:
         groups[row[1], "All"].append(row)
@@ -172,12 +186,12 @@ def summary(index, hangs):
         "",
         *[f"- {name} hangs on console" for name in hangs],
         "",
-        "| Suite | Category | Cases | " + " | ".join(CONFIGS) + " |",
-        "|" + "---|" * (3 + len(CONFIGS)),
+        "| Suite | Category | Cases | " + " | ".join(configs) + " |",
+        "|" + "---|" * (3 + len(configs)),
     ]
     for (suite, category), rows in sorted(groups.items()):
         cells = []
-        for i in range(len(CONFIGS)):
+        for i in range(len(configs)):
             counts = [r[4][i] for r in rows]
             missing = sum(r[5][0] != 0 or r[5][i + 1] != 0 for r in rows)
             cells.append(f"{sum(bool(c) for c in counts)} / {sum(counts)} / {missing}")
@@ -193,19 +207,20 @@ def main():
     if not paths:
         parser.error("no suites in BASE/console")
     (base / "matrix-data").mkdir(exist_ok=True)
+    configs = recorded(base)
     index, hangs = [], []
     with tempfile.NamedTemporaryFile(dir=base, suffix=".sqlite", delete=False) as temp:
         temp_path = Path(temp.name)
     db = sqlite3.connect(temp_path)
     try:
         with db:
-            setup(db)
+            setup(db, configs)
             for path in paths:
                 if path.stem.endswith("_hang"):
                     hangs.append(path.stem)
                     continue
                 print(path.stem, flush=True)
-                add_suite(db, base, path, index)
+                add_suite(db, base, path, index, configs)
             db.execute("CREATE INDEX by_case ON samples(case_id)")
         db.close()
         temp_path.replace(base / "matrix.sqlite")
@@ -214,8 +229,10 @@ def main():
             db.close()
         temp_path.unlink(missing_ok=True)
         raise
-    (base / "summary.md").write_text(summary(index, hangs))
-    (base / "matrix.html").write_text(HTML.replace("INDEX_JSON", json.dumps(index).replace("<", "\\u003c")))
+    (base / "summary.md").write_text(summary(index, hangs, configs))
+    emitters = json.dumps(EMITTERS[: len(configs) // len(DRIVERS)])
+    page = HTML.replace("EMITTERS_JSON", emitters).replace("INDEX_JSON", json.dumps(index).replace("<", "\\u003c"))
+    (base / "matrix.html").write_text(page)
 
 
 HTML = """<!doctype html>
@@ -233,7 +250,7 @@ td div{padding:.3rem}.bad{background:#ffd9c9;color:#8a2600}.missing{color:#65727
 pre{white-space:pre-wrap;overflow-wrap:anywhere}#nav{margin:1rem 0}
 </style>
 <h1>GX2 conformance matrix</h1>
-<p>Each driver shows direct above shaderc. Highlighted values differ from GX2. Words are hexadecimal.</p>
+<p>Highlighted values differ from GX2. Words are hexadecimal. <span id="order"></span></p>
 <label>Suite <select id="suite"></select></label>
 <label>Category <select id="category"></select></label>
 <label>Mismatch <select id="driver"><option value="">All rows</option>
@@ -246,10 +263,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}#nav{margin:1rem 0}
 <tbody id="body"></tbody></table>
 <script>
 const index = INDEX_JSON;
+const emitters = EMITTERS_JSON;
+const per = emitters.length;
 const el = id => document.getElementById(id);
 const suite = el('suite'), category = el('category'), driver = el('driver'), cases = el('cases');
 let rows = [], start = 0;
 const size = 100;
+if (per > 1) el('order').textContent = 'Each driver shows ' + emitters.join(' above ') + '.';
 function options(select, values) {
   select.replaceChildren(new Option('All', ''));
   for (const v of [...new Set(values)].sort()) select.add(new Option(v, v));
@@ -264,11 +284,11 @@ function chooseSuite() {
 function filter() {
   const old = cases.value;
   cases.replaceChildren();
-  const i = Number(driver.value) * 2;
+  const i = Number(driver.value) * per;
   const items = document.createDocumentFragment();
   for (const [id,s,c,name,diffs,status,n] of index) {
     if (!matches(index[id]) || (category.value && c !== category.value)) continue;
-    if (driver.value && !diffs[i] && !diffs[i+1]) continue;
+    if (driver.value && !diffs.slice(i, i+per).some(Boolean)) continue;
     const label = s + ' / ' + c + ' / ' + name + ' (' + n + ')' + (status.some(x => x !== 0) ? ' [unavailable]' : '');
     items.append(new Option(label, id, false, old === String(id)));
   }
@@ -294,9 +314,9 @@ async function loadCase(id, text) {
   const [meta, notes, data, inputs] = await new Response(stream).json();
   if (cases.value !== String(id)) return;
   el('meta').textContent = JSON.stringify({meta, inputs: JSON.parse(inputs), notes}, null, 2);
-  const i = 3 + Number(driver.value) * 2;
+  const i = 3 + Number(driver.value) * per;
   rows = driver.value ? data.filter(r => r[2] !== null &&
-    [r[i],r[i+1]].some(v => v !== null && v !== r[2])) : data;
+    r.slice(i, i+per).some(v => v !== null && v !== r[2])) : data;
   render();
 }
 function render() {
@@ -310,12 +330,12 @@ function render() {
     const tr = body.insertRow();
     tr.insertCell().textContent = input;
     tr.insertCell().textContent = gx2 ?? 'Unavailable';
-    for (let i=0; i<values.length; i+=2) {
+    for (let i=0; i<values.length; i+=per) {
       const cell = tr.insertCell();
-      for (const j of [i,i+1]) {
-        const div = document.createElement('div'), v = values[j];
+      for (const [k, emitter] of emitters.entries()) {
+        const div = document.createElement('div'), v = values[i+k];
         div.textContent = v ?? 'Unavailable';
-        div.title = j % 2 ? 'shaderc' : 'direct';
+        div.title = emitter;
         div.className = v === null ? 'missing' : gx2 !== null && v !== gx2 ? 'bad' : '';
         cell.append(div);
       }

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from compare_vtx import query_counts, region_kind
 from latte import read_suite
-from matrix import CONFIGS, results
+from matrix import recorded, results
 
 
 def observable(case, meta, result):
@@ -90,7 +90,8 @@ def main():
     parser.add_argument("repeat", type=Path)
     parser.add_argument("--hosts-only", action="store_true")
     args = parser.parse_args()
-    configs = CONFIGS if args.hosts_only else ["console", *CONFIGS]
+    hosts = recorded(args.repeat)
+    configs = hosts if args.hosts_only else ["console", *hosts]
     records = audit(args.base, args.repeat, configs)
     (args.repeat / "stability.json").write_text(json.dumps(records, indent=2) + "\n")
     for cfg in configs:

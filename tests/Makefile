@@ -337,7 +337,7 @@ define RASTER_CASES
 	$< fetch-formats
 	$< dirty-draw | RECOMP_VK_HIDE=VK_EXT_extended_dynamic_state3
 	$< long-draw-batch
-	$< fragment-texture-slots | RECOMP_VK_PUSH_DESCRIPTORS=0 | RECOMP_SHADER_EMITTER=shaderc
+	$< fragment-texture-slots | RECOMP_VK_PUSH_DESCRIPTORS=0
 	    | RECOMP_VK_PUSH_DESCRIPTORS=1 | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap
 	    | RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=largeBindlessHeap
 	    | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=graphicsPushConstants
@@ -350,17 +350,17 @@ define RASTER_CASES
 	$< inline-uniform-blocks
 	$< cube-address-fold
 	$< raster-registers | RECOMP_VK_PUSH_REGISTERS=0 | RECOMP_VK_HIDE=VK_KHR_push_descriptor
-	$< draw-reuse | RECOMP_VK_PUSH_REGISTERS=0 | RECOMP_VK_PUSH_DESCRIPTORS=1 | RECOMP_SHADER_EMITTER=shaderc
+	$< draw-reuse | RECOMP_VK_PUSH_REGISTERS=0 | RECOMP_VK_PUSH_DESCRIPTORS=1
 	    | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap
 	$< signed-viewport
 	RECOMP_VK_READBACK_STRICT=0 $< clip-control | RECOMP_VK_HIDE=depthClipEnable | RECOMP_VK_HIDE=VK_EXT_extended_dynamic_state3
 	    | RECOMP_VK_HIDE=VK_EXT_extended_dynamic_state3,depthClipEnable | RECOMP_VK_HIDE=depthClamp
-	    | RECOMP_VK_HIDE=shaderClipDistance | RECOMP_SHADER_EMITTER=shaderc
-	    | RECOMP_SHADER_EMITTER=shaderc RECOMP_VK_HIDE=shaderClipDistance,depthClamp | RECOMP_VK_DISABLE_OPTIONAL=1
-	$< shadow-lod-ops | RECOMP_SHADER_EMITTER=direct
-	$< hardware-measurements | RECOMP_SHADER_EMITTER=shaderc | RECOMP_VK_HIDE=VK_KHR_push_descriptor
+	    | RECOMP_VK_HIDE=shaderClipDistance | RECOMP_VK_HIDE=shaderClipDistance,depthClamp
+	    | RECOMP_VK_DISABLE_OPTIONAL=1
+	$< shadow-lod-ops
+	$< hardware-measurements | RECOMP_VK_HIDE=VK_KHR_push_descriptor
 	    | RECOMP_VK_HIDE=shaderFloatControls2
-	RECOMP_LATTE_EXACT_MULADD=1 $< exact-muladd | RECOMP_SHADER_EMITTER=shaderc
+	RECOMP_LATTE_EXACT_MULADD=1 $< exact-muladd
 	$< depth-readback | RECOMP_LATTE_RENDER_SCALE=2
 	RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
 	$< sync-icon
@@ -403,7 +403,7 @@ define RASTER_CASES
 	$< cube-map-reuse | RECOMP_WRITE_TRACKER=async
 	$< cube-redraw | RECOMP_WRITE_TRACKER=async
 	$< cube-array | RECOMP_VK_DISABLE_OPTIONAL=1
-	$< cube-view-types | RECOMP_SHADER_EMITTER=shaderc
+	$< cube-view-types
 	$< alpha-compare
 	$< array-slice-2d-view
 	$< depth-clear-layers
@@ -515,6 +515,7 @@ PIPELINE_WRAPS := $(call wraps,vkCreateGraphicsPipelines vkCreateComputePipeline
     vkCmdSetStencilReference vkCmdSetStencilCompareMask vkCmdSetStencilWriteMask vkUpdateDescriptorSets \
     vkCmdPushConstants vkCmdDispatch vkCmdClearDepthStencilImage vkCmdClearColorImage vkCmdResolveImage \
     vkCmdPipelineBarrier2 vkGetDeviceProcAddr vkCmdCopyImage \
+    _ZN3gx213compile_stageERNS_12TranslatedVsERKNS_3abi19StageCompileOptionsE \
     _ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE)
 $(call vk,latte_gpu_test): private FLAGS = $(PIPELINE_FLAGS)
 SUBMIT_FLAGS := -DGX2_TEST_WRAP_SUBMIT
@@ -732,7 +733,7 @@ CONFORMANCE_REPORT ?= $(BUILD)/conformance/alu_report.md
 CONFORMANCE_TEX_REPORT ?= $(BUILD)/conformance/tex_report.md
 CONFORMANCE_VTX_REPORT ?= $(BUILD)/conformance/vtx_report.md
 CONFORMANCE_CONFIGS = $(foreach n,$(or $(foreach d,$(CONFORMANCE_DRIVERS),$(firstword $(subst =, ,$(d)))),default),\
-    $(n)-direct $(n)-shaderc)
+    $(n)-direct)
 CONFORMANCE_SUITES = $(basename $(notdir $(wildcard $(CONFORMANCE_RESULTS)/*.result)))
 CONFORMANCE_ALU = $(filter-out tex_% vtx_%,$(CONFORMANCE_SUITES))
 CONFORMANCE_TEX = $(filter tex_%,$(CONFORMANCE_SUITES))

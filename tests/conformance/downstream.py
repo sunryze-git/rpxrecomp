@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from gen_downstream import generate, selection
 from latte import read_suite
-from matrix import CONFIGS, results
+from matrix import configurations, recorded, results
 from regression import load_notes
 from stability import digest
 
@@ -72,7 +72,7 @@ def inspect_suite(gate, root, path, scores):
         raise ValueError(f"{name}: unstable console reference")
     console = checked(root / "console" / result, suite)
     controls = {m["source_index"]: i for i, m in enumerate(manifest["cases"]) if m["kind"] == "raw"}
-    for cfg in [None, *CONFIGS]:
+    for cfg in [None, *recorded(root)]:
         if cfg:
             folder = Path(cfg.split("_")[0]) / cfg.replace("_", "-")
             replay = checked(root / folder / result, suite)
@@ -129,10 +129,11 @@ def summarize(rows):
     groups = defaultdict(list)
     for row in rows:
         groups[row["suite"], row["index"], row["name"]].append(row)
+    configs = configurations(r["config"] for group in groups.values() for r in group)
     for (suite, index, name), group in groups.items():
         profiles = {r["profile"] for r in group}
         seen = Counter((r["config"], r["profile"]) for r in group)
-        if "raw" not in profiles or len(profiles) < 2 or seen != Counter((c, p) for c in CONFIGS for p in profiles):
+        if "raw" not in profiles or len(profiles) < 2 or seen != Counter((c, p) for c in configs for p in profiles):
             raise ValueError(f"{suite} {index}: incomplete profile")
         differences = {r["profile"] for r in group if r["different_words"]}
         exact = "raw" not in differences

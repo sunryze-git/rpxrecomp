@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from downstream import checked
 from gen_texture_use import generate
 from latte import f32, read_suite
-from matrix import CONFIGS
+from matrix import configurations, recorded
 from regression import load_notes
 from stability import digest
 
@@ -78,8 +78,9 @@ def inspect(root, gate, path):
     meta = json.loads(path.with_suffix(".json").read_text())["cases"]
     original = read_suite(gate / "inputs" / (source + ".suite"))
     reference = {}
-    for cfg in ("console", "repeat", *CONFIGS):
-        device = cfg in CONFIGS
+    configs = recorded(root)
+    for cfg in ("console", "repeat", *configs):
+        device = cfg in configs
         folder = Path(cfg.split("_")[0]) / cfg.replace("_", "-") if device else Path(cfg)
         file = root / folder / path.with_suffix(".result").name
         draws = checked(file, suite)
@@ -120,8 +121,9 @@ def summarize(rows):
     groups = defaultdict(list)
     for row in rows:
         groups[row["suite"], row["index"]].append(row)
+    configs = configurations(x["config"] for group in groups.values() for x in group)
     for key, group in groups.items():
-        if Counter(x["config"] for x in group) != Counter(CONFIGS):
+        if Counter(x["config"] for x in group) != Counter(configs):
             raise ValueError(f"{key}: missing or duplicate configuration")
         changed = [k for k in FIELDS if any(x[k] for x in group)]
         small = all(x["within_byte"] for x in group)

@@ -12,8 +12,8 @@ import time
 from stability import digest
 
 
-def measure(args, name, emitter, number, state, cache):
-    cfg = args.driver + "-" + emitter
+def measure(args, name, number, state, cache):
+    cfg = args.driver + "-direct"
     out = args.out / f"round-{number}" / state
     stem = out / cfg / name
     if stem.with_suffix(".log").exists():
@@ -37,8 +37,6 @@ def measure(args, name, emitter, number, state, cache):
         args.console,
         "--driver",
         args.driver + "=" + args.icd,
-        "--emitter",
-        emitter,
         "--suite",
         name,
     ]
@@ -72,14 +70,10 @@ def main():
     args.out.mkdir(parents=True)
     for number in range(1, args.rounds + 1):
         for name in names if number % 2 else reversed(names):
-            emitters = ["direct", "shaderc"]
-            if (names.index(name) + number) % 2 == 0:
-                emitters.reverse()
-            for emitter in emitters:
-                cache = args.out / "caches" / str(number) / emitter / name
-                cache.mkdir(parents=True)
-                for state in ("fresh", "reused"):
-                    measure(args, name, emitter, number, state, cache)
+            cache = args.out / "caches" / str(number) / name
+            cache.mkdir(parents=True)
+            for state in ("fresh", "reused"):
+                measure(args, name, number, state, cache)
 
 
 if __name__ == "__main__":

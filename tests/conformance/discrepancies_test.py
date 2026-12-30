@@ -1,8 +1,8 @@
 import sqlite3
 import unittest
 
-from discrepancies import CONFIGS, cases, describe, domain
-from matrix import setup
+from discrepancies import cases, describe, domain
+from matrix import CONFIGS, setup
 
 
 class DiscrepancyTest(unittest.TestCase):
@@ -30,7 +30,7 @@ class DiscrepancyTest(unittest.TestCase):
     def test_missing_and_different(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
-        setup(db)
+        setup(db, CONFIGS)
         db.execute("INSERT INTO cases VALUES (0,'suite',0,'case','cat','{}','{}','[0,3,0,0,0,0,0,0,0]','{}')")
         db.execute("INSERT INTO samples VALUES (0,'probe','a',NULL,'b','a','a','a','a','a','a')")
         rows = list(cases(db))

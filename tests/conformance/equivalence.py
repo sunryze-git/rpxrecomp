@@ -12,7 +12,7 @@ import struct
 import compare
 import compare_vtx
 import latte
-from matrix import CONFIGS, DRIVERS, results
+from matrix import DRIVERS, configurations, recorded, results
 from native_sampler import errors
 
 
@@ -118,7 +118,7 @@ def variant_results(db, base, out, name):
             if manifest["crc"] != probe["crc"]:
                 raise ValueError(f"{name}: variant CRC differs")
             links = manifest["cases"]
-        for cfg in CONFIGS:
+        for cfg in configurations(path.name for path in (out / folder).glob("*")):
             driver, emitter = cfg.split("_")
             path = out / folder / f"{driver}-{emitter}" / stem
             if folder.startswith("fp-") and not path.with_suffix(".result").exists():
@@ -156,7 +156,7 @@ def variant_results(db, base, out, name):
 
 def baseline(db, base):
     original = sqlite3.connect((base / "matrix.sqlite").as_uri() + "?mode=ro", uri=True)
-    flags = ", ".join(f"sum({cfg}_equals_gx2=0)" for cfg in CONFIGS)
+    flags = ", ".join(f"sum({cfg}_equals_gx2=0)" for cfg in recorded(base))
     for row in original.execute(
         f"SELECT suite, case_index, category, case_name, count(*), {flags} FROM matrix GROUP BY case_id"
     ):
@@ -222,7 +222,7 @@ def collect(db, base, out):
 def background_only(base):
     suite, console, meta = inputs(base, "vtx_export")
     found = set(range(len(meta)))
-    for cfg in CONFIGS:
+    for cfg in recorded(base):
         host = results(base / cfg.split("_")[0] / cfg.replace("_", "-") / "vtx_export.result", suite)
         for i in list(found):
             diffs, _, fill = compare_vtx.compare_case(suite["cases"][i], meta[i], console[i], host[i])
@@ -233,8 +233,10 @@ def background_only(base):
 
 def score(rows, baseline, translated):
     exact, best = {}, {}
+    per = len(baseline) // len(DRIVERS)
+    configs = configurations(config for values in rows.values() for config in values)
     for i, driver in enumerate(DRIVERS):
-        required = CONFIGS[2 * i : 2 * i + 2] if translated else [driver]
+        required = [c for c in configs if c.startswith(driver + "_")] if translated else [driver]
         scores = {
             key: [values[c] for c in required] for key, values in rows.items() if all(c in values for c in required)
         }
@@ -248,7 +250,7 @@ def score(rows, baseline, translated):
     if all(exact.values()):
         return "driver native", [], best
     for i, driver in enumerate(DRIVERS):
-        prior = baseline[2 * i : 2 * i + 2]
+        prior = baseline[per * i : per * (i + 1)]
         if driver in best and None not in prior and max(best[driver][1]) < min(prior):
             return "partial", [], best
     return "unresolved", [], best
@@ -311,7 +313,7 @@ def report(db, base, out):
                 label = "background only"
             if not any(prior) and None not in prior:
                 label = "baseline exact"
-            components = {s: score(rows, [None] * 8, False) for s, rows in groups.items()}
+            components = {s: score(rows, [None] * len(prior), False) for s, rows in groups.items()}
             counts[suite][label] += 1
             categories[suite, category][label] += 1
             if label == "universal native":
@@ -340,10 +342,10 @@ def report(db, base, out):
         "",
         "Exact matches cover the recorded inputs and named scope only. Driver native requires an exact "
         "setting per driver with no shared setting. Partial means fewer differing records on at least one "
-        "driver than either baseline emitter. Unresolved includes missing probes.",
+        "driver than the baseline. Unresolved includes missing probes.",
         "",
         "Register and multi-buffer matches are separate in cases.csv. Translator alternatives can include "
-        "software conversion. Background only means all eight runs differ solely on untouched pixels.",
+        "software conversion. Background only means every run differs solely on untouched pixels.",
         "",
         "| Suite | " + " | ".join(labels) + " |",
         "|---|" + "---:|" * len(labels),

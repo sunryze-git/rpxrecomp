@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check repeated depth winners and compare both Vulkan emitters against the console."""
+"""Check repeated depth winners and compare every recorded configuration against the console."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from downstream import checked
 from gen_depth_use import PIXELS, generate, reference
 from latte import f32, read_suite
-from matrix import CONFIGS
+from matrix import recorded
 from regression import load_notes
 from stability import digest
 
@@ -87,7 +87,7 @@ def compare(root, path):
     reference = decode(root / "console", path)
     if not reference or reference != decode(root / "repeat", path):
         raise ValueError(f"{path.stem}: unstable or empty reference")
-    for cfg in CONFIGS:
+    for cfg in recorded(root):
         folder = root / cfg.split("_")[0] / cfg.replace("_", "-")
         host = decode(folder, path, notes=True)
         for key, gx2 in reference.items():

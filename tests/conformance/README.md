@@ -85,12 +85,12 @@ The CSV reports microseconds per draw. Recording includes the raster flush. Wall
 includes submission and waiting. GPU time covers the submitted commands, excluding the
 separate background draw and final readback. These intervals overlap. The percentage
 spread is the range of the three warm GPU medians divided by their median.
-Compare the same case, emitter and driver across runs. Small targets and repeated state
+Compare the same case and driver across runs. Small targets and repeated state
 make these measurements unsuitable for predicting game frame rates.
 
 ### Paired cache runs
 
-Use a frozen matrix with both emitters on every driver. Prepare the reference hashes
+Use a frozen matrix of every driver. Prepare the reference hashes
 once, then run the middle command separately for each driver with its own ICD.
 The runner needs the test target built with the pipeline wrappers. Keep the inputs
 and reference hashes identical across hosts. Copy the round directories back to
@@ -102,9 +102,8 @@ python3 tests/conformance/profile_runs.py "$BIN" "$BASE/console" "$OUT/reference
 python3 tests/conformance/profile_report.py "$BASE" "$OUT"
 ```
 
-Each of three rounds reverses the previous suite order and switches which emitter
-runs first for each suite. Each pair uses a fresh Mesa cache directory and then
-reuses it in a new process. Application pipeline caches stay disabled. A reused
+Each of three rounds reverses the previous suite order. Each suite uses a fresh Mesa
+cache directory and then reuses it in a new process. Application pipeline caches stay disabled. A reused
 directory does not guarantee a cache hit. Holdout and hang suites are omitted.
 Each JSON line on standard output records a verified run and its total process
 time including startup and file output. Save this stream for an execution log.
@@ -121,7 +120,7 @@ times only. Spread is the range of round values divided by their median.
 ## Host-only native probes
 
 Use a fresh output directory and a baseline with `matrix.sqlite`, the original console suites,
-manifests and results, and both host emitters per driver. Keep all generated files outside Git.
+manifests and results, and the host results per driver. Keep all generated files outside Git.
 These probes assume the layouts in the matching suite generators. Never run variants on console.
 
 From the repo root, set `BASE` and `OUT` to absolute paths and build in the development shell.
@@ -173,7 +172,7 @@ emulation. An unresolved case does not establish that emulation is necessary.
 - `gen_alu.py OUT`: writes `alu`, `alu_gaps` and `alu_hang` suites with a `.json` manifest each.
 - `gen_tex.py OUT`: writes the `tex_format`, `tex_filter`, `tex_address`, `tex_inst`, `tex_tiling` and
   `tex_risky` suites with a `.json` manifest each (category, result type and notes per case).
-- `run_host.py BINARY SUITE_DIR OUT`: runs suites per driver and emitter into `OUT/<driver>-<emitter>/`.
+- `run_host.py BINARY SUITE_DIR OUT`: runs suites per driver into `OUT/<driver>-direct/`.
 - `compare.py SUITE_DIR CONSOLE_DIR HOST_DIR REPORT`: writes a Markdown report for the ALU suites.
 - `compare_tex.py SUITE_DIR CONSOLE_DIR HOST_DIR REPORT`: the same for the texture suites, with the
   largest absolute error and an error distribution for float results.
@@ -304,8 +303,7 @@ make -C tests check-conformance CONFORMANCE_RESULTS=RESULTS \
     CONFORMANCE_DRIVERS="radv=RADV_ICD.json lvp=LVP_ICD.json"
 ```
 
-The target regenerates the suites, runs every suite that has a console result on each driver with
-both shader emitters, and writes `CONFORMANCE_REPORT` (default
+The target regenerates the suites, runs every suite that has a console result on each driver, and writes `CONFORMANCE_REPORT` (default
 `build/recomp/tests/conformance/alu_report.md`) for the ALU suites, `CONFORMANCE_TEX_REPORT`
 (default `build/recomp/tests/conformance/tex_report.md`) for the texture suites and
 `CONFORMANCE_VTX_REPORT` (default `build/recomp/tests/conformance/vtx_report.md`) for the vertex
@@ -353,7 +351,7 @@ performance conclusions.
 ## Functional regression gate
 
 Use the same BASE and CANDIDATE layout as above. To run a new binary on a local driver,
-choose a fresh candidate directory. Both emitters run. Repeat `--driver` for another local ICD.
+choose a fresh candidate directory. Repeat `--driver` for another local ICD.
 
 ```sh
 python3 tests/conformance/functional_gate.py BASE CANDIDATE --evidence EVIDENCE \
@@ -361,7 +359,7 @@ python3 tests/conformance/functional_gate.py BASE CANDIDATE --evidence EVIDENCE 
 python3 tests/conformance/functional_gate.py BASE FULL_REPLAY --evidence EVIDENCE --exclude tex_risky:29
 ```
 
-The second command scores both emitters on RADV, ANV and Turnip. Repeat `--config` to
+The second command scores RADV, ANV and Turnip. Repeat `--config` to
 specify a different list for an existing replay. Lavapipe has a separate diagnostic
 summary and affects the exit status only when no hardware is selected.
 Keep the reference, evidence and replay directories separate.
@@ -423,7 +421,7 @@ The programs run independently on GX2 and Vulkan with identical inputs.
 
 Use the console procedure above with the generated `run.txt`. Save the first results in
 `RUN/console` and repeat in reverse suite order into `RUN/repeat` with the same filenames.
-Replay each driver with both emitters, then score the captures.
+Replay each driver, then score the captures.
 
 ```sh
 python3 tests/conformance/run_host.py BINARY RUN/console RUN/radv --driver radv=ICD_JSON
@@ -449,7 +447,7 @@ other shader paths or a particular game.
 
 Use a frozen downstream replay and its scored cases. These tests select cases whose
 only failing profile was `depth24`. For each case they take the union of lanes whose
-depth code differed on any driver or emitter. The generator supports the unary float
+depth code differed on any driver. The generator supports the unary float
 operations listed in `gen_depth_use.py` and the masked PVPS fixture.
 
 ```sh
@@ -496,8 +494,8 @@ python3 tests/conformance/gen_texture_use.py GATE RUN/console
 ```
 
 Capture the generated suites twice on GX2, keeping risky cases last on both passes.
-Put the second results in `RUN/repeat`. Run both emitters on each driver with the
-same generated suites, then check the results.
+Put the second results in `RUN/repeat`. Run each driver with the same generated suites,
+then check the results.
 
 ```sh
 python3 tests/conformance/run_host.py BINARY RUN/console RUN/radv --driver radv=ICD_JSON

@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 
 from latte import SENTINEL
-from matrix import CONFIGS
 
 
 def domain(meta):
@@ -77,14 +76,15 @@ def describe(kind, expected, actual):
 
 
 def cases(db):
-    columns = ", ".join(["gx2", *CONFIGS])
+    configs = [row[1] for row in db.execute("PRAGMA table_info(samples)")][3:]
+    columns = ", ".join(["gx2", *configs])
     query = f"SELECT input, {columns} FROM samples WHERE case_id=? ORDER BY rowid"
     for ident, suite, number, name, category, manifest, statuses, notes in db.execute(
         "SELECT id,suite,case_index,case_name,category,manifest,statuses,notes FROM cases ORDER BY id"
     ):
         notes = json.loads(notes)
         statuses = json.loads(statuses)
-        if len(statuses) != 1 + len(CONFIGS) or statuses[0] != 0:
+        if len(statuses) != 1 + len(configs) or statuses[0] != 0:
             raise ValueError(f"{suite}/{number}: missing hardware reference or malformed status")
         kind = domain(json.loads(manifest))
         rows = list(db.execute(query, (ident,)))
@@ -94,7 +94,7 @@ def cases(db):
         if None in ref:
             raise ValueError(f"{suite}/{number}: null reference")
         cache = {}
-        for cfg, host, status in zip(CONFIGS, hosts, statuses[1:], strict=True):
+        for cfg, host, status in zip(configs, hosts, statuses[1:], strict=True):
             base = dict(
                 suite=suite,
                 index=number,

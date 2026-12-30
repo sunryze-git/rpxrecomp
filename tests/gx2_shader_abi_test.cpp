@@ -678,8 +678,8 @@ void test_sample_vs_and_ps() {
     // preserves upstream errors, and is safe across concurrent worker threads.
     auto vs_deferred = build_sample_vs(false);
     auto ps_deferred = build_sample_ps(vs_deferred.reflection, false);
-    assert(vs_deferred.error.empty() && vs_deferred.spirv.empty() && !vs_deferred.glsl.empty());
-    assert(ps_deferred.error.empty() && ps_deferred.spirv.empty() && !ps_deferred.glsl.empty());
+    assert(vs_deferred.error.empty() && vs_deferred.spirv.empty());
+    assert(ps_deferred.error.empty() && ps_deferred.spirv.empty());
 
     auto vs_single = vs_deferred;
     auto ps_single = ps_deferred;
@@ -914,17 +914,6 @@ void test_compute_kernels_and_gpl_keys() {
     sc_target.stride = {4u, 2u, 0u, 0u};
     sc_target.guest_address = {0x12000000ull, 0ull, 0ull, 0ull}; // stream 0 guest, stream 1 host-only
     sc_target.written_words = {32u, 8u, 0ull, 0ull};
-
-    auto stream = gx2::translate_stream_capture_glsl(vs_in);
-    assert(stream.recipe.error.empty());
-    assert(stream.recipe.active_stream_mask == 0x3u);
-    const auto &stream_glsl = stream.glsl;
-    assert(stream_glsl.find("int(row0.x)") != std::string::npos);
-    assert(stream_glsl.find("row0.w") != std::string::npos);
-    assert(
-        stream_glsl.find("pull_attribute(FetchRecordSpan(push.fetch_records).recs[n], local_vertex, local_instance)") !=
-        std::string::npos);
-    assert(stream_glsl.find("(job.active_mask & (1u << slot)) == 0u") != std::string::npos);
 
     auto stream_recipe = gx2::translate_stream_capture_program(vs_in, 128, 4, &sc_target).recipe;
     assert(stream_recipe.error.empty());
@@ -2411,10 +2400,6 @@ void test_fetch_and_constant_blocks() {
     assert(rect_vs.reflection.caps.block_entries[19] == 4096u);
     const auto layout = gx2::abi::inline_blocks(rect_vs.reflection.caps);
     assert(layout.mask == (1u | (1u << 2)) && layout.vectors == 2);
-    assert(rect_vs.glsl.find("read_guest_byte") != std::string::npos);
-    assert(rect_vs.glsl.find("one_bits = (num_format == 1u) ? 0x00000001u : 0x3F800000u") != std::string::npos);
-    assert(rect_vs.glsl.find("read_block(19u,") != std::string::npos);
-    assert(rect_vs.glsl.find("st.step_rate0") != std::string::npos);
     std::string diag;
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(rect_vs.spirv), diag, &rect_vs.reflection));
 
@@ -2548,31 +2533,24 @@ void test_array_shadow_and_cube_index() {
     in.reg_count = 41;
     in.texture_classes = vc;
     in.register_draw = true;
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        auto ps = gx2::translate_ps(in, options);
-        assert(ps.error.empty());
-        assert(ps.reflection.textures.size() == 2);
-        assert(ps.reflection.textures[1].comparison);
-        run_spirv_val(ps.spirv, "array_shadow_and_cube_index");
-        if (emitter == gx2::abi::SpirvEmitter::Direct) {
-            // Only the optional clamp feeds the comparison reference.
-            const auto from = clamp_floor_sources(ps.spirv);
-            bool implicit = false, explicit_lod = false;
-            for_each_inst(ps.spirv, [&](spv::Op op, const uint32_t *inst) {
-                if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod) {
-                    assert(from[inst[5]] == 1);
-                    implicit |= op == spv::Op::OpImageSampleDrefImplicitLod;
-                    explicit_lod |= op == spv::Op::OpImageSampleDrefExplicitLod;
-                }
-            });
-            assert(implicit && explicit_lod);
-        } else {
-            assert(ps.glsl.find("c.w = clamp(c.w, 0.0, 1.0);") != std::string::npos);
-            assert(ps.glsl.find("unorm_dref") == std::string::npos);
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    auto ps = gx2::translate_ps(in, options);
+    assert(ps.error.empty());
+    assert(ps.reflection.textures.size() == 2);
+    assert(ps.reflection.textures[1].comparison);
+    run_spirv_val(ps.spirv, "array_shadow_and_cube_index");
+    // Only the optional clamp feeds the comparison reference.
+    const auto from = clamp_floor_sources(ps.spirv);
+    bool implicit = false, explicit_lod = false;
+    for_each_inst(ps.spirv, [&](spv::Op op, const uint32_t *inst) {
+        if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod) {
+            assert(from[inst[5]] == 1);
+            implicit |= op == spv::Op::OpImageSampleDrefImplicitLod;
+            explicit_lod |= op == spv::Op::OpImageSampleDrefExplicitLod;
         }
-    }
+    });
+    assert(implicit && explicit_lod);
 }
 
 // A vertex shader running one ALU clause and exporting R3.
@@ -2604,13 +2582,6 @@ void test_mova_without_register_draw() {
     in.regs = vs_regs;
     in.reg_count = 52;
     in.register_draw = false;
-    const auto glsl = gx2::translate_vs_glsl(in);
-    assert(glsl.error.empty());
-    assert(glsl.glsl.find("R[3].x = t0;") != std::string::npos);
-    assert(glsl.glsl.find("AR.x = floatBitsToInt(t0);") != std::string::npos);
-    assert(glsl.glsl.find("AR.x = clamp(floatBitsToInt(t0), -256, 255);") != std::string::npos);
-    assert(glsl.glsl.find("int(floor(") == std::string::npos);
-
     gx2::abi::StageCompileOptions options{};
     options.emitter = gx2::abi::SpirvEmitter::Direct;
     const auto vs = gx2::translate_vs(in, options);
@@ -2751,24 +2722,11 @@ void test_static_alu_registers() {
     uint32_t regs[52]{};
     gx2::VsTranslateInput in{code.data(), uint32_t(code.size()), regs, 52};
     in.register_draw = true;
-    auto vs = gx2::translate_vs_glsl(in);
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    const auto vs = gx2::translate_vs(in, options);
     assert(vs.error.empty() && vs.reflection.caps.alu_vector_count == 256);
-    for (const char *read :
-         {"read_alu_reg(0)", "read_alu_reg(2)", "read_alu_reg(2 + AR.x)", "multiplier_mask(alu_reg_2)"}) {
-        const auto first = vs.glsl.find(read);
-        assert(first != std::string::npos && vs.glsl.find(read, first + 1) == std::string::npos);
-    }
-    assert(vs.glsl.find("alu_reg_0.y") != std::string::npos);
-    assert(vs.glsl.find("alu_reg_2.x") != std::string::npos);
-    assert(vs.glsl.find("read_alu_reg(2 + AR.x).x)") != std::string::npos);
-    assert(vs.glsl.find("alu_mask_2.x") != vs.glsl.rfind("alu_mask_2.x"));
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        gx2::compile_stage(vs, options);
-        assert(vs.error.empty());
-        run_spirv_val(vs.spirv, "static_alu_registers");
-    }
+    run_spirv_val(vs.spirv, "static_alu_registers");
 }
 
 // ADD reading a MUL result and MULADD_IEEE round the product, so its FMul and the FAdd that reads it are
@@ -2786,35 +2744,32 @@ void test_alu_contraction() {
     const auto dot4 = alu_clause_vs(dot4_alu(0x50), 4);
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        options.opt_level = gx2::abi::ShaderOptLevel::Performance;
-        const auto compile = [&](const std::vector<uint8_t> &code) {
-            gx2::VsTranslateInput in{};
-            in.code = code.data();
-            in.size = static_cast<uint32_t>(code.size());
-            in.regs = vs_regs;
-            in.reg_count = 52;
-            in.register_draw = true;
-            auto vs = gx2::translate_vs(in, options);
-            assert(vs.error.empty());
-            run_spirv_val(vs.spirv, "alu_contraction");
-            return vs.spirv;
-        };
-        {
-            const auto spirv = compile(mul_add);
-            assert(SpvValues(spirv).add_of_product(true));
-        }
-        {
-            const auto spirv = compile(muladd_ieee);
-            assert(SpvValues(spirv).add_of_product(true));
-        }
-        for (const auto *code : {&muladd, &dot4}) {
-            const auto spirv = compile(*code);
-            const SpvValues values(spirv);
-            assert(values.add_of_product(false) && !values.add_of_product(true));
-        }
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    const auto compile = [&](const std::vector<uint8_t> &code) {
+        gx2::VsTranslateInput in{};
+        in.code = code.data();
+        in.size = static_cast<uint32_t>(code.size());
+        in.regs = vs_regs;
+        in.reg_count = 52;
+        in.register_draw = true;
+        auto vs = gx2::translate_vs(in, options);
+        assert(vs.error.empty());
+        run_spirv_val(vs.spirv, "alu_contraction");
+        return vs.spirv;
+    };
+    {
+        const auto spirv = compile(mul_add);
+        assert(SpvValues(spirv).add_of_product(true));
+    }
+    {
+        const auto spirv = compile(muladd_ieee);
+        assert(SpvValues(spirv).add_of_product(true));
+    }
+    for (const auto *code : {&muladd, &dot4}) {
+        const auto spirv = compile(*code);
+        const SpvValues values(spirv);
+        assert(values.add_of_product(false) && !values.add_of_product(true));
     }
     std::puts("gx2_shader_abi_test: ALU contraction passed");
 }
@@ -2836,26 +2791,24 @@ void test_exact_muladd_option() {
     };
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        for (const auto &code : programs) {
-            size_t count[2]{};
-            for (bool exact : {false, true}) {
-                gx2::abi::StageCompileOptions options{};
-                options.emitter = emitter;
-                options.exact_muladd = exact;
-                gx2::VsTranslateInput in{};
-                in.code = code.data();
-                in.size = static_cast<uint32_t>(code.size());
-                in.regs = vs_regs;
-                in.reg_count = 52;
-                in.register_draw = true;
-                auto vs = gx2::translate_vs(in, options);
-                assert(vs.error.empty());
-                run_spirv_val(vs.spirv, "exact_muladd");
-                count[exact] = multiplies(vs.spirv);
-            }
-            assert(count[1] > count[0]);
+    for (const auto &code : programs) {
+        size_t count[2]{};
+        for (bool exact : {false, true}) {
+            gx2::abi::StageCompileOptions options{};
+            options.emitter = gx2::abi::SpirvEmitter::Direct;
+            options.exact_muladd = exact;
+            gx2::VsTranslateInput in{};
+            in.code = code.data();
+            in.size = static_cast<uint32_t>(code.size());
+            in.regs = vs_regs;
+            in.reg_count = 52;
+            in.register_draw = true;
+            auto vs = gx2::translate_vs(in, options);
+            assert(vs.error.empty());
+            run_spirv_val(vs.spirv, "exact_muladd");
+            count[exact] = multiplies(vs.spirv);
         }
+        assert(count[1] > count[0]);
     }
     gx2::abi::StageCompileOptions native{}, exact{};
     exact.exact_muladd = true;
@@ -3031,33 +2984,30 @@ void test_sin_cos_reduction() {
     in.regs = vs_regs;
     in.reg_count = 52;
     in.register_draw = true;
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        options.opt_level = gx2::abi::ShaderOptLevel::Performance;
-        const auto vs = gx2::translate_vs(in, options);
-        assert(vs.error.empty());
-        run_spirv_val(vs.spirv, "sin_cos_reduction");
-        const SpvValues values(vs.spirv);
-        const auto is = [&](uint32_t id, spv::Op op) { return values.def.contains(id) && values.op(id) == op; };
-        const auto ext = [&](uint32_t id, uint32_t inst) {
-            return is(id, spv::Op::OpExtInst) && values.def.at(id)[4] == inst;
-        };
-        const auto reduced = [&](uint32_t id) {
-            if (!is(id, spv::Op::OpFSub)) return false;
-            const auto *sub = values.def.at(id);
-            return ext(sub[4], GLSLstd450RoundEven) && values.def.at(sub[4])[5] == sub[3];
-        };
-        unsigned found = 0;
-        for (const auto &[id, inst] : values.def) {
-            if (!ext(id, GLSLstd450Sin) && !ext(id, GLSLstd450Cos)) continue;
-            assert(is(inst[5], spv::Op::OpFMul));
-            const auto *scale = values.def.at(inst[5]);
-            assert(reduced(scale[3]) || reduced(scale[4]));
-            ++found;
-        }
-        assert(found == 2);
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    const auto vs = gx2::translate_vs(in, options);
+    assert(vs.error.empty());
+    run_spirv_val(vs.spirv, "sin_cos_reduction");
+    const SpvValues values(vs.spirv);
+    const auto is = [&](uint32_t id, spv::Op op) { return values.def.contains(id) && values.op(id) == op; };
+    const auto ext = [&](uint32_t id, uint32_t inst) {
+        return is(id, spv::Op::OpExtInst) && values.def.at(id)[4] == inst;
+    };
+    const auto reduced = [&](uint32_t id) {
+        if (!is(id, spv::Op::OpFSub)) return false;
+        const auto *sub = values.def.at(id);
+        return ext(sub[4], GLSLstd450RoundEven) && values.def.at(sub[4])[5] == sub[3];
+    };
+    unsigned found = 0;
+    for (const auto &[id, inst] : values.def) {
+        if (!ext(id, GLSLstd450Sin) && !ext(id, GLSLstd450Cos)) continue;
+        assert(is(inst[5], spv::Op::OpFMul));
+        const auto *scale = values.def.at(inst[5]);
+        assert(reduced(scale[3]) || reduced(scale[4]));
+        ++found;
     }
+    assert(found == 2);
     std::puts("gx2_shader_abi_test: SIN and COS reduction passed");
 }
 
@@ -3104,15 +3054,13 @@ void test_vertex_depth_invariance() {
         }
         return d;
     };
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        auto vs = gx2::translate_vs(in, options);
-        assert(vs.error.empty());
-        run_spirv_val(vs.spirv, "vertex_depth_invariance");
-        const auto d = scan(vs.spirv);
-        assert(d.invariant_position && d.fmul && d.fadd);
-    }
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    auto vs = gx2::translate_vs(in, options);
+    assert(vs.error.empty());
+    run_spirv_val(vs.spirv, "vertex_depth_invariance");
+    const auto d = scan(vs.spirv);
+    assert(d.invariant_position && d.fmul && d.fadd);
 }
 
 // Check every Direct Dref uses the optional clamp without rounding to a depth code.
@@ -3160,10 +3108,10 @@ void test_shadow_lod_and_query_ops() {
         return pb.bytes();
     };
     uint32_t regs[52]{};
-    auto translate = [&](std::span<const Op> ops, bool vertex, gx2::abi::SpirvEmitter emitter) {
+    auto translate = [&](std::span<const Op> ops, bool vertex) {
         auto code = program(ops, vertex);
         gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
+        options.emitter = gx2::abi::SpirvEmitter::Direct;
         if (vertex) {
             gx2::VsTranslateInput in{};
             in.code = code.data();
@@ -3203,63 +3151,50 @@ void test_shadow_lod_and_query_ops() {
     auto native = gx2::translate_ps_glsl(in);
     vc[0].unorm_shadow_rrrr = false;
     assert(general.error.empty() && native.error.empty());
-    assert(general.glsl.find("compare_level_vk(") != std::string::npos);
-    assert(native.glsl.find("compare_level_vk(") == std::string::npos);
-    assert(native.glsl.find("c.w = clamp(c.w, 0.0, 1.0)") != std::string::npos);
-    assert(native.glsl.find("uvec4 s = tr.map") == std::string::npos);
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        if (emitter == gx2::abi::SpirvEmitter::Direct) {
-            options.omit_soft_border = true;
-            options.texture_binding = gx2::abi::TextureBinding::PackedSlots;
-        }
-        assert(gx2::make_stage_module_digest(general, options) != gx2::make_stage_module_digest(native, options));
-        gx2::compile_stage(general, options);
-        gx2::compile_stage(native, options);
-        assert(general.error.empty() && native.error.empty());
-        assert(native.spirv.size() < general.spirv.size());
-        run_spirv_val(native.spirv, "native_shadow");
-    }
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
-        auto [ps_error, ps_spirv] = translate(pixel_ops, false, emitter);
-        if (!ps_error.empty()) std::fprintf(stderr, "shadow/lod ps: %s\n", ps_error.c_str());
-        assert(ps_error.empty());
-        run_spirv_val(ps_spirv, direct ? "shadow_lod_ps_direct" : "shadow_lod_ps_shaderc");
-        auto [vs_error, vs_spirv] = translate(vertex_ops, true, emitter);
-        if (!vs_error.empty()) std::fprintf(stderr, "shadow/lod vs: %s\n", vs_error.c_str());
-        assert(vs_error.empty());
-        run_spirv_val(vs_spirv, direct ? "shadow_lod_vs_direct" : "shadow_lod_vs_shaderc");
-        if (direct) {
-            auto ps_ops = count_texture_ops(ps_spirv);
-            assert(ps_ops[spv::Op::OpImageSampleDrefImplicitLod] == 3);
-            assert(ps_ops[spv::Op::OpImageSampleDrefExplicitLod] == 8);
-            // Cube queries use the sampler. Planar queries measure the two gradients.
-            assert(ps_ops[spv::Op::OpImageQueryLod] >= 1);
-            assert(ps_ops[spv::Op::OpDPdxFine] >= 2 && ps_ops[spv::Op::OpDPdyFine] >= 2);
-            // Vertex compares use an explicit LOD, and GET_LOD has no derivatives to query.
-            auto vs_ops = count_texture_ops(vs_spirv);
-            assert(vs_ops[spv::Op::OpImageSampleDrefImplicitLod] == 0);
-            assert(vs_ops[spv::Op::OpImageSampleDrefExplicitLod] == 6);
-            assert(vs_ops[spv::Op::OpImageQueryLod] == 0);
-        }
-        // An LOD or bias for a compare needs src.z, which arrays and cubes use for coordinates.
-        struct Reject {
-            Op op;
-            bool vertex;
-            const char *error;
-        };
-        const Reject rejects[] = {
-            {{0x19, 1}, false, "shadow sampler dimension or stage"},
-            {{0x1A, 2}, false, "shadow sampler dimension or stage"},
-            {{0x1C, 2}, false, "gradients for cube or multisample texture"},
-            {{0x16, 6}, false, "gradients for cube or multisample texture"},
-        };
-        for (const auto &r : rejects) {
-            auto error = translate(std::span(&r.op, 1), r.vertex, emitter).first;
-            assert(error.find(r.error) != std::string::npos);
-        }
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    options.omit_soft_border = true;
+    options.texture_binding = gx2::abi::TextureBinding::PackedSlots;
+    assert(gx2::make_stage_module_digest(general, options) != gx2::make_stage_module_digest(native, options));
+    gx2::compile_stage(general, options);
+    gx2::compile_stage(native, options);
+    assert(general.error.empty() && native.error.empty());
+    assert(native.spirv.size() < general.spirv.size());
+    run_spirv_val(native.spirv, "native_shadow");
+    auto [ps_error, ps_spirv] = translate(pixel_ops, false);
+    if (!ps_error.empty()) std::fprintf(stderr, "shadow/lod ps: %s\n", ps_error.c_str());
+    assert(ps_error.empty());
+    run_spirv_val(ps_spirv, "shadow_lod_ps");
+    auto [vs_error, vs_spirv] = translate(vertex_ops, true);
+    if (!vs_error.empty()) std::fprintf(stderr, "shadow/lod vs: %s\n", vs_error.c_str());
+    assert(vs_error.empty());
+    run_spirv_val(vs_spirv, "shadow_lod_vs");
+    auto ps_ops = count_texture_ops(ps_spirv);
+    assert(ps_ops[spv::Op::OpImageSampleDrefImplicitLod] == 3);
+    assert(ps_ops[spv::Op::OpImageSampleDrefExplicitLod] == 8);
+    // Cube queries use the sampler. Planar queries measure the two gradients.
+    assert(ps_ops[spv::Op::OpImageQueryLod] >= 1);
+    assert(ps_ops[spv::Op::OpDPdxFine] >= 2 && ps_ops[spv::Op::OpDPdyFine] >= 2);
+    // Vertex compares use an explicit LOD, and GET_LOD has no derivatives to query.
+    auto vs_ops = count_texture_ops(vs_spirv);
+    assert(vs_ops[spv::Op::OpImageSampleDrefImplicitLod] == 0);
+    assert(vs_ops[spv::Op::OpImageSampleDrefExplicitLod] == 6);
+    assert(vs_ops[spv::Op::OpImageQueryLod] == 0);
+    // An LOD or bias for a compare needs src.z, which arrays and cubes use for coordinates.
+    struct Reject {
+        Op op;
+        bool vertex;
+        const char *error;
+    };
+    const Reject rejects[] = {
+        {{0x19, 1}, false, "shadow sampler dimension or stage"},
+        {{0x1A, 2}, false, "shadow sampler dimension or stage"},
+        {{0x1C, 2}, false, "gradients for cube or multisample texture"},
+        {{0x16, 6}, false, "gradients for cube or multisample texture"},
+    };
+    for (const auto &r : rejects) {
+        auto error = translate(std::span(&r.op, 1), r.vertex).first;
+        assert(error.find(r.error) != std::string::npos);
     }
     std::puts("gx2_shader_abi_test: compare LOD/gradient, GET_LOD, cube and vertex shadow ops passed");
 }
@@ -3280,8 +3215,7 @@ void test_half_texel_offsets() {
         bool normalized;
     };
     auto offset = [](int v) { return uint32_t(v) & 31u; };
-    auto translate = [&](std::span<const Op> ops, bool with_offsets, gx2::abi::SpirvEmitter emitter,
-                         bool minor = false) {
+    auto translate = [&](std::span<const Op> ops, bool with_offsets, bool minor = false) {
         ProgramBuilder pb;
         pb.add_cf(0, 0);
         pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
@@ -3295,7 +3229,7 @@ void test_half_texel_offsets() {
         auto code = pb.bytes();
         uint32_t regs[41]{};
         gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
+        options.emitter = gx2::abi::SpirvEmitter::Direct;
         options.minor_axis = minor;
         gx2::PsTranslateInput in{};
         in.code = code.data();
@@ -3324,54 +3258,40 @@ void test_half_texel_offsets() {
         {0x10, 0, -1, 0, 0, false}, // unnormalized SAMPLE
         {0x10, 0, 2, -2, 0, true},  // whole texels keep the constant offset
     };
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
-        auto ps = translate(ops, true, emitter);
-        if (!ps.error.empty()) std::fprintf(stderr, "half texel offsets: %s\n", ps.error.c_str());
-        assert(ps.error.empty() && !approximated(ps));
-        run_spirv_val(ps.spirv, direct ? "half_texel_offset_direct" : "half_texel_offset_shaderc");
-        auto minor = translate(ops, true, emitter, true);
-        assert(minor.error.empty() && minor.reflection.textures == ps.reflection.textures);
-        run_spirv_val(minor.spirv, direct ? "minor_axis_direct" : "minor_axis_shaderc");
-        // The three textures with odd offsets ask for the sampler LOD limits in their records.
-        assert(std::count_if(ps.reflection.textures.begin(), ps.reflection.textures.end(),
-                             [](const auto &t) { return t.half_offset; }) == 3);
-        const Op volume[] = {{0x11, 2}, {0x15, 2}, {0x13, 2}, {0x06, 2}};
-        const auto mixed = translate(volume, false, emitter);
-        assert(mixed.error.empty());
-        run_spirv_val(mixed.spirv, direct ? "volume_lod_direct" : "volume_lod_shaderc");
-        const auto &uses = mixed.reflection.textures;
-        assert(uses.size() == 2 && uses[0].explicit_volume_lod && !uses[0].lod_query);
-        assert(!uses[1].explicit_volume_lod && uses[1].lod_query);
-        assert(count_texture_ops(mixed.spirv)[spv::Op::OpImageSampleExplicitLod] == 3);
-        if (direct) {
-            auto base = translate(ops, false, emitter);
-            assert(base.error.empty());
-            // SAMPLE_L already needs the level size for independent volume filtering.
-            auto with = count_texture_ops(ps.spirv), without = count_texture_ops(base.spirv);
-            auto flagged = count_texture_ops(minor.spirv);
-            assert(with[spv::Op::OpDPdxFine] == 0 && flagged[spv::Op::OpDPdxFine] == 4);
-            assert(flagged[spv::Op::OpImageSampleExplicitLod] == with[spv::Op::OpImageSampleExplicitLod] + 3);
-            assert(flagged[spv::Op::OpImageSampleDrefExplicitLod] == with[spv::Op::OpImageSampleDrefExplicitLod] + 1);
-            assert(with[spv::Op::OpImageQuerySizeLod] == without[spv::Op::OpImageQuerySizeLod] + 3);
-            assert(with[spv::Op::OpImageQueryLevels] == without[spv::Op::OpImageQueryLevels] + 3);
-            assert(with[spv::Op::OpImageQueryLod] == without[spv::Op::OpImageQueryLod] + 3);
-            assert(with[spv::Op::OpFAdd] >= without[spv::Op::OpFAdd] + 7);
-            assert(has_float(ps.spirv, 0.5f) && has_float(ps.spirv, -0.5f));
-        } else {
-            assert(ps.glsl.find("c.xy += vec2(0.5, -0.5) / vec2(textureSize(") != std::string::npos);
-            assert(ps.glsl.find("c.xy += vec2(0.5, 0.5) / vec2(textureSize(") != std::string::npos);
-            assert(ps.glsl.find("c.z += -0.5 / float(textureSize(") != std::string::npos);
-            assert(ps.glsl.find("c.xy += vec2(-0.5, 0.0) / vec2(textureSize(") != std::string::npos);
-            assert(ps.glsl.find("uint lod_lim = tr.map.y >> 8u;") != std::string::npos);
-            assert(ps.glsl.find("minorAxis ? minorBiased :\n#endif\ntextureQueryLod(") != std::string::npos);
-            assert(ps.glsl.find("clamp(volumeLod + float(int(tr.map.w) >> 20) / 64.0, lod_lo,") != std::string::npos);
-            assert(ps.glsl.find("ivec2(1,-1)") != std::string::npos);
-        }
-        // Cube offsets are still approximated.
-        const Op cube[] = {{0x10, 3, 1, 0, 0, true}};
-        assert(approximated(translate(cube, true, emitter)));
-    }
+    auto ps = translate(ops, true);
+    if (!ps.error.empty()) std::fprintf(stderr, "half texel offsets: %s\n", ps.error.c_str());
+    assert(ps.error.empty() && !approximated(ps));
+    run_spirv_val(ps.spirv, "half_texel_offset");
+    auto minor = translate(ops, true, true);
+    assert(minor.error.empty() && minor.reflection.textures == ps.reflection.textures);
+    run_spirv_val(minor.spirv, "minor_axis");
+    // The three textures with odd offsets ask for the sampler LOD limits in their records.
+    assert(std::count_if(ps.reflection.textures.begin(), ps.reflection.textures.end(),
+                         [](const auto &t) { return t.half_offset; }) == 3);
+    const Op volume[] = {{0x11, 2}, {0x15, 2}, {0x13, 2}, {0x06, 2}};
+    const auto mixed = translate(volume, false);
+    assert(mixed.error.empty());
+    run_spirv_val(mixed.spirv, "volume_lod");
+    const auto &uses = mixed.reflection.textures;
+    assert(uses.size() == 2 && uses[0].explicit_volume_lod && !uses[0].lod_query);
+    assert(!uses[1].explicit_volume_lod && uses[1].lod_query);
+    assert(count_texture_ops(mixed.spirv)[spv::Op::OpImageSampleExplicitLod] == 3);
+    auto base = translate(ops, false);
+    assert(base.error.empty());
+    // SAMPLE_L already needs the level size for independent volume filtering.
+    auto with = count_texture_ops(ps.spirv), without = count_texture_ops(base.spirv);
+    auto flagged = count_texture_ops(minor.spirv);
+    assert(with[spv::Op::OpDPdxFine] == 0 && flagged[spv::Op::OpDPdxFine] == 4);
+    assert(flagged[spv::Op::OpImageSampleExplicitLod] == with[spv::Op::OpImageSampleExplicitLod] + 3);
+    assert(flagged[spv::Op::OpImageSampleDrefExplicitLod] == with[spv::Op::OpImageSampleDrefExplicitLod] + 1);
+    assert(with[spv::Op::OpImageQuerySizeLod] == without[spv::Op::OpImageQuerySizeLod] + 3);
+    assert(with[spv::Op::OpImageQueryLevels] == without[spv::Op::OpImageQueryLevels] + 3);
+    assert(with[spv::Op::OpImageQueryLod] == without[spv::Op::OpImageQueryLod] + 3);
+    assert(with[spv::Op::OpFAdd] >= without[spv::Op::OpFAdd] + 7);
+    assert(has_float(ps.spirv, 0.5f) && has_float(ps.spirv, -0.5f));
+    // Cube offsets are still approximated.
+    const Op cube[] = {{0x10, 3, 1, 0, 0, true}};
+    assert(approximated(translate(cube, true)));
     std::puts("gx2_shader_abi_test: half texel TEX offsets passed");
 }
 
@@ -3394,36 +3314,32 @@ std::vector<uint32_t> functions_named(const std::vector<uint32_t> &spirv,
     return out;
 }
 
-// The software border rounds uv * size before it adds the texel offset, so no FAdd of its texel positions
-// reads a contractable FMul.
 void test_border_position_contraction() {
     gx2::abi::ViewClass vc[16]{};
     vc[0] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, false};
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        ProgramBuilder pb;
-        pb.add_cf(0, 0);
-        pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
-        std::vector<uint32_t> tex;
-        push_tex_sample(tex, 0x10, 0, 0, 0, 1, true);
-        tex[2] |= 2u | (uint32_t(-2) & 31u) << 5;
-        pb.words[0] = pb.append_qwords(tex);
-        pb.words[1] = cf_tex(1);
-        auto code = pb.bytes();
-        uint32_t regs[41]{};
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        gx2::PsTranslateInput in{};
-        in.code = code.data();
-        in.size = uint32_t(code.size());
-        in.regs = regs;
-        in.reg_count = 41;
-        in.texture_classes = vc;
-        in.register_draw = true;
-        const auto ps = gx2::translate_ps(in, options);
-        assert(ps.error.empty());
-        const auto border = functions_named(ps.spirv, {"border_coord", "border_level_vk"});
-        assert(border.size() > ps.spirv.size() / 8 && !SpvValues(border).add_of_product(false));
-    }
+    ProgramBuilder pb;
+    pb.add_cf(0, 0);
+    pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> tex;
+    push_tex_sample(tex, 0x10, 0, 0, 0, 1, true);
+    tex[2] |= 2u | (uint32_t(-2) & 31u) << 5;
+    pb.words[0] = pb.append_qwords(tex);
+    pb.words[1] = cf_tex(1);
+    auto code = pb.bytes();
+    uint32_t regs[41]{};
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::PsTranslateInput in{};
+    in.code = code.data();
+    in.size = uint32_t(code.size());
+    in.regs = regs;
+    in.reg_count = 41;
+    in.texture_classes = vc;
+    in.register_draw = true;
+    const auto ps = gx2::translate_ps(in, options);
+    assert(ps.error.empty());
+    const auto border = functions_named(ps.spirv, {"border_coord", "border_level_vk"});
+    assert(border.size() > ps.spirv.size() / 8 && !SpvValues(border).add_of_product(false));
     std::puts("gx2_shader_abi_test: border texel positions passed");
 }
 
@@ -3433,36 +3349,30 @@ void test_integer_soft_border() {
     gx2::abi::ViewClass vc[16]{};
     vc[0] = {gx2::abi::ViewDim::D2, NumericClass::UInt, gx2::abi::ViewAspect::Color, false};
     vc[1] = {gx2::abi::ViewDim::D2, NumericClass::SInt, gx2::abi::ViewAspect::Color, false};
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        ProgramBuilder pb;
-        pb.add_cf(0, 0);
-        pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
-        std::vector<uint32_t> tex;
-        push_tex_sample(tex, 0x10, 0, 0, 0, 1, true);
-        push_tex_sample(tex, 0x11, 1, 1, 0, 2, true);
-        pb.words[0] = pb.append_qwords(tex);
-        pb.words[1] = cf_tex(2);
-        auto code = pb.bytes();
-        uint32_t regs[41]{};
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        gx2::PsTranslateInput in{};
-        in.code = code.data();
-        in.size = uint32_t(code.size());
-        in.regs = regs;
-        in.reg_count = 41;
-        in.texture_classes = vc;
-        in.register_draw = true;
-        const auto ps = gx2::translate_ps(in, options);
-        assert(ps.error.empty());
-        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
-        run_spirv_val(ps.spirv, direct ? "integer_soft_border_direct" : "integer_soft_border_shaderc");
-        for (const char *name : {"border_level_vk_U", "border_level_vk_S"})
-            assert(!direct || functions_named(ps.spirv, {name}).size() > functions_named(ps.spirv, {}).size());
-        for (const char *call :
-             {"t = border_point_vk_U(tr.image_slot, c.xy,", "t = border_point_vk_S(tr.image_slot, c.xy,"})
-            assert(direct || ps.glsl.find(call) != std::string::npos);
-    }
+    ProgramBuilder pb;
+    pb.add_cf(0, 0);
+    pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> tex;
+    push_tex_sample(tex, 0x10, 0, 0, 0, 1, true);
+    push_tex_sample(tex, 0x11, 1, 1, 0, 2, true);
+    pb.words[0] = pb.append_qwords(tex);
+    pb.words[1] = cf_tex(2);
+    auto code = pb.bytes();
+    uint32_t regs[41]{};
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::PsTranslateInput in{};
+    in.code = code.data();
+    in.size = uint32_t(code.size());
+    in.regs = regs;
+    in.reg_count = 41;
+    in.texture_classes = vc;
+    in.register_draw = true;
+    const auto ps = gx2::translate_ps(in, options);
+    assert(ps.error.empty());
+    run_spirv_val(ps.spirv, "integer_soft_border");
+    for (const char *name : {"border_level_vk_U", "border_level_vk_S"})
+        assert(functions_named(ps.spirv, {name}).size() > functions_named(ps.spirv, {}).size());
     std::puts("gx2_shader_abi_test: integer soft borders passed");
 }
 
@@ -3487,37 +3397,26 @@ void test_gather4_modes() {
     pb.words[1] = cf_tex(4);
     auto code = pb.bytes();
     uint32_t regs[41]{};
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        gx2::PsTranslateInput in{};
-        in.code = code.data();
-        in.size = uint32_t(code.size());
-        in.regs = regs;
-        in.reg_count = 41;
-        in.texture_classes = vc;
-        in.register_draw = true;
-        auto ps = gx2::translate_ps(in, options);
-        if (!ps.error.empty()) std::fprintf(stderr, "gather4 modes: %s\n", ps.error.c_str());
-        assert(ps.error.empty());
-        const auto &uses = ps.reflection.textures;
-        assert(uses.size() == 4 && uses[0].gather && uses[1].gather && !uses[2].gather && !uses[3].gather);
-        assert(uses[0].texture_unit == uses[3].texture_unit && uses[0].record_index != uses[3].record_index);
-        run_spirv_val(ps.spirv, direct ? "gather4_modes_direct" : "gather4_modes_shaderc");
-        if (direct) {
-            // Each gather picks one of four components; only the float one can average or filter all four, and
-            // only it has a software border helper, which averages its own four taps. Both pick the nearest tap.
-            auto ops = count_texture_ops(ps.spirv);
-            assert(ops[spv::Op::OpSwitch] == 2 && ops[spv::Op::OpImageGather] == 24 && ops[spv::Op::OpDot] == 8);
-        } else {
-            assert(ps.glsl.find("case 4u: tg = vec4(dot(") != std::string::npos);
-            assert(ps.glsl.find("case 4u:") == ps.glsl.rfind("case 4u:"));
-            assert(ps.glsl.find(", 0).zxyw; break;") != std::string::npos);
-            const auto border_call = ps.glsl.find("t = border_gather_vk(tr.image_slot, c.xy, ivec2(0), tr.map.x >> 8");
-            assert(border_call != std::string::npos && border_call == ps.glsl.rfind("t = border_gather_vk("));
-        }
-    }
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::PsTranslateInput in{};
+    in.code = code.data();
+    in.size = uint32_t(code.size());
+    in.regs = regs;
+    in.reg_count = 41;
+    in.texture_classes = vc;
+    in.register_draw = true;
+    auto ps = gx2::translate_ps(in, options);
+    if (!ps.error.empty()) std::fprintf(stderr, "gather4 modes: %s\n", ps.error.c_str());
+    assert(ps.error.empty());
+    const auto &uses = ps.reflection.textures;
+    assert(uses.size() == 4 && uses[0].gather && uses[1].gather && !uses[2].gather && !uses[3].gather);
+    assert(uses[0].texture_unit == uses[3].texture_unit && uses[0].record_index != uses[3].record_index);
+    run_spirv_val(ps.spirv, "gather4_modes");
+    // Each gather picks one of four components; only the float one can average or filter all four, and
+    // only it has a software border helper, which averages its own four taps. Both pick the nearest tap.
+    auto ops = count_texture_ops(ps.spirv);
+    assert(ops[spv::Op::OpSwitch] == 2 && ops[spv::Op::OpImageGather] == 24 && ops[spv::Op::OpDot] == 8);
     std::puts("gx2_shader_abi_test: GATHER4 modes passed");
 }
 
@@ -3559,19 +3458,16 @@ void test_cube_array_sampling() {
     in.regs = regs;
     in.reg_count = 41;
     in.texture_classes = vc;
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        for (auto numeric :
-             {gx2::abi::NumericClass::Float, gx2::abi::NumericClass::SInt, gx2::abi::NumericClass::UInt}) {
-            vc[1].numeric = numeric;
-            auto ps = gx2::translate_ps(in, options);
-            if (!ps.error.empty()) std::fprintf(stderr, "cube array: %s\n", ps.error.c_str());
-            assert(ps.error.empty() && ps.unsupported.empty());
-            assert(ps.reflection.textures.size() == 2);
-            assert(ps.reflection.textures[0].view_class == vc[1]);
-            run_spirv_val(ps.spirv, "cube_array_sampling");
-        }
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    for (auto numeric : {gx2::abi::NumericClass::Float, gx2::abi::NumericClass::SInt, gx2::abi::NumericClass::UInt}) {
+        vc[1].numeric = numeric;
+        auto ps = gx2::translate_ps(in, options);
+        if (!ps.error.empty()) std::fprintf(stderr, "cube array: %s\n", ps.error.c_str());
+        assert(ps.error.empty() && ps.unsupported.empty());
+        assert(ps.reflection.textures.size() == 2);
+        assert(ps.reflection.textures[0].view_class == vc[1]);
+        run_spirv_val(ps.spirv, "cube_array_sampling");
     }
     for (uint32_t n = 0; n < 3; ++n) tex[n * 4] = (tex[n * 4] & ~0xFF00u) | (161u << 8);
     pb.words.resize(4);
@@ -3586,15 +3482,11 @@ void test_cube_array_sampling() {
     uint32_t dims[16]{};
     dims[1] = gx2::kSamplerCubeArray;
     vin.sampler_dims = dims;
-    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
-        gx2::abi::StageCompileOptions options{};
-        options.emitter = emitter;
-        for (bool typed : {true, false}) {
-            vin.texture_classes = typed ? vc : nullptr;
-            auto vs = gx2::translate_vs(vin, options);
-            assert(vs.error.empty() && vs.unsupported.empty());
-            run_spirv_val(vs.spirv, "cube_array_vertex_sampling");
-        }
+    for (bool typed : {true, false}) {
+        vin.texture_classes = typed ? vc : nullptr;
+        auto vs = gx2::translate_vs(vin, options);
+        assert(vs.error.empty() && vs.unsupported.empty());
+        run_spirv_val(vs.spirv, "cube_array_vertex_sampling");
     }
 }
 
@@ -3627,18 +3519,21 @@ void test_msaa_depth_fetch_sample_zero() {
     in.color_output_classes = color_classes;
     in.register_draw = true;
 
-    auto ps = gx2::translate_ps_glsl(in);
-    assert(ps.error.empty());
-    std::vector<std::string> fetches;
-    for (size_t pos = ps.glsl.find("texelFetch("); pos != std::string::npos; pos = ps.glsl.find("texelFetch(", pos + 1))
-        fetches.push_back(ps.glsl.substr(pos, ps.glsl.find(';', pos) - pos));
-    assert(fetches.size() == 2);
-    auto contains = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
-    assert(contains(fetches[0], "c.z), 0)") && !contains(fetches[0], "c.w"));
-    assert(contains(fetches[1], "c.w)"));
-    gx2::compile_stage(ps);
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    const auto ps = gx2::translate_ps(in, options);
     assert(ps.error.empty());
     run_spirv_val(ps.spirv, "msaa_depth_fetch_ps");
+    std::map<uint32_t, uint32_t> constants;
+    std::vector<bool> from_sample_zero;
+    for_each_inst(ps.spirv, [&](spv::Op op, const uint32_t *inst) {
+        if (op == spv::Op::OpConstant) constants[inst[2]] = inst[3];
+        if (op != spv::Op::OpImageFetch) return;
+        assert(inst[5] == uint32_t(spv::ImageOperandsMask::Sample));
+        const auto sample = constants.find(inst[6]);
+        from_sample_zero.push_back(sample != constants.end() && sample->second == 0);
+    });
+    assert((from_sample_zero == std::vector<bool>{true, false}));
     std::puts("gx2_shader_abi_test: MSAA depth fetch reads sample 0, color keeps the guest sample");
 }
 
@@ -4122,7 +4017,10 @@ void test_stream_capture_and_geometry_execution() {
     // Runs a one-vertex stream-capture kernel whose ALU clause is `alu` and returns the captured words of
     // registers first_reg .. first_reg+reg_count-1 (4 words each). R1 holds the fetched position and R2 the
     // missing attribute (0,0,0,1).
-    auto run_alu_kernel = [&](int emitter, const std::vector<uint32_t> &alu, uint32_t slots, uint32_t first_reg,
+    // Exact math follows the console's multiply rules, fast math follows IEEE, and float_controls2 states the rules
+    // per instruction.
+    enum class Math { Exact, Fast, FloatControls2 };
+    auto run_alu_kernel = [&](Math math, const std::vector<uint32_t> &alu, uint32_t slots, uint32_t first_reg,
                               uint32_t reg_count, const char *label, const ProgramBuilder *program = nullptr,
                               const gx2::abi::ViewClass *texture_classes = nullptr,
                               std::span<const uint32_t> constants = {}) {
@@ -4152,15 +4050,13 @@ void test_stream_capture_and_geometry_execution() {
         vin.vertex_id = true;
         auto sc = gx2::translate_stream_capture_glsl(vin);
         gx2::abi::StageCompileOptions options{};
-        // Emitters 2 and 3 are the direct and shaderc emitters with fast math, 4 is direct with float_controls2.
-        const bool direct = emitter == 1 || emitter == 2 || emitter == 4;
-        options.emitter = direct ? gx2::abi::SpirvEmitter::Direct : gx2::abi::SpirvEmitter::Shaderc;
-        options.fast_math = emitter == 2 || emitter == 3;
-        options.float_controls2 = emitter == 4;
+        options.emitter = gx2::abi::SpirvEmitter::Direct;
+        options.fast_math = math == Math::Fast;
+        options.float_controls2 = math == Math::FloatControls2;
         gx2::compile_stage(sc, options);
         if (!sc.recipe.error.empty()) std::fprintf(stderr, "%s: %s\n", label, sc.recipe.error.c_str());
         assert(sc.recipe.error.empty());
-        run_spirv_val(sc.recipe.spirv, (std::string(label) + (direct ? "_direct" : "_shaderc")).c_str());
+        run_spirv_val(sc.recipe.spirv, label);
         VkPipeline pipe = make_compute_pipe(dev, pipe_layout, sc.recipe.spirv);
 
         std::memset(buf_bytes, 0, 65536);
@@ -4215,7 +4111,7 @@ void test_stream_capture_and_geometry_execution() {
     };
 
     // Reuse the same multiplier lanes for MUL and MULADD. A zero exponent on either side wins over NaN and infinity.
-    for (int emitter : {0, 1}) {
+    {
         const uint32_t constants[] = {0x7f800000u, 0xffc00001u, 0x80000000u, 0x007fffffu, 0x80000001u, 0u,
                                       0x7f800000u, 0x7fc00001u, 0x40000000u, 0x40400000u, 0x40800000u, 0x40a00000u};
         std::vector<uint32_t> alu;
@@ -4225,7 +4121,7 @@ void test_stream_capture_and_geometry_execution() {
             alu.insert(alu.end(), {alu_w0(257, c, 256, c, c == 3), alu_op3_w1(0x10, 249, 4, c)});
         for (uint32_t c = 0; c < 4; ++c)
             alu.insert(alu.end(), {alu_w0(249, 0, 258, c, c == 3), alu_op3_w1(0x10, 249, 5, c)});
-        const auto out = run_alu_kernel(emitter, alu, 12, 3, 3, "dx9_constants", nullptr, nullptr, constants);
+        const auto out = run_alu_kernel(Math::Exact, alu, 12, 3, 3, "dx9_constants", nullptr, nullptr, constants);
         for (uint32_t c = 0; c < 4; ++c) {
             assert(out[c] == 0);
             assert(out[4 + c] == 0x3f800000u);
@@ -4235,7 +4131,7 @@ void test_stream_capture_and_geometry_execution() {
 
     // Constant source modifiers (NEG/ABS) must preserve exact raw bits, including NaN payloads and signs,
     // under both exact and fast-math translation.
-    for (int emitter : {1, 2}) {
+    for (const Math math : {Math::Exact, Math::Fast}) {
         constexpr std::array<uint32_t, 4> raw_lits{0x80000000u, 0x80000001u, 0x7F812345u, 0xFF812345u};
         std::vector<uint32_t> alu;
         for (uint32_t m = 0; m < 4; ++m) {
@@ -4248,7 +4144,7 @@ void test_stream_capture_and_geometry_execution() {
             }
             alu.insert(alu.end(), raw_lits.begin(), raw_lits.end());
         }
-        const auto out = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 4, "constant_modifiers");
+        const auto out = run_alu_kernel(math, alu, uint32_t(alu.size() / 2), 3, 4, "constant_modifiers");
         for (uint32_t m = 0; m < 4; ++m) {
             const bool negate = (m & 1) != 0;
             const bool absolute = (m & 2) != 0;
@@ -4261,8 +4157,8 @@ void test_stream_capture_and_geometry_execution() {
 
     // Every edge value times every constant edge value, against the host and against the same multiply with both
     // operands in registers.
-    for (int emitter : {1, 4}) {
-        if (emitter == 4 && !has_controls2) {
+    for (const Math math : {Math::Exact, Math::FloatControls2}) {
+        if (math == Math::FloatControls2 && !has_controls2) {
             std::puts("gx2_shader_abi_test: no shaderFloatControls2, constant multiplies ran without it");
             continue;
         }
@@ -4275,7 +4171,7 @@ void test_stream_capture_and_geometry_execution() {
         };
         const auto check = [&](const char *op, uint32_t a, uint32_t b, uint32_t got, float want) {
             if (std::isnan(want) ? std::isnan(std::bit_cast<float>(got)) : got == std::bit_cast<uint32_t>(want)) return;
-            std::fprintf(stderr, "%s emitter %d %08X * %08X: %08X, expected %08X\n", op, emitter, a, b, got,
+            std::fprintf(stderr, "%s math %d %08X * %08X: %08X, expected %08X\n", op, int(math), a, b, got,
                          std::bit_cast<uint32_t>(want));
             assert(false);
         };
@@ -4299,8 +4195,8 @@ void test_stream_capture_and_geometry_execution() {
                     }
                     if (reg < 4) alu.insert(alu.end(), {literal, 0});
                 }
-                const auto out = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 8, "constant_multiply",
-                                                nullptr, nullptr, constants);
+                const auto out = run_alu_kernel(math, alu, uint32_t(alu.size() / 2), 3, 8, "constant_multiply", nullptr,
+                                                nullptr, constants);
                 const uint32_t b = (absolute ? literal & 0x7FFFFFFFu : literal) ^ (negate ? 0x80000000u : 0);
                 for (uint32_t k = 0; k < 32; ++k) {
                     if (k % 16 >= values.size()) continue;
@@ -4331,7 +4227,7 @@ void test_stream_capture_and_geometry_execution() {
                         alu.insert(alu.end(), {w0[c], alu_op2_w1(0x50, 3 + k / 4, c, c == lane)});
                     if (in_shader) alu.insert(alu.end(), {literal, 0});
                 }
-                const auto dots = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 8, "constant_dot", nullptr,
+                const auto dots = run_alu_kernel(math, alu, uint32_t(alu.size() / 2), 3, 8, "constant_dot", nullptr,
                                                  nullptr, constants);
                 const uint32_t b = literal ^ (ones ? 0 : 0x80000000u);
                 for (uint32_t k = 0; k < 32; ++k)
@@ -4349,7 +4245,7 @@ void test_stream_capture_and_geometry_execution() {
                 for (uint32_t c = 0; c < 3; ++c) alu.push_back(values[(k % 15 + c) % values.size()]);
                 alu.push_back(literal);
             }
-            const auto pairs = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 10, "constant_pair", nullptr,
+            const auto pairs = run_alu_kernel(math, alu, uint32_t(alu.size() / 2), 3, 10, "constant_pair", nullptr,
                                               nullptr, constants);
             for (uint32_t k = 0; k < 30; ++k) {
                 const uint32_t a = values[k % 15 % values.size()];
@@ -4362,8 +4258,8 @@ void test_stream_capture_and_geometry_execution() {
 
     // 1b. DX9 multiply semantics: MUL, MULADD and DOT4 give 0 * x = 0 (also for x = inf), their IEEE
     //     variants keep NaN, and the *_CLAMPED transcendentals saturate. R2 is the missing attribute (0,0,0,1).
-    //     Emitters 2 and 3 use fast math, where every multiply follows IEEE.
-    for (int emitter = 0; emitter < 4; ++emitter) {
+    //     With fast math every multiply follows IEEE.
+    for (const Math math : {Math::Exact, Math::Fast}) {
         constexpr uint32_t kInf = 0x7F800000u;
         const uint32_t results[6] = {3, 4, 5, 6, 7, 8};
         std::vector<uint32_t> alu;
@@ -4398,36 +4294,35 @@ void test_stream_capture_and_geometry_execution() {
             alu.push_back(alu_w0(2, 0, 0, 0, true));
             alu.push_back(alu_op2_w1(clamped_ops[c], 8, c));
         }
-        auto out_words = run_alu_kernel(emitter, alu, 4 + 1 + 4 + 1 + 2 + 1 + 4 + 1 + 4 + 1 + 3, 3, 6, "dx9_mul_exec");
+        auto out_words = run_alu_kernel(math, alu, 4 + 1 + 4 + 1 + 2 + 1 + 4 + 1 + 4 + 1 + 3, 3, 6, "dx9_mul_exec");
         const float *out = reinterpret_cast<const float *>(out_words.data());
         const float inf = std::bit_cast<float>(kInf), fmax = std::numeric_limits<float>::max();
-        const char *names[] = {"shaderc", "direct", "direct fast", "shaderc fast"};
         auto expect = [&](uint32_t reg, uint32_t chan, float want) {
             float got = out[reg * 4u + chan];
             bool same = std::isnan(want) ? std::isnan(got) : got == want;
             if (!same)
-                std::fprintf(stderr, "dx9 mul %s: R%u.%c = %g, want %g\n", names[emitter], results[reg], "xyzw"[chan],
+                std::fprintf(stderr, "dx9 mul math %d: R%u.%c = %g, want %g\n", int(math), results[reg], "xyzw"[chan],
                              got, want);
             assert(same);
         };
         const float nan = std::numeric_limits<float>::quiet_NaN();
-        const float dx9_zero = emitter >= 2 ? nan : 0.0f;
+        const float dx9_zero = math == Math::Fast ? nan : 0.0f;
         for (uint32_t c = 0; c < 3; ++c) expect(0, c, dx9_zero); // MUL: 0 * inf = 0
         expect(0, 3, inf);
         for (uint32_t c = 0; c < 3; ++c) expect(1, c, nan); // MUL_IEEE: 0 * inf = NaN
         expect(1, 3, inf);
-        expect(2, 0, dx9_zero);                                                   // MULADD
-        expect(2, 1, nan);                                                        // MULADD_IEEE
-        for (uint32_t c = 0; c < 4; ++c) expect(3, c, emitter >= 2 ? nan : 2.0f); // DOT4 skips the 0 * inf terms
-        for (uint32_t c = 0; c < 4; ++c) expect(4, c, nan);                       // DOT4_IEEE
-        expect(5, 0, fmax);                                                       // RECIP_CLAMPED(0)
-        expect(5, 1, -fmax);                                                      // LOG_CLAMPED(0)
-        expect(5, 2, fmax);                                                       // RECIPSQRT_CLAMPED(0)
+        expect(2, 0, dx9_zero);                                                         // MULADD
+        expect(2, 1, nan);                                                              // MULADD_IEEE
+        for (uint32_t c = 0; c < 4; ++c) expect(3, c, math == Math::Fast ? nan : 2.0f); // DOT4 skips the 0 * inf terms
+        for (uint32_t c = 0; c < 4; ++c) expect(4, c, nan);                             // DOT4_IEEE
+        expect(5, 0, fmax);                                                             // RECIP_CLAMPED(0)
+        expect(5, 1, -fmax);                                                            // LOG_CLAMPED(0)
+        expect(5, 2, fmax);                                                             // RECIPSQRT_CLAMPED(0)
     }
 
     // 1c. The clamped transcendentals replace only infinities (R600/R700 ISA, external): RECIP and RECIPSQRT map
     //     +-inf to +-FLT_MAX, LOG maps only -inf to -FLT_MAX, and NaN and out-of-domain results stay NaN.
-    for (int emitter = 0; emitter < 2; ++emitter) {
+    {
         const float inf = std::numeric_limits<float>::infinity(), fmax = std::numeric_limits<float>::max();
         const float nan = std::numeric_limits<float>::quiet_NaN();
         struct Row {
@@ -4462,16 +4357,14 @@ void test_stream_capture_and_geometry_execution() {
         }
         alu.push_back(std::bit_cast<uint32_t>(rows[kRows - 1].in));
         alu.push_back(0u);
-        auto out_words = run_alu_kernel(emitter, alu, 1 + 1 + 2 + 1 + kRows * 3 + 1, 14, kRows, "clamped_exec");
+        auto out_words = run_alu_kernel(Math::Exact, alu, 1 + 1 + 2 + 1 + kRows * 3 + 1, 14, kRows, "clamped_exec");
         const float *out = reinterpret_cast<const float *>(out_words.data());
         for (uint32_t r = 0; r < kRows; ++r) {
             const float want[3] = {rows[r].recip, rows[r].log, rows[r].rsq};
             for (uint32_t c = 0; c < 3; ++c) {
                 float got = out[r * 4u + c];
                 bool same = float_matches(got, want[c]);
-                if (!same)
-                    std::fprintf(stderr, "clamped %s: op %u of %g = %g, want %g\n", emitter ? "direct" : "shaderc", c,
-                                 rows[r].in, got, want[c]);
+                if (!same) std::fprintf(stderr, "clamped: op %u of %g = %g, want %g\n", c, rows[r].in, got, want[c]);
                 assert(same);
             }
         }
@@ -4479,7 +4372,7 @@ void test_stream_capture_and_geometry_execution() {
 
     // 1e. MOVA writes the rounded integer to its destination and PV and loads AR from it, also when it overwrites
     //     its own source. GPR indexing reads AR.x, so the MOVAs write x.
-    for (int emitter = 0; emitter < 2; ++emitter) {
+    {
         const uint32_t f7 = std::bit_cast<uint32_t>(7.0f), f9 = std::bit_cast<uint32_t>(9.0f);
         const uint32_t pv = 254, lit = 253, rel = 1u << 9;
         const std::vector<uint32_t> alu = {
@@ -4510,18 +4403,16 @@ void test_stream_capture_and_geometry_execution() {
             300u,
             0u,
         };
-        const auto got = run_alu_kernel(emitter, alu, 4 + 2 + 6 + 1, 20, 2, "mova_exec");
+        const auto got = run_alu_kernel(Math::Exact, alu, 4 + 2 + 6 + 1, 20, 2, "mova_exec");
         const uint32_t want[8] = {3u, f7, 3u, 0u, 0xFFFFFFFDu, f9, 300u, std::bit_cast<uint32_t>(-3.5f)};
         for (uint32_t k = 0; k < 8; ++k) {
-            if (got[k] != want[k])
-                std::fprintf(stderr, "mova %s: word %u = %08x, want %08x\n", emitter ? "direct" : "shaderc", k, got[k],
-                             want[k]);
+            if (got[k] != want[k]) std::fprintf(stderr, "mova: word %u = %08x, want %08x\n", k, got[k], want[k]);
             assert(got[k] == want[k]);
         }
     }
 
     // 1d. ASHR_INT, LSHR_INT and LSHL_INT shift by the low 5 bits of the count, as measured on the console.
-    for (int emitter = 0; emitter < 2; ++emitter) {
+    {
         constexpr uint32_t kShiftValue = 0x80000001u;
         const uint32_t counts[] = {0u, 31u, 32u, 33u, 0xFFFFFFFFu};
         constexpr uint32_t kRows = sizeof(counts) / sizeof(counts[0]);
@@ -4555,22 +4446,22 @@ void test_stream_capture_and_geometry_execution() {
                 alu.push_back(alu_op2_w1(0x70 + c, 22 + r, c));
             }
         }
-        auto out_words = run_alu_kernel(emitter, alu, 1 + (4 + 2) + (2 + 1) + kRows * 3, 22, kRows, "shift_exec");
+        auto out_words = run_alu_kernel(Math::Exact, alu, 1 + (4 + 2) + (2 + 1) + kRows * 3, 22, kRows, "shift_exec");
         for (uint32_t r = 0; r < kRows; ++r) {
             uint32_t n = counts[r];
             const uint32_t want[3] = {uint32_t(int32_t(kShiftValue) >> (n & 31u)), kShiftValue >> (n & 31u),
                                       kShiftValue << (n & 31u)};
             for (uint32_t c = 0; c < 3; ++c) {
                 if (out_words[r * 4u + c] != want[c])
-                    std::fprintf(stderr, "shift %s: op %u count %u = %08x, want %08x\n", emitter ? "direct" : "shaderc",
-                                 c, n, out_words[r * 4u + c], want[c]);
+                    std::fprintf(stderr, "shift: op %u count %u = %08x, want %08x\n", c, n, out_words[r * 4u + c],
+                                 want[c]);
                 assert(out_words[r * 4u + c] == want[c]);
             }
         }
     }
 
     // CUBE keeps a signed major axis; output modifiers affect xyz but preserve the face in w.
-    for (int emitter = 0; emitter < 2; ++emitter) {
+    {
         struct CubeCase {
             float direction[3], result[4];
             uint32_t z_axis = 2;
@@ -4617,8 +4508,8 @@ void test_stream_capture_and_geometry_execution() {
                         alu.push_back(alu_op2_w1(0x19, 21 + r * 2, c));
                     }
                 }
-                auto out = run_alu_kernel(emitter, alu, static_cast<uint32_t>(alu.size() / 2), 20, std::size(cases) * 2,
-                                          "cube_exec");
+                auto out = run_alu_kernel(Math::Exact, alu, static_cast<uint32_t>(alu.size() / 2), 20,
+                                          std::size(cases) * 2, "cube_exec");
                 for (uint32_t r = 0; r < std::size(cases); ++r) {
                     for (uint32_t c = 0; c < 4; ++c) {
                         float want = cases[r].result[c];
@@ -4629,9 +4520,8 @@ void test_stream_capture_and_geometry_execution() {
                         float gpr = std::bit_cast<float>(out[r * 8 + c]);
                         float pv = std::bit_cast<float>(out[r * 8 + 4 + c]);
                         if (gpr != (c == 1 ? 0.0f : want) || pv != want)
-                            std::fprintf(stderr, "cube %s face %u omod %u clamp %u .%c: GPR %g PV %g, want %g\n",
-                                         emitter ? "direct" : "shaderc", r, modifier.omod, modifier.clamp, "xyzw"[c],
-                                         gpr, pv, want);
+                            std::fprintf(stderr, "cube face %u omod %u clamp %u .%c: GPR %g PV %g, want %g\n", r,
+                                         modifier.omod, modifier.clamp, "xyzw"[c], gpr, pv, want);
                         assert(gpr == (c == 1 ? 0.0f : want) && pv == want);
                     }
                 }
@@ -5245,66 +5135,64 @@ void test_stream_capture_and_geometry_execution() {
             vkUpdateDescriptorSets(dev, 1, &cube_write, 0, nullptr);
             gx2::abi::ViewClass cube_classes[16]{};
             cube_classes[0].dim = cube_classes[1].dim = gx2::abi::ViewDim::CubeArray;
-            for (int emitter = 0; emitter < 2; ++emitter) {
-                for (uint32_t face = 0; face < 6; ++face) {
-                    ProgramBuilder pb;
-                    pb.add_cf(0, cf_call_fs());
-                    for (uint32_t pc = 1; pc <= 6; ++pc) pb.add_cf(0, 0);
-                    pb.add_cf(0, (0x0Eu << 23) | 1u);
-                    pb.add_cf(0, 0);
-                    pb.add_cf(0, 0);
-                    for (uint32_t r = 0; r < 5; ++r)
-                        pb.add_cf((r * 4u) | ((20 + r) << 15), (0x20u << 23) | (0xFu << 12) | 3u);
-                    pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(true, 0, 1, 2, 3));
-                    std::vector<uint32_t> init;
+            for (uint32_t face = 0; face < 6; ++face) {
+                ProgramBuilder pb;
+                pb.add_cf(0, cf_call_fs());
+                for (uint32_t pc = 1; pc <= 6; ++pc) pb.add_cf(0, 0);
+                pb.add_cf(0, (0x0Eu << 23) | 1u);
+                pb.add_cf(0, 0);
+                pb.add_cf(0, 0);
+                for (uint32_t r = 0; r < 5; ++r)
+                    pb.add_cf((r * 4u) | ((20 + r) << 15), (0x20u << 23) | (0xFu << 12) | 3u);
+                pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(true, 0, 1, 2, 3));
+                std::vector<uint32_t> init;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    init.push_back(alu_w0(253, c, 0, 0, c == 3));
+                    init.push_back(alu_op2_w1(0x19, 10, c));
+                }
+                for (float value : {1.5f, 1.5f, float(face), 0.0f}) init.push_back(std::bit_cast<uint32_t>(value));
+                init.insert(init.end(), {alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 12, 0),
+                                         alu_w0(249, 0, 0, 0, true), alu_op2_w1(0x19, 12, 1)});
+                pb.words[2] = pb.append_qwords(init);
+                pb.words[3] = cf_alu(init.size() / 2);
+                auto clause = [&](uint32_t pc, const std::vector<uint32_t> &words) {
+                    pb.words[pc * 2] = pb.append_qwords(words);
+                    pb.words[pc * 2 + 1] = cf_tex(words.size() / 4);
+                };
+                std::vector<uint32_t> words;
+                push_tex_sample(words, 0x13, 160, 0, 10, 20);
+                clause(2, words);
+                words.clear();
+                push_tex_sample(words, 0x0E, 160, 0, 12, 0);
+                words[2] = (words[2] & ~(7u << 20)) | (1u << 20);
+                clause(3, words);
+                words.clear();
+                push_tex_sample(words, 0x13, 160, 0, 10, 21);
+                push_tex_sample(words, 0x13, 161, 0, 10, 22);
+                clause(4, words);
+                pb.words[10] = pb.append_qwords({alu_w0(248, 0, 249, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u});
+                pb.words[11] = 9u << 26;
+                words.clear();
+                push_tex_sample(words, 0x0E, 160, 0, 12, 0);
+                clause(6, words);
+                words.clear();
+                push_tex_sample(words, 0x13, 160, 0, 10, 23);
+                clause(8, words);
+                words.clear();
+                push_tex_sample(words, 0x0E, 160, 0, 12, 0);
+                push_tex_sample(words, 0x13, 160, 0, 10, 24);
+                clause(9, words);
+                auto captured = run_alu_kernel(Math::Exact, {}, 0, 0, 5, "cube_array_exec", &pb, cube_classes);
+                for (uint32_t r = 0; r < 5; ++r) {
+                    bool second_cube = r == 1 || r == 3;
+                    const float want[] = {(face + 1) * 16 / 255.0f, (second_cube ? 160 : 32) / 255.0f,
+                                          (second_cube ? 192 : 64) / 255.0f, 1.0f};
                     for (uint32_t c = 0; c < 4; ++c) {
-                        init.push_back(alu_w0(253, c, 0, 0, c == 3));
-                        init.push_back(alu_op2_w1(0x19, 10, c));
-                    }
-                    for (float value : {1.5f, 1.5f, float(face), 0.0f}) init.push_back(std::bit_cast<uint32_t>(value));
-                    init.insert(init.end(), {alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 12, 0),
-                                             alu_w0(249, 0, 0, 0, true), alu_op2_w1(0x19, 12, 1)});
-                    pb.words[2] = pb.append_qwords(init);
-                    pb.words[3] = cf_alu(init.size() / 2);
-                    auto clause = [&](uint32_t pc, const std::vector<uint32_t> &words) {
-                        pb.words[pc * 2] = pb.append_qwords(words);
-                        pb.words[pc * 2 + 1] = cf_tex(words.size() / 4);
-                    };
-                    std::vector<uint32_t> words;
-                    push_tex_sample(words, 0x13, 160, 0, 10, 20);
-                    clause(2, words);
-                    words.clear();
-                    push_tex_sample(words, 0x0E, 160, 0, 12, 0);
-                    words[2] = (words[2] & ~(7u << 20)) | (1u << 20);
-                    clause(3, words);
-                    words.clear();
-                    push_tex_sample(words, 0x13, 160, 0, 10, 21);
-                    push_tex_sample(words, 0x13, 161, 0, 10, 22);
-                    clause(4, words);
-                    pb.words[10] = pb.append_qwords({alu_w0(248, 0, 249, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u});
-                    pb.words[11] = 9u << 26;
-                    words.clear();
-                    push_tex_sample(words, 0x0E, 160, 0, 12, 0);
-                    clause(6, words);
-                    words.clear();
-                    push_tex_sample(words, 0x13, 160, 0, 10, 23);
-                    clause(8, words);
-                    words.clear();
-                    push_tex_sample(words, 0x0E, 160, 0, 12, 0);
-                    push_tex_sample(words, 0x13, 160, 0, 10, 24);
-                    clause(9, words);
-                    auto captured = run_alu_kernel(emitter, {}, 0, 0, 5, "cube_array_exec", &pb, cube_classes);
-                    for (uint32_t r = 0; r < 5; ++r) {
-                        bool second_cube = r == 1 || r == 3;
-                        const float want[] = {(face + 1) * 16 / 255.0f, (second_cube ? 160 : 32) / 255.0f,
-                                              (second_cube ? 192 : 64) / 255.0f, 1.0f};
-                        for (uint32_t c = 0; c < 4; ++c) {
-                            float got = std::bit_cast<float>(captured[r * 4 + c]);
-                            if (std::abs(got - want[c]) >= 0.00001f)
-                                std::fprintf(stderr, "cube array %s face %u sample %u .%c: %g, want %g\n",
-                                             emitter ? "direct" : "shaderc", face, r, "xyzw"[c], got, want[c]);
-                            assert(std::abs(got - want[c]) < 0.00001f);
-                        }
+                        float got = std::bit_cast<float>(captured[r * 4 + c]);
+                        if (std::abs(got - want[c]) >= 0.00001f)
+                            std::fprintf(stderr, "cube array face %u sample %u .%c: %g, want %g\n", face, r, "xyzw"[c],
+                                         got, want[c]);
+                        assert(std::abs(got - want[c]) < 0.00001f);
                     }
                 }
             }
@@ -5330,8 +5218,8 @@ void test_stream_capture_and_geometry_execution() {
     std::puts("gx2_shader_abi_test: StreamCapture & ES/GS/Copy Vulkan execution fixtures passed");
 }
 
-// What both Direct vs Shaderc tests draw with: a 4x4 sampled texture, an RGBA8 target and the bindless set.
-struct ParityRig {
+// What the draw tests use: a 4x4 sampled texture, an RGBA8 target and the bindless set.
+struct DrawRig {
     TestGpu gpu;
     VkImage tex_img = VK_NULL_HANDLE, fb_img = VK_NULL_HANDLE;
     VkDeviceMemory t_mem = VK_NULL_HANDLE, f_mem = VK_NULL_HANDLE;
@@ -5343,8 +5231,8 @@ struct ParityRig {
     VkDescriptorSet ds0 = VK_NULL_HANDLE;
 };
 
-ParityRig create_parity_rig(uint32_t fb_size) {
-    ParityRig rig;
+DrawRig create_draw_rig(uint32_t fb_size) {
+    DrawRig rig;
     rig.gpu = create_test_gpu(VK_QUEUE_GRAPHICS_BIT, true, 256u * 1024u);
     const TestGpu &gpu = rig.gpu;
     const VkDevice dev = gpu.dev;
@@ -5424,8 +5312,8 @@ ParityRig create_parity_rig(uint32_t fb_size) {
     return rig;
 }
 
-VkPipeline make_parity_pipe(const ParityRig &rig, const std::vector<uint32_t> &vs_spv,
-                            const std::vector<uint32_t> &ps_spv) {
+VkPipeline make_draw_pipe(const DrawRig &rig, const std::vector<uint32_t> &vs_spv,
+                          const std::vector<uint32_t> &ps_spv) {
     VkShaderModule vm = VK_NULL_HANDLE, pm = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs_spv.size() * 4,
                                 vs_spv.data()};
@@ -5500,7 +5388,7 @@ VkPipeline make_parity_pipe(const ParityRig &rig, const std::vector<uint32_t> &v
     return p;
 }
 
-void destroy_parity_rig(const ParityRig &rig) {
+void destroy_draw_rig(const DrawRig &rig) {
     const VkDevice dev = rig.gpu.dev;
     vkDestroyDescriptorPool(dev, rig.dp, nullptr);
     vkDestroyPipelineLayout(dev, rig.pl, nullptr);
@@ -5515,8 +5403,8 @@ void destroy_parity_rig(const ParityRig &rig) {
     destroy_test_gpu(rig.gpu);
 }
 
-void test_direct_vs_shaderc_vulkan_parity() {
-    // Compare live Vulkan 1.3 draw output of Shaderc vs Direct SPIR-V across:
+void test_vertex_fetch_and_dispatch_draws() {
+    // Draws with known pixels:
     // Case A: Vertex FetchRecord pulling (pos + UNORM8x4 color), kcache cbuffer scale,
     //         VS MUL, PS bindless 2D SAMPLE texture, and PS KILLE conditional discard.
     // Case B: Dispatch control-flow mode (CF CALL/RETURN) drawing a tinted quad.
@@ -5623,53 +5511,48 @@ void test_direct_vs_shaderc_vulkan_parity() {
     ps_b_regs[5] = 0u;
     auto ps_b_code = ps_b_pb.bytes();
 
-    gx2::abi::StageCompileOptions opt_s{}, opt_d{};
-    opt_s.emitter = gx2::abi::SpirvEmitter::Shaderc;
-    opt_d.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
 
-    auto vs_a_s = gx2::translate_vs(vs_a_in, opt_s), vs_a_d = gx2::translate_vs(vs_a_in, opt_d);
-    assert(vs_a_s.error.empty() && vs_a_d.error.empty());
-    run_spirv_val(vs_a_s.spirv, "parity_vs_a_shaderc");
-    run_spirv_val(vs_a_d.spirv, "parity_vs_a_direct");
+    auto vs_a = gx2::translate_vs(vs_a_in, options);
+    assert(vs_a.error.empty());
+    run_spirv_val(vs_a.spirv, "draw_vs_a");
     std::string diag;
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_a_d.spirv), diag, &vs_a_d.reflection));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_a.spirv), diag, &vs_a.reflection));
 
     gx2::PsTranslateInput ps_a_in{ps_a_code.data(),
                                   uint32_t(ps_a_code.size()),
                                   ps_a_regs,
                                   41,
-                                  vs_a_s.reflection.varyings,
+                                  vs_a.reflection.varyings,
                                   ps_a_dims,
                                   nullptr,
                                   cc_a,
                                   true};
-    auto ps_a_s = gx2::translate_ps(ps_a_in, opt_s), ps_a_d = gx2::translate_ps(ps_a_in, opt_d);
-    assert(ps_a_s.error.empty() && ps_a_d.error.empty());
-    run_spirv_val(ps_a_s.spirv, "parity_ps_a_shaderc");
-    run_spirv_val(ps_a_d.spirv, "parity_ps_a_direct");
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_a_d.spirv), diag, nullptr, &ps_a_d.reflection));
+    auto ps_a = gx2::translate_ps(ps_a_in, options);
+    assert(ps_a.error.empty());
+    run_spirv_val(ps_a.spirv, "draw_ps_a");
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_a.spirv), diag, nullptr, &ps_a.reflection));
 
-    auto vs_b_s = gx2::translate_vs(vs_b_in, opt_s), vs_b_d = gx2::translate_vs(vs_b_in, opt_d);
-    assert(vs_b_s.error.empty() && vs_b_d.error.empty());
-    assert(vs_b_d.glsl.find("switch (pc)") != std::string::npos);
-    run_spirv_val(vs_b_s.spirv, "parity_vs_b_shaderc");
-    run_spirv_val(vs_b_d.spirv, "parity_vs_b_direct");
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_b_d.spirv), diag, &vs_b_d.reflection));
+    auto vs_b = gx2::translate_vs(vs_b_in, options);
+    assert(vs_b.error.empty() && vs_b.source_snapshot->dispatched);
+    run_spirv_val(vs_b.spirv, "draw_vs_b");
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_b.spirv), diag, &vs_b.reflection));
 
     gx2::PsTranslateInput ps_b_in{ps_b_code.data(),
                                   uint32_t(ps_b_code.size()),
                                   ps_b_regs,
                                   41,
-                                  vs_b_s.reflection.varyings,
+                                  vs_b.reflection.varyings,
                                   nullptr,
                                   nullptr,
                                   cc_a,
                                   true};
-    auto ps_b_s = gx2::translate_ps(ps_b_in, opt_s), ps_b_d = gx2::translate_ps(ps_b_in, opt_d);
-    assert(ps_b_s.error.empty() && ps_b_d.error.empty());
-    run_spirv_val(ps_b_d.spirv, "parity_ps_b_direct");
+    auto ps_b = gx2::translate_ps(ps_b_in, options);
+    assert(ps_b.error.empty());
+    run_spirv_val(ps_b.spirv, "draw_ps_b");
 
-    const ParityRig rig = create_parity_rig(16);
+    const DrawRig rig = create_draw_rig(16);
     const VkDevice dev = rig.gpu.dev;
     const VkQueue queue = rig.gpu.queue;
     const VkCommandBuffer cmd = rig.gpu.cmd;
@@ -5737,10 +5620,8 @@ void test_direct_vs_shaderc_vulkan_parity() {
     }
     std::memcpy(mapped + 0x4000, texels, sizeof(texels));
 
-    VkPipeline pipe_a_s = make_parity_pipe(rig, vs_a_s.spirv, ps_a_s.spirv);
-    VkPipeline pipe_a_d = make_parity_pipe(rig, vs_a_d.spirv, ps_a_d.spirv);
-    VkPipeline pipe_b_s = make_parity_pipe(rig, vs_b_s.spirv, ps_b_s.spirv);
-    VkPipeline pipe_b_d = make_parity_pipe(rig, vs_b_d.spirv, ps_b_d.spirv);
+    VkPipeline pipe_a = make_draw_pipe(rig, vs_a.spirv, ps_a.spirv);
+    VkPipeline pipe_b = make_draw_pipe(rig, vs_b.spirv, ps_b.spirv);
 
     auto run_draw = [&](VkPipeline pipe, uint32_t fetch_cnt, uint32_t readback_off, int32_t base_vertex = 0,
                         uint32_t start_instance = 0, uint32_t instances = 1) {
@@ -5837,42 +5718,39 @@ void test_direct_vs_shaderc_vulkan_parity() {
         assert(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
     };
 
-    run_draw(pipe_a_s, 2u, 0x5000u);
-    run_draw(pipe_a_d, 2u, 0x6000u);
-    run_draw(pipe_b_s, 1u, 0x7000u);
-    run_draw(pipe_b_d, 1u, 0x8000u);
+    run_draw(pipe_a, 2u, 0x5000u);
+    run_draw(pipe_b, 1u, 0x6000u);
 
-    const uint8_t *px_as = mapped + 0x5000, *px_ad = mapped + 0x6000;
-    const size_t right_idx = (8u * 16u + 15u) * 4u;
-    if (!(px_ad[0] == 255u && px_ad[1] == 0u && px_ad[2] == 0u && px_ad[3] == 255u) ||
-        !(px_ad[right_idx + 0] >= 245u && std::abs(int(px_ad[right_idx + 1]) - 128) <= 2 &&
-          std::abs(int(px_ad[right_idx + 2]) - 64) <= 2 && px_ad[right_idx + 3] == 255u) ||
-        std::memcmp(px_as, px_ad, 16u * 16u * 4u) != 0) {
-        std::fprintf(stderr,
-                     "Case A px_as[0]=(%u,%u,%u,%u) px_ad[0]=(%u,%u,%u,%u) | "
-                     "px_as[right]=(%u,%u,%u,%u) px_ad[right]=(%u,%u,%u,%u)\n",
-                     px_as[0], px_as[1], px_as[2], px_as[3], px_ad[0], px_ad[1], px_ad[2], px_ad[3], px_as[right_idx],
-                     px_as[right_idx + 1], px_as[right_idx + 2], px_as[right_idx + 3], px_ad[right_idx],
-                     px_ad[right_idx + 1], px_ad[right_idx + 2], px_ad[right_idx + 3]);
-        assert(false);
+    const uint8_t *generic = mapped + 0x5000, *other = mapped + 0x6000;
+    // Case A discards the columns whose interpolated red is below 0.25, which leaves the red clear color.
+    for (unsigned y = 0; y < 16; ++y)
+        for (unsigned x = 0; x < 16; ++x) {
+            const std::array<int, 4> want =
+                x < 4 ? std::array{255, 0, 0, 255} : std::array{int((x + 0.5f) / 16 * 255 + 0.5f), 128, 64, 255};
+            const uint8_t *got = generic + (y * 16 + x) * 4;
+            for (unsigned c = 0; c < 4; ++c) {
+                if (std::abs(got[c] - want[c]) > 1)
+                    std::fprintf(stderr, "case A (%u,%u).%c = %u, want %d\n", x, y, "rgba"[c], got[c], want[c]);
+                assert(std::abs(got[c] - want[c]) <= 1);
+            }
+        }
+    for (unsigned n = 0; n < 16 * 16; ++n) {
+        const uint8_t *got = other + n * 4;
+        assert(std::abs(got[0] - 64) <= 1 && std::abs(got[1] - 128) <= 1 && std::abs(got[2] - 191) <= 1 &&
+               got[3] == 255);
     }
-
-    const uint8_t *px_bs = mapped + 0x7000, *px_bd = mapped + 0x8000;
-    assert(std::abs(int(px_bd[0]) - 64) <= 1 && std::abs(int(px_bd[1]) - 128) <= 1 &&
-           std::abs(int(px_bd[2]) - 191) <= 1 && px_bd[3] == 255u);
-    assert(std::memcmp(px_bs, px_bd, 16u * 16u * 4u) == 0);
 
     auto compare_fetch = [&](int32_t base = 0, uint32_t start = 0, uint32_t instances = 1) {
         std::memcpy(mapped + 0x0900, frecs, sizeof(frecs));
-        auto fixed = opt_d;
+        auto fixed = options;
         for (const auto &rec : frecs) fixed.fetch_formats.push_back({rec.format, rec.selectors});
         auto stage = gx2::translate_vs(vs_a_in, fixed);
-        assert(stage.error.empty() && stage.spirv.size() < vs_a_d.spirv.size());
-        run_spirv_val(stage.spirv, "parity_vs_fixed");
-        auto pipe = make_parity_pipe(rig, stage.spirv, ps_a_d.spirv);
-        run_draw(pipe_a_d, 2u, 0x5000u, base, start, instances);
+        assert(stage.error.empty() && stage.spirv.size() < vs_a.spirv.size());
+        run_spirv_val(stage.spirv, "draw_vs_fixed_fetch");
+        auto pipe = make_draw_pipe(rig, stage.spirv, ps_a.spirv);
+        run_draw(pipe_a, 2u, 0x5000u, base, start, instances);
         run_draw(pipe, 2u, 0x6000u, base, start, instances);
-        assert(std::memcmp(px_as, px_ad, 16u * 16u * 4u) == 0);
+        assert(std::memcmp(generic, other, 16u * 16u * 4u) == 0);
         vkDestroyPipeline(dev, pipe, nullptr);
     };
     compare_fetch();
@@ -5894,16 +5772,14 @@ void test_direct_vs_shaderc_vulkan_parity() {
     frecs[0].byte_length -= 1;
     compare_fetch();
 
-    vkDestroyPipeline(dev, pipe_b_d, nullptr);
-    vkDestroyPipeline(dev, pipe_b_s, nullptr);
-    vkDestroyPipeline(dev, pipe_a_d, nullptr);
-    vkDestroyPipeline(dev, pipe_a_s, nullptr);
-    destroy_parity_rig(rig);
-    std::puts("gx2_shader_abi_test: Direct vs Shaderc live Vulkan 1.3 draw parity passed");
+    vkDestroyPipeline(dev, pipe_b, nullptr);
+    vkDestroyPipeline(dev, pipe_a, nullptr);
+    destroy_draw_rig(rig);
+    std::puts("gx2_shader_abi_test: vertex fetch and dispatch draws passed");
 }
 
-void test_direct_vs_shaderc_control_flow_parity() {
-    // Differential GPU control-flow checks comparing Shaderc vs Direct on live Vulkan 1.3.
+void test_control_flow_draws() {
+    // Control-flow programs with known pixels.
     // Pass-through fullscreen VS pulling float4 pos from FetchRecord[0].
     ProgramBuilder vs_pb;
     vs_pb.add_cf(0u, cf_call_fs());
@@ -5916,27 +5792,23 @@ void test_direct_vs_shaderc_control_flow_parity() {
         vs_code.data(), uint32_t(vs_code.size()), vs_regs, 52u, nullptr, nullptr, true, false, false, false, false,
         false,          gx2::RingStage::None,     0u};
 
-    gx2::abi::StageCompileOptions opt_s{}, opt_d{};
-    opt_s.emitter = gx2::abi::SpirvEmitter::Shaderc;
-    opt_d.emitter = gx2::abi::SpirvEmitter::Direct;
-    auto vs_s = gx2::translate_vs(vs_in, opt_s);
-    auto vs_d = gx2::translate_vs(vs_in, opt_d);
-    assert(vs_s.error.empty() && vs_d.error.empty());
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    const auto vs = gx2::translate_vs(vs_in, options);
+    assert(vs.error.empty());
 
     auto make_ps_base = [&](ProgramBuilder &pb, const char *label) {
         uint32_t ps_regs[41]{};
         gx2::abi::NumericClass cc[8]{};
         auto code = pb.bytes();
         gx2::PsTranslateInput pin{
-            code.data(), uint32_t(code.size()), ps_regs, 41u, vs_s.reflection.varyings, nullptr, nullptr, cc, true};
-        auto s = gx2::translate_ps(pin, opt_s);
-        auto d = gx2::translate_ps(pin, opt_d);
-        assert(s.error.empty() && d.error.empty());
-        run_spirv_val(s.spirv, label);
-        run_spirv_val(d.spirv, label);
+            code.data(), uint32_t(code.size()), ps_regs, 41u, vs.reflection.varyings, nullptr, nullptr, cc, true};
+        auto ps = gx2::translate_ps(pin, options);
+        assert(ps.error.empty());
+        run_spirv_val(ps.spirv, label);
         std::string diag;
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(d.spirv), diag, nullptr, &d.reflection));
-        return std::make_pair(std::move(s), std::move(d));
+        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps.spirv), diag, nullptr, &ps.reflection));
+        return ps;
     };
 
     // Structural guard against unconditional infinite loops (every OpLoopMerge merge label
@@ -5992,15 +5864,13 @@ void test_direct_vs_shaderc_control_flow_parity() {
     uint32_t cf1_lq = cf1_pb.append_qwords(cf1_alu_loop);
     cf1_pb.words[6] = cf1_lq;
     cf1_pb.words[7] = cf_alu(1);
-    auto [ps1_s, ps1_d] = make_ps_base(cf1_pb, "cf_dx10_no_exit");
-    assert(has_all_loops_bounded(ps1_s.spirv));
-    if (!has_all_loops_bounded(ps1_d.spirv)) {
-        std::fprintf(stderr, "DX10 exitless loop emitted unbounded SPIR-V backedge in Direct emitter\n");
+    const auto ps1 = make_ps_base(cf1_pb, "cf_dx10_no_exit");
+    if (!has_all_loops_bounded(ps1.spirv)) {
+        std::fprintf(stderr, "DX10 exitless loop emitted an unbounded SPIR-V backedge\n");
         assert(false);
     }
 
-    // Live Vulkan 1.3 execution comparison across control-flow shaders
-    const ParityRig rig = create_parity_rig(4);
+    const DrawRig rig = create_draw_rig(4);
     const VkDevice dev = rig.gpu.dev;
     const VkQueue queue = rig.gpu.queue;
     const VkCommandBuffer cmd = rig.gpu.cmd;
@@ -6032,8 +5902,8 @@ void test_direct_vs_shaderc_control_flow_parity() {
     std::memcpy(mapped + 0x0000, &vs_st, sizeof(vs_st));
     std::memcpy(mapped + 0x0200, &ps_st, sizeof(ps_st));
 
-    auto run_pair = [&](const gx2::TranslatedVs &vs, const gx2::TranslatedPs &ps, uint32_t out_off) {
-        VkPipeline pipe = make_parity_pipe(rig, vs.spirv, ps.spirv);
+    auto draw = [&](const gx2::TranslatedPs &ps) {
+        VkPipeline pipe = make_draw_pipe(rig, vs.spirv, ps.spirv);
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
@@ -6089,7 +5959,7 @@ void test_direct_vs_shaderc_control_flow_parity() {
                                     sub};
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                              nullptr, 0, nullptr, 1, &to_src);
-        VkBufferImageCopy rd{out_off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {4, 4, 1}};
+        VkBufferImageCopy rd{0x2000, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {4, 4, 1}};
         vkCmdCopyImageToBuffer(cmd, fb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &rd);
         assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
@@ -6098,11 +5968,19 @@ void test_direct_vs_shaderc_control_flow_parity() {
         assert(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
         vkDestroyPipeline(dev, pipe, nullptr);
     };
+    // Every pixel has `want`, the channels between 0 and 255 to within one step.
+    auto expect = [&](const char *name, std::array<int, 4> want) {
+        for (unsigned n = 0; n < 4 * 4 * 4; ++n) {
+            const int got = mapped[0x2000 + n], wanted = want[n % 4];
+            const int slack = wanted == 0 || wanted == 255 ? 0 : 1;
+            if (std::abs(got - wanted) > slack)
+                std::fprintf(stderr, "%s: pixel %u.%c = %d, want %d\n", name, n / 4, "rgba"[n % 4], got, wanted);
+            assert(std::abs(got - wanted) <= slack);
+        }
+    };
 
-    run_pair(vs_s, ps1_s, 0x2000u);
-    run_pair(vs_d, ps1_d, 0x2100u);
-    assert(mapped[0x2100] == 0u && mapped[0x2101] == 255u && mapped[0x2102] == 0u && mapped[0x2103] == 255u);
-    assert(std::memcmp(mapped + 0x2000, mapped + 0x2100, 4u * 4u * 4u) == 0);
+    draw(ps1);
+    expect("DX10 loop without exit", {0, 255, 0, 255});
 
     // Case 2: POP restores active mask BEFORE condition evaluation.
     // CF0: PUSH (0x0B) -> pushes stk[0]=true, forces dispatch()
@@ -6117,16 +5995,8 @@ void test_direct_vs_shaderc_control_flow_parity() {
     uint32_t cf2_aq = cf2_pb.append_qwords(cf1_alu_out);
     cf2_pb.words[2] = cf2_aq;
     cf2_pb.words[3] = (15u << 26) | ((4u - 1u) << 18);
-    auto [ps2_s, ps2_d] = make_ps_base(cf2_pb, "cf_pop_inactive_lane");
-    run_pair(vs_s, ps2_s, 0x2200u);
-    run_pair(vs_d, ps2_d, 0x2300u);
-    if (mapped[0x2300] != 0u || mapped[0x2301] != 255u || mapped[0x2302] != 0u || mapped[0x2303] != 255u ||
-        std::memcmp(mapped + 0x2200, mapped + 0x2300, 4u * 4u * 4u) != 0) {
-        std::fprintf(stderr, "Case 2 POP parity failed: shaderc=(%u,%u,%u,%u) direct=(%u,%u,%u,%u)\n", mapped[0x2200],
-                     mapped[0x2201], mapped[0x2202], mapped[0x2203], mapped[0x2300], mapped[0x2301], mapped[0x2302],
-                     mapped[0x2303]);
-        assert(false);
-    }
+    draw(make_ps_base(cf2_pb, "cf_pop_inactive_lane"));
+    expect("POP before its condition", {0, 255, 0, 255});
 
     // The inner JUMP folds the outer join's two POPs into its own count.
     for (uint32_t skip : {0u, 1u}) {
@@ -6140,16 +6010,13 @@ void test_direct_vs_shaderc_control_flow_parity() {
         pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
         pb.append_qwords(cf1_alu_out);
         pb.append_qwords({alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)});
-        auto [s, d] = make_ps_base(pb, "cf_shared_pops");
-        assert(s.glsl.find("switch (pc)") == std::string::npos);
-        run_pair(vs_s, s, 0x2200u);
-        run_pair(vs_d, d, 0x2300u);
-        assert(mapped[0x2300] == (skip ? 0 : 255) && mapped[0x2301] == 255 && mapped[0x2303] == 255);
-        assert(std::memcmp(mapped + 0x2200, mapped + 0x2300, 4u * 4u * 4u) == 0);
+        const auto ps = make_ps_base(pb, "cf_shared_pops");
+        assert(!ps.source_snapshot->dispatched);
+        draw(ps);
+        expect("shared POPs", {skip ? 0 : 255, 255, 0, 255});
 
         pb.words[13] |= 1u << 8; // A conditional POP cannot be shared.
-        auto fallback = make_ps_base(pb, "cf_conditional_pop");
-        assert(fallback.first.glsl.find("switch (pc)") != std::string::npos);
+        assert(make_ps_base(pb, "cf_conditional_pop").source_snapshot->dispatched);
     }
 
     // Case 3: Nested PUSH/POP + ELSE + POP_JUMP + predicated ALU.
@@ -6198,12 +6065,8 @@ void test_direct_vs_shaderc_control_flow_parity() {
     std::vector<uint32_t> cf3_alu_x = {alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)};
     cf3_pb.words[12] = cf3_pb.append_qwords(cf3_alu_x);
     cf3_pb.words[13] = cf_alu(1);
-    auto [ps3_s, ps3_d] = make_ps_base(cf3_pb, "cf_nested_push_else_pred");
-    run_pair(vs_s, ps3_s, 0x2400u);
-    run_pair(vs_d, ps3_d, 0x2500u);
-    assert(std::abs(int(mapped[0x2500]) - 128) <= 1 && mapped[0x2501] == 255u && mapped[0x2502] == 0u &&
-           mapped[0x2503] == 255u);
-    assert(std::memcmp(mapped + 0x2400, mapped + 0x2500, 4u * 4u * 4u) == 0);
+    draw(make_ps_base(cf3_pb, "cf_nested_push_else_pred"));
+    expect("nested PUSH, ELSE and predicates", {128, 255, 0, 255});
 
     // Case 4: DX10 Loop with ALU_CONTINUE + ALU_BREAK + CF_LOOP_CONTINUE + CF_LOOP_BREAK.
     // Outer loop: iterates R1.x by +0.25:
@@ -6262,12 +6125,8 @@ void test_direct_vs_shaderc_control_flow_parity() {
     std::vector<uint32_t> cf4_a13 = {alu_w0(1, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)};
     cf4_pb.words[26] = cf4_pb.append_qwords(cf4_a13);
     cf4_pb.words[27] = cf_alu(1);
-    auto [ps4_s, ps4_d] = make_ps_base(cf4_pb, "cf_loops_break_continue");
-    run_pair(vs_s, ps4_s, 0x2600u);
-    run_pair(vs_d, ps4_d, 0x2700u);
-    assert(std::abs(int(mapped[0x2700]) - 191) <= 1 && std::abs(int(mapped[0x2701]) - 128) <= 1 &&
-           std::abs(int(mapped[0x2702]) - 128) <= 1 && mapped[0x2703] == 255u);
-    assert(std::memcmp(mapped + 0x2600, mapped + 0x2700, 4u * 4u * 4u) == 0);
+    draw(make_ps_base(cf4_pb, "cf_loops_break_continue"));
+    expect("loop BREAK and CONTINUE", {191, 128, 128, 255});
 
     // Case 5: nested DX10 loops, both left by ALU_BREAK. They share one step counter, so the three outer
     // and nine inner iterations (12 loop steps) must all complete. The inner loop restarts R1.x each time:
@@ -6303,23 +6162,15 @@ void test_direct_vs_shaderc_control_flow_parity() {
             14u << 26);
     cf5_alu(9, {alu_w0(253, 0, 2, 1, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u},
             14u << 26);
-    auto [ps5_s, ps5_d] = make_ps_base(cf5_pb, "cf_nested_dx10_loops");
-    run_pair(vs_s, ps5_s, 0x2800u);
-    run_pair(vs_d, ps5_d, 0x2900u);
-    assert(mapped[0x2900] == 0u && std::abs(int(mapped[0x2901]) - 191) <= 1 &&
-           std::abs(int(mapped[0x2902]) - 143) <= 1 && mapped[0x2903] == 255u);
-    assert(std::memcmp(mapped + 0x2800, mapped + 0x2900, 4u * 4u * 4u) == 0);
+    draw(make_ps_base(cf5_pb, "cf_nested_dx10_loops"));
+    expect("nested DX10 loops", {0, 191, 143, 255});
 
-    destroy_parity_rig(rig);
-    std::puts("gx2_shader_abi_test: Direct vs Shaderc control-flow GPU parity passed");
+    destroy_draw_rig(rig);
+    std::puts("gx2_shader_abi_test: control-flow draws passed");
 }
 
-// Translates a register-draw pixel program with the Shaderc and the Direct emitter.
-struct PsPair {
-    gx2::TranslatedPs shaderc, direct;
-};
-
-PsPair translate_ps_pair(const ProgramBuilder &pb, const gx2::abi::ViewClass *views = nullptr) {
+// Translates a register-draw pixel program.
+gx2::TranslatedPs translate_program(const ProgramBuilder &pb, const gx2::abi::ViewClass *views = nullptr) {
     static uint32_t regs[41]{};
     static gx2::abi::NumericClass classes[8]{};
     auto code = pb.bytes();
@@ -6331,10 +6182,9 @@ PsPair translate_ps_pair(const ProgramBuilder &pb, const gx2::abi::ViewClass *vi
     in.texture_classes = views;
     in.color_output_classes = classes;
     in.register_draw = true;
-    gx2::abi::StageCompileOptions shaderc_opts{}, direct_opts{};
-    shaderc_opts.emitter = gx2::abi::SpirvEmitter::Shaderc;
-    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
-    return {gx2::translate_ps(in, shaderc_opts), gx2::translate_ps(in, direct_opts)};
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    return gx2::translate_ps(in, options);
 }
 
 // Number of instructions with opcode `op` that take an integer constant equal to `value` as an operand.
@@ -6373,27 +6223,18 @@ int spv_stores_to_named(const std::vector<uint32_t> &spv, const char *name) {
     return stores;
 }
 
-size_t count_substr(const std::string &text, const std::string &needle) {
-    size_t n = 0;
-    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++n;
-    return n;
-}
-
 void test_dx10_loop_is_bounded() {
     // LOOP_START_DX10 whose only exit (LOOP_BREAK on condition FALSE) never fires must still end:
-    // an unbounded for(;;) would hang the GPU. Both emitters keep it in straight-line form with a step cap.
+    // an unbounded for(;;) would hang the GPU. It stays in straight-line form with a step cap.
     constexpr uint16_t kOpULessThan = 176;
     ProgramBuilder pb;
     pb.add_cf(3, 6u << 23);
     pb.add_cf(2, (9u << 23) | (1u << 8));
     pb.add_cf(1, (5u << 23) | (1u << 21));
-    auto ps = translate_ps_pair(pb);
-    assert(ps.shaderc.error.empty() && ps.direct.error.empty());
-    assert(ps.shaderc.glsl.find("switch (pc)") == std::string::npos);
-    assert(ps.shaderc.glsl.find("loop_steps < 1048576u") != std::string::npos);
-    assert(spv_constant_uses(ps.direct.spirv, kOpULessThan, 1048576u) > 0);
-    run_spirv_val(ps.shaderc.spirv, "dx10_loop_bound_shaderc");
-    run_spirv_val(ps.direct.spirv, "dx10_loop_bound_direct");
+    const auto ps = translate_program(pb);
+    assert(ps.error.empty() && !ps.source_snapshot->dispatched);
+    assert(spv_constant_uses(ps.spirv, kOpULessThan, 1048576u) > 0);
+    run_spirv_val(ps.spirv, "dx10_loop_bound");
 
     // Nested never-breaking loops: each loop must spend the same per-invocation step budget. A counter that
     // restarts at every loop entry would allow 2^20 * 2^20 iterations. Checked on the generated code only;
@@ -6405,31 +6246,24 @@ void test_dx10_loop_is_bounded() {
     nested.add_cf(2, 5u << 23);                // pc3 inner END_LOOP
     nested.add_cf(5, (9u << 23) | (1u << 8));  // pc4 LOOP_BREAK (outer, never taken)
     nested.add_cf(1, (5u << 23) | (1u << 21)); // pc5 outer END_LOOP
-    auto nest = translate_ps_pair(nested);
-    assert(nest.shaderc.error.empty() && nest.direct.error.empty());
-    assert(nest.shaderc.glsl.find("switch (pc)") == std::string::npos);
-    assert(count_substr(nest.shaderc.glsl, "uint loop_steps") == 1);
-    assert(count_substr(nest.shaderc.glsl, "loop_steps < 1048576u") == 2);
-    assert(count_substr(nest.shaderc.glsl, "loop_steps++") == 2);
+    const auto nest = translate_program(nested);
+    assert(nest.error.empty() && !nest.source_snapshot->dispatched);
     // One initialisation per invocation plus one increment per loop.
-    assert(spv_stores_to_named(nest.direct.spirv, "loop_steps") == 3);
-    assert(spv_constant_uses(nest.direct.spirv, kOpULessThan, 1048576u) == 2);
-    run_spirv_val(nest.shaderc.spirv, "dx10_nested_loop_bound_shaderc");
-    run_spirv_val(nest.direct.spirv, "dx10_nested_loop_bound_direct");
+    assert(spv_stores_to_named(nest.spirv, "loop_steps") == 3);
+    assert(spv_constant_uses(nest.spirv, kOpULessThan, 1048576u) == 2);
+    run_spirv_val(nest.spirv, "dx10_nested_loop_bound");
     std::puts("gx2_shader_abi_test: DX10 loop step bound passed");
 }
 
 void test_export_pixel_and_quad_modes() {
     // EXPORT_DONE with VALID_PIXEL_MODE (bit 22) or WHOLE_QUAD_MODE (bit 30) needs the helper-invocation,
-    // killed and derivative declarations that the Direct prescan only derived for non-export clauses.
+    // killed and derivative declarations that the prescan only derived for non-export clauses.
     for (uint32_t bit : {22u, 30u, 0u}) {
         ProgramBuilder pb;
         pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3) | (bit ? 1u << bit : 0u));
-        auto ps = translate_ps_pair(pb);
-        assert(ps.shaderc.error.empty() && ps.direct.error.empty());
-        std::string label = "export_mode_bit" + std::to_string(bit);
-        run_spirv_val(ps.shaderc.spirv, (label + "_shaderc").c_str());
-        run_spirv_val(ps.direct.spirv, (label + "_direct").c_str());
+        const auto ps = translate_program(pb);
+        assert(ps.error.empty());
+        run_spirv_val(ps.spirv, ("export_mode_bit" + std::to_string(bit)).c_str());
     }
     std::puts("gx2_shader_abi_test: export VALID_PIXEL/WHOLE_QUAD modes passed");
 }
@@ -6444,19 +6278,16 @@ void test_forward_branch_stack_depth() {
         pb.add_cf(20, 9u << 26); // The taken path grows to 17 entries unless the JUMP also pops.
         pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
         pb.append_qwords({alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)});
-        auto ps = translate_ps_pair(pb);
-        assert(ps.shaderc.error.empty() && ps.direct.error.empty());
-        assert((ps.shaderc.glsl.find("switch (pc)") != std::string::npos) == !pop);
-        assert((spv_constant_uses(ps.direct.spirv, kOpULessThan, 1048576u) > 0) == !pop);
-        run_spirv_val(ps.shaderc.spirv, "branch_depth_shaderc");
-        run_spirv_val(ps.direct.spirv, "branch_depth_direct");
+        const auto ps = translate_program(pb);
+        assert(ps.error.empty() && ps.source_snapshot->dispatched == !pop);
+        assert((spv_constant_uses(ps.spirv, kOpULessThan, 1048576u) > 0) == !pop);
+        run_spirv_val(ps.spirv, "branch_depth");
         if (pop) {
             pb.words[35] |= 1u << 30; // WHOLE_QUAD_MODE reapplies a mask after popping.
-            auto quad = translate_ps_pair(pb);
-            assert(quad.shaderc.error.empty() && quad.direct.error.empty());
-            assert(quad.shaderc.glsl.find("switch (pc)") != std::string::npos);
-            assert(spv_constant_uses(quad.direct.spirv, kOpULessThan, 1048576u) > 0);
-            run_spirv_val(quad.direct.spirv, "branch_depth_quad_pop");
+            const auto quad = translate_program(pb);
+            assert(quad.error.empty() && quad.source_snapshot->dispatched);
+            assert(spv_constant_uses(quad.spirv, kOpULessThan, 1048576u) > 0);
+            run_spirv_val(quad.spirv, "branch_depth_quad_pop");
         }
     }
 
@@ -6473,18 +6304,16 @@ void test_forward_branch_stack_depth() {
         pb.add_cf(clause, 10u << 26);
         pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
         pb.append_qwords({alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)});
-        auto ps = translate_ps_pair(pb);
-        assert(ps.shaderc.error.empty() && ps.direct.error.empty());
-        assert((ps.shaderc.glsl.find("switch (pc)") != std::string::npos) == (nested == 16));
-        assert(spv_stores_to_named(ps.direct.spirv, "loop_steps") == (nested == 15 ? 2 : 1));
-        run_spirv_val(ps.shaderc.spirv, "loop_stack_shaderc");
-        run_spirv_val(ps.direct.spirv, "loop_stack_direct");
+        const auto ps = translate_program(pb);
+        assert(ps.error.empty() && ps.source_snapshot->dispatched == (nested == 16));
+        assert(spv_stores_to_named(ps.spirv, "loop_steps") == (nested == 15 ? 2 : 1));
+        run_spirv_val(ps.spirv, "loop_stack");
     }
 }
 
 void test_loop_crossing_jump_target_falls_back() {
-    // A loop whose body contains the target of an enclosing JUMP cannot be structured. Both emitters must
-    // fall back to the dispatch loop instead of emitting an undeclared variable (Shaderc) or a bad back-edge (Direct).
+    // A loop whose body contains the target of an enclosing JUMP cannot be structured. It must fall back to the
+    // dispatch loop instead of emitting a bad back-edge.
     constexpr uint16_t kOpULessThan = 176;
     ProgramBuilder pb;
     pb.add_cf(2, 0x0Au << 23);                                        // pc0 JUMP -> pc2
@@ -6492,12 +6321,10 @@ void test_loop_crossing_jump_target_falls_back() {
     pb.add_cf(0, 0);                                                  // pc2 NOP (the JUMP target, inside the loop)
     pb.add_cf(2, 5u << 23);                                           // pc3 END_LOOP -> pc2
     pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3)); // pc4 EXPORT_DONE
-    auto ps = translate_ps_pair(pb);
-    assert(ps.shaderc.error.empty() && ps.direct.error.empty());
-    assert(ps.shaderc.glsl.find("switch (pc)") != std::string::npos);
-    assert(spv_constant_uses(ps.direct.spirv, kOpULessThan, 1048576u) > 0);
-    run_spirv_val(ps.shaderc.spirv, "loop_crossing_jump_shaderc");
-    run_spirv_val(ps.direct.spirv, "loop_crossing_jump_direct");
+    const auto ps = translate_program(pb);
+    assert(ps.error.empty() && ps.source_snapshot->dispatched);
+    assert(spv_constant_uses(ps.spirv, kOpULessThan, 1048576u) > 0);
+    run_spirv_val(ps.spirv, "loop_crossing_jump");
     std::puts("gx2_shader_abi_test: loop crossing a JUMP target falls back to dispatch");
 }
 
@@ -6508,15 +6335,14 @@ void test_unsupported_pixel_double_ops() {
         pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3));
         const auto inst = op >= 8 && op <= 11 ? (op << 13) | 256u : alu_op2_w1(op, 0, 0);
         pb.append_qwords({alu_w0(256, 0, 256, 0, true), inst});
-        auto ps = translate_ps_pair(pb);
-        for (const auto *stage : {&ps.shaderc, &ps.direct})
-            assert(stage->error.find("opcode") != std::string::npos && stage->spirv.empty());
+        const auto ps = translate_program(pb);
+        assert(ps.error.find("opcode") != std::string::npos && ps.spirv.empty());
     }
 }
 
 void test_filtered_msaa_depth_sample_is_rejected() {
-    // A filtered SAMPLE of a 2D multisample depth view has no valid GLSL or SPIR-V form (sampler2D of an MS
-    // image); the Direct module used to contain an invalid multisample sampling instruction.
+    // A filtered SAMPLE of a 2D multisample depth view has no valid SPIR-V form (sampler2D of an MS image); the
+    // module used to contain an invalid multisample sampling instruction.
     ProgramBuilder pb;
     pb.add_cf(0, 0);
     pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
@@ -6526,14 +6352,13 @@ void test_filtered_msaa_depth_sample_is_rejected() {
     pb.words[1] = cf_tex(1);
     gx2::abi::ViewClass views[16]{};
     views[0] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Depth, true};
-    auto ps = translate_ps_pair(pb, views);
-    for (const auto *stage : {&ps.shaderc, &ps.direct})
-        assert(stage->error.find("filtered multisample depth/stencil") != std::string::npos);
+    const auto ps = translate_program(pb, views);
+    assert(ps.error.find("filtered multisample depth/stencil") != std::string::npos);
 
     views[0].msaa = false; // the same sample on a single-sample view is fine
-    auto single = translate_ps_pair(pb, views);
-    assert(single.shaderc.error.empty() && single.direct.error.empty());
-    run_spirv_val(single.direct.spirv, "depth_sample_single_direct");
+    const auto single = translate_program(pb, views);
+    assert(single.error.empty());
+    run_spirv_val(single.spirv, "depth_sample_single");
     std::puts("gx2_shader_abi_test: filtered multisample depth/stencil sample rejected");
 }
 
@@ -6578,20 +6403,16 @@ void test_direct_step_rate_division_is_guarded() {
 }
 
 void test_export_burst_past_last_register_is_rejected() {
-    // R127 with a burst of 2 reads R128, past the register file (glslang: array index out of range;
-    // the Direct module indexed R[128]).
+    // R127 with a burst of 2 reads R128, past the register file; the module indexed R[128].
     auto export_from = [](uint32_t gpr, uint32_t burst) {
         ProgramBuilder pb;
         pb.add_cf(cf_export_lo(0, 0, gpr), cf_export_hi(true, 0, 1, 2, 3) | ((burst - 1) << 17));
-        return translate_ps_pair(pb);
+        return translate_program(pb);
     };
-    auto bad = export_from(127, 2);
-    for (const auto *stage : {&bad.shaderc, &bad.direct})
-        assert(stage->error.find("export register out of range") != std::string::npos);
-    auto ok = export_from(126, 2);
-    assert(ok.shaderc.error.empty() && ok.direct.error.empty());
-    run_spirv_val(ok.shaderc.spirv, "export_burst_r126_shaderc");
-    run_spirv_val(ok.direct.spirv, "export_burst_r126_direct");
+    assert(export_from(127, 2).error.find("export register out of range") != std::string::npos);
+    const auto ok = export_from(126, 2);
+    assert(ok.error.empty());
+    run_spirv_val(ok.spirv, "export_burst_r126");
     std::puts("gx2_shader_abi_test: export burst past R127 rejected");
 }
 
@@ -6613,8 +6434,7 @@ void write_fixtures(const fs::path &dir) {
     std::puts("gx2_shader_abi_test: wrote sample fixtures");
 }
 
-void test_direct_spv_lean_and_no_glsl_fast_path() {
-    // 1. emit_glsl=false must skip GLSL generation while keeping identical reflection and direct SPIR-V.
+void test_spirv_stays_lean() {
     ProgramBuilder vs_pb;
     vs_pb.add_cf(0, cf_call_fs());
     vs_pb.add_cf(0, 0);
@@ -6642,20 +6462,11 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     vs_in.register_draw = true;
     vs_in.vertex_id = true;
 
-    auto vs_with_glsl = gx2::translate_vs_glsl(vs_in, true);
-    auto vs_no_glsl = gx2::translate_vs_glsl(vs_in, false);
-    assert(vs_with_glsl.error.empty() && vs_no_glsl.error.empty());
-    assert(!vs_with_glsl.glsl.empty() && vs_no_glsl.glsl.empty());
-    assert(vs_with_glsl.reflection == vs_no_glsl.reflection);
-
-    gx2::abi::StageCompileOptions direct_opts{};
-    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
-    gx2::compile_stage(vs_with_glsl, direct_opts);
-    gx2::compile_stage(vs_no_glsl, direct_opts);
-    assert(vs_with_glsl.error.empty() && vs_no_glsl.error.empty());
-    assert(vs_with_glsl.spirv == vs_no_glsl.spirv);
-    assert(vs_no_glsl.has_spirv_hash && vs_no_glsl.spirv_hash == vs_with_glsl.spirv_hash);
-    run_spirv_val(vs_no_glsl.spirv, "lean_direct_vs");
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    const auto vs = gx2::translate_vs(vs_in, options);
+    assert(vs.error.empty() && vs.has_spirv_hash);
+    run_spirv_val(vs.spirv, "lean_vs");
 
     ProgramBuilder ps_pb;
     ps_pb.add_cf(0, 0);
@@ -6677,26 +6488,16 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     ps_in.size = static_cast<uint32_t>(ps_code.size());
     ps_in.regs = ps_regs;
     ps_in.reg_count = 41;
-    ps_in.vs_varyings = vs_no_glsl.reflection.varyings;
+    ps_in.vs_varyings = vs.reflection.varyings;
     ps_in.register_draw = true;
 
-    auto ps_with_glsl = gx2::translate_ps_glsl(ps_in, true);
-    auto ps_no_glsl = gx2::translate_ps_glsl(ps_in, false);
-    assert(ps_with_glsl.error.empty() && ps_no_glsl.error.empty());
-    assert(!ps_with_glsl.glsl.empty() && ps_no_glsl.glsl.empty());
-    assert(ps_with_glsl.reflection == ps_no_glsl.reflection);
-    assert(ps_no_glsl.reflection.caps.uses_frag_depth);
+    const auto ps = gx2::translate_ps(ps_in, options);
+    assert(ps.error.empty() && ps.has_spirv_hash && ps.reflection.caps.uses_frag_depth);
+    run_spirv_val(ps.spirv, "lean_ps");
 
-    gx2::compile_stage(ps_with_glsl, direct_opts);
-    gx2::compile_stage(ps_no_glsl, direct_opts);
-    assert(ps_with_glsl.error.empty() && ps_no_glsl.error.empty());
-    assert(ps_with_glsl.spirv == ps_no_glsl.spirv);
-    assert(ps_no_glsl.has_spirv_hash && ps_no_glsl.spirv_hash == ps_with_glsl.spirv_hash);
-    run_spirv_val(ps_no_glsl.spirv, "lean_direct_ps");
-
-    // 2. Straight-line direct SPIR-V must not spam OpTypeStruct or per-group OpSelectionMerge inside main,
+    // Straight-line SPIR-V must not spam OpTypeStruct or per-group OpSelectionMerge inside main,
     //    and should coalesce the 8 scalar kcache0[0] reads in VS into a single vec4 block read call.
-    auto scan_direct = [](const std::vector<uint32_t> &spv) {
+    auto scan = [](const std::vector<uint32_t> &spv) {
         uint32_t main_id = 0, cur_fn = 0;
         uint32_t structs = 0, main_merges = 0, main_calls = 0;
         for_each_inst(spv, [&](spv::Op op, const uint32_t *inst) {
@@ -6712,8 +6513,8 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
         });
         return std::tuple{structs, main_merges, main_calls};
     };
-    auto [vs_structs, vs_merges, vs_calls] = scan_direct(vs_no_glsl.spirv);
-    auto [ps_structs, ps_merges, ps_calls] = scan_direct(ps_no_glsl.spirv);
+    auto [vs_structs, vs_merges, vs_calls] = scan(vs.spirv);
+    auto [ps_structs, ps_merges, ps_calls] = scan(ps.spirv);
     assert(vs_structs <= 14 && ps_structs <= 14);
     assert(vs_merges <= 2 && ps_merges <= 3);
     // VS has 1 vertex attribute fetch call + 1 cached block ref call + 1 cached vec4 load call (shared across all ALU
@@ -6743,13 +6544,12 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     auto vs_big_code = vs_big_pb.bytes();
     vs_in.code = vs_big_code.data();
     vs_in.size = static_cast<uint32_t>(vs_big_code.size());
-    auto vs_big = gx2::translate_vs_glsl(vs_in, false);
-    gx2::compile_stage(vs_big, direct_opts);
+    const auto vs_big = gx2::translate_vs(vs_in, options);
     assert(vs_big.error.empty());
-    run_spirv_val(vs_big.spirv, "lean_direct_vs_8groups");
-    auto [big_structs, big_merges, big_calls] = scan_direct(vs_big.spirv);
+    run_spirv_val(vs_big.spirv, "lean_vs_8groups");
+    auto [big_structs, big_merges, big_calls] = scan(vs_big.spirv);
     assert(big_structs == vs_structs && big_merges == vs_merges && big_calls == vs_calls);
-    std::puts("gx2_shader_abi_test: lean direct SPIR-V and emit_glsl=false fast path passed");
+    std::puts("gx2_shader_abi_test: lean SPIR-V passed");
 }
 
 void test_direct_cube_address_folding() {
@@ -6903,14 +6703,13 @@ void test_direct_cube_address_folding() {
 
 void test_ps_front_face_input() {
     // Verify SPI_PS_IN_CONTROL_1 (0x286D0) FRONT_FACE_* handling in reflection,
-    // module cache keys, GLSL/shaderc output, and direct SPIR-V emission.
+    // module cache keys and SPIR-V emission.
     const auto vs = build_sample_vs();
     assert(vs.error.empty());
 
     // PS: R[0].x = (R[8].w > 0.0) ? 1.0 : 0.0; export R[0] to color 0.
     // Using R[8] with input_count=1 verifies working_registers expands to >= 9.
-    auto make_ps = [&](uint32_t spi_ps_in_control_1, uint32_t src_gpr, uint32_t src_chan, bool integer_check,
-                       bool emit_glsl) {
+    auto make_ps = [&](uint32_t spi_ps_in_control_1, uint32_t src_gpr, uint32_t src_chan, bool integer_check) {
         ProgramBuilder prog;
         std::vector<uint32_t> alu;
         if (integer_check) {
@@ -6945,54 +6744,41 @@ void test_ps_front_face_input() {
         in.reg_count = 41;
         in.vs_varyings = vs.reflection.varyings;
         in.register_draw = true;
-        return gx2::translate_ps_glsl(in, emit_glsl);
+        return gx2::translate_ps_glsl(in);
     };
 
     const uint32_t ff_float_r8_w = (1u << 8) | (3u << 9) | (0u << 11) | (8u << 12);
     const uint32_t ff_int_r2_y = (1u << 8) | (1u << 9) | (1u << 11) | (2u << 12);
     const uint32_t ff_float_r8_z = (1u << 8) | (2u << 9) | (0u << 11) | (8u << 12);
 
-    auto ps_off = make_ps(0u, 8u, 3u, false, true);
-    auto ps_float_glsl = make_ps(ff_float_r8_w, 8u, 3u, false, true);
-    auto ps_float_direct = make_ps(ff_float_r8_w, 8u, 3u, false, false);
-    auto ps_int_glsl = make_ps(ff_int_r2_y, 2u, 1u, true, true);
-    auto ps_int_direct = make_ps(ff_int_r2_y, 2u, 1u, true, false);
-    auto ps_chan_direct = make_ps(ff_float_r8_z, 8u, 2u, false, false);
+    auto ps_off = make_ps(0u, 8u, 3u, false);
+    auto ps_float = make_ps(ff_float_r8_w, 8u, 3u, false);
+    auto ps_int = make_ps(ff_int_r2_y, 2u, 1u, true);
+    auto ps_chan = make_ps(ff_float_r8_z, 8u, 2u, false);
 
     assert(!ps_off.reflection.caps.uses_front_face);
     assert(ps_off.reflection.caps.built_in_components == 0u);
 
-    assert(ps_float_glsl.reflection.caps.uses_front_face);
-    assert(ps_float_glsl.reflection.caps.built_in_components == 1u);
-    assert(ps_float_glsl.reflection.caps.working_registers >= 9u);
-    assert(ps_float_glsl.glsl.find("R[8].w = (gl_FrontFacing ? 1.0 : -1.0);") != std::string::npos);
+    assert(ps_float.reflection.caps.uses_front_face);
+    assert(ps_float.reflection.caps.built_in_components == 1u);
+    assert(ps_float.reflection.caps.working_registers >= 9u);
 
-    assert(ps_int_glsl.reflection.caps.uses_front_face);
-    assert(ps_int_glsl.reflection.caps.built_in_components == 1u);
-    assert(ps_int_glsl.glsl.find("R[2].y = uintBitsToFloat(gl_FrontFacing ? 1u : 0u);") != std::string::npos);
+    assert(ps_int.reflection.caps.uses_front_face);
+    assert(ps_int.reflection.caps.built_in_components == 1u);
 
-    gx2::abi::StageCompileOptions shaderc_opts{};
-    shaderc_opts.emitter = gx2::abi::SpirvEmitter::Shaderc;
-    gx2::abi::StageCompileOptions direct_opts{};
-    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
 
-    const auto d_off = gx2::make_stage_module_digest(ps_off, direct_opts);
-    const auto d_float = gx2::make_stage_module_digest(ps_float_direct, direct_opts);
-    const auto d_int = gx2::make_stage_module_digest(ps_int_direct, direct_opts);
-    const auto d_chan = gx2::make_stage_module_digest(ps_chan_direct, direct_opts);
+    const auto d_off = gx2::make_stage_module_digest(ps_off, options);
+    const auto d_float = gx2::make_stage_module_digest(ps_float, options);
+    const auto d_int = gx2::make_stage_module_digest(ps_int, options);
+    const auto d_chan = gx2::make_stage_module_digest(ps_chan, options);
     assert(d_off != d_float && d_float != d_int && d_float != d_chan);
 
-    for (auto *st : {&ps_float_glsl, &ps_int_glsl}) {
-        gx2::compile_stage(*st, shaderc_opts);
+    for (auto *st : {&ps_float, &ps_int}) {
+        gx2::compile_stage(*st, options);
         assert(st->error.empty() && !st->spirv.empty());
-        run_spirv_val(st->spirv, "ps_front_face_shaderc");
-        std::string diag;
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(st->spirv), diag, nullptr, &st->reflection));
-    }
-    for (auto *st : {&ps_float_direct, &ps_int_direct}) {
-        gx2::compile_stage(*st, direct_opts);
-        assert(st->error.empty() && !st->spirv.empty());
-        run_spirv_val(st->spirv, "ps_front_face_direct");
+        run_spirv_val(st->spirv, "ps_front_face");
         std::string diag;
         assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(st->spirv), diag, nullptr, &st->reflection));
     }
@@ -7041,8 +6827,8 @@ int main(int argc, char **argv) {
     test_msaa_color_filtered_use();
     test_stream_capture_plan_and_reflection();
     test_stream_capture_and_geometry_execution();
-    test_direct_vs_shaderc_vulkan_parity();
-    test_direct_vs_shaderc_control_flow_parity();
+    test_vertex_fetch_and_dispatch_draws();
+    test_control_flow_draws();
     test_dx10_loop_is_bounded();
     test_export_pixel_and_quad_modes();
     test_forward_branch_stack_depth();
@@ -7051,7 +6837,7 @@ int main(int argc, char **argv) {
     test_filtered_msaa_depth_sample_is_rejected();
     test_direct_step_rate_division_is_guarded();
     test_export_burst_past_last_register_is_rejected();
-    test_direct_spv_lean_and_no_glsl_fast_path();
+    test_spirv_stays_lean();
     test_direct_cube_address_folding();
     test_ps_front_face_input();
     test_negative_mismatched_offset();

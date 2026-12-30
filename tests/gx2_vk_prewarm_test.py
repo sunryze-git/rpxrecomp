@@ -52,39 +52,32 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         assert full in run("prewarm-hit", env)
         assert 16 < vkcache.stat().st_size < 1 << 20
 
-for emitter in (None, "shaderc", "direct"):
-    with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
-        env = dict(
-            os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1", RECOMP_LATTE_SHADER_TIMES="1"
-        )
-        env.pop("RECOMP_SHADER_EMITTER", None)
-        if emitter:
-            env["RECOMP_SHADER_EMITTER"] = emitter
-
-        cold = run("prewarm-seed", env)
-        assert f"Latte {emitter or 'direct'} VS " in cold, cold
-        (recipe,) = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
-        assert emitter_id in recipe.name, recipe.name
-        vkcaches = list(pathlib.Path(cache_dir).glob("vulkan/*.vkcache"))
-        assert len(vkcaches) == driver_cache, vkcaches
-        assert all(path.stat().st_size > 0 for path in vkcaches), vkcaches
-        original = recipe.read_bytes()
-        run("prewarm-device-failure", env)
-        run("prewarm-hit", env)
-        assert recipe.read_bytes() == original
-        assert all(path.stat().st_size > 0 for path in vkcaches), vkcaches
-        recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
-        cold = run("prewarm-seed", env)
-        assert f"Latte {emitter or 'direct'} VS " in cold, cold
-        assert recipe.read_bytes() == original
-        damaged = bytearray(original)
-        damaged[-1] ^= 1
-        recipe.write_bytes(damaged)
-        run("prewarm-seed", env)
-        assert recipe.read_bytes() == original
-        recipe.write_bytes(original[:-1])
-        run("prewarm-seed", env)
-        assert recipe.read_bytes() == original
+with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+    env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1", RECOMP_LATTE_SHADER_TIMES="1")
+    cold = run("prewarm-seed", env)
+    assert "Latte direct VS " in cold, cold
+    (recipe,) = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
+    assert emitter_id in recipe.name, recipe.name
+    vkcaches = list(pathlib.Path(cache_dir).glob("vulkan/*.vkcache"))
+    assert len(vkcaches) == driver_cache, vkcaches
+    assert all(path.stat().st_size > 0 for path in vkcaches), vkcaches
+    original = recipe.read_bytes()
+    run("prewarm-device-failure", env)
+    run("prewarm-hit", env)
+    assert recipe.read_bytes() == original
+    assert all(path.stat().st_size > 0 for path in vkcaches), vkcaches
+    recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
+    cold = run("prewarm-seed", env)
+    assert "Latte direct VS " in cold, cold
+    assert recipe.read_bytes() == original
+    damaged = bytearray(original)
+    damaged[-1] ^= 1
+    recipe.write_bytes(damaged)
+    run("prewarm-seed", env)
+    assert recipe.read_bytes() == original
+    recipe.write_bytes(original[:-1])
+    run("prewarm-seed", env)
+    assert recipe.read_bytes() == original
 
 # Register addresses and the fragment descriptor layout independently select the recipe archive.
 archives = {}
@@ -127,7 +120,6 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
 
     def seed(**flag):
         env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1")
-        env.pop("RECOMP_SHADER_EMITTER", None)
         env.pop("RECOMP_LATTE_FAST_MATH", None)
         env.pop("RECOMP_LATTE_EXACT_MULADD", None)
         env.update(flag)

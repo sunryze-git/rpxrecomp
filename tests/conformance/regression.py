@@ -11,7 +11,7 @@ from statistics import median
 
 from compare import read_notes
 from latte import read_suite
-from matrix import CONFIGS, results, samples
+from matrix import CONFIGS, recorded, results, samples
 from stability import digest, observable
 
 
@@ -139,7 +139,7 @@ def main():
     parser.add_argument("--profiles", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
     args = parser.parse_args()
     paths = sorted(p for p in (args.base / "console").glob("*.suite") if not p.stem.endswith("_hang"))
-    configs = list(dict.fromkeys(args.config or CONFIGS))
+    configs = list(dict.fromkeys(args.config or recorded(args.candidate)))
     if not paths:
         parser.error("no runnable suites")
     excluded = set()

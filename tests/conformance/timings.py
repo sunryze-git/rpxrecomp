@@ -9,7 +9,7 @@ from statistics import median
 
 from compare import read_notes
 from latte import read_suite
-from matrix import CONFIGS, results
+from matrix import recorded, results
 from stability import digest
 
 SUITES = ("alu", "tex_format", "tex_filter", "tex_address", "tex_inst")
@@ -74,7 +74,7 @@ def main():
     rows, summary = [], []
     for name in SUITES:
         suite = read_suite(args.base / "console" / (name + ".suite"))
-        for cfg in CONFIGS:
+        for cfg in recorded(args.folder / "measure-1"):
             subset = list(summarize(args.base, args.folder, name, cfg, suite))
             if not subset:
                 raise ValueError(f"{name}/{cfg}: no successful, unannotated cases")

@@ -293,19 +293,27 @@ extern "C" shaderc_compilation_result_t __wrap_shaderc_compile_into_spv(shaderc_
                                                                         size_t size, shaderc_shader_kind kind,
                                                                         const char *file, const char *entry,
                                                                         shaderc_compile_options_t options) {
-    if (kind == shaderc_vertex_shader || kind == shaderc_fragment_shader) ++fixture_stage_compiles;
     if (kind == shaderc_compute_shader) ++fixture_compute_compiles;
     const auto start = profile_start();
     auto result = __real_shaderc_compile_into_spv(compiler, source, size, kind, file, entry, options);
     if (profile_conformance) printf("GX2BUILD shaderc %lld\n", profile_ns(start));
     return result;
 }
-// gx2::compile_stage for a pixel shader, by the name the linker wraps.
+// gx2::compile_stage for a vertex and a pixel shader, by the names the linker wraps.
+extern "C" void
+__real__ZN3gx213compile_stageERNS_12TranslatedVsERKNS_3abi19StageCompileOptionsE(gx2::TranslatedVs &,
+                                                                                 const gx2::abi::StageCompileOptions &);
+extern "C" void __wrap__ZN3gx213compile_stageERNS_12TranslatedVsERKNS_3abi19StageCompileOptionsE(
+    gx2::TranslatedVs &stage, const gx2::abi::StageCompileOptions &options) {
+    ++fixture_stage_compiles;
+    __real__ZN3gx213compile_stageERNS_12TranslatedVsERKNS_3abi19StageCompileOptionsE(stage, options);
+}
 extern "C" void
 __real__ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE(gx2::TranslatedPs &,
                                                                                  const gx2::abi::StageCompileOptions &);
 extern "C" void __wrap__ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE(
     gx2::TranslatedPs &stage, const gx2::abi::StageCompileOptions &options) {
+    ++fixture_stage_compiles;
     if (reject_fragment.exchange(false)) stage.error = "raster_fixture_rejected_ps";
     else __real__ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE(stage, options);
 }
@@ -2260,10 +2268,8 @@ struct ReuseRig {
     gx2::ShaderRegisters regs{};
     gx2::State state = triangle_state(regs);
     const bool hle;
-    const bool direct =
-        !std::getenv("RECOMP_SHADER_EMITTER") || std::string_view(std::getenv("RECOMP_SHADER_EMITTER")) != "shaderc";
     // Whether a stage can take new ALU constants without new stage data.
-    const bool pushed = device.push_registers && direct;
+    const bool pushed = device.push_registers;
     uint32_t vertex[256 * 4]{}, pixel[256 * 4]{};
     uint64_t gen = 1;
     uint32_t mode = 4, count = 3, type = 0, address = 0, offset = 0, instances = 1;
@@ -2529,7 +2535,6 @@ void reused_stages(bool hle) {
     rig.shift(0);
     rig.settle(0, {12, 13});
     blocks(14, 15);
-    if (!rig.direct) rig.resources.invalidate_host_range(0x7000, 0x210);
     rig.shift(4);
     rig.expect(rig.draw(4, {14, 15}), 1 + alone, 0, 0, "inline block contents");
     gpu_word(0x7300, rig.unorm(16));
@@ -2786,10 +2791,8 @@ void fragment_texture_slots() {
     assert(device.push_registers == (expanded && (!registers || std::string_view(registers) != "0")));
     static PFN_vkCmdPushDescriptorSetKHR push;
     static unsigned pushed, push_calls;
-    const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
-    const bool direct = !emitter || std::string_view(emitter) != "shaderc";
     push = device.cmd_push_descriptor_set;
-    std::fprintf(stderr, "fragment_texture_slots: direct=%d push=%d\n", direct, push != nullptr);
+    std::fprintf(stderr, "fragment_texture_slots: push=%d\n", push != nullptr);
     if (push)
         device.cmd_push_descriptor_set = +[](VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,
                                              uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes) {
@@ -2861,7 +2864,7 @@ void fragment_texture_slots() {
         raster.flush();
         expect_rgba(rec.readback(resources.drawn_color(out)), {255, 64, 255, 255});
         // Without unrestricted depth the shader compares the D32F texels itself, which the pushed layout omits.
-        assert(pushed == (push && direct && count <= 8 && device.depth_range_unrestricted ? count : 0));
+        assert(pushed == (push && count <= 8 && device.depth_range_unrestricted ? count : 0));
         if (count == 8) {
 #ifdef GX2_TEST_WRAP_PIPELINE
             watched_set = device.descriptors().set;
@@ -6057,8 +6060,6 @@ void replaced_textures(bool hle) {
         draw(color, repeated, what);
         rig.check(what);
     };
-    // The other emitter reads the slots from the stage data.
-    const bool slots = rig.direct;
     rig.program(vs, 32, texture_ps, uint32_t(words.size() * 4));
     auto line = fixture_surface(texels + 6 * 0x4000);
     line.dim = 0;
@@ -6077,21 +6078,21 @@ void replaced_textures(bool hle) {
         last = {uint8_t(40 + n), uint8_t(80 + n)};
         ready("slots");
     }
-    expect("first texture", {40, 83}, slots, [&] { bind(0, 0); });
-    expect("second texture", {40, 81}, slots, [&] { bind(1, 1); });
-    expect("both textures", {42, 83}, slots, [&] {
+    expect("first texture", {40, 83}, true, [&] { bind(0, 0); });
+    expect("second texture", {40, 81}, true, [&] { bind(1, 1); });
+    expect("both textures", {42, 83}, true, [&] {
         bind(0, 2);
         bind(1, 3);
     });
-    expect("the same texture again", {42, 83}, slots, [&] { changed(0); });
-    expect("a texture that no use reads", {42, 83}, slots, [&] { changed(7); });
+    expect("the same texture again", {42, 83}, true, [&] { changed(0); });
+    expect("a texture that no use reads", {42, 83}, true, [&] { changed(7); });
     // Queued together, so each draw needs a texture range of its own.
     ready("constants and textures");
     for (unsigned i = 0; i < 32; ++i) {
         bind(i & 1, i / 2 % 4);
         rig.shift(i);
         last = {uint8_t(40 + i / 2 % 4), uint8_t(80 + (i ? (i - 1) / 2 % 4 : 3))};
-        assert(rig.draw(i, last).repeated == (slots && rig.pushed));
+        assert(rig.draw(i, last).repeated == rig.pushed);
     }
     rig.check("constants and textures");
     rig.shift(0);
@@ -6099,7 +6100,7 @@ void replaced_textures(bool hle) {
     // The whole draw takes over what the repeated ones bound.
     ready("scissor");
     bind(0, 1);
-    draw({41, 83}, slots, "before a scissor");
+    draw({41, 83}, true, "before a scissor");
     state.scissor[0] = 16;
     state.draw_state_gen = ++rig.gen;
     assert(!rig.draw(16, {41, 83}).repeated);
@@ -6108,18 +6109,19 @@ void replaced_textures(bool hle) {
     state.draw_state_gen = ++rig.gen;
     ready("one use");
     bind(0, 2);
-    draw({42, 83}, slots, "before one use changes");
+    draw({42, 83}, true, "before one use changes");
     bind(1, 4, 0x01, 0x04000405);
     draw({42, 44}, false, "another format");
     rig.check("one use");
-    expect("next to another format", {43, 44}, slots, [&] { bind(0, 3); });
+    expect("next to another format", {43, 44}, true, [&] { bind(0, 3); });
     expect("format back", {43, 81}, false, [&] { bind(1, 1); });
 
     // The view swizzles blue into red. A new view has no slot yet, and a pushed one needs none.
-    expect("a new view", {122, 81}, slots && rig.device.cmd_push_descriptor_set, [&] { bind(0, 2, 0x1a, 0x02010003); });
-    expect("the old view", {42, 81}, slots, [&] { bind(0, 2); });
-    expect("the new view again", {122, 81}, slots, [&] { bind(0, 2, 0x1a, 0x02010003); });
-    expect("swizzle back", {41, 81}, slots, [&] { bind(0, 1); });
+    expect("a new view", {122, 81}, rig.device.cmd_push_descriptor_set != nullptr,
+           [&] { bind(0, 2, 0x1a, 0x02010003); });
+    expect("the old view", {42, 81}, true, [&] { bind(0, 2); });
+    expect("the new view again", {122, 81}, true, [&] { bind(0, 2, 0x1a, 0x02010003); });
+    expect("swizzle back", {41, 81}, true, [&] { bind(0, 1); });
     // The shader for an integer view exports the bits of a tiny float.
     expect("view class", {0, 81}, false, [&] { bind(0, 5, 0x11a); });
     expect("view class back", {41, 81}, false, [&] { bind(0, 1); });
@@ -6189,7 +6191,7 @@ void replaced_textures(bool hle) {
     const auto rendered = fixture_surface(shared);
     render(rendered, 200);
     expect("render target", {41, 200}, false, [&] { bind_surface(1, rendered); });
-    expect("next to a render target", {43, 200}, slots, [&] { bind(0, 3); });
+    expect("next to a render target", {43, 200}, true, [&] { bind(0, 3); });
     expect("render target drawn again", {43, 201}, false, [&] { render(rendered, 201); });
     expect("render target replaced", {43, 81}, false, [&] { bind(1, 1); });
     expect("render target back", {43, 201}, false, [&] { bind_surface(1, rendered); });
@@ -6284,7 +6286,7 @@ void replaced_texture_slots() {
             gpu_word(texels + n * 0x2000 + offset, 0xff000000 | (n & 1 ? 0x100 : 1));
     for (unsigned n = 0; n < 2; ++n) draw(n);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (rig.direct && !draw(1)) assert(std::chrono::steady_clock::now() < deadline);
+    while (!draw(1)) assert(std::chrono::steady_clock::now() < deadline);
     rig.raster.flush();
     rig.rec.clear(rig.resources.color(state.color_buffers[0].surface).image, {0, 0, 0, 1});
     unsigned repeated = 0;
@@ -6293,7 +6295,7 @@ void replaced_texture_slots() {
         repeated += draw(n - 1);
     }
     std::printf("replaced texture slots: %u of %u draws repeated\n", repeated, count - 1);
-    if (rig.direct) assert(repeated > count / 2);
+    assert(repeated > count / 2);
     rig.columns.fill({count - 1, count - 1});
     rig.check("replaced texture slots");
     rig.resources.end_batch();
@@ -14807,9 +14809,7 @@ void startup_precompile(latte::Processor &cp, bool warm) {
         assert(base_pipelines_created == 1);
     }
     draw(cp, false);
-    const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
-    const bool shaderc = emitter && std::string_view(emitter) == "shaderc";
-    assert(base_pipelines_created == 1 && fixture_stage_compiles == (!warm && shaderc ? 2 : 0));
+    assert(base_pipelines_created == 1 && fixture_stage_compiles == (warm ? 0 : 2));
     if (warm) {
         pipeline_archive_retry(device);
         pipeline_archive_sharing(device);

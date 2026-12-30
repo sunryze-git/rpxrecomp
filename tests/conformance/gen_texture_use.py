@@ -11,7 +11,7 @@ import gen_tex as tex
 import holdout
 import latte as l
 from gen_downstream import quantize, selection, vector
-from matrix import CONFIGS
+from matrix import configurations
 
 UNIT = 7
 
@@ -74,6 +74,7 @@ def append_cases(dst, case, index, category, ramp):
 
 def generate(gate, out):
     scores = selection(gate)
+    configs = configurations(cfg for _, _, cfg in scores)
     out.mkdir(parents=True)
     names = []
     rng = alu.Rng(0x741C9215)
@@ -107,7 +108,7 @@ def generate(gate, out):
                 for i, (case, meta) in enumerate(zip(src.cases, src.manifest, strict=True)):
                     if case.name == "SAMPLE linear BC1 linear-aligned" and name == "tex_risky":
                         continue
-                    rows = [scores[source, i, cfg] for cfg in CONFIGS]
+                    rows = [scores[source, i, cfg] for cfg in configs]
                     if any(row["name"] != case.name for row in rows):
                         raise ValueError(f"{source} {i}: wrong operation")
                     if not any(row["after"] == "Mismatch" for row in rows):

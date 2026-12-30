@@ -201,7 +201,7 @@ class FunctionalPolicyTest(unittest.TestCase):
             dict(state="status changed"),
         ):
             self.assertTrue(needs_review(row | change))
-        self.assertEqual(len(HARDWARE_CONFIGS), 6)
+        self.assertEqual(len(HARDWARE_CONFIGS), 3)
         diagnostic = row | dict(config="lavapipe_direct", after="Blocked", state="status changed")
         self.assertEqual(gate([row, diagnostic]), 0)
         self.assertEqual(gate([diagnostic]), 1)

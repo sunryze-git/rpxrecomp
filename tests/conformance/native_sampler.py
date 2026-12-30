@@ -14,7 +14,7 @@ from pathlib import Path
 
 import gen_tex
 import latte
-from matrix import DRIVERS, results
+from matrix import DRIVERS, EMITTERS, recorded, results
 
 # Resources::resolve_sampler uses shader borders for 4, 5 and 7. Mode 6 uses
 # hardware transparent black on these two views. Mode 3 requires mirror clamp.
@@ -87,11 +87,12 @@ def report(base, out):
     if manifest["crc"] != probe["crc"]:
         raise ValueError("probe CRC differs")
     records = {}
+    emitters = EMITTERS[: len(recorded(base)) // len(DRIVERS)]
     for driver in DRIVERS:
         info = (base / driver / "vulkaninfo.txt").read_text()
         if not any(line.split() == ["samplerMirrorClampToEdge", "=", "true"] for line in info.splitlines()):
             raise ValueError(f"{driver}: mirror clamp support unconfirmed")
-        for emitter in ("direct", "shaderc"):
+        for emitter in emitters:
             config = f"{driver}-{emitter}"
             baseline = load(base / driver / config / "tex_address.result", suite)
             path = out / config / NAME
@@ -117,10 +118,10 @@ def report(base, out):
         "",
         "U/V/filter, transparent black border, normalized coordinates.",
         "Counts are mismatching pixels across wide and edge grids (8192 total), baseline to best.",
-        "Exact classifications require both emitters on both grids. Partial means at least one improvement.",
+        "Exact classifications require both grids. Partial means at least one improvement.",
         "Unresolved means no complete native solution and no improvement in this search.",
         "The baseline may use shader borders. A worse native result is never a recommended replacement.",
-        "Each driver cell uses a single setting for both emitters. Counts are direct / shaderc when different.",
+        "Each driver cell uses a single setting. An older run lists direct / shaderc counts when they differ.",
         "",
         "| GX2 | Classification | Common settings | " + " | ".join(DRIVERS) + " |",
         "|---|---|---|" + "---|" * len(DRIVERS),
@@ -129,13 +130,13 @@ def report(base, out):
         joint = {}
         cells = []
         for driver in DRIVERS:
-            pair = [scores[f"{driver}-{e}"] for e in ("direct", "shaderc")]
+            pair = [scores[f"{driver}-{e}"] for e in emitters]
             totals = {k: [sum(s["candidates"][k]) for s in pair] for k in pair[0]["candidates"]}
             best = min(totals, key=lambda k: (sum(totals[k]), max(totals[k])))
             original = [sum(s["baseline"]) for s in pair]
             joint[driver] = dict(baseline=original, best=best, candidates=totals)
             counts = [f"{a} → {b}" for a, b in zip(original, totals[best])]
-            cells.append((counts[0] if counts[0] == counts[1] else " / ".join(counts)) + f" {best}")
+            cells.append((counts[0] if len(set(counts)) == 1 else " / ".join(counts)) + f" {best}")
         kind, common = classify(joint)
         lines.append(f"| {name} | {kind} | {', '.join(common)} | " + " | ".join(cells) + " |")
         records[name] = dict(classification=kind, common=common, drivers=joint, configs=scores)

@@ -12,13 +12,13 @@ import sys
 from functional import HARDWARE_DRIVERS, PASS, Policy
 from functional_report import VERDICTS, hardware, worst_cases, write_report
 from latte import read_suite
-from matrix import CONFIGS, DRIVERS
+from matrix import CONFIGS, DRIVERS, configurations, recorded
 from regression import compare_suite
 
 FIELDS = (
     "config suite index category name state fixed_samples lost_samples changed_misses new_notes before after".split()
 )
-HARDWARE_CONFIGS = [cfg for cfg in CONFIGS if cfg.partition("_")[0] in HARDWARE_DRIVERS]
+HARDWARE_CONFIGS = [cfg for cfg in configurations() if cfg.partition("_")[0] in HARDWARE_DRIVERS]
 
 
 def needs_review(row):
@@ -70,10 +70,13 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--evidence", required=True, type=Path)
-    parser.add_argument("--binary", type=Path, help="run both emitters into a fresh candidate directory")
+    parser.add_argument("--binary", type=Path, help="run the suites into a fresh candidate directory")
     parser.add_argument("--driver", action="append", metavar="NAME=ICD", help="required with --binary")
     parser.add_argument(
-        "--config", action="append", choices=CONFIGS, help="existing replay only, defaults to both emitters on hardware"
+        "--config",
+        action="append",
+        choices=CONFIGS,
+        help="existing replay only, defaults to every hardware configuration in it",
     )
     parser.add_argument("--suite", action="append", help="limit replay and comparison to this suite")
     parser.add_argument("--exclude", action="append", default=[], metavar="SUITE:INDEX")
@@ -101,11 +104,12 @@ def main():
         ):
             parser.error("replay requires unique --driver names, no --config and a fresh candidate directory")
         replay(args.binary.resolve(), selected, args.candidate, args.driver)
-        configs = [cfg for cfg in CONFIGS if cfg.split("_")[0] in drivers]
+        configs = [cfg for cfg in configurations() if cfg.split("_")[0] in drivers]
     else:
         if args.driver:
             parser.error("--driver requires --binary")
-        configs = list(dict.fromkeys(args.config or HARDWARE_CONFIGS))
+        hardware = [cfg for cfg in recorded(args.candidate) if cfg.partition("_")[0] in HARDWARE_DRIVERS]
+        configs = list(dict.fromkeys(args.config or hardware))
     rows = []
     for path in selected:
         for values in compare_suite(args.base, args.candidate, path, excluded, configs, policy):

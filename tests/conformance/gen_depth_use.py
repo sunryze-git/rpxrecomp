@@ -14,7 +14,7 @@ from downstream import checked
 from gen_attachments import COPY, DB
 from gen_coverage import COLOR, DEFAULT_MODE, MASK, MODE, VPORT, reg
 from gen_downstream import sources
-from matrix import CONFIGS
+from matrix import recorded
 from regression import load_notes
 from stability import digest
 
@@ -151,7 +151,7 @@ def outliers(root, source, selected, source_crc):
     for index in selected:
         if (index, "raw") not in indices or (index, "depth24") not in indices:
             raise ValueError(f"{source} {index}: missing raw or depth consumer")
-    for cfg in CONFIGS:
+    for cfg in recorded(root):
         folder = root / cfg.split("_")[0] / cfg.replace("_", "-")
         notes = load_notes(folder / (path.stem + ".notes"), suite["cases"])
         if any(notes[j] for j in indices.values()):
