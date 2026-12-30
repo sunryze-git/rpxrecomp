@@ -231,8 +231,8 @@ public:
     Q_INVOKABLE void cancelTask(int key);
     Q_INVOKABLE void cancelLaunch();
     Q_INVOKABLE void releaseGuest();
-    QString job() const { return running; }
-    QString step() const { return status; }
+    QString job() const { return command.job; }
+    QString step() const { return command.status; }
     QString lastJob() const { return ended; }
     QString result() const;
     bool succeeded() const { return success; }
@@ -247,9 +247,9 @@ public:
     QString rebuildingName() const { return building_name; }
     bool compiling() const;
     bool held() const { return for_running; }
-    bool progressHidden() const { return hidden; }
-    bool canceling() const { return canceled && process; }
-    bool preparingShaders() const { return preparing && process; }
+    bool progressHidden() const { return command.hidden; }
+    bool canceling() const { return command.canceled && process; }
+    bool preparingShaders() const { return command.preparing && process; }
     QString progressTitle() const;
     QString progressDetail() const;
     QString progressStep() const;
@@ -348,7 +348,7 @@ signals:
 private:
     static QString describePhase(const QString &word);
     JobManager jobs;
-    bool session_active = false, dispatching = false, skip_shaders = false, system_apps_only = false;
+    bool session_active = false, dispatching = false;
     void deprioritizeBuild();
     void dispatch();
     void tryLaunchReady();
@@ -382,7 +382,7 @@ private:
     void readNand();
     void readBundles();
     void finish(const QString &message, bool ok);
-    QString canceledMessage() const;
+    QString canceledMessage(bool shaders) const;
     // `then` runs after a command that succeeded, in place of ending the job. `failed` says what did not
     // work, and the reason is added to it. `environment` holds NAME=value entries added to the command's
     // environment, which is otherwise `base`, and `step` is what the job shows meanwhile.
@@ -425,15 +425,27 @@ private:
     const bool keep_firmware;
     const QString kept; // the folder with Cafe's own dumps
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, chosen_firmware, firmware,
-        running, status, ended, outcome;
+        ended, outcome;
+    // The command at work, from its start until finish() takes it. A step that another follows leaves it in place.
+    struct Command {
+        QString job;        // as job() has it
+        QString status;     // as step() has it
+        QString unfinished; // a file or folder that is complete only when the running step ends well
+        // The first error the running step printed, and its last line that says anything.
+        QString first_error, last_line;
+        bool canceled = false, hidden = false;
+        bool subject = false;   // the title itself is compiling, not what it needs
+        bool preparing = false; // and now its shaders
+        bool skip_shaders = false, system_apps_only = false;
+        int part = 0, parts = 0;
+        int new_tickets = 0;
+    } command;
     // The title a command builds.
     QDateTime backed_up; // when the last backup was made
     QString building, building_name, updating, updating_name, backup_id, listed_id;
     QVariantMap newest;
     QVariantList backup_list;
     bool backups_listed = false;
-    // The first error a command printed, and the last line that says anything.
-    QString firstError, lastLine;
     // The dump that was chosen when the storage was there first, once another one is.
     QString storage_dump;
     // firmware is the chosen one, or Cafe's copy while that is gone.
@@ -441,7 +453,7 @@ private:
         download_to;
     QStringList download_missing;
     QSet<QString> saved_titles; // the IDs of those that are in download_to
-    int ticket_games = 0, download_total = 0, new_tickets = 0;
+    int ticket_games = 0, download_total = 0;
     bool keys_ready = false, settings_ready = false, download_firmware = false, keys_rejected = false,
          keys_fit = false; // what the running download found
     QByteArray firmware_identity, firmware_hash, compared_copy;
@@ -451,19 +463,16 @@ private:
     QList<quint64> ready_titles;
     bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,
          firmware_ready = false, firmware_wrong = false, copy_differs = false, needs_restart = false, success = false,
-         canceled = false, hidden = false, for_running = false,
-         subject = false,                        // the title itself is compiling, not what it needs
-        preparing = false;                       // and now its shaders
+         for_running = false;
     QByteArray program_identity, verified_state; // the storage when the last verify started
     QFile started_program;
     std::unique_ptr<QFile> checked_program;
     // The size of the system titles, and what nand.json was when they were counted.
     mutable qint64 system_size = 0;
     mutable QByteArray sized_nand;
-    int installed = 0, game_count = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
+    int installed = 0, game_count = 0, system_total = 0, system_built = 0, system_outdated = 0;
     QProcess *process = nullptr, *lister = nullptr, *checker = nullptr;
     qint64 process_id = 0; // of the last command
-    QString unfinished;    // a file or folder that is complete only when the running command ends well
     BuildProgress progress;
     QElapsedTimer clock;
     QTimer ticker;
