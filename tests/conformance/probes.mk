@@ -16,7 +16,6 @@ $(BUILD)/gx2_format_probe: conformance/native_formats.cpp conformance/native_dev
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(shell pkg-config --cflags --libs vulkan shaderc)
 
-$(BUILD)/gx2_float_probe: conformance/float_modes.cpp $(BUILD)/vk-objects/latte_gpu_test.o \
-                         $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_LDFLAGS) -Wl,--wrap=vkCreateShaderModule \
-	    -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES)) -lpthread
+$(BUILD)/gx2_float_probe: $(call vk,conformance/float_modes) $(RASTER_TEST)
+	$(LINK)
+$(BUILD)/gx2_float_probe: private LIBS += $(PIPELINE_WRAPS) -Wl,--wrap=vkCreateShaderModule $(VK_LIBS)

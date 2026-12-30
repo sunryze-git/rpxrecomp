@@ -1,44 +1,321 @@
-# Host unit tests for runtime units that do not depend on the guest. Run: make -C tests check
+# Host tests of the runtime, the UI and the tools. Run: make -C tests check
 # (display_test needs SDL3 and a GPU driver, as in the recomp shell).
+#
+# A test program is one rule that names its objects. $(call VARIANT,sources) builds each source once for all
+# the programs that link it with that variant's flags. A source is named without .cpp, from this folder or
+# from the repository's root.
 CXX ?= c++
 .DEFAULT_GOAL := check
 BUILD ?= ../build/recomp/tests
 # The console's own configuration files (config/ and proc/prefs/); the ucdb test skips them if absent.
 UCDB_REAL_FILES ?= ../build/dumps/console/system
+export UCDB_REAL_FILES
+export TSAN_OPTIONS := halt_on_error=1
 DEBUG_FLAGS ?= -g1
 CXXFLAGS := -O1 $(DEBUG_FLAGS) -std=c++20 -Wall -I../runtime -I../platform
 TARGET_MACHINE := $(shell $(CXX) -dumpmachine)
+# Evaluated only where used: not every machine that runs some tests has every package.
+pkg-cflags = $(shell pkg-config --cflags $(1))
+pkg-libs = $(shell pkg-config --libs $(1))
+LIBS = -lpthread -ldl
 ifneq ($(findstring linux,$(TARGET_MACHINE)),)
 ifneq ($(shell command -v mold),)
-$(BUILD)/%_test $(BUILD)/%_test_tsan: private CXXFLAGS += -fuse-ld=mold
+$(BUILD)/%_test $(BUILD)/%_test_tsan: private LIBS += -fuse-ld=mold
 endif
 endif
 
-.PHONY: check check-ui check-latte-menu check-vulkan check-mods
+CHECKS := vulkan ui latte units fsa-races threads contexts sched-races switch-races shader-files rpx-source \
+    import-trace input fs h264 ndm offline platform package ppc-diff ppc-interpreter ppc-helpers hash surface \
+    host-workers shot-diff render-gate compare-vtx clean-stale spike bench guard-tool behavior skip-host \
+    host-header setup compile shell changed-select windows asan microbench
+check: $(CHECKS:%=check-%)
+.PHONY: check $(CHECKS:%=check-%) check-vulkan-plan check-vulkan-raster check-vulkan-replay \
+    check-vulkan-zero-alloc check-vulkan-upload check-vulkan-hle check-draw-lookups check-vulkan-resources \
+    check-microbench-gpu check-mods check-modstore check-modcatalog check-console-cli check-latte-menu \
+    check-conformance bench-cpu bench-sched bench-gpu bench-vk-native
+
+# What each variant of the objects adds to CXXFLAGS.
+SECTIONS := -ffunction-sections -fdata-sections
+ASAN := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+QT_MODULES := Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6QuickTest Qt6Test
+obj.flags := $(SECTIONS)
+o2.flags := -O2 $(SECTIONS)
+pic.flags := -O2 -fPIC $(SECTIONS)
+tsan.flags := -fsanitize=thread
+asan.flags := $(ASAN)
+vk.flags = $(call pkg-cflags,sdl3 vulkan shaderc libcrypto)
+qtcore.flags = $(call pkg-cflags,Qt6Core Qt6Network)
+qt.flags = -fPIC -I../ui -I$(BUILD) $(call pkg-cflags,$(QT_MODULES) vulkan sdl3)
+# Optimized as host.mk does, for the benchmarks.
+opt.flags := -O2 -fno-strict-aliasing -ffp-contract=off -I.
+opt-vk.flags = $(opt.flags) $(vk.flags)
+# Guest arithmetic in C++, as host.mk compiles it. The reference changes rounding modes too.
+guest.flags := -O2 -ffp-contract=off -fno-math-errno -frounding-math -I.
+
+vpath %.cpp ..
+# $(call compile,variant). FLAGS holds what one object needs on top.
+define compile
+@mkdir -p $(@D)
+$(CXX) $(CXXFLAGS) $($(1).flags) $(FLAGS) -MMD -MP -c $< -o $@
+endef
+define variant
+$(1) = $$(1:%=$(BUILD)/$(1)/%.o)
+$(BUILD)/$(1)/%.o: %.cpp Makefile
+	$$(call compile,$(1))
+$(BUILD)/$(1)/%.o: $(BUILD)/%.cpp Makefile
+	$$(call compile,$(1))
+endef
+$(foreach name,obj o2 pic tsan asan vk qtcore qt opt opt-vk guest,$(eval $(call variant,$(name))))
+-include $(wildcard $(BUILD)/*.d $(BUILD)/*/*.d $(BUILD)/*/*/*.d)
+
+LINK = $(CXX) $(CXXFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
+$(BUILD)/%_test:
+	$(LINK)
+$(BUILD)/%_test_tsan:
+	$(LINK) -fsanitize=thread
+$(BUILD)/%_test_asan:
+	$(LINK) $(ASAN)
+
+# A recipe line for each program of $(1).
+define newline
+
+
+endef
+run = $(foreach program,$(1),$(program)$(newline))
+
+# Runtime units.
+
+PLATFORM := runtime/platform_posix
+MODS := runtime/mods $(PLATFORM)
+IOS := runtime/ios runtime/ios_fsa runtime/nand $(PLATFORM)
+# These include runtime sources, and drop the functions that would need the rest of the runtime.
+$(addprefix $(BUILD)/,process_test threads_test contexts_test sched_race_test switch_race_test bsp_test \
+    input_test coreinit_test audio_test ndm_test): private LIBS += -Wl,--gc-sections
+
+UNIT_TESTS := $(addprefix $(BUILD)/,nand_test mods_test ios_test ios_test_tsan iosu_test crypto_test net_test \
+    kernel_test audio_test isolation_test title_rules_test ucdb_test bsp_test logs_test clock_test crash_test \
+    geometry_test gamepad_test coreinit_test process_test)
+check-units: $(UNIT_TESTS)
+	$(call run,$^)
+	$(BUILD)/net_test offline
+	$(BUILD)/net_test default
+	$(BUILD)/net_test policy
+
+$(BUILD)/nand_test: $(call obj,nand_test runtime/nand $(PLATFORM))
+
+check-mods: $(BUILD)/mods_test ; $<
+$(BUILD)/mods_test: $(call obj,mods_test $(MODS)) $(BUILD)/test_mod_plugin.so
+$(BUILD)/test_mod_plugin.so: mods_test.cpp Makefile
+	@mkdir -p $(@D)
+	$(CC) -std=gnu11 -Wall -Wno-attributes -I../runtime -x c -DTEST_MOD_PLUGIN -fPIC -shared -MMD -MP -o $@ $<
+
+$(BUILD)/ios_test: $(call obj,ios_test runtime/ios_nodev $(IOS))
+$(BUILD)/ios_test_tsan: $(call tsan,ios_test runtime/ios_nodev $(IOS))
+
+$(BUILD)/iosu_test: $(call obj,iosu_test runtime/rpx_source $(PLATFORM))
+$(BUILD)/iosu_test: private LIBS += -lcrypto -lz
+
+$(BUILD)/crypto_test: $(call obj,crypto_test runtime/ios_crypto)
+$(call obj,crypto_test runtime/ios_crypto): private FLAGS = $(call pkg-cflags,libcrypto)
+$(BUILD)/crypto_test: private LIBS += $(call pkg-libs,libcrypto)
+
+NET := net_test runtime/ios_socket runtime/ios_nssl runtime/ios_ncl
+$(BUILD)/net_test: $(call obj,$(NET) runtime/ios runtime/nand runtime/ucdb $(PLATFORM))
+$(call obj,$(NET)): private FLAGS = $(call pkg-cflags,libssl libcrypto)
+$(BUILD)/net_test: private LIBS += $(call pkg-libs,libssl libcrypto)
+
+$(BUILD)/kernel_test: $(call obj,kernel_test runtime/kernel)
+
+$(BUILD)/audio_test: $(call obj,audio_test)
+$(call obj,audio_test): private FLAGS = $(call pkg-cflags,sdl3)
+$(BUILD)/audio_test: private LIBS += $(call pkg-libs,sdl3)
+
+$(BUILD)/isolation_test: $(call obj,isolation_test runtime/isolation $(PLATFORM))
+
+$(BUILD)/title_rules_test: $(call obj,title_rules_test runtime/title_rules runtime/isolation runtime/rpx_source \
+    runtime/logs $(PLATFORM))
+$(BUILD)/title_rules_test: private LIBS += -lcrypto -lz
+
+$(BUILD)/ucdb_test: $(call obj,ucdb_test runtime/ucdb $(PLATFORM))
+$(BUILD)/bsp_test: $(call obj,bsp_test)
+$(BUILD)/logs_test: $(call obj,logs_test runtime/logs $(PLATFORM))
+$(BUILD)/clock_test: $(call obj,clock_test)
+$(BUILD)/crash_test: $(call obj,crash_test runtime/crash $(PLATFORM))
+
+$(BUILD)/geometry_test: $(call obj,geometry_test)
+$(call obj,geometry_test gamepad_test): private FLAGS = $(call pkg-cflags,sdl3)
+$(BUILD)/gamepad_test: $(call obj,gamepad_test)
+$(BUILD)/gamepad_test: private LIBS += $(call pkg-libs,sdl3)
+
+$(BUILD)/coreinit_test: $(call obj,coreinit_test)
+
+$(BUILD)/process_test: $(call obj,process_test runtime/swkbd runtime/ppc_interpreter runtime/nand \
+    runtime/rpx_source $(MODS))
+$(BUILD)/process_test: private LIBS += -lcrypto -lz
+
+check-fsa-races: $(BUILD)/fsa_race_test ; $<
+$(BUILD)/fsa_race_test: $(call obj,fsa_race_test $(IOS))
+
+check-threads: $(BUILD)/threads_test ; $<
+$(BUILD)/threads_test: $(call obj,threads_test runtime/crash $(PLATFORM)) $(BUILD)/fault_bundle.so
+$(BUILD)/threads_test: private LIBS += -L$(BUILD) -l:fault_bundle.so -Wl,-rpath,'$$ORIGIN'
+$(BUILD)/fault_bundle.so: fault_bundle.c
+	@mkdir -p $(@D)
+	$(CC) -O2 -fPIC -shared -I../runtime -MMD -MP -o $@ $<
+
+check-contexts: $(BUILD)/contexts_test ; $<
+$(BUILD)/contexts_test: $(call pic,contexts_test $(PLATFORM))
+
+check-sched-races: $(BUILD)/sched_race_test ; $<
+$(BUILD)/sched_race_test: $(call o2,sched_race_test $(PLATFORM))
+
+check-switch-races: $(BUILD)/switch_race_test ; $<
+$(BUILD)/switch_race_test: $(call o2,switch_race_test $(PLATFORM))
+
+check-shader-files: $(BUILD)/shader_files_test ; $<
+$(BUILD)/shader_files_test: $(call asan,shader_files_test runtime/shader_files)
+$(BUILD)/shader_files_test: private LIBS += $(ASAN)
+
+check-rpx-source: $(BUILD)/rpx_source_test ; $<
+$(BUILD)/rpx_source_test: $(call obj,rpx_source_test runtime/rpx_source)
+$(BUILD)/rpx_source_test: private LIBS += -lcrypto -lz
+
+check-import-trace: $(BUILD)/import_trace_test ; $<
+$(BUILD)/import_trace_test: $(call obj,import_trace_test)
+$(BUILD)/import_trace_test: private LIBS += -lz
+
+check-input: $(BUILD)/input_test ; $<
+$(BUILD)/input_test: $(call obj,input_test runtime/ucdb $(PLATFORM))
+
+check-fs: $(BUILD)/fs_test ; $<
+$(BUILD)/fs_test: $(call obj,fs_test runtime/fs runtime/services runtime/nand runtime/ucdb $(PLATFORM))
+
+check-h264: $(BUILD)/h264_test ; $<
+$(BUILD)/h264_test: $(call obj,h264_test runtime/h264)
+$(call obj,h264_test runtime/h264): private FLAGS = $(call pkg-cflags,libavcodec libavutil)
+$(BUILD)/h264_test: private LIBS += $(call pkg-libs,libavcodec libavutil)
+
+check-ndm: $(BUILD)/ndm_test ; $<
+$(BUILD)/ndm_test: $(call obj,ndm_test)
+
+check-offline: $(BUILD)/offline_test ; $<
+$(BUILD)/offline_test: $(call obj,offline_test runtime/ios_startup runtime/ucdb runtime/nand $(PLATFORM))
+
+check-platform: $(BUILD)/platform_test ; $<
+$(BUILD)/platform_test: $(call obj,platform_test $(PLATFORM))
+# platform_test.exe builds with a MinGW CXX (scripts/windows.sh) and runs under Wine.
+$(BUILD)/platform_test.exe: platform_test.cpp check.h ../runtime/platform_win32.cpp ../runtime/platform.h \
+    ../runtime/net_host.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ platform_test.cpp ../runtime/platform_win32.cpp -lws2_32 -lpthread
+
+check-package: $(BUILD)/package_test ; $<
+$(BUILD)/package_test: $(call obj,package_test)
+
+check-compile: $(BUILD)/bundle_status_test
+	$<
+	python3 compile_test.py
+$(BUILD)/bundle_status_test: $(call obj,bundle_status_test)
+
+# GPU units that need no device.
+
+check-latte: $(addprefix $(BUILD)/,latte_capture_test latte_tcl_test latte_tcl_poll_test latte_test)
+	$(BUILD)/latte_capture_test
+	$(BUILD)/latte_tcl_test
+	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
+	$(BUILD)/latte_tcl_poll_test
+	$(BUILD)/latte_test
+	RECOMP_WRITE_TRACKER=async $(BUILD)/latte_test
+
+TCL := runtime/latte_cp runtime/latte_capture runtime/avm $(MODS)
+poll.flags := -DLATTE_TCL_ALWAYS_POLL=true
+$(eval $(call variant,poll))
+$(BUILD)/latte_capture_test: $(call obj,latte_capture_test runtime/latte_capture runtime/latte_cp $(PLATFORM))
+$(BUILD)/latte_tcl_test: $(call obj,latte_tcl_test $(TCL))
+$(BUILD)/latte_tcl_poll_test: $(call poll,latte_tcl_test) $(call obj,$(TCL))
+$(call obj,latte_tcl_test) $(call poll,latte_tcl_test): private FLAGS := -DLATTE_TCL_MAX_DEFERRAL_US=100000
+$(BUILD)/latte_test: $(call obj,latte_test runtime/latte_cp)
+
+check-hash: $(addprefix $(BUILD)/,hash_test gx2_page_table_test)
+	$(call run,$^)
+$(BUILD)/hash_test: $(call obj,hash_test)
+$(BUILD)/gx2_page_table_test: $(call obj,gx2_page_table_test)
+
+check-surface: $(addprefix $(BUILD)/,surface_test surface_test_tsan gx2_renderer_test render_lock_test \
+    render_lock_test_tsan)
+	$(BUILD)/gx2_renderer_test
+	$(BUILD)/render_lock_test
+	$(BUILD)/render_lock_test_tsan
+	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test > $(BUILD)/surface_serial.txt
+	RECOMP_HOST_WORKERS=4 $(BUILD)/surface_test > $(BUILD)/surface_workers.txt
+	cmp $(BUILD)/surface_serial.txt $(BUILD)/surface_workers.txt
+	RECOMP_HOST_WORKERS=4 $(BUILD)/surface_test_tsan > /dev/null
+
+SURFACE := surface_test runtime/gx2_surface
+$(BUILD)/surface_test: $(call obj,$(SURFACE))
+$(BUILD)/surface_test_tsan: $(call tsan,$(SURFACE))
+$(BUILD)/gx2_renderer_test: $(call obj,gx2_renderer_test runtime/gx2 runtime/gx2_surface)
+$(call obj,gx2_renderer_test runtime/gx2): private FLAGS = $(call pkg-cflags,sdl3 vulkan)
+$(BUILD)/render_lock_test: $(call obj,render_lock_test)
+$(BUILD)/render_lock_test_tsan: $(call tsan,render_lock_test)
+
+check-host-workers: $(addprefix $(BUILD)/,host_workers_test host_workers_test_tsan)
+	$(call run,$^)
+$(BUILD)/host_workers_test: $(call obj,host_workers_test)
+$(BUILD)/host_workers_test_tsan: $(call tsan,host_workers_test)
+
+check-asan: check-shader-files $(addprefix $(BUILD)/,mods_test_asan gx2_page_table_test_asan surface_test_asan \
+    latte_test_asan)
+	$(BUILD)/mods_test_asan
+	$(BUILD)/gx2_page_table_test_asan
+	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test_asan > /dev/null
+	$(BUILD)/latte_test_asan
+$(BUILD)/mods_test_asan: $(call asan,mods_test $(MODS)) $(BUILD)/test_mod_plugin.so
+$(BUILD)/gx2_page_table_test_asan: $(call asan,gx2_page_table_test)
+$(BUILD)/surface_test_asan: $(call asan,$(SURFACE))
+$(BUILD)/latte_test_asan: $(call asan,latte_test runtime/latte_cp)
+
+# Vulkan.
+
 # A CPU readback inside a GPU-only scope fails the Vulkan checks. strict-readback turns it off itself
 # to cover the warning path. Cases with RECOMP_VK_READBACK_STRICT=0 still reach CPU fallbacks during
 # draws: format reinterpretation in sample_fast, and coverage reconciliation or target replacement in
 # color_fast.
-CHECK_VULKAN_TARGETS := check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-upload check-vulkan-hle \
-    check-draw-lookups check-vulkan-resources check-vulkan-replay
-$(CHECK_VULKAN_TARGETS): export RECOMP_VK_READBACK_STRICT := 1
-check: check-vulkan
-check-vulkan: $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_shader_abi_test
+check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-replay check-vulkan-zero-alloc check-vulkan-upload \
+    check-vulkan-hle check-draw-lookups check-vulkan-resources: override export RECOMP_VK_READBACK_STRICT := 1
+check-vulkan-replay check-vulkan-zero-alloc check-vulkan-upload check-vulkan-hle check-draw-lookups \
+    check-vulkan-resources: private export RECOMP_VK_VALIDATION := 1
+
+check-vulkan: $(addprefix $(BUILD)/,gx2_vk_display_test gx2_shader_abi_test) check-vulkan-plan \
+    check-vulkan-raster check-vulkan-replay check-vulkan-zero-alloc check-vulkan-upload check-vulkan-hle \
+    check-draw-lookups check-vulkan-resources check-microbench-gpu
 	$(BUILD)/gx2_shader_abi_test
 	python3 gx2_vk_gate.py $(BUILD)/gx2_vk_display_test
 	python3 gx2_vk_validation_test.py $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_vk_raster_test
 
-check-vulkan: check-vulkan-plan
-.PHONY: check-vulkan-plan
-check-vulkan-plan: $(BUILD)/gx2_vk_plan_test
+check-vulkan-plan: $(BUILD)/gx2_vk_plan_test ; $<
+check-vulkan-replay: $(BUILD)/latte_replay_test ; $<
+check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test ; $<
+check-vulkan-upload: $(BUILD)/gx2_vk_upload_test ; $<
+check-vulkan-hle: $(BUILD)/display_test
 	$<
-$(BUILD)/gx2_vk_plan_test: gx2_vk_plan_test.cpp ../runtime/gx2_vk_plan.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ gx2_vk_plan_test.cpp
+	$< stop
+	$< ui
+check-draw-lookups: $(BUILD)/gx2_vk_raster_test ; $< draw-address-lookups
+check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
+	$< hardware-profile
+	$< depth-clear-faults
+	$< depth-clear-baseline
+	$< depth-clear-baseline-overlap
+	$< depth-clear-submission-order
+	$< depth-copy-shared-page
+	$< geometry-rewrites
+	$< geometry-tracking
+	RECOMP_WRITE_TRACKER=async $< geometry-tracking
+	$< geometry-key-hash
+	$< depth-allocation-failure
 
-check-vulkan: check-vulkan-raster
-.PHONY: check-vulkan-raster
-# Each line is a process of its own, so several run at a time. Lower VULKAN_JOBS on a small GPU.
+# Each case is a process of its own, so several run at a time. Lower VULKAN_JOBS on a small GPU.
 VULKAN_JOBS ?= 4
 check-vulkan-raster: private export VULKAN_RASTER_CASES = $(RASTER_CASES)$(RASTER_CASES_LINUX)
 check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
@@ -251,349 +528,149 @@ define RASTER_CASES_LINUX
 endef
 endif
 
-VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
-    ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp \
-    ../runtime/logs.cpp ../runtime/mods.cpp ../runtime/platform_posix.cpp ../runtime/shader_files.cpp
-VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
-VK_RASTER_PACKAGES = sdl3 vulkan shaderc libcrypto
-VK_RASTER_CFLAGS = $(shell pkg-config --cflags $(VK_RASTER_PACKAGES))
-TEXEL_OBJDIR := $(BUILD)/vk-objects
+# The renderer. What of it needs no graphics headers is built as for the other tests.
+RENDERER_VK := $(basename $(patsubst ../%,%,$(wildcard ../runtime/gx2_vk_*.cpp))) \
+    runtime/gx2_shader runtime/gx2_shader_vk runtime/latte_render
+RENDERER_PLAIN := runtime/gx2_surface runtime/latte_cp runtime/logs runtime/shader_files $(MODS)
+RENDERER = $(call vk,$(RENDERER_VK)) $(call obj,$(RENDERER_PLAIN))
+DEVICE := $(addprefix runtime/gx2_vk_,bindings debug device display filter recorder scale vma)
+SHADERS := runtime/gx2_shader runtime/gx2_shader_vk
+
+TEXEL_OBJDIR := $(BUILD)/vk/runtime
 include ../runtime/texel-shaders.mk
 TEXEL_TEST_FLAGS := $(if $(TEXEL_SPV),-DGX2_PRECOMPILED_TEXELS -I$(TEXEL_OBJDIR))
-ifeq ($(shell uname -s),Linux)
-ZERO_ALLOC_FLAGS = -DGX2_WRAP_MALLOC -Wl,--wrap=malloc,--wrap=free,--version-script=gx2_zero_alloc.map -rdynamic
-ZERO_ALLOC_FLAGS += -Wl,--wrap=vkCmdDrawIndexed,--wrap=vkCmdDispatch,--wrap=vkUpdateDescriptorSets
-VK_PIPELINE_TEST_CPPFLAGS = -DGX2_TEST_WRAP_PIPELINE $(TEXEL_TEST_FLAGS)
-VK_PIPELINE_TEST_LDFLAGS = -Wl,--wrap=vkCreateGraphicsPipelines,--wrap=vkCreateComputePipelines,--wrap=vkCmdBeginRendering,--wrap=vkCmdSetViewport,--wrap=vkGetPhysicalDeviceFormatProperties
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=shaderc_compile_into_spv,--wrap=vmaCreateBufferWithAlignment
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetPhysicalDeviceImageFormatProperties2,--wrap=vmaCreateImage
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPool
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline,--wrap=fsync,--wrap=fwrite
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetBlendConstants,--wrap=vkCmdSetDepthBias,--wrap=vkCmdSetStencilReference
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetStencilCompareMask,--wrap=vkCmdSetStencilWriteMask
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkUpdateDescriptorSets,--wrap=vkCmdPushConstants
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch,--wrap=vkCmdClearDepthStencilImage,--wrap=vkCmdClearColorImage,--wrap=vkCmdResolveImage
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr,--wrap=vkCmdCopyImage
-endif
-$(BUILD)/vk-objects/%.o: ../runtime/%.cpp Makefile
-	@mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
+$(call vk,latte_gpu_test gx2_shader_abi_test): $(TEXEL_SPV)
+$(call vk,gx2_shader_abi_test): private FLAGS = $(TEXEL_TEST_FLAGS)
+
 GX2_EMITTER_SOURCES := $(sort $(wildcard ../runtime/gx2_shader*.cpp ../runtime/gx2_shader*.h))
-$(BUILD)/vk-objects/gx2_vk_prewarm.o: $(GX2_EMITTER_SOURCES)
-$(BUILD)/vk-objects/gx2_vk_prewarm.o: VK_RASTER_CFLAGS += -DGX2_EMITTER_ID='"$(shell sha256sum $(GX2_EMITTER_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
-$(BUILD)/vk-objects/latte_gpu_test.o: latte_gpu_test.cpp gpu_host_stubs.h process_stubs.h Makefile
-	@mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_CPPFLAGS) -MMD -MP -c $< -o $@
-$(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
-	@mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
-$(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
-	$(CXX) $(CXXFLAGS) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
-check-vulkan: check-vulkan-replay
-.PHONY: check-vulkan-replay
-check-vulkan-replay: $(BUILD)/latte_replay_test
-	RECOMP_VK_VALIDATION=1 $<
-$(BUILD)/latte_replay_test: latte_replay_test.cpp gpu_host_stubs.h process_stubs.h ../runtime/latte_tcl.cpp $(BUILD)/vk-objects/latte_capture.o $(BUILD)/vk-objects/latte_replay.o $(VK_RASTER_OBJECTS)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $< $(filter %.o,$^) $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
--include $(BUILD)/vk-objects/latte_capture.d $(BUILD)/vk-objects/latte_replay.d
-check-vulkan: check-vulkan-zero-alloc
-.PHONY: check-vulkan-zero-alloc
-check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $<
-$(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gpu_host_stubs.h process_stubs.h gx2_zero_alloc.map $(VK_RASTER_OBJECTS)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(ZERO_ALLOC_FLAGS) -o $@ $< $(VK_RASTER_OBJECTS) $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
--include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
+GX2_EMITTER_ID = $(shell sha256sum $(GX2_EMITTER_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)
+$(call vk,runtime/gx2_vk_prewarm): $(GX2_EMITTER_SOURCES)
+$(call vk,runtime/gx2_vk_prewarm): private FLAGS = -DGX2_EMITTER_ID='"$(GX2_EMITTER_ID)"'
 
-VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
-SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp
-SHADER_OBJECTS := $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(SHADER_SOURCES))
-VULKAN_OBJECTS := $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES))
-$(BUILD)/vk-objects/gx2_shader_reflect.o: gx2_shader_reflect.cpp gx2_shader_reflect.h
-	mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
--include $(BUILD)/vk-objects/gx2_shader_reflect.d
-check-vulkan: check-vulkan-upload
-.PHONY: check-vulkan-upload
-check-vulkan-upload: $(BUILD)/gx2_vk_upload_test
-	RECOMP_VK_VALIDATION=1 $<
-$(BUILD)/gx2_vk_upload_test: gx2_vk_upload_test.cpp $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
-	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES)) -lpthread
-
-ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv
-$(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES) $(TEXEL_SPV)
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(TEXEL_TEST_FLAGS) -o $@ $< $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(shell pkg-config --cflags --libs shaderc vulkan libcrypto)
+DISPLAY_FIXTURES := gx2_vk_display_test gx2_vk_bindings_test gx2_vk_scan_test
+$(call vk,$(DISPLAY_FIXTURES)): private FLAGS = $(SUBMIT_FLAGS) \
+    -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"'
 
 ifeq ($(shell uname -s),Linux)
-VK_SUBMIT_TEST_FLAGS = -DGX2_TEST_WRAP_SUBMIT -Wl,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkGetDeviceProcAddr
+comma := ,
+wraps = $(1:%=-Wl$(comma)--wrap=%)
+PIPELINE_FLAGS = -DGX2_TEST_WRAP_PIPELINE $(TEXEL_TEST_FLAGS)
+PIPELINE_WRAPS := $(call wraps,vkCreateGraphicsPipelines vkCreateComputePipelines vkCmdBeginRendering \
+    vkCmdSetViewport vkGetPhysicalDeviceFormatProperties shaderc_compile_into_spv vmaCreateBufferWithAlignment \
+    vkGetPhysicalDeviceImageFormatProperties2 vmaCreateImage vkCreateQueryPool vkDestroyQueryPool \
+    vkGetQueryPoolResults vkCmdBindPipeline fsync fwrite vkCmdSetBlendConstants vkCmdSetDepthBias \
+    vkCmdSetStencilReference vkCmdSetStencilCompareMask vkCmdSetStencilWriteMask vkUpdateDescriptorSets \
+    vkCmdPushConstants vkCmdDispatch vkCmdClearDepthStencilImage vkCmdClearColorImage vkCmdResolveImage \
+    vkCmdPipelineBarrier2 vkGetDeviceProcAddr vkCmdCopyImage)
+$(call vk,latte_gpu_test): private FLAGS = $(PIPELINE_FLAGS)
+SUBMIT_FLAGS := -DGX2_TEST_WRAP_SUBMIT
+$(BUILD)/gx2_vk_display_test: private LIBS += $(call wraps,vkBeginCommandBuffer vkQueueSubmit2 vkGetDeviceProcAddr)
+$(call vk,gx2_zero_alloc_test): private FLAGS := -DGX2_WRAP_MALLOC
+$(BUILD)/gx2_zero_alloc_test: private LIBS += -Wl,--version-script=gx2_zero_alloc.map -rdynamic \
+    $(call wraps,malloc free vkCmdDrawIndexed vkCmdDispatch vkUpdateDescriptorSets)
 endif
-VK_FIXTURES = gx2_vk_display_test.cpp gx2_vk_bindings_test.cpp gx2_vk_scan_test.cpp
-$(BUILD)/gx2_vk_display_test: $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/gx2_shader_abi.h ../runtime/display_selection.h ../runtime/display_geometry.h Makefile
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(VK_SUBMIT_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_OBJECTS) $(SHADER_OBJECTS) $(shell pkg-config --cflags --libs $(VK_RASTER_PACKAGES)) -lpthread
 
-.PHONY: check-vulkan-hle
-check-vulkan: check-vulkan-hle
-check-vulkan-hle: $(BUILD)/display_test
-	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
-	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
-	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test ui
+VK_LIBS = $(call pkg-libs,sdl3 vulkan shaderc libcrypto zlib)
+$(addprefix $(BUILD)/,gx2_vk_raster_test latte_replay_test gx2_zero_alloc_test gx2_vk_upload_test \
+    gx2_vk_display_test display_test gx2_shader_abi_test): private LIBS += $(VK_LIBS)
 
-check: check-ui check-latte check-units
-.PHONY: check-units
-check-units: $(BUILD)/process_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/ios_test_tsan $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/isolation_test $(BUILD)/title_rules_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/crash_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
-	$(BUILD)/nand_test
-	$(BUILD)/mods_test
-	$(BUILD)/ios_test
-	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/ios_test_tsan
-	$(BUILD)/iosu_test
-	$(BUILD)/crypto_test
-	$(BUILD)/net_test
-	$(BUILD)/net_test offline
-	$(BUILD)/net_test default
-	$(BUILD)/net_test policy
-	$(BUILD)/kernel_test
-	$(BUILD)/audio_test
-	$(BUILD)/isolation_test
-	$(BUILD)/title_rules_test
-	UCDB_REAL_FILES=$(UCDB_REAL_FILES) $(BUILD)/ucdb_test
-	$(BUILD)/bsp_test
-	$(BUILD)/logs_test
-	$(BUILD)/clock_test
-	$(BUILD)/crash_test
-	$(BUILD)/geometry_test
-	$(BUILD)/gamepad_test
-	$(BUILD)/coreinit_test
-	$(BUILD)/process_test
+$(BUILD)/gx2_vk_plan_test: $(call obj,gx2_vk_plan_test)
+RASTER_TEST = $(call vk,latte_gpu_test latte_cache_test) $(RENDERER)
+$(BUILD)/gx2_vk_raster_test: $(RASTER_TEST)
+$(BUILD)/gx2_vk_raster_test: private LIBS += $(PIPELINE_WRAPS)
+$(BUILD)/latte_replay_test: $(call vk,latte_replay_test runtime/latte_replay) $(call obj,runtime/latte_capture) \
+    $(RENDERER)
+$(BUILD)/gx2_zero_alloc_test: $(call vk,gx2_zero_alloc_test) $(RENDERER) gx2_zero_alloc.map
+$(BUILD)/gx2_vk_upload_test: $(call vk,gx2_vk_upload_test runtime/gx2_vk_scan $(DEVICE) $(SHADERS)) \
+    $(call obj,runtime/gx2_surface $(PLATFORM))
+$(BUILD)/gx2_vk_display_test: $(call vk,$(DISPLAY_FIXTURES) runtime/gx2_vk_scan $(DEVICE) $(SHADERS)) \
+    $(call obj,runtime/gx2_surface $(PLATFORM))
+$(BUILD)/display_test: $(call vk,display_test runtime/gx2_vk_host $(DEVICE)) $(call obj,$(MODS))
+$(BUILD)/gx2_shader_abi_test: $(call vk,gx2_shader_abi_test gx2_shader_reflect $(SHADERS))
 
-.PHONY: check-latte
-check-latte: $(BUILD)/latte_tcl_test $(BUILD)/latte_tcl_poll_test $(BUILD)/latte_test $(BUILD)/latte_capture_test
-	$(BUILD)/latte_capture_test
-	$(BUILD)/latte_tcl_test
-	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
-	$(BUILD)/latte_tcl_poll_test
-	$(BUILD)/latte_test
-	RECOMP_WRITE_TRACKER=async $(BUILD)/latte_test
+# UI and storage.
 
-check-ui: check-console-cli check-modstore check-modcatalog $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/window_test $(BUILD)/label_test $(BUILD)/guestview_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/ui_logs_test $(BUILD)/buildprogress_test
-	$(BUILD)/buildprogress_test
-	$(BUILD)/preferences_test
-	$(BUILD)/crashreport_test
-	QT_QPA_PLATFORM=offscreen $(BUILD)/session_test
-	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/window_test $(BUILD)/qml
-	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
-	QT_SCALE_FACTOR=1.25 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
-	QT_SCALE_FACTOR=1.5 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
-	QT_SCALE_FACTOR=2 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
-	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/guestview_test
-	$(BUILD)/nandstore_test
-	$(BUILD)/consolestore_test
-	$(BUILD)/titles_test
-	$(BUILD)/discord_test
-	$(BUILD)/ui_logs_test
+UI_TESTS := $(addprefix $(BUILD)/,buildprogress_test preferences_test crashreport_test nandstore_test \
+    consolestore_test titles_test discord_test ui_logs_test)
+OFFSCREEN := QT_QPA_PLATFORM=offscreen
+SOFTWARE := $(OFFSCREEN) QT_QUICK_BACKEND=software
+check-ui: check-console-cli check-modstore check-modcatalog $(UI_TESTS) \
+    $(addprefix $(BUILD)/,session_test window_test label_test guestview_test)
+	$(call run,$(UI_TESTS))
+	$(OFFSCREEN) $(BUILD)/session_test
+	$(SOFTWARE) $(BUILD)/window_test $(BUILD)/qml
+	$(SOFTWARE) $(BUILD)/label_test $(BUILD)/qml
+	QT_SCALE_FACTOR=1.25 $(SOFTWARE) $(BUILD)/label_test $(BUILD)/qml
+	QT_SCALE_FACTOR=1.5 $(SOFTWARE) $(BUILD)/label_test $(BUILD)/qml
+	QT_SCALE_FACTOR=2 $(SOFTWARE) $(BUILD)/label_test $(BUILD)/qml
+	$(SOFTWARE) $(BUILD)/guestview_test
 
-# The Menu golden needs the locally prepared real bundles and private test NAND.
-check-latte-menu:
-	python3 latte_menu_test.py run "$(abspath ../build/run-output)/latte-menu-$$(date +%s%N)"
-
-$(BUILD)/nand_test: nand_test.cpp check.h files.h ../runtime/nand.cpp ../runtime/nand.h ../runtime/platform.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ nand_test.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp -lpthread
-
-check-mods: $(BUILD)/mods_test
-	$<
-
-$(BUILD)/test_mod_plugin.so: mods_test.cpp ../runtime/recomp_mod_abi.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CC) -std=gnu11 -Wall -isystem ../runtime -x c -DTEST_MOD_PLUGIN -fPIC -shared -o $@ $<
-
-MOD_SOURCES := ../runtime/mods.cpp ../runtime/platform_posix.cpp
-MOD_HEADERS := ../runtime/bundle_status.h ../runtime/mods.h ../runtime/recomp_mod_abi.h ../runtime/recomp_abi.h ../runtime/clock.h ../runtime/platform.h
-$(BUILD)/mods_test: mods_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) $(BUILD)/test_mod_plugin.so
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ mods_test.cpp $(MOD_SOURCES) -lpthread -ldl
-
-IOS_TEST_SOURCES := ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../runtime/ios_fsa.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp
-$(BUILD)/ios_test: ios_test.cpp check.h process_stubs.h $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ ios_test.cpp $(IOS_TEST_SOURCES) -lpthread
-
-$(BUILD)/ios_test_tsan: ios_test.cpp check.h process_stubs.h $(IOS_TEST_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ ios_test.cpp $(IOS_TEST_SOURCES) -lpthread
-
-check: check-fsa-races
-.PHONY: check-fsa-races
-check-fsa-races: $(BUILD)/fsa_race_test
-	$<
-FSA_RACE_SOURCES := ../runtime/ios.cpp ../runtime/ios_fsa.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp
-$(BUILD)/fsa_race_test: fsa_race_test.cpp process_stubs.h $(FSA_RACE_SOURCES) ../runtime/ios.h ../runtime/fs.h ../runtime/nand.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ fsa_race_test.cpp $(FSA_RACE_SOURCES) -lpthread
-
-$(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/platform_posix.cpp ../runtime/platform.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/iosu_kernel.h ../runtime/clock.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp ../runtime/platform_posix.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
-
-NET_SOURCES := ../runtime/ios.cpp ../runtime/ios_socket.cpp ../runtime/ios_nssl.cpp ../runtime/ios_ncl.cpp ../runtime/nand.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
-$(BUILD)/net_test: net_test.cpp check.h process_stubs.h $(NET_SOURCES) ../runtime/net.h ../runtime/net_host.h ../runtime/ios.h ../runtime/runtime.h ../runtime/nand.h ../runtime/fs.h ../runtime/ucdb.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ net_test.cpp $(NET_SOURCES) $(shell pkg-config --cflags --libs libssl libcrypto) -lpthread
-
-$(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ crypto_test.cpp ../runtime/ios_crypto.cpp $(shell pkg-config --cflags --libs libcrypto)
-
-$(BUILD)/kernel_test: kernel_test.cpp check.h process_stubs.h ../runtime/kernel.cpp ../runtime/coreinit_proc.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h ../runtime/latte_pipe.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ kernel_test.cpp ../runtime/kernel.cpp -lpthread
-
-check: check-threads
-.PHONY: check-threads
-check-threads: $(BUILD)/threads_test
-	$<
-$(BUILD)/fault_bundle.so: fault_bundle.c ../runtime/recomp_abi.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CC) -O2 -fPIC -shared -I../runtime -o $@ $<
-
-$(BUILD)/threads_test: threads_test.cpp process_stubs.h $(BUILD)/fault_bundle.so ../runtime/crash.cpp ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp ../runtime/crash.cpp -L$(BUILD) -l:fault_bundle.so -Wl,-rpath,'$$ORIGIN' -lpthread -ldl
-
-check: check-contexts
-.PHONY: check-contexts
-check-contexts: $(BUILD)/contexts_test
-	$<
-$(BUILD)/contexts_test: contexts_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/ppc.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/host_cores.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp ../runtime/platform_posix.cpp -lpthread
-
-check: check-sched-races
-.PHONY: check-sched-races
-check-sched-races: $(BUILD)/sched_race_test
-	$<
-$(BUILD)/sched_race_test: sched_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ sched_race_test.cpp ../runtime/platform_posix.cpp -lpthread
-
-check: check-switch-races
-.PHONY: check-switch-races
-check-switch-races: $(BUILD)/switch_race_test
-	$<
-$(BUILD)/switch_race_test: switch_race_test.cpp process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/kernel.cpp ../runtime/platform_posix.cpp ../runtime/avm.h ../runtime/frame_timeline.h ../runtime/gx2.h ../runtime/ios.h ../runtime/iosu.h ../runtime/kernel.h ../runtime/platform.h ../runtime/runtime.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -MMD -MP -o $@ switch_race_test.cpp ../runtime/platform_posix.cpp -lpthread
--include $(BUILD)/switch_race_test.d
-
-$(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
-
-.PHONY: check-shader-files
-check: check-shader-files
-check-shader-files: $(BUILD)/shader_files_test
-	$<
-$(BUILD)/shader_files_test: shader_files_test.cpp ../runtime/shader_files.cpp ../runtime/shader_files.h ../runtime/host_cores.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ shader_files_test.cpp ../runtime/shader_files.cpp
-
-.PHONY: check-rpx-source
-check: check-rpx-source
-check-rpx-source: $(BUILD)/rpx_source_test
-	$<
-
-$(BUILD)/rpx_source_test: rpx_source_test.cpp ../runtime/rpx_source.cpp ../runtime/rpx_source.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ rpx_source_test.cpp ../runtime/rpx_source.cpp -lcrypto -lz
-
-.PHONY: check-import-trace
-check: check-import-trace
-check-import-trace: $(BUILD)/import_trace_test
-	$<
-
-$(BUILD)/import_trace_test: import_trace_test.cpp ../runtime/import_trace.h ../runtime/recomp_abi.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $< -pthread -lz
-
-.PHONY: check-input
-check: check-input
-check-input: $(BUILD)/input_test
-	$<
-
-$(BUILD)/input_test: input_test.cpp process_stubs.h ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/input_recording.h ../runtime/runtime.h ../runtime/pad_input.h ../runtime/ppc.h ../runtime/ucdb.cpp ../runtime/ucdb.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ input_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
-
-$(BUILD)/coreinit_test: coreinit_test.cpp process_stubs.h ../runtime/coreinit.cpp ../runtime/hle_coreinit.cpp ../runtime/memory.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
-
-$(BUILD)/process_test: process_test.cpp ../runtime/swkbd.cpp ../runtime/swkbd.h $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/frontend.h ../runtime/title_source.h ../runtime/ppc_interpreter.cpp ../runtime/kernel.h ../runtime/package.h ../runtime/runtime.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp ../runtime/swkbd.cpp ../runtime/ppc_interpreter.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
-
-UI_MOC := $(foreach name,preferences controllers session logs stores titles guestview,$(BUILD)/moc_$(name).cpp)
-PLATFORM_MOC := $(foreach name,modcatalog modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp)
-$(UI_MOC): $(BUILD)/moc_%.cpp: ../ui/%.h
-$(PLATFORM_MOC): $(BUILD)/moc_%.cpp: ../platform/%.h
-$(foreach name,preferences controllers session guestview,$(BUILD)/moc_$(name).cpp): ../ui/cafe_ui.h ../runtime/frontend.h ../runtime/title_source.h
-$(BUILD)/moc_titles.cpp: ../runtime/title_source.h
+# Qt's code generator. Its output for window_test.cpp is included by that file.
+define moc
+@mkdir -p $(@D)
+$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I $(1)) $< -o $@
+endef
+$(BUILD)/moc/%.cpp: ../ui/%.h
+	$(call moc,Qt6Quick)
+$(BUILD)/moc/%.cpp: ../platform/%.h
+	$(call moc,Qt6Core Qt6Network)
+.PRECIOUS: $(BUILD)/moc/%.cpp
 $(BUILD)/window_test.moc: window_test.cpp
+	$(call moc,Qt6Quick)
+$(call qt,window_test): $(BUILD)/window_test.moc
 
-$(UI_MOC): private MOC_MODULES := Qt6Qml
-$(PLATFORM_MOC): private MOC_MODULES := Qt6Core
-$(BUILD)/moc_modcatalog.cpp: private MOC_MODULES := Qt6Core Qt6Network
-$(BUILD)/moc_titles.cpp $(BUILD)/window_test.moc: private MOC_MODULES := Qt6Quick
-$(BUILD)/moc_guestview.cpp: private MOC_MODULES := Qt6Quick
-$(UI_MOC) $(PLATFORM_MOC) $(BUILD)/window_test.moc:
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I $(MOC_MODULES)) $< -o $@
+NANDSTORE = $(call qtcore,platform/nandstore platform/titlecatalog moc/nandstore) $(call obj,$(MODS))
+MODSTORE = $(call qtcore,platform/modstore platform/cemurules moc/modstore)
+SESSION = $(call qt,ui/session ui/crashreport ui/discord ui/titles moc/session moc/titles) $(NANDSTORE)
 
-$(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp ../ui/controllers.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/moc_controllers.cpp ../ui/latinkey.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan sdl3)
+check-modstore: $(BUILD)/modstore_test ; $<
+check-modcatalog: $(BUILD)/modcatalog_test ; $<
+$(BUILD)/modstore_test: $(call qtcore,modstore_test) $(MODSTORE) $(NANDSTORE)
+$(BUILD)/modcatalog_test: $(call qtcore,modcatalog_test platform/modcatalog moc/modcatalog) $(MODSTORE) $(NANDSTORE)
+$(BUILD)/nandstore_test: $(call qtcore,nandstore_test) $(NANDSTORE)
+$(BUILD)/consolestore_test: $(call qtcore,consolestore_test platform/consolestore moc/consolestore) \
+    $(call obj,runtime/ucdb) $(NANDSTORE)
+$(addprefix $(BUILD)/,modstore_test modcatalog_test nandstore_test consolestore_test): \
+    private LIBS += $(call pkg-libs,Qt6Core Qt6Network)
 
-$(BUILD)/moc_nandstore.cpp: ../platform/nandstore.h ../platform/jobmanager.h ../platform/buildprogress.h ../runtime/title_source.h
-	mkdir -p $(BUILD)
-	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Core) $< -o $@
-
-NANDSTORE_SOURCES := ../platform/nandstore.cpp ../platform/titlecatalog.cpp ../platform/titlecatalog.h $(BUILD)/moc_nandstore.cpp $(MOD_SOURCES)
-
-.PHONY: check-modstore
-check-modstore: $(BUILD)/modstore_test
-	$<
-
-.PHONY: check-modcatalog
-check-modcatalog: $(BUILD)/modcatalog_test
-	$<
-
-$(BUILD)/modstore_test: modstore_test.cpp qt_write.h ../platform/modstore.cpp ../platform/cemurules.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
-$(BUILD)/modcatalog_test: modcatalog_test.cpp catalog_server.h qt_write.h ../platform/modcatalog.cpp $(BUILD)/moc_modcatalog.cpp ../platform/modstore.cpp ../platform/cemurules.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
-$(BUILD)/nandstore_test: nandstore_test.cpp qt_write.h $(NANDSTORE_SOURCES)
-$(BUILD)/consolestore_test: consolestore_test.cpp qt_write.h ../platform/consolestore.cpp $(BUILD)/moc_consolestore.cpp ../runtime/ucdb.cpp $(NANDSTORE_SOURCES)
-
-$(BUILD)/modstore_test $(BUILD)/modcatalog_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS) ../platform/cemurules.h
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core Qt6Network) -lpthread -ldl
-
-$(BUILD)/titles_test: titles_test.cpp qt_write.h ../ui/titles.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick vulkan) -lpthread -ldl
-
-$(BUILD)/ui_logs_test: ui_logs_test.cpp ../ui/logs.cpp $(BUILD)/moc_logs.cpp
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml)
-
-$(BUILD)/crashreport_test: crashreport_test.cpp ../ui/crashreport.cpp ../ui/crashreport.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core)
-
-$(BUILD)/session_test: session_test.cpp qt_write.h ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/discord_icons.h ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan) -lpthread -ldl
-
-.PHONY: check-console-cli
 check-console-cli: $(BUILD)/rpx-services
 	python3 console_cli_test.py $<
+$(BUILD)/rpx-services: $(call qtcore,platform/cli platform/shadercache platform/consolestore moc/shadercache \
+    moc/consolestore) $(call obj,runtime/ucdb) $(MODSTORE) $(NANDSTORE)
+	$(LINK)
+$(BUILD)/rpx-services: private LIBS += $(call pkg-libs,Qt6Core)
 
-$(BUILD)/rpx-services: ../platform/cli.cpp ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/shadercache.cpp ../platform/consolestore.cpp ../runtime/ucdb.cpp $(foreach name,modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) ../platform/cemurules.h
-	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core) -lpthread -ldl
+$(BUILD)/buildprogress_test: $(call obj,buildprogress_test)
+
+$(BUILD)/preferences_test: $(call qt,preferences_test ui/preferences ui/controllers moc/preferences moc/controllers)
+$(BUILD)/preferences_test: private LIBS += $(call pkg-libs,Qt6Gui Qt6Qml vulkan sdl3)
+
+$(BUILD)/crashreport_test: $(call qt,crashreport_test ui/crashreport)
+$(BUILD)/crashreport_test: private LIBS += $(call pkg-libs,Qt6Core)
+
+$(BUILD)/titles_test: $(call qt,titles_test ui/titles moc/titles) $(NANDSTORE)
+$(BUILD)/titles_test: private LIBS += $(call pkg-libs,Qt6Gui Qt6Qml Qt6Quick vulkan)
+
+$(BUILD)/discord_test: $(call qt,discord_test ui/discord)
+$(BUILD)/discord_test: private LIBS += $(call pkg-libs,Qt6Network)
+
+$(BUILD)/ui_logs_test: $(call qt,ui_logs_test ui/logs moc/logs)
+$(BUILD)/ui_logs_test: private LIBS += $(call pkg-libs,Qt6Gui Qt6Qml)
+
+$(BUILD)/session_test: $(call qt,session_test) $(SESSION)
+$(BUILD)/session_test: private LIBS += $(call pkg-libs,Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan)
+
+$(BUILD)/window_test: $(call qt,window_test ui/stores ui/preferences ui/controllers ui/logs moc/stores \
+    moc/preferences moc/controllers moc/logs) $(SESSION) $(MODSTORE) \
+    $(call qtcore,platform/modcatalog platform/consolestore platform/shadercache moc/modcatalog moc/consolestore \
+    moc/shadercache) $(call obj,runtime/ucdb) $(BUILD)/qml/Cafe/Ui/qmldir
+$(BUILD)/window_test: private LIBS += $(call pkg-libs,$(QT_MODULES) vulkan)
+
+$(BUILD)/label_test: $(call qt,label_test ui/preferences moc/preferences) $(BUILD)/qml/Cafe/Ui/qmldir
+$(BUILD)/label_test: private LIBS += $(call pkg-libs,Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Test vulkan)
+
+$(BUILD)/guestview_test: $(call qt,guestview_test ui/guestview ui/mousecapture moc/guestview)
+$(BUILD)/guestview_test: private LIBS += $(call pkg-libs,Qt6Gui Qt6Qml Qt6Quick Qt6Test vulkan)
 
 # The window's scene as a module that loads from its source files.
 $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
@@ -603,165 +680,21 @@ $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
 	{ echo "module Cafe.Ui"; for file in $(basename $(notdir $^)); do \
 	    case $$file in Theme|GameOptionList) printf 'singleton ' ;; esac; echo "$$file 1.0 $$file.qml"; done; } > $@
 
-$(BUILD)/window_test: window_test.cpp catalog_server.h ../ui/typeface.h ../ui/stores.cpp $(BUILD)/moc_stores.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/discord_icons.h ../ui/titles.cpp ../ui/preferences.cpp ../ui/controllers.cpp ../ui/logs.cpp ../platform/modstore.cpp ../platform/cemurules.cpp ../platform/modcatalog.cpp ../platform/consolestore.cpp ../platform/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences controllers logs modstore modcatalog consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
-	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6QuickTest Qt6Test vulkan) -lpthread -ldl
-
-$(BUILD)/label_test: label_test.cpp ../ui/typeface.h ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp $(BUILD)/qml/Cafe/Ui/qmldir
-	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Test vulkan)
-
-$(BUILD)/guestview_test: guestview_test.cpp ../ui/guestview.cpp ../ui/mousecapture.cpp ../ui/mousecapture.h $(BUILD)/moc_guestview.cpp ../runtime/performance.h
-	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Test vulkan)
-
-$(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord_icons.h ../ui/discord.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Network)
-
-$(BUILD)/buildprogress_test: buildprogress_test.cpp ../platform/buildprogress.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ buildprogress_test.cpp
-
-$(BUILD)/geometry_test: geometry_test.cpp ../runtime/display_geometry.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ geometry_test.cpp $(shell pkg-config --cflags sdl3)
-
-$(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/pad_input.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/pad_script.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ gamepad_test.cpp $(shell pkg-config --cflags --libs sdl3)
-
-$(BUILD)/isolation_test: isolation_test.cpp ../runtime/isolation.cpp ../runtime/isolation.h ../runtime/platform_posix.cpp ../runtime/platform.h
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ isolation_test.cpp ../runtime/isolation.cpp ../runtime/platform_posix.cpp -lpthread
-
-TITLE_RULES_SOURCES := ../runtime/title_rules.cpp ../runtime/isolation.cpp ../runtime/rpx_source.cpp ../runtime/logs.cpp ../runtime/platform_posix.cpp
-$(BUILD)/title_rules_test: title_rules_test.cpp $(TITLE_RULES_SOURCES) ../runtime/title_rules.h ../runtime/isolation.h ../runtime/rpx_source.h ../runtime/runtime.h ../runtime/platform.h
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ title_rules_test.cpp $(TITLE_RULES_SOURCES) -lcrypto -lz -lpthread -ldl
-
-$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
-
-DISPLAY_TEST_OBJECTS := $(addprefix $(BUILD)/vk-objects/,gx2_vk_host.o mods.o) $(filter-out %/gx2_vk_scan.o %/gx2_surface.o,$(VULKAN_OBJECTS))
--include $(BUILD)/vk-objects/gx2_vk_host.d
-$(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_OBJECTS) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_controls.h ../runtime/display_gamepad.h ../runtime/pad_profile.h ../runtime/pad_setup.h ../runtime/display_geometry.h ../runtime/runtime.h $(MOD_HEADERS) Makefile
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_OBJECTS) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
-
-$(BUILD)/ucdb_test: ucdb_test.cpp check.h files.h ../runtime/ucdb.cpp ../runtime/ucdb.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
-
-
-$(BUILD)/latte_test $(BUILD)/latte_test_asan: ../runtime/latte_indices.h
-$(BUILD)/latte_test $(BUILD)/latte_tcl_test $(BUILD)/latte_tcl_poll_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
-    ../runtime/gx2_hash.h ../runtime/render_lock.h \
-    ../runtime/gx2_page_table.h ../runtime/host_workers.h ../runtime/host_cores.h
-
-$(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../runtime/performance.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp -lpthread
-
-$(BUILD)/latte_tcl_poll_test: TCL_FLAGS = -DLATTE_TCL_ALWAYS_POLL=true
-$(BUILD)/latte_tcl_test $(BUILD)/latte_tcl_poll_test: $(MOD_SOURCES) $(MOD_HEADERS) latte_tcl_test.cpp process_stubs.h ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/latte_capture.cpp ../runtime/latte_capture.h ../runtime/avm.cpp ../runtime/avm.h ../runtime/keep_awake.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h ../runtime/kernel.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -DLATTE_TCL_MAX_DEFERRAL_US=100000 $(TCL_FLAGS) -o $@ latte_tcl_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_capture.cpp ../runtime/avm.cpp $(MOD_SOURCES) -lpthread -ldl
-
-$(BUILD)/latte_capture_test: latte_capture_test.cpp ../runtime/latte_capture.cpp ../runtime/latte_capture.h ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/avm.h ../runtime/runtime.h ../runtime/platform_posix.cpp
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ latte_capture_test.cpp ../runtime/latte_capture.cpp ../runtime/latte_cp.cpp ../runtime/platform_posix.cpp -lpthread
-
-RUNTIME := $(abspath ../runtime)
-
-.PHONY: check-fs
-check: check-fs
-check-fs: $(BUILD)/fs_test
-	$(BUILD)/fs_test
-
-FS_TEST_SOURCES = ../runtime/fs.cpp ../runtime/services.cpp ../runtime/nand.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
-$(BUILD)/fs_test: fs_test.cpp check.h process_stubs.h $(FS_TEST_SOURCES) ../runtime/fs.h ../runtime/nand.h ../runtime/ucdb.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ fs_test.cpp $(FS_TEST_SOURCES) -lpthread
-
-.PHONY: check-h264
-check: check-h264
-check-h264: $(BUILD)/h264_test
-	$<
-
-$(BUILD)/h264_test: h264_test.cpp process_stubs.h ../runtime/h264.cpp ../runtime/runtime.h ../runtime/ppc.h
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ h264_test.cpp ../runtime/h264.cpp $(shell pkg-config --cflags --libs libavcodec libavutil)
-
-.PHONY: check-ndm
-check: check-ndm
-check-ndm: $(BUILD)/ndm_test
-	$(BUILD)/ndm_test
-
-$(BUILD)/ndm_test: ndm_test.cpp process_stubs.h ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../runtime/net.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ ndm_test.cpp
-
-.PHONY: check-offline
-check: check-offline
-check-offline: $(BUILD)/offline_test
-	$(BUILD)/offline_test
-
-$(BUILD)/offline_test: offline_test.cpp files.h ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/net.h \
-                      ../runtime/clock.h ../runtime/fs.h ../runtime/nand.h ../runtime/nand.cpp ../runtime/platform_posix.cpp
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) -lpthread
-
-# platform_test.exe builds with a MinGW CXX (scripts/windows.sh) and runs under Wine.
-.PHONY: check-platform
-check: check-platform
-check-platform: $(BUILD)/platform_test
-	$<
-$(BUILD)/platform_test: platform_test.cpp check.h ../runtime/platform_posix.cpp ../runtime/platform.h ../runtime/net_host.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ platform_test.cpp ../runtime/platform_posix.cpp -lpthread -ldl
-$(BUILD)/platform_test.exe: platform_test.cpp check.h ../runtime/platform_win32.cpp ../runtime/platform.h ../runtime/net_host.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ platform_test.cpp ../runtime/platform_win32.cpp -lws2_32 -lpthread
-
-.PHONY: check-package
-check: check-package
-check-package: $(BUILD)/package_test
-	$<
-$(BUILD)/package_test: package_test.cpp ../runtime/package.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ package_test.cpp
-
-$(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h ../runtime/platform.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp ../runtime/platform_posix.cpp
-
-$(BUILD)/crash_test: crash_test.cpp ../runtime/guest_fault.h ../runtime/crash.cpp ../runtime/runtime.h ../runtime/kernel.h ../runtime/platform.h ../runtime/platform_posix.cpp
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ crash_test.cpp ../runtime/crash.cpp ../runtime/platform_posix.cpp -lpthread -ldl
-
-$(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h ../runtime/keep_awake.h ../runtime/platform.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ clock_test.cpp
+# PowerPC.
 
 # Guest code compiled as recomp.mk does, at the level this machine gets and at each older one that it still
 # supports. One target per level, so that make -j runs them side by side.
 include ../runtime/march.mk
 OLDER_LEVELS := $(filter-out %+rcpc,$(wordlist 2,9,$(CPU_LEVELS)) $(if $(filter aarch64-%,$(TARGET_MACHINE)),armv8-a))
 GUEST_LEVELS := default $(OLDER_LEVELS)
-# Guest arithmetic in C++, as host.mk compiles it. The reference changes rounding modes too.
-GUEST_CXXFLAGS := $(CXXFLAGS) -O2 -ffp-contract=off -fno-math-errno -frounding-math -I.
 # $(call GUEST_MARCH,level)
 GUEST_MARCH = $(if $(filter-out default,$(1)),-march=$(1))
-IR_HOST := $(BUILD)/ir_host.o
-$(BUILD)/ir_host.o: ir_host.cpp ir_host.h ../runtime/ppc_support.cpp ../runtime/ppc.h ../runtime/recomp_abi.h
-	mkdir -p $(BUILD)
-	$(CXX) $(GUEST_CXXFLAGS) -c -o $@ $<
-
 RECOMPILER_SOURCES := ../Cargo.toml ../Cargo.lock $(wildcard ../src/*.rs ../src/*/*.rs ../src/cemu_patch/encodings.txt ../src/llvm_*.ll)
+RUNTIME := $(abspath ../runtime)
 
 # What the recompiler makes of each instruction against an interpreter written from the manual.
 PPC_DIFF := $(BUILD)/ppc-diff
-.PHONY: check-ppc-diff $(addprefix check-ppc-diff-,$(GUEST_LEVELS))
-check: check-ppc-diff
+.PHONY: $(addprefix check-ppc-diff-,$(GUEST_LEVELS))
 check-ppc-diff: $(addprefix check-ppc-diff-,$(GUEST_LEVELS))
 $(addprefix check-ppc-diff-,$(GUEST_LEVELS)): check-ppc-diff-%: $(PPC_DIFF)/%/test
 	$<
@@ -772,132 +705,26 @@ $(PPC_DIFF)/%/code.o: $(PPC_DIFF)/cases.cpp ../runtime/recomp.mk
 	mkdir -p $(@D)
 	cp $(PPC_DIFF)/cases.ll $(@D)/code.ll
 	$(MAKE) -C $(@D) -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) RPX_INNER=1 $(addprefix MARCH=,$(call GUEST_MARCH,$*)) code.o
-$(PPC_DIFF)/cases.o: $(PPC_DIFF)/cases.cpp ppc_diff_cases.h ir_host.h ../runtime/ppc.h
-	$(CXX) $(GUEST_CXXFLAGS) -c -o $@ $<
-$(PPC_DIFF)/test.o: ppc_diff_test.cpp ppc_reference.h ppc_diff_cases.h ir_host.h ../runtime/ppc.h
-	mkdir -p $(@D)
-	$(CXX) $(GUEST_CXXFLAGS) -c -o $@ $<
-$(PPC_DIFF)/%/test: $(PPC_DIFF)/%/code.o $(PPC_DIFF)/test.o $(PPC_DIFF)/cases.o $(IR_HOST)
+$(PPC_DIFF)/%/test: $(PPC_DIFF)/%/code.o $(call guest,ppc_diff_test ppc-diff/cases ir_host)
 	$(CXX) -o $@ $^
 .SECONDARY: $(foreach level,$(GUEST_LEVELS),$(PPC_DIFF)/$(level)/code.o $(PPC_DIFF)/$(level)/test)
 
 # The same cases through the interpreter for generated code.
-.PHONY: check-ppc-interpreter
-check: check-ppc-interpreter
-check-ppc-interpreter: $(BUILD)/ppc_interpreter_test
-	$<
-$(BUILD)/ppc_interpreter_test: ppc_interpreter_test.cpp ppc_diff_test.cpp ppc_reference.h ppc_diff_cases.h process_stubs.h ../runtime/ppc_interpreter.cpp ../runtime/runtime.h $(PPC_DIFF)/default/code.o $(PPC_DIFF)/cases.o $(IR_HOST)
-	$(CXX) $(GUEST_CXXFLAGS) -o $@ $< $(filter %.o,$^)
+check-ppc-interpreter: $(BUILD)/ppc_interpreter_test ; $<
+$(BUILD)/ppc_interpreter_test: $(call guest,ppc_interpreter_test ppc-diff/cases ir_host) $(PPC_DIFF)/default/code.o
 
 # The helpers of ppc.h, which the host shares with recompiled code's rare paths.
-.PHONY: check-ppc-helpers $(addprefix check-ppc-helpers-,$(GUEST_LEVELS))
-check: check-ppc-helpers
+.PHONY: $(addprefix check-ppc-helpers-,$(GUEST_LEVELS))
 check-ppc-helpers: $(addprefix check-ppc-helpers-,$(GUEST_LEVELS))
 $(addprefix check-ppc-helpers-,$(GUEST_LEVELS)): check-ppc-helpers-%: $(BUILD)/ppc-helpers/%
 	$<
 $(BUILD)/ppc-helpers/%: ppc_helpers_test.cpp ir_host.cpp ir_host.h ../runtime/ppc_support.cpp ../runtime/ppc.h
 	mkdir -p $(@D)
-	$(CXX) $(GUEST_CXXFLAGS) $(or $(call GUEST_MARCH,$*),$(addprefix -march=,$(firstword $(CPU_LEVELS)))) -o $@ $< ir_host.cpp
+	$(CXX) $(CXXFLAGS) $(guest.flags) $(or $(call GUEST_MARCH,$*),$(addprefix -march=,$(firstword $(CPU_LEVELS)))) -o $@ $< ir_host.cpp
 
-# Scope 4: draw address lookups (latte_render.cpp), a case of gx2_vk_raster_test.
-.PHONY: check-draw-lookups
-check-vulkan: check-draw-lookups
-check-draw-lookups: $(BUILD)/gx2_vk_raster_test
-	RECOMP_VK_VALIDATION=1 $< draw-address-lookups
+# Tools and scripts.
 
-# Vulkan resources and device tests.
-.PHONY: check-vulkan-resources
-check-vulkan: check-vulkan-resources
-check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
-	$< hardware-profile
-	RECOMP_VK_VALIDATION=1 $< depth-clear-faults
-	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline
-	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline-overlap
-	RECOMP_VK_VALIDATION=1 $< depth-clear-submission-order
-	RECOMP_VK_VALIDATION=1 $< depth-copy-shared-page
-	RECOMP_VK_VALIDATION=1 $< geometry-rewrites
-	RECOMP_VK_VALIDATION=1 $< geometry-tracking
-	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< geometry-tracking
-	RECOMP_VK_VALIDATION=1 $< geometry-key-hash
-	RECOMP_VK_VALIDATION=1 $< depth-allocation-failure
-
-.PHONY: check-hash
-check: check-hash
-check-hash: $(BUILD)/hash_test $(BUILD)/gx2_page_table_test
-	$(BUILD)/hash_test
-	$(BUILD)/gx2_page_table_test
-
-$(BUILD)/gx2_page_table_test: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h ../runtime/gx2_frame_arena.h ../runtime/gx2_page_table.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $<
-
-.PHONY: check-surface
-check: check-surface
-check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan $(BUILD)/gx2_renderer_test $(BUILD)/render_lock_test $(BUILD)/render_lock_test_tsan
-	$(BUILD)/gx2_renderer_test
-	$(BUILD)/render_lock_test
-	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/render_lock_test_tsan
-	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test > $(BUILD)/surface_serial.txt
-	RECOMP_HOST_WORKERS=4 $(BUILD)/surface_test > $(BUILD)/surface_workers.txt
-	cmp $(BUILD)/surface_serial.txt $(BUILD)/surface_workers.txt
-	RECOMP_HOST_WORKERS=4 TSAN_OPTIONS=halt_on_error=1 $(BUILD)/surface_test_tsan > /dev/null
-
-.PHONY: check-host-workers
-check: check-host-workers
-check-host-workers: $(BUILD)/host_workers_test $(BUILD)/host_workers_test_tsan
-	$(BUILD)/host_workers_test
-	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_workers_test_tsan
-
-$(BUILD)/host_workers_test: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ host_workers_test.cpp -lpthread
-$(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h ../runtime/host_cores.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ host_workers_test.cpp -lpthread
-
-SURFACE_TEST_DEPS := surface_test.cpp console_tiling.h ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h ../runtime/host_cores.h
-$(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
-$(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
-$(BUILD)/render_lock_test: render_lock_test.cpp ../runtime/render_lock.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ render_lock_test.cpp -lpthread
-$(BUILD)/render_lock_test_tsan: render_lock_test.cpp ../runtime/render_lock.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ render_lock_test.cpp -lpthread
-$(BUILD)/gx2_renderer_test: gx2_renderer_test.cpp process_stubs.h ../runtime/gx2.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/gx2_fetch.h ../runtime/runtime.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags sdl3 vulkan) -o $@ gx2_renderer_test.cpp ../runtime/gx2.cpp ../runtime/gx2_surface.cpp -lpthread
-
-.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-compile check-shell
-check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-spike check-bench check-guard-tool check-behavior check-skip-host check-host-header check-setup check-compile check-shell
-.PHONY: check-changed-select
-check: check-changed-select
-check-changed-select:
-	python3 check_changed_test.py
-check-skip-host:
-	python3 skip_host_test.py
-check-host-header:
-	python3 host_header_test.py
-check-setup:
-	python3 setup_test.py
-check-compile: $(BUILD)/bundle_status_test
-	$<
-	python3 compile_test.py
-$(BUILD)/bundle_status_test: bundle_status_test.cpp check.h ../runtime/bundle_status.h ../runtime/recomp_abi.h ../runtime/ppc.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $<
-check-shell:
-	python3 shell_test.py
-.PHONY: check-windows
-check: check-windows
-check-windows:
-	python3 windows_test.py
-check-shot-diff:
-	python3 shot_diff_test.py
+check-shot-diff: ; python3 shot_diff_test.py
 check-render-gate:
 	python3 render_gate_test.py
 	python3 conformance/regression_test.py
@@ -906,24 +733,24 @@ check-render-gate:
 	python3 conformance/depth_use_test.py
 	python3 conformance/texture_use_test.py
 	python3 conformance/functional_report_test.py
-check-compare-vtx:
-	python3 compare_vtx_test.py
-check-behavior:
-	python3 behavior/compare_test.py
-check-clean-stale:
-	python3 clean_stale_test.py
-check-spike:
-	python3 spike_test.py
+check-compare-vtx: ; python3 compare_vtx_test.py
+check-clean-stale: ; python3 clean_stale_test.py
+check-spike: ; python3 spike_test.py
 check-bench:
 	python3 bench_test.py
 	python3 bench_monitor_test.py
-check-guard-tool:
-	python3 guard_tool_test.py
+check-guard-tool: ; python3 guard_tool_test.py
+check-behavior: ; python3 behavior/compare_test.py
+check-skip-host: ; python3 skip_host_test.py
+check-host-header: ; python3 host_header_test.py
+check-setup: ; python3 setup_test.py
+check-shell: ; python3 shell_test.py
+check-changed-select: ; python3 check_changed_test.py
+check-windows: ; python3 windows_test.py
 
-$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/gx2_hash.h ../runtime/render_lock.h \
-    ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h ../runtime/host_cores.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread
+# The Menu golden needs the locally prepared real bundles and private test NAND.
+check-latte-menu:
+	python3 latte_menu_test.py run "$(abspath ../build/run-output)/latte-menu-$$(date +%s%N)"
 
 # Latte conformance (conformance/README.md): runs the generated suites on the host and compares them
 # bit for bit with console results from homebrew/gx2_conformance.rpx. Skips without results.
@@ -933,7 +760,6 @@ CONFORMANCE_DRIVERS ?=
 CONFORMANCE_REPORT ?= $(BUILD)/conformance/alu_report.md
 CONFORMANCE_TEX_REPORT ?= $(BUILD)/conformance/tex_report.md
 CONFORMANCE_VTX_REPORT ?= $(BUILD)/conformance/vtx_report.md
-.PHONY: check-conformance
 CONFORMANCE_CONFIGS = $(foreach n,$(or $(foreach d,$(CONFORMANCE_DRIVERS),$(firstword $(subst =, ,$(d)))),default),\
     $(n)-direct $(n)-shaderc)
 CONFORMANCE_SUITES = $(basename $(notdir $(wildcard $(CONFORMANCE_RESULTS)/*.result)))
@@ -961,41 +787,20 @@ check-conformance:
 		$(BUILD)/conformance/host $(CONFORMANCE_VTX_REPORT) $(foreach s,$(CONFORMANCE_VTX),--suite $(s)) \
 		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));)
 
-.PHONY: check-asan
-check: check-asan
-ASAN_FLAGS := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
-check-asan: check-shader-files $(BUILD)/mods_test_asan $(BUILD)/gx2_page_table_test_asan $(BUILD)/surface_test_asan $(BUILD)/latte_test_asan
-	$(BUILD)/mods_test_asan
-	$(BUILD)/gx2_page_table_test_asan
-	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test_asan > /dev/null
-	$(BUILD)/latte_test_asan
-$(BUILD)/mods_test_asan: mods_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) $(BUILD)/test_mod_plugin.so
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ mods_test.cpp $(MOD_SOURCES) -lpthread -ldl
-$(BUILD)/gx2_page_table_test_asan: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h ../runtime/gx2_frame_arena.h ../runtime/gx2_page_table.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ gx2_page_table_test.cpp
-$(BUILD)/surface_test_asan: $(SURFACE_TEST_DEPS)
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
-$(BUILD)/latte_test_asan: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../runtime/performance.h
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp -lpthread
-
 # Micro-benchmarks (bench/run_microbench.py). run_microbench.py skips gpu if no Vulkan device is present (exit 77);
 # check-microbench-gpu is part of check-vulkan, where a Vulkan device is mandatory and exit 77 fails.
-.PHONY: check-microbench check-microbench-gpu bench-cpu bench-sched bench-gpu bench-vk-native
-BENCH_CXXFLAGS = $(CXXFLAGS) -O2 -fno-strict-aliasing -ffp-contract=off -I.
-check: check-microbench
 check-microbench: bench-cpu bench-sched
 	python3 bench/microbench_test.py $(BUILD)/bench
-check-vulkan: check-microbench-gpu
 check-microbench-gpu: bench-gpu
 	$(BUILD)/bench/gpu_bench --quick
 bench-cpu: $(BUILD)/bench/cpu_bench $(BUILD)/bench/bench_kernels
 bench-sched: $(BUILD)/bench/sched_bench
 bench-gpu: $(BUILD)/bench/gpu_bench
 bench-vk-native: $(BUILD)/bench/vk_native_bench
+
+$(BUILD)/bench/%_bench:
+	@mkdir -p $(@D)
+	$(LINK)
 
 $(BUILD)/bench/bench_kernels: bench/bench_kernels.rs $(RECOMPILER_SOURCES)
 	mkdir -p $(@D)
@@ -1005,27 +810,19 @@ $(BUILD)/bench/kernels.cpp: $(BUILD)/bench/bench_kernels
 	$< $@ $(BUILD)/bench/code.ll
 $(BUILD)/bench/code.o: $(BUILD)/bench/kernels.cpp ../runtime/recomp.mk
 	$(MAKE) -C $(@D) -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) RPX_INNER=1 code.o
-$(BUILD)/bench/cpu_bench: bench/cpu_bench.cpp bench/bench.h ir_host.h ../runtime/ppc.h $(BUILD)/bench/kernels.cpp $(BUILD)/bench/code.o $(IR_HOST)
-	$(CXX) $(BENCH_CXXFLAGS) -o $@ $< $(filter %.cpp %.o,$(wordlist 2,9,$^))
-$(BUILD)/bench/sched_bench: bench/sched_bench.cpp bench/bench.h process_stubs.h ../runtime/threads.cpp ../runtime/guest_fault.h ../runtime/contexts.cpp ../runtime/ppc_support.cpp ../runtime/platform_posix.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/clock.h ../runtime/ppc.h
-	mkdir -p $(@D)
-	$(CXX) $(BENCH_CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< ../runtime/platform_posix.cpp -lpthread
+$(BUILD)/bench/cpu_bench: $(call opt,bench/cpu_bench bench/kernels) $(call guest,ir_host) $(BUILD)/bench/code.o
+
+$(BUILD)/bench/sched_bench: $(call opt,bench/sched_bench $(PLATFORM))
+$(call opt,bench/sched_bench): private FLAGS := $(SECTIONS)
+$(BUILD)/bench/sched_bench: private LIBS += -Wl,--gc-sections
 
 # The renderer as host.mk optimizes it, not as the tests do.
-BENCH_VK_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/bench/vk/%.o,$(VULKAN_RENDERER_SOURCES))
-$(BUILD)/bench/vk/%.o: ../runtime/%.cpp
-	@mkdir -p $(@D)
-	$(CXX) $(BENCH_CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
-$(BUILD)/bench/vk/gx2_vk_prewarm.o: VK_RASTER_CFLAGS += -DGX2_EMITTER_ID='"bench"'
-$(BUILD)/bench/gpu_bench.o: bench/gpu_bench.cpp
-	@mkdir -p $(@D)
-	$(CXX) $(BENCH_CXXFLAGS) -Wno-unused-function -Wno-unused-variable $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_CPPFLAGS) -MMD -MP -c $< -o $@
-$(BUILD)/bench/gpu_bench: $(BUILD)/bench/gpu_bench.o $(BENCH_VK_OBJECTS)
-	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
+$(BUILD)/bench/gpu_bench: $(call opt-vk,bench/gpu_bench $(RENDERER_VK)) $(call opt,$(RENDERER_PLAIN))
+$(call opt-vk,bench/gpu_bench): private FLAGS = -Wno-unused-function -Wno-unused-variable $(PIPELINE_FLAGS)
+$(call opt-vk,runtime/gx2_vk_prewarm): private FLAGS := -DGX2_EMITTER_ID='"bench"'
+$(BUILD)/bench/gpu_bench: private LIBS += $(PIPELINE_WRAPS) $(VK_LIBS)
+
 # The frames of homebrew/gx2_bench.c in plain Vulkan.
-$(BUILD)/bench/vk_native_bench.o: bench/vk_native_bench.cpp
-	@mkdir -p $(@D)
-	$(CXX) $(BENCH_CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
-$(BUILD)/bench/vk_native_bench: $(BUILD)/bench/vk_native_bench.o $(patsubst ../runtime/%.cpp,$(BUILD)/bench/vk/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
-	$(CXX) -o $@ $^ $(shell pkg-config --libs $(VK_RASTER_PACKAGES) zlib) -lpthread
--include $(BENCH_VK_OBJECTS:.o=.d) $(BUILD)/bench/gpu_bench.d $(BUILD)/bench/vk_native_bench.d
+$(BUILD)/bench/vk_native_bench: $(call opt-vk,bench/vk_native_bench runtime/gx2_vk_scan $(DEVICE) $(SHADERS)) \
+    $(call opt,runtime/gx2_surface $(PLATFORM))
+$(BUILD)/bench/vk_native_bench: private LIBS += $(VK_LIBS)

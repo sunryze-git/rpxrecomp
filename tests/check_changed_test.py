@@ -53,7 +53,7 @@ class Selection(unittest.TestCase):
     def test_ci_runs_every_check(self):
         text = (REPO / "tests/Makefile").read_text()
         text = text.replace("\\\n", " ")
-        checks = {name for line in re.findall(r"^check\s*:(?!=)(.*)$", text, re.M) for name in line.split()}
+        checks = {f"check-{name}" for name in re.search(r"^CHECKS\s*:=(.*)$", text, re.M)[1].split()}
         root = (REPO / "Makefile").read_text().replace("\\\n", " ")
         # The groups that test-core and test-host run.
         groups = [
