@@ -22,9 +22,11 @@ pub struct Mod {
     pub presets: BTreeMap<String, String>,
 }
 
-/// The runtime's reader trims only what C calls whitespace.
+/// What C calls whitespace, as in the runtime's reader.
+const WHITESPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
+
 fn trim(s: &str) -> &str {
-    s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+    s.trim_matches(WHITESPACE)
 }
 
 fn uncomment(line: &str) -> &str {
@@ -97,7 +99,7 @@ fn valid_patch(value: &str) -> bool {
         });
     }
     let mut count = 0;
-    for c in unquote(value).bytes().filter(|c| !c.is_ascii_whitespace()) {
+    for c in unquote(value).chars().filter(|c| !WHITESPACE.contains(c)) {
         if !c.is_ascii_hexdigit() {
             return false;
         }

@@ -18,6 +18,7 @@ ok code_hooks = 0x02001000
 ok refresh_hz = 0x3c
 ok [data_patches]\n0x1000 = u16:0x1234\n1002 = f32:1.0\n1006 = "3f 80 00 00"
 ok [data_patches]\n1000 = AbCdEf09
+ok [data_patches]\n1000 = AABB
 ok [data_patches]\n1000 = f32:1.5
 ok [data_patches]\n1000 = f32:+1.5
 ok [data_patches]\n1000 = f32:-1.5
