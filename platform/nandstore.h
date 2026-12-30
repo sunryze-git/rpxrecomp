@@ -10,6 +10,7 @@
 #include <QObject>
 #include <QElapsedTimer>
 #include <QProcess>
+#include <QSet>
 #include <QTimer>
 #include <QVariantList>
 #include <functional>
@@ -42,6 +43,28 @@ class NandStore : public QObject {
     // Another dump was chosen since the storage was created.
     Q_PROPERTY(bool dumpChanged READ dumpChanged NOTIFY changed)
     Q_PROPERTY(bool firmwareWrong READ firmwareWrong NOTIFY changed)
+    // The player's otp.bin, which only the download reads, and what is wrong with the chosen one.
+    Q_PROPERTY(QString keys READ keysPath NOTIFY changed)
+    Q_PROPERTY(bool hasKeys READ hasKeys NOTIFY changed)
+    Q_PROPERTY(QString keysStatus READ keysStatus NOTIFY changed)
+    // Whether the chosen folder has the console's settings and tickets, which are all that the download lacks,
+    // what is wrong with a chosen one that has not, and how many games its tickets are for.
+    Q_PROPERTY(bool hasSettings READ hasSettings NOTIFY changed)
+    Q_PROPERTY(QString settingsStatus READ settingsStatus NOTIFY changed)
+    Q_PROPERTY(int ticketGames READ ticketGames NOTIFY changed)
+    // jpn, usa or eur: what the player chose, or what the settings say. Empty when neither does.
+    Q_PROPERTY(QString region READ region NOTIFY changed)
+    Q_PROPERTY(bool regionKnown READ regionKnown NOTIFY changed)
+    // How the download went: running (also while its storage is created), canceled, keys (they do not fit), missing
+    // (some titles failed), failed, or empty.
+    Q_PROPERTY(QString downloadState READ downloadState NOTIFY changed)
+    // Its titles: how many there are and are saved, the one that loads now, and the names of those that failed.
+    Q_PROPERTY(int downloadTotal READ downloadTotal NOTIFY changed)
+    Q_PROPERTY(int downloadSaved READ downloadSaved NOTIFY changed)
+    Q_PROPERTY(QString downloadTitle READ downloadTitle NOTIFY changed)
+    Q_PROPERTY(QStringList downloadMissing READ downloadMissing NOTIFY changed)
+    // All titles are there, and the firmware is next.
+    Q_PROPERTY(bool downloadFirmware READ downloadFirmware NOTIFY changed)
     // Whether the storage keeps a copy of another firmware than the chosen one. Only replaceFirmwareCopy() changes it.
     Q_PROPERTY(bool firmwareCopyDiffers READ firmwareCopyDiffers NOTIFY changed)
     // The NAND is there and lacks nothing that games need. The system apps are optional and do not count.
@@ -62,7 +85,7 @@ class NandStore : public QObject {
     Q_PROPERTY(QVariantList tasks READ tasks NOTIFY changed)
     Q_PROPERTY(QString pendingPlay READ pendingPlay NOTIFY changed)
     Q_PROPERTY(bool sessionActive READ sessionActive WRITE setSessionActive NOTIFY changed)
-    // The running command (verify, init, reset, backup, restore, pull, build, rebuild, import or play), or empty.
+    // The running command (verify, init, reset, backup, restore, pull, download, build, rebuild, import or play), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
     // The title whose saves the running or last backup or restore is about, or empty for every title's.
     Q_PROPERTY(QString backupId READ backupId NOTIFY changed)
@@ -151,6 +174,20 @@ public:
     QString dumpStatus() const { return dump_status; }
     QString firmwareStatus() const { return firmware_status; }
     bool dumpWrong() const { return dump_wrong; }
+    QString keysPath() const { return keys; }
+    bool hasKeys() const { return keys_ready; }
+    QString keysStatus() const { return keys_status; }
+    bool hasSettings() const { return settings_ready; }
+    QString settingsStatus() const { return settings_status; }
+    int ticketGames() const { return ticket_games; }
+    QString region() const { return chosen_region.isEmpty() ? found_region : chosen_region; }
+    bool regionKnown() const { return !found_region.isEmpty() && region() == found_region; }
+    QString downloadState() const { return download_state; }
+    int downloadTotal() const { return download_total; }
+    int downloadSaved() const { return int(saved_titles.size()); }
+    QString downloadTitle() const { return download_title; }
+    QStringList downloadMissing() const { return download_missing; }
+    bool downloadFirmware() const { return download_firmware; }
     bool dumpChanged() const { return !storage_dump.isEmpty() && storage_dump != dumps; }
     bool firmwareWrong() const { return firmware_wrong; }
     bool firmwareCopyDiffers() const { return copy_differs; }
@@ -166,7 +203,7 @@ public:
     QString staleId() const { return stale_id; }
     bool restartNeeded() const { return needs_restart; }
     bool busy() const { return process || jobs.active.key || !jobs.waiting.isEmpty(); }
-    QVariantList tasks() const { return jobs.tasks(); }
+    QVariantList tasks() const;
     QString pendingPlay() const { return jobs.lookup(jobs.launch).id; }
     bool sessionActive() const { return session_active; }
     void setSessionActive(bool active);
@@ -220,6 +257,11 @@ public:
     // Whether this folder (a path or file URL) holds a console dump, complete or not.
     Q_INVOKABLE bool isDump(const QString &location) const;
     Q_INVOKABLE void setFirmwarePath(const QString &location);
+    Q_INVOKABLE void setKeysPath(const QString &location);
+    Q_INVOKABLE void setRegion(const QString &name);
+    // Downloads the system software and firmware into a dump of Cafe's own, adds the settings and tickets of the
+    // chosen folder, and creates the storage from it. An incomplete storage is kept as a backup.
+    Q_INVOKABLE void download();
     Q_INVOKABLE void replaceFirmwareCopy();
     Q_INVOKABLE void recheck();
     // Looks for another Cafe on disk, and returns restartNeeded. Reads the program only when its file changed.
@@ -286,6 +328,16 @@ private:
     bool sourceChanged() const;
     void readDump();
     void readFirmware();
+    void readKeys();
+    void readSettings();
+    void useDump(const QString &chosen);
+    void useFirmware(const QString &chosen);
+    void createStorage(const QString &done);
+    void replaceStorage();
+    // Forgets how the last download went.
+    void forgetDownload();
+    // Takes a progress line of rpxrecomp nus. Returns whether it was one.
+    bool feedDownload(const QString &line);
     QByteArray firmwareHash();
     // Cafe's own copy of the firmware, which stays on this computer.
     QString firmwareCopy() const;
@@ -335,6 +387,7 @@ private:
     // The path of a new backup, without its ending.
     QString backupFile(const QString &label) const;
     const bool keep_firmware;
+    const QString kept; // the folder with Cafe's own dumps
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, chosen_firmware, firmware, running, status, ended, outcome;
     // The title a command builds.
     QDateTime backed_up; // when the last backup was made
@@ -346,6 +399,12 @@ private:
     // The dump that was chosen when the storage was there first, once another one is.
     QString storage_dump;
     // firmware is the chosen one, or Cafe's copy while that is gone.
+    QString keys, keys_status, settings_status, chosen_region, found_region, download_state, download_title, download_to;
+    QStringList download_missing;
+    QSet<QString> saved_titles; // the IDs of those that are in download_to
+    int ticket_games = 0, download_total = 0;
+    bool keys_ready = false, settings_ready = false, download_firmware = false,
+         keys_rejected = false, keys_fit = false; // what the running download found
     QByteArray firmware_identity, firmware_hash, compared_copy;
     QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_unavailable;
     // Which of iosu and root can run, and the IDs of the titles that can.

@@ -286,6 +286,160 @@ void shaders() {
     NandStore::program = program;
 }
 
+// A ticket for a title. Version 1 has an extension of `extra` bytes.
+QByteArray ticket(uint64_t id, int extra = 0) {
+    QByteArray data(0x2A4 + extra, '\0');
+    for (int i = 0; i < 8; ++i) data[0x1DC + i] = char(id >> (56 - 8 * i));
+    if (extra) data[0x1BC] = 1, data[0x2AB] = char(extra);
+    return data;
+}
+
+// Setup from otp.bin and a folder with the settings and tickets. A script stands in for rpxrecomp.
+void downloading() {
+    QTemporaryDir scratch;
+    const QString base = scratch.path(), nand = base + "/nand", tool = base + "/repo/target/release/rpxrecomp";
+    const QString mine = base + "/my files", otp = base + "/otp.bin", made = base + "/repo/build/dumps/download-usa";
+    for (const char *name : {"CAFE_DUMPS", "FW_BODY", "CAFE_PACKAGE_ROOT"}) qunsetenv(name);
+    qputenv("RECOMP_NAND", nand.toUtf8());
+    qputenv("CAFE_REPO", (base + "/repo").toUtf8());
+    qputenv("CAFE_BUILD_ROOT", (base + "/build").toUtf8());
+    qputenv("XDG_CONFIG_HOME", (base + "/config").toUtf8());
+    write(base + "/repo/scripts/system-titles.txt", "mii:00050010/1004a?00::Mii Maker\n");
+    write(base + "/firmware", firmware("", 0x604));
+    // nus runs the file `nus`, and nand init copies what the storage needs.
+    script(tool, "cd '" + base.toUtf8() + R"('
+echo "$*" >> log
+if [ "$1" = nus ]; then . ./nus; fi
+mkdir -p "$5/slc" "$5/mlc" && cp -r "$4"/system/* "$5/slc" && echo '{}' > "$5/nand.json"
+)");
+    const QByteArray complete = R"(p() { echo "rpx-progress: nus $*"; }
+p titles 3
+for id in 000500101000400a 000500101004a100 0005001b10042400; do p title $id; p saved $id; done
+p firmware
+mkdir -p "$6/system/title/00050010/1000400a/code" "$6/storage_mlc01/sys/title/00050010/1004a100"
+echo x > "$6/system/title/00050010/1000400a/code/root.rpx"
+echo x > "$6/system/title/00050010/1000400a/code/coreinit.rpl"
+[ "$8" = "$6" ] || cp -r "$8/system/config" "$8/system/rights" "$6/system"
+cp firmware "$6/fw-body.bin"
+exit 0
+)";
+    NandStore store;
+    const auto run = [&](const QByteArray &nus) {
+        write(base + "/nus", nus);
+        QEventLoop waiting;
+        const auto ended = QObject::connect(&store, &NandStore::finished, &waiting, &QEventLoop::quit);
+        store.download();
+        assert(store.busy() && store.job() == "download" && store.downloadState() == "running");
+        const QVariantMap task = store.tasks().value(0).toMap();
+        assert(store.tasks().size() == 1 && task["kind"] == "download" && task["active"].toBool());
+        waiting.exec();
+        QObject::disconnect(ended);
+        assert(!store.busy() && store.tasks().isEmpty());
+    };
+
+    // The keys are only looked at, and a wrong or lost file is named.
+    assert(!store.hasKeys() && store.keysStatus().isEmpty() && !store.hasSettings() && store.settingsStatus().isEmpty());
+    write(otp, QByteArray(512, 'k'));
+    store.setKeysPath(QUrl::fromLocalFile(otp).toString());
+    assert(store.keysPath() == otp && !store.hasKeys());
+    assert(store.keysStatus() == "This is not otp.bin. It has 512 bytes, and otp.bin has 1024.");
+    write(otp, QByteArray(1024, 'k'));
+    store.recheck();
+    assert(store.hasKeys() && store.keysStatus().isEmpty() && NandStore().keysPath() == otp);
+
+    // The folder needs both parts. One game has two tickets here, and the update is no game.
+    write(mine + "/system/config/system.xml", "<system/>");
+    store.setDumpPath(mine);
+    assert(!store.hasSettings() && store.settingsStatus() == "This folder has no system/rights.");
+    write(mine + "/system/rights/ticket/apps/0000/00000000.tik", ticket(0x0005000010101d00, 0x14) + ticket(0x0005000e10101d00) + ticket(0x0005000010101e00, 0xAC));
+    write(mine + "/system/rights/ticket/apps/0000/00000001.tik", ticket(0x0005000010101e00));
+    write(mine + "/system/rights/ticket/apps/0000/00000002.tik", "cut off");
+    store.setDumpPath(mine + "/system");
+    assert(store.dumpsPath() == mine && store.hasSettings() && store.settingsStatus().isEmpty() && store.ticketGames() == 2);
+    assert(!store.hasDump());
+
+    // The region comes from the settings, else from the only Menu, else from the player.
+    assert(store.region().isEmpty() && !store.regionKnown());
+    store.download();
+    assert(!store.busy() && !QFile::exists(base + "/log"));
+    const auto menu = [&](const char *low) { return mine + "/storage_mlc01/sys/title/00050010/" + low; };
+    assert(QDir().mkpath(menu("10040200")));
+    store.recheck();
+    assert(store.region() == "eur" && store.regionKnown());
+    assert(QDir().mkpath(menu("10040000")));
+    store.recheck();
+    assert(store.region().isEmpty());
+    write(mine + "/system/config/sys_prod.xml", "<sys_prod><product_area type=\"unsignedInt\" length=\"4\">1</product_area></sys_prod>");
+    store.recheck();
+    assert(store.region() == "jpn" && store.regionKnown());
+    store.setRegion("moon");
+    assert(store.region() == "jpn");
+    store.setRegion("usa");
+    assert(store.region() == "usa" && !store.regionKnown());
+    assert(QDir(mine + "/storage_mlc01").removeRecursively());
+
+    // Wrong keys are told from other failures, but not once a title was opened with them.
+    const QByteArray start = "p() { echo \"rpx-progress: nus $*\"; }\np titles 3\np title 000500101000400a\n";
+    run(start + "p keys-rejected\necho 'x: damaged'\nexit 1\n");
+    assert(store.downloadState() == "keys" && !store.succeeded() && store.downloadSaved() == 0);
+    run(start + "p saved 000500101000400a\np title 000500101004a100\np keys-rejected\np failed 000500101004a100\nexit 1\n");
+    assert(store.downloadState() == "missing" && store.downloadMissing() == QStringList("Mii Maker"));
+    assert(store.downloadSaved() == 1 && store.downloadTotal() == 3);
+    run(start + "echo 'error: no space left'\nexit 1\n");
+    assert(store.downloadState() == "failed" && store.result().contains("no space left") && store.downloadMissing().isEmpty());
+    // The chosen folder is still the player's.
+    assert(store.dumpsPath() == mine && !store.exists());
+
+    // A folder that is gone by then ends the retry, so that the guide asks for another.
+    assert(QDir().rename(mine, base + "/unplugged"));
+    store.download();
+    assert(!store.busy() && store.downloadState().isEmpty() && !store.hasSettings());
+    assert(QDir().rename(base + "/unplugged", mine));
+    store.recheck();
+    store.setRegion("usa");
+
+    // Canceling keeps what is saved, and the next run starts from there.
+    write(base + "/nus", start + "p saved 000500101000400a\np title 000500101004a100\nsleep 30\n");
+    store.download();
+    for (QDeadlineTimer limit(10000); store.downloadTitle() != "Mii Maker" && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    assert(store.downloadTitle() == "Mii Maker" && store.downloadSaved() == 1);
+    store.cancel();
+    for (QDeadlineTimer limit(10000); store.busy() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    assert(!store.busy() && store.downloadState() == "canceled" && store.downloadSaved() == 1);
+    // Another choice forgets how it went.
+    store.setKeysPath(otp);
+    assert(store.downloadState().isEmpty() && store.downloadSaved() == 1);
+
+    // A command that ends well without the files is no success.
+    run("exit 0\n");
+    assert(store.downloadState() == "failed" && !store.exists());
+    store.setDumpPath(mine);
+    store.setRegion("usa");
+
+    // A whole one leads to a storage, from a dump of Cafe's own.
+    run(complete);
+    assert(store.succeeded() && store.complete() && store.result() == "Your console is ready." && store.downloadState().isEmpty());
+    assert(store.dumpsPath() == made && store.firmwarePath() == made + "/fw-body.bin" && store.hasFirmware());
+    assert(contents(base + "/log").contains(("nus system --otp " + otp + " --to " + made + " --settings " + mine + " --region usa\n").toUtf8()));
+    assert(QDir(mine + "/system").entryList(QDir::Dirs | QDir::NoDotAndDotDot) == QStringList({"config", "rights"}));
+    assert(NandStore().dumpsPath() == made);
+    // There is nothing left to set up.
+    store.download();
+    assert(!store.busy());
+
+    // An incomplete storage goes to a backup.
+    assert(QFile::remove(nand + "/slc/config/system.xml"));
+    write(nand + "/mlc/usr/save/kept", "save");
+    store.recheck();
+    assert(store.exists() && !store.complete());
+    store.setRegion("usa");
+    run(complete);
+    assert(store.succeeded() && store.complete());
+    const QStringList backups = QDir(base).entryList({"nand.backup *"}, QDir::Dirs);
+    assert(backups.size() == 1 && contents(base + "/" + backups[0] + "/mlc/usr/save/kept") == "save");
+    qunsetenv("CAFE_BUILD_ROOT");
+}
+
 // The list of a game's backups, and restoring one. tests/nand_saves.rs checks what rpxrecomp does for both.
 void restoring() {
     QTemporaryDir scratch;
@@ -1728,6 +1882,7 @@ int main(int argc, char **argv) {
     system_apps();
     packaged();
     added_program();
+    downloading();
     restoring();
     shaders();
 }

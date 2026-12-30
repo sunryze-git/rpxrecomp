@@ -17,6 +17,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUuid>
+#include <QtEndian>
 #include <algorithm>
 #include <cstdio>
 #include <utility>
@@ -99,6 +100,14 @@ QString repository() {
     return qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(app.filePath(app.dirName() == "bin" ? ".." : "../../..")));
 }
 
+// Where Cafe puts what it copies or downloads from a console.
+QString own_dumps() {
+#ifndef Q_OS_WIN
+    if (!package_root().isEmpty()) return data_directory() + "/dumps";
+#endif
+    return repository() + "/build/dumps";
+}
+
 // The first bytes of a file, or fewer if it is shorter.
 QByteArray head(const QString &path, qint64 size) {
     QFile file(path);
@@ -139,6 +148,39 @@ QStringList missing_system_parts(const QString &system, const QString &prefix) {
     if (!QFileInfo(system + "/config/system.xml").isFile()) missing << prefix + "config (console settings)";
     if (!holds_files(system + "/rights/ticket/apps")) missing << prefix + "rights (game tickets)";
     return missing;
+}
+
+// The games that a dump's tickets are for. A file holds several tickets one after another, as src/nand/install.rs
+// reads them.
+int count_ticket_games(const QString &tickets) {
+    constexpr qsizetype base = 0x2A4, version = 0x1BC, title = 0x1DC, extension = 0x2A8;
+    QSet<QByteArray> games;
+    for (QDirIterator each(tickets, QDir::Files, QDirIterator::Subdirectories); each.hasNext();) {
+        const QByteArray file = contents(each.next());
+        for (qsizetype at = 0; at + base <= file.size();) {
+            if (const QByteArray id = file.mid(at + title, 8); id.startsWith(QByteArray::fromHex("00050000"))) games << id;
+            at += base;
+            if (!file[at - base + version]) continue;
+            if (at - base + extension + 4 > file.size()) break;
+            at += qFromBigEndian<quint32>(file.constData() + at - base + extension);
+        }
+    }
+    return int(games.size());
+}
+
+const QStringList regions{"jpn", "usa", "eur"};
+
+// What the console's settings say, or the only Wii U Menu of the dump. The settings also hold the console's serial
+// number, so nothing else is taken from them.
+QString console_region(const QString &dump) {
+    static const QRegularExpression area(R"(<product_area[^>]*>\s*(\d+)\s*</product_area>)");
+    switch (area.match(QString::fromUtf8(contents(dump + "/system/config/sys_prod.xml"))).captured(1).toInt()) {
+    case 1: return regions[0];
+    case 2: return regions[1];
+    case 4: return regions[2];
+    }
+    const QStringList menus = QDir(dump + "/storage_mlc01/sys/title/00050010").entryList({"10040?00"}, QDir::Dirs);
+    return menus.size() == 1 ? regions.value(menus[0].mid(5, 1).toInt()) : QString();
 }
 
 // The console's root program, which every title runs under. It is compiled from the dump, or without one from the NAND.
@@ -329,7 +371,7 @@ QString NandStore::systemName(uint64_t id) {
 // The tools sit in the package, or in the source tree that built the host: build/recomp/host/cafe is three
 // levels down.
 NandStore::NandStore(QObject *parent, bool keepFirmwareCopy)
-    : QObject(parent), keep_firmware(keepFirmwareCopy), root(location()), repo(repository()) {
+    : QObject(parent), keep_firmware(keepFirmwareCopy), kept(own_dumps()), root(location()), repo(repository()) {
     const bool packaged = !package_root().isEmpty();
     for (const char *place : {"target/release", "target/debug", "bin"}) {
         if (packaged != (QString(place) == "bin")) continue;
@@ -339,10 +381,6 @@ NandStore::NandStore(QObject *parent, bool keepFirmwareCopy)
     if (QFileInfo(repo + "/scripts/setup.sh").isExecutable()) setup = repo + "/scripts/setup.sh";
     if (!packaged && QFileInfo(repo + "/scripts/shell.sh").isExecutable()) shell = repo + "/scripts/shell.sh";
     agent = executable(qEnvironmentVariable("CAFE_DEBUG", "cafe-debug"));
-    QString kept = repo + "/build/dumps";
-#ifndef Q_OS_WIN
-    if (packaged) kept = data_directory() + "/dumps";
-#endif
     default_dumps = QDir::cleanPath(kept + "/console");
     default_firmware = QDir::cleanPath(kept + "/fw/fw-body.bin");
     QSettings saved("cafe", "cafe");
@@ -356,6 +394,7 @@ NandStore::NandStore(QObject *parent, bool keepFirmwareCopy)
     chosen_firmware = !envFw.isEmpty()   ? QDir::cleanPath(envFw)
                     : !savedFw.isEmpty() ? QDir::cleanPath(savedFw)
                                          : default_firmware;
+    if (const QString file = saved.value("console/keysPath").toString().trimmed(); !file.isEmpty()) keys = QDir::cleanPath(file);
     // The last build says where the firmware was, for example when setup.sh was run by hand.
     if (envFw.isEmpty() && savedFw.isEmpty() && !QFileInfo(chosen_firmware).isFile())
         if (const QString last = compiled_firmware().second; QFileInfo(last).isFile()) chosen_firmware = QDir::cleanPath(last);
@@ -547,6 +586,27 @@ void NandStore::readDump() {
         dump_status = "This dump has no system/proc/prefs, so settings start at their defaults.";
 }
 
+void NandStore::readKeys() {
+    const QFileInfo file(keys);
+    // Only its size is looked at. Nothing but the download reads the keys.
+    keys_ready = file.isFile() && file.size() == 1024;
+    keys_status = keys.isEmpty() || keys_ready ? QString()
+                : !file.isFile() ? QString("This file is gone. Choose it again.")
+                : QString("This is not otp.bin. It has %1 bytes, and otp.bin has 1024.").arg(file.size());
+}
+
+void NandStore::readSettings() {
+    QStringList missing;
+    if (!QFileInfo(dumps + "/system/config/system.xml").isFile()) missing << "system/config";
+    if (!holds_files(dumps + "/system/rights/ticket/apps")) missing << "system/rights";
+    settings_ready = missing.isEmpty();
+    ticket_games = settings_ready ? count_ticket_games(dumps + "/system/rights/ticket/apps") : 0;
+    found_region = settings_ready ? console_region(dumps) : QString();
+    settings_status = settings_ready || (dumps == default_dumps && !QFileInfo(dumps).isDir()) ? QString()
+                    : !QFileInfo(dumps).isDir() ? QString("This folder is gone. Choose it again.")
+                    : "This folder has no " + missing.join(" and no ") + ".";
+}
+
 void NandStore::readFirmware() {
     // FW_BODY names the one file to use.
     const bool copied = !QFileInfo(chosen_firmware).isFile() && qEnvironmentVariable("FW_BODY").trimmed().isEmpty()
@@ -690,6 +750,8 @@ void NandStore::refresh() {
     programReplaced();
     readNand();
     readDump();
+    readKeys();
+    readSettings();
     readFirmware();
     readBundles();
     // What a verify found may be repaired by now. Only another one can tell.
@@ -713,13 +775,22 @@ void NandStore::setDumpPath(const QString &location) {
         const QString parent = QFileInfo(chosen).absolutePath();
         if (!QFileInfo(chosen + "/storage_mlc01").isDir() && QFileInfo(parent + "/storage_mlc01/sys/title").isDir())
             chosen = parent;
+        // The same for a folder with only the settings and tickets.
+        else if (QFileInfo(chosen).fileName() == "system" && QFileInfo(chosen + "/config").isDir() && QFileInfo(chosen + "/rights").isDir())
+            chosen = parent;
     }
+    chosen_region.clear();
+    forgetDownload();
+    useDump(chosen);
+    refresh();
+}
+
+void NandStore::useDump(const QString &chosen) {
     if (initialized && storage_dump.isEmpty()) storage_dump = dumps;
     QSettings saved("cafe", "cafe");
     if (chosen.isEmpty()) saved.remove("console/dumpPath");
     else saved.setValue("console/dumpPath", chosen);
     dumps = chosen.isEmpty() ? default_dumps : chosen;
-    refresh();
 }
 
 bool NandStore::isDump(const QString &location) const {
@@ -734,11 +805,94 @@ void NandStore::setFirmwarePath(const QString &location) {
     const QUrl url(location);
     QString chosen = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
     if (!chosen.isEmpty()) chosen = QDir::cleanPath(chosen);
+    useFirmware(chosen);
+    refresh();
+}
+
+void NandStore::useFirmware(const QString &chosen) {
     QSettings saved("cafe", "cafe");
     if (chosen.isEmpty()) saved.remove("console/firmwarePath");
     else saved.setValue("console/firmwarePath", chosen);
     chosen_firmware = chosen.isEmpty() ? default_firmware : chosen;
+}
+
+void NandStore::setKeysPath(const QString &location) {
+    if (busy()) return;
+    const QUrl url(location);
+    keys = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
+    QSettings saved("cafe", "cafe");
+    if (keys.isEmpty()) saved.remove("console/keysPath");
+    else saved.setValue("console/keysPath", keys = QDir::cleanPath(keys));
+    forgetDownload();
     refresh();
+}
+
+void NandStore::setRegion(const QString &name) {
+    if (busy() || !regions.contains(name) || name == region()) return;
+    chosen_region = name;
+    forgetDownload();
+    emit changed();
+}
+
+void NandStore::forgetDownload() {
+    download_state.clear();
+    download_title.clear();
+    download_missing.clear();
+    download_firmware = keys_rejected = keys_fit = false;
+}
+
+void NandStore::download() {
+    if (busy() || session_active) return;
+    refresh();
+    forgetDownload();
+    // What was chosen can be gone since. The guide then asks for it again.
+    if (tool.isEmpty() || !keys_ready || !settings_ready || region().isEmpty() || complete()) return emit changed();
+    // One for each region, so that no dump has the titles of two.
+    const QString to = QDir::cleanPath(kept + "/download-" + region());
+    if (std::exchange(download_to, to) != to) {
+        saved_titles.clear();
+        download_total = 0;
+    }
+    download_state = "running";
+    run("download", tool, {"nus", "system", "--otp", keys, "--to", to, "--settings", dumps, "--region", region()}, {},
+        "Could not download the system software", [this, to] {
+            useDump(to);
+            useFirmware(to + "/fw-body.bin");
+            refresh();
+            if (!dump_complete || !firmware_ready)
+                return finish("The download is incomplete. " + (dump_complete ? firmware_status : dump_status), false);
+            if (initialized) replaceStorage();
+            else createStorage("Your console is ready.");
+        });
+}
+
+bool NandStore::feedDownload(const QString &line) {
+    const QString prefix = "rpx-progress: nus ";
+    if (!line.startsWith(prefix)) return false;
+    const QString word = line.mid(prefix.size()).section(' ', 0, 0), value = line.mid(prefix.size()).section(' ', 1);
+    const auto name = [&] {
+        const QString known = systemName(value.toULongLong(nullptr, 16));
+        return known.isEmpty() ? "System title " + value : known;
+    };
+    if (word == "titles") download_total = value.toInt();
+    else if (word == "title") download_title = name();
+    else if (word == "saved") {
+        saved_titles << value;
+        keys_fit = true;
+    } else if (word == "failed") {
+        saved_titles.remove(value);
+        download_missing << name();
+    } else if (word == "keys-rejected") keys_rejected = true;
+    else if (word == "firmware") download_firmware = true;
+    emit changed();
+    return true;
+}
+
+QVariantList NandStore::tasks() const {
+    QVariantList list = jobs.tasks();
+    if (download_state == "running")
+        list.prepend(QVariantMap{{"key", 0}, {"kind", "download"}, {"titleId", QString()}, {"name", "System software"}, {"active", true}});
+    return list;
 }
 
 void NandStore::finish(const QString &message, bool ok) {
@@ -751,6 +905,9 @@ void NandStore::finish(const QString &message, bool ok) {
     skip_shaders = system_apps_only = false;
     ended = running;
     running.clear();
+    if (download_state == "running")
+        download_state = ended != "download" ? "" : canceled ? "canceled" : keys_rejected && !keys_fit ? "keys"
+                       : !download_missing.isEmpty() ? "missing" : "failed";
     unfinished.clear();
     status.clear();
     hidden = false;
@@ -809,6 +966,7 @@ QString NandStore::canceledMessage() const {
     if (ended == "play")
         return isReady && isReady(building) ? QString("Canceled. Press Play to try again.")
                                             : "Canceled. " + building_name + " starts compiling from the beginning when you press Play.";
+    if (ended == "download") return "Canceled. The downloaded titles are kept.";
     if (ended == "init" || ended == "reset") return "Canceled. Nothing was changed.";
     if (ended == "rebuild") return "Canceled. The previous build of " + building_name + " is kept.";
     return "Canceled";
@@ -864,6 +1022,7 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     connect(process, &QProcess::readyRead, this, [this] {
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
+            if (running == "download" && feedDownload(line)) continue;
             if (preparing ? progress.feedShaders(line.toStdString(), clock.elapsed()) : progress.feed(line.toStdString(), clock.elapsed())) {
                 if (!subject && line.startsWith("rpx-progress: stage ")) {
                     status = describePhase(QString::fromStdString(progress.stageName()));
@@ -943,6 +1102,10 @@ void NandStore::removeUnfinished() {
         for (const QString &copy : QDir(folder).entryList(QDir::Dirs | QDir::Hidden | QDir::NoSymLinks))
             if (is_own_copy(copy, process_id)) QDir(folder + "/" + copy).removeRecursively();
     };
+    if (running == "download") {
+        for (const char *folder : {"", "/system", "/system/proc"}) clear(download_to + folder);
+        return;
+    }
     if (running == "init" || running == "reset") return clear(QFileInfo(root).absolutePath());
     if (running == "restore") return clear(QFileInfo(saveDirectory(backup_id)).absolutePath());
     if (running != "import" || !building.isEmpty()) return;
@@ -985,8 +1148,12 @@ void NandStore::initialize() {
     if (busy() || session_active) return;
     refresh(); // the dump can have changed since it was checked
     if (!missingTools().isEmpty() || initialized) return;
+    createStorage("Console storage created from your dump.");
+}
+
+void NandStore::createStorage(const QString &done) {
     run("init", tool, {"nand", "init", "--from", dumps, root}, {}, "Could not create the console storage",
-        [this] { finishStorage("Console storage created from your dump."); });
+        [this, done] { finishStorage(done); });
 }
 
 void NandStore::finishStorage(const QString &message) {
@@ -1001,6 +1168,10 @@ void NandStore::reset() {
     if (busy() || session_active) return;
     refresh();
     if (!missingTools().isEmpty() || !initialized) return;
+    replaceStorage();
+}
+
+void NandStore::replaceStorage() {
     if (!resettable()) {
         running = "reset";
         return finish("Cannot reset this storage. Check its path and close other sessions.", false);
