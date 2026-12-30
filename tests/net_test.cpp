@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
@@ -439,6 +440,65 @@ void test_udp(int32_t handle) {
     CHECK(memcmp(host(kData), "pong", 4) == 0 && guest_port(kAnswer) == peer_port);
     close(peer);
     CHECK(guest_close(handle, fd) == 0);
+}
+
+// Each option that is one int on both sides reaches its own host option.
+void test_options(int32_t handle) {
+    constexpr int32_t kSocketLevel = -1, kIp = 0, kTcp = 6;
+    const int32_t stream = guest_socket(handle, 1), datagram = guest_socket(handle, 2);
+    auto on_host = [](int32_t fd, int level, int name) {
+        int value = -1;
+        socklen_t length = sizeof value;
+        getsockopt(net::process_socket(fd)->fd, level, name, &value, &length);
+        return (uint32_t)value;
+    };
+    struct Option {
+        int32_t fd, level;
+        uint32_t name;
+        int host_level, host_name;
+        uint32_t set, read;
+    };
+    const uint32_t ttl = on_host(stream, IPPROTO_IP, IP_TTL) == 33 ? 34 : 33;
+    // Linux doubles the buffer sizes.
+    const Option options[] = {
+        {stream, kSocketLevel, 0x0004, SOL_SOCKET, SO_REUSEADDR, 1, 1},
+        {stream, kSocketLevel, 0x0008, SOL_SOCKET, SO_KEEPALIVE, 1, 1},
+        {stream, kSocketLevel, 0x0010, SOL_SOCKET, SO_DONTROUTE, 1, 1},
+        {datagram, kSocketLevel, 0x0020, SOL_SOCKET, SO_BROADCAST, 1, 1},
+        {stream, kSocketLevel, 0x0100, SOL_SOCKET, SO_OOBINLINE, 1, 1},
+        {stream, kSocketLevel, 0x1001, SOL_SOCKET, SO_SNDBUF, 10000, 20000},
+        {stream, kSocketLevel, 0x1002, SOL_SOCKET, SO_RCVBUF, 30000, 60000},
+        {stream, kSocketLevel, 0x1004, SOL_SOCKET, SO_RCVLOWAT, 7, 7},
+        {stream, kTcp, 0x2004, IPPROTO_TCP, TCP_NODELAY, 1, 1},
+        {stream, kTcp, 0x2003, IPPROTO_TCP, TCP_MAXSEG, 1000, 1000},
+        {stream, kIp, 3, IPPROTO_IP, IP_TOS, 0x10, 0x10},
+        {stream, kIp, 4, IPPROTO_IP, IP_TTL, ttl, ttl},
+        {datagram, kIp, 10, IPPROTO_IP, IP_MULTICAST_TTL, 5, 5},
+        {datagram, kIp, 11, IPPROTO_IP, IP_MULTICAST_LOOP, 0, 0},
+    };
+    uint32_t value = 0;
+    for (const Option &option : options) {
+        CHECK(on_host(option.fd, option.host_level, option.host_name) != option.read);
+        CHECK(guest_setopt(handle, option.fd, option.level, option.name, option.set) == 0);
+        CHECK(on_host(option.fd, option.host_level, option.host_name) == option.read);
+        CHECK(guest_getopt(handle, option.fd, option.level, option.name, value) == 0 && value == option.read);
+    }
+    // The send low-water mark, the hop count (the TTL) and the longest message (the segment size) only
+    // read: setting them succeeds and changes nothing.
+    for (auto [name, read] : {std::pair{0x1003u, 1u}, std::pair{0x1009u, ttl}, std::pair{0x1010u, 1000u}}) {
+        CHECK(guest_getopt(handle, stream, kSocketLevel, name, value) == 0 && value == read);
+        CHECK(guest_setopt(handle, stream, kSocketLevel, name, 9) == 0);
+        CHECK(guest_getopt(handle, stream, kSocketLevel, name, value) == 0 && value == read);
+    }
+    // What the host chooses itself can be set, and cannot be read.
+    for (auto [level, name] :
+         {std::pair{kSocketLevel, 0x0200u}, std::pair{kSocketLevel, 0x0400u}, std::pair{kSocketLevel, 0x4000u},
+          std::pair{kSocketLevel, 0x10000u}, std::pair{kTcp, 0x2001u}, std::pair{kTcp, 0x2002u}}) {
+        CHECK(guest_setopt(handle, stream, level, name, 1) == 0);
+        CHECK(guest_getopt(handle, stream, level, name, value) == socket_error(16));
+    }
+    CHECK(guest_close(handle, stream) == 0);
+    CHECK(guest_close(handle, datagram) == 0);
 }
 
 void test_dns(int32_t handle) {
@@ -1210,6 +1270,7 @@ int main(int argc, char **argv) {
         test_session_close();
         test_server(handle);
         test_udp(handle);
+        test_options(handle);
         test_dns(handle);
         test_window(handle);
         test_limits(handle);
