@@ -409,49 +409,40 @@ impl Ops {
     }
 }
 
-struct Builder {
-    insn: Insn,
-}
-
-impl Builder {
-    fn new(len: u32, mnemonic: &'static str) -> Builder {
-        Builder {
-            insn: Insn {
-                len,
-                mnemonic,
-                cond: None,
-                ops: Ops::default(),
-                target: None,
-                flow: Flow::Next,
-                literal: None,
-                links_next: false,
-                popped: 0,
-                branch_reg: None,
-                literal_reg: None,
-            },
+impl Insn {
+    fn new(len: u32, mnemonic: &'static str) -> Insn {
+        Insn {
+            len,
+            mnemonic,
+            cond: None,
+            ops: Ops::default(),
+            target: None,
+            flow: Flow::Next,
+            literal: None,
+            links_next: false,
+            popped: 0,
+            branch_reg: None,
+            literal_reg: None,
         }
     }
-    fn flow(mut self, flow: Flow) -> Builder {
-        self.insn.flow = flow;
+    fn flow(mut self, flow: Flow) -> Insn {
+        self.flow = flow;
         self
-    }
-    fn done(self) -> Insn {
-        self.insn
     }
     fn result(mut self, rd: u32, v: Value) -> Self {
         if rd == 15 {
-            self.insn.target = Some(v);
+            self.target = Some(v);
         } else {
-            self.insn.ops.write(rd, v);
+            self.ops.write(rd, v);
         }
         self
     }
 }
 
 fn unsupported(len: u32, addr: u32, word: u32) -> Insn {
-    let mut b = Builder::new(len, "unsupported");
-    b.insn.ops.push(Op::Unsupported(addr, word));
-    b.flow(Flow::Stop).done()
+    let mut b = Insn::new(len, "unsupported");
+    b.ops.push(Op::Unsupported(addr, word));
+    b.flow(Flow::Stop)
 }
 
 const DP_NAMES: [&str; 16] = [
@@ -467,8 +458,8 @@ fn data_processing(word: u32, addr: u32) -> Insn {
     let immediate = word >> 25 & 1 != 0;
     let compare = (8..=11).contains(&op);
     let logical = matches!(op, 0 | 1 | 8 | 9 | 12..=15);
-    let mut b = Builder::new(4, DP_NAMES[op as usize]);
-    let s = &mut b.insn.ops;
+    let mut b = Insn::new(4, DP_NAMES[op as usize]);
+    let s = &mut b.ops;
     let operand = s.shifter(word, addr, set && logical);
     let pc = addr.wrapping_add(if !immediate && word & 16 != 0 { 12 } else { 8 });
     let a = if matches!(op, 13 | 15) {
@@ -478,7 +469,7 @@ fn data_processing(word: u32, addr: u32) -> Insn {
     };
     let r = s.alu(op, a, operand, set);
     if compare {
-        return b.done();
+        return b;
     }
     if rd == 15 {
         if set {
@@ -489,10 +480,10 @@ fn data_processing(word: u32, addr: u32) -> Insn {
         } else {
             Flow::Indirect { interworks: false }
         };
-        return b.result(rd, r).flow(flow).done();
+        return b.result(rd, r).flow(flow);
     }
-    b.insn.links_next = op == 13 && !immediate && word & 0xfff == 15 && rd == 14 && !set;
-    b.result(rd, r).done()
+    b.links_next = op == 13 && !immediate && word & 0xfff == 15 && rd == 14 && !set;
+    b.result(rd, r)
 }
 
 impl Ops {
@@ -582,8 +573,8 @@ fn multiply(word: u32) -> Insn {
     } else {
         "mul"
     };
-    let mut b = Builder::new(4, name);
-    let s = &mut b.insn.ops;
+    let mut b = Insn::new(4, name);
+    let s = &mut b.ops;
     let a = s.read(word & 15);
     let m = s.read(word >> 8 & 15);
     if long {
@@ -599,7 +590,7 @@ fn multiply(word: u32) -> Insn {
             s.nz(p);
         }
     }
-    b.done()
+    b
 }
 
 fn dsp_multiply(word: u32) -> Insn {
@@ -615,8 +606,8 @@ fn dsp_multiply(word: u32) -> Insn {
         2 => "smlal",
         _ => "smul",
     };
-    let mut b = Builder::new(4, name);
-    let s = &mut b.insn.ops;
+    let mut b = Insn::new(4, name);
+    let s = &mut b.ops;
     let a = if op == 1 {
         s.read(word & 15)
     } else {
@@ -625,7 +616,7 @@ fn dsp_multiply(word: u32) -> Insn {
     let m = s.half(word >> 8 & 15, y);
     if op == 2 {
         s.long_product(word, a, m, true, true, false);
-        return b.done();
+        return b;
     }
     let mut p = if op == 1 {
         let a = s.extend(a, true);
@@ -641,7 +632,7 @@ fn dsp_multiply(word: u32) -> Insn {
         p = s.qadd(p, n, false, false);
     }
     s.write(rd, p);
-    b.done()
+    b
 }
 
 // Snapshot both the address and the store operands before writeback. On loads
@@ -684,7 +675,7 @@ fn single(word: u32, addr: u32, extra: bool, code: Option<&dyn Code>) -> Insn {
     {
         return unsupported(4, addr, word);
     }
-    let mut b = Builder::new(4, name);
+    let mut b = Insn::new(4, name);
     let imm = if extra {
         (word >> 4 & 0xf0) | (word & 15)
     } else {
@@ -704,14 +695,14 @@ fn single(word: u32, addr: u32, extra: bool, code: Option<&dyn Code>) -> Insn {
             })
         })
     {
-        b.insn.literal = Some(value);
-        b.insn.literal_reg = Some(rd);
+        b.literal = Some(value);
+        b.literal_reg = Some(rd);
         if rd == 15 {
-            b.insn.flow = Flow::Indirect { interworks: true };
+            b.flow = Flow::Indirect { interworks: true };
         }
-        return b.result(rd, Imm(value)).done();
+        return b.result(rd, Imm(value));
     }
-    let s = &mut b.insn.ops;
+    let s = &mut b.ops;
     let base = s.reg(rn, pc);
     let off = if !register {
         Imm(imm)
@@ -741,15 +732,15 @@ fn single(word: u32, addr: u32, extra: bool, code: Option<&dyn Code>) -> Insn {
     }
     let pop = !extra && rn == 13 && !pre && up && !register && imm == 4;
     if load && rd == 15 {
-        b.insn.flow = if pop {
+        b.flow = if pop {
             Flow::Return
         } else {
             Flow::Indirect { interworks: true }
         };
     } else if load && pop {
-        b.insn.popped = 1 << rd;
+        b.popped = 1 << rd;
     }
-    b.done()
+    b
 }
 
 impl Ops {
@@ -801,30 +792,29 @@ fn block_transfer(word: u32, addr: u32) -> Insn {
     if mask == 0 || rn == 15 || user && load && mask & 0x8000 != 0 {
         return unsupported(4, addr, word);
     }
-    let mut b = Builder::new(4, if load { "ldm" } else { "stm" });
-    b.insn.target = b
-        .insn
+    let mut b = Insn::new(4, if load { "ldm" } else { "stm" });
+    b.target = b
         .ops
         .block(rn, mask, load, pre, up, writeback, addr.wrapping_add(12));
     let pop = load && rn == 13 && writeback && up && !pre;
     if pop {
-        b.insn.popped = mask & 0x7fff;
+        b.popped = mask & 0x7fff;
     }
-    if b.insn.target.is_some() {
-        b.insn.flow = if pop || mask & 0x2000 != 0 {
+    if b.target.is_some() {
+        b.flow = if pop || mask & 0x2000 != 0 {
             Flow::Return
         } else {
             Flow::Indirect { interworks: true }
         };
     }
-    b.done()
+    b
 }
 
 fn misc(word: u32, addr: u32) -> Option<Insn> {
     let rd = word >> 12 & 15;
     let rm = word & 15;
-    let mut b = Builder::new(4, "mrs");
-    let s = &mut b.insn.ops;
+    let mut b = Insn::new(4, "mrs");
+    let s = &mut b.ops;
     if word & 0x0fbf_0fff == 0x010f_0000 {
         if word >> 22 & 1 != 0 {
             return Some(unsupported(4, addr, word));
@@ -840,33 +830,33 @@ fn misc(word: u32, addr: u32) -> Option<Insn> {
         if word >> 22 & 1 != 0 {
             return Some(unsupported(4, addr, word));
         }
-        b.insn.mnemonic = "msr";
+        b.mnemonic = "msr";
         if word >> 19 & 1 != 0 {
             let v = s.read(rm);
             s.set_flags(v);
         }
     } else if matches!(word & 0x0fff_fff0, 0x012f_ff10 | 0x012f_ff30) {
-        b.insn.target = Some(s.reg(rm, addr.wrapping_add(8)));
+        b.target = Some(s.reg(rm, addr.wrapping_add(8)));
         if word & 32 != 0 {
-            b.insn.mnemonic = "blx";
-            b.insn.flow = Flow::IndirectCall;
+            b.mnemonic = "blx";
+            b.flow = Flow::IndirectCall;
         } else {
-            b.insn.mnemonic = "bx";
-            b.insn.branch_reg = Some(rm);
-            b.insn.flow = if rm == 14 {
+            b.mnemonic = "bx";
+            b.branch_reg = Some(rm);
+            b.flow = if rm == 14 {
                 Flow::Return
             } else {
                 Flow::Indirect { interworks: true }
             };
         }
     } else if word & 0x0fff_0ff0 == 0x016f_0f10 {
-        b.insn.mnemonic = "clz";
+        b.mnemonic = "clz";
         let v = s.read(rm);
         let r = s.push(Op::Intrinsic("ctlz", v, Imm(0)));
         s.write(rd, r);
     } else if word & 0x0f90_00f0 == 0x0100_0050 {
         let op = word >> 21 & 3;
-        b.insn.mnemonic = ["qadd", "qsub", "qdadd", "qdsub"][op as usize];
+        b.mnemonic = ["qadd", "qsub", "qdadd", "qdsub"][op as usize];
         let m = s.read(rm);
         let n = s.read(word >> 16 & 15);
         let n = if op >= 2 {
@@ -881,7 +871,7 @@ fn misc(word: u32, addr: u32) -> Option<Insn> {
     } else {
         return None;
     }
-    Some(b.done())
+    Some(b)
 }
 
 /// The ARM instruction `word` at `addr`.
@@ -894,19 +884,19 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
                 .wrapping_add(8)
                 .wrapping_add(sext(word & 0xFF_FFFF, 24) << 2)
                 .wrapping_add(word >> 23 & 2);
-            return Builder::new(4, "blx").flow(Flow::Call(target | 1)).done();
+            return Insn::new(4, "blx").flow(Flow::Call(target | 1));
         }
         if word & 0x0D70_F000 == 0x0550_F000 {
-            return Builder::new(4, "pld").done();
+            return Insn::new(4, "pld");
         }
         return unsupported(4, addr, word);
     }
     // IOSU's syscalls are permanently undefined instructions with the number in bits 8-15.
     if word & 0xFFF0_00FF == 0xE7F0_00F0 {
         let number = word >> 8 & 0xFFF;
-        let mut b = Builder::new(4, "udf");
-        b.insn.ops.push(Op::Syscall(number));
-        return b.done();
+        let mut b = Insn::new(4, "udf");
+        b.ops.push(Op::Syscall(number));
+        return b;
     }
     let mut insn = match word >> 25 & 7 {
         0 => {
@@ -915,15 +905,15 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
             } else if word & 0x0FB0_0FF0 == 0x0100_0090 {
                 let byte = word >> 22 & 1 != 0;
                 let (rn, rd, rm) = (word >> 16 & 0xF, word >> 12 & 0xF, word & 0xF);
-                let mut b = Builder::new(4, if byte { "swpb" } else { "swp" });
-                let s = &mut b.insn.ops;
+                let mut b = Insn::new(4, if byte { "swpb" } else { "swp" });
+                let s = &mut b.ops;
                 let bits = if byte { 8 } else { 32 };
                 let a = s.read(rn);
                 let v = s.load(a, bits, false);
                 let m = s.read(rm);
                 s.store(a, bits, m);
                 s.write(rd, v);
-                b.done()
+                b
             } else if word & 0x90 == 0x90 && word & 0x60 != 0 {
                 single(word, addr, true, None)
             } else if word & 0x0190_0000 == 0x0100_0000 {
@@ -937,11 +927,11 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
                 if word & 0x0FB0_F000 == 0x0320_F000 {
                     let fields = word >> 16 & 0xF;
                     let value = (word & 0xFF).rotate_right((word >> 8 & 0xF) * 2);
-                    let mut b = Builder::new(4, "msr");
+                    let mut b = Insn::new(4, "msr");
                     if fields & 8 != 0 && word >> 22 & 1 == 0 {
-                        b.insn.ops.set_flags(Imm(value));
+                        b.ops.set_flags(Imm(value));
                     }
-                    b.done()
+                    b
                 } else {
                     unsupported(4, addr, word)
                 }
@@ -956,9 +946,9 @@ pub fn arm(word: u32, addr: u32, code: &dyn Code) -> Insn {
                 .wrapping_add(8)
                 .wrapping_add(sext(word & 0xFF_FFFF, 24) << 2);
             if word >> 24 & 1 != 0 {
-                Builder::new(4, "bl").flow(Flow::Call(target)).done()
+                Insn::new(4, "bl").flow(Flow::Call(target))
             } else {
-                Builder::new(4, "b").flow(Flow::Jump(target)).done()
+                Insn::new(4, "b").flow(Flow::Jump(target))
             }
         }
         _ => unsupported(4, addr, word),
@@ -987,8 +977,8 @@ fn thumb_alu(op: u32, rd: u32, rm: u32) -> Insn {
         "and", "eor", "lsl", "lsr", "asr", "adc", "sbc", "ror", "tst", "rsb", "cmp", "cmn", "orr",
         "mul", "bic", "mvn",
     ][op as usize];
-    let mut b = Builder::new(2, name);
-    let s = &mut b.insn.ops;
+    let mut b = Insn::new(2, name);
+    let s = &mut b.ops;
     let d = s.read(rd);
     let m = s.read(rm);
     let r = match op {
@@ -1009,7 +999,7 @@ fn thumb_alu(op: u32, rd: u32, rm: u32) -> Insn {
     if !matches!(op, 8 | 10 | 11) {
         s.write(rd, r);
     }
-    b.done()
+    b
 }
 
 fn thumb_memory(op: u32, rd: u32, rn: u32, offset: Option<u32>, imm: u32) -> Insn {
@@ -1017,8 +1007,8 @@ fn thumb_memory(op: u32, rd: u32, rn: u32, offset: Option<u32>, imm: u32) -> Ins
         "str", "strh", "strb", "ldrsb", "ldr", "ldrh", "ldrb", "ldrsh",
     ][op as usize];
     let bits = [32, 16, 8, 8, 32, 16, 8, 16][op as usize];
-    let mut b = Builder::new(2, name);
-    let s = &mut b.insn.ops;
+    let mut b = Insn::new(2, name);
+    let s = &mut b.ops;
     let base = s.read(rn);
     let off = if let Some(r) = offset {
         s.read(r)
@@ -1033,7 +1023,7 @@ fn thumb_memory(op: u32, rd: u32, rn: u32, offset: Option<u32>, imm: u32) -> Ins
         let v = s.load(a, bits, matches!(op, 3 | 7));
         s.write(rd, v);
     }
-    b.done()
+    b
 }
 
 /// The Thumb instruction at `addr`, with the next halfword for BL and BLX.
@@ -1050,8 +1040,8 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             } else {
                 ["lsl", "lsr", "asr"][group as usize]
             };
-            let mut b = Builder::new(2, name);
-            let s = &mut b.insn.ops;
+            let mut b = Insn::new(2, name);
+            let s = &mut b.ops;
             let m = s.read(rn);
             let r = s.shift(
                 group,
@@ -1060,7 +1050,7 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
                 true,
             );
             s.nz(r);
-            b.result(rd, r).done()
+            b.result(rd, r)
         }
         3..=7 => {
             let (op, rd, rn) = if group == 3 {
@@ -1068,8 +1058,8 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             } else {
                 ([13, 10, 4, 2][(group - 4) as usize], lo(8), lo(8))
             };
-            let mut b = Builder::new(2, DP_NAMES[op as usize]);
-            let s = &mut b.insn.ops;
+            let mut b = Insn::new(2, DP_NAMES[op as usize]);
+            let s = &mut b.ops;
             let a = s.read(rn);
             let m = if group != 3 {
                 Imm(half & 255)
@@ -1082,7 +1072,7 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             if op != 10 {
                 s.write(rd, r);
             }
-            b.done()
+            b
         }
         8 => {
             if half & 1024 == 0 {
@@ -1091,56 +1081,56 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             let op = half >> 8 & 3;
             let rd = rd | (half >> 4 & 8);
             let rm = half >> 3 & 15;
-            let mut b = Builder::new(2, ["add", "cmp", "mov", "bx"][op as usize]);
-            let s = &mut b.insn.ops;
+            let mut b = Insn::new(2, ["add", "cmp", "mov", "bx"][op as usize]);
+            let s = &mut b.ops;
             let m = s.reg(rm, pc);
             if op == 3 {
                 if rm == 15 && half & 128 == 0 {
                     // BX PC switches back to ARM at the next word.
-                    return b.flow(Flow::Jump(pc & !3)).done();
+                    return b.flow(Flow::Jump(pc & !3));
                 }
-                b.insn.target = Some(m);
+                b.target = Some(m);
                 if half & 128 != 0 {
-                    b.insn.mnemonic = "blx";
-                    return b.flow(Flow::IndirectCall).done();
+                    b.mnemonic = "blx";
+                    return b.flow(Flow::IndirectCall);
                 }
                 if rm == 14 {
-                    return b.flow(Flow::Return).done();
+                    return b.flow(Flow::Return);
                 }
-                b.insn.branch_reg = Some(rm);
-                return b.flow(Flow::Indirect { interworks: true }).done();
+                b.branch_reg = Some(rm);
+                return b.flow(Flow::Indirect { interworks: true });
             }
             let r = if op == 2 {
-                b.insn.links_next = rd == 14 && rm == 15;
+                b.links_next = rd == 14 && rm == 15;
                 if rd == 15 && rm == 14 {
                     let r = s.bin("or", m, Imm(1));
-                    return b.result(rd, r).flow(Flow::Return).done();
+                    return b.result(rd, r).flow(Flow::Return);
                 }
                 m
             } else {
                 let a = s.reg(rd, pc);
                 if op == 1 {
                     s.alu(10, a, m, true);
-                    return b.done();
+                    return b;
                 }
                 s.bin("add", a, m)
             };
             if rd == 15 {
-                b.insn.flow = Flow::Indirect { interworks: false };
+                b.flow = Flow::Indirect { interworks: false };
             }
-            b.result(rd, r).done()
+            b.result(rd, r)
         }
         9 => {
             let at = (pc & !3).wrapping_add((half & 255) * 4);
-            let mut b = Builder::new(2, "ldr");
+            let mut b = Insn::new(2, "ldr");
             let v = if let Some(value) = code.code_word(at) {
-                b.insn.literal = Some(value);
-                b.insn.literal_reg = Some(lo(8));
+                b.literal = Some(value);
+                b.literal_reg = Some(lo(8));
                 Imm(value)
             } else {
-                b.insn.ops.load(Imm(at), 32, false)
+                b.ops.load(Imm(at), 32, false)
             };
-            b.result(lo(8), v).done()
+            b.result(lo(8), v)
         }
         10 | 11 => thumb_memory(half >> 9 & 7, rd, rn, Some(lo(6)), 0),
         12..=17 => {
@@ -1156,8 +1146,8 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             (half & 255) * 4,
         ),
         20 | 21 => {
-            let mut b = Builder::new(2, "add");
-            let s = &mut b.insn.ops;
+            let mut b = Insn::new(2, "add");
+            let s = &mut b.ops;
             let imm = (half & 255) * 4;
             let v = if group == 20 {
                 Imm((pc & !3).wrapping_add(imm))
@@ -1165,29 +1155,29 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
                 let sp = s.read(13);
                 s.bin("add", sp, Imm(imm))
             };
-            b.result(lo(8), v).done()
+            b.result(lo(8), v)
         }
         22 | 23 => match half >> 8 & 15 {
             0 => {
                 let sub = half & 128 != 0;
-                let mut b = Builder::new(2, if sub { "sub" } else { "add" });
-                let s = &mut b.insn.ops;
+                let mut b = Insn::new(2, if sub { "sub" } else { "add" });
+                let s = &mut b.ops;
                 let sp = s.read(13);
-                let r = s.bin(b.insn.mnemonic, sp, Imm((half & 127) * 4));
-                b.result(13, r).done()
+                let r = s.bin(b.mnemonic, sp, Imm((half & 127) * 4));
+                b.result(13, r)
             }
             4 | 5 | 12 | 13 => {
                 let pop = half & 2048 != 0;
                 let mask = (half & 255) | ((half >> 8 & 1) << if pop { 15 } else { 14 });
-                let mut b = Builder::new(2, if pop { "pop" } else { "push" });
-                b.insn.target = b.insn.ops.block(13, mask, pop, !pop, pop, true, pc);
+                let mut b = Insn::new(2, if pop { "pop" } else { "push" });
+                b.target = b.ops.block(13, mask, pop, !pop, pop, true, pc);
                 if pop {
-                    b.insn.popped = mask & 0x7fff;
+                    b.popped = mask & 0x7fff;
                 }
-                if b.insn.target.is_some() {
-                    b.insn.flow = Flow::Return;
+                if b.target.is_some() {
+                    b.flow = Flow::Return;
                 }
-                b.done()
+                b
             }
             _ => unsupported(2, addr, half),
         },
@@ -1197,28 +1187,28 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
                 return unsupported(2, addr, half);
             }
             let load = group == 25;
-            let mut b = Builder::new(2, if load { "ldm" } else { "stm" });
-            b.insn.ops.block(lo(8), mask, load, false, true, true, pc);
-            b.done()
+            let mut b = Insn::new(2, if load { "ldm" } else { "stm" });
+            b.ops.block(lo(8), mask, load, false, true, true, pc);
+            b
         }
         0x1A | 0x1B => {
             let cond = half >> 8 & 0xF;
             // The kernel's SVC vector returns at once from `svc 0xAB`, ARM semihosting
             // (0x0812dd24); any other SVC stops the thread.
             if half == 0xDFAB {
-                return Builder::new(2, "svc").done();
+                return Insn::new(2, "svc");
             }
             if cond >= 0xE {
                 return unsupported(2, addr, half);
             }
             let target = pc.wrapping_add(sext(half & 0xFF, 8) << 1);
-            let mut insn = Builder::new(2, "b").flow(Flow::CondJump(target | 1)).done();
+            let mut insn = Insn::new(2, "b").flow(Flow::CondJump(target | 1));
             insn.cond = Some(cond);
             insn
         }
-        0x1C => Builder::new(2, "b")
-            .flow(Flow::Jump(pc.wrapping_add(sext(half & 0x7FF, 11) << 1) | 1))
-            .done(),
+        0x1C => {
+            Insn::new(2, "b").flow(Flow::Jump(pc.wrapping_add(sext(half & 0x7FF, 11) << 1) | 1))
+        }
         0x1E => {
             let Some(second) = next.filter(|n| n >> 11 == 0x1F || n >> 11 == 0x1D) else {
                 return unsupported(2, addr, half);
@@ -1226,9 +1216,9 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             let offset = (sext(half & 0x7FF, 11) << 12).wrapping_add((second & 0x7FF) << 1);
             let target = pc.wrapping_add(offset);
             if second >> 11 == 0x1F {
-                Builder::new(4, "bl").flow(Flow::Call(target | 1)).done()
+                Insn::new(4, "bl").flow(Flow::Call(target | 1))
             } else {
-                Builder::new(4, "blx").flow(Flow::Call(target & !3)).done()
+                Insn::new(4, "blx").flow(Flow::Call(target & !3))
             }
         }
         _ => unsupported(2, addr, half),
