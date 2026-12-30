@@ -474,6 +474,133 @@ struct Session::State {
     uint8_t *checked(uint32_t addr, uint32_t len) {
         return mem && range_in_sections(bundle.sections, bundle.section_count, addr, len) ? mem + addr : nullptr;
     }
+
+    // The host's side of the plugin ABI, whose host_ctx is the plugin's Plugin.
+    static State &of(void *ctx) { return *static_cast<Plugin *>(ctx)->session->state; }
+
+    static bool read_mem(void *ctx, uint32_t addr, void *dst, uint32_t len) {
+        const uint8_t *src = of(ctx).checked(addr, len);
+        if (!src || !dst) return false;
+        std::memcpy(dst, src, len);
+        return true;
+    }
+
+    static bool write_mem(void *ctx, uint32_t addr, const void *src, uint32_t len) {
+        uint8_t *dst = of(ctx).checked(addr, len);
+        if (!src || !dst) return false;
+        std::memcpy(dst, src, len);
+        return true;
+    }
+
+    static bool call_guest(void *ctx, PPCContext *c, uint32_t addr) {
+        State &s = of(ctx);
+        if (!c || !s.table || addr < s.base || (addr & 3) || (addr - s.base) / 4 >= s.size / 4) return false;
+        auto fn = s.table[(addr - s.base) / 4];
+        if (!fn) return false;
+        fn(c);
+        return true;
+    }
+
+    static uint32_t lookup_link(void *ctx, const char *name) {
+        const RecompBundle &b = of(ctx).bundle;
+        for (uint32_t i = 0; name && i < b.link_count; ++i)
+            if (!std::strcmp(b.links[i].name, name)) return b.links[i].addr;
+        return 0;
+    }
+
+    static void set_refresh_hz(void *ctx, uint32_t hz) {
+        State &s = of(ctx);
+        std::lock_guard lock(s.lock);
+        if (s.initializing) s.pending_hz = hz;
+        else if (!s.stopped) refresh(static_cast<Plugin *>(ctx)->session, true, hz);
+    }
+
+    static bool register_vblank_callback(void *ctx, RecompModVblankCallback fn, void *user) {
+        State &s = of(ctx);
+        std::lock_guard lock(s.lock);
+        if (!fn || s.stopped) return false;
+        s.callbacks.emplace_back(fn, user);
+        return true;
+    }
+
+    static void log_message(void *, const char *message) {
+        if (message) std::fprintf(stderr, "mods: %s\n", message);
+    }
+
+    static bool install_hook(void *ctx, uint32_t addr, ppc_func_t *replacement, ppc_func_t **out_orig) {
+        if (!ctx || !static_cast<Plugin *>(ctx)->session->state) return false;
+        State &s = of(ctx);
+        std::lock_guard lock(s.lock);
+        const RecompBundle &b = s.bundle;
+        if (!s.initializing || s.stopped || !replacement || !b.hooks || !b.hook_count) return false;
+        const auto end = b.hooks + b.hook_count;
+        auto entry = std::lower_bound(b.hooks, end, addr,
+                                      [](const RecompHook &hook, uint32_t value) { return hook.addr < value; });
+        if (entry == end || entry->addr != addr || !entry->slot || !entry->orig) return false;
+        s.installed.push_back({entry, *entry->slot});
+        if (out_orig) *out_orig = *entry->slot;
+        *entry->slot = replacement;
+        return true;
+    }
+
+    static bool register_input_callback(void *ctx, RecompModInputCallback fn, void *user) {
+        State &s = of(ctx);
+        std::lock_guard lock(s.lock);
+        if (!fn || s.stopped) return false;
+        std::lock_guard input(input_lock);
+        listeners.push_back(std::make_shared<InputListener>(static_cast<Plugin *>(ctx), s.bundle.title_id, fn, user));
+        return true;
+    }
+
+    static void capture_mouse(void *ctx, bool capture) {
+        State &s = of(ctx);
+        std::lock_guard lock(s.lock);
+        if (!s.stopped) set_capture(static_cast<Plugin *>(ctx), s.bundle.title_id, capture);
+    }
+
+    // Publishes a plugin's requests only if it accepts the host ABI.
+    void load_plugin(Session *session, const std::string &path) {
+        // As with program bundles, keep the library mapped for the host's lifetime.
+        void *lib = platform::library_open(path);
+        auto init = lib ? reinterpret_cast<decltype(&recomp_mod_init)>(platform::library_symbol(lib, "recomp_mod_init"))
+                        : nullptr;
+        if (!init) {
+            std::fprintf(stderr, "mods: cannot load %s: %s\n", path.c_str(), platform::library_error().c_str());
+            return;
+        }
+        std::unique_lock guard(lock);
+        const auto callbacks_before = callbacks.size();
+        const auto hooks_before = installed.size();
+        auto &plugin = plugins.emplace_back(
+            Plugin{session,
+                   {RECOMP_MOD_ABI_VERSION, sizeof(RecompModHost), bundle.title_id, bundle.mem_base, nullptr, read_mem,
+                    write_mem, call_guest, lookup_link, set_refresh_hz, register_vblank_callback, log_message,
+                    install_hook, register_input_callback, capture_mouse}});
+        plugin.host.host_ctx = &plugin;
+        initializing = true;
+        pending_hz.reset();
+        guard.unlock();
+        const bool accepted = init(&plugin.host);
+        if (!accepted) {
+            std::lock_guard dispatch(dispatch_lock);
+            drop_input([&](const Plugin *p) { return p == &plugin; });
+        }
+        guard.lock();
+        initializing = false;
+        if (!accepted) {
+            callbacks.resize(callbacks_before);
+            while (installed.size() > hooks_before) {
+                *installed.back().entry->slot = installed.back().previous;
+                installed.pop_back();
+            }
+            std::fprintf(stderr, "mods: %s rejected initialization\n", path.c_str());
+            return;
+        }
+        if (pending_hz) refresh(session, true, *pending_hz);
+        guard.unlock();
+        if (auto fn = platform::library_symbol(lib, "recomp_mod_shutdown"))
+            shutdowns.push_back(reinterpret_cast<decltype(&recomp_mod_shutdown)>(fn));
+    }
 };
 
 Session::Session() = default;
@@ -487,87 +614,6 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem, ppc_
     s.table = table;
     s.base = base;
     s.size = size;
-    const RecompModHost host = {
-        RECOMP_MOD_ABI_VERSION,
-        sizeof(RecompModHost),
-        bundle.title_id,
-        bundle.mem_base,
-        nullptr,
-        [](void *ctx, uint32_t addr, void *dst, uint32_t len) {
-            auto src = static_cast<Plugin *>(ctx)->session->state->checked(addr, len);
-            if (!src || !dst) return false;
-            std::memcpy(dst, src, len);
-            return true;
-        },
-        [](void *ctx, uint32_t addr, const void *src, uint32_t len) {
-            auto dst = static_cast<Plugin *>(ctx)->session->state->checked(addr, len);
-            if (!src || !dst) return false;
-            std::memcpy(dst, src, len);
-            return true;
-        },
-        [](void *ctx, PPCContext *c, uint32_t addr) {
-            auto &s = *static_cast<Plugin *>(ctx)->session->state;
-            if (!c || !s.table || addr < s.base || (addr & 3) || (addr - s.base) / 4 >= s.size / 4) return false;
-            auto fn = s.table[(addr - s.base) / 4];
-            if (!fn) return false;
-            fn(c);
-            return true;
-        },
-        [](void *ctx, const char *name) -> uint32_t {
-            auto &b = static_cast<Plugin *>(ctx)->session->state->bundle;
-            for (uint32_t i = 0; name && i < b.link_count; ++i)
-                if (!std::strcmp(b.links[i].name, name)) return b.links[i].addr;
-            return 0;
-        },
-        [](void *ctx, uint32_t hz) {
-            auto session = static_cast<Plugin *>(ctx)->session;
-            auto &s = *session->state;
-            std::lock_guard lock(s.lock);
-            if (s.initializing) s.pending_hz = hz;
-            else if (!s.stopped) refresh(session, true, hz);
-        },
-        [](void *ctx, RecompModVblankCallback fn, void *user) {
-            auto &s = *static_cast<Plugin *>(ctx)->session->state;
-            std::lock_guard lock(s.lock);
-            if (!fn || s.stopped) return false;
-            s.callbacks.emplace_back(fn, user);
-            return true;
-        },
-        [](void *, const char *message) {
-            if (message) std::fprintf(stderr, "mods: %s\n", message);
-        },
-        [](void *ctx, uint32_t addr, ppc_func_t *replacement, ppc_func_t **out_orig) {
-            auto plugin = static_cast<Plugin *>(ctx);
-            if (!plugin || !plugin->session->state) return false;
-            auto &s = *plugin->session->state;
-            std::lock_guard lock(s.lock);
-            const auto &b = s.bundle;
-            if (!s.initializing || s.stopped || !replacement || !b.hooks || !b.hook_count) return false;
-            const auto end = b.hooks + b.hook_count;
-            auto entry = std::lower_bound(b.hooks, end, addr,
-                                          [](const RecompHook &hook, uint32_t value) { return hook.addr < value; });
-            if (entry == end || entry->addr != addr || !entry->slot || !entry->orig) return false;
-            s.installed.push_back({entry, *entry->slot});
-            if (out_orig) *out_orig = *entry->slot;
-            *entry->slot = replacement;
-            return true;
-        },
-        [](void *ctx, RecompModInputCallback fn, void *user) {
-            auto plugin = static_cast<Plugin *>(ctx);
-            auto &s = *plugin->session->state;
-            std::lock_guard lock(s.lock);
-            if (!fn || s.stopped) return false;
-            std::lock_guard input(input_lock);
-            listeners.push_back(std::make_shared<InputListener>(plugin, s.bundle.title_id, fn, user));
-            return true;
-        },
-        [](void *ctx, bool capture) {
-            auto plugin = static_cast<Plugin *>(ctx);
-            auto &s = *plugin->session->state;
-            std::lock_guard lock(s.lock);
-            if (!s.stopped) set_capture(plugin, s.bundle.title_id, capture);
-        }};
-
     if (!guest_clock::refresh_hz_from_env()) {
         for (auto it = s.mods.rbegin(); it != s.mods.rend(); ++it)
             if (it->refresh_hz) {
@@ -576,48 +622,8 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem, ppc_
             }
     }
     reapply_patches();
-    for (auto &mod : s.mods) {
-        if (mod.plugin_path.empty()) continue;
-        // As with program bundles, keep the library mapped for the host's lifetime.
-        void *lib = platform::library_open(mod.plugin_path);
-        auto init = lib ? reinterpret_cast<decltype(&recomp_mod_init)>(platform::library_symbol(lib, "recomp_mod_init"))
-                        : nullptr;
-        if (!init) {
-            std::fprintf(stderr, "mods: cannot load %s: %s\n", mod.plugin_path.c_str(),
-                         platform::library_error().c_str());
-            continue;
-        }
-        // Publish a plugin's requests only if it accepts the host ABI.
-        std::unique_lock lock(s.lock);
-        const auto before = s.callbacks.size();
-        const auto hooks_before = s.installed.size();
-        auto &plugin = s.plugins.emplace_back(Plugin{this, host});
-        plugin.host.host_ctx = &plugin;
-        s.initializing = true;
-        s.pending_hz.reset();
-        lock.unlock();
-        bool accepted = init(&plugin.host);
-        if (!accepted) {
-            std::lock_guard dispatch(dispatch_lock);
-            drop_input([&](const Plugin *p) { return p == &plugin; });
-        }
-        lock.lock();
-        s.initializing = false;
-        if (!accepted) {
-            s.callbacks.resize(before);
-            while (s.installed.size() > hooks_before) {
-                auto &hook = s.installed.back();
-                *hook.entry->slot = hook.previous;
-                s.installed.pop_back();
-            }
-            std::fprintf(stderr, "mods: %s rejected initialization\n", mod.plugin_path.c_str());
-            continue;
-        }
-        if (s.pending_hz) refresh(this, true, *s.pending_hz);
-        lock.unlock();
-        if (auto fn = platform::library_symbol(lib, "recomp_mod_shutdown"))
-            s.shutdowns.push_back(reinterpret_cast<decltype(&recomp_mod_shutdown)>(fn));
-    }
+    for (const Mod &mod : s.mods)
+        if (!mod.plugin_path.empty()) s.load_plugin(this, mod.plugin_path);
 }
 
 void Session::reapply_patches() { apply_data_patches(state->mods, state->bundle, state->mem); }
