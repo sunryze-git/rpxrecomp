@@ -80,7 +80,7 @@ out of the review.
 On Linux x86_64 and ARM64, pull request CI runs formatting, core tests and a host build:
 
 ```sh
-cargo fmt --check
+scripts/format.sh --check
 make test-core
 make host
 ```
@@ -202,7 +202,8 @@ a source file, rebuild with `RECOMP_NO_CACHE=1` set before entering the shell.
   several related fixes in one subsystem.
 - Split it into logical commits that each build and pass tests, so the history stays easy to bisect.
 - Open separate PRs for unrelated changes.
-- Match the surrounding code and use rustfmt for changed Rust code. Leave unrelated formatting alone.
+- Run `scripts/shell.sh scripts/format.sh` before committing. It formats C, C++, Rust and Python, and CI checks the result.
+  In QML, match the surrounding code.
 - Keep comments short and limited to constraints the code cannot show.
 
 Review the commits and files that will appear in the PR, then push your branch to your fork

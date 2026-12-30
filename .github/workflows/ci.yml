@@ -37,9 +37,12 @@ jobs:
       - name: Install Clang and Pillow
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang python3-pil
-      - name: Check Rust formatting
-        run: cargo fmt --check
+          sudo apt-get install -y --no-install-recommends clang python3-pil python3-venv
+      - name: Check formatting
+        run: |
+          python3 -m venv "$RUNNER_TEMP/format"
+          "$RUNNER_TEMP/format/bin/pip" install --quiet clang-format==23.1.8 ruff==0.17.6
+          PATH="$RUNNER_TEMP/format/bin:$PATH" scripts/format.sh --check
       - name: Run core tests
         run: make test-core
 
