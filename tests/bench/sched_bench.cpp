@@ -9,9 +9,9 @@
 #include <unistd.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
-#include "../../runtime/threads.cpp"
 #include "../../runtime/contexts.cpp"
 #include "../../runtime/ppc_support.cpp"
+#include "../../runtime/threads.cpp"
 #include "process_stubs.h"
 
 __thread Process *tls_process;
@@ -52,7 +52,8 @@ constexpr uint32_t kMainFn = 0x1000, kPartnerFn = 0x1004, kWakerFn = 0x1008, kTi
 constexpr uint32_t kNoOpFn = 0x1014, kResume = 0x2000;
 constexpr uint32_t kZeroWords = 0x10000000, kBatch = 0x10001000, kContexts = 0x10010000, kStacks = 0x10100000;
 constexpr uint32_t kMessages = 0x20000000;
-constexpr uint32_t kMainContext = kContexts, kPartnerContext = kContexts + 0x1000, kCallbackContext = kContexts + 0x2000;
+constexpr uint32_t kMainContext = kContexts, kPartnerContext = kContexts + 0x1000,
+                   kCallbackContext = kContexts + 0x2000;
 constexpr uint32_t kCallbackStack = kStacks + 0x4F00;
 constexpr uint32_t kCore = 1; // the core that is measured
 uint32_t stack_of(uint32_t n) { return kStacks + n * 0x1000 + 0xF00; }
@@ -160,7 +161,8 @@ void switch_main(PPCContext *c) {
         }
         const uint64_t took = bench::now_ns() - start;
         if (n >= 0) g_samples.push_back(double(took) / kRoundTrips);
-        const std::string check = "answers=" + std::to_string(g_answers) + " lost_registers=" + std::to_string(g_lost_registers);
+        const std::string check =
+            "answers=" + std::to_string(g_answers) + " lost_registers=" + std::to_string(g_lost_registers);
         if (g_check.empty() || check != "answers=1000 lost_registers=0") g_check = check;
     }
     finish();
@@ -178,8 +180,8 @@ void switch_partner(PPCContext *c) {
 
 void bench_switches(bool fibers) {
     run(fibers, false, switch_main, switch_partner);
-    bench::report(fibers ? "sched.context_switch_fibers" : "sched.context_switch_threads", "round trip", g_samples, g_check,
-                  "answers=1000 lost_registers=0");
+    bench::report(fibers ? "sched.context_switch_fibers" : "sched.context_switch_threads", "round trip", g_samples,
+                  g_check, "answers=1000 lost_registers=0");
 }
 
 // --- Waking an idle core --------------------------------------------------------------------------
@@ -293,7 +295,8 @@ void ipc_main(PPCContext *c) {
             for (uint32_t message = 0; message < g_direct; message++) submit(message);
             if (g_direct < g_messages) {
                 sched_enter();
-                for (uint32_t message = g_direct; message < g_messages; message++) complete_ipc(kCore, message_at(message));
+                for (uint32_t message = g_direct; message < g_messages; message++)
+                    complete_ipc(kCore, message_at(message));
                 sched_leave();
             }
             // As coreinit enables interrupts, then loops until the rest came in.
@@ -356,7 +359,8 @@ int main(int argc, char **argv) {
     run(fibers, true, idle_main);
     bench::report("sched.idle_wake", "wake-up of an idle core", g_samples, g_check, "wrong_wakes=0");
 
-    for (const auto &[name, us, samples] : {std::tuple{"sched.timer_100us", 100, 500}, {"sched.timer_1ms", 1000, 300}}) {
+    for (const auto &[name, us, samples] :
+         {std::tuple{"sched.timer_100us", 100, 500}, {"sched.timer_1ms", 1000, 300}}) {
         g_count = quick ? 20 : samples;
         g_delay = us * kTicksPerSecond / 1'000'000;
         g_fired = g_wrong_timers = 0;
@@ -367,7 +371,8 @@ int main(int argc, char **argv) {
     g_count = quick ? 3 : 100;
     g_messages = g_direct = 48;
     run(fibers, false, ipc_main);
-    bench::report("sched.ipc_batch", "message, 48 at once", g_samples, g_check, "batches=48/ out_of_order=0 rejected=0");
+    bench::report("sched.ipc_batch", "message, 48 at once", g_samples, g_check,
+                  "batches=48/ out_of_order=0 rejected=0");
     g_messages = 110;
     g_direct = 40;
     run(fibers, false, ipc_main);

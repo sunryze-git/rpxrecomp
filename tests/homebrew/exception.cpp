@@ -11,9 +11,7 @@ struct Cleanup {
     ~Cleanup() { cleaned = cleaned + 1; }
 };
 
-__attribute__((noinline)) static void throw_value() {
-    throw int(value);
-}
+__attribute__((noinline)) static void throw_value() { throw int(value); }
 
 __attribute__((noinline)) static void raise_value(unsigned depth) {
     Cleanup cleanup;

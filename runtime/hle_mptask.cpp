@@ -6,10 +6,17 @@
 namespace {
 
 enum TaskState : uint32_t {
-    TaskInitialized = 1, TaskReady = 2, TaskRunning = 4, TaskFinished = 8,
+    TaskInitialized = 1,
+    TaskReady = 2,
+    TaskRunning = 4,
+    TaskFinished = 8,
 };
 enum QueueState : uint32_t {
-    QueueInitialized = 1, QueueReady = 2, QueueStopping = 4, QueueStopped = 8, QueueFinished = 16,
+    QueueInitialized = 1,
+    QueueReady = 2,
+    QueueStopping = 4,
+    QueueStopped = 8,
+    QueueFinished = 16,
 };
 
 struct Task {
@@ -34,9 +41,7 @@ struct QueueInfo {
     be32 state, tasks, ready, running, finished;
 };
 
-Task &task_at(const Queue &queue, uint32_t index) {
-    return *host<Task>(ld32(queue.buffer + index * sizeof(be32)));
-}
+Task &task_at(const Queue &queue, uint32_t index) { return *host<Task>(ld32(queue.buffer + index * sizeof(be32))); }
 
 void reset_task(Task &task, TaskState state) {
     task.state = state;
@@ -74,8 +79,9 @@ HLE(MPInitTask) {
 HLE(MPEnqueTask) {
     auto &queue = *host<Queue>(ARG(0));
     auto &task = *host<Task>(ARG(1));
-    if (task.state != TaskInitialized || queue.size >= queue.capacity ||
-        queue.state < QueueInitialized || queue.state > QueueFinished) RETURN(0);
+    if (task.state != TaskInitialized || queue.size >= queue.capacity || queue.state < QueueInitialized ||
+        queue.state > QueueFinished)
+        RETURN(0);
 
     st32(queue.buffer + queue.size * sizeof(be32), ARG(1));
     queue.size = queue.size + 1;

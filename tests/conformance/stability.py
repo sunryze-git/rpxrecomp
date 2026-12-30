@@ -22,7 +22,7 @@ def observable(case, meta, result):
     offset = 0
     regions = [region_kind(r) for r in meta["regions"] if region_kind(r)[1] != "target"]
     for (_, kind, _), (_, _, size) in zip(regions, case["readbacks"], strict=True):
-        data = result["readback"][offset:offset + size]
+        data = result["readback"][offset : offset + size]
         offset += size
         if kind == "query":
             counts = query_counts(data)
@@ -69,9 +69,18 @@ def audit(base, repeat, configs):
                 if state != "stable":
                     changes.append([i, case["name"], state, a["status"], b["status"]])
             notes_same = cfg == "console" or digest(before.with_suffix(".notes")) == digest(after.with_suffix(".notes"))
-            records.append(dict(suite=path.stem, config=cfg, crc=f"{suite['crc']:08x}",
-                                original=original, fresh=fresh, notes_same=notes_same,
-                                counts=dict(counts), exceptions=changes))
+            records.append(
+                dict(
+                    suite=path.stem,
+                    config=cfg,
+                    crc=f"{suite['crc']:08x}",
+                    original=original,
+                    fresh=fresh,
+                    notes_same=notes_same,
+                    counts=dict(counts),
+                    exceptions=changes,
+                )
+            )
     return records
 
 
@@ -88,8 +97,12 @@ def main():
         group = [r for r in records if r["config"] == cfg]
         counts = sum((Counter(r["counts"]) for r in group), Counter())
         print(cfg, dict(counts), sum(r["original"] == r["fresh"] for r in group), "identical files")
-    failed = any(not r["notes_same"] or any(k.endswith("changed") for k in r["counts"])
-                 or (r["config"] == "console" and "unavailable" in r["counts"]) for r in records)
+    failed = any(
+        not r["notes_same"]
+        or any(k.endswith("changed") for k in r["counts"])
+        or (r["config"] == "console" and "unavailable" in r["counts"])
+        for r in records
+    )
     if not records or failed:
         raise SystemExit(1)
 

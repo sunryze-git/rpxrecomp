@@ -55,8 +55,9 @@ def classify(expected, got, int_domain):
         return "NaN vs number", None
     if is_zero(expected) and is_zero(got):
         return "signed zero", None
-    if (is_subnormal(expected) or is_subnormal(got)) and (is_zero(expected) or is_zero(got) or
-                                                        is_subnormal(expected) != is_subnormal(got)):
+    if (is_subnormal(expected) or is_subnormal(got)) and (
+        is_zero(expected) or is_zero(got) or is_subnormal(expected) != is_subnormal(got)
+    ):
         return "subnormal flush", None
     if is_inf(expected) or is_inf(got):
         return "Inf vs finite", None
@@ -78,7 +79,7 @@ def fmt_float(x):
 def inputs_at(suite, case, pixel):
     out = []
     for t, blob in enumerate(case["blobs"]):
-        words = suite["blobs"][blob].words[4 * pixel:4 * pixel + 4]
+        words = suite["blobs"][blob].words[4 * pixel : 4 * pixel + 4]
         names = "abcd" if t == 0 else "efgh"
         out.append(" ".join(f"{n}={w:08x}" for n, w in zip(names, words)))
     return "; ".join(out)
@@ -91,7 +92,7 @@ def compare_case(suite, case, meta, expected, got):
     width = expected["width"]
     cats, examples, max_ulp, count = Counter(), [], 0, 0
     for p in range(len(e) // 4):
-        pe, pg = e[4 * p:4 * p + 4], g[4 * p:4 * p + 4]
+        pe, pg = e[4 * p : 4 * p + 4], g[4 * p : 4 * p + 4]
         if pe == pg:
             continue
         killed_e, killed_g = all(x == SENTINEL for x in pe), all(x == SENTINEL for x in pg)
@@ -154,8 +155,11 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
     suite, manifest, console, hosts, notes = load_results(name, suite_dir, console_dir, host_dir, configs)
     cfgs = list(hosts)
     out.append(f"## Suite `{name}` (version {manifest['version']}, crc {suite['crc']:08x})\n")
-    out.append(f"{len(manifest['cases'])} cases, 4 lanes per pixel. Host configurations: "
-               + ", ".join(f"`{c}`" for c in cfgs) + ".\n")
+    out.append(
+        f"{len(manifest['cases'])} cases, 4 lanes per pixel. Host configurations: "
+        + ", ".join(f"`{c}`" for c in cfgs)
+        + ".\n"
+    )
 
     rows, details, exact, driver_rows, emitter_rows = [], [], [], [], []
     for i, meta in enumerate(manifest["cases"]):
@@ -192,8 +196,12 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
                 if d:
                     emitter_rows.append(f"| {meta['name']} | {driver} | {d} |")
         if any(r[0] for r in per_cfg.values()):
-            lines = [f"### {meta['name']}\n", f"Lanes: " + ", ".join(f"{'xyzw'[k]} = {l}" for k, l in enumerate(meta["lanes"]))
-                     + f". Inputs: {', '.join(meta['inputs'])}.\n"]
+            lines = [
+                f"### {meta['name']}\n",
+                f"Lanes: "
+                + ", ".join(f"{'xyzw'[k]} = {l}" for k, l in enumerate(meta["lanes"]))
+                + f". Inputs: {', '.join(meta['inputs'])}.\n",
+            ]
             seen = {}
             for cfg in cfgs:
                 count, cats_cfg, max_ulp, examples = per_cfg[cfg]
@@ -210,7 +218,9 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
                 for n in sorted(set(notes[cfg].get(i, []))):
                     lines.append(f"  - host note: {n}")
                 for x, y, lane, inp, e, g, cat in examples:
-                    lines.append(f"  - ({x},{y}).{'xyzw'[lane]} {inp}: console {fmt_float(e)}, host {fmt_float(g)} [{cat}]")
+                    lines.append(
+                        f"  - ({x},{y}).{'xyzw'[lane]} {inp}: console {fmt_float(e)}, host {fmt_float(g)} [{cat}]"
+                    )
             details.append("\n".join(lines) + "\n")
 
     out.append("### Mismatching tuples per host configuration\n")
@@ -252,20 +262,24 @@ def parse_args(doc, suite_help):
     p.add_argument("--suite", action="append", help=suite_help)
     p.add_argument("--config", action="append", help="host configurations (default: every directory in HOST_DIR)")
     args = p.parse_args()
-    args.config = sorted(args.config or (d for d in os.listdir(args.host_dir)
-                                         if os.path.isdir(os.path.join(args.host_dir, d))))
+    args.config = sorted(
+        args.config or (d for d in os.listdir(args.host_dir) if os.path.isdir(os.path.join(args.host_dir, d)))
+    )
     return args
 
 
 def main():
     args = parse_args(__doc__, "suite names (default: every ALU suite with console results; compare_tex.py does tex_*)")
-    names = args.suite or sorted(f[:-7] for f in os.listdir(args.console_dir)
-                                 if f.endswith(".result") and not f.startswith("tex_"))
-    out = ["# GX2 ALU conformance report\n",
-           "Console results compared bit for bit with the host translator and Vulkan raster path. A tuple is "
-           "one output lane of one pixel. Categories: NaN payload and NaN sign only mean both sides are NaN "
-           "with different bits; kill or coverage means one side left the pixel unwritten (0xCDCDCDCD); "
-           "`(notes)` marks cases where the host reported unsupported or approximated features.\n"]
+    names = args.suite or sorted(
+        f[:-7] for f in os.listdir(args.console_dir) if f.endswith(".result") and not f.startswith("tex_")
+    )
+    out = [
+        "# GX2 ALU conformance report\n",
+        "Console results compared bit for bit with the host translator and Vulkan raster path. A tuple is "
+        "one output lane of one pixel. Categories: NaN payload and NaN sign only mean both sides are NaN "
+        "with different bits; kill or coverage means one side left the pixel unwritten (0xCDCDCDCD); "
+        "`(notes)` marks cases where the host reported unsupported or approximated features.\n",
+    ]
     for name in names:
         report_suite(name, args.suite_dir, args.console_dir, args.host_dir, args.config, out)
     with open(args.report, "w") as f:

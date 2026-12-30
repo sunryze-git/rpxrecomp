@@ -21,7 +21,7 @@ def flags(result):
     if words:
         if all(w == SENTINEL for w in words):
             return "untouched or all sentinel"
-        if all(words[i:i + 4] == words[:4] for i in range(4, len(words), 4)):
+        if all(words[i : i + 4] == words[:4] for i in range(4, len(words), 4)):
             return "uniform target"
     elif result.get("readback"):
         data = result["readback"]

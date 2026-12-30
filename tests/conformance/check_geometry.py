@@ -32,7 +32,7 @@ def check(folder):
         raise ValueError("unexpected degenerate triangle or missing line cut")
     for cull in (1, 2):
         pair = [masks[f"winding_{cull}_{reverse}"] for reverse in (0, 1)]
-        if pair[cull-1] != masks["triangle"] or pair[2-cull]:
+        if pair[cull - 1] != masks["triangle"] or pair[2 - cull]:
             raise ValueError("unexpected face selection")
     for size in range(1, 6):
         if len(masks[f"points_{size}"]) != 3 * size * size:

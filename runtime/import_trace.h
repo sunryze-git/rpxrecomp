@@ -2,8 +2,8 @@
 #include "recomp_abi.h"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -17,8 +17,8 @@ class ImportTrace {
 public:
     struct Frame {
         uint32_t frame, draws;
-        uint64_t interval, cpu, draw, wait, readback, submits, upload, download, stages, pipelines,
-                 deferred, shader_wait, gpu_batches;
+        uint64_t interval, cpu, draw, wait, readback, submits, upload, download, stages, pipelines, deferred,
+            shader_wait, gpu_batches;
         double gpu_ms;
         bool after_pause;
         uint64_t submit, flush, cached, invalidates, invalidate, hashed, requested, scans, watched, baseline;
@@ -68,26 +68,28 @@ private:
         if (!out) {
             out = fopen((directory / "frames.csv").string().c_str(), "wb");
             if (!out) return false;
-            fputs("us,frame,interval_ns,cpu_ns,draw_ns,wait_ns,readback_ns,draws,submits,upload_bytes,"
-                  "readback_bytes,stages,pipelines,deferred,shader_wait_ns,gpu_batches,gpu_ms,after_pause,"
-                  "empty_polls,yields,dropped_events,missed_frames,submit_ns,flush_ns,cached_pipelines,"
-                  "invalidates,invalidate_ns,hashed_bytes,invalidate_bytes,invalidate_scans,watch_bytes,baseline_bytes\n", out);
+            fputs(
+                "us,frame,interval_ns,cpu_ns,draw_ns,wait_ns,readback_ns,draws,submits,upload_bytes,"
+                "readback_bytes,stages,pipelines,deferred,shader_wait_ns,gpu_batches,gpu_ms,after_pause,"
+                "empty_polls,yields,dropped_events,missed_frames,submit_ns,flush_ns,cached_pipelines,"
+                "invalidates,invalidate_ns,hashed_bytes,invalidate_bytes,invalidate_scans,watch_bytes,baseline_bytes\n",
+                out);
         }
         for (const auto &s : batch) {
             const auto &f = s.frame;
-            fprintf(out, "%lld,%u,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
-                         "%.6f,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            fprintf(out,
+                    "%lld,%u,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
+                    "%.6f,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
                     s.us, f.frame, (unsigned long long)f.interval, (unsigned long long)f.cpu,
-                    (unsigned long long)f.draw, (unsigned long long)f.wait, (unsigned long long)f.readback,
-                    f.draws, (unsigned long long)f.submits, (unsigned long long)f.upload,
-                    (unsigned long long)f.download, (unsigned long long)f.stages, (unsigned long long)f.pipelines,
-                    (unsigned long long)f.deferred, (unsigned long long)f.shader_wait, (unsigned long long)f.gpu_batches,
-                    f.gpu_ms, f.after_pause, (unsigned long long)s.polls, (unsigned long long)s.yields,
-                    (unsigned long long)s.lost, (unsigned long long)s.missed,
-                    (unsigned long long)f.submit, (unsigned long long)f.flush, (unsigned long long)f.cached,
-                    (unsigned long long)f.invalidates, (unsigned long long)f.invalidate, (unsigned long long)f.hashed,
-                    (unsigned long long)f.requested, (unsigned long long)f.scans, (unsigned long long)f.watched,
-                    (unsigned long long)f.baseline);
+                    (unsigned long long)f.draw, (unsigned long long)f.wait, (unsigned long long)f.readback, f.draws,
+                    (unsigned long long)f.submits, (unsigned long long)f.upload, (unsigned long long)f.download,
+                    (unsigned long long)f.stages, (unsigned long long)f.pipelines, (unsigned long long)f.deferred,
+                    (unsigned long long)f.shader_wait, (unsigned long long)f.gpu_batches, f.gpu_ms, f.after_pause,
+                    (unsigned long long)s.polls, (unsigned long long)s.yields, (unsigned long long)s.lost,
+                    (unsigned long long)s.missed, (unsigned long long)f.submit, (unsigned long long)f.flush,
+                    (unsigned long long)f.cached, (unsigned long long)f.invalidates, (unsigned long long)f.invalidate,
+                    (unsigned long long)f.hashed, (unsigned long long)f.requested, (unsigned long long)f.scans,
+                    (unsigned long long)f.watched, (unsigned long long)f.baseline);
         }
         batch.clear();
         return !fflush(out) && !ferror(out);
@@ -186,8 +188,7 @@ private:
         samples_out.reserve(sample_capacity);
         const size_t count = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
         auto batches = std::make_unique<Batch[]>(count);
-        for (size_t i = 0; i < count; ++i)
-            batches[i].worker = std::thread(&Batch::run, &batches[i], std::ref(*this));
+        for (size_t i = 0; i < count; ++i) batches[i].worker = std::thread(&Batch::run, &batches[i], std::ref(*this));
         unsigned part = 0;
         size_t bytes = 0, sent = 0, saved = 0;
         uint64_t reported = 0, pos = 0;

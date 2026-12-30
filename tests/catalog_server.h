@@ -36,7 +36,8 @@ struct Server : QTcpServer {
                 requests << path;
                 const QByteArray body = files.value(path);
                 const int code = files.contains(path) ? status : 404;
-                socket->write("HTTP/1.1 " + QByteArray::number(code) + " x\r\nLocation: /elsewhere\r\nConnection: close\r\nContent-Length: " +
+                socket->write("HTTP/1.1 " + QByteArray::number(code) +
+                              " x\r\nLocation: /elsewhere\r\nConnection: close\r\nContent-Length: " +
                               QByteArray::number(body.size()) + "\r\n\r\n" + body.first(body.size() / 2));
                 held << std::pair{socket, body.sliced(body.size() / 2)};
                 if (!silent) release();
@@ -55,18 +56,28 @@ struct Server : QTcpServer {
     QString url() const { return "http://127.0.0.1:" + QString::number(serverPort()) + "/"; }
 };
 
-inline QByteArray manifest(const QString &id, const QString &version, const QByteArray &more = {}, const QString &game = catalog_game) {
-    return QString("[mod]\nid = \"%1\"\nversion = \"%2\"\ntitle_ids = [\"%3\"]\n").arg(id, version, game).toUtf8() + more;
+inline QByteArray manifest(const QString &id, const QString &version, const QByteArray &more = {},
+                           const QString &game = catalog_game) {
+    return QString("[mod]\nid = \"%1\"\nversion = \"%2\"\ntitle_ids = [\"%3\"]\n").arg(id, version, game).toUtf8() +
+           more;
 }
 
 using Files = QMap<QString, QByteArray>;
-inline QJsonObject listed(const QString &id, const QString &version, const Files &files, const QString &game = catalog_game) {
+inline QJsonObject listed(const QString &id, const QString &version, const Files &files,
+                          const QString &game = catalog_game) {
     QJsonArray list;
     for (const auto &[path, data] : files.asKeyValueRange())
-        list << QJsonObject{{"path", path}, {"size", data.size()},
+        list << QJsonObject{{"path", path},
+                            {"size", data.size()},
                             {"sha256", QString(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex())}};
-    return {{"id", id}, {"version", version}, {"name", "Mod " + id}, {"title_ids", QJsonArray{game}}, {"files", list},
-            {"source", "https://example.com/"}, {"summary", "Words"}, {"changes", QJsonArray{"hud"}}};
+    return {{"id", id},
+            {"version", version},
+            {"name", "Mod " + id},
+            {"title_ids", QJsonArray{game}},
+            {"files", list},
+            {"source", "https://example.com/"},
+            {"summary", "Words"},
+            {"changes", QJsonArray{"hud"}}};
 }
 
 inline QByteArray index(const QJsonArray &mods) {

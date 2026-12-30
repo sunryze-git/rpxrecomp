@@ -15,14 +15,24 @@ class FunctionalPolicyTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         (root / "ledger.csv").write_text(
-            "id,suite,index,name,finding\n7,variable,2,case,Variable on GX2\n8,context,3,case,Suite context\n")
+            "id,suite,index,name,finding\n7,variable,2,case,Variable on GX2\n8,context,3,case,Suite context\n"
+        )
         (root / "variable-words.csv").write_text("id,word_index\n7,1\n")
         self.policy = Policy(root)
 
     def test_strict_default(self):
         def score(value, notes=(), status=0, name="ordinary", index=0):
-            return self.policy.score(name, index, {}, {"name": "case"}, {},
-                                     dict(status=0, words=[0]), dict(status=status, words=[value]), notes)
+            return self.policy.score(
+                name,
+                index,
+                {},
+                {"name": "case"},
+                {},
+                dict(status=0, words=[0]),
+                dict(status=status, words=[value]),
+                notes,
+            )
+
         self.assertEqual(score(0), "Exact match")
         self.assertEqual(score(0x80000000), "Mismatch")
         self.assertEqual(score(0, ["unsupported"]), "Review")
@@ -31,15 +41,22 @@ class FunctionalPolicyTest(unittest.TestCase):
 
     def alu(self, x, y, op="ADD", suite="alu", notes=(), status=0, **meta):
         meta = {"int_result": False} | meta
-        return self.policy.score(suite, 0, {}, dict(name=op), meta, dict(status=0, words=[x]),
-                                 dict(status=status, words=[y]), notes)
+        return self.policy.score(
+            suite, 0, {}, dict(name=op), meta, dict(status=0, words=[x]), dict(status=status, words=[y]), notes
+        )
 
     def test_float_classes_and_sign(self):
         self.assertEqual(self.alu(0, 0), "Exact match")
         for x, y in [(0x7FC01234, 0xFF800001), (0, 0x80000000), (0x807FFFFF, 0), (0, 0x007FFFFF)]:
             self.assertEqual(self.alu(x, y), "Equivalent")
-        for x, y in [(0x7FC00000, 0), (0x7F800000, 0x7F800001), (0x7F7FFFFF, 0x7F800000),
-                     (0x7F800000, 0xFF800000), (0, 0x00800000), (f32(-1), f32(1))]:
+        for x, y in [
+            (0x7FC00000, 0),
+            (0x7F800000, 0x7F800001),
+            (0x7F7FFFFF, 0x7F800000),
+            (0x7F800000, 0xFF800000),
+            (0, 0x00800000),
+            (f32(-1), f32(1)),
+        ]:
             self.assertEqual(self.alu(x, y), "Mismatch")
         self.assertEqual(self.alu(0, 0x80000000, "MOV srcmod"), "Mismatch")
         self.assertEqual(self.alu(f32(1), f32(1) + 1, "IDENTITY f32"), "Mismatch")
@@ -52,8 +69,8 @@ class FunctionalPolicyTest(unittest.TestCase):
             self.assertEqual(self.alu(one, one + 3, op), "Mismatch")
         self.assertEqual(self.alu(one, one + 8, "RECIP_IEEE"), "Equivalent")
         self.assertEqual(self.alu(one, one + 9, "RECIP_IEEE"), "Mismatch")
-        self.assertEqual(self.alu(0, f32(2 ** -20), "SIN"), "Equivalent")
-        self.assertEqual(self.alu(0, f32(2 ** -19), "SIN"), "Mismatch")
+        self.assertEqual(self.alu(0, f32(2**-20), "SIN"), "Equivalent")
+        self.assertEqual(self.alu(0, f32(2**-19), "SIN"), "Mismatch")
         self.assertEqual(self.alu(one, one + 1, notes=["diagnostic"]), "Review")
         self.assertEqual(self.alu(one, one + 1, timing=True), "Review")
         self.assertEqual(self.alu(one, one + 1, status=1), "Blocked")
@@ -62,8 +79,10 @@ class FunctionalPolicyTest(unittest.TestCase):
         self.assertEqual(self.alu(0, 1, int_result=True), "Mismatch")
 
     def test_mixed_lanes(self):
-        for name, suite, meta, lane in [("MUL_LIT", "holdout_alu_gaps", dict(kind="gap", int_result=True), 2),
-                                        ("CUBE", "alu", dict(kind="reduction", int_result=False), 3)]:
+        for name, suite, meta, lane in [
+            ("MUL_LIT", "holdout_alu_gaps", dict(kind="gap", int_result=True), 2),
+            ("CUBE", "alu", dict(kind="reduction", int_result=False), 3),
+        ]:
             ref = dict(status=0, words=[f32(1)] * 4)
             got = dict(status=0, words=[f32(1) + 1] + [f32(1)] * 3)
             self.assertEqual(self.policy.score(suite, 0, {}, dict(name=name), meta, ref, got, []), "Equivalent")
@@ -73,8 +92,9 @@ class FunctionalPolicyTest(unittest.TestCase):
     def texture(self, ref, got, fmt=1, op="LD", suite="tex_format", result="float", **sampler):
         case = dict(name="test", bindings=[Binding(2, 0)], samplers=[Sampler(2, sampler_words(**sampler))])
         data = dict(textures=[SimpleNamespace(fmt=fmt)])
-        return self.policy.score(suite, 0, data, case, dict(result=result, op=op), dict(status=0, words=ref),
-                                 dict(status=0, words=got), [])
+        return self.policy.score(
+            suite, 0, data, case, dict(result=result, op=op), dict(status=0, words=ref), dict(status=0, words=got), []
+        )
 
     def test_point_decode_and_integer_results(self):
         one = f32(1)
@@ -93,10 +113,16 @@ class FunctionalPolicyTest(unittest.TestCase):
         self.assertEqual(self.texture([0], [1], result="uint"), "Mismatch")
 
     def test_filtered_every_channel_and_border(self):
-        for op, sampler in [("SAMPLE_L", dict(mip=2)), ("SAMPLE", dict(aniso=1)),
-                            ("SAMPLE_C_LZ", {}), ("SAMPLE_LZ", dict(mag=1))]:
+        for op, sampler in [
+            ("SAMPLE_L", dict(mip=2)),
+            ("SAMPLE", dict(aniso=1)),
+            ("SAMPLE_C_LZ", {}),
+            ("SAMPLE_LZ", dict(mag=1)),
+        ]:
+
             def score(ref, got, fmt=0x1A):
                 return self.texture(ref, got, fmt, op, "holdout_tex_address", **sampler)
+
             ref = [0, f32(0.25), f32(0.5), f32(1)] * 1024
             got = [f32(1 / 256), *ref[1:]]
             self.assertEqual(score(ref, got), "Equivalent")
@@ -113,8 +139,10 @@ class FunctionalPolicyTest(unittest.TestCase):
         def score(x, y, fmt=0x1A, suite="packed_export", depth=0):
             def output(words):
                 return dict(status=0, target=words, readback=b"")
+
             meta = dict(target_format=fmt, regions=[("target", 32)], samples=1, depth_format=depth)
             return self.policy.score(suite, 0, {}, dict(name="test", readbacks=[]), meta, output(x), output(y), [])
+
         self.assertEqual(score([0x7F7F7F7F], [0x807E807E]), "Equivalent")
         self.assertEqual(score([0x00FF], [0x0100]), "Mismatch")
         self.assertEqual(score([0], [2]), "Mismatch")
@@ -133,8 +161,18 @@ class FunctionalPolicyTest(unittest.TestCase):
         def score(a, b):
             def output(x, y):
                 return dict(status=0, target=[], readback=struct.pack("<2I", x, y))
-            return self.policy.score("variable", 2, {}, dict(name="case", readbacks=[(0, 0, 8)]),
-                                     dict(regions=[("buffer", "bytes")]), output(0, 0), output(a, b), [])
+
+            return self.policy.score(
+                "variable",
+                2,
+                {},
+                dict(name="case", readbacks=[(0, 0, 8)]),
+                dict(regions=[("buffer", "bytes")]),
+                output(0, 0),
+                output(a, b),
+                [],
+            )
+
         self.assertEqual(score(0, 1), "Review")
         self.assertEqual(score(1, 1), "Mismatch")
         choices = stride_choices(struct.pack(">64I", *range(64)), 3)
@@ -142,12 +180,26 @@ class FunctionalPolicyTest(unittest.TestCase):
         self.assertEqual(choices[52], {63})
 
     def test_gate_hardware_and_diagnostic_scope(self):
-        row = dict(state="improved", lost_samples=0, changed_misses=0, new_notes=0,
-                   before="Mismatch", after="Equivalent", config="radv_direct", suite="alu", index=0)
+        row = dict(
+            state="improved",
+            lost_samples=0,
+            changed_misses=0,
+            new_notes=0,
+            before="Mismatch",
+            after="Equivalent",
+            config="radv_direct",
+            suite="alu",
+            index=0,
+        )
         self.assertFalse(needs_review(row))
         self.assertFalse(needs_review(row | dict(before="Exact match", state="regressed", lost_samples=1)))
-        for change in (dict(before="Exact match", after="Review"), dict(lost_samples=1, after="Mismatch"),
-                       dict(changed_misses=1, after="Mismatch"), dict(new_notes=1), dict(state="status changed")):
+        for change in (
+            dict(before="Exact match", after="Review"),
+            dict(lost_samples=1, after="Mismatch"),
+            dict(changed_misses=1, after="Mismatch"),
+            dict(new_notes=1),
+            dict(state="status changed"),
+        ):
             self.assertTrue(needs_review(row | change))
         self.assertEqual(len(HARDWARE_CONFIGS), 6)
         diagnostic = row | dict(config="lavapipe_direct", after="Blocked", state="status changed")

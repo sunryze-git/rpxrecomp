@@ -90,18 +90,42 @@ class Alu:
 
     def encode(self, last):
         s = list(self.srcs) + [Src(SRC_0)] * (3 - len(self.srcs))
-        w0 = ((s[0].sel & 0x1FF) | (int(s[0].rel) << 9) | ((s[0].chan & 3) << 10) | (int(s[0].neg) << 12)
-              | ((s[1].sel & 0x1FF) << 13) | (int(s[1].rel) << 22) | ((s[1].chan & 3) << 23) | (int(s[1].neg) << 25)
-              | ((self.index_mode & 7) << 26) | ((self.pred_sel & 3) << 29) | (int(last) << 31))
+        w0 = (
+            (s[0].sel & 0x1FF)
+            | (int(s[0].rel) << 9)
+            | ((s[0].chan & 3) << 10)
+            | (int(s[0].neg) << 12)
+            | ((s[1].sel & 0x1FF) << 13)
+            | (int(s[1].rel) << 22)
+            | ((s[1].chan & 3) << 23)
+            | (int(s[1].neg) << 25)
+            | ((self.index_mode & 7) << 26)
+            | ((self.pred_sel & 3) << 29)
+            | (int(last) << 31)
+        )
         tail = ((self.dst & 0x7F) << 21) | (int(self.dst_rel) << 28) | ((self.chan & 3) << 29) | (int(self.clamp) << 31)
         if self.op3:
             if s[0].abs or s[1].abs or s[2].abs:
                 raise ValueError("OP3 has no ABS modifier")
-            w1 = ((s[2].sel & 0x1FF) | (int(s[2].rel) << 9) | ((s[2].chan & 3) << 10) | (int(s[2].neg) << 12)
-                  | ((self.op & 0x1F) << 13) | tail)
+            w1 = (
+                (s[2].sel & 0x1FF)
+                | (int(s[2].rel) << 9)
+                | ((s[2].chan & 3) << 10)
+                | (int(s[2].neg) << 12)
+                | ((self.op & 0x1F) << 13)
+                | tail
+            )
         else:
-            w1 = (int(s[0].abs) | (int(s[1].abs) << 1) | (int(self.update_exec) << 2) | (int(self.update_pred) << 3)
-                  | (int(self.write) << 4) | ((self.omod & 3) << 5) | ((self.op & 0x7FF) << 7) | tail)
+            w1 = (
+                int(s[0].abs)
+                | (int(s[1].abs) << 1)
+                | (int(self.update_exec) << 2)
+                | (int(self.update_pred) << 3)
+                | (int(self.write) << 4)
+                | ((self.omod & 3) << 5)
+                | ((self.op & 0x7FF) << 7)
+                | tail
+            )
         return w0, w1
 
 
@@ -191,8 +215,13 @@ def fixture_groups(width, height):
     # coordinates in R1 with LOD 0 and clear R0. The console's SPI position input stayed empty.
     hw, hh = f32(width / 2), f32(height / 2)
     return [
-        group(op3(0x10, 1, 0, gpr(0, 0), lit(0), lit(0)), op3(0x10, 1, 1, gpr(0, 1), lit(2), lit(1)),
-              op2(0x19, 1, 2, const(SRC_0)), op2(0x19, 1, 3, const(SRC_0)), literals=[hw, hh, f32(-height / 2)]),
+        group(
+            op3(0x10, 1, 0, gpr(0, 0), lit(0), lit(0)),
+            op3(0x10, 1, 1, gpr(0, 1), lit(2), lit(1)),
+            op2(0x19, 1, 2, const(SRC_0)),
+            op2(0x19, 1, 3, const(SRC_0)),
+            literals=[hw, hh, f32(-height / 2)],
+        ),
         group(op2(0x14, 1, 0, gpr(1, 0)), op2(0x14, 1, 1, gpr(1, 1))),
         group(*(op2(0x19, 0, k, const(SRC_0)) for k in range(4)), op2(0x6B, 1, 0, gpr(1, 0))),
         group(op2(0x6B, 1, 1, gpr(1, 1))),
@@ -242,8 +271,17 @@ class PixelRegs:
         num_input_cntl, input_cntl0 = 1, 0x8A
         cb_shader_mask, cb_shader_control = 0xF, 1
         db_shader_control = 0x10 | (0x40 if self.kill else 0)
-        return [sq_pgm_resources_ps, sq_pgm_exports_ps, spi_ps_in_control_0, spi_ps_in_control_1,
-                num_input_cntl, input_cntl0, cb_shader_mask, cb_shader_control, db_shader_control]
+        return [
+            sq_pgm_resources_ps,
+            sq_pgm_exports_ps,
+            spi_ps_in_control_0,
+            spi_ps_in_control_1,
+            num_input_cntl,
+            input_cntl0,
+            cb_shader_mask,
+            cb_shader_control,
+            db_shader_control,
+        ]
 
 
 @dataclass
@@ -316,14 +354,15 @@ def read_suite(path):
         pos += 4 * n
     cases = []
     for _ in range(ncases):
-        name = data[pos:pos + 48].split(b"\0")[0].decode()
+        name = data[pos : pos + 48].split(b"\0")[0].decode()
         pos += 48
         w, h, fmt, b0, b1 = struct.unpack_from("<IIIII", data, pos)
         pos += 20 + 36
         (n,) = struct.unpack_from("<I", data, pos)
         pos += 4 + 4 * n
-        cases.append({"name": name, "width": w, "height": h, "out_format": fmt,
-                      "blobs": [b for b in (b0, b1) if b != NO_BLOB]})
+        cases.append(
+            {"name": name, "width": w, "height": h, "out_format": fmt, "blobs": [b for b in (b0, b1) if b != NO_BLOB]}
+        )
     return {"crc": zlib.crc32(data), "blobs": blobs, "cases": cases}
 
 
@@ -342,8 +381,7 @@ def read_results(path):
         n = w * h * 4
         if pos + 4 * n > len(data):
             raise ValueError(f"{path}: truncated at case {len(cases)}")
-        cases.append({"status": status, "width": w, "height": h,
-                      "words": struct.unpack_from(f"<{n}I", data, pos)})
+        cases.append({"status": status, "width": w, "height": h, "words": struct.unpack_from(f"<{n}I", data, pos)})
         pos += 4 * n
     return {"crc": crc, "cases": cases}
 
@@ -358,6 +396,7 @@ DEFAULT_COMP_MAP = 0x00010203
 def offset_tile(mode, shift=0, swizzle=0):
     """Tile mode word of a texture without data. Each element holds its own byte offset >> shift in the tiled surface."""
     return mode | 0x100 | shift << 9 | swizzle << 16
+
 
 # TEX instructions.
 TEX_LD, TEX_GET_RESINFO, TEX_GET_NUM_SAMPLES, TEX_GET_LOD = 0x03, 0x04, 0x05, 0x06
@@ -385,9 +424,38 @@ def format_bits(fmt):
     return 32
 
 
-_CHANNELS = {0x01: 1, 0x02: 2, 0x05: 1, 0x06: 1, 0x07: 2, 0x08: 3, 0x0A: 4, 0x0B: 4, 0x0C: 4, 0x0D: 1, 0x0E: 1,
-             0x0F: 2, 0x10: 2, 0x11: 2, 0x16: 3, 0x19: 4, 0x1A: 4, 0x1B: 4, 0x1C: 2, 0x1D: 2, 0x1E: 2, 0x1F: 4,
-             0x20: 4, 0x22: 4, 0x23: 4, 0x31: 4, 0x32: 4, 0x33: 4, 0x34: 1, 0x35: 2}
+_CHANNELS = {
+    0x01: 1,
+    0x02: 2,
+    0x05: 1,
+    0x06: 1,
+    0x07: 2,
+    0x08: 3,
+    0x0A: 4,
+    0x0B: 4,
+    0x0C: 4,
+    0x0D: 1,
+    0x0E: 1,
+    0x0F: 2,
+    0x10: 2,
+    0x11: 2,
+    0x16: 3,
+    0x19: 4,
+    0x1A: 4,
+    0x1B: 4,
+    0x1C: 2,
+    0x1D: 2,
+    0x1E: 2,
+    0x1F: 4,
+    0x20: 4,
+    0x22: 4,
+    0x23: 4,
+    0x31: 4,
+    0x32: 4,
+    0x33: 4,
+    0x34: 1,
+    0x35: 2,
+}
 
 
 def format_channels(fmt):
@@ -412,6 +480,7 @@ def level_extent(dim, width, height, depth, level, fmt):
 @dataclass
 class Texture:
     """A linear texture. data holds every level, each slice of it and each row, tightly packed."""
+
     dim: int
     fmt: int
     width: int
@@ -448,14 +517,37 @@ class Tex:
 
     def words(self):
         nx, ny, nz, nw = (int(bool(n)) for n in self.normalized)
-        w0 = ((self.op & 0x1F) | (int(self.frac_mode) << 5) | (int(self.whole_quad) << 7)
-              | ((self.resource & 0xFF) << 8) | ((self.src & 0x7F) << 16))
+        w0 = (
+            (self.op & 0x1F)
+            | (int(self.frac_mode) << 5)
+            | (int(self.whole_quad) << 7)
+            | ((self.resource & 0xFF) << 8)
+            | ((self.src & 0x7F) << 16)
+        )
         d = self.dst_sel
-        w1 = ((self.dst & 0x7F) | (d[0] << 9) | (d[1] << 12) | (d[2] << 15) | (d[3] << 18)
-              | ((self.lod_bias & 0x7F) << 21) | (nx << 28) | (ny << 29) | (nz << 30) | (nw << 31))
+        w1 = (
+            (self.dst & 0x7F)
+            | (d[0] << 9)
+            | (d[1] << 12)
+            | (d[2] << 15)
+            | (d[3] << 18)
+            | ((self.lod_bias & 0x7F) << 21)
+            | (nx << 28)
+            | (ny << 29)
+            | (nz << 30)
+            | (nw << 31)
+        )
         o, s = self.offset, self.src_sel
-        w2 = ((o[0] & 31) | ((o[1] & 31) << 5) | ((o[2] & 31) << 10) | ((self.sampler & 31) << 15)
-              | (s[0] << 20) | (s[1] << 23) | (s[2] << 26) | (s[3] << 29))
+        w2 = (
+            (o[0] & 31)
+            | ((o[1] & 31) << 5)
+            | ((o[2] & 31) << 10)
+            | ((self.sampler & 31) << 15)
+            | (s[0] << 20)
+            | (s[1] << 23)
+            | (s[2] << 26)
+            | (s[3] << 29)
+        )
         return [w0, w1 & 0xFFFFFFFF, w2 & 0xFFFFFFFF, 0]
 
 
@@ -466,7 +558,7 @@ def program(parts):
         if kind == "alu":
             expanded += [("alu", c) for c in clauses(items)]
         else:
-            expanded += [("tex", items[i:i + 8]) for i in range(0, len(items), 8)]
+            expanded += [("tex", items[i : i + 8]) for i in range(0, len(items), 8)]
     cf_slots = len(expanded) + 1
     addr = cf_slots + (cf_slots & 1)
     cf, code = [], []
@@ -507,19 +599,51 @@ class Binding:
     comp_map: int = DEFAULT_COMP_MAP
 
     def words(self):
-        return [self.unit, self.texture, self.fmt, self.first_mip, self.num_mips, self.first_slice,
-                self.num_slices, self.comp_map]
+        return [
+            self.unit,
+            self.texture,
+            self.fmt,
+            self.first_mip,
+            self.num_mips,
+            self.first_slice,
+            self.num_slices,
+            self.comp_map,
+        ]
 
 
 CLAMP_WRAP, CLAMP_MIRROR, CLAMP_LAST, CLAMP_MIRROR_ONCE = range(4)
 CLAMP_HALF_BORDER, CLAMP_MIRROR_ONCE_HALF_BORDER, CLAMP_BORDER, CLAMP_MIRROR_ONCE_BORDER = range(4, 8)
 
 
-def sampler_words(clamp=(CLAMP_LAST,) * 3, mag=0, min=0, z=0, mip=0, aniso=0, border=0, compare=0,
-                  min_lod=0, max_lod=0x3FF, bias=0, w0=0, w2=0x80000000):
+def sampler_words(
+    clamp=(CLAMP_LAST,) * 3,
+    mag=0,
+    min=0,
+    z=0,
+    mip=0,
+    aniso=0,
+    border=0,
+    compare=0,
+    min_lod=0,
+    max_lod=0x3FF,
+    bias=0,
+    w0=0,
+    w2=0x80000000,
+):
     """SQ_TEX_SAMPLER_WORD0-2. LODs and bias are raw fixed point in 64ths; w0 and w2 add other bits."""
-    word0 = (clamp[0] | (clamp[1] << 3) | (clamp[2] << 6) | (mag << 9) | (min << 12) | (z << 15) | (mip << 17)
-             | (aniso << 19) | (border << 22) | (compare << 26) | w0)
+    word0 = (
+        clamp[0]
+        | (clamp[1] << 3)
+        | (clamp[2] << 6)
+        | (mag << 9)
+        | (min << 12)
+        | (z << 15)
+        | (mip << 17)
+        | (aniso << 19)
+        | (border << 22)
+        | (compare << 26)
+        | w0
+    )
     word1 = (min_lod & 0x3FF) | ((max_lod & 0x3FF) << 10) | ((bias & 0xFFF) << 20)
     return [word0 & 0xFFFFFFFF, word1, w2 & 0xFFFFFFFF]
 
@@ -580,11 +704,11 @@ def read_tex_suite(data):
     for _ in range(ntex):
         dim, fmt, w, h, d, mips, tile, size = struct.unpack_from("<8I", data, pos)
         pos += 32
-        textures.append(Texture(dim, fmt, w, h, d, mips, data[pos:pos + size], tile))
+        textures.append(Texture(dim, fmt, w, h, d, mips, data[pos : pos + size], tile))
         pos += size + (-size % 4)
     cases = []
     for _ in range(ncases):
-        name = data[pos:pos + 48].split(b"\0")[0].decode()
+        name = data[pos : pos + 48].split(b"\0")[0].decode()
         pos += 48
         w, h, fmt, nbind, nsamp = struct.unpack_from("<5I", data, pos)
         pos += 20 + 36
@@ -597,8 +721,9 @@ def read_tex_suite(data):
         pos += 32 * nsamp
         (n,) = struct.unpack_from("<I", data, pos)
         pos += 4 + 4 * n
-        cases.append({"name": name, "width": w, "height": h, "out_format": fmt, "bindings": bindings,
-                      "samplers": samplers})
+        cases.append(
+            {"name": name, "width": w, "height": h, "out_format": fmt, "bindings": bindings, "samplers": samplers}
+        )
     return {"crc": zlib.crc32(data), "version": version, "textures": textures, "cases": cases}
 
 
@@ -617,34 +742,56 @@ SWAP_NONE, SWAP_8IN16, SWAP_8IN32, SWAP_8IN64 = 0, 1, 2, 3
 VERTEX_BUFFER_ID = 160  # VTX BUFFER_ID of vertex buffer 0
 
 # Ops of a version 3 case, applied in order inside the case's display list. Argument counts follow.
-OP_ATTRIB = 1           # index, slot, offset, size, stride: GX2SetAttribBuffer
-OP_DRAW = 2             # mode, count, first vertex, instances, first instance: GX2DrawEx or GX2DrawEx2
-OP_DRAW_INDEXED = 3     # mode, count, index type, slot, offset, base vertex, instances, first instance
-OP_DRAW_IMMEDIATE = 4   # mode, count, index type, slot, offset, instances: GX2DrawIndexedImmediateEx
-OP_RESTART = 5          # index: GX2SetPrimitiveRestartIndex
-OP_SO_BUFFER = 6        # index, slot, offset, size, stride, context slot, context offset: GX2SetStreamOutBuffer
-OP_SO_CONTEXT = 7       # index, reset: GX2SetStreamOutContext
-OP_SO_SAVE = 8          # index: GX2SaveStreamOutContext
-OP_SO_ENABLE = 9        # enable: GX2SetStreamOutEnable
-OP_SO_DRAW = 10         # mode, slot, context slot, stride: GX2DrawStreamOut of that buffer and context
-OP_QUERY_BEGIN = 11     # type, slot, offset: GX2QueryBegin
-OP_QUERY_END = 12       # type, slot, offset: GX2QueryEnd
-OP_CLIP = 13            # rasterize, zclip: GX2SetRasterizerClipControl
-OP_RESOURCE = 14        # resource, slot, offset, words 1 to 6: SET_RESOURCE with word 0 the slot's GPU address
-OP_CONTEXT_REG = 15     # register address, value: SET_CONTEXT_REG
-OP_POINT_SIZE = 16      # width, height (float bits): GX2SetPointSize
-OP_POINT_LIMITS = 17    # min, max (float bits): GX2SetPointLimits
-OP_INVALIDATE = 18      # mode, slot: GX2Invalidate of the whole slot
-OP_SYNC = 19            # ends the display list here, runs it and waits for GX2DrawDone
-OP_DEPTH = 20           # depth slot, GX2 surface format
-OP_TARGET = 21          # first op only, GX2 color format and tile mode
-OP_MSAA = 22            # color slot, auxiliary slot, log2(samples)
-OP_RESOLVE = 23         # resolve the multisample buffer to the regular target
-OP_GEOMETRY = 24        # ES, GS, copy, two ring slots, ES/vertex strides, max vertices, output primitive
-OP_ARGS = {OP_ATTRIB: 5, OP_DRAW: 5, OP_DRAW_INDEXED: 8, OP_DRAW_IMMEDIATE: 6, OP_RESTART: 1, OP_SO_BUFFER: 7,
-           OP_SO_CONTEXT: 2, OP_SO_SAVE: 1, OP_SO_ENABLE: 1, OP_SO_DRAW: 4, OP_QUERY_BEGIN: 3, OP_QUERY_END: 3,
-           OP_CLIP: 2, OP_RESOURCE: 9, OP_CONTEXT_REG: 2, OP_POINT_SIZE: 2, OP_POINT_LIMITS: 2,
-           OP_INVALIDATE: 2, OP_SYNC: 0, OP_DEPTH: 2, OP_TARGET: 2, OP_MSAA: 3, OP_RESOLVE: 0, OP_GEOMETRY: 9}
+OP_ATTRIB = 1  # index, slot, offset, size, stride: GX2SetAttribBuffer
+OP_DRAW = 2  # mode, count, first vertex, instances, first instance: GX2DrawEx or GX2DrawEx2
+OP_DRAW_INDEXED = 3  # mode, count, index type, slot, offset, base vertex, instances, first instance
+OP_DRAW_IMMEDIATE = 4  # mode, count, index type, slot, offset, instances: GX2DrawIndexedImmediateEx
+OP_RESTART = 5  # index: GX2SetPrimitiveRestartIndex
+OP_SO_BUFFER = 6  # index, slot, offset, size, stride, context slot, context offset: GX2SetStreamOutBuffer
+OP_SO_CONTEXT = 7  # index, reset: GX2SetStreamOutContext
+OP_SO_SAVE = 8  # index: GX2SaveStreamOutContext
+OP_SO_ENABLE = 9  # enable: GX2SetStreamOutEnable
+OP_SO_DRAW = 10  # mode, slot, context slot, stride: GX2DrawStreamOut of that buffer and context
+OP_QUERY_BEGIN = 11  # type, slot, offset: GX2QueryBegin
+OP_QUERY_END = 12  # type, slot, offset: GX2QueryEnd
+OP_CLIP = 13  # rasterize, zclip: GX2SetRasterizerClipControl
+OP_RESOURCE = 14  # resource, slot, offset, words 1 to 6: SET_RESOURCE with word 0 the slot's GPU address
+OP_CONTEXT_REG = 15  # register address, value: SET_CONTEXT_REG
+OP_POINT_SIZE = 16  # width, height (float bits): GX2SetPointSize
+OP_POINT_LIMITS = 17  # min, max (float bits): GX2SetPointLimits
+OP_INVALIDATE = 18  # mode, slot: GX2Invalidate of the whole slot
+OP_SYNC = 19  # ends the display list here, runs it and waits for GX2DrawDone
+OP_DEPTH = 20  # depth slot, GX2 surface format
+OP_TARGET = 21  # first op only, GX2 color format and tile mode
+OP_MSAA = 22  # color slot, auxiliary slot, log2(samples)
+OP_RESOLVE = 23  # resolve the multisample buffer to the regular target
+OP_GEOMETRY = 24  # ES, GS, copy, two ring slots, ES/vertex strides, max vertices, output primitive
+OP_ARGS = {
+    OP_ATTRIB: 5,
+    OP_DRAW: 5,
+    OP_DRAW_INDEXED: 8,
+    OP_DRAW_IMMEDIATE: 6,
+    OP_RESTART: 1,
+    OP_SO_BUFFER: 7,
+    OP_SO_CONTEXT: 2,
+    OP_SO_SAVE: 1,
+    OP_SO_ENABLE: 1,
+    OP_SO_DRAW: 4,
+    OP_QUERY_BEGIN: 3,
+    OP_QUERY_END: 3,
+    OP_CLIP: 2,
+    OP_RESOURCE: 9,
+    OP_CONTEXT_REG: 2,
+    OP_POINT_SIZE: 2,
+    OP_POINT_LIMITS: 2,
+    OP_INVALIDATE: 2,
+    OP_SYNC: 0,
+    OP_DEPTH: 2,
+    OP_TARGET: 2,
+    OP_MSAA: 3,
+    OP_RESOLVE: 0,
+    OP_GEOMETRY: 9,
+}
 QUERY_STREAMOUT_STATS = 3  # GX2_QUERY_TYPE_STREAMOUT_STATS_GPU
 PRIM_POINTS, PRIM_LINES, PRIM_LINE_STRIP, PRIM_TRIANGLES, PRIM_TRIANGLE_FAN, PRIM_TRIANGLE_STRIP = 1, 2, 3, 4, 5, 6
 PRIM_RECTS, PRIM_LINE_LOOP, PRIM_QUADS, PRIM_QUAD_STRIP = 17, 18, 19, 20
@@ -654,6 +801,7 @@ INDEX_U16_LE, INDEX_U32_LE, INDEX_U16, INDEX_U32 = 0, 1, 4, 9
 @dataclass
 class Vtx:
     """One VTX instruction. dst is the semantic ID for SEMANTIC, the GPR for FETCH."""
+
     dst: int
     fmt: int
     buffer: int = VERTEX_BUFFER_ID
@@ -674,13 +822,34 @@ class Vtx:
     dst_rel: bool = False
 
     def words(self):
-        w0 = ((self.inst & 31) | ((self.fetch_type & 3) << 5) | ((self.buffer & 0xFF) << 8)
-              | ((self.src_gpr & 0x7F) << 16) | ((self.src_sel & 3) << 24) | ((self.mega_count & 63) << 26))
+        w0 = (
+            (self.inst & 31)
+            | ((self.fetch_type & 3) << 5)
+            | ((self.buffer & 0xFF) << 8)
+            | ((self.src_gpr & 0x7F) << 16)
+            | ((self.src_sel & 3) << 24)
+            | ((self.mega_count & 63) << 26)
+        )
         s = self.sel
-        w1 = ((self.dst & 0xFF) | (int(self.dst_rel) << 7) | (s[0] << 9) | (s[1] << 12) | (s[2] << 15) | (s[3] << 18)
-              | (int(self.use_const) << 21) | ((self.fmt & 63) << 22) | ((self.num & 3) << 28)
-              | (int(self.signed) << 30) | (int(self.srf) << 31))
-        w2 = (self.offset & 0xFFFF) | ((self.endian & 3) << 16) | (int(self.no_stride) << 18) | (int(self.mega_fetch) << 19)
+        w1 = (
+            (self.dst & 0xFF)
+            | (int(self.dst_rel) << 7)
+            | (s[0] << 9)
+            | (s[1] << 12)
+            | (s[2] << 15)
+            | (s[3] << 18)
+            | (int(self.use_const) << 21)
+            | ((self.fmt & 63) << 22)
+            | ((self.num & 3) << 28)
+            | (int(self.signed) << 30)
+            | (int(self.srf) << 31)
+        )
+        w2 = (
+            (self.offset & 0xFFFF)
+            | ((self.endian & 3) << 16)
+            | (int(self.no_stride) << 18)
+            | (int(self.mega_fetch) << 19)
+        )
         return [w0 & 0xFFFFFFFF, w1 & 0xFFFFFFFF, w2, 0]
 
 
@@ -694,7 +863,7 @@ def cf_vtx(addr, count, inst=CF_VTX, barrier=True):
 def fetch_program(fetches):
     """Fetch shader as GX2InitFetchShaderEx lays it out: VTX_TC clauses of up to 16 fetches without
     BARRIER, then RETURN."""
-    chunks = [fetches[i:i + 16] for i in range(0, len(fetches), 16)] or [[]]
+    chunks = [fetches[i : i + 16] for i in range(0, len(fetches), 16)] or [[]]
     cf_slots = len(chunks) + 1
     addr = cf_slots + (cf_slots & 1)
     cf, code = [], []
@@ -711,6 +880,7 @@ def fetch_program(fetches):
 @dataclass
 class Export:
     """CF_ALLOC_EXPORT. A memory export uses ("stream", n) or ("ring", 0)."""
+
     kind: object
     gpr: int
     base: int = 0
@@ -723,14 +893,34 @@ class Export:
 
     def words(self, done, end):
         if isinstance(self.kind, tuple):
-            w0 = (self.base & 0x1FFF) | ((self.mem_type & 3) << 13) | ((self.gpr & 0x7F) << 15) | ((self.elem_size & 3) << 30)
-            w1 = ((self.array_size & 0xFFF) | ((self.mask & 15) << 12) | (((self.burst - 1) & 15) << 17)
-                  | ((CF_MEM_RING if self.kind[0] == "ring" else CF_MEM_STREAM0 + self.kind[1]) << 23))
+            w0 = (
+                (self.base & 0x1FFF)
+                | ((self.mem_type & 3) << 13)
+                | ((self.gpr & 0x7F) << 15)
+                | ((self.elem_size & 3) << 30)
+            )
+            w1 = (
+                (self.array_size & 0xFFF)
+                | ((self.mask & 15) << 12)
+                | (((self.burst - 1) & 15) << 17)
+                | ((CF_MEM_RING if self.kind[0] == "ring" else CF_MEM_STREAM0 + self.kind[1]) << 23)
+            )
         else:
-            w0 = (self.base & 0x1FFF) | ((self.kind & 3) << 13) | ((self.gpr & 0x7F) << 15) | ((self.elem_size & 3) << 30)
+            w0 = (
+                (self.base & 0x1FFF)
+                | ((self.kind & 3) << 13)
+                | ((self.gpr & 0x7F) << 15)
+                | ((self.elem_size & 3) << 30)
+            )
             s = self.sel
-            w1 = (s[0] | (s[1] << 3) | (s[2] << 6) | (s[3] << 9) | (((self.burst - 1) & 15) << 17)
-                  | ((CF_EXPORT_DONE if done else CF_EXPORT) << 23))
+            w1 = (
+                s[0]
+                | (s[1] << 3)
+                | (s[2] << 6)
+                | (s[3] << 9)
+                | (((self.burst - 1) & 15) << 17)
+                | ((CF_EXPORT_DONE if done else CF_EXPORT) << 23)
+            )
         return [w0 & 0xFFFFFFFF, (w1 | (int(end) << 21) | BARRIER) & 0xFFFFFFFF]
 
 
@@ -742,7 +932,7 @@ def vertex_program(parts):
         if part[0] == "alu":
             expanded += [("alu", c) for c in clauses(part[1])]
         elif part[0] == "vtx":
-            expanded += [("vtx", part[1][i:i + 16]) for i in range(0, len(part[1]), 16)]
+            expanded += [("vtx", part[1][i : i + 16]) for i in range(0, len(part[1]), 16)]
         else:
             expanded.append(part)
     exports = [i for i, p in enumerate(expanded) if p[0] == "export"]
@@ -776,6 +966,7 @@ def vertex_program(parts):
 @dataclass
 class VertexRegs:
     """GX2VertexShader regs, in its field order."""
+
     num_gprs: int = 16
     stack: int = 1
     primitive_id: int = 0
@@ -791,9 +982,20 @@ class VertexRegs:
     def words(self):
         ids = list(self.out_ids) + [0xFFFFFFFF] * (10 - len(self.out_ids))
         sem = list(self.semantics) + [0xFF] * (32 - len(self.semantics))
-        out = [self.num_gprs | (self.stack << 8), self.primitive_id, max(self.param_exports - 1, 0) << 1,
-               len(self.out_ids), *ids, self.vs_out_cntl, 0xFFFFFFFF, len(self.semantics), *sem,
-               self.strmout_buffer_en, self.reuse_block, self.reuse_depth]
+        out = [
+            self.num_gprs | (self.stack << 8),
+            self.primitive_id,
+            max(self.param_exports - 1, 0) << 1,
+            len(self.out_ids),
+            *ids,
+            self.vs_out_cntl,
+            0xFFFFFFFF,
+            len(self.semantics),
+            *sem,
+            self.strmout_buffer_en,
+            self.reuse_block,
+            self.reuse_depth,
+        ]
         assert len(out) == 52
         return out + [int(any(self.strides)), *self.strides]
 
@@ -801,6 +1003,7 @@ class VertexRegs:
 @dataclass
 class PixelRegs41:
     """GX2PixelShader regs, in its field order: one flat interpolant per entry of inputs."""
+
     num_gprs: int = 8
     stack: int = 1
     inputs: list = field(default_factory=lambda: [0])  # semantic ID per interpolant
@@ -823,6 +1026,7 @@ class PixelRegs41:
 @dataclass
 class Slot:
     """A memory range of a case. Bytes from the blob, the rest filled with the fill word."""
+
     size: int
     blob: int = NO_BLOB
     fill: int = SENTINEL
@@ -831,6 +1035,7 @@ class Slot:
 @dataclass
 class FetchStream:
     """GX2AttribStream."""
+
     location: int
     buffer: int
     offset: int
@@ -841,8 +1046,16 @@ class FetchStream:
     endian: int = 3  # GX2_ENDIAN_SWAP_DEFAULT
 
     def words(self):
-        return [self.location, self.buffer, self.offset, self.format, self.per_instance, self.divisor, self.mask,
-                self.endian]
+        return [
+            self.location,
+            self.buffer,
+            self.offset,
+            self.format,
+            self.per_instance,
+            self.divisor,
+            self.mask,
+            self.endian,
+        ]
 
 
 @dataclass
@@ -913,11 +1126,11 @@ def read_vtx_suite(data):
     pos, blobs = 48, []
     for _ in range(nblobs):
         (n,) = struct.unpack_from("<I", data, pos)
-        blobs.append(data[pos + 4:pos + 4 + n])
+        blobs.append(data[pos + 4 : pos + 4 + n])
         pos += 4 + n + (-n % 4)
     cases = []
     for _ in range(ncases):
-        name = data[pos:pos + 48].split(b"\0")[0].decode()
+        name = data[pos : pos + 48].split(b"\0")[0].decode()
         pos += 48
         w, h, nslots, nread = struct.unpack_from("<4I", data, pos)
         pos += 16
@@ -941,9 +1154,21 @@ def read_vtx_suite(data):
         (nops,) = struct.unpack_from("<I", data, pos)
         ops = list(struct.unpack_from(f"<{nops}I", data, pos + 4))
         pos += 4 + 4 * nops
-        cases.append({"name": name, "width": w, "height": h, "slots": slots, "readbacks": reads,
-                      "divisors": [d0, d1][:ndiv], "streams": streams, "fetch": fs, "vs_regs": vs_regs, "vs": vs,
-                      "ops": ops})
+        cases.append(
+            {
+                "name": name,
+                "width": w,
+                "height": h,
+                "slots": slots,
+                "readbacks": reads,
+                "divisors": [d0, d1][:ndiv],
+                "streams": streams,
+                "fetch": fs,
+                "vs_regs": vs_regs,
+                "vs": vs,
+                "ops": ops,
+            }
+        )
     return {"crc": zlib.crc32(data), "version": VTX_FORMAT_VERSION, "blobs": blobs, "cases": cases}
 
 
@@ -978,8 +1203,19 @@ def read_vtx_results(path):
         target = list(struct.unpack_from(f"<{w * h * 4}I", data, pos))
         pos += 16 * w * h
         (n,) = struct.unpack_from("<I", data, pos)
-        readback = data[pos + 4:pos + 4 + n]
+        readback = data[pos + 4 : pos + 4 + n]
         pos += 4 + n + (-n % 4)
-        cases.append({"status": status, "width": w, "height": h, "target": target, "readback": readback,
-                      "fetch": words(), "commands": words(), "segments": words(), "addresses": words()})
+        cases.append(
+            {
+                "status": status,
+                "width": w,
+                "height": h,
+                "target": target,
+                "readback": readback,
+                "fetch": words(),
+                "commands": words(),
+                "segments": words(),
+                "addresses": words(),
+            }
+        )
     return {"crc": crc, "context": context, "cases": cases}

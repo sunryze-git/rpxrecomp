@@ -49,8 +49,8 @@ struct ScreenLayout {
 // With both screens, swap puts the GamePad first (left or top) and gamepad_scale sizes its picture
 // against the TV's, from a fraction of it up to equal.
 inline ScreenLayout screen_layout(SDL_Point tv_size, SDL_Point drc_size, int pixel_width, int pixel_height,
-                                  Arrangement arrangement = Arrangement::Auto,
-                                  bool swap = false, double gamepad_scale = 1) {
+                                  Arrangement arrangement = Arrangement::Auto, bool swap = false,
+                                  double gamepad_scale = 1) {
     ScreenLayout layout{};
     layout.pixel_width = pixel_width;
     layout.pixel_height = pixel_height;
@@ -72,8 +72,8 @@ inline ScreenLayout screen_layout(SDL_Point tv_size, SDL_Point drc_size, int pix
     const int gap = std::min(kScreenGap, std::min(pixel_width, pixel_height) / 8);
     double row_width = std::min((pixel_width - gap) / (1 + scale), pixel_height / std::max(tv_ratio, drc_ratio));
     double stack_width = std::min(double(pixel_width), (pixel_height - gap) / (tv_ratio + drc_ratio));
-    bool side_by_side = arrangement == Arrangement::Auto ? row_width >= stack_width
-                                                          : arrangement == Arrangement::SideBySide;
+    bool side_by_side =
+        arrangement == Arrangement::Auto ? row_width >= stack_width : arrangement == Arrangement::SideBySide;
     int w = (int)(side_by_side ? row_width : stack_width);
     const int drc_width = std::max(1, (int)(w * scale));
     layout.tv = SDL_Rect{0, 0, w, (int)(w * aspect_height(tv_size))};

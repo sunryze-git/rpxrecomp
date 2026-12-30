@@ -1,5 +1,5 @@
-#include "gx2_vk_scan.h"
 #include "gx2.h"
+#include "gx2_vk_scan.h"
 #include <algorithm>
 #include <sys/mman.h>
 
@@ -10,12 +10,16 @@ namespace {
 class GuestMemory {
     static constexpr size_t size = uint64_t{1} << 32;
     void *base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
 public:
     GuestMemory() {
         if (base == MAP_FAILED) throw std::runtime_error("reserve guest scan fixture memory");
         ppc_mem = static_cast<uint8_t *>(base);
     }
-    ~GuestMemory() { ppc_mem = nullptr; munmap(base, size); }
+    ~GuestMemory() {
+        ppc_mem = nullptr;
+        munmap(base, size);
+    }
 };
 
 gx2::Surface scan_surface(uint32_t address, uint32_t width) {

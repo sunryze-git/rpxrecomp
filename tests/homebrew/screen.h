@@ -23,8 +23,7 @@ static void show_result(const char *name, bool passed) {
             if (pad.trigger & VPAD_BUTTON_A) pressed = true;
             VPADTouchData point;
             VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_854X480, &point, &pad.tpNormal);
-            if (point.touched && point.x >= 400 && point.x < 454 && point.y >= 215 && point.y < 265)
-                touched = true;
+            if (point.touched && point.x >= 400 && point.x < 454 && point.y >= 215 && point.y < 265) touched = true;
         }
         for (int i = 0; i < 2; ++i) {
             OSScreenID id = screens[i];

@@ -33,8 +33,12 @@ HLE(WPADInit) {
     if (g_initialized.load(std::memory_order_relaxed)) return;
     // padscore 0x0200d5b8 supplies these four bytes if the UC read fails.
     auto &db = ucdb();
-    db.seed("rmtCfg", {{"sensitivity", UcType::UnsignedByte, {2}}, {"sbPos", UcType::UnsignedByte, {1}},
-                       {"volume", UcType::UnsignedByte, {63}}, {"vibrator", UcType::UnsignedByte, {1}}}, "7777");
+    db.seed("rmtCfg",
+            {{"sensitivity", UcType::UnsignedByte, {2}},
+             {"sbPos", UcType::UnsignedByte, {1}},
+             {"volume", UcType::UnsignedByte, {63}},
+             {"vibrator", UcType::UnsignedByte, {1}}},
+            "7777");
     g_dpd_sensitivity = std::clamp<unsigned>(db.read("rmtCfg.sensitivity", 1)[0], 1, 5);
     g_sensor_bar_position = std::min<unsigned>(db.read("rmtCfg.sbPos", 1)[0], 1);
     g_speaker_volume = std::min<unsigned>(db.read("rmtCfg.volume", 1)[0], 127);

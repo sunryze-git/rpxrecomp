@@ -1,11 +1,11 @@
 #pragma once
-#include <vulkan/vulkan.hpp>
-#include <shaderc/shaderc.hpp>
 #include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <shaderc/shaderc.hpp>
+#include <vulkan/vulkan.hpp>
 
 namespace native_probe {
 using namespace vk;
@@ -14,8 +14,7 @@ using namespace std;
 static uint32_t memory_type(PhysicalDevice gpu, MemoryRequirements req, MemoryPropertyFlags flags) {
     auto memory = gpu.getMemoryProperties();
     for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
-        if ((req.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags)
-            return i;
+        if ((req.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) return i;
     throw runtime_error("no suitable memory type");
 }
 
@@ -60,7 +59,10 @@ struct Context {
         PhysicalDeviceDynamicRenderingFeatures dynamic(true, &maint);
         const char *extension = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
         DeviceCreateInfo di;
-        di.setQueueCreateInfos(queue_info).setPEnabledFeatures(&features).setPNext(&dynamic).setPEnabledExtensionNames(extension);
+        di.setQueueCreateInfos(queue_info)
+            .setPEnabledFeatures(&features)
+            .setPNext(&dynamic)
+            .setPEnabledExtensionNames(extension);
         PhysicalDeviceTransformFeedbackFeaturesEXT xfb(true);
         PhysicalDeviceProvokingVertexFeaturesEXT last(true);
         const char *extensions[] = {VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME};

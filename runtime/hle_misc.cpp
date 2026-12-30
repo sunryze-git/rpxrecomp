@@ -25,7 +25,7 @@ HLE_UNLOCKED(_SYSGetSystemApplicationTitleId) {
 }
 
 // Other titles cannot be started, so a launch request does nothing.
-#define SYS_LAUNCH_UNSUPPORTED(name)                                  \
+#define SYS_LAUNCH_UNSUPPORTED(name) \
     HLE(name) { log_line("%s: launching titles is not supported", #name); }
 SYS_LAUNCH_UNSUPPORTED(SYSLaunchMenu)
 SYS_LAUNCH_UNSUPPORTED(SYSLaunchSettings)

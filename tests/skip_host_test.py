@@ -1,5 +1,6 @@
 """RPX_SKIP_HOST=1 builds a bundle without building the host, on Linux and for Windows. A stand-in compiler
 names the target, and make only prints its commands."""
+
 import os
 import pathlib
 import subprocess
@@ -13,7 +14,11 @@ with tempfile.TemporaryDirectory() as scratch:
         (scratch / name).touch()
     host = scratch / "host"
     host.mkdir()
-    environment = {key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "HOST", "RUNTIME", "CAFE")}
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "HOST", "RUNTIME", "CAFE")
+    }
 
     def commands(rules, target, skip):
         compiler = scratch / target
@@ -21,8 +26,13 @@ with tempfile.TemporaryDirectory() as scratch:
         compiler.chmod(0o755)
         makefile = scratch / "Makefile"
         makefile.write_text(f"RUNTIME := {RUNTIME}\nCODE :=\ninclude {RUNTIME / rules}\n")
-        run = subprocess.run(["make", "-n", f"CC={compiler}", f"CLANG={compiler}", f"HOST={host}", "all"], cwd=scratch, text=True,
-                             env={**environment, "RPX_SKIP_HOST": skip}, capture_output=True)
+        run = subprocess.run(
+            ["make", "-n", f"CC={compiler}", f"CLANG={compiler}", f"HOST={host}", "all"],
+            cwd=scratch,
+            text=True,
+            env={**environment, "RPX_SKIP_HOST": skip},
+            capture_output=True,
+        )
         return run.returncode, run.stdout + run.stderr
 
     library = host / "libcafe.dll.a"

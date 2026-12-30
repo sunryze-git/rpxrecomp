@@ -1,4 +1,5 @@
 """Windows dependency failures should be reported before CMake or the compiler runs."""
+
 import io
 from pathlib import Path
 import shutil

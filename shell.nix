@@ -3,7 +3,7 @@
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
     cargo rustc pkg-config gnumake spirv-tools cmake ninja qt6.wrapQtAppsHook
-    ccache sccache
+    ccache sccache ruff
     (python3.withPackages (ps: [ ps.pillow ]))
   ] ++
     lib.optionals stdenv.hostPlatform.isLinux [ mold ] ++

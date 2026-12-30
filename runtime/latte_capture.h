@@ -86,7 +86,8 @@ public:
     void finish();
 
 private:
-    template <class T> void record(CaptureKind kind, const T &head, std::span<const uint8_t> bytes = {});
+    template<class T>
+    void record(CaptureKind kind, const T &head, std::span<const uint8_t> bytes = {});
     void put(std::span<const uint8_t> bytes); // padded to 8 bytes
     void discard();
     std::string path, partial;
@@ -97,17 +98,17 @@ private:
 
 // Calls found(address, bytes) for each run of 64-byte pieces in the page-aligned range where now
 // differs from before. The bytes are a copy: another thread can change now during the scan.
-template <class Found>
+template<class Found>
 void changed_pieces(const uint8_t *now, const uint8_t *before, MappedRange range, Found &&found) {
     constexpr uint32_t kPiece = 64, kPage = 4096, kBlock = 1u << 20;
     alignas(kPiece) uint8_t copy[kPage];
     for (uint64_t block = range.begin; block < range.end; block += kBlock) {
-        const uint64_t end = std::min<uint64_t>(block+kBlock,range.end);
-        if (!std::memcmp(now+block,before+block,end-block)) continue;
+        const uint64_t end = std::min<uint64_t>(block + kBlock, range.end);
+        if (!std::memcmp(now + block, before + block, end - block)) continue;
         for (uint64_t page = block; page < end; page += kPage) {
-            if (!std::memcmp(now+page,before+page,kPage)) continue;
-            std::memcpy(copy,now+page,kPage);
-            auto same = [&](uint32_t at) { return !std::memcmp(copy+at,before+page+at,kPiece); };
+            if (!std::memcmp(now + page, before + page, kPage)) continue;
+            std::memcpy(copy, now + page, kPage);
+            auto same = [&](uint32_t at) { return !std::memcmp(copy + at, before + page + at, kPiece); };
             for (uint32_t at = 0; at < kPage;) {
                 if (same(at)) {
                     at += kPiece;
@@ -115,7 +116,7 @@ void changed_pieces(const uint8_t *now, const uint8_t *before, MappedRange range
                 }
                 const uint32_t first = at;
                 while (at < kPage && !same(at)) at += kPiece;
-                found(uint32_t(page+first),std::span<const uint8_t>(copy+first,at-first));
+                found(uint32_t(page + first), std::span<const uint8_t>(copy + first, at - first));
             }
         }
     }
@@ -147,7 +148,8 @@ public:
 
 private:
     enum class State { Waiting, Recording, Done } state = State::Waiting;
-    template <class Write> void write(Write &&body);
+    template<class Write>
+    void write(Write &&body);
     void release();
     std::string path;
     uint32_t first_frame = 0, frame_count = 300, shown = 0, recorded = 0;

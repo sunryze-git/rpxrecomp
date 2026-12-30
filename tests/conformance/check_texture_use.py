@@ -23,9 +23,11 @@ FIELDS = ("color", "blend", "positive", "threshold", "alpha", "lookup")
 def control():
     values = [v for y in range(4) for x in range(4) for v in (x / 4, y / 4, 0.5, 1)]
     # Opaque alpha makes the blended channel identical to the source.
-    return (tuple(map(f32, values)),
-            tuple(round(v * 255) * 257 + (v > 0) * 65536 + (v >= 0.5) * 131072 for v in values),
-            tuple(min(255, int(v * 256)) for v in values))
+    return (
+        tuple(map(f32, values)),
+        tuple(round(v * 255) * 257 + (v > 0) * 65536 + (v >= 0.5) * 131072 for v in values),
+        tuple(min(255, int(v * 256)) for v in values),
+    )
 
 
 def measure(expected, actual):
@@ -57,8 +59,14 @@ def measure(expected, actual):
                 counts["alpha"] += i % 4 == 3
         counts["lookup"] += lookup[i] != new_lookup[i]
         changed += a != b or lookup[i] != new_lookup[i]
-    return dict(words=len(raw), raw_differences=mismatches, within_byte=small, changed=changed,
-                max_color_or_blend=peak, **counts)
+    return dict(
+        words=len(raw),
+        raw_differences=mismatches,
+        within_byte=small,
+        changed=changed,
+        max_color_or_blend=peak,
+        **counts,
+    )
 
 
 def inspect(root, gate, path):
@@ -81,7 +89,7 @@ def inspect(root, gate, path):
         for j in range(0, len(meta), 3):
             row = meta[j]
             index = row["source_index"]
-            outputs = tuple(draw["words"] for draw in draws[j:j + 3])
+            outputs = tuple(draw["words"] for draw in draws[j : j + 3])
             diagnostic = any(notes.get(k) for k in range(j, j + 3))
             if index == -1:
                 if outputs != control() or diagnostic:
@@ -96,9 +104,16 @@ def inspect(root, gate, path):
                 if reference[index] != outputs:
                     raise ValueError(f"{source} {index}: unstable GX2 capture")
                 continue
-            yield dict(suite=source, index=index, name=row["operation"], category=row["category"],
-                       config=cfg, diagnostic=diagnostic, raw_changed=outputs[0] != previous[index]["words"],
-                       **measure(reference[index], outputs))
+            yield dict(
+                suite=source,
+                index=index,
+                name=row["operation"],
+                category=row["category"],
+                config=cfg,
+                diagnostic=diagnostic,
+                raw_changed=outputs[0] != previous[index]["words"],
+                **measure(reference[index], outputs),
+            )
 
 
 def summarize(rows):
@@ -119,9 +134,16 @@ def summarize(rows):
             verdict = "One code only"
         else:
             verdict = "Observable difference"
-        yield dict(suite=key[0], index=key[1], name=group[0]["name"], category=group[0]["category"],
-                   verdict=verdict, within_byte=small, max_color_or_blend=peak,
-                   differences=" ".join(changed))
+        yield dict(
+            suite=key[0],
+            index=key[1],
+            name=group[0]["name"],
+            category=group[0]["category"],
+            verdict=verdict,
+            within_byte=small,
+            max_color_or_blend=peak,
+            differences=" ".join(changed),
+        )
 
 
 def main():

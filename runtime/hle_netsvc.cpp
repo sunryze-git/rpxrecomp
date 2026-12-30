@@ -64,9 +64,7 @@ HLE(CloseAll__Q2_2nn2acFv) {
     RETURN(kSuccess);
 }
 HLE(Connect__Q2_2nn2acFv) { RETURN(ac_connect()); }
-HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
-    RETURN(valid_id(ARG(0)) ? ac_connect() : kAcInvalidArgument);
-}
+HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(valid_id(ARG(0)) ? ac_connect() : kAcInvalidArgument); }
 HLE(ConnectWithRetry__Q2_2nn2acFv) { RETURN(ac_connect()); }
 HLE(ACInitialize) { impl_Initialize__Q2_2nn2acFv(c); }
 HLE(ACFinalize) { impl_Finalize__Q2_2nn2acFv(c); }
@@ -104,9 +102,7 @@ HLE(GetAssignedPreferedDns__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::hos
 HLE(GetAssignedAlternativeDns__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().dns[1])); }
 HLE(ACConnectAsync) { RETURN(ac_connect()); }
 HLE(ConnectAsync__Q2_2nn2acFv) { RETURN(ac_connect()); }
-HLE(ConnectAsync__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
-    RETURN(valid_id(ARG(0)) ? ac_connect() : kAcInvalidArgument);
-}
+HLE(ConnectAsync__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(valid_id(ARG(0)) ? ac_connect() : kAcInvalidArgument); }
 HLE(IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType) {
     if (!ARG(0)) RETURN(kAcInvalidArgument);
     st8(ARG(0), net::connected());
@@ -292,8 +288,8 @@ HLE(GetDaemonStatus__Q2_2nn3ndmFPQ4_2nn3ndm7IDaemon6StatusQ4_2nn3ndm4Cafe10Daemo
     if (ARG(0)) {
         uint32_t daemon = ARG(1);
         uint32_t status = (daemon < 32 && (g_ndm_all_suspended || (g_ndm_suspended_mask & (1u << daemon))))
-            ? kNdmStatusSuspended
-            : kNdmStatusIdle;
+                              ? kNdmStatusSuspended
+                              : kNdmStatusIdle;
         st32(ARG(0), status);
     }
     RETURN(kSuccess);

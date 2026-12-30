@@ -9,12 +9,15 @@ static UniqueShaderModule shader(Device device, const string &kind, const string
     if (kind == "vertex") {
         source += "layout(location=0) in " + prefix + "vec4 value;\nvoid main(){";
     } else {
-        source += "layout(binding=1) uniform " + prefix + "sampler2D img;\n"
+        source += "layout(binding=1) uniform " + prefix +
+                  "sampler2D img;\n"
                   "layout(push_constant) uniform Grid { int width; };\n"
-                  "void main(){ ivec2 p=ivec2(gl_VertexIndex%width,gl_VertexIndex/width); " + prefix + "vec4 value=";
+                  "void main(){ ivec2 p=ivec2(gl_VertexIndex%width,gl_VertexIndex/width); " +
+                  prefix + "vec4 value=";
         if (kind == "load") source += "texelFetch(img,p,0);";
-        else source += "textureLod(img,(vec2(p)+" + string(kind == "linear" ? "vec2(1,0.75)" : "vec2(0.5)") +
-                       ")/vec2(textureSize(img,0)),0);";
+        else
+            source += "textureLod(img,(vec2(p)+" + string(kind == "linear" ? "vec2(1,0.75)" : "vec2(0.5)") +
+                      ")/vec2(textureSize(img,0)),0);";
     }
     source += "result[gl_VertexIndex]=" + string(prefix.empty() ? "floatBitsToUint" : "uvec4") +
               "(value); gl_Position=vec4(0,0,0,1); gl_PointSize=1; }";
@@ -36,8 +39,12 @@ static UniquePipeline pipeline(Device device, PipelineLayout layout, ShaderModul
     rs.lineWidth = 1;
     PipelineRenderingCreateInfo rendering;
     GraphicsPipelineCreateInfo ci;
-    ci.setStages(stage).setPVertexInputState(&vi).setPInputAssemblyState(&ia).setPRasterizationState(&rs)
-      .setLayout(layout).setPNext(&rendering);
+    ci.setStages(stage)
+        .setPVertexInputState(&vi)
+        .setPInputAssemblyState(&ia)
+        .setPRasterizationState(&rs)
+        .setLayout(layout)
+        .setPNext(&rendering);
     return device.createGraphicsPipelineUnique({}, ci).value;
 }
 
@@ -60,7 +67,8 @@ int main(int argc, char **argv) try {
     auto descriptors = device->createDescriptorPoolUnique({{}, 1, sizes});
     auto set = device->allocateDescriptorSets({*descriptors, *set_layout}).front();
     DescriptorBufferInfo output(*dst.buffer, 0, capacity);
-    device->updateDescriptorSets(WriteDescriptorSet(set, 0, 0, 1, DescriptorType::eStorageBuffer, nullptr, &output), {});
+    device->updateDescriptorSets(WriteDescriptorSet(set, 0, 0, 1, DescriptorType::eStorageBuffer, nullptr, &output),
+                                 {});
     map<string, UniqueShaderModule> modules;
     map<pair<string, Format>, UniquePipeline> pipelines;
     string id, file, kind, type, swizzle;
@@ -83,8 +91,8 @@ int main(int argc, char **argv) try {
         auto &pipe = pipelines[{key, attribute}];
         if (!pipe) pipe = pipeline(*device, *layout, *module, attribute);
         ifstream input(file, ios::binary | ios::ate);
-        if (!input || input.tellg() <= 0 || input.tellg() > streamoff(capacity) ||
-            !x || !y || uint64_t(x) * y > capacity / 16 || swizzle.size() != 4)
+        if (!input || input.tellg() <= 0 || input.tellg() > streamoff(capacity) || !x || !y ||
+            uint64_t(x) * y > capacity / 16 || swizzle.size() != 4)
             throw runtime_error("invalid input for " + id);
         auto bytes = input.tellg();
         input.seekg(0);
@@ -108,8 +116,8 @@ int main(int argc, char **argv) try {
             constexpr auto color = ImageAspectFlagBits::eColor;
             ImageSubresourceRange range(color, 0, 1, 0, 1);
             auto sel = [&](int i) { return ComponentSwizzle(swizzle[i] - '0'); };
-            view = device->createImageViewUnique({{}, *image, ImageViewType::e2D, fmt,
-                                                  {sel(0), sel(1), sel(2), sel(3)}, range});
+            view = device->createImageViewUnique(
+                {{}, *image, ImageViewType::e2D, fmt, {sel(0), sel(1), sel(2), sel(3)}, range});
             SamplerCreateInfo si;
             si.magFilter = si.minFilter = kind == "linear" ? Filter::eLinear : Filter::eNearest;
             si.addressModeU = si.addressModeV = si.addressModeW = SamplerAddressMode::eClampToEdge;
@@ -118,14 +126,19 @@ int main(int argc, char **argv) try {
             constexpr auto sampled = ImageLayout::eShaderReadOnlyOptimal;
             ImageMemoryBarrier barrier({}, AccessFlagBits::eTransferWrite, ImageLayout::eUndefined, transfer,
                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *image, range);
-            cmd.pipelineBarrier(PipelineStageFlagBits::eTopOfPipe, PipelineStageFlagBits::eTransfer, {}, {}, {}, barrier);
+            cmd.pipelineBarrier(PipelineStageFlagBits::eTopOfPipe, PipelineStageFlagBits::eTransfer, {}, {}, {},
+                                barrier);
             BufferImageCopy copy(0, 0, 0, {color, 0, 0, 1}, {}, ci.extent);
             cmd.copyBufferToImage(*src.buffer, *image, transfer, copy);
-            barrier.setOldLayout(transfer).setNewLayout(sampled).setSrcAccessMask(AccessFlagBits::eTransferWrite)
-                   .setDstAccessMask(AccessFlagBits::eShaderRead);
-            cmd.pipelineBarrier(PipelineStageFlagBits::eTransfer, PipelineStageFlagBits::eVertexShader, {}, {}, {}, barrier);
+            barrier.setOldLayout(transfer)
+                .setNewLayout(sampled)
+                .setSrcAccessMask(AccessFlagBits::eTransferWrite)
+                .setDstAccessMask(AccessFlagBits::eShaderRead);
+            cmd.pipelineBarrier(PipelineStageFlagBits::eTransfer, PipelineStageFlagBits::eVertexShader, {}, {}, {},
+                                barrier);
             DescriptorImageInfo descriptor(*sampler, *view, sampled);
-            device->updateDescriptorSets(WriteDescriptorSet(set, 1, 0, 1, DescriptorType::eCombinedImageSampler, &descriptor), {});
+            device->updateDescriptorSets(
+                WriteDescriptorSet(set, 1, 0, 1, DescriptorType::eCombinedImageSampler, &descriptor), {});
         }
         cmd.beginRendering(RenderingInfo({}, {{0, 0}, {1, 1}}, 1));
         cmd.bindPipeline(PipelineBindPoint::eGraphics, *pipe);

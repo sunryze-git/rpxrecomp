@@ -49,11 +49,17 @@ struct Interrupt {
 bool const render = latte::render_enabled();
 
 struct Driver {
-    latte::Processor cp{mapped_memory, gpu_clock, render ? latte::render_draw : nullptr,
-                        render ? latte::invalidate_textures : nullptr, render ? latte::wait_work : nullptr,
-                        render ? latte::sample_occlusion : nullptr, render ? latte::submit_work : nullptr,
-                        render ? latte::completed_work : nullptr, render ? latte::invalidate_texture_cache : nullptr,
-                        render ? latte::queue_occlusion : nullptr, render ? latte::stream_callbacks() : latte::StreamCallbacks{}};
+    latte::Processor cp{mapped_memory,
+                        gpu_clock,
+                        render ? latte::render_draw : nullptr,
+                        render ? latte::invalidate_textures : nullptr,
+                        render ? latte::wait_work : nullptr,
+                        render ? latte::sample_occlusion : nullptr,
+                        render ? latte::submit_work : nullptr,
+                        render ? latte::completed_work : nullptr,
+                        render ? latte::invalidate_texture_cache : nullptr,
+                        render ? latte::queue_occlusion : nullptr,
+                        render ? latte::stream_callbacks() : latte::StreamCallbacks{}};
     std::array<Interrupt, 256> handlers{};
     struct Retirement {
         uint64_t stamp, work;
@@ -90,7 +96,10 @@ struct Driver {
     bool signal_ih = false;
     // Only the guest scheduler lock protects the list. The CP samples its minimum
     // while publishing under retire_lock, then wakes the matching contexts outside it.
-    struct Waiter { PPCContext *context; uint64_t goal; };
+    struct Waiter {
+        PPCContext *context;
+        uint64_t goal;
+    };
     std::vector<Waiter> waiters;
     std::atomic<uint64_t> first_goal{0};
     bool signal_stamp = false;
@@ -160,7 +169,7 @@ struct Driver {
         }
         if (capture) [[unlikely]] {
             capture->memory();
-            for (const auto &item : batch) capture->submission(item.flags,item.bytes);
+            for (const auto &item : batch) capture->submission(item.flags, item.bytes);
         }
         for (auto &item : batch) {
             uint64_t stamp = 0;
@@ -175,15 +184,13 @@ struct Driver {
 
     // For the guest's direct register access. While recording, only the worker drains: it finishes the
     // GPU work before the memory scan, and no submission is then queued but not run at a register write.
-    bool drain_for_guest() {
-        return !(capture && capture->recording()) && drain_inbox_locked();
-    }
+    bool drain_for_guest() { return !(capture && capture->recording()) && drain_inbox_locked(); }
 
     // Called with retire_lock held. Interrupt storage is shared across all queued retirements.
     void retire_later(uint64_t stamp, uint64_t work, std::span<const uint32_t> interrupts, bool writebacks) {
         for (auto source : interrupts) pending_interrupts.push_back(source);
-        retirements.push_back({stamp,work,interrupts.size(),writebacks});
-        has_retirements.store(true,std::memory_order_release);
+        retirements.push_back({stamp, work, interrupts.size(), writebacks});
+        has_retirements.store(true, std::memory_order_release);
     }
 
     uint64_t collect() {
@@ -368,7 +375,8 @@ void dispatch_interrupts(PPCContext *c, Driver &d) {
 
 // Host worker thread: runs Latte CP command decoding, Vulkan recording, and scanout off the
 // emulated PPC cores and without holding the global scheduler lock.
-template <bool Capturing> void cp_worker(Process *process) {
+template<bool Capturing>
+void cp_worker(Process *process) {
     Driver &d = *driver;
     if (render) host_cores::prefer_fastest();
     auto gpu = render ? latte::make_work_wait() : nullptr;
@@ -443,8 +451,8 @@ template <bool Capturing> void cp_worker(Process *process) {
                 d.cp_queued_words.store(cp.queued_word_count(), std::memory_order_release);
                 if (state == latte::Result::Fault) {
                     d.cp_faulted.store(true, std::memory_order_release);
-                    fatal("Latte CP %s at %08X, header %08X, retired %llu", cp.error, cp.fault_address,
-                          cp.fault_header, (unsigned long long)cp.retired);
+                    fatal("Latte CP %s at %08X, header %08X, retired %llu", cp.error, cp.fault_address, cp.fault_header,
+                          (unsigned long long)cp.retired);
                 }
                 if (state == latte::Result::Waiting) {
                     waiting = true;
@@ -456,8 +464,7 @@ template <bool Capturing> void cp_worker(Process *process) {
             }
             busy = state == latte::Result::Busy;
             if (trace && cp.retired != before)
-                log_line("Latte retired %llu draws=%llu", (unsigned long long)cp.retired,
-                         (unsigned long long)cp.draws);
+                log_line("Latte retired %llu draws=%llu", (unsigned long long)cp.retired, (unsigned long long)cp.draws);
             if (render && !d.registered_publisher && (cp.draws || cp.has_pending_writes())) {
                 latte::set_work_publisher([] { driver->cp.publish_completed_writes(); });
                 d.registered_publisher = true;
@@ -465,19 +472,19 @@ template <bool Capturing> void cp_worker(Process *process) {
             d.flip_pending_atomic.store(false, std::memory_order_release);
             if constexpr (Capturing) {
                 avm::ScanBuffer scans[2];
-                need_swap = render && avm::scan_buffers(scans) && latte::present_scans(cp,scans);
-                if (need_swap) d.capture->frame(scans,cp);
+                need_swap = render && avm::scan_buffers(scans) && latte::present_scans(cp, scans);
+                if (need_swap) d.capture->frame(scans, cp);
             } else if (render && !need_swap) need_swap = latte::present_scans(cp);
             presented = need_swap;
             while (uint32_t source = cp.take_interrupt()) interrupts.push_back(source);
             const bool overdue = d.deferred_since != std::chrono::steady_clock::time_point{} &&
                                  std::chrono::steady_clock::now() >= d.deferred_since + kMaxDeferral;
             // A waiter can request a flush before its submission reaches this burst.
-            const bool want_flush = d.flush_requested.exchange(false,std::memory_order_acq_rel) ||
-                                    d.first_goal.load() || overdue;
-            const bool can_defer = render && latte::speculative_retirement() && !need_swap &&
-                                   interrupts.empty() && !want_flush;
-            if (cp.retired != before) d.deferred_retired = std::max(d.deferred_retired,cp.retired);
+            const bool want_flush =
+                d.flush_requested.exchange(false, std::memory_order_acq_rel) || d.first_goal.load() || overdue;
+            const bool can_defer =
+                render && latte::speculative_retirement() && !need_swap && interrupts.empty() && !want_flush;
+            if (cp.retired != before) d.deferred_retired = std::max(d.deferred_retired, cp.retired);
             if (can_defer) {
                 if (d.deferred_retired && !cp.has_pending_writes() &&
                     !d.has_retirements.load(std::memory_order_acquire) &&
@@ -488,7 +495,7 @@ template <bool Capturing> void cp_worker(Process *process) {
                     if (d.retirements.empty() && d.retired < d.deferred_retired &&
                         next - done <= kMaxSpeculativeSubmissions) {
                         d.retired = d.deferred_retired;
-                        d.retired_atomic.store(d.retired,std::memory_order_release);
+                        d.retired_atomic.store(d.retired, std::memory_order_release);
                         d.check_waiters();
                     }
                 }
@@ -503,7 +510,7 @@ template <bool Capturing> void cp_worker(Process *process) {
                 if (!need_swap) {
                     {
                         std::lock_guard rg(d.retire_lock);
-                        d.retire_later(retired_after,work,interrupts,cp.has_pending_writes());
+                        d.retire_later(retired_after, work, interrupts, cp.has_pending_writes());
                     }
                     has_retirement = false;
                     if (latte::speculative_retirement()) d.collect();
@@ -519,7 +526,7 @@ template <bool Capturing> void cp_worker(Process *process) {
             if (has_retirement) {
                 std::lock_guard rg(d.retire_lock);
                 if (d.reset_gen == gen_before) {
-                    d.retire_later(retired_after,work,interrupts,writebacks);
+                    d.retire_later(retired_after, work, interrupts, writebacks);
                 }
             }
         }
@@ -536,7 +543,7 @@ template <bool Capturing> void cp_worker(Process *process) {
                     // Images drawn before the window reach the recording through guest memory.
                     std::vector<latte::SavedTarget> targets;
                     if (render) targets = latte::store_targets();
-                    if (d.cp.idle()) d.capture->start(d.cp,targets);
+                    if (d.cp.idle()) d.capture->start(d.cp, targets);
                     d.end_recording();
                 }
             }
@@ -560,8 +567,7 @@ template <bool Capturing> void cp_worker(Process *process) {
         auto ready = [&] {
             // Register reads can move an entire submission into the CP before we wake.
             return !d.inbox.empty() || d.flip_pending || d.flush_requested.load(std::memory_order_acquire) ||
-                   process->exiting.load() ||
-                   (!waiting && d.cp_queued_words.load());
+                   process->exiting.load() || (!waiting && d.cp_queued_words.load());
         };
         if (ready()) continue;
         using Clock = std::chrono::steady_clock;
@@ -615,8 +621,7 @@ void ih_service(PPCContext *c) {
     Driver &d = *driver;
     sched_enter();
     for (;;) {
-        while (!d.has_ready_interrupts.load(std::memory_order_acquire))
-            kernel::wait_event(c, &d.ready_interrupts);
+        while (!d.has_ready_interrupts.load(std::memory_order_acquire)) kernel::wait_event(c, &d.ready_interrupts);
         dispatch_interrupts(c, d);
     }
 }
@@ -633,11 +638,10 @@ void service(PPCContext *c) {
         auto state = cp.pump(65536);
         driver->pumping = false;
         if (trace && cp.retired != before)
-            log_line("Latte retired %llu draws=%llu", (unsigned long long)cp.retired,
-                     (unsigned long long)cp.draws);
+            log_line("Latte retired %llu draws=%llu", (unsigned long long)cp.retired, (unsigned long long)cp.draws);
         if (state == latte::Result::Fault)
-            fatal("Latte CP %s at %08X, header %08X, retired %llu", cp.error, cp.fault_address,
-                  cp.fault_header, (unsigned long long)cp.retired);
+            fatal("Latte CP %s at %08X, header %08X, retired %llu", cp.error, cp.fault_address, cp.fault_header,
+                  (unsigned long long)cp.retired);
         if (render) latte::present(cp);
         if (render && !driver->registered_publisher && (cp.draws || cp.has_pending_writes())) {
             latte::set_work_publisher([] { driver->cp.publish_completed_writes(); });
@@ -649,7 +653,7 @@ void service(PPCContext *c) {
         if (cp.retired != before || !interrupts.empty()) {
             const uint64_t work = render ? latte::submit_work() : 0;
             std::lock_guard rg(driver->retire_lock);
-            driver->retire_later(cp.retired,work,interrupts,cp.has_pending_writes());
+            driver->retire_later(cp.retired, work, interrupts, cp.has_pending_writes());
         }
         driver->end_recording();
         driver->collect();
@@ -660,13 +664,13 @@ void service(PPCContext *c) {
 }
 
 // Only the real TCL's recompiled bodies reference these symbols.
-#define TCL(name) \
-    static void impl_##name(PPCContext *); \
+#define TCL(name)                                \
+    static void impl_##name(PPCContext *);       \
     extern "C" void host_##name(PPCContext *c) { \
-        sched_enter(); \
-        impl_##name(c); \
-        sched_leave(); \
-    } \
+        sched_enter();                           \
+        impl_##name(c);                          \
+        sched_leave();                           \
+    }                                            \
     static void impl_##name(PPCContext *c)
 }
 
@@ -684,11 +688,11 @@ TCL(TCLSubmitToRing) {
         driver->started = true;
         if (render) latte::bind_display_lists(driver->cp);
         driver->capture = latte::Capture::from_environment();
-        driver->host_worker = start_host_worker("Latte CP", driver->capture ? cp_worker<true> : cp_worker<false>,
-                                                [](Process *p) {
-            auto &d = driver.of(*p);
-            d.wake();
-        });
+        driver->host_worker =
+            start_host_worker("Latte CP", driver->capture ? cp_worker<true> : cp_worker<false>, [](Process *p) {
+                auto &d = driver.of(*p);
+                d.wake();
+            });
         if (driver->host_worker) {
             latte::set_cp_lock(lock_cp, unlock_cp);
             avm::set_flip_wake(wake_cp);
@@ -704,8 +708,8 @@ TCL(TCLSubmitToRing) {
         {
             std::lock_guard guard(driver->inbox_lock);
             const size_t used = driver->inbox_words + driver->cp_queued_words.load(std::memory_order_acquire);
-            if (driver->cp_faulted.load(std::memory_order_acquire) || (flags & 0x00800000) ||
-                used >= kRingWords || qwords >= kRingWords - used)
+            if (driver->cp_faulted.load(std::memory_order_acquire) || (flags & 0x00800000) || used >= kRingWords ||
+                qwords >= kRingWords - used)
                 RETURN(kTimeout);
             if (fence) ++driver->next_submitted;
             stamp = driver->next_submitted;
@@ -714,7 +718,7 @@ TCL(TCLSubmitToRing) {
                 item.bytes = std::move(driver->buffers.back());
                 driver->buffers.pop_back();
             }
-            item.bytes.assign(ring,ring+words*4u);
+            item.bytes.assign(ring, ring + words * 4u);
             item.flags = flags;
             driver->inbox_words += qwords;
             driver->notify_locked();
@@ -723,8 +727,9 @@ TCL(TCLSubmitToRing) {
         if (!driver->cp.submit({ring, words * 4u}, flags, stamp)) RETURN(kTimeout);
     }
     if (ARG(3)) st64(ARG(3), stamp);
-    if (trace) log_line("Latte submit %llu words=%u retired=%llu", (unsigned long long)stamp,
-                        words, (unsigned long long)driver->retired_atomic.load(std::memory_order_relaxed));
+    if (trace)
+        log_line("Latte submit %llu words=%u retired=%llu", (unsigned long long)stamp, words,
+                 (unsigned long long)driver->retired_atomic.load(std::memory_order_relaxed));
     RETURN(0);
 }
 TCL(TCLReadTimestamp) {
@@ -768,8 +773,7 @@ TCL(TCLReadRegister) {
     if (ARG(0) >= 0x10000 || !mapped_memory(ARG(1), 4)) RETURN(kInvalid);
     CpGuard guard(driver->cp_lock);
     // Draining advances the ring write index, which can itself satisfy a register wait.
-    if (driver->drain_for_guest() && driver->cp.wait_reason == latte::Processor::Wait::Register)
-        driver->wake();
+    if (driver->drain_for_guest() && driver->cp.wait_reason == latte::Processor::Wait::Register) driver->wake();
     st32(ARG(1), driver->cp.read(ARG(0) * 4));
     RETURN(0);
 }
@@ -777,10 +781,11 @@ TCL(TCLWriteRegister) {
     if (ARG(0) >= 0x10000) RETURN(kInvalid);
     CpGuard guard(driver->cp_lock);
     driver->drain_for_guest();
-    if (driver->capture) driver->capture->write_register(ARG(0) * 4,ARG(1));
+    if (driver->capture) driver->capture->write_register(ARG(0) * 4, ARG(1));
     if (!driver->cp.write(ARG(0) * 4, ARG(1))) RETURN(kInvalid);
-    if (driver->host_worker && (driver->cp.wait_reason == latte::Processor::Wait::Register ||
-                                (ARG(0) == 0xC128 / 4 && (ARG(1) & 0x40000000)))) driver->wake();
+    if (driver->host_worker &&
+        (driver->cp.wait_reason == latte::Processor::Wait::Register || (ARG(0) == 0xC128 / 4 && (ARG(1) & 0x40000000))))
+        driver->wake();
     RETURN(0);
 }
 TCL(TCLGetInfo) {
@@ -837,7 +842,7 @@ TCL(TCLReset) {
         latte::reset_occlusion();
     }
     driver->cp.reset();
-    driver->flush_requested.store(false,std::memory_order_release);
+    driver->flush_requested.store(false, std::memory_order_release);
     driver->deferred_retired = 0;
     {
         std::lock_guard rg(driver->retire_lock);

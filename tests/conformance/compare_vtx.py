@@ -80,7 +80,7 @@ def compare_case(case, meta, console, host):
         w = console["width"]
         target = list(zip(console["target"], host["target"]))
         for p in range(0, len(target), 4):
-            pixel = target[p:p + 4]
+            pixel = target[p : p + 4]
             # No draw reached a pixel the console left at the fill in every channel. The host starts a
             # new render target cleared to zero instead of loading its memory, by design.
             if all(e == SENTINEL and g == 0 for e, g in pixel):
@@ -88,13 +88,12 @@ def compare_case(case, meta, console, host):
                 continue
             for i, (e, g) in enumerate(pixel, p):
                 if e != g:
-                    diffs.append((f"pixel ({i // 4 % w}, {i // 4 // w}).{'xyzw'[i % 4]}", e, g,
-                                  word_class(e, g), None))
+                    diffs.append((f"pixel ({i // 4 % w}, {i // 4 // w}).{'xyzw'[i % 4]}", e, g, word_class(e, g), None))
     regions = [region_kind(r) for r in meta["regions"] if region_kind(r)[1] != "target"]
     pos = 0
     for (label, kind, param), (_, _, size) in zip(regions, case["readbacks"]):
-        e_bytes = console["readback"][pos:pos + size]
-        g_bytes = host["readback"][pos:pos + size]
+        e_bytes = console["readback"][pos : pos + size]
+        g_bytes = host["readback"][pos : pos + size]
         pos += size
         if kind == "query":
             ce, ge = query_counts(e_bytes), query_counts(g_bytes)
@@ -104,8 +103,8 @@ def compare_case(case, meta, console, host):
                 diffs.append((f"{label} decoded", str(ce), str(ge), "query count", None))
             continue
         n = size // 4
-        ew = struct.unpack(f"<{n}I", e_bytes[:4 * n])
-        gw = struct.unpack(f"<{n}I", g_bytes[:4 * n])
+        ew = struct.unpack(f"<{n}I", e_bytes[: 4 * n])
+        gw = struct.unpack(f"<{n}I", g_bytes[: 4 * n])
         if ew == gw:
             continue
         names = lane_names(meta, param // 4) if kind == "stream" else None
@@ -119,7 +118,7 @@ def compare_case(case, meta, console, host):
                 where = f"vertex {rec} {lane}.{'xyzw'[reg % 4]}"
                 # The console fills a component the format lacks from a stored one (k mod n), the host
                 # with 0 or 1.
-                if reg % 4 and reg // 4 < len(names) and g in HOST_MISSING and e in ew[i - reg % 4:i]:
+                if reg % 4 and reg // 4 < len(names) and g in HOST_MISSING and e in ew[i - reg % 4 : i]:
                     cls = "missing component"
             elif kind == "count":
                 where = f"{label} filled dwords"
@@ -147,8 +146,9 @@ def report_suite(name, args, configs, body, summary, lanes):
             hosts[cfg] = (read_vtx_results(path), read_notes(os.path.join(args.host_dir, cfg, name + ".notes")))
     statuses = Counter(STATUS.get(c["status"], str(c["status"])) for c in console["cases"])
     body.append(f"## {name}\n")
-    body.append(f"{len(suite['cases'])} cases; console: " + ", ".join(f"{v} {k}" for k, v in sorted(statuses.items()))
-                + ".\n")
+    body.append(
+        f"{len(suite['cases'])} cases; console: " + ", ".join(f"{v} {k}" for k, v in sorted(statuses.items())) + ".\n"
+    )
     for cfg, (host, _) in hosts.items():
         bad = Counter(STATUS.get(c["status"], str(c["status"])) for c in host["cases"] if c["status"])
         if bad:
@@ -181,7 +181,11 @@ def report_suite(name, args, configs, body, summary, lanes):
         if any(v[0] or v[3] for v in per_cfg.values()) or timing:
             rows.append((n, case["name"], cat, timing, per_cfg))
     if not any(v[0] for row in rows for v in row[4].values()):
-        body.append("Every counted case matches on every configuration." + (" The cases below carry notes." if rows else "") + "\n")
+        body.append(
+            "Every counted case matches on every configuration."
+            + (" The cases below carry notes." if rows else "")
+            + "\n"
+        )
     for n, cname, cat, timing, per_cfg in rows:
         body.append(f"### {n} `{cname}` ({cat}{', timing dependent, not counted' if timing else ''})\n")
         groups = defaultdict(list)
@@ -194,8 +198,11 @@ def report_suite(name, args, configs, body, summary, lanes):
                 body.append(f"- {label}: matches.")
             else:
                 kinds = Counter(d[3] for d in diffs)
-                body.append(f"- {label}: {len(diffs)} differing words ("
-                            + ", ".join(f"{v} {k}" for k, v in kinds.most_common()) + ")")
+                body.append(
+                    f"- {label}: {len(diffs)} differing words ("
+                    + ", ".join(f"{v} {k}" for k, v in kinds.most_common())
+                    + ")"
+                )
                 for where, e, g, _, _ in diffs[:EXAMPLES]:
                     body.append(f"  - {where}: console {fmt(e)}, host {fmt(g)}")
             if background:
@@ -211,14 +218,17 @@ def report_suite(name, args, configs, body, summary, lanes):
 def main():
     args = parse_args(__doc__, "suite names (default: every vtx suite with console results)")
     configs = args.config
-    names = args.suite or sorted(f[:-7] for f in os.listdir(args.console_dir)
-                                 if f.endswith(".result") and f.startswith("vtx_"))
-    out = ["# GX2 vertex fetch and stream-out conformance report\n",
-           "Console results compared bit for bit with the host, which replays the console's GX2 command "
-           "words through the command processor and the Vulkan raster path. Counts are cases with any "
-           "differing word, of the cases the console ran. `host did not write` means the host left the "
-           f"0x{SENTINEL:08X} fill where the console wrote; `host wrote extra` the reverse. Target pixels the console "
-           "left at the fill in every channel and the host at 0 are noted per case, not counted.\n"]
+    names = args.suite or sorted(
+        f[:-7] for f in os.listdir(args.console_dir) if f.endswith(".result") and f.startswith("vtx_")
+    )
+    out = [
+        "# GX2 vertex fetch and stream-out conformance report\n",
+        "Console results compared bit for bit with the host, which replays the console's GX2 command "
+        "words through the command processor and the Vulkan raster path. Counts are cases with any "
+        "differing word, of the cases the console ran. `host did not write` means the host left the "
+        f"0x{SENTINEL:08X} fill where the console wrote; `host wrote extra` the reverse. Target pixels the console "
+        "left at the fill in every channel and the host at 0 are noted per case, not counted.\n",
+    ]
     summary, body, lanes = {}, [], defaultdict(Counter)
     for name in names:
         report_suite(name, args, configs, body, summary, lanes)

@@ -49,7 +49,9 @@ bool g_drc_eye = false;
 
 // The program's vsync callback per output, under g_scan_lock, and whether the thread that runs
 // them has started, under the runtime lock.
-struct Callback { uint32_t function = 0, context = 0; };
+struct Callback {
+    uint32_t function = 0, context = 0;
+};
 struct Vsync {
     std::array<Callback, 4> callbacks[2]{};
     std::array<std::atomic<uint32_t>, 2> drc_connect_callbacks{};
@@ -243,15 +245,13 @@ bool avm::scan_buffers(ScanBuffer (&out)[2]) {
     return true;
 }
 
-void avm::set_flip_wake(void (*wake)()) {
-    g_flip_wake.store(wake, std::memory_order_release);
-}
+void avm::set_flip_wake(void (*wake)()) { g_flip_wake.store(wake, std::memory_order_release); }
 
 // The read and get functions write one value and report success.
-#define AVM_READ(name, field)                                                                  \
-    HLE_UNLOCKED(name) {                                                                       \
-        if (ARG(0)) st32(ARG(0), g_tv.field);                                                  \
-        RETURN(1);                                                                             \
+#define AVM_READ(name, field)                 \
+    HLE_UNLOCKED(name) {                      \
+        if (ARG(0)) st32(ARG(0), g_tv.field); \
+        RETURN(1);                            \
     }
 AVM_READ(AVMReadSystemPortConfig, port)
 AVM_READ(AVMReadSystemVideoResConfig, resolution)
@@ -268,10 +268,10 @@ AVM_READ(AVMGetTVAudioMode, audio)
 AVM_READ(AVMGetDRCSystemAudioMode, drc_audio)
 AVM_READ(AVMGetRCA, rca)
 
-#define AVM_WRITE(name, field)                                                                 \
-    HLE_UNLOCKED(name) {                                                                       \
-        g_tv.field = ARG(0);                                                                   \
-        RETURN(1);                                                                             \
+#define AVM_WRITE(name, field) \
+    HLE_UNLOCKED(name) {       \
+        g_tv.field = ARG(0);   \
+        RETURN(1);             \
     }
 AVM_WRITE(AVMWriteSystemVideoOutConfig, port)
 AVM_WRITE(AVMWriteSystemVideoResConfig, resolution)
@@ -386,12 +386,8 @@ HLE_UNLOCKED(AVMSetDRCScale) {
     RETURN(1);
 }
 
-HLE(AVMSetTVVsyncCallback) {
-    RETURN(set_vsync_callback(kTv, ARG(0), ARG(1)));
-}
-HLE(AVMSetDRCVsyncCallback) {
-    RETURN(set_vsync_callback(kDrc, ARG(0), ARG(1)));
-}
+HLE(AVMSetTVVsyncCallback) { RETURN(set_vsync_callback(kTv, ARG(0), ARG(1))); }
+HLE(AVMSetDRCVsyncCallback) { RETURN(set_vsync_callback(kDrc, ARG(0), ARG(1))); }
 // Scanout uses the host surface directly, without configuring the DC or HDCP.
 HLE_UNLOCKED(AVMSetTVSurfaceMode) { RETURN(0); }
 HLE_UNLOCKED(AVMSetDRCSurfaceMode) { RETURN(0); }
@@ -404,12 +400,8 @@ HLE_UNLOCKED(AVMSetDRCConnectCallback) {
     if (index == 0 && callback) guest_call(c, callback, index, 1);
     RETURN(previous);
 }
-HLE_UNLOCKED(AVMClearTVVsyncCallback) {
-    RETURN(clear_vsync_callback(kTv, ARG(0)));
-}
-HLE_UNLOCKED(AVMClearDRCVsyncCallback) {
-    RETURN(clear_vsync_callback(kDrc, ARG(0)));
-}
+HLE_UNLOCKED(AVMClearTVVsyncCallback) { RETURN(clear_vsync_callback(kTv, ARG(0))); }
+HLE_UNLOCKED(AVMClearDRCVsyncCallback) { RETURN(clear_vsync_callback(kDrc, ARG(0))); }
 
 HLE_UNLOCKED(AVMIsTVFirstFlippDone) {
     std::lock_guard lock(g_scan_lock);
@@ -469,11 +461,26 @@ HLE_UNLOCKED(AVMGetDRCScanMode) {
     RETURN(1);
 }
 
-HLE_UNLOCKED(AVMSetTVScaleParam) { scan_set_size(kTv, ARG(0), ARG(1)); RETURN(1); }
-HLE_UNLOCKED(AVMSetTVBufferAttr) { scan_set_pitch(kTv, ARG(2)); RETURN(1); }
-HLE_UNLOCKED(AVMSetDRCBufferAttr) { scan_set_pitch(kDrc, ARG(2)); RETURN(1); }
-HLE_UNLOCKED(AVMSetTVBufferAttrParam) { scan_set_pitch(kTv, ARG(2)); RETURN(1); }
-HLE_UNLOCKED(AVMSetTVBufferPitch) { scan_set_pitch(kTv, ARG(0)); RETURN(1); }
+HLE_UNLOCKED(AVMSetTVScaleParam) {
+    scan_set_size(kTv, ARG(0), ARG(1));
+    RETURN(1);
+}
+HLE_UNLOCKED(AVMSetTVBufferAttr) {
+    scan_set_pitch(kTv, ARG(2));
+    RETURN(1);
+}
+HLE_UNLOCKED(AVMSetDRCBufferAttr) {
+    scan_set_pitch(kDrc, ARG(2));
+    RETURN(1);
+}
+HLE_UNLOCKED(AVMSetTVBufferAttrParam) {
+    scan_set_pitch(kTv, ARG(2));
+    RETURN(1);
+}
+HLE_UNLOCKED(AVMSetTVBufferPitch) {
+    scan_set_pitch(kTv, ARG(0));
+    RETURN(1);
+}
 // AVM forwards DCGetPitch's status and 14-bit pixel pitch.
 HLE_UNLOCKED(AVMGetTVBufferPitch) {
     std::lock_guard lock(g_scan_lock);
@@ -481,9 +488,18 @@ HLE_UNLOCKED(AVMGetTVBufferPitch) {
     st32(ARG(0), g_scan[kTv].pitch_pixels & 0x3FFF);
     RETURN(0);
 }
-HLE_UNLOCKED(AVMSetDRCBufferPitch) { scan_set_pitch(kDrc, ARG(0)); RETURN(1); }
-HLE_UNLOCKED(AVMSetTVRenderAttr) { scan_set_format(kTv, ARG(0), ARG(1)); RETURN(1); }
-HLE_UNLOCKED(AVMSetDRCRenderAttr) { scan_set_format(kDrc, ARG(0), ARG(1)); RETURN(1); }
+HLE_UNLOCKED(AVMSetDRCBufferPitch) {
+    scan_set_pitch(kDrc, ARG(0));
+    RETURN(1);
+}
+HLE_UNLOCKED(AVMSetTVRenderAttr) {
+    scan_set_format(kTv, ARG(0), ARG(1));
+    RETURN(1);
+}
+HLE_UNLOCKED(AVMSetDRCRenderAttr) {
+    scan_set_format(kDrc, ARG(0), ARG(1));
+    RETURN(1);
+}
 HLE_UNLOCKED(AVMSetDRCScanMode) {
     std::lock_guard lock(g_scan_lock);
     if (ARG(0) != 0 && ARG(0) != 1 && ARG(0) != 3) RETURN(0);

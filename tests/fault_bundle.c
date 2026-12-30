@@ -6,6 +6,4 @@ RecompBundle *fault_test_bundle(void) {
     return &bundle;
 }
 
-void fault_test_read(const uint8_t *memory) {
-    (void)*(volatile const uint8_t *)memory;
-}
+void fault_test_read(const uint8_t *memory) { (void)*(volatile const uint8_t *)memory; }

@@ -1,10 +1,10 @@
 // vpad and padscore: the GamePad, fed by the window. No other controllers are connected. Only the
 // process that holds the foreground gets samples.
 #include "display.h"
+#include "input_recording.h"
 #include "iosu.h"
 #include "kernel.h"
 #include "runtime.h"
-#include "input_recording.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -155,8 +155,8 @@ struct TouchFilter {
                 count = std::min(count + 1, 4);
                 speed += ((point - cur).length() - speed) * 0.2f;
                 Vec3 a = prev - older, b = point - cur;
-                if (count >= 4 && a.length() > 10 && b.length() > 10 &&
-                    a.dot(b) < 0.98f * a.length() * b.length()) jitter += 0.6f;
+                if (count >= 4 && a.length() > 10 && b.length() > 10 && a.dot(b) < 0.98f * a.length() * b.length())
+                    jitter += 0.6f;
             }
             older = prev;
             prev = cur;
@@ -218,9 +218,15 @@ input_recording::Recording &recording() {
 // Everything that looks at the controller goes through here, so a replay sees the recorded order.
 input_recording::Sample read_controller() {
     const auto live = g_input.controller.read();
-    input_recording::Sample sample{g_input.buttons | live.pad.buttons, live.pad.left_x, live.pad.left_y,
-                                   live.pad.right_x, live.pad.right_y, g_input.touched ? 1u : 0u,
-                                   uint32_t(g_input.touch_x), uint32_t(g_input.touch_y), live.motion};
+    input_recording::Sample sample{g_input.buttons | live.pad.buttons,
+                                   live.pad.left_x,
+                                   live.pad.left_y,
+                                   live.pad.right_x,
+                                   live.pad.right_y,
+                                   g_input.touched ? 1u : 0u,
+                                   uint32_t(g_input.touch_x),
+                                   uint32_t(g_input.touch_y),
+                                   live.motion};
     recording().apply(sample);
     return sample;
 }
@@ -304,8 +310,9 @@ HLE(VPADRead) {
         if (kernel::has_home_menu()) {
             iosu::press_home_button(current_process());
         } else {
-            log_line("HOME does nothing in the title: %s", kernel::system_mode() ? "the HOME Menu has no recompiled program"
-                                                                                 : "it runs without the console's system");
+            log_line("HOME does nothing in the title: %s", kernel::system_mode()
+                                                               ? "the HOME Menu has no recompiled program"
+                                                               : "it runs without the console's system");
             display::missing_title(kernel::system_mode() ? kernel::home_menu_title() : 0, true);
         }
     }
@@ -333,8 +340,7 @@ static std::optional<Calibration> touch_calibration(PPCContext *c, bool eeprom) 
         sy2 = panel_y(sy2);
     }
     int dsx = sx - sx2, dsy = sy - sy2;
-    if (std::abs(dx) < 100 || std::abs(dy) < 100 || std::abs(dsx) < 100 || std::abs(dsy) < 100)
-        return std::nullopt;
+    if (std::abs(dx) < 100 || std::abs(dy) < 100 || std::abs(dsx) < 100 || std::abs(dsy) < 100) return std::nullopt;
     float scale_x = std::abs(float(dsx) / dx), scale_y = std::abs(float(dsy) / dy);
     auto offset = [](int raw, int screen, float scale) {
         return int16_t(int(std::fma(float(raw), scale, -float(screen)) / scale));

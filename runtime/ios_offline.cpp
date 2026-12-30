@@ -80,10 +80,8 @@ protected:
             return true;
         }
         if (method != kGetNewsStorage || reply.len < kNewsReply + sizeof news) return false;
-        if (news_registered)
-            memcpy(host(reply.addr + kNewsReply), news, sizeof news);
-        else
-            st32(reply.addr, kNewsStorageNotRegistered);
+        if (news_registered) memcpy(host(reply.addr + kNewsReply), news, sizeof news);
+        else st32(reply.addr, kNewsStorageNotRegistered);
         return true;
     }
 

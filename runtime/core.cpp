@@ -14,8 +14,8 @@
 #include "latte_replay.h"
 #include "package.h"
 #include "platform.h"
-#include "runtime.h"
 #include "rpx_source.h"
+#include "runtime.h"
 #include "swkbd.h"
 #include "title_rules.h"
 #include "ucdb.h"
@@ -25,18 +25,18 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
-#include <strings.h>
 #include <ctime>
 #include <filesystem>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string_view>
+#include <strings.h>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 #if defined(__aarch64__) && defined(__linux__)
@@ -462,8 +462,7 @@ std::vector<MappedRange> mapped_ranges() {
 void mem_commit(uint32_t addr, uint32_t size) {
     uint64_t start = addr & ~0xFFFull;
     uint64_t end = ((uint64_t)addr + size + 0xFFF) & ~0xFFFull;
-    if (!platform::commit(MEM(0) + start, end - start))
-        fatal("cannot commit guest memory at %08X", addr);
+    if (!platform::commit(MEM(0) + start, end - start)) fatal("cannot commit guest memory at %08X", addr);
     Mappings &memory = *g_mappings;
     std::lock_guard lock(memory.lock);
     auto it = memory.ranges.lower_bound(start);
@@ -643,20 +642,17 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
         const RecompImport &import = process.bundle->imports[index];
         if (g_import_trace) {
             uint32_t frame = g_display_frame.load(std::memory_order_relaxed);
-            if (process.upid == kernel::kUpidRoot && g_import_trace->root_poll(import, c, frame, state.fn))
-                return;
+            if (process.upid == kernel::kUpidRoot && g_import_trace->root_poll(import, c, frame, state.fn)) return;
             g_import_trace->record(import, *c, frame, false);
         } else
-            log_line("%s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4],
-                     c->r[5], c->r[6], c->lr);
+            log_line("%s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4], c->r[5],
+                     c->r[6], c->lr);
     }
     state.fn(c);
     if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0)) {
         const RecompImport &import = process.bundle->imports[index];
-        if (g_import_trace)
-            g_import_trace->record(import, *c, g_display_frame.load(std::memory_order_relaxed), true);
-        else
-            log_line("  %s -> %08X", import.name, c->r[3]);
+        if (g_import_trace) g_import_trace->record(import, *c, g_display_frame.load(std::memory_order_relaxed), true);
+        else log_line("  %s -> %08X", import.name, c->r[3]);
     }
 }
 
@@ -805,22 +801,26 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
         char buffer[512] = "";
         switch (*p) {
         case '%': out += '%'; continue;
-        case 'd': case 'i':
+        case 'd':
+        case 'i':
             spec += "lld";
-            snprintf(buffer, sizeof buffer, spec.c_str(), wide ? (long long)args.dword() : (long long)(int32_t)args.word());
+            snprintf(buffer, sizeof buffer, spec.c_str(),
+                     wide ? (long long)args.dword() : (long long)(int32_t)args.word());
             break;
-        case 'u': case 'x': case 'X': case 'o':
+        case 'u':
+        case 'x':
+        case 'X':
+        case 'o':
             spec += "ll";
             spec += *p;
-            snprintf(buffer, sizeof buffer, spec.c_str(), wide ? (unsigned long long)args.dword() : (unsigned long long)args.word());
+            snprintf(buffer, sizeof buffer, spec.c_str(),
+                     wide ? (unsigned long long)args.dword() : (unsigned long long)args.word());
             break;
         case 'c':
             spec += 'c';
             snprintf(buffer, sizeof buffer, spec.c_str(), (int)args.word());
             break;
-        case 'p':
-            snprintf(buffer, sizeof buffer, "%08X", args.word());
-            break;
+        case 'p': snprintf(buffer, sizeof buffer, "%08X", args.word()); break;
         case 's': {
             // Text with a precision need not end in a zero.
             const size_t point = spec.find('.');
@@ -838,13 +838,16 @@ std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
             }
             break;
         }
-        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
+        case 'f':
+        case 'F':
+        case 'e':
+        case 'E':
+        case 'g':
+        case 'G':
             spec += *p;
             snprintf(buffer, sizeof buffer, spec.c_str(), args.real());
             break;
-        default:
-            snprintf(buffer, sizeof buffer, "%%%c", *p);
-            break;
+        default: snprintf(buffer, sizeof buffer, "%%%c", *p); break;
         }
         out += buffer;
     }
@@ -944,7 +947,8 @@ std::string program_path(const std::string &path) {
     std::string found;
     for (const fs::directory_entry &entry : fs::directory_iterator(path, error)) {
         if (entry.path().extension() != platform::kLibrarySuffix) continue;
-        if (!found.empty()) fatal("%s holds more than one %s; name the program", path.c_str(), platform::kLibrarySuffix);
+        if (!found.empty())
+            fatal("%s holds more than one %s; name the program", path.c_str(), platform::kLibrarySuffix);
         found = entry.path().string();
     }
     if (found.empty()) fatal("%s holds no recompiled program (%s)", path.c_str(), platform::kLibrarySuffix);
@@ -978,19 +982,20 @@ const RecompBundle *check_program(void *handle, const std::string &path, std::st
     char text[1024];
     auto bundle = (const RecompBundle *)platform::library_symbol(handle, "recomp_bundle");
     if (!bundle) {
-        snprintf(text, sizeof text, "%s is not a recompiled program: %s", path.c_str(), platform::library_error().c_str());
+        snprintf(text, sizeof text, "%s is not a recompiled program: %s", path.c_str(),
+                 platform::library_error().c_str());
         return error = text, nullptr;
     }
     if (bundle->abi_version != RECOMP_ABI_VERSION) {
-        snprintf(text, sizeof text, "%s was recompiled for runtime ABI %u, this runtime is ABI %u. Rebuild this bundle.", path.c_str(),
+        snprintf(text, sizeof text,
+                 "%s was recompiled for runtime ABI %u, this runtime is ABI %u. Rebuild this bundle.", path.c_str(),
                  bundle->abi_version, RECOMP_ABI_VERSION);
         return error = text, nullptr;
     }
 #ifdef RECOMP_BUILD_ID
     if (auto build_id = (const char *)platform::library_symbol(handle, "recomp_build_id");
         !build_id || strcmp(build_id, RECOMP_BUILD_ID) != 0) {
-        snprintf(text, sizeof text,
-                 "%s was compiled for a different cafe build (%s vs %s); rebuild this bundle",
+        snprintf(text, sizeof text, "%s was compiled for a different cafe build (%s vs %s); rebuild this bundle",
                  path.c_str(), build_id ? build_id : "missing", RECOMP_BUILD_ID);
         return error = text, nullptr;
     }
@@ -1001,7 +1006,8 @@ const RecompBundle *check_program(void *handle, const std::string &path, std::st
         level && !cpu_runs_x86_level(*level)) {
         snprintf(text, sizeof text,
                  "%s was compiled for x86-64-v%u, which this CPU lacks. Rebuild it on this machine, or with "
-                 "MARCH=-march=x86-64 to run anywhere", path.c_str(), *level);
+                 "MARCH=-march=x86-64 to run anywhere",
+                 path.c_str(), *level);
         return error = text, nullptr;
     }
 #elif defined(__aarch64__)
@@ -1009,7 +1015,8 @@ const RecompBundle *check_program(void *handle, const std::string &path, std::st
         level && !cpu_runs_arm64_level(*level)) {
         snprintf(text, sizeof text,
                  "%s was compiled for ARM64 level %u%s, which this host does not support. "
-                 "Rebuild it with MARCH=-march=armv8-a", path.c_str(), *level, *level == 2 ? " (armv8-a+lse)" : "");
+                 "Rebuild it with MARCH=-march=armv8-a",
+                 path.c_str(), *level, *level == 2 ? " (armv8-a+lse)" : "");
         return error = text, nullptr;
     }
 #endif
@@ -1019,7 +1026,8 @@ const RecompBundle *check_program(void *handle, const std::string &path, std::st
     for (uint32_t i = 0; i < bundle->import_count; i++) uses |= is_gx2(bundle->imports[i].lib);
     for (uint32_t i = 1; i < bundle->module_count; i++) has |= is_gx2(bundle->modules[i].name);
     if (uses && !has) {
-        snprintf(text, sizeof text, "%s was compiled without the console's gx2.rpl. Rebuild this bundle.", path.c_str());
+        snprintf(text, sizeof text, "%s was compiled without the console's gx2.rpl. Rebuild this bundle.",
+                 path.c_str());
         return error = text, nullptr;
     }
     return bundle;
@@ -1163,7 +1171,8 @@ std::string system_directory(const char *variable, const char *name) {
 
 // RECOMP_IOSU names the library or its directory.
 std::string iosu_library() {
-    const std::string name = std::string("iosu") + platform::kLibrarySuffix, path = system_directory("RECOMP_IOSU", ("iosu/" + name).c_str());
+    const std::string name = std::string("iosu") + platform::kLibrarySuffix,
+                      path = system_directory("RECOMP_IOSU", ("iosu/" + name).c_str());
     return path.ends_with(platform::kLibrarySuffix) ? path : path + "/" + name;
 }
 
@@ -1413,7 +1422,8 @@ void start_console(const RecompBundle *bundle) {
         bundle = root_program;
         find_titles(true);
         kernel::boot_system({load_title, start_program, coldboot_title, show_process, has_title, default_title,
-                             [](uint64_t title_id) { display::missing_title(title_id, false); }, display::leave, compile_title, uncompiled_title});
+                             [](uint64_t title_id) { display::missing_title(title_id, false); }, display::leave,
+                             compile_title, uncompiled_title});
     }
     // IOSU and the timer can already be running on subsequent launches.
     sched_enter();
@@ -1447,8 +1457,8 @@ std::string title_meta_directory(uint64_t title_id) {
     std::string root = override_root ? override_root : nand_default_root();
     for (const char *titles : {"sys", "usr"}) {
         char path[512];
-        snprintf(path, sizeof path, "%s/mlc/%s/title/%08x/%08x/meta", root.c_str(), titles,
-                 (uint32_t)(title_id >> 32), (uint32_t)title_id);
+        snprintf(path, sizeof path, "%s/mlc/%s/title/%08x/%08x/meta", root.c_str(), titles, (uint32_t)(title_id >> 32),
+                 (uint32_t)title_id);
         struct stat info;
         if (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) return path;
     }
@@ -1660,7 +1670,8 @@ std::string isolate_title(const std::string &program, bool worker) {
     if (program.empty()) folders.bundle_directories = bundle_directories();
     // Cafe's cache, where a game goes that is compiled while the title runs. Access needs a folder that exists.
     std::error_code ignored;
-    if (folders.bundle_directories.size() > 1) std::filesystem::create_directories(folders.bundle_directories.back(), ignored);
+    if (folders.bundle_directories.size() > 1)
+        std::filesystem::create_directories(folders.bundle_directories.back(), ignored);
     folders.bundles = bundle_files(folders.bundle_directories, platform::kLibrarySuffix);
     if (program.empty()) folders.bundles.push_back(program_path(system_directory("RECOMP_ROOT", "root")));
     folders.mods = mods::default_mods_dir(folders.nand);
@@ -1668,11 +1679,13 @@ std::string isolate_title(const std::string &program, bool worker) {
     if (!worker) configure_driver_cache(folders.shader_cache);
     const auto rules = title_rules(folders);
     const std::string error = worker ? isolation::lock_thread(rules) : isolation::lock(rules);
-    if (worker && !error.empty()) return "Cannot restrict guest threads: " + error +
-        ". Turn on Run games without isolation to play offline.";
+    if (worker && !error.empty())
+        return "Cannot restrict guest threads: " + error + ". Turn on Run games without isolation to play offline.";
     if (!error.empty())
-        fatal("cannot isolate titles from this computer: %s. Turn on \"Run games without isolation\" in Cafe's advanced settings, or set "
-              "RECOMP_ISOLATION=0, to run them anyway, without the network.", error.c_str());
+        fatal(
+            "cannot isolate titles from this computer: %s. Turn on \"Run games without isolation\" in Cafe's advanced settings, or set "
+            "RECOMP_ISOLATION=0, to run them anyway, without the network.",
+            error.c_str());
     return {};
 }
 
@@ -1741,9 +1754,12 @@ int runtime_main(int argc, char **argv, const CafeFrontend &frontend) {
     const bool replay = argc > 1 && !strcmp(argv[1], "--latte-replay");
     latte::ReplayOptions replay_options;
     const bool prepare = (argc == 3 || argc == 4) && !strcmp(argv[1], "--prepare-shaders");
-    const unsigned long workers = argc == 4 ? strtoul(argv[3], nullptr, 10) : std::max(1u, std::thread::hardware_concurrency() / 2);
-    if (help || (replay ? !parse_replay(argc, argv, replay_options) : argc > 2 && !prepare) || (prepare && (workers < 1 || workers > 64))) {
-        fprintf(help ? stdout : stderr, "usage: %s [--version | --boot | bundle directory or program .so]\n"
+    const unsigned long workers =
+        argc == 4 ? strtoul(argv[3], nullptr, 10) : std::max(1u, std::thread::hardware_concurrency() / 2);
+    if (help || (replay ? !parse_replay(argc, argv, replay_options) : argc > 2 && !prepare) ||
+        (prepare && (workers < 1 || workers > 64))) {
+        fprintf(help ? stdout : stderr,
+                "usage: %s [--version | --boot | bundle directory or program .so]\n"
                 "       %s --prepare-shaders <bundle directory or program .so> [workers]\n"
                 "       %s --latte-replay <capture> [--passes <count>] [--hash]\n"
                 "Open the library, boot the system with --boot, or run a bundle directly.\n"
@@ -1769,7 +1785,8 @@ int runtime_main(int argc, char **argv, const CafeFrontend &frontend) {
     // For coding agents, whose own runners would disturb the test bench (docs/bench.md).
     if (getenv("CAFE_BENCH_ONLY") && !getenv("CAFE_BENCH_JOB") && !library_first) {
         fputs("cafe: CAFE_BENCH_ONLY is set, so titles start only through scripts/bench.py. "
-              "Use its submit command, or debug --reason for a live process.\n", stderr);
+              "Use its submit command, or debug --reason for a live process.\n",
+              stderr);
         return 2;
     }
     // Found before the lock, which does not let a title list the folder.

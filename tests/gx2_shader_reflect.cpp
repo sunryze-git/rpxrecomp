@@ -124,9 +124,7 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
     std::unordered_map<uint32_t, uint32_t> var_types;
     std::unordered_map<uint32_t, uint32_t> var_storage;
 
-    auto member_key = [](uint32_t id, uint32_t idx) -> uint64_t {
-        return (uint64_t(id) << 32) | idx;
-    };
+    auto member_key = [](uint32_t id, uint32_t idx) -> uint64_t { return (uint64_t(id) << 32) | idx; };
 
     size_t pos = 5;
     while (pos < words.size()) {
@@ -172,12 +170,20 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
                 else if (dec == kDecNoPerspective) d.noperspective = true;
                 else if (dec == kDecCentroid) d.centroid = true;
                 else if (dec == kDecSample) d.sample = true;
-                else if (dec == kDecLocation && wc >= 4) { d.has_location = true; d.location = insn[3]; }
-                else if (dec == kDecIndex && wc >= 4) d.index = insn[3];
-                else if (dec == kDecBinding && wc >= 4) { d.has_binding = true; d.binding = insn[3]; }
-                else if (dec == kDecDescriptorSet && wc >= 4) { d.has_set = true; d.set = insn[3]; }
-                else if (dec == kDecSpecId && wc >= 4) { d.has_spec_id = true; d.spec_id = insn[3]; }
-                else if (dec == kDecArrayStride && wc >= 4) d.array_stride = insn[3];
+                else if (dec == kDecLocation && wc >= 4) {
+                    d.has_location = true;
+                    d.location = insn[3];
+                } else if (dec == kDecIndex && wc >= 4) d.index = insn[3];
+                else if (dec == kDecBinding && wc >= 4) {
+                    d.has_binding = true;
+                    d.binding = insn[3];
+                } else if (dec == kDecDescriptorSet && wc >= 4) {
+                    d.has_set = true;
+                    d.set = insn[3];
+                } else if (dec == kDecSpecId && wc >= 4) {
+                    d.has_spec_id = true;
+                    d.spec_id = insn[3];
+                } else if (dec == kDecArrayStride && wc >= 4) d.array_stride = insn[3];
             }
             break;
         case kOpMemberDecorate:
@@ -221,8 +227,7 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
                 var_storage[insn[2]] = insn[3];
             }
             break;
-        default:
-            break;
+        default: break;
         }
     }
 
@@ -239,7 +244,8 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
         if (op == kOpVariable && wc >= 4) {
             value_types[insn[2]] = insn[1];
         } else if ((op == 65 /* OpAccessChain */ || op == 124 /* OpBitcast */ || op == kOpLoad ||
-                    op == kOpFunctionParameter) && wc >= 3) {
+                    op == kOpFunctionParameter) &&
+                   wc >= 3) {
             value_types[insn[2]] = insn[1];
         }
         if (op == kOpLoad && wc >= 4) {
@@ -283,8 +289,7 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
     for (const auto &[tid, ti] : types) {
         if (ti.op == kOpTypeRuntimeArray) {
             auto di = decs.find(tid);
-            if (di != decs.end() && di->second.array_stride)
-                struct_strides[ti.elem_type] = di->second.array_stride;
+            if (di != decs.end() && di->second.array_stride) struct_strides[ti.elem_type] = di->second.array_stride;
         }
     }
 
@@ -297,8 +302,7 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
         if (auto si = struct_strides.find(tid); si != struct_strides.end()) rs.runtime_array_stride = si->second;
         for (uint32_t m = 0; m < ti.members.size(); ++m) {
             ReflectedMember rm;
-            if (auto mni = member_names.find(member_key(tid, m)); mni != member_names.end())
-                rm.name = mni->second;
+            if (auto mni = member_names.find(member_key(tid, m)); mni != member_names.end()) rm.name = mni->second;
             if (auto mdi = member_decs.find(member_key(tid, m)); mdi != member_decs.end()) {
                 rm.offset = mdi->second.offset;
                 rm.non_writable = mdi->second.non_writable;
@@ -310,10 +314,8 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
 
     auto resolve_numeric = [&](uint32_t type_id) -> NumericClass {
         auto it = types.find(type_id);
-        if (it != types.end() && it->second.op == kOpTypePointer)
-            it = types.find(it->second.elem_type);
-        if (it != types.end() && it->second.op == kOpTypeVector)
-            it = types.find(it->second.elem_type);
+        if (it != types.end() && it->second.op == kOpTypePointer) it = types.find(it->second.elem_type);
+        if (it != types.end() && it->second.op == kOpTypeVector) it = types.find(it->second.elem_type);
         if (it != types.end() && it->second.op == kOpTypeInt)
             return it->second.is_signed ? NumericClass::SInt : NumericClass::UInt;
         return NumericClass::Float;
@@ -343,11 +345,12 @@ ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words) {
             io.numeric = resolve_numeric(var_types[vid]);
             if (di->second.flat) io.interpolation = InterpolationMode::Flat;
             else if (di->second.sample)
-                io.interpolation = di->second.noperspective ? InterpolationMode::LinearSample : InterpolationMode::PerspectiveSample;
+                io.interpolation =
+                    di->second.noperspective ? InterpolationMode::LinearSample : InterpolationMode::PerspectiveSample;
             else if (di->second.centroid)
-                io.interpolation = di->second.noperspective ? InterpolationMode::LinearCentroid : InterpolationMode::PerspectiveCentroid;
-            else if (di->second.noperspective)
-                io.interpolation = InterpolationMode::Linear;
+                io.interpolation = di->second.noperspective ? InterpolationMode::LinearCentroid
+                                                            : InterpolationMode::PerspectiveCentroid;
+            else if (di->second.noperspective) io.interpolation = InterpolationMode::Linear;
             mod.io_vars.push_back(std::move(io));
         }
     }
@@ -403,10 +406,8 @@ bool check_stride(const ReflectedStruct *s, uint32_t expected_stride, std::strin
 
 } // namespace
 
-bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diag,
-                      const VsReflection *vs_ref,
-                      const PsReflection *ps_ref,
-                      const KernelRecipe *kernel_ref) {
+bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diag, const VsReflection *vs_ref,
+                      const PsReflection *ps_ref, const KernelRecipe *kernel_ref) {
     if (!mod.error.empty()) {
         diag = mod.error;
         return false;
@@ -449,8 +450,7 @@ bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diag,
             if (!check_member(push, 10, offsetof(GraphicsPushConstants, vs_alu_constants), false, diag) ||
                 !check_member(push, 11, offsetof(GraphicsPushConstants, ps_alu_constants), false, diag))
                 return false;
-        } else if (!check_member(push, 10, offsetof(PushConstants, reserved) + 4, false, diag))
-            return false;
+        } else if (!check_member(push, 10, offsetof(PushConstants, reserved) + 4, false, diag)) return false;
     } else {
         diag = "missing Push constant block";
         return false;
@@ -551,11 +551,11 @@ bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diag,
 
     // Check descriptor set / binding numbers against ABI constants.
     for (const auto &b : mod.bindings) {
-        bool ok_bindless = (b.set == kBindlessSet &&
-                            (b.binding == kBindlessImageBinding || b.binding == kBindlessSamplerBinding) &&
-                            b.runtime_array);
-        bool ok_conv = (b.set == kConversionSet &&
-                        (b.binding == kConversionSourceBinding || b.binding == kConversionDestBinding));
+        bool ok_bindless =
+            (b.set == kBindlessSet && (b.binding == kBindlessImageBinding || b.binding == kBindlessSamplerBinding) &&
+             b.runtime_array);
+        bool ok_conv =
+            (b.set == kConversionSet && (b.binding == kConversionSourceBinding || b.binding == kConversionDestBinding));
         if (!ok_bindless && !ok_conv) {
             char buf[256];
             std::snprintf(buf, sizeof(buf), "unexpected descriptor binding %s at set %u binding %u (runtime_array=%d)",
@@ -618,8 +618,7 @@ bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diag,
         for (const auto &out : ps_ref->outputs) {
             bool found = false;
             for (const auto &io : mod.io_vars) {
-                if (io.is_output && io.location == out.location && io.index == out.index &&
-                    io.numeric == out.numeric) {
+                if (io.is_output && io.location == out.location && io.index == out.index && io.numeric == out.numeric) {
                     found = true;
                     break;
                 }

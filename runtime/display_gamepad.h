@@ -27,7 +27,9 @@ class SharedTuning {
     std::atomic<MotionMode> motion{MotionMode::Auto};
 
 public:
-    Tuning load() const { return {deadzone, trigger, face_by_position, swap_sticks, invert_left_y, invert_right_y, motion}; }
+    Tuning load() const {
+        return {deadzone, trigger, face_by_position, swap_sticks, invert_left_y, invert_right_y, motion};
+    }
     void store(const Tuning &value) {
         deadzone = value.deadzone;
         trigger = value.trigger;
@@ -67,7 +69,8 @@ inline PadState translate(RawPad raw, const Tuning &tuning = {}, const Bindings 
     for (size_t i = 0; i < kOutputCount; i++) {
         auto [first, second] = bindings.outputs[i];
         if (first == kDefaultSource) first = default_source(i, raw.face_labels, tuning.face_by_position);
-        if (source_held(raw, first, tuning.trigger) || source_held(raw, second, tuning.trigger)) buttons |= kOutputs[i].button;
+        if (source_held(raw, first, tuning.trigger) || source_held(raw, second, tuning.trigger))
+            buttons |= kOutputs[i].button;
     }
     stick(raw.axes[SDL_GAMEPAD_AXIS_LEFTX], raw.axes[SDL_GAMEPAD_AXIS_LEFTY], state.left_x, state.left_y,
           tuning.deadzone);
@@ -138,7 +141,8 @@ public:
         ignored = held == kBoth ? kBoth : ignored & held;
         const unsigned next = held == kBoth ? kBoth : held & ~ignored;
         if (next != last) {
-            if (next == kBoth && !pending.empty() && pending.back().buttons && time_ms < pending.back().due) pending.pop_back();
+            if (next == kBoth && !pending.empty() && pending.back().buttons && time_ms < pending.back().due)
+                pending.pop_back();
             pending.push_back({next, next == kBoth || last == kBoth ? time_ms : time_ms + kWait});
             last = next;
         }
@@ -171,8 +175,8 @@ struct MenuKey {
     bool down, repeat;
 };
 inline constexpr int kKeyEscape = 0x01000000, kKeyReturn = 0x01000004, kKeyLeft = 0x01000012, kKeyUp = 0x01000013,
-                     kKeyRight = 0x01000014, kKeyDown = 0x01000015, kKeyPageUp = 0x01000016,
-                     kKeyPageDown = 0x01000017, kKeyMenu = 0x01000055, kKeyBack = 0x01000061;
+                     kKeyRight = 0x01000014, kKeyDown = 0x01000015, kKeyPageUp = 0x01000016, kKeyPageDown = 0x01000017,
+                     kKeyMenu = 0x01000055, kKeyBack = 0x01000061;
 
 // Turns the controller's state into what the target gets. While the menu is up its keys come from
 // the D-pad, the left stick and the buttons and the guest sees nothing; a button held when the
@@ -187,9 +191,16 @@ class Router {
         uint64_t next_repeat = 0;
     };
     static constexpr uint64_t kRepeatDelay = 400, kRepeatInterval = 100;
-    std::array<Key, 10> keys{{{kKeyUp, true}, {kKeyDown, true}, {kKeyLeft, true}, {kKeyRight, true},
-                              {kKeyPageUp, true}, {kKeyPageDown, true}, {kKeyReturn, false}, {kKeyBack, false},
-                              {kKeyEscape, false}, {kKeyMenu, false}}};
+    std::array<Key, 10> keys{{{kKeyUp, true},
+                              {kKeyDown, true},
+                              {kKeyLeft, true},
+                              {kKeyRight, true},
+                              {kKeyPageUp, true},
+                              {kKeyPageDown, true},
+                              {kKeyReturn, false},
+                              {kKeyBack, false},
+                              {kKeyEscape, false},
+                              {kKeyMenu, false}}};
     Target target = Target::None;
     uint32_t suppressed = 0;
     bool stick_suppressed = false;
@@ -199,10 +210,16 @@ class Router {
             const bool was = keys[index].down;
             return (state.buttons & button) || (was ? axis >= kStickRelease : axis >= kStickPress);
         };
-        return {direction(0, kUp, state.left_y), direction(1, kDown, -state.left_y),
-                direction(2, kLeft, -state.left_x), direction(3, kRight, state.left_x),
-                bool(state.buttons & kL), bool(state.buttons & kR), bool(state.buttons & kA),
-                bool(state.buttons & kB), state.guide, bool(state.buttons & kY)};
+        return {direction(0, kUp, state.left_y),
+                direction(1, kDown, -state.left_y),
+                direction(2, kLeft, -state.left_x),
+                direction(3, kRight, state.left_x),
+                bool(state.buttons & kL),
+                bool(state.buttons & kR),
+                bool(state.buttons & kA),
+                bool(state.buttons & kB),
+                state.guide,
+                bool(state.buttons & kY)};
     }
 
 public:
@@ -291,7 +308,8 @@ public:
 
     Motion update(PadState &pad, MotionMode source, bool guest, uint64_t now) {
         // A mouse reports too seldom to give a steady rate over less than a frame.
-        if (mode == source && source == MotionMode::Mouse && guest && active && now - last_poll < 15'000'000) return pose;
+        if (mode == source && source == MotionMode::Mouse && guest && active && now - last_poll < 15'000'000)
+            return pose;
         if (mode != source) {
             *this = {};
             mode = source;
@@ -326,7 +344,7 @@ public:
         std::string name, model, guid;
         bool ready = false; // SDL knows its layout
         bool rumble = false, gyro = false, charging = false;
-        int battery = -1; // percent
+        int battery = -1;  // percent
         uint32_t held = 0; // one bit per source, with triggers at the press point
         std::array<float, SDL_GAMEPAD_AXIS_COUNT> axes{};
         PadState guest;
@@ -382,7 +400,8 @@ private:
     }
     static bool in_use(SDL_Gamepad *gamepad, const RawPad &raw) {
         for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
-            if (raw.down[i] && !touch_sensor(SDL_GetGamepadVendor(gamepad), SDL_GetGamepadProduct(gamepad), i)) return true;
+            if (raw.down[i] && !touch_sensor(SDL_GetGamepadVendor(gamepad), SDL_GetGamepadProduct(gamepad), i))
+                return true;
         return std::ranges::any_of(raw.axes, [](int value) { return std::abs(value) >= 16384; });
     }
 
@@ -394,7 +413,8 @@ private:
 
     bool use_sensor(SDL_JoystickID id) {
         SDL_Gamepad *pad = open.at(id).gamepad;
-        if (!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) || !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true)) return false;
+        if (!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) || !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true))
+            return false;
         if (SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL)) SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
         if (const auto old = open.find(sensor_pad); old != open.end()) {
             SDL_SetGamepadSensorEnabled(old->second.gamepad, SDL_SENSOR_GYRO, false);
@@ -521,7 +541,8 @@ public:
             // Its buttons answer the setup.
             if (setup && id == SDL_GetJoystickID(setup_joystick.get())) continue;
             RawPad raw = read(pad.gamepad);
-            if (id != sensor_pad && SDL_GamepadHasSensor(pad.gamepad, SDL_SENSOR_GYRO) && in_use(pad.gamepad, raw)) used = id;
+            if (id != sensor_pad && SDL_GamepadHasSensor(pad.gamepad, SDL_SENSOR_GYRO) && in_use(pad.gamepad, raw))
+                used = id;
             pad.home.update(raw, target, SDL_GetTicks());
             pad.menu.update(raw, target, SDL_GetTicks());
             const Profile own = profile(pad.model, tuning);
@@ -530,7 +551,8 @@ public:
         }
         // Motion comes from the controller in use, if it has a gyro. Two in use at once do not take turns.
         const auto current = open.find(sensor_pad);
-        if (used && (current == open.end() || !in_use(current->second.gamepad, read(current->second.gamepad)))) use_sensor(used);
+        if (used && (current == open.end() || !in_use(current->second.gamepad, read(current->second.gamepad))))
+            use_sensor(used);
         return result;
     }
 
@@ -542,7 +564,8 @@ public:
             Info info;
             info.id = ids[n];
             const auto found = open.find(info.id);
-            const char *name = found != open.end() ? SDL_GetGamepadName(found->second.gamepad) : SDL_GetJoystickNameForID(info.id);
+            const char *name =
+                found != open.end() ? SDL_GetGamepadName(found->second.gamepad) : SDL_GetJoystickNameForID(info.id);
             info.name = name ? name : "";
             info.model = model_of(info.id);
             info.guid = guid_of(info.id);
@@ -565,15 +588,18 @@ private:
         const SDL_GamepadType type = SDL_GetGamepadType(gamepad);
         for (int i = 0; i < kSources; i++) {
             const bool trigger = i >= kLeftTrigger;
-            const bool has = trigger ? SDL_GamepadHasAxis(gamepad, i == kLeftTrigger ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+            const bool has = trigger ? SDL_GamepadHasAxis(gamepad, i == kLeftTrigger ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                                                                     : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
                                      : SDL_GamepadHasButton(gamepad, SDL_GamepadButton(i));
-            const auto label = trigger ? SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN : SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(i));
+            const auto label =
+                trigger ? SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN : SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(i));
             if (touch_sensor(SDL_GetGamepadVendor(gamepad), SDL_GetGamepadProduct(gamepad), i)) continue;
             if (has) info.sources[i] = source_name(type, label, i);
             if (source_held(raw, i, own.tuning.trigger)) info.held |= 1u << i;
         }
         for (size_t i = 0; i < raw.axes.size(); i++) info.axes[i] = std::max(raw.axes[i] / 32767.f, -1.f);
-        for (size_t i = 0; i < kOutputCount; i++) info.defaults[i] = default_source(i, raw.face_labels, own.tuning.face_by_position);
+        for (size_t i = 0; i < kOutputCount; i++)
+            info.defaults[i] = default_source(i, raw.face_labels, own.tuning.face_by_position);
         info.guest = orient(translate(raw, own.tuning, own.bindings), own.tuning);
     }
 };

@@ -199,7 +199,8 @@ int main() {
     const uint64_t after60 = guest_clock::kTicksPerSecond * 1001 / 1000;
     assert(guest_clock::ticks() == after60);
     assert(guest_clock::fixed_os_time() ==
-           (uint64_t)(guest_clock::kDefaultFixedEpoch - guest_clock::kEpochOffset) * guest_clock::kTicksPerSecond + after60);
+           (uint64_t)(guest_clock::kDefaultFixedEpoch - guest_clock::kEpochOffset) * guest_clock::kTicksPerSecond +
+               after60);
 
     // Monotonicity: if ticks are ahead of frame_target_ticks, on_frame steps by 1/4 frame and
     // converges back onto frame_target_ticks without ever moving backwards.

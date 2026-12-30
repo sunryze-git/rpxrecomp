@@ -33,12 +33,15 @@ struct FormatLayout {
 
 constexpr FormatLayout format_layout(unsigned base) {
     switch (base) {
-    case 0x01: case 0x34: return {1, {8}};
+    case 0x01:
+    case 0x34: return {1, {8}};
     case 0x02: return {2, {4, 4}, true};
     case 0x03: return {3, {2, 3, 3}, true};
     case 0x05: return {1, {16}};
-    case 0x06: case 0x0e: return {1};
-    case 0x07: case 0x35: return {2, {8, 8}};
+    case 0x06:
+    case 0x0e: return {1};
+    case 0x07:
+    case 0x35: return {2, {8, 8}};
     case 0x08: return {3, {5, 6, 5}, true};
     case 0x09: return {3, {5, 5, 6}, true};
     case 0x0a: return {4, {5, 5, 5, 1}, true};
@@ -47,13 +50,21 @@ constexpr FormatLayout format_layout(unsigned base) {
     case 0x0c: return {4, {1, 5, 5, 5}, true};
     case 0x0d: return {1, {32}};
     case 0x0f: return {2, {16, 16}};
-    case 0x10: case 0x12: case 0x1c: case 0x1e: return {2};
+    case 0x10:
+    case 0x12:
+    case 0x1c:
+    case 0x1e: return {2};
     case 0x11: return {2, {24, 8}};
     case 0x13: return {2, {8, 24}};
-    case 0x16: case 0x2e: case 0x30: return {3};
+    case 0x16:
+    case 0x2e:
+    case 0x30: return {3};
     case 0x19: return {4, {10, 10, 10, 2}};
     case 0x1b: return {4, {2, 10, 10, 10}};
-    case 0x1a: case 0x31: case 0x32: case 0x33: return {4, {8, 8, 8, 8}};
+    case 0x1a:
+    case 0x31:
+    case 0x32:
+    case 0x33: return {4, {8, 8, 8, 8}};
     case 0x1d: return {2, {32, 32}};
     case 0x1f: return {4, {16, 16, 16, 16}};
     case 0x22: return {4, {32, 32, 32, 32}};
@@ -73,13 +84,13 @@ inline void expand_packed(const std::vector<uint8_t> &data, unsigned format, std
     auto widths = packed_widths(format);
     unsigned bytes = (widths[0] + widths[1] + widths[2] + widths[3]) / 8;
     if (!bytes) return out.clear();
-    out.resize(data.size()/bytes*4);
+    out.resize(data.size() / bytes * 4);
     for (size_t i = 0; i < out.size() / 4; i++) {
         unsigned word = data[i * bytes];
         if (bytes == 2) word |= unsigned(data[i * bytes + 1]) << 8;
         for (unsigned k = 0; k < 4; k++) {
             unsigned mask = (1u << widths[k]) - 1;
-            out[4*i+k] = mask ? ((word & mask) * 255 + mask / 2) / mask : (k == 3 ? 255 : 0);
+            out[4 * i + k] = mask ? ((word & mask) * 255 + mask / 2) / mask : (k == 3 ? 255 : 0);
             word >>= widths[k];
         }
     }
@@ -87,7 +98,7 @@ inline void expand_packed(const std::vector<uint8_t> &data, unsigned format, std
 
 inline std::vector<uint8_t> expand_packed(const std::vector<uint8_t> &data, unsigned format) {
     std::vector<uint8_t> out;
-    expand_packed(data,format,out);
+    expand_packed(data, format, out);
     return out;
 }
 
@@ -103,7 +114,7 @@ inline void expand_packed_float(const std::vector<uint8_t> &data, unsigned forma
     auto widths = packed_widths(format);
     unsigned bytes = (widths[0] + widths[1] + widths[2] + widths[3]) / 8;
     if (!bytes) return out.clear();
-    out.resize(data.size()/bytes*16);
+    out.resize(data.size() / bytes * 16);
     for (size_t i = 0; i < out.size() / 16; i++) {
         unsigned word = data[i * bytes];
         if (bytes == 2) word |= unsigned(data[i * bytes + 1]) << 8;
@@ -118,24 +129,24 @@ inline void expand_packed_float(const std::vector<uint8_t> &data, unsigned forma
 
 inline std::vector<uint8_t> expand_packed_float(const std::vector<uint8_t> &data, unsigned format) {
     std::vector<uint8_t> out;
-    expand_packed_float(data,format,out);
+    expand_packed_float(data, format, out);
     return out;
 }
 
 inline void expand_rgb(const std::vector<uint8_t> &data, unsigned format, std::vector<uint8_t> &out) {
     unsigned bytes = format == 0x2C ? 1 : format == 0x30 ? 4 : 2;
     uint32_t alpha = format == 0x30 ? 0x3F800000 : format == 0x2E ? 0x3C00 : 0xFFFF;
-    out.resize(data.size()/(3*bytes)*4*bytes);
+    out.resize(data.size() / (3 * bytes) * 4 * bytes);
     for (size_t i = 0; i < out.size() / (4 * bytes); i++) {
         auto *to = out.data() + i * 4 * bytes;
         memcpy(to, data.data() + i * 3 * bytes, 3 * bytes);
-        for (unsigned j = 0; j < bytes; j++) to[3*bytes+j] = alpha >> (8*j);
+        for (unsigned j = 0; j < bytes; j++) to[3 * bytes + j] = alpha >> (8 * j);
     }
 }
 
 inline std::vector<uint8_t> expand_rgb(const std::vector<uint8_t> &data, unsigned format) {
     std::vector<uint8_t> out;
-    expand_rgb(data,format,out);
+    expand_rgb(data, format, out);
     return out;
 }
 }

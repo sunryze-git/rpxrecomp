@@ -30,7 +30,9 @@ std::vector<Game> games(const QString &nand) {
     const QDir games(nand + "/mlc/usr/title/00050000");
     std::vector<Game> list;
     for (const QString &low : games.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        if (!lowId.match(low).hasMatch() || QDir(games.filePath(low + "/code")).entryList({"*.rpx"}, QDir::Files).isEmpty()) continue;
+        if (!lowId.match(low).hasMatch() ||
+            QDir(games.filePath(low + "/code")).entryList({"*.rpx"}, QDir::Files).isEmpty())
+            continue;
         list.push_back({"00050000" + low, games.filePath(low)});
     }
     return list;
@@ -66,6 +68,7 @@ Extras extras(const QString &nand, uint64_t game) {
     const QString usr = nand + "/mlc/usr/title/";
     const QString update = usr + "0005000e/" + low + "/code";
     const bool present = QFileInfo(update).isDir();
-    return {present, present ? read_app_version(update + "/app.xml") : 0, QFileInfo(usr + "0005000c/" + low + "/content").isDir()};
+    return {present, present ? read_app_version(update + "/app.xml") : 0,
+            QFileInfo(usr + "0005000c/" + low + "/content").isDir()};
 }
 } // namespace catalog

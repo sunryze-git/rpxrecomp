@@ -16,21 +16,28 @@ from matrix import CONFIGS
 
 def vector(op, value=None, clamp=False):
     args = [] if value is None else [lit(0)]
-    return group(*(op2(op, 0, k, gpr(0, k), *args, clamp=clamp) for k in range(4)),
-                 literals=[] if value is None else [value])
+    return group(
+        *(op2(op, 0, k, gpr(0, k), *args, clamp=clamp) for k in range(4)), literals=[] if value is None else [value]
+    )
 
 
 def quantize(scale):
     # Clamp, scale, round to nearest even and return the integer code.
     return [vector(0x19, clamp=True), vector(0x02, f32(scale)), vector(0x13)] + [
-        group(op2(0x6B, 0, k, gpr(0, k))) for k in range(4)]
+        group(op2(0x6B, 0, k, gpr(0, k))) for k in range(4)
+    ]
 
 
 def consumers(case):
     if case.name in ("RECIP_UINT", "RECIP_INT"):
         return {"index8": [vector(0x30, 255)], "high16": [vector(0x71, 16)]}
     if case.out_format != FMT_RGBA32F and case.name not in (
-            "PVPS masked", "CONST 252 and modifiers", "MULADD_IEEE_M2", "MULADD_IEEE_M4", "MULADD_IEEE_D2"):
+        "PVPS masked",
+        "CONST 252 and modifiers",
+        "MULADD_IEEE_M2",
+        "MULADD_IEEE_M4",
+        "MULADD_IEEE_D2",
+    ):
         raise ValueError(f"no consumer profile for {case.name}")
     half = f32(0.5)
     return {
@@ -92,8 +99,11 @@ def generate(gate, out):
                 continue
             for profile, tail in {"raw": [], **consumers(case)}.items():
                 name = f"{i} {profile} {case.name}"
-                probes.append(replace(case, name=name, body=case.body + tail,
-                                      out_format=FMT_RGBA32UI if tail else case.out_format))
+                probes.append(
+                    replace(
+                        case, name=name, body=case.body + tail, out_format=FMT_RGBA32UI if tail else case.out_format
+                    )
+                )
                 manifest.append(dict(name=name, source_index=i, operation=case.name, kind=profile))
         for prefix, (probes, manifest) in batches.items():
             if not probes:

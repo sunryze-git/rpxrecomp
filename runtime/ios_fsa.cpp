@@ -152,7 +152,8 @@ struct Abandoned {};
 
 // Does a request's work on the host's files, without the runtime lock on the worker. Nothing it uses may change
 // under another request. On the worker it throws Abandoned if the process exited meanwhile.
-template <typename Work> auto access_host(Work work) {
+template<typename Work>
+auto access_host(Work work) {
     if (!t_worker) return work();
     Clients &state = *g_clients;
     state.accessing = true;
@@ -261,8 +262,7 @@ int32_t rename_entry(Client &client, uint32_t request) {
     // ISFS replaces files on the same ISFS volume. WFS, FAT and cross-volume renames refuse an existing destination.
     const int from_isfs = nand().isfs_volume(from.host);
     const bool same_isfs = from_isfs != 0 && from_isfs == nand().isfs_volume(to.host);
-    if (!same_isfs && stat(to.host.c_str(), &info) == 0)
-        return kAlreadyExists;
+    if (!same_isfs && stat(to.host.c_str(), &info) == 0) return kAlreadyExists;
     if (nand().rename(from.host, to.host)) return kOk;
     return errno == EPERM ? kPermissionError : kAccessError;
 }
@@ -290,7 +290,7 @@ int32_t read_dir(Client &client, uint32_t request, uint32_t response) {
     Directory &directory = found->second;
     while (dirent *entry = readdir(directory.handle)) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        struct stat info {};
+        struct stat info{};
         platform::stat_entry(directory.handle, directory.host, entry->d_name, info);
         write_fs_stat(response + 4, info);
         snprintf(host<char>(response + 4 + kEntryName), kEntryNameSize, "%s", entry->d_name);
@@ -322,7 +322,8 @@ int32_t open_file(Clients &state, Client &client, uint32_t request, uint32_t res
         log_line("fsa: OpenFile %s (%s) %s", path.c_str(), mode, exists ? "refused" : "not found");
         return exists ? kAccessError : kNotFound;
     }
-    client.files[state.next_handle] = {file.release(), nand_writes(mode), target.host, nand().is_ephemeral(target.host)};
+    client.files[state.next_handle] = {file.release(), nand_writes(mode), target.host,
+                                       nand().is_ephemeral(target.host)};
     st32(response + 4, state.next_handle++);
     return kOk;
 }
@@ -479,8 +480,7 @@ int32_t change_mode(Client &client, uint32_t request) {
     return stat(target.host.c_str(), &info) == 0 ? kOk : kNotFound;
 }
 
-int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, uint32_t response,
-            ios::Buffer data) {
+int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, uint32_t response, ios::Buffer data) {
     switch (command) {
     case kGetVolumeInfo: return get_volume_info(client, request, response);
     case kChangeMode:
@@ -549,9 +549,7 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     if (!file) return kInvalidFileHandle;
     struct stat info;
     switch (command) {
-    case kGetPosFile:
-        st32(response + 4, (uint32_t)access_host([&] { return ftell(file->file); }));
-        return kOk;
+    case kGetPosFile: st32(response + 4, (uint32_t)access_host([&] { return ftell(file->file); })); return kOk;
     case kSetPosFile: {
         const uint32_t position = ld32(request + 8);
         return access_host([&] { return fseek(file->file, position, SEEK_SET); }) == 0 ? kOk : kAccessError;
@@ -652,7 +650,9 @@ public:
     }
     int32_t ioctlv(int32_t fd, const ios::Ioctlv &request) override {
         if (request.in.empty() || request.out.empty()) return ios::kInvalidArgument;
-        ios::Buffer data = request.in.size() > 1 ? request.in[1] : request.out.size() > 1 ? request.out[0] : ios::Buffer{};
+        ios::Buffer data = request.in.size() > 1    ? request.in[1]
+                           : request.out.size() > 1 ? request.out[0]
+                                                    : ios::Buffer{};
         return submit(fd, false, 0, request.cmd, request.in[0].addr, request.out.back().addr, data);
     }
     int32_t refuse(int32_t error) override { return submit(0, false, error, 0, 0, 0, {}); }
@@ -662,7 +662,9 @@ public:
 // from mcp_ramdisk_region in ioctl 0x80000000's output; the host's RAM volume is always there.
 class RamdiskService : public ios::Device {
 public:
-    int32_t ioctl(int32_t, const ios::Ioctl &request) override { return request.cmd == 0x80000000 ? ios::kOk : ios::kInvalid; }
+    int32_t ioctl(int32_t, const ios::Ioctl &request) override {
+        return request.cmd == 0x80000000 ? ios::kOk : ios::kInvalid;
+    }
 };
 
 const ios::Registration g_fsa("/dev/fsa", std::make_unique<Fsa>());

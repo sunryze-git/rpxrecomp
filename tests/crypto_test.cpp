@@ -30,16 +30,16 @@ uint32_t ios::device_id() { return 0x41234567; }
 namespace {
 
 int g_failures;
-#define CHECK(condition)                                                                                         \
-    do {                                                                                                         \
-        if (!(condition)) {                                                                                      \
-            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                     \
-            g_failures++;                                                                                        \
-        }                                                                                                        \
+#define CHECK(condition)                                                    \
+    do {                                                                    \
+        if (!(condition)) {                                                 \
+            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+            g_failures++;                                                   \
+        }                                                                   \
     } while (0)
 
-constexpr uint32_t kBlock = 0x1000, kIv = 0x1100, kInput = 0x1200, kOutput = 0x1400, kContext = 0x1600,
-                   kHash = 0x1700, kSignature = 0x1800, kCertificate = 0x2000;
+constexpr uint32_t kBlock = 0x1000, kIv = 0x1100, kInput = 0x1200, kOutput = 0x1400, kContext = 0x1600, kHash = 0x1700,
+                   kSignature = 0x1800, kCertificate = 0x2000;
 constexpr uint32_t kKey = 0x19;
 
 void fill(uint32_t address, const void *bytes, uint32_t size) { memcpy(MEM(address), bytes, size); }

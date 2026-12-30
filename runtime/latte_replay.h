@@ -23,7 +23,7 @@ struct ReplayFrame {
     // GPU batches that finished since the previous frame.
     uint64_t gpu_ns = 0;
     uint64_t draws = 0, flushes = 0, submits = 0;
-    bool shown = false; // false if the images it shows were drawn before the recording
+    bool shown = false;               // false if the images it shows were drawn before the recording
     std::array<uint64_t, 2> images{}; // by display::Output, 0 without an image
 };
 

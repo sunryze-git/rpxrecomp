@@ -19,7 +19,8 @@
 namespace platform {
 
 uint8_t *reserve_fixed(uint64_t at, uint64_t size) {
-    void *base = mmap((void *)at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    void *base =
+        mmap((void *)at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (base == MAP_FAILED) return nullptr;
     if (base != (void *)at) {
         munmap(base, size);
@@ -72,27 +73,29 @@ bool bundle_code(const void *symbol, uintptr_t &begin, uintptr_t &end) {
     struct Search {
         uintptr_t symbol, begin, end;
     } search{uintptr_t(symbol), 0, 0};
-    dl_iterate_phdr([](dl_phdr_info *image, size_t, void *data) {
-        if (!image->dlpi_name || !*image->dlpi_name) return 0; // Cafe itself
-        auto &query = *static_cast<Search *>(data);
-        uintptr_t first = 0, last = 0;
-        bool found = false;
-        for (unsigned i = 0; i < image->dlpi_phnum; ++i) {
-            const auto &header = image->dlpi_phdr[i];
-            if (header.p_type != PT_LOAD) continue;
-            const auto base = image->dlpi_addr + header.p_vaddr;
-            if (query.symbol - base < header.p_memsz) found = true;
-            if (header.p_flags & PF_X) {
-                if (first) return 0; // refuse ambiguous layouts
-                first = base;
-                last = base + header.p_memsz;
+    dl_iterate_phdr(
+        [](dl_phdr_info *image, size_t, void *data) {
+            if (!image->dlpi_name || !*image->dlpi_name) return 0; // Cafe itself
+            auto &query = *static_cast<Search *>(data);
+            uintptr_t first = 0, last = 0;
+            bool found = false;
+            for (unsigned i = 0; i < image->dlpi_phnum; ++i) {
+                const auto &header = image->dlpi_phdr[i];
+                if (header.p_type != PT_LOAD) continue;
+                const auto base = image->dlpi_addr + header.p_vaddr;
+                if (query.symbol - base < header.p_memsz) found = true;
+                if (header.p_flags & PF_X) {
+                    if (first) return 0; // refuse ambiguous layouts
+                    first = base;
+                    last = base + header.p_memsz;
+                }
             }
-        }
-        if (!found || !first) return 0;
-        query.begin = first;
-        query.end = last;
-        return 1;
-    }, &search);
+            if (!found || !first) return 0;
+            query.begin = first;
+            query.end = last;
+            return 1;
+        },
+        &search);
     begin = search.begin;
     end = search.end;
     return begin != 0;
@@ -108,7 +111,8 @@ bool locate(const void *address, Location &out) {
 std::string user_directory(UserDirectory kind) {
     static const struct {
         const char *variable, *under_home;
-    } kinds[] = {{"XDG_DATA_HOME", "/.local/share"}, {"XDG_STATE_HOME", "/.local/state"}, {"XDG_CACHE_HOME", "/.cache"}};
+    } kinds[] = {
+        {"XDG_DATA_HOME", "/.local/share"}, {"XDG_STATE_HOME", "/.local/state"}, {"XDG_CACHE_HOME", "/.cache"}};
     const auto &[variable, under_home] = kinds[(int)kind];
     if (const char *path = getenv(variable); path && path[0] == '/') return path;
     if (const char *home = getenv("HOME"); home && home[0] == '/') return std::string(home) + under_home;
@@ -132,7 +136,9 @@ int process_id() { return (int)getpid(); }
 
 uint64_t thread_id() { return (uint64_t)syscall(SYS_gettid); }
 
-int64_t modified_ns(const struct stat &info) { return (int64_t)info.st_mtim.tv_sec * 1000000000 + info.st_mtim.tv_nsec; }
+int64_t modified_ns(const struct stat &info) {
+    return (int64_t)info.st_mtim.tv_sec * 1000000000 + info.st_mtim.tv_nsec;
+}
 
 int stat_entry(DIR *dir, const std::string &, const char *name, struct stat &info) {
     return fstatat(dirfd(dir), name, &info, 0);
@@ -177,14 +183,14 @@ void describe(Fault &fault, int signal, const siginfo_t *info, const ucontext_t 
     fault.address = (uint64_t)info->si_addr;
 #if defined(__x86_64__)
     const greg_t *gregs = context->uc_mcontext.gregs;
-    static const char *const names[] = {"r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    static const char *const names[] = {"r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
                                         "rdi", "rsi", "rbp", "rbx", "rdx", "rax", "rcx", "rsp"};
     fault.pc = (void *)gregs[REG_RIP];
     fault.register_names = names;
     for (int i = 0; i < 16; i++) fault.registers[i] = (uint64_t)gregs[i];
 #elif defined(__aarch64__)
     const mcontext_t &machine = context->uc_mcontext;
-    static const char *const names[] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+    static const char *const names[] = {"x0", "x1", "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
                                         "x8", "x9", "x10", "x11", "x12", "x29", "x30", "sp"};
     fault.pc = (void *)machine.pc;
     fault.register_names = names;
@@ -230,12 +236,12 @@ void install_crash_handlers(void (*on_fault)(const Fault &), void (*on_dump)()) 
     void *frame;
     ::backtrace(&frame, 1);
     crash_thread_init();
-    struct sigaction action {};
+    struct sigaction action{};
     action.sa_sigaction = on_signal;
     // Without SA_NODEFER a fault while writing the report would kill the process silently.
     action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
     for (int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(signal, &action, nullptr);
-    struct sigaction quit {};
+    struct sigaction quit{};
     quit.sa_handler = on_quit;
     quit.sa_flags = SA_ONSTACK | SA_RESTART;
     sigaction(SIGQUIT, &quit, nullptr);

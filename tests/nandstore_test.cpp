@@ -42,9 +42,7 @@ void writeExecutable(const QString &path, const QByteArray &data) {
         qFatal("cannot make %s executable", qPrintable(path));
 }
 
-void script(const QString &path, const QByteArray &text) {
-    writeExecutable(path, "#!/bin/sh\n" + text);
-}
+void script(const QString &path, const QByteArray &text) { writeExecutable(path, "#!/bin/sh\n" + text); }
 
 // The archives in the backups folder whose names start with label.
 QStringList archives(const NandStore &store, const QString &label) {
@@ -68,7 +66,8 @@ std::vector<Bundle> bundles;
 void list_bundles(void *, const CafeUiBundle **list, uint32_t *count) {
     static std::vector<CafeUiBundle> found;
     found.clear();
-    for (const Bundle &bundle : bundles) found.push_back({bundle.kind, bundle.id, bundle.path.constData(), bundle.problem.constData()});
+    for (const Bundle &bundle : bundles)
+        found.push_back({bundle.kind, bundle.id, bundle.path.constData(), bundle.problem.constData()});
     *list = found.data();
     *count = uint32_t(found.size());
 }
@@ -77,7 +76,10 @@ void list_bundles(void *, const CafeUiBundle **list, uint32_t *count) {
 QByteArray firmware(const QByteArray &magic, int offset) {
     QByteArray data(0x900, '\0');
     data.replace(0, magic.size(), magic);
-    data.replace(offset, 6, QByteArray("\x7f" "ELF\x01\x02", 6));
+    data.replace(offset, 6,
+                 QByteArray("\x7f"
+                            "ELF\x01\x02",
+                            6));
     data[offset + 0x13] = 40;
     return data;
 }
@@ -97,7 +99,8 @@ void added_program() {
         return QString("\"%1\":\"%2\"").arg(file, QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
     };
     const auto record = [&](const QStringList &entries) {
-        write(nand + "/nand.json", "{\"layout\":2,\"seed\":{\"from\":\"/dump\",\"files\":{" + entries.join(',').toUtf8() + "}}}");
+        write(nand + "/nand.json",
+              "{\"layout\":2,\"seed\":{\"from\":\"/dump\",\"files\":{" + entries.join(',').toUtf8() + "}}}");
     };
     const QStringList added{entry(game + "game.rpx", "rpx"), entry(game + "extra.rpl", "rpl"),
                             entry("mlc/usr/title/00050000/101a2b00/content/a.bin", "a")};
@@ -141,7 +144,8 @@ void added_program() {
 // A game's shaders are prepared after its code, by a script in the place of Cafe. That never costs the game.
 void shaders() {
     QTemporaryDir scratch;
-    const QString base = scratch.path(), nand = base + "/nand", log = base + "/log", saved = base + "/saved", id = "0005000010101d00";
+    const QString base = scratch.path(), nand = base + "/nand", log = base + "/log", saved = base + "/saved",
+                  id = "0005000010101d00";
     qputenv("RECOMP_NAND", nand.toUtf8());
     qputenv("CAFE_REPO", (base + "/repo").toUtf8());
     write(nand + "/nand.json", "{}");
@@ -149,7 +153,8 @@ void shaders() {
     script(base + "/repo/target/release/rpxrecomp", "echo compiled >> '" + log.toUtf8() + "'\n");
     const QString program = std::exchange(NandStore::program, base + "/cafe");
     const auto cafe = [&](const QByteArray &text) {
-        script(NandStore::program, "echo \"$@|$RECOMP_NAND|$SHADERS\" >> '" + log.toUtf8() + "'\necho 'read 2/4'\necho 'files 4, unreadable 0'\n" + text);
+        script(NandStore::program, "echo \"$@|$RECOMP_NAND|$SHADERS\" >> '" + log.toUtf8() +
+                                       "'\necho 'read 2/4'\necho 'files 4, unreadable 0'\n" + text);
     };
     cafe("echo 'compile 1/4'\necho 'compile 4/4'\n");
     bundles = {{CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/root/app.so", ""}};
@@ -188,19 +193,23 @@ void shaders() {
     };
     QObject::connect(&store, &NandStore::launchReady, [&](const QString &title) { launched << title; });
     QObject::connect(&store, &NandStore::progressChanged, [&] {
-        seen << store.progressStep() + "|" + store.progressDetail() + "|" + QString::number(store.progressPercent()) + (store.preparingShaders() ? "|shaders" : "");
+        seen << store.progressStep() + "|" + store.progressDetail() + "|" + QString::number(store.progressPercent()) +
+                    (store.preparingShaders() ? "|shaders" : "");
     });
     const auto ran = [&] {
         const QStringList lines = QString::fromUtf8(contents(log)).split('\n', Qt::SkipEmptyParts);
         QFile::remove(log);
         return lines;
     };
-    const QString prepared = "--prepare-shaders " + QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..") + "/bundles/" + id + "|" + nand + "|own";
+    const QString prepared = "--prepare-shaders " + QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..") +
+                             "/bundles/" + id + "|" + nand + "|own";
     store.rebuildTitle(id, "Kart");
     assert(store.progressStep() == "Part 1 of 2: the game" && !store.preparingShaders());
     wait_finished();
-    assert(store.succeeded() && message == "Compiled Kart." && ran() == QStringList({"compiled", prepared}) && asked == id);
-    for (const char *step : {"Reading shaders, 2 of 4|5", "Preparing shaders, 1 of 4|32", "Preparing shaders, 4 of 4|99"})
+    assert(store.succeeded() && message == "Compiled Kart." && ran() == QStringList({"compiled", prepared}) &&
+           asked == id);
+    for (const char *step :
+         {"Reading shaders, 2 of 4|5", "Preparing shaders, 1 of 4|32", "Preparing shaders, 4 of 4|99"})
         assert(seen.contains(QString("Part 2 of 2: shaders|") + step + "|shaders"));
     assert(!store.preparingShaders() && store.progressStep().isEmpty());
 
@@ -211,7 +220,8 @@ void shaders() {
         wait_finished();
         return store.succeeded() && message == "Kart is ready to play." && launched == QStringList(id);
     };
-    for (const char *end : {"echo 'Shaders were not prepared: no fast linking' >&2\nexit 1\n", "exit 130\n", "kill -9 $$\n"}) {
+    for (const char *end :
+         {"echo 'Shaders were not prepared: no fast linking' >&2\nexit 1\n", "exit 130\n", "kill -9 $$\n"}) {
         cafe(end);
         assert(play() && ran() == QStringList({"compiled", prepared}));
     }
@@ -226,9 +236,11 @@ void shaders() {
     script(base + "/repo/target/release/rpxrecomp", "echo compiled >> '" + log.toUtf8() + "'\n");
 
     // Cancel lets the command save, and keeps the game. Play does not start it, nor does a title that waits.
-    cafe("trap 'echo saved > " + saved.toUtf8() + "; exit 130' TERM\necho 'compile 1/4'\nwhile :; do sleep 0.02; done\n");
+    cafe("trap 'echo saved > " + saved.toUtf8() +
+         "; exit 130' TERM\necho 'compile 1/4'\nwhile :; do sleep 0.02; done\n");
     const auto until_preparing = [&](NandStore &each) {
-        for (QDeadlineTimer limit(10000); !each.progressDetail().startsWith("Preparing shaders, 1") && !limit.hasExpired();)
+        for (QDeadlineTimer limit(10000);
+             !each.progressDetail().startsWith("Preparing shaders, 1") && !limit.hasExpired();)
             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         assert(each.preparingShaders());
     };
@@ -243,7 +255,8 @@ void shaders() {
         assert(store.canceling());
         wait_finished();
         assert(contents(saved) == "saved\n" && launched.isEmpty() && !store.busy() && store.succeeded() == !held);
-        assert(message == (held ? "Canceled. Kart is compiled, but it did not start." : "Canceled. Kart is compiled, and its finished shaders are kept."));
+        assert(message == (held ? "Canceled. Kart is compiled, but it did not start."
+                                : "Canceled. Kart is compiled, and its finished shaders are kept."));
     }
     // Play now waits for the writer to save before launching, without recompiling.
     ran();
@@ -298,7 +311,8 @@ QByteArray ticket(uint64_t id, int extra = 0) {
 // New tickets go to a storage that is in use, from a folder or straight from the console.
 void tickets() {
     QTemporaryDir scratch;
-    const QString base = scratch.path(), nand = base + "/nand", dumps = base + "/repo/build/dumps", apps = nand + "/slc/rights/ticket/apps";
+    const QString base = scratch.path(), nand = base + "/nand", dumps = base + "/repo/build/dumps",
+                  apps = nand + "/slc/rights/ticket/apps";
     for (const char *name : {"CAFE_DUMPS", "FW_BODY", "CAFE_PACKAGE_ROOT"}) qunsetenv(name);
     qputenv("RECOMP_NAND", nand.toUtf8());
     qputenv("CAFE_REPO", (base + "/repo").toUtf8());
@@ -307,7 +321,8 @@ void tickets() {
     qputenv("CAFE_DEBUG", (base + "/agent").toUtf8());
     const QString log = base + "/log";
     const auto answer = [&](const QByteArray &text) {
-        for (const char *tool : {"/repo/target/release/rpxrecomp", "/repo/scripts/setup.sh"}) script(base + tool, "echo \"$*\" > '" + log.toUtf8() + "'\n" + text);
+        for (const char *tool : {"/repo/target/release/rpxrecomp", "/repo/scripts/setup.sh"})
+            script(base + tool, "echo \"$*\" > '" + log.toUtf8() + "'\n" + text);
     };
     const QByteArray three = "echo 'rpx-progress: tickets 3'\n";
     answer(three);
@@ -352,7 +367,8 @@ void tickets() {
     answer("[ -d \"$4\" ] || exit 1\necho x > \"$4/ticket\"\n" + three);
     store.pullTickets(" wiiu ");
     assert(copies() == 1 && wait() == "Added tickets for 3 games." && copies() == 0);
-    static const QRegularExpression arguments("^--pull --tickets --dumps (.*/build/dumps/\\.tickets-[0-9a-f]+) --nand (.*) --console wiiu\n$");
+    static const QRegularExpression arguments(
+        "^--pull --tickets --dumps (.*/build/dumps/\\.tickets-[0-9a-f]+) --nand (.*) --console wiiu\n$");
     const auto match = arguments.match(QString::fromUtf8(contents(log)));
     assert(match.hasMatch() && match.captured(2) == nand && store.dumpsPath() == chosen);
     answer("exit 1\n");
@@ -373,11 +389,14 @@ void tickets() {
     // What the Storage page says about the rest.
     assert(store.systemDetail().isEmpty() && store.games() == 0 && store.lastBackup().isEmpty());
     const QString titles = nand + "/mlc/sys/title/00050010/";
-    write(titles + "10041200/content/version.bin", QByteArray("VER\0\0\0\0\5\0\0\0\5\0\0\0\6E", 17) + QByteArray(983, '\0'));
+    write(titles + "10041200/content/version.bin",
+          QByteArray("VER\0\0\0\0\5\0\0\0\5\0\0\0\6E", 17) + QByteArray(983, '\0'));
     write(titles + "1004a200/code/mii.rpx", QByteArray(4000, 'x'));
-    for (const char *game : {"00050000/10101d00", "00050000/10101e00", "0005000e/10101d00"}) assert(QDir().mkpath(nand + "/mlc/usr/title/" + game));
+    for (const char *game : {"00050000/10101d00", "00050000/10101e00", "0005000e/10101d00"})
+        assert(QDir().mkpath(nand + "/mlc/usr/title/" + game));
     store.recheck();
-    assert(store.systemDetail() == "Version 5.5.6, Europe. 2 titles, " + QLocale().formattedDataSize(5000, 0, QLocale::DataSizeSIFormat));
+    assert(store.systemDetail() ==
+           "Version 5.5.6, Europe. 2 titles, " + QLocale().formattedDataSize(5000, 0, QLocale::DataSizeSIFormat));
     assert(store.games() == 2);
     write(titles + "10041200/content/version.bin", "VER");
     assert(store.systemDetail().startsWith("2 titles, "));
@@ -439,7 +458,8 @@ exit 0
     };
 
     // The keys are only looked at, and a wrong or lost file is named.
-    assert(!store.hasKeys() && store.keysStatus().isEmpty() && !store.hasSettings() && store.settingsStatus().isEmpty());
+    assert(!store.hasKeys() && store.keysStatus().isEmpty() && !store.hasSettings() &&
+           store.settingsStatus().isEmpty());
     write(otp, QByteArray(512, 'k'));
     store.setKeysPath(QUrl::fromLocalFile(otp).toString());
     assert(store.keysPath() == otp && !store.hasKeys());
@@ -452,11 +472,13 @@ exit 0
     write(mine + "/system/config/system.xml", "<system/>");
     store.setDumpPath(mine);
     assert(!store.hasSettings() && store.settingsStatus() == "This folder has no system/rights.");
-    write(mine + "/system/rights/ticket/apps/0000/00000000.tik", ticket(0x0005000010101d00, 0x14) + ticket(0x0005000e10101d00) + ticket(0x0005000010101e00, 0xAC));
+    write(mine + "/system/rights/ticket/apps/0000/00000000.tik",
+          ticket(0x0005000010101d00, 0x14) + ticket(0x0005000e10101d00) + ticket(0x0005000010101e00, 0xAC));
     write(mine + "/system/rights/ticket/apps/0000/00000001.tik", ticket(0x0005000010101e00));
     write(mine + "/system/rights/ticket/apps/0000/00000002.tik", "cut off");
     store.setDumpPath(mine + "/system");
-    assert(store.dumpsPath() == mine && store.hasSettings() && store.settingsStatus().isEmpty() && store.ticketGames() == 2);
+    assert(store.dumpsPath() == mine && store.hasSettings() && store.settingsStatus().isEmpty() &&
+           store.ticketGames() == 2);
     assert(!store.hasDump());
 
     // The region comes from the settings, else from the only Menu, else from the player.
@@ -470,7 +492,8 @@ exit 0
     assert(QDir().mkpath(menu("10040000")));
     store.recheck();
     assert(store.region().isEmpty());
-    write(mine + "/system/config/sys_prod.xml", "<sys_prod><product_area type=\"unsignedInt\" length=\"4\">1</product_area></sys_prod>");
+    write(mine + "/system/config/sys_prod.xml",
+          "<sys_prod><product_area type=\"unsignedInt\" length=\"4\">1</product_area></sys_prod>");
     store.recheck();
     assert(store.region() == "jpn" && store.regionKnown());
     store.setRegion("moon");
@@ -483,11 +506,13 @@ exit 0
     const QByteArray start = "p() { echo \"rpx-progress: nus $*\"; }\np titles 3\np title 000500101000400a\n";
     run(start + "p keys-rejected\necho 'x: damaged'\nexit 1\n");
     assert(store.downloadState() == "keys" && !store.succeeded() && store.downloadSaved() == 0);
-    run(start + "p saved 000500101000400a\np title 000500101004a100\np keys-rejected\np failed 000500101004a100\nexit 1\n");
+    run(start +
+        "p saved 000500101000400a\np title 000500101004a100\np keys-rejected\np failed 000500101004a100\nexit 1\n");
     assert(store.downloadState() == "missing" && store.downloadMissing() == QStringList("Mii Maker"));
     assert(store.downloadSaved() == 1 && store.downloadTotal() == 3);
     run(start + "echo 'error: no space left'\nexit 1\n");
-    assert(store.downloadState() == "failed" && store.result().contains("no space left") && store.downloadMissing().isEmpty());
+    assert(store.downloadState() == "failed" && store.result().contains("no space left") &&
+           store.downloadMissing().isEmpty());
     // The chosen folder is still the player's.
     assert(store.dumpsPath() == mine && !store.exists());
 
@@ -502,10 +527,12 @@ exit 0
     // Canceling keeps what is saved, and the next run starts from there.
     write(base + "/nus", start + "p saved 000500101000400a\np title 000500101004a100\nsleep 30\n");
     store.download();
-    for (QDeadlineTimer limit(10000); store.downloadTitle() != "Mii Maker" && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    for (QDeadlineTimer limit(10000); store.downloadTitle() != "Mii Maker" && !limit.hasExpired();)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     assert(store.downloadTitle() == "Mii Maker" && store.downloadSaved() == 1);
     store.cancel();
-    for (QDeadlineTimer limit(10000); store.busy() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    for (QDeadlineTimer limit(10000); store.busy() && !limit.hasExpired();)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     assert(!store.busy() && store.downloadState() == "canceled" && store.downloadSaved() == 1);
     // Another choice forgets how it went.
     store.setKeysPath(otp);
@@ -519,9 +546,12 @@ exit 0
 
     // A whole one leads to a storage, from a dump of Cafe's own.
     run(complete);
-    assert(store.succeeded() && store.complete() && store.result() == "Your console is ready." && store.downloadState().isEmpty());
+    assert(store.succeeded() && store.complete() && store.result() == "Your console is ready." &&
+           store.downloadState().isEmpty());
     assert(store.dumpsPath() == made && store.firmwarePath() == made + "/fw-body.bin" && store.hasFirmware());
-    assert(contents(base + "/log").contains(("nus system --otp " + otp + " --to " + made + " --settings " + mine + " --region usa\n").toUtf8()));
+    assert(contents(base + "/log")
+               .contains(
+                   ("nus system --otp " + otp + " --to " + made + " --settings " + mine + " --region usa\n").toUtf8()));
     assert(QDir(mine + "/system").entryList(QDir::Dirs | QDir::NoDotAndDotDot) == QStringList({"config", "rights"}));
     assert(NandStore().dumpsPath() == made);
     // There is nothing left to set up.
@@ -544,24 +574,29 @@ exit 0
 // The list of a game's backups, and restoring one. tests/nand_saves.rs checks what rpxrecomp does for both.
 void restoring() {
     QTemporaryDir scratch;
-    const QString base = scratch.path(), nand = base + "/nand", tool = base + "/repo/target/release/rpxrecomp", id = "0005000010101d00";
+    const QString base = scratch.path(), nand = base + "/nand", tool = base + "/repo/target/release/rpxrecomp",
+                  id = "0005000010101d00";
     const QString save = nand + "/mlc/usr/save/00050000/10101d00/user/80000001/save.dat";
     qputenv("RECOMP_NAND", nand.toUtf8());
     qputenv("CAFE_REPO", (base + "/repo").toUtf8());
     write(nand + "/nand.json", "{}");
     write(save, "current");
-    const QByteArray list = "if [ \"$2\" = backups ]; then [ \"$3 $4\" = '" + (base + "/backups " + id).toUtf8() + "' ] && cat '" + base.toUtf8() + "/list'; exit; fi\n";
+    const QByteArray list = "if [ \"$2\" = backups ]; then [ \"$3 $4\" = '" + (base + "/backups " + id).toUtf8() +
+                            "' ] && cat '" + base.toUtf8() + "/list'; exit; fi\n";
     script(tool, list);
     NandStore store;
     const auto listed = [&] {
         QEventLoop waiting;
-        QObject::connect(&store, &NandStore::backupsChanged, &waiting, [&] { if (store.backupsListed()) waiting.quit(); });
+        QObject::connect(&store, &NandStore::backupsChanged, &waiting, [&] {
+            if (store.backupsListed()) waiting.quit();
+        });
         store.listBackups(id);
         if (!store.backupsListed()) waiting.exec();
         QStringList rows;
         for (const QVariant &backup : store.backupList()) {
             const QVariantMap row = backup.toMap();
-            rows << row["date"].toDateTime().toString("yyyy-MM-dd HH:mm:ss") + " " + row["origin"].toString() + " " + row["size"].toString();
+            rows << row["date"].toDateTime().toString("yyyy-MM-dd HH:mm:ss") + " " + row["origin"].toString() + " " +
+                        row["size"].toString();
         }
         return rows;
     };
@@ -569,25 +604,34 @@ void restoring() {
     assert(listed().isEmpty() && store.backupsListed());
     // The date is the one in the name, or else the file's. The newest comes first.
     const QStringList files{"Kart 2026-12-20 21-14-00.tar.gz", "All saves 2026-12-22 19-30-00.tar.gz",
-                            "Kart before a restore 2026-12-23 20-51-07.tar.gz", "Kart 2026-12-23 08-02-00 (2).tar.gz", "renamed.tar.gz"};
+                            "Kart before a restore 2026-12-23 20-51-07.tar.gz", "Kart 2026-12-23 08-02-00 (2).tar.gz",
+                            "renamed.tar.gz"};
     for (const QString &file : files) write(base + "/backups/" + file, QByteArray(2048, 'x'));
     QFile renamed(base + "/backups/renamed.tar.gz");
-    assert(renamed.open(QIODevice::ReadWrite) && renamed.setFileTime(QDateTime({2026, 12, 21}, {1, 2, 3}), QFileDevice::FileModificationTime));
+    assert(renamed.open(QIODevice::ReadWrite) &&
+           renamed.setFileTime(QDateTime({2026, 12, 21}, {1, 2, 3}), QFileDevice::FileModificationTime));
     renamed.close();
-    write(base + "/list", ("game\t" + files[0] + "\nall\t" + files[1] + "\ngame\t" + files[2] + "\ngame\t" + files[3] + "\ngame\t" + files[4] + "\n").toUtf8());
+    write(base + "/list", ("game\t" + files[0] + "\nall\t" + files[1] + "\ngame\t" + files[2] + "\ngame\t" + files[3] +
+                           "\ngame\t" + files[4] + "\n")
+                              .toUtf8());
     store.listBackups({});
     const QString size = " " + QLocale().formattedDataSize(2048, 0);
-    assert(listed() == QStringList({"2026-12-23 20:51:07 restore" + size, "2026-12-23 08:02:00 game" + size, "2026-12-22 19:30:00 all" + size,
-                                    "2026-12-21 01:02:03 game" + size, "2026-12-20 21:14:00 game" + size}));
+    assert(listed() == QStringList({"2026-12-23 20:51:07 restore" + size, "2026-12-23 08:02:00 game" + size,
+                                    "2026-12-22 19:30:00 all" + size, "2026-12-21 01:02:03 game" + size,
+                                    "2026-12-20 21:14:00 game" + size}));
     // Another title starts with an empty list, which does not yet say that it has none.
     store.listBackups("0005000010101e00");
     assert(store.backupList().isEmpty() && !store.backupsListed());
     listed();
 
-    assert(store.savesChanged(id) == QFileInfo(save).lastModified() && !store.savesChanged("0005000010101e00").isValid());
+    assert(store.savesChanged(id) == QFileInfo(save).lastModified() &&
+           !store.savesChanged("0005000010101e00").isValid());
     // rpxrecomp backs up the current saves itself, to the name that it gets.
-    script(tool, list + "[ \"$1 $2 $4 $6\" = 'nand restore-save " + (id + " " + nand).toUtf8() + "' ] && [ -f \"$3\" ] || exit 1\n"
-                        "cp '" + save.toUtf8() + "' \"$5\" && echo restored > '" + save.toUtf8() + "' && printf 'game\\t%s\\n' \"${5##*/}\" >> '" + base.toUtf8() + "/list'\n");
+    script(tool, list + "[ \"$1 $2 $4 $6\" = 'nand restore-save " + (id + " " + nand).toUtf8() +
+                     "' ] && [ -f \"$3\" ] || exit 1\n"
+                     "cp '" +
+                     save.toUtf8() + "' \"$5\" && echo restored > '" + save.toUtf8() +
+                     "' && printf 'game\\t%s\\n' \"${5##*/}\" >> '" + base.toUtf8() + "/list'\n");
     QEventLoop waiting;
     QObject::connect(&store, &NandStore::finished, &waiting, &QEventLoop::quit);
     store.restoreSaves(id, "Kart: Deluxe", files[0]);
@@ -597,32 +641,39 @@ void restoring() {
     const QStringList kept = archives(store, "Kart Deluxe before a restore");
     assert(kept.size() == 1);
     // The list follows by itself.
-    for (QDeadlineTimer limit(10000); store.backupList().size() < 6 && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    for (QDeadlineTimer limit(10000); store.backupList().size() < 6 && !limit.hasExpired();)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     assert(store.backupList().size() == 6);
     assert(store.backupList()[0].toMap()["file"] == kept[0] && store.backupList()[0].toMap()["origin"] == "restore");
 
     script(tool, list + "echo \"$3: this backup is empty\"; exit 1\n");
     store.restoreSaves(id, "Kart", files[0]);
     waiting.exec();
-    assert(!store.succeeded() && store.result() == "Your saves are unchanged. Could not restore the backup: this backup is empty");
+    assert(!store.succeeded() &&
+           store.result() == "Your saves are unchanged. Could not restore the backup: this backup is empty");
     // One that dies can have replaced the saves already.
     script(tool, list + "kill -9 $$\n");
     store.restoreSaves(id, "Kart", files[0]);
     waiting.exec();
-    assert(!store.succeeded() && store.result() == "The restore was interrupted. This game has either its old saves or the restored ones, complete.");
+    assert(!store.succeeded() &&
+           store.result() ==
+               "The restore was interrupted. This game has either its old saves or the restored ones, complete.");
     // A list that cannot be read again shows nothing old, and does not say that there are no backups.
     script(tool, "exit 1\n");
     store.listBackups(id);
-    for (QDeadlineTimer limit(10000); store.backupsListed() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    for (QDeadlineTimer limit(10000); store.backupsListed() && !limit.hasExpired();)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     assert(store.backupList().isEmpty() && !store.backupsListed());
     // Closing Cafe ends a restore and removes what it had written, but not another command's copies.
     const QString group = nand + "/mlc/usr/save/00050000/";
-    script(tool, list + "mkdir -p '" + group.toUtf8() + "'.rpxrecomp-$$-0.partial '" + group.toUtf8() + "'.rpxrecomp-1-0.partial\necho half > \"$5.partial\"\nsleep 30\n");
+    script(tool, list + "mkdir -p '" + group.toUtf8() + "'.rpxrecomp-$$-0.partial '" + group.toUtf8() +
+                     "'.rpxrecomp-1-0.partial\necho half > \"$5.partial\"\nsleep 30\n");
     const auto partial = [&] { return QDir(store.backupsPath()).entryList({"*.partial"}, QDir::Files).size(); };
     {
         NandStore closing;
         closing.restoreSaves(id, "Kart", files[0]);
-        for (QDeadlineTimer limit(10000); !partial() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        for (QDeadlineTimer limit(10000); !partial() && !limit.hasExpired();)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         assert(partial() == 1);
     }
     assert(partial() == 0);
@@ -634,7 +685,8 @@ void restoring() {
 // rpxrecomp (fake_rpxrecomp.sh). The host lists what they leave, as the real one does.
 void system_apps() {
     QTemporaryDir scratch;
-    const QString base = scratch.path(), nand = base + "/nand", dump = base + "/dump", log = base + "/log", repo = base + "/repo", out = base + "/out";
+    const QString base = scratch.path(), nand = base + "/nand", dump = base + "/dump", log = base + "/log",
+                  repo = base + "/repo", out = base + "/out";
     const auto real = [](const QString &path) {
         QFile file("../" + path);
         assert(file.open(QIODevice::ReadOnly));
@@ -643,9 +695,13 @@ void system_apps() {
     // Cafe builds beside its own program, here the test's. That stays as it is.
     const QByteArray beside = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..").toUtf8();
     writeExecutable(repo + "/scripts/real.sh", real("scripts/setup.sh"));
-    writeExecutable(repo + "/scripts/setup.sh", "#!/bin/sh\ncase \" $* \" in *\" --out " + beside + " \"*) ;; *) echo 'setup: another output'; exit 1;; esac\n"
-                                                "exec '" + repo.toUtf8() + "/scripts/real.sh' \"$@\" --out '" + out.toUtf8() + "'\n");
-    for (const char *header : {"recomp_abi.h", "ppc.h", "iosu_abi.h", "arm.h"}) write(repo + "/runtime/" + header, real(QString("runtime/") + header));
+    writeExecutable(repo + "/scripts/setup.sh", "#!/bin/sh\ncase \" $* \" in *\" --out " + beside +
+                                                    " \"*) ;; *) echo 'setup: another output'; exit 1;; esac\n"
+                                                    "exec '" +
+                                                    repo.toUtf8() + "/scripts/real.sh' \"$@\" --out '" + out.toUtf8() +
+                                                    "'\n");
+    for (const char *header : {"recomp_abi.h", "ppc.h", "iosu_abi.h", "arm.h"})
+        write(repo + "/runtime/" + header, real(QString("runtime/") + header));
     write(repo + "/scripts/system-titles.txt", real("scripts/system-titles.txt"));
     writeExecutable(repo + "/target/release/rpxrecomp", real("tests/fake_rpxrecomp.sh"));
     qputenv("FAKE_LOG", log.toUtf8());
@@ -663,10 +719,12 @@ void system_apps() {
     qputenv("FW_BODY", (base + "/fw.bin").toUtf8());
     write(base + "/fw.bin", firmware("", 0x604));
 
-    const QString menu = "00050010/10040100", other = "00050010/10040200", settings = "00050010/10047100", game = "0005000012345600";
+    const QString menu = "00050010/10040100", other = "00050010/10040200", settings = "00050010/10047100",
+                  game = "0005000012345600";
     const auto lines = [](const QString &path) {
         QFile file(path);
-        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts) : QStringList();
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts)
+                                              : QStringList();
     };
     // Each build's folder and the title, or else the file, that it is made of.
     const auto built = [&] {
@@ -693,8 +751,10 @@ void system_apps() {
         for (const QString &old : {nand, dump, out}) QDir(old).removeRecursively();
         QFile::remove(log);
         write(nand + "/nand.json", "{}");
-        write(nand + "/slc/config/system.xml", configured.isEmpty() ? QByteArray("<system/>")
-              : "<system><default_title_id type=\"hexBinary\" length=\"8\">" + QString(configured).remove('/').toUtf8() + "</default_title_id></system>");
+        write(nand + "/slc/config/system.xml",
+              configured.isEmpty() ? QByteArray("<system/>")
+                                   : "<system><default_title_id type=\"hexBinary\" length=\"8\">" +
+                                         QString(configured).remove('/').toUtf8() + "</default_title_id></system>");
         write(nand + "/mlc/usr/title/00050000/12345600/code/game.rpx", "rpx");
         write(dump + "/system/title/00050010/1000400a/code/root.rpx", "rpx");
         QDir().mkpath(dump + "/storage_mlc01/sys/title");
@@ -707,7 +767,8 @@ void system_apps() {
             message = text;
             console->waiting.quit();
         });
-        QObject::connect(&made->store, &NandStore::launchReady, [&](const QString &id, const QString &) { launched << id; });
+        QObject::connect(&made->store, &NandStore::launchReady,
+                         [&](const QString &id, const QString &) { launched << id; });
         return made;
     };
     NandStore::onTitlesBuilt = [&] {
@@ -715,25 +776,34 @@ void system_apps() {
         for (const QString &line : built()) {
             const QByteArray name = line.section(' ', 0, 0).toUtf8();
             const quint64 id = (line.section('/', -2, -2) + line.section('/', -1)).toULongLong(nullptr, 16);
-            bundles.push_back({name == "iosu" ? CAFE_UI_BUNDLE_IOSU : name == "root" ? CAFE_UI_BUNDLE_ROOT : CAFE_UI_BUNDLE_TITLE, "/b/" + name + "/x.so", "",
-                               name == "iosu" || name == "root" ? 0 : id});
+            bundles.push_back({name == "iosu"   ? CAFE_UI_BUNDLE_IOSU
+                               : name == "root" ? CAFE_UI_BUNDLE_ROOT
+                                                : CAFE_UI_BUNDLE_TITLE,
+                               "/b/" + name + "/x.so", "", name == "iosu" || name == "root" ? 0 : id});
             assert(name == "iosu" || name == "root" || id);
         }
     };
     const auto scan = NandStore::onTitlesBuilt;
     NandStore::isReady = [&](const QString &id) {
-        return std::ranges::any_of(bundles, [&](const Bundle &bundle) { return bundle.id == id.toULongLong(nullptr, 16) && bundle.problem.isEmpty(); });
+        return std::ranges::any_of(bundles, [&](const Bundle &bundle) {
+            return bundle.id == id.toULongLong(nullptr, 16) && bundle.problem.isEmpty();
+        });
     };
-    const auto source = [&](const QString &name, const QString &title) { return name + " " + dump + "/storage_mlc01/sys/title/" + title; };
+    const auto source = [&](const QString &name, const QString &title) {
+        return name + " " + dump + "/storage_mlc01/sys/title/" + title;
+    };
 
     { // Only in the dump: they are built, and setup.sh installs them.
         const auto it = console(menu, {}, {menu, settings});
         assert(it->store.systemTotal() == 2 && it->store.systemBuilt() == 0 && it->unavailable().isEmpty());
         it->build();
         assert(it->store.succeeded() && message == "System apps are ready." && it->store.systemBuilt() == 2);
-        assert(built().size() == 4 && built().contains(source("menu", menu)) && built().contains(source("set", settings)));
+        assert(built().size() == 4 && built().contains(source("menu", menu)) &&
+               built().contains(source("set", settings)));
     }
-    const auto stored = [&](const QString &name, const QString &title) { return name + " " + nand + "/mlc/sys/title/" + title; };
+    const auto stored = [&](const QString &name, const QString &title) {
+        return name + " " + nand + "/mlc/sys/title/" + title;
+    };
     { // With the dump gone, an outdated HOME Menu still counts and the Library can rebuild it.
         const QString home = "00050030/1001010a";
         const auto it = console(menu, {menu, settings, home}, {});
@@ -762,12 +832,14 @@ void system_apps() {
     }
     { // The extension can be in any letter case.
         const auto it = console(menu, {menu, settings}, {menu});
-        for (const QString &code : {nand + "/mlc/sys/title/" + menu, nand + "/mlc/sys/title/" + settings, dump + "/storage_mlc01/sys/title/" + menu})
+        for (const QString &code : {nand + "/mlc/sys/title/" + menu, nand + "/mlc/sys/title/" + settings,
+                                    dump + "/storage_mlc01/sys/title/" + menu})
             assert(QFile::rename(code + "/code/app.rpx", code + "/code/APP.RPX"));
         it->store.recheck();
         assert(it->store.systemTotal() == 2 && it->unavailable().isEmpty());
         it->build();
-        assert(it->store.succeeded() && built().size() == 4 && built().contains(source("menu", menu)) && it->store.systemBuilt() == 2);
+        assert(it->store.succeeded() && built().size() == 4 && built().contains(source("menu", menu)) &&
+               it->store.systemBuilt() == 2);
         assert(built().contains(stored("set", settings)));
     }
     { // Compile and play one installed app, without a dump or a rebuild of the other apps.
@@ -786,7 +858,8 @@ void system_apps() {
         assert(!it->store.busy() && !it->store.succeeded() && message.contains(file) && launched.size() == 1);
         assert(it->unavailable().contains(file));
         it->store.play("000500301001210a", "Internet Browser");
-        assert(!it->store.busy() && !it->store.succeeded() && message.contains("mlc/sys/title/00050030/1001210a/code/*.rpx"));
+        assert(!it->store.busy() && !it->store.succeeded() &&
+               message.contains("mlc/sys/title/00050030/1001210a/code/*.rpx"));
         assert(message.contains("dump") && launched.size() == 1);
     }
     { // The Menu the NAND starts is the one that counts, not another region's.
@@ -849,8 +922,10 @@ void system_apps() {
         const QString settings = wanted == menu ? "00050010/10047100" : "00050010/10047200";
         const auto it = console(wanted, {menu, other, settings}, {menu, other, settings});
         const auto id = [](const QString &title) { return QString(title).remove('/').toULongLong(nullptr, 16); };
-        const std::vector<Bundle> others{{CAFE_UI_BUNDLE_IOSU, "/b/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/b/root/app.so", ""},
-                                         {CAFE_UI_BUNDLE_TITLE, "/b/menu/men.so", "", id(wrong)}, {CAFE_UI_BUNDLE_TITLE, "/b/set/set.so", "", id(settings)}};
+        const std::vector<Bundle> others{{CAFE_UI_BUNDLE_IOSU, "/b/iosu/iosu.so", ""},
+                                         {CAFE_UI_BUNDLE_ROOT, "/b/root/app.so", ""},
+                                         {CAFE_UI_BUNDLE_TITLE, "/b/menu/men.so", "", id(wrong)},
+                                         {CAFE_UI_BUNDLE_TITLE, "/b/set/set.so", "", id(settings)}};
         NandStore::onTitlesBuilt = [&] { bundles = others; };
         it->store.recheck();
         assert(it->store.systemTotal() == 2 && it->store.systemBuilt() == 1);
@@ -859,7 +934,8 @@ void system_apps() {
         assert(lines(log).filter("/bundles/").size() == 1 && built() == QStringList{source("menu", wanted)});
         assert(!it->store.succeeded() && message.contains("not built: Wii U Menu") && it->store.systemBuilt() == 1);
         // The right one counts from any folder, as the runtime finds titles by their IDs.
-        bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/cache/" + QString(wanted).remove('/').toUtf8() + "/men.so", "", id(wanted)});
+        bundles.push_back(
+            {CAFE_UI_BUNDLE_TITLE, "/cache/" + QString(wanted).remove('/').toUtf8() + "/men.so", "", id(wanted)});
         NandStore::onTitlesBuilt = {};
         it->store.recheck();
         assert(it->store.systemBuilt() == 2);
@@ -868,15 +944,18 @@ void system_apps() {
         it->store.recheck();
         assert(it->store.systemBuilt() == 1);
         it->build();
-        assert(!it->store.succeeded() && message.contains("not built: System Settings.") && built().contains(source("set", settings)));
+        assert(!it->store.succeeded() && message.contains("not built: System Settings.") &&
+               built().contains(source("set", settings)));
         // Titles in folders named after the system files are not those.
-        bundles = {{CAFE_UI_BUNDLE_TITLE, "/b/iosu/x.so", "", id(menu)}, {CAFE_UI_BUNDLE_TITLE, "/b/root/x.so", "", id(other)}};
+        bundles = {{CAFE_UI_BUNDLE_TITLE, "/b/iosu/x.so", "", id(menu)},
+                   {CAFE_UI_BUNDLE_TITLE, "/b/root/x.so", "", id(other)}};
         it->store.recheck();
         QFile::remove(log);
         NandStore::onTitlesBuilt = scan;
         it->store.build();
         it->waiting.exec();
-        assert(lines(log).filter("iosu ").size() == 1 && lines(log).filter("root.rpx").size() == 1 && it->store.succeeded());
+        assert(lines(log).filter("iosu ").size() == 1 && lines(log).filter("root.rpx").size() == 1 &&
+               it->store.succeeded());
     }
     { // Only hexadecimal digits make a region.
         const auto it = console({}, {"00050010/10040z00"}, {"00050010/10040-00", other});
@@ -890,23 +969,29 @@ void system_apps() {
         const auto it = console(menu, {menu}, dumped);
         it->store.play(game, "Gambit");
         if (it->store.busy()) it->waiting.exec();
-        assert(it->store.succeeded() && launched == QStringList{game} && built().size() == 3 && built().filter("set ").isEmpty());
+        assert(it->store.succeeded() && launched == QStringList{game} && built().size() == 3 &&
+               built().filter("set ").isEmpty());
     }
     { // A failed verify stands until something that verifying checks is different. The folders are those that
       // src/nand.rs requires.
         const auto it = console(menu, {menu}, {menu});
         QStringList folders;
         const QString rust = QString::fromUtf8(real("src/nand.rs"));
-        for (const auto &[list, volume] : {std::pair("const MLC_DIRECTORIES: ", "mlc/"), std::pair("const SLC_DIRECTORIES: ", "slc/")}) {
+        for (const auto &[list, volume] :
+             {std::pair("const MLC_DIRECTORIES: ", "mlc/"), std::pair("const SLC_DIRECTORIES: ", "slc/")}) {
             const QString names = rust.section(list, 1).section("= [", 1).section("];", 0, 0);
             for (const QString &name : names.split('"').filter(QRegularExpression("^[a-z]"))) folders << volume + name;
         }
         folders << rust.section("const MII_DATABASE: &str = \"", 1).section('"', 0, 0);
-        assert(folders.size() == 33 && folders.back() == "mlc/usr/save/00050010/1004a100/user/common/db" && folders.contains("mlc/usr/save/system/no_delete/group") && folders.contains("slc/config"));
+        assert(folders.size() == 33 && folders.back() == "mlc/usr/save/00050010/1004a100/user/common/db" &&
+               folders.contains("mlc/usr/save/system/no_delete/group") && folders.contains("slc/config"));
         for (const QString &folder : folders) QDir().mkpath(nand + "/" + folder);
-        write(nand + "/nand.json", R"({"seed": {"files": {"mlc/usr/title/00050000/12345600/code/game.rpx": "0", "slc/proc/prefs/a.xml": "0"}}})");
+        write(
+            nand + "/nand.json",
+            R"({"seed": {"files": {"mlc/usr/title/00050000/12345600/code/game.rpx": "0", "slc/proc/prefs/a.xml": "0"}}})");
         write(nand + "/slc/proc/prefs/a.xml", "a");
-        writeExecutable(repo + "/target/release/rpxrecomp", "#!/bin/sh\necho x >> '" + log.toUtf8() + "'\necho '1 problem'\nexit 1\n");
+        writeExecutable(repo + "/target/release/rpxrecomp",
+                        "#!/bin/sh\necho x >> '" + log.toUtf8() + "'\necho '1 problem'\nexit 1\n");
         NandStore verifier;
         QObject::connect(&verifier, &NandStore::finished, [&](const QString &) { it->waiting.quit(); });
         const QString failed = "Problems found: 1 problem";
@@ -954,7 +1039,8 @@ void system_apps() {
 // user's directories. A build that fails or is canceled can be tried again, also after the package moved.
 void packaged() {
     QTemporaryDir scratch;
-    const QString base = scratch.path() + "/a home", data = base + "/data/rpxrecomp", build = base + "/cache/rpxrecomp/recomp";
+    const QString base = scratch.path() + "/a home", data = base + "/data/rpxrecomp",
+                  build = base + "/cache/rpxrecomp/recomp";
     QString package = base + "/a package";
     const auto copy = [&](const QString &from, const QString &to) {
         QFile file("../" + from);
@@ -964,23 +1050,31 @@ void packaged() {
     copy("scripts/setup.sh", "scripts/setup.sh");
     copy("scripts/system-titles.txt", "scripts/system-titles.txt");
     copy("tests/fake_rpxrecomp.sh", "bin/rpxrecomp");
-    for (const char *header : {"recomp_abi.h", "ppc.h", "iosu_abi.h", "arm.h"}) copy(QString("runtime/") + header, QString("runtime/") + header);
+    for (const char *header : {"recomp_abi.h", "ppc.h", "iosu_abi.h", "arm.h"})
+        copy(QString("runtime/") + header, QString("runtime/") + header);
     write(data + "/dumps/fw/fw-body.bin", firmware("", 0x604));
     write(data + "/dumps/console/system/title/00050010/1000400a/code/root.rpx", "rpx");
     write(data + "/dumps/console/system/title/00050010/1000400a/code/coreinit.rpl", "rpl");
     write(data + "/dumps/console/system/config/system.xml", "<system/>");
     write(data + "/dumps/console/system/rights/ticket/apps/0000/00000000.tik", "ticket");
     write(data + "/dumps/console/storage_mlc01/sys/title/00050010/10047100/code/set.rpx", "rpx");
-    const std::vector<std::pair<const char *, QString>> values{
-        {"CAFE_PACKAGE_ROOT", package}, {"CAFE_BUILD_ROOT", build}, {"CAFE_REPO", "/checkout"}, {"XDG_DATA_HOME", base + "/data"},
-        {"XDG_CONFIG_HOME", base + "/config"}, {"FAKE_LOG", base + "/log"}, {"FAKE_RUNTIME", package + "/runtime"}};
+    const std::vector<std::pair<const char *, QString>> values{{"CAFE_PACKAGE_ROOT", package},
+                                                               {"CAFE_BUILD_ROOT", build},
+                                                               {"CAFE_REPO", "/checkout"},
+                                                               {"XDG_DATA_HOME", base + "/data"},
+                                                               {"XDG_CONFIG_HOME", base + "/config"},
+                                                               {"FAKE_LOG", base + "/log"},
+                                                               {"FAKE_RUNTIME", package + "/runtime"}};
     for (const auto &[name, value] : values) qputenv(name, value.toUtf8());
     for (const char *name : {"RECOMP_NAND", "CAFE_DUMPS", "FW_BODY", "RECOMP_IN_SHELL"}) qunsetenv(name);
     NandStore::onTitlesBuilt = [&] {
         bundles.clear();
-        for (const auto &[kind, file] : {std::pair(CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so"), std::pair(CAFE_UI_BUNDLE_ROOT, "/root/app.so"),
-                                         std::pair(CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so")})
-            if (QFile::exists(build + file)) bundles.push_back({kind, (build + file).toUtf8(), "", kind == CAFE_UI_BUNDLE_TITLE ? 0x0005001010047100u : 0});
+        for (const auto &[kind, file] :
+             {std::pair(CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so"), std::pair(CAFE_UI_BUNDLE_ROOT, "/root/app.so"),
+              std::pair(CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so")})
+            if (QFile::exists(build + file))
+                bundles.push_back(
+                    {kind, (build + file).toUtf8(), "", kind == CAFE_UI_BUNDLE_TITLE ? 0x0005001010047100u : 0});
     };
     QString message;
     QEventLoop waiting;
@@ -993,7 +1087,8 @@ void packaged() {
     {
         NandStore store;
         listen(store);
-        assert(NandStore::location() == data + "/nand" && store.missingTools().isEmpty() && store.buildBlocked().isEmpty());
+        assert(NandStore::location() == data + "/nand" && store.missingTools().isEmpty() &&
+               store.buildBlocked().isEmpty());
         store.initialize();
         waiting.exec();
         assert(store.exists());
@@ -1002,7 +1097,8 @@ void packaged() {
         store.build();
         waiting.exec();
         qunsetenv("FAKE_BREAK");
-        assert(!store.succeeded() && message.contains("the build of root ended") && !QFile::exists(build + "/root/app.so"));
+        assert(!store.succeeded() && message.contains("the build of root ended") &&
+               !QFile::exists(build + "/root/app.so"));
         store.build();
         store.cancel();
         waiting.exec();
@@ -1010,7 +1106,8 @@ void packaged() {
         store.build();
         waiting.exec();
         assert(store.succeeded() && store.systemBuilt() == 1 && QFile::exists(build + "/bundles/set/set.so"));
-        assert(QDir(package).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot) == QStringList({"bin", "runtime", "scripts"}));
+        assert(QDir(package).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot) ==
+               QStringList({"bin", "runtime", "scripts"}));
     }
     // The next start is from another place, and has nothing to build again.
     const QString moved = base + "/another place";
@@ -1050,15 +1147,18 @@ void packaged() {
         assert(QFile::remove(build + "/iosu/iosu.so") && QFile::remove(kept));
         store.recheck();
         assert(store.playBlocked() == "Choose your console's decrypted firmware on the Storage page" && !build_core());
-        write(build + "/iosu/iosu.sources", QByteArray(64, '0') + "  " + (base + "/elsewhere/fw/fw-body.bin").toUtf8() + '\n');
+        write(build + "/iosu/iosu.sources",
+              QByteArray(64, '0') + "  " + (base + "/elsewhere/fw/fw-body.bin").toUtf8() + '\n');
         NandStore next;
         next.recheck();
-        assert(next.hasFirmware() && next.firmwarePath() == base + "/elsewhere/fw/fw-body.bin" && next.playBlocked().isEmpty());
+        assert(next.hasFirmware() && next.firmwarePath() == base + "/elsewhere/fw/fw-body.bin" &&
+               next.playBlocked().isEmpty());
         // Not a file that is gone as well.
         write(build + "/iosu/iosu.sources", QByteArray(64, '0') + "  " + (base + "/gone.bin").toUtf8() + '\n');
         assert(NandStore().firmwarePath() == data + "/dumps/fw/fw-body.bin");
         // Without the root program anywhere, the dump is what is missing.
-        assert(QFile::remove(build + "/root/app.so") && QFile::remove(data + "/nand/slc/title/00050010/1000400a/code/root.rpx"));
+        assert(QFile::remove(build + "/root/app.so") &&
+               QFile::remove(data + "/nand/slc/title/00050010/1000400a/code/root.rpx"));
         store.recheck();
         assert(store.playBlocked() == "Choose your console dump on the Storage page");
     }
@@ -1088,9 +1188,11 @@ int main(int argc, char **argv) {
     assert(NandStore::describeError("error: could not compile `rpxrecomp`") == "could not compile `rpxrecomp`");
     assert(NandStore::describeError("/code/coreinit.rpl: not found") == "/code/coreinit.rpl: not found");
     // As CMake prints them before "-- Configuring incomplete, errors occurred!".
-    assert(NandStore::describeError("CMake Error: The current CMakeCache.txt directory /a is different than the directory /b") ==
+    assert(NandStore::describeError(
+               "CMake Error: The current CMakeCache.txt directory /a is different than the directory /b") ==
            "The current CMakeCache.txt directory /a is different than the directory /b");
-    assert(NandStore::describeError("CMake Error at CMakeLists.txt:7 (find_package):") == "CMake stopped at CMakeLists.txt:7");
+    assert(NandStore::describeError("CMake Error at CMakeLists.txt:7 (find_package):") ==
+           "CMake stopped at CMakeLists.txt:7");
     assert(NandStore::describeError("-- Configuring incomplete, errors occurred!").isEmpty());
     assert(NandStore::describeError("make: *** [host.mk:41: host] Error 1").isEmpty());
 
@@ -1109,7 +1211,8 @@ int main(int argc, char **argv) {
     write(NandStore::program, "old");
     {
         QFile old(NandStore::program);
-        assert(old.open(QIODevice::ReadWrite) && old.setFileTime(QDateTime::currentDateTime().addDays(-1), QFileDevice::FileModificationTime));
+        assert(old.open(QIODevice::ReadWrite) &&
+               old.setFileTime(QDateTime::currentDateTime().addDays(-1), QFileDevice::FileModificationTime));
     }
     write(nand + "/nand.json", "{}");
     write(nand + "/mlc/usr/save/00050000/10101d00/user/80000001/save.dat", "progress");
@@ -1119,13 +1222,15 @@ int main(int argc, char **argv) {
     assert(store.staleBundle().isEmpty());
     host.bundles = list_bundles;
     // What Cafe cannot build again does not count: a game or an app that is not in the storage or the dump.
-    bundles = {{CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "old"}, {CAFE_UI_BUNDLE_TITLE, "/bundles/0005000010101d00/kart.so", "kart.so was built for ABI 1"}};
+    bundles = {{CAFE_UI_BUNDLE_TITLE, "/bundles/set/set.so", "old"},
+               {CAFE_UI_BUNDLE_TITLE, "/bundles/0005000010101d00/kart.so", "kart.so was built for ABI 1"}};
     store.recheck();
     assert(store.staleBundle().isEmpty() && store.staleName().isEmpty());
     assert(QDir().mkpath(nand + "/mlc/usr/title/00050000/10101d00"));
     NandStore::nameOf = [](const QString &) { return QString("Kart"); };
     store.recheck();
-    assert(store.staleBundle() == "kart.so was built for ABI 1" && store.staleName() == "Kart" && store.staleId() == "0005000010101d00");
+    assert(store.staleBundle() == "kart.so was built for ABI 1" && store.staleName() == "Kart" &&
+           store.staleId() == "0005000010101d00");
     NandStore::nameOf = {};
     bundles = {{CAFE_UI_BUNDLE_ROOT, "/root/app.so", "old"}};
     store.recheck();
@@ -1150,7 +1255,8 @@ int main(int argc, char **argv) {
     assert(store.busy() && store.job() == "backup");
     waiting.exec();
     const QStringList kart = archives(store, "Kart Deluxe8");
-    assert(store.succeeded() && !store.busy() && kart.size() == 1 && message == "Backed up the saves of Kart: Deluxe/8");
+    assert(store.succeeded() && !store.busy() && kart.size() == 1 &&
+           message == "Backed up the saves of Kart: Deluxe/8");
     assert(QRegularExpression("^Backed up (today|yesterday), \\d\\d:\\d\\d$").match(store.result()).hasMatch());
     const QString one = listing(store.backupsPath() + "/" + kart[0]);
     assert(one.contains("usr/save/00050000/10101d00/user/80000001/save.dat") && !one.contains("1004d100"));
@@ -1161,13 +1267,15 @@ int main(int argc, char **argv) {
     const QStringList all = archives(store, "All saves");
     assert(store.succeeded() && all.size() == 1);
     const QString both = listing(store.backupsPath() + "/" + all[0]);
-    assert(both.contains("usr/save/00050000/10101d00/user/80000001/save.dat") && both.contains("usr/save/00050010/1004d100/meta/meta.xml"));
+    assert(both.contains("usr/save/00050000/10101d00/user/80000001/save.dat") &&
+           both.contains("usr/save/00050010/1004d100/meta/meta.xml"));
 
     // Until it is complete an archive has another name, and one that was stopped or failed is not kept.
     const QByteArray path = qgetenv("PATH");
     const auto left = [&] { return QDir(store.backupsPath()).entryList(QDir::Files); };
     const QStringList finished = left();
-    writeExecutable(scratch.path() + "/bin/tar", "#!/bin/sh\necho half > \"$2\"\n[ -z \"$FAKE_FAIL\" ] || exit 1\nsleep 30\n");
+    writeExecutable(scratch.path() + "/bin/tar",
+                    "#!/bin/sh\necho half > \"$2\"\n[ -z \"$FAKE_FAIL\" ] || exit 1\nsleep 30\n");
     qputenv("PATH", (scratch.path() + "/bin:").toUtf8() + path);
     {
         NandStore stopped;
@@ -1186,7 +1294,8 @@ int main(int argc, char **argv) {
             stopped.backupSaves();
             stopped.cancel();
             slow_group = false;
-            for (QDeadlineTimer limit(10000); stopped.busy() && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            for (QDeadlineTimer limit(10000); stopped.busy() && !limit.hasExpired();)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
             assert(!stopped.busy() && left() == finished);
         }
     }
@@ -1196,7 +1305,8 @@ int main(int argc, char **argv) {
         NandStore one, two;
         one.backupSaves();
         two.backupSaves();
-        for (QDeadlineTimer limit(10000); left().size() < finished.size() + 2 && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        for (QDeadlineTimer limit(10000); left().size() < finished.size() + 2 && !limit.hasExpired();)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         assert(left().size() == finished.size() + 2);
         QEventLoop ended;
         QObject::connect(&one, &NandStore::finished, &ended, &QEventLoop::quit);
@@ -1223,15 +1333,18 @@ int main(int argc, char **argv) {
     // Importing a game installs it, then builds the installed copy. The tool is a script that logs
     // its arguments and environment.
     const QString log = scratch.path() + "/tool.log", tool = scratch.path() + "/repo/target/release/rpxrecomp";
-    writeExecutable(tool,
-                "#!/bin/sh\n"
-                "echo \"$@\" >> " + log.toUtf8() + "\n"
-                "if [ \"$1 $2\" = \"nand install\" ]; then\n"
-                "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\" >&2; exit 1; }\n"
-                "  [ -z \"$FAKE_STALL\" ] || { . \"$FAKE_STALL\"; sleep 30; }\n"
-                "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
-                "  [ \"$5\" = --json ] || exit 2\n"
-                R"sh(  case $FAKE_ID in
+    writeExecutable(
+        tool,
+        "#!/bin/sh\n"
+        "echo \"$@\" >> " +
+            log.toUtf8() +
+            "\n"
+            "if [ \"$1 $2\" = \"nand install\" ]; then\n"
+            "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\" >&2; exit 1; }\n"
+            "  [ -z \"$FAKE_STALL\" ] || { . \"$FAKE_STALL\"; sleep 30; }\n"
+            "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
+            "  [ \"$5\" = --json ] || exit 2\n"
+            R"sh(  case $FAKE_ID in
     0005000c*) game= ;;
     *) game=',"game":"00050000'${FAKE_ID#????????}'"' ;;
   esac
@@ -1239,13 +1352,16 @@ int main(int argc, char **argv) {
   printf '{"version":1,"id":"%s","name":"Gambit","action":"%s"%s}\n' "$FAKE_ID" "${FAKE_WORD:-installed}" "$game"
   echo 'diagnostic after the report' >&2
 )sh"
-                "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
-                "  [ \"$RPX_SKIP_HOST\" = 1 ] || { echo 'this would replace the open Cafe'; exit 1; }\n"
-                "  [ -z \"$FAKE_PRIORITY\" ] || exec sleep 30\n"
-                "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
-                "fi\n");
+            "else echo \"HOST=$HOST\" >> " +
+            log.toUtf8() +
+            "\n"
+            "  [ \"$RPX_SKIP_HOST\" = 1 ] || { echo 'this would replace the open Cafe'; exit 1; }\n"
+            "  [ -z \"$FAKE_PRIORITY\" ] || exec sleep 30\n"
+            "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
+            "fi\n");
     // What every title needs is compiled.
-    const std::vector<Bundle> core{{CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/root/app.so", ""}};
+    const std::vector<Bundle> core{{CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so", ""},
+                                   {CAFE_UI_BUNDLE_ROOT, "/root/app.so", ""}};
     bundles = core;
     NandStore importer;
     assert(importer.importBlocked().isEmpty());
@@ -1262,12 +1378,16 @@ int main(int argc, char **argv) {
     qputenv("FAKE_ID", "0005000012345600");
     // The progress lines a build prints reach the popup, and stay out of the logs and the outcome.
     QStringList progress;
-    QObject::connect(&importer, &NandStore::progressChanged, [&] { progress << importer.progressTitle() + "|" + importer.progressDetail(); });
+    QObject::connect(&importer, &NandStore::progressChanged,
+                     [&] { progress << importer.progressTitle() + "|" + importer.progressDetail(); });
     importer.importTitle(QUrl::fromLocalFile(dump).toString());
-    assert(importer.busy() && importer.job() == "import" && importer.step() == "Copying the game to the console storage");
+    assert(importer.busy() && importer.job() == "import" &&
+           importer.step() == "Copying the game to the console storage");
     assert(importer.compiling() && importer.progressTitle() == "Adding your game" && importer.progressIndeterminate());
     waiting.exec();
-    assert(progress.contains("Getting Gambit ready|Compiling code, 2 of 4") && progress.last() == "Getting Gambit ready|Linking" && importer.progressPercent() == 99 && !importer.compiling());
+    assert(progress.contains("Getting Gambit ready|Compiling code, 2 of 4") &&
+           progress.last() == "Getting Gambit ready|Linking" && importer.progressPercent() == 99 &&
+           !importer.compiling());
     assert(importer.succeeded() && message == "Gambit is ready to play." && listed == 2);
     QFile logged(log);
     assert(logged.open(QIODevice::ReadOnly));
@@ -1278,7 +1398,8 @@ int main(int argc, char **argv) {
 
     importer.importTitle(scratch.path() + "/missing");
     waiting.exec();
-    assert(!importer.succeeded() && message == "Could not add the game: no app.xml and no title ID in the path" && listed == 3);
+    assert(!importer.succeeded() && message == "Could not add the game: no app.xml and no title ID in the path" &&
+           listed == 3);
     logged.readAll();
 
     // A folder picker returns one of the game's folders when the player opens the game itself.
@@ -1286,13 +1407,15 @@ int main(int argc, char **argv) {
         QDir().mkpath(dump + child);
         importer.importTitle(QUrl::fromLocalFile(dump + child).toString());
         waiting.exec();
-        assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + dump + " " + nand + " --json\n"));
+        assert(importer.succeeded() &&
+               QString::fromUtf8(logged.readAll()).startsWith("nand install " + dump + " " + nand + " --json\n"));
     }
     const QString unnamed = scratch.path() + "/0005000E/1234560A";
     QDir().mkpath(unnamed + "/code");
     importer.importTitle(unnamed + "/code");
     waiting.exec();
-    assert(importer.succeeded() && QString::fromUtf8(logged.readAll()).startsWith("nand install " + unnamed + " " + nand + " --json\n"));
+    assert(importer.succeeded() &&
+           QString::fromUtf8(logged.readAll()).startsWith("nand install " + unnamed + " " + nand + " --json\n"));
     listed = 0;
 
     // An update rebuilds the installed base game, including its code mods.
@@ -1406,21 +1529,48 @@ int main(int argc, char **argv) {
 
     // Canceling the copy removes what it had copied, under the names that src/title.rs gives it, and
     // nothing else. PID stands for the copying process.
-    const QString titles = nand + "/mlc/usr/title/", outside = scratch.path() + "/outside/", stall = scratch.path() + "/stall";
-    const QStringList copies{".rpxrecomp-PID-0.partial", ".rpxrecomp-PID-7.partial", ".rpxrecomp-PID-10.partial", ".rpxrecomp-PID-18446744073709551615.partial"};
-    const QStringList spared{".rpxrecomp-1-0.partial", ".rpxrecomp-0-0.partial", ".rpxrecomp-0PID-0.partial", ".rpxrecomp-+PID-0.partial", ".rpxrecomp-PID1-0.partial",
-                           ".rpxrecomp--PID-0.partial", ".rpxrecomp--0.partial", ".rpxrecomp-4294967296-0.partial", ".rpxrecomp-PID-01.partial", ".rpxrecomp-PID-00.partial",
-                           ".rpxrecomp-PID-18446744073709551616.partial", ".rpxrecomp-PID-99999999999999999999999.partial", ".rpxrecomp-PID-.partial", ".rpxrecomp-PID.partial",
-                           ".rpxrecomp-PID-+1.partial", ".rpxrecomp-PID--1.partial", ".rpxrecomp-PID- 1.partial", ".rpxrecomp-PID-1 .partial", ".rpxrecomp-PID-0x1.partial",
-                           ".rpxrecomp-PID-1-2.partial", ".rpxrecomp-PID-\u0661.partial", ".rpxrecomp-PID-notes.partial", ".rpxrecomp-PID-1.partial.partial",
-                           ".rpxrecomp-PID-1.partial-old", ".RPXRECOMP-PID-1.partial", "x.rpxrecomp-PID-1.partial"};
+    const QString titles = nand + "/mlc/usr/title/", outside = scratch.path() + "/outside/",
+                  stall = scratch.path() + "/stall";
+    const QStringList copies{".rpxrecomp-PID-0.partial", ".rpxrecomp-PID-7.partial", ".rpxrecomp-PID-10.partial",
+                             ".rpxrecomp-PID-18446744073709551615.partial"};
+    const QStringList spared{".rpxrecomp-1-0.partial",
+                             ".rpxrecomp-0-0.partial",
+                             ".rpxrecomp-0PID-0.partial",
+                             ".rpxrecomp-+PID-0.partial",
+                             ".rpxrecomp-PID1-0.partial",
+                             ".rpxrecomp--PID-0.partial",
+                             ".rpxrecomp--0.partial",
+                             ".rpxrecomp-4294967296-0.partial",
+                             ".rpxrecomp-PID-01.partial",
+                             ".rpxrecomp-PID-00.partial",
+                             ".rpxrecomp-PID-18446744073709551616.partial",
+                             ".rpxrecomp-PID-99999999999999999999999.partial",
+                             ".rpxrecomp-PID-.partial",
+                             ".rpxrecomp-PID.partial",
+                             ".rpxrecomp-PID-+1.partial",
+                             ".rpxrecomp-PID--1.partial",
+                             ".rpxrecomp-PID- 1.partial",
+                             ".rpxrecomp-PID-1 .partial",
+                             ".rpxrecomp-PID-0x1.partial",
+                             ".rpxrecomp-PID-1-2.partial",
+                             ".rpxrecomp-PID-\u0661.partial",
+                             ".rpxrecomp-PID-notes.partial",
+                             ".rpxrecomp-PID-1.partial.partial",
+                             ".rpxrecomp-PID-1.partial-old",
+                             ".RPXRECOMP-PID-1.partial",
+                             "x.rpxrecomp-PID-1.partial"};
     write(outside + "mine", "x");
     QString script = "cd '" + titles + "00050000'\n";
     for (const QString &name : copies + spared) script += "mkdir \"" + QString(name).replace("PID", "$$") + "\"\n";
     // Links in and beside a copy, a file with a copy's name, and a linked group of titles.
-    script += "echo half > .rpxrecomp-$$-0.partial/a.rpx; ln -s '" + outside + "' .rpxrecomp-$$-0.partial/link; ln -s '" + outside + "' .rpxrecomp-$$-5.partial\n"
-              "echo file > .rpxrecomp-$$-6.partial; mkdir -p '" + outside + "'.rpxrecomp-$$-0.partial/deep; ln -s '" + outside + "' ../0005000f\n"
-              "echo $$ > '" + stall + ".pid.new'; mv '" + stall + ".pid.new' '" + stall + ".pid'\n";
+    script += "echo half > .rpxrecomp-$$-0.partial/a.rpx; ln -s '" + outside +
+              "' .rpxrecomp-$$-0.partial/link; ln -s '" + outside +
+              "' .rpxrecomp-$$-5.partial\n"
+              "echo file > .rpxrecomp-$$-6.partial; mkdir -p '" +
+              outside + "'.rpxrecomp-$$-0.partial/deep; ln -s '" + outside +
+              "' ../0005000f\n"
+              "echo $$ > '" +
+              stall + ".pid.new'; mv '" + stall + ".pid.new' '" + stall + ".pid'\n";
     write(stall, script.toUtf8());
     qputenv("FAKE_STALL", stall.toUtf8());
     const auto cancelCopy = [&] {
@@ -1435,18 +1585,25 @@ int main(int argc, char **argv) {
         return QString::fromUtf8(file.readAll()).trimmed();
     };
     const QString pid = cancelCopy();
-    const auto there = [&](const QString &folder, const QString &name) { return QFileInfo(folder + QString(name).replace("PID", pid)); };
+    const auto there = [&](const QString &folder, const QString &name) {
+        return QFileInfo(folder + QString(name).replace("PID", pid));
+    };
     for (const QString &name : copies) assert(!there(titles + "00050000/", name).exists());
     for (const QString &name : spared) assert(there(titles + "00050000/", name).isDir());
-    assert(there(titles + "00050000/", ".rpxrecomp-PID-5.partial").isSymLink() && there(titles + "00050000/", ".rpxrecomp-PID-6.partial").isFile());
+    assert(there(titles + "00050000/", ".rpxrecomp-PID-5.partial").isSymLink() &&
+           there(titles + "00050000/", ".rpxrecomp-PID-6.partial").isFile());
     assert(QFile::exists(outside + "mine") && there(outside, ".rpxrecomp-PID-0.partial/deep").isDir());
     // Neither does it follow a link in place of the titles folder.
-    assert(QFile::remove(titles + "0005000f") && QDir().rename(nand + "/mlc/usr/title", outside + "titles") && QFile::link(outside + "titles", nand + "/mlc/usr/title"));
-    write(stall, ("mkdir '" + titles + "00050000/'.rpxrecomp-$$-0.partial; echo $$ > '" + stall + ".pid.new'; mv '" + stall + ".pid.new' '" + stall + ".pid'\n").toUtf8());
+    assert(QFile::remove(titles + "0005000f") && QDir().rename(nand + "/mlc/usr/title", outside + "titles") &&
+           QFile::link(outside + "titles", nand + "/mlc/usr/title"));
+    write(stall, ("mkdir '" + titles + "00050000/'.rpxrecomp-$$-0.partial; echo $$ > '" + stall + ".pid.new'; mv '" +
+                  stall + ".pid.new' '" + stall + ".pid'\n")
+                     .toUtf8());
     assert(QDir(outside + "titles/00050000/.rpxrecomp-" + cancelCopy() + "-0.partial").exists());
     assert(QFile::remove(nand + "/mlc/usr/title") && QDir().rename(outside + "titles", nand + "/mlc/usr/title"));
     // Closing Cafe during the copy removes it as well.
-    write(stall, "mkdir '" + titles.toUtf8() + "00050000/'.rpxrecomp-$$-3.partial; touch '" + stall.toUtf8() + ".pid'\n");
+    write(stall,
+          "mkdir '" + titles.toUtf8() + "00050000/'.rpxrecomp-$$-3.partial; touch '" + stall.toUtf8() + ".pid'\n");
     QFile::remove(stall + ".pid");
     {
         NandStore closed;
@@ -1458,7 +1615,9 @@ int main(int argc, char **argv) {
 
     // The game's name comes from the library when it knows one.
     qputenv("FAKE_ID", "0005000012345600");
-    NandStore::nameOf = [](const QString &id) { return id == "0005000012345600" ? QString("Gambit: The Game") : QString(); };
+    NandStore::nameOf = [](const QString &id) {
+        return id == "0005000012345600" ? QString("Gambit: The Game") : QString();
+    };
     importer.importTitle(dump);
     waiting.exec();
     assert(message == "Gambit: The Game is ready to play." && importer.rebuildingName() == "Gambit: The Game");
@@ -1493,7 +1652,8 @@ int main(int argc, char **argv) {
     // A different ready title can launch while the original rebuild keeps its worker.
     importer.rebuildTitle("0005000012345600", "Gambit");
     importer.play("0005001010047100", "System Settings");
-    assert(importer.busy() && importer.job() == "rebuild" && launched.size() == 2 && launched.last() == "0005001010047100");
+    assert(importer.busy() && importer.job() == "rebuild" && launched.size() == 2 &&
+           launched.last() == "0005001010047100");
     waiting.exec();
     assert(importer.succeeded() && launched.size() == 2);
     launched.removeLast();
@@ -1561,19 +1721,22 @@ int main(int argc, char **argv) {
     importer.play(gambit, "Gambit", true);
     assert(importer.tasks().size() == 2 && launched.size() == 1);
     waiting.exec();
-    assert(!importer.busy() && launched == QStringList({gambit, gambit}) && logged.readAll().count("title build ") == 1);
+    assert(!importer.busy() && launched == QStringList({gambit, gambit}) &&
+           logged.readAll().count("title build ") == 1);
     launched.removeLast();
     // One that is outdated for its mods is compiled first, though it can run.
     importer.play("0005000012345600", "Gambit", true);
     assert(importer.busy() && importer.job() == "play" && launched.size() == 1);
     waiting.exec();
-    assert(importer.succeeded() && launched.size() == 2 && QString::fromUtf8(logged.readAll()).contains("0005000012345600"));
+    assert(importer.succeeded() && launched.size() == 2 &&
+           QString::fromUtf8(logged.readAll()).contains("0005000012345600"));
     launched.removeLast();
     // Otherwise it compiles the title, then starts it.
     compiled = false;
     NandStore::onTitlesBuilt = [&] { compiled = compiled || !importer.succeeded(); };
     importer.play("0005000012345600", "Gambit");
-    assert(importer.busy() && importer.job() == "play" && importer.progressTitle() == "Getting Gambit ready" && launched.size() == 1);
+    assert(importer.busy() && importer.job() == "play" && importer.progressTitle() == "Getting Gambit ready" &&
+           launched.size() == 1);
     compiled = false;
     NandStore::onTitlesBuilt = [&] { compiled = true; };
     waiting.exec();
@@ -1586,7 +1749,8 @@ int main(int argc, char **argv) {
         compiled = ready;
         importer.cancel();
         waiting.exec();
-        assert(message == (ready ? "Canceled. Press Play to try again." : "Canceled. Gambit starts compiling from the beginning when you press Play."));
+        assert(message == (ready ? "Canceled. Press Play to try again."
+                                 : "Canceled. Gambit starts compiling from the beginning when you press Play."));
     }
     // Hiding the progress window leaves the automatic launch intact.
     compiled = false;
@@ -1609,10 +1773,12 @@ int main(int argc, char **argv) {
     const auto counted = QObject::connect(&importer, &NandStore::finished, [&] { ++ends; });
     NandStore::onTitlesBuilt = {};
     importer.play("0005000012345600", "Gambit", false, true);
-    assert(importer.busy() && importer.held() && importer.compiling() && importer.progressTitle() == "Getting Gambit ready");
+    assert(importer.busy() && importer.held() && importer.compiling() &&
+           importer.progressTitle() == "Getting Gambit ready");
     NandStore::onTitlesBuilt = [&] { compiled = true; };
     waiting.exec();
-    assert(importer.succeeded() && importer.held() && message == "Gambit is ready to play." && ends == 1 && launched.size() == 2);
+    assert(importer.succeeded() && importer.held() && message == "Gambit is ready to play." && ends == 1 &&
+           launched.size() == 2);
     // Compiled meanwhile by someone else, it is ready at once.
     logged.readAll();
     importer.play("0005000012345600", "Gambit", false, true);
@@ -1627,18 +1793,24 @@ int main(int argc, char **argv) {
     // It does not build the system files that the running title uses.
     bundles.clear();
     importer.play("0005000012345600", "Gambit", false, true);
-    assert(!importer.busy() && !importer.succeeded() && ends == 4 && message.startsWith("Could not start Gambit. Cafe's system files changed"));
+    assert(!importer.busy() && !importer.succeeded() && ends == 4 &&
+           message.startsWith("Could not start Gambit. Cafe's system files changed"));
     QObject::disconnect(counted);
     // Without what every title needs, it says what to choose.
     importer.play("0005000012345600", "Gambit");
     assert(!importer.held());
-    assert(!importer.busy() && !importer.succeeded() && message.startsWith("Cafe's system files need compiling first."));
+    assert(!importer.busy() && !importer.succeeded() &&
+           message.startsWith("Cafe's system files need compiling first."));
 
     // The parts that cannot run are the only ones setup.sh builds, before the title.
-    write(scratch.path() + "/repo/scripts/system-titles.txt", "# comment\nmenu:00050010/10040?00::Wii U Menu\nset:00050010/10047100::System Settings\n"
-                                                              "hbm:00050030/1001010a:--slot hbm:HOME Menu\n");
+    write(scratch.path() + "/repo/scripts/system-titles.txt",
+          "# comment\nmenu:00050010/10040?00::Wii U Menu\nset:00050010/10047100::System Settings\n"
+          "hbm:00050030/1001010a:--slot hbm:HOME Menu\n");
     const QString setup = scratch.path() + "/repo/scripts/setup.sh";
-    writeExecutable(setup, "#!/bin/sh\necho \"setup $@\" >> " + log.toUtf8() + "\n[ -z \"$FAKE_FAIL\" ] || { echo 'x.c:1: error: broken'; echo 'make: *** [all] Error 1'; exit 1; }\n");
+    writeExecutable(
+        setup,
+        "#!/bin/sh\necho \"setup $@\" >> " + log.toUtf8() +
+            "\n[ -z \"$FAKE_FAIL\" ] || { echo 'x.c:1: error: broken'; echo 'make: *** [all] Error 1'; exit 1; }\n");
     const QString console = scratch.path() + "/dumps";
     write(console + "/system/title/00050010/1000400a/code/root.rpx", "rpx");
     for (const char *title : {"00050010/10040100", "00050010/10047100"}) {
@@ -1657,7 +1829,10 @@ int main(int argc, char **argv) {
     assert(builder.systemTotal() == 2 && builder.systemBuilt() == 0);
     logged.readAll();
     bundles = {core[1]};
-    NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
+    NandStore::onTitlesBuilt = [&] {
+        bundles = core;
+        compiled = true;
+    };
     builder.play("0005000012345600", "Gambit");
     // The recheck before play found everything, so nothing ran.
     assert(launched.size() == 3 && logged.readAll().isEmpty());
@@ -1666,10 +1841,14 @@ int main(int argc, char **argv) {
     NandStore::onTitlesBuilt = {};
     builder.play("0005000012345600", "Gambit");
     assert(builder.busy() && builder.progressStep() == "Part 1 of 2: system files");
-    NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
+    NandStore::onTitlesBuilt = [&] {
+        bundles = core;
+        compiled = true;
+    };
     waiting.exec();
     const QStringList steps = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
-    assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") && steps[0].endsWith(" --part iosu"));
+    assert(builder.succeeded() && launched.size() == 4 && steps[0].startsWith("setup ") &&
+           steps[0].endsWith(" --part iosu"));
     assert(steps[1].contains("0005000012345600"));
 
     // Play joining an existing rebuild still gets the missing system files on its first attempt.
@@ -1679,7 +1858,10 @@ int main(int argc, char **argv) {
     builder.rebuildTitle(gambit, "Gambit");
     builder.play(gambit, "Gambit");
     assert(builder.tasks().size() == 1 && builder.progressStep() == "Part 1 of 2: system files");
-    NandStore::onTitlesBuilt = [&] { bundles = core; compiled = true; };
+    NandStore::onTitlesBuilt = [&] {
+        bundles = core;
+        compiled = true;
+    };
     waiting.exec();
     const QByteArray joined = logged.readAll();
     assert(builder.succeeded() && launched.size() == 5 && launched.last() == gambit);
@@ -1704,7 +1886,8 @@ int main(int argc, char **argv) {
     builder.recheck();
     builder.build();
     waiting.exec();
-    assert(builder.succeeded() && QString::fromUtf8(logged.readAll()).endsWith(output.toUtf8() + " --part iosu --part root --part menu --part set\n"));
+    assert(builder.succeeded() && QString::fromUtf8(logged.readAll())
+                                      .endsWith(output.toUtf8() + " --part iosu --part root --part menu --part set\n"));
     // The first error is the reason, not make's last line.
     qputenv("FAKE_FAIL", "1");
     builder.build();
@@ -1731,15 +1914,18 @@ int main(int argc, char **argv) {
     assert(builder.hasDump() && !builder.missingTools().isEmpty());
     builder.reset();
     assert(!builder.busy() && QFile::exists(nand + "/marker") && backups().isEmpty());
-    for (const char *file : {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
+    for (const char *file :
+         {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
         write(console + "/system/" + file, "x");
     // Stopping it removes the copy and leaves other processes' alone.
-    write(tool, "#!/bin/sh\ncd '" + scratch.path().toUtf8() + "'; mkdir .rpxrecomp-$$-0.partial .rpxrecomp-1-0.partial; touch copying; sleep 30\n");
+    write(tool, "#!/bin/sh\ncd '" + scratch.path().toUtf8() +
+                    "'; mkdir .rpxrecomp-$$-0.partial .rpxrecomp-1-0.partial; touch copying; sleep 30\n");
     {
         NandStore closed;
         for (const bool cancel : {true, false}) {
             closed.reset();
-            while (!QFile::exists(scratch.path() + "/copying")) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            while (!QFile::exists(scratch.path() + "/copying"))
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
             assert(QFile::remove(scratch.path() + "/copying"));
             if (!cancel) break;
             QEventLoop ended;
@@ -1749,7 +1935,8 @@ int main(int argc, char **argv) {
             assert(QDir(scratch.path() + "/.rpxrecomp-1-0.partial").removeRecursively());
         }
     }
-    assert(QDir(scratch.path()).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden) == QStringList{".rpxrecomp-1-0.partial"});
+    assert(QDir(scratch.path()).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden) ==
+           QStringList{".rpxrecomp-1-0.partial"});
     assert(QFile::exists(nand + "/marker") && backups().isEmpty());
     // So does stopping one of two resets that started together.
     write(tool, "#!/bin/sh\nmkdir -p \"$5\"; sleep 30\n");
@@ -1757,7 +1944,8 @@ int main(int argc, char **argv) {
         NandStore one, two;
         one.reset();
         two.reset();
-        for (QDeadlineTimer limit(10000); backups().size() < 2 && !limit.hasExpired();) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        for (QDeadlineTimer limit(10000); backups().size() < 2 && !limit.hasExpired();)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         assert(backups().size() == 2);
         QEventLoop ended;
         QObject::connect(&one, &NandStore::finished, &ended, &QEventLoop::quit);
@@ -1768,13 +1956,16 @@ int main(int argc, char **argv) {
     assert(backups().isEmpty());
     write(tool, "#!/bin/sh\n[ -z \"$FAKE_FAIL\" ] || { echo 'simulated storage failure'; exit 1; }\n"
                 "[ -n \"$FAKE_EMPTY\" ] && exit 0\n"
-                "mkdir -p \"$5\" && cp -r '" + nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() + "/nand.json' \"$5\"\n"
-                "[ -z \"$FAKE_DROP\" ] || rm -r \"$5/$FAKE_DROP\"\n"
-                "[ -z \"$FAKE_BLOCK\" ] || touch \"$5/firmware\"\n");
+                "mkdir -p \"$5\" && cp -r '" +
+                    nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() +
+                    "/nand.json' \"$5\"\n"
+                    "[ -z \"$FAKE_DROP\" ] || rm -r \"$5/$FAKE_DROP\"\n"
+                    "[ -z \"$FAKE_BLOCK\" ] || touch \"$5/firmware\"\n");
     qputenv("FAKE_FAIL", "1");
     builder.reset();
     waiting.exec();
-    assert(!builder.succeeded() && message == "Nothing was changed. Could not create new storage: simulated storage failure");
+    assert(!builder.succeeded() &&
+           message == "Nothing was changed. Could not create new storage: simulated storage failure");
     assert(QFile::exists(nand + "/marker") && backups().isEmpty());
     qunsetenv("FAKE_FAIL");
     // A command that ends well without making one is no success.
@@ -1784,9 +1975,13 @@ int main(int argc, char **argv) {
     assert(!builder.succeeded() && QFile::exists(nand + "/marker") && backups().isEmpty());
     qunsetenv("FAKE_EMPTY");
     // Neither is one that made an incomplete one, which rpxrecomp only warns about. It is not kept.
-    const std::pair<const char *, const char *> drops[] = {{"nand.json", "nand.json"}, {"mlc", "mlc"}, {"slc/config/system.xml", "console settings"},
-                                                           {"slc/rights", "game tickets"}, {"slc/title/00050010/1000400a/code/coreinit.rpl", "system libraries"},
-                                                           {"slc/title/00050010/1000400a/code/root.rpx", "root.rpx"}};
+    const std::pair<const char *, const char *> drops[] = {
+        {"nand.json", "nand.json"},
+        {"mlc", "mlc"},
+        {"slc/config/system.xml", "console settings"},
+        {"slc/rights", "game tickets"},
+        {"slc/title/00050010/1000400a/code/coreinit.rpl", "system libraries"},
+        {"slc/title/00050010/1000400a/code/root.rpx", "root.rpx"}};
     for (const auto &[file, named] : drops) {
         qputenv("FAKE_DROP", file);
         builder.reset();
@@ -1800,11 +1995,14 @@ int main(int argc, char **argv) {
     int moves = 0;
     for (const int works : {0, 1}) {
         moves = 0;
-        NandStore::move = [&](const QString &from, const QString &to) { return (++moves == 1 ? works : !to.endsWith("/nand") || from.contains(".backup ")) && rename(from, to); };
+        NandStore::move = [&](const QString &from, const QString &to) {
+            return (++moves == 1 ? works : !to.endsWith("/nand") || from.contains(".backup ")) && rename(from, to);
+        };
         builder.reset();
         waiting.exec();
         assert(!builder.succeeded() && builder.exists() && QFile::exists(nand + "/marker") && moves == (works ? 3 : 1));
-        assert(message.contains("Yours is unchanged") && backups().size() == 1 && message.contains(backups()[0]) && backups()[0].startsWith("nand.new "));
+        assert(message.contains("Yours is unchanged") && backups().size() == 1 && message.contains(backups()[0]) &&
+               backups()[0].startsWith("nand.new "));
         assert(QDir(scratch.path() + "/" + backups()[0]).removeRecursively());
     }
     moves = 0;
@@ -1826,7 +2024,8 @@ int main(int argc, char **argv) {
     qputenv("FAKE_BLOCK", "1");
     builder.reset();
     waiting.exec();
-    assert(!builder.succeeded() && message.startsWith("Nothing was changed.") && QFile::exists(nand + "/marker") && backups().isEmpty());
+    assert(!builder.succeeded() && message.startsWith("Nothing was changed.") && QFile::exists(nand + "/marker") &&
+           backups().isEmpty());
     qunsetenv("FAKE_BLOCK");
     builder.reset();
     waiting.exec();
@@ -1839,14 +2038,17 @@ int main(int argc, char **argv) {
     const QString rootProgram = console + "/system/title/00050010/1000400a/code/root.rpx";
     assert(QFile::remove(rootProgram) && QFile::remove(nand + "/slc/title/00050010/1000400a/code/root.rpx"));
     builder.recheck();
-    assert(builder.exists() && builder.nandProblem().isEmpty() && !builder.hasDump() && !builder.missingTools().isEmpty());
-    assert(builder.dumpStatus().contains("system/title/00050010/1000400a/code/root.rpx") && builder.dumpStatus().contains("from your console"));
+    assert(builder.exists() && builder.nandProblem().isEmpty() && !builder.hasDump() &&
+           !builder.missingTools().isEmpty());
+    assert(builder.dumpStatus().contains("system/title/00050010/1000400a/code/root.rpx") &&
+           builder.dumpStatus().contains("from your console"));
     logged.readAll();
     builder.reset();
     assert(!builder.busy() && backups().size() == 1);
     compiled = false;
     builder.play("0005000012345600", "Gambit");
-    assert(!builder.busy() && !builder.succeeded() && message.contains("Copy system/title/00050010/1000400a/code/root.rpx from your console"));
+    assert(!builder.busy() && !builder.succeeded() &&
+           message.contains("Copy system/title/00050010/1000400a/code/root.rpx from your console"));
     // What is compiled still plays, and the system apps are still known.
     bundles = core;
     compiled = true;
@@ -1887,7 +2089,8 @@ int main(int argc, char **argv) {
     setupStore.recheck();
     assert(!setupStore.hasDump() && setupStore.dumpStatus().contains("incomplete"));
     write(customDump + "/system/title/00050010/1000400a/code/root.rpx", "x");
-    for (const char *file : {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
+    for (const char *file :
+         {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"})
         write(customDump + "/system/" + file, "x");
     // Picking storage_mlc01 directly steps up to the parent dump root.
     setupStore.setDumpPath(QUrl::fromLocalFile(customDump + "/storage_mlc01").toString());
@@ -1921,7 +2124,8 @@ int main(int argc, char **argv) {
     // Only one version is tested. Another one works as far as Cafe can tell, so it is a warning.
     write(customFw, firmware("", 0x604));
     setupStore.recheck();
-    assert(setupStore.hasFirmware() && !setupStore.firmwareWrong() && setupStore.firmwareStatus().contains("not tested"));
+    assert(setupStore.hasFirmware() && !setupStore.firmwareWrong() &&
+           setupStore.firmwareStatus().contains("not tested"));
     const QByteArray tested = NandStore::testedFirmware;
     NandStore::testedFirmware = QCryptographicHash::hash(firmware("", 0x604), QCryptographicHash::Sha256).toHex();
     setupStore.recheck();
@@ -1932,7 +2136,8 @@ int main(int argc, char **argv) {
     // The storage got a copy of the tested one. One that Cafe cannot vouch for neither replaces it nor is offered.
     const QString copy = nand + "/firmware/fw-body.bin";
     assert(contents(copy) == firmware("", 0x604) && !setupStore.firmwareCopyDiffers());
-    assert((QFile::permissions(copy) & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther)) == 0);
+    assert((QFile::permissions(copy) & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther)) ==
+           0);
     // Another good one replaces it only when the player says so.
     NandStore::testedFirmware = QCryptographicHash::hash(firmware("x", 0x604), QCryptographicHash::Sha256).toHex();
     setupStore.recheck();
@@ -1956,7 +2161,8 @@ int main(int argc, char **argv) {
     assert(QFile::remove(copy) && QDir().rmdir(nand + "/firmware"));
     write(nand + "/firmware", "in the way");
     setupStore.recheck();
-    assert(setupStore.hasFirmware() && setupStore.firmwareStatus() == "Cafe could not make its own copy of this firmware, so keep your file.");
+    assert(setupStore.hasFirmware() &&
+           setupStore.firmwareStatus() == "Cafe could not make its own copy of this firmware, so keep your file.");
     assert(QFile::remove(nand + "/firmware"));
     setupStore.recheck();
     assert(setupStore.firmwareStatus().isEmpty() && contents(copy) == firmware("x", 0x604));

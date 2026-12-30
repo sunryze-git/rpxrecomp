@@ -1,6 +1,5 @@
 #include "gx2_vk_scale.h"
 #include "clock.h"
-#include <shaderc/shaderc.hpp>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -8,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <shaderc/shaderc.hpp>
 
 namespace gx2::vk {
 
@@ -98,8 +98,8 @@ void main() {
     ~DepthResampler() { vkDestroyPipeline(device, pipeline, nullptr); }
 };
 
-void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
-                              VkExtent2D src, VkExtent2D dst) {
+void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer, VkExtent2D src,
+                              VkExtent2D dst) {
     run_depth_resampler(from, to, mip, layer, layer, src, dst, 0);
 }
 
@@ -120,7 +120,9 @@ void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uin
         std::array<VkBufferImageCopy, 2> planes{};
         for (unsigned i = 0; i < count; ++i) {
             auto &plane = planes[i];
-            const auto aspect = color ? VK_IMAGE_ASPECT_COLOR_BIT : i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            const auto aspect = color ? VK_IMAGE_ASPECT_COLOR_BIT
+                                : i   ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                      : VK_IMAGE_ASPECT_DEPTH_BIT;
             plane.imageSubresource = {aspect, mip, layer, 1};
             plane.imageExtent = {size.width, size.height, 1};
             plane.bufferOffset = bytes;
@@ -133,8 +135,8 @@ void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uin
     const auto input = regions(src, false, src_layer, inputs), output = regions(dst, mode == 1, dst_layer, outputs);
     auto &scratch = depth_resampler->scratch;
     auto cmd = commands();
-    const auto barrier = [&](VkPipelineStageFlags2 before, VkAccessFlags2 write,
-                             VkPipelineStageFlags2 after, VkAccessFlags2 read) {
+    const auto barrier = [&](VkPipelineStageFlags2 before, VkAccessFlags2 write, VkPipelineStageFlags2 after,
+                             VkAccessFlags2 read) {
         VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
         b.srcStageMask = before;
         b.srcAccessMask = write;
@@ -150,10 +152,12 @@ void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uin
     };
     constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT, compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     if (!scratch || scratch->size < bytes) scratch = std::make_shared<TransferBuffer>(device, bytes);
-    else barrier(copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                 copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    else
+        barrier(copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, copy | compute,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     retain(scratch);
-    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->handle, inputs, input.data());
+    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->handle, inputs,
+                           input.data());
     barrier(copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     ai.buffer = scratch->handle;
@@ -162,13 +166,15 @@ void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uin
         VkDeviceAddress depth_in, stencil_in, depth_out, stencil_out;
         VkExtent2D src, dst;
         uint32_t mode;
-    } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst, mode};
+    } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst,
+           mode};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, depth_resampler->pipeline);
     ++compute_epoch;
     vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (dst.width + 31) / 32, (dst.height + 7) / 8, 1);
     barrier(compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
-    vkCmdCopyBufferToImage(cmd, scratch->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, outputs, output.data());
+    vkCmdCopyBufferToImage(cmd, scratch->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, outputs,
+                           output.data());
 } catch (const Error &) {
     discard();
     throw;
@@ -233,13 +239,9 @@ std::atomic<float> &current_scale() {
 
 } // namespace
 
-float parse_render_scale(const char *text) {
-    return parse(text).value_or(1);
-}
+float parse_render_scale(const char *text) { return parse(text).value_or(1); }
 
-float render_scale() {
-    return current_scale().load(std::memory_order_relaxed);
-}
+float render_scale() { return current_scale().load(std::memory_order_relaxed); }
 
 void set_render_scale(double value) {
     if (forced_scale() || !std::isfinite(value)) return;
@@ -273,13 +275,9 @@ std::atomic<uint32_t> &current_anisotropy() {
 
 } // namespace
 
-uint32_t parse_anisotropy(const char *text) {
-    return parse_level(text).value_or(1);
-}
+uint32_t parse_anisotropy(const char *text) { return parse_level(text).value_or(1); }
 
-uint32_t anisotropy() {
-    return current_anisotropy().load(std::memory_order_relaxed);
-}
+uint32_t anisotropy() { return current_anisotropy().load(std::memory_order_relaxed); }
 
 void set_anisotropy(double level) {
     if (forced_anisotropy() || !std::isfinite(level)) return;
@@ -322,7 +320,8 @@ bool scales(const Device &device, const Image &image, float scale) {
            image.info.type != VK_IMAGE_VIEW_TYPE_3D &&
            ((device.optimal_features(image.format) & blits) == blits || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
             image.format == VK_FORMAT_D24_UNORM_S8_UINT || image.format == VK_FORMAT_D16_UNORM) &&
-           scaled <= device.properties.limits.maxImageDimension2D && image.info.mips <= uint32_t(std::bit_width(scaled));
+           scaled <= device.properties.limits.maxImageDimension2D &&
+           image.info.mips <= uint32_t(std::bit_width(scaled));
 }
 
 const ImagePtr &scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
@@ -338,9 +337,11 @@ const ImagePtr &scaled_target(Device &device, Recorder &r, const ImagePtr &nativ
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         // Depth, stencil and integer formats blit only with the nearest filter. Above 1x, nearest
         // enlarging keeps whole pixels, so a native pixel survives the trip back at integer scales.
-        const VkFilter linear = native->info.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
-            (device.optimal_features(native->format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-            ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        const VkFilter linear =
+            native->info.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+                    (device.optimal_features(native->format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+                ? VK_FILTER_LINEAR
+                : VK_FILTER_NEAREST;
         auto copy = std::make_shared<ScaledCopy>();
         copy->image = std::make_shared<Image>(device, info);
         copy->scale = scale;

@@ -1,36 +1,42 @@
 // Latte command processor. All queue and register access is serialized by the caller.
 #pragma once
-#include <optional>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <utility>
 #include <vector>
 
-namespace gx2 { struct DisplayListTracker; }
+namespace gx2 {
+struct DisplayListTracker;
+}
 
 namespace latte {
 
 // Contiguous FIFO for bursts of CP work. Compact only when at least half the storage is free.
-template <class T>
+template<class T>
 class Queue {
     std::vector<T> items;
     size_t first{};
+
 public:
-    auto begin() { return items.begin()+first; }
+    auto begin() { return items.begin() + first; }
     auto end() { return items.end(); }
-    size_t size() const { return items.size()-first; }
+    size_t size() const { return items.size() - first; }
     bool empty() const { return first == items.size(); }
     T &front() { return items[first]; }
-    void clear() { items.clear(); first = 0; }
+    void clear() {
+        items.clear();
+        first = 0;
+    }
     void push_back(T value) {
         if (first && items.size() == items.capacity() && first >= size()) {
-            items.erase(items.begin(),begin());
+            items.erase(items.begin(), begin());
             first = 0;
         }
         items.push_back(std::move(value));
@@ -170,21 +176,11 @@ public:
         bool operator==(const DirtyState &) const = default;
     };
     DirtyState dirty{};
-    const uint32_t *resource(unsigned slot) const {
-        return registers.data() + 0x38000 / 4 + 7 * slot;
-    }
-    const uint32_t *sampler(unsigned slot) const {
-        return registers.data() + 0x3C000 / 4 + 3 * slot;
-    }
-    const uint32_t *alu_constants(bool vertex) const {
-        return registers.data() + (vertex ? 0x31000 : 0x30000) / 4;
-    }
-    const uint32_t *loop_constants(bool vertex) const {
-        return registers.data() + (vertex ? 0x3E280 : 0x3E200) / 4;
-    }
-    const uint32_t *border_colors(unsigned stage) const {
-        return registers.data() + (0xA400 + 0x200 * stage) / 4;
-    }
+    const uint32_t *resource(unsigned slot) const { return registers.data() + 0x38000 / 4 + 7 * slot; }
+    const uint32_t *sampler(unsigned slot) const { return registers.data() + 0x3C000 / 4 + 3 * slot; }
+    const uint32_t *alu_constants(bool vertex) const { return registers.data() + (vertex ? 0x31000 : 0x30000) / 4; }
+    const uint32_t *loop_constants(bool vertex) const { return registers.data() + (vertex ? 0x3E280 : 0x3E200) / 4; }
+    const uint32_t *border_colors(unsigned stage) const { return registers.data() + (0xA400 + 0x200 * stage) / 4; }
     bool write(uint32_t offset, uint32_t value);
     uint32_t take_interrupt();
     uint32_t take_writeback_interrupt();
@@ -203,10 +199,10 @@ public:
         uint32_t first{UINT32_MAX}, last{};
         void add(uint32_t word) {
             if (word < first) first = word;
-            if (word+3 > last) last = word+3;
+            if (word + 3 > last) last = word + 3;
         }
         bool overlaps(uint32_t address, uint32_t size) const {
-            return size && address <= last && uint64_t(address)+size > first;
+            return size && address <= last && uint64_t(address) + size > first;
         }
     };
     StreamSaveRange stream_save_range() const { return stream_saves.load(std::memory_order_acquire); }
@@ -276,16 +272,14 @@ private:
         std::shared_ptr<void> occ_state;
         uint64_t (*occ_resolve)(const std::shared_ptr<void> &) = nullptr;
         bool stream_save{};
-        bool unsubmitted_query_end() const {
-            return work == kNextSubmission && occlusion && !occ_begin && occ_resolve;
-        }
+        bool unsubmitted_query_end() const { return work == kNextSubmission && occlusion && !occ_begin && occ_resolve; }
         // Bytes written to memory. An occlusion job's size covers only the first backend's
         // counter, so pending-write checks keep treating its begin and end as separate.
         uint32_t span() const { return occlusion ? kOcclusionSpan : size; }
         bool overlaps(uint32_t addr, uint32_t bytes) const {
             for (unsigned i = 0; i < (occlusion ? kRenderBackends : 1); ++i) {
-                const uint64_t first = uint64_t(address)+16*i;
-                if (size && first < uint64_t(addr)+bytes && addr < first+size) return true;
+                const uint64_t first = uint64_t(address) + 16 * i;
+                if (size && first < uint64_t(addr) + bytes && addr < first + size) return true;
             }
             return false;
         }

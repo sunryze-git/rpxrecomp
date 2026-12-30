@@ -1,5 +1,6 @@
 """scripts/shell.sh evaluates shell.nix once and reuses the result until something it depends on changes. A stand-in
 for nix logs its arguments and leaves a profile."""
+
 import os
 import pathlib
 import shutil
@@ -41,8 +42,13 @@ with tempfile.TemporaryDirectory() as scratch:
         """Runs a command in the shell and returns whether shell.nix was evaluated for it."""
         log.write_text("")
         command = 'echo "$RECOMP_IN_SHELL $1 $RECOMP_REPO $FROM_NIX"; exit 3'
-        run = subprocess.run([root / "scripts/shell.sh", "sh", "-c", command, "_", "two words"], cwd=root,
-                             env=environment | {"FAKE_NIXPKGS": nixpkgs}, text=True, capture_output=True)
+        run = subprocess.run(
+            [root / "scripts/shell.sh", "sh", "-c", command, "_", "two words"],
+            cwd=root,
+            env=environment | {"FAKE_NIXPKGS": nixpkgs},
+            text=True,
+            capture_output=True,
+        )
         assert (run.returncode, run.stdout) == (3, f"1 two words {root} {nixpkgs}:{root}\n"), run
         return "shell.nix" in log.read_text()
 

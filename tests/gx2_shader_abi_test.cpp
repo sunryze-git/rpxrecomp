@@ -5,10 +5,6 @@
 #include "gx2_vk_texel_shaders.h"
 #include "latte_formats.h"
 
-#include <vulkan/vulkan.h>
-#include <shaderc/shaderc.hpp>
-#include <spirv/unified1/GLSL.std.450.h>
-#include <spirv/unified1/spirv.hpp11>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -22,12 +18,16 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <shaderc/shaderc.hpp>
 #include <span>
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/spirv.hpp11>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
 #include <vector>
+#include <vulkan/vulkan.h>
 
 namespace fs = std::filesystem;
 
@@ -69,9 +69,7 @@ struct ProgramBuilder {
     }
 };
 
-constexpr uint32_t cf_alu(uint32_t slots) {
-    return (8u << 26) | ((slots - 1u) << 18);
-}
+constexpr uint32_t cf_alu(uint32_t slots) { return (8u << 26) | ((slots - 1u) << 18); }
 constexpr uint32_t cf_tex(uint32_t count, bool end = false) {
     uint32_t c = count - 1u;
     return (1u << 23) | ((c & 7u) << 10) | (((c >> 3) & 1u) << 16) | (end ? (1u << 21) : 0u);
@@ -83,19 +81,17 @@ constexpr uint32_t cf_export_lo(uint32_t index, uint32_t type, uint32_t src_gpr)
 }
 constexpr uint32_t cf_export_hi(bool done, uint32_t sel0, uint32_t sel1, uint32_t sel2, uint32_t sel3) {
     uint32_t op = done ? 0x28u : 0x27u;
-    return (op << 23) | (done ? (1u << 21) : 0u) |
-           (sel0 & 7u) | ((sel1 & 7u) << 3) | ((sel2 & 7u) << 6) | ((sel3 & 7u) << 9);
+    return (op << 23) | (done ? (1u << 21) : 0u) | (sel0 & 7u) | ((sel1 & 7u) << 3) | ((sel2 & 7u) << 6) |
+           ((sel3 & 7u) << 9);
 }
 
 // ALU OP2: dst_gpr.dst_chan = op(src0, src1)
 constexpr uint32_t alu_w0(uint32_t src0_sel, uint32_t src0_chan, uint32_t src1_sel, uint32_t src1_chan, bool last) {
-    return (src0_sel & 0x1FFu) | ((src0_chan & 3u) << 10) |
-           ((src1_sel & 0x1FFu) << 13) | ((src1_chan & 3u) << 23) |
+    return (src0_sel & 0x1FFu) | ((src0_chan & 3u) << 10) | ((src1_sel & 0x1FFu) << 13) | ((src1_chan & 3u) << 23) |
            (last ? (1u << 31) : 0u);
 }
 constexpr uint32_t alu_op2_w1(uint32_t op, uint32_t dst_gpr, uint32_t dst_chan, bool write = true) {
-    return ((op & 0x7FFu) << 7) | (write ? (1u << 4) : 0u) |
-           ((dst_gpr & 0x7Fu) << 21) | ((dst_chan & 3u) << 29);
+    return ((op & 0x7FFu) << 7) | (write ? (1u << 4) : 0u) | ((dst_gpr & 0x7Fu) << 21) | ((dst_chan & 3u) << 29);
 }
 
 // ALU OP3: dst_gpr.dst_chan = op(src0, src1, src2)
@@ -104,11 +100,11 @@ constexpr uint32_t alu_op3_w1(uint32_t op, uint32_t src2_sel, uint32_t dst_gpr, 
 }
 
 // TEX instruction: 4 words (w0, w1, w2, 0)
-void push_tex_sample(std::vector<uint32_t> &clause, uint32_t op, uint32_t unit, uint32_t sampler,
-                     uint32_t src_gpr, uint32_t dst_gpr, bool normalized = true) {
+void push_tex_sample(std::vector<uint32_t> &clause, uint32_t op, uint32_t unit, uint32_t sampler, uint32_t src_gpr,
+                     uint32_t dst_gpr, bool normalized = true) {
     uint32_t w0 = (op & 31u) | ((unit & 0xFFu) << 8) | ((src_gpr & 0x7Fu) << 16);
-    uint32_t w1 = (dst_gpr & 0x7Fu) | (0u << 9) | (1u << 12) | (2u << 15) | (3u << 18) |
-                  (normalized ? (0xFu << 28) : 0u);
+    uint32_t w1 =
+        (dst_gpr & 0x7Fu) | (0u << 9) | (1u << 12) | (2u << 15) | (3u << 18) | (normalized ? (0xFu << 28) : 0u);
     uint32_t w2 = ((sampler & 31u) << 15) | (0u << 20) | (1u << 23) | (2u << 26) | (3u << 29);
     clause.push_back(w0);
     clause.push_back(w1);
@@ -149,7 +145,7 @@ std::vector<uint32_t> read_spv_file(const fs::path &path) {
 }
 
 // Calls fn(op, inst) for each instruction. A callback that returns bool stops the walk with false.
-template <typename F>
+template<typename F>
 void for_each_inst(const std::vector<uint32_t> &spirv, F fn) {
     for (size_t pos = 5; pos < spirv.size() && spirv[pos] >> 16; pos += spirv[pos] >> 16) {
         const uint32_t *inst = spirv.data() + pos;
@@ -170,9 +166,15 @@ VkPipeline make_compute_pipe(VkDevice dev, VkPipelineLayout layout, const std::v
     VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
     VkShaderModule sm = VK_NULL_HANDLE;
     assert(vkCreateShaderModule(dev, &sm_ci, nullptr, &sm) == VK_SUCCESS);
-    VkPipelineShaderStageCreateInfo st_ci{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                                          VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-    VkComputePipelineCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st_ci, layout, VK_NULL_HANDLE, -1};
+    VkPipelineShaderStageCreateInfo st_ci{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                          nullptr,
+                                          0,
+                                          VK_SHADER_STAGE_COMPUTE_BIT,
+                                          sm,
+                                          "main",
+                                          nullptr};
+    VkComputePipelineCreateInfo cp_ci{
+        VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st_ci, layout, VK_NULL_HANDLE, -1};
     VkPipeline pipe = VK_NULL_HANDLE;
     assert(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &pipe) == VK_SUCCESS);
     vkDestroyShaderModule(dev, sm, nullptr);
@@ -180,11 +182,24 @@ VkPipeline make_compute_pipe(VkDevice dev, VkPipelineLayout layout, const std::v
 }
 
 VkSampler make_nearest_sampler(VkDevice dev) {
-    VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_NEAREST, VK_FILTER_NEAREST,
-                           VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                           0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, 0.0f,
-                           VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
+    VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                           nullptr,
+                           0,
+                           VK_FILTER_NEAREST,
+                           VK_FILTER_NEAREST,
+                           VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                           0.0f,
+                           VK_FALSE,
+                           1.0f,
+                           VK_FALSE,
+                           VK_COMPARE_OP_ALWAYS,
+                           0.0f,
+                           0.0f,
+                           VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                           VK_FALSE};
     VkSampler sampler = VK_NULL_HANDLE;
     assert(vkCreateSampler(dev, &ci, nullptr, &sampler) == VK_SUCCESS);
     return sampler;
@@ -208,7 +223,8 @@ struct TestGpu {
 // `graphics` adds dynamic rendering and bindless descriptor features to buffer device addresses.
 TestGpu create_test_gpu(VkQueueFlags queue_flags, bool graphics, VkDeviceSize buf_size) {
     TestGpu gpu;
-    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
+    VkApplicationInfo app_info{
+        VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
     VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
     assert(vkCreateInstance(&inst_ci, nullptr, &gpu.instance) == VK_SUCCESS);
 
@@ -236,7 +252,10 @@ TestGpu create_test_gpu(VkQueueFlags queue_flags, bool graphics, VkDeviceSize bu
         std::vector<VkQueueFamilyProperties> qfs(qf_count);
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
         for (uint32_t i = 0; i < qf_count; ++i) {
-            if ((qfs[i].queueFlags & queue_flags) == queue_flags) { queue_family = i; break; }
+            if ((qfs[i].queueFlags & queue_flags) == queue_flags) {
+                queue_family = i;
+                break;
+            }
         }
         if (queue_family == UINT32_MAX) continue;
         phys = pd;
@@ -257,23 +276,32 @@ TestGpu create_test_gpu(VkQueueFlags queue_flags, bool graphics, VkDeviceSize bu
         en12.descriptorBindingPartiallyBound = VK_TRUE;
         en12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     }
-    VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
+    VkDeviceCreateInfo dev_ci{
+        VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
     assert(vkCreateDevice(phys, &dev_ci, nullptr, &gpu.dev) == VK_SUCCESS);
     vkGetDeviceQueue(gpu.dev, queue_family, 0, &gpu.queue);
 
-    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
+    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
     assert(vkCreateCommandPool(gpu.dev, &pool_ci, nullptr, &gpu.cmd_pool) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, gpu.cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, gpu.cmd_pool,
+                                       VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     assert(vkAllocateCommandBuffers(gpu.dev, &cmd_ai, &gpu.cmd) == VK_SUCCESS);
 
-    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, buf_size,
+    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                              nullptr,
+                              0,
+                              buf_size,
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                              VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              VK_SHARING_MODE_EXCLUSIVE,
+                              0,
+                              nullptr};
     assert(vkCreateBuffer(gpu.dev, &buf_ci, nullptr, &gpu.buf) == VK_SUCCESS);
     VkMemoryRequirements buf_req{};
     vkGetBufferMemoryRequirements(gpu.dev, gpu.buf, &buf_req);
-    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
+                                          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     VkMemoryAllocateInfo buf_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &alloc_flags, buf_req.size,
                                 find_mem(gpu.mem_props, buf_req.memoryTypeBits,
                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
@@ -307,25 +335,31 @@ struct ConversionBindings {
 
 ConversionBindings create_conversion_bindings(VkDevice dev) {
     ConversionBindings b;
-    VkDescriptorSetLayoutCreateInfo set0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr};
+    VkDescriptorSetLayoutCreateInfo set0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0,
+                                            nullptr};
     std::array<VkDescriptorSetLayoutBinding, 2> set1_bindings{{
-        {gx2::abi::kConversionSourceBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {gx2::abi::kConversionSourceBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+         nullptr},
         {gx2::abi::kConversionDestBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     }};
-    VkDescriptorSetLayoutCreateInfo set1_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, set1_bindings.data()};
+    VkDescriptorSetLayoutCreateInfo set1_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2,
+                                            set1_bindings.data()};
     assert(vkCreateDescriptorSetLayout(dev, &set0_ci, nullptr, &b.set_layouts[0]) == VK_SUCCESS);
     assert(vkCreateDescriptorSetLayout(dev, &set1_ci, nullptr, &b.set_layouts[1]) == VK_SUCCESS);
     VkPushConstantRange pc_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, gx2::abi::kPushConstantsSize};
-    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, b.set_layouts.data(), 1, &pc_range};
+    VkPipelineLayoutCreateInfo pl_ci{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, b.set_layouts.data(), 1, &pc_range};
     assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &b.pipe_layout) == VK_SUCCESS);
 
     std::array<VkDescriptorPoolSize, 2> pool_sizes{{
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
     }};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, pool_sizes.data()};
+    VkDescriptorPoolCreateInfo dp_ci{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, pool_sizes.data()};
     assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &b.desc_pool) == VK_SUCCESS);
-    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, b.desc_pool, 1, &b.set_layouts[1]};
+    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, b.desc_pool, 1,
+                                      &b.set_layouts[1]};
     assert(vkAllocateDescriptorSets(dev, &ds_ai, &b.set1) == VK_SUCCESS);
     b.sampler = make_nearest_sampler(dev);
     return b;
@@ -356,15 +390,23 @@ gx2::TranslatedVs build_sample_vs(bool compile = true) {
 
     std::vector<uint32_t> alu = {
         // Group 0: R3.xyzw = R1.xyzw + kcache0[0].xyzw (select 128)
-        alu_w0(1, 0, 128, 0, false), alu_op2_w1(0x00, 3, 0),
-        alu_w0(1, 1, 128, 1, false), alu_op2_w1(0x00, 3, 1),
-        alu_w0(1, 2, 128, 2, false), alu_op2_w1(0x00, 3, 2),
-        alu_w0(1, 3, 128, 3, true),  alu_op2_w1(0x00, 3, 3),
+        alu_w0(1, 0, 128, 0, false),
+        alu_op2_w1(0x00, 3, 0),
+        alu_w0(1, 1, 128, 1, false),
+        alu_op2_w1(0x00, 3, 1),
+        alu_w0(1, 2, 128, 2, false),
+        alu_op2_w1(0x00, 3, 2),
+        alu_w0(1, 3, 128, 3, true),
+        alu_op2_w1(0x00, 3, 3),
         // Group 1: R4.xyzw = R2.xyzw * VR0.xyzw (select 256)
-        alu_w0(2, 0, 256, 0, false), alu_op2_w1(0x01, 4, 0),
-        alu_w0(2, 1, 256, 1, false), alu_op2_w1(0x01, 4, 1),
-        alu_w0(2, 2, 256, 2, false), alu_op2_w1(0x01, 4, 2),
-        alu_w0(2, 3, 256, 3, true),  alu_op2_w1(0x01, 4, 3),
+        alu_w0(2, 0, 256, 0, false),
+        alu_op2_w1(0x01, 4, 0),
+        alu_w0(2, 1, 256, 1, false),
+        alu_op2_w1(0x01, 4, 1),
+        alu_w0(2, 2, 256, 2, false),
+        alu_op2_w1(0x01, 4, 2),
+        alu_w0(2, 3, 256, 3, true),
+        alu_op2_w1(0x01, 4, 3),
     };
     uint32_t qaddr = pb.append_qwords(alu);
     // Patch CF PC 1 with qaddr, kcache_bank0 = 0, kcache_mode0 = 2 (LOCK_2), slots = 8.
@@ -393,7 +435,7 @@ gx2::TranslatedVs build_sample_vs(bool compile = true) {
 // R0 <- semantic 0 (perspective), R1 <- semantic 5 (flat), R2 <- semantic 42 (unmatched default (1,1,1,0)),
 // samples tex unit 0 with sampler 0 into R3, exports CB0 (Float) and CB2 (UInt) and FragDepth.
 gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool compile = true, bool use_register = false,
-                                   uint32_t op = 0x10, const gx2::abi::ViewClass *views = nullptr) {
+                                  uint32_t op = 0x10, const gx2::abi::ViewClass *views = nullptr) {
     ProgramBuilder pb;
     // CF PC 0: TEX (1 instruction)
     pb.add_cf(0, 0);
@@ -413,10 +455,14 @@ gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool com
     pb.words[1] = cf_tex(1, false);
 
     std::vector<uint32_t> alu = {
-        alu_w0(3, 0, use_register ? 256 : 1, 0, false), alu_op2_w1(0x01, 4, 0),
-        alu_w0(3, 1, 1, 1, false), alu_op2_w1(0x01, 4, 1),
-        alu_w0(3, 2, 1, 2, false), alu_op2_w1(0x01, 4, 2),
-        alu_w0(3, 3, 1, 3, true),  alu_op2_w1(0x01, 4, 3),
+        alu_w0(3, 0, use_register ? 256 : 1, 0, false),
+        alu_op2_w1(0x01, 4, 0),
+        alu_w0(3, 1, 1, 1, false),
+        alu_op2_w1(0x01, 4, 1),
+        alu_w0(3, 2, 1, 2, false),
+        alu_op2_w1(0x01, 4, 2),
+        alu_w0(3, 3, 1, 3, true),
+        alu_op2_w1(0x01, 4, 3),
     };
     uint32_t alu_qaddr = pb.append_qwords(alu);
     pb.words[2] = alu_qaddr;
@@ -424,10 +470,10 @@ gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool com
 
     uint32_t ps_regs[41]{};
     ps_regs[2] = (1u << 8) | (5u << 10); // gl_FragCoord into R5
-    ps_regs[4] = 3; // 3 SPI_PS_INPUT_CNTL entries
-    ps_regs[5] = 0u; // semantic 0, perspective
-    ps_regs[6] = 5u | (1u << 10); // semantic 5, flat
-    ps_regs[7] = 42u | (2u << 8); // unmatched semantic 42, default (1,1,1,0)
+    ps_regs[4] = 3;                      // 3 SPI_PS_INPUT_CNTL entries
+    ps_regs[5] = 0u;                     // semantic 0, perspective
+    ps_regs[6] = 5u | (1u << 10);        // semantic 5, flat
+    ps_regs[7] = 42u | (2u << 8);        // unmatched semantic 42, default (1,1,1,0)
 
     gx2::abi::NumericClass color_classes[8]{};
     color_classes[0] = gx2::abi::NumericClass::Float;
@@ -479,8 +525,10 @@ void test_sample_vs_and_ps() {
 
     assert(ps.reflection.abi_version == gx2::abi::kShaderAbiVersion);
     assert(ps.reflection.inputs.size() == 2);
-    assert(ps.reflection.inputs[0] == (gx2::abi::PsInputDesc{0, 0, gx2::abi::NumericClass::Float, gx2::abi::InterpolationMode::Perspective}));
-    assert(ps.reflection.inputs[1] == (gx2::abi::PsInputDesc{5, 1, gx2::abi::NumericClass::Float, gx2::abi::InterpolationMode::Flat}));
+    assert(ps.reflection.inputs[0] ==
+           (gx2::abi::PsInputDesc{0, 0, gx2::abi::NumericClass::Float, gx2::abi::InterpolationMode::Perspective}));
+    assert(ps.reflection.inputs[1] ==
+           (gx2::abi::PsInputDesc{5, 1, gx2::abi::NumericClass::Float, gx2::abi::InterpolationMode::Flat}));
     assert(ps.reflection.outputs.size() == 2);
     assert(ps.reflection.outputs[0] == (gx2::abi::OutputDesc{0, 0, 0, gx2::abi::NumericClass::Float}));
     assert(ps.reflection.outputs[1] == (gx2::abi::OutputDesc{2, 2, 0, gx2::abi::NumericClass::UInt}));
@@ -500,7 +548,8 @@ void test_sample_vs_and_ps() {
     // A color and a depth view share a module only when they get the same code, which all but multisampled views do.
     unsigned compiled = 0, separate = 0;
     for (uint32_t op = 1; op < 32; ++op)
-        for (auto dim : {gx2::abi::ViewDim::D2, gx2::abi::ViewDim::D2Array, gx2::abi::ViewDim::D3, gx2::abi::ViewDim::CubeArray})
+        for (auto dim :
+             {gx2::abi::ViewDim::D2, gx2::abi::ViewDim::D2Array, gx2::abi::ViewDim::D3, gx2::abi::ViewDim::CubeArray})
             for (bool msaa : {false, true}) {
                 std::array<gx2::TranslatedPs, 2> stages;
                 for (unsigned depth = 0; depth < 2; ++depth) {
@@ -515,7 +564,8 @@ void test_sample_vs_and_ps() {
                 if (!msaa) assert(color.error == depth.error);
                 if (!color.error.empty() || !depth.error.empty()) continue;
                 ++compiled;
-                const bool same = gx2::make_stage_module_digest(color, direct) == gx2::make_stage_module_digest(depth, direct);
+                const bool same =
+                    gx2::make_stage_module_digest(color, direct) == gx2::make_stage_module_digest(depth, direct);
                 assert(same || msaa);
                 assert(!same || color.spirv == depth.spirv);
                 separate += color.spirv != depth.spirv;
@@ -709,11 +759,12 @@ void test_interpolation_and_conflicts() {
     run_spirv_val(sample_ps.spirv, "interp_sample");
     assert(sample_ps.reflection.caps.uses_sample_shading);
     assert(sample_ps.reflection.inputs[0].interpolation == gx2::abi::InterpolationMode::PerspectiveSample);
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(sample_ps.spirv), diag, nullptr, &sample_ps.reflection));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(sample_ps.spirv), diag, nullptr,
+                                      &sample_ps.reflection));
 
     // Conflicting interpolation at the same location must fail before emission.
     in.sample_shading = false;
-    ps_regs[5] = 10u; // perspective
+    ps_regs[5] = 10u;              // perspective
     ps_regs[6] = 10u | (1u << 10); // flat at same location!
     auto bad_ps = gx2::translate_ps(in);
     assert(!bad_ps.error.empty() && bad_ps.spirv.empty());
@@ -814,7 +865,8 @@ void test_dual_source_flag() {
     assert(plain_ps.reflection.outputs[0] == (gx2::abi::OutputDesc{0, 0, 0, gx2::abi::NumericClass::Float}));
     assert(plain_ps.reflection.outputs[1] == (gx2::abi::OutputDesc{1, 1, 0, gx2::abi::NumericClass::Float}));
     std::string diag;
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(plain_ps.spirv), diag, nullptr, &plain_ps.reflection));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(plain_ps.spirv), diag, nullptr,
+                                      &plain_ps.reflection));
 
     // Explicit flag enabled: export 1 routes to location 0, index 1.
     in.dual_source_slots = 1u;
@@ -837,16 +889,12 @@ void test_shader_cache_digests() {
     const auto check = [&](size_t n, std::array<uint32_t, 8> expected) {
         assert(gx2::hash_spirv_words(std::span(words).first(n)) == expected);
     };
-    check(0, {0xE3B0C442u, 0x98FC1C14u, 0x9AFBF4C8u, 0x996FB924u,
-              0x27AE41E4u, 0x649B934Cu, 0xA495991Bu, 0x7852B855u});
-    check(4, {0xBAC02613u, 0xB6F9456Cu, 0x3B486CBDu, 0x9E93E575u,
-              0xC8A054A7u, 0xA6784AF9u, 0xE1669950u, 0xBAD5F6E2u});
-    check(13, {0x8A86417Eu, 0x98EB2CBEu, 0x49440785u, 0x1DC18351u,
-               0x326F155Du, 0x54E10994u, 0x75C120BAu, 0xBE9DFD4Bu});
-    check(14, {0xDD482152u, 0x2337506Fu, 0xA727F0C8u, 0xDE421DFBu,
-               0x5BE9F9C4u, 0x3B868DA3u, 0x2704869Fu, 0xEEE2B93Bu});
-    check(1025, {0xF454877Bu, 0xC93BCB70u, 0xA5E98553u, 0xE18124ACu,
-                 0xF9D135CDu, 0x8C308094u, 0x34B4062Eu, 0xEB5A5241u});
+    check(0, {0xE3B0C442u, 0x98FC1C14u, 0x9AFBF4C8u, 0x996FB924u, 0x27AE41E4u, 0x649B934Cu, 0xA495991Bu, 0x7852B855u});
+    check(4, {0xBAC02613u, 0xB6F9456Cu, 0x3B486CBDu, 0x9E93E575u, 0xC8A054A7u, 0xA6784AF9u, 0xE1669950u, 0xBAD5F6E2u});
+    check(13, {0x8A86417Eu, 0x98EB2CBEu, 0x49440785u, 0x1DC18351u, 0x326F155Du, 0x54E10994u, 0x75C120BAu, 0xBE9DFD4Bu});
+    check(14, {0xDD482152u, 0x2337506Fu, 0xA727F0C8u, 0xDE421DFBu, 0x5BE9F9C4u, 0x3B868DA3u, 0x2704869Fu, 0xEEE2B93Bu});
+    check(1025,
+          {0xF454877Bu, 0xC93BCB70u, 0xA5E98553u, 0xE18124ACu, 0xF9D135CDu, 0x8C308094u, 0x34B4062Eu, 0xEB5A5241u});
 }
 
 void test_compute_kernels_and_gpl_keys() {
@@ -879,7 +927,9 @@ void test_compute_kernels_and_gpl_keys() {
     const auto &stream_glsl = stream.glsl;
     assert(stream_glsl.find("int(row0.x)") != std::string::npos);
     assert(stream_glsl.find("row0.w") != std::string::npos);
-    assert(stream_glsl.find("pull_attribute(FetchRecordSpan(push.fetch_records).recs[n], local_vertex, local_instance)") != std::string::npos);
+    assert(
+        stream_glsl.find("pull_attribute(FetchRecordSpan(push.fetch_records).recs[n], local_vertex, local_instance)") !=
+        std::string::npos);
     assert(stream_glsl.find("(job.active_mask & (1u << slot)) == 0u") != std::string::npos);
 
     auto stream_recipe = gx2::translate_stream_capture_program(vs_in, 128, 4, &sc_target).recipe;
@@ -892,8 +942,10 @@ void test_compute_kernels_and_gpl_keys() {
     assert(stream_recipe.active_stream_mask == 0x3u);
     assert(stream_recipe.buffer_ranges.size() == 3);
     assert(stream_recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, 128ull * 4ull * 4ull, false}));
-    assert(stream_recipe.buffer_ranges[1] == (gx2::abi::KernelBufferRange{1u, 16ull * 4ull, 128ull * 4ull * 4ull, true}));
-    assert(stream_recipe.buffer_ranges[2] == (gx2::abi::KernelBufferRange{1u, 528ull * 4ull, 128ull * 2ull * 4ull, true}));
+    assert(stream_recipe.buffer_ranges[1] ==
+           (gx2::abi::KernelBufferRange{1u, 16ull * 4ull, 128ull * 4ull * 4ull, true}));
+    assert(stream_recipe.buffer_ranges[2] ==
+           (gx2::abi::KernelBufferRange{1u, 528ull * 4ull, 128ull * 2ull * 4ull, true}));
     assert(stream_recipe.publication_ranges.size() == 2);
     assert(stream_recipe.publication_ranges[0].stream_index == 0u);
     assert(stream_recipe.publication_ranges[0].capture_offset_bytes == 64ull);
@@ -907,11 +959,12 @@ void test_compute_kernels_and_gpl_keys() {
     assert(!stream_recipe.publication_ranges[1].invalidate_textures);
     assert(stream_recipe.publication_ranges[1].cursor_delta_words == 256ull);
     std::string diag;
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(stream_recipe.spirv), diag, nullptr, nullptr, &stream_recipe));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(stream_recipe.spirv), diag, nullptr, nullptr,
+                                      &stream_recipe));
 
     // Dispatch packer matches recipe bounds and masks inactive/zero-stride streams.
-    auto sc_dispatch = gx2::pack_stream_capture_dispatch(stream_recipe.active_stream_mask, 128, 4,
-                                                          0x100000000ull, 0x200000000ull, sc_target);
+    auto sc_dispatch = gx2::pack_stream_capture_dispatch(stream_recipe.active_stream_mask, 128, 4, 0x100000000ull,
+                                                         0x200000000ull, sc_target);
     assert(sc_dispatch.job.kernel_id == static_cast<uint32_t>(gx2::abi::KernelId::StreamCapture));
     assert(sc_dispatch.job.version == gx2::abi::kStreamCaptureJobVersion);
     assert(sc_dispatch.job.active_mask == 0x3u);
@@ -919,33 +972,35 @@ void test_compute_kernels_and_gpl_keys() {
     assert(sc_dispatch.recipe.publication_ranges == stream_recipe.publication_ranges);
 
     // Base conversion kernels: ColorConvert, DetileToLinear, TileFromLinear, BcDecode, DepthStencilConvert.
-    for (auto id : {gx2::abi::KernelId::ColorConvert, gx2::abi::KernelId::DetileToLinear,
-                    gx2::abi::KernelId::TileFromLinear, gx2::abi::KernelId::BcDecode,
-                    gx2::abi::KernelId::DepthStencilConvert}) {
+    for (auto id :
+         {gx2::abi::KernelId::ColorConvert, gx2::abi::KernelId::DetileToLinear, gx2::abi::KernelId::TileFromLinear,
+          gx2::abi::KernelId::BcDecode, gx2::abi::KernelId::DepthStencilConvert}) {
         auto recipe = gx2::build_conversion_kernel(id);
         assert(recipe.error.empty());
 #ifdef GX2_PRECOMPILED_TEXELS
         if (id == gx2::abi::KernelId::DetileToLinear)
-            assert(std::ranges::equal(recipe.spirv,texel_shaders[gx2::vk::kDetile]));
+            assert(std::ranges::equal(recipe.spirv, texel_shaders[gx2::vk::kDetile]));
         if (id == gx2::abi::KernelId::TileFromLinear)
-            assert(std::ranges::equal(recipe.spirv,texel_shaders[gx2::vk::kTile]));
+            assert(std::ranges::equal(recipe.spirv, texel_shaders[gx2::vk::kTile]));
 #endif
         run_spirv_val(recipe.spirv, "conversion_kernel");
         assert(recipe.abi_version == gx2::abi::kShaderAbiVersion);
         assert(recipe.record_version == gx2::abi::kConversionJobVersion);
         assert(recipe.record_size == sizeof(gx2::abi::ConversionJobRecord));
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(recipe.spirv), diag, nullptr, nullptr, &recipe));
+        assert(
+            gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(recipe.spirv), diag, nullptr, nullptr, &recipe));
     }
 
     for (auto kernel : {gx2::TexelKernel::UnpackPacked, gx2::TexelKernel::UnpackDepth, gx2::TexelKernel::PackDepth}) {
         auto recipe = gx2::build_texel_kernel(kernel);
         assert(recipe.error.empty());
 #ifdef GX2_PRECOMPILED_TEXELS
-        constexpr std::array slots{gx2::vk::kUnpackPacked,gx2::vk::kUnpackDepth,gx2::vk::kPackDepth};
-        assert(std::ranges::equal(recipe.spirv,texel_shaders[slots[size_t(kernel)]]));
+        constexpr std::array slots{gx2::vk::kUnpackPacked, gx2::vk::kUnpackDepth, gx2::vk::kPackDepth};
+        assert(std::ranges::equal(recipe.spirv, texel_shaders[slots[size_t(kernel)]]));
 #endif
         run_spirv_val(recipe.spirv, "texel_kernel");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(recipe.spirv), diag, nullptr, nullptr, &recipe));
+        assert(
+            gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(recipe.spirv), diag, nullptr, nullptr, &recipe));
     }
 
     // Native 8-bit and 16-bit elements + padded mip dispatch bounds.
@@ -956,9 +1011,8 @@ void test_compute_kernels_and_gpl_keys() {
         uint32_t tiled_bytes = (slice + 1u) * slice_stride;
         uint32_t linear_bytes = ((h - 1u) * linear_pitch + w) * bpe;
         auto detile_disp = gx2::pack_conversion_dispatch(
-            gx2::abi::KernelId::DetileToLinear, w, h, slice, 0x1Au, 0x1Au, bpp,
-            tiled_pitch, linear_pitch, 4u, 0x200u, padded_h, slice_stride,
-            tiled_bytes, linear_bytes, 0x100000000ull, 0x200000000ull);
+            gx2::abi::KernelId::DetileToLinear, w, h, slice, 0x1Au, 0x1Au, bpp, tiled_pitch, linear_pitch, 4u, 0x200u,
+            padded_h, slice_stride, tiled_bytes, linear_bytes, 0x100000000ull, 0x200000000ull);
         assert(detile_disp.job.padded_height == padded_h);
         assert(detile_disp.job.tiled_slice_stride == slice_stride);
         assert(detile_disp.job.src_pitch == tiled_pitch);
@@ -970,10 +1024,10 @@ void test_compute_kernels_and_gpl_keys() {
         assert(detile_disp.recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, tiled_bytes, false}));
         assert(detile_disp.recipe.buffer_ranges[1] == (gx2::abi::KernelBufferRange{1u, 0ull, linear_bytes, true}));
 
-        auto tile_disp = gx2::pack_conversion_dispatch(
-            gx2::abi::KernelId::TileFromLinear, w, h, slice, 0x1Au, 0x1Au, bpp | gx2::abi::kConvFlagDepthOrder,
-            linear_pitch, tiled_pitch, 5u, 0x300u, padded_h, slice_stride,
-            linear_bytes, tiled_bytes, 0x200000000ull, 0x100000000ull);
+        auto tile_disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::TileFromLinear, w, h, slice, 0x1Au, 0x1Au,
+                                                       bpp | gx2::abi::kConvFlagDepthOrder, linear_pitch, tiled_pitch,
+                                                       5u, 0x300u, padded_h, slice_stride, linear_bytes, tiled_bytes,
+                                                       0x200000000ull, 0x100000000ull);
         assert(tile_disp.job.src_pitch == linear_pitch);
         assert(tile_disp.job.dst_pitch == tiled_pitch);
         assert(tile_disp.recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, linear_bytes, false}));
@@ -987,12 +1041,12 @@ void test_compute_kernels_and_gpl_keys() {
         auto depth_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DepthStencilConvert, depth_ms_vc);
         assert(depth_k.error.empty());
         run_spirv_val(depth_k.spirv, "ds_depth_ms_array");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(depth_k.spirv), diag, nullptr, nullptr, &depth_k));
+        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(depth_k.spirv), diag, nullptr, nullptr,
+                                          &depth_k));
 
-        auto ds_single_disp = gx2::pack_conversion_dispatch(
-            gx2::abi::KernelId::DepthStencilConvert, 64, 32, 1, 0x11u, 0x11u, 0u,
-            64, 64, 0, 0, 32, 0, 64u * 32u, 64u * 32u * 4u,
-            0x300000000ull, 0x400000000ull, depth_ms_vc);
+        auto ds_single_disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::DepthStencilConvert, 64, 32, 1, 0x11u,
+                                                            0x11u, 0u, 64, 64, 0, 0, 32, 0, 64u * 32u, 64u * 32u * 4u,
+                                                            0x300000000ull, 0x400000000ull, depth_ms_vc);
         assert(ds_single_disp.recipe.buffer_ranges.size() == 2);
         assert(ds_single_disp.recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, 2048ull, false}));
         assert(ds_single_disp.recipe.buffer_ranges[1] == (gx2::abi::KernelBufferRange{1u, 0ull, 8192ull, true}));
@@ -1003,36 +1057,43 @@ void test_compute_kernels_and_gpl_keys() {
         assert(stencil_k.error.empty());
         assert(stencil_k.set1_bindings[0].view_class == stencil_vc);
         run_spirv_val(stencil_k.spirv, "ds_stencil_pass2");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(stencil_k.spirv), diag, nullptr, nullptr, &stencil_k));
+        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(stencil_k.spirv), diag, nullptr, nullptr,
+                                          &stencil_k));
     }
 
     // Integer colour round trip: UInt and SInt stay in integer types end-to-end.
     {
         gx2::abi::ViewClass uint_vc{gx2::abi::ViewDim::D2Array, gx2::abi::NumericClass::UInt,
                                     gx2::abi::ViewAspect::Color, false};
-        auto uint_k = gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert, uint_vc, VK_FORMAT_R32G32B32A32_UINT);
+        auto uint_k =
+            gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert, uint_vc, VK_FORMAT_R32G32B32A32_UINT);
         assert(uint_k.error.empty());
         assert(uint_k.set1_bindings[0].view_class.numeric == gx2::abi::NumericClass::UInt);
         assert(uint_k.set1_bindings[1].view_class.numeric == gx2::abi::NumericClass::UInt);
         assert(uint_k.set1_bindings[1].vk_format == VK_FORMAT_R32G32B32A32_UINT);
         run_spirv_val(uint_k.spirv, "color_convert_uint");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(uint_k.spirv), diag, nullptr, nullptr, &uint_k));
+        assert(
+            gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(uint_k.spirv), diag, nullptr, nullptr, &uint_k));
 
-        auto uint8_k = gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert,
+        auto uint8_k = gx2::build_conversion_kernel(
+            gx2::abi::KernelId::ColorConvert,
             {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::UInt, gx2::abi::ViewAspect::Color, false},
             VK_FORMAT_R8G8B8A8_UINT);
         assert(uint8_k.error.empty());
         run_spirv_val(uint8_k.spirv, "color_convert_rgba8ui");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(uint8_k.spirv), diag, nullptr, nullptr, &uint8_k));
+        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(uint8_k.spirv), diag, nullptr, nullptr,
+                                          &uint8_k));
 
-        gx2::abi::ViewClass sint_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::SInt,
-                                    gx2::abi::ViewAspect::Color, false};
-        auto sint_k = gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert, sint_vc, VK_FORMAT_R32G32B32A32_SINT);
+        gx2::abi::ViewClass sint_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::SInt, gx2::abi::ViewAspect::Color,
+                                    false};
+        auto sint_k =
+            gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert, sint_vc, VK_FORMAT_R32G32B32A32_SINT);
         assert(sint_k.error.empty());
         assert(sint_k.set1_bindings[0].view_class.numeric == gx2::abi::NumericClass::SInt);
         assert(sint_k.set1_bindings[1].view_class.numeric == gx2::abi::NumericClass::SInt);
         run_spirv_val(sint_k.spirv, "color_convert_sint");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(sint_k.spirv), diag, nullptr, nullptr, &sint_k));
+        assert(
+            gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(sint_k.spirv), diag, nullptr, nullptr, &sint_k));
     }
 
     // Serialization of KernelRecipe includes active_stream_mask and publication_ranges prefixed with kShaderAbiVersion.
@@ -1077,25 +1138,37 @@ void test_compute_kernels_and_gpl_keys() {
     assert(pr_recipe.spec_values[0] == 1u && pr_recipe.spec_values[1] == 0u);
     assert(!fs_recipe.include_multisample_state && fs_recipe.multisample_samples == 0);
     // Alpha-to-mask offsets and alpha to coverage reach the fragment library keys.
-    auto key_words = [](const auto &key) { std::vector<uint32_t> w; key.serialize(w); return w; };
-    const uint32_t dither0 = gx2::abi::kAlphaToMaskDiscard | 0x7800u, dither90 = gx2::abi::kAlphaToMaskDiscard | 0xC600u;
+    auto key_words = [](const auto &key) {
+        std::vector<uint32_t> w;
+        key.serialize(w);
+        return w;
+    };
+    const uint32_t dither0 = gx2::abi::kAlphaToMaskDiscard | 0x7800u,
+                   dither90 = gx2::abi::kAlphaToMaskDiscard | 0xC600u;
     assert(key_words(gx2::make_fragment_shader_gpl_key(ps_ref, hash, 0, 0, 0, 0, dither0)) !=
            key_words(gx2::make_fragment_shader_gpl_key(ps_ref, hash, 0, 0, 0, 0, dither90)));
     assert(key_words(gx2::make_fragment_output_gpl_key(ps_ref, 1, fo_atts, 0, 0, 4, false, 0.0f, false, 0, 0, true)) !=
            key_words(gx2::make_fragment_output_gpl_key(ps_ref, 1, fo_atts, 0, 0, 4, false, 0.0f, false, 0, 0, false)));
 
-    auto mod_k0 = gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Zero, gx2::abi::SpirvEmitter::Shaderc});
-    auto mod_k1 = gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Performance, gx2::abi::SpirvEmitter::Shaderc});
-    auto mod_k2 = gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Zero, gx2::abi::SpirvEmitter::Direct});
+    auto mod_k0 =
+        gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Zero,
+                                                     gx2::abi::SpirvEmitter::Shaderc});
+    auto mod_k1 =
+        gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Performance,
+                                                     gx2::abi::SpirvEmitter::Shaderc});
+    auto mod_k2 = gx2::make_stage_module_key(
+        "void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Zero, gx2::abi::SpirvEmitter::Direct});
     assert(mod_k0[0] == gx2::abi::kShaderAbiVersion && mod_k0 != mod_k1 && mod_k0 != mod_k2);
 
     auto compat_ok = gx2::check_gpl_pair_compatibility(vs_ref, ps_ref, false, 128, 128);
     assert(compat_ok.interface_valid && compat_ok.gpl_linkable && !compat_ok.needs_monolithic_for_interpolation);
     ps_ref.inputs.push_back({5, 1, gx2::abi::NumericClass::Float, gx2::abi::InterpolationMode::Flat});
     auto compat_no_indep = gx2::check_gpl_pair_compatibility(vs_ref, ps_ref, false, 128, 128);
-    assert(compat_no_indep.interface_valid && !compat_no_indep.gpl_linkable && compat_no_indep.needs_monolithic_for_interpolation);
+    assert(compat_no_indep.interface_valid && !compat_no_indep.gpl_linkable &&
+           compat_no_indep.needs_monolithic_for_interpolation);
     auto compat_indep = gx2::check_gpl_pair_compatibility(vs_ref, ps_ref, true, 128, 128);
-    assert(compat_indep.interface_valid && compat_indep.gpl_linkable && !compat_indep.needs_monolithic_for_interpolation);
+    assert(compat_indep.interface_valid && compat_indep.gpl_linkable &&
+           !compat_indep.needs_monolithic_for_interpolation);
     ps_ref.inputs.push_back({9, 7, gx2::abi::NumericClass::Float, gx2::abi::InterpolationMode::Perspective});
     auto compat_bad = gx2::check_gpl_pair_compatibility(vs_ref, ps_ref, true, 128, 128);
     assert(!compat_bad.interface_valid && !compat_bad.gpl_linkable);
@@ -1177,7 +1250,8 @@ void test_bc_decode_execution() {
 
     // 64 KiB buffer: [0..255]=job, [256..4095]=blocks, [4096..]=readback.
     const TestGpu gpu = create_test_gpu(VK_QUEUE_COMPUTE_BIT, false, 65536);
-    std::printf("gx2_shader_abi_test: executing BcDecode compute fixtures on Vulkan device: %s\n", gpu.props.deviceName);
+    std::printf("gx2_shader_abi_test: executing BcDecode compute fixtures on Vulkan device: %s\n",
+                gpu.props.deviceName);
     const ConversionBindings bind = create_conversion_bindings(gpu.dev);
     const VkDevice dev = gpu.dev;
     const VkQueue queue = gpu.queue;
@@ -1193,8 +1267,10 @@ void test_bc_decode_execution() {
     assert(bc_kernel.error.empty());
     VkPipeline bc_pipe = make_compute_pipe(dev, pipe_layout, bc_kernel.spirv);
 
-    gx2::abi::ViewClass srgb_sample_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, false};
-    auto srgb_convert_kernel = gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert, srgb_sample_vc, VK_FORMAT_R32G32B32A32_SFLOAT);
+    gx2::abi::ViewClass srgb_sample_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float,
+                                       gx2::abi::ViewAspect::Color, false};
+    auto srgb_convert_kernel =
+        gx2::build_conversion_kernel(gx2::abi::KernelId::ColorConvert, srgb_sample_vc, VK_FORMAT_R32G32B32A32_SFLOAT);
     assert(srgb_convert_kernel.error.empty());
     run_spirv_val(srgb_convert_kernel.spirv, "bc_srgb_color_convert");
     VkPipeline srgb_pipe = make_compute_pipe(dev, pipe_layout, srgb_convert_kernel.spirv);
@@ -1205,27 +1281,37 @@ void test_bc_decode_execution() {
     };
 
     auto run_bc = [&](uint32_t width, uint32_t height, uint32_t img_w, uint32_t img_h, uint32_t src_format,
-                      uint32_t src_pitch, const std::vector<uint8_t> &blocks, bool sample_srgb_view) -> DecodedImageResult {
+                      uint32_t src_pitch, const std::vector<uint8_t> &blocks,
+                      bool sample_srgb_view) -> DecodedImageResult {
         assert(256 + blocks.size() <= 4096);
         std::memcpy(buf_bytes + 256, blocks.data(), blocks.size());
 
-        auto disp = gx2::pack_conversion_dispatch(
-            gx2::abi::KernelId::BcDecode, width, height, 0u, src_format, 0u, 0u,
-            src_pitch, img_w, 0u, 0u, height, 0u,
-            static_cast<uint32_t>(blocks.size()), img_w * img_h * 4u,
-            buf_bda + 256ull, 0ull, {}, VK_FORMAT_R8G8B8A8_UNORM);
+        auto disp =
+            gx2::pack_conversion_dispatch(gx2::abi::KernelId::BcDecode, width, height, 0u, src_format, 0u, 0u,
+                                          src_pitch, img_w, 0u, 0u, height, 0u, static_cast<uint32_t>(blocks.size()),
+                                          img_w * img_h * 4u, buf_bda + 256ull, 0ull, {}, VK_FORMAT_R8G8B8A8_UNORM);
         assert(disp.recipe.error.empty());
         std::memcpy(buf_bytes, &disp.job, sizeof(disp.job));
 
         std::array<VkFormat, 2> fmt_list{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
-        VkImageFormatListCreateInfo fmt_list_ci{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, fmt_list.data()};
-        VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &fmt_list_ci,
+        VkImageFormatListCreateInfo fmt_list_ci{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2,
+                                                fmt_list.data()};
+        VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                 &fmt_list_ci,
                                  VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
-                                 VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {img_w, img_h, 1}, 1, 1,
-                                 VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                                 VK_IMAGE_TYPE_2D,
+                                 VK_FORMAT_R8G8B8A8_UNORM,
+                                 {img_w, img_h, 1},
+                                 1,
+                                 1,
+                                 VK_SAMPLE_COUNT_1_BIT,
+                                 VK_IMAGE_TILING_OPTIMAL,
                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                 VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_SHARING_MODE_EXCLUSIVE,
+                                 0,
+                                 nullptr,
+                                 VK_IMAGE_LAYOUT_UNDEFINED};
         VkImage img = VK_NULL_HANDLE;
         assert(vkCreateImage(dev, &img_ci, nullptr, &img) == VK_SUCCESS);
         VkMemoryRequirements img_req{};
@@ -1236,31 +1322,62 @@ void test_bc_decode_execution() {
         assert(vkAllocateMemory(dev, &img_ai, nullptr, &img_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, img, img_mem, 0) == VK_SUCCESS);
 
-        VkImageViewCreateInfo view_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D,
-                                      VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkImageViewCreateInfo view_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                      nullptr,
+                                      0,
+                                      img,
+                                      VK_IMAGE_VIEW_TYPE_2D,
+                                      VK_FORMAT_R8G8B8A8_UNORM,
+                                      {},
+                                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VkImageView storage_view = VK_NULL_HANDLE;
         assert(vkCreateImageView(dev, &view_ci, nullptr, &storage_view) == VK_SUCCESS);
 
         VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, storage_view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set1, gx2::abi::kConversionDestBinding,
-                                   0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dst_info, nullptr, nullptr};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                   nullptr,
+                                   set1,
+                                   gx2::abi::kConversionDestBinding,
+                                   0,
+                                   1,
+                                   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                   &dst_info,
+                                   nullptr,
+                                   nullptr};
         vkUpdateDescriptorSets(dev, 1, &write, 0, nullptr);
 
-        VkCommandBufferBeginInfo begin_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        VkCommandBufferBeginInfo begin_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                            VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
 
         VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImageMemoryBarrier to_clear{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_clear);
+        VkImageMemoryBarrier to_clear{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                      nullptr,
+                                      0,
+                                      VK_ACCESS_TRANSFER_WRITE_BIT,
+                                      VK_IMAGE_LAYOUT_UNDEFINED,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      VK_QUEUE_FAMILY_IGNORED,
+                                      VK_QUEUE_FAMILY_IGNORED,
+                                      img,
+                                      sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &to_clear);
         VkClearColorValue sentinel{{0xAA / 255.0f, 0x55 / 255.0f, 0x11 / 255.0f, 0x77 / 255.0f}};
         vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &sentinel, 1, &sub);
 
-        VkImageMemoryBarrier to_gen{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_gen);
+        VkImageMemoryBarrier to_gen{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    nullptr,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_GENERAL,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    img,
+                                    sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &to_gen);
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bc_pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 1, 1, &set1, 0, nullptr);
@@ -1269,10 +1386,18 @@ void test_bc_decode_execution() {
         vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, disp.recipe.group_count[0], disp.recipe.group_count[1], disp.recipe.group_count[2]);
 
-        VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+        VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    nullptr,
+                                    VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_IMAGE_LAYOUT_GENERAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    img,
+                                    sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &to_src);
 
         VkBufferImageCopy copy_region{4096, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {img_w, img_h, 1}};
         vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &copy_region);
@@ -1287,61 +1412,92 @@ void test_bc_decode_execution() {
         std::memcpy(res.rgba8.data(), buf_bytes + 4096, res.rgba8.size());
 
         if (sample_srgb_view) {
-            VkImageViewUsageCreateInfo srgb_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT};
+            VkImageViewUsageCreateInfo srgb_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT};
             VkImageViewCreateInfo srgb_view_ci = view_ci;
             srgb_view_ci.pNext = &srgb_usage;
             srgb_view_ci.format = VK_FORMAT_R8G8B8A8_SRGB;
             VkImageView srgb_view = VK_NULL_HANDLE;
             assert(vkCreateImageView(dev, &srgb_view_ci, nullptr, &srgb_view) == VK_SUCCESS);
 
-            VkImageCreateInfo lin_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
-                                     VK_FORMAT_R32G32B32A32_SFLOAT, {img_w, img_h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
-                                     VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                                     VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            VkImageCreateInfo lin_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                     nullptr,
+                                     0,
+                                     VK_IMAGE_TYPE_2D,
+                                     VK_FORMAT_R32G32B32A32_SFLOAT,
+                                     {img_w, img_h, 1},
+                                     1,
+                                     1,
+                                     VK_SAMPLE_COUNT_1_BIT,
+                                     VK_IMAGE_TILING_OPTIMAL,
+                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                     VK_SHARING_MODE_EXCLUSIVE,
+                                     0,
+                                     nullptr,
+                                     VK_IMAGE_LAYOUT_UNDEFINED};
             VkImage lin_img = VK_NULL_HANDLE;
             assert(vkCreateImage(dev, &lin_ci, nullptr, &lin_img) == VK_SUCCESS);
             VkMemoryRequirements lin_req{};
             vkGetImageMemoryRequirements(dev, lin_img, &lin_req);
-            VkMemoryAllocateInfo lin_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, lin_req.size, find_mem(gpu.mem_props, lin_req.memoryTypeBits, 0)};
+            VkMemoryAllocateInfo lin_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, lin_req.size,
+                                        find_mem(gpu.mem_props, lin_req.memoryTypeBits, 0)};
             VkDeviceMemory lin_mem = VK_NULL_HANDLE;
             assert(vkAllocateMemory(dev, &lin_ai, nullptr, &lin_mem) == VK_SUCCESS);
             assert(vkBindImageMemory(dev, lin_img, lin_mem, 0) == VK_SUCCESS);
-            VkImageViewCreateInfo lin_view_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, lin_img, VK_IMAGE_VIEW_TYPE_2D,
-                                              VK_FORMAT_R32G32B32A32_SFLOAT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            VkImageViewCreateInfo lin_view_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                              nullptr,
+                                              0,
+                                              lin_img,
+                                              VK_IMAGE_VIEW_TYPE_2D,
+                                              VK_FORMAT_R32G32B32A32_SFLOAT,
+                                              {},
+                                              {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
             VkImageView lin_view = VK_NULL_HANDLE;
             assert(vkCreateImageView(dev, &lin_view_ci, nullptr, &lin_view) == VK_SUCCESS);
 
-            auto c_disp = gx2::pack_conversion_dispatch(
-                gx2::abi::KernelId::ColorConvert, width, height, 0u, 0x1Au, 0x23u, 0u,
-                img_w, img_w, 0u, 0u, height, 0u, 0u, 0u, 0ull, 0ull, srgb_sample_vc, VK_FORMAT_R32G32B32A32_SFLOAT);
+            auto c_disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::ColorConvert, width, height, 0u, 0x1Au,
+                                                        0x23u, 0u, img_w, img_w, 0u, 0u, height, 0u, 0u, 0u, 0ull, 0ull,
+                                                        srgb_sample_vc, VK_FORMAT_R32G32B32A32_SFLOAT);
             std::memcpy(buf_bytes, &c_disp.job, sizeof(c_disp.job));
 
             VkDescriptorImageInfo src_info{sampler, srgb_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo ldst_info{VK_NULL_HANDLE, lin_view, VK_IMAGE_LAYOUT_GENERAL};
             std::array<VkWriteDescriptorSet, 2> cw{{
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set1, gx2::abi::kConversionSourceBinding, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &src_info, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set1, gx2::abi::kConversionDestBinding, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ldst_info, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set1, gx2::abi::kConversionSourceBinding, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &src_info, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set1, gx2::abi::kConversionDestBinding, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ldst_info, nullptr, nullptr},
             }};
             vkUpdateDescriptorSets(dev, 2, cw.data(), 0, nullptr);
 
             assert(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
             std::array<VkImageMemoryBarrier, 2> prep{{
-                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, sub},
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_READ_BIT,
+                 VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, sub},
                 {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, lin_img, sub},
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                 lin_img, sub},
             }};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, prep.data());
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 2, prep.data());
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, srgb_pipe);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 1, 1, &set1, 0, nullptr);
             vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            vkCmdDispatch(cmd, c_disp.recipe.group_count[0], c_disp.recipe.group_count[1], c_disp.recipe.group_count[2]);
-            VkImageMemoryBarrier l_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, lin_img, sub};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &l_src);
+            vkCmdDispatch(cmd, c_disp.recipe.group_count[0], c_disp.recipe.group_count[1],
+                          c_disp.recipe.group_count[2]);
+            VkImageMemoryBarrier l_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                       nullptr,
+                                       VK_ACCESS_SHADER_WRITE_BIT,
+                                       VK_ACCESS_TRANSFER_READ_BIT,
+                                       VK_IMAGE_LAYOUT_GENERAL,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_QUEUE_FAMILY_IGNORED,
+                                       VK_QUEUE_FAMILY_IGNORED,
+                                       lin_img,
+                                       sub};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &l_src);
             VkBufferImageCopy l_copy{8192, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {img_w, img_h, 1}};
             vkCmdCopyImageToBuffer(cmd, lin_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &l_copy);
             assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
@@ -1391,16 +1547,16 @@ void test_bc_decode_execution() {
         assert(got.rgba8 == expected);
         // Explicitly assert punch-through texel idx==3 in blocks 1 and 2 is (0,0,0,0).
         for (uint32_t x_idx : {7u, 8u}) {
-            assert(got.rgba8[x_idx * 4 + 0] == 0 && got.rgba8[x_idx * 4 + 1] == 0 &&
-                   got.rgba8[x_idx * 4 + 2] == 0 && got.rgba8[x_idx * 4 + 3] == 0);
+            assert(got.rgba8[x_idx * 4 + 0] == 0 && got.rgba8[x_idx * 4 + 1] == 0 && got.rgba8[x_idx * 4 + 2] == 0 &&
+                   got.rgba8[x_idx * 4 + 3] == 0);
         }
     }
 
     // 2. BC2 explicit 4-bit alpha (all 16 alpha nibbles 0..15) + 4-color RGB even with c0 <= c1.
     {
         std::vector<uint8_t> bc2;
-        push_u32(bc2, 0x76543210u); // alpha nibbles 0..7
-        push_u32(bc2, 0xFEDCBA98u); // alpha nibbles 8..15
+        push_u32(bc2, 0x76543210u);               // alpha nibbles 0..7
+        push_u32(bc2, 0xFEDCBA98u);               // alpha nibbles 8..15
         push_u32(bc2, (0xF800u << 16) | 0x001Fu); // c0 < c1; BC2 must stay 4-color opaque RGB.
         push_u32(bc2, 0xE4E4E4E4u);
 
@@ -1445,10 +1601,14 @@ void test_bc_decode_execution() {
     {
         std::vector<uint8_t> bc3_5x3;
         // 3 blocks in row 0: blocks 0 and 1 used, block 2 is pitch padding poison.
-        push_u32(bc3_5x3, (10u << 8) | 250u); push_u32(bc3_5x3, 0u);
-        push_u32(bc3_5x3, (0x001Fu << 16) | 0xF800u); push_u32(bc3_5x3, 0x55555555u);
-        push_u32(bc3_5x3, (200u << 8) | 40u); push_u32(bc3_5x3, 0x24924924u);
-        push_u32(bc3_5x3, (0xFFFFu << 16) | 0x07E0u); push_u32(bc3_5x3, 0xAAAAAAAAu);
+        push_u32(bc3_5x3, (10u << 8) | 250u);
+        push_u32(bc3_5x3, 0u);
+        push_u32(bc3_5x3, (0x001Fu << 16) | 0xF800u);
+        push_u32(bc3_5x3, 0x55555555u);
+        push_u32(bc3_5x3, (200u << 8) | 40u);
+        push_u32(bc3_5x3, 0x24924924u);
+        push_u32(bc3_5x3, (0xFFFFu << 16) | 0x07E0u);
+        push_u32(bc3_5x3, 0xAAAAAAAAu);
         for (int k = 0; k < 4; ++k) push_u32(bc3_5x3, 0xFFFFFFFFu);
 
         auto got_bounded = run_bc(5, 3, 8, 8, 0x33u, 3, bc3_5x3, false);
@@ -1493,9 +1653,9 @@ void test_bc_decode_execution() {
 
         std::vector<uint8_t> bc3_srgb;
         push_u32(bc3_srgb, (64u << 8) | 192u | 0x00080000u);
-        push_u32(bc3_srgb, 0u); // texel 0->0 (192), texel 1->1 (64)
+        push_u32(bc3_srgb, 0u);                        // texel 0->0 (192), texel 1->1 (64)
         push_u32(bc3_srgb, (0xFFFFu << 16) | 0x8000u); // c0 < c1 -> 4-color RGB in BC3
-        push_u32(bc3_srgb, 0x00000008u); // texel 0->0, texel 1->2
+        push_u32(bc3_srgb, 0x00000008u);               // texel 0->0, texel 1->2
         auto got_srgb3 = run_bc(4, 4, 4, 4, 0x433u, 1, bc3_srgb, true);
         auto exp_srgb3 = decode_bc_spec(0x433u, 4, 4, 1, bc3_srgb);
         assert(got_srgb3.rgba8 == exp_srgb3);
@@ -1565,13 +1725,15 @@ void test_conversion_kernels_execution() {
     VkPipeline detile_pipe = make_compute_pipe(dev, pipe_layout, detile_k.spirv);
     VkPipeline tile_pipe = make_compute_pipe(dev, pipe_layout, tile_k.spirv);
 
-    // 1. Live DetileToLinear + TileFromLinear round-trip across bpp=8/16/32/64/128, micro & macro tile modes, slice, and depth_order.
-    struct TilingCase { uint32_t bpp, tile_mode, w, h, tiled_pitch, padded_h, lin_pitch, slice, swizzle; bool depth_order; };
+    // 1. Live DetileToLinear + TileFromLinear round-trip across bpp=8/16/32/64/128, micro & macro tile modes, slice,
+    // and depth_order.
+    struct TilingCase {
+        uint32_t bpp, tile_mode, w, h, tiled_pitch, padded_h, lin_pitch, slice, swizzle;
+        bool depth_order;
+    };
     const TilingCase tiling_cases[] = {
-        {8u,   2u, 17u, 11u, 32u, 16u, 20u, 1u, 0x000u, false},
-        {16u,  4u, 37u, 19u, 64u, 32u, 40u, 1u, 0x300u, false},
-        {32u,  5u, 19u, 35u, 32u, 64u, 24u, 2u, 0x200u, true},
-        {64u,  6u, 11u, 67u, 16u, 128u, 12u, 0u, 0x100u, false},
+        {8u, 2u, 17u, 11u, 32u, 16u, 20u, 1u, 0x000u, false},   {16u, 4u, 37u, 19u, 64u, 32u, 40u, 1u, 0x300u, false},
+        {32u, 5u, 19u, 35u, 32u, 64u, 24u, 2u, 0x200u, true},   {64u, 6u, 11u, 67u, 16u, 128u, 12u, 0u, 0x100u, false},
         {128u, 4u, 33u, 17u, 64u, 32u, 36u, 1u, 0x500u, false},
     };
     for (const auto &tc : tiling_cases) {
@@ -1586,7 +1748,8 @@ void test_conversion_kernels_execution() {
         for (uint32_t y = 0; y < tc.h; ++y) {
             for (uint32_t x = 0; x < tc.w; ++x) {
                 uint32_t lin_off = (y * tc.lin_pitch + x) * bpe;
-                uint32_t til_off = tiled_offset_ref(x, y, tc.slice, tc.tiled_pitch, slice_bytes, tc.bpp, tc.tile_mode, tc.swizzle, tc.depth_order);
+                uint32_t til_off = tiled_offset_ref(x, y, tc.slice, tc.tiled_pitch, slice_bytes, tc.bpp, tc.tile_mode,
+                                                    tc.swizzle, tc.depth_order);
                 assert(til_off + bpe <= tiled_bytes);
                 for (uint32_t b = 0; b < bpe; ++b) {
                     uint8_t val = static_cast<uint8_t>((x * 13u + y * 29u + tc.slice * 7u + b * 53u) & 0xFFu);
@@ -1601,12 +1764,13 @@ void test_conversion_kernels_execution() {
         std::memset(buf_bytes + 262144, 0x5Au, linear_bytes);
         uint32_t flags = tc.bpp | (tc.depth_order ? gx2::abi::kConvFlagDepthOrder : 0u);
         auto detile_disp = gx2::pack_conversion_dispatch(
-            gx2::abi::KernelId::DetileToLinear, tc.w, tc.h, tc.slice, 0x1Au, 0x1Au, flags,
-            tc.tiled_pitch, tc.lin_pitch, tc.tile_mode, tc.swizzle, tc.padded_h, slice_bytes,
-            tiled_bytes, linear_bytes, buf_bda + 256ull, buf_bda + 262144ull);
+            gx2::abi::KernelId::DetileToLinear, tc.w, tc.h, tc.slice, 0x1Au, 0x1Au, flags, tc.tiled_pitch, tc.lin_pitch,
+            tc.tile_mode, tc.swizzle, tc.padded_h, slice_bytes, tiled_bytes, linear_bytes, buf_bda + 256ull,
+            buf_bda + 262144ull);
         std::memcpy(buf_bytes, &detile_disp.job, sizeof(detile_disp.job));
 
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, detile_pipe);
         gx2::abi::PushConstants pc{};
@@ -1628,10 +1792,10 @@ void test_conversion_kernels_execution() {
         // Test TileFromLinear: src=linear_ref -> dst=tiled_out (preserving untouched sentinel bytes!).
         std::memcpy(buf_bytes + 256, linear_ref.data(), linear_bytes);
         std::memset(buf_bytes + 262144, 0x3Cu, tiled_bytes);
-        auto tile_disp = gx2::pack_conversion_dispatch(
-            gx2::abi::KernelId::TileFromLinear, tc.w, tc.h, tc.slice, 0x1Au, 0x1Au, flags,
-            tc.lin_pitch, tc.tiled_pitch, tc.tile_mode, tc.swizzle, tc.padded_h, slice_bytes,
-            linear_bytes, tiled_bytes, buf_bda + 256ull, buf_bda + 262144ull);
+        auto tile_disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::TileFromLinear, tc.w, tc.h, tc.slice, 0x1Au,
+                                                       0x1Au, flags, tc.lin_pitch, tc.tiled_pitch, tc.tile_mode,
+                                                       tc.swizzle, tc.padded_h, slice_bytes, linear_bytes, tiled_bytes,
+                                                       buf_bda + 256ull, buf_bda + 262144ull);
         std::memcpy(buf_bytes, &tile_disp.job, sizeof(tile_disp.job));
 
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
@@ -1646,8 +1810,10 @@ void test_conversion_kernels_execution() {
 
     // 2. Live DepthStencilConvert execution for D16 (0x05), D24_S8 (0x11), D24F_S8 (0x12), D32F (0x0E), D32F_S8 (0x1C).
     {
-        gx2::abi::ViewClass depth_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Depth, false};
-        gx2::abi::ViewClass stencil_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::UInt, gx2::abi::ViewAspect::Stencil, false};
+        gx2::abi::ViewClass depth_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Depth,
+                                     false};
+        gx2::abi::ViewClass stencil_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::UInt,
+                                       gx2::abi::ViewAspect::Stencil, false};
         auto ds_depth_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DepthStencilConvert, depth_vc);
         auto ds_stencil_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DepthStencilConvert, stencil_vc);
         assert(ds_depth_k.error.empty() && ds_stencil_k.error.empty());
@@ -1657,22 +1823,39 @@ void test_conversion_kernels_execution() {
         VkPipeline ds_stencil_pipe = make_compute_pipe(dev, pipe_layout, ds_stencil_k.spirv);
 
         constexpr uint32_t kW = 5u, kH = 3u, kPitch = 6u;
-        VkImageCreateInfo ds_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
-                                VK_FORMAT_D32_SFLOAT_S8_UINT, {kW, kH, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+        VkImageCreateInfo ds_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                nullptr,
+                                0,
+                                VK_IMAGE_TYPE_2D,
+                                VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                {kW, kH, 1},
+                                1,
+                                1,
+                                VK_SAMPLE_COUNT_1_BIT,
                                 VK_IMAGE_TILING_OPTIMAL,
                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                                VK_SHARING_MODE_EXCLUSIVE,
+                                0,
+                                nullptr,
+                                VK_IMAGE_LAYOUT_UNDEFINED};
         VkImage ds_img = VK_NULL_HANDLE;
         assert(vkCreateImage(dev, &ds_ci, nullptr, &ds_img) == VK_SUCCESS);
         VkMemoryRequirements ds_req{};
         vkGetImageMemoryRequirements(dev, ds_img, &ds_req);
-        VkMemoryAllocateInfo ds_mem_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ds_req.size, find_mem(gpu.mem_props, ds_req.memoryTypeBits, 0)};
+        VkMemoryAllocateInfo ds_mem_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ds_req.size,
+                                       find_mem(gpu.mem_props, ds_req.memoryTypeBits, 0)};
         VkDeviceMemory ds_mem = VK_NULL_HANDLE;
         assert(vkAllocateMemory(dev, &ds_mem_ai, nullptr, &ds_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, ds_img, ds_mem, 0) == VK_SUCCESS);
 
-        VkImageViewCreateInfo d_vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, ds_img, VK_IMAGE_VIEW_TYPE_2D,
-                                    VK_FORMAT_D32_SFLOAT_S8_UINT, {}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        VkImageViewCreateInfo d_vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                    nullptr,
+                                    0,
+                                    ds_img,
+                                    VK_IMAGE_VIEW_TYPE_2D,
+                                    VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                    {},
+                                    {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
         VkImageViewCreateInfo s_vci = d_vci;
         s_vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         VkImageView d_view = VK_NULL_HANDLE, s_view = VK_NULL_HANDLE;
@@ -1688,24 +1871,48 @@ void test_conversion_kernels_execution() {
         std::memcpy(buf_bytes + 256, z_vals.data(), z_vals.size() * 4u);
         std::memcpy(buf_bytes + 4096, s_vals.data(), s_vals.size());
 
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
         VkImageSubresourceRange ds_sub{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-        VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ds_img, ds_sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+        VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    nullptr,
+                                    0,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    ds_img,
+                                    ds_sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &to_dst);
         std::vector<VkBufferImageCopy> copies;
         for (uint32_t i = 0; i < kW * kH; ++i) {
             uint32_t x = i % kW, y = i / kW;
-            copies.push_back({256ull + i * 4ull, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {int32_t(x), int32_t(y), 0}, {1, 1, 1}});
-            copies.push_back({4096ull + i, 0, 0, {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, {int32_t(x), int32_t(y), 0}, {1, 1, 1}});
+            copies.push_back({256ull + i * 4ull,
+                              0,
+                              0,
+                              {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+                              {int32_t(x), int32_t(y), 0},
+                              {1, 1, 1}});
+            copies.push_back(
+                {4096ull + i, 0, 0, {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, {int32_t(x), int32_t(y), 0}, {1, 1, 1}});
         }
-        vkCmdCopyBufferToImage(cmd, buf, ds_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()), copies.data());
-        VkImageMemoryBarrier to_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ds_img, ds_sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_read);
+        vkCmdCopyBufferToImage(cmd, buf, ds_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()),
+                               copies.data());
+        VkImageMemoryBarrier to_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                     nullptr,
+                                     VK_ACCESS_TRANSFER_WRITE_BIT,
+                                     VK_ACCESS_SHADER_READ_BIT,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     VK_QUEUE_FAMILY_IGNORED,
+                                     VK_QUEUE_FAMILY_IGNORED,
+                                     ds_img,
+                                     ds_sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &to_read);
         assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
         assert(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -1713,13 +1920,20 @@ void test_conversion_kernels_execution() {
 
         auto run_ds = [&](VkPipeline pipe, VkImageView src_view, uint32_t dst_fmt, uint32_t flags, uint32_t dst_bytes) {
             VkDescriptorImageInfo di{sampler, src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set1, gx2::abi::kConversionSourceBinding,
-                                   0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di, nullptr, nullptr};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                   nullptr,
+                                   set1,
+                                   gx2::abi::kConversionSourceBinding,
+                                   0,
+                                   1,
+                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                   &di,
+                                   nullptr,
+                                   nullptr};
             vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
-            auto disp = gx2::pack_conversion_dispatch(
-                gx2::abi::KernelId::DepthStencilConvert, kW, kH, 0u, 0u, dst_fmt, flags,
-                kW, kPitch, 0u, 0u, kH, 0u, 0u, dst_bytes, 0ull, buf_bda + 262144ull,
-                src_view == s_view ? stencil_vc : depth_vc);
+            auto disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::DepthStencilConvert, kW, kH, 0u, 0u, dst_fmt,
+                                                      flags, kW, kPitch, 0u, 0u, kH, 0u, 0u, dst_bytes, 0ull,
+                                                      buf_bda + 262144ull, src_view == s_view ? stencil_vc : depth_vc);
             std::memcpy(buf_bytes, &disp.job, sizeof(disp.job));
             assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -1825,7 +2039,8 @@ void test_conversion_kernels_execution() {
     vkDestroyPipeline(dev, detile_pipe, nullptr);
     destroy_conversion_bindings(dev, bind);
     destroy_test_gpu(gpu);
-    std::puts("gx2_shader_abi_test: DetileToLinear, TileFromLinear, and DepthStencilConvert Vulkan execution fixtures passed");
+    std::puts(
+        "gx2_shader_abi_test: DetileToLinear, TileFromLinear, and DepthStencilConvert Vulkan execution fixtures passed");
 }
 
 void test_fullscreen_copy_recipe() {
@@ -1876,7 +2091,8 @@ void test_fullscreen_copy_recipe() {
 
     // 2. Vulkan 1.3 execution test: single-sample -> 4x MSAA fullscreen copy + per-sample fetch readback.
     const TestGpu gpu = create_test_gpu(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, true, 65536);
-    std::printf("gx2_shader_abi_test: executing FullscreenCopy 4x MSAA fixtures on Vulkan device: %s\n", gpu.props.deviceName);
+    std::printf("gx2_shader_abi_test: executing FullscreenCopy 4x MSAA fixtures on Vulkan device: %s\n",
+                gpu.props.deviceName);
     const VkDevice dev = gpu.dev;
     const VkQueue queue = gpu.queue;
     const VkCommandBuffer cmd = gpu.cmd;
@@ -1891,17 +2107,19 @@ void test_fullscreen_copy_recipe() {
         {gx2::abi::kBindlessSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, 4,
          VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     }};
-    std::array<VkDescriptorBindingFlags, 2> set0_flags{
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+    std::array<VkDescriptorBindingFlags, 2> set0_flags{VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+                                                       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
     VkDescriptorSetLayoutBindingFlagsCreateInfo set0_bf{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 2, set0_flags.data()};
-    VkDescriptorSetLayoutCreateInfo set0_ci{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &set0_bf, 0, 2, set0_bindings.data()};
+    VkDescriptorSetLayoutCreateInfo set0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &set0_bf, 0, 2,
+                                            set0_bindings.data()};
     VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
     assert(vkCreateDescriptorSetLayout(dev, &set0_ci, nullptr, &set0_layout) == VK_SUCCESS);
 
-    VkPushConstantRange pc_range{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, gx2::abi::kPushConstantsSize};
-    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set0_layout, 1, &pc_range};
+    VkPushConstantRange pc_range{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                 gx2::abi::kPushConstantsSize};
+    VkPipelineLayoutCreateInfo pl_ci{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set0_layout, 1, &pc_range};
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
     assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &pipe_layout) == VK_SUCCESS);
 
@@ -1909,10 +2127,12 @@ void test_fullscreen_copy_recipe() {
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16},
         {VK_DESCRIPTOR_TYPE_SAMPLER, 4},
     }};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, pool_sizes.data()};
+    VkDescriptorPoolCreateInfo dp_ci{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, pool_sizes.data()};
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &desc_pool) == VK_SUCCESS);
-    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool, 1, &set0_layout};
+    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool, 1,
+                                      &set0_layout};
     VkDescriptorSet set0 = VK_NULL_HANDLE;
     assert(vkAllocateDescriptorSets(dev, &ds_ai, &set0) == VK_SUCCESS);
 
@@ -1923,45 +2143,52 @@ void test_fullscreen_copy_recipe() {
         opts.SetTargetSpirv(shaderc_spirv_version_1_5);
         char glsl[1536];
         std::snprintf(glsl, sizeof(glsl),
-            "#version 450 core\n"
-            "#extension GL_EXT_buffer_reference : require\n"
-            "#extension GL_EXT_buffer_reference2 : require\n"
-            "#extension GL_EXT_buffer_reference_uvec2 : require\n"
-            "#extension GL_EXT_nonuniform_qualifier : require\n"
-            "#extension GL_EXT_samplerless_texture_functions : require\n"
-            "layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;\n"
-            "layout(push_constant, std430) uniform Push {\n"
-            "    uvec2 vertex_stage; uvec2 fragment_stage; uvec2 compute_stage;\n"
-            "    uvec2 fetch_records; uvec2 job_records;\n"
-            "    uint fetch_record_count; int base_vertex; uint start_instance;\n"
-            "    uint copy_image_slot; uint reserved1; uint reserved2;\n"
-            "} push;\n"
-            "layout(buffer_reference, std430, buffer_reference_align = 4) buffer OutWords { uint w[]; };\n"
-            "layout(set = 0, binding = 0) uniform %s uMsImages[];\n"
-            "void main() {\n"
-            "    ivec2 c = ivec2(gl_GlobalInvocationID.xy);\n"
-            "    if (c.x >= 4 || c.y >= 4) return;\n"
-            "    OutWords out_buf = OutWords(push.job_records);\n"
-            "    for (int s = 0; s < 4; ++s) {\n"
-            "        uvec4 v = %s(texelFetch(uMsImages[push.copy_image_slot], c, s));\n"
-            "        uint base = (uint(c.y * 4 + c.x) * 4u + uint(s)) * 4u;\n"
-            "        out_buf.w[base + 0u] = v.x;\n"
-            "        out_buf.w[base + 1u] = v.y;\n"
-            "        out_buf.w[base + 2u] = v.z;\n"
-            "        out_buf.w[base + 3u] = v.w;\n"
-            "    }\n"
-            "}\n",
-            ms_glsl_type, conv_fn);
+                      "#version 450 core\n"
+                      "#extension GL_EXT_buffer_reference : require\n"
+                      "#extension GL_EXT_buffer_reference2 : require\n"
+                      "#extension GL_EXT_buffer_reference_uvec2 : require\n"
+                      "#extension GL_EXT_nonuniform_qualifier : require\n"
+                      "#extension GL_EXT_samplerless_texture_functions : require\n"
+                      "layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;\n"
+                      "layout(push_constant, std430) uniform Push {\n"
+                      "    uvec2 vertex_stage; uvec2 fragment_stage; uvec2 compute_stage;\n"
+                      "    uvec2 fetch_records; uvec2 job_records;\n"
+                      "    uint fetch_record_count; int base_vertex; uint start_instance;\n"
+                      "    uint copy_image_slot; uint reserved1; uint reserved2;\n"
+                      "} push;\n"
+                      "layout(buffer_reference, std430, buffer_reference_align = 4) buffer OutWords { uint w[]; };\n"
+                      "layout(set = 0, binding = 0) uniform %s uMsImages[];\n"
+                      "void main() {\n"
+                      "    ivec2 c = ivec2(gl_GlobalInvocationID.xy);\n"
+                      "    if (c.x >= 4 || c.y >= 4) return;\n"
+                      "    OutWords out_buf = OutWords(push.job_records);\n"
+                      "    for (int s = 0; s < 4; ++s) {\n"
+                      "        uvec4 v = %s(texelFetch(uMsImages[push.copy_image_slot], c, s));\n"
+                      "        uint base = (uint(c.y * 4 + c.x) * 4u + uint(s)) * 4u;\n"
+                      "        out_buf.w[base + 0u] = v.x;\n"
+                      "        out_buf.w[base + 1u] = v.y;\n"
+                      "        out_buf.w[base + 2u] = v.z;\n"
+                      "        out_buf.w[base + 3u] = v.w;\n"
+                      "    }\n"
+                      "}\n",
+                      ms_glsl_type, conv_fn);
         auto res = comp.CompileGlslToSpv(glsl, shaderc_compute_shader, "ms_readback", opts);
         assert(res.GetCompilationStatus() == shaderc_compilation_status_success);
         std::vector<uint32_t> spv(res.cbegin(), res.cend());
         run_spirv_val(spv, "test_ms_readback");
-        VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
+        VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4,
+                                       spv.data()};
         VkShaderModule sm = VK_NULL_HANDLE;
         assert(vkCreateShaderModule(dev, &sm_ci, nullptr, &sm) == VK_SUCCESS);
-        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                                           VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-        VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st, pipe_layout, VK_NULL_HANDLE, -1};
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                           nullptr,
+                                           0,
+                                           VK_SHADER_STAGE_COMPUTE_BIT,
+                                           sm,
+                                           "main",
+                                           nullptr};
+        VkComputePipelineCreateInfo cp{
+            VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st, pipe_layout, VK_NULL_HANDLE, -1};
         VkPipeline pipe = VK_NULL_HANDLE;
         assert(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, nullptr, &pipe) == VK_SUCCESS);
         vkDestroyShaderModule(dev, sm, nullptr);
@@ -1969,8 +2196,10 @@ void test_fullscreen_copy_recipe() {
     };
 
     auto make_gfx_pipe = [&](const gx2::FullscreenCopyRecipe &rec, VkFormat color_fmt) -> VkPipeline {
-        VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, rec.vs.spirv.size() * 4, rec.vs.spirv.data()};
-        VkShaderModuleCreateInfo fci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, rec.ps.spirv.size() * 4, rec.ps.spirv.data()};
+        VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, rec.vs.spirv.size() * 4,
+                                     rec.vs.spirv.data()};
+        VkShaderModuleCreateInfo fci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, rec.ps.spirv.size() * 4,
+                                     rec.ps.spirv.data()};
         VkShaderModule vs_m = VK_NULL_HANDLE, fs_m = VK_NULL_HANDLE;
         assert(vkCreateShaderModule(dev, &vci, nullptr, &vs_m) == VK_SUCCESS);
         assert(vkCreateShaderModule(dev, &fci, nullptr, &fs_m) == VK_SUCCESS);
@@ -1981,12 +2210,16 @@ void test_fullscreen_copy_recipe() {
         }};
         VkSpecializationInfo spec_info{2, spec_map.data(), sizeof(spec), spec.data()};
         std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_m, "main", &spec_info},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs_m, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_m, "main",
+             &spec_info},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs_m,
+             "main", nullptr},
         }};
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
-        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr,
+                                                  0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkPipelineViewportStateCreateInfo vp{
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.cullMode = VK_CULL_MODE_NONE;
@@ -1995,13 +2228,45 @@ void test_fullscreen_copy_recipe() {
         ms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
         ms.sampleShadingEnable = VK_FALSE;
         VkPipelineColorBlendAttachmentState ba{};
-        ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &ba, {}};
+        ba.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                               nullptr,
+                                               0,
+                                               VK_FALSE,
+                                               VK_LOGIC_OP_COPY,
+                                               1,
+                                               &ba,
+                                               {}};
         std::array<VkDynamicState, 2> dyn_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn_states.data()};
-        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &color_fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
-        VkGraphicsPipelineCreateInfo gp_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend, 0, 2, stages.data(),
-                                           &vi, &ia, nullptr, &vp, &rs, &ms, nullptr, &cb, &dyn, pipe_layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2,
+                                             dyn_states.data()};
+        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                           nullptr,
+                                           0,
+                                           1,
+                                           &color_fmt,
+                                           VK_FORMAT_UNDEFINED,
+                                           VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gp_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                           &rend,
+                                           0,
+                                           2,
+                                           stages.data(),
+                                           &vi,
+                                           &ia,
+                                           nullptr,
+                                           &vp,
+                                           &rs,
+                                           &ms,
+                                           nullptr,
+                                           &cb,
+                                           &dyn,
+                                           pipe_layout,
+                                           VK_NULL_HANDLE,
+                                           0,
+                                           VK_NULL_HANDLE,
+                                           -1};
         VkPipeline pipe = VK_NULL_HANDLE;
         assert(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp_ci, nullptr, &pipe) == VK_SUCCESS);
         vkDestroyShaderModule(dev, vs_m, nullptr);
@@ -2015,9 +2280,23 @@ void test_fullscreen_copy_recipe() {
         std::memcpy(buf_bytes, src_bytes, src_size);
         std::memset(buf_bytes + 4096, 0xCC, 16 * 4 * 16);
 
-        auto create_img = [&](VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImage &img, VkDeviceMemory &mem, VkImageView &view) {
-            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt, {4, 4, 1}, 1, 1,
-                                  samples, VK_IMAGE_TILING_OPTIMAL, usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        auto create_img = [&](VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImage &img, VkDeviceMemory &mem,
+                              VkImageView &view) {
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                  nullptr,
+                                  0,
+                                  VK_IMAGE_TYPE_2D,
+                                  fmt,
+                                  {4, 4, 1},
+                                  1,
+                                  1,
+                                  samples,
+                                  VK_IMAGE_TILING_OPTIMAL,
+                                  usage,
+                                  VK_SHARING_MODE_EXCLUSIVE,
+                                  0,
+                                  nullptr,
+                                  VK_IMAGE_LAYOUT_UNDEFINED};
             assert(vkCreateImage(dev, &ici, nullptr, &img) == VK_SUCCESS);
             VkMemoryRequirements req{};
             vkGetImageMemoryRequirements(dev, img, &req);
@@ -2025,16 +2304,20 @@ void test_fullscreen_copy_recipe() {
                                      find_mem(gpu.mem_props, req.memoryTypeBits, 0)};
             assert(vkAllocateMemory(dev, &mai, nullptr, &mem) == VK_SUCCESS);
             assert(vkBindImageMemory(dev, img, mem, 0) == VK_SUCCESS);
-            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D,
-                                      fmt, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            VkImageViewCreateInfo vci{
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D, fmt, {},
+                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
             assert(vkCreateImageView(dev, &vci, nullptr, &view) == VK_SUCCESS);
         };
 
         VkImage src_img = VK_NULL_HANDLE, ms_img = VK_NULL_HANDLE;
         VkDeviceMemory src_mem = VK_NULL_HANDLE, ms_mem = VK_NULL_HANDLE;
         VkImageView src_view = VK_NULL_HANDLE, ms_view = VK_NULL_HANDLE;
-        create_img(VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, src_img, src_mem, src_view);
-        create_img(VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, ms_img, ms_mem, ms_view);
+        create_img(VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, src_img,
+                   src_mem, src_view);
+        create_img(VK_SAMPLE_COUNT_4_BIT,
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   ms_img, ms_mem, ms_view);
 
         uint32_t ms_slot = src_slot + 4u;
         std::array<VkDescriptorImageInfo, 2> img_infos{{
@@ -2042,25 +2325,31 @@ void test_fullscreen_copy_recipe() {
             {VK_NULL_HANDLE, ms_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         }};
         std::array<VkWriteDescriptorSet, 2> writes{{
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding, src_slot, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &img_infos[0], nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding, ms_slot, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &img_infos[1], nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding, src_slot, 1,
+             VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &img_infos[0], nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding, ms_slot, 1,
+             VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &img_infos[1], nullptr, nullptr},
         }};
         vkUpdateDescriptorSets(dev, 2, writes.data(), 0, nullptr);
 
         VkPipeline gfx_pipe = make_gfx_pipe(rec, fmt);
         VkPipeline cs_pipe = compile_test_cs(ms_glsl_type, conv_fn);
 
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
 
         VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         std::array<VkImageMemoryBarrier, 2> to_dst{{
             {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, src_img, sub},
+             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+             VK_QUEUE_FAMILY_IGNORED, src_img, sub},
             {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ms_img, sub},
+             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+             VK_QUEUE_FAMILY_IGNORED, ms_img, sub},
         }};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, to_dst.data());
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 2, to_dst.data());
 
         VkBufferImageCopy up{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {4, 4, 1}};
         vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &up);
@@ -2068,19 +2357,24 @@ void test_fullscreen_copy_recipe() {
 
         std::array<VkImageMemoryBarrier, 2> to_draw{{
             {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, src_img, sub},
-            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ms_img, sub},
+             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+             VK_QUEUE_FAMILY_IGNORED, src_img, sub},
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+             VK_QUEUE_FAMILY_IGNORED, ms_img, sub},
         }};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 2, to_draw.data());
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 2, to_draw.data());
 
         VkRenderingAttachmentInfo color_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color_att.imageView = ms_view;
         color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {4, 4}}, 1, 0, 1, &color_att, nullptr, nullptr};
+        VkRenderingInfo ri{
+            VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {4, 4}}, 1, 0, 1, &color_att, nullptr, nullptr};
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &set0, 0, nullptr);
@@ -2090,20 +2384,30 @@ void test_fullscreen_copy_recipe() {
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         gx2::abi::PushConstants pc{};
         pc.copy_image_slot = src_slot;
-        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc),
+                           &pc);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
 
-        VkImageMemoryBarrier to_cs{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ms_img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_cs);
+        VkImageMemoryBarrier to_cs{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                   nullptr,
+                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_QUEUE_FAMILY_IGNORED,
+                                   VK_QUEUE_FAMILY_IGNORED,
+                                   ms_img,
+                                   sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_cs);
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs_pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &set0, 0, nullptr);
         pc.copy_image_slot = ms_slot;
         pc.job_records = gx2::abi::make_bda(buf_bda + 4096ull);
-        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc),
+                           &pc);
         vkCmdDispatch(cmd, 1, 1, 1);
         assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
@@ -2135,8 +2439,8 @@ void test_fullscreen_copy_recipe() {
             src_px[i * 4 + 3] = static_cast<uint8_t>(255u - i * 7u);
         }
         VkClearColorValue sentinel{{0.0f, 1.0f, 0.0f, 1.0f}};
-        auto got_words = run_copy_case(f_recipe, VK_FORMAT_R8G8B8A8_UNORM, "texture2DMS", "floatBitsToUint",
-                                       3u, src_px.data(), src_px.size(), sentinel);
+        auto got_words = run_copy_case(f_recipe, VK_FORMAT_R8G8B8A8_UNORM, "texture2DMS", "floatBitsToUint", 3u,
+                                       src_px.data(), src_px.size(), sentinel);
         for (uint32_t i = 0; i < 16; ++i) {
             for (uint32_t s = 0; s < 4; ++s) {
                 for (uint32_t c = 0; c < 4; ++c) {
@@ -2160,8 +2464,8 @@ void test_fullscreen_copy_recipe() {
             for (uint32_t s = 0; s < 4; ++s) std::memcpy(exp_words.data() + (i * 4 + s) * 4, v, sizeof(v));
         }
         VkClearColorValue sentinel{{-10.0f, -20.0f, -30.0f, -40.0f}};
-        auto got_words = run_copy_case(f_recipe, VK_FORMAT_R32G32B32A32_SFLOAT, "texture2DMS", "floatBitsToUint",
-                                       2u, src_px.data(), src_px.size() * 4, sentinel);
+        auto got_words = run_copy_case(f_recipe, VK_FORMAT_R32G32B32A32_SFLOAT, "texture2DMS", "floatBitsToUint", 2u,
+                                       src_px.data(), src_px.size() * 4, sentinel);
         assert(got_words == exp_words);
     }
 
@@ -2182,9 +2486,12 @@ void test_fullscreen_copy_recipe() {
             }
         }
         VkClearColorValue sentinel{};
-        sentinel.int32[0] = -1; sentinel.int32[1] = -2; sentinel.int32[2] = -3; sentinel.int32[3] = -4;
-        auto got_words = run_copy_case(s_recipe, VK_FORMAT_R32G32B32A32_SINT, "itexture2DMS", "uvec4",
-                                       4u, src_px.data(), src_px.size() * 4, sentinel);
+        sentinel.int32[0] = -1;
+        sentinel.int32[1] = -2;
+        sentinel.int32[2] = -3;
+        sentinel.int32[3] = -4;
+        auto got_words = run_copy_case(s_recipe, VK_FORMAT_R32G32B32A32_SINT, "itexture2DMS", "uvec4", 4u,
+                                       src_px.data(), src_px.size() * 4, sentinel);
         assert(got_words == exp_words);
     }
 
@@ -2205,9 +2512,12 @@ void test_fullscreen_copy_recipe() {
             }
         }
         VkClearColorValue sentinel{};
-        sentinel.uint32[0] = 0xCAFEBABEu; sentinel.uint32[1] = 1u; sentinel.uint32[2] = 2u; sentinel.uint32[3] = 3u;
-        auto got_words = run_copy_case(u_recipe, VK_FORMAT_R32G32B32A32_UINT, "utexture2DMS", "uvec4",
-                                       5u, src_px.data(), src_px.size() * 4, sentinel);
+        sentinel.uint32[0] = 0xCAFEBABEu;
+        sentinel.uint32[1] = 1u;
+        sentinel.uint32[2] = 2u;
+        sentinel.uint32[3] = 3u;
+        auto got_words = run_copy_case(u_recipe, VK_FORMAT_R32G32B32A32_UINT, "utexture2DMS", "uvec4", 5u,
+                                       src_px.data(), src_px.size() * 4, sentinel);
         assert(got_words == exp_words);
     }
 
@@ -2235,8 +2545,8 @@ void test_negative_mismatched_offset() {
     while (pos < broken.size()) {
         uint16_t op = static_cast<uint16_t>(broken[pos] & 0xFFFFu);
         uint16_t wc = static_cast<uint16_t>(broken[pos] >> 16);
-        if (op == 72 /* OpMemberDecorate */ && wc >= 5 && broken[pos + 1] == fetch_tid &&
-            broken[pos + 2] == 2 && broken[pos + 3] == 35 /* Offset */ && broken[pos + 4] == 12) {
+        if (op == 72 /* OpMemberDecorate */ && wc >= 5 && broken[pos + 1] == fetch_tid && broken[pos + 2] == 2 &&
+            broken[pos + 3] == 35 /* Offset */ && broken[pos + 4] == 12) {
             broken[pos + 4] = 16; // Deliberate ABI offset mismatch!
             patched = true;
             break;
@@ -2256,13 +2566,38 @@ void test_negative_mismatched_offset() {
 void test_physical_pointer_parameter_alignment() {
     // Only the instruction sequence the reflector needs. Both accesses use parameter %3 directly.
     const uint32_t words[] = {
-        0x07230203u, 0x00010500u, 0, 6, 0,
-        (4u << 16) | 32, 2, 5349, 1,     // %2 = OpTypePointer PhysicalStorageBuffer %1
-        (3u << 16) | 55, 2, 3,           // %3 = OpFunctionParameter %2
-        (4u << 16) | 61, 1, 4, 3,        // %4 = OpLoad %1 %3 without Aligned
-        (5u << 16) | 62, 3, 4, 2, 2,     // OpStore %3 %4 Aligned 2
-        (6u << 16) | 61, 1, 5, 3, 2, 4,  // %5 = OpLoad %1 %3 Aligned 4
-        (5u << 16) | 62, 3, 5, 2, 4,     // OpStore %3 %5 Aligned 4
+        0x07230203u,
+        0x00010500u,
+        0,
+        6,
+        0,
+        (4u << 16) | 32,
+        2,
+        5349,
+        1, // %2 = OpTypePointer PhysicalStorageBuffer %1
+        (3u << 16) | 55,
+        2,
+        3, // %3 = OpFunctionParameter %2
+        (4u << 16) | 61,
+        1,
+        4,
+        3, // %4 = OpLoad %1 %3 without Aligned
+        (5u << 16) | 62,
+        3,
+        4,
+        2,
+        2, // OpStore %3 %4 Aligned 2
+        (6u << 16) | 61,
+        1,
+        5,
+        3,
+        2,
+        4, // %5 = OpLoad %1 %3 Aligned 4
+        (5u << 16) | 62,
+        3,
+        5,
+        2,
+        4, // OpStore %3 %5 Aligned 4
     };
     const auto reflected = gx2::abi::reflect_spirv_module(words);
     assert(reflected.error.empty());
@@ -2284,7 +2619,7 @@ void test_float_expectation_edges() {
 void test_fetch_and_constant_blocks() {
     // Verify ABI pack helpers for packed/endian-swapped/integer/signed-base/step-rate/missing fetches.
     uint32_t f_packed = gx2::abi::pack_fetch_format(0x1Bu, gx2::abi::FetchNumFormat::Integer, true, 2u, true,
-                                                     gx2::abi::IndexMode::Vertex);
+                                                    gx2::abi::IndexMode::Vertex);
     assert((f_packed & gx2::abi::kFetchDataFormatMask) == 0x1Bu);
     assert(((f_packed & gx2::abi::kFetchNumFormatMask) >> gx2::abi::kFetchNumFormatShift) == 1u);
     assert((f_packed & gx2::abi::kFetchSignedBit) != 0u);
@@ -2293,16 +2628,17 @@ void test_fetch_and_constant_blocks() {
     assert(((f_packed & gx2::abi::kFetchIndexModeMask) >> gx2::abi::kFetchIndexModeShift) == 0u);
     assert((f_packed & gx2::abi::kFetchSrfNoZeroBit) == 0u);
     assert((gx2::abi::pack_fetch_format(0x1Au, gx2::abi::FetchNumFormat::Normalized, true, 0u, true,
-                                        gx2::abi::IndexMode::Vertex, true) & gx2::abi::kFetchSrfNoZeroBit) != 0u);
+                                        gx2::abi::IndexMode::Vertex, true) &
+            gx2::abi::kFetchSrfNoZeroBit) != 0u);
 
     uint32_t f_inst_div = gx2::abi::pack_fetch_format(0x01u, gx2::abi::FetchNumFormat::Normalized, false, 1u, true,
-                                                       gx2::abi::IndexMode::InstanceDivided);
+                                                      gx2::abi::IndexMode::InstanceDivided);
     assert(((f_inst_div & gx2::abi::kFetchIndexModeMask) >> gx2::abi::kFetchIndexModeShift) == 1u);
     uint32_t f_inst_start = gx2::abi::pack_fetch_format(0x05u, gx2::abi::FetchNumFormat::Scaled, true, 3u, false,
-                                                         gx2::abi::IndexMode::InstanceStart);
+                                                        gx2::abi::IndexMode::InstanceStart);
     assert(((f_inst_start & gx2::abi::kFetchIndexModeMask) >> gx2::abi::kFetchIndexModeShift) == 2u);
     uint32_t f_missing = gx2::abi::pack_fetch_format(0x00u, gx2::abi::FetchNumFormat::Integer, false, 0u, false,
-                                                      gx2::abi::IndexMode::Missing);
+                                                     gx2::abi::IndexMode::Missing);
     assert(((f_missing & gx2::abi::kFetchIndexModeMask) >> gx2::abi::kFetchIndexModeShift) == 3u);
     assert(gx2::abi::pack_fetch_selectors(0, 4, 6, 7) == (0u | (4u << 3) | (5u << 6) | (5u << 9)));
 
@@ -2328,10 +2664,8 @@ void test_fetch_and_constant_blocks() {
 
     // ALU: R5 = kcache0[0] + kcache1[0] (bank0=0, bank1=2, mode0=2, mode1=2)
     std::vector<uint32_t> alu = {
-        alu_w0(128, 0, 160, 0, false), alu_op2_w1(0x00, 5, 0),
-        alu_w0(128, 1, 160, 1, false), alu_op2_w1(0x00, 5, 1),
-        alu_w0(128, 2, 160, 2, false), alu_op2_w1(0x00, 5, 2),
-        alu_w0(128, 3, 160, 3, true),  alu_op2_w1(0x00, 5, 3),
+        alu_w0(128, 0, 160, 0, false), alu_op2_w1(0x00, 5, 0), alu_w0(128, 1, 160, 1, false), alu_op2_w1(0x00, 5, 1),
+        alu_w0(128, 2, 160, 2, false), alu_op2_w1(0x00, 5, 2), alu_w0(128, 3, 160, 3, true),  alu_op2_w1(0x00, 5, 3),
     };
     uint32_t alu_q = pb.append_qwords(alu);
     pb.words[4] = alu_q | (0u << 22) | (2u << 26) | (2u << 30);
@@ -2385,12 +2719,13 @@ void test_fetch_and_constant_blocks() {
     assert(pts_vs.error.empty());
     run_spirv_val(pts_vs.spirv, "fetch_blocks_points_vs");
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(pts_vs.spirv), diag, &pts_vs.reflection));
-    std::puts("gx2_shader_abi_test: fetch lowering, signed base/step rates, integer defaults, and constant blocks passed");
+    std::puts(
+        "gx2_shader_abi_test: fetch lowering, signed base/step rates, integer defaults, and constant blocks passed");
 }
 
 void test_sparse_mrt_and_typed_sampling() {
     ProgramBuilder pb;
-    pb.add_cf(0, 0); // TEX clause (8 typed ops)
+    pb.add_cf(0, 0);                                                   // TEX clause (8 typed ops)
     pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(false, 0, 1, 2, 3)); // CB0
     pb.add_cf(cf_export_lo(3, 0, 2), cf_export_hi(false, 0, 1, 2, 3)); // CB3
     pb.add_cf(cf_export_lo(7, 0, 3), cf_export_hi(true, 0, 1, 2, 3));  // CB7
@@ -2451,10 +2786,17 @@ void test_sparse_mrt_and_typed_sampling() {
 // For each SPIR-V value, whether it is computed from an FClamp (bit 0) and from a Floor (bit 1) through
 // arithmetic, selects, composites and extended instructions.
 std::vector<uint8_t> clamp_floor_sources(const std::vector<uint32_t> &spirv) {
-    static const std::set<spv::Op> kFlow = {
-        spv::Op::OpFAdd, spv::Op::OpFSub, spv::Op::OpFMul, spv::Op::OpFDiv, spv::Op::OpSelect, spv::Op::OpPhi,
-        spv::Op::OpCompositeExtract, spv::Op::OpCompositeConstruct, spv::Op::OpBitcast, spv::Op::OpCopyObject,
-        spv::Op::OpExtInst};
+    static const std::set<spv::Op> kFlow = {spv::Op::OpFAdd,
+                                            spv::Op::OpFSub,
+                                            spv::Op::OpFMul,
+                                            spv::Op::OpFDiv,
+                                            spv::Op::OpSelect,
+                                            spv::Op::OpPhi,
+                                            spv::Op::OpCompositeExtract,
+                                            spv::Op::OpCompositeConstruct,
+                                            spv::Op::OpBitcast,
+                                            spv::Op::OpCopyObject,
+                                            spv::Op::OpExtInst};
     std::vector<uint8_t> from(spirv[3]);
     for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
         if (!kFlow.contains(op)) return;
@@ -2532,8 +2874,10 @@ std::vector<uint8_t> alu_clause_vs(const std::vector<uint32_t> &alu, uint32_t sl
 // MOVA rounds and MOVA_INT clamps as in register draws.
 void test_mova_without_register_draw() {
     const std::vector<uint32_t> alu = {
-        alu_w0(1, 0, 0, 0, true), alu_op2_w1(0x15, 3, 0), // MOVA R3.x, R1.x
-        alu_w0(1, 1, 0, 0, true), alu_op2_w1(0x18, 3, 1), // MOVA_INT R3.y, R1.y
+        alu_w0(1, 0, 0, 0, true),
+        alu_op2_w1(0x15, 3, 0), // MOVA R3.x, R1.x
+        alu_w0(1, 1, 0, 0, true),
+        alu_op2_w1(0x18, 3, 1), // MOVA_INT R3.y, R1.y
     };
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
@@ -2572,11 +2916,22 @@ void test_mova_without_register_draw() {
 // the same variable element, bitcasts, selects and composites.
 struct SpvValues {
     // Instructions with a result type and id that the trace reads; others end it.
-    static inline const std::set<spv::Op> kTraced = {
-        spv::Op::OpVariable, spv::Op::OpAccessChain, spv::Op::OpInBoundsAccessChain, spv::Op::OpLoad,
-        spv::Op::OpFMul, spv::Op::OpFAdd, spv::Op::OpFSub, spv::Op::OpBitcast, spv::Op::OpCopyObject,
-        spv::Op::OpCompositeExtract, spv::Op::OpCompositeConstruct, spv::Op::OpCompositeInsert,
-        spv::Op::OpVectorShuffle, spv::Op::OpSelect, spv::Op::OpPhi, spv::Op::OpExtInst};
+    static inline const std::set<spv::Op> kTraced = {spv::Op::OpVariable,
+                                                     spv::Op::OpAccessChain,
+                                                     spv::Op::OpInBoundsAccessChain,
+                                                     spv::Op::OpLoad,
+                                                     spv::Op::OpFMul,
+                                                     spv::Op::OpFAdd,
+                                                     spv::Op::OpFSub,
+                                                     spv::Op::OpBitcast,
+                                                     spv::Op::OpCopyObject,
+                                                     spv::Op::OpCompositeExtract,
+                                                     spv::Op::OpCompositeConstruct,
+                                                     spv::Op::OpCompositeInsert,
+                                                     spv::Op::OpVectorShuffle,
+                                                     spv::Op::OpSelect,
+                                                     spv::Op::OpPhi,
+                                                     spv::Op::OpExtInst};
     std::map<uint32_t, const uint32_t *> def;
     std::map<uint32_t, uint32_t> constant;
     std::set<uint32_t> no_contraction;
@@ -2600,7 +2955,8 @@ struct SpvValues {
         if (it == def.end()) return "?" + std::to_string(pointer) + "|";
         const auto *inst = it->second;
         const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
-        if (op != spv::Op::OpAccessChain && op != spv::Op::OpInBoundsAccessChain) return "%" + std::to_string(pointer) + "|";
+        if (op != spv::Op::OpAccessChain && op != spv::Op::OpInBoundsAccessChain)
+            return "%" + std::to_string(pointer) + "|";
         std::string k = key(inst[3]);
         for (uint32_t n = 4; n < (inst[0] >> 16); ++n) {
             const auto c = constant.find(inst[n]);
@@ -2620,7 +2976,10 @@ struct SpvValues {
             const auto *inst = it->second;
             const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
             const uint32_t words = inst[0] >> 16;
-            if (op == spv::Op::OpFMul || op == spv::Op::OpFAdd) { found.insert(v); continue; }
+            if (op == spv::Op::OpFMul || op == spv::Op::OpFAdd) {
+                found.insert(v);
+                continue;
+            }
             if (op == spv::Op::OpLoad) {
                 const std::string k = key(inst[3]);
                 for (const auto &[stored, value] : stores)
@@ -2661,18 +3020,25 @@ std::vector<uint32_t> dot4_alu(uint32_t op) {
 }
 
 void test_static_alu_registers() {
-    auto code = alu_clause_vs({
-        alu_w0(256, 0, 258, 0, false), alu_op2_w1(0x01, 3, 0),
-        alu_w0(256, 1, 258, 1, true), alu_op2_w1(0x01, 3, 1),
-        alu_w0(256, 2, 258, 0, true) | (1u << 22), alu_op2_w1(0x01, 3, 2),
-        alu_w0(256, 3, 258, 0, true), alu_op3_w1(0x10, 249, 3, 3),
-    }, 4);
+    auto code = alu_clause_vs(
+        {
+            alu_w0(256, 0, 258, 0, false),
+            alu_op2_w1(0x01, 3, 0),
+            alu_w0(256, 1, 258, 1, true),
+            alu_op2_w1(0x01, 3, 1),
+            alu_w0(256, 2, 258, 0, true) | (1u << 22),
+            alu_op2_w1(0x01, 3, 2),
+            alu_w0(256, 3, 258, 0, true),
+            alu_op3_w1(0x10, 249, 3, 3),
+        },
+        4);
     uint32_t regs[52]{};
     gx2::VsTranslateInput in{code.data(), uint32_t(code.size()), regs, 52};
     in.register_draw = true;
     auto vs = gx2::translate_vs_glsl(in);
     assert(vs.error.empty() && vs.reflection.caps.alu_vector_count == 256);
-    for (const char *read : {"read_alu_reg(0)", "read_alu_reg(2)", "read_alu_reg(2 + AR.x)", "multiplier_mask(alu_reg_2)"}) {
+    for (const char *read :
+         {"read_alu_reg(0)", "read_alu_reg(2)", "read_alu_reg(2 + AR.x)", "multiplier_mask(alu_reg_2)"}) {
         const auto first = vs.glsl.find(read);
         assert(first != std::string::npos && vs.glsl.find(read, first + 1) == std::string::npos);
     }
@@ -2694,8 +3060,8 @@ void test_static_alu_registers() {
 void test_alu_contraction() {
     const uint32_t pv = 254;
     // R3.x = MUL(R1.x, R1.y), then R3.y = ADD(PV.x, R1.z).
-    const auto mul_add = alu_clause_vs({alu_w0(1, 0, 1, 1, true), alu_op2_w1(0x01, 3, 0),
-                                        alu_w0(pv, 0, 1, 2, true), alu_op2_w1(0x00, 3, 1)}, 2);
+    const auto mul_add = alu_clause_vs(
+        {alu_w0(1, 0, 1, 1, true), alu_op2_w1(0x01, 3, 0), alu_w0(pv, 0, 1, 2, true), alu_op2_w1(0x00, 3, 1)}, 2);
     // R3.x = MULADD_IEEE(R1.x, R1.y, R1.z).
     const auto muladd_ieee = alu_clause_vs({alu_w0(1, 0, 1, 1, true), alu_op3_w1(0x14, 1u | (2u << 10), 3, 0)}, 1);
     // R3.x = MULADD(R1.x, R1.y, R1.z).
@@ -2833,7 +3199,8 @@ void test_constant_multiplies() {
             return c;
         };
         // `zero_sums` additions of a zero product give +0.0 for -0.0, with a select where no decoration can ask for it.
-        const auto expect = [&](const Counts &c, int multiplies, int minimums, int magnitudes, int tests, int zero_sums = 0) {
+        const auto expect = [&](const Counts &c, int multiplies, int minimums, int magnitudes, int tests,
+                                int zero_sums = 0) {
             assert(c.multiplies == multiplies && c.minimums == minimums && c.magnitudes == magnitudes);
             assert(c.compares == tests && c.selects == tests + (float_controls2 ? 0 : zero_sums));
         };
@@ -2859,7 +3226,8 @@ void test_constant_multiplies() {
         expect(dynamic, 1, 1, 2, 1);
         expect(muladd(alu_w0(1, 0, 1, 1, true)), 1, 1, 2, 1);
         // FLT_MIN, 1.0, -2.0, infinity and NaN: only the register is tested.
-        for (uint32_t literal : {0x00800000u, 0x3F800000u, 0xC0000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F812345u}) {
+        for (uint32_t literal :
+             {0x00800000u, 0x3F800000u, 0xC0000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F812345u}) {
             for (uint32_t w0 : {right, left}) {
                 expect(mul(w0, literal), 1, 0, 1, 1);
                 expect(muladd(w0, literal), 1, 0, 1, 1);
@@ -2938,8 +3306,9 @@ void test_constant_multiplies() {
 void test_sin_cos_reduction() {
     uint32_t vs_regs[52]{};
     vs_regs[16] = 1;
-    const auto code = alu_clause_vs({alu_w0(1, 0, 0, 0, true), alu_op2_w1(0x6E, 3, 0),   // SIN R3.x, R1.x
-                                     alu_w0(1, 1, 0, 0, true), alu_op2_w1(0x6F, 3, 1)}, 2); // COS R3.y, R1.y
+    const auto code = alu_clause_vs({alu_w0(1, 0, 0, 0, true), alu_op2_w1(0x6E, 3, 0), // SIN R3.x, R1.x
+                                     alu_w0(1, 1, 0, 0, true), alu_op2_w1(0x6F, 3, 1)},
+                                    2); // COS R3.y, R1.y
     gx2::VsTranslateInput in{};
     in.code = code.data();
     in.size = static_cast<uint32_t>(code.size());
@@ -2955,7 +3324,9 @@ void test_sin_cos_reduction() {
         run_spirv_val(vs.spirv, "sin_cos_reduction");
         const SpvValues values(vs.spirv);
         const auto is = [&](uint32_t id, spv::Op op) { return values.def.contains(id) && values.op(id) == op; };
-        const auto ext = [&](uint32_t id, uint32_t inst) { return is(id, spv::Op::OpExtInst) && values.def.at(id)[4] == inst; };
+        const auto ext = [&](uint32_t id, uint32_t inst) {
+            return is(id, spv::Op::OpExtInst) && values.def.at(id)[4] == inst;
+        };
         const auto reduced = [&](uint32_t id) {
             if (!is(id, spv::Op::OpFSub)) return false;
             const auto *sub = values.def.at(id);
@@ -2991,7 +3362,9 @@ void test_vertex_depth_invariance() {
     in.regs = vs_regs;
     in.reg_count = 52;
     in.register_draw = true;
-    struct Decorations { bool invariant_position = false, fmul = false, fadd = false; };
+    struct Decorations {
+        bool invariant_position = false, fmul = false, fadd = false;
+    };
     const auto scan = [](const std::vector<uint32_t> &spirv) {
         std::vector<spv::Op> result_op(spirv[3]);
         std::vector<bool> no_contraction(spirv[3]);
@@ -3001,7 +3374,8 @@ void test_vertex_depth_invariance() {
                 no_contraction[inst[1]] = true;
             if (op == spv::Op::OpMemberDecorate && inst[2] == 0) {
                 if (inst[3] == static_cast<uint32_t>(spv::Decoration::BuiltIn) &&
-                    inst[4] == static_cast<uint32_t>(spv::BuiltIn::Position)) position[inst[1]] = true;
+                    inst[4] == static_cast<uint32_t>(spv::BuiltIn::Position))
+                    position[inst[1]] = true;
                 if (inst[3] == static_cast<uint32_t>(spv::Decoration::Invariant)) invariant[inst[1]] = true;
             }
             if (op == spv::Op::OpFMul || op == spv::Op::OpFAdd) result_op[inst[2]] = op;
@@ -3038,10 +3412,10 @@ std::map<spv::Op, unsigned> count_texture_ops(const std::vector<uint32_t> &spirv
 }
 
 void test_shadow_lod_and_query_ops() {
-    using gx2::abi::ViewClass;
-    using gx2::abi::ViewDim;
     using gx2::abi::NumericClass;
     using gx2::abi::ViewAspect;
+    using gx2::abi::ViewClass;
+    using gx2::abi::ViewDim;
     gx2::abi::ViewClass vc[16]{};
     vc[0] = {ViewDim::D2, NumericClass::Float, ViewAspect::Depth, false};
     vc[1] = {ViewDim::D2Array, NumericClass::Float, ViewAspect::Depth, false};
@@ -3050,7 +3424,9 @@ void test_shadow_lod_and_query_ops() {
     vc[4] = {ViewDim::D2, NumericClass::Float, ViewAspect::Color, false};
     vc[5] = {ViewDim::D2Array, NumericClass::UInt, ViewAspect::Color, false};
     vc[6] = {ViewDim::CubeArray, NumericClass::Float, ViewAspect::Color, false};
-    struct Op { uint32_t op, unit; };
+    struct Op {
+        uint32_t op, unit;
+    };
     auto program = [](std::span<const Op> ops, bool vertex) {
         // Clauses of at most eight instructions.
         ProgramBuilder pb;
@@ -3062,8 +3438,8 @@ void test_shadow_lod_and_query_ops() {
             const size_t first = c * 8, count = std::min<size_t>(8, ops.size() - first);
             for (size_t n = first; n < first + count; ++n)
                 push_tex_sample(tex, ops[n].op, ops[n].unit + (vertex ? 160 : 0), ops[n].unit, 0, uint32_t(n + 1));
-            pb.words[2*c] = pb.append_qwords(tex);
-            pb.words[2*c + 1] = cf_tex(uint32_t(count));
+            pb.words[2 * c] = pb.append_qwords(tex);
+            pb.words[2 * c + 1] = cf_tex(uint32_t(count));
         }
         return pb.bytes();
     };
@@ -3074,27 +3450,38 @@ void test_shadow_lod_and_query_ops() {
         options.emitter = emitter;
         if (vertex) {
             gx2::VsTranslateInput in{};
-            in.code = code.data(); in.size = uint32_t(code.size());
-            in.regs = regs; in.reg_count = 52; in.texture_classes = vc;
+            in.code = code.data();
+            in.size = uint32_t(code.size());
+            in.regs = regs;
+            in.reg_count = 52;
+            in.texture_classes = vc;
             auto vs = gx2::translate_vs(in, options);
             return std::pair{vs.error, vs.spirv};
         }
         gx2::PsTranslateInput in{};
-        in.code = code.data(); in.size = uint32_t(code.size());
-        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        in.code = code.data();
+        in.size = uint32_t(code.size());
+        in.regs = regs;
+        in.reg_count = 41;
+        in.texture_classes = vc;
+        in.register_draw = true;
         auto ps = gx2::translate_ps(in, options);
         return std::pair{ps.error, ps.spirv};
     };
     const Op pixel_ops[] = {
-        {0x18, 2}, {0x1B, 2}, {0x1F, 2}, {0x18, 3}, {0x1B, 3}, {0x1C, 1}, {0x1F, 1}, {0x19, 0}, {0x1A, 0}, {0x1D, 0}, {0x1E, 0},
-        {0x06, 4}, {0x06, 5}, {0x06, 6}, {0x15, 4}, {0x16, 4}, {0x17, 4},
+        {0x18, 2}, {0x1B, 2}, {0x1F, 2}, {0x18, 3}, {0x1B, 3}, {0x1C, 1}, {0x1F, 1}, {0x19, 0}, {0x1A, 0},
+        {0x1D, 0}, {0x1E, 0}, {0x06, 4}, {0x06, 5}, {0x06, 6}, {0x15, 4}, {0x16, 4}, {0x17, 4},
     };
     const Op vertex_ops[] = {{0x18, 0}, {0x18, 1}, {0x18, 2}, {0x18, 3}, {0x1A, 0}, {0x1C, 1}, {0x06, 4}};
     const Op shadow[] = {{0x1B, 0}};
     auto code = program(shadow, false);
     gx2::PsTranslateInput in{};
-    in.code = code.data(); in.size = uint32_t(code.size());
-    in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+    in.code = code.data();
+    in.size = uint32_t(code.size());
+    in.regs = regs;
+    in.reg_count = 41;
+    in.texture_classes = vc;
+    in.register_draw = true;
     auto general = gx2::translate_ps_glsl(in);
     vc[0].unorm_shadow_rrrr = true;
     auto native = gx2::translate_ps_glsl(in);
@@ -3142,7 +3529,11 @@ void test_shadow_lod_and_query_ops() {
             assert(vs_ops[spv::Op::OpImageQueryLod] == 0);
         }
         // An LOD or bias for a compare needs src.z, which arrays and cubes use for coordinates.
-        struct Reject { Op op; bool vertex; const char *error; };
+        struct Reject {
+            Op op;
+            bool vertex;
+            const char *error;
+        };
         const Reject rejects[] = {
             {{0x19, 1}, false, "shadow sampler dimension or stage"},
             {{0x1A, 2}, false, "shadow sampler dimension or stage"},
@@ -3159,24 +3550,29 @@ void test_shadow_lod_and_query_ops() {
 
 // Latte TEX offsets are in half texels; odd ones shift the coordinates instead of being dropped.
 void test_half_texel_offsets() {
-    using gx2::abi::ViewDim;
     using gx2::abi::NumericClass;
     using gx2::abi::ViewAspect;
+    using gx2::abi::ViewDim;
     gx2::abi::ViewClass vc[16]{};
     vc[0] = {ViewDim::D2, NumericClass::Float, ViewAspect::Color, false};
     vc[1] = {ViewDim::D2, NumericClass::Float, ViewAspect::Depth, false};
     vc[2] = {ViewDim::D3, NumericClass::Float, ViewAspect::Color, false};
     vc[3] = {ViewDim::Cube, NumericClass::Float, ViewAspect::Color, false};
-    struct Op { uint32_t op, unit; int x, y, z; bool normalized; };
+    struct Op {
+        uint32_t op, unit;
+        int x, y, z;
+        bool normalized;
+    };
     auto offset = [](int v) { return uint32_t(v) & 31u; };
-    auto translate = [&](std::span<const Op> ops, bool with_offsets, gx2::abi::SpirvEmitter emitter, bool minor = false) {
+    auto translate = [&](std::span<const Op> ops, bool with_offsets, gx2::abi::SpirvEmitter emitter,
+                         bool minor = false) {
         ProgramBuilder pb;
         pb.add_cf(0, 0);
         pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
         std::vector<uint32_t> tex;
         for (size_t n = 0; n < ops.size(); ++n) {
             push_tex_sample(tex, ops[n].op, ops[n].unit, ops[n].unit, 0, uint32_t(n + 1), ops[n].normalized);
-            if (with_offsets) tex[n*4 + 2] |= offset(ops[n].x) | offset(ops[n].y) << 5 | offset(ops[n].z) << 10;
+            if (with_offsets) tex[n * 4 + 2] |= offset(ops[n].x) | offset(ops[n].y) << 5 | offset(ops[n].z) << 10;
         }
         pb.words[0] = pb.append_qwords(tex);
         pb.words[1] = cf_tex(uint32_t(ops.size()));
@@ -3186,8 +3582,12 @@ void test_half_texel_offsets() {
         options.emitter = emitter;
         options.minor_axis = minor;
         gx2::PsTranslateInput in{};
-        in.code = code.data(); in.size = uint32_t(code.size());
-        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        in.code = code.data();
+        in.size = uint32_t(code.size());
+        in.regs = regs;
+        in.reg_count = 41;
+        in.texture_classes = vc;
+        in.register_draw = true;
         return gx2::translate_ps(in, options);
     };
     auto approximated = [](const gx2::TranslatedPs &ps) {
@@ -3202,11 +3602,11 @@ void test_half_texel_offsets() {
         return found;
     };
     const Op ops[] = {
-        {0x10, 0, 1, -1, 0, true},   // SAMPLE, +0.5 / -0.5 texel
-        {0x18, 1, 1, 1, 0, true},    // SAMPLE_C, the PCF tap case
-        {0x11, 2, 0, 0, -1, true},   // SAMPLE_L on a 3D texture, -0.5 texel in z
-        {0x10, 0, -1, 0, 0, false},  // unnormalized SAMPLE
-        {0x10, 0, 2, -2, 0, true},   // whole texels keep the constant offset
+        {0x10, 0, 1, -1, 0, true},  // SAMPLE, +0.5 / -0.5 texel
+        {0x18, 1, 1, 1, 0, true},   // SAMPLE_C, the PCF tap case
+        {0x11, 2, 0, 0, -1, true},  // SAMPLE_L on a 3D texture, -0.5 texel in z
+        {0x10, 0, -1, 0, 0, false}, // unnormalized SAMPLE
+        {0x10, 0, 2, -2, 0, true},  // whole texels keep the constant offset
     };
     for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
         const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
@@ -3220,7 +3620,7 @@ void test_half_texel_offsets() {
         // The three textures with odd offsets ask for the sampler LOD limits in their records.
         assert(std::count_if(ps.reflection.textures.begin(), ps.reflection.textures.end(),
                              [](const auto &t) { return t.half_offset; }) == 3);
-        const Op volume[] = {{0x11,2}, {0x15,2}, {0x13,2}, {0x06,2}};
+        const Op volume[] = {{0x11, 2}, {0x15, 2}, {0x13, 2}, {0x06, 2}};
         const auto mixed = translate(volume, false, emitter);
         assert(mixed.error.empty());
         run_spirv_val(mixed.spirv, direct ? "volume_lod_direct" : "volume_lod_shaderc");
@@ -3260,7 +3660,8 @@ void test_half_texel_offsets() {
 }
 
 // The module's declarations and the functions whose names start with one of `names`.
-std::vector<uint32_t> functions_named(const std::vector<uint32_t> &spirv, std::initializer_list<std::string_view> names) {
+std::vector<uint32_t> functions_named(const std::vector<uint32_t> &spirv,
+                                      std::initializer_list<std::string_view> names) {
     std::map<uint32_t, std::string> name_of;
     for_each_inst(spirv, [&](spv::Op op, const uint32_t *inst) {
         if (op == spv::Op::OpName) name_of[inst[1]] = reinterpret_cast<const char *>(inst + 2);
@@ -3296,8 +3697,12 @@ void test_border_position_contraction() {
         gx2::abi::StageCompileOptions options{};
         options.emitter = emitter;
         gx2::PsTranslateInput in{};
-        in.code = code.data(); in.size = uint32_t(code.size());
-        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        in.code = code.data();
+        in.size = uint32_t(code.size());
+        in.regs = regs;
+        in.reg_count = 41;
+        in.texture_classes = vc;
+        in.register_draw = true;
         const auto ps = gx2::translate_ps(in, options);
         assert(ps.error.empty());
         const auto border = functions_named(ps.spirv, {"border_coord", "border_level_vk"});
@@ -3326,15 +3731,20 @@ void test_integer_soft_border() {
         gx2::abi::StageCompileOptions options{};
         options.emitter = emitter;
         gx2::PsTranslateInput in{};
-        in.code = code.data(); in.size = uint32_t(code.size());
-        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        in.code = code.data();
+        in.size = uint32_t(code.size());
+        in.regs = regs;
+        in.reg_count = 41;
+        in.texture_classes = vc;
+        in.register_draw = true;
         const auto ps = gx2::translate_ps(in, options);
         assert(ps.error.empty());
         const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
         run_spirv_val(ps.spirv, direct ? "integer_soft_border_direct" : "integer_soft_border_shaderc");
         for (const char *name : {"border_level_vk_U", "border_level_vk_S"})
             assert(!direct || functions_named(ps.spirv, {name}).size() > functions_named(ps.spirv, {}).size());
-        for (const char *call : {"t = border_point_vk_U(tr.image_slot, c.xy,", "t = border_point_vk_S(tr.image_slot, c.xy,"})
+        for (const char *call :
+             {"t = border_point_vk_U(tr.image_slot, c.xy,", "t = border_point_vk_S(tr.image_slot, c.xy,"})
             assert(direct || ps.glsl.find(call) != std::string::npos);
     }
     std::puts("gx2_shader_abi_test: integer soft borders passed");
@@ -3342,9 +3752,9 @@ void test_integer_soft_border() {
 
 // GATHER4 reads its mode from the texture record: a view component, or the tap average for float views.
 void test_gather4_modes() {
-    using gx2::abi::ViewDim;
     using gx2::abi::NumericClass;
     using gx2::abi::ViewAspect;
+    using gx2::abi::ViewDim;
     gx2::abi::ViewClass vc[16]{};
     vc[0] = {ViewDim::D2, NumericClass::Float, ViewAspect::Color, false};
     vc[1] = {ViewDim::D2, NumericClass::UInt, ViewAspect::Color, false};
@@ -3366,8 +3776,12 @@ void test_gather4_modes() {
         gx2::abi::StageCompileOptions options{};
         options.emitter = emitter;
         gx2::PsTranslateInput in{};
-        in.code = code.data(); in.size = uint32_t(code.size());
-        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        in.code = code.data();
+        in.size = uint32_t(code.size());
+        in.regs = regs;
+        in.reg_count = 41;
+        in.texture_classes = vc;
+        in.register_draw = true;
         auto ps = gx2::translate_ps(in, options);
         if (!ps.error.empty()) std::fprintf(stderr, "gather4 modes: %s\n", ps.error.c_str());
         assert(ps.error.empty());
@@ -3398,7 +3812,8 @@ void test_view_class_keys() {
         for (auto numeric : {NumericClass::Float, NumericClass::SInt, NumericClass::UInt})
             for (auto aspect : {ViewAspect::Color, ViewAspect::Depth, ViewAspect::Stencil})
                 for (unsigned flags = 0; flags < 16; ++flags) {
-                    ViewClass view{dim, numeric, aspect, bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8)};
+                    ViewClass view{
+                        dim, numeric, aspect, bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8)};
                     if (!view.is_valid()) continue;
                     const auto key = view.pack();
                     assert(key < seen.size() && !seen[key]);
@@ -3423,12 +3838,16 @@ void test_cube_array_sampling() {
     vc[1].dim = gx2::abi::ViewDim::CubeArray;
     assert(vc[1].is_valid() && vc[1].pack() != gx2::abi::ViewClass{}.pack());
     gx2::PsTranslateInput in{};
-    in.code = code.data(); in.size = static_cast<uint32_t>(code.size());
-    in.regs = regs; in.reg_count = 41; in.texture_classes = vc;
+    in.code = code.data();
+    in.size = static_cast<uint32_t>(code.size());
+    in.regs = regs;
+    in.reg_count = 41;
+    in.texture_classes = vc;
     for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
         gx2::abi::StageCompileOptions options{};
         options.emitter = emitter;
-        for (auto numeric : {gx2::abi::NumericClass::Float, gx2::abi::NumericClass::SInt, gx2::abi::NumericClass::UInt}) {
+        for (auto numeric :
+             {gx2::abi::NumericClass::Float, gx2::abi::NumericClass::SInt, gx2::abi::NumericClass::UInt}) {
             vc[1].numeric = numeric;
             auto ps = gx2::translate_ps(in, options);
             if (!ps.error.empty()) std::fprintf(stderr, "cube array: %s\n", ps.error.c_str());
@@ -3444,8 +3863,10 @@ void test_cube_array_sampling() {
     pb.words[0] = pb.append_qwords(tex);
     code = pb.bytes();
     gx2::VsTranslateInput vin{};
-    vin.code = code.data(); vin.size = static_cast<uint32_t>(code.size());
-    vin.regs = regs; vin.texture_classes = vc;
+    vin.code = code.data();
+    vin.size = static_cast<uint32_t>(code.size());
+    vin.regs = regs;
+    vin.texture_classes = vc;
     uint32_t dims[16]{};
     dims[1] = gx2::kSamplerCubeArray;
     vin.sampler_dims = dims;
@@ -3496,9 +3917,7 @@ void test_msaa_depth_fetch_sample_zero() {
     for (size_t pos = ps.glsl.find("texelFetch("); pos != std::string::npos; pos = ps.glsl.find("texelFetch(", pos + 1))
         fetches.push_back(ps.glsl.substr(pos, ps.glsl.find(';', pos) - pos));
     assert(fetches.size() == 2);
-    auto contains = [](const std::string &s, const char *part) {
-        return s.find(part) != std::string::npos;
-    };
+    auto contains = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
     assert(contains(fetches[0], "c.z), 0)") && !contains(fetches[0], "c.w"));
     assert(contains(fetches[1], "c.w)"));
     gx2::compile_stage(ps);
@@ -3550,19 +3969,24 @@ void test_msaa_color_filtered_use() {
 }
 
 // Appends a four word fetch from the ring buffer, `word_off` words into the element.
-void ring_fetch(std::vector<uint32_t> &q, uint32_t src_gpr, uint32_t src_chan, uint32_t dst_gpr, uint32_t word_off = 0) {
+void ring_fetch(std::vector<uint32_t> &q, uint32_t src_gpr, uint32_t src_chan, uint32_t dst_gpr,
+                uint32_t word_off = 0) {
     uint32_t w0 = (159u << 8) | (2u << 5) | (src_gpr << 16) | (src_chan << 24);
     uint32_t w1 = dst_gpr | (0x688u << 9) | (0x23u << 22);
     uint32_t w2 = word_off * 4u;
-    q.push_back(w0); q.push_back(w1); q.push_back(w2); q.push_back(0u);
+    q.push_back(w0);
+    q.push_back(w1);
+    q.push_back(w2);
+    q.push_back(0u);
 }
 
 void test_stream_capture_plan_and_reflection() {
     // 1. Overflow and capacity planning semantics matching gx2_gpu.cpp.
     {
-        std::array<uint32_t, 4> sizes{64u, 32u, 0u, 0u};   // 16 dwords, 8 dwords
+        std::array<uint32_t, 4> sizes{64u, 32u, 0u, 0u}; // 16 dwords, 8 dwords
         std::array<uint32_t, 4> strides{4u, 2u, 0u, 0u};
-        std::array<uint32_t, 4> written{4u, 0u, 0u, 0u};  // stream 0 has 12 dwords = 3 verts left; stream 1 has 4 verts left
+        std::array<uint32_t, 4> written{4u, 0u, 0u,
+                                        0u}; // stream 0 has 12 dwords = 3 verts left; stream 1 has 4 verts left
         auto p = gx2::plan_stream_capture(0x3u, 6u, 3u, sizes, strides, written);
         assert(p.primitives_needed == 2u);
         assert(p.vertex_count == 3u); // Clamped by stream 0 remaining capacity (3 verts)
@@ -3603,11 +4027,14 @@ void test_stream_capture_plan_and_reflection() {
     es_pb.add_cf(0, cf_call_fs());
     es_pb.add_cf((3u << 30) | (1u << 15), (0x26u << 23) | (1u << 21) | 0xFFFFu); // MEM_RING R1.xyzw + eop
     uint32_t es_regs[52]{};
-    es_regs[16] = 1; es_regs[17] = 5;
+    es_regs[16] = 1;
+    es_regs[17] = 5;
     auto es_code = es_pb.bytes();
     gx2::VsTranslateInput es_in{};
-    es_in.code = es_code.data(); es_in.size = static_cast<uint32_t>(es_code.size());
-    es_in.regs = es_regs; es_in.reg_count = 52;
+    es_in.code = es_code.data();
+    es_in.size = static_cast<uint32_t>(es_code.size());
+    es_in.regs = es_regs;
+    es_in.reg_count = 52;
     es_in.ring_stage = gx2::RingStage::Export;
     auto es_k = gx2::translate_stream_capture_glsl(es_in);
     assert(es_k.recipe.error.empty() && es_k.recipe.spirv.empty());
@@ -3618,32 +4045,39 @@ void test_stream_capture_plan_and_reflection() {
     assert(es_k.recipe.error.empty() && !es_k.recipe.spirv.empty());
     run_spirv_val(es_k.recipe.spirv, "es_stream_capture");
     std::string diag;
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(es_k.recipe.spirv), diag, nullptr, nullptr, &es_k.recipe));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(es_k.recipe.spirv), diag, nullptr, nullptr,
+                                      &es_k.recipe));
 
     // Geometry shader: VTX_FETCH unit 159 + TEX + MEM_RING + EMIT_VERTEX + CUT_VERTEX.
     // Deliberately leave regs[16] = 2 to verify Geometry forces attribute_semantics empty.
     ProgramBuilder gs_pb;
-    gs_pb.add_cf(0, 0); // PC 0: VTX_FETCH unit 159
-    gs_pb.add_cf(0, 0); // PC 1: TEX sample unit 0
+    gs_pb.add_cf(0, 0);                                             // PC 0: VTX_FETCH unit 159
+    gs_pb.add_cf(0, 0);                                             // PC 1: TEX sample unit 0
     gs_pb.add_cf((3u << 30) | (2u << 15), (0x26u << 23) | 0xFFFFu); // PC 2: MEM_RING R2.xyzw
-    gs_pb.add_cf(0, (0x16u << 23)); // PC 3: EMIT_CUT_VERTEX
-    gs_pb.add_cf(0, (0x17u << 23) | (1u << 21)); // PC 4: CUT_VERTEX + eop
+    gs_pb.add_cf(0, (0x16u << 23));                                 // PC 3: EMIT_CUT_VERTEX
+    gs_pb.add_cf(0, (0x17u << 23) | (1u << 21));                    // PC 4: CUT_VERTEX + eop
     std::vector<uint32_t> gs_fetch;
     ring_fetch(gs_fetch, 0, 0, 2);
     uint32_t gfq = gs_pb.append_qwords(gs_fetch);
-    gs_pb.words[0] = gfq; gs_pb.words[1] = 2u << 23; // VTX_FETCH clause
+    gs_pb.words[0] = gfq;
+    gs_pb.words[1] = 2u << 23; // VTX_FETCH clause
     std::vector<uint32_t> gs_tex;
     push_tex_sample(gs_tex, 0x10, 0, 0, 2, 2);
     uint32_t gtq = gs_pb.append_qwords(gs_tex);
-    gs_pb.words[2] = gtq; gs_pb.words[3] = cf_tex(1);
+    gs_pb.words[2] = gtq;
+    gs_pb.words[3] = cf_tex(1);
     uint32_t gs_regs[52]{};
-    gs_regs[16] = 2; gs_regs[17] = 0; gs_regs[18] = 1;
+    gs_regs[16] = 2;
+    gs_regs[17] = 0;
+    gs_regs[18] = 1;
     gx2::abi::ViewClass gs_vc[16]{};
     gs_vc[0] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, false};
     auto gs_code = gs_pb.bytes();
     gx2::VsTranslateInput gs_in{};
-    gs_in.code = gs_code.data(); gs_in.size = static_cast<uint32_t>(gs_code.size());
-    gs_in.regs = gs_regs; gs_in.reg_count = 52;
+    gs_in.code = gs_code.data();
+    gs_in.size = static_cast<uint32_t>(gs_code.size());
+    gs_in.regs = gs_regs;
+    gs_in.reg_count = 52;
     gs_in.texture_classes = gs_vc;
     gs_in.ring_stage = gx2::RingStage::Geometry;
     auto gs_k = gx2::translate_stream_capture_program(gs_in);
@@ -3655,25 +4089,29 @@ void test_stream_capture_plan_and_reflection() {
     assert(gs_k.caps.block_entries[15] == (1u << 20));
     assert(gs_k.caps.stream_mask == 0x3u);
     assert(gs_k.recipe.uses_bindless_set0 && gs_k.recipe.textures.size() == 1u);
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(gs_k.recipe.spirv), diag, nullptr, nullptr, &gs_k.recipe));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(gs_k.recipe.spirv), diag, nullptr, nullptr,
+                                      &gs_k.recipe));
 
     // Copy shader: both raster VS and stream-out compute kernel.
     ProgramBuilder copy_pb;
-    copy_pb.add_cf(0, 0); // PC 0: VTX_FETCH unit 159
+    copy_pb.add_cf(0, 0);                                     // PC 0: VTX_FETCH unit 159
     copy_pb.add_cf((1u << 15), (0x20u << 23) | (0x3u << 12)); // PC 1: MEM_STREAM0 R1.xy
     copy_pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(false, 0, 1, 2, 3));
     copy_pb.add_cf(cf_export_lo(0, 2, 1), cf_export_hi(true, 0, 1, 2, 3));
     std::vector<uint32_t> copy_fetch;
     ring_fetch(copy_fetch, 0, 0, 1);
     uint32_t cfq = copy_pb.append_qwords(copy_fetch);
-    copy_pb.words[0] = cfq; copy_pb.words[1] = 2u << 23;
+    copy_pb.words[0] = cfq;
+    copy_pb.words[1] = 2u << 23;
     uint32_t copy_regs[52]{};
     copy_regs[4] = 7u; // PARAM0 semantic = 7
     copy_regs[16] = 2; // Deliberately non-zero; Copy must ignore attribute_semantics
     auto copy_code = copy_pb.bytes();
     gx2::VsTranslateInput copy_in{};
-    copy_in.code = copy_code.data(); copy_in.size = static_cast<uint32_t>(copy_code.size());
-    copy_in.regs = copy_regs; copy_in.reg_count = 52;
+    copy_in.code = copy_code.data();
+    copy_in.size = static_cast<uint32_t>(copy_code.size());
+    copy_in.regs = copy_regs;
+    copy_in.reg_count = 52;
     copy_in.ring_stage = gx2::RingStage::Copy;
     copy_in.copy_stride = 4u;
     copy_in.vertex_id = true;
@@ -3692,12 +4130,14 @@ void test_stream_capture_plan_and_reflection() {
     assert(copy_cs.attribute_semantics.empty());
     assert(copy_cs.caps.uses_ring_read);
     assert(copy_cs.caps.stream_mask == 1u);
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(copy_cs.recipe.spirv), diag, nullptr, nullptr, &copy_cs.recipe));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(copy_cs.recipe.spirv), diag, nullptr, nullptr,
+                                      &copy_cs.recipe));
     std::puts("gx2_shader_abi_test: StreamCapture plan, reflection, ES/GS/Copy SPIR-V 1.5 passed");
 }
 
 void test_stream_capture_and_geometry_execution() {
-    VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
+    VkApplicationInfo app_info{
+        VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
     VkInstanceCreateInfo inst_ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app_info, 0, nullptr, 0, nullptr};
     VkInstance instance = VK_NULL_HANDLE;
     assert(vkCreateInstance(&inst_ci, nullptr, &instance) == VK_SUCCESS);
@@ -3738,7 +4178,8 @@ void test_stream_capture_and_geometry_execution() {
         break;
     }
     assert(phys != VK_NULL_HANDLE);
-    std::printf("gx2_shader_abi_test: executing StreamCapture & ES/GS/Copy fixtures on Vulkan device: %s\n", chosen_props.deviceName);
+    std::printf("gx2_shader_abi_test: executing StreamCapture & ES/GS/Copy fixtures on Vulkan device: %s\n",
+                chosen_props.deviceName);
 
     VkPhysicalDeviceMemoryProperties mem_props{};
     vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
@@ -3754,14 +4195,16 @@ void test_stream_capture_and_geometry_execution() {
     VkPhysicalDeviceFeatures available{};
     vkGetPhysicalDeviceFeatures(phys, &available);
     enabled_features.imageCubeArray = available.imageCubeArray;
-    VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
+    VkDeviceCreateInfo dev_ci{
+        VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
     dev_ci.pEnabledFeatures = &enabled_features;
     uint32_t extension_count = 0;
     assert(vkEnumerateDeviceExtensionProperties(phys, nullptr, &extension_count, nullptr) == VK_SUCCESS);
     std::vector<VkExtensionProperties> extensions(extension_count);
     assert(vkEnumerateDeviceExtensionProperties(phys, nullptr, &extension_count, extensions.data()) == VK_SUCCESS);
     const char *controls2_name = VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME;
-    VkPhysicalDeviceShaderFloatControls2FeaturesKHR controls2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR controls2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
     if (std::ranges::any_of(extensions, [&](const auto &e) { return !std::strcmp(e.extensionName, controls2_name); })) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &controls2, {}};
         vkGetPhysicalDeviceFeatures2(phys, &features);
@@ -3777,25 +4220,34 @@ void test_stream_capture_and_geometry_execution() {
 
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, queue_family, 0, &queue);
-    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
+    VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     assert(vkCreateCommandPool(dev, &pool_ci, nullptr, &cmd_pool) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBufferAllocateInfo cmd_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool,
+                                       VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     assert(vkAllocateCommandBuffers(dev, &cmd_ai, &cmd) == VK_SUCCESS);
 
     // 1 MiB host-visible BDA buffer to cover large >64 KiB ring offsets (> 4096 vec4s).
     constexpr VkDeviceSize kBufSize = 1u << 20;
-    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kBufSize,
+    VkBufferCreateInfo buf_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                              nullptr,
+                              0,
+                              kBufSize,
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                              VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              VK_SHARING_MODE_EXCLUSIVE,
+                              0,
+                              nullptr};
     VkBuffer buf = VK_NULL_HANDLE;
     assert(vkCreateBuffer(dev, &buf_ci, nullptr, &buf) == VK_SUCCESS);
     VkMemoryRequirements buf_req{};
     vkGetBufferMemoryRequirements(dev, buf, &buf_req);
-    uint32_t host_mem = find_mem(mem_props, buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+    uint32_t host_mem = find_mem(mem_props, buf_req.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateFlagsInfo alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
+                                          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     VkMemoryAllocateInfo buf_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &alloc_flags, buf_req.size, host_mem};
     VkDeviceMemory buf_mem = VK_NULL_HANDLE;
     assert(vkAllocateMemory(dev, &buf_ai, nullptr, &buf_mem) == VK_SUCCESS);
@@ -3812,17 +4264,19 @@ void test_stream_capture_and_geometry_execution() {
         {gx2::abi::kBindlessSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, 4,
          VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     }};
-    std::array<VkDescriptorBindingFlags, 2> set0_flags{
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+    std::array<VkDescriptorBindingFlags, 2> set0_flags{VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+                                                       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
     VkDescriptorSetLayoutBindingFlagsCreateInfo set0_bf{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 2, set0_flags.data()};
-    VkDescriptorSetLayoutCreateInfo set0_ci{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &set0_bf, 0, 2, set0_bindings.data()};
+    VkDescriptorSetLayoutCreateInfo set0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &set0_bf, 0, 2,
+                                            set0_bindings.data()};
     VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
     assert(vkCreateDescriptorSetLayout(dev, &set0_ci, nullptr, &set0_layout) == VK_SUCCESS);
 
-    VkPushConstantRange pc_range{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, gx2::abi::kPushConstantsSize};
-    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set0_layout, 1, &pc_range};
+    VkPushConstantRange pc_range{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                 gx2::abi::kPushConstantsSize};
+    VkPipelineLayoutCreateInfo pl_ci{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set0_layout, 1, &pc_range};
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
     assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &pipe_layout) == VK_SUCCESS);
 
@@ -3830,19 +4284,23 @@ void test_stream_capture_and_geometry_execution() {
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16},
         {VK_DESCRIPTOR_TYPE_SAMPLER, 4},
     }};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, pool_sizes.data()};
+    VkDescriptorPoolCreateInfo dp_ci{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, pool_sizes.data()};
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &desc_pool) == VK_SUCCESS);
-    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool, 1, &set0_layout};
+    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool, 1,
+                                      &set0_layout};
     VkDescriptorSet set0 = VK_NULL_HANDLE;
     assert(vkAllocateDescriptorSets(dev, &ds_ai, &set0) == VK_SUCCESS);
 
     auto dispatch_compute = [&](VkPipeline pipe, const gx2::abi::PushConstants &pc, uint32_t gx) {
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &set0, 0, nullptr);
-        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc),
+                           &pc);
         vkCmdDispatch(cmd, gx, 1, 1);
         assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
@@ -3855,17 +4313,21 @@ void test_stream_capture_and_geometry_execution() {
     {
         ProgramBuilder pb;
         pb.add_cf(0, cf_call_fs());
-        pb.add_cf(1u | (1u << 15), (0x20u << 23) | (3u << 12) | 1u); // MEM_STREAM0: base=1, R1.xy, size=2
+        pb.add_cf(1u | (1u << 15), (0x20u << 23) | (3u << 12) | 1u);   // MEM_STREAM0: base=1, R1.xy, size=2
         pb.add_cf(0u | (2u << 15), (0x21u << 23) | (0xFu << 12) | 3u); // MEM_STREAM1: base=0, R2.xyzw, size=4
         pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(true, 0, 1, 2, 3));
         uint32_t regs[52]{};
         regs[16] = 2; // attr0 pulled, attr1 missing (fetch_record_count=1 -> must default to (0,0,0,1))
-        regs[17] = 0; regs[18] = 1;
+        regs[17] = 0;
+        regs[18] = 1;
         auto code = pb.bytes();
         gx2::VsTranslateInput vin{};
-        vin.code = code.data(); vin.size = static_cast<uint32_t>(code.size());
-        vin.regs = regs; vin.reg_count = 52;
-        vin.register_draw = true; vin.vertex_id = true;
+        vin.code = code.data();
+        vin.size = static_cast<uint32_t>(code.size());
+        vin.regs = regs;
+        vin.reg_count = 52;
+        vin.register_draw = true;
+        vin.vertex_id = true;
         auto sc = gx2::translate_stream_capture_program(vin);
         assert(sc.recipe.error.empty());
         run_spirv_val(sc.recipe.spirv, "plain_so_exec");
@@ -3881,14 +4343,13 @@ void test_stream_capture_and_geometry_execution() {
         frec.address = gx2::abi::make_bda(buf_bda + kVtxOff);
         frec.byte_length = sizeof(vtx_xy);
         frec.stride = 8u;
-        frec.format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized, false, 0u, true, gx2::abi::IndexMode::Vertex);
+        frec.format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized, false, 0u, true,
+                                                  gx2::abi::IndexMode::Vertex);
         frec.selectors = gx2::abi::pack_fetch_selectors(0, 1, 4, 5);
         std::memcpy(buf_bytes + kFetchOff, &frec, sizeof(frec));
 
         std::array<uint32_t, 12> in_rows{
-            1u, 0u, 0u, 0u,
-            2u, 0u, 0u, 0u,
-            3u, 0u, 0u, 0u,
+            1u, 0u, 0u, 0u, 2u, 0u, 0u, 0u, 3u, 0u, 0u, 0u,
         };
         std::memcpy(buf_bytes + kInOff, in_rows.data(), sizeof(in_rows));
 
@@ -3899,8 +4360,8 @@ void test_stream_capture_and_geometry_execution() {
         target.active_mask = 0x3u;
         target.start = {4u, 32u, 0u, 0u};
         target.stride = {4u, 2u, 0u, 0u};
-        auto disp = gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 3u, 4u,
-                                                      buf_bda + kInOff, buf_bda + kCapOff, target);
+        auto disp = gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 3u, 4u, buf_bda + kInOff,
+                                                      buf_bda + kCapOff, target);
         std::memcpy(buf_bytes + kJobOff, &disp.job, sizeof(disp.job));
 
         gx2::abi::PushConstants pc{};
@@ -3925,10 +4386,11 @@ void test_stream_capture_and_geometry_execution() {
         }
         assert(cap_out[38] == 0x55555555u && cap_out[39] == 0x55555555u);
 
-        // Verify missing attr 1 actually wrote W = 1.0f (0x3F800000) when stride allows word 3 (fails without vec4(0,0,0,1) default!).
+        // Verify missing attr 1 actually wrote W = 1.0f (0x3F800000) when stride allows word 3 (fails without
+        // vec4(0,0,0,1) default!).
         target.stride[1] = 4u;
-        auto disp2 = gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 3u, 4u,
-                                                       buf_bda + kInOff, buf_bda + kCapOff, target);
+        auto disp2 = gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 3u, 4u, buf_bda + kInOff,
+                                                       buf_bda + kCapOff, target);
         std::memcpy(buf_bytes + kJobOff, &disp2.job, sizeof(disp2.job));
         dispatch_compute(so_pipe, pc, disp2.recipe.group_count[0]);
         for (uint32_t v = 0; v < 3u; ++v) {
@@ -3965,10 +4427,13 @@ void test_stream_capture_and_geometry_execution() {
         regs[18] = 1;
         auto code = pb.bytes();
         gx2::VsTranslateInput vin{};
-        vin.code = code.data(); vin.size = static_cast<uint32_t>(code.size());
-        vin.regs = regs; vin.reg_count = 52;
+        vin.code = code.data();
+        vin.size = static_cast<uint32_t>(code.size());
+        vin.regs = regs;
+        vin.reg_count = 52;
         vin.texture_classes = texture_classes;
-        vin.register_draw = true; vin.vertex_id = true;
+        vin.register_draw = true;
+        vin.vertex_id = true;
         auto sc = gx2::translate_stream_capture_glsl(vin);
         gx2::abi::StageCompileOptions options{};
         // Emitters 2 and 3 are the direct and shaderc emitters with fast math, 4 is direct with float_controls2.
@@ -3990,7 +4455,8 @@ void test_stream_capture_and_geometry_execution() {
         frec.address = gx2::abi::make_bda(buf_bda + kVtxOff);
         frec.byte_length = sizeof(vtx_xy);
         frec.stride = 8u;
-        frec.format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized, false, 0u, true, gx2::abi::IndexMode::Vertex);
+        frec.format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized, false, 0u, true,
+                                                  gx2::abi::IndexMode::Vertex);
         frec.selectors = gx2::abi::pack_fetch_selectors(0, 1, 4, 5);
         std::memcpy(buf_bytes + kFetchOff, &frec, sizeof(frec));
         std::array<uint32_t, 4> in_row{1u, 0u, 0u, 0u};
@@ -3999,8 +4465,8 @@ void test_stream_capture_and_geometry_execution() {
         target.active_mask = 0x1u;
         target.start = {0u, 0u, 0u, 0u};
         target.stride = {reg_count * 4u, 0u, 0u, 0u};
-        auto disp = gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 1u, 4u,
-                                                      buf_bda + kInOff, buf_bda + kCapOff, target);
+        auto disp = gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 1u, 4u, buf_bda + kInOff,
+                                                      buf_bda + kCapOff, target);
         std::memcpy(buf_bytes + kJobOff, &disp.job, sizeof(disp.job));
         gx2::abi::PushConstants pc{};
         pc.fetch_records = gx2::abi::make_bda(buf_bda + kFetchOff);
@@ -4034,9 +4500,8 @@ void test_stream_capture_and_geometry_execution() {
 
     // Reuse the same multiplier lanes for MUL and MULADD. A zero exponent on either side wins over NaN and infinity.
     for (int emitter : {0, 1}) {
-        const uint32_t constants[] = {0x7f800000u, 0xffc00001u, 0x80000000u, 0x007fffffu,
-                                      0x80000001u, 0u, 0x7f800000u, 0x7fc00001u,
-                                      0x40000000u, 0x40400000u, 0x40800000u, 0x40a00000u};
+        const uint32_t constants[] = {0x7f800000u, 0xffc00001u, 0x80000000u, 0x007fffffu, 0x80000001u, 0u,
+                                      0x7f800000u, 0x7fc00001u, 0x40000000u, 0x40400000u, 0x40800000u, 0x40a00000u};
         std::vector<uint32_t> alu;
         for (uint32_t c = 0; c < 4; ++c)
             alu.insert(alu.end(), {alu_w0(257, c, 256, c, c == 3), alu_op2_w1(0x01, 3, c)});
@@ -4047,8 +4512,8 @@ void test_stream_capture_and_geometry_execution() {
         const auto out = run_alu_kernel(emitter, alu, 12, 3, 3, "dx9_constants", nullptr, nullptr, constants);
         for (uint32_t c = 0; c < 4; ++c) {
             assert(out[c] == 0);
-            assert(out[4+c] == 0x3f800000u);
-            assert(std::bit_cast<float>(out[8+c]) == float(c + 3));
+            assert(out[4 + c] == 0x3f800000u);
+            assert(std::bit_cast<float>(out[8 + c]) == float(c + 3));
         }
     }
 
@@ -4086,9 +4551,9 @@ void test_stream_capture_and_geometry_execution() {
             continue;
         }
         constexpr uint32_t f1 = 0x3F800000u, f3 = 0x40400000u;
-        constexpr std::array<uint32_t, 14> values{
-            0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x00800000u,
-            0x3F800000u, 0xC0000000u, 0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F812345u};
+        constexpr std::array<uint32_t, 14> values{0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu,
+                                                  0x807FFFFFu, 0x00800000u, 0x3F800000u, 0xC0000000u, 0x7F7FFFFFu,
+                                                  0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F812345u};
         const auto product = [](uint32_t a, uint32_t b) {
             return !(a & 0x7F800000u) || !(b & 0x7F800000u) ? 0.f : std::bit_cast<float>(a) * std::bit_cast<float>(b);
         };
@@ -4109,16 +4574,17 @@ void test_stream_capture_and_geometry_execution() {
                     const uint32_t constant = reg < 4 ? 253 : 260, values_reg = 256 + reg % 4;
                     const bool on_left = reg & 1;
                     for (uint32_t c = 0; c < 4; ++c) {
-                        const uint32_t w0 = on_left ? alu_w0(constant, 0, values_reg, c, c == 3) | (negate ? 1u << 12 : 0)
-                                                    : alu_w0(values_reg, c, constant, 0, c == 3) | (negate ? 1u << 25 : 0);
+                        const uint32_t w0 = on_left
+                                                ? alu_w0(constant, 0, values_reg, c, c == 3) | (negate ? 1u << 12 : 0)
+                                                : alu_w0(values_reg, c, constant, 0, c == 3) | (negate ? 1u << 25 : 0);
                         const uint32_t w1 = addend ? alu_op3_w1(0x10, 260, 3 + reg, c) | (uint32_t(addend) << 10)
                                                    : alu_op2_w1(0x01, 3 + reg, c) | (absolute ? on_left ? 1 : 2 : 0);
                         alu.insert(alu.end(), {w0, w1});
                     }
                     if (reg < 4) alu.insert(alu.end(), {literal, 0});
                 }
-                const auto out = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 8, "constant_multiply", nullptr,
-                                                nullptr, constants);
+                const auto out = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 8, "constant_multiply",
+                                                nullptr, nullptr, constants);
                 const uint32_t b = (absolute ? literal & 0x7FFFFFFFu : literal) ^ (negate ? 0x80000000u : 0);
                 for (uint32_t k = 0; k < 32; ++k) {
                     if (k % 16 >= values.size()) continue;
@@ -4167,8 +4633,8 @@ void test_stream_capture_and_geometry_execution() {
                 for (uint32_t c = 0; c < 3; ++c) alu.push_back(values[(k % 15 + c) % values.size()]);
                 alu.push_back(literal);
             }
-            const auto pairs = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 10, "constant_pair", nullptr, nullptr,
-                                              constants);
+            const auto pairs = run_alu_kernel(emitter, alu, uint32_t(alu.size() / 2), 3, 10, "constant_pair", nullptr,
+                                              nullptr, constants);
             for (uint32_t k = 0; k < 30; ++k) {
                 const uint32_t a = values[k % 15 % values.size()];
                 const float want = product(a, literal);
@@ -4185,7 +4651,10 @@ void test_stream_capture_and_geometry_execution() {
         constexpr uint32_t kInf = 0x7F800000u;
         const uint32_t results[6] = {3, 4, 5, 6, 7, 8};
         std::vector<uint32_t> alu;
-        auto lit = [&](uint32_t x, uint32_t y) { alu.push_back(x); alu.push_back(y); };
+        auto lit = [&](uint32_t x, uint32_t y) {
+            alu.push_back(x);
+            alu.push_back(y);
+        };
         for (uint32_t c = 0; c < 4; ++c) { // R3 = R2 * inf (MUL)
             alu.push_back(alu_w0(2, c, 253, 0, c == 3));
             alu.push_back(alu_op2_w1(0x01, 3, c));
@@ -4220,22 +4689,24 @@ void test_stream_capture_and_geometry_execution() {
         auto expect = [&](uint32_t reg, uint32_t chan, float want) {
             float got = out[reg * 4u + chan];
             bool same = std::isnan(want) ? std::isnan(got) : got == want;
-            if (!same) std::fprintf(stderr, "dx9 mul %s: R%u.%c = %g, want %g\n", names[emitter], results[reg], "xyzw"[chan], got, want);
+            if (!same)
+                std::fprintf(stderr, "dx9 mul %s: R%u.%c = %g, want %g\n", names[emitter], results[reg], "xyzw"[chan],
+                             got, want);
             assert(same);
         };
         const float nan = std::numeric_limits<float>::quiet_NaN();
         const float dx9_zero = emitter >= 2 ? nan : 0.0f;
         for (uint32_t c = 0; c < 3; ++c) expect(0, c, dx9_zero); // MUL: 0 * inf = 0
         expect(0, 3, inf);
-        for (uint32_t c = 0; c < 3; ++c) expect(1, c, nan);    // MUL_IEEE: 0 * inf = NaN
+        for (uint32_t c = 0; c < 3; ++c) expect(1, c, nan); // MUL_IEEE: 0 * inf = NaN
         expect(1, 3, inf);
-        expect(2, 0, dx9_zero);                                // MULADD
-        expect(2, 1, nan);                                     // MULADD_IEEE
+        expect(2, 0, dx9_zero);                                                   // MULADD
+        expect(2, 1, nan);                                                        // MULADD_IEEE
         for (uint32_t c = 0; c < 4; ++c) expect(3, c, emitter >= 2 ? nan : 2.0f); // DOT4 skips the 0 * inf terms
-        for (uint32_t c = 0; c < 4; ++c) expect(4, c, nan);    // DOT4_IEEE
-        expect(5, 0, fmax);                                    // RECIP_CLAMPED(0)
-        expect(5, 1, -fmax);                                   // LOG_CLAMPED(0)
-        expect(5, 2, fmax);                                    // RECIPSQRT_CLAMPED(0)
+        for (uint32_t c = 0; c < 4; ++c) expect(4, c, nan);                       // DOT4_IEEE
+        expect(5, 0, fmax);                                                       // RECIP_CLAMPED(0)
+        expect(5, 1, -fmax);                                                      // LOG_CLAMPED(0)
+        expect(5, 2, fmax);                                                       // RECIPSQRT_CLAMPED(0)
     }
 
     // 1c. The clamped transcendentals replace only infinities (R600/R700 ISA, external): RECIP and RECIPSQRT map
@@ -4243,21 +4714,27 @@ void test_stream_capture_and_geometry_execution() {
     for (int emitter = 0; emitter < 2; ++emitter) {
         const float inf = std::numeric_limits<float>::infinity(), fmax = std::numeric_limits<float>::max();
         const float nan = std::numeric_limits<float>::quiet_NaN();
-        struct Row { float in, recip, log, rsq; };
+        struct Row {
+            float in, recip, log, rsq;
+        };
         const Row rows[] = {
-            {nan, nan, nan, nan},          {-1.0f, -1.0f, nan, nan},       {inf, 0.0f, inf, 0.0f},
-            {-inf, -0.0f, nan, nan},       {0.0f, fmax, -fmax, fmax},      {-0.0f, -fmax, -fmax, -fmax},
-            {4.0f, 0.25f, 2.0f, 0.5f},
+            {nan, nan, nan, nan},      {-1.0f, -1.0f, nan, nan},     {inf, 0.0f, inf, 0.0f},    {-inf, -0.0f, nan, nan},
+            {0.0f, fmax, -fmax, fmax}, {-0.0f, -fmax, -fmax, -fmax}, {4.0f, 0.25f, 2.0f, 0.5f},
         };
         constexpr uint32_t kRows = sizeof(rows) / sizeof(rows[0]);
         // The special inputs are built at run time (constants would be folded by the compiler):
         // R12.x = +0 (R1.x + 1.0), R12.y = +inf, R12.z = NaN (0 * inf), R12.w = -inf, R13.x = -0.
         std::vector<uint32_t> alu = {
-            alu_w0(1, 0, 249, 0, true), alu_op2_w1(0x00, 12, 0),
-            alu_w0(12, 0, 0, 0, true), alu_op2_w1(0x66, 12, 1),
-            alu_w0(12, 0, 12, 1, false), alu_op2_w1(0x02, 12, 2),
-            alu_w0(12, 1, 0, 0, true) | (1u << 12), alu_op2_w1(0x19, 12, 3),
-            alu_w0(12, 0, 0, 0, true) | (1u << 12), alu_op2_w1(0x19, 13, 0),
+            alu_w0(1, 0, 249, 0, true),
+            alu_op2_w1(0x00, 12, 0),
+            alu_w0(12, 0, 0, 0, true),
+            alu_op2_w1(0x66, 12, 1),
+            alu_w0(12, 0, 12, 1, false),
+            alu_op2_w1(0x02, 12, 2),
+            alu_w0(12, 1, 0, 0, true) | (1u << 12),
+            alu_op2_w1(0x19, 12, 3),
+            alu_w0(12, 0, 0, 0, true) | (1u << 12),
+            alu_op2_w1(0x19, 13, 0),
         };
         // (register, channel) of each input row; the last row (4.0) is a literal.
         const uint32_t sources[kRows][2] = {{12, 2}, {1, 0}, {12, 1}, {12, 3}, {12, 0}, {13, 0}, {253, 0}};
@@ -4277,7 +4754,8 @@ void test_stream_capture_and_geometry_execution() {
                 float got = out[r * 4u + c];
                 bool same = float_matches(got, want[c]);
                 if (!same)
-                    std::fprintf(stderr, "clamped %s: op %u of %g = %g, want %g\n", emitter ? "direct" : "shaderc", c, rows[r].in, got, want[c]);
+                    std::fprintf(stderr, "clamped %s: op %u of %g = %g, want %g\n", emitter ? "direct" : "shaderc", c,
+                                 rows[r].in, got, want[c]);
                 assert(same);
             }
         }
@@ -4289,25 +4767,39 @@ void test_stream_capture_and_geometry_execution() {
         const uint32_t f7 = std::bit_cast<uint32_t>(7.0f), f9 = std::bit_cast<uint32_t>(9.0f);
         const uint32_t pv = 254, lit = 253, rel = 1u << 9;
         const std::vector<uint32_t> alu = {
-            alu_w0(lit, 0, 0, 0, false), alu_op2_w1(0x19, 11, 0),  // R11.x = 7.0
-            alu_w0(lit, 1, 0, 0, false), alu_op2_w1(0x19, 5, 1),   // R5.y = 9.0
-            alu_w0(lit, 2, 0, 0, false), alu_op2_w1(0x19, 20, 0),  // R20.x = 2.5
-            alu_w0(lit, 3, 0, 0, true), alu_op2_w1(0x19, 21, 3),   // R21.w = -3.5
-            f7, f9, std::bit_cast<uint32_t>(2.5f), std::bit_cast<uint32_t>(-3.5f),
-            alu_w0(20, 0, 0, 0, true), alu_op2_w1(0x15, 20, 0),    // MOVA R20.x, R20.x
-            alu_w0(pv, 0, 0, 0, true), alu_op2_w1(0x19, 20, 2),    // R20.z = PV.x
-            alu_w0(8, 0, 0, 0, true) | rel, alu_op2_w1(0x19, 20, 1), // R20.y = R[8 + AR].x
-            alu_w0(21, 3, 0, 0, true), alu_op2_w1(0x15, 21, 0),    // MOVA R21.x, R21.w
-            alu_w0(8, 1, 0, 0, true) | rel, alu_op2_w1(0x19, 21, 1), // R21.y = R[8 + AR].y
-            alu_w0(lit, 0, 0, 0, true), alu_op2_w1(0x18, 21, 2),   // MOVA_INT R21.z, 300
-            300u, 0u,
+            alu_w0(lit, 0, 0, 0, false),
+            alu_op2_w1(0x19, 11, 0), // R11.x = 7.0
+            alu_w0(lit, 1, 0, 0, false),
+            alu_op2_w1(0x19, 5, 1), // R5.y = 9.0
+            alu_w0(lit, 2, 0, 0, false),
+            alu_op2_w1(0x19, 20, 0), // R20.x = 2.5
+            alu_w0(lit, 3, 0, 0, true),
+            alu_op2_w1(0x19, 21, 3), // R21.w = -3.5
+            f7,
+            f9,
+            std::bit_cast<uint32_t>(2.5f),
+            std::bit_cast<uint32_t>(-3.5f),
+            alu_w0(20, 0, 0, 0, true),
+            alu_op2_w1(0x15, 20, 0), // MOVA R20.x, R20.x
+            alu_w0(pv, 0, 0, 0, true),
+            alu_op2_w1(0x19, 20, 2), // R20.z = PV.x
+            alu_w0(8, 0, 0, 0, true) | rel,
+            alu_op2_w1(0x19, 20, 1), // R20.y = R[8 + AR].x
+            alu_w0(21, 3, 0, 0, true),
+            alu_op2_w1(0x15, 21, 0), // MOVA R21.x, R21.w
+            alu_w0(8, 1, 0, 0, true) | rel,
+            alu_op2_w1(0x19, 21, 1), // R21.y = R[8 + AR].y
+            alu_w0(lit, 0, 0, 0, true),
+            alu_op2_w1(0x18, 21, 2), // MOVA_INT R21.z, 300
+            300u,
+            0u,
         };
         const auto got = run_alu_kernel(emitter, alu, 4 + 2 + 6 + 1, 20, 2, "mova_exec");
         const uint32_t want[8] = {3u, f7, 3u, 0u, 0xFFFFFFFDu, f9, 300u, std::bit_cast<uint32_t>(-3.5f)};
         for (uint32_t k = 0; k < 8; ++k) {
             if (got[k] != want[k])
-                std::fprintf(stderr, "mova %s: word %u = %08x, want %08x\n", emitter ? "direct" : "shaderc", k,
-                             got[k], want[k]);
+                std::fprintf(stderr, "mova %s: word %u = %08x, want %08x\n", emitter ? "direct" : "shaderc", k, got[k],
+                             want[k]);
             assert(got[k] == want[k]);
         }
     }
@@ -4320,15 +4812,26 @@ void test_stream_capture_and_geometry_execution() {
         // Counts and value are built at run time as R12.x (= 0) + literal so the shifts are not constant folded:
         // R20.xyzw = counts 0..3, R21.x = count 4, R21.y = value.
         std::vector<uint32_t> alu = {
-            alu_w0(1, 0, 249, 0, true), alu_op2_w1(0x00, 12, 0),
-            alu_w0(12, 0, 253, 0, false), alu_op2_w1(0x34, 20, 0),
-            alu_w0(12, 0, 253, 1, false), alu_op2_w1(0x34, 20, 1),
-            alu_w0(12, 0, 253, 2, false), alu_op2_w1(0x34, 20, 2),
-            alu_w0(12, 0, 253, 3, true), alu_op2_w1(0x34, 20, 3),
-            counts[0], counts[1], counts[2], counts[3],
-            alu_w0(12, 0, 253, 0, false), alu_op2_w1(0x34, 21, 0),
-            alu_w0(12, 0, 253, 1, true), alu_op2_w1(0x34, 21, 1),
-            counts[4], kShiftValue,
+            alu_w0(1, 0, 249, 0, true),
+            alu_op2_w1(0x00, 12, 0),
+            alu_w0(12, 0, 253, 0, false),
+            alu_op2_w1(0x34, 20, 0),
+            alu_w0(12, 0, 253, 1, false),
+            alu_op2_w1(0x34, 20, 1),
+            alu_w0(12, 0, 253, 2, false),
+            alu_op2_w1(0x34, 20, 2),
+            alu_w0(12, 0, 253, 3, true),
+            alu_op2_w1(0x34, 20, 3),
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            alu_w0(12, 0, 253, 0, false),
+            alu_op2_w1(0x34, 21, 0),
+            alu_w0(12, 0, 253, 1, true),
+            alu_op2_w1(0x34, 21, 1),
+            counts[4],
+            kShiftValue,
         };
         for (uint32_t r = 0; r < kRows; ++r) {
             for (uint32_t c = 0; c < 3; ++c) { // R(22+r).xyz = ASHR, LSHR, LSHL of the value by count r
@@ -4343,8 +4846,8 @@ void test_stream_capture_and_geometry_execution() {
                                       kShiftValue << (n & 31u)};
             for (uint32_t c = 0; c < 3; ++c) {
                 if (out_words[r * 4u + c] != want[c])
-                    std::fprintf(stderr, "shift %s: op %u count %u = %08x, want %08x\n", emitter ? "direct" : "shaderc", c, n,
-                                 out_words[r * 4u + c], want[c]);
+                    std::fprintf(stderr, "shift %s: op %u count %u = %08x, want %08x\n", emitter ? "direct" : "shaderc",
+                                 c, n, out_words[r * 4u + c], want[c]);
                 assert(out_words[r * 4u + c] == want[c]);
             }
         }
@@ -4352,7 +4855,10 @@ void test_stream_capture_and_geometry_execution() {
 
     // CUBE keeps a signed major axis; output modifiers affect xyz but preserve the face in w.
     for (int emitter = 0; emitter < 2; ++emitter) {
-        struct CubeCase { float direction[3], result[4]; uint32_t z_axis = 2; };
+        struct CubeCase {
+            float direction[3], result[4];
+            uint32_t z_axis = 2;
+        };
         const CubeCase directions[] = {
             {{4, 2, -1}, {-2, 1, 8, 0}},
             {{-4, 2, -1}, {-2, -1, -8, 1}},
@@ -4367,93 +4873,145 @@ void test_stream_capture_and_geometry_execution() {
             // Slot W chooses X for its second operand. Slot X still projects the original Z.
             {{1, 2, 4}, {4, 1, 4, 2}, 0},
         };
-        struct Modifier { uint32_t omod; bool clamp; float scale; };
+        struct Modifier {
+            uint32_t omod;
+            bool clamp;
+            float scale;
+        };
         // A clause holds up to 128 doublewords and each direction needs 13.
         for (auto cases : {std::span(directions).first(9), std::span(directions).subspan(9)})
-        for (const auto &modifier : {Modifier{0, false, 1}, {1, false, 2}, {2, false, 4},
-                                     {3, false, 0.5f}, {1, true, 2}}) {
-            std::vector<uint32_t> alu;
-            for (uint32_t r = 0; r < std::size(cases); ++r) {
-                for (uint32_t c = 0; c < 3; ++c) {
-                    alu.push_back(alu_w0(253, c, 0, 0, c == 2));
-                    alu.push_back(alu_op2_w1(0x19, 12, c));
-                }
-                for (float value : cases[r].direction) alu.push_back(std::bit_cast<uint32_t>(value));
-                alu.push_back(0u);
-                constexpr uint32_t src0[] = {2, 2, 0, 1}, src1[] = {1, 0, 2, 2};
-                for (uint32_t c = 0; c < 4; ++c) {
-                    alu.push_back(alu_w0(12, src0[c], 12, c == 3 ? cases[r].z_axis : src1[c], c == 3));
-                    alu.push_back(alu_op2_w1(0x52, 20 + r * 2, c, c != 1) |
-                                  (modifier.omod << 5) | (modifier.clamp ? 1u << 31 : 0u));
-                }
-                for (uint32_t c = 0; c < 4; ++c) {
-                    alu.push_back(alu_w0(254, c, 0, 0, c == 3));
-                    alu.push_back(alu_op2_w1(0x19, 21 + r * 2, c));
-                }
-            }
-            auto out = run_alu_kernel(emitter, alu, static_cast<uint32_t>(alu.size() / 2), 20,
-                                      std::size(cases) * 2, "cube_exec");
-            for (uint32_t r = 0; r < std::size(cases); ++r) {
-                for (uint32_t c = 0; c < 4; ++c) {
-                    float want = cases[r].result[c];
-                    if (c < 3) {
-                        want *= modifier.scale;
-                        if (modifier.clamp) want = std::clamp(want, 0.0f, 1.0f);
+            for (const auto &modifier :
+                 {Modifier{0, false, 1}, {1, false, 2}, {2, false, 4}, {3, false, 0.5f}, {1, true, 2}}) {
+                std::vector<uint32_t> alu;
+                for (uint32_t r = 0; r < std::size(cases); ++r) {
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        alu.push_back(alu_w0(253, c, 0, 0, c == 2));
+                        alu.push_back(alu_op2_w1(0x19, 12, c));
                     }
-                    float gpr = std::bit_cast<float>(out[r * 8 + c]);
-                    float pv = std::bit_cast<float>(out[r * 8 + 4 + c]);
-                    if (gpr != (c == 1 ? 0.0f : want) || pv != want)
-                        std::fprintf(stderr, "cube %s face %u omod %u clamp %u .%c: GPR %g PV %g, want %g\n",
-                                     emitter ? "direct" : "shaderc", r, modifier.omod, modifier.clamp,
-                                     "xyzw"[c], gpr, pv, want);
-                    assert(gpr == (c == 1 ? 0.0f : want) && pv == want);
+                    for (float value : cases[r].direction) alu.push_back(std::bit_cast<uint32_t>(value));
+                    alu.push_back(0u);
+                    constexpr uint32_t src0[] = {2, 2, 0, 1}, src1[] = {1, 0, 2, 2};
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        alu.push_back(alu_w0(12, src0[c], 12, c == 3 ? cases[r].z_axis : src1[c], c == 3));
+                        alu.push_back(alu_op2_w1(0x52, 20 + r * 2, c, c != 1) | (modifier.omod << 5) |
+                                      (modifier.clamp ? 1u << 31 : 0u));
+                    }
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        alu.push_back(alu_w0(254, c, 0, 0, c == 3));
+                        alu.push_back(alu_op2_w1(0x19, 21 + r * 2, c));
+                    }
+                }
+                auto out = run_alu_kernel(emitter, alu, static_cast<uint32_t>(alu.size() / 2), 20, std::size(cases) * 2,
+                                          "cube_exec");
+                for (uint32_t r = 0; r < std::size(cases); ++r) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        float want = cases[r].result[c];
+                        if (c < 3) {
+                            want *= modifier.scale;
+                            if (modifier.clamp) want = std::clamp(want, 0.0f, 1.0f);
+                        }
+                        float gpr = std::bit_cast<float>(out[r * 8 + c]);
+                        float pv = std::bit_cast<float>(out[r * 8 + 4 + c]);
+                        if (gpr != (c == 1 ? 0.0f : want) || pv != want)
+                            std::fprintf(stderr, "cube %s face %u omod %u clamp %u .%c: GPR %g PV %g, want %g\n",
+                                         emitter ? "direct" : "shaderc", r, modifier.omod, modifier.clamp, "xyzw"[c],
+                                         gpr, pv, want);
+                        assert(gpr == (c == 1 ? 0.0f : want) && pv == want);
+                    }
                 }
             }
-        }
     }
 
     // 2. Full ES -> GS -> Copy (+ Stream-Out + Graphics render pass) on Vulkan, including >64 KiB ring offsets.
     {
-        VkImageCreateInfo tex_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
-                                 VK_FORMAT_R8G8B8A8_UNORM, {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
-                                 VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                 VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImageCreateInfo tex_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                 nullptr,
+                                 0,
+                                 VK_IMAGE_TYPE_2D,
+                                 VK_FORMAT_R8G8B8A8_UNORM,
+                                 {1, 1, 1},
+                                 1,
+                                 1,
+                                 VK_SAMPLE_COUNT_1_BIT,
+                                 VK_IMAGE_TILING_OPTIMAL,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_SHARING_MODE_EXCLUSIVE,
+                                 0,
+                                 nullptr,
+                                 VK_IMAGE_LAYOUT_UNDEFINED};
         VkImage tex_img = VK_NULL_HANDLE;
         assert(vkCreateImage(dev, &tex_ci, nullptr, &tex_img) == VK_SUCCESS);
         VkMemoryRequirements tex_req{};
         vkGetImageMemoryRequirements(dev, tex_img, &tex_req);
-        VkMemoryAllocateInfo tex_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tex_req.size, find_mem(mem_props, tex_req.memoryTypeBits, 0)};
+        VkMemoryAllocateInfo tex_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tex_req.size,
+                                    find_mem(mem_props, tex_req.memoryTypeBits, 0)};
         VkDeviceMemory tex_mem = VK_NULL_HANDLE;
         assert(vkAllocateMemory(dev, &tex_ai, nullptr, &tex_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, tex_img, tex_mem, 0) == VK_SUCCESS);
-        VkImageViewCreateInfo tv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, tex_img, VK_IMAGE_VIEW_TYPE_2D,
-                                    VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkImageViewCreateInfo tv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                    nullptr,
+                                    0,
+                                    tex_img,
+                                    VK_IMAGE_VIEW_TYPE_2D,
+                                    VK_FORMAT_R8G8B8A8_UNORM,
+                                    {},
+                                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VkImageView tex_view = VK_NULL_HANDLE;
         assert(vkCreateImageView(dev, &tv_ci, nullptr, &tex_view) == VK_SUCCESS);
-        VkSamplerCreateInfo samp_ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_NEAREST, VK_FILTER_NEAREST,
-                                    VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                    0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, 0.0f,
-                                    VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
+        VkSamplerCreateInfo samp_ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                    nullptr,
+                                    0,
+                                    VK_FILTER_NEAREST,
+                                    VK_FILTER_NEAREST,
+                                    VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                    0.0f,
+                                    VK_FALSE,
+                                    1.0f,
+                                    VK_FALSE,
+                                    VK_COMPARE_OP_ALWAYS,
+                                    0.0f,
+                                    0.0f,
+                                    VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                    VK_FALSE};
         VkSampler sampler = VK_NULL_HANDLE;
         assert(vkCreateSampler(dev, &samp_ci, nullptr, &sampler) == VK_SUCCESS);
 
         std::array<uint8_t, 4> green_px{0u, 255u, 0u, 255u};
         std::memcpy(buf_bytes + 4096, green_px.data(), 4);
         {
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
             assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
             VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tex_img, sub};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+            VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        nullptr,
+                                        0,
+                                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        VK_IMAGE_LAYOUT_UNDEFINED,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        tex_img,
+                                        sub};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &to_dst);
             VkBufferImageCopy reg{4096, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {1, 1, 1}};
             vkCmdCopyBufferToImage(cmd, buf, tex_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
-            VkImageMemoryBarrier to_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tex_img, sub};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_ro);
+            VkImageMemoryBarrier to_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                       nullptr,
+                                       VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                       VK_QUEUE_FAMILY_IGNORED,
+                                       VK_QUEUE_FAMILY_IGNORED,
+                                       tex_img,
+                                       sub};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &to_ro);
             assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
             assert(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -4462,8 +5020,10 @@ void test_stream_capture_and_geometry_execution() {
         VkDescriptorImageInfo img_di{VK_NULL_HANDLE, tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo smp_di{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
         std::array<VkWriteDescriptorSet, 2> dw{{
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &img_di, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessSamplerBinding, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &smp_di, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding, 0, 1,
+             VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &img_di, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessSamplerBinding, 0, 1,
+             VK_DESCRIPTOR_TYPE_SAMPLER, &smp_di, nullptr, nullptr},
         }};
         vkUpdateDescriptorSets(dev, 2, dw.data(), 0, nullptr);
 
@@ -4472,16 +5032,19 @@ void test_stream_capture_and_geometry_execution() {
         es_pb.add_cf(0, cf_call_fs());
         es_pb.add_cf((3u << 30) | (1u << 15), (0x26u << 23) | (1u << 21) | 0xFFFFu);
         uint32_t es_regs[52]{};
-        es_regs[16] = 1; es_regs[17] = 0;
+        es_regs[16] = 1;
+        es_regs[17] = 0;
         auto es_code = es_pb.bytes();
         gx2::VsTranslateInput es_in{es_code.data(), static_cast<uint32_t>(es_code.size()), es_regs, 52};
-        es_in.register_draw = true; es_in.vertex_id = true; es_in.ring_stage = gx2::RingStage::Export;
+        es_in.register_draw = true;
+        es_in.vertex_id = true;
+        es_in.ring_stage = gx2::RingStage::Export;
         auto es_k = gx2::translate_stream_capture_program(es_in);
         assert(es_k.recipe.error.empty());
         VkPipeline es_pipe = make_compute_pipe(dev, pipe_layout, es_k.recipe.spirv);
 
-        // GS: TEX sample t0 -> R3, then for i=0..2: ring_fetch(R0.xyw) -> R2, ALU R2.z=kcache0[0].x R2.w=R3.g, MEM_RING, EMIT/EMIT_CUT,
-        // plus one extra EMIT_VERTEX (overflow past stride[1]=3), then CUT_VERTEX + eop.
+        // GS: TEX sample t0 -> R3, then for i=0..2: ring_fetch(R0.xyw) -> R2, ALU R2.z=kcache0[0].x R2.w=R3.g,
+        // MEM_RING, EMIT/EMIT_CUT, plus one extra EMIT_VERTEX (overflow past stride[1]=3), then CUT_VERTEX + eop.
         ProgramBuilder gs_pb;
         gs_pb.add_cf(0, 0); // PC 0: TEX t0 -> R3
         for (uint32_t i = 0; i < 3; ++i) {
@@ -4490,13 +5053,14 @@ void test_stream_capture_and_geometry_execution() {
             gs_pb.add_cf((3u << 30) | (2u << 15) | (4u * i), (0x26u << 23) | 0xFFFFu); // PC 1 + i*4 + 2: MEM_RING
             gs_pb.add_cf(0, (i == 2 ? 0x16u : 0x15u) << 23); // PC 1 + i*4 + 3: EMIT / EMIT_CUT
         }
-        gs_pb.add_cf(0, 0x15u << 23); // PC 13: extra EMIT (must be clamped by stride[1]=3)
+        gs_pb.add_cf(0, 0x15u << 23);                // PC 13: extra EMIT (must be clamped by stride[1]=3)
         gs_pb.add_cf(0, (0x17u << 23) | (1u << 21)); // PC 14: CUT + eop
 
         std::vector<uint32_t> gs_tex;
         push_tex_sample(gs_tex, 0x10, 0, 0, 0, 3);
         uint32_t gtq = gs_pb.append_qwords(gs_tex);
-        gs_pb.words[0] = gtq; gs_pb.words[1] = cf_tex(1);
+        gs_pb.words[0] = gtq;
+        gs_pb.words[1] = cf_tex(1);
 
         for (uint32_t i = 0; i < 3; ++i) {
             uint32_t cf_base = 1u + i * 4u;
@@ -4507,8 +5071,10 @@ void test_stream_capture_and_geometry_execution() {
             gs_pb.words[cf_base * 2 + 1] = 2u << 23;
 
             std::vector<uint32_t> alu = {
-                alu_w0(128, 0, 0, 0, false), alu_op2_w1(0x19, 2, 2),
-                alu_w0(3, 1, 0, 0, true),    alu_op2_w1(0x19, 2, 3),
+                alu_w0(128, 0, 0, 0, false),
+                alu_op2_w1(0x19, 2, 2),
+                alu_w0(3, 1, 0, 0, true),
+                alu_op2_w1(0x19, 2, 3),
             };
             uint32_t aq = gs_pb.append_qwords(alu);
             gs_pb.words[(cf_base + 1u) * 2 + 0] = aq | (2u << 30);
@@ -4519,7 +5085,9 @@ void test_stream_capture_and_geometry_execution() {
         gs_vc[0] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, false};
         auto gs_code = gs_pb.bytes();
         gx2::VsTranslateInput gs_in{gs_code.data(), static_cast<uint32_t>(gs_code.size()), gs_regs, 52, nullptr, gs_vc};
-        gs_in.register_draw = true; gs_in.vertex_id = true; gs_in.ring_stage = gx2::RingStage::Geometry;
+        gs_in.register_draw = true;
+        gs_in.vertex_id = true;
+        gs_in.ring_stage = gx2::RingStage::Geometry;
         auto gs_k = gx2::translate_stream_capture_program(gs_in);
         assert(gs_k.recipe.error.empty());
         run_spirv_val(gs_k.recipe.spirv, "gs_exec_kernel");
@@ -4527,31 +5095,34 @@ void test_stream_capture_and_geometry_execution() {
         assert(gs_k.caps.uses_ring_read && gs_k.recipe.uses_bindless_set0);
         VkPipeline gs_pipe = make_compute_pipe(dev, pipe_layout, gs_k.recipe.spirv);
 
-        // Copy shader: fetch from ring (BlockRef[15]) -> R1; MEM_STREAM0 R1.xy; EXPORT POS R1.xyzw; EXPORT PARAM0 (0, R1.w, 0, 1).
+        // Copy shader: fetch from ring (BlockRef[15]) -> R1; MEM_STREAM0 R1.xy; EXPORT POS R1.xyzw; EXPORT PARAM0 (0,
+        // R1.w, 0, 1).
         ProgramBuilder copy_pb;
-        copy_pb.add_cf(0, 0); // PC 0: VTX_FETCH unit 159 -> R1
-        copy_pb.add_cf(0, 0); // PC 1: ALU R2 = vec4(0, R1.w, 0, 1)
-        copy_pb.add_cf(1u << 15, (0x20u << 23) | (0x3u << 12) | 1u); // PC 2: MEM_STREAM0 R1.xy, size=2
+        copy_pb.add_cf(0, 0);                                                    // PC 0: VTX_FETCH unit 159 -> R1
+        copy_pb.add_cf(0, 0);                                                    // PC 1: ALU R2 = vec4(0, R1.w, 0, 1)
+        copy_pb.add_cf(1u << 15, (0x20u << 23) | (0x3u << 12) | 1u);             // PC 2: MEM_STREAM0 R1.xy, size=2
         copy_pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(false, 0, 1, 2, 3)); // PC 3: POS = R1
-        copy_pb.add_cf(cf_export_lo(0, 2, 2), cf_export_hi(true, 0, 1, 2, 3));  // PC 4: PARAM0 = R2
+        copy_pb.add_cf(cf_export_lo(0, 2, 2), cf_export_hi(true, 0, 1, 2, 3));   // PC 4: PARAM0 = R2
         std::vector<uint32_t> cf_q;
         ring_fetch(cf_q, 0, 0, 1);
         uint32_t cq = copy_pb.append_qwords(cf_q);
-        copy_pb.words[0] = cq; copy_pb.words[1] = 2u << 23;
+        copy_pb.words[0] = cq;
+        copy_pb.words[1] = 2u << 23;
         std::vector<uint32_t> copy_alu = {
-            alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 2, 0),
-            alu_w0(1,   3, 0, 0, false), alu_op2_w1(0x19, 2, 1),
-            alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 2, 2),
-            alu_w0(249, 0, 0, 0, true),  alu_op2_w1(0x19, 2, 3),
+            alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 2, 0), alu_w0(1, 3, 0, 0, false),  alu_op2_w1(0x19, 2, 1),
+            alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 2, 2), alu_w0(249, 0, 0, 0, true), alu_op2_w1(0x19, 2, 3),
         };
         uint32_t caq = copy_pb.append_qwords(copy_alu);
-        copy_pb.words[2] = caq; copy_pb.words[3] = cf_alu(4);
+        copy_pb.words[2] = caq;
+        copy_pb.words[3] = cf_alu(4);
         uint32_t copy_regs[52]{};
         copy_regs[4] = 0u;
         auto copy_code = copy_pb.bytes();
         gx2::VsTranslateInput copy_in{copy_code.data(), static_cast<uint32_t>(copy_code.size()), copy_regs, 52};
-        copy_in.register_draw = true; copy_in.vertex_id = true;
-        copy_in.ring_stage = gx2::RingStage::Copy; copy_in.copy_stride = 4u;
+        copy_in.register_draw = true;
+        copy_in.vertex_id = true;
+        copy_in.ring_stage = gx2::RingStage::Copy;
+        copy_in.copy_stride = 4u;
         copy_in.zero_to_one = true;
         auto copy_vs = gx2::translate_vs(copy_in);
         auto copy_cs = gx2::translate_stream_capture_program(copy_in);
@@ -4563,11 +5134,19 @@ void test_stream_capture_and_geometry_execution() {
         ProgramBuilder ps_pb;
         ps_pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3));
         uint32_t ps_regs[41]{};
-        ps_regs[4] = 1; ps_regs[5] = 0u;
+        ps_regs[4] = 1;
+        ps_regs[5] = 0u;
         gx2::abi::NumericClass cc[8]{};
         auto ps_code = ps_pb.bytes();
-        gx2::PsTranslateInput pin{ps_code.data(), static_cast<uint32_t>(ps_code.size()), ps_regs, 41,
-                                  copy_vs.reflection.varyings, nullptr, nullptr, cc, true};
+        gx2::PsTranslateInput pin{ps_code.data(),
+                                  static_cast<uint32_t>(ps_code.size()),
+                                  ps_regs,
+                                  41,
+                                  copy_vs.reflection.varyings,
+                                  nullptr,
+                                  nullptr,
+                                  cc,
+                                  true};
         auto copy_ps = gx2::translate_ps(pin);
         assert(copy_ps.error.empty());
         run_spirv_val(copy_ps.spirv, "copy_exec_ps");
@@ -4579,7 +5158,8 @@ void test_stream_capture_and_geometry_execution() {
         es_frec.address = gx2::abi::make_bda(buf_bda + 4096);
         es_frec.byte_length = sizeof(tri_xy);
         es_frec.stride = 8u;
-        es_frec.format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized, false, 0u, true, gx2::abi::IndexMode::Vertex);
+        es_frec.format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized, false, 0u, true,
+                                                     gx2::abi::IndexMode::Vertex);
         es_frec.selectors = gx2::abi::pack_fetch_selectors(0, 1, 4, 5);
         std::memcpy(buf_bytes + 1280, &es_frec, sizeof(es_frec));
 
@@ -4590,8 +5170,8 @@ void test_stream_capture_and_geometry_execution() {
         es_t.active_mask = 1u;
         es_t.start = {0u, 0u, 0u, 0u};
         es_t.stride = {4u, 0u, 0u, 0u};
-        auto es_disp = gx2::pack_stream_capture_dispatch(es_k.recipe.active_stream_mask, 3u, 4u,
-                                                         buf_bda + 2048, buf_bda + kEsRingOff, es_t);
+        auto es_disp = gx2::pack_stream_capture_dispatch(es_k.recipe.active_stream_mask, 3u, 4u, buf_bda + 2048,
+                                                         buf_bda + kEsRingOff, es_t);
         std::memcpy(buf_bytes, &es_disp.job, sizeof(es_disp.job));
         gx2::abi::PushConstants pc{};
         pc.fetch_records = gx2::abi::make_bda(buf_bda + 1280);
@@ -4610,7 +5190,10 @@ void test_stream_capture_and_geometry_execution() {
         gx2::abi::TextureRecord tex_rec{};
         tex_rec.image_slot = 0u;
         tex_rec.sampler_slot = 0u;
-        tex_rec.map[0] = 0u; tex_rec.map[1] = 1u; tex_rec.map[2] = 2u; tex_rec.map[3] = 3u;
+        tex_rec.map[0] = 0u;
+        tex_rec.map[1] = 1u;
+        tex_rec.map[2] = 2u;
+        tex_rec.map[3] = 3u;
         std::memcpy(buf_bytes + 1024, &tex_rec, sizeof(tex_rec));
 
         std::array<gx2::abi::BlockRef, 32> blocks{};
@@ -4636,8 +5219,8 @@ void test_stream_capture_and_geometry_execution() {
         gs_t.active_mask = 0x3u;
         gs_t.start = {0u, 12u, 0u, 0u};
         gs_t.stride = {12u, 3u, 0u, 0u};
-        auto gs_disp = gx2::pack_stream_capture_dispatch(gs_k.recipe.active_stream_mask, 1u, 8u,
-                                                         buf_bda + 2048, buf_bda + kGsOutOff, gs_t);
+        auto gs_disp = gx2::pack_stream_capture_dispatch(gs_k.recipe.active_stream_mask, 1u, 8u, buf_bda + 2048,
+                                                         buf_bda + kGsOutOff, gs_t);
         std::memcpy(buf_bytes, &gs_disp.job, sizeof(gs_disp.job));
         pc = {};
         pc.compute_stage = gx2::abi::make_bda(buf_bda + 256);
@@ -4661,8 +5244,8 @@ void test_stream_capture_and_geometry_execution() {
         copy_t.active_mask = 1u;
         copy_t.start = {0u, 0u, 0u, 0u};
         copy_t.stride = {2u, 0u, 0u, 0u};
-        auto copy_disp = gx2::pack_stream_capture_dispatch(copy_cs.recipe.active_stream_mask, 3u, 0u,
-                                                           0ull, buf_bda + kCopySoOff, copy_t);
+        auto copy_disp = gx2::pack_stream_capture_dispatch(copy_cs.recipe.active_stream_mask, 3u, 0u, 0ull,
+                                                           buf_bda + kCopySoOff, copy_t);
         std::memcpy(buf_bytes, &copy_disp.job, sizeof(copy_disp.job));
         pc = {};
         pc.compute_stage = gx2::abi::make_bda(buf_bda + 256);
@@ -4675,67 +5258,138 @@ void test_stream_capture_and_geometry_execution() {
             assert(copy_so[v * 2u + 1u] == std::bit_cast<uint32_t>(tri_xy[v * 2u + 1u]));
         }
 
-        VkImageCreateInfo fb_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
-                                VK_FORMAT_R8G8B8A8_UNORM, {16, 16, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
-                                VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                                VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImageCreateInfo fb_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                nullptr,
+                                0,
+                                VK_IMAGE_TYPE_2D,
+                                VK_FORMAT_R8G8B8A8_UNORM,
+                                {16, 16, 1},
+                                1,
+                                1,
+                                VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_TILING_OPTIMAL,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                VK_SHARING_MODE_EXCLUSIVE,
+                                0,
+                                nullptr,
+                                VK_IMAGE_LAYOUT_UNDEFINED};
         VkImage fb_img = VK_NULL_HANDLE;
         assert(vkCreateImage(dev, &fb_ci, nullptr, &fb_img) == VK_SUCCESS);
         VkMemoryRequirements fb_req{};
         vkGetImageMemoryRequirements(dev, fb_img, &fb_req);
-        VkMemoryAllocateInfo fb_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, fb_req.size, find_mem(mem_props, fb_req.memoryTypeBits, 0)};
+        VkMemoryAllocateInfo fb_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, fb_req.size,
+                                   find_mem(mem_props, fb_req.memoryTypeBits, 0)};
         VkDeviceMemory fb_mem = VK_NULL_HANDLE;
         assert(vkAllocateMemory(dev, &fb_ai, nullptr, &fb_mem) == VK_SUCCESS);
         assert(vkBindImageMemory(dev, fb_img, fb_mem, 0) == VK_SUCCESS);
-        VkImageViewCreateInfo fbv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, fb_img, VK_IMAGE_VIEW_TYPE_2D,
-                                     VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkImageViewCreateInfo fbv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                     nullptr,
+                                     0,
+                                     fb_img,
+                                     VK_IMAGE_VIEW_TYPE_2D,
+                                     VK_FORMAT_R8G8B8A8_UNORM,
+                                     {},
+                                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VkImageView fb_view = VK_NULL_HANDLE;
         assert(vkCreateImageView(dev, &fbv_ci, nullptr, &fb_view) == VK_SUCCESS);
 
         VkShaderModule vs_mod = VK_NULL_HANDLE, ps_mod = VK_NULL_HANDLE;
         {
-            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, copy_vs.spirv.size() * 4, copy_vs.spirv.data()};
+            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                        copy_vs.spirv.size() * 4, copy_vs.spirv.data()};
             assert(vkCreateShaderModule(dev, &ci, nullptr, &vs_mod) == VK_SUCCESS);
-            ci.codeSize = copy_ps.spirv.size() * 4; ci.pCode = copy_ps.spirv.data();
+            ci.codeSize = copy_ps.spirv.size() * 4;
+            ci.pCode = copy_ps.spirv.data();
             assert(vkCreateShaderModule(dev, &ci, nullptr, &ps_mod) == VK_SUCCESS);
         }
         std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_mod, "main", nullptr},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps_mod, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_mod,
+             "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps_mod,
+             "main", nullptr},
         }};
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
-        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
-        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE,
-                                                  VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f};
-        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr,
+                                                  0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkPipelineViewportStateCreateInfo vp{
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                  nullptr,
+                                                  0,
+                                                  VK_FALSE,
+                                                  VK_FALSE,
+                                                  VK_POLYGON_MODE_FILL,
+                                                  VK_CULL_MODE_NONE,
+                                                  VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                                                  VK_FALSE,
+                                                  0,
+                                                  0,
+                                                  0,
+                                                  1.0f};
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0,
+                                                VK_SAMPLE_COUNT_1_BIT};
         VkPipelineColorBlendAttachmentState cba{};
         cba.colorWriteMask = 0xF;
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
+        VkPipelineColorBlendStateCreateInfo cb{
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
         std::array<VkDynamicState, 2> dyn_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn_states.data()};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2,
+                                             dyn_states.data()};
         VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-        VkPipelineRenderingCreateInfo rend_ci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &color_fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
-        VkGraphicsPipelineCreateInfo gp_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend_ci, 0, 2, stages.data(),
-                                           &vi, &ia, nullptr, &vp, &rs, &ms, nullptr, &cb, &dyn, pipe_layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+        VkPipelineRenderingCreateInfo rend_ci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                              nullptr,
+                                              0,
+                                              1,
+                                              &color_fmt,
+                                              VK_FORMAT_UNDEFINED,
+                                              VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gp_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                           &rend_ci,
+                                           0,
+                                           2,
+                                           stages.data(),
+                                           &vi,
+                                           &ia,
+                                           nullptr,
+                                           &vp,
+                                           &rs,
+                                           &ms,
+                                           nullptr,
+                                           &cb,
+                                           &dyn,
+                                           pipe_layout,
+                                           VK_NULL_HANDLE,
+                                           0,
+                                           VK_NULL_HANDLE,
+                                           -1};
         VkPipeline gfx_pipe = VK_NULL_HANDLE;
         assert(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp_ci, nullptr, &gfx_pipe) == VK_SUCCESS);
 
         gx2::abi::StageData vs_st{}, ps_st{};
         vs_st.blocks = gx2::abi::make_bda(buf_bda + 512);
-        vs_st.viewport[0] = 1.0f; vs_st.viewport[1] = 1.0f;
+        vs_st.viewport[0] = 1.0f;
+        vs_st.viewport[1] = 1.0f;
         ps_st.alpha[0] = 7.0f;
         std::memcpy(buf_bytes + 256, &vs_st, sizeof(vs_st));
         std::memcpy(buf_bytes + 384, &ps_st, sizeof(ps_st));
 
         {
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
             assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
             VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VkImageMemoryBarrier to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, fb_img, sub};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_att);
+            VkImageMemoryBarrier to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        nullptr,
+                                        0,
+                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        VK_IMAGE_LAYOUT_UNDEFINED,
+                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        fb_img,
+                                        sub};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &to_att);
 
             VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             att.imageView = fb_view;
@@ -4758,14 +5412,23 @@ void test_stream_capture_and_geometry_execution() {
             pc = {};
             pc.vertex_stage = gx2::abi::make_bda(buf_bda + 256);
             pc.fragment_stage = gx2::abi::make_bda(buf_bda + 384);
-            vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                               sizeof(pc), &pc);
             vkCmdDraw(cmd, 3u, 1u, kHighVecBase, 0u);
             vkCmdEndRendering(cmd);
 
-            VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, fb_img, sub};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+            VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        nullptr,
+                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        VK_ACCESS_TRANSFER_READ_BIT,
+                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        fb_img,
+                                        sub};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &to_src);
             VkBufferImageCopy rd{608192, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {16, 16, 1}};
             vkCmdCopyImageToBuffer(cmd, fb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &rd);
             assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
@@ -4776,7 +5439,8 @@ void test_stream_capture_and_geometry_execution() {
 
         const uint8_t *fb_px = buf_bytes + 608192;
         for (size_t i = 0; i < 16u * 16u; ++i) {
-            assert(fb_px[i * 4 + 0] == 0u && fb_px[i * 4 + 1] == 255u && fb_px[i * 4 + 2] == 0u && fb_px[i * 4 + 3] == 255u);
+            assert(fb_px[i * 4 + 0] == 0u && fb_px[i * 4 + 1] == 255u && fb_px[i * 4 + 2] == 0u &&
+                   fb_px[i * 4 + 3] == 255u);
         }
 
         vkDestroyPipeline(dev, gfx_pipe, nullptr);
@@ -4797,12 +5461,19 @@ void test_stream_capture_and_geometry_execution() {
             assert(vkCreateImage(dev, &cube_ci, nullptr, &cube_image) == VK_SUCCESS);
             VkMemoryRequirements cube_req{};
             vkGetImageMemoryRequirements(dev, cube_image, &cube_req);
-            VkMemoryAllocateInfo cube_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cube_req.size, find_mem(mem_props, cube_req.memoryTypeBits, 0)};
+            VkMemoryAllocateInfo cube_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cube_req.size,
+                                         find_mem(mem_props, cube_req.memoryTypeBits, 0)};
             VkDeviceMemory cube_memory = VK_NULL_HANDLE;
             assert(vkAllocateMemory(dev, &cube_ai, nullptr, &cube_memory) == VK_SUCCESS);
             assert(vkBindImageMemory(dev, cube_image, cube_memory, 0) == VK_SUCCESS);
-            VkImageViewCreateInfo cube_vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, cube_image, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
-                                         VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 12}};
+            VkImageViewCreateInfo cube_vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                          nullptr,
+                                          0,
+                                          cube_image,
+                                          VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+                                          VK_FORMAT_R8G8B8A8_UNORM,
+                                          {},
+                                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 12}};
             VkImageView cube_view = VK_NULL_HANDLE;
             assert(vkCreateImageView(dev, &cube_vi, nullptr, &cube_view) == VK_SUCCESS);
             for (uint32_t layer = 0; layer < 12; ++layer) {
@@ -4810,26 +5481,51 @@ void test_stream_capture_and_geometry_execution() {
                                          uint8_t(layer < 6 ? 64 : 192), 255};
                 std::memcpy(buf_bytes + 4096 + layer * 4, color, sizeof(color));
             }
-            VkCommandBufferBeginInfo cube_bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            VkCommandBufferBeginInfo cube_bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                             VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
             assert(vkBeginCommandBuffer(cmd, &cube_bi) == VK_SUCCESS);
             VkImageSubresourceRange cube_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 12};
-            VkImageMemoryBarrier cube_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, cube_image, cube_range};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cube_dst);
+            VkImageMemoryBarrier cube_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                          nullptr,
+                                          0,
+                                          VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          VK_IMAGE_LAYOUT_UNDEFINED,
+                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          VK_QUEUE_FAMILY_IGNORED,
+                                          VK_QUEUE_FAMILY_IGNORED,
+                                          cube_image,
+                                          cube_range};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &cube_dst);
             VkBufferImageCopy cube_copy{4096, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 12}, {0, 0, 0}, {1, 1, 1}};
             vkCmdCopyBufferToImage(cmd, buf, cube_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cube_copy);
-            VkImageMemoryBarrier cube_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, cube_image, cube_range};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cube_ro);
+            VkImageMemoryBarrier cube_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                         nullptr,
+                                         VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         VK_ACCESS_SHADER_READ_BIT,
+                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_QUEUE_FAMILY_IGNORED,
+                                         VK_QUEUE_FAMILY_IGNORED,
+                                         cube_image,
+                                         cube_range};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &cube_ro);
             assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
             VkSubmitInfo cube_submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
             assert(vkQueueSubmit(queue, 1, &cube_submit, VK_NULL_HANDLE) == VK_SUCCESS);
             assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
             VkDescriptorImageInfo cube_di{VK_NULL_HANDLE, cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet cube_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding,
-                                           0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &cube_di, nullptr, nullptr};
+            VkWriteDescriptorSet cube_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                            nullptr,
+                                            set0,
+                                            gx2::abi::kBindlessImageBinding,
+                                            0,
+                                            1,
+                                            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                            &cube_di,
+                                            nullptr,
+                                            nullptr};
             vkUpdateDescriptorSets(dev, 1, &cube_write, 0, nullptr);
             gx2::abi::ViewClass cube_classes[16]{};
             cube_classes[0].dim = cube_classes[1].dim = gx2::abi::ViewDim::CubeArray;
@@ -4852,7 +5548,8 @@ void test_stream_capture_and_geometry_execution() {
                     for (float value : {1.5f, 1.5f, float(face), 0.0f}) init.push_back(std::bit_cast<uint32_t>(value));
                     init.insert(init.end(), {alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 12, 0),
                                              alu_w0(249, 0, 0, 0, true), alu_op2_w1(0x19, 12, 1)});
-                    pb.words[2] = pb.append_qwords(init); pb.words[3] = cf_alu(init.size() / 2);
+                    pb.words[2] = pb.append_qwords(init);
+                    pb.words[3] = cf_alu(init.size() / 2);
                     auto clause = [&](uint32_t pc, const std::vector<uint32_t> &words) {
                         pb.words[pc * 2] = pb.append_qwords(words);
                         pb.words[pc * 2 + 1] = cf_tex(words.size() / 4);
@@ -4936,10 +5633,21 @@ ParityRig create_parity_rig(uint32_t fb_size) {
     const TestGpu &gpu = rig.gpu;
     const VkDevice dev = gpu.dev;
 
-    VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-                             {4, 4, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+    VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                             nullptr,
+                             0,
+                             VK_IMAGE_TYPE_2D,
+                             VK_FORMAT_R8G8B8A8_UNORM,
+                             {4, 4, 1},
+                             1,
+                             1,
+                             VK_SAMPLE_COUNT_1_BIT,
+                             VK_IMAGE_TILING_OPTIMAL,
                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                             VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                             VK_SHARING_MODE_EXCLUSIVE,
+                             0,
+                             nullptr,
+                             VK_IMAGE_LAYOUT_UNDEFINED};
     assert(vkCreateImage(dev, &img_ci, nullptr, &rig.tex_img) == VK_SUCCESS);
     img_ci.extent = {fb_size, fb_size, 1};
     img_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -4947,14 +5655,22 @@ ParityRig create_parity_rig(uint32_t fb_size) {
     VkMemoryRequirements t_req{}, f_req{};
     vkGetImageMemoryRequirements(dev, rig.tex_img, &t_req);
     vkGetImageMemoryRequirements(dev, rig.fb_img, &f_req);
-    VkMemoryAllocateInfo t_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, t_req.size, find_mem(gpu.mem_props, t_req.memoryTypeBits, 0)};
-    VkMemoryAllocateInfo f_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, f_req.size, find_mem(gpu.mem_props, f_req.memoryTypeBits, 0)};
+    VkMemoryAllocateInfo t_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, t_req.size,
+                              find_mem(gpu.mem_props, t_req.memoryTypeBits, 0)};
+    VkMemoryAllocateInfo f_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, f_req.size,
+                              find_mem(gpu.mem_props, f_req.memoryTypeBits, 0)};
     assert(vkAllocateMemory(dev, &t_ai, nullptr, &rig.t_mem) == VK_SUCCESS);
     assert(vkAllocateMemory(dev, &f_ai, nullptr, &rig.f_mem) == VK_SUCCESS);
     assert(vkBindImageMemory(dev, rig.tex_img, rig.t_mem, 0) == VK_SUCCESS);
     assert(vkBindImageMemory(dev, rig.fb_img, rig.f_mem, 0) == VK_SUCCESS);
-    VkImageViewCreateInfo iv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, rig.tex_img, VK_IMAGE_VIEW_TYPE_2D,
-                                VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageViewCreateInfo iv_ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                nullptr,
+                                0,
+                                rig.tex_img,
+                                VK_IMAGE_VIEW_TYPE_2D,
+                                VK_FORMAT_R8G8B8A8_UNORM,
+                                {},
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     assert(vkCreateImageView(dev, &iv_ci, nullptr, &rig.tex_view) == VK_SUCCESS);
     iv_ci.image = rig.fb_img;
     assert(vkCreateImageView(dev, &iv_ci, nullptr, &rig.fb_view) == VK_SUCCESS);
@@ -4964,16 +5680,18 @@ ParityRig create_parity_rig(uint32_t fb_size) {
         {gx2::abi::kBindlessImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u, VK_SHADER_STAGE_ALL, nullptr},
         {gx2::abi::kBindlessSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, 16u, VK_SHADER_STAGE_ALL, nullptr},
     }};
-    VkDescriptorBindingFlags bf0[2]{
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
-    };
-    VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 2, bf0};
+    VkDescriptorBindingFlags bf0[2]{VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+                                    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+                                                    nullptr, 2, bf0};
     VkDescriptorSetLayoutCreateInfo dsl0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfi, 0, 2, b0.data()};
     assert(vkCreateDescriptorSetLayout(dev, &dsl0_ci, nullptr, &rig.dsl0) == VK_SUCCESS);
-    VkPushConstantRange pcr{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gx2::abi::PushConstants)};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                            sizeof(gx2::abi::PushConstants)};
     VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &rig.dsl0, 1, &pcr};
     assert(vkCreatePipelineLayout(dev, &pl_ci, nullptr, &rig.pl) == VK_SUCCESS);
-    std::array<VkDescriptorPoolSize, 2> dps{{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u}, {VK_DESCRIPTOR_TYPE_SAMPLER, 16u}}};
+    std::array<VkDescriptorPoolSize, 2> dps{
+        {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16u}, {VK_DESCRIPTOR_TYPE_SAMPLER, 16u}}};
     VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, dps.data()};
     assert(vkCreateDescriptorPool(dev, &dp_ci, nullptr, &rig.dp) == VK_SUCCESS);
     VkDescriptorSetAllocateInfo dsa_i{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, rig.dp, 1, &rig.dsl0};
@@ -4981,37 +5699,84 @@ ParityRig create_parity_rig(uint32_t fb_size) {
     VkDescriptorImageInfo d_img{VK_NULL_HANDLE, rig.tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo d_smp{rig.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     std::array<VkWriteDescriptorSet, 2> dw{{
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rig.ds0, gx2::abi::kBindlessImageBinding, 0u, 1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &d_img, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rig.ds0, gx2::abi::kBindlessSamplerBinding, 0u, 1u, VK_DESCRIPTOR_TYPE_SAMPLER, &d_smp, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rig.ds0, gx2::abi::kBindlessImageBinding, 0u, 1u,
+         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &d_img, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rig.ds0, gx2::abi::kBindlessSamplerBinding, 0u, 1u,
+         VK_DESCRIPTOR_TYPE_SAMPLER, &d_smp, nullptr, nullptr},
     }};
     vkUpdateDescriptorSets(dev, 2, dw.data(), 0, nullptr);
     return rig;
 }
 
-VkPipeline make_parity_pipe(const ParityRig &rig, const std::vector<uint32_t> &vs_spv, const std::vector<uint32_t> &ps_spv) {
+VkPipeline make_parity_pipe(const ParityRig &rig, const std::vector<uint32_t> &vs_spv,
+                            const std::vector<uint32_t> &ps_spv) {
     VkShaderModule vm = VK_NULL_HANDLE, pm = VK_NULL_HANDLE;
-    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs_spv.size() * 4, vs_spv.data()};
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs_spv.size() * 4,
+                                vs_spv.data()};
     assert(vkCreateShaderModule(rig.gpu.dev, &ci, nullptr, &vm) == VK_SUCCESS);
-    ci.codeSize = ps_spv.size() * 4; ci.pCode = ps_spv.data();
+    ci.codeSize = ps_spv.size() * 4;
+    ci.pCode = ps_spv.data();
     assert(vkCreateShaderModule(rig.gpu.dev, &ci, nullptr, &pm) == VK_SUCCESS);
     std::array<VkPipelineShaderStageCreateInfo, 2> st{{
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pm, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main",
+         nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pm, "main",
+         nullptr},
     }};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
-    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
-    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE,
-                                              VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f};
-    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0,
+                                              VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+    VkPipelineViewportStateCreateInfo vp{
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                              nullptr,
+                                              0,
+                                              VK_FALSE,
+                                              VK_FALSE,
+                                              VK_POLYGON_MODE_FILL,
+                                              VK_CULL_MODE_NONE,
+                                              VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                                              VK_FALSE,
+                                              0,
+                                              0,
+                                              0,
+                                              1.0f};
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0,
+                                            VK_SAMPLE_COUNT_1_BIT};
     VkPipelineColorBlendAttachmentState cba{};
     cba.colorWriteMask = 0xF;
-    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
+    VkPipelineColorBlendStateCreateInfo cb{
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
     std::array<VkDynamicState, 2> dyn_s{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn_s.data()};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2,
+                                         dyn_s.data()};
     VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
-    VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
-    VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend, 0, 2, st.data(), &vi, &ia, nullptr, &vp, &rs, &ms, nullptr, &cb, &dyn, rig.pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+    VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                       nullptr,
+                                       0,
+                                       1,
+                                       &fmt,
+                                       VK_FORMAT_UNDEFINED,
+                                       VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                    &rend,
+                                    0,
+                                    2,
+                                    st.data(),
+                                    &vi,
+                                    &ia,
+                                    nullptr,
+                                    &vp,
+                                    &rs,
+                                    &ms,
+                                    nullptr,
+                                    &cb,
+                                    &dyn,
+                                    rig.pl,
+                                    VK_NULL_HANDLE,
+                                    0,
+                                    VK_NULL_HANDLE,
+                                    -1};
     VkPipeline p = VK_NULL_HANDLE;
     assert(vkCreateGraphicsPipelines(rig.gpu.dev, VK_NULL_HANDLE, 1, &gp, nullptr, &p) == VK_SUCCESS);
     vkDestroyShaderModule(rig.gpu.dev, pm, nullptr);
@@ -5046,10 +5811,8 @@ void test_direct_vs_shaderc_vulkan_parity() {
     vs_a_pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(false, 0, 1, 2, 3));
     vs_a_pb.add_cf(cf_export_lo(0, 2, 3), cf_export_hi(true, 0, 1, 2, 3));
     std::vector<uint32_t> vs_a_alu = {
-        alu_w0(2, 0, 128, 0, false), alu_op2_w1(0x01, 3, 0),
-        alu_w0(2, 1, 128, 1, false), alu_op2_w1(0x01, 3, 1),
-        alu_w0(2, 2, 128, 2, false), alu_op2_w1(0x01, 3, 2),
-        alu_w0(2, 3, 128, 3, true),  alu_op2_w1(0x01, 3, 3),
+        alu_w0(2, 0, 128, 0, false), alu_op2_w1(0x01, 3, 0), alu_w0(2, 1, 128, 1, false), alu_op2_w1(0x01, 3, 1),
+        alu_w0(2, 2, 128, 2, false), alu_op2_w1(0x01, 3, 2), alu_w0(2, 3, 128, 3, true),  alu_op2_w1(0x01, 3, 3),
     };
     uint32_t vs_a_alu_q = vs_a_pb.append_qwords(vs_a_alu);
     vs_a_pb.words[2] = vs_a_alu_q | (2u << 30);
@@ -5082,13 +5845,20 @@ void test_direct_vs_shaderc_vulkan_parity() {
     // Group 1: R3.x = SETGE(R0.x, literal k_bits) [op 0x0A] (1 inst + 1 literal = 2 slots)
     // Group 2: KILLE R3.x, 0.0 (src1=248) [op 0x2C] (1 slot) -> total 7 slots
     std::vector<uint32_t> ps_a_alu = {
-        alu_w0(1, 0, 0, 0, false), alu_op2_w1(0x01, 2, 0),
-        alu_w0(1, 1, 0, 1, false), alu_op2_w1(0x01, 2, 1),
-        alu_w0(1, 2, 0, 2, false), alu_op2_w1(0x01, 2, 2),
-        alu_w0(1, 3, 0, 3, true),  alu_op2_w1(0x01, 2, 3),
-        alu_w0(0, 0, 253, 0, true), alu_op2_w1(0x0A, 3, 0),
-        k_bits, 0u,
-        alu_w0(3, 0, 248, 0, true), alu_op2_w1(0x2C, 3, 0, false),
+        alu_w0(1, 0, 0, 0, false),
+        alu_op2_w1(0x01, 2, 0),
+        alu_w0(1, 1, 0, 1, false),
+        alu_op2_w1(0x01, 2, 1),
+        alu_w0(1, 2, 0, 2, false),
+        alu_op2_w1(0x01, 2, 2),
+        alu_w0(1, 3, 0, 3, true),
+        alu_op2_w1(0x01, 2, 3),
+        alu_w0(0, 0, 253, 0, true),
+        alu_op2_w1(0x0A, 3, 0),
+        k_bits,
+        0u,
+        alu_w0(3, 0, 248, 0, true),
+        alu_op2_w1(0x2C, 3, 0, false),
     };
     uint32_t ps_a_aq = ps_a_pb.append_qwords(ps_a_alu);
     ps_a_pb.words[2] = ps_a_aq;
@@ -5102,20 +5872,18 @@ void test_direct_vs_shaderc_vulkan_parity() {
     auto ps_a_code = ps_a_pb.bytes();
 
     ProgramBuilder vs_b_pb;
-    vs_b_pb.add_cf(0u, cf_call_fs());                                         // CF0: pull attributes into R1
-    vs_b_pb.add_cf(5u, (0x12u << 23));                                        // CF1: CALL addr=5
-    vs_b_pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(false, 0, 1, 2, 3));  // CF2: POS R1
-    vs_b_pb.add_cf(cf_export_lo(0, 2, 2), cf_export_hi(true, 0, 1, 2, 3));    // CF3: PARAM0 R2 DONE
-    vs_b_pb.add_cf(0u, cf_nop(true));                                         // CF4: NOP DONE
-    vs_b_pb.add_cf(0u, 0u);                                                   // CF5: ALU R2 = (0.25, 0.5, 0.75, 1.0)
-    vs_b_pb.add_cf(0u, (0x14u << 23));                                        // CF6: RETURN
+    vs_b_pb.add_cf(0u, cf_call_fs());                                        // CF0: pull attributes into R1
+    vs_b_pb.add_cf(5u, (0x12u << 23));                                       // CF1: CALL addr=5
+    vs_b_pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(false, 0, 1, 2, 3)); // CF2: POS R1
+    vs_b_pb.add_cf(cf_export_lo(0, 2, 2), cf_export_hi(true, 0, 1, 2, 3));   // CF3: PARAM0 R2 DONE
+    vs_b_pb.add_cf(0u, cf_nop(true));                                        // CF4: NOP DONE
+    vs_b_pb.add_cf(0u, 0u);                                                  // CF5: ALU R2 = (0.25, 0.5, 0.75, 1.0)
+    vs_b_pb.add_cf(0u, (0x14u << 23));                                       // CF6: RETURN
     std::vector<uint32_t> vs_b_alu = {
-        alu_w0(253, 0, 249, 0, false), alu_op2_w1(0x19, 2, 0),
-        alu_w0(253, 1, 249, 0, false), alu_op2_w1(0x19, 2, 1),
-        alu_w0(253, 2, 249, 0, false), alu_op2_w1(0x19, 2, 2),
-        alu_w0(249, 0, 249, 0, true),  alu_op2_w1(0x19, 2, 3),
-        std::bit_cast<uint32_t>(0.25f), std::bit_cast<uint32_t>(0.50f),
-        std::bit_cast<uint32_t>(0.75f), 0u,
+        alu_w0(253, 0, 249, 0, false),  alu_op2_w1(0x19, 2, 0),         alu_w0(253, 1, 249, 0, false),
+        alu_op2_w1(0x19, 2, 1),         alu_w0(253, 2, 249, 0, false),  alu_op2_w1(0x19, 2, 2),
+        alu_w0(249, 0, 249, 0, true),   alu_op2_w1(0x19, 2, 3),         std::bit_cast<uint32_t>(0.25f),
+        std::bit_cast<uint32_t>(0.50f), std::bit_cast<uint32_t>(0.75f), 0u,
     };
     uint32_t vs_b_aq = vs_b_pb.append_qwords(vs_b_alu);
     vs_b_pb.words[10] = vs_b_aq;
@@ -5150,8 +5918,15 @@ void test_direct_vs_shaderc_vulkan_parity() {
     std::string diag;
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_a_d.spirv), diag, &vs_a_d.reflection));
 
-    gx2::PsTranslateInput ps_a_in{ps_a_code.data(), uint32_t(ps_a_code.size()), ps_a_regs, 41,
-                                  vs_a_s.reflection.varyings, ps_a_dims, nullptr, cc_a, true};
+    gx2::PsTranslateInput ps_a_in{ps_a_code.data(),
+                                  uint32_t(ps_a_code.size()),
+                                  ps_a_regs,
+                                  41,
+                                  vs_a_s.reflection.varyings,
+                                  ps_a_dims,
+                                  nullptr,
+                                  cc_a,
+                                  true};
     auto ps_a_s = gx2::translate_ps(ps_a_in, opt_s), ps_a_d = gx2::translate_ps(ps_a_in, opt_d);
     assert(ps_a_s.error.empty() && ps_a_d.error.empty());
     run_spirv_val(ps_a_s.spirv, "parity_ps_a_shaderc");
@@ -5165,8 +5940,15 @@ void test_direct_vs_shaderc_vulkan_parity() {
     run_spirv_val(vs_b_d.spirv, "parity_vs_b_direct");
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_b_d.spirv), diag, &vs_b_d.reflection));
 
-    gx2::PsTranslateInput ps_b_in{ps_b_code.data(), uint32_t(ps_b_code.size()), ps_b_regs, 41,
-                                  vs_b_s.reflection.varyings, nullptr, nullptr, cc_a, true};
+    gx2::PsTranslateInput ps_b_in{ps_b_code.data(),
+                                  uint32_t(ps_b_code.size()),
+                                  ps_b_regs,
+                                  41,
+                                  vs_b_s.reflection.varyings,
+                                  nullptr,
+                                  nullptr,
+                                  cc_a,
+                                  true};
     auto ps_b_s = gx2::translate_ps(ps_b_in, opt_s), ps_b_d = gx2::translate_ps(ps_b_in, opt_d);
     assert(ps_b_s.error.empty() && ps_b_d.error.empty());
     run_spirv_val(ps_b_d.spirv, "parity_ps_b_direct");
@@ -5187,13 +5969,13 @@ void test_direct_vs_shaderc_vulkan_parity() {
     float scale_v4[4] = {1.0f, 0.5f, 1.0f, 1.0f};
     std::memcpy(mapped + 0x1000, scale_v4, sizeof(scale_v4));
     float quad_pos[6 * 4] = {
-        -1.f, -1.f, 0.f, 1.f,  1.f, -1.f, 0.f, 1.f,  1.f, 1.f, 0.f, 1.f,
-        -1.f, -1.f, 0.f, 1.f,  1.f,  1.f, 0.f, 1.f, -1.f, 1.f, 0.f, 1.f,
+        -1.f, -1.f, 0.f, 1.f, 1.f, -1.f, 0.f, 1.f, 1.f,  1.f, 0.f, 1.f,
+        -1.f, -1.f, 0.f, 1.f, 1.f, 1.f,  0.f, 1.f, -1.f, 1.f, 0.f, 1.f,
     };
     std::memcpy(mapped + 0x2000, quad_pos, sizeof(quad_pos));
     uint8_t quad_col[6 * 4] = {
-        0, 255, 128, 255,  255, 255, 128, 255,  255, 255, 128, 255,
-        0, 255, 128, 255,  255, 255, 128, 255,    0, 255, 128, 255,
+        0, 255, 128, 255, 255, 255, 128, 255, 255, 255, 128, 255,
+        0, 255, 128, 255, 255, 255, 128, 255, 0,   255, 128, 255,
     };
     std::memcpy(mapped + 0x3000, quad_col, sizeof(quad_col));
     std::array<gx2::abi::BlockRef, 32> blocks{};
@@ -5203,11 +5985,15 @@ void test_direct_vs_shaderc_vulkan_parity() {
     gx2::abi::TextureRecord tex_rec{};
     tex_rec.image_slot = 0u;
     tex_rec.sampler_slot = 0u;
-    tex_rec.map[0] = 0u; tex_rec.map[1] = 1u; tex_rec.map[2] = 2u; tex_rec.map[3] = 3u;
+    tex_rec.map[0] = 0u;
+    tex_rec.map[1] = 1u;
+    tex_rec.map[2] = 2u;
+    tex_rec.map[3] = 3u;
     std::memcpy(mapped + 0x0800, &tex_rec, sizeof(tex_rec));
     gx2::abi::StageData vs_st{}, ps_st{};
     vs_st.blocks = gx2::abi::make_bda(bda + 0x0400);
-    vs_st.viewport[0] = 1.0f; vs_st.viewport[1] = 1.0f;
+    vs_st.viewport[0] = 1.0f;
+    vs_st.viewport[1] = 1.0f;
     ps_st.textures = gx2::abi::make_bda(bda + 0x0800);
     ps_st.alpha[0] = 7.0f;
     std::memcpy(mapped + 0x0000, &vs_st, sizeof(vs_st));
@@ -5216,16 +6002,23 @@ void test_direct_vs_shaderc_vulkan_parity() {
     frecs[0].address = gx2::abi::make_bda(bda + 0x2000);
     frecs[0].byte_length = sizeof(quad_pos);
     frecs[0].stride = 16u;
-    frecs[0].format = gx2::abi::pack_fetch_format(0x23u, gx2::abi::FetchNumFormat::Scaled, false, 0u, true, gx2::abi::IndexMode::Vertex);
+    frecs[0].format = gx2::abi::pack_fetch_format(0x23u, gx2::abi::FetchNumFormat::Scaled, false, 0u, true,
+                                                  gx2::abi::IndexMode::Vertex);
     frecs[0].selectors = gx2::abi::pack_fetch_selectors(0, 1, 2, 3);
     frecs[1].address = gx2::abi::make_bda(bda + 0x3000);
     frecs[1].byte_length = sizeof(quad_col);
     frecs[1].stride = 4u;
-    frecs[1].format = gx2::abi::pack_fetch_format(0x1Au, gx2::abi::FetchNumFormat::Normalized, false, 0u, true, gx2::abi::IndexMode::Vertex);
+    frecs[1].format = gx2::abi::pack_fetch_format(0x1Au, gx2::abi::FetchNumFormat::Normalized, false, 0u, true,
+                                                  gx2::abi::IndexMode::Vertex);
     frecs[1].selectors = gx2::abi::pack_fetch_selectors(0, 1, 2, 3);
     std::memcpy(mapped + 0x0900, frecs, sizeof(frecs));
     uint8_t texels[4 * 4 * 4]{};
-    for (int i = 0; i < 16; ++i) { texels[i * 4 + 0] = 255; texels[i * 4 + 1] = 255; texels[i * 4 + 2] = 128; texels[i * 4 + 3] = 255; }
+    for (int i = 0; i < 16; ++i) {
+        texels[i * 4 + 0] = 255;
+        texels[i * 4 + 1] = 255;
+        texels[i * 4 + 2] = 128;
+        texels[i * 4 + 3] = 255;
+    }
     std::memcpy(mapped + 0x4000, texels, sizeof(texels));
 
     VkPipeline pipe_a_s = make_parity_pipe(rig, vs_a_s.spirv, ps_a_s.spirv);
@@ -5233,27 +6026,52 @@ void test_direct_vs_shaderc_vulkan_parity() {
     VkPipeline pipe_b_s = make_parity_pipe(rig, vs_b_s.spirv, ps_b_s.spirv);
     VkPipeline pipe_b_d = make_parity_pipe(rig, vs_b_d.spirv, ps_b_d.spirv);
 
-    auto run_draw = [&](VkPipeline pipe, uint32_t fetch_cnt, uint32_t readback_off,
-                        int32_t base_vertex = 0, uint32_t start_instance = 0, uint32_t instances = 1) {
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    auto run_draw = [&](VkPipeline pipe, uint32_t fetch_cnt, uint32_t readback_off, int32_t base_vertex = 0,
+                        uint32_t start_instance = 0, uint32_t instances = 1) {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
         VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (readback_off == 0x5000u) {
-            VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tex_img, sub};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+            VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        nullptr,
+                                        0,
+                                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        VK_IMAGE_LAYOUT_UNDEFINED,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        tex_img,
+                                        sub};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &to_dst);
             VkBufferImageCopy cp_tex{0x4000, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {4, 4, 1}};
             vkCmdCopyBufferToImage(cmd, buf, tex_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp_tex);
-            VkImageMemoryBarrier to_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tex_img, sub};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_ro);
+            VkImageMemoryBarrier to_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                       nullptr,
+                                       VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                       VK_QUEUE_FAMILY_IGNORED,
+                                       VK_QUEUE_FAMILY_IGNORED,
+                                       tex_img,
+                                       sub};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &to_ro);
         }
-        VkImageMemoryBarrier to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, fb_img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_att);
+        VkImageMemoryBarrier to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    nullptr,
+                                    0,
+                                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    fb_img,
+                                    sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &to_att);
         VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         att.imageView = fb_view;
         att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -5282,10 +6100,18 @@ void test_direct_vs_shaderc_vulkan_parity() {
         vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDraw(cmd, 6u, instances, 0u, 0u);
         vkCmdEndRendering(cmd);
-        VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, fb_img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+        VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    nullptr,
+                                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    fb_img,
+                                    sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &to_src);
         VkBufferImageCopy rd{readback_off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {16, 16, 1}};
         vkCmdCopyImageToBuffer(cmd, fb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &rd);
         assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
@@ -5306,11 +6132,12 @@ void test_direct_vs_shaderc_vulkan_parity() {
         !(px_ad[right_idx + 0] >= 245u && std::abs(int(px_ad[right_idx + 1]) - 128) <= 2 &&
           std::abs(int(px_ad[right_idx + 2]) - 64) <= 2 && px_ad[right_idx + 3] == 255u) ||
         std::memcmp(px_as, px_ad, 16u * 16u * 4u) != 0) {
-        std::fprintf(stderr, "Case A px_as[0]=(%u,%u,%u,%u) px_ad[0]=(%u,%u,%u,%u) | "
-                             "px_as[right]=(%u,%u,%u,%u) px_ad[right]=(%u,%u,%u,%u)\n",
-                     px_as[0], px_as[1], px_as[2], px_as[3], px_ad[0], px_ad[1], px_ad[2], px_ad[3],
-                     px_as[right_idx], px_as[right_idx + 1], px_as[right_idx + 2], px_as[right_idx + 3],
-                     px_ad[right_idx], px_ad[right_idx + 1], px_ad[right_idx + 2], px_ad[right_idx + 3]);
+        std::fprintf(stderr,
+                     "Case A px_as[0]=(%u,%u,%u,%u) px_ad[0]=(%u,%u,%u,%u) | "
+                     "px_as[right]=(%u,%u,%u,%u) px_ad[right]=(%u,%u,%u,%u)\n",
+                     px_as[0], px_as[1], px_as[2], px_as[3], px_ad[0], px_ad[1], px_ad[2], px_ad[3], px_as[right_idx],
+                     px_as[right_idx + 1], px_as[right_idx + 2], px_as[right_idx + 3], px_ad[right_idx],
+                     px_ad[right_idx + 1], px_ad[right_idx + 2], px_ad[right_idx + 3]);
         assert(false);
     }
 
@@ -5338,14 +6165,14 @@ void test_direct_vs_shaderc_vulkan_parity() {
     compare_fetch(INT32_MAX);
     frecs[1].selectors = gx2::abi::pack_fetch_selectors(2, 1, 4, 5);
     frecs[1].divisor = 1;
-    frecs[1].format = gx2::abi::pack_fetch_format(0x1a, gx2::abi::FetchNumFormat::Normalized,
-        false, 0, true, gx2::abi::IndexMode::InstanceDivided);
+    frecs[1].format = gx2::abi::pack_fetch_format(0x1a, gx2::abi::FetchNumFormat::Normalized, false, 0, true,
+                                                  gx2::abi::IndexMode::InstanceDivided);
     compare_fetch(0, 2, 2);
     compare_fetch(0, UINT32_MAX, 2);
     compare_fetch(0, 1u << 30);
     for (uint32_t format : {0x1a, 0x19, 0x1b, 0x0f, 0x10, 0x20}) {
-        frecs[1].format = gx2::abi::pack_fetch_format(format, gx2::abi::FetchNumFormat::Normalized,
-            true, format & 3, true, gx2::abi::IndexMode::InstanceDivided);
+        frecs[1].format = gx2::abi::pack_fetch_format(format, gx2::abi::FetchNumFormat::Normalized, true, format & 3,
+                                                      true, gx2::abi::IndexMode::InstanceDivided);
         compare_fetch();
     }
     frecs[0].byte_length -= 1;
@@ -5369,9 +6196,9 @@ void test_direct_vs_shaderc_control_flow_parity() {
     vs_regs[16] = 1u;
     vs_regs[17] = 0u;
     auto vs_code = vs_pb.bytes();
-    gx2::VsTranslateInput vs_in{vs_code.data(), uint32_t(vs_code.size()), vs_regs, 52u,
-                                nullptr, nullptr, true, false, false, false, false, false,
-                                gx2::RingStage::None, 0u};
+    gx2::VsTranslateInput vs_in{
+        vs_code.data(), uint32_t(vs_code.size()), vs_regs, 52u, nullptr, nullptr, true, false, false, false, false,
+        false,          gx2::RingStage::None,     0u};
 
     gx2::abi::StageCompileOptions opt_s{}, opt_d{};
     opt_s.emitter = gx2::abi::SpirvEmitter::Shaderc;
@@ -5384,8 +6211,8 @@ void test_direct_vs_shaderc_control_flow_parity() {
         uint32_t ps_regs[41]{};
         gx2::abi::NumericClass cc[8]{};
         auto code = pb.bytes();
-        gx2::PsTranslateInput pin{code.data(), uint32_t(code.size()), ps_regs, 41u,
-                                  vs_s.reflection.varyings, nullptr, nullptr, cc, true};
+        gx2::PsTranslateInput pin{
+            code.data(), uint32_t(code.size()), ps_regs, 41u, vs_s.reflection.varyings, nullptr, nullptr, cc, true};
         auto s = gx2::translate_ps(pin, opt_s);
         auto d = gx2::translate_ps(pin, opt_d);
         assert(s.error.empty() && d.error.empty());
@@ -5416,8 +6243,7 @@ void test_direct_vs_shaderc_control_flow_parity() {
             }
         });
         for (uint32_t m : loop_merges) {
-            if (std::find(branch_targets.begin(), branch_targets.end(), m) == branch_targets.end())
-                return false;
+            if (std::find(branch_targets.begin(), branch_targets.end(), m) == branch_targets.end()) return false;
         }
         return true;
     };
@@ -5437,16 +6263,15 @@ void test_direct_vs_shaderc_control_flow_parity() {
     cf1_pb.add_cf(3u, (5u << 23));
     cf1_pb.add_cf(cf_export_lo(0, 0, 3), cf_export_hi(true, 0, 1, 2, 3));
     std::vector<uint32_t> cf1_alu_out = {
-        alu_w0(248, 0, 248, 0, false), alu_op2_w1(0x19, 2, 0),
-        alu_w0(249, 0, 248, 0, false), alu_op2_w1(0x19, 2, 1),
-        alu_w0(248, 0, 248, 0, false), alu_op2_w1(0x19, 2, 2),
-        alu_w0(249, 0, 248, 0, true),  alu_op2_w1(0x19, 2, 3),
+        alu_w0(248, 0, 248, 0, false), alu_op2_w1(0x19, 2, 0), alu_w0(249, 0, 248, 0, false), alu_op2_w1(0x19, 2, 1),
+        alu_w0(248, 0, 248, 0, false), alu_op2_w1(0x19, 2, 2), alu_w0(249, 0, 248, 0, true),  alu_op2_w1(0x19, 2, 3),
     };
     uint32_t cf1_oq = cf1_pb.append_qwords(cf1_alu_out);
     cf1_pb.words[0] = cf1_oq;
     cf1_pb.words[1] = cf_alu(4);
     std::vector<uint32_t> cf1_alu_loop = {
-        alu_w0(1, 0, 249, 0, true), alu_op2_w1(0x00, 1, 0),
+        alu_w0(1, 0, 249, 0, true),
+        alu_op2_w1(0x00, 1, 0),
     };
     uint32_t cf1_lq = cf1_pb.append_qwords(cf1_alu_loop);
     cf1_pb.words[6] = cf1_lq;
@@ -5472,19 +6297,21 @@ void test_direct_vs_shaderc_control_flow_parity() {
     const VkDescriptorSet ds0 = rig.ds0;
 
     float quad_pos[6 * 4] = {
-        -1.f, -1.f, 0.f, 1.f,  1.f, -1.f, 0.f, 1.f,  1.f, 1.f, 0.f, 1.f,
-        -1.f, -1.f, 0.f, 1.f,  1.f,  1.f, 0.f, 1.f, -1.f, 1.f, 0.f, 1.f,
+        -1.f, -1.f, 0.f, 1.f, 1.f, -1.f, 0.f, 1.f, 1.f,  1.f, 0.f, 1.f,
+        -1.f, -1.f, 0.f, 1.f, 1.f, 1.f,  0.f, 1.f, -1.f, 1.f, 0.f, 1.f,
     };
     std::memcpy(mapped + 0x1000, quad_pos, sizeof(quad_pos));
     gx2::abi::FetchRecord frec{};
     frec.address = gx2::abi::make_bda(bda + 0x1000);
     frec.byte_length = sizeof(quad_pos);
     frec.stride = 16u;
-    frec.format = gx2::abi::pack_fetch_format(0x23u, gx2::abi::FetchNumFormat::Scaled, false, 0u, true, gx2::abi::IndexMode::Vertex);
+    frec.format = gx2::abi::pack_fetch_format(0x23u, gx2::abi::FetchNumFormat::Scaled, false, 0u, true,
+                                              gx2::abi::IndexMode::Vertex);
     frec.selectors = gx2::abi::pack_fetch_selectors(0, 1, 2, 3);
     std::memcpy(mapped + 0x0400, &frec, sizeof(frec));
     gx2::abi::StageData vs_st{}, ps_st{};
-    vs_st.viewport[0] = 1.0f; vs_st.viewport[1] = 1.0f;
+    vs_st.viewport[0] = 1.0f;
+    vs_st.viewport[1] = 1.0f;
     ps_st.alpha[0] = 7.0f;
     std::memcpy(mapped + 0x0000, &vs_st, sizeof(vs_st));
     std::memcpy(mapped + 0x0200, &ps_st, sizeof(ps_st));
@@ -5492,13 +6319,22 @@ void test_direct_vs_shaderc_control_flow_parity() {
     auto run_pair = [&](const gx2::TranslatedVs &vs, const gx2::TranslatedPs &ps, uint32_t out_off) {
         VkPipeline pipe = make_parity_pipe(rig, vs.spirv, ps.spirv);
 
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
         VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImageMemoryBarrier to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, fb_img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_att);
+        VkImageMemoryBarrier to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    nullptr,
+                                    0,
+                                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    fb_img,
+                                    sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &to_att);
         VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         att.imageView = fb_view;
         att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -5525,10 +6361,18 @@ void test_direct_vs_shaderc_control_flow_parity() {
         vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDraw(cmd, 6u, 1u, 0u, 0u);
         vkCmdEndRendering(cmd);
-        VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, fb_img, sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+        VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    nullptr,
+                                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    VK_QUEUE_FAMILY_IGNORED,
+                                    fb_img,
+                                    sub};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &to_src);
         VkBufferImageCopy rd{out_off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {4, 4, 1}};
         vkCmdCopyImageToBuffer(cmd, fb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &rd);
         assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
@@ -5562,9 +6406,9 @@ void test_direct_vs_shaderc_control_flow_parity() {
     run_pair(vs_d, ps2_d, 0x2300u);
     if (mapped[0x2300] != 0u || mapped[0x2301] != 255u || mapped[0x2302] != 0u || mapped[0x2303] != 255u ||
         std::memcmp(mapped + 0x2200, mapped + 0x2300, 4u * 4u * 4u) != 0) {
-        std::fprintf(stderr, "Case 2 POP parity failed: shaderc=(%u,%u,%u,%u) direct=(%u,%u,%u,%u)\n",
-                     mapped[0x2200], mapped[0x2201], mapped[0x2202], mapped[0x2203],
-                     mapped[0x2300], mapped[0x2301], mapped[0x2302], mapped[0x2303]);
+        std::fprintf(stderr, "Case 2 POP parity failed: shaderc=(%u,%u,%u,%u) direct=(%u,%u,%u,%u)\n", mapped[0x2200],
+                     mapped[0x2201], mapped[0x2202], mapped[0x2203], mapped[0x2300], mapped[0x2301], mapped[0x2302],
+                     mapped[0x2303]);
         assert(false);
     }
 
@@ -5593,11 +6437,9 @@ void test_direct_vs_shaderc_control_flow_parity() {
     }
 
     // Case 3: Nested PUSH/POP + ELSE + POP_JUMP + predicated ALU.
-    // CF0: ALU_PUSH_BEFORE (a=9): PRED_SETGT(1,0, upd_pred=1); pred MOV R2.x=0.5, R2.w=1.0; !pred MOV R2.x=1.0 (skipped)
-    // CF1: ALU_PUSH_BEFORE (a=9): PRED_SETGT(0,1, upd_exec=1) -> pushes act=true, act=false
-    // CF2: ALU (a=8): R2.z=1.0 (inactive -> skipped)
-    // CF3: ELSE (0x0D, target=5, pop=0) -> restores act=true
-    // CF4: ALU (a=8): R2.y=1.0
+    // CF0: ALU_PUSH_BEFORE (a=9): PRED_SETGT(1,0, upd_pred=1); pred MOV R2.x=0.5, R2.w=1.0; !pred MOV R2.x=1.0
+    // (skipped) CF1: ALU_PUSH_BEFORE (a=9): PRED_SETGT(0,1, upd_exec=1) -> pushes act=true, act=false CF2: ALU (a=8):
+    // R2.z=1.0 (inactive -> skipped) CF3: ELSE (0x0D, target=5, pop=0) -> restores act=true CF4: ALU (a=8): R2.y=1.0
     // CF5: POP_JUMP (0x0F, target=7, pop=1, cond=FALSE(1)) -> pops first, then !(false) jumps to 7
     // CF6: ALU (a=8): R2.x=1.0 (skipped by CF5 jump)
     // CF7: POP (0x0E, pop=1) -> pops outer PUSH
@@ -5616,34 +6458,35 @@ void test_direct_vs_shaderc_control_flow_parity() {
         return alu_w0(s0, c0, s1, c1, last) | (psel << 29);
     };
     std::vector<uint32_t> cf3_alu0 = {
-        alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x21, 3, 0, false) | 8u, // PRED_SETGT(1.0, 0.0) update_pred
-        pred_w0(252, 0, 248, 0, 3u, false), alu_op2_w1(0x19, 2, 0),       // if (pred) R2.x = 0.5
-        pred_w0(249, 0, 248, 0, 2u, false), alu_op2_w1(0x19, 2, 0),       // if (!pred) R2.x = 1.0 (skipped)
-        pred_w0(249, 0, 248, 0, 3u, true),  alu_op2_w1(0x19, 2, 3),       // if (pred) R2.w = 1.0
+        alu_w0(249, 0, 248, 0, true),       alu_op2_w1(0x21, 3, 0, false) | 8u, // PRED_SETGT(1.0, 0.0) update_pred
+        pred_w0(252, 0, 248, 0, 3u, false), alu_op2_w1(0x19, 2, 0),             // if (pred) R2.x = 0.5
+        pred_w0(249, 0, 248, 0, 2u, false), alu_op2_w1(0x19, 2, 0),             // if (!pred) R2.x = 1.0 (skipped)
+        pred_w0(249, 0, 248, 0, 3u, true),  alu_op2_w1(0x19, 2, 3),             // if (pred) R2.w = 1.0
     };
     uint32_t cf3_q0 = cf3_pb.append_qwords(cf3_alu0);
     cf3_pb.words[0] = cf3_q0;
     cf3_pb.words[1] = (9u << 26) | ((4u - 1u) << 18);
     std::vector<uint32_t> cf3_alu1 = {
-        alu_w0(248, 0, 249, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u, // PRED_SETGT(0.0, 1.0) update_exec -> act=false
+        alu_w0(248, 0, 249, 0, true),
+        alu_op2_w1(0x21, 3, 0, false) | 4u, // PRED_SETGT(0.0, 1.0) update_exec -> act=false
     };
     uint32_t cf3_q1 = cf3_pb.append_qwords(cf3_alu1);
     cf3_pb.words[2] = cf3_q1;
     cf3_pb.words[3] = (9u << 26);
-    std::vector<uint32_t> cf3_alu_z = { alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 2) };
+    std::vector<uint32_t> cf3_alu_z = {alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 2)};
     cf3_pb.words[4] = cf3_pb.append_qwords(cf3_alu_z);
     cf3_pb.words[5] = cf_alu(1);
-    std::vector<uint32_t> cf3_alu_y = { alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 1) };
+    std::vector<uint32_t> cf3_alu_y = {alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 1)};
     cf3_pb.words[8] = cf3_pb.append_qwords(cf3_alu_y);
     cf3_pb.words[9] = cf_alu(1);
-    std::vector<uint32_t> cf3_alu_x = { alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0) };
+    std::vector<uint32_t> cf3_alu_x = {alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)};
     cf3_pb.words[12] = cf3_pb.append_qwords(cf3_alu_x);
     cf3_pb.words[13] = cf_alu(1);
     auto [ps3_s, ps3_d] = make_ps_base(cf3_pb, "cf_nested_push_else_pred");
     run_pair(vs_s, ps3_s, 0x2400u);
     run_pair(vs_d, ps3_d, 0x2500u);
-    assert(std::abs(int(mapped[0x2500]) - 128) <= 1 && mapped[0x2501] == 255u &&
-           mapped[0x2502] == 0u && mapped[0x2503] == 255u);
+    assert(std::abs(int(mapped[0x2500]) - 128) <= 1 && mapped[0x2501] == 255u && mapped[0x2502] == 0u &&
+           mapped[0x2503] == 255u);
     assert(std::memcmp(mapped + 0x2400, mapped + 0x2500, 4u * 4u * 4u) == 0);
 
     // Case 4: DX10 Loop with ALU_CONTINUE + ALU_BREAK + CF_LOOP_CONTINUE + CF_LOOP_BREAK.
@@ -5654,52 +6497,55 @@ void test_direct_vs_shaderc_control_flow_parity() {
     // Inner loop (afterward): R2.y=0.5, CF_LOOP_CONTINUE once (via pred push/else) then CF_LOOP_BREAK!
     // Expected color: (0.75, 0.5, 0.5, 1.0) -> (~191, ~128, ~128, 255).
     ProgramBuilder cf4_pb;
-    cf4_pb.add_cf(0u, 0u);                                                  // CF0: init R2.w=1.0
-    cf4_pb.add_cf(7u, (6u << 23));                                          // CF1: LOOP_DX10 (addr=7 -> end=6)
-    cf4_pb.add_cf(0u, 0u);                                                  // CF2: ALU R1.x += 0.25
-    cf4_pb.add_cf(0u, 0u);                                                  // CF3: ALU_CONTINUE (R1.x > 0.3)
-    cf4_pb.add_cf(0u, 0u);                                                  // CF4: ALU R2.z += 0.25
-    cf4_pb.add_cf(0u, 0u);                                                  // CF5: ALU_BREAK (0.6 > R1.x)
-    cf4_pb.add_cf(2u, (5u << 23));                                          // CF6: END_LOOP (addr=2)
-    cf4_pb.add_cf(13u, (6u << 23));                                         // CF7: inner LOOP_DX10 (addr=13 -> end=12)
-    cf4_pb.add_cf(0u, 0u);                                                  // CF8: ALU_PUSH_BEFORE: R2.y+=0.25; PRED(R2.y > 0.3)
-    cf4_pb.add_cf(12u, (8u << 23));                                         // CF9: CF_LOOP_CONTINUE if (R2.y < 0.3) -> 1st pass only
-    cf4_pb.add_cf(0u, (0x0Eu << 23) | 1u);                                  // CF10: POP
-    cf4_pb.add_cf(12u, (9u << 23));                                         // CF11: CF_LOOP_BREAK (unconditional on 2nd pass)
-    cf4_pb.add_cf(8u, (5u << 23));                                          // CF12: END_LOOP (addr=8)
-    cf4_pb.add_cf(0u, 0u);                                                  // CF13: ALU R2.x = R1.x
-    cf4_pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));   // CF14: EXPORT_DONE COLOR0 R2
-    std::vector<uint32_t> cf4_a0 = { alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 3) };
-    cf4_pb.words[0] = cf4_pb.append_qwords(cf4_a0); cf4_pb.words[1] = cf_alu(1);
-    std::vector<uint32_t> cf4_a2 = {
-        alu_w0(1, 0, 253, 0, true), alu_op2_w1(0x00, 1, 0),
-        std::bit_cast<uint32_t>(0.25f), 0u
-    };
-    cf4_pb.words[4] = cf4_pb.append_qwords(cf4_a2); cf4_pb.words[5] = cf_alu(2);
-    std::vector<uint32_t> cf4_a3 = {
-        alu_w0(1, 0, 253, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u,
-        std::bit_cast<uint32_t>(0.30f), 0u
-    };
-    cf4_pb.words[6] = cf4_pb.append_qwords(cf4_a3); cf4_pb.words[7] = (13u << 26) | (1u << 18);
-    std::vector<uint32_t> cf4_a4 = {
-        alu_w0(2, 2, 253, 0, true), alu_op2_w1(0x00, 2, 2),
-        std::bit_cast<uint32_t>(0.25f), 0u
-    };
-    cf4_pb.words[8] = cf4_pb.append_qwords(cf4_a4); cf4_pb.words[9] = cf_alu(2);
-    std::vector<uint32_t> cf4_a5 = {
-        alu_w0(253, 0, 1, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u,
-        std::bit_cast<uint32_t>(0.60f), 0u
-    };
-    cf4_pb.words[10] = cf4_pb.append_qwords(cf4_a5); cf4_pb.words[11] = (14u << 26) | (1u << 18);
+    cf4_pb.add_cf(0u, 0u);                 // CF0: init R2.w=1.0
+    cf4_pb.add_cf(7u, (6u << 23));         // CF1: LOOP_DX10 (addr=7 -> end=6)
+    cf4_pb.add_cf(0u, 0u);                 // CF2: ALU R1.x += 0.25
+    cf4_pb.add_cf(0u, 0u);                 // CF3: ALU_CONTINUE (R1.x > 0.3)
+    cf4_pb.add_cf(0u, 0u);                 // CF4: ALU R2.z += 0.25
+    cf4_pb.add_cf(0u, 0u);                 // CF5: ALU_BREAK (0.6 > R1.x)
+    cf4_pb.add_cf(2u, (5u << 23));         // CF6: END_LOOP (addr=2)
+    cf4_pb.add_cf(13u, (6u << 23));        // CF7: inner LOOP_DX10 (addr=13 -> end=12)
+    cf4_pb.add_cf(0u, 0u);                 // CF8: ALU_PUSH_BEFORE: R2.y+=0.25; PRED(R2.y > 0.3)
+    cf4_pb.add_cf(12u, (8u << 23));        // CF9: CF_LOOP_CONTINUE if (R2.y < 0.3) -> 1st pass only
+    cf4_pb.add_cf(0u, (0x0Eu << 23) | 1u); // CF10: POP
+    cf4_pb.add_cf(12u, (9u << 23));        // CF11: CF_LOOP_BREAK (unconditional on 2nd pass)
+    cf4_pb.add_cf(8u, (5u << 23));         // CF12: END_LOOP (addr=8)
+    cf4_pb.add_cf(0u, 0u);                 // CF13: ALU R2.x = R1.x
+    cf4_pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3)); // CF14: EXPORT_DONE COLOR0 R2
+    std::vector<uint32_t> cf4_a0 = {alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 3)};
+    cf4_pb.words[0] = cf4_pb.append_qwords(cf4_a0);
+    cf4_pb.words[1] = cf_alu(1);
+    std::vector<uint32_t> cf4_a2 = {alu_w0(1, 0, 253, 0, true), alu_op2_w1(0x00, 1, 0), std::bit_cast<uint32_t>(0.25f),
+                                    0u};
+    cf4_pb.words[4] = cf4_pb.append_qwords(cf4_a2);
+    cf4_pb.words[5] = cf_alu(2);
+    std::vector<uint32_t> cf4_a3 = {alu_w0(1, 0, 253, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u,
+                                    std::bit_cast<uint32_t>(0.30f), 0u};
+    cf4_pb.words[6] = cf4_pb.append_qwords(cf4_a3);
+    cf4_pb.words[7] = (13u << 26) | (1u << 18);
+    std::vector<uint32_t> cf4_a4 = {alu_w0(2, 2, 253, 0, true), alu_op2_w1(0x00, 2, 2), std::bit_cast<uint32_t>(0.25f),
+                                    0u};
+    cf4_pb.words[8] = cf4_pb.append_qwords(cf4_a4);
+    cf4_pb.words[9] = cf_alu(2);
+    std::vector<uint32_t> cf4_a5 = {alu_w0(253, 0, 1, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u,
+                                    std::bit_cast<uint32_t>(0.60f), 0u};
+    cf4_pb.words[10] = cf4_pb.append_qwords(cf4_a5);
+    cf4_pb.words[11] = (14u << 26) | (1u << 18);
     std::vector<uint32_t> cf4_a8 = {
-        alu_w0(2, 1, 253, 0, true), alu_op2_w1(0x00, 2, 1),
-        std::bit_cast<uint32_t>(0.25f), 0u,
-        alu_w0(253, 0, 254, 1, true), alu_op2_w1(0x21, 3, 0, false) | 4u, // 0.3 > R2.y -> active only on 1st pass (0.25 < 0.3)
-        std::bit_cast<uint32_t>(0.30f), 0u,
+        alu_w0(2, 1, 253, 0, true),
+        alu_op2_w1(0x00, 2, 1),
+        std::bit_cast<uint32_t>(0.25f),
+        0u,
+        alu_w0(253, 0, 254, 1, true),
+        alu_op2_w1(0x21, 3, 0, false) | 4u, // 0.3 > R2.y -> active only on 1st pass (0.25 < 0.3)
+        std::bit_cast<uint32_t>(0.30f),
+        0u,
     };
-    cf4_pb.words[16] = cf4_pb.append_qwords(cf4_a8); cf4_pb.words[17] = (9u << 26) | (3u << 18);
-    std::vector<uint32_t> cf4_a13 = { alu_w0(1, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0) };
-    cf4_pb.words[26] = cf4_pb.append_qwords(cf4_a13); cf4_pb.words[27] = cf_alu(1);
+    cf4_pb.words[16] = cf4_pb.append_qwords(cf4_a8);
+    cf4_pb.words[17] = (9u << 26) | (3u << 18);
+    std::vector<uint32_t> cf4_a13 = {alu_w0(1, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)};
+    cf4_pb.words[26] = cf4_pb.append_qwords(cf4_a13);
+    cf4_pb.words[27] = cf_alu(1);
     auto [ps4_s, ps4_d] = make_ps_base(cf4_pb, "cf_loops_break_continue");
     run_pair(vs_s, ps4_s, 0x2600u);
     run_pair(vs_d, ps4_d, 0x2700u);
@@ -5713,30 +6559,34 @@ void test_direct_vs_shaderc_control_flow_parity() {
     //   inner: R1.x += 0.25, R2.z += 0.0625, ALU_BREAK once 0.6 > R1.x is false (three passes per entry)
     // Expected color: (0, 0.75, 0.5625, 1.0) -> (0, 191, 143, 255).
     ProgramBuilder cf5_pb;
-    cf5_pb.add_cf(0u, 0u);                                                  // CF0: R2.x = 0.0, R2.w = 1.0
-    cf5_pb.add_cf(11u, (6u << 23));                                         // CF1: outer LOOP_DX10 (end=10)
-    cf5_pb.add_cf(0u, 0u);                                                  // CF2: R1.x = 0.0
-    cf5_pb.add_cf(0u, 0u);                                                  // CF3: R2.y += 0.25
-    cf5_pb.add_cf(9u, (6u << 23));                                          // CF4: inner LOOP_DX10 (end=8)
-    cf5_pb.add_cf(0u, 0u);                                                  // CF5: R1.x += 0.25
-    cf5_pb.add_cf(0u, 0u);                                                  // CF6: R2.z += 0.0625
-    cf5_pb.add_cf(0u, 0u);                                                  // CF7: ALU_BREAK (0.6 > R1.x)
-    cf5_pb.add_cf(5u, (5u << 23));                                          // CF8: inner END_LOOP (addr=5)
-    cf5_pb.add_cf(0u, 0u);                                                  // CF9: ALU_BREAK (0.6 > R2.y)
-    cf5_pb.add_cf(2u, (5u << 23));                                          // CF10: outer END_LOOP (addr=2)
-    cf5_pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));   // CF11: EXPORT_DONE COLOR0 R2
+    cf5_pb.add_cf(0u, 0u);                                                // CF0: R2.x = 0.0, R2.w = 1.0
+    cf5_pb.add_cf(11u, (6u << 23));                                       // CF1: outer LOOP_DX10 (end=10)
+    cf5_pb.add_cf(0u, 0u);                                                // CF2: R1.x = 0.0
+    cf5_pb.add_cf(0u, 0u);                                                // CF3: R2.y += 0.25
+    cf5_pb.add_cf(9u, (6u << 23));                                        // CF4: inner LOOP_DX10 (end=8)
+    cf5_pb.add_cf(0u, 0u);                                                // CF5: R1.x += 0.25
+    cf5_pb.add_cf(0u, 0u);                                                // CF6: R2.z += 0.0625
+    cf5_pb.add_cf(0u, 0u);                                                // CF7: ALU_BREAK (0.6 > R1.x)
+    cf5_pb.add_cf(5u, (5u << 23));                                        // CF8: inner END_LOOP (addr=5)
+    cf5_pb.add_cf(0u, 0u);                                                // CF9: ALU_BREAK (0.6 > R2.y)
+    cf5_pb.add_cf(2u, (5u << 23));                                        // CF10: outer END_LOOP (addr=2)
+    cf5_pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3)); // CF11: EXPORT_DONE COLOR0 R2
     auto cf5_alu = [&](uint32_t cf, std::vector<uint32_t> qwords, uint32_t cf_hi_op) {
         cf5_pb.words[2 * cf] = cf5_pb.append_qwords(qwords);
         cf5_pb.words[2 * cf + 1] = cf_hi_op | (((uint32_t(qwords.size()) / 2u) - 1u) << 18);
     };
-    cf5_alu(0, {alu_w0(248, 0, 248, 0, false), alu_op2_w1(0x19, 2, 0),
-                alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 3)}, 8u << 26);
+    cf5_alu(
+        0,
+        {alu_w0(248, 0, 248, 0, false), alu_op2_w1(0x19, 2, 0), alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 3)},
+        8u << 26);
     cf5_alu(2, {alu_w0(248, 0, 248, 0, true), alu_op2_w1(0x19, 1, 0)}, 8u << 26);
     cf5_alu(3, {alu_w0(2, 1, 253, 0, true), alu_op2_w1(0x00, 2, 1), std::bit_cast<uint32_t>(0.25f), 0u}, 8u << 26);
     cf5_alu(5, {alu_w0(1, 0, 253, 0, true), alu_op2_w1(0x00, 1, 0), std::bit_cast<uint32_t>(0.25f), 0u}, 8u << 26);
     cf5_alu(6, {alu_w0(2, 2, 253, 0, true), alu_op2_w1(0x00, 2, 2), std::bit_cast<uint32_t>(0.0625f), 0u}, 8u << 26);
-    cf5_alu(7, {alu_w0(253, 0, 1, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u}, 14u << 26);
-    cf5_alu(9, {alu_w0(253, 0, 2, 1, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u}, 14u << 26);
+    cf5_alu(7, {alu_w0(253, 0, 1, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u},
+            14u << 26);
+    cf5_alu(9, {alu_w0(253, 0, 2, 1, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u},
+            14u << 26);
     auto [ps5_s, ps5_d] = make_ps_base(cf5_pb, "cf_nested_dx10_loops");
     run_pair(vs_s, ps5_s, 0x2800u);
     run_pair(vs_d, ps5_d, 0x2900u);
@@ -5833,12 +6683,12 @@ void test_dx10_loop_is_bounded() {
     // restarts at every loop entry would allow 2^20 * 2^20 iterations. Checked on the generated code only;
     // running such a shader would hang the GPU.
     ProgramBuilder nested;
-    nested.add_cf(6, 6u << 23);                              // pc0 outer LOOP_START_DX10 -> end pc5
-    nested.add_cf(4, 6u << 23);                              // pc1 inner LOOP_START_DX10 -> end pc3
-    nested.add_cf(3, (9u << 23) | (1u << 8));                // pc2 LOOP_BREAK (condition FALSE, never taken)
-    nested.add_cf(2, 5u << 23);                              // pc3 inner END_LOOP
-    nested.add_cf(5, (9u << 23) | (1u << 8));                // pc4 LOOP_BREAK (outer, never taken)
-    nested.add_cf(1, (5u << 23) | (1u << 21));               // pc5 outer END_LOOP
+    nested.add_cf(6, 6u << 23);                // pc0 outer LOOP_START_DX10 -> end pc5
+    nested.add_cf(4, 6u << 23);                // pc1 inner LOOP_START_DX10 -> end pc3
+    nested.add_cf(3, (9u << 23) | (1u << 8));  // pc2 LOOP_BREAK (condition FALSE, never taken)
+    nested.add_cf(2, 5u << 23);                // pc3 inner END_LOOP
+    nested.add_cf(5, (9u << 23) | (1u << 8));  // pc4 LOOP_BREAK (outer, never taken)
+    nested.add_cf(1, (5u << 23) | (1u << 21)); // pc5 outer END_LOOP
     auto nest = translate_ps_pair(nested);
     assert(nest.shaderc.error.empty() && nest.direct.error.empty());
     assert(nest.shaderc.glsl.find("switch (pc)") == std::string::npos);
@@ -5921,10 +6771,10 @@ void test_loop_crossing_jump_target_falls_back() {
     // fall back to the dispatch loop instead of emitting an undeclared variable (Shaderc) or a bad back-edge (Direct).
     constexpr uint16_t kOpULessThan = 176;
     ProgramBuilder pb;
-    pb.add_cf(2, 0x0Au << 23);                                  // pc0 JUMP -> pc2
-    pb.add_cf(4, 7u << 23);                                     // pc1 LOOP_START_NO_AL -> end at pc3
-    pb.add_cf(0, 0);                                            // pc2 NOP (the JUMP target, inside the loop)
-    pb.add_cf(2, 5u << 23);                                     // pc3 END_LOOP -> pc2
+    pb.add_cf(2, 0x0Au << 23);                                        // pc0 JUMP -> pc2
+    pb.add_cf(4, 7u << 23);                                           // pc1 LOOP_START_NO_AL -> end at pc3
+    pb.add_cf(0, 0);                                                  // pc2 NOP (the JUMP target, inside the loop)
+    pb.add_cf(2, 5u << 23);                                           // pc3 END_LOOP -> pc2
     pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3)); // pc4 EXPORT_DONE
     auto ps = translate_ps_pair(pb);
     assert(ps.shaderc.error.empty() && ps.direct.error.empty());
@@ -6055,14 +6905,10 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     vs_pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(false, 0, 1, 2, 3));
     vs_pb.add_cf(cf_export_lo(0, 2, 4), cf_export_hi(true, 0, 1, 2, 3));
     std::vector<uint32_t> vs_alu = {
-        alu_w0(1, 0, 128, 0, false), alu_op2_w1(0x00, 3, 0),
-        alu_w0(1, 1, 128, 1, false), alu_op2_w1(0x00, 3, 1),
-        alu_w0(1, 2, 128, 2, false), alu_op2_w1(0x00, 3, 2),
-        alu_w0(1, 3, 128, 3, true),  alu_op2_w1(0x00, 3, 3),
-        alu_w0(3, 0, 128, 0, false), alu_op2_w1(0x01, 4, 0),
-        alu_w0(3, 1, 128, 1, false), alu_op2_w1(0x01, 4, 1),
-        alu_w0(3, 2, 128, 2, false), alu_op2_w1(0x01, 4, 2),
-        alu_w0(3, 3, 128, 3, true),  alu_op2_w1(0x01, 4, 3),
+        alu_w0(1, 0, 128, 0, false), alu_op2_w1(0x00, 3, 0), alu_w0(1, 1, 128, 1, false), alu_op2_w1(0x00, 3, 1),
+        alu_w0(1, 2, 128, 2, false), alu_op2_w1(0x00, 3, 2), alu_w0(1, 3, 128, 3, true),  alu_op2_w1(0x00, 3, 3),
+        alu_w0(3, 0, 128, 0, false), alu_op2_w1(0x01, 4, 0), alu_w0(3, 1, 128, 1, false), alu_op2_w1(0x01, 4, 1),
+        alu_w0(3, 2, 128, 2, false), alu_op2_w1(0x01, 4, 2), alu_w0(3, 3, 128, 3, true),  alu_op2_w1(0x01, 4, 3),
     };
     uint32_t vs_qaddr = vs_pb.append_qwords(vs_alu);
     vs_pb.words[2] = vs_qaddr | (2u << 30);
@@ -6100,10 +6946,8 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     ps_pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(false, 0, 1, 2, 3));
     ps_pb.add_cf(cf_export_lo(61, 0, 0), cf_export_hi(true, 0, 4, 4, 4));
     std::vector<uint32_t> ps_alu = {
-        alu_w0(0, 0, 128, 0, false), alu_op2_w1(0x00, 2, 0),
-        alu_w0(0, 1, 128, 1, false), alu_op2_w1(0x00, 2, 1),
-        alu_w0(0, 2, 128, 2, false), alu_op2_w1(0x00, 2, 2),
-        alu_w0(0, 3, 128, 3, true),  alu_op2_w1(0x00, 2, 3),
+        alu_w0(0, 0, 128, 0, false), alu_op2_w1(0x00, 2, 0), alu_w0(0, 1, 128, 1, false), alu_op2_w1(0x00, 2, 1),
+        alu_w0(0, 2, 128, 2, false), alu_op2_w1(0x00, 2, 2), alu_w0(0, 3, 128, 3, true),  alu_op2_w1(0x00, 2, 3),
     };
     uint32_t ps_qaddr = ps_pb.append_qwords(ps_alu);
     ps_pb.words[0] = ps_qaddr | (2u << 30);
@@ -6156,7 +7000,8 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     auto [ps_structs, ps_merges, ps_calls] = scan_direct(ps_no_glsl.spirv);
     assert(vs_structs <= 14 && ps_structs <= 14);
     assert(vs_merges <= 2 && ps_merges <= 3);
-    // VS has 1 vertex attribute fetch call + 1 cached block ref call + 1 cached vec4 load call (shared across all ALU groups).
+    // VS has 1 vertex attribute fetch call + 1 cached block ref call + 1 cached vec4 load call (shared across all ALU
+    // groups).
     assert(vs_calls <= 3);
     // PS has 1 cached block ref call + 1 cached vec4 load call (for all 4 channels) + 1 alpha_passes call.
     assert(ps_calls <= 3);
@@ -6167,10 +7012,14 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     vs_big_pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(true, 0, 1, 2, 3));
     std::vector<uint32_t> big_alu;
     for (int g = 0; g < 8; ++g) {
-        big_alu.push_back(alu_w0(1, 0, 128, 0, false)); big_alu.push_back(alu_op2_w1(0x00, 3, 0));
-        big_alu.push_back(alu_w0(1, 1, 128, 1, false)); big_alu.push_back(alu_op2_w1(0x00, 3, 1));
-        big_alu.push_back(alu_w0(1, 2, 128, 2, false)); big_alu.push_back(alu_op2_w1(0x00, 3, 2));
-        big_alu.push_back(alu_w0(1, 3, 128, 3, true));  big_alu.push_back(alu_op2_w1(0x00, 3, 3));
+        big_alu.push_back(alu_w0(1, 0, 128, 0, false));
+        big_alu.push_back(alu_op2_w1(0x00, 3, 0));
+        big_alu.push_back(alu_w0(1, 1, 128, 1, false));
+        big_alu.push_back(alu_op2_w1(0x00, 3, 1));
+        big_alu.push_back(alu_w0(1, 2, 128, 2, false));
+        big_alu.push_back(alu_op2_w1(0x00, 3, 2));
+        big_alu.push_back(alu_w0(1, 3, 128, 3, true));
+        big_alu.push_back(alu_op2_w1(0x00, 3, 3));
     }
     uint32_t big_qaddr = vs_big_pb.append_qwords(big_alu);
     vs_big_pb.words[2] = big_qaddr | (2u << 30);
@@ -6238,10 +7087,14 @@ void test_direct_cube_address_folding() {
         pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
 
         std::vector<uint32_t> alu = {
-            alu_w0(0, 2, 0, 1, false), alu_op2_w1(0x52, 1, 0),
-            alu_w0(0, 2, 0, 0, false), alu_op2_w1(0x52, 1, 1),
-            alu_w0(0, 0, 0, 0, false), alu_op2_w1(0x52, 1, 2),
-            alu_w0(0, 1, 0, cfg.distinct_axis ? 0 : 2, true), alu_op2_w1(0x52, 1, 3),
+            alu_w0(0, 2, 0, 1, false),
+            alu_op2_w1(0x52, 1, 0),
+            alu_w0(0, 2, 0, 0, false),
+            alu_op2_w1(0x52, 1, 1),
+            alu_w0(0, 0, 0, 0, false),
+            alu_op2_w1(0x52, 1, 2),
+            alu_w0(0, 1, 0, cfg.distinct_axis ? 0 : 2, true),
+            alu_op2_w1(0x52, 1, 3),
 
             alu_w0(cfg.use_pv_ps ? 254u : 1u, 2, 0, 0, true),
             alu_op2_w1(cfg.rcp_op, 2, 0) | (cfg.rcp_abs ? 1u : 0u),
@@ -6250,19 +7103,27 @@ void test_direct_cube_address_folding() {
         uint32_t neg_bit = cfg.muladd_neg ? (1u << 12) : 0u;
         uint32_t m0_w0 = cfg.swap_muladd ? alu_w0(rcp_sel, 0, 1, 1, false) : alu_w0(1, 1, rcp_sel, 0, false);
         uint32_t m1_w0 = cfg.swap_muladd ? alu_w0(rcp_sel, 0, 1, 0, false) : alu_w0(1, 0, rcp_sel, 0, false);
-        alu.push_back(m0_w0 | neg_bit); alu.push_back(alu_op3_w1(cfg.muladd_op, 253, 3, 0));
-        alu.push_back(m1_w0);           alu.push_back(alu_op3_w1(cfg.muladd_op, 253, 3, 1));
-        alu.push_back(alu_w0(1, 3, 0, 0, true)); alu.push_back(alu_op2_w1(0x19, 3, 2));
-        alu.push_back(cfg.bias_bits); alu.push_back(0u);
+        alu.push_back(m0_w0 | neg_bit);
+        alu.push_back(alu_op3_w1(cfg.muladd_op, 253, 3, 0));
+        alu.push_back(m1_w0);
+        alu.push_back(alu_op3_w1(cfg.muladd_op, 253, 3, 1));
+        alu.push_back(alu_w0(1, 3, 0, 0, true));
+        alu.push_back(alu_op2_w1(0x19, 3, 2));
+        alu.push_back(cfg.bias_bits);
+        alu.push_back(0u);
         uint32_t tex_src = 3;
         if (cfg.use_mov) {
-            alu.push_back(alu_w0(3, 0, 0, 0, false) | (cfg.mov_neg ? (1u << 12) : 0u)); alu.push_back(alu_op2_w1(0x19, 4, 0));
-            alu.push_back(alu_w0(3, 1, 0, 0, false)); alu.push_back(alu_op2_w1(0x19, 4, 1));
-            alu.push_back(alu_w0(3, 2, 0, 0, true));  alu.push_back(alu_op2_w1(0x19, 4, 2));
+            alu.push_back(alu_w0(3, 0, 0, 0, false) | (cfg.mov_neg ? (1u << 12) : 0u));
+            alu.push_back(alu_op2_w1(0x19, 4, 0));
+            alu.push_back(alu_w0(3, 1, 0, 0, false));
+            alu.push_back(alu_op2_w1(0x19, 4, 1));
+            alu.push_back(alu_w0(3, 2, 0, 0, true));
+            alu.push_back(alu_op2_w1(0x19, 4, 2));
             tex_src = 4;
         }
         if (cfg.overwrite_u) {
-            alu.push_back(alu_w0(249, 0, 0, 0, true)); alu.push_back(alu_op2_w1(0x19, tex_src, 0));
+            alu.push_back(alu_w0(249, 0, 0, 0, true));
+            alu.push_back(alu_op2_w1(0x19, tex_src, 0));
         }
         uint32_t alu_q = pb.append_qwords(alu);
         pb.words[cf_alu_idx * 2] = alu_q;
@@ -6356,10 +7217,10 @@ void test_ps_front_face_input() {
         auto code = prog.bytes();
 
         uint32_t regs[41] = {};
-        regs[2] = 1u;                 // 1 input, no gl_FragCoord
+        regs[2] = 1u; // 1 input, no gl_FragCoord
         regs[3] = spi_ps_in_control_1;
         regs[4] = 1u;
-        regs[5] = 0u | (1u << 8);     // semantic 0
+        regs[5] = 0u | (1u << 8); // semantic 0
 
         gx2::PsTranslateInput in{};
         in.code = code.data();
@@ -6372,7 +7233,7 @@ void test_ps_front_face_input() {
     };
 
     const uint32_t ff_float_r8_w = (1u << 8) | (3u << 9) | (0u << 11) | (8u << 12);
-    const uint32_t ff_int_r2_y   = (1u << 8) | (1u << 9) | (1u << 11) | (2u << 12);
+    const uint32_t ff_int_r2_y = (1u << 8) | (1u << 9) | (1u << 11) | (2u << 12);
     const uint32_t ff_float_r8_z = (1u << 8) | (2u << 9) | (0u << 11) | (8u << 12);
 
     auto ps_off = make_ps(0u, 8u, 3u, false, true);
@@ -6482,13 +7343,15 @@ int main(int argc, char **argv) {
     auto vs = build_sample_vs();
     auto ps = build_sample_ps(vs.reflection);
     if (vs.compile_options.emitter == gx2::abi::SpirvEmitter::Shaderc) {
-        const auto vs_fixture = read_spv_file(fixtures_dir / "sample_vs.spv"), ps_fixture = read_spv_file(fixtures_dir / "sample_ps.spv");
+        const auto vs_fixture = read_spv_file(fixtures_dir / "sample_vs.spv"),
+                   ps_fixture = read_spv_file(fixtures_dir / "sample_ps.spv");
         // Another shaderc version can order the same code differently. CI has the distribution's, so it compares
         // the interface only.
         if (std::getenv("RECOMP_TEST_ANY_SHADERC")) {
             std::string why;
             assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_fixture), why, &vs.reflection));
-            assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_fixture), why, nullptr, &ps.reflection));
+            assert(
+                gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_fixture), why, nullptr, &ps.reflection));
             std::puts("gx2_shader_abi_test: fixture bytes: SKIP (RECOMP_TEST_ANY_SHADERC)");
         } else {
             assert(vs_fixture == vs.spirv);

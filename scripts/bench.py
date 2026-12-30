@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Queue title runs, builds and tests on this machine and share their results. See docs/bench.md."""
+
 import argparse
 from contextlib import contextmanager
 import ctypes
@@ -22,22 +23,39 @@ import threading
 import time
 
 REPO = Path(__file__).resolve().parents[1]
-STATE = Path(os.getenv("RECOMP_BENCH_DIR") or
-             Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "rpxrecomp-bench")
+STATE = Path(
+    os.getenv("RECOMP_BENCH_DIR")
+    or Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "rpxrecomp-bench"
+)
 LANE = "CAFE_BENCH_LANE"  # The lane that the process already holds.
 JOB = "CAFE_BENCH_JOB"  # Set for a cafe that the bench started.
 TAG = "CAFE_BENCH_ID"  # Set for everything that a job starts, to find it whatever its parent or group.
 OWNER = "CAFE_BENCH_STATE"  # Set next to TAG: the state folder, because two benches can give a job the same number.
-DEFAULTS = dict(shared=4, turn_s=600, unattended_s=3600, other_cpu_percent=10, baseline_s=86400, keep_s=14 * 86400,
-                debug_slots=1, long_debug_s=600, old_lock=None, recomp=None)
+DEFAULTS = dict(
+    shared=4,
+    turn_s=600,
+    unattended_s=3600,
+    other_cpu_percent=10,
+    baseline_s=86400,
+    keep_s=14 * 86400,
+    debug_slots=1,
+    long_debug_s=600,
+    old_lock=None,
+    recomp=None,
+)
 TICK = os.sysconf("SC_CLK_TCK")
 FAILED, USAGE, INCONCLUSIVE, GOING = 1, 2, 3, 4
 TITLES = {
     "menu": dict(
-        bundle="menu/men.so", frames=[2000, 2590], shots=[250],
+        bundle="menu/men.so",
+        frames=[2000, 2590],
+        shots=[250],
         # Ranges measured for scripts/render-gate.py. The plaza on the TV picks a different zoom per boot.
-        tolerance=dict(tv=dict(channel_tol=8, max_diff_percent=90, max_mean_abs=25, max_mean_shift=15),
-                       drc=dict(channel_tol=4, max_diff_percent=8, max_mean_abs=1.5, max_mean_shift=1))),
+        tolerance=dict(
+            tv=dict(channel_tol=8, max_diff_percent=90, max_mean_abs=25, max_mean_shift=15),
+            drc=dict(channel_tol=4, max_diff_percent=8, max_mean_abs=1.5, max_mean_shift=1),
+        ),
+    )
 }
 TOLERANCE = dict(channel_tol=8, max_diff_percent=5, max_mean_abs=2, max_mean_shift=2)
 
@@ -72,6 +90,7 @@ def copy(source, target):
 
 # Queue. Files in STATE/active name the jobs that wait or run. Their state changes only under queue.lock.
 # Each job's supervisor holds a lock on its "alive" file, which the kernel drops when the process ends.
+
 
 @contextmanager
 def locked(name="queue.lock"):
@@ -149,7 +168,9 @@ def descendants():
 def kill_job(job_id, own=False):
     """Kill what a job started. Its own supervisor also finds processes without the tag."""
     end = time.monotonic() + 5
-    while (found := members(job_id) | (descendants() if own else set())) and time.monotonic() < end:  # They may start others.
+    while (
+        found := members(job_id) | (descendants() if own else set())
+    ) and time.monotonic() < end:  # They may start others.
         # Stop all of them first, or a shell goes on to its next command when the one it waits for is killed.
         for number in (signal.SIGSTOP, signal.SIGKILL):
             for pid in found:
@@ -157,7 +178,7 @@ def kill_job(job_id, own=False):
                     os.kill(pid, number)
                 except ProcessLookupError:
                     pass
-        time.sleep(.02)
+        time.sleep(0.02)
 
 
 def active():
@@ -184,7 +205,7 @@ def blocker(job_id, jobs, settings):
     """Why a queued job must wait, or None. A timed job that is next holds back shared jobs behind it."""
     limit = settings["shared"]
     me = next(s for s in jobs if s["id"] == job_id)
-    ahead = [s for s in jobs[:jobs.index(me)] if s["status"] == "queued"]
+    ahead = [s for s in jobs[: jobs.index(me)] if s["status"] == "queued"]
     running = [s for s in jobs if s["status"] == "running"]
     if me["timed"]:
         if running:
@@ -267,8 +288,22 @@ class Job:
         alive = os.open(STATE / "jobs" / job_id / "alive", os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(alive, fcntl.LOCK_EX)
         owner = worktree()
-        save(dict(id=job_id, label=label, owner=owner, timed=timed, status="queued", reason="submitted",
-                  submitted=now, limit_s=limit_s, attended=attended, turn=take_turn(owner), used_s=0, **extra))
+        save(
+            dict(
+                id=job_id,
+                label=label,
+                owner=owner,
+                timed=timed,
+                status="queued",
+                reason="submitted",
+                submitted=now,
+                limit_s=limit_s,
+                attended=attended,
+                turn=take_turn(owner),
+                used_s=0,
+                **extra,
+            )
+        )
         (STATE / "active" / job_id).touch()
         return cls(job_id, alive)
 
@@ -278,7 +313,7 @@ class Job:
 
     def check(self, now=False):
         """Stop when someone cancelled the job or its time is up."""
-        if not now and time.monotonic() - self.checked < .3:
+        if not now and time.monotonic() - self.checked < 0.3:
             return
         self.checked = time.monotonic()
         self.reap()
@@ -296,7 +331,9 @@ class Job:
     def reap(self):
         """Collect orphans that have ended. The status of a direct child is for the code that started it."""
         try:
-            while (ended := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and ended.si_pid not in self.children:
+            while (
+                ended := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            ) and ended.si_pid not in self.children:
                 os.waitpid(ended.si_pid, 0)
         except ChildProcessError:
             pass
@@ -309,13 +346,21 @@ class Job:
                 reason = blocker(self.id, active(), self.config)
                 if reason is None:
                     start_turn(state["turn"])
-                    save(state | dict(status="running", started=time.time(), reason="running", batch=state.get("batch") or time.time(),
-                                      waited_s=state.get("waited_s", 0) + time.time() - state.get("requeued", state["submitted"])))
+                    save(
+                        state
+                        | dict(
+                            status="running",
+                            started=time.time(),
+                            reason="running",
+                            batch=state.get("batch") or time.time(),
+                            waited_s=state.get("waited_s", 0) + time.time() - state.get("requeued", state["submitted"]),
+                        )
+                    )
                     break
                 if reason != state["reason"]:
                     save(state | dict(reason=reason))
             # Many jobs can wait for long, and their checks count as other use of a timed run's machine.
-            time.sleep(.25 if time.time() - state["submitted"] < 10 else 1)
+            time.sleep(0.25 if time.time() - state["submitted"] < 10 else 1)
         if self.config["old_lock"]:
             self.enter_old_lock(state["timed"])
         self.holding = True
@@ -335,12 +380,14 @@ class Job:
         thread.start()
         started = time.time()
         while thread.is_alive():
-            thread.join(.3)
+            thread.join(0.3)
             self.check()
         self.old = [lane]
         with locked():
             state = load(self.id)
-            save(state | dict(reason="running", started=time.time(), waited_s=state["waited_s"] + time.time() - started))
+            save(
+                state | dict(reason="running", started=time.time(), waited_s=state["waited_s"] + time.time() - started)
+            )
 
     def leave(self):
         self.holding = False
@@ -355,8 +402,17 @@ class Job:
             if time.time() - state["started"] < self.config["turn_s"] or len(active()) == 1:
                 return
             order_after(state, self.config["turn_s"])
-            save(state | dict(status="queued", reason="gave others a turn", requeued=time.time(), batch=None,
-                              used_s=state["used_s"] + time.time() - state["started"], turn=take_turn(state["owner"])))
+            save(
+                state
+                | dict(
+                    status="queued",
+                    reason="gave others a turn",
+                    requeued=time.time(),
+                    batch=None,
+                    used_s=state["used_s"] + time.time() - state["started"],
+                    turn=take_turn(state["owner"]),
+                )
+            )
         self.leave()
         self.enter()
 
@@ -369,15 +425,16 @@ class Job:
             if os.getppid() != parent:
                 os._exit(1)
 
-        proc = subprocess.Popen(command, env=env | tags(self.id), start_new_session=new_session,
-                                preexec_fn=die_with_parent, **options)
+        proc = subprocess.Popen(
+            command, env=env | tags(self.id), start_new_session=new_session, preexec_fn=die_with_parent, **options
+        )
         self.children.add(proc.pid)
         return proc
 
     def watch(self, proc):
         while proc.poll() is None:
             self.check()
-            time.sleep(.05)
+            time.sleep(0.05)
         self.check(now=True)
         return proc.returncode
 
@@ -394,6 +451,7 @@ class Job:
 @contextmanager
 def supervise(job):
     """Record how the job ends, also when it is interrupted."""
+
     def interrupt(number, _):
         raise Stopped("interrupted by " + signal.Signals(number).name)
 
@@ -407,8 +465,11 @@ def supervise(job):
             signal.signal(number, signal.SIG_IGN)
         kill_job(job.id, own=True)
         stopped = isinstance(error, Stopped)
-        job.end("cancelled" if str(error) == "cancelled" else "failed", FAILED,
-                str(error) if stopped else f"{type(error).__name__}: {error}")
+        job.end(
+            "cancelled" if str(error) == "cancelled" else "failed",
+            FAILED,
+            str(error) if stopped else f"{type(error).__name__}: {error}",
+        )
         if not stopped:
             raise
 
@@ -469,13 +530,16 @@ def enter(timed=False):
 
 # Title runs
 
+
 def machine():
     cpu = re.search(r"^(?:model name|Model)\s*:\s*(.*)", Path("/proc/cpuinfo").read_text(), re.M)
     try:
         vulkan = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True).stdout
     except OSError:
         vulkan = ""
-    gpu = [" ".join(m.split()) for m in re.findall(r"^\s*(?:deviceName|driverName|driverInfo)\s*=\s*(.*)", vulkan, re.M)]
+    gpu = [
+        " ".join(m.split()) for m in re.findall(r"^\s*(?:deviceName|driverName|driverInfo)\s*=\s*(.*)", vulkan, re.M)
+    ]
     return dict(name=platform.node(), cpu=cpu[1] if cpu else platform.machine(), kernel=platform.release(), gpu=gpu)
 
 
@@ -526,15 +590,20 @@ def summarize(rows, before, after, gpu):
     own = (after["own"] - before["own"]) / ticks
     gpu_times = [r["gpu"] for r in rows if r.get("gpu_batches", 1) and "gpu" in r]
     return dict(
-        fps=1000 / statistics.fmean(intervals), p50=percentile(intervals, 50), p99=percentile(intervals, 99),
-        worst=max(intervals), render=statistics.fmean(r.get("cpu", 0) for r in rows),
+        fps=1000 / statistics.fmean(intervals),
+        p50=percentile(intervals, 50),
+        p99=percentile(intervals, 99),
+        worst=max(intervals),
+        render=statistics.fmean(r.get("cpu", 0) for r in rows),
         gpu=statistics.fmean(gpu_times) if gpu_times else None,
-        shader_wait=sum(r.get("shader_wait", 0) for r in rows), cores=own,
+        shader_wait=sum(r.get("shader_wait", 0) for r in rows),
+        cores=own,
         # The first misses short bursts of work, the second processes that ended.
         other_cores=max((after["busy"] - before["busy"]) / ticks - own, sum(others.values())),
         gpu_busy=statistics.fmean(gpu) if gpu else None,
         threads=[(name.rsplit("/", 1)[0], cores) for name, cores in largest(threads)],
-        others=[o for o in largest(others) if o[1] >= .05])
+        others=[o for o in largest(others) if o[1] >= 0.05],
+    )
 
 
 def named_storages(recomp):
@@ -557,13 +626,19 @@ def cover(storages, nand):
 
 def check_cover(storages):
     try:
-        probe = subprocess.run([*cover(storages, storages[0]), "true"], capture_output=True, text=True) if storages else None
+        probe = (
+            subprocess.run([*cover(storages, storages[0]), "true"], capture_output=True, text=True)
+            if storages
+            else None
+        )
         error = probe.stderr.strip() or f"exit status {probe.returncode}" if probe and probe.returncode else None
     except OSError as missing:
         error = str(missing)
     if error:
-        raise SystemExit(f"bench: the bundles were built from {', '.join(map(str, storages))}, and hiding that from the title "
-                         f"needs a working bwrap: {error}")
+        raise SystemExit(
+            f"bench: the bundles were built from {', '.join(map(str, storages))}, and hiding that from the title "
+            f"needs a working bwrap: {error}"
+        )
 
 
 def launch(job, spec, host, out, cache, timed):
@@ -579,24 +654,54 @@ def launch(job, spec, host, out, cache, timed):
             (home / name).mkdir()
         (home / "run").mkdir(mode=0o700)
         recomp = Path(spec["recomp"])
-        env = {k: os.environ[k] for k in ("PATH", "LANG", "USER") if k in os.environ} | spec["shell"] | dict(
-            HOME=home / "home", XDG_CONFIG_HOME=home / "config", XDG_DATA_HOME=home / "data", TMPDIR=home / "tmp",
-            XDG_STATE_HOME=home / "state", XDG_RUNTIME_DIR=home / "run", XDG_CACHE_HOME=cache,
-            SDL_VIDEO_DRIVER="offscreen", SDL_AUDIO_DRIVER="dummy", RECOMP_NETWORK="0",
-            RECOMP_MODS_DIR=home / "mods", RECOMP_NAND=home / "nand", RECOMP_ROOT=recomp / "root",
-            RECOMP_IOSU=recomp / "iosu/iosu.so", RECOMP_BUNDLES=recomp / "bundles", RECOMP_LATTE_FRAME_STATS="1",
-            RECOMP_SHOT_DIR=out, RECOMP_CRASH_DIR=out, RECOMP_IOSU_LOG=out / "iosu.log",
-            RECOMP_GX2_SHOT=last if timed else ",".join(map(str, title["shots"])))
+        env = (
+            {k: os.environ[k] for k in ("PATH", "LANG", "USER") if k in os.environ}
+            | spec["shell"]
+            | dict(
+                HOME=home / "home",
+                XDG_CONFIG_HOME=home / "config",
+                XDG_DATA_HOME=home / "data",
+                TMPDIR=home / "tmp",
+                XDG_STATE_HOME=home / "state",
+                XDG_RUNTIME_DIR=home / "run",
+                XDG_CACHE_HOME=cache,
+                SDL_VIDEO_DRIVER="offscreen",
+                SDL_AUDIO_DRIVER="dummy",
+                RECOMP_NETWORK="0",
+                RECOMP_MODS_DIR=home / "mods",
+                RECOMP_NAND=home / "nand",
+                RECOMP_ROOT=recomp / "root",
+                RECOMP_IOSU=recomp / "iosu/iosu.so",
+                RECOMP_BUNDLES=recomp / "bundles",
+                RECOMP_LATTE_FRAME_STATS="1",
+                RECOMP_SHOT_DIR=out,
+                RECOMP_CRASH_DIR=out,
+                RECOMP_IOSU_LOG=out / "iosu.log",
+                RECOMP_GX2_SHOT=last if timed else ",".join(map(str, title["shots"])),
+            )
+        )
         if not timed:
             env |= build_budget(job.config["shared"], inherit=False)
             env["RECOMP_FRAME_CLOCK"] = "1"
         env |= title.get("env", {}) | spec["env"] | {JOB: job.id, LANE: "timed" if timed else "shared"}
         storages = spec["storages"]
-        command = [*cover(storages, home / "nand"), *shlex.split(spec["wrap"] or ""),
-                   STATE / "hosts" / host / "cafe", recomp / "bundles" / title["bundle"]]
+        command = [
+            *cover(storages, home / "nand"),
+            *shlex.split(spec["wrap"] or ""),
+            STATE / "hosts" / host / "cafe",
+            recomp / "bundles" / title["bundle"],
+        ]
         with (out / "log.txt").open("w") as log:
-            proc = job.spawn(list(map(str, command)), env={k: str(v) for k, v in env.items()}, cwd=out,
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.PIPE, text=True, errors="replace")
+            proc = job.spawn(
+                list(map(str, command)),
+                env={k: str(v) for k, v in env.items()},
+                cwd=out,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
             reached = threading.Event()
             done = threading.Event()
             covered = []  # Filled at the first frame.
@@ -625,7 +730,7 @@ def launch(job, spec, host, out, cache, timed):
 
             def sample_gpu():
                 sensors = list(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent"))
-                while sensors and not done.wait(.1):
+                while sensors and not done.wait(0.1):
                     if len(marks) == 1:
                         gpu.append(max(int(s.read_text()) for s in sensors))
 
@@ -639,11 +744,16 @@ def launch(job, spec, host, out, cache, timed):
                     if time.monotonic() > deadline:
                         raise Stopped(f"the title ran over {title.get('timeout', 300)} s, see {out / 'log.txt'}")
                     if reached.is_set() and tool is None:
-                        tool = subprocess.Popen(shlex.split(spec["at"][1].replace("{pid}", str(title_pid(job.id, proc.pid, host)))),
-                                                cwd=out, env=os.environ | tags(job.id) | {LANE: env[LANE]}, stdin=subprocess.DEVNULL,
-                                                stdout=(out / "at.txt").open("w"), stderr=subprocess.STDOUT)
+                        tool = subprocess.Popen(
+                            shlex.split(spec["at"][1].replace("{pid}", str(title_pid(job.id, proc.pid, host)))),
+                            cwd=out,
+                            env=os.environ | tags(job.id) | {LANE: env[LANE]},
+                            stdin=subprocess.DEVNULL,
+                            stdout=(out / "at.txt").open("w"),
+                            stderr=subprocess.STDOUT,
+                        )
                         job.children.add(tool.pid)
-                    time.sleep(.05)
+                    time.sleep(0.05)
             finally:
                 done.set()
                 kill_job(job.id, own=True)
@@ -653,8 +763,11 @@ def launch(job, spec, host, out, cache, timed):
         tail = (out / "log.txt").read_text(errors="replace").splitlines()[-3:]
         raise Stopped(f"the title ended with status {proc.returncode}: {' | '.join(tail)}. See {out / 'log.txt'}")
     if spec["at"] and (tool is None or tool.returncode):
-        raise Stopped(f"frame {spec['at'][0]} was not reached" if tool is None else
-                      f"the --at command ended with status {tool.returncode}, see {out / 'at.txt'}")
+        raise Stopped(
+            f"frame {spec['at'][0]} was not reached"
+            if tool is None
+            else f"the --at command ended with status {tool.returncode}, see {out / 'at.txt'}"
+        )
     if not timed:
         if missing := [name for name in images(title) if not (out / name).is_file()]:
             raise Stopped(f"the title did not capture {', '.join(missing)}, see {out / 'log.txt'}")
@@ -685,8 +798,17 @@ def images(title):
 
 def run_key(spec, host, kind):
     # Older jobs have no storages.
-    return digest([kind, host, *(spec[k] for k in ("title", "env", "shell", "cpus", "other_cpu_percent", "cold", "libraries",
-                                                   "nand", "machine")), *spec.get("storages", [])])
+    return digest(
+        [
+            kind,
+            host,
+            *(
+                spec[k]
+                for k in ("title", "env", "shell", "cpus", "other_cpu_percent", "cold", "libraries", "nand", "machine")
+            ),
+            *spec.get("storages", []),
+        ]
+    )
 
 
 def plain(spec):
@@ -743,6 +865,7 @@ def shots_job(job, spec):
     if not spec["base"]:
         return 0, lines
     import shot_diff
+
     old = capture(job, spec, spec["base"], "baseline", again=spec["base"] == spec["host"])
     lines.append(f"baseline images: {old}")
     code = 0
@@ -754,12 +877,23 @@ def shots_job(job, spec):
         if not same:
             shot_diff.compare_files(old / name, new / name, tol=tolerance, diff_out=diff)
             code = FAILED
-        lines.append(f"{name}: {'within limits' if same else 'DIFFERENT'} {stats.format_summary(tolerance)}" + ("" if same else f" {diff}"))
+        lines.append(
+            f"{name}: {'within limits' if same else 'DIFFERENT'} {stats.format_summary(tolerance)}"
+            + ("" if same else f" {diff}")
+        )
     return code, lines
 
 
-METRICS = (("FPS", "fps", 1), ("frame p50 ms", "p50", 2), ("frame p99 ms", "p99", 2), ("render CPU ms", "render", 3),
-           ("GPU ms", "gpu", 3), ("CPU cores used", "cores", 2), ("GPU busy %", "gpu_busy", 0), ("other cores", "other_cores", 2))
+METRICS = (
+    ("FPS", "fps", 1),
+    ("frame p50 ms", "p50", 2),
+    ("frame p99 ms", "p99", 2),
+    ("render CPU ms", "render", 3),
+    ("GPU ms", "gpu", 3),
+    ("CPU cores used", "cores", 2),
+    ("GPU busy %", "gpu_busy", 0),
+    ("other cores", "other_cores", 2),
+)
 
 
 # Student's t for a chance of 0.5%, by degrees of freedom. With so few runs, equal builds can still differ in about 1%.
@@ -771,7 +905,7 @@ def verdict(old, new):
     if min(len(old), len(new)) < 3:
         return "too few runs to judge"
     a, b = statistics.variance(old) / len(old), statistics.variance(new) / len(new)
-    limit = .005 * abs(statistics.fmean(old))
+    limit = 0.005 * abs(statistics.fmean(old))
     if a + b:
         freedom = (a + b) ** 2 / (a * a / (len(old) - 1) + b * b / (len(new) - 1))
         limit = max(limit, T_LIMIT[max(2, min(10, int(freedom + 1e-9)))] * math.sqrt(a + b))
@@ -788,7 +922,10 @@ def cell(results, key, digits):
 
 def time_table(results):
     sides = [side for side in ("baseline", "candidate") if results[side]]
-    lines = ["| | " + " | ".join(f"{side} ({len(results[side])})" for side in sides) + " | change |", "|---" * (len(sides) + 2) + "|"]
+    lines = [
+        "| | " + " | ".join(f"{side} ({len(results[side])})" for side in sides) + " | change |",
+        "|---" * (len(sides) + 2) + "|",
+    ]
     for label, key, digits in METRICS:
         cells = [cell(results[side], key, digits) for side in sides]
         change = ""
@@ -832,10 +969,11 @@ def still_valid(stored, fresh):
     for _, key, _ in METRICS:
         if key == "other_cores":
             continue
-        slack = dict(cores=.1, gpu_busy=1).get(key, 0)  # Counted in clock ticks and whole percents.
+        slack = dict(cores=0.1, gpu_busy=1).get(key, 0)  # Counted in clock ticks and whole percents.
         values = [r[key] for r in stored if r[key] is not None]
-        if values and (fresh[key] is None or
-                       not min(values) * .98 - slack <= fresh[key] <= max(values) * 1.02 + slack):
+        if values and (
+            fresh[key] is None or not min(values) * 0.98 - slack <= fresh[key] <= max(values) * 1.02 + slack
+        ):
             return False
     return True
 
@@ -853,8 +991,10 @@ def time_job(job, spec):
                 continue
             result = quiet_run(job, spec, sides[side], f"{side}-{pair}")
             if result is None:
-                lines += ["INCONCLUSIVE: other programs used the CPU during three attempts at one run",
-                          f"every run: {job.dir / 'runs.jsonl'}"]
+                lines += [
+                    "INCONCLUSIVE: other programs used the CPU during three attempts at one run",
+                    f"every run: {job.dir / 'runs.jsonl'}",
+                ]
                 return INCONCLUSIVE, lines
             results[side].append(result)
             if side == "baseline" and pair == 1 and reused:
@@ -879,7 +1019,9 @@ def supervise_submitted(job_id, alive):
             raise Stopped(f"the libraries in {spec['recomp']} changed after the job was submitted")
         code, lines = (shots_job if spec["kind"] == "shots" else time_job)(job, spec)
         about = spec["machine"]
-        lines += [f"machine: {about['name']}, {about['cpu']}, {', '.join(about['gpu']) or 'unknown GPU'}, Linux {about['kernel']}"]
+        lines += [
+            f"machine: {about['name']}, {about['cpu']}, {', '.join(about['gpu']) or 'unknown GPU'}, Linux {about['kernel']}"
+        ]
         if spec["env"]:
             lines.append("settings: " + " ".join(f"{k}={v}" for k, v in sorted(spec["env"].items())))
         (job.dir / "result.txt").write_text("\n".join(lines) + "\n")
@@ -891,6 +1033,7 @@ def supervise_submitted(job_id, alive):
 
 
 # Commands
+
 
 def library_digests(recomp, bundle):
     recomp = Path(recomp)
@@ -924,8 +1067,9 @@ def store_host(path):
 
 
 def default_nand():
-    return Path(os.getenv("RECOMP_NAND") or
-                Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "rpxrecomp/nand")
+    return Path(
+        os.getenv("RECOMP_NAND") or Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "rpxrecomp/nand"
+    )
 
 
 def nand_snapshot(source=None):
@@ -998,18 +1142,38 @@ def make_spec(args):
     if args.fresh and not args.reason:
         raise SystemExit("bench: --fresh needs --reason, because a stored result already answers the same question")
     env = dict(item.split("=", 1) for item in args.env)
-    recomp = args.recomp or next((p for p in (args.host.resolve().parents[1], Path(config()["recomp"] or REPO / "build/recomp"))
-                                  if (p / "bundles" / title["bundle"]).exists()), REPO / "build/recomp")
+    recomp = args.recomp or next(
+        (
+            p
+            for p in (args.host.resolve().parents[1], Path(config()["recomp"] or REPO / "build/recomp"))
+            if (p / "bundles" / title["bundle"]).exists()
+        ),
+        REPO / "build/recomp",
+    )
     storages = named_storages(recomp)
     check_cover(storages)
-    spec = dict(kind=args.kind, title=title, host=store_host(args.host), base=store_host(args.base) if args.base else None,
-                env=env, pairs=pairs, cold=args.cold, wrap=args.wrap, at=[int(args.at[0]), args.at[1]] if args.at else None,
-                recomp=str(recomp.resolve()), libraries=library_digests(recomp, title["bundle"]), nand=nand_snapshot(),
-                storages=[str(root) for root in storages],
-                machine=machine(), fresh=args.fresh, reason=args.reason, cpus=sorted(os.sched_getaffinity(0)),
-                other_cpu_percent=config()["other_cpu_percent"],
-                # These choose the libraries and the driver, so they count as input.
-                shell={k: os.environ[k] for k in ("LD_LIBRARY_PATH", "XDG_DATA_DIRS", "VK_DRIVER_FILES") if k in os.environ})
+    spec = dict(
+        kind=args.kind,
+        title=title,
+        host=store_host(args.host),
+        base=store_host(args.base) if args.base else None,
+        env=env,
+        pairs=pairs,
+        cold=args.cold,
+        wrap=args.wrap,
+        at=[int(args.at[0]), args.at[1]] if args.at else None,
+        recomp=str(recomp.resolve()),
+        libraries=library_digests(recomp, title["bundle"]),
+        nand=nand_snapshot(),
+        storages=[str(root) for root in storages],
+        machine=machine(),
+        fresh=args.fresh,
+        reason=args.reason,
+        cpus=sorted(os.sched_getaffinity(0)),
+        other_cpu_percent=config()["other_cpu_percent"],
+        # These choose the libraries and the driver, so they count as input.
+        shell={k: os.environ[k] for k in ("LD_LIBRARY_PATH", "XDG_DATA_DIRS", "VK_DRIVER_FILES") if k in os.environ},
+    )
     spec["key"] = digest([run_key(spec, spec["host"], args.kind), spec["base"], pairs, args.wrap, args.at])
     return spec
 
@@ -1043,9 +1207,15 @@ def submit(args):
             job_id = job.id
             write(job.dir / "spec.json", spec)
             with (job.dir / "supervisor.txt").open("w") as log:
-                subprocess.Popen([*scope, sys.executable, __file__, "supervise", job_id, str(job.alive)], pass_fds=[job.alive],
-                                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                 env={k: v for k, v in os.environ.items() if k not in (LANE, JOB, TAG, OWNER)})
+                subprocess.Popen(
+                    [*scope, sys.executable, __file__, "supervise", job_id, str(job.alive)],
+                    pass_fds=[job.alive],
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                    env={k: v for k, v in os.environ.items() if k not in (LANE, JOB, TAG, OWNER)},
+                )
             os.close(job.alive)  # Only the supervisor holds the lock now.
     print(job_id, flush=True)
     return wait([job_id], None) if args.wait else 0
@@ -1053,7 +1223,13 @@ def submit(args):
 
 def age(since):
     seconds = max(0, time.time() - since)
-    return f"{seconds:.0f} s" if seconds < 100 else f"{seconds / 60:.0f} min" if seconds < 6000 else f"{seconds / 3600:.1f} h"
+    return (
+        f"{seconds:.0f} s"
+        if seconds < 100
+        else f"{seconds / 60:.0f} min"
+        if seconds < 6000
+        else f"{seconds / 3600:.1f} h"
+    )
 
 
 def wait(job_ids, timeout):
@@ -1071,7 +1247,10 @@ def wait(job_ids, timeout):
                 (STATE / "jobs" / job_id / "waited").touch()
             if seen.get(job_id) != (news := (state["status"], state["reason"])):
                 seen[job_id] = news
-                print(f"{time.strftime('%H:%M:%S')} {job_id} {state['label']}: {state['status']}, {state['reason']}", flush=True)
+                print(
+                    f"{time.strftime('%H:%M:%S')} {job_id} {state['label']}: {state['status']}, {state['reason']}",
+                    flush=True,
+                )
             if state["status"] not in ("queued", "running"):
                 job_ids.remove(job_id)
                 code = max(code, state["exit"])
@@ -1080,7 +1259,7 @@ def wait(job_ids, timeout):
         if job_ids and time.monotonic() > deadline:
             print(f"bench: still going. Run again: bench.py wait {' '.join(job_ids)}", flush=True)
             return GOING
-        time.sleep(.5 if job_ids else 0)
+        time.sleep(0.5 if job_ids else 0)
     return code
 
 
@@ -1093,11 +1272,16 @@ def status():
         print(f"{s['status']:8}{lane} {s['id']} {s['label']}, {Path(s['owner']).name}, for {age(since)}: {s['reason']}")
     if not jobs:
         print("The bench is idle.")
-    ended = [load(p.parent.name) for p in sorted((STATE / "jobs").glob("*/state.json"))
-             if not (STATE / "active" / p.parent.name).exists()][-5:]
+    ended = [
+        load(p.parent.name)
+        for p in sorted((STATE / "jobs").glob("*/state.json"))
+        if not (STATE / "active" / p.parent.name).exists()
+    ][-5:]
     for s in ended:
-        print(f"{s['status']:15} {s['id']} {s['label']}, {Path(s['owner']).name}, {age(s.get('ended', s['submitted']))} ago, "
-              f"waited {s.get('waited_s', 0):.0f} s: {s['reason']}")
+        print(
+            f"{s['status']:15} {s['id']} {s['label']}, {Path(s['owner']).name}, {age(s.get('ended', s['submitted']))} ago, "
+            f"waited {s.get('waited_s', 0):.0f} s: {s['reason']}"
+        )
     return 0
 
 
@@ -1114,7 +1298,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     kinds = commands.add_parser("submit", help="queue a title run").add_subparsers(dest="kind", required=True)
-    for kind, text in (("shots", "capture frames, and compare them with --base"), ("time", "measure frames, and compare them with --base")):
+    for kind, text in (
+        ("shots", "capture frames, and compare them with --base"),
+        ("time", "measure frames, and compare them with --base"),
+    ):
         p = kinds.add_parser(kind, help=text)
         p.add_argument("title")
         p.add_argument("--host", type=Path, default=REPO / "build/recomp/host/cafe", help="the build to test")
@@ -1161,7 +1348,10 @@ def main():
         return 0
     if args.command == "debug":
         with locked(), (STATE / "debug.log").open("a") as log:
-            log.write(json.dumps(dict(at=time.strftime("%F %T"), owner=worktree(), reason=args.reason, command=args.argv)) + "\n")
+            log.write(
+                json.dumps(dict(at=time.strftime("%F %T"), owner=worktree(), reason=args.reason, command=args.argv))
+                + "\n"
+            )
         return hold("debug", args.argv, False, args.limit * 60, {JOB: "debug"})
     return hold(Path(args.argv[0]).name, args.argv, args.timed, args.limit * 60, {})
 

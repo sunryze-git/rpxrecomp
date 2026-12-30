@@ -69,12 +69,13 @@ static void test_network_time(const fs::path &root) {
 }
 
 // nn.xml as the processes left it after a format, without NIM's items.
-static const char *const kAfterFormat = "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n"
-                                        "<nn type=\"complex\"> \n"
-                                        "  <boss type=\"complex\"> \n"
-                                        "    <bgdl_testmode_enabled type=\"unsignedByte\" length=\"1\" access=\"777\">0</bgdl_testmode_enabled></boss>\n"
-                                        "\n"
-                                        "</nn>\n";
+static const char *const kAfterFormat =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n"
+    "<nn type=\"complex\"> \n"
+    "  <boss type=\"complex\"> \n"
+    "    <bgdl_testmode_enabled type=\"unsignedByte\" length=\"1\" access=\"777\">0</bgdl_testmode_enabled></boss>\n"
+    "\n"
+    "</nn>\n";
 
 int main() {
     const char *temp = getenv("TMPDIR");
@@ -107,7 +108,8 @@ int main() {
     assert(ucdb().read(kUpdate, 1) == std::vector<uint8_t>{1});
     std::string text = slurp(nn);
     assert(text.find("<bgdl_testmode_enabled") != std::string::npos);
-    assert(text.find("<push_delivery_enabled type=\"unsignedByte\" length=\"1\">0</push_delivery_enabled>") != std::string::npos);
+    assert(text.find("<push_delivery_enabled type=\"unsignedByte\" length=\"1\">0</push_delivery_enabled>") !=
+           std::string::npos);
 
     UcDb disk(slc.string());
     assert(disk.contains("ums.keep_alive") && disk.read("ums.keep_alive", 1)[0] == 0);
@@ -123,7 +125,8 @@ int main() {
         assert(disk.get_u32(prefix + "wl0.if_mtu") == 1400 && disk.get_u32(prefix + "eth0.if_mtu") == 1400);
         assert(disk.read(prefix + "eth_cfg.negotiation", 2) == (std::vector<uint8_t>{0, 2}));
         assert(disk.read(prefix + "proxy.port", 2) == (std::vector<uint8_t>{0, 80}));
-        assert(disk.contains(prefix + "wifi.config.manual.ssid") && disk.contains(prefix + "aoss.config3.privacy.s.aes.key"));
+        assert(disk.contains(prefix + "wifi.config.manual.ssid") &&
+               disk.contains(prefix + "aoss.config3.privacy.s.aes.key"));
     }
     assert(!fs::exists(nn.parent_path() / "NETCfg6.xml"));
 

@@ -1,4 +1,5 @@
 """Exercise the deadline and phase summary without console files or a GPU."""
+
 import json
 import os
 from pathlib import Path
@@ -23,10 +24,25 @@ for frame in range(3):
 time.sleep(10)
 """)
             output = subprocess.check_output(
-                [sys.executable, runner, "fake.so", "--cold", "--host", host,
-                 "--target", sys.executable, "--seconds", "0.5", "--loading", "0"],
-                timeout=4, text=True, env={k: v for k, v in os.environ.items() if k != "CAFE_BENCH_LANE"} |
-                {"RECOMP_BENCH_DIR": f"{tmp}/none"})
+                [
+                    sys.executable,
+                    runner,
+                    "fake.so",
+                    "--cold",
+                    "--host",
+                    host,
+                    "--target",
+                    sys.executable,
+                    "--seconds",
+                    "0.5",
+                    "--loading",
+                    "0",
+                ],
+                timeout=4,
+                text=True,
+                env={k: v for k, v in os.environ.items() if k != "CAFE_BENCH_LANE"}
+                | {"RECOMP_BENCH_DIR": f"{tmp}/none"},
+            )
             summary = json.loads(output)
             self.assertIsNone(summary["loading"])
             self.assertEqual(summary["startup_stages"], 2)

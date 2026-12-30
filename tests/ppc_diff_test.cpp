@@ -20,12 +20,9 @@ static uint64_t next_u64(void) {
 static uint32_t next_u32(void) { return (uint32_t)next_u64(); }
 
 static const uint32_t kIntEdges[] = {
-    0x00000000u, 0x00000001u, 0xFFFFFFFFu, 0x00000002u, 0xFFFFFFFEu,
-    0x7FFFFFFFu, 0x80000000u, 0x80000001u, 0x7FFFFFFEu,
-    0x00007FFFu, 0x00008000u, 0x0000FFFFu, 0x00010000u,
-    0x0000007Fu, 0x00000080u, 0x000000FFu,
-    0x55555555u, 0xAAAAAAAAu, 0x12345678u, 0xFEDCBA98u,
-    0x0000001Fu, 0x00000020u, 0x00000021u, 0x0000003Fu, 0x00000040u,
+    0x00000000u, 0x00000001u, 0xFFFFFFFFu, 0x00000002u, 0xFFFFFFFEu, 0x7FFFFFFFu, 0x80000000u, 0x80000001u, 0x7FFFFFFEu,
+    0x00007FFFu, 0x00008000u, 0x0000FFFFu, 0x00010000u, 0x0000007Fu, 0x00000080u, 0x000000FFu, 0x55555555u, 0xAAAAAAAAu,
+    0x12345678u, 0xFEDCBA98u, 0x0000001Fu, 0x00000020u, 0x00000021u, 0x0000003Fu, 0x00000040u,
 };
 
 static const uint64_t kDoubleEdges[] = {
@@ -59,18 +56,14 @@ static const uint64_t kDoubleEdges[] = {
 };
 
 static const uint32_t kSingleEdges[] = {
-    0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u,
-    0x40200000u, 0xC0200000u, 0x3F000000u, 0xBF000000u,
-    0x00800000u, 0x00080000u, 0x00000001u, 0x80000001u,
-    0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u,
-    0x7FC00000u, 0x7F800001u, 0xFF800002u,
+    0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x40200000u, 0xC0200000u, 0x3F000000u,
+    0xBF000000u, 0x00800000u, 0x00080000u, 0x00000001u, 0x80000001u, 0x7F7FFFFFu, 0xFF7FFFFFu,
+    0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F800001u, 0xFF800002u,
 };
 
 static double pick_double(uint32_t iter, int single_only) {
     if (single_only) {
-        uint32_t bits = (iter < sizeof(kSingleEdges) / sizeof(kSingleEdges[0]))
-                            ? kSingleEdges[iter]
-                            : next_u32();
+        uint32_t bits = (iter < sizeof(kSingleEdges) / sizeof(kSingleEdges[0])) ? kSingleEdges[iter] : next_u32();
         return ref_single_to_double(bits);
     }
     if (iter < sizeof(kDoubleEdges) / sizeof(kDoubleEdges[0])) {
@@ -106,56 +99,51 @@ static int fp_equal(double a, double b, uint32_t flags) {
     return 0;
 }
 
-static int compare_states(const char *case_name, uint32_t iter, const PPCContext *got,
-                          const PPCContext *want, const uint8_t *got_mem, const uint8_t *want_mem,
-                          uint32_t flags) {
+static int compare_states(const char *case_name, uint32_t iter, const PPCContext *got, const PPCContext *want,
+                          const uint8_t *got_mem, const uint8_t *want_mem, uint32_t flags) {
     for (int i = 0; i < 32; i++) {
         if (got->r[i] != want->r[i]) {
-            fprintf(stderr, "FAIL %s [iter %u]: r%d recomp=0x%08X ref=0x%08X\n",
-                    case_name, iter, i, got->r[i], want->r[i]);
+            fprintf(stderr, "FAIL %s [iter %u]: r%d recomp=0x%08X ref=0x%08X\n", case_name, iter, i, got->r[i],
+                    want->r[i]);
             return 0;
         }
     }
     for (int i = 0; i < 32; i++) {
         if (!fp_equal(got->f[i], want->f[i], flags)) {
-            fprintf(stderr, "FAIL %s [iter %u]: f%d recomp=0x%016llX ref=0x%016llX\n",
-                    case_name, iter, i,
-                    (unsigned long long)ref_f64_bits(got->f[i]),
-                    (unsigned long long)ref_f64_bits(want->f[i]));
+            fprintf(stderr, "FAIL %s [iter %u]: f%d recomp=0x%016llX ref=0x%016llX\n", case_name, iter, i,
+                    (unsigned long long)ref_f64_bits(got->f[i]), (unsigned long long)ref_f64_bits(want->f[i]));
             return 0;
         }
         if (!fp_equal(got->p1[i], want->p1[i], flags)) {
-            fprintf(stderr, "FAIL %s [iter %u]: ps%d recomp=0x%016llX ref=0x%016llX\n",
-                    case_name, iter, i,
-                    (unsigned long long)ref_f64_bits(got->p1[i]),
-                    (unsigned long long)ref_f64_bits(want->p1[i]));
+            fprintf(stderr, "FAIL %s [iter %u]: ps%d recomp=0x%016llX ref=0x%016llX\n", case_name, iter, i,
+                    (unsigned long long)ref_f64_bits(got->p1[i]), (unsigned long long)ref_f64_bits(want->p1[i]));
             return 0;
         }
     }
     for (int i = 0; i < 8; i++) {
         if (got->cr[i] != want->cr[i]) {
-            fprintf(stderr, "FAIL %s [iter %u]: cr%d recomp=0x%X ref=0x%X\n",
-                    case_name, iter, i, got->cr[i], want->cr[i]);
+            fprintf(stderr, "FAIL %s [iter %u]: cr%d recomp=0x%X ref=0x%X\n", case_name, iter, i, got->cr[i],
+                    want->cr[i]);
             return 0;
         }
     }
-    if (got->so != want->so || got->ov != want->ov || got->ca != want->ca ||
-        got->xer_count != want->xer_count) {
+    if (got->so != want->so || got->ov != want->ov || got->ca != want->ca || got->xer_count != want->xer_count) {
         fprintf(stderr, "FAIL %s [iter %u]: XER recomp=(so=%u ov=%u ca=%u cnt=%u) ref=(so=%u ov=%u ca=%u cnt=%u)\n",
-                case_name, iter, got->so, got->ov, got->ca, got->xer_count,
-                want->so, want->ov, want->ca, want->xer_count);
+                case_name, iter, got->so, got->ov, got->ca, got->xer_count, want->so, want->ov, want->ca,
+                want->xer_count);
         return 0;
     }
     if (got->lr != want->lr || got->ctr != want->ctr || got->fpscr != want->fpscr) {
-        fprintf(stderr, "FAIL %s [iter %u]: SPR recomp=(lr=0x%08X ctr=0x%08X fpscr=0x%08X) ref=(lr=0x%08X ctr=0x%08X fpscr=0x%08X)\n",
-                case_name, iter, got->lr, got->ctr, got->fpscr,
-                want->lr, want->ctr, want->fpscr);
+        fprintf(
+            stderr,
+            "FAIL %s [iter %u]: SPR recomp=(lr=0x%08X ctr=0x%08X fpscr=0x%08X) ref=(lr=0x%08X ctr=0x%08X fpscr=0x%08X)\n",
+            case_name, iter, got->lr, got->ctr, got->fpscr, want->lr, want->ctr, want->fpscr);
         return 0;
     }
     for (int i = 0; i < 8; i++) {
         if (got->gqr[i] != want->gqr[i]) {
-            fprintf(stderr, "FAIL %s [iter %u]: gqr%d recomp=0x%08X ref=0x%08X\n",
-                    case_name, iter, i, got->gqr[i], want->gqr[i]);
+            fprintf(stderr, "FAIL %s [iter %u]: gqr%d recomp=0x%08X ref=0x%08X\n", case_name, iter, i, got->gqr[i],
+                    want->gqr[i]);
             return 0;
         }
     }
@@ -173,8 +161,8 @@ static int compare_states(const char *case_name, uint32_t iter, const PPCContext
                             continue;
                         }
                     }
-                    fprintf(stderr, "FAIL %s [iter %u]: mem[0x%04X] recomp=0x%02X ref=0x%02X\n",
-                            case_name, iter, off, got_mem[off], want_mem[off]);
+                    fprintf(stderr, "FAIL %s [iter %u]: mem[0x%04X] recomp=0x%02X ref=0x%02X\n", case_name, iter, off,
+                            got_mem[off], want_mem[off]);
                     return 0;
                 }
             }
@@ -189,8 +177,7 @@ static uint8_t *const g_recomp_mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
 static void seed_mem(uint32_t iter) {
     for (uint32_t off = 0; off < MEM_WIN_END; off += 4u) {
         uint32_t v = (off >= 0x1000u && off < 0x1080u &&
-                      ((off - 0x1000u) >> 2) < sizeof(kSingleEdges) / sizeof(kSingleEdges[0]) &&
-                      (iter & 1u) == 0u)
+                      ((off - 0x1000u) >> 2) < sizeof(kSingleEdges) / sizeof(kSingleEdges[0]) && (iter & 1u) == 0u)
                          ? kSingleEdges[(off - 0x1000u) >> 2]
                          : next_u32();
         ref_w32(g_recomp_mem, off, v);
@@ -287,16 +274,14 @@ static unsigned long run_standard_cases(void) {
             fesetround(FE_TONEAREST);
 
             if (host_rm != kRoundingModes[recomp.fpscr & 3u]) {
-                fprintf(stderr, "FAIL %s [iter %u]: host fegetround()=%d != expected for fpscr=0x%08X\n",
-                        dc->name, iter, host_rm, recomp.fpscr);
+                fprintf(stderr, "FAIL %s [iter %u]: host fegetround()=%d != expected for fpscr=0x%08X\n", dc->name,
+                        iter, host_rm, recomp.fpscr);
                 exit(1);
             }
 
-            ref_run_program(&ref, self_list, 1, g_ref_mem, base, entry, dc->words,
-                            dc->word_count);
+            ref_run_program(&ref, self_list, 1, g_ref_mem, base, entry, dc->words, dc->word_count);
 
-            if (!compare_states(dc->name, iter, &recomp, &ref.ctx, g_recomp_mem, g_ref_mem,
-                                dc->flags)) {
+            if (!compare_states(dc->name, iter, &recomp, &ref.ctx, g_recomp_mem, g_ref_mem, dc->flags)) {
                 exit(1);
             }
             checks++;
@@ -345,11 +330,9 @@ static unsigned long run_setjmp_cases(void) {
             RefCpu *self_list[1] = {&ref};
 
             dc->fn(&recomp);
-            ref_run_program(&ref, self_list, 1, g_ref_mem, dc->base, dc->entry, dc->words,
-                            dc->word_count);
+            ref_run_program(&ref, self_list, 1, g_ref_mem, dc->base, dc->entry, dc->words, dc->word_count);
 
-            if (!compare_states(dc->name, iter, &recomp, &ref.ctx, g_recomp_mem, g_ref_mem,
-                                dc->flags)) {
+            if (!compare_states(dc->name, iter, &recomp, &ref.ctx, g_recomp_mem, g_ref_mem, dc->flags)) {
                 exit(1);
             }
             checks++;
@@ -358,8 +341,7 @@ static unsigned long run_setjmp_cases(void) {
     return checks;
 }
 
-static void step_pair_op(PPCContext *rc, RefCpu *ref_cpu, RefCpu **peers, unsigned peer_count,
-                         const DiffCase &op,
+static void step_pair_op(PPCContext *rc, RefCpu *ref_cpu, RefCpu **peers, unsigned peer_count, const DiffCase &op,
                          uint32_t base_r3, uint32_t off_r4, uint32_t val_r5, uint8_t so) {
     rc->r[3] = base_r3;
     rc->r[4] = off_r4;
@@ -437,12 +419,10 @@ static unsigned long run_reservation_interleaving(void) {
 
                 char label[64];
                 snprintf(label, sizeof label, "reserve_interleave_s%u_so%u", scenario, so);
-                if (!compare_states(label, rep, &a_rec, &a_ref.ctx, g_recomp_mem, g_ref_mem,
-                                    DIFF_FLAG_MEM)) {
+                if (!compare_states(label, rep, &a_rec, &a_ref.ctx, g_recomp_mem, g_ref_mem, DIFF_FLAG_MEM)) {
                     exit(1);
                 }
-                if (!compare_states(label, rep, &b_rec, &b_ref.ctx, g_recomp_mem, g_ref_mem,
-                                    DIFF_FLAG_MEM)) {
+                if (!compare_states(label, rep, &b_rec, &b_ref.ctx, g_recomp_mem, g_ref_mem, DIFF_FLAG_MEM)) {
                     exit(1);
                 }
                 checks++;
@@ -462,7 +442,6 @@ int main() {
     unsigned long jmp_checks = run_setjmp_cases();
     unsigned long res_checks = run_reservation_interleaving();
     printf("ppc_diff_test: PASS (%u cases, %lu checks: %lu standard, %lu setjmp, %lu reserve-interleave)\n",
-           g_diff_case_count, std_checks + jmp_checks + res_checks,
-           std_checks, jmp_checks, res_checks);
+           g_diff_case_count, std_checks + jmp_checks + res_checks, std_checks, jmp_checks, res_checks);
     return 0;
 }

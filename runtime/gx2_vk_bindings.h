@@ -9,7 +9,9 @@
 namespace gx2::vk {
 
 class Recorder;
-struct Capacity { uint32_t images, samplers; };
+struct Capacity {
+    uint32_t images, samplers;
+};
 Capacity descriptor_capacity(const VkPhysicalDeviceVulkan12Properties &limits);
 bool fits_push_textures(const VkPhysicalDeviceVulkan12Properties &limits, Capacity capacity);
 bool prefer_push_descriptors(VkDriverId driver, std::string_view mode);
@@ -29,6 +31,7 @@ class Bindings {
             return size_t(h ^ (h >> 29));
         }
     };
+
 public:
     static constexpr uint32_t kInvalidSlot = UINT32_MAX;
     class Handle {
@@ -37,14 +40,17 @@ public:
         // Low word is the index. Each recorder pins it once until submission.
         static constexpr uint64_t pin = uint64_t{1} << 32;
         std::atomic<uint64_t> state{kInvalidSlot};
+
     public:
         uint32_t index() const { return uint32_t(state.load(std::memory_order_relaxed)); }
     };
-    static constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
-                                                 VK_SHADER_STAGE_COMPUTE_BIT;
+    static constexpr VkShaderStageFlags stages =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
     static constexpr VkDescriptorBindingFlags image_flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-    static constexpr VkDescriptorBindingFlags sampler_flags = image_flags | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+                                                            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                                                            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    static constexpr VkDescriptorBindingFlags sampler_flags =
+        image_flags | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
     class Slot {
         friend class Bindings;
         Bindings &owner;
@@ -52,6 +58,7 @@ public:
         Key key;
         std::shared_ptr<void> resource;
         Slot(Bindings &owner, uint32_t binding, Key key, uint32_t index, std::shared_ptr<void> resource);
+
     public:
         const uint32_t index;
         uint32_t binding_kind() const { return binding; }
@@ -83,7 +90,10 @@ private:
     };
     std::array<std::vector<Persistent>, 2> persistent;
     std::array<uint32_t, 2> cursor{};
-    struct Retired { uint32_t binding, index; uint64_t timeline; };
+    struct Retired {
+        uint32_t binding, index;
+        uint64_t timeline;
+    };
     std::vector<Retired> retired;
     void make_room(uint32_t binding, Recorder &recorder);
     void update(uint32_t binding, uint32_t index, const VkDescriptorImageInfo &info);
@@ -94,6 +104,7 @@ private:
     void finish_slots(Recorder &recorder, uint64_t timeline);
     Ref write(uint32_t binding, VkDescriptorImageInfo descriptor, std::shared_ptr<void> owner, Recorder &recorder);
     explicit Bindings(Device &dev) : device(dev) {}
+
 public:
     VkDescriptorSetLayout bindless{}, conversion{}, fragment{};
     VkPipelineLayout graphics{}, compute{};
@@ -106,10 +117,10 @@ public:
     // A cached handle stays at a stable address until release. Raw indices are caller-owned.
     uint32_t acquire_image_slot(VkImageView view, VkImageLayout layout, Recorder &recorder, Handle *handle = nullptr);
     uint32_t acquire_sampler_slot(VkSampler sampler, Recorder &recorder, Handle *handle = nullptr);
-    void release_image_slot(uint32_t index) { release(0,index,nullptr); }
-    void release_sampler_slot(uint32_t index) { release(1,index,nullptr); }
-    void release_image_slot(Handle &handle) { release(0,handle.index(),&handle); }
-    void release_sampler_slot(Handle &handle) { release(1,handle.index(),&handle); }
+    void release_image_slot(uint32_t index) { release(0, index, nullptr); }
+    void release_sampler_slot(uint32_t index) { release(1, index, nullptr); }
+    void release_image_slot(Handle &handle) { release(0, handle.index(), &handle); }
+    void release_sampler_slot(Handle &handle) { release(1, handle.index(), &handle); }
     void mark_image_slot_used(uint32_t index, uint64_t timeline);
     Ref image(VkImageView view, VkImageLayout layout, std::shared_ptr<void> owner, Recorder &recorder);
     Ref sampler(VkSampler handle, std::shared_ptr<void> owner, Recorder &recorder);

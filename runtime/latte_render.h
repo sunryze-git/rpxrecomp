@@ -8,7 +8,9 @@
 #include <utility>
 #include <vector>
 
-namespace avm { struct ScanBuffer; }
+namespace avm {
+struct ScanBuffer;
+}
 
 namespace latte {
 class Processor;
@@ -20,9 +22,8 @@ inline bool render_enabled() {
     return !value || value[0] != '0' || value[1] != '\0';
 }
 inline uint8_t texture_cache_slot(const uint32_t *words) {
-    uint32_t hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^
-                    (words[2] * 0xC2B2AE35u) ^ words[3] ^ (words[4] * 0x27D4EB2Fu) ^
-                    (words[5] * 0x165667B1u) ^ (words[6] * 0xD3A2646Du);
+    uint32_t hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^ (words[2] * 0xC2B2AE35u) ^ words[3] ^
+                    (words[4] * 0x27D4EB2Fu) ^ (words[5] * 0x165667B1u) ^ (words[6] * 0xD3A2646Du);
     hash ^= hash >> 16;
     hash *= 0x85EBCA6Bu;
     return uint8_t(hash ^ (hash >> 13));
@@ -59,15 +60,16 @@ void reset_occlusion();
 // What a recorded stream needs to know about the targets drawn before it. Their pixels are in guest memory.
 struct SavedTarget {
     enum Kind : uint32_t {
-        Color, Depth,     // an image of the renderer
+        Color,
+        Depth,            // an image of the renderer
         Described,        // the layout that a scan-out or resolve of this address uses
         MultisampleDepth, // an address without a layout
         Count
     } kind;
     uint32_t address;
-    std::array<uint32_t, 29> surface; // a gx2::Surface
+    std::array<uint32_t, 29> surface;                  // a gx2::Surface
     std::vector<std::pair<uint32_t, uint32_t>> planes; // the drawn mips and layers of an image
-    uint64_t reload = 0; // the planes of an image that the CPU has written over since
+    uint64_t reload = 0;                               // the planes of an image that the CPU has written over since
 };
 // Writes what the GPU has drawn to guest memory.
 std::vector<SavedTarget> store_targets();

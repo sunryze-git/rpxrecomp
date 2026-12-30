@@ -69,13 +69,15 @@ struct MouseCapture::Wayland {
             [](void *data, zwp_locked_pointer_v1 *) { static_cast<MouseCapture *>(data)->setHeld(true); },
             [](void *data, zwp_locked_pointer_v1 *) { static_cast<MouseCapture *>(data)->setHeld(false); }};
         zwp_locked_pointer_v1_add_listener(lock, &lock_listener, owner);
-        zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_double(home.x()), wl_fixed_from_double(home.y()));
+        zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_double(home.x()),
+                                                       wl_fixed_from_double(home.y()));
         relative = zwp_relative_pointer_manager_v1_get_relative_pointer(found.relative, app->pointer());
-        static const zwp_relative_pointer_v1_listener relative_listener{
-            [](void *data, zwp_relative_pointer_v1 *, uint32_t, uint32_t, wl_fixed_t, wl_fixed_t, wl_fixed_t dx, wl_fixed_t dy) {
-                auto *owner = static_cast<MouseCapture *>(data);
-                if (owner->held) owner->moved(float(wl_fixed_to_double(dx)), float(wl_fixed_to_double(dy)));
-            }};
+        static const zwp_relative_pointer_v1_listener relative_listener{[](void *data, zwp_relative_pointer_v1 *,
+                                                                           uint32_t, uint32_t, wl_fixed_t, wl_fixed_t,
+                                                                           wl_fixed_t dx, wl_fixed_t dy) {
+            auto *owner = static_cast<MouseCapture *>(data);
+            if (owner->held) owner->moved(float(wl_fixed_to_double(dx)), float(wl_fixed_to_double(dy)));
+        }};
         zwp_relative_pointer_v1_add_listener(relative, &relative_listener, owner);
         return true;
     }

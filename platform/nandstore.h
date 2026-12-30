@@ -1,14 +1,14 @@
 // The virtual NAND on disk and its save backups, and the commands that create the NAND, pull the console
 // dump and build titles from it (rpxrecomp, tar and scripts/setup.sh). One command runs at a time.
 #pragma once
-#include "buildprogress.h"
 #include "../runtime/title_source.h"
+#include "buildprogress.h"
 #include "jobmanager.h"
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QObject>
-#include <QElapsedTimer>
 #include <QProcess>
 #include <QSet>
 #include <QTimer>
@@ -93,7 +93,8 @@ class NandStore : public QObject {
     Q_PROPERTY(QVariantList tasks READ tasks NOTIFY changed)
     Q_PROPERTY(QString pendingPlay READ pendingPlay NOTIFY changed)
     Q_PROPERTY(bool sessionActive READ sessionActive WRITE setSessionActive NOTIFY changed)
-    // The running command (verify, init, reset, backup, restore, tickets, pull, download, build, rebuild, import or play), or empty.
+    // The running command (verify, init, reset, backup, restore, tickets, pull, download, build, rebuild, import or
+    // play), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
     // The title whose saves the running or last backup or restore is about, or empty for every title's.
     Q_PROPERTY(QString backupId READ backupId NOTIFY changed)
@@ -198,7 +199,9 @@ public:
     bool downloadFirmware() const { return download_firmware; }
     bool dumpChanged() const { return !storage_dump.isEmpty() && storage_dump != dumps; }
     bool firmwareWrong() const { return firmware_wrong; }
-    bool firmwareDownloaded() const { return firmware_ready && firmware.startsWith(QDir::cleanPath(kept) + "/download-"); }
+    bool firmwareDownloaded() const {
+        return firmware_ready && firmware.startsWith(QDir::cleanPath(kept) + "/download-");
+    }
     bool firmwareCopyDiffers() const { return copy_differs; }
     QString nandProblem() const { return nand_problem; }
     int systemTotal() const { return system_total; }
@@ -259,7 +262,8 @@ public:
     // The running Cafe program. Tests replace it.
     static inline QString program;
     // Moves a folder. Tests make it fail.
-    static inline std::function<bool(const QString &, const QString &)> move = [](const QString &from, const QString &to) { return QDir().rename(from, to); };
+    static inline std::function<bool(const QString &, const QString &)> move =
+        [](const QString &from, const QString &to) { return QDir().rename(from, to); };
 
     // Swaps two folders in one step, where the system can. Tests make it fail.
     static bool swapFolders(const QString &one, const QString &other);
@@ -374,7 +378,8 @@ private:
     void buildInstalled(const QByteArray &report);
     // Builds IOSU and root first if they cannot run, then the title. `then` follows both.
     // `compiled` says that the title itself can stay as it is.
-    void buildGame(const QString &job, const QString &id, const QString &name, bool compiled, std::function<void()> then);
+    void buildGame(const QString &job, const QString &id, const QString &name, bool compiled,
+                   std::function<void()> then);
     void buildTitleBundle(const QString &job, const QString &id, const QString &name, std::function<void()> then);
     // What to prepare the shaders of a game in, or nothing when they are left out.
     std::optional<QProcessEnvironment> shadersFor(const QString &id) const;
@@ -405,7 +410,8 @@ private:
     QString backupFile(const QString &label) const;
     const bool keep_firmware;
     const QString kept; // the folder with Cafe's own dumps
-    QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, chosen_firmware, firmware, running, status, ended, outcome;
+    QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, chosen_firmware, firmware,
+        running, status, ended, outcome;
     // The title a command builds.
     QDateTime backed_up; // when the last backup was made
     QString building, building_name, backup_id, listed_id;
@@ -416,22 +422,23 @@ private:
     // The dump that was chosen when the storage was there first, once another one is.
     QString storage_dump;
     // firmware is the chosen one, or Cafe's copy while that is gone.
-    QString keys, keys_status, settings_status, chosen_region, found_region, download_state, download_title, download_to;
+    QString keys, keys_status, settings_status, chosen_region, found_region, download_state, download_title,
+        download_to;
     QStringList download_missing;
     QSet<QString> saved_titles; // the IDs of those that are in download_to
     int ticket_games = 0, download_total = 0, new_tickets = 0;
-    bool keys_ready = false, settings_ready = false, download_firmware = false,
-         keys_rejected = false, keys_fit = false; // what the running download found
+    bool keys_ready = false, settings_ready = false, download_firmware = false, keys_rejected = false,
+         keys_fit = false; // what the running download found
     QByteArray firmware_identity, firmware_hash, compared_copy;
     QString dump_status, firmware_status, nand_problem, stale_bundle, stale_id, stale_name, system_unavailable;
     // Which of iosu and root can run, and the IDs of the titles that can.
     QStringList ready_parts;
     QList<quint64> ready_titles;
     bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,
-         firmware_ready = false, firmware_wrong = false, copy_differs = false, needs_restart = false,
-         success = false, canceled = false, hidden = false, for_running = false,
-         subject = false, // the title itself is compiling, not what it needs
-         preparing = false; // and now its shaders
+         firmware_ready = false, firmware_wrong = false, copy_differs = false, needs_restart = false, success = false,
+         canceled = false, hidden = false, for_running = false,
+         subject = false,                        // the title itself is compiling, not what it needs
+        preparing = false;                       // and now its shaders
     QByteArray program_identity, verified_state; // the storage when the last verify started
     QFile started_program;
     std::unique_ptr<QFile> checked_program;
@@ -441,7 +448,7 @@ private:
     int installed = 0, game_count = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
     QProcess *process = nullptr, *lister = nullptr;
     qint64 process_id = 0; // of the last command
-    QString unfinished; // a file or folder that is complete only when the running command ends well
+    QString unfinished;    // a file or folder that is complete only when the running command ends well
     BuildProgress progress;
     QElapsedTimer clock;
     QTimer ticker;

@@ -12,9 +12,12 @@ S = SENTINEL
 
 
 def target_case(console, host):
-    return compare_case({"readbacks": []}, {"regions": []},
-                        {"width": 2, "target": console, "readback": b""},
-                        {"target": host, "readback": b""})
+    return compare_case(
+        {"readbacks": []},
+        {"regions": []},
+        {"width": 2, "target": console, "readback": b""},
+        {"target": host, "readback": b""},
+    )
 
 
 class TargetPixels(unittest.TestCase):

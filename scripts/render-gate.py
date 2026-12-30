@@ -146,12 +146,7 @@ def default_nand() -> Path:
 
 
 def check_prerequisites(
-    host: Path,
-    bundles_dir: Path,
-    iosu_so: Path,
-    root_dir: Path,
-    nand_dir: Path,
-    selected: list[TitleSpec],
+    host: Path, bundles_dir: Path, iosu_so: Path, root_dir: Path, nand_dir: Path, selected: list[TitleSpec]
 ) -> list[str]:
     missing: list[str] = []
     if not host.is_file():
@@ -229,9 +224,7 @@ def run_title(
             proc = subprocess.run(cmd, env=env, stdout=out_f, stderr=err_f)
         if proc.returncode != 0:
             tail = stderr_path.read_text(errors="replace").splitlines()[-10:]
-            raise RuntimeError(
-                f"{spec.name} exited with code {proc.returncode}: " + " | ".join(tail[-3:])
-            )
+            raise RuntimeError(f"{spec.name} exited with code {proc.returncode}: " + " | ".join(tail[-3:]))
 
     for screen in ("tv", "drc"):
         shot = title_out / f"shot_{screen}.png"
@@ -243,11 +236,7 @@ def run_title(
     return stats
 
 
-def compare_title(
-    spec: TitleSpec,
-    baseline_dir: Path,
-    candidate_dir: Path,
-) -> tuple[bool, list[str]]:
+def compare_title(spec: TitleSpec, baseline_dir: Path, candidate_dir: Path) -> tuple[bool, list[str]]:
     ok_all = True
     details: list[str] = []
     for screen, tol in spec.tolerances.items():
@@ -362,9 +351,7 @@ def main(argv: list[str] | None = None) -> int:
             if not ok:
                 failed_titles.append(f"{spec.name}(diff)")
 
-    timing_summary = " | ".join(
-        f"{name} {format_timing(timings[name])}" for name in names if name in timings
-    )
+    timing_summary = " | ".join(f"{name} {format_timing(timings[name])}" for name in names if name in timings)
     if failed_titles:
         print(f"RENDER GATE: FAIL ({', '.join(failed_titles)}) | {timing_summary}")
         return 1
@@ -380,5 +367,6 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     import bench
+
     bench.enter()
     raise SystemExit(main())

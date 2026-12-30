@@ -56,7 +56,8 @@ void check_expanded_formats() {
             gx2::write_level(s, level, 0, gx2::read_level(linear, level, 0, w, h));
             if (!level) {
                 for (unsigned i = 0; i < 3; ++i)
-                    assert(!std::memcmp(ppc_mem + s.image + c.offsets[i], src.data() + (3 * c.x + i) * c.bytes, c.bytes));
+                    assert(
+                        !std::memcmp(ppc_mem + s.image + c.offsets[i], src.data() + (3 * c.x + i) * c.bytes, c.bytes));
             }
             assert(gx2::read_level(s, level, 0, w, h) == src);
             assert(w == (50u >> level) && h == (40u >> level));
@@ -142,34 +143,36 @@ void check_layout() {
 }
 
 void check_dirty_rows() {
-    for (uint32_t mode : {0u,1u,2u,3u,4u,5u,6u,7u,16u})
-    for (uint32_t format : {0x01u,0x1au,0x31u,0x33u,0x05u,0x11u})
-    for (uint32_t swizzle = 0; swizzle < 0x800; swizzle += 0x100) {
-        const bool depth = format == 5 || format == 0x11;
-        const bool volume = swizzle & 0x100;
-        auto s = make_surface({format,mode ? mode : 16,131,97,8,volume ? 2u : 5u,3,depth},0x100000);
-        s.swizzle = swizzle;
-        gx2::calc_surface(s);
-        s.tile_mode = mode;
-        s.mipmaps = 0x200000;
-        for (uint32_t mip = 0; mip < s.mip_levels; ++mip) {
-            const auto info = gx2::surface_level_info(s,mip);
-            const uint32_t base = !mip ? uint32_t(s.image) : s.mipmaps + (mip == 1 ? 0u : uint32_t(s.mip_offsets[mip-1]));
-            const uint32_t slices = volume ? 8 >> mip : 8;
-            for (uint32_t slice = 0; slice < slices; ++slice) {
-                uint32_t width, height;
-                auto old = gx2::read_level(s,mip,slice,width,height,depth);
-                const uint32_t offset = (swizzle / 256 * 4093 + slice * (info.size / info.depth)) % info.size;
-                const uint32_t bytes = std::min(info.size-offset,swizzle & 0x200 ? 8201u : 1u);
-                for (uint32_t i = 0; i < bytes; ++i) ppc_mem[base+offset+i] ^= 0x5a;
-                const auto band = gx2::level_rows(s,mip,slice,offset,bytes);
-                const auto patch = gx2::read_level(s,mip,slice,width,height,depth,band);
-                if (!patch.empty())
-                    std::copy(patch.begin(),patch.end(),old.begin()+size_t(band.first)*width*(info.bpp/8));
-                assert(old == gx2::read_level(s,mip,slice,width,height,depth));
+    for (uint32_t mode : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 16u})
+        for (uint32_t format : {0x01u, 0x1au, 0x31u, 0x33u, 0x05u, 0x11u})
+            for (uint32_t swizzle = 0; swizzle < 0x800; swizzle += 0x100) {
+                const bool depth = format == 5 || format == 0x11;
+                const bool volume = swizzle & 0x100;
+                auto s = make_surface({format, mode ? mode : 16, 131, 97, 8, volume ? 2u : 5u, 3, depth}, 0x100000);
+                s.swizzle = swizzle;
+                gx2::calc_surface(s);
+                s.tile_mode = mode;
+                s.mipmaps = 0x200000;
+                for (uint32_t mip = 0; mip < s.mip_levels; ++mip) {
+                    const auto info = gx2::surface_level_info(s, mip);
+                    const uint32_t base =
+                        !mip ? uint32_t(s.image) : s.mipmaps + (mip == 1 ? 0u : uint32_t(s.mip_offsets[mip - 1]));
+                    const uint32_t slices = volume ? 8 >> mip : 8;
+                    for (uint32_t slice = 0; slice < slices; ++slice) {
+                        uint32_t width, height;
+                        auto old = gx2::read_level(s, mip, slice, width, height, depth);
+                        const uint32_t offset = (swizzle / 256 * 4093 + slice * (info.size / info.depth)) % info.size;
+                        const uint32_t bytes = std::min(info.size - offset, swizzle & 0x200 ? 8201u : 1u);
+                        for (uint32_t i = 0; i < bytes; ++i) ppc_mem[base + offset + i] ^= 0x5a;
+                        const auto band = gx2::level_rows(s, mip, slice, offset, bytes);
+                        const auto patch = gx2::read_level(s, mip, slice, width, height, depth, band);
+                        if (!patch.empty())
+                            std::copy(patch.begin(), patch.end(),
+                                      old.begin() + size_t(band.first) * width * (info.bpp / 8));
+                        assert(old == gx2::read_level(s, mip, slice, width, height, depth));
+                    }
+                }
             }
-        }
-    }
 }
 
 void check_console_tiling() {
@@ -183,7 +186,8 @@ void check_console_tiling() {
             texels.insert(texels.end(), rows.begin(), rows.end());
         }
         if (fnv1a(texels) == c.digest) continue;
-        std::fprintf(stderr, "surface_test: format %#x mode %u shift %u swizzle %#x level %u differs from the console\n",
+        std::fprintf(stderr,
+                     "surface_test: format %#x mode %u shift %u swizzle %#x level %u differs from the console\n",
                      c.format, c.tile_mode, c.shift, c.swizzle, c.level);
         ok = false;
     }
@@ -310,7 +314,7 @@ int main() {
         {0x1f, 4, 1024, 512, 1, 1, 2, false},  {0x23, 2, 512, 512, 1, 1, 1, false},
         {0x31, 4, 2048, 2048, 1, 1, 3, false}, {0x33, 4, 1024, 1024, 1, 1, 1, false},
         {0x1a, 3, 512, 512, 8, 5, 2, false},   {0x1a, 7, 512, 512, 8, 5, 2, true},
-        {0x31, 7, 1024, 1024, 8, 5, 2, false},  {0x23, 7, 256, 256, 4, 5, 1, false},
+        {0x31, 7, 1024, 1024, 8, 5, 2, false}, {0x23, 7, 256, 256, 4, 5, 1, false},
         {0x1a, 4, 1024, 512, 3, 5, 1, false},  {0x11, 4, 1280, 720, 1, 1, 1, true},
     };
     uint32_t address = 0x10000000;
@@ -326,8 +330,8 @@ int main() {
             for (uint32_t slice = 0; slice < slices; ++slice) {
                 uint32_t width, height;
                 const auto bytes = gx2::read_level(s, level, slice, width, height, c.depth_order);
-                std::printf("%x %u %ux%u level %u slice %u: %016llx\n", c.format, c.tile_mode, c.width, c.height,
-                            level, slice, (unsigned long long)fnv1a(bytes));
+                std::printf("%x %u %ux%u level %u slice %u: %016llx\n", c.format, c.tile_mode, c.width, c.height, level,
+                            slice, (unsigned long long)fnv1a(bytes));
                 std::vector<uint8_t> written(bytes.size());
                 for (auto &byte : written) byte = uint8_t(rng());
                 gx2::write_level(s, level, slice, written, c.depth_order);

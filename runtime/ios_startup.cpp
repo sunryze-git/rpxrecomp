@@ -11,7 +11,8 @@ namespace {
 constexpr uint32_t kFsPid = 5, kPadPid = 6, kNetPid = 7, kNimPid = 11;
 
 UcDb::Setting word(const std::string &key, uint32_t value = 0) {
-    return {key, UcType::UnsignedInt, {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)}};
+    return {
+        key, UcType::UnsignedInt, {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)}};
 }
 
 UcDb::Setting half(const std::string &key, uint16_t value = 0) {
@@ -117,9 +118,11 @@ void ios::start_offline_processes(uint32_t recompiled) {
     // PAD writes the paired remotes and Bluetooth firmware version (0x11f41a2c, 0x11f417cc).
     // No remotes are paired. Use the version reported by the dumped console's controller.
     if (!(recompiled & (1u << kPadPid)))
-        db.seed("btStd", {{"devInfo", UcType::HexBinary, std::vector<uint8_t>(0x461)},
-                          {"fwVer", UcType::HexBinary, {2, 5}},
-                          {"devInfoExt", UcType::HexBinary, std::vector<uint8_t>(18)}}, "777");
+        db.seed("btStd",
+                {{"devInfo", UcType::HexBinary, std::vector<uint8_t>(0x461)},
+                 {"fwVer", UcType::HexBinary, {2, 5}},
+                 {"devInfoExt", UcType::HexBinary, std::vector<uint8_t>(18)}},
+                "777");
     if (!(recompiled & (1u << kNetPid))) {
         start_net(db);
         net::save_host_profile();

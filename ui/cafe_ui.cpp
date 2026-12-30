@@ -16,12 +16,12 @@
 #include <QMouseEvent>
 #include <QPlatformSurfaceEvent>
 #include <QPointer>
-#include <QSettings>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
 #include <QQuickStyle>
 #include <QQuickView>
 #include <QScreen>
+#include <QSettings>
 #include <QTimer>
 #include <QVulkanInstance>
 #include <atomic>
@@ -90,7 +90,8 @@ struct QuitWatcher : QObject {
             if (main_view) main_view->rootObject()->setProperty("quitting", true);
         }
         if (event->type() == QEvent::PlatformSurface && object->isWindowType() &&
-            static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
+            static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() ==
+                QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
             GuestView::holdQueue();
         return false;
     }
@@ -112,7 +113,8 @@ struct InputWatcher : QObject {
             break;
         case QEvent::MouseMove:
             // Qt also sends one when the scene changes under a resting mouse.
-            if (const QPointF at = static_cast<QMouseEvent *>(event)->globalPosition(); at != std::exchange(pointer, at))
+            if (const QPointF at = static_cast<QMouseEvent *>(event)->globalPosition();
+                at != std::exchange(pointer, at))
                 preferences->notePointer(true);
             break;
         case QEvent::MouseButtonPress:
@@ -147,7 +149,8 @@ void install_dev_hooks(QQuickView &view, QQuickView &gamepad) {
             QMouseEvent press(QEvent::MouseButtonPress, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(&gamepad, &press);
             QTimer::singleShot(200, &gamepad, [&gamepad, point] {
-                QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton,
+                                    Qt::NoModifier);
                 QCoreApplication::sendEvent(&gamepad, &release);
             });
         });
@@ -185,8 +188,8 @@ extern "C" const char *const *cafe_ui_instance_extensions(uint32_t *count) {
         std::vector<QByteArray> result;
         for (const QByteArray &name : QQuickGraphicsConfiguration::preferredInstanceExtensions())
             result.push_back(name);
-        for (const char *name : {"VK_KHR_surface", "VK_KHR_xcb_surface", "VK_KHR_xlib_surface", "VK_KHR_wayland_surface",
-                                 "VK_KHR_win32_surface"})
+        for (const char *name : {"VK_KHR_surface", "VK_KHR_xcb_surface", "VK_KHR_xlib_surface",
+                                 "VK_KHR_wayland_surface", "VK_KHR_win32_surface"})
             result.push_back(name);
         return result;
     }();
@@ -236,7 +239,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     NandStore::nameOf = [](const QString &id) { return TitleLibrary::name(id.toULongLong(nullptr, 16)); };
 
     NandStore::shaderEnvironment = Preferences::shaderEnvironment;
-    NandStore::isRunning = [host](const QString &id) { return host->title_id(host->user) == id.toULongLong(nullptr, 16); };
+    NandStore::isRunning = [host](const QString &id) {
+        return host->title_id(host->user) == id.toULongLong(nullptr, 16);
+    };
 
     ScreenAwake awake;
     TeardownHold teardown;
@@ -256,7 +261,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         format.setSwapInterval(swap_interval);
         window->setFormat(format);
         window->setVulkanInstance(&instance);
-        window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
+        window->setGraphicsDevice(
+            QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
         QQuickGraphicsConfiguration config;
         config.setDeviceExtensions({"VK_KHR_swapchain"});
         window->setGraphicsConfiguration(config);
@@ -289,7 +295,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     const auto support = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
         instance.getInstanceProcAddr("vkGetPhysicalDeviceSurfaceSupportKHR"));
     VkBool32 supported = VK_FALSE;
-    if (!surface || !support || support(host->gpu, host->queue_family, surface, &supported) != VK_SUCCESS || !supported) {
+    if (!surface || !support || support(host->gpu, host->queue_family, surface, &supported) != VK_SUCCESS ||
+        !supported) {
         std::fprintf(stderr, "Cafe cannot present to this display with the selected Vulkan driver. "
                              "Select a GPU and driver that support this window system.\n");
         return 1;
@@ -304,11 +311,13 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     }
     gamepad_view.setSource(QUrl("qrc:/qt/qml/Cafe/Ui/GamePad.qml"));
     if (gamepad_view.status() != QQuickView::Ready) {
-        for (const auto &error : gamepad_view.errors()) std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
+        for (const auto &error : gamepad_view.errors())
+            std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
         return 1;
     }
     main_view = &view;
-    QObject::connect(&app, &QGuiApplication::focusWindowChanged, &view, [](QWindow *focus) { window_active = focus != nullptr; });
+    QObject::connect(&app, &QGuiApplication::focusWindowChanged, &view,
+                     [](QWindow *focus) { window_active = focus != nullptr; });
     // Follow the main view's first frame, since the hidden GamePad cannot render its own.
     auto *guest = view.rootObject()->findChild<GuestView *>();
     auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
@@ -331,13 +340,14 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         gamepad_away = gamepad_view.isActive();
         show_gamepad();
     });
-    QObject::connect(preferences, &Preferences::changed, &gamepad_view, [preferences, &menu_open, &gamepad_away, &refused] {
-        if (preferences->menuOpen() == menu_open) return;
-        menu_open = !menu_open;
-        gamepad_away = false;
-        if (menu_open) refused.start();
-        else refused.stop();
-    });
+    QObject::connect(preferences, &Preferences::changed, &gamepad_view,
+                     [preferences, &menu_open, &gamepad_away, &refused] {
+                         if (preferences->menuOpen() == menu_open) return;
+                         menu_open = !menu_open;
+                         gamepad_away = false;
+                         if (menu_open) refused.start();
+                         else refused.stop();
+                     });
     QObject::connect(guest, &GuestView::liveChanged, &gamepad_view, show_gamepad);
     QObject::connect(preferences, &Preferences::changed, &gamepad_view, show_gamepad);
     const auto keep_awake = [guest, preferences, &awake] { awake.set(guest->live() && !preferences->menuOpen()); };
@@ -354,18 +364,21 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         view.setVisibility(wanted ? QWindow::FullScreen : QWindow::Windowed);
     };
     QObject::connect(preferences, &Preferences::changed, &view, apply_fullscreen);
-    QObject::connect(&app, &QGuiApplication::applicationStateChanged, preferences,
-                     [preferences](Qt::ApplicationState state) { preferences->setAppActive(state == Qt::ApplicationActive); });
+    QObject::connect(
+        &app, &QGuiApplication::applicationStateChanged, preferences,
+        [preferences](Qt::ApplicationState state) { preferences->setAppActive(state == Qt::ApplicationActive); });
     // Closing the main window ends the run, also while the GamePad's window is open. Main.qml does it.
     app.setQuitOnLastWindowClosed(false);
     show_gamepad();
     apply_fullscreen();
     if (!view.isVisible()) maximized ? view.showMaximized() : view.show();
-    QObject::connect(&view, &QWindow::visibilityChanged, preferences, [preferences, &fullscreen](QWindow::Visibility visibility) {
-        // Hidden and minimized say nothing about it.
-        if (visibility == QWindow::Windowed || visibility == QWindow::Maximized || visibility == QWindow::FullScreen)
-            preferences->set("fullscreen", fullscreen = visibility == QWindow::FullScreen);
-    });
+    QObject::connect(&view, &QWindow::visibilityChanged, preferences,
+                     [preferences, &fullscreen](QWindow::Visibility visibility) {
+                         // Hidden and minimized say nothing about it.
+                         if (visibility == QWindow::Windowed || visibility == QWindow::Maximized ||
+                             visibility == QWindow::FullScreen)
+                             preferences->set("fullscreen", fullscreen = visibility == QWindow::FullScreen);
+                     });
     auto *session = view.rootObject()->findChild<Session *>();
     const auto prepare = [host, nand] {
         if (!qEnvironmentVariableIsSet("RECOMP_FW_IMG") && nand->hasFirmware())
@@ -416,30 +429,39 @@ extern "C" void cafe_ui_frame_ready() {
 extern "C" void cafe_ui_missing_title(uint64_t id, bool home_pressed) {
     std::lock_guard guard(app_lock);
     if (!running_app) return;
-    QMetaObject::invokeMethod(running_app, [id, home_pressed] {
-        if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id, home_pressed);
-    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(
+        running_app,
+        [id, home_pressed] {
+            if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id, home_pressed);
+        },
+        Qt::QueuedConnection);
 }
 
 extern "C" bool cafe_ui_compile_title(uint64_t id) {
     std::lock_guard guard(app_lock);
     if (!running_app) return false;
-    QMetaObject::invokeMethod(running_app, [id] {
-        if (main_view) main_view->rootObject()->findChild<Session *>()->compile(id);
-    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(
+        running_app,
+        [id] {
+            if (main_view) main_view->rootObject()->findChild<Session *>()->compile(id);
+        },
+        Qt::QueuedConnection);
     return true;
 }
 
 static void title_returned(const char *message, const char *path) {
     std::lock_guard guard(app_lock);
     if (!running_app) return;
-    QMetaObject::invokeMethod(running_app, [error = QString::fromUtf8(message), report = QString::fromUtf8(path)] {
-        if (!main_view) return;
-        GuestView::endSession();
-        Preferences::applyGameSettings({});
-        auto *session = main_view->rootObject()->findChild<Session *>();
-        session->returned(error, report, report.isEmpty() ? QString() : crash_report_title(report));
-    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(
+        running_app,
+        [error = QString::fromUtf8(message), report = QString::fromUtf8(path)] {
+            if (!main_view) return;
+            GuestView::endSession();
+            Preferences::applyGameSettings({});
+            auto *session = main_view->rootObject()->findChild<Session *>();
+            session->returned(error, report, report.isEmpty() ? QString() : crash_report_title(report));
+        },
+        Qt::QueuedConnection);
 }
 
 extern "C" int cafe_ui_input_target() {
@@ -465,21 +487,25 @@ static int picker_key(QWindow *window, int key) {
 extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
     std::lock_guard guard(app_lock);
     if (!running_app) return;
-    QMetaObject::invokeMethod(running_app, [key, down, repeat] {
-        if (!main_view) return;
-        QWindow *focus = QGuiApplication::focusWindow();
-        const bool other = focus && focus != main_view;
-        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, other ? picker_key(focus, key) : key, Qt::NoModifier,
-                        QString(), repeat);
-        controller_key = true;
-        QCoreApplication::sendEvent(other ? focus : main_view.data(), &event);
-        controller_key = false;
-    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(
+        running_app,
+        [key, down, repeat] {
+            if (!main_view) return;
+            QWindow *focus = QGuiApplication::focusWindow();
+            const bool other = focus && focus != main_view;
+            QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, other ? picker_key(focus, key) : key,
+                            Qt::NoModifier, QString(), repeat);
+            controller_key = true;
+            QCoreApplication::sendEvent(other ? focus : main_view.data(), &event);
+            controller_key = false;
+        },
+        Qt::QueuedConnection);
 }
 
 int main(int argc, char **argv) {
-    const CafeFrontend frontend{cafe_ui_environment, cafe_ui_instance_extensions, cafe_ui_run, cafe_ui_quit,
-                                cafe_ui_frame_ready, cafe_ui_input_target, cafe_ui_key, cafe_ui_missing_title,
-                                cafe_ui_compile_title, title_returned};
+    const CafeFrontend frontend{cafe_ui_environment, cafe_ui_instance_extensions, cafe_ui_run,
+                                cafe_ui_quit,        cafe_ui_frame_ready,         cafe_ui_input_target,
+                                cafe_ui_key,         cafe_ui_missing_title,       cafe_ui_compile_title,
+                                title_returned};
     return runtime_main(argc, argv, frontend);
 }

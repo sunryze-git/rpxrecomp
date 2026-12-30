@@ -1,7 +1,7 @@
 #include "consolestore.h"
-#include "nandstore.h"
 #include "../runtime/platform.h"
 #include "../runtime/ucdb.h"
+#include "nandstore.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -87,7 +87,8 @@ const Item *find_item(const QString &key) {
     return nullptr;
 }
 
-template <size_t N> bool offered(const Choice (&choices)[N], int code) {
+template<size_t N>
+bool offered(const Choice (&choices)[N], int code) {
     for (const Choice &choice : choices)
         if (choice.code == code) return true;
     return false;
@@ -185,9 +186,8 @@ bool ConsoleStore::set(const QString &key, int value) {
     if (file.exists()) {
         UcXml document;
         std::string error;
-        if (!file.open(QIODevice::ReadOnly)
-            || !UcXml::parse(file.readAll().toStdString(), document, error)
-            || document.root.name != file_key.toStdString())
+        if (!file.open(QIODevice::ReadOnly) || !UcXml::parse(file.readAll().toStdString(), document, error) ||
+            document.root.name != file_key.toStdString())
             return refuse(file_key + ".xml is not in the console's format, so it is left alone");
         file.close();
     }

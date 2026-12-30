@@ -15,16 +15,20 @@ from latte import read_suite
 from matrix import CONFIGS, DRIVERS
 from regression import compare_suite
 
-FIELDS = "config suite index category name state fixed_samples lost_samples changed_misses new_notes before after".split()
+FIELDS = (
+    "config suite index category name state fixed_samples lost_samples changed_misses new_notes before after".split()
+)
 HARDWARE_CONFIGS = [cfg for cfg in CONFIGS if cfg.partition("_")[0] in HARDWARE_DRIVERS]
 
 
 def needs_review(row):
     if row["new_notes"] or row["state"] == "status changed":
         return True
-    return (row["after"] not in PASS and
-            (row["before"] in PASS or row["state"] in ("regressed", "review")
-             or bool(row["lost_samples"] or row["changed_misses"])))
+    return row["after"] not in PASS and (
+        row["before"] in PASS
+        or row["state"] in ("regressed", "review")
+        or bool(row["lost_samples"] or row["changed_misses"])
+    )
 
 
 def gate(rows):
@@ -45,8 +49,20 @@ def replay(binary, paths, candidate, drivers):
             shutil.copyfile(path.with_suffix(suffix), inputs / path.with_suffix(suffix).name)
     for spec in drivers:
         driver = spec.split("=", 1)[0]
-        subprocess.run([sys.executable, Path(__file__).with_name("run_host.py"), binary, inputs,
-                        candidate / driver, "--driver", spec, "--console", inputs], check=True)
+        subprocess.run(
+            [
+                sys.executable,
+                Path(__file__).with_name("run_host.py"),
+                binary,
+                inputs,
+                candidate / driver,
+                "--driver",
+                spec,
+                "--console",
+                inputs,
+            ],
+            check=True,
+        )
 
 
 def main():
@@ -56,8 +72,9 @@ def main():
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--binary", type=Path, help="run both emitters into a fresh candidate directory")
     parser.add_argument("--driver", action="append", metavar="NAME=ICD", help="required with --binary")
-    parser.add_argument("--config", action="append", choices=CONFIGS,
-                        help="existing replay only, defaults to both emitters on hardware")
+    parser.add_argument(
+        "--config", action="append", choices=CONFIGS, help="existing replay only, defaults to both emitters on hardware"
+    )
     parser.add_argument("--suite", action="append", help="limit replay and comparison to this suite")
     parser.add_argument("--exclude", action="append", default=[], metavar="SUITE:INDEX")
     args = parser.parse_args()
@@ -75,8 +92,13 @@ def main():
     policy = Policy(args.evidence)
     if args.binary:
         drivers = [spec.split("=", 1)[0] for spec in args.driver or []]
-        if (not drivers or args.config or len(set(drivers)) != len(drivers)
-                or not set(drivers) <= set(DRIVERS) or args.candidate.exists()):
+        if (
+            not drivers
+            or args.config
+            or len(set(drivers)) != len(drivers)
+            or not set(drivers) <= set(DRIVERS)
+            or args.candidate.exists()
+        ):
             parser.error("replay requires unique --driver names, no --config and a fresh candidate directory")
         replay(args.binary.resolve(), selected, args.candidate, args.driver)
         configs = [cfg for cfg in CONFIGS if cfg.split("_")[0] in drivers]

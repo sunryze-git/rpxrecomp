@@ -1,15 +1,15 @@
 // Linux test runner only. Disable VK_KHR_maintenance5 so pipeline stages use shader modules.
-#include <spirv/unified1/spirv.hpp11>
-#include <vulkan/vulkan.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <spirv/unified1/spirv.hpp11>
 #include <vector>
+#include <vulkan/vulkan.h>
 
 extern "C" decltype(vkCreateShaderModule) __real_vkCreateShaderModule;
 
 extern "C" VkResult __wrap_vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
-                                               const VkAllocationCallbacks *alloc, VkShaderModule *out) {
+                                                const VkAllocationCallbacks *alloc, VkShaderModule *out) {
     const char *mode = std::getenv("GX2_FLOAT_MODE");
     if (!mode || !*mode) return __real_vkCreateShaderModule(device, info, alloc, out);
     using Op = spv::Op;
@@ -40,8 +40,8 @@ extern "C" VkResult __wrap_vkCreateShaderModule(VkDevice device, const VkShaderM
                 if (std::strcmp(mode, control.name)) continue;
                 words.insert(words.end(), {2u << 16 | uint32_t(Op::OpCapability), uint32_t(control.capability)});
                 words.insert(words.end(), code + 5, code + i + size);
-                words.insert(words.end(), {4u << 16 | uint32_t(Op::OpExecutionMode), code[i + 2],
-                                           uint32_t(control.execution), 32u});
+                words.insert(words.end(),
+                             {4u << 16 | uint32_t(Op::OpExecutionMode), code[i + 2], uint32_t(control.execution), 32u});
                 words.insert(words.end(), code + i + size, code + count);
                 auto ci = *info;
                 ci.pCode = words.data();

@@ -1,4 +1,5 @@
 """Runs cpu_bench and sched_bench briefly, and checks that run_microbench.py fails when it should, on made-up results."""
+
 import copy
 import json
 from pathlib import Path
@@ -15,12 +16,28 @@ RUNNER = Path(run_microbench.__file__)
 
 
 def result(median, check="right"):
-    return {"operation": "step", "median_ns": median, "p95_ns": median, "cv_percent": 1.0, "spread_percent": 1.0, "ops_per_s": 1e9 / median,
-            "samples": 5, "valid": check == "right", "check": check, "expected": "right"}
+    return {
+        "operation": "step",
+        "median_ns": median,
+        "p95_ns": median,
+        "cv_percent": 1.0,
+        "spread_percent": 1.0,
+        "ops_per_s": 1e9 / median,
+        "samples": 5,
+        "valid": check == "right",
+        "check": check,
+        "expected": "right",
+    }
 
 
-BASELINE = {"version": 1, "suites": ["cpu", "sched"], "skipped": {}, "load": 0.5, "cpus": 8,
-            "benchmarks": {"cpu.c.int_alu": result(2.0), "sched.idle_wake": result(5000.0)}}
+BASELINE = {
+    "version": 1,
+    "suites": ["cpu", "sched"],
+    "skipped": {},
+    "load": 0.5,
+    "cpus": 8,
+    "benchmarks": {"cpu.c.int_alu": result(2.0), "sched.idle_wake": result(5000.0)},
+}
 
 
 class Programs(unittest.TestCase):
@@ -34,14 +51,25 @@ class Programs(unittest.TestCase):
                 self.assertGreaterEqual(measured["p95_ns"], measured["median_ns"])
 
     def test_cpu(self):
-        self.check([BUILD / "cpu_bench"], {f"cpu.{name}" for name in
-                                           ("int_alu", "paired_single", "branch_dispatch", "atomic_sync")})
+        self.check(
+            [BUILD / "cpu_bench"],
+            {f"cpu.{name}" for name in ("int_alu", "paired_single", "branch_dispatch", "atomic_sync")},
+        )
         self.check([BUILD / "bench_kernels", "--time"], {"cpu.recompile"})
 
     def test_sched(self):
         # Kernels with shadow stacks have no context_switch_fibers.
-        self.check([BUILD / "sched_bench"], {"sched.context_switch_threads", "sched.idle_wake", "sched.timer_100us",
-                                             "sched.timer_1ms", "sched.ipc_batch", "sched.ipc_deferred"})
+        self.check(
+            [BUILD / "sched_bench"],
+            {
+                "sched.context_switch_threads",
+                "sched.idle_wake",
+                "sched.timer_100us",
+                "sched.timer_1ms",
+                "sched.ipc_batch",
+                "sched.ipc_deferred",
+            },
+        )
 
     def fake(self, script):
         return run_microbench.run_program([sys.executable, "-c", script])
@@ -49,8 +77,14 @@ class Programs(unittest.TestCase):
     def test_a_program_that_fails_or_measures_nothing(self):
         line = '{"name":"cpu.x","operation":"step","valid":true,"check":"1","expected":"1","samples":[%s]}'
         self.assertIn("cpu.x", self.fake(f"print('{line % '1.5'}')"))
-        for script in ["", "raise SystemExit(1)", f"print('{line % '1.5'}'); raise SystemExit(1)",
-                       f"print('{line % ''}')", f"print('{line % '0'}')", f"print('{line % 'NaN'}')"]:
+        for script in [
+            "",
+            "raise SystemExit(1)",
+            f"print('{line % '1.5'}'); raise SystemExit(1)",
+            f"print('{line % ''}')",
+            f"print('{line % '0'}')",
+            f"print('{line % 'NaN'}')",
+        ]:
             with self.subTest(script=script), self.assertRaises(run_microbench.Failure):
                 self.fake(script)
         self.assertIsNone(self.fake(f"raise SystemExit({run_microbench.NO_DEVICE})"))
@@ -70,8 +104,11 @@ class Compare(unittest.TestCase):
             files = [Path(folder) / name for name in ("current.json", "baseline.json")]
             for file, document in zip(files, (current, baseline)):
                 file.write_text(json.dumps(document))
-            done = subprocess.run([sys.executable, RUNNER, "--input", files[0], "--compare", files[1], *options],
-                                  capture_output=True, text=True)
+            done = subprocess.run(
+                [sys.executable, RUNNER, "--input", files[0], "--compare", files[1], *options],
+                capture_output=True,
+                text=True,
+            )
         return done.returncode, done.stdout + done.stderr
 
     def run_compare(self, change, *options):
@@ -83,7 +120,9 @@ class Compare(unittest.TestCase):
     def test_within_the_threshold(self):
         for factor in (1.0, 1.14, 0.5):
             with self.subTest(factor=factor):
-                status, output = self.run_compare(lambda run: run["benchmarks"].update({"cpu.c.int_alu": result(2 * factor)}))
+                status, output = self.run_compare(
+                    lambda run: run["benchmarks"].update({"cpu.c.int_alu": result(2 * factor)})
+                )
                 self.assertEqual(status, 0, output)
                 self.assertNotIn("FAILED", output)
 
@@ -158,13 +197,16 @@ class Compare(unittest.TestCase):
         self.assertEqual(self.run_compare(slower, "--threshold", "25")[0], 0)
 
     def test_wrong_result(self):
-        status, output = self.run_compare(lambda run: run["benchmarks"].update({"sched.idle_wake": result(5000.0, "wrong")}))
+        status, output = self.run_compare(
+            lambda run: run["benchmarks"].update({"sched.idle_wake": result(5000.0, "wrong")})
+        )
         self.assertEqual(status, 1, output)
         self.assertIn("FAILED sched.idle_wake: wrong result", output)
 
     def test_other_result_than_the_baseline(self):
         def change(run):
             run["benchmarks"]["cpu.c.int_alu"].update(check="other", expected="other")
+
         status, output = self.run_compare(change)
         self.assertEqual(status, 1, output)
         self.assertIn("FAILED cpu.c.int_alu: result 'other'", output)
@@ -178,18 +220,21 @@ class Compare(unittest.TestCase):
         def without_sched(run):
             run["suites"] = ["cpu"]
             del run["benchmarks"]["sched.idle_wake"]
+
         self.assertEqual(self.run_compare(without_sched)[0], 0)
 
 
 class Console(unittest.TestCase):
     def test_numbers_are_in_the_documentation(self):
         sections = re.split(r"^## ", (run_microbench.REPO / "docs/console-behavior.md").read_text(), flags=re.MULTILINE)
-        rows = {"sched.idle_wake": [r"\| `OSResumeThread` \| 4\.3 to", r"\| `OSSendMessage` \| 4\.7 us"],
-                "sched.timer_100us": [r"\| Sleep 0\.1 ms \| 2\.5 to 2\.6 us"],
-                "sched.timer_1ms": [r"\| Sleep 1 ms \| 2\.6 to 2\.7 us"]}
+        rows = {
+            "sched.idle_wake": [r"\| `OSResumeThread` \| 4\.3 to", r"\| `OSSendMessage` \| 4\.7 us"],
+            "sched.timer_100us": [r"\| Sleep 0\.1 ms \| 2\.5 to 2\.6 us"],
+            "sched.timer_1ms": [r"\| Sleep 1 ms \| 2\.6 to 2\.7 us"],
+        }
         self.assertEqual(rows.keys(), run_microbench.CONSOLE.keys())
         for name, (low, high, title) in run_microbench.CONSOLE.items():
-            text, = (section for section in sections if section.startswith(title + "\n"))
+            (text,) = (section for section in sections if section.startswith(title + "\n"))
             found = "".join(re.search(row, text).group() for row in rows[name])
             for value in (low, high):
                 self.assertIn(f"{value / 1000:g}", found, name)

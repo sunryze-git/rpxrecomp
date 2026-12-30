@@ -131,7 +131,8 @@ bool match_add_on_link(const PartList &parts, std::string &low, size_t &first) {
 }
 
 // The directories the console creates on its RAM volume when it starts.
-constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "proc/cache", "proc/fpd", "proc/prefs", "proc/usb"};
+constexpr const char *kRamDirectories[] = {"cache",      "es",       "config",     "proc",
+                                           "proc/cache", "proc/fpd", "proc/prefs", "proc/usb"};
 
 // Where titles create the Mii database, as MII_DATABASE in src/nand.rs. Titles that use Miis stop without it.
 constexpr const char *kMiiDirectories[] = {"mlc", "usr", "save", "00050010", "1004a100", "user", "common", "db"};
@@ -143,8 +144,9 @@ struct MiiFile {
     size_t size, filled;
     uint16_t checksum;
 };
-constexpr MiiFile kMiiFiles[] = {
-    {"FFL_HDB.dat", "FFHA", 0xAC00, 2004, 0xA77A}, {"FFL_ODB.dat", "FFOC", 0x43840, 0, 0x856D}, {"FFL_ODB_OLD.dat", "FFOC", 0x43840, 0, 0x856D}};
+constexpr MiiFile kMiiFiles[] = {{"FFL_HDB.dat", "FFHA", 0xAC00, 2004, 0xA77A},
+                                 {"FFL_ODB.dat", "FFOC", 0x43840, 0, 0x856D},
+                                 {"FFL_ODB_OLD.dat", "FFOC", 0x43840, 0, 0x856D}};
 
 // The mode for the host's fopen: a console mode is r, w or a with '+' and 'b'. Anything else is
 // refused, as glibc takes more, such as ",ccs=" which loads a character set converter.
@@ -167,7 +169,8 @@ bool host_mode(const char *mode, char (&out)[4]) {
 } // namespace
 
 bool nand_windows_name(std::string_view part) {
-    return part.find_first_of("\\:") == std::string_view::npos && (part.empty() || (part.back() != '.' && part.back() != ' '));
+    return part.find_first_of("\\:") == std::string_view::npos &&
+           (part.empty() || (part.back() != '.' && part.back() != ' '));
 }
 
 bool nand_writes(const char *mode) { return strpbrk(mode, "wa+") != nullptr; }
@@ -200,8 +203,8 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
             while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
             unsigned long layout = strtoul(p, nullptr, 10);
             if (layout > 0 && layout < 2) {
-                error = "layout " + std::to_string(layout) +
-                        " is out of date; run `rpxrecomp nand upgrade " + root + "`";
+                error =
+                    "layout " + std::to_string(layout) + " is out of date; run `rpxrecomp nand upgrade " + root + "`";
                 return nullptr;
             }
         }
@@ -218,7 +221,8 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
             return nullptr;
         }
         std::vector<std::filesystem::path> stale;
-        for (std::filesystem::directory_iterator entry(root + "/ram", failed), end; !failed && entry != end; entry.increment(failed))
+        for (std::filesystem::directory_iterator entry(root + "/ram", failed), end; !failed && entry != end;
+             entry.increment(failed))
             stale.push_back(entry->path());
         for (const auto &path : stale)
             if (!failed) std::filesystem::remove_all(path, failed);
@@ -245,7 +249,8 @@ void Nand::make_mii_database(std::string &error) {
         if (is_directory(path)) continue;
         if (mkdir(path.c_str(), 0755) != 0) {
             const int reason = errno;
-            error = "cannot create " + path + ", which games that use Miis need: " + (reason == EEXIST ? "something else has its name" : strerror(reason));
+            error = "cannot create " + path + ", which games that use Miis need: " +
+                    (reason == EEXIST ? "something else has its name" : strerror(reason));
             return;
         }
         changed(path);
@@ -253,7 +258,8 @@ void Nand::make_mii_database(std::string &error) {
     }
     // Part of a database is the titles' to mend, and a folder that cannot be listed may hold one.
     std::error_code failed;
-    for (std::filesystem::directory_iterator entry(path, failed), end; !failed && entry != end; entry.increment(failed)) {
+    for (std::filesystem::directory_iterator entry(path, failed), end; !failed && entry != end;
+         entry.increment(failed)) {
         const std::u8string name = entry->path().filename().u8string();
         for (const MiiFile &file : kMiiFiles)
             if (lower({reinterpret_cast<const char *>(name.data()), name.size()}) == lower(file.name)) return;
@@ -458,7 +464,8 @@ NandStatus Nand::bind_volume(const NandView &view, const std::string &volume, co
     unbind_volume(view.title_id, volume);
     if (NandPath own = resolve(view, volume, NandIntent::Read); own.status != NandStatus::NotFound) return own.status;
     std::vector<std::string> parts;
-    if (root_.empty() || !split_path(volume, parts) || parts.size() != 2 || !same_name(parts[0], "vol") || same_name(parts[1], "save"))
+    if (root_.empty() || !split_path(volume, parts) || parts.size() != 2 || !same_name(parts[0], "vol") ||
+        same_name(parts[1], "save"))
         return NandStatus::NotFound;
     NandPath target = resolve(view, source, NandIntent::Read);
     if (target.status != NandStatus::Ok) return target.status;
@@ -680,7 +687,8 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
             if (over != host) {
                 struct stat over_info, base_info;
                 if (stat(over.c_str(), &over_info) == 0) {
-                    const bool both = S_ISDIR(over_info.st_mode) && stat(host.c_str(), &base_info) == 0 && S_ISDIR(base_info.st_mode);
+                    const bool both =
+                        S_ISDIR(over_info.st_mode) && stat(host.c_str(), &base_info) == 0 && S_ISDIR(base_info.st_mode);
                     host = both ? merged_directory(host, over) : std::move(over);
                 }
             }
@@ -688,19 +696,21 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
         std::vector<std::string> overlays;
         {
             std::lock_guard lock(content_lock_);
-            if (auto found = content_overlays_.find(view.title_id); found != content_overlays_.end()) overlays = found->second;
+            if (auto found = content_overlays_.find(view.title_id); found != content_overlays_.end())
+                overlays = found->second;
         }
         for (const std::string &directory : overlays) {
             std::string over = descend(directory);
             struct stat over_info, base_info;
             if (stat(over.c_str(), &over_info) != 0) continue;
-            const bool both = !host.empty() && S_ISDIR(over_info.st_mode) &&
-                              stat(host.c_str(), &base_info) == 0 && S_ISDIR(base_info.st_mode);
+            const bool both = !host.empty() && S_ISDIR(over_info.st_mode) && stat(host.c_str(), &base_info) == 0 &&
+                              S_ISDIR(base_info.st_mode);
             host = both ? merged_directory(host, over) : std::move(over);
         }
     }
     if (host.empty()) return {NandStatus::NotFound, {}};
-    if (intent == NandIntent::Write && !(view.iosu && aoc_link) && read_only(host)) return {NandStatus::PermissionDenied, {}};
+    if (intent == NandIntent::Write && !(view.iosu && aoc_link) && read_only(host))
+        return {NandStatus::PermissionDenied, {}};
     return {NandStatus::Ok, std::move(host)};
 }
 
@@ -742,7 +752,8 @@ bool above_read_only_relative(bool vol, std::string_view rel) {
     names.scan(rel);
     if (names.count == 0) return true;
     bool mlc = names.is(0, vol ? "storage_mlc01" : "mlc");
-    bool slc = vol ? names.is(0, "storage_slc01") || names.is(0, "system") || names.is(0, "system_slc") : names.is(0, "slc");
+    bool slc =
+        vol ? names.is(0, "storage_slc01") || names.is(0, "system") || names.is(0, "system_slc") : names.is(0, "slc");
     if (names.count == 1) return mlc || slc || (!vol && names.is(0, "ram"));
     return names.count == 2 && mlc && (names.is(1, "sys") || names.is(1, "usr"));
 }
@@ -753,12 +764,15 @@ bool Nand::read_only(const std::string &host) const {
     if (in_merge_root(host) || in_aoc_link_root(host)) return true;
     {
         std::lock_guard lock(content_lock_);
-        for (const auto &[title, dirs] : content_overlays_) for (const auto &dir : dirs)
-            if (host.compare(0, dir.size(), dir) == 0 && (host.size() == dir.size() || host[dir.size()] == '/')) return true;
+        for (const auto &[title, dirs] : content_overlays_)
+            for (const auto &dir : dirs)
+                if (host.compare(0, dir.size(), dir) == 0 && (host.size() == dir.size() || host[dir.size()] == '/'))
+                    return true;
     }
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
-    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
+    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/'))
+        return false;
     return read_only_relative(vol, std::string_view(host.data() + base.size(), host.size() - base.size()));
 }
 
@@ -766,12 +780,15 @@ bool Nand::read_only(const std::string &host) const {
 bool Nand::above_read_only(const std::string &host) const {
     {
         std::lock_guard lock(content_lock_);
-        for (const auto &[title, dirs] : content_overlays_) for (const auto &dir : dirs)
-            if (dir.size() > host.size() && dir[host.size()] == '/' && dir.compare(0, host.size(), host) == 0) return true;
+        for (const auto &[title, dirs] : content_overlays_)
+            for (const auto &dir : dirs)
+                if (dir.size() > host.size() && dir[host.size()] == '/' && dir.compare(0, host.size(), host) == 0)
+                    return true;
     }
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
-    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
+    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/'))
+        return false;
     return above_read_only_relative(vol, std::string_view(host.data() + base.size(), host.size() - base.size()));
 }
 

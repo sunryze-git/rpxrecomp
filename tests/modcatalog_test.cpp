@@ -16,7 +16,8 @@
 namespace {
 const QString &game = catalog_game;
 
-template <class Condition> void until(Condition condition) {
+template<class Condition>
+void until(Condition condition) {
     for (QDeadlineTimer limit(10'000); !condition();) {
         assert(!limit.hasExpired());
         QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 50);
@@ -49,10 +50,12 @@ int main(int argc, char **argv) {
     Server server;
     ModCatalog catalog;
     catalog.setSource(server.url() + "index.json", server.url());
-    QObject::connect(&catalog, &ModCatalog::downloaded, &store, [&](const QString &folder) { store.importMod(folder); });
+    QObject::connect(&catalog, &ModCatalog::downloaded, &store,
+                     [&](const QString &folder) { store.importMod(folder); });
 
     const auto serve = [&](const QString &id, const Files &files) {
-        for (const auto &[path, data] : files.asKeyValueRange()) server.files["/" + commit + "/mods/" + id + "/" + path] = data;
+        for (const auto &[path, data] : files.asKeyValueRange())
+            server.files["/" + commit + "/mods/" + id + "/" + path] = data;
     };
     const auto load = [&](const QByteArray &data) {
         server.files["/index.json"] = data;
@@ -72,7 +75,9 @@ int main(int argc, char **argv) {
     for (int n = 0; n < 5; ++n) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     assert(server.requests.isEmpty() && !catalog.loaded() && catalog.modsForTitle(game).isEmpty());
 
-    Files files{{"mod.toml", manifest("a-mod", "1.0.0")}, {"content/a #1%.txt", "odd name"}, {"content/empty", ""},
+    Files files{{"mod.toml", manifest("a-mod", "1.0.0")},
+                {"content/a #1%.txt", "odd name"},
+                {"content/empty", ""},
                 {"content/big", QByteArray(3'000'000, 'x')}};
     for (int n = 0; n < 20; ++n) files[QString("content/many/%1").arg(n)] = QByteArray::number(n);
     serve("a-mod", files);
@@ -95,7 +100,8 @@ int main(int argc, char **argv) {
     // From here on nothing may change what is installed.
     const Files before = tree(root);
     const auto unchanged = [&] { return tree(root) == before; };
-    const auto refuses = [&](const Files &told, const Files &sent, const QString &message, const QString &version = "2.0.0") {
+    const auto refuses = [&](const Files &told, const Files &sent, const QString &message,
+                             const QString &version = "2.0.0") {
         serve("a-mod", sent);
         assert(load(index({listed("a-mod", version, told)})).isEmpty() && catalog.modsForTitle(game).size() == 1);
         const QString error = install("a-mod");
@@ -156,7 +162,8 @@ int main(int argc, char **argv) {
 
     // A list that names a mod twice offers the first, and installs what it offers.
     assert(load(index({listed("a-mod", "2.0.0", next), listed("a-mod", "3.0.0", next, "0005000012340001")})).isEmpty());
-    assert(catalog.skipped() == 1 && catalog.modsForTitle("0005000012340001").isEmpty() && catalog.modsForTitle(game).size() == 1);
+    assert(catalog.skipped() == 1 && catalog.modsForTitle("0005000012340001").isEmpty() &&
+           catalog.modsForTitle(game).size() == 1);
 
     // Whatever a signal's receiver does, one download at a time ends cleanly.
     assert(load(index({listed("a-mod", "2.0.0", next)})).isEmpty());
@@ -167,9 +174,10 @@ int main(int argc, char **argv) {
     }
     {
         int again = 0;
-        const auto link = QObject::connect(&catalog, &ModCatalog::failed, &catalog, [&](const QString &, const QString &id) {
-            if (++again < 3) catalog.install(id, root);
-        });
+        const auto link =
+            QObject::connect(&catalog, &ModCatalog::failed, &catalog, [&](const QString &, const QString &id) {
+                if (++again < 3) catalog.install(id, root);
+            });
         server.status = 500;
         assert(install("a-mod").contains("not available") && again == 3 && unchanged());
         server.status = 200;
@@ -197,7 +205,9 @@ int main(int argc, char **argv) {
         serve("b-mod", {{"mod.toml", manifest("b-mod", "1.0.0")}});
         ModCatalog queue;
         queue.setSource(server.url() + "index.json", server.url());
-        assert(load(index({listed("a-mod", "2.0.0", next), listed("b-mod", "1.0.0", {{"mod.toml", manifest("b-mod", "1.0.0")}})})).isEmpty());
+        assert(load(index({listed("a-mod", "2.0.0", next),
+                           listed("b-mod", "1.0.0", {{"mod.toml", manifest("b-mod", "1.0.0")}})}))
+                   .isEmpty());
         queue.load();
         until([&] { return queue.loaded(); });
         QStringList got;
@@ -275,7 +285,8 @@ int main(int argc, char **argv) {
     server.silent = false;
 
     // Lists that cannot be used keep the last good one.
-    assert(load("no list").contains("damaged") && load("{}").contains("damaged") && load("{\"format\": 1, \"mods\": []}").contains("damaged"));
+    assert(load("no list").contains("damaged") && load("{}").contains("damaged") &&
+           load("{\"format\": 1, \"mods\": []}").contains("damaged"));
     assert(load("{\"format\": 2}").contains("newer version of Cafe"));
     assert(load(QByteArray(20'000'001, ' ')).contains("too large"));
     assert(catalog.modsForTitle(game).size() == 1);
@@ -287,13 +298,24 @@ int main(int argc, char **argv) {
         mod[key] = value;
         return mod;
     };
-    QJsonArray bad{changed("id", "../a"), changed("id", "A"), changed("id", "-a"), changed("id", "a\n"), changed("version", "1.0"), changed("version", "1.02.0"),
-                   changed("title_ids", QJsonArray{"000500001234000A"}), changed("title_ids", QJsonArray{game, 5}),
+    QJsonArray bad{changed("id", "../a"),
+                   changed("id", "A"),
+                   changed("id", "-a"),
+                   changed("id", "a\n"),
+                   changed("version", "1.0"),
+                   changed("version", "1.02.0"),
+                   changed("title_ids", QJsonArray{"000500001234000A"}),
+                   changed("title_ids", QJsonArray{game, 5}),
                    listed("a-mod", "2.0.0", {{"MOD.toml", "text"}}),
-                   changed("version", 1), changed("files", QJsonArray{}), listed("a-mod", "2.0.0", {{"other", "text"}}), 3};
-    for (const QString path : {"../a", "/a", "a/../b", "a//b", "a/", "", ".", "a\\b", "C:a", "a\nb", "a.", "a /b", "a?", "MOD.toml", "CON", "a/nul.txt"})
+                   changed("version", 1),
+                   changed("files", QJsonArray{}),
+                   listed("a-mod", "2.0.0", {{"other", "text"}}),
+                   3};
+    for (const QString path : {"../a", "/a", "a/../b", "a//b", "a/", "", ".", "a\\b", "C:a", "a\nb", "a.", "a /b", "a?",
+                               "MOD.toml", "CON", "a/nul.txt"})
         bad << listed("a-mod", "2.0.0", {{"mod.toml", "text"}, {path, "text"}});
-    for (const auto &[key, value] : {std::pair<QString, QJsonValue>{"size", -1}, {"size", 100'000'001}, {"size", "5"}, {"sha256", "ab"}}) {
+    for (const auto &[key, value] :
+         {std::pair<QString, QJsonValue>{"size", -1}, {"size", 100'000'001}, {"size", "5"}, {"sha256", "ab"}}) {
         auto file = good["files"][0].toObject();
         file[key] = value;
         bad << changed("files", QJsonArray{file});
@@ -304,13 +326,17 @@ int main(int argc, char **argv) {
     bad << listed("a-mod", "2.0.0", many);
     for (const auto &mod : bad) {
         assert(load(index({mod})).isEmpty() && catalog.skipped() == 1);
-        if (!catalog.modsForTitle(game).isEmpty()) qFatal("%s", QJsonDocument(mod.toObject()).toJson().left(400).constData());
+        if (!catalog.modsForTitle(game).isEmpty())
+            qFatal("%s", QJsonDocument(mod.toObject()).toJson().left(400).constData());
     }
-    assert(load(index({good, bad[0], bad[1]})).isEmpty() && catalog.skipped() == 2 && catalog.modsForTitle(game).size() == 1);
+    assert(load(index({good, bad[0], bad[1]})).isEmpty() && catalog.skipped() == 2 &&
+           catalog.modsForTitle(game).size() == 1);
     many.remove("0");
-    assert(load(index({listed("a-mod", "2.0.0", many)})).isEmpty() && catalog.modsForTitle(game).size() == 1 && !catalog.skipped());
+    assert(load(index({listed("a-mod", "2.0.0", many)})).isEmpty() && catalog.modsForTitle(game).size() == 1 &&
+           !catalog.skipped());
     // A source that is no web page is not offered.
-    assert(load(index({changed("source", "file:///etc")})).isEmpty() && catalog.modsForTitle(game)[0].toMap()["source"] == "");
+    assert(load(index({changed("source", "file:///etc")})).isEmpty() &&
+           catalog.modsForTitle(game)[0].toMap()["source"] == "");
 
     // What does not work here says so.
     const auto only = [&](const QJsonObject &mod) {
@@ -323,9 +349,14 @@ int main(int argc, char **argv) {
     write(bundle + "/game.so", "");
     write(bundle + "/game.sources", ours.toUtf8() + "  /game.rpx\n");
     assert(only(changed("programs", QJsonArray{theirs}))["otherVersion"].toBool());
-    assert(!only(changed("programs", QJsonArray{theirs, ours}))["otherVersion"].toBool() && !only(good)["otherVersion"].toBool());
-    for (const auto &[own, older] : {std::pair<QString, bool>{"v1.9.0", true}, {"1.9.9-3-gabc", true}, {"v1.10.0", false},
-                                     {"v2.0.0", false}, {"74017ac6", false}, {"unknown", false}}) {
+    assert(!only(changed("programs", QJsonArray{theirs, ours}))["otherVersion"].toBool() &&
+           !only(good)["otherVersion"].toBool());
+    for (const auto &[own, older] : {std::pair<QString, bool>{"v1.9.0", true},
+                                     {"1.9.9-3-gabc", true},
+                                     {"v1.10.0", false},
+                                     {"v2.0.0", false},
+                                     {"74017ac6", false},
+                                     {"unknown", false}}) {
         app.setApplicationVersion(own);
         assert(only(changed("min_cafe", "1.10.0"))["needsCafe"].toBool() == older && !only(good)["needsCafe"].toBool());
     }

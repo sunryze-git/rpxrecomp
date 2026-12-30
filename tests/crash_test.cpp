@@ -1,17 +1,17 @@
 // What a crash report's first line says for an exception nobody caught, and for abort() called here or
 // sent by another process.
-#include "kernel.h"
 #include "guest_fault.h"
-#include <dlfcn.h>
-#include <sys/mman.h>
-#include <fstream>
+#include "kernel.h"
 #include "platform.h"
 #include "runtime.h"
 #include <cassert>
 #include <csignal>
+#include <dlfcn.h>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -34,7 +34,8 @@ uint64_t title_id() { return 0; }
 std::string default_output_dir() { return getenv("CRASH_TEST_DIR"); }
 
 // The line that names the crash, from a child process that fails this way.
-template <typename Fail> std::string crash_line(Fail fail, int signal = SIGABRT) {
+template<typename Fail>
+std::string crash_line(Fail fail, int signal = SIGABRT) {
     int ends[2];
     assert(pipe(ends) == 0);
     pid_t child = fork();
@@ -88,23 +89,32 @@ void test_recovery() {
         assert(std::getline(file, line) && line == report.message);
     }
     assert(!guest_fault::active.load());
-    assert(crash_line([&] {
-        guest_fault::Boundary boundary;
-        if (GUEST_FAULT_SETJMP(boundary)) _exit(1);
-        guest_fault::arm(boundary, symbol, memory);
-        (void)*static_cast<volatile uint8_t *>(memory);
-    }, SIGSEGV).find("host address") != std::string::npos);
-    assert(crash_line([&] {
-        guest_fault::eligible = [] { return false; };
-        attempt(false);
-    }, SIGSEGV).find("host address") != std::string::npos);
-    assert(crash_line([&] {
-        guest_fault::Boundary boundary;
-        if (GUEST_FAULT_SETJMP(boundary)) _exit(1);
-        guest_fault::arm(boundary, symbol, memory + 4096);
-        volatile size_t length = read(reinterpret_cast<const char *>(memory));
-        (void)length;
-    }, SIGSEGV).find("host address") != std::string::npos);
+    assert(crash_line(
+               [&] {
+                   guest_fault::Boundary boundary;
+                   if (GUEST_FAULT_SETJMP(boundary)) _exit(1);
+                   guest_fault::arm(boundary, symbol, memory);
+                   (void)*static_cast<volatile uint8_t *>(memory);
+               },
+               SIGSEGV)
+               .find("host address") != std::string::npos);
+    assert(crash_line(
+               [&] {
+                   guest_fault::eligible = [] { return false; };
+                   attempt(false);
+               },
+               SIGSEGV)
+               .find("host address") != std::string::npos);
+    assert(crash_line(
+               [&] {
+                   guest_fault::Boundary boundary;
+                   if (GUEST_FAULT_SETJMP(boundary)) _exit(1);
+                   guest_fault::arm(boundary, symbol, memory + 4096);
+                   volatile size_t length = read(reinterpret_cast<const char *>(memory));
+                   (void)length;
+               },
+               SIGSEGV)
+               .find("host address") != std::string::npos);
     assert(munmap(memory, 4096) == 0);
 }
 

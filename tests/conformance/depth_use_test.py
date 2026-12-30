@@ -54,8 +54,7 @@ class DepthUseTest(unittest.TestCase):
             self.assertEqual(report(rows, out), 1)
             with (out / "depth.csv").open() as stream:
                 data = list(csv.DictReader(stream))
-            self.assertEqual([(r["lost_white"], r["gained_white"]) for r in data],
-                             [("1", "0"), ("0", "1"), ("0", "0")])
+            self.assertEqual([(r["lost_white"], r["gained_white"]) for r in data], [("1", "0"), ("0", "1"), ("0", "0")])
             with (out / "differences.csv").open() as stream:
                 self.assertEqual([r["word"] for r in csv.DictReader(stream)], ["17", "17"])
 

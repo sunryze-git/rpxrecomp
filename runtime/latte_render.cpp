@@ -1,13 +1,13 @@
 // Translate the register file at the draw boundary into GX2 renderer state.
 #include "latte_render.h"
-#include "latte_cp.h"
-#include "latte_stats.h"
 #include "avm.h"
 #include "gx2.h"
 #include "gx2_fetch.h"
 #include "gx2_flat_map.h"
 #include "gx2_vk_debug.h"
 #include "kernel.h"
+#include "latte_cp.h"
+#include "latte_stats.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -48,7 +48,9 @@ struct Surfaces {
     bool cb_blend_bypass[8]{};
     uint32_t cb_address[8]{};
     bool gs_mode = false, stream_enabled = false;
-    struct ProgMemo { uint32_t address = 0, qwords = 0, result = 0; };
+    struct ProgMemo {
+        uint32_t address = 0, qwords = 0, result = 0;
+    };
     ProgMemo last_prog[3]{};
     uint32_t cached_target_mask = 0;
     uint32_t cached_exports = 0;
@@ -72,11 +74,14 @@ const bool g_latte_log = std::getenv("RECOMP_LATTE_LOG") != nullptr;
 
 inline bool same_7_words(const uint32_t *a, const uint32_t *b) noexcept {
     uint64_t a0, a1, a2, b0, b1, b2;
-    std::memcpy(&a0, a, 8); std::memcpy(&b0, b, 8);
+    std::memcpy(&a0, a, 8);
+    std::memcpy(&b0, b, 8);
     if (a0 != b0) return false;
-    std::memcpy(&a1, a + 2, 8); std::memcpy(&b1, b + 2, 8);
+    std::memcpy(&a1, a + 2, 8);
+    std::memcpy(&b1, b + 2, 8);
     if (a1 != b1) return false;
-    std::memcpy(&a2, a + 4, 8); std::memcpy(&b2, b + 4, 8);
+    std::memcpy(&a2, a + 4, 8);
+    std::memcpy(&b2, b + 4, 8);
     return a2 == b2 && a[6] == b[6];
 }
 
@@ -87,9 +92,8 @@ void unsupported(const char *name, uint32_t value) {
 
 // The hash behind texture_cache_slot, keeping one more bit of it.
 inline uint32_t texture_cache_set(const uint32_t *words) noexcept {
-    uint32_t hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^
-                    (words[2] * 0xC2B2AE35u) ^ words[3] ^ (words[4] * 0x27D4EB2Fu) ^
-                    (words[5] * 0x165667B1u) ^ (words[6] * 0xD3A2646Du);
+    uint32_t hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^ (words[2] * 0xC2B2AE35u) ^ words[3] ^
+                    (words[4] * 0x27D4EB2Fu) ^ (words[5] * 0x165667B1u) ^ (words[6] * 0xD3A2646Du);
     hash ^= hash >> 16;
     hash *= 0x85EBCA6Bu;
     return (hash ^ (hash >> 13)) & 511u;
@@ -112,14 +116,11 @@ inline uint32_t effective_address_sf(Surfaces &sf, uint32_t address, uint32_t si
     return address;
 }
 
-uint32_t effective_address(uint32_t address, uint32_t size) {
-    return effective_address_sf(*surfaces, address, size);
-}
+uint32_t effective_address(uint32_t address, uint32_t size) { return effective_address_sf(*surfaces, address, size); }
 
-bool surface(gx2::Surface &s, uint32_t addr, uint32_t width, uint32_t height,
-             uint32_t pitch, uint32_t mode, uint32_t format, uint32_t dim = 1, uint32_t depth = 1, uint32_t aa = 0) {
-    if (!addr || !width || !height || width > 8192 || height > 8192 || mode > 7 ||
-        !depth || depth > 2048) return false;
+bool surface(gx2::Surface &s, uint32_t addr, uint32_t width, uint32_t height, uint32_t pitch, uint32_t mode,
+             uint32_t format, uint32_t dim = 1, uint32_t depth = 1, uint32_t aa = 0) {
+    if (!addr || !width || !height || width > 8192 || height > 8192 || mode > 7 || !depth || depth > 2048) return false;
     s.dim = dim;
     s.width = width;
     s.height = height;
@@ -170,25 +171,57 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
     bool multisample = dim == 6 || dim == 7;
     if (multisample) {
         uint32_t image = cp.reg(base + 8) << 8;
-        if ((w5 & 15) > 3 || (!surfaces->targets.contains(image) &&
-            !(format == 0x0E && surfaces->multisample_depth.contains(image)))) return false;
+        if ((w5 & 15) > 3 ||
+            (!surfaces->targets.contains(image) && !(format == 0x0E && surfaces->multisample_depth.contains(image))))
+            return false;
     }
     const uint32_t base_level = w4 >> 28;
     if ((dim != 1 && dim != 2 && dim != 3 && dim != 5 && !multisample) || (multisample && base_level) ||
-        (first_slice && dim != 5 && dim != 7)) return false;
+        (first_slice && dim != 5 && dim != 7))
+        return false;
     const uint32_t count = ((w1 >> 13) & 0x1FFF) + 1;
     uint32_t depth = dim == 3 ? 6 * count : (dim == 2 || dim == 5 || dim == 7) ? count : 1;
     if (last_slice < first_slice || last_slice >= depth) return false;
     if (dim == 3 && depth > 6 && (last_slice + 1) % 6) return false;
     switch (format) {
-    case 1: case 5: case 6: case 7: case 8: case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12:
-    case 0x16: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1E: case 0x1F: case 0x20: case 0x23:
-    case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: break;
-    case 0x2C: case 0x2D: case 0x2E: case 0x30:
+    case 1:
+    case 5:
+    case 6:
+    case 7:
+    case 8:
+    case 0x0E:
+    case 0x0F:
+    case 0x10:
+    case 0x11:
+    case 0x12:
+    case 0x16:
+    case 0x19:
+    case 0x1A:
+    case 0x1B:
+    case 0x1C:
+    case 0x1E:
+    case 0x1F:
+    case 0x20:
+    case 0x23:
+    case 0x31:
+    case 0x32:
+    case 0x33:
+    case 0x34:
+    case 0x35: break;
+    case 0x2C:
+    case 0x2D:
+    case 0x2E:
+    case 0x30:
         // AddrLib tiles three-component images as expanded single components.
         if (((w0 >> 3) & 15) != 0) return false;
         [[fallthrough]];
-    case 2: case 3: case 9: case 10: case 11: case 12: case 0x13:
+    case 2:
+    case 3:
+    case 9:
+    case 10:
+    case 11:
+    case 12:
+    case 0x13:
         if (w4 & 0x3FF) return false;
         break;
     default: return false;
@@ -198,19 +231,21 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
     if (format == 0x19 && (w4 & 0xBFF) == 0x055) format = 0x219;
     if (format == 0x19 && (w4 & 0xBFF) == 0x155) format = 0x319;
     if (w4 & (1 << 11)) format |= 0x400;
-    unsigned channels = format == 1 || format == 5 || format == 0x34 ? 1 :
-                        format == 7 || format == 0x0F || format == 0x35 ? 2 :
-                        format == 0x1A || format == 0x1F ? 4 : 0;
+    unsigned channels = format == 1 || format == 5 || format == 0x34      ? 1
+                        : format == 7 || format == 0x0F || format == 0x35 ? 2
+                        : format == 0x1A || format == 0x1F                ? 4
+                                                                          : 0;
     if (channels && (w4 & 3) == 1) {
-        unsigned mask = (1u << (2*channels)) - 1;
+        unsigned mask = (1u << (2 * channels)) - 1;
         if ((w4 & mask) != (0x55u & mask) && format != 0x35) return false;
         format |= 0x200;
     }
     uint32_t width = (w0 >> 19) + 1, height = (w1 & 0x1FFF) + 1;
     uint32_t pitch = (((w0 >> 8) & 0x7FF) + 1) * 8;
     if (gx2::is_block_compressed(format)) pitch = ((pitch / 4 + 7) & ~7u);
-    if (!surface(t.surface, cp.reg(base + 8) << 8, width, height, pitch, (w0 >> 3) & 15,
-                 format, dim, depth, multisample ? (w5 & 15) : 0u)) return false;
+    if (!surface(t.surface, cp.reg(base + 8) << 8, width, height, pitch, (w0 >> 3) & 15, format, dim, depth,
+                 multisample ? (w5 & 15) : 0u))
+        return false;
     // TILE_TYPE: the texels are in depth buffer element order.
     t.surface.use = w0 & (1u << 7) ? 5 : 1;
     t.view_first_slice = first_slice;
@@ -236,15 +271,16 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
         t.view_num_mips = t.surface.mip_levels - t.view_first_mip;
     }
     uint32_t swizzle = 0;
-    for (unsigned c = 0; c < 4; ++c) swizzle = (swizzle << 8) | ((w4 >> (16 + 3*c)) & 7);
+    for (unsigned c = 0; c < 4; ++c) swizzle = (swizzle << 8) | ((w4 >> (16 + 3 * c)) & 7);
     t.component_map = swizzle;
     return true;
 }
 
 void resolve_surface_saves(Processor &cp, const gx2::Surface &surface) {
     const auto saves = cp.stream_save_range();
-    if (saves.overlaps(surface.image,surface.image_size)) cp.resolve_stream_save(surface.image,surface.image_size);
-    if (saves.overlaps(surface.mipmaps,surface.mipmap_size)) cp.resolve_stream_save(surface.mipmaps,surface.mipmap_size);
+    if (saves.overlaps(surface.image, surface.image_size)) cp.resolve_stream_save(surface.image, surface.image_size);
+    if (saves.overlaps(surface.mipmaps, surface.mipmap_size))
+        cp.resolve_stream_save(surface.mipmaps, surface.mipmap_size);
 }
 
 void resolve_box(Processor &cp) {
@@ -252,23 +288,22 @@ void resolve_box(Processor &cp) {
     auto src = cp.color_target(0), dst = cp.color_target(1);
     auto found = surfaces->targets.find(src.address);
     if (found == surfaces->targets.end() || src.format != dst.format || src.number_type != dst.number_type ||
-        src.component_swap != dst.component_swap || src.write_mask != 15 ||
-        cp.read(0x28080) || cp.read(0x28084) || cp.last_draw.primitive != 0x11 ||
-        cp.last_draw.fetch || cp.last_draw.indexed() || cp.last_draw.count != 4)
+        src.component_swap != dst.component_swap || src.write_mask != 15 || cp.read(0x28080) || cp.read(0x28084) ||
+        cp.last_draw.primitive != 0x11 || cp.last_draw.fetch || cp.last_draw.indexed() || cp.last_draw.count != 4)
         return unsupported("box resolve attachments", dst.format);
     gx2::Surface source = found->second, dest{};
     if (!surface(dest, dst.address, dst.pitch, dst.height, dst.pitch, dst.array_mode, source.format))
         return unsupported("box resolve layout", dst.format);
-    auto corner = [&](unsigned n, unsigned axis) { return std::bit_cast<float>(cp.read(0x31000 + n*16 + axis*4)); };
+    auto corner = [&](unsigned n, unsigned axis) { return std::bit_cast<float>(cp.read(0x31000 + n * 16 + axis * 4)); };
     float w = corner(1, 0), h = corner(2, 1);
     uint32_t tl = cp.read(0x28240), br = cp.read(0x28244);
     if (!(w > 0 && w <= std::min(src.pitch, dst.pitch) && h > 0 && h <= std::min(src.height, dst.height)) ||
-        w != std::trunc(w) || h != std::trunc(h) || (tl & 0x3FFF3FFF) ||
-        (br & 0x3FFF) < w || ((br >> 16) & 0x3FFF) < h ||
-        corner(0, 0) || corner(0, 1) || corner(1, 1) || corner(2, 0) != w || corner(3, 0) || corner(3, 1) != h)
+        w != std::trunc(w) || h != std::trunc(h) || (tl & 0x3FFF3FFF) || (br & 0x3FFF) < w ||
+        ((br >> 16) & 0x3FFF) < h || corner(0, 0) || corner(0, 1) || corner(1, 1) || corner(2, 0) != w ||
+        corner(3, 0) || corner(3, 1) != h)
         return unsupported("box resolve rectangle", dst.format);
-    resolve_surface_saves(cp,source);
-    resolve_surface_saves(cp,dest);
+    resolve_surface_saves(cp, source);
+    resolve_surface_saves(cp, dest);
     if (!gx2::renderer().resolve_color(source, dest, uint32_t(w), uint32_t(h)))
         return unsupported("box resolve source", src.format);
     surfaces->targets[dst.address] = dest;
@@ -333,8 +368,8 @@ void render_draw(Processor &cp) {
         auto color = cp.color_target(0);
         uint32_t db_format = cp.reg(0x28010) & 7;
         constexpr uint32_t formats[] = {0, 5, 0x11, 0x11, 0x12, 0x12, 0x0E, 0x1C};
-        if (!db_format || color.format != formats[db_format] ||
-            ((db_render >> 8) & 7) || ((cp.reg(0x280A0) >> 18) & 3) == 2)
+        if (!db_format || color.format != formats[db_format] || ((db_render >> 8) & 7) ||
+            ((cp.reg(0x280A0) >> 18) & 3) == 2)
             return unsupported("depth copy format or sample", (db_format << 16) | color.format);
         const uint32_t src_view = cp.reg(0x28004), dst_view = cp.reg(0x28080);
         const uint32_t src_slice = src_view & 2047, dst_slice = dst_view & 2047;
@@ -342,14 +377,15 @@ void render_draw(Processor &cp) {
         uint32_t height = (((size >> 10) & 0xFFFFF) + 1) * 64 / pitch;
         gx2::Surface src{}, dst{};
         if (((src_view >> 13) & 2047) != src_slice || ((dst_view >> 13) & 2047) != dst_slice ||
-            !surface(src, cp.reg(0x2800C) << 8, pitch, height, pitch, (cp.reg(0x28010) >> 15) & 15,
-                     color.format, src_slice ? 5 : 1, src_slice + 1) ||
-            !surface(dst, color.address, color.pitch, color.height, color.pitch, color.array_mode,
-                     color.format, dst_slice ? 5 : 1, dst_slice + 1)) return unsupported("depth copy layout", color.format);
+            !surface(src, cp.reg(0x2800C) << 8, pitch, height, pitch, (cp.reg(0x28010) >> 15) & 15, color.format,
+                     src_slice ? 5 : 1, src_slice + 1) ||
+            !surface(dst, color.address, color.pitch, color.height, color.pitch, color.array_mode, color.format,
+                     dst_slice ? 5 : 1, dst_slice + 1))
+            return unsupported("depth copy layout", color.format);
         uint32_t tl = cp.reg(0x28240), br = cp.reg(0x28244);
-        std::array<uint32_t,4> rect{tl & 0x3FFF, (tl >> 16) & 0x3FFF, br & 0x3FFF, (br >> 16) & 0x3FFF};
-        resolve_surface_saves(cp,src);
-        resolve_surface_saves(cp,dst);
+        std::array<uint32_t, 4> rect{tl & 0x3FFF, (tl >> 16) & 0x3FFF, br & 0x3FFF, (br >> 16) & 0x3FFF};
+        resolve_surface_saves(cp, src);
+        resolve_surface_saves(cp, dst);
         if (!gx2::renderer().copy_depth(src, src_slice, dst, dst_slice, db_render & 12, rect))
             unsupported("unavailable depth copy source", db_format);
         return;
@@ -377,17 +413,18 @@ void render_draw(Processor &cp) {
             else if (target_mask == 0xFFFu) active_slots = 7u;
             else {
                 for (unsigned i = 0; i < 8; ++i)
-                    if ((target_mask >> (4*i)) & 15u) active_slots |= uint8_t(1u << i);
+                    if ((target_mask >> (4 * i)) & 15u) active_slots |= uint8_t(1u << i);
             }
         }
     }
-    auto export_index = [&](unsigned slot) { return std::popcount(exports & ((1u << (4*slot)) - 1)); };
+    auto export_index = [&](unsigned slot) { return std::popcount(exports & ((1u << (4 * slot)) - 1)); };
     const bool aa_changed = aa != sf.cached_aa;
     const bool degamma = (ctl & 8u) != 0;
     const bool degamma_changed = degamma != sf.cached_degamma;
     const bool cb_active = active_slots != 0;
     const bool reroute = exports != sf.cached_exports;
-    if ((dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed || degamma_changed || reroute) {
+    if ((dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active ||
+        aa_changed || degamma_changed || reroute) {
         s.targets_gen = s.draw_state_gen = s.program_gen = gen;
         dirty.blend_common = dirty.viewport = true;
         if (!cb_active) {
@@ -404,11 +441,10 @@ void render_draw(Processor &cp) {
             if (multi_rt && changed != active_slots) {
                 for (unsigned bits = changed; bits; bits &= bits - 1) {
                     const unsigned i = std::countr_zero(bits);
-                    const auto address = cp.reg(0x28040 + 4*i);
+                    const auto address = cp.reg(0x28040 + 4 * i);
                     for (unsigned peers = active_slots & ~changed; peers; peers &= peers - 1) {
                         const unsigned j = std::countr_zero(peers);
-                        if (sf.cb_address[j] == sf.cb_address[i] || sf.cb_address[j] == address)
-                            changed |= 1u << j;
+                        if (sf.cb_address[j] == sf.cb_address[i] || sf.cb_address[j] == address) changed |= 1u << j;
                     }
                 }
             }
@@ -416,24 +452,24 @@ void render_draw(Processor &cp) {
             dirty.cb |= changed;
             uint8_t keep_cb_dirty = 0;
             uint32_t cb_w = 0, cb_h = 0;
-            if (reroute) std::fill_n(s.color_set,8,false);
+            if (reroute) std::fill_n(s.color_set, 8, false);
             for (unsigned i = 0; i < 8; ++i) {
-                if (!(exports & (1u << (4*i)))) continue;
+                if (!(exports & (1u << (4 * i)))) continue;
                 const auto output = export_index(i);
-                const uint32_t write_mask = (target_mask >> (4*i)) & 15;
+                const uint32_t write_mask = (target_mask >> (4 * i)) & 15;
                 if (!write_mask) {
                     s.color_set[output] = false;
                     s.channel_masks[output] = 15;
                     continue;
                 }
                 if (!(changed & (1u << i)) && s.color_set[output]) {
-                    if ((mask_diff >> (4*i)) & 15u) s.channel_masks[output] = write_mask;
+                    if ((mask_diff >> (4 * i)) & 15u) s.channel_masks[output] = write_mask;
                     cb_w = s.color_buffers[output].surface.pitch;
                     cb_h = s.color_buffers[output].surface.height;
                     continue;
                 }
-                sf.cb_address[i] = cp.reg(0x28040 + 4*i);
-                sf.cb_blend_bypass[i] = cp.reg(0x280A0 + 4*i) & (1u << 22);
+                sf.cb_address[i] = cp.reg(0x28040 + 4 * i);
+                sf.cb_blend_bypass[i] = cp.reg(0x280A0 + 4 * i) & (1u << 22);
                 ColorTarget t = cp.color_target(i);
                 t.write_mask = write_mask;
                 if (!t.address || !t.format) {
@@ -447,36 +483,41 @@ void render_draw(Processor &cp) {
                 const bool a2_low = t.format == 0x1B && t.number_type == 0 && t.component_swap == 2;
                 if (t.component_swap && !a2_low) unsupported("color component swap", t.component_swap);
                 const bool srgb = t.number_type == 6 || (degamma && t.number_type == 0 && t.format == 0x1A);
-                uint32_t format = t.format | (srgb ? 0x400 : t.number_type == 7 ? 0x800 :
-                                              t.number_type == 4 ? 0x100 : snorm ? 0x200 : 0);
-                if (!a2_low && format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
-                    format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 && format != 0x810 &&
-                    format != 0x21A && format != 0x1F && format != 0x11F && format != 0x122 && format != 1 && format != 7) {
+                uint32_t format = t.format | (srgb                 ? 0x400
+                                              : t.number_type == 7 ? 0x800
+                                              : t.number_type == 4 ? 0x100
+                                              : snorm              ? 0x200
+                                                                   : 0);
+                if (!a2_low && format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 &&
+                    format != 0x823 && format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F &&
+                    format != 0x820 && format != 0x810 && format != 0x21A && format != 0x1F && format != 0x11F &&
+                    format != 0x122 && format != 1 && format != 7) {
                     dirty.cb |= uint8_t(1u << i);
                     return unsupported("color format", format);
                 }
                 auto &color = s.color_buffers[output];
                 color = {};
-                uint32_t view = cp.reg(0x28080 + 4*i);
+                uint32_t view = cp.reg(0x28080 + 4 * i);
                 uint32_t first = view & 0x7FF, last = (view >> 13) & 0x7FF;
                 uint32_t layers = last + 1;
                 // Several MRT slots may select different faces of the same image.
                 if (multi_rt) {
                     for (unsigned j = 0; j < 8; ++j) {
-                        if (j == i || !(target_mask & (15u << (j*4))) || cp.reg(0x28040 + 4*j) != t.address >> 8) continue;
-                        if (cp.reg(0x28060 + 4*j) != cp.reg(0x28060 + 4*i) ||
-                            cp.reg(0x280A0 + 4*j) != cp.reg(0x280A0 + 4*i)) {
+                        if (j == i || !(target_mask & (15u << (j * 4))) || cp.reg(0x28040 + 4 * j) != t.address >> 8)
+                            continue;
+                        if (cp.reg(0x28060 + 4 * j) != cp.reg(0x28060 + 4 * i) ||
+                            cp.reg(0x280A0 + 4 * j) != cp.reg(0x280A0 + 4 * i)) {
                             dirty.cb |= uint8_t(1u << i);
                             return unsupported("incompatible MRT alias", format);
                         }
-                        layers = std::max(layers, ((cp.reg(0x28080 + 4*j) >> 13) & 0x7FF) + 1);
+                        layers = std::max(layers, ((cp.reg(0x28080 + 4 * j) >> 13) & 0x7FF) + 1);
                     }
                 }
-                const uint32_t cb_aa = (((cp.reg(0x280A0 + 4*i) >> 18) & 3) == 2) ? aa : 0u;
+                const uint32_t cb_aa = (((cp.reg(0x280A0 + 4 * i) >> 18) & 3) == 2) ? aa : 0u;
                 if (first != last || !surface(color.surface, t.address, t.pitch, t.height, t.pitch, t.array_mode,
                                               format, layers > 1 ? 5 : 1, layers, cb_aa)) {
                     dirty.cb |= uint8_t(1u << i);
-                    return unsupported("color layout", cp.reg(0x280A0 + 4*i));
+                    return unsupported("color layout", cp.reg(0x280A0 + 4 * i));
                 }
                 sf.targets[t.address] = color.surface;
                 if (t.address < 0x02000000u && color.surface.image == (t.address ^ uint32_t(color.surface.swizzle)))
@@ -487,9 +528,9 @@ void render_draw(Processor &cp) {
                 s.channel_masks[output] = t.write_mask;
                 cb_w = t.pitch;
                 cb_h = t.height;
-                uint32_t blend = cp.reg(0x28780 + 4*i);
-                s.blend[output] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
-                             (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
+                uint32_t blend = cp.reg(0x28780 + 4 * i);
+                s.blend[output] = {blend & 31,         (blend >> 8) & 31, (blend >> 5) & 7,        (blend >> 16) & 31,
+                                   (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
                 dirty.blend &= uint8_t(~(1u << i));
             }
             // Keep dirty any disabled slots that were modified so they re-decode when later enabled.
@@ -510,9 +551,9 @@ void render_draw(Processor &cp) {
             const unsigned i = std::countr_zero(bm);
             const auto output = export_index(i);
             if (!s.color_set[output]) continue;
-            const uint32_t blend = cp.reg(0x28780 + 4*i);
-            s.blend[output] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
-                         (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
+            const uint32_t blend = cp.reg(0x28780 + 4 * i);
+            s.blend[output] = {blend & 31,         (blend >> 8) & 31, (blend >> 5) & 7,        (blend >> 16) & 31,
+                               (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
         }
         dirty.blend &= uint8_t(~active_slots);
     }
@@ -531,8 +572,9 @@ void render_draw(Processor &cp) {
             uint32_t view = cp.reg(0x28004), slice = view & 2047;
             uint32_t raw_db_addr = cp.reg(0x2800C) << 8;
             s.depth_buffer = {};
-            if (((view >> 13) & 2047) != slice || !surface(s.depth_buffer.surface, raw_db_addr, pitch,
-                                        height, pitch, (info >> 15) & 15, formats[info & 7], slice ? 5 : 1, slice + 1, aa)) {
+            if (((view >> 13) & 2047) != slice ||
+                !surface(s.depth_buffer.surface, raw_db_addr, pitch, height, pitch, (info >> 15) & 15,
+                         formats[info & 7], slice ? 5 : 1, slice + 1, aa)) {
                 dirty.db = true;
                 return unsupported("depth layout", info);
             }
@@ -542,7 +584,7 @@ void render_draw(Processor &cp) {
             sf.cached_db_width = pitch;
             sf.cached_db_height = height;
             dirty.db = (raw_db_addr < 0x02000000u &&
-                           s.depth_buffer.surface.image == (raw_db_addr ^ uint32_t(s.depth_buffer.surface.swizzle)));
+                        s.depth_buffer.surface.image == (raw_db_addr ^ uint32_t(s.depth_buffer.surface.swizzle)));
         } else {
             s.depth_set = false;
             sf.cached_db_width = sf.cached_db_height = 0;
@@ -560,10 +602,14 @@ void render_draw(Processor &cp) {
             for (unsigned face = 0; face < 2; face++) {
                 auto *ops = face ? s.stencil_back : s.stencil_front;
                 auto *masks = face ? s.stencil_back_mask : s.stencil_front_mask;
-                uint32_t bits = db >> (8 + 12*face), mask = cp.reg(0x28430 + 4*face);
-                ops[0] = bits & 7; ops[1] = (bits >> 6) & 7;
-                ops[2] = (bits >> 9) & 7; ops[3] = (bits >> 3) & 7;
-                masks[0] = (mask >> 8) & 255; masks[1] = (mask >> 16) & 255; masks[2] = mask & 255;
+                uint32_t bits = db >> (8 + 12 * face), mask = cp.reg(0x28430 + 4 * face);
+                ops[0] = bits & 7;
+                ops[1] = (bits >> 6) & 7;
+                ops[2] = (bits >> 9) & 7;
+                ops[3] = (bits >> 3) & 7;
+                masks[0] = (mask >> 8) & 255;
+                masks[1] = (mask >> 16) & 255;
+                masks[2] = mask & 255;
             }
         } else {
             s.depth_test = false;
@@ -579,7 +625,10 @@ void render_draw(Processor &cp) {
         dirty.depth_state = sf.depth_overridden = false;
     }
     sf.cached_aa = aa;
-    if (!target_width && s.depth_set) { target_width = sf.cached_db_width; target_height = sf.cached_db_height; }
+    if (!target_width && s.depth_set) {
+        target_width = sf.cached_db_width;
+        target_height = sf.cached_db_height;
+    }
     if (dirty.gs_rings || dirty.gs_prog) {
         const bool mode = cp.reg(0x28A40) & 3;
         if (sf.gs_mode != mode) dirty.raster = dirty.clip = true;
@@ -592,9 +641,9 @@ void render_draw(Processor &cp) {
         auto &geometry = *gs;
         bool retry = false;
         auto ring = [&](unsigned base, unsigned stride, gx2::Binding &b) {
-            uint64_t addr = uint64_t(cp.reg(base)) << 8, size = uint64_t(cp.reg(base+4)) << 8;
-            if (!size || addr+size > (1ull << 32) || size > UINT32_MAX) return false;
-            b = {effective_address_sf(sf, addr, size),uint32_t(size),cp.reg(stride) & 0x7FFF};
+            uint64_t addr = uint64_t(cp.reg(base)) << 8, size = uint64_t(cp.reg(base + 4)) << 8;
+            if (!size || addr + size > (1ull << 32) || size > UINT32_MAX) return false;
+            b = {effective_address_sf(sf, addr, size), uint32_t(size), cp.reg(stride) & 0x7FFF};
             retry |= b.addr == addr && addr < 0x02000000u;
             return b.addr && b.stride;
         };
@@ -605,9 +654,9 @@ void render_draw(Processor &cp) {
         geometry.primitive = cp.reg(0x28A6C) & 0x3F;
         geometry.borders = cp.border_colors(2);
         if (!geometry.es || !geometry.gs || !geometry.vertex_stride || geometry.primitive > 2 ||
-            !ring(0x8C40,0x288A8,geometry.input) || !ring(0x8C48,0x288AC,geometry.output) ||
+            !ring(0x8C40, 0x288A8, geometry.input) || !ring(0x8C48, 0x288AC, geometry.output) ||
             geometry.output.stride < geometry.vertex_stride || (cp.reg(0x28A40) & 4))
-            return unsupported("geometry stage or ring configuration",cp.reg(0x28A40));
+            return unsupported("geometry stage or ring configuration", cp.reg(0x28A40));
         dirty.gs_prog = (geometry.es < 0x02000000u || geometry.gs < 0x02000000u);
         dirty.gs_rings = retry;
     } else if (!gs) {
@@ -629,7 +678,7 @@ void render_draw(Processor &cp) {
         if (!(db & 3) && !(db_render & (1u << 15))) {
             bool color_enabled = false;
             for (unsigned i = 0; i < 8; ++i) {
-                if ((target_mask & (15u << (4*i))) && (cp.reg(0x280A0 + 4*i) & 0xFC)) color_enabled = true;
+                if ((target_mask & (15u << (4 * i))) && (cp.reg(0x280A0 + 4 * i) & 0xFC)) color_enabled = true;
             }
             if (!color_enabled) return;
         }
@@ -647,7 +696,7 @@ void render_draw(Processor &cp) {
             unsigned reg = 0x28AD0 + i * 16;
             uint32_t size = cp.reg(reg), offset = cp.reg(reg + 12);
             uint64_t base = uint64_t(cp.reg(reg + 8)) << 8;
-            if (base + uint64_t(size) * 4 > (1ull << 32) || cp.reg(0x28B44 + i*4))
+            if (base + uint64_t(size) * 4 > (1ull << 32) || cp.reg(0x28B44 + i * 4))
                 return unsupported("stream buffer range", i);
             auto &b = stream.buffers[i];
             b.stride = cp.reg(reg + 4);
@@ -693,8 +742,8 @@ void render_draw(Processor &cp) {
     }
     const auto old_fetch = s.fetch_shader;
     const auto old_size = shaders.fs_size;
-    auto update_program = [&](bool &changed, unsigned slot, uint32_t address, uint32_t size_reg,
-                              uint32_t &shader, uint32_t &size) {
+    auto update_program = [&](bool &changed, unsigned slot, uint32_t address, uint32_t size_reg, uint32_t &shader,
+                              uint32_t &size) {
         if (!changed && (!address || shader >= 0x02000000u)) return;
         const auto old_shader = shader;
         size = 0;
@@ -707,17 +756,18 @@ void render_draw(Processor &cp) {
     if (dirty.fs_prog) dirty.vs_regs = true;
     update_program(dirty.fs_prog, 2, d.fetch, 0x28898, s.fetch_shader, shaders.fs_size);
     if (old_fetch != s.fetch_shader || old_size != shaders.fs_size) dirty.vs_regs = true;
-    if (!s.vertex_shader || (!s.pixel_shader && (d.pixel || (!enabled && !gs_mode) || stream.rasterize)) || (d.fetch && !s.fetch_shader))
+    if (!s.vertex_shader || (!s.pixel_shader && (d.pixel || (!enabled && !gs_mode) || stream.rasterize)) ||
+        (d.fetch && !s.fetch_shader))
         return unsupported("shader range", d.primitive);
     const auto saves = cp.stream_save_range();
     auto resolve_save = [&](uint32_t address, uint32_t bytes) {
-        if (saves.overlaps(address,bytes)) cp.resolve_stream_save(address,bytes);
+        if (saves.overlaps(address, bytes)) cp.resolve_stream_save(address, bytes);
     };
     if (saves.last) {
-        resolve_save(s.fetch_shader,shaders.fs_size);
-        resolve_save(s.vertex_shader,shaders.vs_size);
-        resolve_save(s.pixel_shader,shaders.ps_size);
-        if (indices) resolve_save(indices,index_width*d.count);
+        resolve_save(s.fetch_shader, shaders.fs_size);
+        resolve_save(s.vertex_shader, shaders.vs_size);
+        resolve_save(s.pixel_shader, shaders.ps_size);
+        if (indices) resolve_save(indices, index_width * d.count);
     }
     if (dirty.raster) {
         s.draw_state_gen = s.program_gen = gen;
@@ -732,7 +782,9 @@ void render_draw(Processor &cp) {
         shaders.point_limits = shaders.vertex_point_size && (vs_out & (1u << 21)) ? cp.reg(0x28A04) : 0;
         uint32_t cull = cp.reg(0x28814);
         shaders.provoking_last = (cull >> 19) & 1;
-        s.cull_front = cull & 1; s.cull_back = cull & 2; s.front_face_cw = cull & 4;
+        s.cull_front = cull & 1;
+        s.cull_back = cull & 2;
+        s.front_face_cw = cull & 4;
         s.polygon_offset_front = cull & (1u << 11);
         s.polygon_offset_back = cull & (1u << 12);
         if (s.polygon_offset_front || s.polygon_offset_back) {
@@ -774,7 +826,8 @@ void render_draw(Processor &cp) {
         for (unsigned i = 0; i < 6 && !clip_off; ++i) {
             if (!(clip & (1u << i)) || (vs_out & ((1u << i) | (1u << (i + 8))))) continue;
             if (dirty.clip || (dirty.ucp_mask & (1u << i)))
-                for (unsigned c = 0; c < 4; ++c) shaders.ucp[shaders.clip_planes][c] = reg_float(0x28E20 + 16*i + 4*c);
+                for (unsigned c = 0; c < 4; ++c)
+                    shaders.ucp[shaders.clip_planes][c] = reg_float(0x28E20 + 16 * i + 4 * c);
             ++shaders.clip_planes;
         }
         dirty.clip = false;
@@ -788,8 +841,10 @@ void render_draw(Processor &cp) {
         shaders.window_xy = !(vte & 15) && (vte & 0x100);
         shaders.window_map = (vte & 15) != 15;
         if (shaders.window_map) {
-            shaders.window[0] = vport(1, 0x2843C, 1); shaders.window[1] = vport(4, 0x28444, 1);
-            shaders.window[2] = vport(2, 0x28440, 0); shaders.window[3] = vport(8, 0x28448, 0);
+            shaders.window[0] = vport(1, 0x2843C, 1);
+            shaders.window[1] = vport(4, 0x28444, 1);
+            shaders.window[2] = vport(2, 0x28440, 0);
+            shaders.window[3] = vport(8, 0x28448, 0);
         }
         if (vte & 0x30) {
             const float scale = vport(0x10, 0x2844C, 1), offset = vport(0x20, 0x28450, 0);
@@ -800,16 +855,20 @@ void render_draw(Processor &cp) {
             s.viewport[5] = 1;
         }
         if (shaders.window_map) {
-            s.viewport[0] = 0; s.viewport[1] = 0;
-            s.viewport[2] = target_width; s.viewport[3] = target_height;
+            s.viewport[0] = 0;
+            s.viewport[1] = 0;
+            s.viewport[2] = target_width;
+            s.viewport[3] = target_height;
         } else {
             const float xs = reg_float(0x2843C), ys = reg_float(0x28444);
             if (stream.rasterize && (!(std::abs(xs) > 0 && std::abs(ys) > 0) || !std::isfinite(xs + ys)))
                 return unsupported("viewport", vte);
             // PIX_CENTER 0 samples pixel i at window coordinate i, where Vulkan samples i + 0.5.
             const float center = (cp.reg(0x28C08) & 1) ? 0.f : 0.5f;
-            s.viewport[0] = reg_float(0x28440) - xs + center; s.viewport[1] = reg_float(0x28448) + ys + center;
-            s.viewport[2] = 2 * xs; s.viewport[3] = -2 * ys;
+            s.viewport[0] = reg_float(0x28440) - xs + center;
+            s.viewport[1] = reg_float(0x28448) + ys + center;
+            s.viewport[2] = 2 * xs;
+            s.viewport[3] = -2 * ys;
         }
         dirty.viewport = false;
     }
@@ -828,8 +887,7 @@ void render_draw(Processor &cp) {
     bool formats_changed = false;
     // Direct fetch decoding can use the format fields of the bound attribute buffer.
     if (!has_fetch) {
-        for (uint16_t m = sf.active_attrib_mask; m; m &= uint16_t(m - 1))
-            s.attrib_buffers[std::countr_zero(m)] = {};
+        for (uint16_t m = sf.active_attrib_mask; m; m &= uint16_t(m - 1)) s.attrib_buffers[std::countr_zero(m)] = {};
         sf.active_attrib_mask = 0;
     } else {
         uint16_t amask = uint16_t(dirty.attrib | (!sf.last_has_fetch ? 0xFFFFu : 0u));
@@ -865,11 +923,11 @@ void render_draw(Processor &cp) {
     }
     if (decode) {
         s.program_gen = s.vbs_gen = gen;
-        for (unsigned i = 0; i < 8; i++) shaders.vs[4 + i] = cp.reg(0x28614 + 4*i);
+        for (unsigned i = 0; i < 8; i++) shaders.vs[4 + i] = cp.reg(0x28614 + 4 * i);
         uint32_t prev_cnt = shaders.vs[16];
         shaders.vs[16] = 0;
         for (unsigned i = 0; i < 32; i++) {
-            shaders.vs[17 + i] = cp.reg(0x28380 + 4*i) & 255;
+            shaders.vs[17 + i] = cp.reg(0x28380 + 4 * i) & 255;
             if (has_fetch && shaders.vs[17 + i] != 255) shaders.vs[16] = i + 1;
         }
         // A direct VTX_FETCH names R1..Rn without a semantic table. In this
@@ -882,16 +940,16 @@ void render_draw(Processor &cp) {
             auto &streams = sf.direct_streams;
             streams.clear();
             bool unsupported_fetch = false;
-            gx2::read_fetch_program(s.fetch_shader,shaders.fs_size,streams,&shaders,unsupported_fetch);
+            gx2::read_fetch_program(s.fetch_shader, shaders.fs_size, streams, &shaders, unsupported_fetch);
             uint32_t mask = 0;
             for (const auto &stream : streams) {
                 if (!stream.direct_gpr || stream.location == 0 || stream.location > 32) {
                     unsupported_fetch = true;
                     break;
                 }
-                mask |= 1u << (stream.location-1);
+                mask |= 1u << (stream.location - 1);
             }
-            if (!unsupported_fetch && !(mask & (mask+1)) && std::popcount(mask) == int(streams.size())) {
+            if (!unsupported_fetch && !(mask & (mask + 1)) && std::popcount(mask) == int(streams.size())) {
                 shaders.vs[16] = std::popcount(mask);
                 for (unsigned i = 0; i < shaders.vs[16]; ++i) shaders.vs[17 + i] = i + 1;
             }
@@ -905,12 +963,12 @@ void render_draw(Processor &cp) {
     sf.last_has_fetch = has_fetch;
     if (dirty.ps_regs) {
         s.program_gen = gen;
-        for (unsigned i = 0; i < 32; i++) shaders.ps[5 + i] = cp.reg(0x28644 + 4*i);
+        for (unsigned i = 0; i < 32; i++) shaders.ps[5 + i] = cp.reg(0x28644 + 4 * i);
         shaders.ps[2] = cp.reg(0x286CC);
         shaders.ps[3] = cp.reg(0x286D0);
         shaders.ps[4] = shaders.ps[2] & 63;
-        shaders.ps_regs_hash = hash_words(std::span(shaders.ps + 2, 3), 0,
-                                          std::span(shaders.ps + 5, std::min(shaders.ps[4], 32u)));
+        shaders.ps_regs_hash =
+            hash_words(std::span(shaders.ps + 2, 3), 0, std::span(shaders.ps + 5, std::min(shaders.ps[4], 32u)));
         dirty.ps_regs = false;
     }
     if (shaders.rectangle && has_fetch && (stream.rasterize || !enabled)) {
@@ -919,31 +977,30 @@ void render_draw(Processor &cp) {
             (cp.reg(0x28814) & 3) || (shaders.ps[2] & (1u << 8)) || shaders.ps[4] > 32)
             return unsupported("fetched RECTLIST state", d.primitive);
         for (unsigned i = 0; i < shaders.ps[4]; ++i)
-            if (!(shaders.ps[5+i] & (1u << 10))) return unsupported("interpolated RECTLIST", d.primitive);
+            if (!(shaders.ps[5 + i] & (1u << 10))) return unsupported("interpolated RECTLIST", d.primitive);
     }
     shaders.regs_gen = dirty.shader_regs_gen;
     shaders.vs_alu_gen = dirty.alu_gen[0];
     shaders.ps_alu_gen = dirty.alu_gen[1];
     if ((db_render & 3) && shaders.rectangle && shaders.window_xy && special == 1 && !target_mask && s.depth_set) {
         const auto &depth = s.depth_buffer.surface;
-        const bool full_rect = !d.indexed() && (d.count == 3 || d.count == 4) && d.instances == 1 &&
-            !enabled && !gs_mode && !has_fetch && !shaders.clip_planes && !shaders.clip_exports.key() &&
+        const bool full_rect =
+            !d.indexed() && (d.count == 3 || d.count == 4) && d.instances == 1 && !enabled && !gs_mode && !has_fetch &&
+            !shaders.clip_planes && !shaders.clip_exports.key() &&
             (!depth.aa || (shaders.sample_mask & ((1u << (1u << std::min(uint32_t(depth.aa), 3u))) - 1u)) ==
-                          ((1u << (1u << std::min(uint32_t(depth.aa), 3u))) - 1u)) &&
-            !(cp.reg(0x28410) & 8) && !cp.reg(0x28D44) &&
-            depth.width == target_width && depth.height == target_height &&
-            !s.scissor[0] && !s.scissor[1] && s.scissor[2] >= target_width && s.scissor[3] >= target_height &&
-            reg_float(0x31000) == 0.f && reg_float(0x31004) == 0.f &&
+                              ((1u << (1u << std::min(uint32_t(depth.aa), 3u))) - 1u)) &&
+            !(cp.reg(0x28410) & 8) && !cp.reg(0x28D44) && depth.width == target_width &&
+            depth.height == target_height && !s.scissor[0] && !s.scissor[1] && s.scissor[2] >= target_width &&
+            s.scissor[3] >= target_height && reg_float(0x31000) == 0.f && reg_float(0x31004) == 0.f &&
             reg_float(0x31010) == float(target_width) && reg_float(0x31014) == 0.f &&
-            (d.count == 3
-                ? (reg_float(0x31020) == 0.f && reg_float(0x31024) == float(target_height))
-                : (reg_float(0x31020) == float(target_width) && reg_float(0x31024) == float(target_height) &&
-                   reg_float(0x31030) == 0.f && reg_float(0x31034) == float(target_height)));
+            (d.count == 3 ? (reg_float(0x31020) == 0.f && reg_float(0x31024) == float(target_height))
+                          : (reg_float(0x31020) == float(target_width) && reg_float(0x31024) == float(target_height) &&
+                             reg_float(0x31030) == 0.f && reg_float(0x31034) == float(target_height)));
         const float clear_z = reg_float(0x2802C);
         if (full_rect && (!(db_render & 1) || (std::isfinite(clear_z) && clear_z >= 0.f && clear_z <= 1.f))) {
-            resolve_surface_saves(cp,depth);
-            if (gx2::renderer().clear_depth_surface(depth,s.depth_buffer.view_first_slice,clear_z,
-                                                    cp.reg(0x28028) & 255,db_render & 3))
+            resolve_surface_saves(cp, depth);
+            if (gx2::renderer().clear_depth_surface(depth, s.depth_buffer.view_first_slice, clear_z,
+                                                    cp.reg(0x28028) & 255, db_render & 3))
                 return;
         }
         // Keep the draw's coverage. The DRC blit clears 854 pixels in a target with pitch 864.
@@ -959,21 +1016,22 @@ void render_draw(Processor &cp) {
         s.stencil_front_mask[1] = 255;
         s.stencil_front_mask[2] = cp.reg(0x28028) & 255;
     }
-    if (shaders.rectangle && shaders.window_xy && !d.indexed() && d.count == 4 && db == 0x76 &&
-        (info & 7) == 6 && !(info & (1 << 25)) && !cp.reg(0x280A0) && ((ctl >> 4) & 7) == 1 &&
-        !(cp.reg(0x28D0C) & 1) && !(cp.reg(0x2880C) & 1)) {
+    if (shaders.rectangle && shaders.window_xy && !d.indexed() && d.count == 4 && db == 0x76 && (info & 7) == 6 &&
+        !(info & (1 << 25)) && !cp.reg(0x280A0) && ((ctl >> 4) & 7) == 1 && !(cp.reg(0x28D0C) & 1) &&
+        !(cp.reg(0x2880C) & 1)) {
         const auto &depth = s.depth_buffer.surface;
         if (uint64_t(target_width) * target_height * 4 * depth.depth != depth.image_size)
             return unsupported("padded depth clear", info);
         uint32_t word = cp.reg(0x31008), flags = cp.reg(0x28D10);
         bool full = true;
         for (unsigned i = 0; i < 4; ++i) {
-            if (cp.reg(0x31008 + 16*i) != word) return unsupported("varying depth clear", info);
-            if (reg_float(0x31000 + 16*i) != (i == 1 || i == 2 ? float(target_width) : 0.f) ||
-                reg_float(0x31004 + 16*i) != (i >= 2 ? float(target_height) : 0.f))
+            if (cp.reg(0x31008 + 16 * i) != word) return unsupported("varying depth clear", info);
+            if (reg_float(0x31000 + 16 * i) != (i == 1 || i == 2 ? float(target_width) : 0.f) ||
+                reg_float(0x31004 + 16 * i) != (i >= 2 ? float(target_height) : 0.f))
                 full = false;
         }
-        const bool scissored = s.scissor[0] || s.scissor[1] || s.scissor[2] < target_width || s.scissor[3] < target_height;
+        const bool scissored =
+            s.scissor[0] || s.scissor[1] || s.scissor[2] < target_width || s.scissor[3] < target_height;
         float clamped_z = std::bit_cast<float>(word);
         if (!(flags & (1 << 16))) {
             float lo = reg_float(0x282D0), hi = reg_float(0x282D4);
@@ -983,11 +1041,11 @@ void render_draw(Processor &cp) {
         }
         if (full && !scissored) {
             if (!sf.logged_depth_clear && g_latte_log) {
-                log_line("Latte depth clear %08X word=%08X override=%08X zmin=%08X zmax=%08X",
-                         uint32_t(depth.image), word, flags, cp.reg(0x282D0), cp.reg(0x282D4));
+                log_line("Latte depth clear %08X word=%08X override=%08X zmin=%08X zmax=%08X", uint32_t(depth.image),
+                         word, flags, cp.reg(0x282D0), cp.reg(0x282D4));
                 sf.logged_depth_clear = true;
             }
-            resolve_surface_saves(cp,depth);
+            resolve_surface_saves(cp, depth);
             gx2::renderer().clear_depth_words(depth, word, s.depth_buffer.view_first_slice);
             return;
         }
@@ -1006,13 +1064,15 @@ void render_draw(Processor &cp) {
             const unsigned slot = std::countr_zero(bits);
             if (!sf.cb_blend_bypass[slot]) s.blend_enable_mask |= 1u << export_index(slot);
         }
-        for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4*i);
+        for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4 * i);
         dirty.blend_common = false;
     }
     if (dirty.alpha) {
         s.draw_state_gen = gen;
         uint32_t alpha = cp.reg(0x28410);
-        s.alpha_test = alpha & 8; s.alpha_func = alpha & 7; s.alpha_ref = reg_float(0x28438);
+        s.alpha_test = alpha & 8;
+        s.alpha_func = alpha & 7;
+        s.alpha_ref = reg_float(0x28438);
         s.alpha_to_mask = cp.reg(0x28D44);
         dirty.alpha = false;
     }
@@ -1030,14 +1090,14 @@ void render_draw(Processor &cp) {
             if (stage < 2) sf.state_tex_valid[stage][i] = false;
             return false;
         }
-        if (stage < 2 && sf.state_tex_valid[stage][i] &&
-            same_7_words(sf.state_tex_words[stage][i].data(), words)) {
+        if (stage < 2 && sf.state_tex_valid[stage][i] && same_7_words(sf.state_tex_words[stage][i].data(), words)) {
             set = true;
             return false;
         }
         auto &ways = sf.tex_cache[texture_cache_set(words)];
-        Surfaces::Descriptor *found = same_7_words(ways[0].words.data(), words) ? &ways[0]
-                                    : same_7_words(ways[1].words.data(), words) ? &ways[1] : nullptr;
+        Surfaces::Descriptor *found = same_7_words(ways[0].words.data(), words)   ? &ways[0]
+                                      : same_7_words(ways[1].words.data(), words) ? &ways[1]
+                                                                                  : nullptr;
         auto &cached = found ? *found : ways[sf.tex_cache_rr & 1];
         bool keep_dirty = false;
         if (found) {
@@ -1079,9 +1139,8 @@ void render_draw(Processor &cp) {
         if (!set) {
             uint32_t format = cp.reg(base + 4) >> 26;
             if (!sf.unsupported.contains({"texture descriptor", format}))
-                log_line("Latte resource %X: %08X %08X %08X %08X %08X %08X %08X", base,
-                         cp.reg(base), cp.reg(base+4), cp.reg(base+8), cp.reg(base+12),
-                         cp.reg(base+16), cp.reg(base+20), cp.reg(base+24));
+                log_line("Latte resource %X: %08X %08X %08X %08X %08X %08X %08X", base, cp.reg(base), cp.reg(base + 4),
+                         cp.reg(base + 8), cp.reg(base + 12), cp.reg(base + 16), cp.reg(base + 20), cp.reg(base + 24));
             unsupported("texture descriptor", format);
         }
         return keep_dirty;
@@ -1104,7 +1163,9 @@ void render_draw(Processor &cp) {
                     s.sampler_slot_gen[st][i] = gen;
                     const uint16_t bit = uint16_t(1u << i);
                     const uint32_t w0 = samplers[i][0];
-                    auto assign = [&](uint16_t &mask, bool on) { mask = on ? uint16_t(mask | bit) : uint16_t(mask & ~bit); };
+                    auto assign = [&](uint16_t &mask, bool on) {
+                        mask = on ? uint16_t(mask | bit) : uint16_t(mask & ~bit);
+                    };
                     assign(shaders.sampler_border_mask[st], (w0 & 7u) >= 3u || ((w0 >> 3) & 7u) >= 3u);
                     assign(shaders.sampler_minor_mask[st], w0 & (1u << 31));
                     shaders.sampler_masks_valid = true;
@@ -1120,8 +1181,7 @@ void render_draw(Processor &cp) {
             for (; tm; tm &= uint16_t(tm - 1)) {
                 const unsigned i = std::countr_zero(tm);
                 if (stage < 2) s.texture_slot_gen[st][i] = gen;
-                if (update_tex_slot(stage, i, texs[i], sets[i]))
-                    keep_tex |= uint16_t(1u << i);
+                if (update_tex_slot(stage, i, texs[i], sets[i])) keep_tex |= uint16_t(1u << i);
             }
             dirty.tex[stage] = keep_tex;
         }
@@ -1130,11 +1190,11 @@ void render_draw(Processor &cp) {
             uint32_t keep_ubo = 0;
             for (uint32_t km = um & 0xFFFFu; km; km &= km - 1) {
                 const unsigned i = std::countr_zero(km);
-                const uint32_t size = (cp.reg(kcache_sizes[stage] + 4*i) & 0x1FF) << 8;
+                const uint32_t size = (cp.reg(kcache_sizes[stage] + 4 * i) & 0x1FF) << 8;
                 if (!size) {
                     blocks[i] = {};
                 } else {
-                    const uint32_t raw_addr = cp.reg(kcache_bases[stage] + 4*i) << 8;
+                    const uint32_t raw_addr = cp.reg(kcache_bases[stage] + 4 * i) << 8;
                     const uint32_t eff = effective_address_sf(sf, raw_addr, size);
                     blocks[i] = {eff, size, 0};
                     if (!eff || (raw_addr < 0x02000000u && eff == raw_addr)) keep_ubo |= (1u << i);
@@ -1170,28 +1230,28 @@ void render_draw(Processor &cp) {
     shaders.ps_borders = cp.border_colors(false);
     if (saves.last) {
         auto buffers = [&](const auto &bindings) {
-            for (const auto &b : bindings) resolve_save(b.addr,b.size);
+            for (const auto &b : bindings) resolve_save(b.addr, b.size);
         };
         auto textures = [&](const auto &textures, const auto &set) {
             for (size_t i = 0; i < std::size(textures); ++i)
-                if (set[i]) resolve_surface_saves(cp,textures[i].surface);
+                if (set[i]) resolve_surface_saves(cp, textures[i].surface);
         };
         for (unsigned i = 0; i < 8; ++i)
-            if (s.color_set[i]) resolve_surface_saves(cp,s.color_buffers[i].surface);
-        if (s.depth_set) resolve_surface_saves(cp,s.depth_buffer.surface);
+            if (s.color_set[i]) resolve_surface_saves(cp, s.color_buffers[i].surface);
+        if (s.depth_set) resolve_surface_saves(cp, s.depth_buffer.surface);
         buffers(s.attrib_buffers);
         buffers(s.vertex_blocks);
         buffers(s.pixel_blocks);
-        textures(s.vertex_textures,s.vertex_texture_set);
-        textures(s.pixel_textures,s.pixel_texture_set);
+        textures(s.vertex_textures, s.vertex_texture_set);
+        textures(s.pixel_textures, s.pixel_texture_set);
         if (enabled) buffers(stream.buffers);
         if (gs) {
-            resolve_save(gs->es,gs->es_size);
-            resolve_save(gs->gs,gs->gs_size);
-            resolve_save(gs->input.addr,gs->input.size);
-            resolve_save(gs->output.addr,gs->output.size);
+            resolve_save(gs->es, gs->es_size);
+            resolve_save(gs->gs, gs->gs_size);
+            resolve_save(gs->input.addr, gs->input.size);
+            resolve_save(gs->output.addr, gs->output.size);
             buffers(gs->blocks);
-            textures(gs->textures,gs->texture_set);
+            textures(gs->textures, gs->texture_set);
         }
     }
     uint32_t index_type = (d.index_type & 1) | (((d.index_type >> 2) & 3) << 2);
@@ -1220,8 +1280,9 @@ void present_osscreen(uint32_t page) {
         uint32_t width = ld32(pipe + 0x134), height = ld32(pipe + 0x138);
         uint32_t address = ld32(pipe + 0x110) & ~255u;
         gx2::Surface s{};
-        if ((control & 0xF00703) != 0x100002 || !width || width > pitch || pitch > 2048 ||
-            height > 1080 || !surface(s, address, pitch, height, pitch, 0, 0x1A)) continue;
+        if ((control & 0xF00703) != 0x100002 || !width || width > pitch || pitch > 2048 || height > 1080 ||
+            !surface(s, address, pitch, height, pitch, 0, 0x1A))
+            continue;
         gx2::renderer().scan_surface(s, static_cast<display::Output>(i), width, height, true);
         active = true;
     }
@@ -1230,7 +1291,7 @@ void present_osscreen(uint32_t page) {
 
 bool present_scans(Processor &cp) {
     avm::ScanBuffer scans[2];
-    return avm::scan_buffers(scans) && present_scans(cp,scans);
+    return avm::scan_buffers(scans) && present_scans(cp, scans);
 }
 
 bool present_scans(Processor &cp, const avm::ScanBuffer (&scans)[2]) {
@@ -1250,14 +1311,14 @@ bool present_scans(Processor &cp, const avm::ScanBuffer (&scans)[2]) {
             scan.pitch != s.pitch * 4 || scan.format_class != 0) {
             if (first) {
                 if (!surfaces->unsupported.contains({"scan layout", scan.addr}))
-                    log_line("Latte scan %08X %ux%u byte pitch %u class %u, target %ux%u pixel pitch %u",
-                             scan.addr, scan.width, scan.height, scan.pitch, scan.format_class,
-                             uint32_t(s.width), uint32_t(s.height), uint32_t(s.pitch));
+                    log_line("Latte scan %08X %ux%u byte pitch %u class %u, target %ux%u pixel pitch %u", scan.addr,
+                             scan.width, scan.height, scan.pitch, scan.format_class, uint32_t(s.width),
+                             uint32_t(s.height), uint32_t(s.pitch));
                 unsupported("scan layout", scan.addr);
             }
             continue;
         }
-        resolve_surface_saves(cp,s);
+        resolve_surface_saves(cp, s);
         gx2::renderer().scan_surface(s, static_cast<display::Output>(i), scan.width, scan.height);
         surfaces->flips[i] = scan.flips;
         changed = true;
@@ -1296,16 +1357,16 @@ std::unique_ptr<WorkWait> make_work_wait() { return gx2::renderer().make_work_wa
 void request_stream_publish() {
     if (surfaces->rendered) gx2::renderer().request_stream_publish();
 }
-bool has_pending_stream_publishes() {
-    return surfaces->rendered && gx2::renderer().has_pending_stream_publishes();
-}
+bool has_pending_stream_publishes() { return surfaces->rendered && gx2::renderer().has_pending_stream_publishes(); }
 void publish_completed_stream_outputs(uint64_t done) {
     if (surfaces->rendered) gx2::renderer().publish_completed_stream_outputs(done);
 }
 StreamCallbacks stream_callbacks() {
-    return {request_stream_publish,publish_completed_stream_outputs,[](uint32_t address, uint32_t size) {
-        if (surfaces->rendered) gx2::renderer().invalidate(gx2::kInvalidateCpu,address,size);
-    },invalidate_host_range};
+    return {request_stream_publish, publish_completed_stream_outputs,
+            [](uint32_t address, uint32_t size) {
+                if (surfaces->rendered) gx2::renderer().invalidate(gx2::kInvalidateCpu, address, size);
+            },
+            invalidate_host_range};
 }
 void wait_work() { submit_work(true); }
 bool speculative_retirement() { return gx2::vk::speculative_retirement(); }
@@ -1327,11 +1388,11 @@ std::vector<SavedTarget> store_targets() {
     std::vector<SavedTarget> saved;
     if (!surfaces->rendered) return saved;
     if (const unsigned failed = gx2::renderer().store_targets(saved))
-        log_line("Latte capture: %u render targets have no guest memory form and are missing",failed);
-    for (const auto &[address,s] : surfaces->targets)
-        if (mapped_memory(s.image,s.image_size) && (!s.mipmap_size || mapped_memory(s.mipmaps,s.mipmap_size)))
-            saved.push_back({SavedTarget::Described,address,std::bit_cast<std::array<uint32_t, 29>>(s),{}});
-    for (auto address : surfaces->multisample_depth) saved.push_back({SavedTarget::MultisampleDepth,address,{},{}});
+        log_line("Latte capture: %u render targets have no guest memory form and are missing", failed);
+    for (const auto &[address, s] : surfaces->targets)
+        if (mapped_memory(s.image, s.image_size) && (!s.mipmap_size || mapped_memory(s.mipmaps, s.mipmap_size)))
+            saved.push_back({SavedTarget::Described, address, std::bit_cast<std::array<uint32_t, 29>>(s), {}});
+    for (auto address : surfaces->multisample_depth) saved.push_back({SavedTarget::MultisampleDepth, address, {}, {}});
     return saved;
 }
 void load_targets(std::span<const SavedTarget> saved) {
@@ -1346,7 +1407,7 @@ void load_targets(std::span<const SavedTarget> saved) {
     }
     surfaces->rendered |= !images.empty();
     if (const unsigned failed = gx2::renderer().load_targets(images))
-        log_line("Latte replay: %u render targets could not be loaded and start cleared",failed);
+        log_line("Latte replay: %u render targets could not be loaded and start cleared", failed);
     for (unsigned i = 0; i < 2; ++i) surfaces->flips[i] = surfaces->examined_flips[i] = 0;
 }
 void set_work_publisher(void (*publish)()) { gx2::renderer().set_work_publisher(publish); }
@@ -1362,7 +1423,9 @@ struct ScopedCpPause {
         if (lock && unlock) lock();
         else unlock = nullptr;
     }
-    ~ScopedCpPause() { if (unlock) unlock(); }
+    ~ScopedCpPause() {
+        if (unlock) unlock();
+    }
 };
 } // namespace
 
@@ -1381,17 +1444,16 @@ void release_bucket() {
 
 void acquire_bucket() {
     ScopedCpPause pause;
-    if (!std::exchange(saved_bucket,false) && !surfaces->rendered) return;
+    if (!std::exchange(saved_bucket, false) && !surfaces->rendered) return;
     uint32_t start = kernel::kBucketBase + kernel::kBucketFreeAreaSize;
     gx2::renderer().discard_surfaces(kernel::kBucketBase, kernel::kBucketFreeAreaSize);
-    auto imported = gx2::renderer().acquire_surfaces(start,kernel::kBucketSize - kernel::kBucketFreeAreaSize);
+    auto imported = gx2::renderer().acquire_surfaces(start, kernel::kBucketSize - kernel::kBucketFreeAreaSize);
     surfaces->targets.erase_if([=](const auto &entry) {
         return entry.first >= kernel::kBucketBase && entry.first < kernel::kBucketBase + kernel::kBucketSize;
     });
     auto &depth = surfaces->multisample_depth;
-    for (auto it = depth.begin(); it != depth.end(); ) {
-        if (*it >= kernel::kBucketBase && *it < kernel::kBucketBase + kernel::kBucketSize)
-            it = depth.erase(it);
+    for (auto it = depth.begin(); it != depth.end();) {
+        if (*it >= kernel::kBucketBase && *it < kernel::kBucketBase + kernel::kBucketSize) it = depth.erase(it);
         else ++it;
     }
     for (const auto &s : imported) {

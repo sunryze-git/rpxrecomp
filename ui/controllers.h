@@ -32,13 +32,15 @@ class Controllers : public QObject {
     Q_PROPERTY(QVariantMap bindings READ bindings NOTIFY settingsChanged)
     // The slot that takes the next button pressed, or empty.
     Q_PROPERTY(QString listening READ listening NOTIFY listeningChanged)
-    // While a controller's layout is asked for, which ends after a while without an answer: step, count and input (SDL's name for what to press). Empty otherwise.
+    // While a controller's layout is asked for, which ends after a while without an answer: step, count and input
+    // (SDL's name for what to press). Empty otherwise.
     Q_PROPERTY(QVariantMap setup READ setup NOTIFY setupChanged)
 
 public:
     // The GamePad's buttons, in the host's order (kOutputs in pad_profile.h).
     static constexpr std::array<const char *, CAFE_UI_OUTPUTS> outputs{
-        "a", "b", "x", "y", "up", "down", "left", "right", "l", "r", "zl", "zr", "plus", "minus", "home", "stickl", "stickr"};
+        "a", "b",  "x",  "y",    "up",    "down", "left",   "right", "l",
+        "r", "zl", "zr", "plus", "minus", "home", "stickl", "stickr"};
 
     explicit Controllers(QObject *parent = nullptr);
     ~Controllers();

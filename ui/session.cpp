@@ -103,7 +103,8 @@ void Session::missing(uint64_t id, bool homePressed) {
     if (!id) return;
     // The Wii U Menu asks for HOME Menu first when the player opens some apps. Which app is not known here.
     const bool wanted_by_title = !homePressed && is_home_menu(id);
-    emit notice((wanted_by_title ? QStringLiteral("Opening this needs HOME Menu. ") : QString()) + uncompiled_cause(id));
+    emit notice((wanted_by_title ? QStringLiteral("Opening this needs HOME Menu. ") : QString()) +
+                uncompiled_cause(id));
 }
 
 void Session::compile(uint64_t id) {
@@ -148,7 +149,8 @@ void Session::refresh() {
 bool Session::failedUncompiled() const { return !uncompiled_title(failure).isEmpty(); }
 
 bool Session::canRestartFailed() const {
-    return hasLibrary() && !failedUncompiled() && refused_title(failure) != failed_id && TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
+    return hasLibrary() && !failedUncompiled() && refused_title(failure) != failed_id &&
+           TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
 }
 
 QString Session::failureCause() const {
@@ -159,7 +161,9 @@ QString Session::failureCause() const {
     // What MCP answers when the title's ticket is missing or a signature on it does not verify.
     const bool ticket = crash_cause(failure).endsWith(": -262152");
     return QStringLiteral("The console software refused to start %1. %2")
-        .arg(refused == failed_id ? QStringLiteral("this game") : name.isEmpty() ? refused : name,
+        .arg(refused == failed_id ? QStringLiteral("this game")
+             : name.isEmpty()     ? refused
+                                  : name,
              ticket ? QStringLiteral("Its ticket in the console storage is missing or could not be verified.")
                     : QStringLiteral("Its error code is in the details."));
 }

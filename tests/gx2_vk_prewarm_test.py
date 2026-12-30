@@ -27,8 +27,10 @@ if not driver_cache:
     print("driver cache and prepared shaders: SKIP (lavapipe has no driver cache)")
 
 with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
-    run("prewarm-priority", dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir,
-                                 RECOMP_VK_VALIDATION="1", RECOMP_VK_DISABLE_OPTIONAL="1"))
+    run(
+        "prewarm-priority",
+        dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1", RECOMP_VK_DISABLE_OPTIONAL="1"),
+    )
 
 modes = ["prewarm-capture", "archive-size"]
 if driver_cache:
@@ -43,7 +45,7 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
     full = "Vulkan driver cache is full"
     assert full not in run("prewarm-seed", env)
     if driver_cache:
-        vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
+        (vkcache,) = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
         assert vkcache.stat().st_size > 16
         with vkcache.open("ab") as file:
             file.write(bytes(1 << 20))
@@ -52,15 +54,16 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
 
 for emitter in (None, "shaderc", "direct"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
-        env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",
-                   RECOMP_LATTE_SHADER_TIMES="1")
+        env = dict(
+            os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1", RECOMP_LATTE_SHADER_TIMES="1"
+        )
         env.pop("RECOMP_SHADER_EMITTER", None)
         if emitter:
             env["RECOMP_SHADER_EMITTER"] = emitter
 
         cold = run("prewarm-seed", env)
         assert f"Latte {emitter or 'direct'} VS " in cold, cold
-        recipe, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
+        (recipe,) = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
         assert emitter_id in recipe.name, recipe.name
         vkcaches = list(pathlib.Path(cache_dir).glob("vulkan/*.vkcache"))
         assert len(vkcaches) == driver_cache, vkcaches
@@ -88,17 +91,23 @@ archives = {}
 for descriptors in ("0", "1"):
     for registers in ("0", "1"):
         with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
-            env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",
-                       RECOMP_VK_PUSH_DESCRIPTORS=descriptors, RECOMP_VK_PUSH_REGISTERS=registers)
+            env = dict(
+                os.environ,
+                RECOMP_LATTE_CACHE_DIR=cache_dir,
+                RECOMP_VK_VALIDATION="1",
+                RECOMP_VK_PUSH_DESCRIPTORS=descriptors,
+                RECOMP_VK_PUSH_REGISTERS=registers,
+            )
             log = run("prewarm-seed", env)
             pushed = "push_descriptors=1" in log
             assert not pushed or descriptors == "1", log
-            recipe, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
+            (recipe,) = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
             assert archives.setdefault(recipe.name, (pushed, registers)) == (pushed, registers)
             run("prewarm-hit", env)
 
 # The wireframe view never reaches the archive, and a cached normal pipeline never stands in for it.
 with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+
     def wireframe(**flag):
         env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1", **flag)
         result = subprocess.run([binary, "wireframe"], env=env, text=True, stderr=subprocess.PIPE)
@@ -115,6 +124,7 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
 # Fast shader math and exact multiply-add keep their own archives, so recipes from one mode never prewarm
 # another.
 with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+
     def seed(**flag):
         env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1")
         env.pop("RECOMP_SHADER_EMITTER", None)
@@ -127,14 +137,14 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
             result.check_returncode()
 
     seed()
-    exact, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
+    (exact,) = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
     assert "-fm-" not in exact.name, exact.name
     original = exact.read_bytes()
     seed(RECOMP_LATTE_FAST_MATH="1")
-    fast, = set(pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")) - {exact}
+    (fast,) = set(pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")) - {exact}
     assert fast.name.replace("-fm-", "-") == exact.name, fast.name
     assert exact.read_bytes() == original
     seed(RECOMP_LATTE_EXACT_MULADD="1")
-    muladd, = set(pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")) - {exact, fast}
+    (muladd,) = set(pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")) - {exact, fast}
     assert muladd.name.replace("-em-", "-") == exact.name, muladd.name
     assert exact.read_bytes() == original

@@ -9,9 +9,9 @@
 #include "runtime.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
-#include <bit>
-#include <atomic>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -39,7 +39,8 @@ namespace {
 // options, wins.
 class Choice {
 public:
-    Choice(const char *env, std::vector<std::string_view> names, int fallback) : count(int(names.size())), value(fallback) {
+    Choice(const char *env, std::vector<std::string_view> names, int fallback)
+        : count(int(names.size())), value(fallback) {
         const char *text = getenv(env);
         if (!text) return;
         const auto found = std::find(names.begin(), names.end(), text);
@@ -131,7 +132,7 @@ struct Voice {
     uint32_t loop_offset = 0, end_offset = 0, current = 0, data = 0, loop_count = 0;
     uint32_t ratio = 0x10000;
     uint16_t fraction = 0;
-    int src_type = -1; // No AXSetVoiceSrcType yet.
+    int src_type = -1;                    // No AXSetVoiceSrcType yet.
     std::array<int16_t, 4> src_history{}; // Oldest first.
 
     int16_t coefficients[16] = {};
@@ -185,22 +186,12 @@ struct Output {
     Output &operator=(const Output &) = delete;
     // The device's period, or 0 if unknown.
     int period_ms() const;
-    void put(const int16_t *samples, int bytes) {
-        SDL_PutAudioStreamData(own.get(), samples, bytes);
-    }
+    void put(const int16_t *samples, int bytes) { SDL_PutAudioStreamData(own.get(), samples, bytes); }
     // In bytes, or negative if unknown.
-    int queued() const {
-        return SDL_GetAudioStreamQueued(own.get());
-    }
-    bool play() {
-        return SDL_ResumeAudioStreamDevice(own.get());
-    }
-    void pause() {
-        SDL_PauseAudioStreamDevice(own.get());
-    }
-    void clear() {
-        SDL_ClearAudioStream(own.get());
-    }
+    int queued() const { return SDL_GetAudioStreamQueued(own.get()); }
+    bool play() { return SDL_ResumeAudioStreamDevice(own.get()); }
+    void pause() { SDL_PauseAudioStreamDevice(own.get()); }
+    void clear() { SDL_ClearAudioStream(own.get()); }
 };
 
 struct Ax {
@@ -309,46 +300,46 @@ constexpr auto kSrcBanks = [] {
     std::array<std::array<Taps, 128>, 3> banks{};
     constexpr Taps first_half[3][64] = {
         {
-            {6600, 19426, 6722, 3}, {6479, 19424, 6845, 9}, {6359, 19419, 6968, 15},
-            {6239, 19412, 7093, 22}, {6121, 19403, 7219, 28}, {6004, 19391, 7345, 34},
-            {5888, 19377, 7472, 41}, {5773, 19361, 7600, 48}, {5659, 19342, 7728, 55},
-            {5546, 19321, 7857, 62}, {5434, 19298, 7987, 69}, {5323, 19273, 8118, 77},
-            {5213, 19245, 8249, 84}, {5104, 19215, 8381, 92}, {4997, 19183, 8513, 101},
-            {4890, 19148, 8646, 109}, {4785, 19112, 8780, 118}, {4681, 19073, 8914, 127},
-            {4579, 19031, 9048, 137}, {4477, 18988, 9183, 147}, {4377, 18942, 9318, 157},
-            {4277, 18895, 9454, 168}, {4179, 18845, 9590, 179}, {4083, 18793, 9726, 190},
-            {3987, 18738, 9863, 202}, {3893, 18682, 10000, 215}, {3800, 18624, 10137, 228},
-            {3709, 18563, 10274, 241}, {3618, 18500, 10411, 255}, {3529, 18436, 10549, 270},
-            {3441, 18369, 10687, 285}, {3355, 18300, 10824, 300}, {3269, 18230, 10962, 317},
-            {3186, 18157, 11100, 334}, {3103, 18082, 11238, 351}, {3022, 18006, 11375, 369},
-            {2942, 17927, 11513, 388}, {2863, 17847, 11650, 408}, {2785, 17765, 11788, 428},
-            {2709, 17681, 11925, 449}, {2635, 17595, 12062, 471}, {2561, 17507, 12198, 494},
-            {2489, 17418, 12334, 517}, {2418, 17327, 12470, 541}, {2348, 17234, 12606, 566},
-            {2280, 17140, 12741, 592}, {2213, 17044, 12876, 619}, {2147, 16946, 13010, 647},
-            {2083, 16846, 13144, 675}, {2020, 16745, 13277, 704}, {1958, 16643, 13409, 735},
-            {1897, 16539, 13541, 766}, {1838, 16434, 13673, 798}, {1780, 16327, 13803, 832},
-            {1723, 16218, 13933, 866}, {1667, 16109, 14062, 901}, {1613, 15998, 14191, 937},
-            {1560, 15885, 14318, 975}, {1508, 15772, 14445, 1013}, {1457, 15657, 14571, 1052},
+            {6600, 19426, 6722, 3},     {6479, 19424, 6845, 9},     {6359, 19419, 6968, 15},
+            {6239, 19412, 7093, 22},    {6121, 19403, 7219, 28},    {6004, 19391, 7345, 34},
+            {5888, 19377, 7472, 41},    {5773, 19361, 7600, 48},    {5659, 19342, 7728, 55},
+            {5546, 19321, 7857, 62},    {5434, 19298, 7987, 69},    {5323, 19273, 8118, 77},
+            {5213, 19245, 8249, 84},    {5104, 19215, 8381, 92},    {4997, 19183, 8513, 101},
+            {4890, 19148, 8646, 109},   {4785, 19112, 8780, 118},   {4681, 19073, 8914, 127},
+            {4579, 19031, 9048, 137},   {4477, 18988, 9183, 147},   {4377, 18942, 9318, 157},
+            {4277, 18895, 9454, 168},   {4179, 18845, 9590, 179},   {4083, 18793, 9726, 190},
+            {3987, 18738, 9863, 202},   {3893, 18682, 10000, 215},  {3800, 18624, 10137, 228},
+            {3709, 18563, 10274, 241},  {3618, 18500, 10411, 255},  {3529, 18436, 10549, 270},
+            {3441, 18369, 10687, 285},  {3355, 18300, 10824, 300},  {3269, 18230, 10962, 317},
+            {3186, 18157, 11100, 334},  {3103, 18082, 11238, 351},  {3022, 18006, 11375, 369},
+            {2942, 17927, 11513, 388},  {2863, 17847, 11650, 408},  {2785, 17765, 11788, 428},
+            {2709, 17681, 11925, 449},  {2635, 17595, 12062, 471},  {2561, 17507, 12198, 494},
+            {2489, 17418, 12334, 517},  {2418, 17327, 12470, 541},  {2348, 17234, 12606, 566},
+            {2280, 17140, 12741, 592},  {2213, 17044, 12876, 619},  {2147, 16946, 13010, 647},
+            {2083, 16846, 13144, 675},  {2020, 16745, 13277, 704},  {1958, 16643, 13409, 735},
+            {1897, 16539, 13541, 766},  {1838, 16434, 13673, 798},  {1780, 16327, 13803, 832},
+            {1723, 16218, 13933, 866},  {1667, 16109, 14062, 901},  {1613, 15998, 14191, 937},
+            {1560, 15885, 14318, 975},  {1508, 15772, 14445, 1013}, {1457, 15657, 14571, 1052},
             {1407, 15540, 14695, 1093}, {1359, 15423, 14819, 1134}, {1312, 15304, 14942, 1177},
             {1266, 15185, 15064, 1221},
         },
         {
-            {3195, 26287, 3329, -32}, {3064, 26281, 3467, -34}, {2936, 26270, 3608, -38},
-            {2811, 26253, 3751, -42}, {2688, 26230, 3897, -46}, {2568, 26202, 4046, -50},
-            {2451, 26169, 4199, -54}, {2338, 26130, 4354, -58}, {2227, 26085, 4512, -63},
-            {2120, 26035, 4673, -67}, {2015, 25980, 4837, -72}, {1912, 25919, 5004, -76},
-            {1813, 25852, 5174, -81}, {1716, 25780, 5347, -87}, {1622, 25704, 5522, -92},
-            {1531, 25621, 5701, -98}, {1442, 25533, 5882, -103}, {1357, 25440, 6066, -109},
-            {1274, 25342, 6253, -115}, {1193, 25239, 6442, -121}, {1115, 25131, 6635, -127},
-            {1040, 25018, 6830, -133}, {967, 24899, 7027, -140}, {897, 24776, 7227, -146},
-            {829, 24648, 7430, -153}, {764, 24516, 7635, -159}, {701, 24379, 7842, -166},
-            {641, 24237, 8052, -174}, {583, 24091, 8264, -181}, {526, 23940, 8478, -187},
-            {472, 23785, 8695, -194}, {420, 23626, 8914, -202}, {371, 23462, 9135, -209},
-            {324, 23295, 9358, -215}, {279, 23123, 9583, -222}, {236, 22948, 9809, -230},
-            {194, 22769, 10038, -237}, {154, 22586, 10269, -243}, {117, 22399, 10501, -250},
-            {81, 22208, 10735, -258}, {47, 22015, 10970, -265}, {15, 21818, 11206, -271},
-            {-16, 21618, 11444, -277}, {-44, 21415, 11684, -283}, {-71, 21208, 11924, -290},
-            {-97, 20999, 12166, -296}, {-121, 20786, 12409, -302}, {-143, 20571, 12653, -306},
+            {3195, 26287, 3329, -32},   {3064, 26281, 3467, -34},   {2936, 26270, 3608, -38},
+            {2811, 26253, 3751, -42},   {2688, 26230, 3897, -46},   {2568, 26202, 4046, -50},
+            {2451, 26169, 4199, -54},   {2338, 26130, 4354, -58},   {2227, 26085, 4512, -63},
+            {2120, 26035, 4673, -67},   {2015, 25980, 4837, -72},   {1912, 25919, 5004, -76},
+            {1813, 25852, 5174, -81},   {1716, 25780, 5347, -87},   {1622, 25704, 5522, -92},
+            {1531, 25621, 5701, -98},   {1442, 25533, 5882, -103},  {1357, 25440, 6066, -109},
+            {1274, 25342, 6253, -115},  {1193, 25239, 6442, -121},  {1115, 25131, 6635, -127},
+            {1040, 25018, 6830, -133},  {967, 24899, 7027, -140},   {897, 24776, 7227, -146},
+            {829, 24648, 7430, -153},   {764, 24516, 7635, -159},   {701, 24379, 7842, -166},
+            {641, 24237, 8052, -174},   {583, 24091, 8264, -181},   {526, 23940, 8478, -187},
+            {472, 23785, 8695, -194},   {420, 23626, 8914, -202},   {371, 23462, 9135, -209},
+            {324, 23295, 9358, -215},   {279, 23123, 9583, -222},   {236, 22948, 9809, -230},
+            {194, 22769, 10038, -237},  {154, 22586, 10269, -243},  {117, 22399, 10501, -250},
+            {81, 22208, 10735, -258},   {47, 22015, 10970, -265},   {15, 21818, 11206, -271},
+            {-16, 21618, 11444, -277},  {-44, 21415, 11684, -283},  {-71, 21208, 11924, -290},
+            {-97, 20999, 12166, -296},  {-121, 20786, 12409, -302}, {-143, 20571, 12653, -306},
             {-163, 20354, 12898, -311}, {-183, 20134, 13143, -316}, {-201, 19911, 13389, -321},
             {-218, 19686, 13635, -325}, {-234, 19459, 13882, -328}, {-248, 19230, 14130, -332},
             {-261, 18998, 14377, -335}, {-273, 18765, 14625, -337}, {-284, 18531, 14873, -339},
@@ -357,23 +348,23 @@ constexpr auto kSrcBanks = [] {
             {-332, 16848, 16603, -336},
         },
         {
-            {-68, 32639, 69, -5}, {-200, 32630, 212, -15}, {-328, 32613, 359, -26},
-            {-450, 32586, 512, -36}, {-568, 32551, 669, -47}, {-680, 32507, 832, -58},
-            {-788, 32454, 1000, -69}, {-891, 32393, 1174, -80}, {-990, 32323, 1352, -92},
-            {-1084, 32244, 1536, -103}, {-1173, 32157, 1724, -115}, {-1258, 32061, 1919, -128},
-            {-1338, 31956, 2118, -140}, {-1414, 31844, 2322, -153}, {-1486, 31723, 2532, -167},
-            {-1554, 31593, 2747, -180}, {-1617, 31456, 2967, -194}, {-1676, 31310, 3192, -209},
-            {-1732, 31157, 3422, -224}, {-1783, 30995, 3657, -240}, {-1830, 30826, 3897, -256},
-            {-1874, 30649, 4143, -272}, {-1914, 30464, 4393, -289}, {-1951, 30272, 4648, -307},
-            {-1984, 30072, 4908, -325}, {-2014, 29866, 5172, -343}, {-2040, 29652, 5442, -362},
-            {-2063, 29431, 5716, -382}, {-2083, 29203, 5994, -403}, {-2100, 28968, 6277, -424},
-            {-2114, 28727, 6565, -445}, {-2125, 28480, 6857, -468}, {-2133, 28226, 7153, -490},
-            {-2139, 27966, 7453, -514}, {-2142, 27700, 7758, -538}, {-2142, 27428, 8066, -563},
-            {-2141, 27151, 8378, -588}, {-2136, 26867, 8694, -614}, {-2130, 26579, 9013, -641},
-            {-2121, 26285, 9336, -668}, {-2111, 25987, 9663, -696}, {-2098, 25683, 9993, -724},
-            {-2084, 25375, 10326, -753}, {-2067, 25063, 10662, -783}, {-2049, 24746, 11000, -813},
-            {-2030, 24425, 11342, -844}, {-2009, 24100, 11686, -875}, {-1986, 23771, 12033, -907},
-            {-1962, 23438, 12382, -939}, {-1937, 23103, 12733, -972}, {-1911, 22764, 13086, -1005},
+            {-68, 32639, 69, -5},         {-200, 32630, 212, -15},      {-328, 32613, 359, -26},
+            {-450, 32586, 512, -36},      {-568, 32551, 669, -47},      {-680, 32507, 832, -58},
+            {-788, 32454, 1000, -69},     {-891, 32393, 1174, -80},     {-990, 32323, 1352, -92},
+            {-1084, 32244, 1536, -103},   {-1173, 32157, 1724, -115},   {-1258, 32061, 1919, -128},
+            {-1338, 31956, 2118, -140},   {-1414, 31844, 2322, -153},   {-1486, 31723, 2532, -167},
+            {-1554, 31593, 2747, -180},   {-1617, 31456, 2967, -194},   {-1676, 31310, 3192, -209},
+            {-1732, 31157, 3422, -224},   {-1783, 30995, 3657, -240},   {-1830, 30826, 3897, -256},
+            {-1874, 30649, 4143, -272},   {-1914, 30464, 4393, -289},   {-1951, 30272, 4648, -307},
+            {-1984, 30072, 4908, -325},   {-2014, 29866, 5172, -343},   {-2040, 29652, 5442, -362},
+            {-2063, 29431, 5716, -382},   {-2083, 29203, 5994, -403},   {-2100, 28968, 6277, -424},
+            {-2114, 28727, 6565, -445},   {-2125, 28480, 6857, -468},   {-2133, 28226, 7153, -490},
+            {-2139, 27966, 7453, -514},   {-2142, 27700, 7758, -538},   {-2142, 27428, 8066, -563},
+            {-2141, 27151, 8378, -588},   {-2136, 26867, 8694, -614},   {-2130, 26579, 9013, -641},
+            {-2121, 26285, 9336, -668},   {-2111, 25987, 9663, -696},   {-2098, 25683, 9993, -724},
+            {-2084, 25375, 10326, -753},  {-2067, 25063, 10662, -783},  {-2049, 24746, 11000, -813},
+            {-2030, 24425, 11342, -844},  {-2009, 24100, 11686, -875},  {-1986, 23771, 12033, -907},
+            {-1962, 23438, 12382, -939},  {-1937, 23103, 12733, -972},  {-1911, 22764, 13086, -1005},
             {-1883, 22422, 13441, -1039}, {-1855, 22077, 13798, -1072}, {-1825, 21729, 14156, -1107},
             {-1795, 21380, 14516, -1141}, {-1764, 21027, 14877, -1176}, {-1732, 20673, 15239, -1211},
             {-1700, 20317, 15602, -1246}, {-1667, 19959, 15965, -1282}, {-1633, 19600, 16329, -1317},
@@ -399,7 +390,7 @@ inline float cubic(float a, float b, float c, float d, float t) {
 }
 
 // Decode and resample up to one frame, stopping at the end of a non-looping voice.
-template <uint16_t Format, Resampler Mode>
+template<uint16_t Format, Resampler Mode>
 int render_samples(Voice &voice, float *out, int samples) {
     // The offsets are the guest's: every address wraps within guest memory.
     const uint8_t *const memory = MEM(0);
@@ -467,7 +458,8 @@ int render_samples(Voice &voice, float *out, int samples) {
                 uint8_t byte = *sample_data(current >> 1);
                 int32_t nibble = (current & 1) ? (byte & 15) : (byte >> 4);
                 if (nibble >= 8) nibble -= 16;
-                int64_t sum = (int64_t)nibble * adpcm_scale * 2048 + 1024 + (int64_t)adpcm_c0 * hist0 + (int64_t)adpcm_c1 * hist1;
+                int64_t sum =
+                    (int64_t)nibble * adpcm_scale * 2048 + 1024 + (int64_t)adpcm_c0 * hist0 + (int64_t)adpcm_c1 * hist1;
                 sample = (int32_t)std::clamp<int64_t>(sum >> 11, -32768, 32767);
                 hist1 = hist0;
                 hist0 = (int16_t)sample;
@@ -510,7 +502,7 @@ finished:
 }
 
 // Explicit AX selections win. Without a host preference, new voices use four taps (bank 0).
-template <uint16_t Format>
+template<uint16_t Format>
 int render_format(Voice &voice, float *out, int samples) {
     if (voice.src_type == 0) return render_samples<Format, Resampler::Copy>(voice, out, samples);
     int setting = voice.src_type < 0 ? resampler().get() : 0;
@@ -639,7 +631,8 @@ void to_guest(const Ax &ax, int device, const Bus &bus, int samples) {
 
 void from_guest(const Ax &ax, int device, Bus &bus, int samples) {
     for (int channel = 0; channel < kChannels[device]; channel++)
-        for (int n = 0; n < samples; n++) bus[channel][n] = (float)(int32_t)ld32(ax.bus_samples[device][channel] + 4 * n);
+        for (int n = 0; n < samples; n++)
+            bus[channel][n] = (float)(int32_t)ld32(ax.bus_samples[device][channel] + 4 * n);
 }
 
 // sndcore2 0x02007b2c. Before final mix AX carries eight fractional bits. After
@@ -791,7 +784,9 @@ void fold_down(const OutputBus output[kDevices], int16_t *out) {
 // Milliseconds of mixed audio to keep queued: one device read plus enough for a brief host scheduling
 // stall. At each latency, a floor and the margin over a device period.
 int queue_reserve_ms(int period_ms) {
-    constexpr struct { int floor, margin; } kReserve[] = {{25, 20}, {50, 45}, {100, 95}};
+    constexpr struct {
+        int floor, margin;
+    } kReserve[] = {{25, 20}, {50, 45}, {100, 95}};
     const auto &reserve = kReserve[latency().get()];
     return std::max(reserve.floor, reserve.margin + period_ms);
 }
@@ -879,8 +874,7 @@ void audio_thread(PPCContext *c) {
         if (measure_aux && ++aux_frames * kOutputSamples >= kOutputRate) {
             unsigned samples = std::max(1u, aux_rms.samples);
             log_line("AX aux %016llx: return RMS %.3f, effect delta RMS %.3f (%u samples)",
-                     (unsigned long long)current_bundle().title_id,
-                     std::sqrt(aux_rms.returned_squares / samples),
+                     (unsigned long long)current_bundle().title_id, std::sqrt(aux_rms.returned_squares / samples),
                      std::sqrt(aux_rms.changed_squares / samples), aux_rms.samples);
             aux_rms = {};
             aux_frames = 0;
@@ -954,12 +948,14 @@ SDL_AudioDeviceID output_device(std::string_view wanted) {
     for (int n = 0; devices && n < count && !found; n++) {
         const char *name = SDL_GetAudioDeviceName(devices[n]);
         const std::string_view text = name ? name : "";
-        const auto match = std::search(text.begin(), text.end(), wanted.begin(), wanted.end(),
-                                       [](char a, char b) { return std::tolower((unsigned char)a) == std::tolower((unsigned char)b); });
+        const auto match = std::search(text.begin(), text.end(), wanted.begin(), wanted.end(), [](char a, char b) {
+            return std::tolower((unsigned char)a) == std::tolower((unsigned char)b);
+        });
         if (match != text.end()) found = devices[n];
     }
     SDL_free(devices);
-    if (!found) log_line("no audio output device matches \"%.*s\": using the default", int(wanted.size()), wanted.data());
+    if (!found)
+        log_line("no audio output device matches \"%.*s\": using the default", int(wanted.size()), wanted.data());
     return found ? found : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
 }
 
@@ -985,7 +981,8 @@ void init_audio() {
 int Output::period_ms() const {
     SDL_AudioSpec spec{};
     int frames = 0;
-    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(own.get()), &spec, &frames) || spec.freq <= 0 || frames <= 0) return 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(own.get()), &spec, &frames) || spec.freq <= 0 || frames <= 0)
+        return 0;
     return (int)(((int64_t)frames * 1000 + spec.freq - 1) / spec.freq);
 }
 
@@ -1101,7 +1098,8 @@ size_t render_transition(int16_t *out, size_t most) {
     Transition &t = g_transition;
     size_t count = 0;
     while (count + 2 <= most && t.played < t.samples.size()) {
-        for (int channel = 0; channel < 2; channel++) out[count++] = (int16_t)(t.samples[t.played++] * t.gain * g_master_volume);
+        for (int channel = 0; channel < 2; channel++)
+            out[count++] = (int16_t)(t.samples[t.played++] * t.gain * g_master_volume);
         if (!t.fading) continue;
         t.gain *= t.fade_rate;
         if (--t.fading == 0) t.played = t.samples.size();
@@ -1210,14 +1208,20 @@ uint32_t acquire(PPCContext *c, uint32_t priority, uint32_t callback, uint32_t c
     // AXQuit reset the voice meanwhile, and another owner may hold it now.
     if (taken.acquired && !chosen->dropping) return 0;
     uint32_t addr = chosen->addr;
-    *chosen = Voice{.addr = addr, .acquired = true, .priority = priority, .callback = callback,
-                    .callback_ex = callback_ex, .context = context, .order = ax.next_order++};
+    *chosen = Voice{.addr = addr,
+                    .acquired = true,
+                    .priority = priority,
+                    .callback = callback,
+                    .callback_ex = callback_ex,
+                    .context = context,
+                    .order = ax.next_order++};
     set_running(*chosen, false);
     return addr;
 }
 
 // Applies `change` to a voice under the audio lock.
-template <typename Change> void with_voice(uint32_t addr, Change change) {
+template<typename Change>
+void with_voice(uint32_t addr, Change change) {
     std::lock_guard lock(g_audio_lock);
     if (Voice *voice = voice_at(addr)) change(*voice);
 }
@@ -1356,9 +1360,7 @@ HLE_UNLOCKED(AXSetDeviceLinearUpsampler) { RETURN(0); }
 HLE_UNLOCKED(AXSetDeviceCompressor) { RETURN(0); }
 HLE_UNLOCKED(AXPrepareEfxData) {}
 // (parameters): kept until the start.
-HLE(AXSetUpTransitionAudio) {
-    memcpy(g_transition_params.data(), MEM(ARG(0)), kTransitionParamsSize);
-}
+HLE(AXSetUpTransitionAudio) { memcpy(g_transition_params.data(), MEM(ARG(0)), kTransitionParamsSize); }
 // Replaces any transition audio that still plays. Nonzero when it starts.
 HLE(AXStartTransitionAudio) {
     const uint8_t *params = g_transition_params.data();
@@ -1574,8 +1576,9 @@ HLE_UNLOCKED(AXDecodeAdpcmData) {
     if (!src || !header || int32_t(count) <= 0 || !dest) RETURN(0);
     uint32_t samples = ld32(header), loop = ld32(header + 16), end = ld32(header + 20), pos = ld32(header + 24);
     uint32_t nibbles = samples / 14 * 16 + (samples % 14 ? 2 + samples % 14 : 0);
-    if (!samples || ld32(header + 4) != nibbles || ld16(header + 12) > 1 || ld16(header + 14) ||
-        loop > end || pos > end || end >= nibbles) RETURN(0);
+    if (!samples || ld32(header + 4) != nibbles || ld16(header + 12) > 1 || ld16(header + 14) || loop > end ||
+        pos > end || end >= nibbles)
+        RETURN(0);
     uint16_t predictor = ld16(header + 62);
     int h1 = int16_t(ld16(header + 64)), h2 = int16_t(ld16(header + 66));
     uint32_t written = 0;

@@ -33,7 +33,10 @@ extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) {
     c->r[3] = 10;
     interrupts++;
 }
-static void indirect(PPCContext *c) { assert(c->lr == 0x4004); c->r[4] = 42; }
+static void indirect(PPCContext *c) {
+    assert(c->lr == 0x4004);
+    c->r[4] = 42;
+}
 extern "C" void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main() {
     uint8_t *mem = map_guest_memory();
@@ -47,7 +50,8 @@ int main() {
         assert(c.lr == 0x11020);
     }
     c.r[3] = 128;
-    st32(128, 0x3fc00000); st32(132, 0x40800000);
+    st32(128, 0x3fc00000);
+    st32(132, 0x40800000);
     c.r[7] = 99;
     fn_00012000(&c);
     assert(c.f[2] == 1.5 && c.p1[2] == 1.5 && c.r[7] == 33);
@@ -155,8 +159,8 @@ int main() {
         fn_00008000(&c);
         for (unsigned j = 25; j < 32; j++) assert(c.r[j] == 0xa1b20000 + j);
     }
-    const uint32_t inputs[] = {0, 0x80000000, 1, 0x80000001, 0x7fffff, 0x800000,
-        0x7f800000, 0xff800000, 0x7f800001, 0xffc01234, 0x3f800001};
+    const uint32_t inputs[] = {0,          0x80000000, 1,          0x80000001, 0x7fffff,  0x800000,
+                               0x7f800000, 0xff800000, 0x7f800001, 0xffc01234, 0x3f800001};
     c.r[3] = 256;
     for (unsigned mode = 0; mode < 8; mode++) {
         ppc_apply_rounding(mode);
@@ -166,12 +170,17 @@ int main() {
         c.f[2] = bits_f64(0x8000000000000001ull);
         fn_00017000(&c);
         assert(f64_bits(c.f[1]) == ((mode & 3) == 3 ? 0xfff80000ffffffffull : 0xfff8000000000000ull));
-        c.f[2] = -0.0; c.p1[2] = NAN;
+        c.f[2] = -0.0;
+        c.p1[2] = NAN;
         c.p1[1] = f32_load_(0x7f800001);
-        c.f[3] = -0.0; c.p1[3] = 15;
+        c.f[3] = -0.0;
+        c.p1[3] = 15;
         c.p1[4] = 17;
-        c.f[5] = 1; c.p1[5] = 3; c.p1[6] = 0x1p-24;
-        c.f[7] = 2; c.p1[7] = 7;
+        c.f[5] = 1;
+        c.p1[5] = 3;
+        c.p1[6] = 0x1p-24;
+        c.f[7] = 2;
+        c.p1[7] = 7;
         fn_00010000(&c);
         assert(f64_bits(c.f[1]) == f64_bits(-0.0) && f64_bits(c.p1[1]) == f64_bits(f32_load_(0x7f800001)));
         assert(f64_bits(c.f[4]) == f64_bits(-0.0) && c.p1[4] == 17);
@@ -179,7 +188,7 @@ int main() {
         assert(c.f[5] == (double)(float)halfway && c.p1[5] == 3);
         assert(c.f[7] == 2 && c.p1[7] == 9);
         c.f[3] = 0x1p-24;
-        for (unsigned j = 0; j < sizeof(inputs)/sizeof(*inputs); j++) {
+        for (unsigned j = 0; j < sizeof(inputs) / sizeof(*inputs); j++) {
             st32(256, inputs[j]);
             fn_0000B000(&c);
             double raw = f32_load_(inputs[j]);
@@ -193,14 +202,18 @@ int main() {
         }
     }
     ppc_apply_rounding(0);
-    c.f[1] = 9; c.p1[1] = 10; c.f[2] = 3; c.f[3] = 4;
+    c.f[1] = 9;
+    c.p1[1] = 10;
+    c.f[2] = 3;
+    c.f[3] = 4;
     c.cr[0] = 2;
     fn_0000D000(&c);
     assert(c.f[1] == 9 && c.p1[1] == 10);
     c.cr[0] = 0;
     fn_0000D000(&c);
     assert(c.f[1] == 7 && c.p1[1] == 7);
-    c.r[4] = 0x11223344; c.r[5] = 0x55667788;
+    c.r[4] = 0x11223344;
+    c.r[5] = 0x55667788;
     c.r[1] = 0xfc2a0000;
     expected_pipe = c.r[1];
     fn_0000C000(&c);

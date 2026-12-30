@@ -9,8 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <mutex>
 #include <string>
@@ -118,7 +118,7 @@ inline int64_t host_elapsed_ns() {
 
 // A clock that stands still while anyone holds it and then continues from the same time. Holds can
 // overlap in any order. Readers take no lock.
-template <int64_t (*Raw)()>
+template<int64_t (*Raw)()>
 class HeldClock {
     std::mutex lock;
     uint32_t holds = 0;
@@ -128,7 +128,7 @@ class HeldClock {
     std::atomic<int64_t> offset{0}, stop_at{INT64_MAX};
 
     // Reads Raw() once readers can no longer accept a later time under the old values.
-    template <class Change>
+    template<class Change>
     void update(Change change) {
         const uint32_t s = seq.load(std::memory_order_relaxed);
         seq.store(s + 1, std::memory_order_relaxed);
@@ -158,6 +158,7 @@ public:
     class Limit {
         HeldClock &clock;
         int64_t until;
+
     public:
         Limit(HeldClock &clock, int64_t budget) : clock(clock) {
             std::lock_guard guard(clock.lock);
@@ -240,7 +241,8 @@ inline void adjust(int64_t delta) {
 // The adjustment in microseconds.
 inline int64_t adjustment_us() {
     int64_t ticks = state().adjustment.load(std::memory_order_acquire);
-    return ticks / (int64_t)kTicksPerSecond * 1000000 + ticks % (int64_t)kTicksPerSecond * 1000000 / (int64_t)kTicksPerSecond;
+    return ticks / (int64_t)kTicksPerSecond * 1000000 +
+           ticks % (int64_t)kTicksPerSecond * 1000000 / (int64_t)kTicksPerSecond;
 }
 inline int64_t fixed_epoch() { return state().start_epoch; }
 
@@ -291,9 +293,7 @@ inline uint64_t ticks() {
     return state().ticks.load(std::memory_order_acquire);
 }
 
-inline uint64_t frame_target_ticks(uint32_t frame) {
-    return refresh_rate().ticks(frame);
-}
+inline uint64_t frame_target_ticks(uint32_t frame) { return refresh_rate().ticks(frame); }
 
 inline uint64_t advance_to(uint64_t target) {
     auto &t = state().ticks;
@@ -325,8 +325,7 @@ inline uint64_t vsync_sleep_ns() {
     uint32_t frame = s.frame.load(std::memory_order_acquire);
     uint64_t cur = s.ticks.load(std::memory_order_acquire);
     uint64_t next_target = frame_target_ticks(frame + 1);
-    uint64_t step =
-        next_target > cur ? std::min(next_target - cur, max_frame_ticks()) : catchup_step_ticks();
+    uint64_t step = next_target > cur ? std::min(next_target - cur, max_frame_ticks()) : catchup_step_ticks();
     // Sleep converts back with floor division. Preserve even a one-tick remainder.
     return (step * 1'000'000'000ull + kTicksPerSecond - 1) / kTicksPerSecond;
 }
@@ -392,15 +391,12 @@ inline bool maybe_advance_idle(uint64_t deadline) {
     uint64_t last = s.last_frame_host_ns.load(std::memory_order_acquire);
     if (last && (now_ns <= last || now_ns - last < kIdleQuiescenceNs)) return false;
     uint64_t prev_ns = s.last_idle_ns.load(std::memory_order_acquire);
-    while (now_ns > prev_ns &&
-           !s.last_idle_ns.compare_exchange_weak(prev_ns, now_ns, std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {}
+    while (now_ns > prev_ns && !s.last_idle_ns.compare_exchange_weak(prev_ns, now_ns, std::memory_order_acq_rel,
+                                                                     std::memory_order_acquire)) {}
     if (!prev_ns || now_ns <= prev_ns) return false;
     uint64_t elapsed_ns = now_ns - prev_ns;
     const uint64_t frame_ticks = ticks_per_frame();
-    uint64_t max_step = elapsed_ns >= vsync_period_ns()
-                            ? frame_ticks
-                            : elapsed_ns * kTicksPerSecond / 1'000'000'000ull;
+    uint64_t max_step = elapsed_ns >= vsync_period_ns() ? frame_ticks : elapsed_ns * kTicksPerSecond / 1'000'000'000ull;
     if (max_step > frame_ticks) max_step = frame_ticks;
     if (max_step == 0) return false;
     uint64_t step = std::min(deadline - cur, max_step);
@@ -410,8 +406,7 @@ inline bool maybe_advance_idle(uint64_t deadline) {
 
 inline uint64_t fixed_os_time() {
     auto &s = state();
-    return (uint64_t)(s.start_epoch - kEpochOffset) * kTicksPerSecond +
-           s.ticks.load(std::memory_order_acquire) +
+    return (uint64_t)(s.start_epoch - kEpochOffset) * kTicksPerSecond + s.ticks.load(std::memory_order_acquire) +
            (uint64_t)s.adjustment.load(std::memory_order_acquire);
 }
 

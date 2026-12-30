@@ -1,6 +1,6 @@
 // Exercise the AX aux callback interface with synthetic guest memory and an effect callback.
-#include "runtime.h"
 #include "kernel.h"
+#include "runtime.h"
 #include <cassert>
 #include <chrono>
 #include <ctime>
@@ -97,8 +97,7 @@ uint32_t drop_call(PPCContext *c, uint32_t address, uint32_t voice_addr, uint32_
     return 0;
 }
 
-uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t pointers, uint32_t context,
-                    uint32_t info, uint32_t) {
+uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t pointers, uint32_t context, uint32_t info, uint32_t) {
     if (g_frame_hook) {
         g_frame_hook(c, address);
         return 0;
@@ -192,7 +191,8 @@ void test_48k_renderer(uint8_t *memory) {
     for (int channel = 0; channel < 6; channel++) {
         ax.bus_samples[kTv][channel] = 128 + 576 * channel;
         st32(ax.bus_pointers[kTv] + 4 * channel, ax.bus_samples[kTv][channel]);
-        for (int sample = 0; sample < kOutputSamples; sample++) buses[kTv][2][channel][sample] = -100 - 10 * channel - sample;
+        for (int sample = 0; sample < kOutputSamples; sample++)
+            buses[kTv][2][channel][sample] = -100 - 10 * channel - sample;
     }
     OutputBus output[kDevices] = {};
     g_aux_samples = kOutputSamples;
@@ -254,7 +254,9 @@ void test_device_mix(uint8_t *memory) {
     voice.acquired = true;
     constexpr uint32_t kMix = 0x380;
     memset(memory + kMix, 0, kMaxChannels * 16);
-    auto bit = [](int device, int channel, int bus) { return 1ull << ((device * kMaxChannels + channel) * kBuses + bus); };
+    auto bit = [](int device, int channel, int bus) {
+        return 1ull << ((device * kMaxChannels + channel) * kBuses + bus);
+    };
     // The first call also takes in what the other device had.
     voice.mix[1][1][2] = Ramp{0.5f, 0.0f};
     st16(kMix + 1 * 16 + 2 * 4, 0x4000);
@@ -282,7 +284,8 @@ void test_voice_steal(uint8_t *memory) {
     // Voices 0 to 2 at priority 5 with Ex callbacks, the rest at priority 20 with plain ones.
     for (uint32_t n = 0; n < kVoiceCount; n++) {
         bool ex = n < 3;
-        uint32_t addr = ex ? acquire(&c, 5, 0, kDropCallbackEx, 0x7000 + n) : acquire(&c, 20, kDropCallback, 0, 0x7000 + n);
+        uint32_t addr =
+            ex ? acquire(&c, 5, 0, kDropCallbackEx, 0x7000 + n) : acquire(&c, 20, kDropCallback, 0, 0x7000 + n);
         assert(addr == ax.voices[n].addr);
     }
     assert(acquire(&c, 5, 0, 0, 0) == 0);
@@ -535,8 +538,7 @@ void test_device_output() {
     for (int d = 0; d < kDevices; ++d) {
         ax.dma[d] = 11000 + d * kDmaBytes;
         ax.bus_pointers[d] = 32 + 32 * d;
-        for (int ch = 0; ch < kChannels[d]; ++ch)
-            ax.bus_samples[d][ch] = 256 + (d * 6 + ch) * 576;
+        for (int ch = 0; ch < kChannels[d]; ++ch) ax.bus_samples[d][ch] = 256 + (d * 6 + ch) * 576;
     }
     assert(call(impl_AXSetDeviceUpsampleStage, {2, 1}) == UINT32_MAX);
     assert(!call(impl_AXSetDeviceUpsampleStage, {0, 1}));
@@ -559,7 +561,8 @@ void test_device_output() {
     assert(ld16(13000) == 2000 && ld32(100) == 2 && ld32(116) == kDmaBytes);
 }
 
-constexpr uint32_t kAppCallback = 0x2100, kAuxCallback = 0x2200, kFinalMix = 0x2300, kPostMix = 0x2400, kExceed = 0x2500;
+constexpr uint32_t kAppCallback = 0x2100, kAuxCallback = 0x2200, kFinalMix = 0x2300, kPostMix = 0x2400,
+                   kExceed = 0x2500;
 
 // Runs `frames` frames of the audio thread. The callbacks go to `hook`, and `idle` runs after each frame.
 void run_frames(int frames, std::function<void(PPCContext *, uint32_t)> hook, std::function<void()> idle = [] {}) {
@@ -572,8 +575,7 @@ void run_frames(int frames, std::function<void(PPCContext *, uint32_t)> hook, st
     PPCContext c{};
     try {
         audio_thread(&c);
-    } catch (StopAudioThread) {
-    }
+    } catch (StopAudioThread) {}
     g_frame_hook = nullptr;
 }
 
@@ -877,7 +879,9 @@ void test_routing() {
         output[1][0][n] = 2000;
     }
     int16_t mixed[kOutputSamples * 2];
-    const struct { int route, left; } cases[] = {{kRouteBoth, 1500}, {kRouteTv, 1000}, {kRouteDrc, 2000}};
+    const struct {
+        int route, left;
+    } cases[] = {{kRouteBoth, 1500}, {kRouteTv, 1000}, {kRouteDrc, 2000}};
     for (const auto &c : cases) {
         audio_set_routing(c.route);
         fold_down(output, mixed);

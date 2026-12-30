@@ -18,7 +18,9 @@ constexpr VkDeviceSize kRingAlign = 256;
 // far outside its pitch * height bytes.
 constexpr VkDeviceSize kSliceGroup = 2048;
 
-VkDeviceSize align_up(VkDeviceSize value, VkDeviceSize alignment) { return (value + alignment - 1) / alignment * alignment; }
+VkDeviceSize align_up(VkDeviceSize value, VkDeviceSize alignment) {
+    return (value + alignment - 1) / alignment * alignment;
+}
 
 // Guest depth formats with a stencil byte.
 bool depth_stencil(uint32_t base) { return base == 0x11 || base == 0x12 || base == 0x1c; }
@@ -26,7 +28,8 @@ bool depth_stencil(uint32_t base) { return base == 0x11 || base == 0x12 || base 
 uint32_t out_bytes(TexelConversion conversion, uint32_t bpp) {
     switch (conversion) {
     case TexelConversion::Raw: return bpp / 8;
-    case TexelConversion::DepthStencil: case TexelConversion::DepthStencilUint: return 8;
+    case TexelConversion::DepthStencil:
+    case TexelConversion::DepthStencilUint: return 8;
     case TexelConversion::Rgba32f: return 16;
     default: return 4;
     }
@@ -40,9 +43,7 @@ std::pair<VkDeviceSize, VkDeviceSize> slice_range(const TexelLevel &level, uint3
     return {first / kSliceGroup * kSliceGroup, align_up(end, kSliceGroup)};
 }
 
-std::array<uint32_t, 3> pixel_groups(uint32_t width, uint32_t height) {
-    return {(width + 7) / 8, (height + 7) / 8, 1};
-}
+std::array<uint32_t, 3> pixel_groups(uint32_t width, uint32_t height) { return {(width + 7) / 8, (height + 7) / 8, 1}; }
 
 } // namespace
 
@@ -80,7 +81,8 @@ struct TexelPipe::Kernel {
         module_info.codeSize = spirv.size_bytes();
         module_info.pCode = spirv.data();
         VkShaderModule module{};
-        if (!device.maintenance5) check(vkCreateShaderModule(device.logical(), &module_info, nullptr, &module), "create texel module");
+        if (!device.maintenance5)
+            check(vkCreateShaderModule(device.logical(), &module_info, nullptr, &module), "create texel module");
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.layout = device.descriptors().compute;
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -88,7 +90,8 @@ struct TexelPipe::Kernel {
         ci.stage.pName = "main";
         if (module) ci.stage.module = module;
         else ci.stage.pNext = &module_info;
-        const auto result = vkCreateComputePipelines(device.logical(), device.pipeline_cache(), 1, &ci, nullptr, &pipeline);
+        const auto result =
+            vkCreateComputePipelines(device.logical(), device.pipeline_cache(), 1, &ci, nullptr, &pipeline);
         if (module) vkDestroyShaderModule(device.logical(), module, nullptr);
         check(result, "create texel pipeline");
     }
@@ -105,8 +108,9 @@ std::optional<TexelConversion> TexelPipe::conversion(const TexelLevel &level, Vk
     const uint32_t base = level.format;
     const bool packed = latte::packed_widths(base)[0] != 0;
     if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-        if (base == 0x1b && (image_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
-                             image_format == VK_FORMAT_A2B10G10R10_UINT_PACK32)) return TexelConversion::RotateA2;
+        if (base == 0x1b &&
+            (image_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || image_format == VK_FORMAT_A2B10G10R10_UINT_PACK32))
+            return TexelConversion::RotateA2;
         if (packed) {
             if (native_packed(base, image_format)) return TexelConversion::Raw;
             if (image_format == VK_FORMAT_R8G8B8A8_UNORM || image_format == VK_FORMAT_R8G8B8A8_SRGB)
@@ -144,13 +148,13 @@ void TexelPipe::retire() {
         const auto &receipt = live[first].receipt;
         // One recording's allocations are adjacent. A receipt still at zero that only they hold
         // belongs to a discarded recording.
-        size_t end = first+1;
+        size_t end = first + 1;
         while (end < live.size() && live[end].receipt == receipt) ++end;
-        const bool finished = *receipt ? *receipt <= done : receipt.use_count() == long(end-first);
+        const bool finished = *receipt ? *receipt <= done : receipt.use_count() == long(end - first);
         if (!finished) break;
         first = end;
     }
-    if (first) live.erase(live.begin(),live.begin()+first);
+    if (first) live.erase(live.begin(), live.begin() + first);
     if (live.empty()) head = 0;
 }
 
@@ -195,11 +199,11 @@ const TexelPipe::Kernel &TexelPipe::kernel(size_t index) {
     if (!entry) {
         guest_clock::CompileHold hold;
 #ifdef GX2_PRECOMPILED_TEXELS
-        entry = std::make_shared<Kernel>(device,texel_shaders[index]);
+        entry = std::make_shared<Kernel>(device, texel_shaders[index]);
 #else
         const auto recipe = build_texel_shader(index);
         if (!recipe.error.empty()) throw std::invalid_argument(recipe.error);
-        entry = std::make_shared<Kernel>(device,recipe.spirv);
+        entry = std::make_shared<Kernel>(device, recipe.spirv);
 #endif
     }
     recorder.retain(entry);
@@ -234,9 +238,10 @@ void TexelPipe::barrier(VkPipelineStageFlags2 src, VkAccessFlags2 src_access, Vk
 void TexelPipe::detile_into(const TexelLevel &level, uint32_t slice, VkDeviceAddress tiled, VkDeviceSize tiled_bytes,
                             const Scratch &linear, uint32_t linear_pitch) {
     const auto flags = level.bpp | (level.depth_order ? abi::kConvFlagDepthOrder : 0u);
-    const auto d = pack_conversion_dispatch(abi::KernelId::DetileToLinear, level.width, level.height, slice, level.format,
-        level.format, flags, level.pitch, linear_pitch, level.tile_mode, level.swizzle, level.padded_height,
-        level.slice_bytes, uint32_t(tiled_bytes), uint32_t(linear.size), tiled, linear.slice.address);
+    const auto d = pack_conversion_dispatch(abi::KernelId::DetileToLinear, level.width, level.height, slice,
+                                            level.format, level.format, flags, level.pitch, linear_pitch,
+                                            level.tile_mode, level.swizzle, level.padded_height, level.slice_bytes,
+                                            uint32_t(tiled_bytes), uint32_t(linear.size), tiled, linear.slice.address);
     dispatch(kDetile, d.job, d.recipe.group_count);
 }
 
@@ -244,15 +249,17 @@ bool TexelPipe::loads(const TexelLevel &level, uint32_t slice, VkDeviceSize tile
                       const ImagePtr &image, VkImageAspectFlagBits aspect, uint32_t mip, uint32_t layer) const {
     const auto &info = image->info;
     const bool depth = conversion == TexelConversion::DepthStencil || conversion == TexelConversion::DepthFloat ||
-        conversion == TexelConversion::DepthUnorm24 || conversion == TexelConversion::DepthStencilUint ||
-        conversion == TexelConversion::StencilUint;
+                       conversion == TexelConversion::DepthUnorm24 || conversion == TexelConversion::DepthStencilUint ||
+                       conversion == TexelConversion::StencilUint;
     return (info.aspects & aspect) && mip < info.mips && layer < info.layers && slice < level.slices &&
-        info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
-        std::max(1u, image->extent.width >> mip) == level.width && std::max(1u, image->extent.height >> mip) == level.height &&
-        ((conversion != TexelConversion::Rgba8 && conversion != TexelConversion::Rgba32f) || level.bpp <= 16) &&
-        (!depth || depth_stencil(level.format) || level.format == 5 || level.format == 0x0e ||
-         (level.format == 0x13 && conversion == TexelConversion::DepthStencil && aspect == VK_IMAGE_ASPECT_COLOR_BIT)) &&
-        level.slice_bounds(slice).second <= tiled_bytes && tiled_bytes <= UINT32_MAX;
+           info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
+           std::max(1u, image->extent.width >> mip) == level.width &&
+           std::max(1u, image->extent.height >> mip) == level.height &&
+           ((conversion != TexelConversion::Rgba8 && conversion != TexelConversion::Rgba32f) || level.bpp <= 16) &&
+           (!depth || depth_stencil(level.format) || level.format == 5 || level.format == 0x0e ||
+            (level.format == 0x13 && conversion == TexelConversion::DepthStencil &&
+             aspect == VK_IMAGE_ASPECT_COLOR_BIT)) &&
+           level.slice_bounds(slice).second <= tiled_bytes && tiled_bytes <= UINT32_MAX;
 }
 
 void TexelPipe::load(const TexelLevel &level, uint32_t slice, VkDeviceAddress tiled, VkDeviceSize tiled_bytes,
@@ -264,7 +271,7 @@ void TexelPipe::load(const TexelLevel &level, uint32_t slice, VkDeviceAddress ti
         !(info.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
         conversion = TexelConversion::Raw;
     stencil = stencil && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && depth_stencil(level.format) &&
-        conversion != TexelConversion::Raw && (info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
+              conversion != TexelConversion::Raw && (info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     const VkDeviceSize hi = std::min(slice_range(level, slice).second, tiled_bytes);
     // A multiple of 4 elements keeps every row, and the stencil plane, word aligned.
     const uint32_t pitch = uint32_t(align_up(level.width, 4));
@@ -272,36 +279,39 @@ void TexelPipe::load(const TexelLevel &level, uint32_t slice, VkDeviceAddress ti
     const VkDeviceSize plane = texels * out_bytes(conversion, level.bpp);
     const auto linear = scratch(plane + (stencil ? align_up(texels, 4) : 0));
     switch (conversion) {
-    case TexelConversion::Raw:
-        detile_into(level, slice, tiled, hi, linear, pitch);
-        break;
+    case TexelConversion::Raw: detile_into(level, slice, tiled, hi, linear, pitch); break;
     case TexelConversion::RotateA2:
     case TexelConversion::Rgba8:
     case TexelConversion::Rgba32f: {
         const uint32_t flags = (level.depth_order ? abi::kConvFlagDepthOrder : 0u) |
                                (conversion == TexelConversion::Rgba32f ? abi::kConvFlagFloatOut : 0u);
-        const auto job = pack_conversion_job(abi::KernelId::DetileToLinear, level.width, level.height, slice, level.format,
-            0, flags, level.pitch, pitch, level.tile_mode, level.swizzle,
-            level.padded_height, level.slice_bytes, uint32_t(hi), uint32_t(linear.size), tiled, linear.slice.address);
+        const auto job =
+            pack_conversion_job(abi::KernelId::DetileToLinear, level.width, level.height, slice, level.format, 0, flags,
+                                level.pitch, pitch, level.tile_mode, level.swizzle, level.padded_height,
+                                level.slice_bytes, uint32_t(hi), uint32_t(linear.size), tiled, linear.slice.address);
         dispatch(kUnpackPacked, job, pixel_groups(level.width, level.height));
         break;
     }
     default: {
-        const auto out = conversion == TexelConversion::DepthStencil ? TexelDepthOut::DepthStencilFloats
-            : conversion == TexelConversion::DepthStencilUint ? TexelDepthOut::DepthStencilUint
-            : conversion == TexelConversion::StencilUint ? TexelDepthOut::StencilUint
-            : conversion == TexelConversion::DepthFloat ? TexelDepthOut::Float : TexelDepthOut::Unorm24;
-        const uint32_t flags = (level.depth_order ? abi::kConvFlagDepthOrder : 0u) | (stencil ? abi::kConvFlagWriteStencil : 0u);
-        const uint32_t src_format = level.scaled_d24s8 && conversion == TexelConversion::DepthStencil ? 0x811u : level.format;
-        const auto job = pack_conversion_job(abi::KernelId::DetileToLinear, level.width, level.height, slice, src_format,
-            uint32_t(out), flags, level.pitch, pitch, level.tile_mode, level.swizzle, level.padded_height,
-            level.slice_bytes, uint32_t(hi), uint32_t(linear.size), tiled, linear.slice.address);
+        const auto out = conversion == TexelConversion::DepthStencil       ? TexelDepthOut::DepthStencilFloats
+                         : conversion == TexelConversion::DepthStencilUint ? TexelDepthOut::DepthStencilUint
+                         : conversion == TexelConversion::StencilUint      ? TexelDepthOut::StencilUint
+                         : conversion == TexelConversion::DepthFloat       ? TexelDepthOut::Float
+                                                                           : TexelDepthOut::Unorm24;
+        const uint32_t flags =
+            (level.depth_order ? abi::kConvFlagDepthOrder : 0u) | (stencil ? abi::kConvFlagWriteStencil : 0u);
+        const uint32_t src_format =
+            level.scaled_d24s8 && conversion == TexelConversion::DepthStencil ? 0x811u : level.format;
+        const auto job = pack_conversion_job(abi::KernelId::DetileToLinear, level.width, level.height, slice,
+                                             src_format, uint32_t(out), flags, level.pitch, pitch, level.tile_mode,
+                                             level.swizzle, level.padded_height, level.slice_bytes, uint32_t(hi),
+                                             uint32_t(linear.size), tiled, linear.slice.address);
         dispatch(kUnpackDepth, job, pixel_groups((level.width + 3) / 4, level.height));
         break;
     }
     }
-    barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT);
     constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     recorder.image_access(image, {info.aspects, mip, 1, layer, 1}, dst, VK_PIPELINE_STAGE_2_COPY_BIT,
                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -333,10 +343,10 @@ bool TexelPipe::tiles(const ImagePtr &image, uint32_t mip, uint32_t layer, const
     // D16 depth texels are the guest's elements, like raw color.
     const bool d16 = image->format == VK_FORMAT_D16_UNORM && level.format == 5;
     return (info.aspects == VK_IMAGE_ASPECT_COLOR_BIT || (d16 && info.aspects == VK_IMAGE_ASPECT_DEPTH_BIT)) &&
-        mip < info.mips && layer < info.layers && slice < level.slices &&
-        info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
-        std::max(1u, image->extent.width >> mip) == level.width && std::max(1u, image->extent.height >> mip) == level.height &&
-        level.slice_bounds(slice).second <= tiled_bytes && tiled_bytes <= UINT32_MAX;
+           mip < info.mips && layer < info.layers && slice < level.slices && info.samples == VK_SAMPLE_COUNT_1_BIT &&
+           info.type != VK_IMAGE_VIEW_TYPE_3D && std::max(1u, image->extent.width >> mip) == level.width &&
+           std::max(1u, image->extent.height >> mip) == level.height &&
+           level.slice_bounds(slice).second <= tiled_bytes && tiled_bytes <= UINT32_MAX;
 }
 
 bool TexelPipe::tile(const ImagePtr &image, uint32_t mip, uint32_t layer, const TexelLevel &level, uint32_t slice,
@@ -355,13 +365,15 @@ bool TexelPipe::tile(const ImagePtr &image, uint32_t mip, uint32_t layer, const 
     region.imageExtent = {level.width, level.height, 1};
     vkCmdCopyImageToBuffer(recorder.commands(), image->handle, src, linear.slice.buffer, 1, &region);
     barrier(VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     const auto flags = level.bpp | (level.depth_order ? abi::kConvFlagDepthOrder : 0u) |
                        (level.format == 0x1b ? abi::kConvFlagRotateA2 : 0u);
-    const auto d = pack_conversion_dispatch(abi::KernelId::TileFromLinear, level.width, level.height, slice, level.format,
-        level.format, flags, pitch, level.pitch, level.tile_mode, level.swizzle, level.padded_height, level.slice_bytes,
-        uint32_t(linear.size), uint32_t(tiled_bytes), linear.slice.address, tiled.address);
+    const auto d = pack_conversion_dispatch(
+        abi::KernelId::TileFromLinear, level.width, level.height, slice, level.format, level.format, flags, pitch,
+        level.pitch, level.tile_mode, level.swizzle, level.padded_height, level.slice_bytes, uint32_t(linear.size),
+        uint32_t(tiled_bytes), linear.slice.address, tiled.address);
     dispatch(kTile, d.job, d.recipe.group_count);
     barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -373,7 +385,7 @@ bool TexelPipe::tiles_depth(VkFormat image_format, uint32_t base) {
     if (image_format == VK_FORMAT_D16_UNORM) return base == 5;
     return (image_format == VK_FORMAT_D24_UNORM_S8_UINT || image_format == VK_FORMAT_D32_SFLOAT ||
             image_format == VK_FORMAT_D32_SFLOAT_S8_UINT) &&
-        (depth_stencil(base) || base == 5 || base == 0x0e);
+           (depth_stencil(base) || base == 5 || base == 0x0e);
 }
 
 bool TexelPipe::tile_depth(const ImagePtr &image, uint32_t layer, const TexelLevel &level, uint32_t slice,
@@ -382,7 +394,7 @@ bool TexelPipe::tile_depth(const ImagePtr &image, uint32_t layer, const TexelLev
     const uint32_t base = level.format;
     if (image->format == VK_FORMAT_D16_UNORM)
         return depth && image->extent.width == level.width && image->extent.height == level.height &&
-            tile(image, 0, layer, level, slice, tiled, tiled_bytes);
+               tile(image, 0, layer, level, slice, tiled, tiled_bytes);
     stencil = stencil && depth_stencil(base) && (info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     const bool unorm = image->format == VK_FORMAT_D24_UNORM_S8_UINT;
     if (!(info.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) || (!depth && !stencil) || layer >= info.layers ||
@@ -408,25 +420,29 @@ bool TexelPipe::tile_depth(const ImagePtr &image, uint32_t layer, const TexelLev
     regions[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
     vkCmdCopyImageToBuffer(recorder.commands(), image->handle, src, values.slice.buffer, stencil ? 2 : 1, regions);
     barrier(VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     // Channels the copy leaves keep the guest's bytes, as do the three bytes after 0x1c's stencil.
     if (!depth || (depth_stencil(base) && !stencil) || base == 0x1c) {
         detile_into(level, slice, tiled.address, tiled_bytes, elements, pitch);
         barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     }
     const uint32_t flags = (depth ? abi::kConvFlagWriteDepth : 0u) | (stencil ? abi::kConvFlagWriteStencil : 0u);
     const auto job = pack_conversion_job(abi::KernelId::TileFromLinear, level.width, level.height, 0, unorm ? 1u : 0u,
-        base, flags, pitch, pitch, 0, 0, level.height, 0, uint32_t(values.size), uint32_t(elements.size),
-        values.slice.address, elements.slice.address);
+                                         base, flags, pitch, pitch, 0, 0, level.height, 0, uint32_t(values.size),
+                                         uint32_t(elements.size), values.slice.address, elements.slice.address);
     dispatch(kPackDepth, job, pixel_groups((level.width + 3) / 4, level.height));
     barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     const auto flags_tile = level.bpp | (level.depth_order ? abi::kConvFlagDepthOrder : 0u);
     const auto d = pack_conversion_dispatch(abi::KernelId::TileFromLinear, level.width, level.height, slice, base, base,
-        flags_tile, pitch, level.pitch, level.tile_mode, level.swizzle, level.padded_height, level.slice_bytes,
-        uint32_t(elements.size), uint32_t(tiled_bytes), elements.slice.address, tiled.address);
+                                            flags_tile, pitch, level.pitch, level.tile_mode, level.swizzle,
+                                            level.padded_height, level.slice_bytes, uint32_t(elements.size),
+                                            uint32_t(tiled_bytes), elements.slice.address, tiled.address);
     dispatch(kTile, d.job, d.recipe.group_count);
     barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -447,8 +463,8 @@ TexelPipe::Scratch TexelPipe::stage(std::span<const uint8_t> bytes) {
 void TexelPipe::tile_any(const ImagePtr &image, uint32_t mip, uint32_t layer, const TexelLevel &level, uint32_t slice,
                          Recorder::BufferSlice tiled, VkDeviceSize tiled_bytes) {
     const bool covered = (image->info.aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
-        ? !mip && tile_depth(image, layer, level, slice, tiled, tiled_bytes, true, true)
-        : tile(image, mip, layer, level, slice, tiled, tiled_bytes);
+                             ? !mip && tile_depth(image, layer, level, slice, tiled, tiled_bytes, true, true)
+                             : tile(image, mip, layer, level, slice, tiled, tiled_bytes);
     if (!covered) throw std::logic_error("texel pipe rejected a checked tile");
 }
 
@@ -463,13 +479,14 @@ bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const
     }
     const bool depth = image->info.aspects & VK_IMAGE_ASPECT_DEPTH_BIT;
     const auto aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    const auto conversion = depth || level.format == 0x1b ? TexelPipe::conversion(level, image->format, aspect) : TexelConversion::Raw;
-    const bool tiled_ok = depth
-        ? !mip && level.depth_order && tiles_depth(image->format, level.format) && layer < image->info.layers &&
-          slice < level.slices && image->info.samples == VK_SAMPLE_COUNT_1_BIT &&
-          image->extent.width == level.width && image->extent.height == level.height &&
-          end <= hi && hi <= UINT32_MAX
-        : tiles(image, mip, layer, level, slice, hi);
+    const auto conversion =
+        depth || level.format == 0x1b ? TexelPipe::conversion(level, image->format, aspect) : TexelConversion::Raw;
+    const bool tiled_ok = depth ? !mip && level.depth_order && tiles_depth(image->format, level.format) &&
+                                      layer < image->info.layers && slice < level.slices &&
+                                      image->info.samples == VK_SAMPLE_COUNT_1_BIT &&
+                                      image->extent.width == level.width && image->extent.height == level.height &&
+                                      end <= hi && hi <= UINT32_MAX
+                                : tiles(image, mip, layer, level, slice, hi);
     if (!tiled_ok || !conversion || !loads(level, slice, hi, *conversion, image, aspect, mip, layer)) return false;
     const auto tiled = scratch(hi - lo);
     Recorder::BufferSlice at_base{tiled.slice.buffer, tiled.slice.offset, tiled.slice.address - lo};
@@ -488,8 +505,8 @@ bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const
         const auto staged = recorder.upload_data(std::as_bytes(std::span(bytes)), 4);
         for (auto &copy : copies) copy.srcOffset += staged.offset;
         vkCmdCopyBuffer(recorder.commands(), staged.buffer, tiled.slice.buffer, uint32_t(copies.size()), copies.data());
-        barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     }
     load(level, slice, at_base.address, hi, *conversion, image, aspect, mip, layer, true);
     return true;
@@ -498,15 +515,17 @@ bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const
 // Whether every texel of the slices read as to_level is the drawn depth texel at the same place, bit for bit.
 bool TexelPipe::same_texels(const ImagePtr &from, const TexelLevel &from_level, uint64_t from_layers,
                             const TexelLevel &to_level, TexelConversion conversion, uint32_t to_layers) {
-    const bool d16 = from->format == VK_FORMAT_D16_UNORM && from_level.format == 5 && conversion == TexelConversion::Raw;
-    const bool d32 = (from->format == VK_FORMAT_D32_SFLOAT || from->format == VK_FORMAT_D32_SFLOAT_S8_UINT) &&
-        from_level.format == 0x0e && (conversion == TexelConversion::Raw ||
-                                      (conversion == TexelConversion::DepthFloat && to_level.format == 0x0e));
+    const bool d16 =
+        from->format == VK_FORMAT_D16_UNORM && from_level.format == 5 && conversion == TexelConversion::Raw;
+    const bool d32 =
+        (from->format == VK_FORMAT_D32_SFLOAT || from->format == VK_FORMAT_D32_SFLOAT_S8_UINT) &&
+        from_level.format == 0x0e &&
+        (conversion == TexelConversion::Raw || (conversion == TexelConversion::DepthFloat && to_level.format == 0x0e));
     return (d16 || d32) && from_level.bpp == to_level.bpp && from_level.pitch == to_level.pitch &&
-        from_level.padded_height == to_level.padded_height && from_level.tile_mode == to_level.tile_mode &&
-        from_level.swizzle == to_level.swizzle && from_level.slice_bytes == to_level.slice_bytes &&
-        from_level.depth_order == to_level.depth_order && to_level.width <= from_level.width &&
-        to_level.height <= from_level.height && uint32_t(std::countr_one(from_layers)) >= to_layers;
+           from_level.padded_height == to_level.padded_height && from_level.tile_mode == to_level.tile_mode &&
+           from_level.swizzle == to_level.swizzle && from_level.slice_bytes == to_level.slice_bytes &&
+           from_level.depth_order == to_level.depth_order && to_level.width <= from_level.width &&
+           to_level.height <= from_level.height && uint32_t(std::countr_one(from_layers)) >= to_layers;
 }
 
 void TexelPipe::copy_texels(const ImagePtr &from, const ImagePtr &to, VkImageAspectFlagBits aspect, VkExtent2D size,
@@ -539,12 +558,12 @@ bool TexelPipe::transcode(const ImagePtr &from, const TexelLevel &from_level, ui
     bool any = false;
     for (uint32_t layer = 0; layer < layers; ++layer) {
         if (!(from_layers >> layer & 1)) continue;
-        const bool covered = depth
-            ? from_level.depth_order && tiles_depth(from->format, from_level.format) &&
-              from->info.samples == VK_SAMPLE_COUNT_1_BIT && from->info.type != VK_IMAGE_VIEW_TYPE_3D &&
-              from->extent.width == from_level.width && from->extent.height == from_level.height &&
-              from_level.slice_bounds(layer).second <= bytes && bytes <= UINT32_MAX
-            : tiles(from, 0, layer, from_level, layer, bytes);
+        const bool covered =
+            depth ? from_level.depth_order && tiles_depth(from->format, from_level.format) &&
+                        from->info.samples == VK_SAMPLE_COUNT_1_BIT && from->info.type != VK_IMAGE_VIEW_TYPE_3D &&
+                        from->extent.width == from_level.width && from->extent.height == from_level.height &&
+                        from_level.slice_bounds(layer).second <= bytes && bytes <= UINT32_MAX
+                  : tiles(from, 0, layer, from_level, layer, bytes);
         if (!covered) return false;
         any = true;
     }
@@ -557,11 +576,12 @@ bool TexelPipe::transcode(const ImagePtr &from, const TexelLevel &from_level, ui
     }
     // Tiled layers without padding that cover every byte need no guest copy underneath. 0x1c keeps
     // its padding bytes, and depth without the stencil it packs with keeps the stencil bytes.
-    const bool keeps = depth && (from_level.format == 0x1c ||
-        (depth_stencil(from_level.format) && !(from->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT)));
+    const bool keeps = depth && (from_level.format == 0x1c || (depth_stencil(from_level.format) &&
+                                                               !(from->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT)));
     // A split thick tile leaves gaps between its slices.
     const uint32_t run = std::countr_one(from_layers);
-    const bool whole = !keeps && from_level.width == from_level.pitch && from_level.height == from_level.padded_height &&
+    const bool whole =
+        !keeps && from_level.width == from_level.pitch && from_level.height == from_level.padded_height &&
         VkDeviceSize(run) * from_level.slice_bytes >= bytes && from_level.slice_bounds(run - 1).second >= bytes;
     const auto tiled = whole ? scratch(bytes) : stage(guest);
     for (uint32_t layer = 0; layer < layers; ++layer)

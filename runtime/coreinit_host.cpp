@@ -17,10 +17,10 @@ ppc_func_t *host_function(const char *name) {
 
 } // namespace
 
-#define FORWARD_AS(name, host)                                                                       \
-    extern "C" void host_##name(PPCContext *c) {                                                     \
-        static ppc_func_t *const fn = host_function(host);                                           \
-        fn(c);                                                                                       \
+#define FORWARD_AS(name, host)                             \
+    extern "C" void host_##name(PPCContext *c) {           \
+        static ppc_func_t *const fn = host_function(host); \
+        fn(c);                                             \
     }
 #define FORWARD(name) FORWARD_AS(name, #name)
 

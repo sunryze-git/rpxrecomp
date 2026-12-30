@@ -1,7 +1,7 @@
 #pragma once
 
-#include "display_selection.h"
 #include "display_geometry.h"
+#include "display_selection.h"
 #include "gx2_vk_filter.h"
 #include "gx2_vk_recorder.h"
 #include <unordered_map>
@@ -41,6 +41,7 @@ public:
         uint64_t instance;
         std::array<Scan, 2> scans;
         Snapshot capture(Scan &, const ImagePtr &, VkExtent2D, ImagePtr reuse = {});
+
     public:
         Producer(Display &display, Recorder &recorder, Process &process);
         ~Producer();
@@ -50,6 +51,7 @@ public:
         void copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native = {}, VkExtent2D extent = {});
         Frame flip();
     };
+
 private:
     Device &device;
     Recorder &recorder;

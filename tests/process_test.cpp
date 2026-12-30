@@ -98,7 +98,8 @@ static void check_mapped_ranges(Process &title) {
 // recompiled code in turn.
 static void check_generated_code(Process &title) {
     ProcessScope scope(&title);
-    constexpr uint32_t text = 0x0A000000, caller = text, copy = text + 0x100, twice = text + 0x200, raise = text + 0x204;
+    constexpr uint32_t text = 0x0A000000, caller = text, copy = text + 0x100, twice = text + 0x200,
+                       raise = text + 0x204;
     const auto write = [](uint32_t addr, std::initializer_list<uint32_t> words) {
         for (uint32_t word : words) st32(addr, word), addr += 4;
     };
@@ -120,17 +121,17 @@ static void check_generated_code(Process &title) {
     };
 
     // Adds 5 four times in a loop, calls ctr and adds 1.
-    write(area, {0x7C0802A6,   // mflr r0
-                 0x7D6902A6,   // mfctr r11
-                 0x39200004,   // li r9,4
-                 0x38630005,   // addi r3,r3,5
-                 0x3529FFFF,   // addic. r9,r9,-1
-                 0x4082FFF8,   // bne back to the addi
-                 0x7D6903A6,   // mtctr r11
-                 0x4E800421,   // bctrl
-                 0x38630001,   // addi r3,r3,1
-                 0x7C0803A6,   // mtlr r0
-                 0x4E800020}); // blr
+    write(area, {0x7C0802A6,                              // mflr r0
+                 0x7D6902A6,                              // mfctr r11
+                 0x39200004,                              // li r9,4
+                 0x38630005,                              // addi r3,r3,5
+                 0x3529FFFF,                              // addic. r9,r9,-1
+                 0x4082FFF8,                              // bne back to the addi
+                 0x7D6903A6,                              // mtctr r11
+                 0x4E800421,                              // bctrl
+                 0x38630001,                              // addi r3,r3,1
+                 0x7C0803A6,                              // mtlr r0
+                 0x4E800020});                            // blr
     write(handler, {0x38600007, 0x7C0803A6, 0x4E800020}); // li r3,7; mtlr r0; blr
     assert(call(twice, 0) == 41);
     assert(call(raise, handler) == 7);
@@ -141,15 +142,15 @@ static void check_generated_code(Process &title) {
     assert(call(raise, copy) == 20);
 
     // A function called within the area leaves through the same epilogue, for its own frame.
-    write(area, {0x7D8802A6,         // mflr r12
-                 0x9421FFF0,         // stwu r1,-16(r1)
-                 0x48000011,         // bl to the mflr r0
-                 0x3860002A,         // li r3,42
-                 0x7D8803A6,         // mtlr r12
-                 0x4E800020,         // blr
-                 0x7C0802A6,         // mflr r0
-                 0x90010008,         // stw r0,8(r1)
-                 0x4E800420});       // bctr
+    write(area, {0x7D8802A6,   // mflr r12
+                 0x9421FFF0,   // stwu r1,-16(r1)
+                 0x48000011,   // bl to the mflr r0
+                 0x3860002A,   // li r3,42
+                 0x7D8803A6,   // mtlr r12
+                 0x4E800020,   // blr
+                 0x7C0802A6,   // mflr r0
+                 0x90010008,   // stw r0,8(r1)
+                 0x4E800420}); // bctr
     assert(call(copy, 0) == 42);
 
     // Recompiled code called from the area calls back into it, with the LR it was called with.
@@ -158,11 +159,11 @@ static void check_generated_code(Process &title) {
     callback = area + 0x200;
     title.host_functions[back] = [](PPCContext *c) { ppc_lookup(callback)(c); };
     write(callback, {0x38630005, 0x4E800020}); // addi r3,r3,5; blr
-    write(area, {0x7D8802A6,         // mflr r12
-                 0x4E800421,         // bctrl
-                 0x38630001,         // addi r3,r3,1
-                 0x7D8803A6,         // mtlr r12
-                 0x4E800020});       // blr
+    write(area, {0x7D8802A6,                   // mflr r12
+                 0x4E800421,                   // bctrl
+                 0x38630001,                   // addi r3,r3,1
+                 0x7D8803A6,                   // mtlr r12
+                 0x4E800020});                 // blr
     assert(call(back, 0) == 6);
 }
 
@@ -262,7 +263,8 @@ static void check_bundle_scan() {
     namespace fs = std::filesystem;
     char pattern[] = "/tmp/recomp-bundles-XXXXXX";
     assert(mkdtemp(pattern));
-    const fs::path root = pattern, cached = root / "cache/rpxrecomp/programs/old/old.so", listed = root / "bundles/set/set.so";
+    const fs::path root = pattern, cached = root / "cache/rpxrecomp/programs/old/old.so",
+                   listed = root / "bundles/set/set.so";
     const auto write = [](const fs::path &path, const char *text) {
         fs::create_directories(path.parent_path());
         std::ofstream(path) << text;
@@ -322,13 +324,16 @@ static void check_bundle_scan() {
     const auto compile = [&](unsigned abi, uint64_t title, const char *hash = "", const char *extra = "") {
         fs::create_directories(game.parent_path());
         const fs::path source = root / "game.cpp", built = root / "game.new";
-        std::ofstream(source) << "#include \"" << fs::absolute("../runtime/recomp_abi.h").string() << "\"\n"
-                              << "static const RecompModule module = [] { RecompModule m{}; m.sha256 = \"" << hash << "\"; return m; }();\n"
-                              << "static const RecompImport import{0, \"GX2.RPL\", \"GX2Init\"};\n"
-                              << "extern \"C\" { extern const RecompBundle recomp_bundle; const RecompBundle recomp_bundle = [] {"
-                              << "RecompBundle b{}; b.modules = &module; b.module_count = 1; "
-                              << "b.abi_version = " << abi << "; b.title_id = " << title << "ull; " << extra << "return b; }(); }\n";
-        assert(system(("c++ -std=c++20 -shared -fPIC -I../runtime -o " + built.string() + " " + source.string()).c_str()) == 0);
+        std::ofstream(source)
+            << "#include \"" << fs::absolute("../runtime/recomp_abi.h").string() << "\"\n"
+            << "static const RecompModule module = [] { RecompModule m{}; m.sha256 = \"" << hash
+            << "\"; return m; }();\n"
+            << "static const RecompImport import{0, \"GX2.RPL\", \"GX2Init\"};\n"
+            << "extern \"C\" { extern const RecompBundle recomp_bundle; const RecompBundle recomp_bundle = [] {"
+            << "RecompBundle b{}; b.modules = &module; b.module_count = 1; "
+            << "b.abi_version = " << abi << "; b.title_id = " << title << "ull; " << extra << "return b; }(); }\n";
+        assert(system(("c++ -std=c++20 -shared -fPIC -I../runtime -o " + built.string() + " " + source.string())
+                          .c_str()) == 0);
         fs::rename(built, game);
     };
     setenv("RECOMP_BUNDLES", (root / "bundles").c_str(), 1);
@@ -361,7 +366,8 @@ static void check_bundle_scan() {
     // A program that imports gx2 needs the module.
     compile(RECOMP_ABI_VERSION, 4, "", "b.imports = &import; b.import_count = 1; ");
     scan_titles();
-    assert(g_titles.empty() && g_scanned.at(game.string()).problem.find("without the console's gx2.rpl") != std::string::npos);
+    assert(g_titles.empty() &&
+           g_scanned.at(game.string()).problem.find("without the console's gx2.rpl") != std::string::npos);
     // An update added after the build makes it outdated until it is built with it, also when it was loaded.
     const fs::path nand = root / "nand/mlc/usr/title";
     const char *hash = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"; // "foo"
@@ -404,7 +410,11 @@ static void check_keyboard() {
         {1, "SwkbdGetStateInputForm__3RplFv", 0x1028, 1},
     };
     const RecompFunc functions[] = {
-        {0x1000, [](PPCContext *c) { assert(c->r[3] == arg); c->r[3] = accepted; }},
+        {0x1000,
+         [](PPCContext *c) {
+             assert(c->r[3] == arg);
+             c->r[3] = accepted;
+         }},
         {0x1004, [](PPCContext *c) { c->r[3] = accepted; }},
         {0x1008, entry},
         {0x100c, [](PPCContext *) { ++calculations; }},
@@ -412,14 +422,15 @@ static void check_keyboard() {
         {0x1014, [](PPCContext *c) { c->r[3] = 0; }},
         {0x1018, entry},
         {0x101c, [](PPCContext *c) { c->r[3] = text; }},
-        {0x1020, [](PPCContext *c) {
-            for (uint32_t i = 0;; i += 2) {
-                assert(i < 0x100);
-                uint16_t unit = ld16(c->r[3] + i);
-                st16(text + i, unit);
-                if (!unit) break;
-            }
-        }},
+        {0x1020,
+         [](PPCContext *c) {
+             for (uint32_t i = 0;; i += 2) {
+                 assert(i < 0x100);
+                 uint16_t unit = ld16(c->r[3] + i);
+                 st16(text + i, unit);
+                 if (!unit) break;
+             }
+         }},
         {0x1024, [](PPCContext *c) { cursor = c->r[3]; }},
         {0x1028, [](PPCContext *c) { c->r[3] = state; }},
     };
@@ -593,9 +604,7 @@ int main() {
         bundle.sections = &data;
         bundle.section_count = 1;
     }
-    auto item = [&] {
-        return nand().resolve({bundles[0].title_id}, "/vol/content/item", NandIntent::Read).host;
-    };
+    auto item = [&] { return nand().resolve({bundles[0].title_id}, "/vol/content/item", NandIntent::Read).host; };
     // A new session reuses both memory slots, including after a guest fault.
     bundles[1].mem_base = 2 * PPC_DEFAULT_MEM_BASE;
     for (int n = 0; n < 3; ++n) {

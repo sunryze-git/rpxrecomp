@@ -38,20 +38,22 @@ void exclusion() {
     // Not atomic, so a thread sanitizer build reports any overlap.
     unsigned count = 0;
     std::vector<std::thread> workers;
-    for (unsigned n = 0; n < threads; ++n) workers.emplace_back([&, n] {
-        for (unsigned i = 0; i < rounds; ++i) {
-            if (n & 1) lock.lock();
-            else while (!lock.try_lock()) std::this_thread::yield();
-            const unsigned before = count;
-            {
-                std::lock_guard again(lock);
-                ++count;
+    for (unsigned n = 0; n < threads; ++n)
+        workers.emplace_back([&, n] {
+            for (unsigned i = 0; i < rounds; ++i) {
+                if (n & 1) lock.lock();
+                else
+                    while (!lock.try_lock()) std::this_thread::yield();
+                const unsigned before = count;
+                {
+                    std::lock_guard again(lock);
+                    ++count;
+                }
+                // Still held after the inner unlock.
+                assert(count == before + 1);
+                lock.unlock();
             }
-            // Still held after the inner unlock.
-            assert(count == before + 1);
-            lock.unlock();
-        }
-    });
+        });
     for (auto &worker : workers) worker.join();
     assert(count == threads * rounds);
 }

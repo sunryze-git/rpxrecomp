@@ -25,9 +25,9 @@ enum class MotionMode { Auto, Mouse, Stick, Off };
 
 // How the controller's raw input is read, as the user sets it.
 struct Tuning {
-    float deadzone = 0.1f;           // of a stick's travel
-    int16_t trigger = 16384;         // axis value at which ZL and ZR count as pressed
-    bool face_by_position = false;   // the four face buttons follow their place, not their letter
+    float deadzone = 0.1f;         // of a stick's travel
+    int16_t trigger = 16384;       // axis value at which ZL and ZR count as pressed
+    bool face_by_position = false; // the four face buttons follow their place, not their letter
     bool swap_sticks = false;
     bool invert_left_y = false, invert_right_y = false;
     MotionMode motion = MotionMode::Auto;
@@ -52,10 +52,14 @@ inline uint32_t face_button(SDL_GamepadButtonLabel label, int position, bool by_
         return places[position];
     }
     switch (label) {
-    case SDL_GAMEPAD_BUTTON_LABEL_A: case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return kA;
-    case SDL_GAMEPAD_BUTTON_LABEL_B: case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return kB;
-    case SDL_GAMEPAD_BUTTON_LABEL_X: case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return kX;
-    case SDL_GAMEPAD_BUTTON_LABEL_Y: case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return kY;
+    case SDL_GAMEPAD_BUTTON_LABEL_A:
+    case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return kA;
+    case SDL_GAMEPAD_BUTTON_LABEL_B:
+    case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return kB;
+    case SDL_GAMEPAD_BUTTON_LABEL_X:
+    case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return kX;
+    case SDL_GAMEPAD_BUTTON_LABEL_Y:
+    case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return kY;
     default: break;
     }
     constexpr uint32_t xbox[] = {kA, kB, kX, kY};
@@ -75,14 +79,23 @@ struct Output {
     int source;
 };
 inline constexpr Output kOutputs[] = {
-    {"a", kA, kDefaultSource}, {"b", kB, kDefaultSource}, {"x", kX, kDefaultSource}, {"y", kY, kDefaultSource},
-    {"up", kUp, SDL_GAMEPAD_BUTTON_DPAD_UP}, {"down", kDown, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
-    {"left", kLeft, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {"right", kRight, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
-    {"l", kL, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"r", kR, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
-    {"zl", kZL, kLeftTrigger}, {"zr", kZR, kRightTrigger},
-    {"plus", kPlus, SDL_GAMEPAD_BUTTON_START}, {"minus", kMinus, SDL_GAMEPAD_BUTTON_BACK},
+    {"a", kA, kDefaultSource},
+    {"b", kB, kDefaultSource},
+    {"x", kX, kDefaultSource},
+    {"y", kY, kDefaultSource},
+    {"up", kUp, SDL_GAMEPAD_BUTTON_DPAD_UP},
+    {"down", kDown, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+    {"left", kLeft, SDL_GAMEPAD_BUTTON_DPAD_LEFT},
+    {"right", kRight, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+    {"l", kL, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},
+    {"r", kR, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+    {"zl", kZL, kLeftTrigger},
+    {"zr", kZR, kRightTrigger},
+    {"plus", kPlus, SDL_GAMEPAD_BUTTON_START},
+    {"minus", kMinus, SDL_GAMEPAD_BUTTON_BACK},
     {"home", kHome, SDL_GAMEPAD_BUTTON_MISC1},
-    {"stickl", kStickL, SDL_GAMEPAD_BUTTON_LEFT_STICK}, {"stickr", kStickR, SDL_GAMEPAD_BUTTON_RIGHT_STICK},
+    {"stickl", kStickL, SDL_GAMEPAD_BUTTON_LEFT_STICK},
+    {"stickr", kStickR, SDL_GAMEPAD_BUTTON_RIGHT_STICK},
 };
 inline constexpr size_t kOutputCount = std::size(kOutputs);
 
@@ -131,12 +144,15 @@ struct Profile {
             else if (name == "invertLeftY") tuning.invert_left_y = number == 1;
             else if (name == "invertRightY") tuning.invert_right_y = number == 1;
             else if (name == "rumble") result.rumble = float(std::clamp(number, 0.0, 1.0));
-            else for (size_t i = 0; i < kOutputCount; i++) {
-                const std::string_view id = kOutputs[i].id;
-                if (!name.starts_with(id) || number < kNoSource || number >= kSources || number != std::floor(number)) continue;
-                if (name == id) result.bindings.outputs[i].first = int(number);
-                else if (name.substr(id.size()) == "2") result.bindings.outputs[i].second = int(number);
-            }
+            else
+                for (size_t i = 0; i < kOutputCount; i++) {
+                    const std::string_view id = kOutputs[i].id;
+                    if (!name.starts_with(id) || number < kNoSource || number >= kSources ||
+                        number != std::floor(number))
+                        continue;
+                    if (name == id) result.bindings.outputs[i].first = int(number);
+                    else if (name.substr(id.size()) == "2") result.bindings.outputs[i].second = int(number);
+                }
         }
         return result;
     }
@@ -151,17 +167,18 @@ inline bool source_held(const RawPad &raw, int source, int16_t trigger) {
 // Whether SDL reports a touch as this button: Steam controllers feel the thumbs on their sticks and the hands on
 // their grips. Those are down all the time, so they press nothing.
 inline bool touch_sensor(uint16_t vendor, uint16_t product, int source) {
-    const bool steam = vendor == 0x28de || (vendor == 0x0f0d && (product == 0x01ab || product == 0x0196)); // HORIPAD for Steam
+    const bool steam =
+        vendor == 0x28de || (vendor == 0x0f0d && (product == 0x01ab || product == 0x0196)); // HORIPAD for Steam
     return steam && source >= SDL_GAMEPAD_BUTTON_MISC3 && source <= SDL_GAMEPAD_BUTTON_MISC6;
 }
 
 // What a controller of this type calls a button.
 inline const char *source_name(SDL_GamepadType type, SDL_GamepadButtonLabel label, int source) {
     const bool sony = type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5;
-    const bool joycon = type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
-                        type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT;
-    const bool nintendo = joycon || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO ||
-                          type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
+    const bool joycon =
+        type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT;
+    const bool nintendo =
+        joycon || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
     const bool cube = type == SDL_GAMEPAD_TYPE_GAMECUBE;
     const auto named = [&](const char *sony_name, const char *nintendo_name, const char *other) {
         return sony ? sony_name : nintendo ? nintendo_name : other;
@@ -191,12 +208,19 @@ inline const char *source_name(SDL_GamepadType type, SDL_GamepadButtonLabel labe
     case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return cube ? "Z" : joycon ? "SR" : named("R1", "R", "RB");
     case kLeftTrigger: return cube ? "L" : named("L2", "ZL", "LT");
     case kRightTrigger: return cube ? "R" : named("R2", "ZR", "RT");
-    case SDL_GAMEPAD_BUTTON_BACK: return type == SDL_GAMEPAD_TYPE_PS5 ? "Create" : type == SDL_GAMEPAD_TYPE_PS4 ? "Share"
-                                       : named("Select", "Minus", "View");
-    case SDL_GAMEPAD_BUTTON_START: return type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ? "Minus" : cube || type == SDL_GAMEPAD_TYPE_PS3 ? "Start" : named("Options", "Plus", "Menu");
-    case SDL_GAMEPAD_BUTTON_LEFT_STICK: return joycon ? "Stick click" : named("L3", "Left stick click", "Left stick click");
+    case SDL_GAMEPAD_BUTTON_BACK:
+        return type == SDL_GAMEPAD_TYPE_PS5   ? "Create"
+               : type == SDL_GAMEPAD_TYPE_PS4 ? "Share"
+                                              : named("Select", "Minus", "View");
+    case SDL_GAMEPAD_BUTTON_START:
+        return type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ? "Minus"
+               : cube || type == SDL_GAMEPAD_TYPE_PS3               ? "Start"
+                                                                    : named("Options", "Plus", "Menu");
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK:
+        return joycon ? "Stick click" : named("L3", "Left stick click", "Left stick click");
     case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return named("R3", "Right stick click", "Right stick click");
-    case SDL_GAMEPAD_BUTTON_MISC1: return type == SDL_GAMEPAD_TYPE_PS5 ? "Microphone" : named("Extra 1", "Capture", "Share");
+    case SDL_GAMEPAD_BUTTON_MISC1:
+        return type == SDL_GAMEPAD_TYPE_PS5 ? "Microphone" : named("Extra 1", "Capture", "Share");
     case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1: return joycon ? "R" : "Right paddle 1";
     case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1: return joycon ? "L" : "Left paddle 1";
     case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2: return joycon ? "ZR" : "Right paddle 2";

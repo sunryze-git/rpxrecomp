@@ -25,38 +25,51 @@ def composite():
         return l.group(*(l.op2(op, dst, k, g(src, k), *args) for k in range(4)))
 
     def scale(dst, src, factor):
-        return l.group(*(l.op2(2, dst, k, g(src, k), l.lit(0)) for k in range(4)),
-                       literals=[l.f32(factor)])
+        return l.group(*(l.op2(2, dst, k, g(src, k), l.lit(0)) for k in range(4)), literals=[l.f32(factor)])
 
     def add(src):
         return l.group(*(l.op2(0, 0, k, g(0, k), g(src, k)) for k in range(4)))
 
     half = l.const(l.SRC_HALF)
-    return [vec(9, 5, 0, l.const(l.SRC_0)), vec(10, 6, 0, half),
-            vector(0x19, clamp=True), vec(0, 4, 0, -half), vec(2, 4, 4, g(0, 3)), vec(0, 4, 4, half),
-            scale(4, 4, 255), vec(0x13, 4, 4), scale(4, 4, 256),
-            scale(0, 0, 255), vec(0x13, 0, 0), add(4),
-            scale(5, 5, 65536), add(5), scale(6, 6, 131072), add(6)] + [
-                l.group(l.op2(0x6B, 0, k, g(0, k))) for k in range(4)]
+    return [
+        vec(9, 5, 0, l.const(l.SRC_0)),
+        vec(10, 6, 0, half),
+        vector(0x19, clamp=True),
+        vec(0, 4, 0, -half),
+        vec(2, 4, 4, g(0, 3)),
+        vec(0, 4, 4, half),
+        scale(4, 4, 255),
+        vec(0x13, 4, 4),
+        scale(4, 4, 256),
+        scale(0, 0, 255),
+        vec(0x13, 0, 0),
+        add(4),
+        scale(5, 5, 65536),
+        add(5),
+        scale(6, 6, 131072),
+        add(6),
+    ] + [l.group(l.op2(0x6B, 0, k, g(0, k))) for k in range(4)]
 
 
 def append_cases(dst, case, index, category, ramp):
     if any(b.unit == UNIT for b in case.bindings + case.samplers):
         raise ValueError("dependent texture unit in use")
-    fetch = [tex.sample(dst=4, src=0, unit=UNIT),
-             tex.sample(dst=5, src=0, unit=UNIT, src_sel=(2, 3, 0, 1))]
+    fetch = [tex.sample(dst=4, src=0, unit=UNIT), tex.sample(dst=5, src=0, unit=UNIT, src_sel=(2, 3, 0, 1))]
     xyzw = [l.group(*(l.op2(0x19, 0, 2 * j + k, l.gpr(4 + j, k)) for k in range(2))) for j in range(2)]
-    for profile, tail in (("raw", []), ("packed", [("alu", composite())]),
-                          ("lookup", [("alu", [vector(0x19, clamp=True)]), ("tex", fetch),
-                                      ("alu", xyzw + quantize(255))])):
+    for profile, tail in (
+        ("raw", []),
+        ("packed", [("alu", composite())]),
+        ("lookup", [("alu", [vector(0x19, clamp=True)]), ("tex", fetch), ("alu", xyzw + quantize(255))]),
+    ):
         name = f"{index} {profile}"
         c = replace(case, name=name, clauses=case.clauses + tail)
         if profile == "lookup":
             c.bindings = c.bindings + [l.Binding(UNIT, ramp)]
             c.samplers = c.samplers + [tex.point_sampler(UNIT)]
         dst.cases.append(c)
-        dst.manifest.append(dict(name=name, source_index=index, operation=case.name,
-                                 category=category, profile=profile))
+        dst.manifest.append(
+            dict(name=name, source_index=index, operation=case.name, category=category, profile=profile)
+        )
 
 
 def generate(gate, out):
@@ -84,12 +97,13 @@ def generate(gate, out):
                 dst = tex.Suite("use_" + source)
                 ramp = dst.texture(tex.tex2d(0x1A, 256, 256, ramp_data))
                 # The four channels address four different ramp coordinates.
-                control = dst.coords([(l.f32(x / 4), l.f32(y / 4), l.f32(0.5), l.f32(1))
-                                      for y in range(4) for x in range(4)], 4, 4)
-                fixture = l.tex_fixture(4, 4, 1) + [("alu", [l.group(*(
-                    l.op2(0x19, 0, k, l.gpr(2, k)) for k in range(4)))])]
-                append_cases(dst, l.TexCase("control", fixture, [l.Binding(0, control)], [], 4, 4),
-                             -1, "control", ramp)
+                control = dst.coords(
+                    [(l.f32(x / 4), l.f32(y / 4), l.f32(0.5), l.f32(1)) for y in range(4) for x in range(4)], 4, 4
+                )
+                fixture = l.tex_fixture(4, 4, 1) + [
+                    ("alu", [l.group(*(l.op2(0x19, 0, k, l.gpr(2, k)) for k in range(4)))])
+                ]
+                append_cases(dst, l.TexCase("control", fixture, [l.Binding(0, control)], [], 4, 4), -1, "control", ramp)
                 for i, (case, meta) in enumerate(zip(src.cases, src.manifest, strict=True)):
                     if case.name == "SAMPLE linear BC1 linear-aligned" and name == "tex_risky":
                         continue

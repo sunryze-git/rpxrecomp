@@ -43,7 +43,10 @@ bool is_program(const std::string &path) {
     if (!fs::is_regular_file(path, error)) return false;
     char head[20] = {};
     std::ifstream(path, std::ios::binary).read(head, sizeof head);
-    return std::string_view(head, 6) == std::string_view("\x7f" "ELF\x01\x02", 6) && head[18] == 0 && head[19] == 20;
+    return std::string_view(head, 6) == std::string_view("\x7f"
+                                                         "ELF\x01\x02",
+                                                         6) &&
+           head[18] == 0 && head[19] == 20;
 }
 
 // The list of a bundle's files came with it, so it could name any file of the user's.
@@ -57,7 +60,8 @@ std::string find(const std::string &folder, const char *name) {
     std::error_code error;
     if (!fs::exists(folder + "/" + name, error))
         for (fs::directory_iterator entry(folder, error), end; !error && entry != end; entry.increment(error))
-            if (const std::string found = entry->path().filename().string(); !strcasecmp(found.c_str(), name)) return folder + "/" + found;
+            if (const std::string found = entry->path().filename().string(); !strcasecmp(found.c_str(), name))
+                return folder + "/" + found;
     return folder + "/" + name;
 }
 
@@ -65,7 +69,8 @@ void add_children(Paths &paths, const std::string &folder, std::initializer_list
     std::error_code error;
     for (fs::directory_iterator entry(folder, error), end; !error && entry != end; entry.increment(error)) {
         const std::string name = entry->path().filename().string();
-        if (std::none_of(except.begin(), except.end(), [&](const char *other) { return !strcasecmp(name.c_str(), other); }))
+        if (std::none_of(except.begin(), except.end(),
+                         [&](const char *other) { return !strcasecmp(name.c_str(), other); }))
             paths.push_back(entry->path().string());
     }
 }
@@ -82,20 +87,44 @@ void add_linked(Paths &paths, const std::string &folder, int depth) {
 
 // What the system's libraries and drivers read.
 void add_system(isolation::Rules &rules) {
-    for (const char *path :
-         {"/usr", "/lib", "/lib64", "/etc", "/app", "/nix/store", "/run/opengl-driver", "/run/current-system", "/opt/amdgpu", "/opt/amdgpu-pro",
-          "/sys/devices", "/sys/dev", "/sys/class", "/sys/bus", "/sys/module", "/proc/self", "/proc/sys", "/proc/driver", "/proc/cpuinfo",
-          "/proc/meminfo", "/proc/stat", "/proc/version", "/proc/filesystems", "/proc/devices", "/proc/modules"})
+    for (const char *path : {"/usr",
+                             "/lib",
+                             "/lib64",
+                             "/etc",
+                             "/app",
+                             "/nix/store",
+                             "/run/opengl-driver",
+                             "/run/current-system",
+                             "/opt/amdgpu",
+                             "/opt/amdgpu-pro",
+                             "/sys/devices",
+                             "/sys/dev",
+                             "/sys/class",
+                             "/sys/bus",
+                             "/sys/module",
+                             "/proc/self",
+                             "/proc/sys",
+                             "/proc/driver",
+                             "/proc/cpuinfo",
+                             "/proc/meminfo",
+                             "/proc/stat",
+                             "/proc/version",
+                             "/proc/filesystems",
+                             "/proc/devices",
+                             "/proc/modules"})
         rules.read.push_back(path);
     add_list(rules.read, "LD_LIBRARY_PATH");
     add_list(rules.read, "XDG_DATA_DIRS", "/vulkan");
-    for (const char *name : {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LAYER_PATH"}) add_list(rules.read, name);
+    for (const char *name : {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LAYER_PATH"})
+        add_list(rules.read, name);
     // Not /dev/shm, which holds other programs' memory.
-    for (const char *path : {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/dri", "/dev/kgsl-3d0", "/dev/nvidia-caps"})
+    for (const char *path : {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/dri",
+                             "/dev/kgsl-3d0", "/dev/nvidia-caps"})
         rules.devices.push_back(path);
     std::error_code error;
     for (fs::directory_iterator entry("/dev", error), end; !error && entry != end; entry.increment(error))
-        if (const std::string name = entry->path().filename().string(); name.starts_with("nvidia") && name != "nvidia-caps")
+        if (const std::string name = entry->path().filename().string();
+            name.starts_with("nvidia") && name != "nvidia-caps")
             rules.devices.push_back(entry->path().string());
 }
 
@@ -113,7 +142,8 @@ void add_programs(isolation::Rules &rules, const TitleFolders &folders) {
         Paths beside;
         add_children(beside, folder, {});
         for (const std::string &path : beside)
-            if (fs::path(path).filename().string().starts_with(name + ".") || is_program(path)) rules.read.push_back(path);
+            if (fs::path(path).filename().string().starts_with(name + ".") || is_program(path))
+                rules.read.push_back(path);
         for (const char *place : {"/code", "/vol/code", "/../code", "/../vol/code"}) {
             Paths inside;
             add_children(inside, folder + place, {});
@@ -124,7 +154,8 @@ void add_programs(isolation::Rules &rules, const TitleFolders &folders) {
     // Cafe builds IOSU itself, so its list is the user's.
     rules.read.push_back(folder_of(folders.iosu));
     for (const std::string &file : recorded_files(folders.iosu)) rules.read.push_back(file);
-    for (const char *name : {"RECOMP_FW_IMG", "RECOMP_DUMP_DIR", "RECOMP_SYSTEM_LIBS", "RECOMP_INPUT_REPLAY"}) add_variable(rules.read, name);
+    for (const char *name : {"RECOMP_FW_IMG", "RECOMP_DUMP_DIR", "RECOMP_SYSTEM_LIBS", "RECOMP_INPUT_REPLAY"})
+        add_variable(rules.read, name);
 }
 
 // Titles are read only, and so are mods and nand.json, which are not in the lists.
@@ -153,7 +184,8 @@ void add_storage(isolation::Rules &rules, const std::string &nand) {
         add_linked(rules.read, find(folder, "title"), 2);
     }
     // The volumes and their title folders can be links themselves.
-    for (const std::string &folder : {slc, mlc, usr, sys, find(slc, "title"), find(usr, "title"), find(sys, "title")}) rules.read.push_back(folder);
+    for (const std::string &folder : {slc, mlc, usr, sys, find(slc, "title"), find(usr, "title"), find(sys, "title")})
+        rules.read.push_back(folder);
 }
 
 // The folder of a program that runs without a storage: content, code and meta are the title's.

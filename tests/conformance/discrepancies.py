@@ -40,18 +40,26 @@ def float_stats(a, b):
         return np.where(u >= 0x80000000, 0x80000000 - u, u)
 
     ulp = np.abs(ordered(bits[0]) - ordered(bits[1]))
-    result = dict(nan_pair=int(both_nan.sum()), quiet_bit=int((both_nan & ((a ^ b) == 0x400000)).sum()),
-                  other_nonfinite=int((~finite & ~both_nan).sum()), signed_zero=int((ulp == 0).sum()),
-                  one_ulp=int((ulp == 1).sum()), larger=int((ulp > 1).sum()))
+    result = dict(
+        nan_pair=int(both_nan.sum()),
+        quiet_bit=int((both_nan & ((a ^ b) == 0x400000)).sum()),
+        other_nonfinite=int((~finite & ~both_nan).sum()),
+        signed_zero=int((ulp == 0).sum()),
+        one_ulp=int((ulp == 1).sum()),
+        larger=int((ulp > 1).sum()),
+    )
     if not len(x):
         return result
     q = np.rint(np.clip(x, 0, 1) * 255)
     div = (q / 255).astype(np.float32)
     mul = q.astype(np.float32) * np.float32(1 / 255)
-    result.update(max_abs=float(np.abs(x - y).max()), max_ulp=int(ulp.max()),
-                  unorm8_reciprocal=int(((x == div) & (y == mul) & (div != mul)).sum()),
-                  unorm8_changed=int((q != np.rint(np.clip(y, 0, 1) * 255)).sum()),
-                  greater_half_changed=int(((x > 0.5) != (y > 0.5)).sum()))
+    result.update(
+        max_abs=float(np.abs(x - y).max()),
+        max_ulp=int(ulp.max()),
+        unorm8_reciprocal=int(((x == div) & (y == mul) & (div != mul)).sum()),
+        unorm8_changed=int((q != np.rint(np.clip(y, 0, 1) * 255)).sum()),
+        greater_half_changed=int(((x > 0.5) != (y > 0.5)).sum()),
+    )
     return result
 
 
@@ -72,7 +80,8 @@ def cases(db):
     columns = ", ".join(["gx2", *CONFIGS])
     query = f"SELECT input, {columns} FROM samples WHERE case_id=? ORDER BY rowid"
     for ident, suite, number, name, category, manifest, statuses, notes in db.execute(
-            "SELECT id,suite,case_index,case_name,category,manifest,statuses,notes FROM cases ORDER BY id"):
+        "SELECT id,suite,case_index,case_name,category,manifest,statuses,notes FROM cases ORDER BY id"
+    ):
         notes = json.loads(notes)
         statuses = json.loads(statuses)
         if len(statuses) != 1 + len(CONFIGS) or statuses[0] != 0:
@@ -86,8 +95,17 @@ def cases(db):
             raise ValueError(f"{suite}/{number}: null reference")
         cache = {}
         for cfg, host, status in zip(CONFIGS, hosts, statuses[1:], strict=True):
-            base = dict(suite=suite, index=number, name=name, category=category, config=cfg,
-                        domain=kind, samples=len(ref), status=status, note_count=len(notes.get(cfg, [])))
+            base = dict(
+                suite=suite,
+                index=number,
+                name=name,
+                category=category,
+                config=cfg,
+                domain=kind,
+                samples=len(ref),
+                status=status,
+                note_count=len(notes.get(cfg, [])),
+            )
             if status != 0:
                 yield dict(base, outcome="unavailable")
                 continue
@@ -101,10 +119,16 @@ def cases(db):
                 j = indices[0]
                 metrics = describe(kind, [ref[k] for k in indices], [host[k] for k in indices])
                 fill = " ".join([f"{SENTINEL:08x}"] * 4)
-                cache[host] = dict(outcome="different", differences=len(indices),
-                                   host_fill=sum(host[k] == fill for k in indices),
-                                   console_fill=sum(ref[k] == fill for k in indices), first_input=inputs[j],
-                                   gx2=ref[j], vulkan=host[j], **metrics)
+                cache[host] = dict(
+                    outcome="different",
+                    differences=len(indices),
+                    host_fill=sum(host[k] == fill for k in indices),
+                    console_fill=sum(ref[k] == fill for k in indices),
+                    first_input=inputs[j],
+                    gx2=ref[j],
+                    vulkan=host[j],
+                    **metrics,
+                )
             yield dict(base, **cache[host])
 
 

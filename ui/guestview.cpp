@@ -38,18 +38,28 @@ QVariantMap GuestView::performance(bool show) {
 
     QVariantList history;
     for (uint32_t i = 0; i < s.count; ++i) history.append(s.intervals[i] / 1e6);
-    QVariantMap result{{"history", history}, {"capacity", int(s.capacity)},
-                       {"width", int(frame.width)}, {"height", int(frame.height)}};
+    QVariantMap result{{"history", history},
+                       {"capacity", int(s.capacity)},
+                       {"width", int(frame.width)},
+                       {"height", int(frame.height)}};
     if (!s.elapsed) return result;
     const double frames = s.frames, ms = frames * 1e6, mib = frames * 1048576;
-    result.insert({{"fps", frames * 1e9 / s.elapsed}, {"average", s.elapsed / ms},
-                   {"longest", s.longest / 1e6}, {"draws", s.draws / frames},
-                   {"cpu", s.draw_cpu / ms}, {"drawTime", s.draw_time / ms},
-                   {"wait", s.waits / ms}, {"readback", s.readback / ms},
-                   {"submits", s.submits / frames}, {"upload", s.uploaded / mib},
-                   {"download", s.downloaded / mib}, {"stages", double(s.stages)},
-                   {"pipelines", double(s.pipelines)}, {"cached", double(s.cached)},
-                   {"deferred", double(s.deferred)}, {"frames", frames}});
+    result.insert({{"fps", frames * 1e9 / s.elapsed},
+                   {"average", s.elapsed / ms},
+                   {"longest", s.longest / 1e6},
+                   {"draws", s.draws / frames},
+                   {"cpu", s.draw_cpu / ms},
+                   {"drawTime", s.draw_time / ms},
+                   {"wait", s.waits / ms},
+                   {"readback", s.readback / ms},
+                   {"submits", s.submits / frames},
+                   {"upload", s.uploaded / mib},
+                   {"download", s.downloaded / mib},
+                   {"stages", double(s.stages)},
+                   {"pipelines", double(s.pipelines)},
+                   {"cached", double(s.cached)},
+                   {"deferred", double(s.deferred)},
+                   {"frames", frames}});
     if (const uint64_t slowest = s.percentile(99)) result.insert({{"p99", slowest / 1e6}, {"low", 1e9 / slowest}});
     if (s.gpu_time) result.insert("gpu", s.gpu_time / ms);
     return result;
@@ -111,11 +121,14 @@ void GuestView::frameReady() {
     }
     // One queued update per view, the last of which clears the pending flag.
     for (GuestView *view : views)
-        QMetaObject::invokeMethod(view, [view, last = view == views.back()] {
-            if (last) frame_pending = false;
-            view->updateTextForm();
-            view->update();
-        }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(
+            view,
+            [view, last = view == views.back()] {
+                if (last) frame_pending = false;
+                view->updateTextForm();
+                view->update();
+            },
+            Qt::QueuedConnection);
 }
 
 // The render loop is the basic one, so these run on the thread that owns the host's recorder.
@@ -143,7 +156,8 @@ void GuestView::mouse(CafeUiMouse event) {
 }
 
 void GuestView::updateCapture() {
-    const bool wanted = focused && has_frame && (screens_ & Tv) && window() && host->wants_mouse && host->wants_mouse(host->user);
+    const bool wanted =
+        focused && has_frame && (screens_ & Tv) && window() && host->wants_mouse && host->wants_mouse(host->user);
     const QPointF middle = mapRectToScene(boundingRect()).center();
     if (!wanted) capture.stop();
     else if (capture.wanted()) capture.setHome(middle);
@@ -195,7 +209,8 @@ void GuestView::focusOutEvent(QFocusEvent *event) {
 }
 
 void GuestView::releaseKeys() {
-    for (const HeldKey &held : std::as_const(held_keys)) host->key(host->user, held.key, held.latin, held.position, false);
+    for (const HeldKey &held : std::as_const(held_keys))
+        host->key(host->user, held.key, held.latin, held.position, false);
     held_keys.clear();
 }
 
@@ -267,7 +282,8 @@ void GuestView::updateTextForm() {
 
 bool GuestView::event(QEvent *event) {
     // Escape normally opens the menu, even when the GamePad has its own window.
-    if (text_form && event->type() == QEvent::ShortcutOverride && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+    if (text_form && event->type() == QEvent::ShortcutOverride &&
+        static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
         event->accept();
         return true;
     }
@@ -351,8 +367,8 @@ void GuestView::wheelEvent(QWheelEvent *event) {
 
 void GuestView::pointer(QMouseEvent *event, bool pressed) {
     dragging = pressed;
-    host->pointer(host->user, uint32_t(screens_), float(event->position().x()), float(event->position().y()), float(width()),
-                  float(height()), pressed);
+    host->pointer(host->user, uint32_t(screens_), float(event->position().x()), float(event->position().y()),
+                  float(width()), float(height()), pressed);
 }
 
 void GuestView::mousePressEvent(QMouseEvent *event) {

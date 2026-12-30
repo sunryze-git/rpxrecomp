@@ -1,4 +1,5 @@
 """Choose local checks. Print make targets on stdout and the reasons on stderr."""
+
 import os
 import subprocess
 import sys
@@ -10,30 +11,32 @@ TESTS = {
     f"tests/{name}_test.{extension}": "check-" + name.replace("_", "-")
     for extension, names in {
         "cpp": "contexts fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
-               "package platform ppc_interpreter rpx_source shader_files surface threads",
+        "package platform ppc_interpreter rpx_source shader_files surface threads",
         "py": "bench clean_stale compile console_cli compare_vtx guard_tool host_header render_gate setup shell "
-              "shot_diff skip_host spike",
+        "shot_diff skip_host spike",
     }.items()
     for name in names.split()
 }
-TESTS.update({
-    "tests/bench_monitor_test.py": "check-bench",
-    "tests/check_changed_test.py": "check-changed-select",
-    "tests/display_test.cpp": "check-vulkan-hle",
-    "tests/gx2_renderer_test.cpp": "check-surface",
-    "tests/gx2_page_table_test.cpp": "check-hash",
-    "tests/gx2_vk_plan_test.cpp": "check-vulkan-plan",
-    "tests/gx2_vk_upload_test.cpp": "check-vulkan-upload",
-    "tests/gx2_zero_alloc_test.cpp": "check-vulkan-zero-alloc",
-    "tests/gx2_vk_prewarm_test.py": "check-vulkan-raster",
-    "tests/gx2_vk_validation_test.py": "check-vulkan",
-    "tests/fsa_race_test.cpp": "check-fsa-races",
-    "tests/sched_race_test.cpp": "check-sched-races",
-    "tests/switch_race_test.cpp": "check-switch-races",
-})
+TESTS.update(
+    {
+        "tests/bench_monitor_test.py": "check-bench",
+        "tests/check_changed_test.py": "check-changed-select",
+        "tests/display_test.cpp": "check-vulkan-hle",
+        "tests/gx2_renderer_test.cpp": "check-surface",
+        "tests/gx2_page_table_test.cpp": "check-hash",
+        "tests/gx2_vk_plan_test.cpp": "check-vulkan-plan",
+        "tests/gx2_vk_upload_test.cpp": "check-vulkan-upload",
+        "tests/gx2_zero_alloc_test.cpp": "check-vulkan-zero-alloc",
+        "tests/gx2_vk_prewarm_test.py": "check-vulkan-raster",
+        "tests/gx2_vk_validation_test.py": "check-vulkan",
+        "tests/fsa_race_test.cpp": "check-fsa-races",
+        "tests/sched_race_test.cpp": "check-sched-races",
+        "tests/switch_race_test.cpp": "check-switch-races",
+    }
+)
 for target, names in {
     "check-ui": "buildprogress consolestore crashreport discord guestview label nandstore preferences "
-                "session titles ui_logs window",
+    "session titles ui_logs window",
     "check-latte": "latte latte_tcl",
     "check-vulkan": "gx2_shader_abi gx2_vk_bindings gx2_vk_display gx2_vk_scan latte_cache latte_gpu",
 }.items():
@@ -46,7 +49,14 @@ def checks_for(path):
     if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock"}:
         checks = {"test-core", "check-ppc-interpreter"}
         # The CLI also checks that the compiler and the console agree on which mods went into a game.
-        if path in {"src/commands.rs", "src/compiler.rs", "src/emit.rs", "src/main.rs", "src/mods.rs", "src/platform.rs"}:
+        if path in {
+            "src/commands.rs",
+            "src/compiler.rs",
+            "src/emit.rs",
+            "src/main.rs",
+            "src/mods.rs",
+            "src/platform.rs",
+        }:
             checks.add("check-console-cli")
         return checks
     # The display loop and Qt frontend share the callback contract.
@@ -55,8 +65,13 @@ def checks_for(path):
     if path.startswith(("ui/", "platform/")):
         return {"check-ui"}
     # These headers also reach non-graphics tests via runtime.h, threads.cpp or kernel.cpp.
-    if path in {"runtime/latte_pipe.h", "runtime/latte_render.h", "runtime/gx2.h",
-                "runtime/gx2_shader.h", "runtime/gx2_shader_abi.h"}:
+    if path in {
+        "runtime/latte_pipe.h",
+        "runtime/latte_render.h",
+        "runtime/gx2.h",
+        "runtime/gx2_shader.h",
+        "runtime/gx2_shader_abi.h",
+    }:
         return {"check"}
     if path.startswith(("runtime/gx2", "runtime/latte", "runtime/shader")):
         return GRAPHICS

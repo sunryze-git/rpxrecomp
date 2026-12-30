@@ -12,9 +12,9 @@
 #include <sys/wait.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
-#include "../runtime/threads.cpp"
 #include "../runtime/contexts.cpp"
 #include "../runtime/ppc_support.cpp"
+#include "../runtime/threads.cpp"
 #include "process_stubs.h"
 
 __thread Process *tls_process;
@@ -48,7 +48,9 @@ uint32_t bundle_link(const char *name) {
     if (!strcmp(name, "CoreInitDefaultHeap") || !strcmp(name, "StaticInit")) return kNoOp;
     abort();
 }
-uint32_t bundle_link_or_zero(const char *name) { return links_modules && !strcmp(name, "ModuleList") ? kModuleList : 0; }
+uint32_t bundle_link_or_zero(const char *name) {
+    return links_modules && !strcmp(name, "ModuleList") ? kModuleList : 0;
+}
 uint32_t program_export(const char *) { return kPreinit; }
 void modules_start_static(PPCContext *) {}
 void kernel::register_drivers(PPCContext *) {}
@@ -167,8 +169,11 @@ void test_event_interrupt(Process &process) {
     g_timer_started = true;
     std::thread timer([] {
         prctl(PR_SET_TIMERSLACK, 50000, 0, 0, 0);
-        try { timer_main(nullptr); }
-        catch (StopTimer) { sched_leave(); }
+        try {
+            timer_main(nullptr);
+        } catch (StopTimer) {
+            sched_leave();
+        }
         assert(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 1);
     });
     kernel::wait_event(&running.ctx, &process, kTicksPerSecond / 1000);
@@ -363,8 +368,8 @@ void test_tls_modules(Process &process) {
     const RecompModule modules[] = {{"plain", 0, ""}, {"program", 0, ""}, {"empty", 0, ""}, {"library", 0, ""}};
     // One module's block can span two sections.
     const RecompSection sections[] = {
-        {".data", 0, 0x11000000, 0x40, 3, -1, 0x40},   {".tdata", 1, 0x11001008, 0x18, kTls, -1, 0x18},
-        {".tbss", 1, 0x11001020, 0x30, kTls, -1, 0},   {".tdata", 2, 0x11002000, 0, kTls, -1, 0},
+        {".data", 0, 0x11000000, 0x40, 3, -1, 0x40},     {".tdata", 1, 0x11001008, 0x18, kTls, -1, 0x18},
+        {".tbss", 1, 0x11001020, 0x30, kTls, -1, 0},     {".tdata", 2, 0x11002000, 0, kTls, -1, 0},
         {".tdata", 3, 0x12000000, 0x10, kTls, -1, 0x10},
     };
     RecompBundle bundle{};
@@ -389,7 +394,9 @@ void test_tls_modules(Process &process) {
     bundle.section_count = std::size(sections);
     host_LoaderInit(&c);
     assert(modules_at_preinit == 2);
-    const struct { uint32_t shift, start, size; } expected[] = {{3, 0x11001008, 0x48}, {12, 0x12000000, 0x10}};
+    const struct {
+        uint32_t shift, start, size;
+    } expected[] = {{3, 0x11001008, 0x48}, {12, 0x12000000, 0x10}};
     assert(ld32(kTlsHeader) == std::size(expected));
     uint32_t record = ld32(kModuleList);
     for (uint32_t n = 0; n < std::size(expected); n++) {
@@ -613,9 +620,11 @@ struct JumpScope {
     void *frame;
     ~JumpScope() { ppc_scope_end(c, frame); }
 };
-#define JUMP_SCOPE(c) JumpScope scope{c, __builtin_frame_address(0)}
+#define JUMP_SCOPE(c) \
+    JumpScope scope { c, __builtin_frame_address(0) }
 
-static __attribute__((noinline)) void save_point_call(PPCContext *c, uint32_t context, ppc_func_t *body, ppc_func_t *resumed) {
+static __attribute__((noinline)) void save_point_call(PPCContext *c, uint32_t context, ppc_func_t *body,
+                                                      ppc_func_t *resumed) {
     JUMP_SCOPE(c);
     jmp_buf point;
     c->r[3] = context;
@@ -723,9 +732,7 @@ static void after_load(PPCContext *c) {
     check(!jump_count(c), c, "a setjmp deeper than a resumed save point is still live");
 }
 
-static void save_then_longjmp(PPCContext *c) {
-    save_point_call(c, kThread, longjmp_from_interrupt, do_nothing);
-}
+static void save_then_longjmp(PPCContext *c) { save_point_call(c, kThread, longjmp_from_interrupt, do_nothing); }
 
 static void after_longjmp_past_interrupt(PPCContext *c) {
     check(!self("longjmp")->point, c, "a save point survives a longjmp past its interrupt");
@@ -926,8 +933,8 @@ static void test_host_atomics(Process &process) {
 
 int main() {
     Process process;
-    process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                                  -1, 0);
+    process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     ProcessScope scope(&process);
     test_host_atomics(process);
     // Sanitizer runtimes start a helper thread on the first pthread_create, which would count as a leak.

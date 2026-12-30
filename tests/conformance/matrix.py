@@ -41,7 +41,7 @@ def results(path, suite):
 
 
 def readback_text(chunk):
-    return " ".join(chunk[i:i + 4][::-1].hex() for i in range(0, len(chunk), 4))
+    return " ".join(chunk[i : i + 4][::-1].hex() for i in range(0, len(chunk), 4))
 
 
 def samples(suite, case, meta, outputs):
@@ -55,13 +55,13 @@ def samples(suite, case, meta, outputs):
             desc += " " + tex.describe(x, y, width)
         elif "blobs" in case:
             desc += " " + compare.inputs_at(suite, case, p)
-        yield desc, [struct.pack(">4I", *t[p * 4:p * 4 + 4]).hex(" ", 4) if t else None for t in targets]
+        yield desc, [struct.pack(">4I", *t[p * 4 : p * 4 + 4]).hex(" ", 4) if t else None for t in targets]
 
     regions = [compare_vtx.region_kind(r) for r in meta.get("regions", [])]
     reads = case.get("readbacks", [])
     pos = 0
     for (label, kind, stride), (_, _, size) in zip((r for r in regions if r[1] != "target"), reads, strict=True):
-        chunks = [r["readback"][pos:pos + size] if r else None for r in outputs]
+        chunks = [r["readback"][pos : pos + size] if r else None for r in outputs]
         pos += size
         if kind == "query":
             yield label, [str(compare_vtx.query_counts(c)) if c else None for c in chunks]
@@ -73,18 +73,22 @@ def samples(suite, case, meta, outputs):
             if kind == "stream":
                 vertex, word = divmod(offset // 4, stride)
                 desc = f"vertex {vertex} {names[word // 4]}"
-            yield desc, [readback_text(c[offset:offset + 16]) if c else None for c in chunks]
+            yield desc, [readback_text(c[offset : offset + 16]) if c else None for c in chunks]
 
 
 def setup(db):
-    db.execute("CREATE TABLE cases(id INTEGER PRIMARY KEY, suite, case_index, case_name, category, manifest, "
-               "inputs, statuses, notes, UNIQUE(suite, case_index))")
+    db.execute(
+        "CREATE TABLE cases(id INTEGER PRIMARY KEY, suite, case_index, case_name, category, manifest, "
+        "inputs, statuses, notes, UNIQUE(suite, case_index))"
+    )
     db.execute("CREATE TABLE resources(suite, blob, data BLOB, PRIMARY KEY(suite, blob))")
     db.execute(f"CREATE TABLE samples(case_id, input, gx2, {', '.join(CONFIGS)})")
     flags = [f"{cfg} = gx2 AS {cfg}_equals_gx2" for cfg in CONFIGS]
     flags.extend(f"({d}_direct = gx2 AND {d}_shaderc = gx2) AS {d}_equals_gx2" for d in DRIVERS)
-    db.execute(f"CREATE VIEW matrix AS SELECT cases.*, samples.*, {', '.join(flags)} "
-               "FROM samples JOIN cases ON cases.id = samples.case_id")
+    db.execute(
+        f"CREATE VIEW matrix AS SELECT cases.*, samples.*, {', '.join(flags)} "
+        "FROM samples JOIN cases ON cases.id = samples.case_id"
+    )
 
 
 def add_suite(db, base, path, index):
@@ -109,20 +113,34 @@ def add_suite(db, base, path, index):
         fields = ("slots", "streams", "divisors", "fetch", "ops", "readbacks", "bindings", "samplers")
         inputs = {k: case[k] for k in fields if k in case}
         if "slots" in case:
-            inputs["vertex_bytes"] = {s.blob: suite["blobs"][s.blob].hex() for s in case["slots"]
-                                      if s.blob != latte.NO_BLOB}
+            inputs["vertex_bytes"] = {
+                s.blob: suite["blobs"][s.blob].hex() for s in case["slots"] if s.blob != latte.NO_BLOB
+            }
         if "bindings" in case:
-            inputs["textures"] = {b.texture: {k: v for k, v in vars(suite["textures"][b.texture]).items()
-                                              if k != "data"} for b in case["bindings"]}
+            inputs["textures"] = {
+                b.texture: {k: v for k, v in vars(suite["textures"][b.texture]).items() if k != "data"}
+                for b in case["bindings"]
+            }
         inputs = json.dumps(inputs, default=vars)
         outputs = [d[n] for d in data]
         statuses = [r["status"] if r else None for r in outputs]
         outputs = [r if r and not r["status"] else None for r in outputs]
         messages = {cfg: log[n] for cfg, log in zip(CONFIGS, notes) if n in log}
         ident = len(index)
-        db.execute("INSERT INTO cases VALUES (?,?,?,?,?,?,?,?,?)",
-                   (ident, name, n, case["name"], category, json.dumps(meta), inputs,
-                    json.dumps(statuses), json.dumps(messages)))
+        db.execute(
+            "INSERT INTO cases VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                ident,
+                name,
+                n,
+                case["name"],
+                category,
+                json.dumps(meta),
+                inputs,
+                json.dumps(statuses),
+                json.dumps(messages),
+            ),
+        )
         rows = []
         counts = [0] * len(CONFIGS)
         for desc, values in samples(suite, case, meta, outputs):
@@ -145,11 +163,18 @@ def summary(index, hangs):
     for row in index:
         groups[row[1], "All"].append(row)
         groups[row[1], row[2]].append(row)
-    lines = ["# GX2 baseline", "", "Cells show mismatching cases / mismatching tuples / unavailable cases.",
-             "Exact comparisons include background, missing channels and timing-dependent draws. "
-             "Stream queries use decoded counter deltas. Errors and absent results are unavailable.", "",
-             *[f"- {name} hangs on console" for name in hangs], "",
-             "| Suite | Category | Cases | " + " | ".join(CONFIGS) + " |", "|" + "---|" * (3 + len(CONFIGS))]
+    lines = [
+        "# GX2 baseline",
+        "",
+        "Cells show mismatching cases / mismatching tuples / unavailable cases.",
+        "Exact comparisons include background, missing channels and timing-dependent draws. "
+        "Stream queries use decoded counter deltas. Errors and absent results are unavailable.",
+        "",
+        *[f"- {name} hangs on console" for name in hangs],
+        "",
+        "| Suite | Category | Cases | " + " | ".join(CONFIGS) + " |",
+        "|" + "---|" * (3 + len(CONFIGS)),
+    ]
     for (suite, category), rows in sorted(groups.items()):
         cells = []
         for i in range(len(CONFIGS)):

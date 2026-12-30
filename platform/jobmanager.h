@@ -66,8 +66,11 @@ public:
     QVariantList tasks() const {
         QVariantList list;
         const auto add = [&](const Job &job) {
-            list.append(QVariantMap{{"key", job.key}, {"kind", job.kind}, {"titleId", job.id},
-                                    {"name", job.name}, {"active", job.key == active.key}});
+            list.append(QVariantMap{{"key", job.key},
+                                    {"kind", job.kind},
+                                    {"titleId", job.id},
+                                    {"name", job.name},
+                                    {"active", job.key == active.key}});
         };
         if (active.key) add(active);
         for (const auto &job : waiting) add(job);

@@ -305,8 +305,8 @@ int run_bridge_async(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kIn = kMemory + 0x10000, kOut = kMemory + 0x10100;
     constexpr uint32_t kPpcClient = iosu::kProcessCount + 7, kOpenMessage = 0x10000000, kCallback = 0x0310B37C;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     ios::Device *bridge = g_bridges.at("/dev/test").get();
     static const RecompBundle bundle{};
@@ -412,8 +412,8 @@ int run_bridge_async(uint32_t queue) {
 int run_home_button_unregister(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     static const RecompBundle bundle{};
     Process *process = new Process;
@@ -470,8 +470,8 @@ void refuse_prepare() {
 int run_mcp_title_not_scanned(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     iosu::ipc_init(1u << kMcpClient);
     g_hook_queue = queue;
@@ -510,8 +510,8 @@ void reply_then_unregister() {
 int run_mcp_unregistered_during_open(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     iosu::ipc_init(1u << kMcpClient);
     g_hook_queue = queue;
@@ -541,8 +541,8 @@ void count_wait() {
 int run_mcp_handle_reused(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     iosu::ipc_init(1u << kMcpClient);
     g_hook_queue = queue;
@@ -573,8 +573,8 @@ int run_mcp_handle_reused(uint32_t queue) {
 int run_kernel_request_cleared_handle(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     iosu::ipc_init(1u << kMcpClient);
     g_hook_queue = queue;
@@ -605,8 +605,8 @@ int run_home_button_slot_reuse(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7, kIn = kMemory + 0x10000,
                        kOut = kMemory + 0x10100;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     static const RecompBundle bundle{};
     Process *process = new Process;
@@ -650,8 +650,8 @@ int run_home_button_slot_reuse(uint32_t queue) {
 int run_home_button_manager_refuses(uint32_t queue) {
     if (auto status = fork_child()) return *status;
     constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7, kClose = 2;
-    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED)
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED)
         _exit(2);
     static const RecompBundle bundle{};
     Process *process = new Process;
@@ -728,8 +728,8 @@ void test_clock_stops_and_never_goes_back() {
 } // namespace
 
 int main() {
-    if (mmap(IMEM(kMemory), 0x20000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == MAP_FAILED) {
+    if (mmap(IMEM(kMemory), 0x20000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) == MAP_FAILED) {
         perror("mmap");
         return 2;
     }

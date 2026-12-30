@@ -4,7 +4,13 @@
 #include <cstdlib>
 
 static int failures;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
+#define CHECK(c)                                                    \
+    do {                                                            \
+        if (!(c)) {                                                 \
+            std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); \
+            failures++;                                             \
+        }                                                           \
+    } while (0)
 
 int main() {
     auto tv_only = display::screen_layout({1280, 720}, {0, 0}, 1920, 1200);
@@ -27,13 +33,15 @@ int main() {
     CHECK(stacked.drc.x >= 0 && stacked.tv.x >= 0 && stacked.tv.x + stacked.tv.w <= 800);
 
     // A smaller GamePad keeps its aspect ratio, and the pair still fits and fills the window.
-    auto small = display::screen_layout({1280, 720}, {854, 480}, 2000, 600, display::Arrangement::SideBySide, false, 0.5);
+    auto small =
+        display::screen_layout({1280, 720}, {854, 480}, 2000, 600, display::Arrangement::SideBySide, false, 0.5);
     CHECK(std::abs(small.drc.w * 2 - small.tv.w) <= 2);
     CHECK(std::abs(small.drc.w * 480 - small.drc.h * 854) <= 854);
     CHECK(small.drc.x + small.drc.w <= 2000 && small.tv.h <= 600);
     CHECK(small.tv.x + small.tv.w + display::kScreenGap == small.drc.x);
     CHECK(small.tv.w > both.tv.w); // the TV grows into the room the GamePad gave up
-    auto full = display::screen_layout({1280, 720}, {854, 480}, 2000, 600, display::Arrangement::SideBySide, false, 1.0);
+    auto full =
+        display::screen_layout({1280, 720}, {854, 480}, 2000, 600, display::Arrangement::SideBySide, false, 1.0);
     CHECK(full.tv.w == both.tv.w && full.drc.w == both.drc.w);
 
     // RECOMP_OUTPUT_FILTER names, in the order of the setting's values.

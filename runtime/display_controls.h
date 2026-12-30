@@ -23,11 +23,21 @@ struct KeyBinding {
 };
 inline constexpr int kQtKeyEnter = 0x01000005;
 inline constexpr KeyBinding kKeyBindings[] = {
-    {"a", pad::kA, 0x5a},        {"b", pad::kB, 0x58},          {"x", pad::kX, 0x41},
-    {"y", pad::kY, 0x53},        {"up", pad::kUp, 0x01000013},  {"down", pad::kDown, 0x01000015},
-    {"left", pad::kLeft, 0x01000012}, {"right", pad::kRight, 0x01000014}, {"l", pad::kL, 0x51},
-    {"r", pad::kR, 0x57},        {"zl", pad::kZL, 0x45},        {"zr", pad::kZR, 0x52},
-    {"plus", pad::kPlus, pad::kKeyReturn}, {"minus", pad::kMinus, 0x01000003}, {"home", pad::kHome, 0x48},
+    {"a", pad::kA, 0x5a},
+    {"b", pad::kB, 0x58},
+    {"x", pad::kX, 0x41},
+    {"y", pad::kY, 0x53},
+    {"up", pad::kUp, 0x01000013},
+    {"down", pad::kDown, 0x01000015},
+    {"left", pad::kLeft, 0x01000012},
+    {"right", pad::kRight, 0x01000014},
+    {"l", pad::kL, 0x51},
+    {"r", pad::kR, 0x57},
+    {"zl", pad::kZL, 0x45},
+    {"zr", pad::kZR, 0x52},
+    {"plus", pad::kPlus, pad::kKeyReturn},
+    {"minus", pad::kMinus, 0x01000003},
+    {"home", pad::kHome, 0x48},
 };
 
 // Which key presses which button. Any thread.
@@ -73,8 +83,8 @@ inline void on_key(int key, bool down, int latin = 0) {
 inline std::atomic<bool> g_stylus{true};
 
 // The mouse over the GamePad picture is the stylus. x and y are in window coordinates.
-inline void on_pointer(const ScreenLayout &layout, float x, float y, float window_width,
-                       float window_height, bool pressed) {
+inline void on_pointer(const ScreenLayout &layout, float x, float y, float window_width, float window_height,
+                       bool pressed) {
     if (window_width <= 0 || window_height <= 0 || !g_stylus) {
         g_input.touched = false;
         return;

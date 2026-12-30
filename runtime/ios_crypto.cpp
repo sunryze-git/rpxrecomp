@@ -82,8 +82,7 @@ int32_t encrypt(const ios::Ioctlv &request) {
     uint8_t *out_ptr = MEM(output.addr);
     std::vector<uint8_t> scratch;
     // Exact in-place (in == out) and disjoint buffers are directly supported by OpenSSL.
-    if (input.addr != output.addr &&
-        (uint64_t)input.addr < (uint64_t)output.addr + input.len &&
+    if (input.addr != output.addr && (uint64_t)input.addr < (uint64_t)output.addr + input.len &&
         (uint64_t)output.addr < (uint64_t)input.addr + input.len) {
         scratch.resize(input.len);
         out_ptr = scratch.data();
@@ -208,8 +207,7 @@ int32_t object_size(uint32_t type, uint32_t subtype) {
 
 // ioctl 1: in {type, subtype} (16 bytes), out the handle (0x04007d1c).
 int32_t create_object(const ios::Ioctl &request) {
-    if (!request.in.addr || request.in.len != 0x10 || !request.out.addr || request.out.len != 4)
-        return kFailInternal;
+    if (!request.in.addr || request.in.len != 0x10 || !request.out.addr || request.out.len != 4) return kFailInternal;
     uint32_t type = ld32(request.in.addr) & 0xFF, subtype = ld32(request.in.addr + 4) & 0xFF;
     int32_t size = object_size(type, subtype);
     if (size < 0) return kInvalidObjectType;
@@ -298,7 +296,8 @@ int32_t verify(const uint8_t *hash, uint32_t hash_size, uint32_t handle, const u
 
 // ioctlv 0xf, 3 in: the key's handle, the hash and the signature (0x04008618).
 int32_t verify_signature(const ios::Ioctlv &request) {
-    if (request.in.size() != 3 || !request.out.empty() || !request.in[0].addr || request.in[0].len != 4) return kFailInternal;
+    if (request.in.size() != 3 || !request.out.empty() || !request.in[0].addr || request.in[0].len != 4)
+        return kFailInternal;
     const ios::Buffer &hash = request.in[1], &signature = request.in[2];
     if (!hash.addr || !hash.len || !signature.addr || !signature.len) return kFailInternal;
     return verify(MEM(hash.addr), hash.len, ld32(request.in[0].addr), MEM(signature.addr), signature.len);
@@ -334,7 +333,8 @@ constexpr uint32_t kCertificateKey = 0x88, kMaxCertificate = 0x400;
 int32_t import_certificate(const ios::Ioctlv &request) {
     if (request.in.size() != 2 || !request.out.empty()) return kFailInternal;
     const ios::Buffer &handles = request.in[0], &certificate = request.in[1];
-    if (!handles.addr || handles.len != 0x10 || !certificate.addr || !certificate.len || certificate.len > kMaxCertificate)
+    if (!handles.addr || handles.len != 0x10 || !certificate.addr || !certificate.len ||
+        certificate.len > kMaxCertificate)
         return kFailInternal;
     uint32_t signer = ld32(handles.addr);
     auto target = g_objects.find(ld32(handles.addr + 4));

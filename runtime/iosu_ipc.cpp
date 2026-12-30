@@ -33,7 +33,19 @@ constexpr uint32_t kEmbeddedVectors = 8, kVectorSize = 12, kMaxVectors = 0x1000;
 constexpr uint32_t kCommand = 0x00, kResult = 0x04, kFd = 0x08, kCpu = 0x10, kClientPid = 0x14, kTitleId = 0x18,
                    kGroupId = 0x20, kArgs = 0x24;
 constexpr uint32_t kVectors = 0x54;
-enum Command : uint32_t { kOpen = 1, kClose, kRead, kWrite, kSeek, kIoctl, kIoctlv, kReply, kSuspend = 12, kResume, kServiceMessage };
+enum Command : uint32_t {
+    kOpen = 1,
+    kClose,
+    kRead,
+    kWrite,
+    kSeek,
+    kIoctl,
+    kIoctlv,
+    kReply,
+    kSuspend = 12,
+    kResume,
+    kServiceMessage
+};
 // The result of a request whose manager unregisters.
 constexpr int32_t kUnregistered = -41;
 
@@ -121,9 +133,11 @@ void reset_policies(uint32_t client) {
 
 Handle *reserve_handle(uint32_t client) {
     auto &slots = g_handles[client];
-    auto free = std::find_if(slots.begin(), slots.end(), [](const Handle &h) { return h.state == Handle::State::Free; });
+    auto free =
+        std::find_if(slots.begin(), slots.end(), [](const Handle &h) { return h.state == Handle::State::Free; });
     if (free == slots.end()) return nullptr;
-    *free = Handle{Handle::State::Opening, (uint32_t)(free - slots.begin()) | ((g_handle_generation++ << 12) & 0x7FFFFFFF)};
+    *free =
+        Handle{Handle::State::Opening, (uint32_t)(free - slots.begin()) | ((g_handle_generation++ << 12) & 0x7FFFFFFF)};
     free->title = g_client_titles[client];
     free->group = g_client_groups[client];
     return &*free;
@@ -225,7 +239,8 @@ int32_t send_request(uint32_t client, Handle *handle, const Manager &manager, ui
     // MCP's syslog service keeps the lines processes write in its rings; the IOSU log gets them too.
     if (command == kWrite && handle && handle->path == "/dev/syslog" && args[0])
         log_line_for(client, std::string((const char *)IMEM(args[0]),
-                                         strnlen((const char *)IMEM(args[0]), std::min<uint64_t>(args[1], (1ull << 32) - args[0]))));
+                                         strnlen((const char *)IMEM(args[0]),
+                                                 std::min<uint64_t>(args[1], (1ull << 32) - args[0]))));
     *free = Request{true, command, client, &manager, handle, std::move(completion)};
     mark_request_used(index);
     int32_t result = send_message(manager.queue, address);
@@ -260,15 +275,12 @@ int32_t call_device(Handle &handle, uint32_t pid, uint32_t command, const std::a
     ProcessScope scope(host_process(pid));
     ios::Device &device = *handle.device;
     switch (command) {
-    case kOpen:
-        return device.open(handle.path.c_str(), args[2]);
-    case kClose:
-        return device.close(handle.fd);
+    case kOpen: return device.open(handle.path.c_str(), args[2]);
+    case kClose: return device.close(handle.fd);
     // MCP starts and stops each service; a host device is always ready.
     case kSuspend:
     case kResume:
-    case kServiceMessage:
-        return kOk;
+    case kServiceMessage: return kOk;
     // Devices may use any buffer's whole length, so each must end within IOSU's memory.
     case kIoctl:
         if (!ios::in_window(args[1], args[2]) || !ios::in_window(args[3], args[4])) return kInvalidArgument;
@@ -295,10 +307,8 @@ int32_t call_node(Handle &handle, uint32_t pid, uint32_t command, const std::arr
     case kClose:
     case kSuspend:
     case kResume:
-    case kServiceMessage:
-        return kOk;
-    case kIoctl:
-        return handle.node->ioctl(pid, args[0], args[1], args[2], args[3], args[4]);
+    case kServiceMessage: return kOk;
+    case kIoctl: return handle.node->ioctl(pid, args[0], args[1], args[2], args[3], args[4]);
     }
     return kInvalid;
 }
@@ -343,7 +353,8 @@ void close_on_exit(uint32_t client, int32_t value) {
 }
 
 // The longest prefix of the path that a manager or the kernel serves.
-template <typename Map> typename Map::mapped_type *longest_prefix(Map &map, const std::string &path, size_t &length) {
+template<typename Map>
+typename Map::mapped_type *longest_prefix(Map &map, const std::string &path, size_t &length) {
     typename Map::mapped_type *found = nullptr;
     for (auto &[prefix, value] : map) {
         if (prefix.size() < length || path.compare(0, prefix.size(), prefix) != 0) continue;
@@ -462,16 +473,26 @@ struct HostService {
     const char *path;
 };
 constexpr HostService kHostServices[] = {
-    {3, "/dev/crypto"},    {5, "/dev/ahcimgr"},     {4, "/dev/usbproc1"},  {4, "/dev/usb_cdc"},
-    {13, "/dev/testproc1"}, {5, "/dev/mmc"},         {5, "/dev/odm"},       {5, "/dev/shdd"},
-    {5, "/dev/fla"},        {5, "/dev/dk"},          {5, "/dev/ramdisk_svc"}, {5, "/dev/df"},
-    {5, "/dev/atfs"},       {5, "/dev/isfs"},        {5, "/dev/wfs"},       {5, "/dev/fat"},
-    {5, "/dev/rbfs"},       {5, "/dev/scfm"},        {5, "/dev/md"},        {5, "/dev/pcfs"},
-    {4, "/dev/usbproc2"},   {4, "/dev/usb_hid"},     {4, "/dev/usb_uac"},   {4, "/dev/usb_midi"},
-    {6, "/dev/ccr_io"},     {6, "/dev/usb/early_btrm"}, {13, "/dev/testproc2"}, {4, "/dev/ums"},
-    {6, "/dev/wifi24"},     {7, "/dev/network"},     {7, "/dev/nsec"},      {6, "/dev/usb/btrm"},
-    {6, "/dev/ifuds"},      {6, "/dev/udscntrl"},    {7, "/dev/dlp"},       {7, "/dev/ac_main"},
-    {5, "/dev/tcp_pcfs"},   {11, "/dev/boss"},       {11, "/dev/nim"},      {7, "/dev/ndm"},
+    {3, "/dev/crypto"},      {5, "/dev/ahcimgr"},
+    {4, "/dev/usbproc1"},    {4, "/dev/usb_cdc"},
+    {13, "/dev/testproc1"},  {5, "/dev/mmc"},
+    {5, "/dev/odm"},         {5, "/dev/shdd"},
+    {5, "/dev/fla"},         {5, "/dev/dk"},
+    {5, "/dev/ramdisk_svc"}, {5, "/dev/df"},
+    {5, "/dev/atfs"},        {5, "/dev/isfs"},
+    {5, "/dev/wfs"},         {5, "/dev/fat"},
+    {5, "/dev/rbfs"},        {5, "/dev/scfm"},
+    {5, "/dev/md"},          {5, "/dev/pcfs"},
+    {4, "/dev/usbproc2"},    {4, "/dev/usb_hid"},
+    {4, "/dev/usb_uac"},     {4, "/dev/usb_midi"},
+    {6, "/dev/ccr_io"},      {6, "/dev/usb/early_btrm"},
+    {13, "/dev/testproc2"},  {4, "/dev/ums"},
+    {6, "/dev/wifi24"},      {7, "/dev/network"},
+    {7, "/dev/nsec"},        {6, "/dev/usb/btrm"},
+    {6, "/dev/ifuds"},       {6, "/dev/udscntrl"},
+    {7, "/dev/dlp"},         {7, "/dev/ac_main"},
+    {5, "/dev/tcp_pcfs"},    {11, "/dev/boss"},
+    {11, "/dev/nim"},        {7, "/dev/ndm"},
 };
 constexpr uint32_t kPmName = 0xE0, kPmRegistered = 0xE1, kPmNameSize = 0x21;
 // The processes the bundle recompiles, by PID bit.
@@ -868,11 +889,12 @@ int32_t mcp_title_request(uint32_t command, uint64_t title, uint32_t partition, 
     }
     uint32_t in = command == kMcpPartitionTitles ? 0 : block;
     uint32_t out = command == kMcpPrepareTitle || command == kMcpPartitionTitles ? block : 0;
-    int32_t result = ppc_kernel_wait(mcp, mcp_value, kIoctl,
-                                     {command, in, in ? kMcpBlockSize : 0, out, out ? kMcpBlockSize : 0});
+    int32_t result =
+        ppc_kernel_wait(mcp, mcp_value, kIoctl, {command, in, in ? kMcpBlockSize : 0, out, out ? kMcpBlockSize : 0});
     Lock lock(g_kernel);
     if (result >= 0 && memory)
-        *memory = {ild32(block + kMcpCodegenSize), ild32(block + kMcpCodegenCore), ild32(block + kMcpOverlayArena) != 0};
+        *memory = {ild32(block + kMcpCodegenSize), ild32(block + kMcpCodegenCore),
+                   ild32(block + kMcpOverlayArena) != 0};
     bridge_free(block);
     return result;
 }

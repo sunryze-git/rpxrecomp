@@ -4,9 +4,9 @@
 #include <unistd.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
-#include "../runtime/input.cpp"
-#include "../runtime/hle_wpad.cpp"
 #include "../runtime/hle_drc.cpp"
+#include "../runtime/hle_wpad.cpp"
+#include "../runtime/input.cpp"
 #include "process_stubs.h"
 
 __thread uint8_t *ppc_mem;
@@ -47,7 +47,9 @@ void check_recording() {
         s.motion.move({n * 0.01f, 0, 0}, 0.5f);
         return s;
     };
-    auto same = [](const input_recording::Sample &a, const input_recording::Sample &b) { return !memcmp(&a, &b, sizeof a); };
+    auto same = [](const input_recording::Sample &a, const input_recording::Sample &b) {
+        return !memcmp(&a, &b, sizeof a);
+    };
     {
         Recording record(path.c_str(), nullptr);
         for (uint32_t n = 0; n < 3; ++n) {
@@ -70,7 +72,8 @@ void check_recording() {
 // Calibration reads the controller too, so a replay must feed it the recorded samples.
 void check_calibration_replay(uint8_t *memory) {
     using input_recording::Recording;
-    const auto path = (std::filesystem::temp_directory_path() / ("input_test_cal." + std::to_string(getpid()))).string();
+    const auto path =
+        (std::filesystem::temp_directory_path() / ("input_test_cal." + std::to_string(getpid()))).string();
     std::filesystem::remove(path);
     constexpr uint32_t out = 512, kStatus = 0xAC;
     auto run = [&](const display::pad::Sample &live) {

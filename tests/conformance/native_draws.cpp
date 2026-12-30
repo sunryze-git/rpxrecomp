@@ -16,8 +16,10 @@ int main(int argc, char **argv) try {
     if (!jobs) throw runtime_error("cannot open jobs");
     Context context(true);
     auto &[instance, gpu, device, queue, pool, cmd] = context;
-    auto bind = reinterpret_cast<PFN_vkCmdBindTransformFeedbackBuffersEXT>(device->getProcAddr("vkCmdBindTransformFeedbackBuffersEXT"));
-    auto begin = reinterpret_cast<PFN_vkCmdBeginTransformFeedbackEXT>(device->getProcAddr("vkCmdBeginTransformFeedbackEXT"));
+    auto bind = reinterpret_cast<PFN_vkCmdBindTransformFeedbackBuffersEXT>(
+        device->getProcAddr("vkCmdBindTransformFeedbackBuffersEXT"));
+    auto begin =
+        reinterpret_cast<PFN_vkCmdBeginTransformFeedbackEXT>(device->getProcAddr("vkCmdBeginTransformFeedbackEXT"));
     auto end = reinterpret_cast<PFN_vkCmdEndTransformFeedbackEXT>(device->getProcAddr("vkCmdEndTransformFeedbackEXT"));
     if (!bind || !begin || !end) throw runtime_error("transform feedback unavailable");
     constexpr auto fmt = Format::eR32G32B32A32Uint;
@@ -28,8 +30,15 @@ int main(int argc, char **argv) try {
     constexpr auto attachment = ImageLayout::eColorAttachmentOptimal;
     constexpr auto transfer = ImageLayout::eTransferSrcOptimal;
     UniqueDeviceMemory memory;
-    auto image = device->createImageUnique({{}, ImageType::e2D, fmt, extent, 1, 1, SampleCountFlagBits::e1,
-                                           ImageTiling::eOptimal, ImageUsageFlagBits::eTransferSrc | ImageUsageFlagBits::eColorAttachment});
+    auto image = device->createImageUnique({{},
+                                            ImageType::e2D,
+                                            fmt,
+                                            extent,
+                                            1,
+                                            1,
+                                            SampleCountFlagBits::e1,
+                                            ImageTiling::eOptimal,
+                                            ImageUsageFlagBits::eTransferSrc | ImageUsageFlagBits::eColorAttachment});
     auto req = device->getImageMemoryRequirements(*image);
     memory = device->allocateMemoryUnique({req.size, memory_type(gpu, req, {})});
     device->bindImageMemory(*image, *memory, 0);
@@ -42,21 +51,23 @@ void main(){pixel=value;})");
     constexpr size_t capacity = 131072;
     BufferStorage source(*device, gpu, capacity, BufferUsageFlagBits::eVertexBuffer);
     BufferStorage indices(*device, gpu, capacity, BufferUsageFlagBits::eIndexBuffer);
-    BufferStorage result(*device, gpu, capacity, BufferUsageFlagBits::eTransformFeedbackBufferEXT | BufferUsageFlagBits::eTransferDst);
+    BufferStorage result(*device, gpu, capacity,
+                         BufferUsageFlagBits::eTransformFeedbackBufferEXT | BufferUsageFlagBits::eTransferDst);
     BufferStorage counter(*device, gpu, 4, BufferUsageFlagBits::eTransformFeedbackCounterBufferEXT);
     string id, kind;
     uint32_t stride, count, index_bytes, size;
     while (jobs >> id >> kind >> stride >> count >> index_bytes >> size) {
         bool capture = kind == "xfb";
-        if (size > capacity || !size || !stride || stride > 48 || stride % 16 ||
-            count > capacity / stride || (index_bytes && index_bytes != 2 && index_bytes != 4))
+        if (size > capacity || !size || !stride || stride > 48 || stride % 16 || count > capacity / stride ||
+            (index_bytes && index_bytes != 2 && index_bytes != 4))
             throw runtime_error("invalid draw size");
         ifstream input(id + ".bin", ios::binary | ios::ate);
         auto bytes = input.tellg();
         if (bytes <= 0 || bytes > streamoff(capacity)) throw runtime_error("bad vertex data");
         input.seekg(0);
         if (!input.read(static_cast<char *>(source.data), bytes)) throw runtime_error("short vertex data");
-        if (index_bytes && !ifstream(id + ".idx", ios::binary).read(static_cast<char *>(indices.data), index_bytes * count))
+        if (index_bytes &&
+            !ifstream(id + ".idx", ios::binary).read(static_cast<char *>(indices.data), index_bytes * count))
             throw runtime_error("short index data");
         ifstream glsl(id + ".vert");
         auto vs = compile(*device, shaderc_vertex_shader, string(istreambuf_iterator<char>(glsl), {}));
@@ -68,7 +79,7 @@ void main(){pixel=value;})");
             attrs.emplace_back(k, 0, capture || (kind == "param" && k) ? fmt : Format::eR32G32B32A32Sfloat, k * 16);
         PipelineVertexInputStateCreateInfo vi({}, binding, attrs);
         PipelineInputAssemblyStateCreateInfo ia({}, capture || kind == "point" ? PrimitiveTopology::ePointList
-                                                                                : PrimitiveTopology::eTriangleStrip);
+                                                                               : PrimitiveTopology::eTriangleStrip);
         Viewport viewport(0, 32, 32, -32, 0, 1);
         PipelineViewportStateCreateInfo vp({}, viewport, area);
         PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking(ProvokingVertexModeEXT::eLastVertex);
@@ -84,9 +95,16 @@ void main(){pixel=value;})");
         PipelineRenderingCreateInfo rendering;
         if (!capture) rendering.setColorAttachmentFormats(fmt);
         GraphicsPipelineCreateInfo ci;
-        ci.setStageCount(capture ? 1 : 2).setPStages(stages).setPVertexInputState(&vi).setPInputAssemblyState(&ia)
-          .setPViewportState(&vp).setPRasterizationState(&rs).setPMultisampleState(&ms).setPColorBlendState(&blend)
-          .setLayout(*layout).setPNext(&rendering);
+        ci.setStageCount(capture ? 1 : 2)
+            .setPStages(stages)
+            .setPVertexInputState(&vi)
+            .setPInputAssemblyState(&ia)
+            .setPViewportState(&vp)
+            .setPRasterizationState(&rs)
+            .setPMultisampleState(&ms)
+            .setPColorBlendState(&blend)
+            .setLayout(*layout)
+            .setPNext(&rendering);
         auto pipe = device->createGraphicsPipelineUnique({}, ci).value;
         memset(result.data, 0xcd, capacity);
         memset(counter.data, 0, 4);
@@ -96,11 +114,13 @@ void main(){pixel=value;})");
         RenderingInfo render({}, area, 1);
         RenderingAttachmentInfo target(*view, attachment);
         if (!capture) {
-            cmd.pipelineBarrier(PipelineStageFlagBits::eTopOfPipe, PipelineStageFlagBits::eColorAttachmentOutput,
-                                {}, {}, {}, barrier);
+            cmd.pipelineBarrier(PipelineStageFlagBits::eTopOfPipe, PipelineStageFlagBits::eColorAttachmentOutput, {},
+                                {}, {}, barrier);
             array<uint32_t, 4> fill;
             fill.fill(0xcdcdcdcd);
-            target.setLoadOp(AttachmentLoadOp::eClear).setStoreOp(AttachmentStoreOp::eStore).setClearValue(ClearColorValue(fill));
+            target.setLoadOp(AttachmentLoadOp::eClear)
+                .setStoreOp(AttachmentStoreOp::eStore)
+                .setClearValue(ClearColorValue(fill));
             render.setColorAttachments(target);
         }
         cmd.beginRendering(render);
@@ -119,10 +139,14 @@ void main(){pixel=value;})");
         if (capture) end(cmd, 0, 1, &saved, &offset);
         cmd.endRendering();
         if (!capture) {
-            barrier.setOldLayout(attachment).setNewLayout(transfer).setSrcAccessMask(AccessFlagBits::eColorAttachmentWrite)
-                   .setDstAccessMask(AccessFlagBits::eTransferRead);
-            cmd.pipelineBarrier(PipelineStageFlagBits::eColorAttachmentOutput, PipelineStageFlagBits::eTransfer, {}, {}, {}, barrier);
-            cmd.copyImageToBuffer(*image, transfer, *result.buffer, BufferImageCopy(0, 0, 0, {color, 0, 0, 1}, {}, extent));
+            barrier.setOldLayout(attachment)
+                .setNewLayout(transfer)
+                .setSrcAccessMask(AccessFlagBits::eColorAttachmentWrite)
+                .setDstAccessMask(AccessFlagBits::eTransferRead);
+            cmd.pipelineBarrier(PipelineStageFlagBits::eColorAttachmentOutput, PipelineStageFlagBits::eTransfer, {}, {},
+                                {}, barrier);
+            cmd.copyImageToBuffer(*image, transfer, *result.buffer,
+                                  BufferImageCopy(0, 0, 0, {color, 0, 0, 1}, {}, extent));
         }
         MemoryBarrier bar(AccessFlagBits::eMemoryWrite, AccessFlagBits::eHostRead);
         cmd.pipelineBarrier(PipelineStageFlagBits::eAllCommands, PipelineStageFlagBits::eHost, {}, bar, {}, {});

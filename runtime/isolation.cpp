@@ -53,7 +53,8 @@ enum Right : uint64_t {
     kControlDevice = 1 << 15,
 };
 constexpr uint64_t kRead = kReadFile | kReadFolder;
-constexpr uint64_t kWrite = kRead | kWriteFile | kTruncate | kMakeFile | kMakeFolder | kRemoveFile | kRemoveFolder | kRename;
+constexpr uint64_t kWrite =
+    kRead | kWriteFile | kTruncate | kMakeFile | kMakeFolder | kRemoveFile | kRemoveFolder | kRename;
 constexpr uint64_t kDevice = kRead | kWriteFile | kControlDevice;
 constexpr uint64_t kOfFiles = kReadFile | kWriteFile | kTruncate | kControlDevice;
 // Abstract local sockets and signals.
@@ -163,32 +164,99 @@ public:
 
 constexpr uint32_t kRefused[] = {
     // New programs and processes. Threads come from clone, below.
-    SYS_execve, SYS_execveat,
+    SYS_execve,
+    SYS_execveat,
 #ifdef SYS_fork
-    SYS_fork, SYS_vfork,
+    SYS_fork,
+    SYS_vfork,
 #endif
     // Other processes.
-    SYS_ptrace, SYS_process_vm_writev, SYS_process_madvise, SYS_pidfd_open, SYS_pidfd_getfd, SYS_pidfd_send_signal, SYS_tkill,
-    SYS_perf_event_open, SYS_migrate_pages, SYS_move_pages,
+    SYS_ptrace,
+    SYS_process_vm_writev,
+    SYS_process_madvise,
+    SYS_pidfd_open,
+    SYS_pidfd_getfd,
+    SYS_pidfd_send_signal,
+    SYS_tkill,
+    SYS_perf_event_open,
+    SYS_migrate_pages,
+    SYS_move_pages,
     // Memory, messages and keys that the user's programs share.
-    SYS_shmget, SYS_shmat, SYS_shmctl, SYS_semget, SYS_semctl, SYS_semop, SYS_semtimedop, SYS_msgget, SYS_msgctl, SYS_msgsnd, SYS_msgrcv,
-    SYS_mq_open, SYS_mq_unlink, SYS_add_key, SYS_request_key, SYS_keyctl,
+    SYS_shmget,
+    SYS_shmat,
+    SYS_shmctl,
+    SYS_semget,
+    SYS_semctl,
+    SYS_semop,
+    SYS_semtimedop,
+    SYS_msgget,
+    SYS_msgctl,
+    SYS_msgsnd,
+    SYS_msgrcv,
+    SYS_mq_open,
+    SYS_mq_unlink,
+    SYS_add_key,
+    SYS_request_key,
+    SYS_keyctl,
     // A local datagram socket from here could still send to any other.
     SYS_socketpair,
-    // What Landlock leaves out: permissions, owners, times, attributes (which can hold a download's address), and hearing of changes.
-    SYS_fchmod, SYS_fchmodat, 452 /* fchmodat2 */, SYS_fchown, SYS_fchownat, SYS_utimensat, SYS_setxattr, SYS_lsetxattr, SYS_fsetxattr,
-    SYS_removexattr, SYS_lremovexattr, SYS_fremovexattr, SYS_getxattr, SYS_lgetxattr, SYS_listxattr, SYS_llistxattr,
-    SYS_inotify_add_watch, SYS_fanotify_init,
+    // What Landlock leaves out: permissions, owners, times, attributes (which can hold a download's address), and
+    // hearing of changes.
+    SYS_fchmod,
+    SYS_fchmodat,
+    452 /* fchmodat2 */,
+    SYS_fchown,
+    SYS_fchownat,
+    SYS_utimensat,
+    SYS_setxattr,
+    SYS_lsetxattr,
+    SYS_fsetxattr,
+    SYS_removexattr,
+    SYS_lremovexattr,
+    SYS_fremovexattr,
+    SYS_getxattr,
+    SYS_lgetxattr,
+    SYS_listxattr,
+    SYS_llistxattr,
+    SYS_inotify_add_watch,
+    SYS_fanotify_init,
 #ifdef SYS_chmod
-    SYS_chmod, SYS_chown, SYS_lchown, SYS_utime, SYS_utimes, SYS_futimesat,
+    SYS_chmod,
+    SYS_chown,
+    SYS_lchown,
+    SYS_utime,
+    SYS_utimes,
+    SYS_futimesat,
 #endif
     // Parts of the kernel that no title needs, where its flaws tend to be.
-    SYS_unshare, SYS_setns, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_chroot, SYS_open_tree, SYS_move_mount, SYS_fsopen, SYS_fsconfig,
-    SYS_fsmount, SYS_fspick, 442 /* mount_setattr */, SYS_quotactl, 443 /* quotactl_fd */, SYS_name_to_handle_at, SYS_open_by_handle_at,
-    SYS_bpf, SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register, SYS_personality, SYS_acct, SYS_syslog,
+    SYS_unshare,
+    SYS_setns,
+    SYS_mount,
+    SYS_umount2,
+    SYS_pivot_root,
+    SYS_chroot,
+    SYS_open_tree,
+    SYS_move_mount,
+    SYS_fsopen,
+    SYS_fsconfig,
+    SYS_fsmount,
+    SYS_fspick,
+    442 /* mount_setattr */,
+    SYS_quotactl,
+    443 /* quotactl_fd */,
+    SYS_name_to_handle_at,
+    SYS_open_by_handle_at,
+    SYS_bpf,
+    SYS_io_uring_setup,
+    SYS_io_uring_enter,
+    SYS_io_uring_register,
+    SYS_personality,
+    SYS_acct,
+    SYS_syslog,
     447 /* memfd_secret */,
 #ifdef SYS_modify_ldt
-    SYS_modify_ldt, SYS_uselib,
+    SYS_modify_ldt,
+    SYS_uselib,
 #endif
 };
 // The first call after those that were looked at for this list, mseal being the last.
@@ -205,8 +273,10 @@ bool filter_calls(bool network) {
     for (const uint32_t call : {SYS_kill, SYS_tgkill, SYS_rt_sigqueueinfo, SYS_rt_tgsigqueueinfo, SYS_process_vm_readv})
         filter.only(call, 0, {self});
     filter.only(SYS_prlimit64, 0, {0, self});
-    // 0 is the calling thread. How the user's other processes share the processor and the drives is not a title's to change.
-    for (const uint32_t call : {SYS_sched_setscheduler, SYS_sched_setparam, SYS_sched_setattr, SYS_sched_setaffinity}) filter.only(call, 0, {0});
+    // 0 is the calling thread. How the user's other processes share the processor and the drives is not a title's to
+    // change.
+    for (const uint32_t call : {SYS_sched_setscheduler, SYS_sched_setparam, SYS_sched_setattr, SYS_sched_setaffinity})
+        filter.only(call, 0, {0});
     filter.only(SYS_setpriority, 0, {PRIO_PROCESS});
     filter.only(SYS_setpriority, 1, {0});
     filter.only(SYS_ioprio_set, 0, {1 /* IOPRIO_WHO_PROCESS */});
@@ -214,7 +284,8 @@ bool filter_calls(bool network) {
     filter.only(SYS_kcmp, 0, {self});
     filter.only(SYS_kcmp, 1, {self});
     if (network) {
-        // Netlink lists the network's interfaces, with protocol 0. Others of its protocols tell of devices and other programs' sockets.
+        // Netlink lists the network's interfaces, with protocol 0. Others of its protocols tell of devices and other
+        // programs' sockets.
         filter.only(SYS_socket, 0, {AF_INET, AF_INET6, AF_NETLINK});
         filter.only(SYS_socket, 2, {0, IPPROTO_TCP, IPPROTO_UDP});
     } else {
@@ -240,10 +311,12 @@ int threads() {
 std::string problem() {
     const int version = landlock_version();
     if (version < 0)
-        return errno == EOPNOTSUPP ? "Landlock is turned off in this system's kernel" : "this system's kernel has no Landlock, which needs Linux 6.2";
+        return errno == EOPNOTSUPP ? "Landlock is turned off in this system's kernel"
+                                   : "this system's kernel has no Landlock, which needs Linux 6.2";
     if (version < kOldest) return "this system's kernel is too old: isolating games needs Linux 6.2";
     uint32_t action = SECCOMP_RET_KILL_PROCESS;
-    if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action)) return "this system's kernel cannot filter system calls";
+    if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action))
+        return "this system's kernel cannot filter system calls";
     return {};
 }
 

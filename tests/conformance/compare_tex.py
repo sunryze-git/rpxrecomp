@@ -22,13 +22,29 @@ from latte import SENTINEL, format_bits, format_channels, level_extent
 EXAMPLES = 4
 CONSOLE_TIMEOUT = 2
 # Absolute error bins for float lanes that are finite on both sides.
-ERROR_BINS = [(2.0 ** -24, "<2^-24"), (2.0 ** -16, "<2^-16"), (2.0 ** -12, "<2^-12"), (2.0 ** -8, "<2^-8"),
-              (2.0 ** -4, "<2^-4"), (1.0, "<1"), (math.inf, ">=1")]
+ERROR_BINS = [
+    (2.0**-24, "<2^-24"),
+    (2.0**-16, "<2^-16"),
+    (2.0**-12, "<2^-12"),
+    (2.0**-8, "<2^-8"),
+    (2.0**-4, "<2^-4"),
+    (1.0, "<1"),
+    (math.inf, ">=1"),
+]
 BIN_NAMES = [name for _, name in ERROR_BINS] + ["special"]
 UNIT = 2
 # Ops whose result lanes come from the texture channels the component map selects.
-CHANNEL_OPS = {"LD", "SAMPLE", "SAMPLE_L", "SAMPLE_LB", "SAMPLE_LZ", "SAMPLE_G", "SAMPLE_G_L", "SAMPLE_G_LB",
-               "SAMPLE_G_LZ"}
+CHANNEL_OPS = {
+    "LD",
+    "SAMPLE",
+    "SAMPLE_L",
+    "SAMPLE_LB",
+    "SAMPLE_LZ",
+    "SAMPLE_G",
+    "SAMPLE_G_L",
+    "SAMPLE_G_LB",
+    "SAMPLE_G_LZ",
+}
 HOST_MISSING = {0, 1, 0x3F800000}
 
 
@@ -82,7 +98,7 @@ class Inputs:
             size = format_bits(t.fmt) // 8
             bx, by = (x // 4, y // 4) if size >= 8 and (t.fmt & 0x3F) >= 0x31 else (x, y)
             if bx < ew and by < eh:
-                raw = t.data[(by * ew + bx) * size:(by * ew + bx + 1) * size]
+                raw = t.data[(by * ew + bx) * size : (by * ew + bx + 1) * size]
                 parts.append(f"texel {raw.hex()}")
         return "; ".join(parts)
 
@@ -113,7 +129,7 @@ def compare_case(meta, expected, got, inputs):
         return 0, bins, 0.0, examples, 0
     absent = missing_lanes(inputs.suite, inputs.case, meta)
     for p in range(len(e) // 4):
-        pe, pg = e[4 * p:4 * p + 4], g[4 * p:4 * p + 4]
+        pe, pg = e[4 * p : 4 * p + 4], g[4 * p : 4 * p + 4]
         if pe == pg:
             continue
         unwritten = (all(x == SENTINEL for x in pe)) != (all(x == SENTINEL for x in pg))
@@ -193,18 +209,25 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out, summary):
                 if not count:
                     lines.append(f"- `{cfg}`: bit exact{extra}.")
                     continue
-                lines.append(f"- `{cfg}`: {count} lanes differ, max abs error {fmt_err(max_err)} "
-                             f"({bins_text(bins)}){extra}.")
+                lines.append(
+                    f"- `{cfg}`: {count} lanes differ, max abs error {fmt_err(max_err)} ({bins_text(bins)}){extra}."
+                )
                 for n in sorted(set(notes[cfg].get(i, []))):
                     lines.append(f"  - host note: {n}")
                 for x, y, lane, inp, e, g in examples:
-                    lines.append(f"  - ({x},{y}).{'xyzw'[lane]} {inp}: console {fmt_value(meta['result'], e)}, "
-                                 f"host {fmt_value(meta['result'], g)}")
+                    lines.append(
+                        f"  - ({x},{y}).{'xyzw'[lane]} {inp}: console {fmt_value(meta['result'], e)}, "
+                        f"host {fmt_value(meta['result'], g)}"
+                    )
             details.append((cat, "\n".join(lines) + "\n"))
 
     out.append(f"## Suite `{name}` (version {manifest['version']}, crc {suite['crc']:08x})\n")
     out.append(f"{len(manifest['cases'])} cases. Host configurations: " + ", ".join(f"`{c}`" for c in cfgs) + ".\n")
-    out.append("| Category | Cases | Exact on all | " + " | ".join(f"`{c}` cases differing (lanes, max err)" for c in cfgs) + " |")
+    out.append(
+        "| Category | Cases | Exact on all | "
+        + " | ".join(f"`{c}` cases differing (lanes, max err)" for c in cfgs)
+        + " |"
+    )
     out.append("|---|---|---|" + "---|" * len(cfgs))
     for cat in sorted(by_cat):
         rows = by_cat[cat]
@@ -248,7 +271,9 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out, summary):
             out.append(f"| {meta['name']} | " + " | ".join(cells) + f" | {bins_text(total)} |")
         exact = [r[0]["name"] for r in by_cat[cat] if r[1] is not None and all(v[0] == 0 for v in r[1].values())]
         out.append("")
-        out.append(f"Bit exact on every configuration ({len(exact)}): " + (", ".join(exact) if exact else "none") + ".\n")
+        out.append(
+            f"Bit exact on every configuration ({len(exact)}): " + (", ".join(exact) if exact else "none") + ".\n"
+        )
 
     out.append("### Host results that differ between drivers\n")
     if driver_rows:
@@ -274,17 +299,20 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out, summary):
 def main():
     args = parse_args(__doc__, "suite names (default: every tex suite with console results)")
     configs = args.config
-    names = args.suite or sorted(f[:-7] for f in os.listdir(args.console_dir)
-                                 if f.endswith(".result") and f.startswith("tex_"))
-    out = ["# GX2 texture conformance report\n",
-           "Console results compared bit for bit with the host translator and Vulkan raster path. A lane is "
-           "one output channel of one pixel. Error bins hold the absolute difference of lanes that differ: "
-           "float lanes compare as floats, integer lanes as integers; `special` means a NaN, an infinity or an "
-           "unwritten pixel (0xCDCDCDCD) on either side. `(notes)` marks cases where the host reported "
-           "unsupported or approximated features. `+Nm` counts missing-channel lanes apart: lanes that "
-           "select a channel the format does not store, where the host returns 0 or 1 and the console "
-           "something else. They are not in the other counts, and a case with only such lanes counts "
-           "as exact.\n"]
+    names = args.suite or sorted(
+        f[:-7] for f in os.listdir(args.console_dir) if f.endswith(".result") and f.startswith("tex_")
+    )
+    out = [
+        "# GX2 texture conformance report\n",
+        "Console results compared bit for bit with the host translator and Vulkan raster path. A lane is "
+        "one output channel of one pixel. Error bins hold the absolute difference of lanes that differ: "
+        "float lanes compare as floats, integer lanes as integers; `special` means a NaN, an infinity or an "
+        "unwritten pixel (0xCDCDCDCD) on either side. `(notes)` marks cases where the host reported "
+        "unsupported or approximated features. `+Nm` counts missing-channel lanes apart: lanes that "
+        "select a channel the format does not store, where the host returns 0 or 1 and the console "
+        "something else. They are not in the other counts, and a case with only such lanes counts "
+        "as exact.\n",
+    ]
     summary = {}
     body = []
     for name in names:

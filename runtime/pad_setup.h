@@ -18,7 +18,8 @@ struct RawJoystick {
 
     static RawJoystick read(SDL_Joystick *joystick) {
         RawJoystick raw;
-        for (int i = 0; i < SDL_GetNumJoystickButtons(joystick); i++) raw.buttons.push_back(SDL_GetJoystickButton(joystick, i));
+        for (int i = 0; i < SDL_GetNumJoystickButtons(joystick); i++)
+            raw.buttons.push_back(SDL_GetJoystickButton(joystick, i));
         for (int i = 0; i < SDL_GetNumJoystickAxes(joystick); i++) raw.axes.push_back(SDL_GetJoystickAxis(joystick, i));
         for (int i = 0; i < SDL_GetNumJoystickHats(joystick); i++) raw.hats.push_back(SDL_GetJoystickHat(joystick, i));
         return raw;
@@ -29,8 +30,26 @@ class Setup {
 public:
     // SDL's names, in the order they are asked for. For a stick, push it right or down.
     static constexpr const char *kSteps[] = {
-        "a", "b", "x", "y", "dpup", "dpdown", "dpleft", "dpright", "leftshoulder", "rightshoulder", "lefttrigger",
-        "righttrigger", "back", "start", "leftstick", "rightstick", "leftx", "lefty", "rightx", "righty",
+        "a",
+        "b",
+        "x",
+        "y",
+        "dpup",
+        "dpdown",
+        "dpleft",
+        "dpright",
+        "leftshoulder",
+        "rightshoulder",
+        "lefttrigger",
+        "righttrigger",
+        "back",
+        "start",
+        "leftstick",
+        "rightstick",
+        "leftx",
+        "lefty",
+        "rightx",
+        "righty",
     };
     static constexpr size_t kStepCount = std::size(kSteps), kFirstStick = 16;
 
@@ -68,7 +87,8 @@ private:
     }
     bool used_button(const RawJoystick &raw) const {
         for (size_t i = 0; i < raw.buttons.size(); i++)
-            if (raw.buttons[i] && !rest.buttons[i] && std::ranges::find(found, "b" + std::to_string(i)) != found.end()) return true;
+            if (raw.buttons[i] && !rest.buttons[i] && std::ranges::find(found, "b" + std::to_string(i)) != found.end())
+                return true;
         return false;
     }
 
@@ -79,7 +99,8 @@ private:
                 if (raw.buttons[i] && !rest.buttons[i]) return "b" + std::to_string(i);
             for (size_t i = 0; i < raw.hats.size(); i++)
                 for (int side : {SDL_HAT_UP, SDL_HAT_RIGHT, SDL_HAT_DOWN, SDL_HAT_LEFT})
-                    if (raw.hats[i] == side && rest.hats[i] != side) return "h" + std::to_string(i) + "." + std::to_string(side);
+                    if (raw.hats[i] == side && rest.hats[i] != side)
+                        return "h" + std::to_string(i) + "." + std::to_string(side);
         }
         size_t axis = 0;
         int most = 0;
@@ -105,7 +126,8 @@ public:
 
     void update(const RawJoystick &raw) {
         if (done() || raw.buttons.size() != rest.buttons.size() || raw.axes.size() != rest.axes.size() ||
-            raw.hats.size() != rest.hats.size()) return;
+            raw.hats.size() != rest.hats.size())
+            return;
         // What was held at the start, as the button that chose the setup, counts once it was let go.
         for (size_t i = 0; i < rest.buttons.size(); i++) rest.buttons[i] = rest.buttons[i] && raw.buttons[i];
         for (size_t i = 0; i < rest.hats.size(); i++)
@@ -141,7 +163,8 @@ public:
         std::ranges::replace(name, ',', ' ');
         char id[33];
         SDL_GUIDToString(guid, id, sizeof id);
-        return std::string(id) + "," + (name.empty() ? "Controller" : name) + "," + inputs + "platform:" + SDL_GetPlatform() + ",";
+        return std::string(id) + "," + (name.empty() ? "Controller" : name) + "," + inputs +
+               "platform:" + SDL_GetPlatform() + ",";
     }
 };
 

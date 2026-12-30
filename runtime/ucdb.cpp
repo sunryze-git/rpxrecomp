@@ -54,10 +54,12 @@ bool in_config_directory(const std::string &root_key) {
     return root_key == "eco" || root_key == "rtc" || root_key == "sys_prod" || root_key == "system";
 }
 
-const char *const kTypeNames[] = {nullptr,        "unsignedByte", "unsignedShort", "unsignedInt", "signedInt",
-                                  "float",        "string",       "hexBinary",     "complex"};
+const char *const kTypeNames[] = {nullptr, "unsignedByte", "unsignedShort", "unsignedInt", "signedInt",
+                                  "float", "string",       "hexBinary",     "complex"};
 
-const char *type_name(UcType type) { return (uint32_t)type <= (uint32_t)UcType::Complex ? kTypeNames[(uint32_t)type] : nullptr; }
+const char *type_name(UcType type) {
+    return (uint32_t)type <= (uint32_t)UcType::Complex ? kTypeNames[(uint32_t)type] : nullptr;
+}
 
 UcType type_from_name(const std::string &name) {
     for (uint32_t type = 1; type <= (uint32_t)UcType::Complex; type++)
@@ -106,7 +108,8 @@ std::string unescape(const std::string &text) {
         else if (entity == "gt") out += '>';
         else if (entity == "quot") out += '"';
         else if (entity == "apos") out += '\'';
-        else if (entity.size() > 1 && entity[0] == '#') out += (char)strtoul(entity.c_str() + (entity[1] == 'x' ? 2 : 1), nullptr, entity[1] == 'x' ? 16 : 10);
+        else if (entity.size() > 1 && entity[0] == '#')
+            out += (char)strtoul(entity.c_str() + (entity[1] == 'x' ? 2 : 1), nullptr, entity[1] == 'x' ? 16 : 10);
         else {
             out += '&';
             continue;
@@ -253,7 +256,9 @@ std::vector<uint8_t> node_bytes(const UcNode &node) {
     } else if (type == UcType::String) {
         bytes.assign(text.begin(), text.end());
     } else if (type == UcType::HexBinary) {
-        auto nibble = [](char digit) { return isdigit((unsigned char)digit) ? digit - '0' : (tolower(digit) - 'a' + 10) & 0xF; };
+        auto nibble = [](char digit) {
+            return isdigit((unsigned char)digit) ? digit - '0' : (tolower(digit) - 'a' + 10) & 0xF;
+        };
         for (size_t i = 0; i + 1 < text.size(); i += 2) bytes.push_back(nibble(text[i]) << 4 | nibble(text[i + 1]));
     }
     return bytes;
@@ -381,7 +386,6 @@ std::string UcXml::text() const {
     return out;
 }
 
-
 // "slc:cafe.language" is the item cafe.language in the SLC files. Another volume, such as
 // "ram:rootflg", is kept in memory only.
 struct UcDb::ItemName {
@@ -439,7 +443,8 @@ UcDb::File &UcDb::open_file(const ItemName &item) {
     }
     if (!file.loaded) {
         if (item.persistent && !slc_.empty())
-            file.path = slc_ + (in_config_directory(item.root_key) ? "/config/" : "/proc/prefs/") + item.root_key + ".xml";
+            file.path =
+                slc_ + (in_config_directory(item.root_key) ? "/config/" : "/proc/prefs/") + item.root_key + ".xml";
         load(file, item.root_key);
     }
     return file;
@@ -456,7 +461,8 @@ void UcDb::load(File &file, const std::string &root_key) {
     if (!UcXml::parse(text, document, error))
         fprintf(stderr, "UC: %s: %s; the file is not used\n", file.path.c_str(), error.c_str());
     else if (document.root.name != root_key)
-        fprintf(stderr, "UC: %s: the root element is %s; the file is not used\n", file.path.c_str(), document.root.name.c_str());
+        fprintf(stderr, "UC: %s: the root element is %s; the file is not used\n", file.path.c_str(),
+                document.root.name.c_str());
     else {
         file.document = std::move(document);
         file.present = true;
@@ -478,7 +484,8 @@ void UcDb::create(File &file, const std::string &root_key, const char *access, b
         ItemName item = split(entry.name);
         if (item.root_key != root_key) continue;
         UcNode &leaf = add_child(file.document.root, 1, item.path[0]);
-        leaf.attributes = {{"type", type_name(entry.type)}, {"length", std::to_string(entry.bytes.size())}, {"access", "777"}};
+        leaf.attributes = {
+            {"type", type_name(entry.type)}, {"length", std::to_string(entry.bytes.size())}, {"access", "777"}};
         leaf.text = render(entry.type, entry.bytes, "");
     }
 }
@@ -543,7 +550,8 @@ std::vector<uint8_t> UcDb::read(const std::string &name, uint32_t size) {
         File &file = open_file(item);
         UcNode *node = file.present ? walk(file.document.root, item.path) : nullptr;
         if (node && !item.path.empty() && is_leaf(*node)) bytes = node_bytes(*node);
-        else if (const Default *entry = !node && item.persistent && file.defaulted ? default_of(item.dotted) : nullptr) bytes = entry->bytes;
+        else if (const Default *entry = !node && item.persistent && file.defaulted ? default_of(item.dotted) : nullptr)
+            bytes = entry->bytes;
     }
     bytes.resize(size);
     return bytes;
@@ -563,11 +571,12 @@ void UcDb::seed(const std::string &root, const std::vector<Setting> &items, cons
     if (file.unsaved) save(file);
 }
 
-bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, const uint8_t *data,
-                        File *&dirty_file, File *seed) {
+bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, const uint8_t *data, File *&dirty_file,
+                        File *seed) {
     dirty_file = nullptr;
     ItemName item = split(name);
-    if (!item.valid || item.path.empty() || !type_name(type) || type == UcType::None || type == UcType::Complex) return false;
+    if (!item.valid || item.path.empty() || !type_name(type) || type == UcType::None || type == UcType::Complex)
+        return false;
     File &file = seed ? *seed : open_file(item);
     if (!file.present) create(file, item.root_key);
 
@@ -595,7 +604,8 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
 
     if (seed && !created) return true;
     const std::string *length = node->attribute("length");
-    std::vector<uint8_t> bytes = fit(node_type(*node), length ? (uint32_t)strtoul(length->c_str(), nullptr, 10) : 0, data, size);
+    std::vector<uint8_t> bytes =
+        fit(node_type(*node), length ? (uint32_t)strtoul(length->c_str(), nullptr, 10) : 0, data, size);
     if (!seed) overrides_.erase(name);
     if (!created && bytes == node_bytes(*node)) {
         if (file.unsaved) dirty_file = &file;
@@ -646,7 +656,8 @@ bool UcDb::remove_locked(const std::string &name, File *&dirty_file, File *&remo
     ItemName item = split(name);
     if (!item.valid) return false;
     File &file = open_file(item);
-    if (item.path.empty() && !file.path.empty() && !file.unreadable && unlink(file.path.c_str()) != 0 && errno != ENOENT) {
+    if (item.path.empty() && !file.path.empty() && !file.unreadable && unlink(file.path.c_str()) != 0 &&
+        errno != ENOENT) {
         fprintf(stderr, "UC: cannot remove %s: %s\n", file.path.c_str(), strerror(errno));
         return false;
     }
@@ -662,13 +673,16 @@ bool UcDb::remove_locked(const std::string &name, File *&dirty_file, File *&remo
         removed_file = &file;
         return true;
     }
-    UcNode *parent = file.present ? walk(file.document.root, std::vector<std::string>(item.path.begin(), item.path.end() - 1)) : nullptr;
+    UcNode *parent = file.present
+                         ? walk(file.document.root, std::vector<std::string>(item.path.begin(), item.path.end() - 1))
+                         : nullptr;
     UcNode *node = parent ? find_child(*parent, item.path.back()) : nullptr;
     if (!node) {
         if (file.unsaved) dirty_file = &file;
         return true;
     }
-    auto position = std::find_if(parent->children.begin(), parent->children.end(), [&](const auto &child) { return child.get() == node; });
+    auto position = std::find_if(parent->children.begin(), parent->children.end(),
+                                 [&](const auto &child) { return child.get() == node; });
     std::string closing = node->tail;
     bool was_last = position + 1 == parent->children.end();
     parent->children.erase(position);

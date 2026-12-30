@@ -70,12 +70,20 @@ int main(int argc, char **argv) {
     assert(ConsoleStore::countryNames().size() == ConsoleStore::countryCodes().size());
 
     // Values the page does not offer are refused before anything is touched.
-    for (const auto &[key, value] : std::initializer_list<std::pair<const char *, int>>{
-             {"language", 0}, {"language", 3}, {"language", -1}, {"country", 1}, {"country", 110}, {"country", 53},
-             {"setupDone", 2}, {"parental", 1}, {"rumble", 2}, {"missing", 0}}) {
+    for (const auto &[key, value] : std::initializer_list<std::pair<const char *, int>>{{"language", 0},
+                                                                                        {"language", 3},
+                                                                                        {"language", -1},
+                                                                                        {"country", 1},
+                                                                                        {"country", 110},
+                                                                                        {"country", 53},
+                                                                                        {"setupDone", 2},
+                                                                                        {"parental", 1},
+                                                                                        {"rumble", 2},
+                                                                                        {"missing", 0}}) {
         assert(!store.set(key, value) && !store.problem().isEmpty());
     }
-    assert(read(prefs + "/cafe.xml") == kCafe && read(prefs + "/parent.xml") == kParent && read(prefs + "/DRCCfg.xml") == kDrc);
+    assert(read(prefs + "/cafe.xml") == kCafe && read(prefs + "/parent.xml") == kParent &&
+           read(prefs + "/DRCCfg.xml") == kDrc);
     assert(!QFileInfo::exists(store.backupsPath()));
 
     // A rewritten item gets the line break the console gives it, the rest of the file stays as it was,

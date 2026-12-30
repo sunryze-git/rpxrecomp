@@ -234,8 +234,8 @@ public:
         case kGetValidFlags:
             if (!fits(0, net::kProfileCount * 4)) return ios::kInvalidArgument;
             for (uint32_t profile = 0; profile < net::kProfileCount; profile++)
-                st32(out + profile * 4, request.cmd == kGetValidFlags ? net::profile_valid(profile)
-                                                                      : net::profile_exists(profile));
+                st32(out + profile * 4,
+                     request.cmd == kGetValidFlags ? net::profile_valid(profile) : net::profile_exists(profile));
             return ios::kOk;
         case kSetValidFlag:
             if (id < 0 || !fits(8, 0)) return ios::kInvalidArgument;

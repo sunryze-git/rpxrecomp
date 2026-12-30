@@ -86,7 +86,8 @@ void test_out_of_band() {
     CHECK(ready(server, POLLIN | POLLPRI, 5000) == POLLPRI);
     CHECK(ready(server, POLLIN, 0) == 0);
     CHECK(net::receive_from(server, data, sizeof data, MSG_OOB, nullptr, nullptr) == 1 && data[0] == '!');
-    CHECK(net::receive_from(server, data, sizeof data, MSG_DONTWAIT, nullptr, nullptr) == -1 && net::socket_errno() == EAGAIN);
+    CHECK(net::receive_from(server, data, sizeof data, MSG_DONTWAIT, nullptr, nullptr) == -1 &&
+          net::socket_errno() == EAGAIN);
     CHECK(ready(server, POLLIN | POLLPRI, 0) == 0);
 
     CHECK(send(client, "text", 4, 0) == 4);

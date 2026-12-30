@@ -1,4 +1,5 @@
 """Exercise the private game build with real compilers and a synthetic RPX and RPL."""
+
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 repo = Path(__file__).resolve().parents[1]
 sys.path.append(str(repo / "packaging/linux/tests"))
 from fixtures import rpx
+
 sys.path.append(str(repo / "runtime"))
 import object_cache
 
@@ -28,14 +30,33 @@ def check(tool, scratch):
         shutil.copy(repo / "runtime" / name, runtime)
     output = scratch / "bundle"
     cache = scratch / "cache/rpxrecomp/objects"
-    env = {k: v for k, v in os.environ.items() if k not in (
-        "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "OPT", "MARCH", "CLANG", "RECOMP_NO_CACHE",
-        "CAFE_PACKAGE_ROOT", "RPX_TARGET", "RPX_INNER", "RPX_OBJECT_BUILD")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "MAKEFLAGS",
+            "MFLAGS",
+            "MAKELEVEL",
+            "OPT",
+            "MARCH",
+            "CLANG",
+            "RECOMP_NO_CACHE",
+            "CAFE_PACKAGE_ROOT",
+            "RPX_TARGET",
+            "RPX_INNER",
+            "RPX_OBJECT_BUILD",
+        )
+    }
     env.update(XDG_CACHE_HOME=str(scratch / "cache"), RPX_PROGRESS="1")
 
     def build(*args, executable=tool, **changes):
-        run = subprocess.run([executable, source.parent, "--runtime", runtime, "--no-host", "--nand",
-                              "-o", output, *args], env=env | changes, capture_output=True, text=True)
+        run = subprocess.run(
+            [executable, source.parent, "--runtime", runtime, "--no-host", "--nand", "-o", output, *args],
+            env=env | changes,
+            capture_output=True,
+            text=True,
+        )
         assert run.returncode == 0, (run.stdout, run.stderr)
         manifest = json.loads((output / "game.so.build.json").read_text())
         compiled = [line.split(" -c -o ")[1].split()[0] for line in run.stdout.splitlines() if " -c -o " in line]
@@ -113,12 +134,17 @@ def check(tool, scratch):
     library = scratch / "libtestdriver.so"
 
     def replace_library(value):
-        subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", library],
-                       input=f"int marker(void) {{ return {value}; }}", text=True, check=True)
+        subprocess.run(
+            ["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", library],
+            input=f"int marker(void) {{ return {value}; }}",
+            text=True,
+            check=True,
+        )
 
     replace_library(1)
-    subprocess.run(["cc", "-x", "c", "-", f"-L{scratch}", f"-Wl,-rpath,{scratch}", "-ltestdriver",
-                    "-o", driver], input="""
+    subprocess.run(
+        ["cc", "-x", "c", "-", f"-L{scratch}", f"-Wl,-rpath,{scratch}", "-ltestdriver", "-o", driver],
+        input="""
         #include <unistd.h>
         int marker(void);
         int main(int argc, char **argv) {
@@ -127,7 +153,10 @@ def check(tool, scratch):
             execvp("clang", argv);
             return 1;
         }
-    """, text=True, check=True)
+    """,
+        text=True,
+        check=True,
+    )
     assert len(build(CLANG=str(driver))[2]) == 4
     assert build(CLANG=str(driver))[2] == []
     replace_library(2)
@@ -145,8 +174,12 @@ def check(tool, scratch):
     cache.chmod(0o700)
 
     kept = scratch / "kept"
-    subprocess.run([tool, source.parent, "--runtime", runtime, "--no-host", "--nand", "--keep-build",
-                    "-o", kept], env=env, check=True, stdout=subprocess.PIPE)
+    subprocess.run(
+        [tool, source.parent, "--runtime", runtime, "--no-host", "--nand", "--keep-build", "-o", kept],
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+    )
     assert "objects_reused" not in json.loads((kept / "game.so.build.json").read_text())
     assert len(list((kept / "build").glob("*.o"))) == 4
 

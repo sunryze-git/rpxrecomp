@@ -121,7 +121,8 @@ static void test_open(const fs::path &base) {
 static std::set<std::string> listing(const fs::path &root) {
     std::set<std::string> found;
     for (const auto &entry : fs::recursive_directory_iterator(root))
-        if (const std::string path = entry.path().lexically_relative(root).generic_string(); path.rfind("ram", 0) != 0 && path != ".lock")
+        if (const std::string path = entry.path().lexically_relative(root).generic_string();
+            path.rfind("ram", 0) != 0 && path != ".lock")
             found.insert(path + (entry.is_regular_file() ? "=" + slurp(entry.path().string()) : ""));
     return found;
 }
@@ -138,17 +139,22 @@ static unsigned crc16(const std::string &data) {
 
 // Takes the empty Mii database in the directory out of the listing, if it is whole.
 static bool take_empty_miis(std::set<std::string> &listing, const fs::path &root, const std::string &db) {
-    for (const auto &[name, mark, size] : {std::tuple("FFL_HDB.dat", "FFHA", 44032u), {"FFL_ODB.dat", "FFOC", 276544u}, {"FFL_ODB_OLD.dat", "FFOC", 276544u}}) {
+    for (const auto &[name, mark, size] : {std::tuple("FFL_HDB.dat", "FFHA", 44032u),
+                                           {"FFL_ODB.dat", "FFOC", 276544u},
+                                           {"FFL_ODB_OLD.dat", "FFOC", 276544u}}) {
         const std::string data = slurp((root / db / name).string());
         // Over the data and its own checksum, the CRC is zero.
-        if (data.size() != size || data.compare(0, 4, mark) != 0 || crc16(data) != 0 || listing.erase(db + "/" + name + "=" + data) != 1) return false;
+        if (data.size() != size || data.compare(0, 4, mark) != 0 || crc16(data) != 0 ||
+            listing.erase(db + "/" + name + "=" + data) != 1)
+            return false;
     }
     return true;
 }
 
 // A tree without a Mii database gets an empty one, and nothing else changes.
 static void test_mii_database(const fs::path &base) {
-    const std::string guest = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_HDB.dat", db = "mlc/usr/save/00050010/1004a100/user/common/db";
+    const std::string guest = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_HDB.dat",
+                      db = "mlc/usr/save/00050010/1004a100/user/common/db";
     const auto legacy = [&](const char *name) {
         const fs::path root = make_tree(base / name);
         fs::remove_all(root / "mlc/usr/save");
@@ -169,7 +175,8 @@ static void test_mii_database(const fs::path &base) {
         CHECK(nand && error.empty() && fs::is_directory(root / db));
         auto now = listing(root);
         CHECK(take_empty_miis(now, root, db));
-        for (fs::path path = db; path != "mlc/usr/save"; path = path.parent_path()) CHECK(now.erase(path.generic_string()) == 1);
+        for (fs::path path = db; path != "mlc/usr/save"; path = path.parent_path())
+            CHECK(now.erase(path.generic_string()) == 1);
         CHECK(now == before);
         CHECK(writes(*nand));
         // A tree in use is left alone.
@@ -185,7 +192,8 @@ static void test_mii_database(const fs::path &base) {
     touch(root / db / "FFL_ODB.dat", "miis");
     before = listing(root);
     const auto time = fs::last_write_time(root / db);
-    CHECK(Nand::open(root.string(), error) && error.empty() && listing(root) == before && fs::last_write_time(root / db) == time);
+    CHECK(Nand::open(root.string(), error) && error.empty() && listing(root) == before &&
+          fs::last_write_time(root / db) == time);
 
     // Names in another letter case are the same directories, and only what they lack is added.
     root = legacy("case");
@@ -216,7 +224,8 @@ static void test_mii_database(const fs::path &base) {
     root = legacy("linked");
     fs::rename(root / "mlc/usr/save", base / "elsewhere");
     fs::create_directory_symlink(base / "elsewhere", root / "mlc/usr/save");
-    CHECK(Nand::open(root.string(), error) && error.empty() && fs::is_directory(root / db) && fs::is_symlink(root / "mlc/usr/save"));
+    CHECK(Nand::open(root.string(), error) && error.empty() && fs::is_directory(root / db) &&
+          fs::is_symlink(root / "mlc/usr/save"));
 
     // What is in the way stays, and the tree opens for the titles that need no Miis.
     for (const char *way : {"file", "nowhere", "sealed", "sealed db"}) {
@@ -225,14 +234,17 @@ static void test_mii_database(const fs::path &base) {
         root = legacy(way);
         const fs::path parent = way == std::string("sealed db") ? root / db : root / "mlc/usr/save/00050010/1004a100";
         if (way == std::string("file")) touch(parent, "mine");
-        else if (way == std::string("nowhere")) fs::create_directories(parent.parent_path()), fs::create_symlink("nowhere", parent);
+        else if (way == std::string("nowhere"))
+            fs::create_directories(parent.parent_path()), fs::create_symlink("nowhere", parent);
         else fs::create_directories(parent), fs::permissions(parent, fs::perms::owner_read | fs::perms::owner_exec);
         before = listing(root);
         error.clear();
         auto nand = Nand::open(root.string(), error);
         CHECK(nand && error.find("1004a100") != std::string::npos && error.find("Miis") != std::string::npos);
         CHECK(listing(root) == before);
-        CHECK(nand && read(*nand, NandView{}, "/vol/storage_mlc01/usr/save/00050000/10145000/user/80000001/save.dat").status == NandStatus::Ok);
+        CHECK(nand &&
+              read(*nand, NandView{}, "/vol/storage_mlc01/usr/save/00050000/10145000/user/80000001/save.dat").status ==
+                  NandStatus::Ok);
         if (sealed) fs::permissions(parent, fs::perms::owner_all);
     }
 }
@@ -317,7 +329,8 @@ static void test_content_overlays(const fs::path &base) {
     CHECK(slurp(read(*nand, view, "/vol/content/shared/update.txt").host) == "mod-update");
     CHECK(slurp(read(*nand, view, "/vol/content/shared/update-only.txt").host) == "update-only");
     CHECK(slurp(read(*nand, view, "/vol/content/shared/base.txt").host) == "base");
-    CHECK(nand->resolve(view, "/vol/content/shared/same.txt", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(nand->resolve(view, "/vol/content/shared/same.txt", NandIntent::Write).status ==
+          NandStatus::PermissionDenied);
     // A mod's folder is outside the tree, and read-only all the same.
     CHECK(nand->read_only((root / "mod-one").string()) && nand->read_only((base / "mod-two/shared/same.txt").string()));
     CHECK(!nand->read_only((base / "mod-two-2").string()));
@@ -343,7 +356,8 @@ static void test_add_on_mount(const fs::path &base) {
     NandPath pack = read(*nand, game, "/vol/AOC0005000C10145000/0010/pack.bin");
     CHECK(pack.status == NandStatus::Ok);
     CHECK(pack.host == (root / "mlc/usr/title/0005000c/10145000/content/0010/Pack.bin").string());
-    CHECK(nand->resolve(game, "/vol/aoc0005000c10145000/0010/pack.bin", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(nand->resolve(game, "/vol/aoc0005000c10145000/0010/pack.bin", NandIntent::Write).status ==
+          NandStatus::PermissionDenied);
     CHECK(read(*nand, game, "/vol/aoc0005000c10145001/0010/pack.bin").status == NandStatus::NotFound);
     CHECK(read(*nand, game, "/vol/aoc0005000c1014500/0010/pack.bin").status == NandStatus::NotFound);
 
@@ -351,10 +365,12 @@ static void test_add_on_mount(const fs::path &base) {
     CHECK(nand->make_add_on_link("/vol/storage_mlc01/usr/title/0005000c/10145000/link/0010") == NandStatus::Ok);
     CHECK(nand->make_add_on_link("/vol/storage_mlc01/usr/title/0005000c/10145000/link/0010") == NandStatus::Ok);
     CHECK(nand->make_add_on_link("/vol/storage_mlc01/usr/title/0005000c/10145000/link/9999") == NandStatus::NotFound);
-    NandPath unowned_link = nand->resolve(iosu, "/vol/storage_mlc01/usr/title/0005000c/10145000/link/0011", NandIntent::Write);
+    NandPath unowned_link =
+        nand->resolve(iosu, "/vol/storage_mlc01/usr/title/0005000c/10145000/link/0011", NandIntent::Write);
     CHECK(unowned_link.status == NandStatus::Ok);
     CHECK(!nand->remove(unowned_link.host) && errno == ENOENT);
-    CHECK(nand->resolve(game, "/vol/storage_mlc01/usr/title/0005000c/10145000/link/0010", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(nand->resolve(game, "/vol/storage_mlc01/usr/title/0005000c/10145000/link/0010", NandIntent::Write).status ==
+          NandStatus::PermissionDenied);
 
     nand->set_add_on_mount("/vol/aoc0005000c10145000", "/vol/storage_mlc01/usr/title/0005000c/10145000/link");
     NandPath mounted = read(*nand, game, "/vol/aoc0005000c10145000/0010/pack.bin");
@@ -362,7 +378,8 @@ static void test_add_on_mount(const fs::path &base) {
     std::ifstream file(mounted.host);
     CHECK(std::string((std::istreambuf_iterator<char>(file)), {}) == "dlc");
     CHECK(nand->read_only(mounted.host));
-    CHECK(nand->resolve(game, "/vol/aoc0005000c10145000/0010/pack.bin", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(nand->resolve(game, "/vol/aoc0005000c10145000/0010/pack.bin", NandIntent::Write).status ==
+          NandStatus::PermissionDenied);
     struct stat info;
     NandPath unowned = read(*nand, game, "/vol/aoc0005000c10145000/0011/other.bin");
     CHECK(unowned.status == NandStatus::Ok && stat(unowned.host.c_str(), &info) != 0);
@@ -388,7 +405,8 @@ static void test_bound_volume(const fs::path &base) {
     CHECK(nand->bind_volume(viewer, "/vol/meta_priv", meta) == NandStatus::Ok);
     const std::string host = (root / "mlc/usr/title/00050000/10145000/meta/Manual.bfma").string();
     CHECK(read(*nand, viewer, "/vol/META_priv/manual.bfma").host == host);
-    CHECK(nand->resolve(viewer, "/vol/meta_priv/Manual.bfma", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(nand->resolve(viewer, "/vol/meta_priv/Manual.bfma", NandIntent::Write).status ==
+          NandStatus::PermissionDenied);
     CHECK(read(*nand, other, "/vol/meta_priv/Manual.bfma").status == NandStatus::NotFound);
 
     // A source that is missing or a file mounts nothing, and leaves no earlier mount.
@@ -399,7 +417,8 @@ static void test_bound_volume(const fs::path &base) {
 
     // A volume of the tree keeps its place.
     CHECK(nand->bind_volume(other, "/vol/content", meta) == NandStatus::Ok);
-    CHECK(read(*nand, other, "/vol/content/data.bin").host == (root / "mlc/usr/title/00050000/10145000/content/Data.bin").string());
+    CHECK(read(*nand, other, "/vol/content/data.bin").host ==
+          (root / "mlc/usr/title/00050000/10145000/content/Data.bin").string());
 
     CHECK(nand->bind_volume(viewer, "/vol/meta_priv", meta) == NandStatus::Ok);
     nand->unbind_volume(viewer.title_id, "/vol/meta_priv");
@@ -457,20 +476,25 @@ static void test_mounts(const fs::path &base) {
 
     // A save directory ACP mounted replaces the title's own.
     NandView applet{0x000500301001210Aull};
-    CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/1001210a/user/common/a").string());
+    CHECK(read(*nand, applet, "/vol/save/common/a").host ==
+          (root / "mlc/usr/save/00050030/1001210a/user/common/a").string());
     nand->set_save_directory(applet.title_id, "/vol/storage_mlc01/usr/save/00050030/10012100/user/");
-    CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/10012100/user/common/a").string());
+    CHECK(read(*nand, applet, "/vol/save/common/a").host ==
+          (root / "mlc/usr/save/00050030/10012100/user/common/a").string());
     // Empty names and dots add nothing, and a path that could leave a directory changes nothing.
     nand->set_save_directory(applet.title_id, "/vol//storage_mlc01/./usr/save/00050030/1001210A/user");
-    CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/1001210A/user/common/a").string());
+    CHECK(read(*nand, applet, "/vol/save/common/a").host ==
+          (root / "mlc/usr/save/00050030/1001210A/user/common/a").string());
     nand->set_save_directory(applet.title_id, "/vol/storage_mlc01/usr/save/../title/00050000");
-    CHECK(read(*nand, applet, "/vol/save/common/a").host == (root / "mlc/usr/save/00050030/1001210A/user/common/a").string());
+    CHECK(read(*nand, applet, "/vol/save/common/a").host ==
+          (root / "mlc/usr/save/00050030/1001210A/user/common/a").string());
     // A save directory is "common" or eight hex digits.
     for (const char *name : {"/vol/save/8000000/a", "/vol/save/800000001/a", "/vol/save/8000000g/a"})
         CHECK(read(*nand, applet, name).status == NandStatus::NotFound);
 
     NandView game{0x0005000000000000ull | 0x10145000, "/vol/content"};
-    CHECK(read(*nand, game, "/vol/content/data.bin").host == (root / "mlc/usr/title/00050000/10145000/content/Data.bin").string());
+    CHECK(read(*nand, game, "/vol/content/data.bin").host ==
+          (root / "mlc/usr/title/00050000/10145000/content/Data.bin").string());
     NandView missing{0x0005001000000000ull | 0x1, "/vol/content"};
     CHECK(read(*nand, missing, "/vol/content/a").status == NandStatus::NotFound);
 
@@ -480,7 +504,8 @@ static void test_mounts(const fs::path &base) {
 
     // The save mount is the view's own save directory.
     NandView menu{0x0005001000000000ull | 0x1004a100, "/vol/content"};
-    CHECK(read(*nand, menu, "/vol/save/common/db/ffl_odb.dat").host == (root / "mlc/usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat").string());
+    CHECK(read(*nand, menu, "/vol/save/common/db/ffl_odb.dat").host ==
+          (root / "mlc/usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat").string());
     NandPath user = nand->resolve(menu, "/vol/save/80000001/x.sav", NandIntent::Write);
     CHECK(user.status == NandStatus::Ok);
     CHECK(user.host == (root / "mlc/usr/save/00050010/1004a100/user/80000001/x.sav").string());
@@ -521,7 +546,8 @@ static void test_dot_dot(const fs::path &base) {
     }
     // A dot or empty component is harmless.
     CHECK(read(*nand, view, "/vol/content/./layout//common.arc").status == NandStatus::Ok);
-    CHECK(read(*nand, view, "/vol/content/./layout//common.arc").host == (root / "mlc/sys/title/00050010/10040100/content/Layout/Common.arc").string());
+    CHECK(read(*nand, view, "/vol/content/./layout//common.arc").host ==
+          (root / "mlc/sys/title/00050010/10040100/content/Layout/Common.arc").string());
 }
 
 static void test_read_only(const fs::path &base) {
@@ -544,7 +570,8 @@ static void test_read_only(const fs::path &base) {
     CHECK(write("/vol/storage_slc01/config/x.xml") == NandStatus::Ok);
     CHECK(write("/vol/save/common/x") == NandStatus::Ok);
     // Reading the same places is fine.
-    CHECK(read(*nand, view, "/vol/storage_mlc01/sys/title/00050010/10040100/content/Layout/Common.arc").status == NandStatus::Ok);
+    CHECK(read(*nand, view, "/vol/storage_mlc01/sys/title/00050010/10040100/content/Layout/Common.arc").status ==
+          NandStatus::Ok);
     CHECK(read(*nand, view, "/vol/storage_mlc01/usr/title").status == NandStatus::Ok);
 
     // The OS title on the SLC, through the ordinary mount and IOSU's.
@@ -555,7 +582,8 @@ static void test_read_only(const fs::path &base) {
     CHECK(write("/vol/storage_slc01/titles") == NandStatus::Ok);
     NandView iosu{0, "/vol", true};
     for (const char *mount : {"/vol/system/", "/vol/system_slc/", "/vol/storage_slc01/"}) {
-        CHECK(nand->resolve(iosu, std::string(mount) + coreinit, NandIntent::Write).status == NandStatus::PermissionDenied);
+        CHECK(nand->resolve(iosu, std::string(mount) + coreinit, NandIntent::Write).status ==
+              NandStatus::PermissionDenied);
         CHECK(nand->resolve(iosu, std::string(mount) + "config/x.xml", NandIntent::Write).status == NandStatus::Ok);
         CHECK(nand->resolve(iosu, std::string(mount) + coreinit, NandIntent::Read).status == NandStatus::Ok);
     }
@@ -585,7 +613,8 @@ static void test_protected_ancestors(const fs::path &base) {
         CHECK(!nand->remove(from.host) && errno == EPERM);
         CHECK(fs::exists(from.host));
     };
-    for (const char *path : {"/vol/storage_mlc01", "/vol/storage_mlc01/usr", "/vol/storage_MLC01/SYS", "/vol/storage_slc01"})
+    for (const char *path :
+         {"/vol/storage_mlc01", "/vol/storage_mlc01/usr", "/vol/storage_MLC01/SYS", "/vol/storage_slc01"})
         refused(game, path);
     for (const char *path : {"/vol/system", "/vol/system_slc", "/vol/system_ram"}) refused(iosu, path);
     // The same directories through volumes mounted on them.
@@ -625,7 +654,8 @@ static void test_protected_ancestors(const fs::path &base) {
 
     fs::path vol = base / "ancestors-vol";
     auto fallback = Nand::vol(vol.string());
-    for (const char *directory : {"storage_mlc01", "storage_mlc01/sys", "storage_mlc01/USR", "storage_slc01", "system", "system_slc"}) {
+    for (const char *directory :
+         {"storage_mlc01", "storage_mlc01/sys", "storage_mlc01/USR", "storage_slc01", "system", "system_slc"}) {
         const std::string host = (vol / directory).string();
         fs::create_directories(host);
         errno = 0;
@@ -721,17 +751,25 @@ static void test_vol_fallback(const fs::path &base) {
         NandPath now = read(*nand, view, path);
         CHECK(now.status == NandStatus::Ok);
         if (now.host != old_host_path(vol.string(), path)) {
-            fprintf(stderr, "differs: %s: %s (was %s)\n", path, now.host.c_str(), old_host_path(vol.string(), path).c_str());
+            fprintf(stderr, "differs: %s: %s (was %s)\n", path, now.host.c_str(),
+                    old_host_path(vol.string(), path).c_str());
             g_failures++;
         }
     }
-    CHECK(read(*nand, view, "/vol/save/common/db/ffl_odb.dat").host == (vol / "storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat").string());
+    CHECK(read(*nand, view, "/vol/save/common/db/ffl_odb.dat").host ==
+          (vol / "storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat").string());
 
     // The same write policy as the tree.
-    CHECK(nand->resolve(view, "/vol/content/layout/common.arc", NandIntent::Write).status == NandStatus::PermissionDenied);
-    CHECK(nand->resolve(view, "/vol/storage_mlc01/sys/title/0005001b/10042400/content/CafeStd.ttf", NandIntent::Write).status == NandStatus::PermissionDenied);
-    CHECK(nand->resolve(view, "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a", NandIntent::Write).status == NandStatus::Ok);
-    CHECK(nand->resolve(view, "/vol/storage_slc01/title/00050010/1000400a/code/coreinit.rpl", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(nand->resolve(view, "/vol/content/layout/common.arc", NandIntent::Write).status ==
+          NandStatus::PermissionDenied);
+    CHECK(nand->resolve(view, "/vol/storage_mlc01/sys/title/0005001b/10042400/content/CafeStd.ttf", NandIntent::Write)
+              .status == NandStatus::PermissionDenied);
+    CHECK(
+        nand->resolve(view, "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a", NandIntent::Write).status ==
+        NandStatus::Ok);
+    CHECK(
+        nand->resolve(view, "/vol/storage_slc01/title/00050010/1000400a/code/coreinit.rpl", NandIntent::Write).status ==
+        NandStatus::PermissionDenied);
     CHECK(nand->resolve(view, "/vol/storage_slc01/config/x.xml", NandIntent::Write).status == NandStatus::Ok);
     CHECK(nand->resolve(view, "/vol/content/../x", NandIntent::Read).status == NandStatus::InvalidPath);
 }
@@ -780,7 +818,8 @@ static void test_client_state(const fs::path &base) {
     fs::path dir = base / "client";
     fs::create_directories(dir);
     auto nand = Nand::vol(dir.string());
-    std::string kept = (dir / "kept.bin").string(), synced = (dir / "synced.bin").string(), fsa = (dir / "fsa.bin").string();
+    std::string kept = (dir / "kept.bin").string(), synced = (dir / "synced.bin").string(),
+                fsa = (dir / "fsa.bin").string();
     {
         FsClientState client;
         client.files[1] = {nand->open_file(kept, "wb"), true};
@@ -830,7 +869,8 @@ static void test_modes(const fs::path &base) {
     fs::create_directories(dir);
     auto nand = Nand::vol(dir.string());
     const std::string path = (dir / "file").string();
-    for (const char *mode : {"r", "rb", "r+", "rb+", "r+b", "w", "wb", "w+", "wb+", "w+b", "a", "ab", "a+", "ab+", "a+b"}) {
+    for (const char *mode :
+         {"r", "rb", "r+", "rb+", "r+b", "w", "wb", "w+", "wb+", "w+b", "a", "ab", "a+", "ab+", "a+b"}) {
         touch(path, "old");
         FILE *file = nand->open_file(path, mode);
         CHECK(file);
@@ -840,7 +880,8 @@ static void test_modes(const fs::path &base) {
         CHECK(writes == nand_writes(mode));
         fclose(file);
     }
-    for (const char *mode : {"", "b", "+", "x", "rt", "rm", "rc", "re", "wx", "r++", "rbb", "r ", "r,ccs=UTF-16", "w+,ccs=UTF-8"}) {
+    for (const char *mode :
+         {"", "b", "+", "x", "rt", "rm", "rc", "re", "wx", "r++", "rbb", "r ", "r,ccs=UTF-16", "w+,ccs=UTF-8"}) {
         touch(path, "old");
         errno = 0;
         FILE *file = nand->open_file(path, mode);

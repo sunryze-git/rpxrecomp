@@ -1,8 +1,8 @@
 // Guest threads and the coreinit synchronization primitives.
 #include "display.h"
 #include "frame_timeline.h"
-#include "gx2.h"
 #include "guest_fault.h"
+#include "gx2.h"
 #include "kernel.h"
 #include "platform.h"
 #include "runtime.h"
@@ -16,9 +16,9 @@
 #include <memory>
 #include <pthread.h>
 #include <sched.h>
-#include <unistd.h>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -579,7 +579,9 @@ std::string describe_wait_key(const ThreadTables &tables, const void *key) {
     if (!key) return "any notification";
     for (auto &[addr, mutex] : tables.mutexes)
         if ((const void *)&mutex == key) {
-            const char *owner = !mutex.owner ? "nobody" : mutex.owner->name.empty() ? "unnamed" : mutex.owner->name.c_str();
+            const char *owner = !mutex.owner                ? "nobody"
+                                : mutex.owner->name.empty() ? "unnamed"
+                                                            : mutex.owner->name.c_str();
             snprintf(text, sizeof text, "mutex %08X held by %s", addr, owner);
             return text;
         }
@@ -708,7 +710,8 @@ HLE_UNLOCKED(RecompSystemThreadEntry) {
     // start a second service loop.
     void (*body)(PPCContext *) = nullptr;
     sched_enter();
-    if (ARG(0) < g_tables->coreinit_thread_bodies.size()) body = std::exchange(g_tables->coreinit_thread_bodies[ARG(0)], nullptr);
+    if (ARG(0) < g_tables->coreinit_thread_bodies.size())
+        body = std::exchange(g_tables->coreinit_thread_bodies[ARG(0)], nullptr);
     sched_leave();
     if (body) body(c);
 }
@@ -758,9 +761,8 @@ void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration) {
             static int system_sleep_key;
             uint64_t ns = (uint64_t)duration.count();
             const uint64_t frame_ticks = guest_clock::max_frame_ticks();
-            uint64_t ticks = ns >= 1'000'000'000ull
-                                 ? frame_ticks
-                                 : std::max<uint64_t>(1, ns * kTicksPerSecond / 1'000'000'000ull);
+            uint64_t ticks =
+                ns >= 1'000'000'000ull ? frame_ticks : std::max<uint64_t>(1, ns * kTicksPerSecond / 1'000'000'000ull);
             sched_enter();
             sched_wait_host_ticks(std::min(ticks, frame_ticks), &system_sleep_key);
             sched_leave();

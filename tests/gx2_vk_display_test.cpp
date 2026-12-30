@@ -60,7 +60,9 @@ void require(bool ok, const char *message) {
 
 using Pixel = std::array<uint8_t, 4>;
 constexpr Pixel red{255, 0, 0, 255}, black{0, 0, 0, 255};
-Pixel pattern(unsigned x, unsigned y) { return {uint8_t(11*x), uint8_t(23*y), uint8_t(31+x+y), uint8_t(255-y)}; }
+Pixel pattern(unsigned x, unsigned y) {
+    return {uint8_t(11 * x), uint8_t(23 * y), uint8_t(31 + x + y), uint8_t(255 - y)};
+}
 
 template<class Expected>
 void pixels(Recorder &recorder, const ImagePtr &image, Expected expected, const char *name) {
@@ -70,8 +72,8 @@ void pixels(Recorder &recorder, const ImagePtr &image, Expected expected, const 
             auto pos = rgba.begin() + 4 * (size_t(image->extent.width) * y + x);
             auto p = expected(x, y);
             if (!std::equal(p.begin(), p.end(), pos)) {
-                std::fprintf(stderr, "%s pixel (%u,%u) expected %u,%u,%u,%u got %u,%u,%u,%u\n",
-                    name, x, y, p[0], p[1], p[2], p[3], pos[0], pos[1], pos[2], pos[3]);
+                std::fprintf(stderr, "%s pixel (%u,%u) expected %u,%u,%u,%u got %u,%u,%u,%u\n", name, x, y, p[0], p[1],
+                             p[2], p[3], pos[0], pos[1], pos[2], pos[3]);
                 throw std::runtime_error("RGBA golden mismatch");
             }
         }
@@ -87,10 +89,9 @@ void scans(Device &device, Recorder &recorder, Display &display, Process &title,
     auto drc = std::make_shared<Image>(device, tv->extent);
     recorder.clear(tv, {1, 0, 0, 1});
     constexpr unsigned pitch = 13;
-    std::vector<uint8_t> padded(4*(7*pitch+8), 0xcd);
+    std::vector<uint8_t> padded(4 * (7 * pitch + 8), 0xcd);
     for (unsigned y = 0; y < 8; ++y)
-        for (unsigned x = 0; x < 8; ++x)
-            std::ranges::copy(pattern(x,y), padded.begin() + 4*(y*pitch+x));
+        for (unsigned x = 0; x < 8; ++x) std::ranges::copy(pattern(x, y), padded.begin() + 4 * (y * pitch + x));
     recorder.upload(drc, padded, pitch);
     std::ranges::fill(padded, 0x77); // The upload must own the recorded bytes.
     title_output.copy_scan(display::kTv, tv);
@@ -101,7 +102,7 @@ void scans(Device &device, Recorder &recorder, Display &display, Process &title,
     auto frame = title_output.flip().images;
     pixels(recorder, frame[0], [](auto, auto) { return red; }, "TV");
     pixels(recorder, frame[1], pattern, "DRC");
-    auto both = [](unsigned x, unsigned y) { return x < 8 ? red : x == 8 ? black : pattern(x - 9,y); };
+    auto both = [](unsigned x, unsigned y) { return x < 8 ? red : x == 8 ? black : pattern(x - 9, y); };
     display.compose_offscreen(composite);
     pixels(recorder, composite, both, "side-by-side composition");
     require(lifetime.expired(), "retired frame retained its source");
@@ -113,21 +114,25 @@ void scans(Device &device, Recorder &recorder, Display &display, Process &title,
     auto overlay_frame = overlay_output.flip().images;
     require(!overlay_frame[0], "unexpected overlay TV");
     display.compose_offscreen(composite);
-    pixels(recorder, composite, [](unsigned x, unsigned y) {
-        return x >= 4 && x < 12 ? pattern(x - 4,y) : black;
-    }, "single GamePad");
+    pixels(
+        recorder, composite, [](unsigned x, unsigned y) { return x >= 4 && x < 12 ? pattern(x - 4, y) : black; },
+        "single GamePad");
     display.set_owner(&title);
     title_output.copy_scan(display::kDrc, drc);
     frame = title_output.flip().images;
     pixels(recorder, frame[0], [](auto, auto) { return red; }, "unmodified TV");
     auto stacked = std::make_shared<Image>(device, VkExtent2D{8, 17});
     display.compose_offscreen(stacked);
-    pixels(recorder, stacked, [](unsigned x, unsigned y) {
-        return y < 8 ? red : y == 8 ? black : pattern(x,y - 9);
-    }, "stacked composition");
+    pixels(
+        recorder, stacked, [](unsigned x, unsigned y) { return y < 8    ? red
+                                                               : y == 8 ? black
+                                                                        : pattern(x, y - 9); },
+        "stacked composition");
     // A window of its own shows each screen alone; with the GamePad out of the main window that
     // window keeps the TV, and a view of the GamePad alone still shows it.
-    auto middle = [](auto picture) { return [picture](unsigned x, unsigned y) { return x >= 4 && x < 12 ? picture(x - 4, y) : black; }; };
+    auto middle = [](auto picture) {
+        return [picture](unsigned x, unsigned y) { return x >= 4 && x < 12 ? picture(x - 4, y) : black; };
+    };
     auto tv_only = middle([](auto, auto) { return red; });
     auto drc_only = middle(pattern);
     display.compose_offscreen(composite, 1);
@@ -205,9 +210,9 @@ void filters(Device &device, Recorder &recorder, Display &display, Process &proc
     }
     auto fractional = std::make_shared<Image>(device, VkExtent2D{8, 8});
     display.compose_offscreen(fractional, 1);
-    pixels(recorder, fractional, [](unsigned x, unsigned) {
-        return Pixel{uint8_t(x % 2 ? 0 : 160), 80, 0, 255};
-    }, "3x supersampling at twice native size");
+    pixels(
+        recorder, fractional, [](unsigned x, unsigned) { return Pixel{uint8_t(x % 2 ? 0 : 160), 80, 0, 255}; },
+        "3x supersampling at twice native size");
     require(compose(12) == bands, "supersampled 1:1 image changed");
     display.set_filter(Filter::Nearest);
     const auto point = compose(4);
@@ -227,10 +232,15 @@ void filters(Device &device, Recorder &recorder, Display &display, Process &proc
         display.compose_offscreen(both, 3);
         const auto layout = display.layout_for(3);
         require(layout.tv.w > 8 && layout.drc.w > 8, "flat picture is not upscaled");
-        pixels(recorder, both, [&](unsigned x, unsigned y) {
-            auto inside = [&](SDL_Rect r) { return int(x) >= r.x && int(x) < r.x + r.w && int(y) >= r.y && int(y) < r.y + r.h; };
-            return inside(layout.tv) || inside(layout.drc) ? flat : black;
-        }, "flat picture through an output filter");
+        pixels(
+            recorder, both,
+            [&](unsigned x, unsigned y) {
+                auto inside = [&](SDL_Rect r) {
+                    return int(x) >= r.x && int(x) < r.x + r.w && int(y) >= r.y && int(y) < r.y + r.h;
+                };
+                return inside(layout.tv) || inside(layout.drc) ? flat : black;
+            },
+            "flat picture through an output filter");
     }
     display.set_filter(Filter::Bilinear);
 }
@@ -240,13 +250,15 @@ Pixel adjusted(Pixel p, float brightness, float contrast, float saturation) {
     float c[3];
     for (int i = 0; i < 3; ++i) c[i] = (std::pow(p[i] / 255.f, 1 / brightness) - 0.5f) * contrast + 0.5f;
     const float luma = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
-    for (int i = 0; i < 3; ++i) p[i] = uint8_t(std::lround(std::clamp(luma + (c[i] - luma) * saturation, 0.f, 1.f) * 255));
+    for (int i = 0; i < 3; ++i)
+        p[i] = uint8_t(std::lround(std::clamp(luma + (c[i] - luma) * saturation, 0.f, 1.f) * 255));
     return p;
 }
 
 bool near(const std::vector<uint8_t> &picture, auto expected, uint32_t width) {
     for (size_t i = 0; i < picture.size(); ++i)
-        if (std::abs(int(picture[i]) - int(expected(unsigned(i / 4 % width), unsigned(i / 4 / width))[i % 4])) > 1) return false;
+        if (std::abs(int(picture[i]) - int(expected(unsigned(i / 4 % width), unsigned(i / 4 / width))[i % 4])) > 1)
+            return false;
     return true;
 }
 
@@ -262,7 +274,8 @@ void effects(Device &device, Recorder &recorder, Display &display, Process &proc
     std::vector<uint8_t> texels;
     for (unsigned y = 0; y < 8; ++y)
         for (unsigned x = 0; x < 8; ++x)
-            texels.insert(texels.end(), {uint8_t(x > y ? 220 : 30 + 10 * x), uint8_t(x > y ? 200 : 40), uint8_t(60 + 20 * y), 255});
+            texels.insert(texels.end(),
+                          {uint8_t(x > y ? 220 : 30 + 10 * x), uint8_t(x > y ? 200 : 40), uint8_t(60 + 20 * y), 255});
     recorder.upload(source, texels, 8);
     output.copy_scan(::display::kTv, source);
     const auto front = output.flip().images[::display::kTv];
@@ -329,8 +342,9 @@ void effects(Device &device, Recorder &recorder, Display &display, Process &proc
     output.copy_scan(::display::kTv, source);
     output.copy_scan(::display::kDrc, source);
     output.flip();
-    const struct { float brightness, contrast, saturation; } colors[] = {
-        {1.5f, 1, 1}, {0.6f, 1, 1}, {1, 1.4f, 1}, {1, 0.5f, 1}, {1, 1, 0}, {1, 1, 2}, {1.2f, 1.3f, 0.5f}};
+    const struct {
+        float brightness, contrast, saturation;
+    } colors[] = {{1.5f, 1, 1}, {0.6f, 1, 1}, {1, 1.4f, 1}, {1, 0.5f, 1}, {1, 1, 0}, {1, 1, 2}, {1.2f, 1.3f, 0.5f}};
     display.set_antialias(Antialias::Fxaa);
     display.set_sharpening(1);
     for (const auto &color : colors) {
@@ -344,10 +358,16 @@ void effects(Device &device, Recorder &recorder, Display &display, Process &proc
             const auto layout = display.layout_for(3);
             const Pixel expected = adjusted(flat, color.brightness, color.contrast, color.saturation);
             require(expected != flat, "color case changes nothing");
-            require(near(recorder.readback(both), [&](unsigned x, unsigned y) {
-                auto inside = [&](SDL_Rect r) { return int(x) >= r.x && int(x) < r.x + r.w && int(y) >= r.y && int(y) < r.y + r.h; };
-                return inside(layout.tv) || inside(layout.drc) ? expected : black;
-            }, 40), "flat picture through the picture effects");
+            require(near(
+                        recorder.readback(both),
+                        [&](unsigned x, unsigned y) {
+                            auto inside = [&](SDL_Rect r) {
+                                return int(x) >= r.x && int(x) < r.x + r.w && int(y) >= r.y && int(y) < r.y + r.h;
+                            };
+                            return inside(layout.tv) || inside(layout.drc) ? expected : black;
+                        },
+                        40),
+                    "flat picture through the picture effects");
         }
     }
     display.set_filter(Filter::Bilinear);
@@ -459,7 +479,9 @@ void rollback(Device &device, Recorder &recorder) {
     try {
         recorder.submit();
         throw std::runtime_error("missing submit failure");
-    } catch (const Error &e) { require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected submit failure"); }
+    } catch (const Error &e) {
+        require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected submit failure");
+    }
     pixels(recorder, image, [](auto, auto) { return Pixel{0, 255, 0, 255}; }, "discarded submit");
 #endif
 }
@@ -478,7 +500,9 @@ void scan_receipt(Device &device, Display &display, Process &process) {
     try {
         output.flip();
         throw std::runtime_error("missing scan submission failure");
-    } catch (const Error &e) { require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected scan failure"); }
+    } catch (const Error &e) {
+        require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected scan failure");
+    }
     output.copy_scan(display::kDrc, image);
     auto next = output.flip();
     require(next.images[0] == first.images[0] && next.images[1], "published an unsubmitted TV scan");
@@ -490,7 +514,9 @@ void scan_receipt(Device &device, Display &display, Process &process) {
     try {
         output.copy_scan(display::kTv, image);
         throw std::runtime_error("missing scan recording failure");
-    } catch (const Error &e) { require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected recording failure"); }
+    } catch (const Error &e) {
+        require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected recording failure");
+    }
     auto saved = output.flip();
     require(saved.images[0] && saved.images[0]->extent.width == 3 && saved.native[0].width == 3,
             "lost a submitted scan on a later recording failure");
@@ -540,10 +566,11 @@ int main(int argc, char **argv) try {
         {
             Recorder timed(device);
             timed.enable_timings();
-            for (size_t i = 0; i < timed.frame_count()+3; ++i) timed.submit();
+            for (size_t i = 0; i < timed.frame_count() + 3; ++i) timed.submit();
             timed.finish(true);
             auto timings = timed.take_activity();
-            require(timings.gpu_batches == (device.timestamp_bits ? timed.frame_count()+3 : 0), "lost or duplicated GPU timings");
+            require(timings.gpu_batches == (device.timestamp_bits ? timed.frame_count() + 3 : 0),
+                    "lost or duplicated GPU timings");
             require(timed.take_activity().gpu_batches == 0, "GPU timings carried over");
             timed.submit();
             auto guest = std::async(std::launch::async, [&] {
@@ -551,7 +578,8 @@ int main(int argc, char **argv) try {
                 timed.finish(true);
                 return timed.take_activity();
             });
-            require(guest.get().gpu_batches == (device.timestamp_bits ? 1u : 0u), "lost the parked thread's GPU timing");
+            require(guest.get().gpu_batches == (device.timestamp_bits ? 1u : 0u),
+                    "lost the parked thread's GPU timing");
             timed.enter_guest_thread([] {});
             require(timed.take_activity().gpu_batches == 0, "GPU timing repeated on thread resume");
         }
@@ -585,13 +613,14 @@ int main(int argc, char **argv) try {
         // The same text under a different validation rule must still fail this gate.
         VkDebugUtilsMessengerCallbackDataEXT warning{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT};
         warning.pMessageIdName = "Fixture-UnrelatedValidationRule";
-        warning.pMessage = "there is no VkRenderingInfo::pColorAttachments[2] (imageView is VK_NULL_HANDLE) and this write is unused.";
-        diagnostics.record(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,warning);
+        warning.pMessage =
+            "there is no VkRenderingInfo::pColorAttachments[2] (imageView is VK_NULL_HANDLE) and this write is unused.";
+        diagnostics.record(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, warning);
     }
     diagnostics.print();
     require(diagnostics.clean(), "Vulkan validation diagnostics during run or teardown");
-    std::printf("exact dual-scan RGBA passed; validation=%d, optional=%d\n",
-        options.validation, !options.disable_optional);
+    std::printf("exact dual-scan RGBA passed; validation=%d, optional=%d\n", options.validation,
+                !options.disable_optional);
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "gx2_vk_display_test: %s\n", e.what());

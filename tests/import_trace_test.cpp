@@ -44,10 +44,8 @@ int main() {
             int id = line.find(" f=1 ") != std::string::npos ? 1 : 2;
             assert(line.find(" f=" + std::to_string(id) + " t=") != std::string::npos);
             std::string arg = "0000000" + std::to_string(id);
-            if (counts[id - 1]++ % 2)
-                assert(line.ends_with("lib::func -> " + arg));
-            else
-                assert(line.ends_with("lib::func(" + arg + ", 00000000, 00000000, 00000000) lr=12345678"));
+            if (counts[id - 1]++ % 2) assert(line.ends_with("lib::func -> " + arg));
+            else assert(line.ends_with("lib::func(" + arg + ", 00000000, 00000000, 00000000) lr=12345678"));
         }
         assert(counts[0] == 8000 && counts[1] == 8000);
     }
@@ -105,8 +103,8 @@ int main() {
         assert(!trace.root_poll(receive, &c, 6, empty));
         assert(!trace.root_poll(yield, &c, 6, empty));
         assert(trace.root_poll(yield, &c, 6, empty));
-        trace.frame({5, 42, 100, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 1.25, false,
-                     1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+        trace.frame({5,   42,   100,   10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110,
+                     120, 1.25, false, 1,  2,  3,  4,  5,  6,  7,  8,  9,  10});
         trace.frame({.frame = 6});
     }
     auto log = read_log(first);
@@ -116,7 +114,7 @@ int main() {
     std::ifstream frames(std::filesystem::path(dir) / "frames.csv");
     assert(std::getline(frames, line) && line.starts_with("us,frame,interval_ns"));
     assert(std::getline(frames, line) && line.ends_with(",5,100,10,20,30,40,42,50,60,70,80,90,100,110,120,"
-                                                       "1.250000,0,1,1,0,0,1,2,3,4,5,6,7,8,9,10"));
+                                                        "1.250000,0,1,1,0,0,1,2,3,4,5,6,7,8,9,10"));
     assert(std::getline(frames, line) && line.ends_with(",0,0,0,0"));
     std::filesystem::remove_all(dir);
 }

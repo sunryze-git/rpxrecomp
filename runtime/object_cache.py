@@ -1,4 +1,5 @@
 """Verified native objects for fresh, private game builds. Every build still emits and links."""
+
 import fcntl
 import hashlib
 import json
@@ -31,8 +32,8 @@ def libraries(path):
         if src.read(4) != b"\x7fELF":
             return  # A wrapper script. The driver probe also gives its compiler programs.
     trace = subprocess.check_output(
-        [path, "--version"], env=os.environ | {"LD_TRACE_LOADED_OBJECTS": "1"},
-        stderr=subprocess.STDOUT, text=True)
+        [path, "--version"], env=os.environ | {"LD_TRACE_LOADED_OBJECTS": "1"}, stderr=subprocess.STDOUT, text=True
+    )
     if not trace.strip():
         raise ValueError("cannot identify compiler libraries")
     for line in trace.splitlines():
@@ -49,9 +50,16 @@ def compiler(driver, flags, runtime):
     # added by wrappers.
     probe = subprocess.check_output(
         [driver, *flags, "-###", "-c", "-o", "probe.o", "-"],
-        cwd=runtime, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT, text=True)
-    programs = [shlex.split(line)[0] for line in probe.splitlines()
-                if line.startswith(" ") and line.strip() and not line.lstrip().startswith("(")]
+        cwd=runtime,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    programs = [
+        shlex.split(line)[0]
+        for line in probe.splitlines()
+        if line.startswith(" ") and line.strip() and not line.lstrip().startswith("(")
+    ]
     if not programs:
         raise ValueError("unknown compiler driver")
     binaries = set()
@@ -80,9 +88,15 @@ def directory():
 
 def keys(runtime, config):
     flags = shlex.split(os.environ["RPX_OBJECT_LLVM_FLAGS"])
-    common = [os.environ["RPX_OBJECT_BUILD"], config, flags,
-              digest(runtime / "recomp.mk"), digest(runtime / "recomp_abi.h"),
-              digest(runtime / "ppc.h"), compiler(config["compiler"], flags, runtime)]
+    common = [
+        os.environ["RPX_OBJECT_BUILD"],
+        config,
+        flags,
+        digest(runtime / "recomp.mk"),
+        digest(runtime / "recomp_abi.h"),
+        digest(runtime / "ppc.h"),
+        compiler(config["compiler"], flags, runtime),
+    ]
     prefix = hashlib.sha256(json.dumps(common, sort_keys=True).encode())
     # The generated inputs include the effects of every patch, hook and option.
     # Hashing the global mod list would discard unrelated modules on every edit.
@@ -122,12 +136,14 @@ def restore(entry, obj):
 
 
 def prepare(runtime, config):
-    if (any(Path().glob("*.o"))
-            or not re.fullmatch(r"-O[0123sgz]", config["opt"])
-            or not re.fullmatch(r"-march=(x86-64(-v[234])?|armv8-a(\+lse)?)", config["march"])
-            or len(shlex.split(config["compiler"])) != 1
-            or os.getenv("CCC_OVERRIDE_OPTIONS")
-            or os.getenv("RECOMP_NO_CACHE") == "1"):
+    if (
+        any(Path().glob("*.o"))
+        or not re.fullmatch(r"-O[0123sgz]", config["opt"])
+        or not re.fullmatch(r"-march=(x86-64(-v[234])?|armv8-a(\+lse)?)", config["march"])
+        or len(shlex.split(config["compiler"])) != 1
+        or os.getenv("CCC_OVERRIDE_OPTIONS")
+        or os.getenv("RECOMP_NO_CACHE") == "1"
+    ):
         return None
     try:
         root = directory()

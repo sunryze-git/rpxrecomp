@@ -51,6 +51,7 @@ void character(void *, uint64_t id, uint32_t key) {
 class View : public GuestView {
 public:
     using GuestView::GuestView;
+
 protected:
     QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override {
         delete old;
@@ -109,8 +110,9 @@ int main(int argc, char **argv) {
     sendKey(QEvent::KeyRelease, Qt::Key_Left, 105);
     sendKey(QEvent::KeyPress, Qt::Key_Z, 21);
     sendKey(QEvent::KeyRelease, Qt::Key_Z, 21);
-    require(keys == QList<int>({0x42f, Qt::Key_Z, Qt::Key_Left, Qt::Key_Left, -0x42f, -Qt::Key_Z, -Qt::Key_Left, -Qt::Key_Left,
-                                Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}), "wrong keys reached guest");
+    require(keys == QList<int>({0x42f, Qt::Key_Z, Qt::Key_Left, Qt::Key_Left, -0x42f, -Qt::Key_Z, -Qt::Key_Left,
+                                -Qt::Key_Left, Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}),
+            "wrong keys reached guest");
     require(positions == QList<uint32_t>({44, 105, 21}), "key positions were wrong");
 
     // Software keyboard text consumes key shortcuts and releases buttons held when the form opens.
@@ -119,8 +121,9 @@ int main(int argc, char **argv) {
     require(keys.size() == 2, "gameplay key was lost");
     form = 17;
     GuestView::frameReady();
-    require(QTest::qWaitFor([&] { return keys.size() == 4 && view.flags().testFlag(QQuickItem::ItemAcceptsInputMethod); }),
-            "opening a form left a button held");
+    require(
+        QTest::qWaitFor([&] { return keys.size() == 4 && view.flags().testFlag(QQuickItem::ItemAcceptsInputMethod); }),
+        "opening a form left a button held");
     require(keys == QList<int>({Qt::Key_Z, Qt::Key_Z, -Qt::Key_Z, -Qt::Key_Z}), "wrong key released for form");
     keys.clear();
     sendKey(QEvent::KeyRelease, Qt::Key_Z, 44);
@@ -149,33 +152,41 @@ int main(int argc, char **argv) {
 
     // Mouse location, capture, movement and buttons are delivered directly to the host.
     QTest::mouseMove(&window, {100, 80});
-    require(QTest::qWaitFor([&] { return std::ranges::any_of(mice, [](auto &m) {
-        return m.kind == CAFE_UI_MOUSE_POSITION && m.x == 100 && m.y == 80;
-    }); }), "guest did not hear pointer position");
+    require(QTest::qWaitFor([&] {
+                return std::ranges::any_of(
+                    mice, [](auto &m) { return m.kind == CAFE_UI_MOUSE_POSITION && m.x == 100 && m.y == 80; });
+            }),
+            "guest did not hear pointer position");
     wants_mouse = true;
     GuestView::frameReady();
-    require(QTest::qWaitFor([&] { return std::ranges::any_of(mice, [](auto &m) {
-        return m.kind == CAFE_UI_MOUSE_CAPTURED && m.down;
-    }); }), "mouse was not captured");
+    require(QTest::qWaitFor([&] {
+                return std::ranges::any_of(mice, [](auto &m) { return m.kind == CAFE_UI_MOUSE_CAPTURED && m.down; });
+            }),
+            "mouse was not captured");
     const QPoint center(window.width() / 2, window.height() / 2);
     QTest::mouseMove(&window, center);
     mice.clear();
     QTest::mouseMove(&window, center + QPoint(7, -5));
-    require(QTest::qWaitFor([&] { return std::ranges::any_of(mice, [](auto &m) {
-        return m.kind == CAFE_UI_MOUSE_MOVE && m.x == 7 && m.y == -5;
-    }); }), "captured mouse movement was wrong");
+    require(QTest::qWaitFor([&] {
+                return std::ranges::any_of(
+                    mice, [](auto &m) { return m.kind == CAFE_UI_MOUSE_MOVE && m.x == 7 && m.y == -5; });
+            }),
+            "captured mouse movement was wrong");
     QTest::mousePress(&window, Qt::RightButton, {}, center + QPoint(7, -5));
-    require(QTest::qWaitFor([&] { return std::ranges::any_of(mice, [](auto &m) {
-        return m.kind == CAFE_UI_MOUSE_BUTTON && m.button == 2 && m.down;
-    }); }), "mouse button press was lost");
+    require(QTest::qWaitFor([&] {
+                return std::ranges::any_of(
+                    mice, [](auto &m) { return m.kind == CAFE_UI_MOUSE_BUTTON && m.button == 2 && m.down; });
+            }),
+            "mouse button press was lost");
     view.setFocus(false);
-    require(QTest::qWaitFor([&] { return std::ranges::any_of(mice, [](auto &m) {
-        return m.kind == CAFE_UI_MOUSE_CAPTURED && !m.down;
-    }); }), "mouse remained captured after focus left");
+    require(QTest::qWaitFor([&] {
+                return std::ranges::any_of(mice, [](auto &m) { return m.kind == CAFE_UI_MOUSE_CAPTURED && !m.down; });
+            }),
+            "mouse remained captured after focus left");
 
-    require(std::ranges::any_of(mice, [](auto &m) {
-        return m.kind == CAFE_UI_MOUSE_BUTTON && m.button == 2 && !m.down;
-    }), "focus loss left a button held");
+    require(
+        std::ranges::any_of(mice, [](auto &m) { return m.kind == CAFE_UI_MOUSE_BUTTON && m.button == 2 && !m.down; }),
+        "focus loss left a button held");
     QTest::mouseRelease(&window, Qt::RightButton, {}, center);
     mice.clear();
     QTest::mouseMove(&window, {120, 90});
@@ -183,9 +194,10 @@ int main(int argc, char **argv) {
     QCoreApplication::processEvents();
     require(mice.empty(), "the menu sent mouse input to the guest");
     view.forceActiveFocus();
-    require(QTest::qWaitFor([&] { return std::ranges::any_of(mice, [](auto &m) {
-        return m.kind == CAFE_UI_MOUSE_CAPTURED && m.down;
-    }); }), "the guest did not regain mouse capture");
+    require(QTest::qWaitFor([&] {
+                return std::ranges::any_of(mice, [](auto &m) { return m.kind == CAFE_UI_MOUSE_CAPTURED && m.down; });
+            }),
+            "the guest did not regain mouse capture");
 
     // Stop and a different game transition through the same window and view.
     guest_visible = false;

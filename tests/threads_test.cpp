@@ -5,8 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <dirent.h>
-#include <latch>
 #include <fstream>
+#include <latch>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -182,13 +182,14 @@ void wait_forever(PPCContext *c) {
 
 ppc_func_t *ppc_lookup(uint32_t addr) {
     switch (addr) {
-    case kFault: return [](PPCContext *) {
-        sched_enter();
-        interrupts_block();
-        sched_leave();
-        fault_test_read(current_process().mem);
-        abort();
-    };
+    case kFault:
+        return [](PPCContext *) {
+            sched_enter();
+            interrupts_block();
+            sched_leave();
+            fault_test_read(current_process().mem);
+            abort();
+        };
     case kReturn: return [](PPCContext *c) { c->r[3] = 0; };
     case kGetTime: return get_time;
     case kAlarmCallback: return alarm_callback;
@@ -231,8 +232,9 @@ struct TestProcess {
     RecompBundle bundle{};
     GuestThread main;
     explicit TestProcess(uint64_t address = 0) {
-        process.mem = (uint8_t *)mmap((void *)address, 1ull << 32, PROT_READ | PROT_WRITE,
-                                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+        process.mem =
+            (uint8_t *)mmap((void *)address, 1ull << 32, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
         if (process.mem == MAP_FAILED) abort();
         process.bundle = &bundle;
         process.system_arena.base = 0x40000000;
@@ -358,7 +360,8 @@ bool test_affinity_of_running_thread() {
     // there makes an unguarded yield_to_interrupt hand the thread's core away.
     GuestThread interrupter;
     interrupter.priority = 0;
-    GuestThread **before_slots = reinterpret_cast<GuestThread **>(reinterpret_cast<uintptr_t>(g_core_interrupters) - sizeof(GuestThread *));
+    GuestThread **before_slots =
+        reinterpret_cast<GuestThread **>(reinterpret_cast<uintptr_t>(g_core_interrupters) - sizeof(GuestThread *));
     GuestThread *saved = *before_slots;
     *before_slots = &interrupter;
     tls_thread = &running;
@@ -685,10 +688,11 @@ bool test_periodic_alarm() {
     uint64_t next = g_tables->alarms[kAlarm].deadline;
     test.call(impl_OSCancelAlarm, kAlarm);
     test.leave();
-    bool aligned = first == kNow + 500, once = fires == 1, moved = next == first + 6 * kPeriod, precise = g_alarm_slack == 1;
+    bool aligned = first == kNow + 500, once = fires == 1, moved = next == first + 6 * kPeriod,
+         precise = g_alarm_slack == 1;
     if (!aligned || !once || !moved || !precise)
-        fprintf(stderr, "periodic alarm: first %llu, fires %d, next %llu, timer slack %d ns\n", (unsigned long long)first,
-                fires, (unsigned long long)next, (int)g_alarm_slack);
+        fprintf(stderr, "periodic alarm: first %llu, fires %d, next %llu, timer slack %d ns\n",
+                (unsigned long long)first, fires, (unsigned long long)next, (int)g_alarm_slack);
     return aligned && once && moved && precise;
 }
 
@@ -774,13 +778,16 @@ bool test_display_exit() {
     TestProcess test;
     static std::atomic<bool> wake, finished;
     test.enter();
-    start_host_worker("display test", [](Process *p) {
-        wake.wait(false);
-        finished = p->exiting.load();
-    }, [](Process *) {
-        wake = true;
-        wake.notify_one();
-    });
+    start_host_worker(
+        "display test",
+        [](Process *p) {
+            wake.wait(false);
+            finished = p->exiting.load();
+        },
+        [](Process *) {
+            wake = true;
+            wake.notify_one();
+        });
     test.leave();
     // A paused guest that never answers EXIT must not keep the window open indefinitely, whoever paused it.
     guest_set_paused(true);
@@ -788,7 +795,8 @@ bool test_display_exit() {
     g_power_off_title = &test.process;
     static const auto start = std::chrono::steady_clock::now();
     std::atexit([] {
-        if (!finished || !host_workers.empty() || std::chrono::steady_clock::now() - start < std::chrono::seconds(1)) _exit(1);
+        if (!finished || !host_workers.empty() || std::chrono::steady_clock::now() - start < std::chrono::seconds(1))
+            _exit(1);
     });
     threads_run_display();
     return false;
@@ -821,8 +829,8 @@ bool test_exited_process_threads() {
     size_t threads = g_tables.of(test.process).threads.size();
     sched_leave();
     if (running != before + 2 || after != before || threads)
-        fprintf(stderr, "exited process: host threads %d, then %d, then %d; guest threads left %zu\n", before,
-                running, after, threads);
+        fprintf(stderr, "exited process: host threads %d, then %d, then %d; guest threads left %zu\n", before, running,
+                after, threads);
     return running == before + 2 && after == before && !threads;
 }
 
@@ -1016,8 +1024,7 @@ int main() {
     bool signal_reset = run(test_signal_then_reset);
     bool signal_kept = run(test_signal_all_then_signal_and_reset) && run(test_signal_keeps_its_waiter) &&
                        run(test_init_with_released_waiter) && run(test_timed_out_wait) &&
-                       run(test_expired_wait_takes_no_signal) &&
-                       run(test_signal_wakes_by_priority);
+                       run(test_expired_wait_takes_no_signal) && run(test_signal_wakes_by_priority);
     bool signal_none = run(test_signal_all_without_waiters);
     bool mutexes = run(test_mutexes_of_ended_threads);
     bool alarm = run(test_periodic_alarm);
@@ -1026,6 +1033,8 @@ int main() {
     bool paused = run(test_pause_resume_and_exit);
     bool band = run(test_coreinit_system_thread_band) && run(test_coreinit_system_thread_entry);
     bool capacity = run(test_queue_capacity);
-    if (!capacity || !interrupts || !affinity || !suspend || !signal_all || !signal_twice || !signal_reset || !signal_kept || !signal_none || !mutexes || !alarm || !rearmed || !exited || !paused || !band) return 1;
+    if (!capacity || !interrupts || !affinity || !suspend || !signal_all || !signal_twice || !signal_reset ||
+        !signal_kept || !signal_none || !mutexes || !alarm || !rearmed || !exited || !paused || !band)
+        return 1;
     puts("threads_test: ok");
 }

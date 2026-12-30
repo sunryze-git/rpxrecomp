@@ -114,11 +114,7 @@ def holds_git_checkout(root: Path) -> bool:
 
 
 def scan_tmp_dirs(
-    tmp_root: Path,
-    patterns: tuple[str, ...],
-    min_age_seconds: float,
-    now: float | None = None,
-    uid: int | None = None,
+    tmp_root: Path, patterns: tuple[str, ...], min_age_seconds: float, now: float | None = None, uid: int | None = None
 ) -> list[TmpCandidate]:
     """Find top-level directories under tmp_root matching patterns and classify them."""
     if now is None:
@@ -175,11 +171,7 @@ def parse_worktree_porcelain(output: str) -> list[WorktreeInfo]:
         if current_path is not None:
             worktrees.append(
                 WorktreeInfo(
-                    path=current_path,
-                    branch=branch,
-                    locked=locked,
-                    prunable=prunable,
-                    is_main=len(worktrees) == 0,
+                    path=current_path, branch=branch, locked=locked, prunable=prunable, is_main=len(worktrees) == 0
                 )
             )
         current_path = None
@@ -208,10 +200,7 @@ def parse_worktree_porcelain(output: str) -> list[WorktreeInfo]:
 
 def list_git_worktrees(repo: Path) -> list[WorktreeInfo]:
     proc = subprocess.run(
-        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
-        capture_output=True,
-        text=True,
-        check=False,
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"], capture_output=True, text=True, check=False
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git worktree list failed: {proc.stderr.strip()}")
@@ -346,9 +335,7 @@ def scan_worktrees(
         newest_mtime = worktree_activity_mtime(wt.path)
         age = max(0.0, now - newest_mtime)
         if age < min_age_seconds:
-            candidates.append(
-                WorktreeCandidate(wt, size_bytes, age, "skip", f"recent ({format_age(age)} old)")
-            )
+            candidates.append(WorktreeCandidate(wt, size_bytes, age, "skip", f"recent ({format_age(age)} old)"))
             continue
 
         detail = f"clean, stale ({format_age(age)} old)"
@@ -370,8 +357,12 @@ def apply_tmp_removals(candidates: list[TmpCandidate], uid: int | None = None) -
             continue
         try:
             st = os.lstat(cand.path)
-            if (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid
-                    or holds_git_checkout(cand.path)):
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != uid
+                or holds_git_checkout(cand.path)
+            ):
                 errors.append(f"{cand.path}: skipped (changed before removal)")
                 continue
             shutil.rmtree(cand.path)
@@ -417,14 +408,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Report what would be removed without deleting anything (default).",
+        "--dry-run", action="store_true", help="Report what would be removed without deleting anything (default)."
     )
     mode.add_argument(
-        "--apply",
-        action="store_true",
-        help="Actually delete stale scratch directories and remove clean worktrees.",
+        "--apply", action="store_true", help="Actually delete stale scratch directories and remove clean worktrees."
     )
     parser.add_argument(
         "--min-age-hours",
@@ -445,26 +432,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Glob pattern under --tmp-root to match (repeatable; default: rpx*, low60.*).",
     )
     parser.add_argument(
-        "--repo",
-        type=Path,
-        default=REPO,
-        help=f"Git repository path for worktree cleanup (default: {REPO}).",
+        "--repo", type=Path, default=REPO, help=f"Git repository path for worktree cleanup (default: {REPO})."
     )
-    parser.add_argument(
-        "--no-tmp",
-        action="store_true",
-        help="Skip scanning /tmp scratch directories.",
-    )
-    parser.add_argument(
-        "--no-worktrees",
-        action="store_true",
-        help="Skip scanning git worktrees.",
-    )
-    parser.add_argument(
-        "--skip-gh",
-        action="store_true",
-        help="Skip querying GitHub CLI for open PR branches.",
-    )
+    parser.add_argument("--no-tmp", action="store_true", help="Skip scanning /tmp scratch directories.")
+    parser.add_argument("--no-worktrees", action="store_true", help="Skip scanning git worktrees.")
+    parser.add_argument("--skip-gh", action="store_true", help="Skip querying GitHub CLI for open PR branches.")
     return parser
 
 

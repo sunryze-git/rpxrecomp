@@ -56,9 +56,7 @@ struct ReflectedSpirvModule {
 ReflectedSpirvModule reflect_spirv_module(std::span<const uint32_t> words);
 
 // Verifies reflected SPIR-V layout, bindings, alignments, spec IDs, and stage IO against gx2_shader_abi.h.
-bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diagnostic,
-                      const VsReflection *vs_ref = nullptr,
-                      const PsReflection *ps_ref = nullptr,
-                      const KernelRecipe *kernel_ref = nullptr);
+bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diagnostic, const VsReflection *vs_ref = nullptr,
+                      const PsReflection *ps_ref = nullptr, const KernelRecipe *kernel_ref = nullptr);
 
 } // namespace gx2::abi

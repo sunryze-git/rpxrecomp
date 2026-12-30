@@ -18,21 +18,40 @@ def measure(args, name, emitter, number, state, cache):
     stem = out / cfg / name
     if stem.with_suffix(".log").exists():
         raise FileExistsError(stem)
-    env = dict(os.environ, MESA_SHADER_CACHE_DIR=str(cache.resolve()), RECOMP_CONFORMANCE_PROFILE="1",
-               RECOMP_LATTE_FRAME_STATS="1")
+    env = dict(
+        os.environ,
+        MESA_SHADER_CACHE_DIR=str(cache.resolve()),
+        RECOMP_CONFORMANCE_PROFILE="1",
+        RECOMP_LATTE_FRAME_STATS="1",
+    )
     env.pop("RECOMP_CONFORMANCE_TIMINGS", None)
     if name in ("alu", "tex_address", "tex_filter", "tex_format", "tex_inst"):
         env["RECOMP_CONFORMANCE_TIMINGS"] = "1"
-    cmd = [sys.executable, Path(__file__).with_name("run_host.py"), args.binary, args.console, out,
-           "--console", args.console, "--driver", args.driver + "=" + args.icd, "--emitter", emitter, "--suite", name]
+    cmd = [
+        sys.executable,
+        Path(__file__).with_name("run_host.py"),
+        args.binary,
+        args.console,
+        out,
+        "--console",
+        args.console,
+        "--driver",
+        args.driver + "=" + args.icd,
+        "--emitter",
+        emitter,
+        "--suite",
+        name,
+    ]
     start = time.monotonic_ns()
     subprocess.run(cmd, env=env, check=True, stdout=sys.stderr)
     elapsed = time.monotonic_ns() - start
     hashes = [digest(stem.with_suffix(ext)) for ext in (".result", ".notes")]
     if hashes != args.reference[cfg][name]:
         raise ValueError(f"{stem}: result or notes differ from the frozen run")
-    print(json.dumps(dict(config=cfg, suite=name, round=number, cache=state, elapsed_ns=elapsed,
-                          hashes=hashes)), flush=True)
+    print(
+        json.dumps(dict(config=cfg, suite=name, round=number, cache=state, elapsed_ns=elapsed, hashes=hashes)),
+        flush=True,
+    )
 
 
 def main():

@@ -8,8 +8,20 @@ from pathlib import Path
 from functional import HARDWARE_DRIVERS, PASS
 
 
-FIELDS = ["config", "suite", "index", "category", "name", "before", "after", "state",
-          "fixed_samples", "lost_samples", "changed_misses", "new_notes"]
+FIELDS = [
+    "config",
+    "suite",
+    "index",
+    "category",
+    "name",
+    "before",
+    "after",
+    "state",
+    "fixed_samples",
+    "lost_samples",
+    "changed_misses",
+    "new_notes",
+]
 VERDICTS = ["Exact match", "Equivalent", "Review", "Mismatch", "Blocked"]
 RANK = {verdict: rank for rank, verdict in enumerate(VERDICTS)}
 
@@ -39,22 +51,26 @@ def summary(title, rows):
     gained = sum(row["before"] not in PASS and row["after"] in PASS for row in cases)
     lost = sum(row["before"] in PASS and row["after"] not in PASS for row in cases)
     verdict_counts = Counter(row["after"] for row in cases)
-    totals = {key: sum(int(row[key]) for row in rows)
-              for key in ("fixed_samples", "lost_samples", "changed_misses", "new_notes")}
+    totals = {
+        key: sum(int(row[key]) for row in rows)
+        for key in ("fixed_samples", "lost_samples", "changed_misses", "new_notes")
+    }
     bars = "".join(
         f'<div class="barrow"><span>{_cell(v)}</span><div class="track"><i class="v{RANK[v]}" '
         f'style="width:{(100 * verdict_counts[v] / max(1, len(cases))):.1f}%"></i></div>'
-        f'<b>{verdict_counts[v]}</b></div>' for v in reversed(VERDICTS))
+        f"<b>{verdict_counts[v]}</b></div>"
+        for v in reversed(VERDICTS)
+    )
     configs = ", ".join(sorted({row["config"] for row in rows}))
-    return f'''<h2>{title}</h2><div class="muted">{len(cases)} cases · {len(rows)} recorded rows · {_cell(configs)}</div>
+    return f"""<h2>{title}</h2><div class="muted">{len(cases)} cases · {len(rows)} recorded rows · {_cell(configs)}</div>
 <section class="cards">
-<div class="card"><strong>{totals['fixed_samples']}</strong><span>Fixed samples</span></div>
-<div class="card"><strong>{totals['lost_samples']}</strong><span>Lost samples</span></div>
-<div class="card"><strong>{totals['changed_misses']}</strong><span>Changed misses for review</span></div>
-<div class="card"><strong>{totals['new_notes']}</strong><span>New notes</span></div></section>
+<div class="card"><strong>{totals["fixed_samples"]}</strong><span>Fixed samples</span></div>
+<div class="card"><strong>{totals["lost_samples"]}</strong><span>Lost samples</span></div>
+<div class="card"><strong>{totals["changed_misses"]}</strong><span>Changed misses for review</span></div>
+<div class="card"><strong>{totals["new_notes"]}</strong><span>New notes</span></div></section>
 <section class="grid"><div class="panel"><h2>Worst verdict per case</h2>{bars}</div>
 <div class="panel"><h2>Functional passes</h2><p>Passing cases across the selected configurations changed from {before} to {after}. Functional gains: {gained}. Functional losses: {lost}.</p>
-<p>Sample counts track exact differences for each configuration, including equivalent results.</p></div></section>'''
+<p>Sample counts track exact differences for each configuration, including equivalent results.</p></div></section>"""
 
 
 def write_report(folder: Path, rows: list[dict], complete: bool, excluded=()):
@@ -79,15 +95,19 @@ def write_report(folder: Path, rows: list[dict], complete: bool, excluded=()):
     sections = summary("Hardware", devices) if devices else ""
     if diagnostics:
         sections += summary("Software diagnostics", diagnostics)
-    scope = ("Complete for the selected configurations and suites." if complete else
-             "Partial coverage. Only recorded configurations and suites are included. "
-             "Unrecorded cases are not counted as passing.")
+    scope = (
+        "Complete for the selected configurations and suites."
+        if complete
+        else "Partial coverage. Only recorded configurations and suites are included. "
+        "Unrecorded cases are not counted as passing."
+    )
     if excluded:
         scope += " Excluded " + ", ".join(f"{name}:{index}" for name, index in sorted(excluded)) + "."
     head = "".join(f"<th>{_cell(field.replace('_', ' ').title())}</th>" for field in FIELDS)
-    body = "".join("<tr>" + "".join(f'<td>{_cell(row[field])}</td>' for field in FIELDS) + "</tr>"
-                   for row in normalized)
-    document = f'''<!doctype html>
+    body = "".join(
+        "<tr>" + "".join(f"<td>{_cell(row[field])}</td>" for field in FIELDS) + "</tr>" for row in normalized
+    )
+    document = f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Functional regression report</title>
 <style>
@@ -109,5 +129,5 @@ th,td{{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line)}}th{
 <div class="scope">{_cell(scope)}</div>{sections}
 <input id="q" class="search" type="search" placeholder="Search cases, suites, configurations…" aria-label="Search cases">
 <div class="tablewrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div></main>
-<script>document.getElementById('q').addEventListener('input',e=>{{const q=e.target.value.toLowerCase();document.querySelectorAll('tbody tr').forEach(r=>r.hidden=!r.textContent.toLowerCase().includes(q))}})</script></html>'''
+<script>document.getElementById('q').addEventListener('input',e=>{{const q=e.target.value.toLowerCase();document.querySelectorAll('tbody tr').forEach(r=>r.hidden=!r.textContent.toLowerCase().includes(q))}})</script></html>"""
     (folder / "progress.html").write_text(document, encoding="utf-8")

@@ -2,11 +2,11 @@
 // where a SOCKET is kept in an int (its handle values are small) and errors are read as errno values.
 #pragma once
 #ifdef _WIN32
-#include <winsock2.h>
-#include <mswsock.h>
-#include <ws2tcpip.h>
 #include <cerrno>
 #include <cstdint>
+#include <mswsock.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #define ESHUTDOWN WSAESHUTDOWN
 #define EHOSTDOWN WSAEHOSTDOWN
 // Windows raises no SIGPIPE, and host sockets are always non-blocking.
@@ -137,7 +137,8 @@ inline int poll(pollfd *fds, size_t count, int timeout_ms) {
     }
     for (size_t i = 0; i < count; i++) {
         const short asked = fds[i].events;
-        fds[i].events = (asked & ~(POLLIN | POLLPRI)) | (asked & POLLIN ? POLLRDNORM : 0) | (asked & POLLPRI ? POLLRDBAND : 0);
+        fds[i].events =
+            (asked & ~(POLLIN | POLLPRI)) | (asked & POLLIN ? POLLRDNORM : 0) | (asked & POLLPRI ? POLLRDBAND : 0);
     }
     const int ready = WSAPoll(fds, (ULONG)count, timeout_ms);
     const auto posix = [](short events) {

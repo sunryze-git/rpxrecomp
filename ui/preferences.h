@@ -16,8 +16,8 @@ class Preferences : public QObject {
     QML_SINGLETON
     // Every setting by its name: display (gamepad, arrangement, swapScreens, gamepadSize, scaling, antialiasing,
     // sharpening, brightness, contrast, saturation, fullscreen),
-    // graphics (rendererMode, resolutionScale, anisotropy, vsync, performanceOverlay and the overlay* items it shows: Fps,
-    // FrameTime, Lows, Graph, Gpu, Details, and Corner as 0 to 3 from the top left clockwise), audio, controls,
+    // graphics (rendererMode, resolutionScale, anisotropy, vsync, performanceOverlay and the overlay* items it shows:
+    // Fps, FrameTime, Lows, Graph, Gpu, Details, and Corner as 0 to 3 from the top left clockwise), audio, controls,
     // keyboard ("bind.a" and so on, a Qt::Key), appearance, engine and debug.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
     // The values that single games have of their own (rendererMode, resolutionScale, exactMultiplyAdd,
@@ -131,5 +131,6 @@ private:
     QString running_title, started_title;
     int place_tab = 0;
     QString place_title;
-    bool menu_open = false, app_active = true, capture = false, controller_input = false, pointer_input = false, setup_dismissed = false;
+    bool menu_open = false, app_active = true, capture = false, controller_input = false, pointer_input = false,
+         setup_dismissed = false;
 };

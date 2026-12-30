@@ -37,7 +37,8 @@ private:
             return;
         }
         asking = true;
-        auto *reply = new QDBusPendingCallWatcher(bus.asyncCall(call("Inhibit") << "Cafe" << "A game is running"), &context);
+        auto *reply =
+            new QDBusPendingCallWatcher(bus.asyncCall(call("Inhibit") << "Cafe" << "A game is running"), &context);
         QObject::connect(reply, &QDBusPendingCallWatcher::finished, &context, [this, reply] {
             reply->deleteLater();
             asking = false;

@@ -75,7 +75,7 @@ def check_depth(folder):
         z = 0.5 * (m["clip_z"] + 1)
         for i in range(1024):
             expected = (i % 32 + 0.5, i // 32 + 0.5, z, 1)
-            if words[4*i:4*i+4] != tuple(map(l.f32, expected)):
+            if words[4 * i : 4 * i + 4] != tuple(map(l.f32, expected)):
                 raise ValueError(f"{m['name']}: unexpected position at pixel {i}")
 
 
@@ -91,7 +91,7 @@ def packed_control(fmt, color):
         bits = r | g << 10 | b << 20 | a << 30 if fmt == 0x19 else a | b << 2 | g << 12 | r << 22
         return struct.pack("<I", bits)
     if fmt == 0x41A:
-        color = [1.055 * c**(1 / 2.4) - 0.055 if c else 0 for c in color[:3]] + [color[3]]
+        color = [1.055 * c ** (1 / 2.4) - 0.055 if c else 0 for c in color[:3]] + [color[3]]
     scale = {0x1A: 255, 0x21A: 127, 0x41A: 255, 0x1F: 65535}[fmt]
     return struct.pack("<4H" if scale == 65535 else "<4B", *(round(c * scale) for c in color))
 

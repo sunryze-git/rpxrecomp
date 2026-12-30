@@ -15,8 +15,9 @@ extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) {
 // Integer loads would turn a NaN that may differ into a number, so their rounds start without any.
 static bool numbers;
 static uint32_t any_single() {
-    static const uint32_t edges[] = {0, 0x80000000, 1, 0x80000001, 0x7fffff, 0x800000, 0x80800000, 0x3f800000,
-        0xbf800000, 0x3f800001, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc01234};
+    static const uint32_t edges[] = {0,          0x80000000, 1,          0x80000001, 0x7fffff,   0x800000,
+                                     0x80800000, 0x3f800000, 0xbf800000, 0x3f800001, 0x7f7fffff, 0x7f800000,
+                                     0xff800000, 0x7fc00000, 0x7f800001, 0xffc01234};
     const uint32_t kind = next() % 4;
     // Mostly numbers of similar size, so that results are finite and round.
     return kind == 0 ? edges[next() % 16] : kind == 1 ? next() : (next() & 0x81ffffff) | 0x3e000000;
@@ -81,8 +82,8 @@ static bool run_random(const Program &program, unsigned round) {
     }
     if (ok) return true;
     fprintf(stderr, "program %05x round %u differs (recompiled, then reference)\n", program.entry, round);
-    fprintf(stderr, "fpscr %08x %08x, cr0 %x %x, r3 %x %x, gathers %u %u\n", a.fpscr, b.fpscr, a.cr[0], b.cr[0],
-            a.r[3], b.r[3], gathers[0], gathers[1]);
+    fprintf(stderr, "fpscr %08x %08x, cr0 %x %x, r3 %x %x, gathers %u %u\n", a.fpscr, b.fpscr, a.cr[0], b.cr[0], a.r[3],
+            b.r[3], gathers[0], gathers[1]);
     for (unsigned i = 1; i < 6; i++) {
         fprintf(stderr, "f%u %a %a, %a %a, from %a %a\n", i, a.f[i], a.p1[i], b.f[i], b.p1[i], start.f[i], start.p1[i]);
     }
@@ -90,10 +91,10 @@ static bool run_random(const Program &program, unsigned round) {
     return false;
 }
 
-#define CHECK(condition)                              \
-    if (!(condition)) {                               \
+#define CHECK(condition)                               \
+    if (!(condition)) {                                \
         fprintf(stderr, "not true: %s\n", #condition); \
-        return 1;                                     \
+        return 1;                                      \
     }
 
 int main() {

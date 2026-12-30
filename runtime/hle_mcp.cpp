@@ -1,6 +1,6 @@
 // MCP (title and system management through IOSU) of a North American console. The simulated
-// system has internal storage only and no USB storage. The installed titles are those in the NAND's sys/title and usr/title
-// that have a code/app.xml. Title copy, delete and install operations report errors.
+// system has internal storage only and no USB storage. The installed titles are those in the NAND's sys/title and
+// usr/title that have a code/app.xml. Title copy, delete and install operations report errors.
 #include "fs.h"
 #include "runtime.h"
 #include "ucdb.h"
@@ -92,7 +92,8 @@ void write_entry(uint32_t entry, const Title &title) {
 }
 
 // Writes the titles that match into the list (count, list, size in bytes) and returns how many.
-template <typename Match> uint32_t title_list(uint32_t count_ptr, uint32_t list, uint32_t size, Match match) {
+template<typename Match>
+uint32_t title_list(uint32_t count_ptr, uint32_t list, uint32_t size, Match match) {
     uint32_t count = 0;
     for (const Title &title : installed_titles()) {
         if (!match(title)) continue;

@@ -1,4 +1,5 @@
 """Measure the bundle submake, preserving GNU make's parallel jobserver."""
+
 import json
 import os
 from pathlib import Path
@@ -17,8 +18,7 @@ def main():
     header = (Path(runtime) / "recomp_abi.h").read_text()
     abi = int(re.search(r"^#define RECOMP_ABI_VERSION (\d+)", header, re.M)[1])
     version = subprocess.check_output([*shlex.split(clang), "--version"], text=True).splitlines()[0]
-    config = dict(abi_version=abi, compiler=clang, version=version, target=machine, opt=opt, march=march,
-                  mem_base=base)
+    config = dict(abi_version=abi, compiler=clang, version=version, target=machine, opt=opt, march=march, mem_base=base)
     previous = {}
     if manifest.exists():
         previous = json.loads(manifest.read_text())
@@ -57,8 +57,9 @@ def main():
     stat = bundle.stat()
     if previous.get("mtime_ns") == stat.st_mtime_ns:
         return
-    config.update(wall_s=round(elapsed, 4), max_child_rss_kib=usage.ru_maxrss,
-                  bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    config.update(
+        wall_s=round(elapsed, 4), max_child_rss_kib=usage.ru_maxrss, bytes=stat.st_size, mtime_ns=stat.st_mtime_ns
+    )
     if "RPX_CODE_MODS" in os.environ:
         config["code_mods"] = os.environ["RPX_CODE_MODS"]
     try:

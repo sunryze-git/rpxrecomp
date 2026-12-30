@@ -35,7 +35,7 @@ inline bool set_data_format(Stream &stream, uint32_t format) {
 
 // Streams of a fetch shader: vertex-fetch instructions.
 inline void read_fetch_program(uint32_t program, uint32_t size, std::vector<Stream> &streams,
-                        const ShaderRegisters *regs, bool &unsupported_fetch) {
+                               const ShaderRegisters *regs, bool &unsupported_fetch) {
     // The most the command processor takes for a program, and inside guest memory.
     if (size > 0x80000 || uint64_t(program) + size > (1ull << 32)) return;
     const uint8_t *base = MEM(program);
@@ -105,8 +105,9 @@ inline void read_fetch_program(uint32_t program, uint32_t size, std::vector<Stre
                         if (!stream.divisor) stream.divisor = UINT32_MAX;
                     }
                     if (type != (component ? 1u : 0u))
-                        stream.index_offset = type == 0 ? abi::FetchIndexOffset::BaseVertex :
-                            type == 1 ? abi::FetchIndexOffset::StartInstance : abi::FetchIndexOffset::None;
+                        stream.index_offset = type == 0   ? abi::FetchIndexOffset::BaseVertex
+                                              : type == 1 ? abi::FetchIndexOffset::StartInstance
+                                                          : abi::FetchIndexOffset::None;
                 }
                 stream.integer = number_format == 1;
                 stream.scaled = number_format == 2;
@@ -120,7 +121,8 @@ inline void read_fetch_program(uint32_t program, uint32_t size, std::vector<Stre
                 for (int k = 0; k < 4; k++) stream.select[k] = (uint8_t)std::min<uint32_t>((v1 >> (9 + 3 * k)) & 7, 5);
                 // Paired color fetches take three bytes of the word and supply zero for W.
                 if (low_byte) {
-                    for (auto &sel : stream.select) if (sel < 4) sel = 0;
+                    for (auto &sel : stream.select)
+                        if (sel < 4) sel = 0;
                 } else if (paired) {
                     for (auto &sel : stream.select) {
                         if (sel == 3) sel = 4;
@@ -140,7 +142,8 @@ inline void read_fetch_program(uint32_t program, uint32_t size, std::vector<Stre
 inline std::vector<Stream> read_streams(const State &state, bool &unsupported_fetch) {
     std::vector<Stream> streams;
     uint32_t shader = state.fetch_shader;
-    if (state.shader_regs) read_fetch_program(shader, state.shader_regs->fs_size, streams, state.shader_regs, unsupported_fetch);
+    if (state.shader_regs)
+        read_fetch_program(shader, state.shader_regs->fs_size, streams, state.shader_regs, unsupported_fetch);
     else read_fetch_program(ld32(shader + 0x0C), ld32(shader + 0x08), streams, nullptr, unsupported_fetch);
     return streams;
 }

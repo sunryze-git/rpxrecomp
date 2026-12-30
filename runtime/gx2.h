@@ -1,13 +1,13 @@
 // GX2 state shared between the command layer and the renderer.
 #pragma once
-#include <optional>
-#include <span>
 #include "display.h"
 #include "gx2_shader.h"
 #include "latte_render.h"
 #include "runtime.h"
 #include <cstring>
 #include <filesystem>
+#include <optional>
+#include <span>
 #include <vector>
 
 namespace gx2 {
@@ -53,7 +53,8 @@ inline bool in_limits(const ColorBuffer &b) { return in_limits(b.surface) && b.v
 inline bool in_limits(const DepthBuffer &b) { return in_limits(b.surface); }
 inline bool in_limits(const Texture &t) { return in_limits(t.surface); }
 // Copies a guest descriptor, so that another core cannot change it after this check.
-template <typename T> bool load_surface(uint32_t address, T &out) {
+template<typename T>
+bool load_surface(uint32_t address, T &out) {
     std::memcpy(&out, host(address), sizeof out);
     return in_limits(out);
 }
@@ -69,7 +70,7 @@ struct Binding {
 };
 
 struct StreamOut {
-    Binding buffers[4]{}; // remaining byte range, stride in dwords
+    Binding buffers[4]{};  // remaining byte range, stride in dwords
     uint32_t written[4]{}; // dwords appended by this draw
     uint32_t primitives_needed = 0, primitives_written = 0;
     bool rasterize = true;
@@ -111,7 +112,7 @@ struct ShaderRegisters {
     uint32_t sample_log2 = 0;
     uint32_t sample_mask = ~0u;
     uint32_t base_vertex = 0, start_instance = 0, step_rates[2]{};
-    std::array<uint16_t,16> attrib_formats{};
+    std::array<uint16_t, 16> attrib_formats{};
     StreamOut *stream_out = nullptr;
     const Geometry *geometry = nullptr;
     RingStage ring_stage = RingStage::None;
@@ -221,19 +222,21 @@ SliceGroup slice_group(uint32_t tile_mode, uint32_t bpp, uint32_t slice);
 void calc_surface(Surface &surface);
 // Reads one slice of one mip level out of its tiled layout into rows of elements.
 // Width and height are returned in elements.
-std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height);
+std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width,
+                                uint32_t &height);
 struct LevelRows {
     uint32_t first = 0, end = UINT32_MAX;
 };
 // Rows of a slice touched by a byte range relative to the start of the level.
 LevelRows level_rows(const Surface &surface, uint32_t level, uint32_t slice, uint32_t offset, uint32_t size);
-std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height,
-                                bool depth_order, LevelRows rows = {});
-void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t level, uint32_t slice,
-                     uint32_t &width, uint32_t &height, bool depth_order = false, LevelRows rows = {});
+std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width,
+                                uint32_t &height, bool depth_order, LevelRows rows = {});
+void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width,
+                     uint32_t &height, bool depth_order = false, LevelRows rows = {});
 // The reverse: stores rows of elements into the surface's tiled layout.
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data);
-void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order);
+void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data,
+                 bool depth_order);
 
 struct OcclusionSample {
     uint64_t work = 0;
@@ -253,7 +256,7 @@ struct Backend {
     virtual void clear_color(uint32_t buffer, const float rgba[4]) = 0;
     virtual void clear_depth(uint32_t buffer, float depth, uint32_t stencil, uint32_t mode) = 0;
     virtual void invalidate(uint32_t mode, uint32_t addr, uint32_t size) = 0;
-    virtual void invalidate_texture_cache() { invalidate(kInvalidateTexture,0,UINT32_MAX); }
+    virtual void invalidate_texture_cache() { invalidate(kInvalidateTexture, 0, UINT32_MAX); }
     // A bounded flush of guest memory for caches that are not textures or render targets.
     virtual void invalidate_host_range(uint32_t, uint32_t) {}
     virtual void begin_batch(bool = false) {}
@@ -263,7 +266,9 @@ struct Backend {
     virtual void scan_surface(const Surface &, display::Output, uint32_t, uint32_t, bool = false) {}
     virtual bool resolve_color(const Surface &, const Surface &, uint32_t, uint32_t) { return false; }
     virtual bool copy_depth(const Surface &, uint32_t, const Surface &, uint32_t, uint32_t,
-                            const std::array<uint32_t, 4> &) { return false; }
+                            const std::array<uint32_t, 4> &) {
+        return false;
+    }
     virtual void store_color_range(uint32_t, uint32_t) {}
     virtual void store_surface(const Surface &) {}
     virtual void store_surfaces(uint32_t, uint32_t) {}
@@ -286,7 +291,7 @@ struct Backend {
     virtual bool clear_depth_surface(const Surface &, uint32_t, float, uint32_t, uint32_t) { return false; }
     virtual void discard_surfaces(uint32_t, uint32_t) {}
     virtual std::vector<Surface> acquire_surfaces(uint32_t address, uint32_t size) {
-        discard_surfaces(address,size);
+        discard_surfaces(address, size);
         return {};
     }
     virtual void release_process(Process &) {}

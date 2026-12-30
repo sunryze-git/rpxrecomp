@@ -22,9 +22,10 @@ class RenderLock {
         return true;
     }
     void enter() {
-        owner.store(thread_tag(),std::memory_order_relaxed);
+        owner.store(thread_tag(), std::memory_order_relaxed);
         depth = 1;
     }
+
 public:
     RenderLock() = default;
     RenderLock(const RenderLock &) = delete;
@@ -42,7 +43,7 @@ public:
     }
     void unlock() {
         if (--depth) return;
-        owner.store(nullptr,std::memory_order_relaxed);
+        owner.store(nullptr, std::memory_order_relaxed);
         mutex.unlock();
     }
 };

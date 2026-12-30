@@ -25,10 +25,11 @@ inline std::string bundle_architecture_error(const std::string &path) {
 #endif
         if (read && !std::memcmp(header.e_ident, ELFMAG, SELFMAG) && header.e_ident[EI_CLASS] == ELFCLASS64 &&
             header.e_ident[EI_DATA] == ELFDATA2LSB && header.e_type == ET_DYN && header.e_machine != host) {
-            const char *target = header.e_machine == EM_AARCH64 ? "ARM64" :
-                                 header.e_machine == EM_X86_64 ? "x86-64" : "another architecture";
-            return path + " was built for " + target + ", this host is " +
-                   (host == EM_AARCH64 ? "ARM64" : "x86-64") + ". Rebuild this bundle.";
+            const char *target = header.e_machine == EM_AARCH64  ? "ARM64"
+                                 : header.e_machine == EM_X86_64 ? "x86-64"
+                                                                 : "another architecture";
+            return path + " was built for " + target + ", this host is " + (host == EM_AARCH64 ? "ARM64" : "x86-64") +
+                   ". Rebuild this bundle.";
         }
     }
 #endif
@@ -45,8 +46,8 @@ inline std::string bundle_status(const std::string &path) {
     bool parsed = std::fscanf(file, " { \"abi_version\" : %u", &abi) == 1;
     std::fclose(file);
     if (!parsed || abi == RECOMP_ABI_VERSION) return {};
-    return path + " was built for ABI " + std::to_string(abi) +
-           ", runtime needs ABI " + std::to_string(RECOMP_ABI_VERSION) + ". Rebuild this bundle.";
+    return path + " was built for ABI " + std::to_string(abi) + ", runtime needs ABI " +
+           std::to_string(RECOMP_ABI_VERSION) + ". Rebuild this bundle.";
 }
 
 // The libraries in each directory's bundle directories, oldest first, so that a title's newest build is

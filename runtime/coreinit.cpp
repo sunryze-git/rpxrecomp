@@ -1,15 +1,15 @@
 // coreinit: logging, memory blocks, caches, time and process information.
-#include "kernel.h"
 #include "guest_fault.h"
+#include "kernel.h"
 #include "runtime.h"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
-#include <string>
-#include <vector>
-#include <strings.h>
 #include <ctime>
+#include <string>
+#include <strings.h>
+#include <vector>
 
 namespace {
 
@@ -184,7 +184,8 @@ HLE_UNLOCKED(OSCalendarTimeToTicks) {
     parts.tm_mon = in->month;
     parts.tm_year = (int)in->year - 1900;
     int64_t seconds = timegm(&parts) - kEpochOffset;
-    return_u64(c, (uint64_t)(seconds * (int64_t)kTicksPerSecond + (int64_t)(in->millisecond * (kTicksPerSecond / 1000))));
+    return_u64(c,
+               (uint64_t)(seconds * (int64_t)kTicksPerSecond + (int64_t)(in->millisecond * (kTicksPerSecond / 1000))));
 }
 
 HLE_UNLOCKED(OSGetTitleID) { return_u64(c, title_id()); }

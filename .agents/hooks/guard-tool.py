@@ -16,13 +16,7 @@ import subprocess
 import sys
 import warnings
 
-PRIVATE_ROOT_DIRS = {
-    "dumps",
-    "storage_mlc01",
-    "storage_slc01",
-    "nand",
-    "bundles",
-}
+PRIVATE_ROOT_DIRS = {"dumps", "storage_mlc01", "storage_slc01", "nand", "bundles"}
 
 PRIVATE_BASENAMES = {
     "otp.bin",
@@ -36,16 +30,7 @@ PRIVATE_BASENAMES = {
     "title.keys",
 }
 
-PRIVATE_EXTENSIONS = {
-    ".rpx",
-    ".rpl",
-    ".wud",
-    ".wux",
-    ".wua",
-    ".tik",
-    ".tmd",
-    ".h3",
-}
+PRIVATE_EXTENSIONS = {".rpx", ".rpl", ".wud", ".wux", ".wua", ".tik", ".tmd", ".h3"}
 
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -66,11 +51,7 @@ def deny(is_agy: bool, reason: str) -> None:
 
 
 def git_root(cwd: str) -> str:
-    res = subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-    )
+    res = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if res.returncode == 0:
         return res.stdout.strip()
     return os.path.abspath(cwd)
@@ -78,9 +59,7 @@ def git_root(cwd: str) -> str:
 
 def git_common_dir(path: str) -> str | None:
     res = subprocess.run(
-        ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True,
-        text=True,
+        ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True
     )
     if res.returncode != 0:
         return None
@@ -183,11 +162,7 @@ def check_diff_for_secrets_and_ws(root: str, cached: bool, label: str) -> str | 
     if cached:
         base_cmd.append("--cached")
 
-    names = subprocess.run(
-        [*base_cmd, "--name-only", "--diff-filter=ACMR"],
-        capture_output=True,
-        text=True,
-    )
+    names = subprocess.run([*base_cmd, "--name-only", "--diff-filter=ACMR"], capture_output=True, text=True)
     if names.returncode == 0:
         for path in names.stdout.splitlines():
             hit = is_console_private_path(path, root, root)
@@ -200,12 +175,7 @@ def check_diff_for_secrets_and_ws(root: str, cached: bool, label: str) -> str | 
         first_lines = "\n".join(detail.splitlines()[:8])
         return f"Blocked {label}: `git diff{' --cached' if cached else ''} --check` found whitespace or conflict-marker errors:\n{first_lines}"
 
-    patch = subprocess.run(
-        [*base_cmd, "-U0"],
-        capture_output=True,
-        text=True,
-        errors="replace",
-    )
+    patch = subprocess.run([*base_cmd, "-U0"], capture_output=True, text=True, errors="replace")
     if patch.returncode == 0:
         for line in patch.stdout.splitlines():
             if line.startswith("+") and not line.startswith("+++"):
@@ -217,11 +187,7 @@ def check_diff_for_secrets_and_ws(root: str, cached: bool, label: str) -> str | 
 def check_git_commit(commit_args: list[str], target_cwd: str) -> str | None:
     root = git_root(target_cwd)
 
-    branch = subprocess.run(
-        ["git", "-C", root, "symbolic-ref", "--short", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
+    branch = subprocess.run(["git", "-C", root, "symbolic-ref", "--short", "HEAD"], capture_output=True, text=True)
     if branch.returncode == 0 and branch.stdout.strip() == "main":
         return "Blocked commit directly to 'main'. Create a topic branch off origin/main per AGENTS.md."
 
@@ -238,13 +204,42 @@ def check_git_commit(commit_args: list[str], target_cwd: str) -> str | None:
 
 
 # Commands that start the program named later on their command line.
-WRAPPERS = {"env", "timeout", "nice", "ionice", "taskset", "nohup", "time", "setsid", "stdbuf", "exec", "strace", "ltrace",
-            "flock", "gamescope", "dbus-run-session", "bwrap", "devrun", "heavy", "timed", "shell.sh", "do", "then", "else", "!", "{", "chrt", "systemd-run"}
+WRAPPERS = {
+    "env",
+    "timeout",
+    "nice",
+    "ionice",
+    "taskset",
+    "nohup",
+    "time",
+    "setsid",
+    "stdbuf",
+    "exec",
+    "strace",
+    "ltrace",
+    "flock",
+    "gamescope",
+    "dbus-run-session",
+    "bwrap",
+    "devrun",
+    "heavy",
+    "timed",
+    "shell.sh",
+    "do",
+    "then",
+    "else",
+    "!",
+    "{",
+    "chrt",
+    "systemd-run",
+}
 INTERPRETERS = {"python", "python3", "bash", "sh", "zsh"}
 # Settings that a title run needs, unlike a program that only mentions cafe.
 WINDOWLESS_RE = re.compile(r"\b(?:RECOMP_COLDBOOT_TITLE=|SDL_VIDEO_?DRIVER=offscreen)")
 LAUNCH_SETTING_RE = re.compile(r"\bRECOMP_(?:NAND|GX2_SHOT|LATTE_FRAME_STATS|COLDBOOT_TITLE)\b")
-STARTS_PROCESS_RE = re.compile(r"run|Popen|call|check_call|check_output|system|(?:exec|spawn)[lv]\w*|create_subprocess_\w+")
+STARTS_PROCESS_RE = re.compile(
+    r"run|Popen|call|check_call|check_output|system|(?:exec|spawn)[lv]\w*|create_subprocess_\w+"
+)
 HEREDOC_RE = re.compile(r"^([^\n]*?)<<(-?)[ \t]*(['\"]?)(\w+)\3([^\n]*)\n(.*?)^(?(2)\t*)\4$", re.S | re.M)
 
 
@@ -252,6 +247,7 @@ def simple_commands(text: str, loose: bool = False) -> list[list[str]]:
     """Commands as words, one per line or separator. Comments and here documents must be gone.
 
     With `loose`, a line with an open quote is split at spaces instead of dropped."""
+
     def split(part: str) -> list[list[str]]:
         lexer = shlex.shlex(part, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
@@ -298,20 +294,28 @@ def runs_title(words: list[str]) -> bool:
 def wraps(words: list[str], i: int) -> bool:
     """Whether the program at this place starts one that is named after it."""
     name = os.path.basename(words[i])
-    return (name in WRAPPERS or name == "gdb" and "--args" in words
-            or name == "perf" and words[i + 1 : i + 2] in (["record"], ["stat"], ["trace"]))
+    return (
+        name in WRAPPERS
+        or name == "gdb"
+        and "--args" in words
+        or name == "perf"
+        and words[i + 1 : i + 2] in (["record"], ["stat"], ["trace"])
+    )
 
 
 def known_script(path: str) -> bool:
     folder, name = os.path.split(path)
     if in_hook_repo(folder):
-        return subprocess.run(
-            ["git", "-C", folder, "ls-files", "--error-unmatch", name], capture_output=True).returncode == 0
+        return (
+            subprocess.run(["git", "-C", folder, "ls-files", "--error-unmatch", name], capture_output=True).returncode
+            == 0
+        )
     # A separate clone's index cannot vouch for its runner. Compare with this hook's committed bench.
     if name != "bench.py" or os.path.realpath(path) != os.path.join(git_root(folder), "scripts/bench.py"):
         return False
-    tracked = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "show", "HEAD:scripts/bench.py"],
-                             capture_output=True)
+    tracked = subprocess.run(
+        ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "show", "HEAD:scripts/bench.py"], capture_output=True
+    )
     with open(path, "rb") as file:
         return tracked.returncode == 0 and file.read() == tracked.stdout
 
@@ -333,8 +337,11 @@ def expand(word: str, variables: dict[str, str]) -> str:
 
 def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
     """What starts a title without the bench in a shell command, or None."""
-    if depth > 3 or not (depth or any(s in command for s in ("cafe", "ARGS=", "rpxrecomp", "--cli"))
-                         or re.search(r"\.(?:py|sh)\b|\b(?:ba|z)?sh\b|python", command)):
+    if depth > 3 or not (
+        depth
+        or any(s in command for s in ("cafe", "ARGS=", "rpxrecomp", "--cli"))
+        or re.search(r"\.(?:py|sh)\b|\b(?:ba|z)?sh\b|python", command)
+    ):
         return None
     inline = []
 
@@ -373,8 +380,11 @@ def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
             if not target.startswith(("$", "-")):
                 cwd = resolve_dir(target, cwd)
             continue
-        if head == "make" and "run" in words and any(
-                w.startswith("ARGS=") and runs_title(w[5:].split()) for w in words + settings.split()):
+        if (
+            head == "make"
+            and "run" in words
+            and any(w.startswith("ARGS=") and runs_title(w[5:].split()) for w in words + settings.split())
+        ):
             return "make run"
         wrapped = wraps(words, 0)
         for i, word in enumerate(words):
@@ -383,17 +393,17 @@ def title_launch(command: str, cwd: str, depth: int = 0) -> str | None:
                 break
             if i and wrapped and ENV_ASSIGN_RE.match(word):
                 settings += word + " "
-            elif starts_runtime(name, words[i + 1:]):
+            elif starts_runtime(name, words[i + 1 :]):
                 return word
             elif name in ("cafe", "cafe.exe"):
-                options = {"--version", "--help", "-h"} & set(words[i + 1:])
-                if not options and (runs_title(words[i + 1:]) or WINDOWLESS_RE.search(settings)):
+                options = {"--version", "--help", "-h"} & set(words[i + 1 :])
+                if not options and (runs_title(words[i + 1 :]) or WINDOWLESS_RE.search(settings)):
                     return word
                 break
-            elif word.startswith("$") and LAUNCH_SETTING_RE.search(settings) and runs_title(words[i + 1:]):
+            elif word.startswith("$") and LAUNCH_SETTING_RE.search(settings) and runs_title(words[i + 1 :]):
                 return word
             elif name in INTERPRETERS or word.endswith((".sh", ".py")) and name not in WRAPPERS:
-                rest = words[i + 1:] if name in INTERPRETERS else words[i:]
+                rest = words[i + 1 :] if name in INTERPRETERS else words[i:]
                 while rest and rest[0].startswith("-"):
                     option = rest.pop(0)
                     if option in ("-c", "-lc", "-ec") and rest:
@@ -429,8 +439,11 @@ def script_launch(text: str, interpreter: str, cwd: str, depth: int) -> bool:
     def names_cafe(node: ast.AST) -> bool:
         return any(re.fullmatch(r"(?:\S*/)?cafe(?:\.exe)?", s) for s in strings(node))
 
-    starts = [n for n in nodes if isinstance(n, ast.Call)
-              and STARTS_PROCESS_RE.fullmatch(getattr(n.func, "attr", getattr(n.func, "id", "")))]
+    starts = [
+        n
+        for n in nodes
+        if isinstance(n, ast.Call) and STARTS_PROCESS_RE.fullmatch(getattr(n.func, "attr", getattr(n.func, "id", "")))
+    ]
     every = strings(ast.Module([n for n in nodes if isinstance(n, ast.stmt)], []))
     if not starts or any(s.endswith("scripts/bench.py") for s in every):
         return False  # If a script uses the bench for only some of its launches, cafe itself refuses the others.
@@ -438,20 +451,23 @@ def script_launch(text: str, interpreter: str, cwd: str, depth: int) -> bool:
     for command in (n for call in starts for arg in call.args for n in ast.walk(arg) if isinstance(n, ast.List)):
         words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else "" for e in command.elts]
         for i, word in enumerate(words):
-            if starts_runtime(os.path.basename(word), words[i + 1:]) and wraps_only(command.elts[:i]):
+            if starts_runtime(os.path.basename(word), words[i + 1 :]) and wraps_only(command.elts[:i]):
                 return True
         at = next((i for i, e in enumerate(command.elts) if names_cafe(e)), None)
         if at is None:
             continue
-        rest = [strings(e) for e in command.elts[at + 1:]]
+        rest = [strings(e) for e in command.elts[at + 1 :]]
         if any(r and all(s.startswith("-") and s != "--boot" for s in r) for r in rest[:1]):
             harmless += 1  # Such as --help.
         elif rest and wraps_only(command.elts[:at]):
             return True
     named = sum(isinstance(n, ast.Constant) and names_cafe(n) for n in nodes)
     names = every | {n.arg for n in nodes if isinstance(n, ast.keyword) and n.arg}
-    return (named > harmless and any(LAUNCH_SETTING_RE.fullmatch(n) for n in names)
-            and not {"CAFE_UI_KEYS", "CAFE_UI_SHOT"} & names)  # Drives the window, not a title.
+    return (
+        named > harmless
+        and any(LAUNCH_SETTING_RE.fullmatch(n) for n in names)
+        and not {"CAFE_UI_KEYS", "CAFE_UI_SHOT"} & names
+    )  # Drives the window, not a title.
 
 
 def wraps_only(elements: list[ast.AST]) -> bool:
@@ -467,12 +483,14 @@ def bench_advice(found: str, cwd: str) -> str:
     if not os.path.isfile(os.path.join(root, "scripts/bench.py")):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     bench = os.path.join(root, "scripts/bench.py")
-    return (f"Blocked: {found} starts a title outside the test bench, where it can disturb other sessions' timings. "
-            f"Do not write a runner. Use the bench, which copies the NAND and compares images or frame, CPU and GPU times:\n"
-            f"  {bench} submit shots TITLE --host NEW/cafe --base OLD/cafe --wait\n"
-            f"  {bench} submit time TITLE --host NEW/cafe --base OLD/cafe --wait\n"
-            f"--env, --frames, --wrap and --at cover settings, perf, strace and gdb. For work that needs a live process, or "
-            f"a user who asked to play: {bench} debug --reason 'WHY' -- COMMAND. See docs/bench.md.")
+    return (
+        f"Blocked: {found} starts a title outside the test bench, where it can disturb other sessions' timings. "
+        f"Do not write a runner. Use the bench, which copies the NAND and compares images or frame, CPU and GPU times:\n"
+        f"  {bench} submit shots TITLE --host NEW/cafe --base OLD/cafe --wait\n"
+        f"  {bench} submit time TITLE --host NEW/cafe --base OLD/cafe --wait\n"
+        f"--env, --frames, --wrap and --at cover settings, perf, strace and gdb. For work that needs a live process, or "
+        f"a user who asked to play: {bench} debug --reason 'WHY' -- COMMAND. See docs/bench.md."
+    )
 
 
 def main() -> None:
@@ -503,7 +521,9 @@ def main() -> None:
             deny(is_agy, f"Blocked edit: {hit} Keep console files out of the repo per CONTRIBUTING.md.")
 
         texts = [args.get(key) for key in ("CodeContent", "ReplacementContent", "content", "new_string")]
-        texts += [chunk.get("ReplacementContent") for chunk in args.get("ReplacementChunks") or [] if isinstance(chunk, dict)]
+        texts += [
+            chunk.get("ReplacementContent") for chunk in args.get("ReplacementChunks") or [] if isinstance(chunk, dict)
+        ]
         for txt in texts:
             if isinstance(txt, str) and PRIVATE_KEY_RE.search(txt):
                 deny(is_agy, "Blocked edit: content contains a private key block.")

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "gx2_vk_bindings.h"
 #include "gx2_frame_stats.h"
+#include "gx2_vk_bindings.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -37,8 +37,16 @@ struct ImageInfo {
 struct ScaledCopy;
 
 enum class ReadbackReason {
-    Export, ProcessSave, StreamAlias, StreamOut, Capture, ReadImage, CopyDepth, Reinterpret,
-    ReloadReconciled, Internal
+    Export,
+    ProcessSave,
+    StreamAlias,
+    StreamOut,
+    Capture,
+    ReadImage,
+    CopyDepth,
+    Reinterpret,
+    ReloadReconciled,
+    Internal
 };
 inline constexpr size_t readback_reason_count = size_t(ReadbackReason::Internal) + 1;
 const char *readback_reason_name(ReadbackReason);
@@ -51,6 +59,7 @@ ReadbackReason readback_reason_from(const char *label);
 class NoReadbackScope {
     const NoReadbackScope *outer;
     std::span<const ReadbackReason> allowed;
+
 public:
     explicit NoReadbackScope(std::span<const ReadbackReason> allowed = {});
     ~NoReadbackScope();
@@ -69,6 +78,7 @@ class PendingReadback {
     size_t bytes;
     friend class Recorder;
     PendingReadback(Device &, std::shared_ptr<ReadbackBuffer>, uint64_t submission, size_t bytes);
+
 public:
     ~PendingReadback();
     PendingReadback(const PendingReadback &) = delete;
@@ -96,6 +106,7 @@ public:
         Bindings::Handle read, depth, general;
         Bindings::Handle &for_layout(VkImageLayout layout);
     };
+
 private:
     Device &device;
     VmaAllocation memory{};
@@ -122,10 +133,15 @@ private:
         uint32_t swizzle;
         bool operator==(const ViewKey &) const = default;
     };
-    struct View { ViewKey key; VkImageView handle; ViewSlots slots{}; };
+    struct View {
+        ViewKey key;
+        VkImageView handle;
+        ViewSlots slots{};
+    };
     // View memos keep pointers to the slots as other subviews are added.
     std::deque<View> views;
     friend class Recorder;
+
 public:
     VkImage handle{};
     VkImageView view{};
@@ -141,13 +157,14 @@ public:
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);
     Image(Device &device, const ImageInfo &info);
-    VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range,
-                        VkImageUsageFlags usage = 0, uint32_t swizzle = 0x00010203u, ViewSlots **slots = nullptr);
+    VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range, VkImageUsageFlags usage = 0,
+                        uint32_t swizzle = 0x00010203u, ViewSlots **slots = nullptr);
     ViewSlots *primary_slots{};
     bool host_copy_ready(VkImageLayout layout) {
         if (active_slots.load()) return false;
         std::lock_guard guard(lock);
-        return std::ranges::all_of(committed,[&](const State &state) { return !state.clear_aspects && state.layout == layout; });
+        return std::ranges::all_of(committed,
+                                   [&](const State &state) { return !state.clear_aspects && state.layout == layout; });
     }
     void set_host_layout(VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
         std::lock_guard guard(lock);
@@ -165,11 +182,13 @@ using ImagePtr = std::shared_ptr<Image>;
 class Recorder {
 public:
     struct Activity {
-        uint64_t submissions{}, submit_ns{}, wait_ns{}, readback_wait_ns{}, upload_bytes{}, wc_bounce_bytes{}, readback_bytes{};
+        uint64_t submissions{}, submit_ns{}, wait_ns{}, readback_wait_ns{}, upload_bytes{}, wc_bounce_bytes{},
+            readback_bytes{};
         std::array<uint64_t, readback_reason_count> readback_reason_bytes{};
         uint64_t gpu_batches{};
         double gpu_ms{};
     };
+
 private:
     struct Slot;
     struct SlotImage;
@@ -191,7 +210,9 @@ private:
     std::vector<uint64_t> desc_image_epoch, desc_sampler_epoch;
     uint64_t desc_epoch{};
     friend class Bindings;
-    struct SlotUse { uint32_t binding, index; };
+    struct SlotUse {
+        uint32_t binding, index;
+    };
     std::vector<SlotUse> used_slots;
     std::vector<std::shared_ptr<uint64_t>> receipts;
     std::array<std::vector<uint64_t>, 2> slot_draw;
@@ -224,10 +245,19 @@ private:
     void reclaim_completed(uint64_t completed);
 
 public:
-    struct BufferSlice { VkBuffer buffer; VkDeviceSize offset; VkDeviceAddress address; };
-    struct ImmutableSlice { BufferSlice slice{}; std::shared_ptr<void> owner; };
+    struct BufferSlice {
+        VkBuffer buffer;
+        VkDeviceSize offset;
+        VkDeviceAddress address;
+    };
+    struct ImmutableSlice {
+        BufferSlice slice{};
+        std::shared_ptr<void> owner;
+    };
+
 private:
     BufferSlice upload_bytes(std::span<const std::byte>, VkDeviceSize alignment, size_t padding = 4);
+
 public:
     explicit Recorder(Device &device);
     ~Recorder();
@@ -239,7 +269,7 @@ public:
     uint64_t finish(bool wait);
     void discard() noexcept;
     uint64_t submitted_work() const { return last_submission; }
-    void wait_for(uint64_t value) { wait_for(value,activity.wait_ns); }
+    void wait_for(uint64_t value) { wait_for(value, activity.wait_ns); }
     bool is_recording() const { return recording; }
     // Like descriptors, streamed slices expire when their command slot is submitted or discarded.
     uint64_t upload_epoch() const { return recording ? desc_epoch : 0; }
@@ -261,43 +291,54 @@ public:
                                         uint32_t texel_bytes, ReadbackReason reason, const char *label = nullptr);
     std::vector<uint8_t> readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect, uint32_t mip,
                                         uint32_t layer, uint32_t texel_bytes, const char *label = nullptr) {
-        return readback_plane(image,aspect,mip,layer,texel_bytes,readback_reason_from(label),label);
+        return readback_plane(image, aspect, mip, layer, texel_bytes, readback_reason_from(label), label);
     }
     // Reads planes of single-sample images back in one submission.
-    struct PlaneRead { ImagePtr image; VkImageAspectFlagBits aspect; uint32_t mip, layer, texel_bytes; };
-    std::vector<std::vector<uint8_t>> readback_planes(std::span<const PlaneRead>, ReadbackReason reason, const char *label);
+    struct PlaneRead {
+        ImagePtr image;
+        VkImageAspectFlagBits aspect;
+        uint32_t mip, layer, texel_bytes;
+    };
+    std::vector<std::vector<uint8_t>> readback_planes(std::span<const PlaneRead>, ReadbackReason reason,
+                                                      const char *label);
     void scan_source(const ImagePtr &image);
     std::shared_ptr<const uint64_t> submission_receipt();
     size_t frame_count() const { return frames.size(); }
     void sampled(const ImagePtr &image, VkPipelineStageFlags2 stage);
     BufferSlice upload_data(std::span<const std::byte> bytes, VkDeviceSize alignment);
     ImmutableSlice immutable_data(std::span<const std::byte> bytes, VkDeviceSize alignment = 4);
-    struct StageUpload { VkDeviceAddress address; std::byte *bytes; };
+    struct StageUpload {
+        VkDeviceAddress address;
+        std::byte *bytes;
+    };
     StageUpload reserve_stage(size_t bytes);
     BufferSlice upload_copy_data(std::span<const std::byte> bytes);
-    void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
-                      std::span<const uint8_t>);
+    void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer, std::span<const uint8_t>);
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes, ReadbackReason reason);
-    struct BufferRead { VkBuffer buffer; VkDeviceSize offset, size; };
+    struct BufferRead {
+        VkBuffer buffer;
+        VkDeviceSize offset, size;
+    };
     void copy_buffers_async(std::span<const BufferRead>, std::shared_ptr<ReadbackBuffer> &);
     const uint8_t *completed_copy(const ReadbackBuffer &, size_t bytes);
     // The returned mapping lasts until the next command slot is prepared.
     std::span<const uint8_t> readback_buffers(std::span<const BufferRead>, ReadbackReason);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
-    void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
-                        VkExtent2D src, VkExtent2D dst);
+    void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer, VkExtent2D src,
+                        VkExtent2D dst);
     // Float depth to R16 texels at the same coordinates, rounded like the CPU depth copy. The
     // destination width must be even.
-    void depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer,
-                      VkExtent2D src, VkExtent2D dst);
+    void depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer, VkExtent2D src,
+                      VkExtent2D dst);
     void queue_attachment(const ImagePtr &, VkImageSubresourceRange, VkExtent2D area, VkFormat,
                           VkRenderingAttachmentInfo &, VkRenderingAttachmentInfo *stencil = nullptr,
                           VkPipelineStageFlags2 feedback = 0);
-    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
+    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2,
+                            VkAccessFlags2);
     void flush_barriers();
     VkCommandBuffer commands();
-    template <class T>
+    template<class T>
     void retain(const std::shared_ptr<T> &resource) {
         if (auto *owner = retain_slot(resource.get())) *owner = resource;
     }
@@ -314,9 +355,7 @@ public:
         ~TextureScope() { finish(); }
     };
     // A pressure submit must keep all slots used by the unfinished draw pinned.
-    void reuse_slot(uint32_t binding, uint32_t index) {
-        slot_draw[binding][index] = draw_serial;
-    }
+    void reuse_slot(uint32_t binding, uint32_t index) { slot_draw[binding][index] = draw_serial; }
     uint32_t use_slot(uint32_t binding, Bindings::Handle &handle) {
         auto state = handle.state.load(std::memory_order_relaxed);
         for (;;) {
@@ -327,8 +366,8 @@ public:
                 last = draw_serial;
                 return index;
             }
-            if (handle.state.compare_exchange_weak(state,state + Bindings::Handle::pin,std::memory_order_acquire)) {
-                track_slot(binding,index);
+            if (handle.state.compare_exchange_weak(state, state + Bindings::Handle::pin, std::memory_order_acquire)) {
+                track_slot(binding, index);
                 return index;
             }
         }

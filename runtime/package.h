@@ -15,8 +15,8 @@ inline std::string root(const std::string &executable) {
     if (const char *named = std::getenv("CAFE_PACKAGE_ROOT"); named && *named) return named;
     const fs::path directory = fs::path(executable).parent_path(), above = directory.parent_path();
     std::error_code error;
-    if (directory.filename() != "bin" || !fs::is_regular_file(directory / "rpxrecomp", error)
-        || !fs::is_regular_file(above / "scripts/setup.sh", error) || fs::exists(above / "Cargo.toml", error))
+    if (directory.filename() != "bin" || !fs::is_regular_file(directory / "rpxrecomp", error) ||
+        !fs::is_regular_file(above / "scripts/setup.sh", error) || fs::exists(above / "Cargo.toml", error))
         return {};
     return above.string();
 }
@@ -45,7 +45,8 @@ inline void export_environment(const std::string &executable, const std::string 
 // Whether RECOMP_BUNDLES only names the package's usual place, and so does not stand for the user's choice.
 inline bool default_bundles() {
     const char *build = std::getenv("CAFE_BUILD_ROOT"), *bundles = std::getenv("RECOMP_BUNDLES");
-    return !bundles || (build && *build && std::getenv("CAFE_PACKAGE_ROOT") && std::string(build) + "/bundles" == bundles);
+    return !bundles ||
+           (build && *build && std::getenv("CAFE_PACKAGE_ROOT") && std::string(build) + "/bundles" == bundles);
 }
 
 } // namespace package

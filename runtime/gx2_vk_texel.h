@@ -1,8 +1,8 @@
 #pragma once
 
 #include "gx2.h"
-#include "gx2_vk_texel_shaders.h"
 #include "gx2_vk_recorder.h"
+#include "gx2_vk_texel_shaders.h"
 #include <array>
 #include <optional>
 #include <span>
@@ -29,15 +29,15 @@ struct TexelLevel {
 
 // How guest elements become the texels of the image they load into.
 enum class TexelConversion {
-    Raw,           // guest bytes are the texels, also D16 elements of a D16_UNORM aspect
-    RotateA2,      // move the low two bits of 0x1B to the high end of a Vulkan packed texel
-    Rgba8,         // packed 8 or 16-bit color widened to RGBA8
-    Rgba32f,       // packed 8 or 16-bit color widened to RGBA32F, exactly
-    DepthStencil,  // two floats, unnormalized for FLOAT_D24_S8 (R32G32_SFLOAT)
+    Raw,              // guest bytes are the texels, also D16 elements of a D16_UNORM aspect
+    RotateA2,         // move the low two bits of 0x1B to the high end of a Vulkan packed texel
+    Rgba8,            // packed 8 or 16-bit color widened to RGBA8
+    Rgba32f,          // packed 8 or 16-bit color widened to RGBA32F, exactly
+    DepthStencil,     // two floats, unnormalized for FLOAT_D24_S8 (R32G32_SFLOAT)
     DepthStencilUint, // raw 24-bit depth and 8-bit stencil (R32G32_UINT)
     StencilUint,      // stencil from a 64-bit depth/stencil texel (R32_UINT)
-    DepthFloat,    // depth as float, for a D32 aspect or R32_SFLOAT
-    DepthUnorm24,  // depth rounded to D24, for a D24_UNORM_S8_UINT aspect
+    DepthFloat,       // depth as float, for a D32 aspect or R32_SFLOAT
+    DepthUnorm24,     // depth rounded to D24, for a D24_UNORM_S8_UINT aspect
 };
 
 // Whether `image_format` stores the packed guest format `base` in its own bit layout.
@@ -77,7 +77,10 @@ public:
     static bool tiles_depth(VkFormat image_format, uint32_t base);
 
     // Byte offsets within a slice and the guest bytes the CPU wrote there.
-    struct Patch { uint32_t offset; std::span<const uint8_t> bytes; };
+    struct Patch {
+        uint32_t offset;
+        std::span<const uint8_t> bytes;
+    };
     // Replaces the patched bytes of a raw color or depth image's tiled slice with the CPU's and keeps
     // every other byte as the image holds it, in one GPU pass and without a readback. Depth images
     // take a level in depth order and also merge their stencil.
@@ -93,19 +96,27 @@ public:
                    const TexelLevel &to_level, TexelConversion, VkImageAspectFlagBits aspect, uint32_t to_layers,
                    std::span<const uint8_t> guest);
 
-    struct Stats { uint64_t ring_bytes{}, overflow_bytes{}, dispatches{}; };
+    struct Stats {
+        uint64_t ring_bytes{}, overflow_bytes{}, dispatches{};
+    };
     Stats take_stats() { return std::exchange(stats, {}); }
 
 private:
     struct Kernel;
-    struct Scratch { Recorder::BufferSlice slice; VkDeviceSize size; };
+    struct Scratch {
+        Recorder::BufferSlice slice;
+        VkDeviceSize size;
+    };
     Device &device;
     Recorder &recorder;
     const VkDeviceSize ring_capacity;
     std::shared_ptr<TransferBuffer> ring;
     VkDeviceAddress ring_address{};
     VkDeviceSize head{};
-    struct Live { VkDeviceSize offset, size; std::shared_ptr<const uint64_t> receipt; };
+    struct Live {
+        VkDeviceSize offset, size;
+        std::shared_ptr<const uint64_t> receipt;
+    };
     std::vector<Live> live;
     std::vector<uint8_t> patch_bytes;
     std::vector<VkBufferCopy> patch_copies;
@@ -116,7 +127,8 @@ private:
     void retire();
     const Kernel &kernel(size_t index);
     void dispatch(size_t kernel, const abi::ConversionJobRecord &, std::array<uint32_t, 3> groups);
-    void barrier(VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access);
+    void barrier(VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
+                 VkAccessFlags2 dst_access);
     void detile_into(const TexelLevel &, uint32_t slice, VkDeviceAddress tiled, VkDeviceSize tiled_bytes,
                      const Scratch &linear, uint32_t linear_pitch);
     bool loads(const TexelLevel &, uint32_t slice, VkDeviceSize tiled_bytes, TexelConversion, const ImagePtr &,
@@ -132,7 +144,8 @@ private:
     static bool same_texels(const ImagePtr &from, const TexelLevel &from_level, uint64_t from_layers,
                             const TexelLevel &to_level, TexelConversion, uint32_t to_layers);
     // Copies the depth of the first layers of from into an aspect of to with texels of the same size.
-    void copy_texels(const ImagePtr &from, const ImagePtr &to, VkImageAspectFlagBits aspect, VkExtent2D size, uint32_t layers);
+    void copy_texels(const ImagePtr &from, const ImagePtr &to, VkImageAspectFlagBits aspect, VkExtent2D size,
+                     uint32_t layers);
     // A scratch copy of guest bytes, addressed from their first byte.
     Scratch stage(std::span<const uint8_t> bytes);
 };

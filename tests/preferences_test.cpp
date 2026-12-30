@@ -1,5 +1,5 @@
-#include "display_controls.h"
 #include "controllers.h"
+#include "display_controls.h"
 #include "latinkey.h"
 #include "preferences.h"
 #include <QMap>
@@ -11,7 +11,11 @@
 int main() {
     QTemporaryDir config;
     if (!config.isValid() || !qputenv("XDG_CONFIG_HOME", config.path().toUtf8())) return 1;
-    struct State { double volume = -1, paused = -1, scaling = -1, latency = -1, resampler = -1, routing = -1, saturation = -1; int restarts = 0; QString restoring; } state;
+    struct State {
+        double volume = -1, paused = -1, scaling = -1, latency = -1, resampler = -1, routing = -1, saturation = -1;
+        int restarts = 0;
+        QString restoring;
+    } state;
     CafeUiHost host{};
     host.user = &state;
     host.setting = [](void *user, const char *name, double value) {
@@ -233,7 +237,8 @@ int main() {
     prefs.reset("audio");
     assert(state.latency == 1 && state.resampler == 0 && state.routing == 0 && !prefs.restartNeeded());
     device.clear();
-    Preferences::exportEnvironment([](const char *name, const char *) { assert(std::strcmp(name, "RECOMP_AUDIO_OUTPUT")); });
+    Preferences::exportEnvironment(
+        [](const char *name, const char *) { assert(std::strcmp(name, "RECOMP_AUDIO_OUTPUT")); });
 
     // Graphics: the scale goes to the host and stays in range; vsync waits for a restart.
     double scale = 0;
@@ -280,8 +285,7 @@ int main() {
     prefs.set("vsync", true);
     assert(prefs.restartNeeded() && Preferences::saved("vsync").toBool());
     prefs.reset("graphics");
-    assert(scale == 1 && anisotropy == 1 && !prefs.integer("performanceOverlay") &&
-           !prefs.restartNeeded());
+    assert(scale == 1 && anisotropy == 1 && !prefs.integer("performanceOverlay") && !prefs.restartNeeded());
     assert(prefs.integer("overlayFps") && !prefs.integer("overlayLows") && !prefs.integer("overlayCorner"));
     assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
 
@@ -342,7 +346,8 @@ int main() {
     // Restoring the rendering defaults changes nothing else that is saved with them.
     prefs.set("safeMode", true);
     prefs.reset("engine");
-    assert(!Preferences::saved("safeMode").toBool() && Preferences::saved("network").toBool() && Preferences::saved("asyncTrace").toBool());
+    assert(!Preferences::saved("safeMode").toBool() && Preferences::saved("network").toBool() &&
+           Preferences::saved("asyncTrace").toBool());
     prefs.set("network", false);
     prefs.set("asyncTrace", false);
     assert(!prefs.restartNeeded());
@@ -404,7 +409,8 @@ int main() {
     for (const char *name : {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD"})
         assert(!game.contains(name));
     assert(game.value("RECOMP_AUDIO_OUTPUT") == "By hand" && Preferences::outputDevice() == "By hand");
-    for (const char *name : {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD", "RECOMP_AUDIO_OUTPUT"})
+    for (const char *name :
+         {"RECOMP_TRACE_ASYNC", "RECOMP_LATTE_FAST_MATH", "RECOMP_LATTE_EXACT_MULADD", "RECOMP_AUDIO_OUTPUT"})
         qunsetenv(name);
     for (const char *group : {"graphics", "audio"}) prefs.reset(group);
     prefs.set("asyncTrace", false);
@@ -491,9 +497,11 @@ int main() {
             prefs.setFor(game.toUpper(), "resolutionScale", 9);
             prefs.setFor(game, "gamepad", 2);
             prefs.setFor(other, "motion", 3);
-            assert(sent["graphics.rendererMode"] == 0 && sent["graphics.scale"] == 4 && sent["gamepad"] == 2 && sent["pad.motion"] == 0);
+            assert(sent["graphics.rendererMode"] == 0 && sent["graphics.scale"] == 4 && sent["gamepad"] == 2 &&
+                   sent["pad.motion"] == 0);
             prefs.setRunningTitle(other);
-            assert(sent["graphics.rendererMode"] == 1 && sent["graphics.scale"] == 1 && sent["gamepad"] == 1 && sent["pad.motion"] == 3);
+            assert(sent["graphics.rendererMode"] == 1 && sent["graphics.scale"] == 1 && sent["gamepad"] == 1 &&
+                   sent["pad.motion"] == 3);
             prefs.setRunningTitle({});
             assert(sent == before);
             // Changing the shared value does not reach a game with its own, also after a new runtime asks for all.
@@ -529,7 +537,8 @@ int main() {
             assert(sent["graphics.exactMultiplyAdd"] == 0);
             prefs.set("network", true);
             const auto shaders = Preferences::shaderEnvironment(game.toUpper());
-            assert(shaders && shaders->value("RECOMP_LATTE_EXACT_MULADD") == "1" && !shaders->contains("RECOMP_VK_DISABLE_OPTIONAL"));
+            assert(shaders && shaders->value("RECOMP_LATTE_EXACT_MULADD") == "1" &&
+                   !shaders->contains("RECOMP_VK_DISABLE_OPTIONAL"));
             assert(shaders->value("RECOMP_NETWORK") == "0");
             prefs.set("network", false);
             prefs.set("prepareShaders", false);
@@ -545,7 +554,8 @@ int main() {
             prefs.set("rendererMode", 1);
             prefs.set("resolutionScale", 1);
             prefs.setRunningTitle(other);
-            assert(prefs.lastSent()["rendererMode"] == 1 && prefs.lastSent()["resolutionScale"] == 1 && prefs.lastSent()["motion"] == 3);
+            assert(prefs.lastSent()["rendererMode"] == 1 && prefs.lastSent()["resolutionScale"] == 1 &&
+                   prefs.lastSent()["motion"] == 3);
             assert(prefs.runningOwn() == QVariantMap({{"exactMultiplyAdd", true}, {"motion", 3}}));
             // Only what a game can have, and only for a game.
             prefs.setFor(game, "volume", 0.1);
@@ -555,13 +565,15 @@ int main() {
         }
         {
             Preferences prefs;
-            const QVariantMap kept{{"rendererMode", 0}, {"resolutionScale", 4.0}, {"gamepad", 1}, {"exactMultiplyAdd", true}};
+            const QVariantMap kept{
+                {"rendererMode", 0}, {"resolutionScale", 4.0}, {"gamepad", 1}, {"exactMultiplyAdd", true}};
             assert(prefs.games()[game].toMap() == kept && prefs.games()[other].toMap() == QVariantMap({{"motion", 3}}));
             prefs.setRunningTitle(game);
             // Shared again, one at a time and then all. Restoring shared defaults leaves a game's alone.
             prefs.set("resolutionScale", 2);
             prefs.reset("graphics");
-            assert(prefs.values()["resolutionScale"] == 1 && sent["graphics.scale"] == 4 && sent["graphics.rendererMode"] == 0);
+            assert(prefs.values()["resolutionScale"] == 1 && sent["graphics.scale"] == 4 &&
+                   sent["graphics.rendererMode"] == 0);
             prefs.shareFor(game, "rendererMode");
             assert(sent["graphics.rendererMode"] == 1 && sent["graphics.scale"] == 4);
             prefs.shareFor(game);

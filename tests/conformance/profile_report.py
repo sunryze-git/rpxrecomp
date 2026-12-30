@@ -15,15 +15,17 @@ from timings import SUITES, read_times
 
 
 def references(base):
-    names = sorted(p.stem for p in (base / "console").glob("*.suite")
-                   if not p.stem.startswith("holdout_") and not p.stem.endswith("_hang"))
+    names = sorted(
+        p.stem
+        for p in (base / "console").glob("*.suite")
+        if not p.stem.startswith("holdout_") and not p.stem.endswith("_hang")
+    )
     if not names:
         raise ValueError("no runnable suites")
     hashes = {}
     for cfg in CONFIGS:
         folder = base / cfg.split("_")[0] / cfg.replace("_", "-")
-        hashes[folder.name] = {name: [digest(folder / (name + ext)) for ext in (".result", ".notes")]
-                               for name in names}
+        hashes[folder.name] = {name: [digest(folder / (name + ext)) for ext in (".result", ".notes")] for name in names}
     return hashes
 
 
@@ -62,23 +64,44 @@ def measure(args, name, cfg, expected, suite):
             if [digest(stem.with_suffix(ext)) for ext in (".result", ".notes")] != expected:
                 raise ValueError(f"{stem}: changed output or notes")
             times, replay, draws = timings(stem.with_suffix(".log"), name, suite, ref)
-            builds.append([cfg, name, state, number, len(times["pipeline"]), sum(times["pipeline"]),
-                           len(times["shaderc"]), sum(times["shaderc"])])
+            builds.append(
+                [
+                    cfg,
+                    name,
+                    state,
+                    number,
+                    len(times["pipeline"]),
+                    sum(times["pipeline"]),
+                    len(times["shaderc"]),
+                    sum(times["shaderc"]),
+                ]
+            )
             for i, row in enumerate(ref):
                 if row["status"] or notes.get(i):
                     continue
                 if replay:
                     samples[i].append(replay[i])
                 elif draws:
-                    samples[i].append(median(r[2] for r in draws[10*i+2:10*i+10]))
+                    samples[i].append(median(r[2] for r in draws[10 * i + 2 : 10 * i + 10]))
         for i, values in enumerate(samples):
             if values:
                 middle = median(values)
                 if middle <= 0:
                     raise ValueError(f"{cfg}/{name}/{i}: invalid median")
                 spread = 100 * (max(values) - min(values)) / middle if len(values) > 1 else None
-                cases.append([cfg, name, i, suite["cases"][i]["name"], state,
-                              "replay_wall" if replay else "warm_gpu_draw", middle, spread, *values])
+                cases.append(
+                    [
+                        cfg,
+                        name,
+                        i,
+                        suite["cases"][i]["name"],
+                        state,
+                        "replay_wall" if replay else "warm_gpu_draw",
+                        middle,
+                        spread,
+                        *values,
+                    ]
+                )
     return builds, cases
 
 
@@ -109,13 +132,25 @@ def main():
             cases.extend(c)
     with (args.folder / "builds.csv").open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["config", "suite", "cache", "round", "pipeline_calls", "pipeline_us",
-                         "shaderc_calls", "shaderc_us"])
+        writer.writerow(
+            ["config", "suite", "cache", "round", "pipeline_calls", "pipeline_us", "shaderc_calls", "shaderc_us"]
+        )
         writer.writerows(builds)
     with (args.folder / "cases.csv").open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["config", "suite", "index", "case", "cache", "metric", "median_us", "spread_pct",
-                         *(f"round_{r}_us" for r in range(1, args.rounds + 1))])
+        writer.writerow(
+            [
+                "config",
+                "suite",
+                "index",
+                "case",
+                "cache",
+                "metric",
+                "median_us",
+                "spread_pct",
+                *(f"round_{r}_us" for r in range(1, args.rounds + 1)),
+            ]
+        )
         writer.writerows(cases)
     print(f"{len(builds)} verified runs, {len(cases)} case measurements")
 

@@ -18,8 +18,7 @@ void sched_leave() {
     assert(locked);
     locked = false;
 }
-void log_line(const char *, ...) {
-}
+void log_line(const char *, ...) {}
 static uint32_t scratch = 0x5000;
 static unsigned allocations;
 uint32_t Arena::alloc(uint32_t bytes, int32_t) {
@@ -39,9 +38,7 @@ static auto &exports() {
     static std::map<std::string, ppc_func_t *> functions;
     return functions;
 }
-HleFunction::HleFunction(const char *name, ppc_func_t *fn) {
-    exports().emplace(name, fn);
-}
+HleFunction::HleFunction(const char *name, ppc_func_t *fn) { exports().emplace(name, fn); }
 
 // One solid red 32x16 baseline frame encoded by libx264, with the SEI removed.
 constexpr uint8_t red[] = {
@@ -166,8 +163,10 @@ int main() {
     }
     assert(frames == 0);
     // The Menu asks for the next unit at the end of a launch movie before rewinding.
-    assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered), 0x114}) == 0x01000000);
-    assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered) + 1, 0x114}) == 0x01010000);
+    assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered), 0x114}) ==
+           0x01000000);
+    assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered) + 1, 0x114}) ==
+           0x01010000);
     assert(call("H264DECEnd", {work}) == 0 && frames == 3);
     // After Begin, the P-frame decodes nothing and keeps no image until an IDR picture or a recovery point.
     buffered = false;

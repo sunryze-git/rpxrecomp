@@ -24,23 +24,23 @@ static std::vector<uint8_t> bytes_of(uint32_t value, int width) {
 
 static UcType type_of(const UcNode &node) {
     const std::string *name = node.attribute("type");
-    static const char *const names[] = {"", "unsignedByte", "unsignedShort", "unsignedInt", "signedInt", "float", "string", "hexBinary", "complex"};
+    static const char *const names[] = {"",      "unsignedByte", "unsignedShort", "unsignedInt", "signedInt",
+                                        "float", "string",       "hexBinary",     "complex"};
     for (uint32_t type = 1; name && type <= 8; type++)
         if (*name == names[type]) return (UcType)type;
     return UcType::None;
 }
 
-static const char *const kSample =
-    "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n"
-    "<demo type=\"complex\" access=\"777\"> \n"
-    "  <count type=\"unsignedInt\" length=\"4\" access=\"777\">7</count> \n"
-    "  <name type=\"string\" length=\"8\" access=\"777\">abc</name> \n"
-    "  <blank type=\"string\" length=\"8\" access=\"777\" /> \n"
-    "  <key type=\"hexBinary\" length=\"3\" access=\"777\">0A0b0C</key> \n"
-    "  <inner type=\"complex\"> \n"
-    "    <flag type=\"unsignedByte\" length=\"1\">1</flag> \n"
-    "  </inner> \n"
-    "</demo>\n";
+static const char *const kSample = "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n"
+                                   "<demo type=\"complex\" access=\"777\"> \n"
+                                   "  <count type=\"unsignedInt\" length=\"4\" access=\"777\">7</count> \n"
+                                   "  <name type=\"string\" length=\"8\" access=\"777\">abc</name> \n"
+                                   "  <blank type=\"string\" length=\"8\" access=\"777\" /> \n"
+                                   "  <key type=\"hexBinary\" length=\"3\" access=\"777\">0A0b0C</key> \n"
+                                   "  <inner type=\"complex\"> \n"
+                                   "    <flag type=\"unsignedByte\" length=\"1\">1</flag> \n"
+                                   "  </inner> \n"
+                                   "</demo>\n";
 
 struct Leaf {
     std::string name;
@@ -71,7 +71,8 @@ static void test_xml(const fs::path &) {
     CHECK(document.root.children[2]->self_closing);
 
     // Text this dialect does not cover is refused, not rewritten.
-    for (const char *bad : {"", "<a>", "<a></b>", "<a type='x'></a>", "<a><!-- c --></a>", "<a>text<b></b></a>", "<a/>", "<a></a>x", "<a  b=\"1\"></a>"}) {
+    for (const char *bad : {"", "<a>", "<a></b>", "<a type='x'></a>", "<a><!-- c --></a>", "<a>text<b></b></a>", "<a/>",
+                            "<a></a>x", "<a  b=\"1\"></a>"}) {
         UcXml other;
         CHECK(!UcXml::parse(bad, other, error));
     }
@@ -114,7 +115,8 @@ static void test_read_write(const fs::path &base) {
     CHECK(db.write("demo.count", UcType::UnsignedInt, 4, bytes_of(300, 4).data()));
     CHECK(be(db.read("demo.count", 4)) == 300);
     std::string text = slurp(slc / "proc/prefs/demo.xml");
-    CHECK(text.find("<count type=\"unsignedInt\" length=\"4\" access=\"777\">300</count>\n\n  <name") != std::string::npos);
+    CHECK(text.find("<count type=\"unsignedInt\" length=\"4\" access=\"777\">300</count>\n\n  <name") !=
+          std::string::npos);
     CHECK(text.find("<name type=\"string\" length=\"8\" access=\"777\">abc</name> \n") != std::string::npos);
     CHECK(!fs::exists(slc / "proc/prefs/tmp/demo.xml"));
 
@@ -124,7 +126,8 @@ static void test_read_write(const fs::path &base) {
     CHECK(db.read("demo.name", 8) == (std::vector<uint8_t>{'a', 'b', 'c', 'd', 'e', 'f', 'g', 0}));
     const uint8_t zero[] = {0, 'x'};
     CHECK(db.write("demo.name", UcType::String, 2, zero));
-    CHECK(slurp(slc / "proc/prefs/demo.xml").find("<name type=\"string\" length=\"8\" access=\"777\" />") != std::string::npos);
+    CHECK(slurp(slc / "proc/prefs/demo.xml").find("<name type=\"string\" length=\"8\" access=\"777\" />") !=
+          std::string::npos);
     CHECK(db.write("demo.blank", UcType::String, 3, (const uint8_t *)"hi"));
     CHECK(slurp(slc / "proc/prefs/demo.xml").find(">hi</blank>") != std::string::npos);
 
@@ -156,9 +159,11 @@ static void test_read_write(const fs::path &base) {
     CHECK(db.write("demo.added", UcType::UnsignedShort, 2, bytes_of(0x1234, 2).data()));
     CHECK(db.write("demo.group.sub.value", UcType::UnsignedByte, 1, bytes_of(9, 1).data()));
     text = slurp(slc / "proc/prefs/demo.xml");
-    CHECK(text.find("</inner> \n  <added type=\"unsignedShort\" length=\"2\" access=\"777\">4660</added> \n  <group type=\"complex\" access=\"777\"> \n"
-                    "    <sub type=\"complex\" access=\"777\"> \n      <value type=\"unsignedByte\" length=\"1\" access=\"777\">9</value> \n"
-                    "    </sub> \n  </group> \n</demo>\n") != std::string::npos);
+    CHECK(
+        text.find(
+            "</inner> \n  <added type=\"unsignedShort\" length=\"2\" access=\"777\">4660</added> \n  <group type=\"complex\" access=\"777\"> \n"
+            "    <sub type=\"complex\" access=\"777\"> \n      <value type=\"unsignedByte\" length=\"1\" access=\"777\">9</value> \n"
+            "    </sub> \n  </group> \n</demo>\n") != std::string::npos);
 
     // A second database over the same files sees the changes.
     UcDb again(slc.string());
@@ -268,8 +273,12 @@ static void test_defaults_and_overrides(const fs::path &base) {
     // The first write creates the file with every default and the new value, in the console's look.
     db.set_u32("cafe.language", 5);
     std::string text = slurp(slc / "proc/prefs/cafe.xml");
-    CHECK(text.rfind("<?xml version=\"1.0\" encoding=\"utf-8\"?> \n<cafe type=\"complex\" access=\"777\"> \n  <initial_launch type=\"unsignedByte\"", 0) == 0);
-    CHECK(text.find("<language type=\"unsignedInt\" length=\"4\" access=\"777\">5</language>\n\n  <cntry_reg") != std::string::npos);
+    CHECK(
+        text.rfind(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n<cafe type=\"complex\" access=\"777\"> \n  <initial_launch type=\"unsignedByte\"",
+            0) == 0);
+    CHECK(text.find("<language type=\"unsignedInt\" length=\"4\" access=\"777\">5</language>\n\n  <cntry_reg") !=
+          std::string::npos);
     CHECK(text.find(">49</cntry_reg> \n") != std::string::npos);
     CHECK(text.size() > 2 && text.compare(text.size() - 10, 10, " \n</cafe>\n") == 0);
     CHECK(db.get_u32("cafe.language") == 5);

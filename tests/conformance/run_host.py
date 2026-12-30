@@ -41,8 +41,9 @@ def main():
                 if args.console:
                     env["RECOMP_CONFORMANCE_CONSOLE"] = os.path.join(args.console, suite + ".result")
                 try:
-                    run = subprocess.run([args.binary, "conformance"], env=env, capture_output=True, text=True,
-                                         timeout=TIMEOUT)
+                    run = subprocess.run(
+                        [args.binary, "conformance"], env=env, capture_output=True, text=True, timeout=TIMEOUT
+                    )
                     log_text, code = run.stdout + run.stderr, run.returncode
                 except subprocess.TimeoutExpired as e:
                     log_text, code = f"timed out after {TIMEOUT} s\n{e.stdout or ''}{e.stderr or ''}", "timeout"

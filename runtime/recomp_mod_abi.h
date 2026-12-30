@@ -3,8 +3,8 @@
 // Plugins should check host->abi_version == RECOMP_MOD_ABI_VERSION and
 // host->struct_size >= sizeof(RecompModHost) before reading fields.
 #pragma once
-#include <stdbool.h>
 #include "ppc.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,8 +62,7 @@ typedef struct RecompModHost {
     // Must be called during recomp_mod_init while guest execution is quiescent.
     // If supplied, out_orig receives the previous function for chaining. Failed
     // init rolls back its installs, and session shutdown restores the bundle originals.
-    bool (*install_hook)(void *host_ctx, uint32_t addr, ppc_func_t *replacement,
-                         ppc_func_t **out_orig);
+    bool (*install_hook)(void *host_ctx, uint32_t addr, ppc_func_t *replacement, ppc_func_t **out_orig);
     // The fields below were added later: check that struct_size covers them.
     //
     // Keyboard and mouse input while the title is shown and has the keyboard. A key or button held when it

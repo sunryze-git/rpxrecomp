@@ -1,7 +1,7 @@
 // Loads the programs that inside.sh built from test.py's fixtures, as Cafe does, and runs a function of each.
 // tests/ir_host.cpp stands in for the runtime.
-#include "ir_host.h"
 #include "iosu_abi.h"
+#include "ir_host.h"
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>

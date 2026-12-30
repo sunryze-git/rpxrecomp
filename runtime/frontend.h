@@ -1,9 +1,9 @@
 // The frontend owns the window and main event loop. The runtime supplies the Vulkan device and guest frame.
 #pragma once
-#include <vulkan/vulkan.h>
-#include <cstdint>
 #include "performance.h"
 #include "title_source.h"
+#include <cstdint>
+#include <vulkan/vulkan.h>
 
 extern "C" {
 
@@ -45,17 +45,23 @@ struct CafeUiController {
     // that it lacks or that cannot be bound.
     uint32_t held;
     const char *sources[CAFE_UI_SOURCES];
-    // For each of the GamePad's buttons (kOutputs in pad_profile.h), the controller's button that presses it by default,
-    // or -1, and one bit while it is pressed in games.
+    // For each of the GamePad's buttons (kOutputs in pad_profile.h), the controller's button that presses it by
+    // default, or -1, and one bit while it is pressed in games.
     int defaults[CAFE_UI_OUTPUTS];
     uint32_t pressed;
     float left_x, left_y, right_x, right_y, left_trigger, right_trigger; // as read, up and right positive
 };
 
-enum CafeUiSetupAction { CAFE_UI_SETUP_BEGIN, CAFE_UI_SETUP_POLL, CAFE_UI_SETUP_SKIP, CAFE_UI_SETUP_BACK, CAFE_UI_SETUP_END };
+enum CafeUiSetupAction {
+    CAFE_UI_SETUP_BEGIN,
+    CAFE_UI_SETUP_POLL,
+    CAFE_UI_SETUP_SKIP,
+    CAFE_UI_SETUP_BACK,
+    CAFE_UI_SETUP_END
+};
 struct CafeUiSetup {
     uint32_t step, count;
-    const char *input; // SDL's name for what to press now
+    const char *input;   // SDL's name for what to press now
     const char *mapping; // the finished layout once step is count, empty if everything was skipped
 };
 
@@ -80,8 +86,8 @@ struct CafeUiHost {
     //   "volume", "volume.tv", "volume.gamepad": 0 to 1, the whole output and each device's mix.
     //   "audio.latency": 0 low, 1 normal, 2 high, how much audio waits in the output queue. RECOMP_AUDIO_LATENCY
     //     overrides it.
-    //   "audio.resampler": 0 console (four-tap bank 0), 1 linear, 2 cubic, for untyped voices. RECOMP_AUDIO_RESAMPLER overrides it.
-    //   "audio.routing": 0 the TV and the GamePad together, 1 the TV alone, 2 the GamePad alone.
+    //   "audio.resampler": 0 console (four-tap bank 0), 1 linear, 2 cubic, for untyped voices. RECOMP_AUDIO_RESAMPLER
+    //   overrides it. "audio.routing": 0 the TV and the GamePad together, 1 the TV alone, 2 the GamePad alone.
     //     RECOMP_AUDIO_DEVICE overrides it.
     //   "screen.hz": the main window's display rate, 0 if unknown.
     //   "paused": 1 pauses the guest threads, clock and audio, 0 resumes them.

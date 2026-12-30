@@ -1,10 +1,10 @@
 // Crash reports: what failed, where in guest and host code, and what each guest thread was doing.
 // A summary goes to stderr and the full report to a file. SIGQUIT (Ctrl+\, Ctrl+Break on Windows)
 // writes a report of a running program, for hangs, and lets it continue.
-#include "runtime.h"
-#include "kernel.h"
 #include "guest_fault.h"
+#include "kernel.h"
 #include "platform.h"
+#include "runtime.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -115,12 +115,12 @@ const char *host_location(void *pc) {
     platform::Location info;
     if (!platform::locate(pc, info)) snprintf(text, sizeof text, "%p", pc);
     else if (info.symbol)
-        snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.symbol, (unsigned long)((char *)pc - (char *)info.symbol_address));
+        snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.symbol,
+                 (unsigned long)((char *)pc - (char *)info.symbol_address));
     else if (const RecompFunc *function = guest_function_at(pc, info))
         snprintf(text, sizeof text, "%p (%s fn_%08X+0x%lX)", pc, info.file, function->addr,
                  (unsigned long)((char *)pc - (char *)function->fn));
-    else
-        snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.file, (unsigned long)((char *)pc - (char *)info.base));
+    else snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.file, (unsigned long)((char *)pc - (char *)info.base));
     return text;
 }
 
@@ -275,9 +275,9 @@ void open_file(const char *kind, const char *stamp, bool recovered) {
     // Two titles can fail within the same second in one long-lived Cafe.
     static std::atomic<unsigned> sequence{};
     if (recovered)
-        snprintf(g_path, sizeof g_path, "%s/recomp-%s-%s-%d-%u.txt", g_crash_dir, kind, stamp, platform::process_id(), ++sequence);
-    else
-        snprintf(g_path, sizeof g_path, "%s/recomp-%s-%s-%d.txt", g_crash_dir, kind, stamp, platform::process_id());
+        snprintf(g_path, sizeof g_path, "%s/recomp-%s-%s-%d-%u.txt", g_crash_dir, kind, stamp, platform::process_id(),
+                 ++sequence);
+    else snprintf(g_path, sizeof g_path, "%s/recomp-%s-%s-%d.txt", g_crash_dir, kind, stamp, platform::process_id());
     g_file = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (g_file < 0) {
         emit(kStderr, "cannot write the report to %s: %s\n", g_path, strerror(errno));
@@ -391,8 +391,7 @@ void on_fault(const platform::Fault &fault) {
         platform::exit_after(10);
         write_report("crash", error.what(), nullptr);
         platform::exit_now(128 + SIGABRT);
-    } catch (...) {
-    }
+    } catch (...) {}
     std::abort();
 }
 
@@ -426,7 +425,8 @@ void crash_init() {
     };
     guest_fault::write_report = [] {
         if (pending.pc)
-            snprintf(pending.reason, sizeof pending.reason, "%s guest address %08X, which is not mapped", pending.access, guest_address);
+            snprintf(pending.reason, sizeof pending.reason, "%s guest address %08X, which is not mapped",
+                     pending.access, guest_address);
         const char *reason = pending.reason;
         write_report("crash", reason, pending.pc ? &pending : nullptr, true);
         return guest_fault::Report{std::string("crash [") + thread_label() + "]: " + reason, g_path};

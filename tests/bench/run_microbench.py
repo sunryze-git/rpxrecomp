@@ -5,6 +5,7 @@ They need no game or console files. Every benchmark checks the result of its wor
 Run via `make bench-micro` (enters the Nix dev shell) or directly with `python3 tests/bench/run_microbench.py` on
 hosts without Nix, where unavailable optional suites (such as `gpu` without a Vulkan device) are skipped.
 Exits with 1 if a benchmark fails or got slower than --threshold allows, and with 2 for a wrong use."""
+
 import argparse
 import json
 import math
@@ -55,8 +56,13 @@ def summarize(record):
 
 def run_program(command, quick=False):
     """The benchmarks of one program by name, or None if it has no device to run on."""
-    done = subprocess.run([*map(str, command), *(["--quick"] if quick else [])], stdout=subprocess.PIPE, text=True,
-                          stderr=subprocess.PIPE, timeout=120)
+    done = subprocess.run(
+        [*map(str, command), *(["--quick"] if quick else [])],
+        stdout=subprocess.PIPE,
+        text=True,
+        stderr=subprocess.PIPE,
+        timeout=120,
+    )
     if done.returncode == NO_DEVICE:
         return None
     records = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
@@ -80,8 +86,12 @@ def programs(suite, build):
     if suite == "sched":
         return ["bench-sched"], [[build / "sched_bench"]], None
     if suite == "gpu":
-        found = shutil.which("pkg-config") and not subprocess.run(
-            ["pkg-config", "--exists", "sdl3", "vulkan", "shaderc", "zlib", "libcrypto"], stderr=subprocess.DEVNULL).returncode
+        found = (
+            shutil.which("pkg-config")
+            and not subprocess.run(
+                ["pkg-config", "--exists", "sdl3", "vulkan", "shaderc", "zlib", "libcrypto"], stderr=subprocess.DEVNULL
+            ).returncode
+        )
         if not found:
             return [], [], "SDL3, Vulkan, shaderc, zlib or libcrypto is missing (use make bench-micro or make shell)"
         return ["bench-gpu"], [[build / "gpu_bench"]], None
@@ -98,9 +108,20 @@ def run_suites(suites, quick):
             skipped[suite] = reason
             continue
         chosen[suite] = commands
-        made = subprocess.run(["make", "--no-print-directory", "-C", REPO / "tests", f"BUILD={build}",
-                               f"-j{os.environ.get('JOBS') or os.cpu_count()}", *targets],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        made = subprocess.run(
+            [
+                "make",
+                "--no-print-directory",
+                "-C",
+                REPO / "tests",
+                f"BUILD={build}",
+                f"-j{os.environ.get('JOBS') or os.cpu_count()}",
+                *targets,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
         if made.returncode:
             raise Failure(f"cannot build the {suite} suite:\n{made.stdout[-4000:]}")
     # Nothing builds while the benchmarks run. Each pass takes seconds, so a short disturbance spares the others.
@@ -114,8 +135,14 @@ def run_suites(suites, quick):
                     break
                 for name, result in results.items():
                     passes.setdefault(name, []).append(result)
-    return {"version": 1, "suites": list(suites), "skipped": skipped, "load": os.getloadavg()[0], "cpus": os.cpu_count(),
-            "benchmarks": {name: merge(results) for name, results in passes.items()}}
+    return {
+        "version": 1,
+        "suites": list(suites),
+        "skipped": skipped,
+        "load": os.getloadavg()[0],
+        "cpus": os.cpu_count(),
+        "benchmarks": {name: merge(results) for name, results in passes.items()},
+    }
 
 
 def duration(ns):
@@ -143,19 +170,33 @@ def console(name, median):
 def print_table(document):
     rows = [("Benchmark", "Median", "p95", "CV", "Passes", "Rate", "Result", "One operation", "Console")]
     for name, result in document["benchmarks"].items():
-        rows.append((name, duration(result["median_ns"]), duration(result["p95_ns"]), f"{result['cv_percent']:.1f}%",
-                     f"{result['spread_percent']:.1f}%", rate(result["ops_per_s"]), "ok" if result["valid"] else "WRONG", result["operation"],
-                     console(name, result["median_ns"])))
+        rows.append(
+            (
+                name,
+                duration(result["median_ns"]),
+                duration(result["p95_ns"]),
+                f"{result['cv_percent']:.1f}%",
+                f"{result['spread_percent']:.1f}%",
+                rate(result["ops_per_s"]),
+                "ok" if result["valid"] else "WRONG",
+                result["operation"],
+                console(name, result["median_ns"]),
+            )
+        )
     widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
     rows.insert(1, tuple("-" * width for width in widths))
     for row in rows:
-        cells = [cell.rjust(width) if 0 < column < 6 else cell.ljust(width)
-                 for column, (cell, width) in enumerate(zip(row, widths))]
+        cells = [
+            cell.rjust(width) if 0 < column < 6 else cell.ljust(width)
+            for column, (cell, width) in enumerate(zip(row, widths))
+        ]
         print("  ".join(cells).rstrip())
     print("Median, p95 and CV are those of the fastest pass. Passes: how far the medians of all passes are apart.")
     print("Console: medians of a retail Wii U in docs/console-behavior.md. They include coreinit's own code.")
     if document["load"] > document["cpus"] / 4:
-        print(f"Warning: the load average was {document['load']:.1f} on {document['cpus']} CPUs. Repeat this when the machine is idle.")
+        print(
+            f"Warning: the load average was {document['load']:.1f} on {document['cpus']} CPUs. Repeat this when the machine is idle."
+        )
     for suite, reason in document["skipped"].items():
         print(f"Skipped {suite}: {reason}")
 
@@ -214,8 +255,11 @@ def validate_document(document, label, require_valid=False):
 
 
 def wrong_results(document):
-    return [f"{name}: wrong result {result['check']!r}, expected {result['expected']!r}"
-            for name, result in document["benchmarks"].items() if not result["valid"]]
+    return [
+        f"{name}: wrong result {result['check']!r}, expected {result['expected']!r}"
+        for name, result in document["benchmarks"].items()
+        if not result["valid"]
+    ]
 
 
 def compare(document, baseline, threshold):
@@ -233,8 +277,10 @@ def compare(document, baseline, threshold):
         allowed = before["median_ns"] * (1 + threshold / 100)
         change = 100 * (now["median_ns"] / before["median_ns"] - 1)
         slower = now["median_ns"] > allowed and not math.isclose(now["median_ns"], allowed, rel_tol=1e-12, abs_tol=0.0)
-        print(f"  {name:32} {duration(before['median_ns']):>10} -> {duration(now['median_ns']):>10}  {change:+7.1f}%"
-              f"{'  SLOWER' if slower else ''}")
+        print(
+            f"  {name:32} {duration(before['median_ns']):>10} -> {duration(now['median_ns']):>10}  {change:+7.1f}%"
+            f"{'  SLOWER' if slower else ''}"
+        )
         if slower:
             failures.append(f"{name}: {change:.1f}% slower")
         if now["check"] != before["check"]:
@@ -260,18 +306,35 @@ def percentage(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--suite", type=suite_list, default=list(SUITES), metavar="cpu,sched,gpu", help="what to run (default: all)")
+    parser.add_argument(
+        "--suite", type=suite_list, default=list(SUITES), metavar="cpu,sched,gpu", help="what to run (default: all)"
+    )
     parser.add_argument("--quick", action="store_true", help="take a few samples only, to see that everything works")
     parser.add_argument("--json", type=Path, metavar="OUT", help="save the results, also as a baseline for --compare")
-    parser.add_argument("--input", type=Path, metavar="RESULTS.json", help="show or compare saved results without running anything")
-    parser.add_argument("--compare", type=Path, metavar="BASELINE.json", help="compare with the results of an earlier run on this machine")
-    parser.add_argument("--threshold", type=percentage, default=15, metavar="PCT", help="how much slower a median may get (default: 15)")
+    parser.add_argument(
+        "--input", type=Path, metavar="RESULTS.json", help="show or compare saved results without running anything"
+    )
+    parser.add_argument(
+        "--compare",
+        type=Path,
+        metavar="BASELINE.json",
+        help="compare with the results of an earlier run on this machine",
+    )
+    parser.add_argument(
+        "--threshold", type=percentage, default=15, metavar="PCT", help="how much slower a median may get (default: 15)"
+    )
     args = parser.parse_args()
     try:
-        baseline = (validate_document(json.loads(args.compare.read_text()), str(args.compare), require_valid=True)
-                    if args.compare else None)
-        document = (validate_document(json.loads(args.input.read_text()), str(args.input))
-                    if args.input else run_suites(args.suite, args.quick))
+        baseline = (
+            validate_document(json.loads(args.compare.read_text()), str(args.compare), require_valid=True)
+            if args.compare
+            else None
+        )
+        document = (
+            validate_document(json.loads(args.input.read_text()), str(args.input))
+            if args.input
+            else run_suites(args.suite, args.quick)
+        )
     except (Failure, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"run_microbench: {error}", file=sys.stderr)
         return 1

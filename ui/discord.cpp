@@ -12,13 +12,12 @@
 #include <algorithm>
 
 namespace {
-QByteArray json(const QJsonObject &object) {
-    return QJsonDocument(object).toJson(QJsonDocument::Compact);
-}
+QByteArray json(const QJsonObject &object) { return QJsonDocument(object).toJson(QJsonDocument::Compact); }
 
 QString gameIcon(quint64 id) {
     if ((id >> 32) != 0x00050000 || !std::ranges::binary_search(discordIcons, quint32(id))) return {};
-    return QStringLiteral("https://raw.githubusercontent.com/gamalamzizz-dev/WiiUPresence-Icons/363f357397b7/icons/%1.png")
+    return QStringLiteral(
+               "https://raw.githubusercontent.com/gamalamzizz-dev/WiiUPresence-Icons/363f357397b7/icons/%1.png")
         .arg(QString::number(id, 16).rightJustified(16, '0').toUpper());
 }
 } // namespace
@@ -31,9 +30,8 @@ DiscordPresence::DiscordPresence() {
         if (socket.state() == QLocalSocket::UnconnectedState) connectNext();
         else retry();
     });
-    connect(&socket, &QLocalSocket::connected, this, [this] {
-        send(0, json({{"v", 1}, {"client_id", applicationId}}));
-    });
+    connect(&socket, &QLocalSocket::connected, this,
+            [this] { send(0, json({{"v", 1}, {"client_id", applicationId}})); });
     connect(&socket, &QLocalSocket::readyRead, this, &DiscordPresence::receive);
     connect(&socket, &QLocalSocket::disconnected, this, &DiscordPresence::retry);
     connect(&socket, &QLocalSocket::errorOccurred, this, &DiscordPresence::retry);
@@ -106,13 +104,14 @@ void DiscordPresence::publish() {
     const QString image = gameIcon(game);
     QJsonObject assets{{"large_image", cafe}, {"large_text", "Cafe"}};
     if (!image.isEmpty()) {
-        assets = {{"large_image", image}, {"large_text", details},
-                  {"small_image", cafe}, {"small_text", "Cafe"}};
+        assets = {{"large_image", image}, {"large_text", details}, {"small_image", cafe}, {"small_text", "Cafe"}};
     }
     QJsonObject activity{{"name", "Cafe"}, {"details", details}, {"assets", assets}};
     if (started) activity["timestamps"] = QJsonObject{{"start", started}};
     QJsonObject args{{"pid", QCoreApplication::applicationPid()}, {"activity", activity}};
-    send(1, json({{"cmd", "SET_ACTIVITY"}, {"args", args}, {"nonce", QUuid::createUuid().toString(QUuid::WithoutBraces)}}));
+    send(
+        1,
+        json({{"cmd", "SET_ACTIVITY"}, {"args", args}, {"nonce", QUuid::createUuid().toString(QUuid::WithoutBraces)}}));
 }
 
 void DiscordPresence::send(quint32 opcode, const QByteArray &payload) {

@@ -1,10 +1,20 @@
 """Print the complete UCRT64 package list for scripts/windows.sh from a local MSYS2 database."""
+
 import re
 import sys
 import tarfile
 
-REQUIRED = ("sdl3", "shaderc", "spirv-headers", "vulkan-headers", "zlib", "openssl", "ffmpeg",
-            "qt6-base", "qt6-declarative")
+REQUIRED = (
+    "sdl3",
+    "shaderc",
+    "spirv-headers",
+    "vulkan-headers",
+    "zlib",
+    "openssl",
+    "ffmpeg",
+    "qt6-base",
+    "qt6-declarative",
+)
 
 
 def name(dependency):

@@ -25,7 +25,7 @@ def mismatches(a, b):
         raise ValueError("different or incomplete RGBA records")
     if a == b:
         return 0
-    return sum(a[i:i + 16] != b[i:i + 16] for i in range(0, len(a), 16))
+    return sum(a[i : i + 16] != b[i : i + 16] for i in range(0, len(a), 16))
 
 
 def inputs(base, name):
@@ -48,7 +48,7 @@ def direct_jobs(db, base, root):
             refs[name] = inputs(base, name)
         suite, console, meta = refs[name]
         blob = suite["blobs"][suite["cases"][n]["slots"][0].blob]
-        if vertices[offset:offset + len(blob)] != blob:
+        if vertices[offset : offset + len(blob)] != blob:
             raise ValueError("different vertex input")
     suite, console, meta = inputs(base, "tex_format")
     expected = [packed(r["words"]) for r in console]
@@ -69,27 +69,31 @@ def direct_jobs(db, base, root):
                 if (root / blob).read_bytes() != tex.data or (w, h) != (tex.width, tex.height):
                     raise ValueError("different texture input")
                 label = f"{op} {fmt} {mapping}"
-                db.execute("INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)",
-                           ("tex_format", n, "image", driver, label, mismatches(expected[n], got), x * y, ""))
+                db.execute(
+                    "INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)",
+                    ("tex_format", n, "image", driver, label, mismatches(expected[n], got), x * y, ""),
+                )
                 continue
             for name, index, offset in spans:
                 source, captures, manifests = refs[name]
                 case, capture, m = source["cases"][index], captures[index], manifests[index]
                 stride = m["regions"][0][1] * 4
                 count = (case["readbacks"][0][2] - 64) // stride
-                actual = got[offset:offset + count * 16]
+                actual = got[offset : offset + count * 16]
                 if case["name"] == "vs_fetch_base_vertex":
                     # gen_vtx draws indices 20..35 with base 3, twice.
-                    actual = got[offset + 23 * 16:offset + 39 * 16] * 2
+                    actual = got[offset + 23 * 16 : offset + 39 * 16] * 2
                 elif count != 64:
                     raise ValueError(f"{name}: unexpected draw size")
                 for reg, gpr in enumerate(m["gprs"]):
                     if gpr == 0:
                         continue
                     start = reg * 16
-                    wanted = b"".join(capture["readback"][p:p + 16] for p in range(start, count * stride, stride))
-                    db.execute("INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)",
-                               (name, index, f"R{gpr}", driver, fmt, mismatches(wanted, actual), count, ""))
+                    wanted = b"".join(capture["readback"][p : p + 16] for p in range(start, count * stride, stride))
+                    db.execute(
+                        "INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)",
+                        (name, index, f"R{gpr}", driver, fmt, mismatches(wanted, actual), count, ""),
+                    )
 
 
 def variant_results(db, base, out, name):
@@ -134,17 +138,28 @@ def variant_results(db, base, out, name):
                     raise ValueError("variant order differs")
                 expected = console[n]["words"]
                 diff = errors(expected, result["words"])
-                db.execute("INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)",
-                           (name, n, "translator", cfg, link["setting"], diff, len(expected) // 4,
-                            " | ".join(notes.get(i, []))))
+                db.execute(
+                    "INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        name,
+                        n,
+                        "translator",
+                        cfg,
+                        link["setting"],
+                        diff,
+                        len(expected) // 4,
+                        " | ".join(notes.get(i, [])),
+                    ),
+                )
             del data
 
 
 def baseline(db, base):
     original = sqlite3.connect((base / "matrix.sqlite").as_uri() + "?mode=ro", uri=True)
     flags = ", ".join(f"sum({cfg}_equals_gx2=0)" for cfg in CONFIGS)
-    for row in original.execute(f"SELECT suite, case_index, category, case_name, count(*), {flags} "
-                                "FROM matrix GROUP BY case_id"):
+    for row in original.execute(
+        f"SELECT suite, case_index, category, case_name, count(*), {flags} FROM matrix GROUP BY case_id"
+    ):
         name, index, category, title, count, *diffs = row
         db.execute("INSERT INTO cases VALUES (?,?,?,?,?,?)", (name, index, category, title, count, json.dumps(diffs)))
     original.close()
@@ -162,13 +177,17 @@ def draw_results(db, base, root):
             if kind == "xfb":
                 scope = f"xfb{k}"
                 sizes = [r[2] for r in case["readbacks"]]
-                offset, size = sum(sizes[:2*k]), sizes[2*k]
-                wanted = capture["readback"][offset:offset + size + 4]
-                if len(got) != len(wanted) or sizes[2*k + 1] != 4:
+                offset, size = sum(sizes[: 2 * k]), sizes[2 * k]
+                wanted = capture["readback"][offset : offset + size + 4]
+                if len(got) != len(wanted) or sizes[2 * k + 1] != 4:
                     raise ValueError("unexpected feedback region")
                 # GX2 counts dwords. Vulkan counts bytes.
-                diff = sum(a != b for a, b in zip(struct.iter_unpack("<I", wanted[:-4]),
-                                                   struct.iter_unpack("<I", got[:-4]), strict=True))
+                diff = sum(
+                    a != b
+                    for a, b in zip(
+                        struct.iter_unpack("<I", wanted[:-4]), struct.iter_unpack("<I", got[:-4]), strict=True
+                    )
+                )
                 diff += int.from_bytes(got[-4:], "little") != 4 * int.from_bytes(wanted[-4:], "little")
                 total = size // 4 + 1
             else:
@@ -179,8 +198,7 @@ def draw_results(db, base, root):
                         raise ValueError("short arithmetic capture")
                     got = got[:-4]
                 diff, total = mismatches(wanted, got), len(wanted) // 16
-            db.execute("INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)",
-                       (name, n, scope, driver, label, diff, total, ""))
+            db.execute("INSERT INTO trials VALUES (?,?,?,?,?,?,?,?)", (name, n, scope, driver, label, diff, total, ""))
 
 
 def collect(db, base, out):
@@ -193,7 +211,7 @@ def collect(db, base, out):
     direct_jobs(db, base, out / "formats")
     for folder in ("draw-jobs", "alu-jobs"):
         draw_results(db, base, out / folder)
-    for name, in db.execute("SELECT DISTINCT suite FROM cases ORDER BY suite"):
+    for (name,) in db.execute("SELECT DISTINCT suite FROM cases ORDER BY suite"):
         if not name.startswith("vtx_"):
             print(name, flush=True)
             variant_results(db, base, out, name)
@@ -216,9 +234,10 @@ def background_only(base):
 def score(rows, baseline, translated):
     exact, best = {}, {}
     for i, driver in enumerate(DRIVERS):
-        required = CONFIGS[2*i:2*i+2] if translated else [driver]
-        scores = {key: [values[c] for c in required] for key, values in rows.items()
-                  if all(c in values for c in required)}
+        required = CONFIGS[2 * i : 2 * i + 2] if translated else [driver]
+        scores = {
+            key: [values[c] for c in required] for key, values in rows.items() if all(c in values for c in required)
+        }
         exact[driver] = {key for key, values in scores.items() if not any(values)}
         if scores:
             key = min(scores, key=lambda k: (sum(scores[k]), k))
@@ -229,7 +248,7 @@ def score(rows, baseline, translated):
     if all(exact.values()):
         return "driver native", [], best
     for i, driver in enumerate(DRIVERS):
-        prior = baseline[2*i:2*i+2]
+        prior = baseline[2 * i : 2 * i + 2]
         if driver in best and None not in prior and max(best[driver][1]) < min(prior):
             return "partial", [], best
     return "unresolved", [], best
@@ -242,14 +261,28 @@ def report(db, base, out):
     hits = []
     with (out / "cases.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["suite", "idx", "category", "name", "baseline", "classification",
-                         "scope", "common", "best_by_driver", "translator", "component_probes", "notes"])
+        writer.writerow(
+            [
+                "suite",
+                "idx",
+                "category",
+                "name",
+                "baseline",
+                "classification",
+                "scope",
+                "common",
+                "best_by_driver",
+                "translator",
+                "component_probes",
+                "notes",
+            ]
+        )
         for suite, idx, category, name, total, raw in db.execute("SELECT * FROM cases ORDER BY suite,idx"):
             prior = json.loads(raw)
             groups = defaultdict(lambda: defaultdict(dict))
             for scope, config, setting, diff in db.execute(
-                    "SELECT scope,config,setting,mismatches FROM trials WHERE suite=? AND idx=? AND notes=''",
-                    (suite, idx)):
+                "SELECT scope,config,setting,mismatches FROM trials WHERE suite=? AND idx=? AND notes=''", (suite, idx)
+            ):
                 groups[scope][setting][config] = diff
             variants = groups.pop("translator", {})
             translator = score(variants, prior, True)
@@ -278,30 +311,61 @@ def report(db, base, out):
                 label = "background only"
             if not any(prior) and None not in prior:
                 label = "baseline exact"
-            components = {s: score(rows, [None]*8, False) for s, rows in groups.items()}
+            components = {s: score(rows, [None] * 8, False) for s, rows in groups.items()}
             counts[suite][label] += 1
             categories[suite, category][label] += 1
             if label == "universal native":
-                hits.append(f"- {suite} `{name}` ({scope}) matched with " +
-                            " or ".join(f"`{setting}`" for setting in common))
-            writer.writerow([suite, idx, category, name, raw, label, scope, json.dumps(common),
-                             json.dumps(best), json.dumps((translator[0].replace("native", "translator"),
-                                                           *translator[1:])), json.dumps(components), note])
+                hits.append(
+                    f"- {suite} `{name}` ({scope}) matched with " + " or ".join(f"`{setting}`" for setting in common)
+                )
+            writer.writerow(
+                [
+                    suite,
+                    idx,
+                    category,
+                    name,
+                    raw,
+                    label,
+                    scope,
+                    json.dumps(common),
+                    json.dumps(best),
+                    json.dumps((translator[0].replace("native", "translator"), *translator[1:])),
+                    json.dumps(components),
+                    note,
+                ]
+            )
     labels = ["baseline exact", "background only", "universal native", "driver native", "partial", "unresolved"]
-    lines = ["# Native probe coverage", "",
-             "Exact matches cover the recorded inputs and named scope only. Driver native requires an exact "
-             "setting per driver with no shared setting. Partial means fewer differing records on at least one "
-             "driver than either baseline emitter. Unresolved includes missing probes.", "",
-             "Register and multi-buffer matches are separate in cases.csv. Translator alternatives can include "
-             "software conversion. Background only means all eight runs differ solely on untouched pixels.", "",
-             "| Suite | " + " | ".join(labels) + " |", "|---|" + "---:|" * len(labels)]
+    lines = [
+        "# Native probe coverage",
+        "",
+        "Exact matches cover the recorded inputs and named scope only. Driver native requires an exact "
+        "setting per driver with no shared setting. Partial means fewer differing records on at least one "
+        "driver than either baseline emitter. Unresolved includes missing probes.",
+        "",
+        "Register and multi-buffer matches are separate in cases.csv. Translator alternatives can include "
+        "software conversion. Background only means all eight runs differ solely on untouched pixels.",
+        "",
+        "| Suite | " + " | ".join(labels) + " |",
+        "|---|" + "---:|" * len(labels),
+    ]
     for suite, count in [*counts.items(), ("Total", sum(counts.values(), Counter()))]:
         lines.append(f"| {suite} | " + " | ".join(str(count[k]) for k in labels) + " |")
-    lines.extend(["", "## Shared matches on previously differing or skipped fixtures", "", *hits, "",
-                  "Arithmetic captures test exported values only. Draws start after vertex byte-order conversion. "
-                  "A matching clip mask can produce an empty target. Validate new inputs before generalizing.", "",
-                  "## Categories", "", "| Suite | Category | " + " | ".join(labels) + " |",
-                  "|---|---|" + "---:|" * len(labels)])
+    lines.extend(
+        [
+            "",
+            "## Shared matches on previously differing or skipped fixtures",
+            "",
+            *hits,
+            "",
+            "Arithmetic captures test exported values only. Draws start after vertex byte-order conversion. "
+            "A matching clip mask can produce an empty target. Validate new inputs before generalizing.",
+            "",
+            "## Categories",
+            "",
+            "| Suite | Category | " + " | ".join(labels) + " |",
+            "|---|---|" + "---:|" * len(labels),
+        ]
+    )
     for (suite, category), count in sorted(categories.items()):
         lines.append(f"| {suite} | {category} | " + " | ".join(str(count[k]) for k in labels) + " |")
     (out / "coverage.md").write_text("\n".join(lines) + "\n")

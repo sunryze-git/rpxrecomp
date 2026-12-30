@@ -43,7 +43,11 @@ static Gathered gathered[SIDES][256];
 static unsigned gathers[SIDES];
 extern "C" void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
     if (gathers[side] == 256) abort();
-    gathered[side][gathers[side]++] = {ea, size == 2 ? (uint16_t)value : size == 1 ? (uint8_t)value : (uint32_t)value, size};
+    gathered[side][gathers[side]++] = {ea,
+                                       size == 2   ? (uint16_t)value
+                                       : size == 1 ? (uint8_t)value
+                                                   : (uint32_t)value,
+                                       size};
 }
 
 static uint32_t random_state = 1;

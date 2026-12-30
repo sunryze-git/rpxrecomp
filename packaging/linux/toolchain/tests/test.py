@@ -3,6 +3,7 @@ programs on a system without developer tools or network. <system> is the root di
 extracted container image; without it, one is made up of the host's glibc alone. The recompiler is the package's
 <root>/bin/rpxrecomp, or without one Cargo builds it, for systems with at least the host's glibc. Needs Cargo, Make,
 a C++ compiler, bwrap and readelf. The programs are made up, no console files are used."""
+
 import os
 from pathlib import Path
 import re
@@ -33,13 +34,22 @@ def program():
     information = bytes(0x2C) + words(0x10000) + bytes(0x30)
     names = b"\0.text\0.info\0.names\0"
     # Name, type, flags, address and contents.
-    sections = [(0, 0, 0, 0, b""), (1, 1, 6, 0x02000000, code), (7, 0x80000004, 0, 0, information), (13, 3, 0, 0, names)]
+    sections = [
+        (0, 0, 0, 0, b""),
+        (1, 1, 6, 0x02000000, code),
+        (7, 0x80000004, 0, 0, information),
+        (13, 3, 0, 0, names),
+    ]
     table, contents = b"", b""
     start = 0x34 + 40 * len(sections)
     for name, kind, flags, address, data in sections:
         table += words(name, kind, flags, address, start + len(contents) if data else 0, len(data), 0, 0, 4, 0)
         contents += data + bytes(-len(data) % 4)
-    header = b"\x7fELF\x01\x02\x01" + bytes(9) + struct.pack(">HHIIIIIHHHHHH", 0xFE01, 20, 1, 0x02000000, 0, 0x34, 0, 0x34, 0, 0, 40, len(sections), 3)
+    header = (
+        b"\x7fELF\x01\x02\x01"
+        + bytes(9)
+        + struct.pack(">HHIIIIIHHHHHH", 0xFE01, 20, 1, 0x02000000, 0, 0x34, 0, 0x34, 0, 0, 40, len(sections), 3)
+    )
     return header + table + contents
 
 
@@ -48,7 +58,11 @@ def firmware():
     code = words(0xE1A0200E, 0xEB000001, 0xE12FFF12, 0xE1A00000, 0xE0800001, 0xE12FFF1E)
     note = bytes(12) + words(0x0B, 1, 0x09, 0x05000000, 0x7D, 70, 0x7E, 0x1000, 0x7F, 0x05100000)
     start = 0x34 + 2 * 32
-    header = b"\x7fELF\x01\x02\x01" + bytes(9) + struct.pack(">HHIIIIIHHHHHH", 2, 40, 1, 0x05000000, 0x34, 0, 0, 0x34, 32, 2, 0, 0, 0)
+    header = (
+        b"\x7fELF\x01\x02\x01"
+        + bytes(9)
+        + struct.pack(">HHIIIIIHHHHHH", 2, 40, 1, 0x05000000, 0x34, 0, 0, 0x34, 32, 2, 0, 0, 0)
+    )
     segments = words(1, start, 0x05000000, 0x05000000, len(code), len(code), 0x100005, 4)
     segments += words(4, start + len(code), 0, 0, len(note), len(note), 4, 4)
     return bytes(0x604) + header + segments + code + note
@@ -96,7 +110,21 @@ def main():
         recompiler = toolchain.parent / "bin/rpxrecomp"
         if not recompiler.exists():
             target = os.environ.get("CARGO_TARGET_DIR", str(scratch / "target"))
-            subprocess.run(["cargo", "build", "--locked", "-j2", "--bin", "rpxrecomp", "--target-dir", target, "--manifest-path", REPO / "Cargo.toml"], check=True)
+            subprocess.run(
+                [
+                    "cargo",
+                    "build",
+                    "--locked",
+                    "-j2",
+                    "--bin",
+                    "rpxrecomp",
+                    "--target-dir",
+                    target,
+                    "--manifest-path",
+                    REPO / "Cargo.toml",
+                ],
+                check=True,
+            )
             recompiler = Path(target) / "debug/rpxrecomp"
         shutil.copy(recompiler, cafe / "bin")
         shutil.copytree(REPO / "runtime", cafe / "runtime")
@@ -115,12 +143,37 @@ def main():
                     command += ["--ro-bind", entry, f"/{entry.name}"]
         else:
             cache = subprocess.run(["ldconfig", "-p"], check=True, text=True, stdout=subprocess.PIPE).stdout
-            command += ["--ro-bind", f"/lib64/{LOADER}", f"/lib64/{LOADER}", "--symlink", f"{place}/bin/bash", "/bin/sh"]
+            command += [
+                "--ro-bind",
+                f"/lib64/{LOADER}",
+                f"/lib64/{LOADER}",
+                "--symlink",
+                f"{place}/bin/bash",
+                "/bin/sh",
+            ]
             for name in GLIBC_LIBRARIES:
                 path = re.search(rf"^\s*{re.escape(name)} \(libc6,x86-64.*=> (.*)$", cache, re.M)[1]
                 command += ["--ro-bind", path, path]
-        command += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", toolchain, place, "--ro-bind", cafe, "/cafe", "--bind", work, "/work",
-                    f"{place}/bin/bash", "/cafe/tests/inside.sh", place]
+        command += [
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            toolchain,
+            place,
+            "--ro-bind",
+            cafe,
+            "/cafe",
+            "--bind",
+            work,
+            "/work",
+            f"{place}/bin/bash",
+            "/cafe/tests/inside.sh",
+            place,
+        ]
         subprocess.run(command, check=True)
         bundles = work / "my program/app.so", work / "my iosu/iosu.so"
         for path in bundles:
@@ -129,10 +182,25 @@ def main():
             for leak in (b"moved here", b"/nonexistent"):
                 assert leak not in path.read_bytes(), f"{path.name} has {leak.decode()}"
         # What the payload compiled works, for each level that this CPU runs.
-        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", f"-I{REPO}/runtime", f"-I{REPO}/tests", "-rdynamic", "-o", scratch / "run",
-                        HERE / "run.cpp", REPO / "tests/ir_host.cpp"], check=True)
+        subprocess.run(
+            [
+                os.environ.get("CXX", "c++"),
+                "-std=c++20",
+                f"-I{REPO}/runtime",
+                f"-I{REPO}/tests",
+                "-rdynamic",
+                "-o",
+                scratch / "run",
+                HERE / "run.cpp",
+                REPO / "tests/ir_host.cpp",
+            ],
+            check=True,
+        )
         subprocess.run([scratch / "run", *bundles], check=True)
-        subprocess.run(["make", "-C", REPO / "tests", "check-ppc-diff", f"CLANG={toolchain}/bin/clang", f"BUILD={scratch}/tests"], check=True)
+        subprocess.run(
+            ["make", "-C", REPO / "tests", "check-ppc-diff", f"CLANG={toolchain}/bin/clang", f"BUILD={scratch}/tests"],
+            check=True,
+        )
     print("toolchain: ok")
 
 

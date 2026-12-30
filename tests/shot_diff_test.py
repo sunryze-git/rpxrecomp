@@ -46,13 +46,9 @@ def run_tests() -> None:
         tinted = Image.new("RGBA", (10, 10), (102, 110, 120, 255))
         tint_path = root / "tint.png"
         tinted.save(tint_path)
-        ok, st = shot_diff.compare_files(
-            base_path, tint_path, shot_diff.Tolerance(channel_tol=2, max_mean_shift=1.0)
-        )
+        ok, st = shot_diff.compare_files(base_path, tint_path, shot_diff.Tolerance(channel_tol=2, max_mean_shift=1.0))
         assert not ok and st.diff_pixels == 0 and st.max_mean_shift == 2.0
-        ok, st = shot_diff.compare_files(
-            base_path, tint_path, shot_diff.Tolerance(channel_tol=2, max_mean_shift=2.0)
-        )
+        ok, st = shot_diff.compare_files(base_path, tint_path, shot_diff.Tolerance(channel_tol=2, max_mean_shift=2.0))
         assert ok
 
         # 5. Sub-region box ignores changes outside the box and catches changes inside.

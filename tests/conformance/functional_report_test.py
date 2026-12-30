@@ -9,9 +9,20 @@ from functional_report import FIELDS, write_report
 
 
 def row(**overrides):
-    value = dict(config="vk-native", suite="alu", index=2, category="float",
-                 name="less <x>", before="Mismatch", after="Equivalent", state="improved",
-                 fixed_samples=2, lost_samples=0, changed_misses=1, new_notes=0)
+    value = dict(
+        config="vk-native",
+        suite="alu",
+        index=2,
+        category="float",
+        name="less <x>",
+        before="Mismatch",
+        after="Equivalent",
+        state="improved",
+        fixed_samples=2,
+        lost_samples=0,
+        changed_misses=1,
+        new_notes=0,
+    )
     value.update(overrides)
     return value
 
@@ -19,8 +30,12 @@ def row(**overrides):
 class FunctionalReportTest(unittest.TestCase):
     def test_writes_csv_html_and_worst_verdict(self):
         with tempfile.TemporaryDirectory() as temp:
-            write_report(Path(temp), [row(), row(config="other", after="Blocked", fixed_samples=1,
-                                                 lost_samples=3, new_notes=1)], False, [("unstable", 4)])
+            write_report(
+                Path(temp),
+                [row(), row(config="other", after="Blocked", fixed_samples=1, lost_samples=3, new_notes=1)],
+                False,
+                [("unstable", 4)],
+            )
             with (Path(temp) / "cases.csv").open(newline="", encoding="utf-8") as stream:
                 result = list(csv.DictReader(stream))
             self.assertEqual(list(result[0]), FIELDS)
@@ -40,8 +55,9 @@ class FunctionalReportTest(unittest.TestCase):
 
     def test_complete_and_sample_counts_are_independent(self):
         with tempfile.TemporaryDirectory() as temp:
-            write_report(Path(temp), [row(after="Exact match", fixed_samples=4,
-                                          lost_samples=2, changed_misses=3)], True)
+            write_report(
+                Path(temp), [row(after="Exact match", fixed_samples=4, lost_samples=2, changed_misses=3)], True
+            )
             page = (Path(temp) / "progress.html").read_text(encoding="utf-8")
             self.assertIn("Complete for the selected configurations and suites", page)
             self.assertIn("<strong>4</strong>", page)
@@ -56,9 +72,12 @@ class FunctionalReportTest(unittest.TestCase):
     def test_hardware_pass_and_software_diagnostics(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
-            rows = [row(config="radv_direct", after="Exact match"), row(config="turnip_shaderc"),
-                    row(config="anv_direct", index=3, after="Exact match"),
-                    row(config="lavapipe_direct", after="Blocked", lost_samples=500)]
+            rows = [
+                row(config="radv_direct", after="Exact match"),
+                row(config="turnip_shaderc"),
+                row(config="anv_direct", index=3, after="Exact match"),
+                row(config="lavapipe_direct", after="Blocked", lost_samples=500),
+            ]
             write_report(folder, rows, True)
             with (folder / "cases.csv").open(newline="") as stream:
                 self.assertEqual([r["after"] for r in csv.DictReader(stream)], [r["after"] for r in rows])

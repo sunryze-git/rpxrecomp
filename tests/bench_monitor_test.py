@@ -1,4 +1,5 @@
 """Exercise the test bench monitor on made-up state folders."""
+
 import contextlib
 import fcntl
 import hashlib
@@ -40,9 +41,24 @@ class MonitorTest(unittest.TestCase):
             times |= dict(ended=now, exit=0)
         else:
             (self.state / "active" / name).touch()
-        bench.write(folder / "state.json", dict(
-            id=name, label="make", owner="/work/tree", timed=False, status=status, reason="submitted", submitted=now - 100,
-            limit_s=600, attended=True, turn=0, used_s=0) | times | state)
+        bench.write(
+            folder / "state.json",
+            dict(
+                id=name,
+                label="make",
+                owner="/work/tree",
+                timed=False,
+                status=status,
+                reason="submitted",
+                submitted=now - 100,
+                limit_s=600,
+                attended=True,
+                turn=0,
+                used_s=0,
+            )
+            | times
+            | state,
+        )
         if spec is not None:
             bench.write(folder / "spec.json", dict(kind="time", pairs=3, base="b", env={}) | spec)
         file = (folder / "alive").open("a")
@@ -93,8 +109,10 @@ class MonitorTest(unittest.TestCase):
         (self.state / "queue.lock").touch()
 
         def snapshot():
-            return {str(p): (p.stat().st_mtime_ns, p.is_file() and hashlib.sha256(p.read_bytes()).digest())
-                    for p in self.state.rglob("*")}
+            return {
+                str(p): (p.stat().st_mtime_ns, p.is_file() and hashlib.sha256(p.read_bytes()).digest())
+                for p in self.state.rglob("*")
+            }
 
         before = snapshot()
         with (self.state / "queue.lock").open("a") as lock:
@@ -125,9 +143,14 @@ class MonitorTest(unittest.TestCase):
     def test_one_damaged_job_hides_no_other(self):
         self.add("good")
         for name, state, spec in (
-                ("nan", dict(submitted="NaN"), None), ("big", dict(limit_s="1e309"), None), ("exit", dict(exit=float("inf")), None),
-                ("turn", dict(turn=float("inf")), None), ("late", dict(requeued=float("nan")), None),
-                ("pairs", {}, dict(pairs=float("inf"))), ("env", {}, dict(env=3))):
+            ("nan", dict(submitted="NaN"), None),
+            ("big", dict(limit_s="1e309"), None),
+            ("exit", dict(exit=float("inf")), None),
+            ("turn", dict(turn=float("inf")), None),
+            ("late", dict(requeued=float("nan")), None),
+            ("pairs", {}, dict(pairs=float("inf"))),
+            ("env", {}, dict(env=3)),
+        ):
             self.add(name, spec=spec, **state)
         self.add("far", "done", started=-1e308, ended=1e308)
         self.add("odd", label="", spec=dict(kind=[]))
@@ -141,7 +164,9 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(status, 200)
         seen = json.loads(body, parse_constant=refuse)
         self.assertEqual([j["id"] for j in seen["live"]], ["good", "odd"])
-        self.assertEqual(seen["unreadable"], ["big", "config.json", "env", "exit", "far", "late", "nan", "pairs", "turn"])
+        self.assertEqual(
+            seen["unreadable"], ["big", "config.json", "env", "exit", "far", "late", "nan", "pairs", "turn"]
+        )
         self.assertEqual(seen["places"], bench.DEFAULTS["shared"])
         for places in (4294967296, 2.5, 0, True, "3"):
             (self.state / "config.json").write_text(json.dumps(dict(shared=places)))
@@ -197,24 +222,64 @@ class MonitorTest(unittest.TestCase):
 
     def test_setting_values_stay_on_the_server(self):
         secret = "hunter2"
-        self.add("1", command=["env", f"A={secret} {secret}", f"--token={secret}", "sh", "-c", f'B="x {secret}" C=\'{secret}\' D=a\\ {secret} make'])
-        self.add("2", command=["sh", "-c", f'E="a\\"b {secret}" F=$(echo a {secret}) G="open {secret}'], label=f"H={secret}")
+        self.add(
+            "1",
+            command=[
+                "env",
+                f"A={secret} {secret}",
+                f"--token={secret}",
+                "sh",
+                "-c",
+                f"B=\"x {secret}\" C='{secret}' D=a\\ {secret} make",
+            ],
+        )
+        self.add(
+            "2", command=["sh", "-c", f'E="a\\"b {secret}" F=$(echo a {secret}) G="open {secret}'], label=f"H={secret}"
+        )
         folder = self.add("3", "done", spec=dict(env={"I": f"{secret} {secret}"}), label="time menu")
         (folder / "result.txt").write_text(f"| FPS | 60.0 |  |\nsettings: I={secret} {secret}\n")
         self.add("4", label="debug", command=["cafe"])
-        (self.state / "debug.log").write_text(json.dumps(dict(
-            at=time.strftime("%F %T", time.localtime(time.time() - 100)), owner="/work/tree", reason=f"try J={secret}", command=["cafe"])) + "\n")
+        (self.state / "debug.log").write_text(
+            json.dumps(
+                dict(
+                    at=time.strftime("%F %T", time.localtime(time.time() - 100)),
+                    owner="/work/tree",
+                    reason=f"try J={secret}",
+                    command=["cafe"],
+                )
+            )
+            + "\n"
+        )
         folder = self.add("5", "done", spec=dict(env={"K": f"a\n{secret}"}), label="time menu")
-        (folder / "result.txt").write_text(f"| FPS | 60.0 |  |\nalso running: L={secret}\ntv.png: same diff_px=0/9\nsettings: K=a\n{secret}\n")
+        (folder / "result.txt").write_text(
+            f"| FPS | 60.0 |  |\nalso running: L={secret}\ntv.png: same diff_px=0/9\nsettings: K=a\n{secret}\n"
+        )
         self.add("6", command=["env", f"A=/a/{secret}"])
         self.add("7", command=["gdb", "-ex", f"set env A=a {secret}"])
         self.add("8", command=["git", "-c", f"user.name=a {secret}", "log"])
-        for n, text in enumerate((
-                f'env "A=a {secret}" make', f"env 'A=a {secret}' make", f"A=$(a $(b) {secret}) make", f'A="$(a "b {secret}")" make',
-                f"A=$'a\\'b {secret}' make", f"A=${{B:-a {secret}}} make", f"A=`a {secret}` make", f"A=(a {secret}) make",
-                f"A+={secret} make", f"A[B[0]]={secret} make", f"A=={secret} make", f'A="a\nb {secret}" make',
-                f"# don't log this\nA='a {secret}' make", f"don't show A=it's B='a {secret}' please", f"echo ${{B:-A=a {secret}}}",
-                f"cat <<E\nA=a {secret}\nE", f"A='a'\"b {secret}\" make", f"A=a\u00a0{secret} make", f'A="${{B:-"a {secret}"}}" make')):
+        for n, text in enumerate(
+            (
+                f'env "A=a {secret}" make',
+                f"env 'A=a {secret}' make",
+                f"A=$(a $(b) {secret}) make",
+                f'A="$(a "b {secret}")" make',
+                f"A=$'a\\'b {secret}' make",
+                f"A=${{B:-a {secret}}} make",
+                f"A=`a {secret}` make",
+                f"A=(a {secret}) make",
+                f"A+={secret} make",
+                f"A[B[0]]={secret} make",
+                f"A=={secret} make",
+                f'A="a\nb {secret}" make',
+                f"# don't log this\nA='a {secret}' make",
+                f"don't show A=it's B='a {secret}' please",
+                f"echo ${{B:-A=a {secret}}}",
+                f"cat <<E\nA=a {secret}\nE",
+                f"A='a'\"b {secret}\" make",
+                f"A=a\u00a0{secret} make",
+                f'A="${{B:-"a {secret}"}}" make',
+            )
+        ):
             self.add(f"script{n}", command=["sh", "-c", text])
             self.add(f"text{n}", label=text, reason=text)
         _, body, _ = self.get(self.serve(), "/state")
@@ -241,12 +306,13 @@ class MonitorTest(unittest.TestCase):
 
     def test_names(self):
         for argv, name in (
-                (["nice", "-n", "19", "scripts/shell.sh", "bash", "/a/full.sh"], "full.sh"),
-                (["timeout", "500", "make", "-j3", "test"], "make -j3 test"),
-                (["env", "A=1", "python3", "/a/pack.py", "x"], "pack.py x"),
-                (["sh", "-c", "A=1 make core >/dev/null 2>&1"], "make core"),
-                (["bash", "-c", "A=$(pwd) B=\"$HOME/x y\" C='a b' D=${E:-f} make test; r=$?"], "make test;"),
-                (["bash"], "bash")):
+            (["nice", "-n", "19", "scripts/shell.sh", "bash", "/a/full.sh"], "full.sh"),
+            (["timeout", "500", "make", "-j3", "test"], "make -j3 test"),
+            (["env", "A=1", "python3", "/a/pack.py", "x"], "pack.py x"),
+            (["sh", "-c", "A=1 make core >/dev/null 2>&1"], "make core"),
+            (["bash", "-c", "A=$(pwd) B=\"$HOME/x y\" C='a b' D=${E:-f} make test; r=$?"], "make test;"),
+            (["bash"], "bash"),
+        ):
             self.assertEqual(bench_monitor.command_name(argv), name)
         start = time.monotonic()
         bench_monitor.command_name(["sh", "-c", "a" * 100000])
@@ -288,19 +354,28 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(bench_monitor.tree_name(str(tree)), "tree")
 
     def test_bench_stores_and_shows_the_command(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CAFE_BENCH")} | dict(RECOMP_BENCH_DIR=str(self.state))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CAFE_BENCH")} | dict(
+            RECOMP_BENCH_DIR=str(self.state)
+        )
         script = Path(bench.__file__)
-        subprocess.run([sys.executable, script, "run", "--", "sh", "-c", "echo hello"], env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            [sys.executable, script, "run", "--", "sh", "-c", "echo hello"],
+            env=env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         self.assertEqual(self.read()["done"][0]["command"], "sh -c echo hello")
 
     def test_live_command_of_an_older_bench(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CAFE_BENCH")} | dict(RECOMP_BENCH_DIR=str(self.state))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CAFE_BENCH")} | dict(
+            RECOMP_BENCH_DIR=str(self.state)
+        )
         with subprocess.Popen([sys.executable, bench.__file__, "run", "--", "sleep", "60"], env=env) as proc:
             try:
                 end = time.monotonic() + 30
                 while not (seen := self.read()["live"]) or seen[0]["status"] != "running":
                     self.assertLess(time.monotonic(), end)
-                    time.sleep(.05)
+                    time.sleep(0.05)
                 path = self.state / "jobs" / seen[0]["id"] / "state.json"
                 state = json.loads(path.read_text())
                 del state["command"]

@@ -111,7 +111,8 @@ std::string buffers_text(const BufferList &buffers) {
 }
 
 // Logs a call when RECOMP_IOS_LOG is set. describe builds the argument text and only runs then.
-template <typename Describe> int32_t traced(const char *name, int32_t result, Describe describe) {
+template<typename Describe>
+int32_t traced(const char *name, int32_t result, Describe describe) {
     if (g_log) log_line("ios: %s(%s) = %s", name, describe().c_str(), result_text(result).c_str());
     return result;
 }
@@ -129,8 +130,7 @@ int32_t check_buffers(const Ioctl &request) {
 // Reads the vector array: in_count input vectors, then out_count output vectors, 12 bytes each
 // with the length at +4 and the address at `address` (fn_0203578C at 0x0203578C). A NULL base with
 // a length is the same fatal error as above.
-int32_t read_vectors(Ioctlv &request, uint32_t in_count, uint32_t out_count, uint32_t vectors,
-                     uint32_t address = 0) {
+int32_t read_vectors(Ioctlv &request, uint32_t in_count, uint32_t out_count, uint32_t vectors, uint32_t address = 0) {
     uint64_t total = (uint64_t)in_count + out_count;
     if (total > kMaxVectors || !in_window(vectors, total * kVectorSize)) return kInvalidArgument;
     for (uint32_t i = 0; i < total; i++) {
@@ -358,18 +358,10 @@ bool submit(uint32_t message, uint32_t core) {
     int32_t handle = (int32_t)ld32(message + kMessageHandle), result;
     g_request = {message, core, handle, tls_process};
     switch (command) {
-    case kOpen:
-        result = open_guest(buffer1, arg(2));
-        break;
-    case kClose:
-        result = close(handle);
-        break;
-    case kIoctl:
-        result = ioctl(handle, {arg(0), {buffer1, arg(2)}, {ld32(message + kMessageBuffer2), arg(4)}});
-        break;
-    case kIoctlv:
-        result = ioctlv_at(handle, arg(0), arg(1), arg(2), buffer1, kVectorAddress);
-        break;
+    case kOpen: result = open_guest(buffer1, arg(2)); break;
+    case kClose: result = close(handle); break;
+    case kIoctl: result = ioctl(handle, {arg(0), {buffer1, arg(2)}, {ld32(message + kMessageBuffer2), arg(4)}}); break;
+    case kIoctlv: result = ioctlv_at(handle, arg(0), arg(1), arg(2), buffer1, kVectorAddress); break;
     default:
         // No host device reads, writes or seeks.
         log_line("ios: IPC command %u on %s is not implemented", command, handle_text(handle).c_str());
@@ -384,7 +376,8 @@ bool submit(uint32_t message, uint32_t core) {
 namespace {
 // Runs an asynchronous request as the current request, so that a device can keep it and answer it
 // later with its callback.
-template <typename Body> void run_async(int32_t handle, uint32_t callback, uint32_t context, Body body) {
+template<typename Body>
+void run_async(int32_t handle, uint32_t callback, uint32_t context, Body body) {
     Request previous = g_request;
     g_request = {0, 0, handle, tls_process, callback, context};
     int32_t result = body();
@@ -396,9 +389,8 @@ template <typename Body> void run_async(int32_t handle, uint32_t callback, uint3
 int32_t ioctl_async(int32_t handle, const Ioctl &request, uint32_t callback, uint32_t context) {
     int32_t result = callback ? check_buffers(request) : kInvalidArgument;
     if (result == kOk) run_async(handle, callback, context, [&] { return do_ioctl(handle, request); });
-    return traced("IOS_IoctlAsync", result, [&] {
-        return describe(handle, request) + text(", callback 0x%x, context 0x%x", callback, context);
-    });
+    return traced("IOS_IoctlAsync", result,
+                  [&] { return describe(handle, request) + text(", callback 0x%x, context 0x%x", callback, context); });
 }
 
 int32_t ioctlv_async(int32_t handle, uint32_t cmd, uint32_t in_count, uint32_t out_count, uint32_t vectors,
@@ -406,9 +398,8 @@ int32_t ioctlv_async(int32_t handle, uint32_t cmd, uint32_t in_count, uint32_t o
     Ioctlv request{cmd, {}, {}};
     int32_t result = callback ? read_vectors(request, in_count, out_count, vectors) : kInvalidArgument;
     if (result == kOk) run_async(handle, callback, context, [&] { return do_ioctlv(handle, request); });
-    return traced("IOS_IoctlvAsync", result, [&] {
-        return describe(handle, request) + text(", callback 0x%x, context 0x%x", callback, context);
-    });
+    return traced("IOS_IoctlvAsync", result,
+                  [&] { return describe(handle, request) + text(", callback 0x%x, context 0x%x", callback, context); });
 }
 
 } // namespace ios
@@ -426,9 +417,7 @@ HLE(IOS_Ioctlv) { RETURN(ios::answered(ios::ioctlv(ARG(0), ARG(1), ARG(2), ARG(3
 
 // As IOS_Ioctl and IOS_Ioctlv, with (callback, context) after the arguments. The callback
 // receives the result as (result, context).
-HLE(IOS_IoctlAsync) {
-    RETURN(ios::ioctl_async(ARG(0), {ARG(1), {ARG(2), ARG(3)}, {ARG(4), ARG(5)}}, ARG(6), ARG(7)));
-}
+HLE(IOS_IoctlAsync) { RETURN(ios::ioctl_async(ARG(0), {ARG(1), {ARG(2), ARG(3)}, {ARG(4), ARG(5)}}, ARG(6), ARG(7))); }
 
 HLE(IOS_IoctlvAsync) { RETURN(ios::ioctlv_async(ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6))); }
 

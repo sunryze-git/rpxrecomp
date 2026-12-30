@@ -48,17 +48,20 @@ int main(int argc, char **argv) {
         return args["activity"].toObject();
     };
     const auto library = activity();
-    assert(library["name"] == "Cafe" && library["details"] == "Browsing the library" && !library.contains("timestamps"));
+    assert(library["name"] == "Cafe" && library["details"] == "Browsing the library" &&
+           !library.contains("timestamps"));
     const auto fallback = library["assets"].toObject();
-    assert(fallback["large_image"] == "https://raw.githubusercontent.com/sunryze-git/rpxrecomp/main/docs/discord/cafe.png"
-           && !fallback.contains("small_image"));
+    assert(fallback["large_image"] ==
+               "https://raw.githubusercontent.com/sunryze-git/rpxrecomp/main/docs/discord/cafe.png" &&
+           !fallback.contains("small_image"));
     peer->write(QByteArray::fromHex("03000000 02000000") + "{}");
     readFrame(peer, 4);
     presence.play("Test 🎮", 0x000500001010ec00);
     const auto playing = activity();
     assert(playing["details"] == "Test 🎮" && playing["timestamps"].toObject()["start"].toInteger() > 0);
     const auto assets = playing["assets"].toObject();
-    assert(assets["large_image"].toString().endsWith("/icons/000500001010EC00.png") && assets["large_text"] == "Test 🎮");
+    assert(assets["large_image"].toString().endsWith("/icons/000500001010EC00.png") &&
+           assets["large_text"] == "Test 🎮");
     assert(assets["small_image"] == fallback["large_image"] && assets["small_text"] == "Cafe");
     peer->abort();
     peer = accept();

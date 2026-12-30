@@ -18,10 +18,14 @@ TESTS = {
     "clocks": "bus_hz core_hz time_ppm system_ppm",
     **dict.fromkeys(("preempt_from_itself", "preempt_from_alarm", "preempt_from_other_core"), "preempts latency_ns"),
     **dict.fromkeys(("equal_default", "equal_quantum"), "quantum takes_turns switches"),
-    **dict.fromkeys(("wake_event_auto", "wake_event_manual", "wake_semaphore", "wake_mutex", "wake_queue"), "order early"),
+    **dict.fromkeys(
+        ("wake_event_auto", "wake_event_manual", "wake_semaphore", "wake_mutex", "wake_queue"), "order early"
+    ),
     **dict.fromkeys(("idle_core_resume", "idle_core_semaphore", "idle_core_message", "idle_core_event"), SPREAD),
-    **dict.fromkeys(("idle_core_resume_waker", "idle_core_semaphore_waker", "idle_core_message_waker",
-                     "idle_core_event_waker"), "call_ns before_return"),
+    **dict.fromkeys(
+        ("idle_core_resume_waker", "idle_core_semaphore_waker", "idle_core_message_waker", "idle_core_event_waker"),
+        "call_ns before_return",
+    ),
     "mutex_inheritance": "order",
     **dict.fromkeys(("sleep_100us", "sleep_1ms", "sleep_5ms", "sleep_16667us"), SPREAD),
     **dict.fromkeys(("alarm_1ms_rate", "vsync_rate", "audio_frame_rate"), "mean_ns"),
@@ -76,6 +80,7 @@ def well_formed(key, value):
 
 def read(path):
     """The values of a log by `test key`. Text around the CAFE lines does not matter."""
+
     def refuse(why):
         raise SystemExit(f"{path}: {why}")
 

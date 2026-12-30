@@ -18,9 +18,7 @@ Backend &gx2::renderer() {
     }
     return *g_backend;
 }
-void gx2::reset_renderer() {
-    shutdown_renderer(g_backend);
-}
+void gx2::reset_renderer() { shutdown_renderer(g_backend); }
 bool gx2::finish_renderer() {
     reset_renderer();
     display::close();
@@ -33,5 +31,5 @@ void gx2::release_process(Process &process) {
 // A CPU cache invalidation can make a drawn image visible without another GPU consumer.
 // Cache operations before graphics startup must not create a renderer.
 HLE(DCInvalidateRange) {
-    if (g_backend && ARG(1)) g_backend->store_color_range(ARG(0),ARG(1));
+    if (g_backend && ARG(1)) g_backend->store_color_range(ARG(0), ARG(1));
 }

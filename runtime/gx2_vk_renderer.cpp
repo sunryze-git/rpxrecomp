@@ -1,14 +1,14 @@
 #include "frame_timeline.h"
-#include "gx2_vk_raster.h"
-#include "gx2_vk_prewarm.h"
 #include "gx2_frame_stats.h"
 #include "gx2_vk_debug.h"
-#include "import_trace.h"
-#include "gx2_vk_scan.h"
+#include "gx2_vk_prewarm.h"
+#include "gx2_vk_raster.h"
 #include "gx2_vk_scale.h"
-#include "render_lock.h"
+#include "gx2_vk_scan.h"
+#include "import_trace.h"
 #include "latte_stats.h"
 #include "pad_script.h"
+#include "render_lock.h"
 #include <SDL3/SDL_surface.h>
 #include <SDL3/SDL_timer.h>
 #include <bit>
@@ -35,7 +35,7 @@ struct Context {
     std::vector<uint8_t> scan_rows;
     Context(display::Graphics graphics, Process &process)
         : recorder(graphics.device), resources(graphics.device, recorder, process.mem),
-          raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
+          raster(graphics.device, recorder, resources, process.bundle ? process.bundle->title_id : 0),
           scans(graphics.display, recorder, process) {
         if (g_import_trace || std::getenv("RECOMP_LATTE_FRAME_STATS")) recorder.enable_timings();
     }
@@ -71,12 +71,12 @@ std::deque<uint32_t> capture_frames() {
     const char *end = value + std::strlen(value);
     while (value != end) {
         uint32_t frame;
-        auto [next,ec] = std::from_chars(value,end,frame);
+        auto [next, ec] = std::from_chars(value, end, frame);
         if (ec != std::errc{} || (!frames.empty() && frame <= frames.back()) ||
-            (next != end && (*next != ',' || next+1 == end)))
+            (next != end && (*next != ',' || next + 1 == end)))
             throw std::invalid_argument("RECOMP_GX2_SHOT expects increasing comma-separated frame numbers");
         frames.push_back(frame);
-        value = next == end ? end : next+1;
+        value = next == end ? end : next + 1;
     }
     return frames;
 }
@@ -109,9 +109,8 @@ class Renderer final : public Backend {
     RenderLock render_lock;
     static display::Graphics open_graphics() {
         if (!tls_process || !tls_process->bundle) return display::open_vulkan();
-        return display::open_vulkan([title = tls_process->bundle->title_id](Device &device) {
-            PipelineArchive::prefetch(device, title);
-        });
+        return display::open_vulkan(
+            [title = tls_process->bundle->title_id](Device &device) { PipelineArchive::prefetch(device, title); });
     }
     display::Graphics graphics = open_graphics();
     std::map<Process *, std::unique_ptr<Context>> processes;
@@ -133,7 +132,7 @@ class Renderer final : public Backend {
 #endif
     static uint64_t thread_time() {
         timespec t{};
-        clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
         return uint64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
     }
     std::deque<uint32_t> shots = capture_frames();
@@ -145,8 +144,13 @@ class Renderer final : public Backend {
             write_capture(shot);
         }
     }
-    struct Tap { int x, y; unsigned frame; };
-    struct Press { unsigned mask, frame; };
+    struct Tap {
+        int x, y;
+        unsigned frame;
+    };
+    struct Press {
+        unsigned mask, frame;
+    };
     std::vector<Tap> taps;
     std::vector<Press> presses;
     display::pad::Script pad_script{getenv("RECOMP_STICKS"), getenv("RECOMP_MOTION")};
@@ -169,16 +173,15 @@ class Renderer final : public Backend {
         if (last_process == &p && last_context && last_context->recorder.is_owner_thread()) return *last_context;
         auto &c = processes[&p];
         if (!c) c = std::make_unique<Context>(graphics, p);
-        if (!c->recorder.is_owner_thread())
-            c->recorder.enter_guest_thread([&] { c->raster.flush(); });
+        if (!c->recorder.is_owner_thread()) c->recorder.enter_guest_thread([&] { c->raster.flush(); });
         last_process = &p;
         last_context = c.get();
         return *c;
     }
     void drain() {
         const auto &live = ::processes();
-        for (auto &[process,c] : processes) {
-            const bool mapped = std::find(live.begin(),live.end(),process) != live.end() && process->mem;
+        for (auto &[process, c] : processes) {
+            const bool mapped = std::find(live.begin(), live.end(), process) != live.end() && process->mem;
             if (mapped) {
                 ProcessScope scope(process);
                 c->recorder.enter_guest_thread([&] { c->raster.flush(); });
@@ -208,6 +211,7 @@ class Renderer final : public Backend {
             if (frame == p.frame + 8) g_input.buttons &= ~p.mask;
         }
     }
+
 public:
     Renderer() {
         pad_script.apply(g_input.controller, 0);
@@ -234,11 +238,17 @@ public:
     }
     void prepare_shutdown() override {
         RenderGuard guard(render_lock);
-        if (std::exchange(shutdown_drained,true)) return;
-        try { drain(); }
-        catch (const std::exception &e) { log_line("Vulkan shutdown drain failed: %s",e.what()); }
-        try { write_captures(true); }
-        catch (const std::exception &e) { log_line("Vulkan capture failed: %s",e.what()); }
+        if (std::exchange(shutdown_drained, true)) return;
+        try {
+            drain();
+        } catch (const std::exception &e) {
+            log_line("Vulkan shutdown drain failed: %s", e.what());
+        }
+        try {
+            write_captures(true);
+        } catch (const std::exception &e) {
+            log_line("Vulkan capture failed: %s", e.what());
+        }
         captures.clear();
     }
     void prepare_startup() override {
@@ -249,8 +259,8 @@ public:
         RenderGuard guard(render_lock);
         return context().resources.display_list_tracker(render_lock);
     }
-    void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t index,
-              uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate) override {
+    void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t index, uint32_t offset,
+              uint32_t instances, std::span<const uint8_t> immediate) override {
         RenderGuard guard(render_lock);
         const bool masked = draw_masked(draws++);
         const bool measure = stats || g_import_trace || frame_stats.enabled.load(std::memory_order_relaxed);
@@ -273,53 +283,54 @@ public:
     }
     void clear_depth_words(const Surface &s, uint32_t word, uint32_t layer) override {
         RenderGuard guard(render_lock);
-        const auto span = Resources::depth_word_span(s,layer);
+        const auto span = Resources::depth_word_span(s, layer);
         if (!span.size) return;
-        if (!mapped_memory(span.addr,span.size)) return;
+        if (!mapped_memory(span.addr, span.size)) return;
         auto &c = context();
         // The guest words change now, so the clear may not wait behind queued draws.
         c.raster.flush();
-        c.raster.clear_depth(s,layer,std::bit_cast<float>(word),0,1);
-        c.resources.depth_words_written(s,word,layer,c.resources.fill_depth_words(s,span,word));
+        c.raster.clear_depth(s, layer, std::bit_cast<float>(word), 0, 1);
+        c.resources.depth_words_written(s, word, layer, c.resources.fill_depth_words(s, span, word));
     }
     bool clear_depth_surface(const Surface &s, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) override {
         RenderGuard guard(render_lock);
         if (!s.image || layer >= s.depth || !(mode & 3)) return false;
         auto &c = context();
         if (c.raster.has_open_queries()) return false;
-        c.raster.clear_depth(s,layer,depth,stencil,mode);
+        c.raster.clear_depth(s, layer, depth, stencil, mode);
         return true;
     }
-    bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
-                    uint32_t mode, const std::array<uint32_t,4> &rect) override {
+    bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer, uint32_t mode,
+                    const std::array<uint32_t, 4> &rect) override {
         RenderGuard guard(render_lock);
         NoReadbackScope gpu_only(gpu_readbacks());
         auto &c = context();
         c.raster.flush();
-        return c.resources.copy_depth(from,src_layer,to,dst_layer,mode,rect);
+        return c.resources.copy_depth(from, src_layer, to, dst_layer, mode, rect);
     }
     bool resolve_color(const Surface &from, const Surface &to, uint32_t width, uint32_t height) override {
         RenderGuard guard(render_lock);
-        return context().raster.resolve_color(from,to,{width,height});
+        return context().raster.resolve_color(from, to, {width, height});
     }
-    void scan_surface(const Surface &s, display::Output output, uint32_t width, uint32_t height, bool cpu = false) override {
+    void scan_surface(const Surface &s, display::Output output, uint32_t width, uint32_t height,
+                      bool cpu = false) override {
         RenderGuard guard(render_lock);
         if (!s.image || !width || !height) return;
         auto &c = context();
         c.raster.flush();
-        if (cpu) c.resources.guest_changed(s.image,s.image_size,0,0,true);
+        if (cpu) c.resources.guest_changed(s.image, s.image_size, 0, 0, true);
         else c.resources.materialize_stream_outputs(surface_spans(s));
         auto source = cpu ? ImagePtr{} : c.resources.drawn_color(s);
         const size_t out_idx = output == display::kDrc ? 1 : 0;
         if (!source) {
             auto &upload = c.upload_pool[out_idx];
-            upload_scan(graphics.device,c.recorder,s,{width,height},upload,c.scan_rows);
+            upload_scan(graphics.device, c.recorder, s, {width, height}, upload, c.scan_rows);
             source = upload;
         }
         if (width > source->extent.width || height > source->extent.height)
             throw std::invalid_argument("scan exceeds its backing image");
         const VkExtent2D native{width, height};
-        if (auto scaled = scaled_source(source, {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1})) {
+        if (auto scaled = scaled_source(source, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1})) {
             const auto extent = scale_extent(native, source->scaled->scale);
             width = extent.width;
             height = extent.height;
@@ -328,10 +339,10 @@ public:
         if (source->info.samples != VK_SAMPLE_COUNT_1_BIT) {
             auto &pooled = c.resolved_pool[out_idx];
             // Each resolve is copied to a private scan snapshot before the next resolve on this queue.
-            if (!pooled || pooled->extent.width != width ||
-                pooled->extent.height != height || pooled->format != source->format)
-                pooled = std::make_shared<Image>(graphics.device,VkExtent2D{width,height},source->format);
-            c.recorder.resolve_color(source,pooled,{width,height});
+            if (!pooled || pooled->extent.width != width || pooled->extent.height != height ||
+                pooled->format != source->format)
+                pooled = std::make_shared<Image>(graphics.device, VkExtent2D{width, height}, source->format);
+            c.recorder.resolve_color(source, pooled, {width, height});
             source = pooled;
         }
         c.scans.copy_scan(output, source, native, {width, height});
@@ -339,10 +350,10 @@ public:
     void store_color_range(uint32_t address, uint32_t bytes) override {
         RenderGuard guard(render_lock);
         auto *c = existing_context();
-        if (!c || !c->resources.guest_page_table().range_has_flag(address,bytes,PageKind::ColorTarget)) return;
+        if (!c || !c->resources.guest_page_table().range_has_flag(address, bytes, PageKind::ColorTarget)) return;
         c->recorder.enter_guest_thread([&] { c->raster.flush(); });
         c->raster.flush();
-        c->resources.store_color_range({address,bytes});
+        c->resources.store_color_range({address, bytes});
     }
     void store_surface(const Surface &s) override {
         RenderGuard guard(render_lock);
@@ -357,7 +368,7 @@ public:
         c.raster.flush();
         c.recorder.finish(true);
         if (c.publish_work) c.publish_work();
-        bucket = Bucket{address,bytes,c.resources.store_surfaces(address,bytes)};
+        bucket = Bucket{address, bytes, c.resources.store_surfaces(address, bytes)};
     }
     unsigned store_targets(std::vector<latte::SavedTarget> &saved) override {
         RenderGuard guard(render_lock);
@@ -421,11 +432,11 @@ public:
         RenderGuard guard(render_lock);
         auto &c = context();
         c.raster.flush();
-        c.resources.bucket_acquired(address,bytes);
+        c.resources.bucket_acquired(address, bytes);
     }
     std::vector<Surface> acquire_surfaces(uint32_t address, uint32_t bytes) override {
         RenderGuard guard(render_lock);
-        discard_surfaces(address,bytes);
+        discard_surfaces(address, bytes);
         if (!bucket || bucket->address != address || bucket->bytes != bytes) return {};
         auto backings = std::move(bucket->backings);
         bucket.reset();
@@ -459,14 +470,14 @@ public:
         auto *found = existing_context();
         if (!found) return;
         auto &c = *found;
-        c.resources.guest_changed(address,size,0,0,(mode & kInvalidateCpu) && size && size != UINT32_MAX,[&] {
+        c.resources.guest_changed(address, size, 0, 0, (mode & kInvalidateCpu) && size && size != UINT32_MAX, [&] {
             c.recorder.enter_guest_thread([&] { c.raster.flush(); });
             c.raster.flush();
         });
     }
     void invalidate_host_range(uint32_t address, uint32_t size) override {
         RenderGuard guard(render_lock);
-        if (auto *c = existing_context()) c->resources.invalidate_host_range(address,size);
+        if (auto *c = existing_context()) c->resources.invalidate_host_range(address, size);
     }
     void invalidate_texture_cache() override {
         RenderGuard guard(render_lock);
@@ -534,40 +545,59 @@ public:
         const bool after_pause = pause_gen != last_pause_gen;
         last_pause_gen = pause_gen;
         if (g_import_trace)
-            g_import_trace->frame({frame, draws, last_flip ? now - last_flip : 0, frame_cpu_ns, draw_ns,
-                                   activity.wait_ns, activity.readback_wait_ns, activity.submissions,
-                                   activity.upload_bytes, activity.readback_bytes, counts.stages, counts.pipelines,
-                                   counts.deferred, counts.shader_wait_ns, activity.gpu_batches, activity.gpu_ms,
-                                   after_pause, activity.submit_ns, counts.flush_ns, counts.cached, invalidates.calls,
-                                   invalidates.elapsed_ns, invalidates.target_bytes, invalidates.requested_bytes,
-                                   invalidates.scans, invalidates.watch_bytes, invalidates.baseline_bytes});
+            g_import_trace->frame({frame,
+                                   draws,
+                                   last_flip ? now - last_flip : 0,
+                                   frame_cpu_ns,
+                                   draw_ns,
+                                   activity.wait_ns,
+                                   activity.readback_wait_ns,
+                                   activity.submissions,
+                                   activity.upload_bytes,
+                                   activity.readback_bytes,
+                                   counts.stages,
+                                   counts.pipelines,
+                                   counts.deferred,
+                                   counts.shader_wait_ns,
+                                   activity.gpu_batches,
+                                   activity.gpu_ms,
+                                   after_pause,
+                                   activity.submit_ns,
+                                   counts.flush_ns,
+                                   counts.cached,
+                                   invalidates.calls,
+                                   invalidates.elapsed_ns,
+                                   invalidates.target_bytes,
+                                   invalidates.requested_bytes,
+                                   invalidates.scans,
+                                   invalidates.watch_bytes,
+                                   invalidates.baseline_bytes});
         if (frame_stats.enabled.load(std::memory_order_relaxed) && !after_pause)
-            frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
-                               activity.wait_ns, activity.readback_wait_ns, activity.submissions, counts.flushes,
-                               counts.stages, counts.pipelines, counts.deferred,
-                               activity.upload_bytes, activity.readback_bytes, counts.cached,
-                               uint64_t(activity.gpu_ms * 1e6));
+            frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns, activity.wait_ns,
+                               activity.readback_wait_ns, activity.submissions, counts.flushes, counts.stages,
+                               counts.pipelines, counts.deferred, activity.upload_bytes, activity.readback_bytes,
+                               counts.cached, uint64_t(activity.gpu_ms * 1e6));
         if (stats) {
             const auto guest = frame_timeline::Guest::total();
             const auto process_cpu = frame_timeline::process_cpu();
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu stopgaps=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f guest=%.3f vsync=%.3f wakes=%llu handovers=%llu process=%.3f%s", frame, draws,
-                     last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
-                     activity.gpu_ms,
-                     (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
-                     (unsigned long long)counts.stages,(unsigned long long)counts.deferred,(unsigned long long)counts.stopgaps,
-                     (unsigned long long)counts.flushes,counts.flush_ns / 1e6,
-                     (unsigned long long)activity.submissions,activity.submit_ns / 1e6,activity.wait_ns / 1e6,
-                     activity.readback_wait_ns / 1e6,(unsigned long long)activity.upload_bytes,
-                     (unsigned long long)activity.readback_bytes,(unsigned long long)invalidates.calls,
-                     invalidates.elapsed_ns / 1e6,(unsigned long long)invalidates.target_bytes,
-                     (unsigned long long)invalidates.requested_bytes,(unsigned long long)invalidates.scans,
-                     (unsigned long long)invalidates.watch_bytes,(unsigned long long)invalidates.baseline_bytes,
-                     (unsigned long long)activity.gpu_batches,(unsigned long long)counts.cached,
-                     counts.shader_wait_ns / 1e6, (guest - last_guest_cpu) / 1e6,
-                     frame_timeline::vsync_ns.exchange(0, std::memory_order_relaxed) / 1e6,
-                     (unsigned long long)frame_timeline::wakes.exchange(0, std::memory_order_relaxed),
-                     (unsigned long long)frame_timeline::handovers.exchange(0, std::memory_order_relaxed),
-                     (process_cpu - last_process_cpu) / 1e6, cycle_stats);
+            log_line(
+                "Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu stopgaps=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f guest=%.3f vsync=%.3f wakes=%llu handovers=%llu process=%.3f%s",
+                frame, draws, last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
+                activity.gpu_ms, (unsigned long long)counts.programs, (unsigned long long)counts.pipelines,
+                (unsigned long long)counts.stages, (unsigned long long)counts.deferred,
+                (unsigned long long)counts.stopgaps, (unsigned long long)counts.flushes, counts.flush_ns / 1e6,
+                (unsigned long long)activity.submissions, activity.submit_ns / 1e6, activity.wait_ns / 1e6,
+                activity.readback_wait_ns / 1e6, (unsigned long long)activity.upload_bytes,
+                (unsigned long long)activity.readback_bytes, (unsigned long long)invalidates.calls,
+                invalidates.elapsed_ns / 1e6, (unsigned long long)invalidates.target_bytes,
+                (unsigned long long)invalidates.requested_bytes, (unsigned long long)invalidates.scans,
+                (unsigned long long)invalidates.watch_bytes, (unsigned long long)invalidates.baseline_bytes,
+                (unsigned long long)activity.gpu_batches, (unsigned long long)counts.cached,
+                counts.shader_wait_ns / 1e6, (guest - last_guest_cpu) / 1e6,
+                frame_timeline::vsync_ns.exchange(0, std::memory_order_relaxed) / 1e6,
+                (unsigned long long)frame_timeline::wakes.exchange(0, std::memory_order_relaxed),
+                (unsigned long long)frame_timeline::handovers.exchange(0, std::memory_order_relaxed),
+                (process_cpu - last_process_cpu) / 1e6, cycle_stats);
             last_process_cpu = process_cpu;
             last_guest_cpu = guest;
         }

@@ -1,17 +1,18 @@
-#include "gx2_vk_recorder.h"
-#include "gx2_shader_abi.h"
 #include "gx2_shader.h"
-#include <shaderc/shaderc.hpp>
+#include "gx2_shader_abi.h"
+#include "gx2_vk_recorder.h"
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <shaderc/shaderc.hpp>
 #include <thread>
 
 using namespace gx2::vk;
 
-static_assert(Bindings::image_flags == (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
-    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
+static_assert(Bindings::image_flags ==
+              (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+               VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
 static_assert(Bindings::sampler_flags == (Bindings::image_flags | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT));
 
 namespace {
@@ -110,7 +111,10 @@ struct Probe {
     }
     ~Probe() {
         // Also release the queue when an assertion fails with work pending.
-        try { release(); device.idle(); } catch (...) {}
+        try {
+            release();
+            device.idle();
+        } catch (...) {}
         if (conversion_pool) vkDestroyDescriptorPool(device.logical(), conversion_pool, nullptr);
         if (buffer) vmaDestroyBuffer(device.vma(), buffer, memory);
         if (pipeline) vkDestroyPipeline(device.logical(), pipeline, nullptr);
@@ -132,7 +136,8 @@ struct Probe {
         auto cmd = recorder.bind_compute(slots);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         auto ptr = gx2::abi::make_bda(address + offset);
-        vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages, offsetof(gx2::abi::PushConstants, job_records), sizeof(ptr), &ptr);
+        vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages,
+                           offsetof(gx2::abi::PushConstants, job_records), sizeof(ptr), &ptr);
         vkCmdDispatch(cmd, 1, 1, 1);
         VkBufferMemoryBarrier2 bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
         bar.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -167,7 +172,8 @@ std::vector<uint8_t> convert(Device &device, Recorder &recorder, const ImagePtr 
     pi.maxSets = 1;
     pi.poolSizeCount = 2;
     pi.pPoolSizes = sizes;
-    check(vkCreateDescriptorPool(device.logical(), &pi, nullptr, &probe.conversion_pool), "create conversion probe pool");
+    check(vkCreateDescriptorPool(device.logical(), &pi, nullptr, &probe.conversion_pool),
+          "create conversion probe pool");
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = probe.conversion_pool;
     ai.descriptorSetCount = 1;
@@ -186,8 +192,9 @@ std::vector<uint8_t> convert(Device &device, Recorder &recorder, const ImagePtr 
         writes[i].pImageInfo = images + i;
     }
     vkUpdateDescriptorSets(device.logical(), 2, writes, 0, nullptr);
-    auto dispatch = gx2::pack_conversion_dispatch(kernel_id, extent.width, extent.height, 0, 0x1a, 0x1a, 0,
-        extent.width, extent.width, 0, 0, extent.height, 0, 0, 0, 0, 0, view, fmt);
+    auto dispatch =
+        gx2::pack_conversion_dispatch(kernel_id, extent.width, extent.height, 0, 0x1a, 0x1a, 0, extent.width,
+                                      extent.width, 0, 0, extent.height, 0, 0, 0, 0, 0, view, fmt);
     if (!dispatch.recipe.error.empty()) throw std::runtime_error(dispatch.recipe.error);
     std::memcpy(probe.words, &dispatch.job, sizeof(dispatch.job));
     check(vmaFlushAllocation(device.vma(), probe.memory, 0, sizeof(dispatch.job)), "flush conversion probe job");
@@ -196,7 +203,8 @@ std::vector<uint8_t> convert(Device &device, Recorder &recorder, const ImagePtr 
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, gx2::abi::kConversionSet, 1, &set, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, probe.pipeline);
     auto ptr = gx2::abi::make_bda(probe.address);
-    vkCmdPushConstants(cmd, layout, Bindings::stages, offsetof(gx2::abi::PushConstants, job_records), sizeof(ptr), &ptr);
+    vkCmdPushConstants(cmd, layout, Bindings::stages, offsetof(gx2::abi::PushConstants, job_records), sizeof(ptr),
+                       &ptr);
     auto groups = dispatch.recipe.group_count;
     vkCmdDispatch(cmd, groups[0], groups[1], groups[2]);
     return recorder.readback(to);
@@ -209,12 +217,12 @@ void descriptor_pressure(Device &device, Recorder &recorder) {
         auto sampler = std::make_shared<Sampler>(device.logical(), float(i + 1));
         slots.push_back(bindings.sampler(sampler->handle, sampler, recorder));
     }
-    recorder.bind_compute(std::span(slots).first(slots.size()-1));
+    recorder.bind_compute(std::span(slots).first(slots.size() - 1));
     auto queued = std::move(slots.back());
     auto receipt = recorder.submission_receipt();
     slots.clear();
     recorder.on_descriptor_pressure([&] {
-        recorder.bind_compute(std::span(&queued,1));
+        recorder.bind_compute(std::span(&queued, 1));
         queued.reset();
     });
     auto extra = std::make_shared<Sampler>(device.logical());
@@ -228,13 +236,14 @@ void descriptor_pressure(Device &device, Recorder &recorder) {
 void repeated_reads(Device &device, Recorder &recorder) {
     constexpr auto color = VK_IMAGE_ASPECT_COLOR_BIT;
     constexpr auto from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    ImageInfo info{{4, 4, 1}, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                   VK_IMAGE_USAGE_SAMPLED_BIT};
+    ImageInfo info{{4, 4, 1},
+                   VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
     info.mips = 2;
     auto chain = std::make_shared<Image>(device, info);
     auto level = std::make_shared<Image>(device, VkExtent2D{2, 2});
-    recorder.upload_plane(chain, color, 0, 0, std::vector<uint8_t>(4*4*4, 10));
-    recorder.upload_plane(chain, color, 1, 0, std::vector<uint8_t>(2*2*4, 20));
+    recorder.upload_plane(chain, color, 0, 0, std::vector<uint8_t>(4 * 4 * 4, 10));
+    recorder.upload_plane(chain, color, 1, 0, std::vector<uint8_t>(2 * 2 * 4, 20));
     const auto copy_level = [&] {
         for (unsigned repeat = 0; repeat < 2; ++repeat)
             recorder.queue_image_access(chain, {color, 0, 2, 0, 1}, from, VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -246,7 +255,7 @@ void repeated_reads(Device &device, Recorder &recorder) {
         vkCmdCopyImage(recorder.commands(), chain->handle, from, level->handle, to, 1, &copy);
     };
     const auto expect = [&](uint8_t expected) {
-        if (recorder.readback(level) != std::vector<uint8_t>(2*2*4, expected))
+        if (recorder.readback(level) != std::vector<uint8_t>(2 * 2 * 4, expected))
             throw std::runtime_error("a repeated read missed a change to one level");
     };
     copy_level();
@@ -254,7 +263,7 @@ void repeated_reads(Device &device, Recorder &recorder) {
     copy_level();
     expect(255);
     copy_level();
-    recorder.upload_plane(chain, color, 1, 0, std::vector<uint8_t>(2*2*4, 30));
+    recorder.upload_plane(chain, color, 1, 0, std::vector<uint8_t>(2 * 2 * 4, 30));
     copy_level();
     expect(30);
 }
@@ -265,7 +274,9 @@ void completion_tracking() {
         Device device(Options{true}, diagnostics);
         Probe probe(device);
         probe.init();
-        const auto expect = [](bool ok, const char *message) { if (!ok) throw std::runtime_error(message); };
+        const auto expect = [](bool ok, const char *message) {
+            if (!ok) throw std::runtime_error(message);
+        };
         const auto known = [&](uint64_t value) {
             const auto before = device.timeline_queries();
             for (unsigned i = 0; i < 3; ++i) {
@@ -317,7 +328,8 @@ void check_graphics_layout(Device &device) {
         VkPipeline pipeline{};
         ~Modules() {
             if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
-            for (auto m : modules) if (m) vkDestroyShaderModule(dev, m, nullptr);
+            for (auto m : modules)
+                if (m) vkDestroyShaderModule(dev, m, nullptr);
         }
     } handles{device.logical()};
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -328,7 +340,8 @@ void check_graphics_layout(Device &device) {
         if (length <= 0 || length % 4) throw std::runtime_error("missing or truncated sample shader");
         std::vector<uint32_t> words(length / 4);
         stream.seekg(0);
-        if (!stream.read(reinterpret_cast<char *>(words.data()), length)) throw std::runtime_error("short sample shader");
+        if (!stream.read(reinterpret_cast<char *>(words.data()), length))
+            throw std::runtime_error("short sample shader");
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = length;
         ci.pCode = words.data();
@@ -339,9 +352,8 @@ void check_graphics_layout(Device &device) {
         stages[i].pName = "main";
     }
     std::array formats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, VK_FORMAT_R8G8B8A8_UINT};
-    std::array<VkSpecializationMapEntry, 2> entries{{
-        {gx2::abi::kSpecIdZRemap, 0, sizeof(VkBool32)}, {gx2::abi::kSpecIdZClamp, sizeof(VkBool32), sizeof(VkBool32)}
-    }};
+    std::array<VkSpecializationMapEntry, 2> entries{{{gx2::abi::kSpecIdZRemap, 0, sizeof(VkBool32)},
+                                                     {gx2::abi::kSpecIdZClamp, sizeof(VkBool32), sizeof(VkBool32)}}};
     std::array<VkBool32, 2> values{VK_TRUE, VK_TRUE};
     VkSpecializationInfo specialization{uint32_t(entries.size()), entries.data(), sizeof(values), values.data()};
     stages[0].pSpecializationInfo = &specialization;
@@ -352,8 +364,8 @@ void check_graphics_layout(Device &device) {
     VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkViewport viewport{0,0,1,1,0,1};
-    VkRect2D scissor{{}, {1,1}};
+    VkViewport viewport{0, 0, 1, 1, 0, 1};
+    VkRect2D scissor{{}, {1, 1}};
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp.viewportCount = vp.scissorCount = 1;
     vp.pViewports = &viewport;
@@ -388,7 +400,8 @@ void check_bindless(Device &device, Recorder &recorder) {
     for (unsigned i = 0; i < expected.size(); ++i) expected[i] = 11 + 7 * i;
     auto source = std::make_shared<Image>(device, VkExtent2D{3, 2});
     recorder.upload(source, expected, 3);
-    if (!std::ranges::equal(convert(device, recorder, source), expected)) throw std::runtime_error("conversion kernel pixel mismatch");
+    if (!std::ranges::equal(convert(device, recorder, source), expected))
+        throw std::runtime_error("conversion kernel pixel mismatch");
     repeated_reads(device, recorder);
     descriptor_pressure(device, recorder);
     Probe probe(device);
@@ -399,7 +412,8 @@ void check_bindless(Device &device, Recorder &recorder) {
         recorder.clear(image, rgba);
         recorder.sampled(image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         auto slot = device.descriptors().image(image->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, image, recorder);
-        if (slot != device.descriptors().image(image->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, image, recorder) ||
+        if (slot !=
+                device.descriptors().image(image->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, image, recorder) ||
             slot == device.descriptors().image(image->view, VK_IMAGE_LAYOUT_GENERAL, image, recorder))
             throw std::runtime_error("bindless image key lost view or layout");
         return std::array{slot, device.descriptors().sampler(sampler->handle, sampler, recorder)};
@@ -408,13 +422,13 @@ void check_bindless(Device &device, Recorder &recorder) {
     auto blue = make_slots({0, 0, 1, 1});
     auto &heap = device.descriptors();
     const auto layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    const auto raw = heap.acquire_image_slot(source->view,layout,recorder);
+    const auto raw = heap.acquire_image_slot(source->view, layout, recorder);
     probe.record(recorder, 0, old, blue);
     auto held = recorder.submit(probe.gate, 1);
-    heap.mark_image_slot_used(raw,held);
+    heap.mark_image_slot_used(raw, held);
     heap.release_image_slot(raw);
     heap.collect(device.completed());
-    const auto next = heap.acquire_image_slot(source->view,layout,recorder);
+    const auto next = heap.acquire_image_slot(source->view, layout, recorder);
     if (next == raw) throw std::runtime_error("persistent image slot retired before its timeline");
     heap.release_image_slot(next);
     auto old_image = old[0]->index, old_sampler = old[1]->index;
@@ -427,8 +441,8 @@ void check_bindless(Device &device, Recorder &recorder) {
     probe.release();
     device.wait(last);
     check(vmaInvalidateAllocation(device.vma(), probe.memory, 0, 64), "invalidate probe results");
-    if (probe.words[2] != 0xff0000ff || probe.words[10] != 0xff00ff00 ||
-        probe.words[6] != 0xffff0000 || probe.words[14] != 0xffff0000)
+    if (probe.words[2] != 0xff0000ff || probe.words[10] != 0xff00ff00 || probe.words[6] != 0xffff0000 ||
+        probe.words[14] != 0xffff0000)
         throw std::runtime_error("in-flight descriptor update changed a sampled color");
     for (size_t i = 0; i < recorder.frame_count(); ++i) recorder.submit();
     auto recycled = make_slots({0, 0, 1, 1});

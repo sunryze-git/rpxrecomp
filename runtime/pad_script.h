@@ -8,8 +8,14 @@
 namespace display::pad {
 
 class Script {
-    struct Sticks { unsigned frame; PadState pad; };
-    struct Pose { unsigned frame; Vec3 turns; };
+    struct Sticks {
+        unsigned frame;
+        PadState pad;
+    };
+    struct Pose {
+        unsigned frame;
+        Vec3 turns;
+    };
     std::deque<Sticks> sticks;
     std::deque<Pose> poses;
     std::optional<PadState> axes;

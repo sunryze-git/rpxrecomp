@@ -31,8 +31,7 @@ public:
             memset(host(request.out[0].addr), 0, kAssociatedListSize);
             st8(request.out[0].addr, 1);
             return ios::kOk;
-        case kSetMessageLed:
-            return request.in.size() == 1 && request.out.empty() ? ios::kOk : kWrongCount;
+        case kSetMessageLed: return request.in.size() == 1 && request.out.empty() ? ios::kOk : kWrongCount;
         }
         if (reported.insert(request.cmd).second) log_line("ccr_cdc: command %u has no stand-in", request.cmd);
         return ios::kInvalid;

@@ -9,8 +9,15 @@
 #include <vector>
 
 struct CafeFrontend;
-namespace kernel { enum class Compiled; }
-namespace gx2::vk { class Device; class Display; class Image; struct Diagnostics; }
+namespace kernel {
+enum class Compiled;
+}
+namespace gx2::vk {
+class Device;
+class Display;
+class Image;
+struct Diagnostics;
+}
 
 namespace display {
 

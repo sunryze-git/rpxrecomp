@@ -74,8 +74,8 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
 void log_line(const char *, ...) {}
 HleData::HleData(const char *, void (*)(uint32_t)) {}
 uint64_t os_ticks() { return 0; }
-#include "../runtime/hle_misc.cpp"
 #include "../runtime/hle_mcp.cpp"
+#include "../runtime/hle_misc.cpp"
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
 void sched_enter() { g_lock.lock(); }
 void sched_leave() { g_lock.unlock(); }
@@ -163,8 +163,8 @@ void test_services() {
     CHECK(call("SYSGetStandardResult", {kOut, 0, 0}) == 1 && !ld32(kOut));
     CHECK(call("SYSGetStandardResult", {0, 0, 0}) == -100000);
 
-    for (auto name : {"MCP_GetSystemVersion", "MCP_GetSysProdSettings", "MCP_GetTitleId",
-                      "MCP_GetOwnTitleInfo", "MCP_GetEcoSettings"})
+    for (auto name : {"MCP_GetSystemVersion", "MCP_GetSysProdSettings", "MCP_GetTitleId", "MCP_GetOwnTitleInfo",
+                      "MCP_GetEcoSettings"})
         CHECK(call(name, {1, 0}) == int32_t(0xFFFBFFFB));
     CHECK(call("MCP_GetSysProdSettings", {1, kOut + 4}) == int32_t(0xFFFBFFFB));
     for (auto name : {"MCP_DeviceList", "MCP_FullDeviceList"}) {
@@ -182,8 +182,7 @@ void test_services() {
     CHECK(call("MCP_InstallSetTargetUsb", {1, 9}) == 0);
     CHECK(call("MCP_GetSystemCrashLogDescription", {1, kBuffer, 0x200, 0}) == 0);
     CHECK(call("MCP_UpdateLaunchUpdater", {1}) == int32_t(0xFFFBFFFC));
-    for (auto name : {"MCP_CopyTitleAbort", "MCP_DeleteTitleAbort"})
-        CHECK(call(name, {1}) == int32_t(0xFFFBFFB6));
+    for (auto name : {"MCP_CopyTitleAbort", "MCP_DeleteTitleAbort"}) CHECK(call(name, {1}) == int32_t(0xFFFBFFB6));
 }
 
 uint32_t stat_mode() { return ld32(kStat + 4); }
@@ -208,7 +207,8 @@ void test_stat_after_write() {
 
 // The owner may write a save but not the title's content.
 void test_stat_mode() {
-    CHECK(call("FSGetStat", {1, 2, text(kPath, "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat"), kStat}) == 0);
+    CHECK(call("FSGetStat",
+               {1, 2, text(kPath, "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat"), kStat}) == 0);
     CHECK(stat_mode() == 0x644);
     uint32_t handle = open("/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat", "r");
     CHECK(call("FSGetStatFile", {1, 2, handle, kStat}) == 0);
@@ -454,7 +454,8 @@ void test_listing_modes(const fsys::path &root) {
         CHECK(call("FSOpenDir", {1, 2, text(kPath, volume.c_str()), kHandle}) == 0);
         const uint32_t handle = ld32(kHandle);
         std::map<std::string, uint32_t> modes;
-        while (call("FSReadDir", {1, 2, handle, kBuffer}) == 0) modes[(const char *)MEM(kBuffer + 0x64)] = ld32(kBuffer + 4);
+        while (call("FSReadDir", {1, 2, handle, kBuffer}) == 0)
+            modes[(const char *)MEM(kBuffer + 0x64)] = ld32(kBuffer + 4);
         CHECK(call("FSCloseDir", {1, 2, handle}) == 0);
         for (const auto &[name, mode] : modes) {
             CHECK(call("FSGetStat", {1, 2, text(kPath, (volume + "/" + name).c_str()), kStat}) == 0);

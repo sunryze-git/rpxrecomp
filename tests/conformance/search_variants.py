@@ -20,14 +20,13 @@ def alternatives(case, meta):
     for binding in case.bindings:
         if binding.unit != tex.UNIT:
             continue
-        for label, mapping in (("identity", 0x00010203), ("swap_rb", 0x02010003),
-                               ("rgb_one", 0x00010205), ("red", 0)):
+        for label, mapping in (("identity", 0x00010203), ("swap_rb", 0x02010003), ("rgb_one", 0x00010205), ("red", 0)):
             if binding.comp_map != mapping:
                 binds = [replace(b, comp_map=mapping) if b is binding else b for b in case.bindings]
                 yield label, replace(case, bindings=binds)
     if meta.get("op") == "LD" or len(case.samplers) != 1:
         return
-    sampler, = case.samplers
+    (sampler,) = case.samplers
     w, lod, flags = sampler.regs
     variants = {}
 
@@ -37,13 +36,13 @@ def alternatives(case, meta):
             variants[f"{name}={value}"] = word, lod
 
     for filt in (0, 1):
-        variants[f"filter={filt}"] = (w & ~0x7e00) | (filt << 9) | (filt << 12), lod
+        variants[f"filter={filt}"] = (w & ~0x7E00) | (filt << 9) | (filt << 12), lod
     if category in ("LOD/mip selection", "anisotropic filtering"):
         field("mip", 17, 3, range(3))
         for delta in (-32, -1, 1, 32):
             bias = (lod >> 20) - (4096 if lod >> 31 else 0)
             if -2048 <= bias + delta < 2048:
-                variants[f"bias64+({delta})"] = w, (lod + (delta << 20)) & 0xffffffff
+                variants[f"bias64+({delta})"] = w, (lod + (delta << 20)) & 0xFFFFFFFF
     if category == "depth compare":
         field("compare", 26, 7, range(8))
     if category in ("addressing/border", "cube face selection", "component map", "gather order"):
@@ -82,8 +81,10 @@ def gaps(base, out):
     for n, (case, meta) in enumerate(zip(original.cases, original.manifest, strict=True)):
         if len(case.blobs) == 2:
             for op in (0x10, 0x11, 0x12, 0x13, 0x14):
-                body = alu.one_per_group([alu.op3(op, 0, 0, alu.A, alu.B, alu.C),
-                                          alu.op3(op, 0, 1, alu.E, alu.F, alu.G)]) + case.body[-1:]
+                body = (
+                    alu.one_per_group([alu.op3(op, 0, 0, alu.A, alu.B, alu.C), alu.op3(op, 0, 1, alu.E, alu.F, alu.G)])
+                    + case.body[-1:]
+                )
                 key = f"{n} {alu.OP3_MAIN[op]}"
                 cases.append(replace(case, name=key, body=body))
                 manifest.append(dict(name=key, source=n, setting=alu.OP3_MAIN[op]))

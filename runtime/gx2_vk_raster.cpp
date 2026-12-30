@@ -1,23 +1,23 @@
-#include "frame_timeline.h"
 #include "gx2_vk_raster.h"
-#include "gx2_vk_plan.h"
-#include "gx2_vk_prewarm.h"
-#include "gx2_vk_debug.h"
-#include "gx2_vk_scale.h"
 #include "clock.h"
+#include "frame_timeline.h"
 #include "gx2_fetch.h"
 #include "gx2_flat_map.h"
+#include "gx2_vk_debug.h"
+#include "gx2_vk_plan.h"
+#include "gx2_vk_prewarm.h"
+#include "gx2_vk_scale.h"
 #include "host_cores.h"
 #include "latte_cp.h"
 #include "latte_indices.h"
 #include <SDL3/SDL_timer.h>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <future>
-#include <cassert>
 #include <numeric>
 #include <set>
 #include <utility>
@@ -105,12 +105,10 @@ constexpr uint32_t kDim7Raw = __builtin_bswap32(7u);
 constexpr uint32_t kDefaultMapRaw = __builtin_bswap32(0x00010203u);
 
 inline bool same_surface_raw(const Surface &a, const Surface &b) noexcept {
-    if (a.image.raw != b.image.raw || a.format.raw != b.format.raw ||
-        a.width.raw != b.width.raw || a.height.raw != b.height.raw ||
-        a.pitch.raw != b.pitch.raw || a.image_size.raw != b.image_size.raw ||
-        a.dim.raw != b.dim.raw || a.depth.raw != b.depth.raw ||
-        a.aa.raw != b.aa.raw || a.tile_mode.raw != b.tile_mode.raw ||
-        a.swizzle.raw != b.swizzle.raw || a.mip_levels.raw != b.mip_levels.raw ||
+    if (a.image.raw != b.image.raw || a.format.raw != b.format.raw || a.width.raw != b.width.raw ||
+        a.height.raw != b.height.raw || a.pitch.raw != b.pitch.raw || a.image_size.raw != b.image_size.raw ||
+        a.dim.raw != b.dim.raw || a.depth.raw != b.depth.raw || a.aa.raw != b.aa.raw ||
+        a.tile_mode.raw != b.tile_mode.raw || a.swizzle.raw != b.swizzle.raw || a.mip_levels.raw != b.mip_levels.raw ||
         a.mipmap_size.raw != b.mipmap_size.raw || a.mipmaps.raw != b.mipmaps.raw)
         return false;
     return !a.mipmap_size.raw || std::memcmp(a.mip_offsets, b.mip_offsets, sizeof(a.mip_offsets)) == 0;
@@ -144,28 +142,25 @@ inline bool same_draw_state(const DrawState &a, const DrawState &b) noexcept {
         a.stencil_test != b.stencil_test || a.depth_bias != b.depth_bias ||
         (a.depth_test && a.depth_compare != b.depth_compare) || a.alpha_to_coverage != b.alpha_to_coverage ||
         a.depth_clamp != b.depth_clamp || a.depth_clip_neg1_to_1 != b.depth_clip_neg1_to_1 ||
-        a.provoking_last != b.provoking_last ||
-        a.mask_samples != b.mask_samples || a.sample_mask != b.sample_mask ||
+        a.provoking_last != b.provoking_last || a.mask_samples != b.mask_samples || a.sample_mask != b.sample_mask ||
         a.logic_op_enable != b.logic_op_enable || (a.logic_op_enable && a.logic_op != b.logic_op) ||
         a.scissor.offset.x != b.scissor.offset.x || a.scissor.offset.y != b.scissor.offset.y ||
         a.scissor.extent.width != b.scissor.extent.width || a.scissor.extent.height != b.scissor.extent.height ||
-        !sf(a.viewport.x, b.viewport.x) || !sf(a.viewport.y, b.viewport.y) ||
-        !sf(a.viewport.width, b.viewport.width) || !sf(a.viewport.height, b.viewport.height) ||
-        !sf(a.viewport.minDepth, b.viewport.minDepth) || !sf(a.viewport.maxDepth, b.viewport.maxDepth) ||
-        !sf(a.line_width, b.line_width) ||
+        !sf(a.viewport.x, b.viewport.x) || !sf(a.viewport.y, b.viewport.y) || !sf(a.viewport.width, b.viewport.width) ||
+        !sf(a.viewport.height, b.viewport.height) || !sf(a.viewport.minDepth, b.viewport.minDepth) ||
+        !sf(a.viewport.maxDepth, b.viewport.maxDepth) || !sf(a.line_width, b.line_width) ||
         (a.depth_bias && (a.absolute_bias != b.absolute_bias || !sf(a.bias_constant, b.bias_constant) ||
                           !sf(a.bias_clamp, b.bias_clamp) || !sf(a.bias_slope, b.bias_slope))) ||
         (a.uses_blend_constants() && std::memcmp(a.constants, b.constants, sizeof(a.constants)) != 0))
         return false;
     auto ss = [](const VkStencilOpState &x, const VkStencilOpState &y) {
         return x.failOp == y.failOp && x.passOp == y.passOp && x.depthFailOp == y.depthFailOp &&
-               x.compareOp == y.compareOp && x.compareMask == y.compareMask &&
-               x.writeMask == y.writeMask && x.reference == y.reference;
+               x.compareOp == y.compareOp && x.compareMask == y.compareMask && x.writeMask == y.writeMask &&
+               x.reference == y.reference;
     };
     if (a.stencil_test && (!ss(a.front, b.front) || !ss(a.back, b.back))) return false;
     for (uint32_t i = 0; i < a.color_count; ++i) {
-        if (a.color_blend_enable[i] != b.color_blend_enable[i] ||
-            a.color_write_mask[i] != b.color_write_mask[i])
+        if (a.color_blend_enable[i] != b.color_blend_enable[i] || a.color_write_mask[i] != b.color_write_mask[i])
             return false;
         if (a.color_blend_enable[i] &&
             std::memcmp(&a.color_blend_equation[i], &b.color_blend_equation[i], sizeof(VkColorBlendEquationEXT)) != 0)
@@ -176,8 +171,12 @@ inline bool same_draw_state(const DrawState &a, const DrawState &b) noexcept {
 
 inline bool float_color(VkFormat format) noexcept {
     switch (format) {
-    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
-    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+    case VK_FORMAT_R16_SFLOAT:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
     case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return true;
     default: return false;
     }
@@ -195,10 +194,9 @@ inline bool blend_is_noop(const VkColorBlendEquationEXT &eq, VkFormat format, ui
 }
 
 inline bool same_pipeline_state(const PipelineState &a, const PipelineState &b, bool eds3_blend) noexcept {
-    if (a.color_count != b.color_count || a.depth != b.depth || a.stencil != b.stencil ||
-        a.samples != b.samples || a.primitive != b.primitive || a.logic != b.logic ||
-        a.remap_z != b.remap_z || a.clamp_z != b.clamp_z || a.provoking_last != b.provoking_last ||
-        a.sample_shading != b.sample_shading || a.alpha_test != b.alpha_test ||
+    if (a.color_count != b.color_count || a.depth != b.depth || a.stencil != b.stencil || a.samples != b.samples ||
+        a.primitive != b.primitive || a.logic != b.logic || a.remap_z != b.remap_z || a.clamp_z != b.clamp_z ||
+        a.provoking_last != b.provoking_last || a.sample_shading != b.sample_shading || a.alpha_test != b.alpha_test ||
         a.sample_mask != b.sample_mask || a.alpha_to_coverage != b.alpha_to_coverage ||
         a.vs_soft_border != b.vs_soft_border || a.ps_textures != b.ps_textures || a.wireframe != b.wireframe)
         return false;
@@ -219,7 +217,7 @@ class Compiler {
         std::condition_variable ready;
         std::deque<Task> queue;
         // Jobs that wait until the queue is empty, by ticket.
-        std::map<size_t,Task> prewarms;
+        std::map<size_t, Task> prewarms;
         size_t tickets{};
         bool stopping{};
         std::vector<std::thread> workers;
@@ -247,18 +245,24 @@ class Compiler {
             }
         }
         ~Pool() {
-            { std::lock_guard guard(lock); stopping = true; }
+            {
+                std::lock_guard guard(lock);
+                stopping = true;
+            }
             ready.notify_all();
             for (auto &w : workers) w.join();
         }
         void post(Task fn) {
-            { std::lock_guard guard(lock); queue.emplace_back(std::move(fn)); }
+            {
+                std::lock_guard guard(lock);
+                queue.emplace_back(std::move(fn));
+            }
             ready.notify_one();
         }
         size_t prewarm(Task fn) {
             std::unique_lock guard(lock);
             const auto id = ++tickets;
-            prewarms.emplace(id,std::move(fn));
+            prewarms.emplace(id, std::move(fn));
             guard.unlock();
             ready.notify_one();
             return id;
@@ -268,6 +272,7 @@ class Compiler {
     std::atomic<size_t> unfinished{};
     Pool bg_pool;
     Pool fast_pool;
+
 public:
     // Draw jobs have their own workers. Idle jobs wait until no background job is queued.
     enum class Priority { Draw, Background, Idle };
@@ -301,29 +306,42 @@ public:
         struct Job {
             std::once_flag once;
             std::packaged_task<void()> task;
-            void run() { std::call_once(once, [this] { task(); }); }
+            void run() {
+                std::call_once(once, [this] { task(); });
+            }
         };
         auto job = std::make_shared<Job>();
         job->task = std::packaged_task<void()>(std::move(fragment));
         auto done = job->task.get_future();
         post([job] { job->run(); });
-        try { vertex(); }
-        catch (...) { job->run(); throw; }
+        try {
+            vertex();
+        } catch (...) {
+            job->run();
+            throw;
+        }
         job->run();
         done.get();
     }
-    template<class F> auto schedule(F function, Priority priority) {
+    template<class F>
+    auto schedule(F function, Priority priority) {
         using R = std::invoke_result_t<F>;
         auto promise = std::make_shared<std::promise<R>>();
         auto future = promise->get_future().share();
-        post([fn = std::move(function), promise = std::move(promise)]() mutable {
-            try {
-                if constexpr (std::is_void_v<R>) { fn(); promise->set_value(); }
-                else { promise->set_value(fn()); }
-            } catch (...) {
-                promise->set_exception(std::current_exception());
-            }
-        }, priority);
+        post(
+            [fn = std::move(function), promise = std::move(promise)]() mutable {
+                try {
+                    if constexpr (std::is_void_v<R>) {
+                        fn();
+                        promise->set_value();
+                    } else {
+                        promise->set_value(fn());
+                    }
+                } catch (...) {
+                    promise->set_exception(std::current_exception());
+                }
+            },
+            priority);
         return future;
     }
 };
@@ -334,13 +352,17 @@ class HeldJobs {
     std::mutex lock;
     std::optional<Compiler::Priority> priority;
     std::vector<std::function<void()>> jobs;
+
 public:
     void post(Compiler &compiler, std::function<void()> job) {
         {
             std::lock_guard guard(lock);
-            if (!priority) { jobs.push_back(std::move(job)); return; }
+            if (!priority) {
+                jobs.push_back(std::move(job));
+                return;
+            }
         }
-        compiler.post(std::move(job),*priority);
+        compiler.post(std::move(job), *priority);
     }
     void release(Compiler &compiler, Compiler::Priority chosen) {
         std::vector<std::function<void()>> ready;
@@ -349,7 +371,7 @@ public:
             priority = chosen;
             ready.swap(jobs);
         }
-        for (auto &job : ready) compiler.post(std::move(job),chosen);
+        for (auto &job : ready) compiler.post(std::move(job), chosen);
     }
 };
 
@@ -399,8 +421,11 @@ struct PipelineChoice {
     std::shared_future<PipelinePtr> optimized;
     PipelinePtr get() {
         if (optimized.valid() && optimized.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            try { selected = optimized.get(); }
-            catch (const std::exception &e) { log_line("Vulkan optimized link failed: %s",e.what()); }
+            try {
+                selected = optimized.get();
+            } catch (const std::exception &e) {
+                log_line("Vulkan optimized link failed: %s", e.what());
+            }
             optimized = {};
         }
         return selected;
@@ -415,8 +440,12 @@ struct QueuedPipeline {
     Future future, exact;
     bool failed() const {
         if (!exact.valid() || !is_ready(future)) return false;
-        try { future.get(); return false; }
-        catch (const std::exception &) { return true; }
+        try {
+            future.get();
+            return false;
+        } catch (const std::exception &) {
+            return true;
+        }
     }
     const Future &chosen() const { return failed() ? exact : future; }
     bool ready() const { return is_ready(future) && (!failed() || is_ready(exact)); }
@@ -429,14 +458,22 @@ struct PipelineStateHash {
     size_t operator()(const PipelineState &s) const noexcept {
         uint64_t h = s.color_count;
         auto mix = [&](uint32_t v) { h = (h ^ v) * 0x9E3779B185EBCA87ull; };
-        mix(s.depth); mix(s.stencil); mix(s.samples); mix(s.primitive);
-        mix(s.logic); mix(s.alpha_test); mix(s.sample_mask);
-        mix(s.remap_z | s.clamp_z << 1 | s.provoking_last << 2 | s.sample_shading << 3 |
-            s.alpha_to_coverage << 4 | s.vs_soft_border << 5 | s.wireframe << 6 | uint32_t(s.ps_textures) << 7);
+        mix(s.depth);
+        mix(s.stencil);
+        mix(s.samples);
+        mix(s.primitive);
+        mix(s.logic);
+        mix(s.alpha_test);
+        mix(s.sample_mask);
+        mix(s.remap_z | s.clamp_z << 1 | s.provoking_last << 2 | s.sample_shading << 3 | s.alpha_to_coverage << 4 |
+            s.vs_soft_border << 5 | s.wireframe << 6 | uint32_t(s.ps_textures) << 7);
         for (unsigned i = 0; i < s.color_count; ++i) {
             const auto &c = s.colors[i];
-            mix(c.format); mix(c.mask); mix(c.blend_enable);
-            if (c.blend_enable) for (auto v : c.blend) mix(v);
+            mix(c.format);
+            mix(c.mask);
+            mix(c.blend_enable);
+            if (c.blend_enable)
+                for (auto v : c.blend) mix(v);
         }
         return size_t(h);
     }
@@ -448,7 +485,7 @@ struct PipelineSlot {
     abi::TextureBinding texture_binding{};
     bool push_registers{};
     // Per stage (VS, PS), whether its shader takes the ALU constants from the push constants alone.
-    std::array<bool,2> alu_pushed{};
+    std::array<bool, 2> alu_pushed{};
     abi::InlineBlocks vs_inline{}, ps_inline{};
     // Of the exact pipelines that a stopgap stands in for.
     std::shared_ptr<HeldJobs> held;
@@ -456,17 +493,18 @@ struct PipelineSlot {
     bool settled{};
     uint64_t last_used{};
 };
-template<typename Stage> struct StageVariant {
+template<typename Stage>
+struct StageVariant {
     std::optional<StageDigest> digest;
     std::shared_ptr<StageTask<Stage>> task;
 };
 struct PipelineSet {
     std::vector<abi::FetchLayout> fetch_formats;
     // A fragment shader can switch between packed slots and records as its sampler state changes.
-    std::array<std::array<StageVariant<TranslatedVs>,2>,2> compiled_vs;
+    std::array<std::array<StageVariant<TranslatedVs>, 2>, 2> compiled_vs;
     SlabMap<PipelineState, PipelineSlot, PipelineStateHash> pipelines;
     uint64_t pipeline_epoch{};
-    std::array<PipelineSlot *,4> last_slots{};
+    std::array<PipelineSlot *, 4> last_slots{};
 
     PipelineSlot &lookup(const PipelineState &state, bool dynamic_blend) {
         PipelineSlot *slot = nullptr;
@@ -485,7 +523,8 @@ struct PipelineSet {
             if (pipelines.size() > 256) {
                 auto oldest = pipelines.end();
                 for (auto it = pipelines.begin(); it != pipelines.end(); ++it)
-                    if (it->second != slot && (oldest == pipelines.end() || it->second->last_used < oldest->second->last_used))
+                    if (it->second != slot &&
+                        (oldest == pipelines.end() || it->second->last_used < oldest->second->last_used))
                         oldest = it;
                 for (auto &recent : last_slots)
                     if (recent == oldest->second) recent = nullptr;
@@ -502,12 +541,12 @@ struct PipelineSet {
 struct Program {
     TranslatedVs vs;
     TranslatedPs ps;
-    std::array<StageVariant<TranslatedPs>,3> compiled_ps;
+    std::array<StageVariant<TranslatedPs>, 3> compiled_ps;
     PipelineSet generic;
     std::unique_ptr<PipelineSet> specialized;
     // Pipelines that draw until the exact one is ready. Their stages are those of the generic set.
     PipelineSet stopgap;
-    std::optional<std::array<StageDigest,2>> stopgap_digests;
+    std::optional<std::array<StageDigest, 2>> stopgap_digests;
     uint8_t clip_distances{};
     bool fragment_clip{};
     uint16_t vs_tex_mask{}, ps_tex_mask{}, ps_shadow_mask{};
@@ -528,19 +567,19 @@ struct WarmArchive {
         bool requested{};
         size_t prewarm_id{};
         Future request(Compiler &compiler) {
-            if (prewarm_id) compiler.promote(std::exchange(prewarm_id,0));
+            if (prewarm_id) compiler.promote(std::exchange(prewarm_id, 0));
             requested = true;
             return future;
         }
     };
-    using Results = std::map<WarmPipelineKey,Result>;
+    using Results = std::map<WarmPipelineKey, Result>;
     Results ready;
     std::deque<Results::iterator> completed;
     // Programs with identical stages share keys, and a slot keeps its pipeline after ready drops it.
-    std::map<WarmPipelineKey,std::weak_ptr<PipelineChoice>> retained;
+    std::map<WarmPipelineKey, std::weak_ptr<PipelineChoice>> retained;
     const size_t completed_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 256;
-    std::map<StageDigest,const TranslatedVs *> prewarmed_vs;
-    std::map<StageDigest,const TranslatedPs *> prewarmed_ps;
+    std::map<StageDigest, const TranslatedVs *> prewarmed_vs;
+    std::map<StageDigest, const TranslatedPs *> prewarmed_ps;
     std::set<WarmPipelineKey> recipe_keys;
     std::vector<WarmPipelineRecipe> recipes;
     std::set<StageDigest> capture_keys;
@@ -549,7 +588,7 @@ struct WarmArchive {
     size_t dirty_since_save{};
     bool save_pending{}, save_failed{};
     std::chrono::steady_clock::time_point next_save{};
-    WarmArchive(Device &device, uint64_t title) : file(device,title) {
+    WarmArchive(Device &device, uint64_t title) : file(device, title) {
         // Workers and disk snapshots borrow immutable recipes while new ones are appended.
         if (!file.enabled()) return;
         recipes.reserve(PipelineArchive::limit);
@@ -597,17 +636,17 @@ struct WarmArchive {
         promise.set_value(std::move(choice));
         // A program retains its requested pipeline, even when it finishes after the next prewarm.
         if (completed.size() > completed_limit) {
-            auto used = std::ranges::find_if(completed,[](auto it) { return it->second.requested; });
+            auto used = std::ranges::find_if(completed, [](auto it) { return it->second.requested; });
             if (used == completed.end()) used = completed.begin();
-            else retain((*used)->first,(*used)->second.future.get());
+            else retain((*used)->first, (*used)->second.future.get());
             ready.erase(*used);
             completed.erase(used);
         }
     }
     void retain(const WarmPipelineKey &key, const std::shared_ptr<PipelineChoice> &choice) {
         if (retained.size() >= PipelineArchive::limit)
-            std::erase_if(retained,[](const auto &entry) { return entry.second.expired(); });
-        retained.insert_or_assign(key,choice);
+            std::erase_if(retained, [](const auto &entry) { return entry.second.expired(); });
+        retained.insert_or_assign(key, choice);
     }
     std::optional<Future> live(const WarmPipelineKey &key) {
         auto found = retained.find(key);
@@ -643,10 +682,10 @@ struct WarmArchive {
         }
         bool saved = false;
         try {
-            saved = store(snapshot,kernels);
+            saved = store(snapshot, kernels);
             device.save_pipeline_cache();
         } catch (const std::exception &e) {
-            log_line("Vulkan recipe cache save failed: %s",e.what());
+            log_line("Vulkan recipe cache save failed: %s", e.what());
         }
         // Every save rewrites the whole file, so a large archive waits longer for its next one.
         const auto end = std::chrono::steady_clock::now();
@@ -654,20 +693,23 @@ struct WarmArchive {
         next_save = end + 20 * (end - start);
         if (!saved) {
             dirty = true;
-            next_save = std::max(next_save,end + std::chrono::seconds(10));
+            next_save = std::max(next_save, end + std::chrono::seconds(10));
         }
         save_pending = false;
     }
     bool store(std::span<const WarmPipelineRecipe> pipelines, std::span<const std::vector<uint32_t>> kernels) {
-        const bool saved = file.store(pipelines,kernels);
-        if (!saved && !std::exchange(save_failed,true))
-            log_line("Vulkan recipe cache could not be saved (%zu pipelines)",pipelines.size());
+        const bool saved = file.store(pipelines, kernels);
+        if (!saved && !std::exchange(save_failed, true))
+            log_line("Vulkan recipe cache could not be saved (%zu pipelines)", pipelines.size());
         return saved;
     }
     ~WarmArchive() {
         if (!dirty) return;
-        try { store(recipes,captures); }
-        catch (const std::exception &e) { log_line("Vulkan recipe cache save failed: %s",e.what()); }
+        try {
+            store(recipes, captures);
+        } catch (const std::exception &e) {
+            log_line("Vulkan recipe cache save failed: %s", e.what());
+        }
     }
 };
 
@@ -690,6 +732,7 @@ abi::StageCompileOptions compile_options(const Device &device, bool has_snapshot
 
 class CapturePipeline {
     Device &device;
+
 public:
     VkPipeline handle{};
     CapturePipeline(Device &device, const std::vector<uint32_t> &spirv, VkPipelineCache cache) : device(device) {
@@ -705,12 +748,13 @@ public:
             mod_ci.pCode = spirv.data();
             info.stage.pNext = &mod_ci;
         } else {
-            module.emplace(device.logical(),spirv);
+            module.emplace(device.logical(), spirv);
             info.stage.module = module->handle;
         }
-        check(vkCreateComputePipelines(device.logical(),cache,1,&info,nullptr,&handle),"create stream capture pipeline");
+        check(vkCreateComputePipelines(device.logical(), cache, 1, &info, nullptr, &handle),
+              "create stream capture pipeline");
     }
-    ~CapturePipeline() { vkDestroyPipeline(device.logical(),handle,nullptr); }
+    ~CapturePipeline() { vkDestroyPipeline(device.logical(), handle, nullptr); }
     CapturePipeline(const CapturePipeline &) = delete;
     CapturePipeline &operator=(const CapturePipeline &) = delete;
 };
@@ -723,16 +767,18 @@ struct CaptureProgram {
         : kernel(translate_stream_capture_glsl(input, !use_direct_emitter())) {
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
         if (!kernel.recipe.active_stream_mask) return;
-        compile_stage(kernel,compile_options(device,bool(kernel.source_snapshot)));
+        compile_stage(kernel, compile_options(device, bool(kernel.source_snapshot)));
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
     }
 };
 
-template<class T> abi::DeviceAddressWords upload(Recorder &r, std::span<T> data) {
+template<class T>
+abi::DeviceAddressWords upload(Recorder &r, std::span<T> data) {
     if (data.empty()) return {};
     return abi::make_bda(r.upload_data(std::as_bytes(data), std::max<size_t>(4, alignof(T))).address);
 }
-template<class T> void append(std::string &key, const T &value) {
+template<class T>
+void append(std::string &key, const T &value) {
     static_assert(std::is_trivially_copyable_v<T>);
     key.append(reinterpret_cast<const char *>(&value), sizeof(value));
 }
@@ -808,7 +854,8 @@ void canonicalize_vs_regs(std::array<uint32_t, 52> &regs, RingStage ring_stage, 
         out[4 + p / 4] |= (regs[4 + p / 4] & (0xFFu << shift));
     }
     const uint32_t attr_count = (ring_stage == RingStage::Geometry || ring_stage == RingStage::Copy)
-        ? 0u : std::min<uint32_t>(regs[16], abi::kMaxAttributes);
+                                    ? 0u
+                                    : std::min<uint32_t>(regs[16], abi::kMaxAttributes);
     out[16] = attr_count;
     for (uint32_t n = 0; n < attr_count; ++n) out[17 + n] = regs[17 + n] & 0xFFu;
     regs = out;
@@ -912,15 +959,15 @@ struct ShaderBytes {
         uint64_t batch{};
         std::shared_ptr<ShaderBlob> code;
     };
-    FlatMap<uint32_t,BoundEntry> bound;
-    FlatMap<std::string_view,std::shared_ptr<ShaderBlob>> contents;
+    FlatMap<uint32_t, BoundEntry> bound;
+    FlatMap<std::string_view, std::shared_ptr<ShaderBlob>> contents;
     size_t content_bytes{};
     // Bytes read since the last reset span [lo,hi). A flush outside it cannot have changed a bound shader.
     uint64_t lo{UINT64_MAX}, hi{0}, salt{};
     uint64_t key(uint64_t batch) const { return batch ? batch ^ salt : 0; }
     void note(uint32_t address, uint32_t size) {
-        lo = std::min<uint64_t>(lo,address);
-        hi = std::max<uint64_t>(hi,uint64_t(address)+size);
+        lo = std::min<uint64_t>(lo, address);
+        hi = std::max<uint64_t>(hi, uint64_t(address) + size);
     }
     bool overlaps(uint64_t begin, uint64_t end) const { return begin < hi && lo < end; }
     void reset(uint64_t epoch) {
@@ -937,30 +984,30 @@ struct ShaderBytes {
         auto blob = std::make_shared<ShaderBlob>();
         blob->bytes.assign(guest);
         content_bytes += guest.size();
-        contents.try_emplace(std::string_view(blob->bytes),blob);
+        contents.try_emplace(std::string_view(blob->bytes), blob);
         return blob;
     }
     const std::shared_ptr<ShaderBlob> &get(uint32_t address, uint32_t size, uint64_t batch = 0) {
         if (auto at = bound.find(address); at != bound.end()) {
             if (batch && at->second.batch == batch && at->second.size == size && at->second.code)
                 return at->second.code;
-            auto *bytes = mapped_memory(address,size);
+            auto *bytes = mapped_memory(address, size);
             if (!bytes || !size) throw std::invalid_argument("GX2 shader byte range");
-            note(address,size);
-            std::string_view guest(reinterpret_cast<const char *>(bytes),size);
+            note(address, size);
+            std::string_view guest(reinterpret_cast<const char *>(bytes), size);
             if (at->second.code && at->second.code->bytes == guest) {
                 at->second.batch = batch;
                 return at->second.code;
             }
-            at->second = {size,batch,intern(guest)};
+            at->second = {size, batch, intern(guest)};
             return at->second.code;
         }
-        auto *bytes = mapped_memory(address,size);
+        auto *bytes = mapped_memory(address, size);
         if (!bytes || !size) throw std::invalid_argument("GX2 shader byte range");
-        note(address,size);
-        std::string_view guest(reinterpret_cast<const char *>(bytes),size);
+        note(address, size);
+        std::string_view guest(reinterpret_cast<const char *>(bytes), size);
         if (bound.size() >= 8192) bound.clear();
-        return bound.try_emplace(address,BoundEntry{size,batch,intern(guest)}).first->second.code;
+        return bound.try_emplace(address, BoundEntry{size, batch, intern(guest)}).first->second.code;
     }
 };
 bool unorm_shadow_rrrr(const Texture &t) {
@@ -975,20 +1022,21 @@ StageInput stage_input(const State &s, Resources &resources, ShaderBytes &bytes,
     StageInput input{};
     input.address = regs ? shader : ld32(shader + size_offset + 4);
     const auto size = regs ? (vertex ? regs->vs_size : regs->ps_size) : ld32(shader + size_offset);
-    input.code = bytes.get(input.address,size,bytes.key(resources.current_batch()));
+    input.code = bytes.get(input.address, size, bytes.key(resources.current_batch()));
     const auto *words = regs ? (vertex ? regs->vs : regs->ps) : nullptr;
     const unsigned word_count = vertex ? 52 : 41;
-    if (words) std::copy_n(words,word_count,input.regs.begin());
-    else for (unsigned i=0; i<word_count; ++i) input.regs[i] = ld32(shader + i*4);
+    if (words) std::copy_n(words, word_count, input.regs.begin());
+    else
+        for (unsigned i = 0; i < word_count; ++i) input.regs[i] = ld32(shader + i * 4);
     const auto *textures = vertex ? s.vertex_textures : s.pixel_textures;
     const auto *set = vertex ? s.vertex_texture_set : s.pixel_texture_set;
-    for (unsigned i=0; i<16; ++i)
+    for (unsigned i = 0; i < 16; ++i)
         if (set[i]) input.views[i] = resources.classify(textures[i]);
     return input;
 }
-std::array<uint32_t,16> sampler_dims(const StageInput &s) {
-    std::array<uint32_t,16> dims{};
-    for (unsigned i=0; i<dims.size(); ++i) {
+std::array<uint32_t, 16> sampler_dims(const StageInput &s) {
+    std::array<uint32_t, 16> dims{};
+    for (unsigned i = 0; i < dims.size(); ++i) {
         const auto v = s.views[i];
         switch (v.dim) {
         case abi::ViewDim::D2: dims[i] = v.msaa ? kSampler2DMSAARead : kSampler2D; break;
@@ -1021,9 +1069,10 @@ struct AttachmentSet {
 };
 
 inline bool same_attachment_set(const AttachmentSet &a, const AttachmentSet &b) noexcept {
-    if (a.color_count != b.color_count || a.depth.view != b.depth.view ||
-        (a.depth_feedback && b.depth_writes) || (b.depth_feedback && a.depth_writes) || a.scale != b.scale ||
-        a.extent.width != b.extent.width || a.extent.height != b.extent.height) return false;
+    if (a.color_count != b.color_count || a.depth.view != b.depth.view || (a.depth_feedback && b.depth_writes) ||
+        (b.depth_feedback && a.depth_writes) || a.scale != b.scale || a.extent.width != b.extent.width ||
+        a.extent.height != b.extent.height)
+        return false;
     for (unsigned slot = 0; slot < a.color_count; ++slot)
         if (a.colors[slot].view != b.colors[slot].view) return false;
     return true;
@@ -1061,50 +1110,51 @@ struct Packet {
 
 // The Menu's edge filter gathers native luma and samples scaled color on either side of an edge.
 // The two offsets in C3 must follow the color texels or they jump across thin lines.
-using AaConstants = std::array<uint32_t,6*4>;
+using AaConstants = std::array<uint32_t, 6 * 4>;
 std::span<const uint32_t> scale_aa_filter(const AttachmentSet &att, const abi::PsReflection &ps,
-                                          std::span<const Packet::TextureUse> textures,
-                                          const uint32_t *words, AaConstants &adjusted) {
+                                          std::span<const Packet::TextureUse> textures, const uint32_t *words,
+                                          AaConstants &adjusted) {
     const auto &uses = ps.textures;
-    if (!words || att.depth.image || att.color_count != 1 || ps.caps.alu_vector_count != adjusted.size()/4 ||
+    if (!words || att.depth.image || att.color_count != 1 || ps.caps.alu_vector_count != adjusted.size() / 4 ||
         uses.size() != 2 || textures.size() != 2 || uses[0].texture_unit != 0 || uses[1].texture_unit != 1 ||
-        uses[0].native_texels || uses[0].samplerless() || !uses[1].native_texels || uses[1].samplerless()) return {};
+        uses[0].native_texels || uses[0].samplerless() || !uses[1].native_texels || uses[1].samplerless())
+        return {};
     const auto &color = textures[0].view;
     const auto &luma = textures[1].view;
-    const auto native = att.extent, scaled = scale_extent(native,att.scale);
+    const auto native = att.extent, scaled = scale_extent(native, att.scale);
     if (color.format != VK_FORMAT_R8G8B8A8_UNORM || luma.format != VK_FORMAT_R8_UNORM ||
         color.image->extent.width != scaled.width || color.image->extent.height != scaled.height ||
-        luma.image->extent.width != native.width || luma.image->extent.height != native.height) return {};
+        luma.image->extent.width != native.width || luma.image->extent.height != native.height)
+        return {};
     for (unsigned i = 0; i < 4; ++i) {
-        const float distance = std::bit_cast<float>(words[12+i]) * (i & 1 ? native.height : native.width);
+        const float distance = std::bit_cast<float>(words[12 + i]) * (i & 1 ? native.height : native.width);
         if (!(std::abs(distance - (i < 2 ? 0.5f : 0.15f)) < 1e-6f)) return {};
     }
-    std::copy_n(words,adjusted.size(),adjusted.begin());
+    std::copy_n(words, adjusted.size(), adjusted.begin());
     for (unsigned i = 12; i < 16; ++i)
         adjusted[i] = std::bit_cast<uint32_t>(std::bit_cast<float>(words[i]) / att.scale);
     return adjusted;
 }
 
 // `restart` is the restart index of an indexed draw that enables it. host_last tells the host's provoking vertex.
-const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratch &scratch,
-                    const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
-                    uint32_t address, std::span<const uint8_t> immediate, uint32_t offset, bool last,
-                    std::optional<uint32_t> restart = {},
-                    bool host_last = false,
-                    std::span<const uint8_t> snapshot = {}) {
+const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratch &scratch, const ShaderRegisters *regs,
+                                    uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
+                                    std::span<const uint8_t> immediate, uint32_t offset, bool last,
+                                    std::optional<uint32_t> restart = {}, bool host_last = false,
+                                    std::span<const uint8_t> snapshot = {}) {
     result.primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     result.max_vertex = 0;
     auto &index = result.data;
     index.clear();
     if (regs && regs->rectangle) {
-        const auto corners = last ? std::array{2u,0u,1u,3u,0u,2u} : std::array{0u,1u,2u,0u,2u,3u};
+        const auto corners = last ? std::array{2u, 0u, 1u, 3u, 0u, 2u} : std::array{0u, 1u, 2u, 0u, 2u, 3u};
         for (uint32_t n = 0; n + 2 < count; n += 3)
             for (unsigned corner : corners) index.push_back(((n + offset) << 2) | corner);
         result.max_vertex = offset + count - 1;
         return result;
     }
     if ((mode == 0x13 || mode == 0x14) && !address && immediate.empty() && !restart && !(regs && regs->points)) {
-        result.max_vertex = latte::assemble_auto_quads(index,count,offset,mode == 0x14,last);
+        result.max_vertex = latte::assemble_auto_quads(index, count, offset, mode == 0x14, last);
         return result;
     }
     index.resize(count);
@@ -1154,7 +1204,7 @@ const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratc
     }
     uint32_t primitive = 0;
     if (restart && std::ranges::find(index, *restart) != index.end()) {
-        primitive = latte::assemble_restarted_indices(index,mode,last,host_last,*restart,offset,scratch);
+        primitive = latte::assemble_restarted_indices(index, mode, last, host_last, *restart, offset, scratch);
         if (index.empty()) return result;
     } else if (restart) {
         for (auto &i : index) i += offset;
@@ -1164,11 +1214,12 @@ const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratc
         auto &quads = scratch.converted;
         quads.clear();
         quads.reserve(index.size() * 6);
-        for (auto i : index) for (unsigned c : {0,1,2,0,2,3}) quads.push_back((i << 2) | c);
+        for (auto i : index)
+            for (unsigned c : {0, 1, 2, 0, 2, 3}) quads.push_back((i << 2) | c);
         index.swap(quads);
         return result;
     }
-    switch (primitive ? primitive : latte::assemble_indices(index,mode,last,scratch)) {
+    switch (primitive ? primitive : latte::assemble_indices(index, mode, last, scratch)) {
     case 1: result.primitive = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
     case 2: result.primitive = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
     case 3: result.primitive = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
@@ -1190,17 +1241,15 @@ struct FetchInputs {
     };
     struct Layout {
         std::shared_ptr<ShaderBlob> code;
-        std::array<uint32_t,2> rates{};
+        std::array<uint32_t, 2> rates{};
         std::vector<Stream> streams;
         std::vector<PreparedStream> prepared;
         std::array<int8_t, 256> by_semantic;
         std::array<uint8_t, 8> used_bufs{};
         uint8_t used_buf_count{};
         bool any_instanced{}, resource_formats{};
-        std::array<uint16_t,16> formats{};
-        bool matches(const ShaderRegisters &regs) const {
-            return !resource_formats || formats == regs.attrib_formats;
-        }
+        std::array<uint16_t, 16> formats{};
+        bool matches(const ShaderRegisters &regs) const { return !resource_formats || formats == regs.attrib_formats; }
         Layout() { by_semantic.fill(-1); }
         void rebuild_index() {
             by_semantic.fill(-1);
@@ -1210,23 +1259,28 @@ struct FetchInputs {
             for (size_t i = 0; i < streams.size(); ++i) {
                 const auto &stream = streams[i];
                 resource_formats |= stream.resource_format;
-                const auto mode = !stream.divisor ? abi::IndexMode::Vertex :
-                    stream.divisor == UINT32_MAX ? abi::IndexMode::InstanceStart : abi::IndexMode::InstanceDivided;
-                const auto index_offset = stream.index_offset != abi::FetchIndexOffset::Natural ? stream.index_offset :
-                    mode == abi::IndexMode::Vertex ? abi::FetchIndexOffset::BaseVertex : abi::FetchIndexOffset::StartInstance;
-                if (mode != abi::IndexMode::Vertex || index_offset == abi::FetchIndexOffset::StartInstance) any_instanced = true;
+                const auto mode = !stream.divisor                ? abi::IndexMode::Vertex
+                                  : stream.divisor == UINT32_MAX ? abi::IndexMode::InstanceStart
+                                                                 : abi::IndexMode::InstanceDivided;
+                const auto index_offset = stream.index_offset != abi::FetchIndexOffset::Natural ? stream.index_offset
+                                          : mode == abi::IndexMode::Vertex ? abi::FetchIndexOffset::BaseVertex
+                                                                           : abi::FetchIndexOffset::StartInstance;
+                if (mode != abi::IndexMode::Vertex || index_offset == abi::FetchIndexOffset::StartInstance)
+                    any_instanced = true;
                 prepared[i] = {
-                    abi::pack_fetch_format(stream.data_format, stream.integer ? abi::FetchNumFormat::Integer :
-                        stream.scaled ? abi::FetchNumFormat::Scaled : abi::FetchNumFormat::Normalized, stream.is_signed,
-                        stream.byte_swap, stream.fetch_endian, mode, stream.srf_no_zero, stream.index_offset),
+                    abi::pack_fetch_format(stream.data_format,
+                                           stream.integer  ? abi::FetchNumFormat::Integer
+                                           : stream.scaled ? abi::FetchNumFormat::Scaled
+                                                           : abi::FetchNumFormat::Normalized,
+                                           stream.is_signed, stream.byte_swap, stream.fetch_endian, mode,
+                                           stream.srf_no_zero, stream.index_offset),
                     abi::pack_fetch_selectors(stream.select[0], stream.select[1], stream.select[2], stream.select[3]),
                     stream.offset,
                     mode == abi::IndexMode::InstanceDivided ? stream.divisor : 0u,
                     stream.bytes(),
                     uint8_t(stream.buffer),
                     mode,
-                    index_offset
-                };
+                    index_offset};
                 if (i < 127 && stream.buffer < 16 && stream.location < 256 && by_semantic[stream.location] < 0) {
                     by_semantic[stream.location] = int8_t(i);
                     buf_mask |= uint16_t(1u << stream.buffer);
@@ -1260,7 +1314,7 @@ struct FetchInputs {
         std::array<uint32_t, 2> rates{};
         const Layout *layout{};
     };
-    SlabMap<uint32_t,Layout> layouts;
+    SlabMap<uint32_t, Layout> layouts;
     Layout hle;
     uint32_t hle_shader{};
     uint64_t hle_batch{}, hle_gen{};
@@ -1274,27 +1328,26 @@ struct FetchInputs {
         bool unsupported = false;
         const auto *regs = s.shader_regs;
         if (!regs) {
-            if (batch && s.program_gen && hle.code && hle_batch == batch &&
-                hle_shader == s.fetch_shader && hle_gen == s.program_gen)
+            if (batch && s.program_gen && hle.code && hle_batch == batch && hle_shader == s.fetch_shader &&
+                hle_gen == s.program_gen)
                 return &hle;
             const uint32_t size = ld32(s.fetch_shader + 0x08), address = ld32(s.fetch_shader + 0x0C);
-            hle.streams = read_streams(s,unsupported);
+            hle.streams = read_streams(s, unsupported);
             hle.rebuild_index();
             // The blob only marks the layout as cacheable.
             static const auto supported = std::make_shared<ShaderBlob>();
             hle.code = unsupported ? nullptr : supported;
-            bytes.note(address,size);
+            bytes.note(address, size);
             hle_shader = s.fetch_shader;
             hle_batch = batch;
             hle_gen = s.program_gen;
             ++fast_prog_epoch;
             return &hle;
         }
-        const std::array rates{regs->step_rates[0],regs->step_rates[1]};
+        const std::array rates{regs->step_rates[0], regs->step_rates[1]};
         auto &memo = decode_cache[(s.fetch_shader * 0x9E3779B1u) >> 27];
         if (batch && memo.layout && memo.addr == s.fetch_shader && memo.batch == batch && memo.rates == rates &&
-            memo.layout->code && memo.layout->code->bytes.size() == regs->fs_size &&
-            memo.layout->matches(*regs))
+            memo.layout->code && memo.layout->code->bytes.size() == regs->fs_size && memo.layout->matches(*regs))
             return memo.layout;
         if (layouts.size() >= 2048 && !layouts.get(s.fetch_shader)) {
             layouts.clear();
@@ -1302,9 +1355,9 @@ struct FetchInputs {
             ++fast_prog_epoch;
         }
         auto &layout = layouts[s.fetch_shader];
-        const auto &code = bytes.get(s.fetch_shader,regs->fs_size,batch);
+        const auto &code = bytes.get(s.fetch_shader, regs->fs_size, batch);
         if (layout.code != code || layout.rates != rates || !layout.matches(*regs)) {
-            layout.streams = read_streams(s,unsupported);
+            layout.streams = read_streams(s, unsupported);
             layout.rebuild_index();
             layout.rates = rates;
             if (layout.resource_formats) layout.formats = regs->attrib_formats;
@@ -1334,9 +1387,9 @@ uint32_t fetch_tail(const abi::FetchRecord &rec, uint32_t bytes) {
 }
 
 void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const FetchInputs::Layout *layout,
-                   const State &s, const auto &reflection, uint32_t max_vertex,
-                   abi::PushConstants &push, uint32_t instances,
-                   std::array<FetchRecCacheEntry, 128> &rec_cache, uint64_t dedup_epoch, auto &&fetch_buffer) {
+                   const State &s, const auto &reflection, uint32_t max_vertex, abi::PushConstants &push,
+                   uint32_t instances, std::array<FetchRecCacheEntry, 128> &rec_cache, uint64_t dedup_epoch,
+                   auto &&fetch_buffer) {
     const size_t sem_count = reflection.attribute_semantics.size();
     const auto &direct = reflection.vertex_fetches;
     const size_t count = sem_count + direct.size();
@@ -1348,7 +1401,8 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     std::array<FetchInputs::FastBuf, 8> fast_bufs{};
     // A cached address alone cannot tell a new draw batch which StreamOut ranges it reads. A fetch
     // that touches a pending export resolves it again, so only the clear ones are cached.
-    if (dedup_epoch && batch && layout && layout->code && !layout->any_instanced && layout->used_buf_count <= fast_bufs.size()) {
+    if (dedup_epoch && batch && layout && layout->code && !layout->any_instanced &&
+        layout->used_buf_count <= fast_bufs.size()) {
         bool clear = true;
         for (unsigned i = 0; i < layout->used_buf_count; ++i) {
             const auto &b = s.attrib_buffers[layout->used_bufs[i]];
@@ -1357,15 +1411,18 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
             clear &= !resources.stream_overlaps(b.addr & ~3u, b.size > UINT32_MAX - 32 ? UINT32_MAX : b.size + 32);
         }
         if (clear) {
-            uint64_t fh = (uintptr_t(layout) * 0x9E3779B97F4A7C15ull) ^ (uintptr_t(&reflection) * 0xBF58476D1CE4E5B9ull);
+            uint64_t fh =
+                (uintptr_t(layout) * 0x9E3779B97F4A7C15ull) ^ (uintptr_t(&reflection) * 0xBF58476D1CE4E5B9ull);
             fh = (fh ^ fast_bufs[0].addr ^ (uint64_t(fast_bufs[0].size) << 32)) * 0x94D049BB133111EBull;
             fh = (fh ^ (uint64_t(max_vertex) << 32 | uint32_t(push.base_vertex))) * 0xBF58476D1CE4E5B9ull;
             fh ^= fast_bufs[1].addr ^ (uint64_t(fast_bufs[0].stride) << 32) ^ (uint64_t(fast_bufs[1].size) << 16) ^
                   fast_bufs[1].stride;
-            fh = (fh ^ fast_bufs[2].addr ^ (uint64_t(fast_bufs[2].size) << 32) ^ fast_bufs[2].stride) * 0x94D049BB133111EBull;
+            fh = (fh ^ fast_bufs[2].addr ^ (uint64_t(fast_bufs[2].size) << 32) ^ fast_bufs[2].stride) *
+                 0x94D049BB133111EBull;
             fh ^= fast_bufs[3].addr ^ (uint64_t(fast_bufs[3].size) << 32) ^ (uint64_t(fast_bufs[3].stride) << 16);
             for (unsigned i = 4; i < layout->used_buf_count; ++i)
-                fh = (fh ^ fast_bufs[i].addr ^ (uint64_t(fast_bufs[i].size) << 32) ^ (uint64_t(fast_bufs[i].stride) << 16)) *
+                fh = (fh ^ fast_bufs[i].addr ^ (uint64_t(fast_bufs[i].size) << 32) ^
+                      (uint64_t(fast_bufs[i].stride) << 16)) *
                      0x94D049BB133111EBull;
             fh ^= fh >> 33;
             fh *= 0xFF51AFD7ED558CCDull;
@@ -1383,10 +1440,10 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     }
     const uint64_t before_cb = r.graphics_state_epoch();
     auto &records = inputs.records;
-    records.assign(count,{});
+    records.assign(count, {});
     // Interleaved attributes share one upload per guest buffer and draw.
-    std::array<std::span<const uint8_t>,16> spans{};
-    std::array<abi::DeviceAddressWords,16> addresses{};
+    std::array<std::span<const uint8_t>, 16> spans{};
+    std::array<abi::DeviceAddressWords, 16> addresses{};
     uint16_t used_buffers = 0;
     auto &buffers = inputs.buffers;
     buffers.resize(count);
@@ -1417,20 +1474,23 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
         rec.stride = binding.stride;
         const auto fmt = ps.packed_format & abi::kFetchDataFormatMask;
         const bool bitmap = fmt == 0x25 || fmt == 0x26;
-        rec.attribute_offset = ps.offset + (bitmap ? 8*misalign : misalign);
+        rec.attribute_offset = ps.offset + (bitmap ? 8 * misalign : misalign);
         rec.divisor = ps.divisor;
         if (!binding.addr) continue;
-        const int64_t first = ps.index_offset == abi::FetchIndexOffset::BaseVertex ? int64_t(push.base_vertex) :
-            ps.index_offset == abi::FetchIndexOffset::StartInstance ? int64_t(push.start_instance) : 0;
-        const int64_t last = first + (ps.mode == abi::IndexMode::Vertex ? int64_t(max_vertex) :
-                                      ps.mode == abi::IndexMode::InstanceDivided ? (instances - 1) / ps.divisor : 0);
+        const int64_t first = ps.index_offset == abi::FetchIndexOffset::BaseVertex      ? int64_t(push.base_vertex)
+                              : ps.index_offset == abi::FetchIndexOffset::StartInstance ? int64_t(push.start_instance)
+                                                                                        : 0;
+        const int64_t last = first + (ps.mode == abi::IndexMode::Vertex            ? int64_t(max_vertex)
+                                      : ps.mode == abi::IndexMode::InstanceDivided ? (instances - 1) / ps.divisor
+                                                                                   : 0);
         const uint64_t size = uint64_t(binding.size) + misalign;
         if (size > UINT32_MAX) continue;
         const uint64_t limit = std::min<uint64_t>(UINT32_MAX, size + fetch_tail(rec, ps.bytes));
         // Index and byte offset wrap at 32 bits in the shader, so a wrapped range can read anywhere.
         const uint64_t last_offset = uint64_t(last) * rec.stride + rec.attribute_offset;
-        const uint64_t end = first < 0 || last > UINT32_MAX || last_offset > UINT32_MAX ? limit :
-            (bitmap ? (last_offset >> 5) * 4 : last_offset) + ps.bytes;
+        const uint64_t end = first < 0 || last > UINT32_MAX || last_offset > UINT32_MAX
+                                 ? limit
+                                 : (bitmap ? (last_offset >> 5) * 4 : last_offset) + ps.bytes;
         uint32_t length = std::min(limit, end > UINT32_MAX ? limit : end);
         if (length > size && !mapped_memory(binding.addr - misalign, length)) length = size;
         if (!length) continue;
@@ -1438,7 +1498,7 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
         if (length > span.size()) {
             auto *mem = mapped_memory(binding.addr - misalign, length);
             if (!mem) continue;
-            span = {mem,length};
+            span = {mem, length};
             used_buffers |= uint16_t(1u << ps.buffer);
         }
         rec.byte_length = length;
@@ -1465,15 +1525,15 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
         if (!rec.stride) length = std::min(length, rec.attribute_offset + bytes);
         auto *mem = mapped_memory(binding.addr - misalign, length);
         if (!mem) continue;
-        if (length > spans[i].size()) spans[i] = {mem,length};
+        if (length > spans[i].size()) spans[i] = {mem, length};
         used_buffers |= uint16_t(1u << i);
         rec.byte_length = length;
         buffers[sem_count + n] = i;
     }
     const bool preflight = resources.has_stream_outputs() && !std::has_single_bit(used_buffers);
     auto upload_buffer = [&](unsigned i) {
-        GeometryKey key{s.attrib_buffers[i].addr & ~3u,uint32_t(spans[i].size())};
-        addresses[i] = abi::make_bda(fetch_buffer(key,std::as_bytes(spans[i])).address);
+        GeometryKey key{s.attrib_buffers[i].addr & ~3u, uint32_t(spans[i].size())};
+        addresses[i] = abi::make_bda(fetch_buffer(key, std::as_bytes(spans[i])).address);
     };
     for (uint16_t bm = used_buffers; bm; bm &= uint16_t(bm - 1)) {
         const unsigned i = std::countr_zero(bm);
@@ -1482,9 +1542,9 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
         const auto length = uint32_t(spans[i].size());
         if ((length & 3u) && length <= UINT32_MAX - 3) {
             const auto padded = (length + 3u) & ~3u;
-            if (auto *mem = mapped_memory(base, padded)) spans[i] = {mem,padded};
+            if (auto *mem = mapped_memory(base, padded)) spans[i] = {mem, padded};
         }
-        if (preflight) resources.resolve_stream_geometry({base,uint32_t(spans[i].size())});
+        if (preflight) resources.resolve_stream_geometry({base, uint32_t(spans[i].size())});
         else upload_buffer(i);
     }
     // Resolve all partial overlaps before retaining or uploading any slot-local slices.
@@ -1495,8 +1555,16 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     push.fetch_record_count = uint32_t(count);
     auto store_fast = [&] {
         if (fast_slot && r.graphics_state_epoch() == before_cb) {
-            *fast_slot = {dedup_epoch, batch, inputs.fast_prog_epoch, layout, &reflection, max_vertex,
-                          push.base_vertex, fast_bufs, push.fetch_records, uint32_t(sem_count)};
+            *fast_slot = {dedup_epoch,
+                          batch,
+                          inputs.fast_prog_epoch,
+                          layout,
+                          &reflection,
+                          max_vertex,
+                          push.base_vertex,
+                          fast_bufs,
+                          push.fetch_records,
+                          uint32_t(sem_count)};
         }
     };
     if (dedup_epoch && sem_count <= 16) {
@@ -1526,11 +1594,21 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
 }
 
 VkStencilOpState stencil_state(const uint32_t ops[4], const uint32_t masks[3]) {
-    static constexpr VkStencilOp stencil[] = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE,
-        VK_STENCIL_OP_INCREMENT_AND_CLAMP, VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INVERT,
-        VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP};
-    return {stencil[ops[3] & 7], stencil[ops[1] & 7], stencil[ops[2] & 7], VkCompareOp(ops[0] & 7),
-            masks[0], masks[1], masks[2]};
+    static constexpr VkStencilOp stencil[] = {VK_STENCIL_OP_KEEP,
+                                              VK_STENCIL_OP_ZERO,
+                                              VK_STENCIL_OP_REPLACE,
+                                              VK_STENCIL_OP_INCREMENT_AND_CLAMP,
+                                              VK_STENCIL_OP_DECREMENT_AND_CLAMP,
+                                              VK_STENCIL_OP_INVERT,
+                                              VK_STENCIL_OP_INCREMENT_AND_WRAP,
+                                              VK_STENCIL_OP_DECREMENT_AND_WRAP};
+    return {stencil[ops[3] & 7],
+            stencil[ops[1] & 7],
+            stencil[ops[2] & 7],
+            VkCompareOp(ops[0] & 7),
+            masks[0],
+            masks[1],
+            masks[2]};
 }
 
 void limit_extent(VkExtent2D &extent, const RawView &target) {
@@ -1550,7 +1628,7 @@ void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, b
     const unsigned face = back ? 2 : 0;
     d.depth_bias = back ? s.polygon_offset_back : s.polygon_offset_front;
     d.bias_slope = s.polygon_offset[face];
-    d.bias_constant = s.polygon_offset[face+1];
+    d.bias_constant = s.polygon_offset[face + 1];
     d.absolute_bias = false;
     if (d.depth_bias && s.polygon_offset_exponent < 0) {
         if (s.polygon_offset_float) {
@@ -1559,8 +1637,11 @@ void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, b
         } else {
             const int bits = depth == VK_FORMAT_D16_UNORM ? 16 : depth == VK_FORMAT_D24_UNORM_S8_UINT ? 24 : 0;
             d.absolute_bias = dev.cmd_set_depth_bias2 != nullptr;
-            const bool as_depth = d.absolute_bias && dev.depth_bias_representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
-            d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (as_depth ? 0 : bits ? bits : 24));
+            const bool as_depth =
+                d.absolute_bias && dev.depth_bias_representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+            d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (as_depth ? 0
+                                                                                       : bits   ? bits
+                                                                                                : 24));
         }
     }
     d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
@@ -1568,15 +1649,15 @@ void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, b
 
 // The draw's clip distances: the enabled user planes, then the Z plane that depth clamping would
 // stop clipping when the guest disables only the other one. Planes are in guest clip space.
-uint32_t clip_planes(const ShaderRegisters *regs, std::array<float, 4*abi::kMaxClipDistances> *planes = nullptr) {
+uint32_t clip_planes(const ShaderRegisters *regs, std::array<float, 4 * abi::kMaxClipDistances> *planes = nullptr) {
     if (!regs) return 0;
     uint32_t count = regs->clip_planes;
-    if (planes) std::copy_n(&regs->ucp[0][0], 4*count, planes->begin());
+    if (planes) std::copy_n(&regs->ucp[0][0], 4 * count, planes->begin());
     if (regs->depth_unclipped == 1 || regs->depth_unclipped == 2) {
         // Far: z <= w. Near: z >= 0, or z >= -w without DX_CLIP_SPACE_DEF.
         const bool far = regs->depth_unclipped == 1;
-        const std::array<float,4> plane{0, 0, far ? -1.f : 1.f, far || !regs->zero_to_one ? 1.f : 0.f};
-        if (planes) std::copy(plane.begin(), plane.end(), planes->begin() + 4*count);
+        const std::array<float, 4> plane{0, 0, far ? -1.f : 1.f, far || !regs->zero_to_one ? 1.f : 0.f};
+        if (planes) std::copy(plane.begin(), plane.end(), planes->begin() + 4 * count);
         ++count;
     }
     return count;
@@ -1584,31 +1665,34 @@ uint32_t clip_planes(const ShaderRegisters *regs, std::array<float, 4*abi::kMaxC
 
 bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, DrawState &d, abi::StageData &vs) {
     const float x = s.viewport[0], y = s.viewport[1], w = s.viewport[2], h = s.viewport[3];
-    const float x0 = std::min(x, x+w), y0 = std::min(y, y+h), aw = std::abs(w), ah = std::abs(h);
+    const float x0 = std::min(x, x + w), y0 = std::min(y, y + h), aw = std::abs(w), ah = std::abs(h);
     const float left = std::max(0.f, x0), top = std::max(0.f, y0);
-    const float width = std::min(x0+aw, float(extent.width)) - left;
-    const float height = std::min(y0+ah, float(extent.height)) - top;
+    const float width = std::min(x0 + aw, float(extent.width)) - left;
+    const float height = std::min(y0 + ah, float(extent.height)) - top;
     if (!(width > 0 && height > 0 && std::isfinite(w) && std::isfinite(h))) return false;
     const auto unit = [](float depth) { return std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f); };
     // The Y sign goes to the Vulkan viewport. Its width cannot be negative, so a mirrored X negates clip X
     // instead. Both reproduce the guest's window coordinates, where facing is decided, so the front face
     // needs no change.
     const bool y_down = h > 0;
-    d.viewport = {left, y_down ? top + height : top, width, y_down ? -height : height,
-                  unit(s.viewport[4]), unit(s.viewport[5])};
+    d.viewport = {
+        left, y_down ? top + height : top, width, y_down ? -height : height, unit(s.viewport[4]), unit(s.viewport[5])};
     uint32_t sx = std::min(s.scissor[0], extent.width), sy = std::min(s.scissor[1], extent.height);
-    d.scissor = {{int(sx),int(sy)}, {std::min(s.scissor[2],extent.width-sx),std::min(s.scissor[3],extent.height-sy)}};
+    d.scissor = {{int(sx), int(sy)},
+                 {std::min(s.scissor[2], extent.width - sx), std::min(s.scissor[3], extent.height - sy)}};
     if (!d.scissor.extent.width || !d.scissor.extent.height) return false;
-    const float y_center = (2*(y0-top)+ah)/height-1;
+    const float y_center = (2 * (y0 - top) + ah) / height - 1;
     vs.viewport[0] = w / width;
     vs.viewport[1] = ah / height;
-    vs.viewport[2] = (2*(x0-left)+aw)/width-1;
+    vs.viewport[2] = (2 * (x0 - left) + aw) / width - 1;
     vs.viewport[3] = y_down ? -y_center : y_center;
     if (auto *regs = s.shader_regs) {
         if (regs->window_map) {
             const float *map = regs->window;
-            vs.viewport[0] = 2*map[0]/width; vs.viewport[1] = -2*map[1]/height;
-            vs.viewport[2] = 2*map[2]/width - 1; vs.viewport[3] = 1 - 2*map[3]/height;
+            vs.viewport[0] = 2 * map[0] / width;
+            vs.viewport[1] = -2 * map[1] / height;
+            vs.viewport[2] = 2 * map[2] / width - 1;
+            vs.viewport[3] = 1 - 2 * map[3] / height;
         }
         if (regs->native_point_size) {
             vs.alpha[2] = regs->native_point_size;
@@ -1630,9 +1714,10 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, 
     d.back = s.back_stencil ? stencil_state(s.stencil_back, s.stencil_back_mask) : d.front;
     d.front_face = s.front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     d.cull = (s.cull_front ? VK_CULL_MODE_FRONT_BIT : 0) | (s.cull_back ? VK_CULL_MODE_BACK_BIT : 0);
-    polygon_offset(dev,s,depth,d,s.cull_front);
+    polygon_offset(dev, s, depth, d, s.cull_front);
     d.line_width = dev.enabled.wideLines ? std::clamp(s.line_width, dev.properties.limits.lineWidthRange[0],
-                                                      dev.properties.limits.lineWidthRange[1]) : 1.f;
+                                                      dev.properties.limits.lineWidthRange[1])
+                                         : 1.f;
     std::copy_n(s.blend_constant, 4, d.constants);
     return true;
 }
@@ -1646,7 +1731,8 @@ VkRect2D draw_scissor_rect(const State &s, VkExtent2D extent, uint32_t pad = 0) 
         const float lo = std::clamp(std::floor(std::min(from, from + size)), 0.f, float(limit));
         const float hi = std::clamp(std::ceil(std::max(from, from + size)), 0.f, float(limit));
         const uint32_t first = std::max(uint32_t(lo), std::min(scissor, limit));
-        const uint32_t last = std::min(uint32_t(hi), uint32_t(std::min<uint64_t>(uint64_t(scissor) + scissor_size, limit)));
+        const uint32_t last =
+            std::min(uint32_t(hi), uint32_t(std::min<uint64_t>(uint64_t(scissor) + scissor_size, limit)));
         if (last <= first) return std::pair{first, 0u};
         const uint32_t pfirst = first > pad ? first - pad : 0u;
         const uint32_t plast = uint32_t(std::min<uint64_t>(uint64_t(last) + pad, limit));
@@ -1662,13 +1748,15 @@ struct StageOptions {
     abi::StageCompileOptions vs, ps;
     abi::InlineBlocks vs_inline, ps_inline;
 };
-StageOptions stage_options(const Device &device, const Program &program, const PipelineSet &set, const PipelineState &state) {
+StageOptions stage_options(const Device &device, const Program &program, const PipelineSet &set,
+                           const PipelineState &state) {
     StageOptions out;
     // Avoid making the driver inline the software border taps only to specialize them away.
     const auto options = [&device](const auto &stage, bool border, abi::InlineBlocks &layout) {
         using S = std::decay_t<decltype(stage)>;
-        auto opt = compile_options(device, bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
-        opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
+        auto opt = compile_options(device, bool(stage.source_snapshot),
+                                   std::is_same_v<S, TranslatedPs> && device.shader_demote);
+        opt.quad_derivatives = std::is_same_v<S, TranslatedPs> && device.fragment_quad_ops;
         const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
         opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
         layout = direct ? abi::inline_blocks(stage.reflection.caps) : abi::InlineBlocks{};
@@ -1688,7 +1776,8 @@ StageOptions stage_options(const Device &device, const Program &program, const P
         out.ps.fragment_clip = true;
     }
     if (out.ps.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
-        out.ps.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
+        out.ps.texture_binding =
+            device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
     return out;
 }
 
@@ -1736,17 +1825,17 @@ struct Raster::Impl {
     ShaderBytes shader_bytes;
     FetchInputs fetch_inputs;
     struct Selected {
-        StageInput vs,ps;
-        std::array<abi::NumericClass,8> numeric{};
+        StageInput vs, ps;
+        std::array<abi::NumericClass, 8> numeric{};
         uint64_t flags{};
         Program *value{};
     };
     struct SelectedBucket {
         Selected items[8];
         uint8_t count{};
-        std::span<Selected> entries() { return {items,count}; }
+        std::span<Selected> entries() { return {items, count}; }
     };
-    FlatMap<uint64_t,SelectedBucket> selected;
+    FlatMap<uint64_t, SelectedBucket> selected;
     std::string program_key, capture_key;
     struct FastProg {
         uint32_t vs_addr{}, ps_addr{}, vs_size{}, ps_size{};
@@ -1766,12 +1855,13 @@ struct Raster::Impl {
     // The entry of the program that the last call of program() returned, if it has one.
     const FastProg *selected_prog{};
     bool cube_linear_gather_823{};
-    template<typename Stage> struct ModuleCacheEntry {
+    template<typename Stage>
+    struct ModuleCacheEntry {
         std::shared_ptr<StageTask<Stage>> task;
         uint64_t last_used{};
     };
-    std::map<StageDigest,ModuleCacheEntry<TranslatedVs>> vertex_modules;
-    std::map<StageDigest,ModuleCacheEntry<TranslatedPs>> pixel_modules;
+    std::map<StageDigest, ModuleCacheEntry<TranslatedVs>> vertex_modules;
+    std::map<StageDigest, ModuleCacheEntry<TranslatedPs>> pixel_modules;
     uint64_t module_epoch{};
     uint64_t program_epoch{};
     // Counts programs erased, so pointers into a program's reflection never outlive it unnoticed.
@@ -1792,13 +1882,13 @@ struct Raster::Impl {
     std::vector<std::shared_ptr<void>> batch_owners;
     std::vector<QueuedPipeline> batch_futures;
     FrameArena arena;
-    FlatMap<Image *,uint32_t> batch_img_seen;
+    FlatMap<Image *, uint32_t> batch_img_seen;
     FlatSet<const void *> batch_pipe_seen, batch_owner_seen;
-    using PushWords = std::array<uint32_t,abi::kGraphicsPushConstantsSize / 4>;
+    using PushWords = std::array<uint32_t, abi::kGraphicsPushConstantsSize / 4>;
     PushWords last_push{};
     bool last_push_valid{};
     uint64_t last_compute_epoch{};
-    std::array<VkDescriptorImageInfo,abi::kPushTextureCount> last_descriptors{};
+    std::array<VkDescriptorImageInfo, abi::kPushTextureCount> last_descriptors{};
     uint32_t last_descriptor_count{};
     uint64_t last_cb_epoch{};
     VkPipeline last_pipeline{};
@@ -1809,7 +1899,10 @@ struct Raster::Impl {
     uint16_t last_dynamic_idx{UINT16_MAX};
     uint64_t staged_cb_epoch{}, staged_batch{};
     uint64_t ubo_cache_epoch{1}, stage_dedup_epoch{1};
-    struct UboCacheEntry { uint64_t epoch{}, key{}; VkDeviceAddress addr{}; };
+    struct UboCacheEntry {
+        uint64_t epoch{}, key{};
+        VkDeviceAddress addr{};
+    };
     std::array<std::array<UboCacheEntry, 2>, 1024> ubo_cache{};
     // Guest ranges the live entries cover, and which entries those are, for ranged invalidation.
     uint64_t ubo_range_lo{UINT64_MAX}, ubo_range_hi{0};
@@ -1898,7 +1991,8 @@ struct Raster::Impl {
     // What a lookup found for one texture use.
     enum TextureUseFlags : uint8_t {
         kUseReusable = 1,
-        // Reusable, and not a render target. What a target holds and how a draw may read it depend on more than the binding.
+        // Reusable, and not a render target. What a target holds and how a draw may read it depend on more than the
+        // binding.
         kUseKeepsBinding = 2,
         kUseDepthFeedback = 4,
         kUseSoftBorder = 8,
@@ -1941,7 +2035,7 @@ struct Raster::Impl {
             abi::DeviceAddressWords data{}, alu{};
             uint64_t alu_gen{};
             uint32_t bools{};
-            std::array<uint32_t,2> step_rates{};
+            std::array<uint32_t, 2> step_rates{};
         } stages[2];
         GeometryKey index_key{};
         DrawIndices index{};
@@ -1957,7 +2051,7 @@ struct Raster::Impl {
         int32_t base_vertex{};
         abi::DeviceAddressWords fetch_records{};
         uint32_t fetch_count{};
-        std::array<uint32_t,7> pushed_textures{};
+        std::array<uint32_t, 7> pushed_textures{};
         const ShaderRegisters *regs{};
         // A repeat can change ALU constants, pixel textures, vertex fetches and automatic index counts.
         bool repeatable{};
@@ -1966,11 +2060,11 @@ struct Raster::Impl {
     std::array<uint32_t, 1024> converted_alu{};
     std::vector<uint8_t> wrapped_ring;
     // stage() scratch. Each call clears the entries it uses.
-    std::array<abi::BlockRef,32> block_refs{};
-    std::array<std::array<uint32_t,1024>,2> last_alu_words{};
-    std::array<uint32_t,2> last_alu_count{};
-    std::array<VkDeviceAddress,2> last_alu_bda{};
-    std::array<uint64_t,2> last_alu_gen{};
+    std::array<abi::BlockRef, 32> block_refs{};
+    std::array<std::array<uint32_t, 1024>, 2> last_alu_words{};
+    std::array<uint32_t, 2> last_alu_count{};
+    std::array<VkDeviceAddress, 2> last_alu_bda{};
+    std::array<uint64_t, 2> last_alu_gen{};
     struct OcclusionScope {
         std::shared_ptr<const uint64_t> receipt;
         // Pixels of the scope's attachments per guest pixel.
@@ -1991,17 +2085,15 @@ struct Raster::Impl {
             VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             info.queryType = VK_QUERY_TYPE_OCCLUSION;
             info.queryCount = capacity;
-            check(vkCreateQueryPool(device.logical(),&info,nullptr,&pool),"create occlusion query pool");
+            check(vkCreateQueryPool(device.logical(), &info, nullptr, &pool), "create occlusion query pool");
         }
-        ~OcclusionQueryRing() {
-            vkDestroyQueryPool(device.logical(),pool,nullptr);
-        }
+        ~OcclusionQueryRing() { vkDestroyQueryPool(device.logical(), pool, nullptr); }
         // The scope's submission has completed, so this does not block.
         void retire(OcclusionScope &scope) {
             if (scope.slot == UINT32_MAX) return;
             if (*scope.receipt)
-                check(vkGetQueryPoolResults(device.logical(),pool,scope.slot,1,sizeof(scope.saved),&scope.saved,
-                                            sizeof(scope.saved),VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                check(vkGetQueryPoolResults(device.logical(), pool, scope.slot, 1, sizeof(scope.saved), &scope.saved,
+                                            sizeof(scope.saved), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
                       "read occlusion result");
             scope.slot = UINT32_MAX;
             --used;
@@ -2070,7 +2162,8 @@ struct Raster::Impl {
     Counts counts{};
     const bool profile = frame_profiling_requested();
     const bool shader_times = std::getenv("RECOMP_LATTE_SHADER_TIMES");
-    const bool sync = getenv("RECOMP_LATTE_SYNC_SHADERS") && std::string_view(getenv("RECOMP_LATTE_SYNC_SHADERS")) == "1";
+    const bool sync =
+        getenv("RECOMP_LATTE_SYNC_SHADERS") && std::string_view(getenv("RECOMP_LATTE_SYNC_SHADERS")) == "1";
     Compiler compiler;
 
     bool scales_attachments(const AttachmentSet &att, float scale) const {
@@ -2111,13 +2204,12 @@ struct Raster::Impl {
         ubo_range_hi = 0;
         ubo_active_count = 0;
     }
-    void reset_shader_cache() {
-        shader_bytes.reset(++shader_inval_epoch);
-    }
+    void reset_shader_cache() { shader_bytes.reset(++shader_inval_epoch); }
     // Applies the guest cache flushes reported since the last draw, without ending the batch.
     [[gnu::always_inline]] inline void process_host_invalidations() {
-        if (resources.host_inval_sequence() == last_host_inval_seq && resources.host_full_inval() == last_host_full_inval)
-            [[likely]] return;
+        if (resources.host_inval_sequence() == last_host_inval_seq &&
+            resources.host_full_inval() == last_host_full_inval) [[likely]]
+            return;
         process_host_invalidations_slow();
     }
     [[gnu::noinline]] void process_host_invalidations_slow() {
@@ -2141,7 +2233,7 @@ struct Raster::Impl {
                     if (entry.epoch == ubo_cache_epoch && entry_begin < end && begin < entry_end) entry.epoch = 0;
                 }
             }
-            if (shader_bytes.overlaps(begin,end)) reset_shader_cache();
+            if (shader_bytes.overlaps(begin, end)) reset_shader_cache();
         }
     }
     void sync_cb_caches(uint64_t cb_epoch, uint64_t batch) {
@@ -2186,7 +2278,7 @@ struct Raster::Impl {
         return false;
     }
     uint32_t retain_batch_image(const ImagePtr &img) {
-        auto [it,added] = batch_img_seen.try_emplace(img.get(),uint32_t(batch_images.size()));
+        auto [it, added] = batch_img_seen.try_emplace(img.get(), uint32_t(batch_images.size()));
         if (added) batch_images.push_back(img);
         return it->second;
     }
@@ -2198,10 +2290,11 @@ struct Raster::Impl {
     }
     Impl(Device &dev, Recorder &rec, Resources &res, uint64_t title)
         : device(dev), r(rec), resources(res),
-        pipeline_factory(dev,[this](const StageDigest &digest) { return prepared_cache(digest); }), archive(dev,title),
-        image_scope(dev.descriptors().capacity.images),
-        image_stages(dev.descriptors().capacity.images) {
-        cube_linear_gather_823 = device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+          pipeline_factory(dev, [this](const StageDigest &digest) { return prepared_cache(digest); }),
+          archive(dev, title), image_scope(dev.descriptors().capacity.images),
+          image_stages(dev.descriptors().capacity.images) {
+        cube_linear_gather_823 =
+            device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         pending.reserve(1024);
         pending_textures.reserve(2048);
         batch_attachments.reserve(16);
@@ -2212,10 +2305,9 @@ struct Raster::Impl {
         occlusion_counter = std::make_shared<OcclusionCounter>();
         r.on_descriptor_pressure([this] { flush_queued_draws(); }, [this] { return !pending.empty(); },
                                  [this] { clear_batch_state(); });
-        resources.on_texture_overwrite(
-            [this] { flush_queued_draws(); },
-            [this](const Image *img) { return is_image_in_pending(img); },
-            [this](const Image *img) { return is_image_written_in_pending(img); });
+        resources.on_texture_overwrite([this] { flush_queued_draws(); },
+                                       [this](const Image *img) { return is_image_in_pending(img); },
+                                       [this](const Image *img) { return is_image_written_in_pending(img); });
         if (archive.file.enabled()) {
             auto prefetched = archive.file.take_prefetched(dev);
             auto loaded = prefetched ? std::move(*prefetched) : archive.file.load();
@@ -2224,7 +2316,8 @@ struct Raster::Impl {
             // A draw that waits for its shaders waits for the exact pipeline.
             generic_first = !sync && (!stopgaps || std::string_view(stopgaps) != "0") && prepared_shaders->size();
             const auto prepared = [&](const StageDigest &digest) {
-                return prepared_shaders->state(digest) == PreparedShaders::State::Ready ? std::optional(digest) : std::nullopt;
+                return prepared_shaders->state(digest) == PreparedShaders::State::Ready ? std::optional(digest)
+                                                                                        : std::nullopt;
             };
             for (auto &saved : loaded.recipes) {
                 if (archive.recipes.size() >= PipelineArchive::limit) break;
@@ -2232,31 +2325,30 @@ struct Raster::Impl {
                 saved.vertex.prepared = prepared(saved.key.vertex);
                 saved.fragment.prepared = prepared(saved.key.fragment);
                 const auto &recipe = archive.recipes.emplace_back(std::move(saved));
-                archive.prewarmed_vs.try_emplace(recipe.key.vertex,&recipe.vertex);
-                archive.prewarmed_ps.try_emplace(recipe.key.fragment,&recipe.fragment);
+                archive.prewarmed_vs.try_emplace(recipe.key.vertex, &recipe.vertex);
+                archive.prewarmed_ps.try_emplace(recipe.key.fragment, &recipe.fragment);
             }
             // Prewarming the whole file would evict the earliest pipelines before their first draw.
             pending_prewarm = archive.recipes;
-            const auto count = archive.completed_limit - archive.completed_limit/8;
+            const auto count = archive.completed_limit - archive.completed_limit / 8;
             for (size_t i = 0; i < count && !pending_prewarm.empty(); ++i) prewarm_next();
             for (auto &saved : loaded.captures) prewarm_capture(std::move(saved));
         }
     }
     std::shared_ptr<PipelineCache> prepared_cache(const StageDigest &digest) {
         const auto data = prepared_shaders->driver(digest);
-        return data.empty() ? nullptr : std::make_shared<PipelineCache>(device,data);
+        return data.empty() ? nullptr : std::make_shared<PipelineCache>(device, data);
     }
     std::shared_ptr<CapturePipeline> build_capture(const StageDigest &digest, const std::vector<uint32_t> &spirv) {
         const auto cache = prepared_shaders ? prepared_cache(digest) : nullptr;
-        return std::make_shared<CapturePipeline>(device,spirv,cache ? cache->handle : device.pipeline_cache());
+        return std::make_shared<CapturePipeline>(device, spirv, cache ? cache->handle : device.pipeline_cache());
     }
     void prewarm_capture(std::vector<uint32_t> saved) {
         const auto digest = hash_spirv_words(saved);
         if (!archive.capture_keys.insert(digest).second) return;
         const auto &spirv = archive.captures.emplace_back(std::move(saved));
-        auto task = std::make_shared<std::packaged_task<std::shared_ptr<CapturePipeline>()>>([this,&spirv,digest] {
-            return build_capture(digest,spirv);
-        });
+        auto task = std::make_shared<std::packaged_task<std::shared_ptr<CapturePipeline>()>>(
+            [this, &spirv, digest] { return build_capture(digest, spirv); });
         auto &warm = warm_captures[digest];
         warm.pipeline = task->get_future();
         warm.prewarm_id = compiler.prewarm([task] { (*task)(); });
@@ -2265,11 +2357,12 @@ struct Raster::Impl {
         const auto digest = hash_spirv_words(spirv);
         if (auto warm = warm_captures.extract(digest)) {
             compiler.promote(warm.mapped().prewarm_id);
-            try { return warm.mapped().pipeline.get(); }
-            catch (const std::exception &) {} // Build it again here, where the draw can report an error.
+            try {
+                return warm.mapped().pipeline.get();
+            } catch (const std::exception &) {} // Build it again here, where the draw can report an error.
         }
-        auto pipeline = build_capture(digest,spirv);
-        archive.remember_capture(digest,spirv);
+        auto pipeline = build_capture(digest, spirv);
+        archive.remember_capture(digest, spirv);
         return pipeline;
     }
     void prewarm_next() {
@@ -2278,14 +2371,14 @@ struct Raster::Impl {
             auto promise = std::make_shared<PipelinePromise>();
             std::lock_guard guard(archive.lock);
             pending_prewarm = pending_prewarm.subspan(1);
-            auto [it,inserted] = archive.ready.try_emplace(recipe.key,promise->get_future().share(),false);
+            auto [it, inserted] = archive.ready.try_emplace(recipe.key, promise->get_future().share(), false);
             if (!inserted) continue;
-            it->second.prewarm_id = compiler.prewarm([this,&recipe,promise=std::move(promise)] {
+            it->second.prewarm_id = compiler.prewarm([this, &recipe, promise = std::move(promise)] {
                 try {
-                    auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
-                    archive.complete(recipe.key,*promise,std::move(choice));
+                    auto choice = build_pipeline(recipe.key.state, recipe.vertex, recipe.fragment);
+                    archive.complete(recipe.key, *promise, std::move(choice));
                 } catch (...) {
-                    archive.fail(recipe.key,*promise);
+                    archive.fail(recipe.key, *promise);
                 }
             });
             break;
@@ -2312,31 +2405,31 @@ struct Raster::Impl {
         if (trigger) compiler.post([this] { archive.save_snapshot(device); }, Compiler::Priority::Idle);
     }
 
-    std::shared_ptr<PipelineChoice> build_pipeline(const PipelineState &state,
-                                                    const TranslatedVs &vs,const TranslatedPs &ps, bool stopgap = false,
-                                                    const PipelineFactory::StageCache &caches = {}) {
-        auto build = pipeline_factory.build(state,vs,ps,[this](auto vertex, auto fragment) {
-            compiler.parallel(std::move(vertex),std::move(fragment));
-        },caches);
+    std::shared_ptr<PipelineChoice> build_pipeline(const PipelineState &state, const TranslatedVs &vs,
+                                                   const TranslatedPs &ps, bool stopgap = false,
+                                                   const PipelineFactory::StageCache &caches = {}) {
+        auto build = pipeline_factory.build(
+            state, vs, ps,
+            [this](auto vertex, auto fragment) { compiler.parallel(std::move(vertex), std::move(fragment)); }, caches);
         auto choice = std::make_shared<PipelineChoice>();
         choice->selected = std::move(build.pipeline);
         // A stopgap is replaced before an optimized link of it would pay off.
         if (build.libraries.front() && !stopgap)
-            choice->optimized = compiler.schedule([this,parts=std::move(build.libraries)] {
-                return pipeline_factory.link(parts,true);
-            },Compiler::Priority::Idle);
+            choice->optimized = compiler.schedule(
+                [this, parts = std::move(build.libraries)] { return pipeline_factory.link(parts, true); },
+                Compiler::Priority::Idle);
         return choice;
     }
 
     void post(const std::shared_ptr<HeldJobs> &held, std::function<void()> job) {
-        if (held) held->post(compiler,std::move(job));
+        if (held) held->post(compiler, std::move(job));
         else compiler.post(std::move(job));
     }
-    template<typename Stage,typename Cache,typename Prewarmed>
+    template<typename Stage, typename Cache, typename Prewarmed>
     std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, const Prewarmed &prewarmed,
                                               const abi::StageCompileOptions &options, const StageDigest &digest,
                                               bool needed, const std::shared_ptr<HeldJobs> &held) {
-        auto [it,new_module] = cache.try_emplace(digest);
+        auto [it, new_module] = cache.try_emplace(digest);
         it->second.last_used = ++module_epoch;
         if (new_module || !it->second.task->request(needed)) {
             const size_t cap = std::max<size_t>(4096, 2 * program_limit);
@@ -2368,46 +2461,46 @@ struct Raster::Impl {
             counts.stages += !stored;
             auto promise = std::make_shared<std::promise<Stage>>();
             task->future = promise->get_future().share();
-            post(held,[this,stored,stage=source,options,digest,measure=shader_times,promise,task]() mutable {
-                try {
-                    if (stored) stage.spirv = prepared_shaders->spirv(digest);
-                    if (!stage.spirv.empty()) {
-                        stage.spirv_hash = hash_spirv_words(stage.spirv);
-                        stage.has_spirv_hash = true;
-                        stage.prepared = digest;
-                        stage.compile_options = options;
+            post(
+                held, [this, stored, stage = source, options, digest, measure = shader_times, promise, task]() mutable {
+                    try {
+                        if (stored) stage.spirv = prepared_shaders->spirv(digest);
+                        if (!stage.spirv.empty()) {
+                            stage.spirv_hash = hash_spirv_words(stage.spirv);
+                            stage.has_spirv_hash = true;
+                            stage.prepared = digest;
+                            stage.compile_options = options;
+                            promise->set_value(std::move(stage));
+                            task->complete();
+                            return;
+                        }
+                        if (stored && task->lose()) throw std::runtime_error("a prepared stage is damaged");
+                        const auto start = measure ? SDL_GetTicksNS() : 0;
+                        compile_stage(stage, options);
+                        if (!stage.error.empty()) throw std::invalid_argument(stage.error);
+                        if (measure)
+                            std::fprintf(stderr, "Latte %s %s bytes=%zu ms=%.3f\n",
+                                         options.emitter == abi::SpirvEmitter::Direct ? "direct" : "shaderc",
+                                         std::is_same_v<Stage, TranslatedVs> ? "VS" : "PS",
+                                         stage.glsl.empty() ? stage.spirv.size() * sizeof(uint32_t) : stage.glsl.size(),
+                                         (SDL_GetTicksNS() - start) / 1e6);
                         promise->set_value(std::move(stage));
-                        task->complete();
-                        return;
+                    } catch (...) {
+                        promise->set_exception(std::current_exception());
                     }
-                    if (stored && task->lose()) throw std::runtime_error("a prepared stage is damaged");
-                    const auto start = measure ? SDL_GetTicksNS() : 0;
-                    compile_stage(stage,options);
-                    if (!stage.error.empty()) throw std::invalid_argument(stage.error);
-                    if (measure)
-                        std::fprintf(stderr,"Latte %s %s bytes=%zu ms=%.3f\n",
-                                     options.emitter == abi::SpirvEmitter::Direct ? "direct" : "shaderc",
-                                     std::is_same_v<Stage,TranslatedVs> ? "VS" : "PS",
-                                     stage.glsl.empty() ? stage.spirv.size() * sizeof(uint32_t) : stage.glsl.size(),
-                                     (SDL_GetTicksNS()-start)/1e6);
-                    promise->set_value(std::move(stage));
-                } catch (...) {
-                    promise->set_exception(std::current_exception());
-                }
-                task->complete();
-            });
+                    task->complete();
+                });
         }
         return it->second.task;
     }
 
     PipelineSet &pipelines_for(Program &program, const FetchInputs::Layout *layout) {
         const auto &semantics = program.vs.reflection.attribute_semantics;
-        if (!layout || !layout->code || !program.vs.glsl.empty() || semantics.size() > 16)
-            return program.generic;
+        if (!layout || !layout->code || !program.vs.glsl.empty() || semantics.size() > 16) return program.generic;
         // Specialize one layout. Buffer addresses and strides are in the fetch records.
         // The generic pipeline handles every other layout without multiplying shader variants.
         auto &fixed = program.specialized;
-        std::array<abi::FetchLayout,16> formats;
+        std::array<abi::FetchLayout, 16> formats;
         for (size_t n = 0; n < semantics.size(); ++n) {
             if (semantics[n] >= layout->by_semantic.size()) return program.generic;
             const auto i = layout->by_semantic[semantics[n]];
@@ -2428,13 +2521,14 @@ struct Raster::Impl {
     }
 
     // How the set has the stopgap's stages. One that turns out to be damaged goes missing.
-    std::array<PreparedShaders::State,2> stopgap_stages(Program &program) {
+    std::array<PreparedShaders::State, 2> stopgap_stages(Program &program) {
         auto &digests = program.stopgap_digests;
         if (!digests) {
-            const auto options = stage_options(device,program,program.stopgap,{});
-            digests = {make_stage_module_digest(program.vs,options.vs),make_stage_module_digest(program.ps,options.ps)};
+            const auto options = stage_options(device, program, program.stopgap, {});
+            digests = {make_stage_module_digest(program.vs, options.vs),
+                       make_stage_module_digest(program.ps, options.ps)};
         }
-        return {prepared_shaders->state((*digests)[0]),prepared_shaders->state((*digests)[1])};
+        return {prepared_shaders->state((*digests)[0]), prepared_shaders->state((*digests)[1])};
     }
     // Says why a draw that needs a new pipeline has no stopgap in spite of a set.
     void log_unprepared(Program &program) {
@@ -2449,7 +2543,7 @@ struct Raster::Impl {
         };
         const auto stages = stopgap_stages(program);
         const bool ready = stages[0] == PreparedShaders::State::Ready && stages[1] == PreparedShaders::State::Ready;
-        log_line("Latte unprepared: vertex shader %s, pixel shader %s%s",name(stages[0]),name(stages[1]),
+        log_line("Latte unprepared: vertex shader %s, pixel shader %s%s", name(stages[0]), name(stages[1]),
                  ready ? ", other draw state" : "");
     }
 
@@ -2460,31 +2554,37 @@ struct Raster::Impl {
             state.clamp_z || state.provoking_last || state.alpha_to_coverage ||
             state.sample_shading != program.ps.reflection.caps.uses_sample_shading ||
             (state.sample_shading && state.samples != VK_SAMPLE_COUNT_1_BIT) ||
-            topology_class(state.primitive) == VK_PRIMITIVE_TOPOLOGY_LINE_LIST) return false;
-        return stopgap_stages(program) == std::array{PreparedShaders::State::Ready,PreparedShaders::State::Ready} &&
-            check_gpl_pair_compatibility(program.vs.reflection,program.ps.reflection,device.independent_interpolation).gpl_linkable;
+            topology_class(state.primitive) == VK_PRIMITIVE_TOPOLOGY_LINE_LIST)
+            return false;
+        return stopgap_stages(program) == std::array{PreparedShaders::State::Ready, PreparedShaders::State::Ready} &&
+               check_gpl_pair_compatibility(program.vs.reflection, program.ps.reflection,
+                                            device.independent_interpolation)
+                   .gpl_linkable;
     }
 
-    using OpenedCaches = std::map<StageDigest,std::shared_ptr<PipelineCache>>;
+    using OpenedCaches = std::map<StageDigest, std::shared_ptr<PipelineCache>>;
     // Whether the set has the stage and its driver cache. A cache that is read to find out goes to opened.
-    template<class Stage> bool is_prepared(StageTask<Stage> &task, OpenedCaches &opened) {
+    template<class Stage>
+    bool is_prepared(StageTask<Stage> &task, OpenedCaches &opened) {
         try {
             const auto &digest = task.future.get().prepared;
             if (!digest) return false;
             if (prepared_shaders->checked(*digest)) return true;
             auto cache = prepared_cache(*digest);
-            return cache && opened.emplace(*digest,std::move(cache)).second;
-        } catch (const std::exception &) { return false; }
+            return cache && opened.emplace(*digest, std::move(cache)).second;
+        } catch (const std::exception &) {
+            return false;
+        }
     }
 
     // Archived asks only for a pipeline that is there or on its way, and may get none.
     enum class PipelineUse { Draw, Archived, Stopgap };
     // A stopgap stays out of the archive, which holds the pipelines to build when the title starts. A request for
     // a draw that has a stopgap passes the held jobs of that one.
-    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, PipelineSlot &slot, PipelineUse use,
-                            const std::shared_ptr<HeldJobs> &held) {
+    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, PipelineSlot &slot,
+                            PipelineUse use, const std::shared_ptr<HeldJobs> &held) {
         slot.from_archive = false;
-        const auto options = stage_options(device,program,set,state);
+        const auto options = stage_options(device, program, set, state);
         const auto &vs_opt = options.vs;
         const auto &ps_opt = options.ps;
         slot.vs_inline = options.vs_inline;
@@ -2495,14 +2595,15 @@ struct Raster::Impl {
         const auto alu_pushed = [](const abi::StageCompileOptions &options, const abi::StageCapabilities &caps) {
             return options.register_binding == abi::RegisterBinding::Push && caps.alu_vector_count < 256;
         };
-        slot.alu_pushed = {alu_pushed(vs_opt,program.vs.reflection.caps),alu_pushed(ps_opt,program.ps.reflection.caps)};
+        slot.alu_pushed = {alu_pushed(vs_opt, program.vs.reflection.caps),
+                           alu_pushed(ps_opt, program.ps.reflection.caps)};
         auto &vs = set.compiled_vs[vs_opt.omit_soft_border][vs_opt.register_binding == abi::RegisterBinding::Push];
         auto &ps = program.compiled_ps[ps_opt.minor_axis ? 2 : ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
         if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
         std::optional<WarmPipelineKey> key;
         if (archive.file.enabled() && use != PipelineUse::Stopgap) {
-            key = WarmPipelineKey{*vs.digest,*ps.digest,state};
+            key = WarmPipelineKey{*vs.digest, *ps.digest, state};
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
                 slot.from_archive = true;
@@ -2515,13 +2616,15 @@ struct Raster::Impl {
         }
         if (use == PipelineUse::Archived) return {};
         const bool needed = use != PipelineUse::Stopgap;
-        if (!vs.task || !vs.task->request(needed)) vs.task = compile(program.vs,vertex_modules,archive.prewarmed_vs,vs_opt,*vs.digest,needed,held);
-        if (!ps.task || !ps.task->request(needed)) ps.task = compile(program.ps,pixel_modules,archive.prewarmed_ps,ps_opt,*ps.digest,needed,held);
+        if (!vs.task || !vs.task->request(needed))
+            vs.task = compile(program.vs, vertex_modules, archive.prewarmed_vs, vs_opt, *vs.digest, needed, held);
+        if (!ps.task || !ps.task->request(needed))
+            ps.task = compile(program.ps, pixel_modules, archive.prewarmed_ps, ps_opt, *ps.digest, needed, held);
         auto pipe_promise = std::make_shared<PipelinePromise>();
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
             std::lock_guard lock(archive.lock);
-            auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future,true);
+            auto [it, inserted] = archive.ready.try_emplace(*key, pipe_future, true);
             if (!inserted) {
                 slot.from_archive = true;
                 return it->second.request(compiler);
@@ -2533,35 +2636,35 @@ struct Raster::Impl {
         // Those that wait for this stopgap.
         std::shared_ptr<HeldJobs> waiting;
         if (use == PipelineUse::Stopgap) waiting = slot.held = std::make_shared<HeldJobs>();
-        auto on_stage = [this,state,key,vs_task,ps_task,pipe_promise,remaining,held,waiting]() mutable {
+        auto on_stage = [this, state, key, vs_task, ps_task, pipe_promise, remaining, held, waiting]() mutable {
             if (remaining->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-            post(held,[this,state,key,waiting,vs_task=std::move(vs_task),ps_task=std::move(ps_task),
-                       pipe_promise=std::move(pipe_promise)]() mutable {
+            post(held, [this, state, key, waiting, vs_task = std::move(vs_task), ps_task = std::move(ps_task),
+                        pipe_promise = std::move(pipe_promise)]() mutable {
                 try {
                     OpenedCaches opened;
                     if (waiting) {
-                        const bool good = is_prepared(*vs_task,opened) && is_prepared(*ps_task,opened);
-                        waiting->release(compiler,good ? Compiler::Priority::Background : Compiler::Priority::Draw);
+                        const bool good = is_prepared(*vs_task, opened) && is_prepared(*ps_task, opened);
+                        waiting->release(compiler, good ? Compiler::Priority::Background : Compiler::Priority::Draw);
                         if (!good) throw std::runtime_error("a prepared stage is damaged");
                     }
                     const auto &vs = vs_task->future.get();
                     const auto &ps = ps_task->future.get();
-                    auto choice = build_pipeline(state,vs,ps,bool(waiting),[&](const StageDigest &digest) {
+                    auto choice = build_pipeline(state, vs, ps, bool(waiting), [&](const StageDigest &digest) {
                         const auto it = opened.find(digest);
                         return it == opened.end() ? prepared_cache(digest) : it->second;
                     });
-                    if (key) archive.complete(*key,*pipe_promise,std::move(choice));
+                    if (key) archive.complete(*key, *pipe_promise, std::move(choice));
                     else pipe_promise->set_value(std::move(choice));
                 } catch (...) {
-                    if (key) archive.fail(*key,*pipe_promise);
+                    if (key) archive.fail(*key, *pipe_promise);
                     else pipe_promise->set_exception(std::current_exception());
                     return;
                 }
                 try {
-                    if (key && archive.remember(*key,vs_task->future.get(),ps_task->future.get()))
+                    if (key && archive.remember(*key, vs_task->future.get(), ps_task->future.get()))
                         compiler.post([this] { archive.save_snapshot(device); }, Compiler::Priority::Idle);
                 } catch (const std::exception &e) {
-                    log_line("Vulkan recipe cache update failed: %s",e.what());
+                    log_line("Vulkan recipe cache update failed: %s", e.what());
                 }
             });
         };
@@ -2572,8 +2675,8 @@ struct Raster::Impl {
 
     static uint32_t pack_tex_sig(const Texture &t) {
         const bool cube_array = t.surface.dim == 3 && t.surface.depth > 6;
-        return (uint32_t(unorm_shadow_rrrr(t)) << 31) | (uint32_t(t.surface.format) << 8) | (uint32_t(cube_array) << 7) |
-               (uint32_t(t.surface.dim) << 4) | uint32_t(t.surface.aa);
+        return (uint32_t(unorm_shadow_rrrr(t)) << 31) | (uint32_t(t.surface.format) << 8) |
+               (uint32_t(cube_array) << 7) | (uint32_t(t.surface.dim) << 4) | uint32_t(t.surface.aa);
     }
 
     // Textures whose class a FastProg cannot take from the descriptor alone: depth-capable and multisampled.
@@ -2603,7 +2706,7 @@ struct Raster::Impl {
             if (gen && gen <= seen) continue;
             if (set[i] != bool((bound_mask >> i) & 1u)) return false;
             if (set[i] && (fast_prog_excluded(textures[i]) ||
-                           tex_view_pack(textures[i],st && (prog.ps_shadow_mask & (1u << i))) != views[i]))
+                           tex_view_pack(textures[i], st && (prog.ps_shadow_mask & (1u << i))) != views[i]))
                 return false;
         }
         return true;
@@ -2611,8 +2714,7 @@ struct Raster::Impl {
 
     Program &program(const State &s) {
         const uint32_t dual = (s.blend_enable_mask & 1u) && uses_second_source(s.blend[0]);
-        if (dual && !device.enabled.dualSrcBlend)
-            throw std::invalid_argument("unsupported GX2 dual-source draw");
+        if (dual && !device.enabled.dualSrcBlend) throw std::invalid_argument("unsupported GX2 dual-source draw");
         auto regs = s.shader_regs;
         const uint32_t copy_stride = regs && regs->ring_stage == RingStage::Copy ? regs->geometry->vertex_stride : 0;
         const RingStage ring_stage = copy_stride ? RingStage::Copy : RingStage::None;
@@ -2623,9 +2725,11 @@ struct Raster::Impl {
         if (exports.cull && !device.enabled.shaderCullDistance)
             throw std::invalid_argument("unsupported GX2 vertex cull distances");
         const bool fragment_clip = clips && !device.enabled.shaderClipDistance;
-        const uint64_t flags = (uint64_t(exports.key()) << 32) | dual | (uint32_t(regs != nullptr)<<1) | (uint32_t(regs && regs->rectangle)<<2) |
-            (uint32_t(regs && regs->points)<<3) | (clips<<4) | (uint32_t(fragment_clip)<<25) | (copy_stride << 8) |
-            (uint32_t(regs && regs->native_point_size)<<23) | (uint32_t(regs && regs->vertex_point_size)<<24);
+        const uint64_t flags = (uint64_t(exports.key()) << 32) | dual | (uint32_t(regs != nullptr) << 1) |
+                               (uint32_t(regs && regs->rectangle) << 2) | (uint32_t(regs && regs->points) << 3) |
+                               (clips << 4) | (uint32_t(fragment_clip) << 25) | (copy_stride << 8) |
+                               (uint32_t(regs && regs->native_point_size) << 23) |
+                               (uint32_t(regs && regs->vertex_point_size) << 24);
         const uint32_t vs_addr = regs ? s.vertex_shader : ld32(s.vertex_shader + 0xd4);
         const uint32_t ps_addr = regs ? s.pixel_shader : ld32(s.pixel_shader + 0xa8);
         const uint32_t vs_size = regs ? regs->vs_size : ld32(s.vertex_shader + 0xd0);
@@ -2635,18 +2739,18 @@ struct Raster::Impl {
         ++counts.program_lookups;
         selected_prog = nullptr;
         // GX2's shader structures start with the registers.
-        const uint64_t vs_regs_hash = regs ? regs->vs_regs_hash : hash_bytes_fast(MEM(s.vertex_shader),52*4) | 1;
-        const uint64_t ps_regs_hash = regs ? regs->ps_regs_hash : hash_bytes_fast(MEM(s.pixel_shader),41*4) | 1;
+        const uint64_t vs_regs_hash = regs ? regs->vs_regs_hash : hash_bytes_fast(MEM(s.vertex_shader), 52 * 4) | 1;
+        const uint64_t ps_regs_hash = regs ? regs->ps_regs_hash : hash_bytes_fast(MEM(s.pixel_shader), 41 * 4) | 1;
         const uint64_t regs_gen = regs ? regs->regs_gen : 0;
         const bool hashed = vs_regs_hash && ps_regs_hash;
         if ((!regs || regs_gen) && batch) {
             const uint32_t fh = ((vs_addr >> 4) * 0x9E3779B1u) ^ ((ps_addr >> 4) * 0x85EBCA6Bu) ^ flags;
             fp_set = &fast_programs[(fh ^ (fh >> 16)) & 63u];
             const auto same_key = [&](const FastProg &fp) {
-                return fp.prog && fp.vs_addr == vs_addr && fp.ps_addr == ps_addr &&
-                    fp.vs_size == vs_size && fp.ps_size == ps_size && fp.flags == flags && fp.batch == batch &&
-                    (hashed ? fp.vs_regs_hash == vs_regs_hash && fp.ps_regs_hash == ps_regs_hash
-                            : !fp.vs_regs_hash && fp.regs_gen == regs_gen);
+                return fp.prog && fp.vs_addr == vs_addr && fp.ps_addr == ps_addr && fp.vs_size == vs_size &&
+                       fp.ps_size == ps_size && fp.flags == flags && fp.batch == batch &&
+                       (hashed ? fp.vs_regs_hash == vs_regs_hash && fp.ps_regs_hash == ps_regs_hash
+                               : !fp.vs_regs_hash && fp.regs_gen == regs_gen);
             };
             for (const auto &fp : *fp_set) {
                 if (!same_key(fp)) continue;
@@ -2656,8 +2760,10 @@ struct Raster::Impl {
                     const unsigned i = std::countr_zero(om);
                     const bool set = s.color_set[i];
                     if (set != bool((fp.color_set_mask >> i) & 1u) ||
-                        (set && numeric_class(guest_format(s.color_buffers[i].surface.format)) != fp.color_numeric[i])) {
-                        ok = false; break;
+                        (set &&
+                         numeric_class(guest_format(s.color_buffers[i].surface.format)) != fp.color_numeric[i])) {
+                        ok = false;
+                        break;
                     }
                 }
                 if (ok) {
@@ -2666,8 +2772,9 @@ struct Raster::Impl {
                         const bool bound = s.vertex_texture_set[i];
                         if (bound != bool((fp.vs_bound_mask >> i) & 1u) ||
                             (bound && (fast_prog_excluded(s.vertex_textures[i]) ||
-                                       tex_view_pack(s.vertex_textures[i],false) != fp.vs_tex_sig[i]))) {
-                            ok = false; break;
+                                       tex_view_pack(s.vertex_textures[i], false) != fp.vs_tex_sig[i]))) {
+                            ok = false;
+                            break;
                         }
                     }
                 }
@@ -2676,9 +2783,11 @@ struct Raster::Impl {
                         const unsigned i = std::countr_zero(pm);
                         const bool bound = s.pixel_texture_set[i];
                         if (bound != bool((fp.ps_bound_mask >> i) & 1u) ||
-                            (bound && (fast_prog_excluded(s.pixel_textures[i]) ||
-                                       tex_view_pack(s.pixel_textures[i],p->ps_shadow_mask & (1u << i)) != fp.ps_tex_sig[i]))) {
-                            ok = false; break;
+                            (bound &&
+                             (fast_prog_excluded(s.pixel_textures[i]) ||
+                              tex_view_pack(s.pixel_textures[i], p->ps_shadow_mask & (1u << i)) != fp.ps_tex_sig[i]))) {
+                            ok = false;
+                            break;
                         }
                     }
                 }
@@ -2692,10 +2801,17 @@ struct Raster::Impl {
         auto store_fast_prog = [&](Program *p) {
             if (!fp_set || !p->vs.error.empty() || !p->ps.error.empty()) return;
             FastProg fp{};
-            fp.vs_addr = vs_addr; fp.ps_addr = ps_addr;
-            fp.vs_size = vs_size; fp.ps_size = ps_size;
-            fp.flags = flags; fp.regs_gen = regs_gen; fp.batch = batch;
-            if (hashed) { fp.vs_regs_hash = vs_regs_hash; fp.ps_regs_hash = ps_regs_hash; }
+            fp.vs_addr = vs_addr;
+            fp.ps_addr = ps_addr;
+            fp.vs_size = vs_size;
+            fp.ps_size = ps_size;
+            fp.flags = flags;
+            fp.regs_gen = regs_gen;
+            fp.batch = batch;
+            if (hashed) {
+                fp.vs_regs_hash = vs_regs_hash;
+                fp.ps_regs_hash = ps_regs_hash;
+            }
             for (uint32_t om = p->ps_output_mask; om; om &= om - 1) {
                 const unsigned i = std::countr_zero(om);
                 if (s.color_set[i]) {
@@ -2709,7 +2825,7 @@ struct Raster::Impl {
                     const auto &t = s.vertex_textures[i];
                     if (fast_prog_excluded(t)) return;
                     fp.vs_bound_mask |= uint16_t(1u << i);
-                    fp.vs_tex_sig[i] = tex_view_pack(t,false);
+                    fp.vs_tex_sig[i] = tex_view_pack(t, false);
                 }
             }
             for (uint32_t pm = p->ps_tex_mask; pm; pm &= pm - 1) {
@@ -2718,40 +2834,44 @@ struct Raster::Impl {
                     const auto &t = s.pixel_textures[i];
                     if (fast_prog_excluded(t)) return;
                     fp.ps_bound_mask |= uint16_t(1u << i);
-                    fp.ps_tex_sig[i] = tex_view_pack(t,p->ps_shadow_mask & (1u << i));
+                    fp.ps_tex_sig[i] = tex_view_pack(t, p->ps_shadow_mask & (1u << i));
                 }
             }
             fp.prog = p;
             // Replace the same key first, then an empty way, then the older one.
             auto &ways = *fp_set;
             unsigned way = ways[0].prog && ways[0].vs_addr == vs_addr && ways[0].ps_addr == ps_addr &&
-                    ways[0].flags == flags && ways[0].vs_regs_hash == fp.vs_regs_hash &&
-                    ways[0].ps_regs_hash == fp.ps_regs_hash && ways[0].prog == p ? 0u
-                : ways[1].prog && ways[1].vs_addr == vs_addr && ways[1].ps_addr == ps_addr &&
-                    ways[1].flags == flags && ways[1].vs_regs_hash == fp.vs_regs_hash &&
-                    ways[1].ps_regs_hash == fp.ps_regs_hash && ways[1].prog == p ? 1u
-                : !ways[0].prog ? 0u : !ways[1].prog ? 1u : (fast_prog_rr++ & 1u);
+                                   ways[0].flags == flags && ways[0].vs_regs_hash == fp.vs_regs_hash &&
+                                   ways[0].ps_regs_hash == fp.ps_regs_hash && ways[0].prog == p
+                               ? 0u
+                           : ways[1].prog && ways[1].vs_addr == vs_addr && ways[1].ps_addr == ps_addr &&
+                                   ways[1].flags == flags && ways[1].vs_regs_hash == fp.vs_regs_hash &&
+                                   ways[1].ps_regs_hash == fp.ps_regs_hash && ways[1].prog == p
+                               ? 1u
+                           : !ways[0].prog ? 0u
+                           : !ways[1].prog ? 1u
+                                           : (fast_prog_rr++ & 1u);
             ways[way] = fp;
             selected_prog = &ways[way];
         };
-        const auto address_key = (uint64_t(vs_addr)<<32) | ps_addr;
+        const auto address_key = (uint64_t(vs_addr) << 32) | ps_addr;
         if (auto it = selected.find(address_key); it != selected.end()) {
-            const auto &vertex = shader_bytes.get(vs_addr,vs_size,batch);
+            const auto &vertex = shader_bytes.get(vs_addr, vs_size, batch);
             // Inserting a new binding can move the table. The same address can also be rebound.
             std::shared_ptr<ShaderBlob> saved;
             if (vs_addr == ps_addr || !shader_bytes.bound.contains(ps_addr)) saved = vertex;
-            const auto &ps_code = shader_bytes.get(ps_addr,ps_size,batch);
+            const auto &ps_code = shader_bytes.get(ps_addr, ps_size, batch);
             const auto &vs_code = saved ? saved : vertex;
             const auto vs_masks = vs_code->usage(true, regs != nullptr);
             const auto ps_masks = ps_code->usage(false, regs != nullptr);
-            std::array<uint32_t,52> vs_reg_buf{};
-            std::array<uint32_t,52> ps_reg_buf{};
+            std::array<uint32_t, 52> vs_reg_buf{};
+            std::array<uint32_t, 52> ps_reg_buf{};
             if (regs) {
                 std::copy_n(regs->vs, 52, vs_reg_buf.begin());
                 std::copy_n(regs->ps, 41, ps_reg_buf.begin());
             } else {
-                for (unsigned i = 0; i < 52; ++i) vs_reg_buf[i] = ld32(s.vertex_shader + i*4);
-                for (unsigned i = 0; i < 41; ++i) ps_reg_buf[i] = ld32(s.pixel_shader + i*4);
+                for (unsigned i = 0; i < 52; ++i) vs_reg_buf[i] = ld32(s.vertex_shader + i * 4);
+                for (unsigned i = 0; i < 41; ++i) ps_reg_buf[i] = ld32(s.pixel_shader + i * 4);
             }
             canonicalize_vs_regs(vs_reg_buf, ring_stage, vs_masks.param_mask);
             canonicalize_ps_regs(ps_reg_buf);
@@ -2764,14 +2884,22 @@ struct Raster::Impl {
                 bool ok = true;
                 for (uint32_t om = last.value->ps_output_mask; om; om &= om - 1) {
                     const unsigned i = std::countr_zero(om);
-                    const auto nc = s.color_set[i] ? numeric_class(guest_format(s.color_buffers[i].surface.format)) : abi::NumericClass{};
-                    if (last.numeric[i] != nc) { ok = false; break; }
+                    const auto nc = s.color_set[i] ? numeric_class(guest_format(s.color_buffers[i].surface.format))
+                                                   : abi::NumericClass{};
+                    if (last.numeric[i] != nc) {
+                        ok = false;
+                        break;
+                    }
                 }
                 if (!ok) continue;
                 for (uint32_t vm = last.value->vs_tex_mask; vm; vm &= vm - 1) {
                     const unsigned i = std::countr_zero(vm);
-                    const auto vc = s.vertex_texture_set[i] ? resources.classify(s.vertex_textures[i]) : abi::ViewClass{};
-                    if (last.vs.views[i] != vc) { ok = false; break; }
+                    const auto vc =
+                        s.vertex_texture_set[i] ? resources.classify(s.vertex_textures[i]) : abi::ViewClass{};
+                    if (last.vs.views[i] != vc) {
+                        ok = false;
+                        break;
+                    }
                 }
                 if (!ok) continue;
                 for (uint32_t pm = last.value->ps_tex_mask; pm; pm &= pm - 1) {
@@ -2779,7 +2907,10 @@ struct Raster::Impl {
                     auto vc = s.pixel_texture_set[i] ? resources.classify(s.pixel_textures[i]) : abi::ViewClass{};
                     if ((ps_masks.shadow_mask & (1u << i)) && s.pixel_texture_set[i])
                         vc.unorm_shadow_rrrr = unorm_shadow_rrrr(s.pixel_textures[i]);
-                    if (last.ps.views[i] != vc) { ok = false; break; }
+                    if (last.ps.views[i] != vc) {
+                        ok = false;
+                        break;
+                    }
                 }
                 if (!ok) continue;
                 last.value->last_used = ++program_epoch;
@@ -2787,8 +2918,8 @@ struct Raster::Impl {
                 return *last.value;
             }
         }
-        auto vs = stage_input(s,resources,shader_bytes,true);
-        auto ps = stage_input(s,resources,shader_bytes,false);
+        auto vs = stage_input(s, resources, shader_bytes, true);
+        auto ps = stage_input(s, resources, shader_bytes, false);
         const auto vs_masks = vs.code->usage(true, regs != nullptr);
         const auto ps_masks = ps.code->usage(false, regs != nullptr);
         canonicalize_vs_regs(vs.regs, ring_stage, vs_masks.param_mask);
@@ -2807,26 +2938,28 @@ struct Raster::Impl {
         auto &key = program_key;
         key.clear();
         key.reserve(640);
-        for (auto *input : {&vs,&ps}) {
-            append(key,input->code->bytes.size());
+        for (auto *input : {&vs, &ps}) {
+            append(key, input->code->bytes.size());
             key.append(input->code->bytes);
-            append(key,input->regs);
-            for (auto view : input->views) append(key,view.pack());
+            append(key, input->regs);
+            for (auto view : input->views) append(key, view.pack());
         }
-        append(key,numeric); append(key,flags);
-        auto [it,fresh] = programs.try_emplace(std::move(key));
+        append(key, numeric);
+        append(key, flags);
+        auto [it, fresh] = programs.try_emplace(std::move(key));
         auto &out = it->second;
         out.last_used = ++program_epoch;
         if (programs.size() > program_limit) {
-            auto victim = std::ranges::min_element(programs,{},[](const auto &entry) { return entry.second.last_used; });
+            auto victim =
+                std::ranges::min_element(programs, {}, [](const auto &entry) { return entry.second.last_used; });
             const Program *victim_ptr = &victim->second;
             if (previous.program == victim_ptr) previous.program = nullptr;
             fast_programs = {};
             ++fetch_inputs.fast_prog_epoch;
             ++program_evict_epoch;
-            for (auto sit = selected.begin(); sit != selected.end(); ) {
+            for (auto sit = selected.begin(); sit != selected.end();) {
                 auto &bucket = sit->second;
-                auto tail = std::ranges::remove(bucket.entries(),victim_ptr,&Selected::value);
+                auto tail = std::ranges::remove(bucket.entries(), victim_ptr, &Selected::value);
                 bucket.count -= tail.size();
                 for (auto &entry : tail) entry = {};
                 if (!bucket.count) sit = selected.erase(sit);
@@ -2842,7 +2975,10 @@ struct Raster::Impl {
         v.points = regs && regs->points;
         v.native_points = regs && regs->native_point_size;
         v.vertex_point_size = regs && regs->vertex_point_size;
-        if (copy_stride) { v.ring_stage = RingStage::Copy; v.copy_stride = copy_stride; }
+        if (copy_stride) {
+            v.ring_stage = RingStage::Copy;
+            v.copy_stride = copy_stride;
+        }
         v.clip_distances = clips;
         v.clip_exports = exports;
         v.fragment_clip = fragment_clip;
@@ -2852,24 +2988,36 @@ struct Raster::Impl {
             out.fragment_clip = fragment_clip;
             const bool emit_glsl = !use_direct_emitter();
             out.vs = translate_vs_glsl(v, emit_glsl);
-            PsTranslateInput f{code(ps),uint32_t(ps.code->bytes.size()),ps.regs.data(),41,out.vs.reflection.varyings,
-                               pd.data(),ps.views.data(),numeric.data(),regs != nullptr,false,dual};
+            PsTranslateInput f{code(ps),
+                               uint32_t(ps.code->bytes.size()),
+                               ps.regs.data(),
+                               41,
+                               out.vs.reflection.varyings,
+                               pd.data(),
+                               ps.views.data(),
+                               numeric.data(),
+                               regs != nullptr,
+                               false,
+                               dual};
             f.clip_distances = fragment_clip ? clips : 0;
             out.ps = translate_ps_glsl(f, emit_glsl);
             if (dual && out.ps.error.empty() && !out.ps.reflection.caps.uses_dual_source_blend)
                 out.ps.error = "GX2 dual-source draw lacks a second fragment export";
-            for (const auto *list : {&out.vs.unsupported,&out.ps.unsupported})
+            for (const auto *list : {&out.vs.unsupported, &out.ps.unsupported})
                 for (const auto &name : *list) latte::count_feature(name);
             if (out.vs.error.empty() && out.ps.error.empty()) {
                 out.ps_shadow_mask = ps_masks.shadow_mask;
-                out.vs_has_comparison = std::ranges::any_of(out.vs.reflection.textures, &abi::TextureUseDesc::comparison);
-                out.ps_has_comparison = std::ranges::any_of(out.ps.reflection.textures, &abi::TextureUseDesc::comparison);
+                out.vs_has_comparison =
+                    std::ranges::any_of(out.vs.reflection.textures, &abi::TextureUseDesc::comparison);
+                out.ps_has_comparison =
+                    std::ranges::any_of(out.ps.reflection.textures, &abi::TextureUseDesc::comparison);
                 // General comparisons need the component map and the depth reference mode.
                 out.ps_reads_records = std::ranges::any_of(out.ps.reflection.textures, [](const auto &use) {
-                    return (use.comparison && !use.view_class.unorm_shadow_rrrr) ||
-                           use.gather || use.half_offset || use.size_query || use.lod_query ||
-                           use.view_class.snorm_rgb10() || use.view_class.dim == abi::ViewDim::D2Array ||
-                           use.explicit_volume_lod || (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3); });
+                    return (use.comparison && !use.view_class.unorm_shadow_rrrr) || use.gather || use.half_offset ||
+                           use.size_query || use.lod_query || use.view_class.snorm_rgb10() ||
+                           use.view_class.dim == abi::ViewDim::D2Array || use.explicit_volume_lod ||
+                           (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3);
+                });
                 for (const auto &u : out.vs.reflection.textures)
                     if (u.texture_unit < 16) out.vs_tex_mask |= uint16_t(1u << u.texture_unit);
                 out.ps_tex_mask |= out.ps.typed_constant_mask;
@@ -2886,10 +3034,10 @@ struct Raster::Impl {
         if (selected.size() >= 8192) selected.clear();
         auto &bucket = selected[address_key];
         if (bucket.count == std::size(bucket.items)) {
-            std::move(bucket.items+1,std::end(bucket.items),bucket.items);
+            std::move(bucket.items + 1, std::end(bucket.items), bucket.items);
             --bucket.count;
         }
-        bucket.items[bucket.count++] = {std::move(vs),std::move(ps),numeric,flags,&out};
+        bucket.items[bucket.count++] = {std::move(vs), std::move(ps), numeric, flags, &out};
         store_fast_prog(&out);
         return out;
     }
@@ -2900,7 +3048,8 @@ struct Raster::Impl {
         const uint64_t batch = shader_bytes.key(resources.current_batch());
         FastCaptureProg *fc_slot = nullptr;
         if (batch && regs.regs_gen) {
-            const uint32_t fh = ((s.vertex_shader >> 4) * 0x9E3779B1u) ^ (uint32_t(regs.ring_stage) * 0x85EBCA6Bu) ^ copy_stride;
+            const uint32_t fh =
+                ((s.vertex_shader >> 4) * 0x9E3779B1u) ^ (uint32_t(regs.ring_stage) * 0x85EBCA6Bu) ^ copy_stride;
             fc_slot = &fast_capture_programs[(fh ^ (fh >> 16)) & 15u];
             if (fc_slot->entry && fc_slot->vs_addr == s.vertex_shader && fc_slot->vs_size == regs.vs_size &&
                 fc_slot->ring_stage == regs.ring_stage && fc_slot->copy_stride == copy_stride &&
@@ -2911,7 +3060,8 @@ struct Raster::Impl {
                     const bool bound = s.vertex_texture_set[i];
                     if (bound != bool((fc_slot->bound_mask >> i) & 1u) ||
                         (bound && pack_tex_sig(s.vertex_textures[i]) != fc_slot->tex_sig[i])) {
-                        ok = false; break;
+                        ok = false;
+                        break;
                     }
                 }
                 if (ok) {
@@ -2941,33 +3091,35 @@ struct Raster::Impl {
             fc.entry = entry;
             *fc_slot = fc;
         };
-        auto stage = stage_input(s,resources,shader_bytes,true);
+        auto stage = stage_input(s, resources, shader_bytes, true);
         const auto masks = stage.code->usage(true, true);
         canonicalize_vs_regs(stage.regs, regs.ring_stage, masks.param_mask);
         for (unsigned i = 0; i < 16; ++i)
             if (!(masks.tex_mask & (1u << i))) stage.views[i] = {};
         auto dimensions = sampler_dims(stage);
         auto *bytes = reinterpret_cast<const uint8_t *>(stage.code->bytes.data());
-        VsTranslateInput input{bytes,uint32_t(stage.code->bytes.size()),stage.regs.data(),52,dimensions.data(),stage.views.data()};
+        VsTranslateInput input{
+            bytes, uint32_t(stage.code->bytes.size()), stage.regs.data(), 52, dimensions.data(), stage.views.data()};
         input.vertex_id = input.register_draw = true;
         input.ring_stage = regs.ring_stage;
         if (input.ring_stage == RingStage::Copy) input.copy_stride = copy_stride;
         auto &key = capture_key;
         key.clear();
-        append(key,abi::kShaderAbiVersion);
-        append(key,stage.code->bytes.size());
+        append(key, abi::kShaderAbiVersion);
+        append(key, stage.code->bytes.size());
         key.append(stage.code->bytes);
-        append(key,stage.regs);
-        for (auto view : stage.views) append(key,view.pack());
-        append(key,input.ring_stage);
-        append(key,input.copy_stride);
+        append(key, stage.regs);
+        for (auto view : stage.views) append(key, view.pack());
+        append(key, input.ring_stage);
+        append(key, input.copy_stride);
         if (auto it = capture_programs.find(key); it != capture_programs.end()) {
             it->second.last_used = ++capture_epoch;
             store_fast_cap(&it->second);
             return it->second.program;
         }
         if (capture_programs.size() >= 256) {
-            auto victim = std::ranges::min_element(capture_programs,{},[](const auto &e) { return e.second.last_used; });
+            auto victim =
+                std::ranges::min_element(capture_programs, {}, [](const auto &e) { return e.second.last_used; });
             fast_capture_programs = {};
             capture_programs.erase(victim);
         }
@@ -2976,12 +3128,16 @@ struct Raster::Impl {
             SchedUnlockGuard unlock;
             guest_clock::CompileHold hold;
             const auto start = profile ? SDL_GetTicksNS() : 0;
-            program = std::make_shared<CaptureProgram>(device,input);
-            if (program->kernel.recipe.active_stream_mask) program->pipeline = capture_pipeline(program->kernel.recipe.spirv);
-            if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
+            program = std::make_shared<CaptureProgram>(device, input);
+            if (program->kernel.recipe.active_stream_mask)
+                program->pipeline = capture_pipeline(program->kernel.recipe.spirv);
+            if (start) counts.shader_wait_ns += SDL_GetTicksNS() - start;
         }
         for (const auto &name : program->kernel.unsupported) latte::count_feature(name);
-        auto &entry = capture_programs.emplace(std::move(key),CaptureEntry{std::move(program),++capture_epoch,uint16_t(masks.tex_mask)}).first->second;
+        auto &entry =
+            capture_programs
+                .emplace(std::move(key), CaptureEntry{std::move(program), ++capture_epoch, uint16_t(masks.tex_mask)})
+                .first->second;
         store_fast_cap(&entry);
         return entry.program;
     }
@@ -2993,12 +3149,13 @@ struct Raster::Impl {
             if (first == end) return;
             while (words[end - 1] == last_push[end - 1]) --end;
         }
-        vkCmdPushConstants(cmd,device.descriptors().graphics,Bindings::stages,first*4,(end-first)*4,words.data()+first);
+        vkCmdPushConstants(cmd, device.descriptors().graphics, Bindings::stages, first * 4, (end - first) * 4,
+                           words.data() + first);
         last_push = words;
         last_push_valid = true;
     }
     void push_descriptors(VkCommandBuffer cmd, std::span<const Packet::TextureUse> textures) {
-        std::array<VkDescriptorImageInfo,abi::kPushTextureCount> info;
+        std::array<VkDescriptorImageInfo, abi::kPushTextureCount> info;
         VkSampler sampler{};
         const auto count = uint32_t(textures.size());
         for (uint32_t i = 0; i < count; ++i) {
@@ -3011,18 +3168,18 @@ struct Raster::Impl {
         if (sampler)
             for (uint32_t i = 0; i < count; ++i)
                 if (!info[i].sampler) info[i].sampler = sampler;
-        if (count == last_descriptor_count && std::equal(info.begin(), info.begin()+count, last_descriptors.begin(),
-                [](const auto &a, const auto &b) {
-                    return a.sampler == b.sampler && a.imageView == b.imageView && a.imageLayout == b.imageLayout;
-                })) return;
-        std::copy_n(info.begin(),count,last_descriptors.begin());
+        if (count == last_descriptor_count &&
+            std::equal(info.begin(), info.begin() + count, last_descriptors.begin(), [](const auto &a, const auto &b) {
+                return a.sampler == b.sampler && a.imageView == b.imageView && a.imageLayout == b.imageLayout;
+            }))
+            return;
+        std::copy_n(info.begin(), count, last_descriptors.begin());
         last_descriptor_count = count;
         const VkWriteDescriptorSet writes[] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, abi::kBindlessImageBinding,
-             0, count, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, info.data()},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, abi::kBindlessSamplerBinding,
-             0, count, VK_DESCRIPTOR_TYPE_SAMPLER, info.data()}
-        };
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, abi::kBindlessImageBinding, 0, count,
+             VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, info.data()},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, abi::kBindlessSamplerBinding, 0, count,
+             VK_DESCRIPTOR_TYPE_SAMPLER, info.data()}};
         device.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, device.descriptors().graphics,
                                        abi::kFragmentTextureSet, sampler ? 2 : 1, writes);
     }
@@ -3031,7 +3188,7 @@ struct Raster::Impl {
                std::span<const QueuedPipeline> futures, std::span<const OcclusionInterval> queries, uint16_t dead = 0,
                std::span<const Crop *const> resolves = {}) {
         if (!++scope) {
-            std::ranges::fill(image_scope,0);
+            std::ranges::fill(image_scope, 0);
             ++scope;
         }
         bool any_unready = false;
@@ -3047,15 +3204,14 @@ struct Raster::Impl {
                 SchedUnlockGuard unlock;
                 guest_clock::CompileHold hold;
                 for (const auto &draw : group) {
-                    if (draw.deferred_idx != UINT32_MAX)
-                        futures[draw.deferred_idx].wait();
+                    if (draw.deferred_idx != UINT32_MAX) futures[draw.deferred_idx].wait();
                 }
-                if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
+                if (start) counts.shader_wait_ns += SDL_GetTicksNS() - start;
             }
         }
         bool active = false;
         VkImageAspectFlags ds_writes = 0;
-        std::array<const Packet::TextureUse *,abi::kPushTextureCount> pushed{};
+        std::array<const Packet::TextureUse *, abi::kPushTextureCount> pushed{};
         issue_tex_indices.clear();
         uint32_t prev_tex_first = UINT32_MAX, prev_tex_count = 0;
         for (auto &draw : group) {
@@ -3065,7 +3221,7 @@ struct Raster::Impl {
                     r.retain(pipeline);
                     draw.ready = pipeline->handle;
                 } catch (const std::invalid_argument &e) {
-                    if (latte::count_feature(e.what()) == 1) log_line("Vulkan unsupported draw: %s",e.what());
+                    if (latte::count_feature(e.what()) == 1) log_line("Vulkan unsupported draw: %s", e.what());
                     continue;
                 }
             }
@@ -3088,7 +3244,7 @@ struct Raster::Impl {
                     }
                     continue;
                 }
-                if (std::exchange(image_scope[img_idx],scope) != scope) {
+                if (std::exchange(image_scope[img_idx], scope) != scope) {
                     image_stages[img_idx] = t.stages;
                     issue_tex_indices.push_back(ti);
                 } else {
@@ -3108,8 +3264,8 @@ struct Raster::Impl {
                 depth_feedback_stages |= stages;
                 continue;
             }
-            r.queue_image_access(images[t.view.batch_idx], t.view.range, t.layout,
-                stages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            r.queue_image_access(images[t.view.batch_idx], t.view.range, t.layout, stages,
+                                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
         rendering.renderArea.extent = att.scale != 1 ? scale_extent(att.extent, att.scale) : att.extent;
@@ -3118,14 +3274,15 @@ struct Raster::Impl {
             const auto &image = images[v.batch_idx];
             if (att.scale == 1) {
                 // A native draw also frees the copy once the setting has moved away from its scale.
-                if (image->scaled) [[unlikely]] retire_scaled(r, image, render_scale());
+                if (image->scaled) [[unlikely]]
+                    retire_scaled(r, image, render_scale());
                 return {image, v.view};
             }
             const auto &copy = scaled_target(device, r, image, v.range, att.scale);
             return {copy, copy->subview(v.format, VK_IMAGE_VIEW_TYPE_2D, v.range)};
         };
         rendering.layerCount = 1;
-        std::array<VkRenderingAttachmentInfo,8> colors;
+        std::array<VkRenderingAttachmentInfo, 8> colors;
         for (unsigned i = 0; i < att.color_count; ++i) {
             auto &color = colors[i];
             color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -3140,7 +3297,8 @@ struct Raster::Impl {
                 color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
                 color.resolveImageView = op->to->subview(op->to->format, VK_IMAGE_VIEW_TYPE_2D, plane);
                 color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                r.queue_image_access(op->to, plane, color.resolveImageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                r.queue_image_access(op->to, plane, color.resolveImageLayout,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             }
             r.queue_attachment(image, v.range, rendering.renderArea.extent, v.format, color);
@@ -3158,8 +3316,8 @@ struct Raster::Impl {
             depth.storeOp = store(VK_IMAGE_ASPECT_DEPTH_BIT, 0x100);
             stencil.storeOp = store(VK_IMAGE_ASPECT_STENCIL_BIT, 0x200);
             const bool has_stencil = image->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT;
-            r.queue_attachment(image, att.depth.range, rendering.renderArea.extent, att.depth.format,
-                               depth, has_stencil ? &stencil : nullptr, depth_feedback_stages);
+            r.queue_attachment(image, att.depth.range, rendering.renderArea.extent, att.depth.format, depth,
+                               has_stencil ? &stencil : nullptr, depth_feedback_stages);
             rendering.pDepthAttachment = &depth;
             if (has_stencil) rendering.pStencilAttachment = &stencil;
         }
@@ -3184,27 +3342,27 @@ struct Raster::Impl {
         auto &ring = occlusion_counter->ring;
         uint32_t scopes = 0;
         for (uint16_t open = UINT16_MAX; const auto &draw : group)
-            if (draw.ready && std::exchange(open,draw.query) != draw.query && draw.query != UINT16_MAX) ++scopes;
+            if (draw.ready && std::exchange(open, draw.query) != draw.query && draw.query != UINT16_MAX) ++scopes;
         if (scopes) {
             if (!ring) ring = std::make_shared<OcclusionQueryRing>(device);
             r.retain(ring);
             // Reset every slot this pass uses; a pass cannot reset queries itself.
             const uint32_t first = ring->head % OcclusionQueryRing::capacity;
-            const uint32_t tail = std::min(scopes,OcclusionQueryRing::capacity - first);
-            vkCmdResetQueryPool(cmd,ring->pool,first,tail);
-            if (tail < scopes) vkCmdResetQueryPool(cmd,ring->pool,0,scopes - tail);
+            const uint32_t tail = std::min(scopes, OcclusionQueryRing::capacity - first);
+            vkCmdResetQueryPool(cmd, ring->pool, first, tail);
+            if (tail < scopes) vkCmdResetQueryPool(cmd, ring->pool, 0, scopes - tail);
         }
         uint16_t query = UINT16_MAX;
         uint32_t slot = 0;
         const auto count_samples = [&](uint16_t next) {
             if (next == query) return;
-            if (query != UINT16_MAX) vkCmdEndQuery(cmd,ring->pool,slot);
+            if (query != UINT16_MAX) vkCmdEndQuery(cmd, ring->pool, slot);
             query = next;
             if (next == UINT16_MAX) return;
             slot = ring->head++ % OcclusionQueryRing::capacity;
-            queries[next]->push_back({r.submission_receipt(),att.scale*att.scale,slot});
+            queries[next]->push_back({r.submission_receipt(), att.scale * att.scale, slot});
             ++ring->used;
-            vkCmdBeginQuery(cmd,ring->pool,slot,VK_QUERY_CONTROL_PRECISE_BIT);
+            vkCmdBeginQuery(cmd, ring->pool, slot, VK_QUERY_CONTROL_PRECISE_BIT);
         };
         device.cmd_begin_rendering(cmd, &rendering);
         for (const auto &draw : group) {
@@ -3222,23 +3380,25 @@ struct Raster::Impl {
             }
             if (draw.pushed_textures) {
                 // Fragment uses follow the vertex uses in reflection order.
-                auto textures = all_textures.subspan(draw.tex_first,draw.tex_count);
-                push_descriptors(cmd,textures.last(draw.pushed_textures));
+                auto textures = all_textures.subspan(draw.tex_first, draw.tex_count);
+                push_descriptors(cmd, textures.last(draw.pushed_textures));
             }
-            push_constants(cmd,draw.push);
+            push_constants(cmd, draw.push);
             if (draw.back_dynamic_idx != UINT16_MAX) {
                 // Keep primitive order for blending and stencil. Only one of the two passes survives culling.
                 const bool strip = draw_states[draw.dynamic_idx].primitive == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
                 for (uint32_t instance = 0; instance < draw.instances; ++instance) {
-                    for (uint32_t first = 0; first+2 < draw.count; first += strip ? 1 : 3) {
-                        for (auto idx : {draw.dynamic_idx,draw.back_dynamic_idx}) {
+                    for (uint32_t first = 0; first + 2 < draw.count; first += strip ? 1 : 3) {
+                        for (auto idx : {draw.dynamic_idx, draw.back_dynamic_idx}) {
                             auto dyn = draw_states[idx];
-                            if (strip && (first & 1)) dyn.front_face = dyn.front_face == VK_FRONT_FACE_CLOCKWISE
-                                ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-                            dyn.record(device,cmd,has_last_dynamic ? &last_dynamic : nullptr);
+                            if (strip && (first & 1))
+                                dyn.front_face = dyn.front_face == VK_FRONT_FACE_CLOCKWISE
+                                                     ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                                     : VK_FRONT_FACE_CLOCKWISE;
+                            dyn.record(device, cmd, has_last_dynamic ? &last_dynamic : nullptr);
                             last_dynamic = dyn;
                             has_last_dynamic = true;
-                            vkCmdDrawIndexed(cmd,3,1,first,0,instance);
+                            vkCmdDrawIndexed(cmd, 3, 1, first, 0, instance);
                         }
                     }
                 }
@@ -3260,7 +3420,7 @@ struct Raster::Impl {
             for (unsigned i = 0; i < att.color_count; ++i)
                 if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
             if (att.depth.image && (ds_writes || depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-                (rendering.pStencilAttachment && stencil.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)))
+                                    (rendering.pStencilAttachment && stencil.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)))
                 scaled_drawn(images[att.depth.batch_idx], att.depth.range);
         }
     }
@@ -3298,9 +3458,7 @@ struct Raster::Impl {
             if (image->scaled) plan_images.push_back(access(image->scaled->image.get(), view.range));
             if (view.image != image.get()) plan_images.push_back(access(view.image, view.range));
         };
-        const auto since = [this](size_t first) {
-            return std::span<const PlanAccess>(plan_images).subspan(first);
-        };
+        const auto since = [this](size_t first) { return std::span<const PlanAccess>(plan_images).subspan(first); };
         for (const auto &crop : crops) {
             PlanCrop op{crop.before_draw, crop.from.get(), crop.to.get(), crop.kind};
             if (crop.kind == PlanCrop::Kind::Clear) {
@@ -3342,8 +3500,10 @@ struct Raster::Impl {
         if (op.kind != PlanCrop::Kind::Resolve || att.scale != 1 || op.from->scaled || op.to->scaled) return false;
         const auto &from = *op.from, &to = *op.to;
         if (to.info.samples != VK_SAMPLE_COUNT_1_BIT || to.format != from.format ||
-            !(to.info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || numeric_class(from.format) != abi::NumericClass::Float ||
-            op.size.width != att.extent.width || op.size.height != att.extent.height) return false;
+            !(to.info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+            numeric_class(from.format) != abi::NumericClass::Float || op.size.width != att.extent.width ||
+            op.size.height != att.extent.height)
+            return false;
         const int slot = inline_slot(att, op);
         if (slot < 0) return false;
         const auto &v = att.colors[slot];
@@ -3374,8 +3534,7 @@ struct Raster::Impl {
             const auto &att = attachments[step.attachment_idx];
             for (unsigned i = 0; i < att.color_count; ++i) {
                 const auto &v = att.colors[i];
-                if (v.image && dead(k, v, VK_IMAGE_ASPECT_COLOR_BIT))
-                    dead_stores[k] |= uint16_t(1u << i);
+                if (v.image && dead(k, v, VK_IMAGE_ASPECT_COLOR_BIT)) dead_stores[k] |= uint16_t(1u << i);
             }
             if (dead(k, att.depth, VK_IMAGE_ASPECT_DEPTH_BIT)) dead_stores[k] |= 0x100;
             if (dead(k, att.depth, VK_IMAGE_ASPECT_STENCIL_BIT)) dead_stores[k] |= 0x200;
@@ -3444,8 +3603,8 @@ struct Raster::Impl {
                     if (steps.inlined[steps.crop_order[i]]) resolves.push_back(&crops[steps.crop_order[i]]);
             }
             try {
-                issue(std::span(group).subspan(step.first, step.count), attachments[step.attachment_idx],
-                      draw_states, textures, images, futures, queries, dead[k], resolves);
+                issue(std::span(group).subspan(step.first, step.count), attachments[step.attachment_idx], draw_states,
+                      textures, images, futures, queries, dead[k], resolves);
             } catch (const std::invalid_argument &e) {
                 // This failure belongs to previously accepted packets, even
                 // when allocation during the current draw triggered the flush.
@@ -3456,20 +3615,24 @@ struct Raster::Impl {
         resolves.clear();
         step_resolves = std::move(resolves);
         plan = std::move(steps);
-        group.clear(); pending.swap(group);
-        crops.clear(); pending_crops.swap(crops);
-        attachments.clear(); batch_attachments.swap(attachments);
-        draw_states.clear(); batch_draw_states.swap(draw_states);
+        group.clear();
+        pending.swap(group);
+        crops.clear();
+        pending_crops.swap(crops);
+        attachments.clear();
+        batch_attachments.swap(attachments);
+        draw_states.clear();
+        batch_draw_states.swap(draw_states);
         if (carry_first < textures.size()) {
             // Compact in place. A texture can occur more than once in the unfinished packet.
-            textures.erase(textures.begin(),textures.begin()+carry_first);
+            textures.erase(textures.begin(), textures.begin() + carry_first);
             auto remap = arena.span<uint32_t>(images.size());
             for (const auto &use : textures) remap[use.view.batch_idx] = 1;
             uint32_t kept = 0;
             for (size_t i = 0; i < images.size(); ++i) {
                 if (!remap[i]) continue;
                 if (kept != i) images[kept] = std::move(images[i]);
-                batch_img_seen.try_emplace(images[kept].get(),kept);
+                batch_img_seen.try_emplace(images[kept].get(), kept);
                 remap[i] = kept++;
             }
             images.resize(kept);
@@ -3481,12 +3644,16 @@ struct Raster::Impl {
         pending_textures.swap(textures);
         batch_images.swap(images);
         arena.reset();
-        pipelines.clear(); batch_pipelines.swap(pipelines);
-        owners.clear(); batch_owners.swap(owners);
-        futures.clear(); batch_futures.swap(futures);
-        queries.clear(); batch_queries.swap(queries);
+        pipelines.clear();
+        batch_pipelines.swap(pipelines);
+        owners.clear();
+        batch_owners.swap(owners);
+        futures.clear();
+        batch_futures.swap(futures);
+        queries.clear();
+        batch_queries.swap(queries);
         ++counts.flushes;
-        if (start) counts.flush_ns += SDL_GetTicksNS()-start;
+        if (start) counts.flush_ns += SDL_GetTicksNS() - start;
     }
     void next_occlusion_interval() {
         occlusion_scopes = std::make_shared<std::vector<OcclusionScope>>();
@@ -3495,8 +3662,7 @@ struct Raster::Impl {
     std::optional<uint64_t> sample_occlusion(bool begin) {
         if (!device.enabled.occlusionQueryPrecise) return {};
         flush();
-        if (occlusion_drawn || occlusion_counter->pending.load(std::memory_order_acquire) > 0)
-            r.finish(true);
+        if (occlusion_drawn || occlusion_counter->pending.load(std::memory_order_acquire) > 0) r.finish(true);
         uint64_t total = 0;
         {
             std::lock_guard guard(occlusion_counter->lock);
@@ -3552,7 +3718,7 @@ struct Raster::Impl {
     }
     void reserve_occlusion() {
         const auto &ring = occlusion_counter->ring;
-        if (!ring || ring->used.load()+pending.size() < OcclusionQueryRing::capacity) return;
+        if (!ring || ring->used.load() + pending.size() < OcclusionQueryRing::capacity) return;
         // Each queued draw can require at most one scope. Never split a batch during issue().
         flush();
         if (ring->used.load() < OcclusionQueryRing::capacity) return;
@@ -3567,7 +3733,8 @@ struct Raster::Impl {
                 }
                 return true;
             };
-            for (auto &scopes : occlusion_counter->queue) if (!retire(*scopes)) return;
+            for (auto &scopes : occlusion_counter->queue)
+                if (!retire(*scopes)) return;
             retire(*occlusion_scopes);
         };
         harvest(device.completed());
@@ -3583,7 +3750,7 @@ struct Raster::Impl {
     }
     bool samples_pending(const Surface &surface) const {
         return !pending_writes.empty() &&
-            std::ranges::any_of(surface_spans(surface), [&](auto read) { return reads_pending(read); });
+               std::ranges::any_of(surface_spans(surface), [&](auto read) { return reads_pending(read); });
     }
     // Without VK_EXT_depth_range_unrestricted a D32F image clamps the guest's float depths to [0, 1], so the
     // shader compares the texels of the color view itself.
@@ -3598,9 +3765,11 @@ struct Raster::Impl {
             // Direct reads get their barrier when the consumer's rendering scope starts. Resolves,
             // conversions and alias copies record commands now and need their producer first.
             SampleCopy crop;
-            const bool same_scale = scale == 1 || std::ranges::all_of(batch_attachments,
-                    [scale](const AttachmentSet &a) { return a.scale == scale; });
-            auto direct = same_scale ? resources.sample_fast(texture, use.comparison, scale != 1, &crop) : BorrowedView{};
+            const bool same_scale =
+                scale == 1 ||
+                std::ranges::all_of(batch_attachments, [scale](const AttachmentSet &a) { return a.scale == scale; });
+            auto direct =
+                same_scale ? resources.sample_fast(texture, use.comparison, scale != 1, &crop) : BorrowedView{};
             if (crop.from) {
                 if (crop.to) pending_crops.push_back({pending.size(), std::move(crop.from), std::move(crop.to)});
                 return direct;
@@ -3623,17 +3792,22 @@ struct Raster::Impl {
         return {mode, words[1], words[2]};
     }
     // The border bits each lane of a texture use reads.
-    static std::array<uint32_t, 4> sampler_border(const State &s, bool vertex, const abi::TextureUseDesc &use, bool bound,
-                                                  uint32_t view_swizzle) {
+    static std::array<uint32_t, 4> sampler_border(const State &s, bool vertex, const abi::TextureUseDesc &use,
+                                                  bool bound, uint32_t view_swizzle) {
         const auto *words = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
-        const auto *borders = s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
-        const uint32_t numeric = use.view_class.numeric == abi::NumericClass::SInt ? 0x300u
-                               : use.view_class.numeric == abi::NumericClass::UInt ? 0x100u : 0u;
-        const uint32_t format = bound ? uint32_t((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit].surface.format)
-                                      : 0x1au | numeric;
-        return lane_border(format, view_swizzle, words[0] >> 22 & 3, borders ? borders + use.sampler_unit * 4 : nullptr);
+        const auto *borders =
+            s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
+        const uint32_t numeric = use.view_class.numeric == abi::NumericClass::SInt   ? 0x300u
+                                 : use.view_class.numeric == abi::NumericClass::UInt ? 0x100u
+                                                                                     : 0u;
+        const uint32_t format =
+            bound ? uint32_t((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit].surface.format)
+                  : 0x1au | numeric;
+        return lane_border(format, view_swizzle, words[0] >> 22 & 3,
+                           borders ? borders + use.sampler_unit * 4 : nullptr);
     }
-    static const Texture &sampling_view(const Texture &texture, const abi::TextureUseDesc &use, std::optional<Texture> &view) {
+    static const Texture &sampling_view(const Texture &texture, const abi::TextureUseDesc &use,
+                                        std::optional<Texture> &view) {
         // RGBA8 comparisons interpret the complete stored word as float depth.
         if (use.comparison && texture.surface.format == 0x1a && texture.surface.dim == 1 && !use.view_class.msaa) {
             view = texture;
@@ -3643,7 +3817,11 @@ struct Raster::Impl {
         // A scalar gather reads the stored channel even when ordinary selectors are constants.
         if (!use.gather || texture.component_map.raw == kDefaultMapRaw) return texture;
         switch (uint32_t(texture.surface.format) & 63u) {
-        case 1: case 5: case 6: case 0xd: case 0xe:
+        case 1:
+        case 5:
+        case 6:
+        case 0xd:
+        case 0xe:
             view = texture;
             view->component_map.raw = kDefaultMapRaw;
             return *view;
@@ -3653,8 +3831,8 @@ struct Raster::Impl {
     // The texture without the levels that the sampler never selects. `texture` can be the one in `view`.
     static const Texture &visible_levels(const Texture &texture, const abi::TextureUseDesc &use,
                                          const uint32_t (*samplers)[3], std::optional<Texture> &view) {
-        if (texture.view_num_mips <= 1 || texture.surface.mip_levels <= 1 ||
-            use.samplerless() || use.size_query || use.lod_query || use.explicit_volume_lod)
+        if (texture.view_num_mips <= 1 || texture.surface.mip_levels <= 1 || use.samplerless() || use.size_query ||
+            use.lod_query || use.explicit_volume_lod)
             return texture;
         const auto *sw = samplers[use.sampler_unit];
         // The console adds the LOD bias to SAMPLE_LZ too, so a positive one can select a smaller level.
@@ -3669,11 +3847,9 @@ struct Raster::Impl {
     // Fills the records and flags of these uses, which can be part of a stage. The caller sizes records for all of it.
     void texture_records(const State &s, bool vertex, std::span<const abi::TextureUseDesc> uses,
                          std::span<uint8_t> flags, const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
-                         std::vector<Packet::TextureUse> &tex_out,
-                         bool push_descriptors = false,
-                         std::vector<ImagePtr> *extra_images = nullptr,
-                         bool depth_writes = false, bool allow_depth_feedback = false,
-                         const std::optional<KeptSampler> &kept = {}) {
+                         std::vector<Packet::TextureUse> &tex_out, bool push_descriptors = false,
+                         std::vector<ImagePtr> *extra_images = nullptr, bool depth_writes = false,
+                         bool allow_depth_feedback = false, const std::optional<KeptSampler> &kept = {}) {
         for (size_t n = 0; n < uses.size(); ++n) {
             const auto &use = uses[n];
             auto &found = flags[n];
@@ -3683,8 +3859,8 @@ struct Raster::Impl {
             const auto &source = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
             const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[unit];
             const auto &base_tex = sampling_view(source, use, view);
-            const auto &texture = bound ? visible_levels(base_tex, use, vertex ? s.vertex_samplers : s.pixel_samplers, view)
-                                        : base_tex;
+            const auto &texture =
+                bound ? visible_levels(base_tex, use, vertex ? s.vertex_samplers : s.pixel_samplers, view) : base_tex;
             BorrowedView bview{};
             TextureView owned_snap{};
             const uint32_t base_format = uint32_t(texture.surface.format) & 63u;
@@ -3697,21 +3873,23 @@ struct Raster::Impl {
                 identity.component_map.raw = kDefaultMapRaw;
                 bview = sample_texture(identity, plain);
             } else if (!bound) bview = resources.dummy_fast(use.view_class);
-            else if (!use.view_class.msaa && (texture.surface.dim.raw == kDim6Raw || texture.surface.dim.raw == kDim7Raw)) {
+            else if (!use.view_class.msaa &&
+                     (texture.surface.dim.raw == kDim6Raw || texture.surface.dim.raw == kDim7Raw)) {
                 auto filtered = texture;
                 filtered.surface.dim = texture.surface.dim.raw == kDim6Raw ? 1 : 5;
                 filtered.surface.aa = 0;
                 bview = sample_texture(filtered, use);
             } else bview = sample_texture(texture, use);
             found = (bound && !bview.reusable) || pending_crops.size() != crops ? 0
-                  : bview.target_token ? kUseReusable : kUseReusable | kUseKeepsBinding;
+                    : bview.target_token                                        ? kUseReusable
+                                                                                : kUseReusable | kUseKeepsBinding;
             Image *v_img = bview.image();
             auto *slots = bview.slots;
             VkImageView v_handle = bview.view;
             VkImageSubresourceRange v_range = bview.range;
             VkFormat v_fmt = bview.format;
-            if (use.comparison && !soft_compare && (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
-                                   !resources.supports_depth_comparison(v_fmt)))
+            if (use.comparison && !soft_compare &&
+                (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT || !resources.supports_depth_comparison(v_fmt)))
                 throw std::invalid_argument("unsupported GX2 shadow texture comparison");
             const ImagePtr *v_owner = bview.owner;
             VkImageLayout tex_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -3720,16 +3898,18 @@ struct Raster::Impl {
                     if (attachment.image != v_img) return false;
                     auto &a = attachment.range;
                     return (a.aspectMask & v_range.aspectMask) &&
-                        a.baseMipLevel < v_range.baseMipLevel + v_range.levelCount && v_range.baseMipLevel < a.baseMipLevel + a.levelCount &&
-                        a.baseArrayLayer < v_range.baseArrayLayer + v_range.layerCount && v_range.baseArrayLayer < a.baseArrayLayer + a.layerCount;
+                           a.baseMipLevel < v_range.baseMipLevel + v_range.levelCount &&
+                           v_range.baseMipLevel < a.baseMipLevel + a.levelCount &&
+                           a.baseArrayLayer < v_range.baseArrayLayer + v_range.layerCount &&
+                           v_range.baseArrayLayer < a.baseArrayLayer + a.layerCount;
                 };
                 const bool overlaps_depth = overlaps_att(att.depth);
                 bool overlaps_color = false;
                 for (unsigned ci = 0; !overlaps_color && ci < att.color_count; ++ci)
                     if (overlaps_att(att.colors[ci])) overlaps_color = true;
                 const auto &depth = att.depth.range;
-                const bool use_depth_feedback = overlaps_depth && !overlaps_color && !depth_writes &&
-                    !(v_range.aspectMask & ~depth.aspectMask) &&
+                const bool use_depth_feedback =
+                    overlaps_depth && !overlaps_color && !depth_writes && !(v_range.aspectMask & ~depth.aspectMask) &&
                     v_range.baseMipLevel == depth.baseMipLevel && v_range.levelCount == depth.levelCount &&
                     v_range.baseArrayLayer == depth.baseArrayLayer && v_range.layerCount == depth.layerCount &&
                     allow_depth_feedback;
@@ -3759,27 +3939,32 @@ struct Raster::Impl {
             }
             if (bound && use.view_class.dim == abi::ViewDim::D2Array && texture.surface.dim == 3) {
                 const auto swizzle = component_swizzle(texture.surface.format, texture.component_map);
-                v_handle = v_img->subview(v_fmt,VK_IMAGE_VIEW_TYPE_2D_ARRAY,v_range,VK_IMAGE_USAGE_SAMPLED_BIT,swizzle,&slots);
+                v_handle = v_img->subview(v_fmt, VK_IMAGE_VIEW_TYPE_2D_ARRAY, v_range, VK_IMAGE_USAGE_SAMPLED_BIT,
+                                          swizzle, &slots);
             }
             auto &rec = records[use.record_index];
             rec = {};
             const uint32_t img_batch_idx = extra_images
-                ? (extra_images->push_back(*v_owner), uint32_t(extra_images->size() - 1))
-                : retain_batch_image(*v_owner);
+                                               ? (extra_images->push_back(*v_owner), uint32_t(extra_images->size() - 1))
+                                               : retain_batch_image(*v_owner);
             const RawView raw_view{v_img, v_handle, v_range, v_fmt, img_batch_idx};
-            tex_out.emplace_back(raw_view, Bindings::kInvalidSlot, VkSampler{},
+            tex_out.emplace_back(
+                raw_view, Bindings::kInvalidSlot, VkSampler{},
                 vertex ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, tex_layout);
             rec.image_slot = use.record_index;
             if (!push_descriptors) {
                 auto &handle = slots->for_layout(tex_layout);
-                rec.image_slot = r.use_slot(abi::kBindlessImageBinding,handle);
+                rec.image_slot = r.use_slot(abi::kBindlessImageBinding, handle);
                 if (rec.image_slot == Bindings::kInvalidSlot)
-                    rec.image_slot = device.descriptors().acquire_image_slot(v_handle,tex_layout,r,&handle);
+                    rec.image_slot = device.descriptors().acquire_image_slot(v_handle, tex_layout, r, &handle);
                 tex_out.back().image_slot = rec.image_slot;
             }
             // Compare views keep an identity swizzle; the shader routes the result through rec.map instead.
             uint32_t view_swizzle = 0x00010203u;
-            rec.map[0] = 0; rec.map[1] = 1; rec.map[2] = 2; rec.map[3] = 3;
+            rec.map[0] = 0;
+            rec.map[1] = 1;
+            rec.map[2] = 2;
+            rec.map[3] = 3;
             if (bound) {
                 const uint32_t swizzle = component_swizzle(source.surface.format, texture.component_map);
                 for (unsigned i = 0; i < 4; ++i) rec.map[i] = (swizzle >> (24 - i * 8)) & 255u;
@@ -3788,7 +3973,8 @@ struct Raster::Impl {
             // Only UNORM depth clamps the comparison reference.
             // The slots do not determine this map, so the records are cached by content as with soft borders.
             if (use.comparison) {
-                if (base_format != 0x0eu && base_format != 0x12u && base_format != 0x1cu) rec.map[2] |= abi::kTexMapClampDref;
+                if (base_format != 0x0eu && base_format != 0x12u && base_format != 0x1cu)
+                    rec.map[2] |= abi::kTexMapClampDref;
                 found |= kUseSoftBorder;
             }
             if (use.size_query && bound && (texture.surface.dim == 0 || texture.surface.dim == 4)) {
@@ -3801,13 +3987,16 @@ struct Raster::Impl {
             // the sampler filter, or the nearest texel for integer formats.
             if (use.gather && bound && !use.view_class.cube_linear_gather) {
                 const uint32_t base = uint32_t(texture.surface.format) & 63u;
-                const bool plane = use.view_class.dim == abi::ViewDim::D2 || use.view_class.dim == abi::ViewDim::D2Array;
+                const bool plane =
+                    use.view_class.dim == abi::ViewDim::D2 || use.view_class.dim == abi::ViewDim::D2Array;
                 const bool depth = base == 0x11u || base == 0x12u || base == 0x1cu;
                 uint32_t mode = 0;
                 if (plane && !depth && guest_channels(texture.surface.format) > 1) {
-                    mode = use.view_class.numeric == abi::NumericClass::Float ? abi::kTexGatherLinear : abi::kTexGatherNearest;
+                    mode = use.view_class.numeric == abi::NumericClass::Float ? abi::kTexGatherLinear
+                                                                              : abi::kTexGatherNearest;
                 } else if (use.view_class.numeric == abi::NumericClass::Float &&
-                           (base == 0x19u || base == 0x1au || base == 0x1bu || base == 0x1fu || base == 0x20u || base == 0x23u)) {
+                           (base == 0x19u || base == 0x1au || base == 0x1bu || base == 0x1fu || base == 0x20u ||
+                            base == 0x23u)) {
                     mode = abi::kTexGatherAverage;
                 }
                 rec.map[3] |= mode << abi::kTexMapGatherShift;
@@ -3822,7 +4011,7 @@ struct Raster::Impl {
                 kept->mipmapped == mipmapped) {
                 tex_out.back().sampler = kept->handle;
                 rec.sampler_slot = kept->slot;
-                if (!push_descriptors) r.reuse_slot(abi::kBindlessSamplerBinding,kept->slot);
+                if (!push_descriptors) r.reuse_slot(abi::kBindlessSamplerBinding, kept->slot);
                 found |= kUsePlainSampler;
                 continue;
             }
@@ -3848,7 +4037,8 @@ struct Raster::Impl {
                 rec.map[1] |= lod_limits << abi::kTexMapLodLimitsShift;
                 found |= kUseSoftBorder;
             }
-            const bool linear = (device.optimal_features(v_fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+            const bool linear =
+                (device.optimal_features(v_fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
             const bool is_int = use.view_class.numeric != abi::NumericClass::Float;
             if (use.explicit_volume_lod) {
                 const int limit = int(device.properties.limits.maxSamplerLodBias * 64.f);
@@ -3896,17 +4086,17 @@ struct Raster::Impl {
             if ((w0 & 7u) <= max_fast_wrap && ((w0 >> 3) & 7u) <= max_fast_wrap && ((w0 >> 6) & 7u) <= max_fast_wrap) {
                 resolved.key = Resources::plain_sampler_key(words, linear, use.comparison, is_int, mipmapped);
                 // The other uses also put sampler fields into their record.
-                if (planar && texture.surface.dim != 4 && use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa &&
-                    !use.view_class.snorm_rgb10() && !use.comparison && !use.gather && !use.half_offset &&
-                    !use.lod_query && !use.explicit_volume_lod && !minor)
+                if (planar && texture.surface.dim != 4 && use.view_class.dim == abi::ViewDim::D2 &&
+                    !use.view_class.msaa && !use.view_class.snorm_rgb10() && !use.comparison && !use.gather &&
+                    !use.half_offset && !use.lod_query && !use.explicit_volume_lod && !minor)
                     found |= kUsePlainSampler;
             } else {
                 const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim <= 1 &&
-                    use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
-                resolved = resources.resolve_sampler(words, linear, use.comparison, is_int, can_soft_border, view_swizzle,
-                                                     sampler_border(s, vertex, use, bound, view_swizzle),
-                                                     !bound || border_exact(texture.surface.format, v_fmt), v_fmt,
-                                                     mipmapped);
+                                             use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
+                resolved =
+                    resources.resolve_sampler(words, linear, use.comparison, is_int, can_soft_border, view_swizzle,
+                                              sampler_border(s, vertex, use, bound, view_swizzle),
+                                              !bound || border_exact(texture.surface.format, v_fmt), v_fmt, mipmapped);
             }
             Resources::Sampler *cached = nullptr;
             const bool custom = (resolved.key.flags & 0x38u) == 0x38u;
@@ -3918,23 +4108,27 @@ struct Raster::Impl {
             }
             if (!cached) {
                 cached = &resources.sampler_fast(resolved.key);
-                if (!custom) fast_samp_memo[samp_memo_index(resolved.key)] =
-                    {resolved.key.w0, resolved.key.w1, resolved.key.flags, cached};
+                if (!custom)
+                    fast_samp_memo[samp_memo_index(resolved.key)] = {resolved.key.w0, resolved.key.w1,
+                                                                     resolved.key.flags, cached};
             }
             tex_out.back().sampler = cached->handle;
             if (push_descriptors) rec.sampler_slot = use.record_index;
             else {
-                rec.sampler_slot = r.use_slot(abi::kBindlessSamplerBinding,cached->bindless_slot);
+                rec.sampler_slot = r.use_slot(abi::kBindlessSamplerBinding, cached->bindless_slot);
                 if (rec.sampler_slot == Bindings::kInvalidSlot)
-                    rec.sampler_slot = device.descriptors().acquire_sampler_slot(cached->handle,r,&cached->bindless_slot);
+                    rec.sampler_slot =
+                        device.descriptors().acquire_sampler_slot(cached->handle, r, &cached->bindless_slot);
             }
             if (soft_compare || (use.comparison && use.view_class.dim == abi::ViewDim::D2Array))
                 rec.map[2] |= ((words[0] >> 26 & 7u) + 1u) << abi::kTexMapCompareShift;
             if (resolved.soft_border || soft_compare) {
                 found |= kUseSoftBorder;
                 const auto mode = words[0], x = mode & 7, y = mode >> 3 & 7;
-                // Bit 6 holds the magnification filter and bit 9 the minification one, which the shader swaps in above LOD 0.
-                rec.map[0] |= (x | (y<<3) | ((mode>>9 & 1)<<6) | ((mode>>17 & 3)<<7) | ((mode>>12 & 1)<<9)) << 8;
+                // Bit 6 holds the magnification filter and bit 9 the minification one, which the shader swaps in above
+                // LOD 0.
+                rec.map[0] |=
+                    (x | (y << 3) | ((mode >> 9 & 1) << 6) | ((mode >> 17 & 3) << 7) | ((mode >> 12 & 1) << 9)) << 8;
                 if (!use.half_offset) rec.map[1] |= lod_limits << abi::kTexMapLodLimitsShift;
                 const auto border = sampler_border(s, vertex, use, bound, view_swizzle);
                 std::memcpy(rec.border, border.data(), sizeof rec.border);
@@ -3942,33 +4136,34 @@ struct Raster::Impl {
         }
     }
     // Four words of image slots, then three of sampler slots.
-    using PushedTextures = std::array<uint32_t,7>;
+    using PushedTextures = std::array<uint32_t, 7>;
     static PushedTextures pack_textures(std::span<const abi::TextureRecord> textures) {
         PushedTextures words{};
-        constexpr uint32_t mask = (1u << abi::kPushSamplerBits)-1;
+        constexpr uint32_t mask = (1u << abi::kPushSamplerBits) - 1;
         for (size_t i = 0; i < textures.size(); ++i) {
-            words[i/2] |= textures[i].image_slot << (16*(i%2));
-            words[4 + i/3] |= (textures[i].sampler_slot & mask) << (abi::kPushSamplerBits*(i%3));
+            words[i / 2] |= textures[i].image_slot << (16 * (i % 2));
+            words[4 + i / 3] |= (textures[i].sampler_slot & mask) << (abi::kPushSamplerBits * (i % 3));
         }
         return words;
     }
     static void push_textures(abi::PushConstants &push, const PushedTextures &words) {
-        push.compute_stage = {words[0],words[1]};
-        push.job_records = {words[2],words[3]};
+        push.compute_stage = {words[0], words[1]};
+        push.job_records = {words[2], words[3]};
         push.copy_image_slot = words[4];
         push.reserved[0] = words[5];
         push.reserved[1] = words[6];
     }
-    static void copy_inline_blocks(std::byte *dest, const Binding *blocks, const abi::StageCapabilities &caps, uint32_t mask) {
-        for (; mask; mask &= mask-1) {
+    static void copy_inline_blocks(std::byte *dest, const Binding *blocks, const abi::StageCapabilities &caps,
+                                   uint32_t mask) {
+        for (; mask; mask &= mask - 1) {
             const unsigned i = std::countr_zero(mask);
             const auto &block = blocks[i];
-            const uint32_t size = caps.block_entries[i]*16;
-            const uint32_t bytes = std::min(block.size,size);
-            const auto *src = block.addr && bytes ? mapped_memory(block.addr,bytes) : nullptr;
+            const uint32_t size = caps.block_entries[i] * 16;
+            const uint32_t bytes = std::min(block.size, size);
+            const auto *src = block.addr && bytes ? mapped_memory(block.addr, bytes) : nullptr;
             const uint32_t copied = src ? bytes : 0;
-            if (copied) std::memcpy(dest,src,copied);
-            if (copied < size) std::memset(dest+copied,0,size-copied);
+            if (copied) std::memcpy(dest, src, copied);
+            if (copied < size) std::memset(dest + copied, 0, size - copied);
             dest += size;
         }
     }
@@ -3990,7 +4185,7 @@ struct Raster::Impl {
     // A stage's ALU constants, and where this command buffer already has them.
     AluWords find_alu(const State &s, unsigned st, uint32_t word_count) {
         AluWords alu;
-        alu.gen = alu_generation(s,st);
+        alu.gen = alu_generation(s, st);
         const bool comparable = last_alu_bda[st] && last_alu_count[st] == word_count;
         if (alu.gen && comparable && last_alu_gen[st] == alu.gen) {
             alu.staged = last_alu_bda[st];
@@ -4003,7 +4198,7 @@ struct Raster::Impl {
             for (unsigned i = 0; i < word_count; ++i) converted_alu[i] = __builtin_bswap32(raw[i]);
             words = converted_alu.data();
         }
-        alu.words = {words,word_count};
+        alu.words = {words, word_count};
         if (word_count > 64) {
             if (comparable && std::memcmp(last_alu_words[st].data(), words, word_count * sizeof(uint32_t)) == 0) {
                 last_alu_gen[st] = alu.gen;
@@ -4014,7 +4209,8 @@ struct Raster::Impl {
         alu.hash = word_count == 4 ? hash_u64_2(words) : hash_bytes_fast(words, word_count * sizeof(uint32_t));
         for (const auto &ac : alu_cache[st][alu.hash & 255u]) {
             if (ac.epoch != stage_dedup_epoch || ac.hash != alu.hash || ac.count != word_count ||
-                !same_u32_slice(ac.words.data(), words, word_count)) continue;
+                !same_u32_slice(ac.words.data(), words, word_count))
+                continue;
             alu.staged = last_alu_bda[st] = ac.bda;
             last_alu_count[st] = word_count;
             last_alu_gen[st] = alu.gen;
@@ -4028,7 +4224,7 @@ struct Raster::Impl {
         last_alu_count[st] = uint32_t(words.size());
         last_alu_gen[st] = alu.gen;
         if (words.size() > 64) {
-            std::ranges::copy(words,last_alu_words[st].begin());
+            std::ranges::copy(words, last_alu_words[st].begin());
             return;
         }
         auto &ac = pick_way(alu_cache[st][alu.hash & 255u], stage_dedup_epoch);
@@ -4036,33 +4232,33 @@ struct Raster::Impl {
         ac.hash = alu.hash;
         ac.count = uint32_t(words.size());
         ac.bda = address;
-        std::ranges::copy(words,ac.words.begin());
+        std::ranges::copy(words, ac.words.begin());
     }
     // Brings the ALU constants of the last draw's stage up to date, if its stage data can stay.
     bool move_alu(const State &s, const PipelineSlot &slot, unsigned st, const abi::StageCapabilities &caps) {
         auto &last = previous.stages[st];
         if (!caps.alu_vector_count) return true;
-        const uint64_t gen = alu_generation(s,st);
+        const uint64_t gen = alu_generation(s, st);
         if (gen && gen == last.alu_gen) return true;
         if (!slot.alu_pushed[st]) return false;
-        const uint32_t words = std::min(caps.alu_vector_count,256u) * 4;
-        auto alu = find_alu(s,st,words);
+        const uint32_t words = std::min(caps.alu_vector_count, 256u) * 4;
+        auto alu = find_alu(s, st, words);
         if (!alu.staged) {
             const auto upload = r.reserve_stage(words * sizeof(uint32_t));
             // The last stage data belongs to the command buffer that this one replaced.
             if (r.graphics_state_epoch() != staged_cb_epoch) return false;
-            std::memcpy(upload.bytes,alu.words.data(),alu.words.size_bytes());
+            std::memcpy(upload.bytes, alu.words.data(), alu.words.size_bytes());
             alu.staged = upload.address;
-            keep_alu(st,alu,upload.address);
+            keep_alu(st, alu, upload.address);
         }
         last.alu = abi::make_bda(alu.staged);
         last.alu_gen = gen;
         return true;
     }
-    abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps,
-                                  abi::StageData &data, std::span<const abi::TextureRecord> textures,
-                                  bool tex_soft_border = false, VkDeviceAddress ring_address = 0,
-                                  abi::InlineBlocks layout = {}, std::span<const uint32_t> adjusted_alu = {},
+    abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps, abi::StageData &data,
+                                  std::span<const abi::TextureRecord> textures, bool tex_soft_border = false,
+                                  VkDeviceAddress ring_address = 0, abi::InlineBlocks layout = {},
+                                  std::span<const uint32_t> adjusted_alu = {},
                                   std::span<const float> clip_plane_values = {}) {
         const uint64_t cb_epoch = r.graphics_state_epoch();
         const uint64_t batch = resources.current_batch();
@@ -4076,30 +4272,30 @@ struct Raster::Impl {
         };
         // Up to 32 individual blocks, plus ALU constants, block table, loops, texture
         // records and clip planes. Resolve every address before copying the table.
-        std::array<Payload,37> parts;
+        std::array<Payload, 37> parts;
         unsigned count = 0;
-        size_t size = sizeof(data)+layout.vectors*16;
+        size_t size = sizeof(data) + layout.vectors * 16;
         auto add = [&](abi::DeviceAddressWords &field, auto span, uint64_t ubo_key = 0) {
             if (span.empty()) return;
-            parts[count++] = {span.data(),span.size_bytes(),size,&field,ubo_key};
-            size += (span.size_bytes()+15) & ~size_t(15);
+            parts[count++] = {span.data(), span.size_bytes(), size, &field, ubo_key};
+            size += (span.size_bytes() + 15) & ~size_t(15);
         };
         auto &blocks = block_refs;
         const auto *regs = s.shader_regs;
         const unsigned stage_idx = vertex ? 0u : 1u;
         int alu_part_idx = -1;
         AluWords alu;
-        data.alu_vector_count = std::min(caps.alu_vector_count,256u);
+        data.alu_vector_count = std::min(caps.alu_vector_count, 256u);
         if (!adjusted_alu.empty()) {
             // Derived constants must not enter the guest register generation cache.
-            add(data.alu_constants,adjusted_alu);
+            add(data.alu_constants, adjusted_alu);
         } else if (data.alu_vector_count) {
-            alu = find_alu(s,stage_idx,data.alu_vector_count * 4);
+            alu = find_alu(s, stage_idx, data.alu_vector_count * 4);
             if (alu.staged) {
                 data.alu_constants = abi::make_bda(alu.staged);
             } else {
                 alu_part_idx = int(count);
-                add(data.alu_constants,alu.words);
+                add(data.alu_constants, alu.words);
             }
         }
         int blk_part_idx = -1;
@@ -4111,18 +4307,18 @@ struct Raster::Impl {
             blk_count = block_count;
             for (unsigned i = 0; i < block_count; ++i) blocks[i] = {};
             bool all_ubos_resolved = true;
-            for (uint32_t mask = refs; mask; mask &= mask-1) {
+            for (uint32_t mask = refs; mask; mask &= mask - 1) {
                 unsigned i = std::countr_zero(mask);
                 const auto &block = (vertex ? s.vertex_blocks : s.pixel_blocks)[i];
                 if (!block.addr) continue;
                 const bool ring = i == 15 && caps.uses_ring_read;
-                const auto limit = (ring ? caps.block_entries[i] : std::min(caps.block_entries[i],4096u)) * 16;
-                auto bsize = std::min(block.size,limit);
+                const auto limit = (ring ? caps.block_entries[i] : std::min(caps.block_entries[i], 4096u)) * 16;
+                auto bsize = std::min(block.size, limit);
                 if (!bsize) continue;
-                uint32_t tail_size = ring && regs ? std::min(regs->ring_tail.size,limit-bsize) : 0;
+                uint32_t tail_size = ring && regs ? std::min(regs->ring_tail.size, limit - bsize) : 0;
                 if (ring && ring_address && !tail_size) {
                     blocks[i].address = abi::make_bda(ring_address);
-                    blocks[i].vector_count = bsize/16;
+                    blocks[i].vector_count = bsize / 16;
                     continue;
                 }
                 const uint64_t ubo_key = (batch && !tail_size) ? ((uint64_t(block.addr) << 32) | bsize) : 0;
@@ -4144,28 +4340,28 @@ struct Raster::Impl {
                 if (bytes) {
                     all_ubos_resolved = false;
                     if (tail_size) {
-                        auto *tail = mapped_memory(regs->ring_tail.addr,tail_size);
+                        auto *tail = mapped_memory(regs->ring_tail.addr, tail_size);
                         if (!tail) throw std::invalid_argument("unmapped geometry ring tail");
-                        wrapped_ring.assign(bytes,bytes+bsize);
-                        wrapped_ring.insert(wrapped_ring.end(),tail,tail+tail_size);
-                        add(blocks[i].address,std::span(wrapped_ring));
+                        wrapped_ring.assign(bytes, bytes + bsize);
+                        wrapped_ring.insert(wrapped_ring.end(), tail, tail + tail_size);
+                        add(blocks[i].address, std::span(wrapped_ring));
                     } else {
-                        add(blocks[i].address,std::span(bytes,bsize),ubo_key);
+                        add(blocks[i].address, std::span(bytes, bsize), ubo_key);
                     }
-                    blocks[i].vector_count = (bsize+tail_size+15)/16;
+                    blocks[i].vector_count = (bsize + tail_size + 15) / 16;
                 }
             }
             bool blk_hit = false;
             if (all_ubos_resolved && block_count <= 16) {
                 const size_t nbytes = block_count * sizeof(abi::BlockRef);
-                const uint64_t bh = block_count == 1 ? hash_u64_2(blocks.data()) : hash_bytes_fast(blocks.data(), nbytes);
+                const uint64_t bh =
+                    block_count == 1 ? hash_u64_2(blocks.data()) : hash_bytes_fast(blocks.data(), nbytes);
                 auto &bset = block_ref_cache[bh & 255u];
                 for (unsigned w = 0; w < 2u; ++w) {
                     auto &bc = bset[w];
                     if (bc.epoch == stage_dedup_epoch && bc.hash == bh && bc.count == block_count &&
                         same_u32_slice(reinterpret_cast<const uint32_t *>(bc.blocks.data()),
-                                       reinterpret_cast<const uint32_t *>(blocks.data()),
-                                       uint32_t(nbytes / 4))) {
+                                       reinterpret_cast<const uint32_t *>(blocks.data()), uint32_t(nbytes / 4))) {
                         data.blocks = abi::make_bda(bc.addr);
                         blk_hit = true;
                         break;
@@ -4178,16 +4374,16 @@ struct Raster::Impl {
             }
             if (!blk_hit) {
                 blk_part_idx = int(count);
-                add(data.blocks,std::span(blocks).first(block_count));
+                add(data.blocks, std::span(blocks).first(block_count));
             }
         }
         if (regs) {
             data.bool_mask = vertex ? regs->vs_bools : regs->ps_bools;
-            if (vertex) std::copy_n(regs->step_rates,2,data.step_rates);
+            if (vertex) std::copy_n(regs->step_rates, 2, data.step_rates);
             auto *loops = vertex ? regs->vs_loops : regs->ps_loops;
-            if (caps.uses_flow_constants && loops) add(data.loops,std::span(loops,32));
+            if (caps.uses_flow_constants && loops) add(data.loops, std::span(loops, 32));
         }
-        if (vertex) add(data.clip_planes,clip_plane_values);
+        if (vertex) add(data.clip_planes, clip_plane_values);
         int tex_part_idx = -1;
         int tex_cache_slot = -1;
         uint64_t tex_cache_hash = 0;
@@ -4206,10 +4402,14 @@ struct Raster::Impl {
                     th *= 0xBF58476D1CE4E5B9ull;
                     th ^= th >> 29;
                     auto &tc = tex_rec_cache[th & 255u];
-                    if (tc.epoch == stage_dedup_epoch && tc.hash == th && tc.count == textures.size() && !tc.soft_border) {
+                    if (tc.epoch == stage_dedup_epoch && tc.hash == th && tc.count == textures.size() &&
+                        !tc.soft_border) {
                         bool same = true;
                         for (size_t i = 0; i < textures.size(); ++i)
-                            if (tc.slot_pairs[i] != cur_slot_pairs[i]) { same = false; break; }
+                            if (tc.slot_pairs[i] != cur_slot_pairs[i]) {
+                                same = false;
+                                break;
+                            }
                         if (same) {
                             data.textures = abi::make_bda(tc.addr);
                             tex_hit = true;
@@ -4223,8 +4423,8 @@ struct Raster::Impl {
                     const size_t nbytes = textures.size_bytes();
                     const uint64_t th = hash_bytes_fast(textures.data(), nbytes);
                     auto &tc = tex_rec_cache[th & 255u];
-                    if (tc.epoch == stage_dedup_epoch && tc.hash == th && tc.count == textures.size() && tc.soft_border &&
-                        std::memcmp(tc.recs.data(), textures.data(), nbytes) == 0) {
+                    if (tc.epoch == stage_dedup_epoch && tc.hash == th && tc.count == textures.size() &&
+                        tc.soft_border && std::memcmp(tc.recs.data(), textures.data(), nbytes) == 0) {
                         data.textures = abi::make_bda(tc.addr);
                         tex_hit = true;
                     } else {
@@ -4235,7 +4435,7 @@ struct Raster::Impl {
             }
             if (!tex_hit) {
                 tex_part_idx = int(count);
-                add(data.textures,textures);
+                add(data.textures, textures);
             }
         }
         if (count == 0 && !layout.mask) {
@@ -4272,10 +4472,10 @@ struct Raster::Impl {
                 auto &ue = pick_way(ubo_cache[uh], ubo_cache_epoch);
                 ue = {ubo_cache_epoch, part.ubo_key, addr};
                 ubo_active_slots[ubo_active_count++] = uint16_t(uh * 2 + (&ue != &ubo_cache[uh][0]));
-                ubo_range_lo = std::min<uint64_t>(ubo_range_lo,part.ubo_key >> 32);
-                ubo_range_hi = std::max<uint64_t>(ubo_range_hi,(part.ubo_key >> 32) + uint32_t(part.ubo_key));
+                ubo_range_lo = std::min<uint64_t>(ubo_range_lo, part.ubo_key >> 32);
+                ubo_range_hi = std::max<uint64_t>(ubo_range_hi, (part.ubo_key >> 32) + uint32_t(part.ubo_key));
             }
-            if (int(pi) == alu_part_idx) keep_alu(stage_idx,alu,addr);
+            if (int(pi) == alu_part_idx) keep_alu(stage_idx, alu, addr);
             if (int(pi) == blk_part_idx && blk_cache_slot >= 0 && blk_count <= 16) {
                 auto &bc = pick_way(block_ref_cache[size_t(blk_cache_slot)], stage_dedup_epoch);
                 bc.epoch = stage_dedup_epoch;
@@ -4295,15 +4495,16 @@ struct Raster::Impl {
                 else std::memcpy(tc.recs.data(), textures.data(), textures.size_bytes());
             }
         }
-        std::memcpy(upload.bytes,&data,sizeof(data));
+        std::memcpy(upload.bytes, &data, sizeof(data));
         for (const auto &part : payloads) {
-            auto dest = upload.bytes+part.offset;
-            std::memcpy(dest,part.source,part.size);
+            auto dest = upload.bytes + part.offset;
+            std::memcpy(dest, part.source, part.size);
             const auto padding = -part.size & 15;
-            if (padding) std::memset(dest+part.size,0,padding);
+            if (padding) std::memset(dest + part.size, 0, padding);
         }
         if (layout.mask) {
-            copy_inline_blocks(upload.bytes+sizeof(data),vertex ? s.vertex_blocks : s.pixel_blocks,caps,layout.mask);
+            copy_inline_blocks(upload.bytes + sizeof(data), vertex ? s.vertex_blocks : s.pixel_blocks, caps,
+                               layout.mask);
         } else {
             const uint64_t sh = hash_stage_data(data);
             auto &sc = pick_way(stage_data_cache[stage_idx][sh & 255u], stage_dedup_epoch);
@@ -4315,9 +4516,9 @@ struct Raster::Impl {
         return abi::make_bda(upload.address);
     }
 
-    void capture_vertices(const State &s, std::span<const uint32_t> vertices, uint32_t per,
-                          uint32_t instances, uint32_t first_instance,
-                          const Recorder::ImmutableSlice &ring = {}, Recorder::ImmutableSlice *produced = nullptr) {
+    void capture_vertices(const State &s, std::span<const uint32_t> vertices, uint32_t per, uint32_t instances,
+                          uint32_t first_instance, const Recorder::ImmutableSlice &ring = {},
+                          Recorder::ImmutableSlice *produced = nullptr) {
         if (vertices.empty() || !instances) return;
         process_host_invalidations();
         const auto &regs = *s.shader_regs;
@@ -4327,16 +4528,16 @@ struct Raster::Impl {
         const auto mask = kernel.recipe.active_stream_mask;
         if (!mask) return;
         const uint32_t host_only = stream.emit_flags ? 2u : 0u;
-        std::array<uint32_t,4> sizes{}, strides{};
+        std::array<uint32_t, 4> sizes{}, strides{};
         uint64_t stride_sum = 0;
         for (unsigned i = 0; i < 4; ++i) {
             sizes[i] = stream.buffers[i].size;
             strides[i] = stream.buffers[i].stride;
             if (mask & (1u << i)) stride_sum += strides[i];
         }
-        const auto plan = plan_stream_capture(mask,uint64_t(vertices.size())*instances,per,sizes,strides,
-                                              {stream.written[0],stream.written[1],stream.written[2],stream.written[3]},
-                                              host_only);
+        const auto plan = plan_stream_capture(
+            mask, uint64_t(vertices.size()) * instances, per, sizes, strides,
+            {stream.written[0], stream.written[1], stream.written[2], stream.written[3]}, host_only);
         stream.primitives_needed += plan.primitives_needed;
         if (!plan.vertex_count) return;
         const uint32_t input_words = regs.ring_stage == RingStage::Geometry ? 8 : 4;
@@ -4348,22 +4549,24 @@ struct Raster::Impl {
                 const auto &layout = kernel.exports[i];
                 const uint32_t stride = plan.stride[i], width = std::bit_width(layout.words);
                 if (!stride || width <= stride) continue;
-                if (plan.vertex_count > (2u << 20) / std::max<uint64_t>(input_words,stride_sum + width - stride)) continue;
+                if (plan.vertex_count > (2u << 20) / std::max<uint64_t>(input_words, stride_sum + width - stride))
+                    continue;
                 capture_stride[i] = width;
                 stride_sum += width - stride;
             }
         }
-        const size_t batch_capacity = (2u << 20) / std::max<uint64_t>(input_words,stride_sum);
+        const size_t batch_capacity = (2u << 20) / std::max<uint64_t>(input_words, stride_sum);
         const size_t max_batch = batch_capacity / per * per;
         if (!max_batch) throw std::invalid_argument("stream capture stride exceeds batch");
         const auto max_vertex = *std::ranges::max_element(vertices);
         for (size_t first = 0; first < plan.vertex_count;) {
-            const uint32_t n = std::min<size_t>(plan.vertex_count-first,max_batch);
+            const uint32_t n = std::min<size_t>(plan.vertex_count - first, max_batch);
             auto &inputs = capture_inputs_scratch;
-            inputs.resize(size_t(n)*input_words);
+            inputs.resize(size_t(n) * input_words);
             for (uint32_t i = 0; i < n; ++i) {
-                auto *row = inputs.data()+size_t(i)*input_words;
-                const uint32_t vertex = vertices[(first+i)%vertices.size()], instance = first_instance+(first+i)/vertices.size();
+                auto *row = inputs.data() + size_t(i) * input_words;
+                const uint32_t vertex = vertices[(first + i) % vertices.size()],
+                               instance = first_instance + (first + i) / vertices.size();
                 row[0] = vertex;
                 row[1] = regs.step_rates[0] ? instance / regs.step_rates[0] : 0;
                 row[2] = regs.step_rates[1] ? instance / regs.step_rates[1] : 0;
@@ -4371,41 +4574,44 @@ struct Raster::Impl {
                 if (regs.ring_stage == RingStage::Copy) row[0] *= regs.geometry->vertex_stride;
                 if (regs.ring_stage == RingStage::Geometry) {
                     const auto stride = regs.geometry->input.stride, slots = regs.primitive_vertices;
-                    const uint32_t base = vertex*stride*slots;
+                    const uint32_t base = vertex * stride * slots;
                     row[0] = base;
-                    row[1] = base+(slots > 1 ? stride : 0);
-                    row[2] = regs.primitive_base+vertex;
-                    row[3] = base+(slots > 2 ? 2*stride : 0);
-                    for (unsigned slot = 3; slot < slots; ++slot) row[slot+1] = base+slot*stride;
+                    row[1] = base + (slots > 1 ? stride : 0);
+                    row[2] = regs.primitive_base + vertex;
+                    row[3] = base + (slots > 2 ? 2 * stride : 0);
+                    for (unsigned slot = 3; slot < slots; ++slot) row[slot + 1] = base + slot * stride;
                 }
             }
             StreamCaptureTarget target{};
             target.active_mask = plan.active_mask;
             target.stride = capture_stride;
-            std::array<TextureSpan,4> ranges{};
-            std::array<uint8_t *,4> dest{};
+            std::array<TextureSpan, 4> ranges{};
+            std::array<uint8_t *, 4> dest{};
             uint32_t total = 0;
             for (unsigned i = 0; i < 4; ++i) {
                 target.start[i] = total;
-                const uint32_t words = n*target.stride[i];
+                const uint32_t words = n * target.stride[i];
                 if (!words) continue;
                 total += words;
                 target.written_words[i] = stream.written[i];
                 if (host_only & (1u << i)) {
-                    if (uint64_t(stream.written[i])+words > stream.emit_flags->size())
+                    if (uint64_t(stream.written[i]) + words > stream.emit_flags->size())
                         throw std::invalid_argument("geometry marker range");
                     continue;
                 }
-                const uint64_t address = uint64_t(stream.buffers[i].addr)+4ull*stream.written[i];
-                const uint32_t span = std::min(sizes[i]/4 - stream.written[i], (n-1)*plan.stride[i] + target.stride[i]);
-                if (!stream.buffers[i].addr || address+4ull*span > (1ull << 32) ||
-                    !(dest[i] = mapped_memory(address,4*span)))
+                const uint64_t address = uint64_t(stream.buffers[i].addr) + 4ull * stream.written[i];
+                const uint32_t span =
+                    std::min(sizes[i] / 4 - stream.written[i], (n - 1) * plan.stride[i] + target.stride[i]);
+                if (!stream.buffers[i].addr || address + 4ull * span > (1ull << 32) ||
+                    !(dest[i] = mapped_memory(address, 4 * span)))
                     throw std::invalid_argument("unmapped stream capture output");
-                ranges[i] = {uint32_t(address),4*span};
+                ranges[i] = {uint32_t(address), 4 * span};
                 target.guest_address[i] = stream.buffers[i].addr;
             }
-            const bool resident = !host_only && target.stride == plan.stride &&
-                std::ranges::none_of(ranges,[&](auto span) { return span.size && resources.stream_target_overlap(span); });
+            const bool resident =
+                !host_only && target.stride == plan.stride && std::ranges::none_of(ranges, [&](auto span) {
+                    return span.size && resources.stream_target_overlap(span);
+                });
             const auto overwrites_fetch = [&] {
                 if (pending_stream_reads.empty()) return false;
                 for (size_t i = 0; i < ranges.size(); ++i) {
@@ -4417,23 +4623,25 @@ struct Raster::Impl {
                 return false;
             };
             const auto samples_target = [&](const auto &use) {
-                return s.vertex_texture_set[use.texture_unit] && samples_pending(s.vertex_textures[use.texture_unit].surface);
+                return s.vertex_texture_set[use.texture_unit] &&
+                       samples_pending(s.vertex_textures[use.texture_unit].surface);
             };
-            if (!resident || (!pending.empty() && (overwrites_fetch() ||
-                std::ranges::any_of(kernel.recipe.textures, samples_target)))) flush();
+            if (!resident || (!pending.empty() &&
+                              (overwrites_fetch() || std::ranges::any_of(kernel.recipe.textures, samples_target))))
+                flush();
             if (!resident) resources.materialize_stream(ranges);
             if (regs.ring_stage == RingStage::Geometry && !ring.owner) {
                 const auto &input = s.vertex_blocks[15];
-                resources.materialize_stream_outputs(std::array{TextureSpan{input.addr,input.size},
-                    TextureSpan{regs.ring_tail.addr,regs.ring_tail.size}});
+                resources.materialize_stream_outputs(std::array{TextureSpan{input.addr, input.size},
+                                                                TextureSpan{regs.ring_tail.addr, regs.ring_tail.size}});
             }
             auto &contents = capture_contents_scratch;
-            const size_t capture_bytes = size_t(total)*4;
+            const size_t capture_bytes = size_t(total) * 4;
             if (!resident) {
-                contents.assign(capture_bytes,0);
+                contents.assign(capture_bytes, 0);
                 for (unsigned i = 0; i < 4; ++i)
                     if (dest[i] && target.stride[i] == plan.stride[i])
-                        std::memcpy(contents.data()+4*target.start[i],dest[i],ranges[i].size);
+                        std::memcpy(contents.data() + 4 * target.start[i], dest[i], ranges[i].size);
             }
             AttachmentSet empty_att{};
             auto &capture_textures = capture_textures_scratch;
@@ -4445,43 +4653,48 @@ struct Raster::Impl {
             sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
             vs_tex_records.resize(kernel.recipe.textures.size());
             capture_uses.resize(kernel.recipe.textures.size());
-            texture_records(s,true,kernel.recipe.textures,capture_uses,empty_att,vs_tex_records,capture_textures,false,&capture_images);
-            const bool cap_soft = std::ranges::any_of(capture_uses,[](uint8_t found) { return found & kUseSoftBorder; });
+            texture_records(s, true, kernel.recipe.textures, capture_uses, empty_att, vs_tex_records, capture_textures,
+                            false, &capture_images);
+            const bool cap_soft =
+                std::ranges::any_of(capture_uses, [](uint8_t found) { return found & kUseSoftBorder; });
             abi::PushConstants push{};
             abi::StageData cap_stage{};
             push.base_vertex = std::bit_cast<int32_t>(regs.base_vertex);
             push.start_instance = regs.start_instance;
-            const auto *layout = kernel.attribute_semantics.empty() ? nullptr :
-                fetch_inputs.decode(s,shader_bytes,shader_bytes.key(resources.current_batch()));
-            fetch_records(r,resources,fetch_inputs,layout,s,kernel,max_vertex,push,first_instance+instances,fetch_rec_cache,0,
-                          [&](const GeometryKey &key, auto bytes) {
-                              if (reads_pending({key.address,key.size})) flush();
-                              return resources.geometry_data(key,bytes);
+            const auto *layout =
+                kernel.attribute_semantics.empty()
+                    ? nullptr
+                    : fetch_inputs.decode(s, shader_bytes, shader_bytes.key(resources.current_batch()));
+            fetch_records(r, resources, fetch_inputs, layout, s, kernel, max_vertex, push, first_instance + instances,
+                          fetch_rec_cache, 0, [&](const GeometryKey &key, auto bytes) {
+                              if (reads_pending({key.address, key.size})) flush();
+                              return resources.geometry_data(key, bytes);
                           });
             for (const auto &texture : capture_textures) {
-                r.queue_image_access(capture_images[texture.view.batch_idx],texture.view.range,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                r.queue_image_access(capture_images[texture.view.batch_idx], texture.view.range,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             }
             r.flush_barriers();
             if (ring.owner) r.retain(ring.owner);
-            push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft,ring.slice.address);
-            auto in = r.upload_data(std::as_bytes(std::span(inputs)),16);
+            push.compute_stage = stage(s, true, kernel.caps, cap_stage, vs_tex_records, cap_soft, ring.slice.address);
+            auto in = r.upload_data(std::as_bytes(std::span(inputs)), 16);
             Recorder::BufferSlice capture;
             // Only a complete, contiguous stream zero can serve as the next stage's ring.
             const bool complete = produced && n == plan.vertex_count && ranges[0].size && !(ranges[0].size & 15) &&
                                   ranges[0].size == stream.buffers[0].size;
             // In-place transforms must finish reading every source vertex before publishing any output.
-            const bool scratch = !std::has_single_bit(plan.active_mask) ||
-                std::ranges::any_of(s.attrib_buffers,[&](const Binding &b) {
-                    return b.size && overlaps({b.addr,b.size},ranges[std::countr_zero(plan.active_mask)]);
+            const bool scratch =
+                !std::has_single_bit(plan.active_mask) || std::ranges::any_of(s.attrib_buffers, [&](const Binding &b) {
+                    return b.size && overlaps({b.addr, b.size}, ranges[std::countr_zero(plan.active_mask)]);
                 });
             bool markers = false;
             for (unsigned i = 0; i < 4; ++i) markers |= ranges[i].size && !kernel.exports[i].words;
             uint32_t marker_offset = 0;
-            std::array<Recorder::BufferSlice,4> outputs{};
+            std::array<Recorder::BufferSlice, 4> outputs{};
             auto copy_stream = [&](unsigned i, bool publish) {
                 const auto &dst = outputs[i];
-                VkBufferCopy copies[2]{{dst.offset,4ull*target.start[i],ranges[i].size}};
+                VkBufferCopy copies[2]{{dst.offset, 4ull * target.start[i], ranges[i].size}};
                 if (markers) {
                     copies[1] = copies[0];
                     copies[1].srcOffset += resources.stream_marker_offset(ranges[i]);
@@ -4489,22 +4702,25 @@ struct Raster::Impl {
                 }
                 if (publish) {
                     for (unsigned j = 0; j < i; ++j)
-                        if (overlaps(ranges[i],ranges[j])) { resources.stream_barrier(); break; }
-                    for (auto &copy : copies) std::swap(copy.srcOffset,copy.dstOffset);
+                        if (overlaps(ranges[i], ranges[j])) {
+                            resources.stream_barrier();
+                            break;
+                        }
+                    for (auto &copy : copies) std::swap(copy.srcOffset, copy.dstOffset);
                 }
-                vkCmdCopyBuffer(r.commands(),publish ? capture.buffer : dst.buffer,publish ? dst.buffer : capture.buffer,
-                                markers ? 2 : 1,copies);
+                vkCmdCopyBuffer(r.commands(), publish ? capture.buffer : dst.buffer,
+                                publish ? dst.buffer : capture.buffer, markers ? 2 : 1, copies);
             };
             if (resident) {
-                resources.prepare_stream_buffers(stream.buffers,ranges,markers);
+                resources.prepare_stream_buffers(stream.buffers, ranges, markers);
                 if (scratch) {
-                    capture = resources.stream_scratch(capture_bytes*(markers ? 2 : 1));
+                    capture = resources.stream_scratch(capture_bytes * (markers ? 2 : 1));
                     if (markers) marker_offset = capture_bytes;
                 }
                 for (unsigned i = 0; i < 4; ++i) {
                     if (!ranges[i].size) continue;
-                    outputs[i] = resources.stream_output(ranges[i],complete && !i ? &produced->owner : nullptr);
-                    if (scratch) copy_stream(i,false);
+                    outputs[i] = resources.stream_output(ranges[i], complete && !i ? &produced->owner : nullptr);
+                    if (scratch) copy_stream(i, false);
                     else {
                         capture = outputs[i];
                         if (markers) marker_offset = resources.stream_marker_offset(ranges[i]);
@@ -4513,86 +4729,88 @@ struct Raster::Impl {
                 if (scratch) resources.stream_barrier();
                 if (complete) produced->slice = outputs[0];
             } else if (complete) {
-                *produced = r.immutable_data(std::as_bytes(std::span(contents)),16);
+                *produced = r.immutable_data(std::as_bytes(std::span(contents)), 16);
                 r.retain(produced->owner);
                 capture = produced->slice;
             } else {
-                capture = r.upload_data(std::as_bytes(std::span(contents)),16);
+                capture = r.upload_data(std::as_bytes(std::span(contents)), 16);
             }
             auto &dispatch = capture_dispatch;
-            pack_stream_capture_dispatch(dispatch,mask,n,input_words,in.address,capture.address,target);
-            dispatch.job.reserved[0] = marker_offset/4;
+            pack_stream_capture_dispatch(dispatch, mask, n, input_words, in.address, capture.address, target);
+            dispatch.job.reserved[0] = marker_offset / 4;
             if (!dispatch.recipe.error.empty()) throw std::invalid_argument(dispatch.recipe.error);
             for (const auto &output : dispatch.recipe.publication_ranges) {
                 const auto i = output.stream_index;
                 if (i >= ranges.size() || output.guest_address != ranges[i].addr ||
-                    output.capture_offset_bytes > capture_bytes || output.size_bytes > capture_bytes-output.capture_offset_bytes ||
-                    output.size_bytes != 4ull*n*target.stride[i] ||
+                    output.capture_offset_bytes > capture_bytes ||
+                    output.size_bytes > capture_bytes - output.capture_offset_bytes ||
+                    output.size_bytes != 4ull * n * target.stride[i] ||
                     (dest[i] && target.stride[i] == plan.stride[i] && output.size_bytes != ranges[i].size))
                     throw std::invalid_argument("stream capture publication range");
             }
-            push.job_records = upload(r,std::span(&dispatch.job,1));
+            push.job_records = upload(r, std::span(&dispatch.job, 1));
             r.retain(program);
             auto cmd = r.bind_compute({});
             if (!capture_textures.empty()) resources.retain_samplers();
-            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,program->pipeline->handle);
-            vkCmdPushConstants(cmd,device.descriptors().compute,Bindings::stages,0,sizeof(push),&push);
-            vkCmdDispatch(cmd,dispatch.recipe.group_count[0],dispatch.recipe.group_count[1],dispatch.recipe.group_count[2]);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, program->pipeline->handle);
+            vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages, 0, sizeof(push), &push);
+            vkCmdDispatch(cmd, dispatch.recipe.group_count[0], dispatch.recipe.group_count[1],
+                          dispatch.recipe.group_count[2]);
             texture_scope.finish();
             capture_images.clear();
             if (resident) {
                 resources.stream_barrier();
                 for (const auto &output : dispatch.recipe.publication_ranges) {
                     const auto i = output.stream_index;
-                    if (scratch) copy_stream(i,true);
-                    resources.stream_written(ranges[i],plan.stride[i],kernel.exports[i].words);
-                    stream.written[i] += n*plan.stride[i];
+                    if (scratch) copy_stream(i, true);
+                    resources.stream_written(ranges[i], plan.stride[i], kernel.exports[i].words);
+                    stream.written[i] += n * plan.stride[i];
                 }
                 if (scratch) resources.stream_barrier();
-                stream.primitives_written += n/per;
+                stream.primitives_written += n / per;
                 first += n;
                 continue;
             }
-            auto result = r.readback_storage(capture,contents.size(),ReadbackReason::StreamOut);
+            auto result = r.readback_storage(capture, contents.size(), ReadbackReason::StreamOut);
             for (const auto &output : dispatch.recipe.publication_ranges) {
                 const auto i = output.stream_index;
                 auto *data = dest[i];
                 if (host_only & (1u << i))
-                    data = reinterpret_cast<uint8_t *>(stream.emit_flags->data()+output.cursor_offset_words);
-                const auto *source = result.data()+output.capture_offset_bytes;
+                    data = reinterpret_cast<uint8_t *>(stream.emit_flags->data() + output.cursor_offset_words);
+                const auto *source = result.data() + output.capture_offset_bytes;
                 if (target.stride[i] == plan.stride[i]) {
-                    std::memcpy(data,source,output.size_bytes);
+                    std::memcpy(data, source, output.size_bytes);
                 } else {
                     // Within a single export GX2 can pick either overlapping vertex.
                     // Publish high offsets first so the later vertex wins each tie.
                     auto words = kernel.exports[i].words;
-                    for (auto ends = kernel.exports[i].export_ends; ends; ends &= ends-1) {
+                    for (auto ends = kernel.exports[i].export_ends; ends; ends &= ends - 1) {
                         const uint64_t end = ends & -ends;
-                        auto lanes = words & (end | (end-1));
+                        auto lanes = words & (end | (end - 1));
                         words ^= lanes;
                         while (lanes) {
-                            const uint32_t offset = std::bit_width(lanes)-1;
+                            const uint32_t offset = std::bit_width(lanes) - 1;
                             lanes ^= uint64_t(1) << offset;
                             for (uint32_t v = 0; v < n; ++v) {
-                                const uint32_t dst = v*plan.stride[i]+offset;
-                                if (dst >= ranges[i].size/4) break;
-                                std::memcpy(data+4*dst,source+4*(v*target.stride[i]+offset),4);
+                                const uint32_t dst = v * plan.stride[i] + offset;
+                                if (dst >= ranges[i].size / 4) break;
+                                std::memcpy(data + 4 * dst, source + 4 * (v * target.stride[i] + offset), 4);
                             }
                         }
                     }
                 }
-                stream.written[i] += n*plan.stride[i];
+                stream.written[i] += n * plan.stride[i];
             }
             resources.reload_stream(ranges);
-            stream.primitives_written += n/per;
+            stream.primitives_written += n / per;
             first += n;
         }
     }
 
-    bool geometry_batch(const State &s, std::span<const uint32_t> vertices, unsigned instance,
-                        unsigned first_primitive, unsigned per, Binding input, Binding tail, Binding output) {
+    bool geometry_batch(const State &s, std::span<const uint32_t> vertices, unsigned instance, unsigned first_primitive,
+                        unsigned per, Binding input, Binding tail, Binding output) {
         const auto &g = *s.shader_regs->geometry;
-        const unsigned primitives = vertices.size()/per, max_emit = g.output.stride/g.vertex_stride;
+        const unsigned primitives = vertices.size() / per, max_emit = g.output.stride / g.vertex_stride;
         if (!gs_stage_scratch) gs_stage_scratch = std::make_unique<State>();
         State &stage = *gs_stage_scratch;
         stage = s;
@@ -4606,16 +4824,16 @@ struct Raster::Impl {
         StreamOut es;
         es.buffers[0] = input;
         regs.stream_out = &es;
-        const unsigned head = input.size/(4*input.stride);
+        const unsigned head = input.size / (4 * input.stride);
         Recorder::ImmutableSlice es_ring, gs_ring;
-        const bool contiguous = !tail.size && !overlaps({input.addr,input.size},{output.addr,output.size});
-        capture_vertices(stage,vertices.first(head),1,1,instance,{},contiguous ? &es_ring : nullptr);
-        if (es.written[0] != input.size/4) return false;
+        const bool contiguous = !tail.size && !overlaps({input.addr, input.size}, {output.addr, output.size});
+        capture_vertices(stage, vertices.first(head), 1, 1, instance, {}, contiguous ? &es_ring : nullptr);
+        if (es.written[0] != input.size / 4) return false;
         if (tail.size) {
             es.buffers[0] = tail;
             es.written[0] = 0;
-            capture_vertices(stage,vertices.subspan(head),1,1,instance);
-            if (es.written[0] != tail.size/4) return false;
+            capture_vertices(stage, vertices.subspan(head), 1, 1, instance);
+            if (es.written[0] != tail.size / 4) return false;
         }
 
         stage.vertex_shader = g.gs;
@@ -4628,26 +4846,27 @@ struct Raster::Impl {
         regs.primitive_base = first_primitive;
         regs.ring_tail = tail;
         regs.vs_borders = g.borders;
-        std::ranges::copy(g.blocks,stage.vertex_blocks);
-        std::ranges::copy(g.textures,stage.vertex_textures);
-        std::ranges::copy(g.texture_set,stage.vertex_texture_set);
-        std::memcpy(stage.vertex_samplers,g.samplers,sizeof(g.samplers));
+        std::ranges::copy(g.blocks, stage.vertex_blocks);
+        std::ranges::copy(g.textures, stage.vertex_textures);
+        std::ranges::copy(g.texture_set, stage.vertex_texture_set);
+        std::memcpy(stage.vertex_samplers, g.samplers, sizeof(g.samplers));
         stage.vertex_blocks[15] = input;
         StreamOut gs;
         auto &markers = gs_markers_scratch;
-        markers.assign(size_t(primitives)*max_emit, 0);
+        markers.assign(size_t(primitives) * max_emit, 0);
         gs.emit_flags = &markers;
         gs.buffers[0] = output;
-        gs.buffers[1] = {0,uint32_t(markers.size()*4),max_emit};
+        gs.buffers[1] = {0, uint32_t(markers.size() * 4), max_emit};
         regs.stream_out = &gs;
         auto &primitive_ids = gs_prim_ids_scratch;
         primitive_ids.resize(primitives);
-        std::iota(primitive_ids.begin(),primitive_ids.end(),0);
+        std::iota(primitive_ids.begin(), primitive_ids.end(), 0);
         const auto *stream = s.shader_regs->stream_out;
-        const bool aliases_output = stream && std::ranges::any_of(stream->buffers,[&](Binding buffer) {
-            return buffer.size && overlaps({buffer.addr,buffer.size},{output.addr,output.size});
-        });
-        capture_vertices(stage,primitive_ids,1,1,0,es_ring,aliases_output ? nullptr : &gs_ring);
+        const bool aliases_output =
+            stream && std::ranges::any_of(stream->buffers, [&](Binding buffer) {
+                return buffer.size && overlaps({buffer.addr, buffer.size}, {output.addr, output.size});
+            });
+        capture_vertices(stage, primitive_ids, 1, 1, 0, es_ring, aliases_output ? nullptr : &gs_ring);
         if (!gs.written[1]) return true;
         if (gs.written[1] != markers.size()) return false;
 
@@ -4656,10 +4875,10 @@ struct Raster::Impl {
         regs.vs_size = s.shader_regs->vs_size;
         regs.ps_size = s.shader_regs->ps_size;
         regs.vs_borders = s.shader_regs->vs_borders;
-        std::ranges::copy(s.vertex_blocks,stage.vertex_blocks);
-        std::ranges::copy(s.vertex_textures,stage.vertex_textures);
-        std::ranges::copy(s.vertex_texture_set,stage.vertex_texture_set);
-        std::memcpy(stage.vertex_samplers,s.vertex_samplers,sizeof(s.vertex_samplers));
+        std::ranges::copy(s.vertex_blocks, stage.vertex_blocks);
+        std::ranges::copy(s.vertex_textures, stage.vertex_textures);
+        std::ranges::copy(s.vertex_texture_set, stage.vertex_texture_set);
+        std::memcpy(stage.vertex_samplers, s.vertex_samplers, sizeof(s.vertex_samplers));
         stage.vertex_blocks[15] = output;
         regs.ring_stage = RingStage::Copy;
         if (g.primitive == 0 && regs.point_size != 0x00080008) {
@@ -4671,52 +4890,56 @@ struct Raster::Impl {
                 size >= limits.pointSizeRange[0] && size <= limits.pointSizeRange[1] &&
                 limits.pointSizeGranularity <= 1 && render_scale() == 1)
                 regs.native_point_size = size;
-            else
-                regs.points = true;
+            else regs.points = true;
         }
         regs.ring_tail = {};
         regs.stream_out = s.shader_regs->stream_out;
-        constexpr unsigned output_modes[]{1,3,6};
+        constexpr unsigned output_modes[]{1, 3, 6};
         for (size_t base = 0; base < markers.size(); base += max_emit) {
             unsigned first = 0;
-            for (unsigned i = 0; i < max_emit && markers[base+i]; ++i) {
-                if (markers[base+i] == 1 && i+1 < max_emit && markers[base+i+1]) continue;
-                draw(stage,output_modes[g.primitive],i+1-first,0,0,base+first,1,gs_ring);
-                first = i+1;
+            for (unsigned i = 0; i < max_emit && markers[base + i]; ++i) {
+                if (markers[base + i] == 1 && i + 1 < max_emit && markers[base + i + 1]) continue;
+                draw(stage, output_modes[g.primitive], i + 1 - first, 0, 0, base + first, 1, gs_ring);
+                first = i + 1;
             }
         }
         return true;
     }
 
-    void draw_geometry(const State &s, uint32_t mode, uint32_t count, uint32_t type,
-                       uint32_t address, uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate) {
+    void draw_geometry(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset,
+                       uint32_t instances, std::span<const uint8_t> immediate) {
         const auto &g = *s.shader_regs->geometry;
-        const uint32_t per = latte::geometry_arity(mode), in_item = g.input.stride*4, out_item = g.output.stride*4;
-        if (!per || !in_item || !out_item || !g.vertex_stride || g.output.stride%g.vertex_stride || g.primitive > 2)
+        const uint32_t per = latte::geometry_arity(mode), in_item = g.input.stride * 4, out_item = g.output.stride * 4;
+        if (!per || !in_item || !out_item || !g.vertex_stride || g.output.stride % g.vertex_stride || g.primitive > 2)
             throw std::invalid_argument("geometry primitive or ring strides");
-        const unsigned in_slots = g.input.size/in_item, out_slots = g.output.size/out_item;
+        const unsigned in_slots = g.input.size / in_item, out_slots = g.output.size / out_item;
         if (in_slots < per || !out_slots) throw std::invalid_argument("geometry ring capacity");
         const bool restart = (address || !immediate.empty()) && s.primitive_restart_enable;
-        const auto &raw = indices_for(converted,index_scratch,nullptr,1,count,type,address,immediate,restart ? 0 : offset,false);
+        const auto &raw = indices_for(converted, index_scratch, nullptr, 1, count, type, address, immediate,
+                                      restart ? 0 : offset, false);
         auto &vertices = gs_indices;
         vertices.clear();
-        if (restart) latte::restarted_geometry_vertices(raw.data,mode,s.primitive_restart,offset,vertices,index_scratch.run);
-        else latte::append_geometry_vertices(raw.data,mode,vertices);
+        if (restart)
+            latte::restarted_geometry_vertices(raw.data, mode, s.primitive_restart, offset, vertices,
+                                               index_scratch.run);
+        else latte::append_geometry_vertices(raw.data, mode, vertices);
         unsigned in_slot = 0, out_slot = 0;
         for (unsigned instance = 0; instance < instances; ++instance) {
             for (size_t first = 0; first < vertices.size();) {
-                unsigned primitives = std::min<size_t>({(vertices.size()-first)/per,out_slots-out_slot,
-                    std::max(1u,(in_slots-in_slot)/per),(16u << 20)/std::max(per*in_item,out_item)});
+                unsigned primitives = std::min<size_t>({(vertices.size() - first) / per, out_slots - out_slot,
+                                                        std::max(1u, (in_slots - in_slot) / per),
+                                                        (16u << 20) / std::max(per * in_item, out_item)});
                 if (!primitives) throw std::invalid_argument("geometry ring batch capacity");
-                const unsigned n = primitives*per, head = std::min(n,in_slots-in_slot);
-                const Binding input{g.input.addr+in_slot*in_item,head*in_item,g.input.stride};
-                const Binding tail{g.input.addr,(n-head)*in_item,g.input.stride};
-                const Binding output{g.output.addr+out_slot*out_item,primitives*out_item,g.output.stride};
-                if (!geometry_batch(s,std::span(vertices).subspan(first,n),instance,first/per,per,input,tail,output))
+                const unsigned n = primitives * per, head = std::min(n, in_slots - in_slot);
+                const Binding input{g.input.addr + in_slot * in_item, head * in_item, g.input.stride};
+                const Binding tail{g.input.addr, (n - head) * in_item, g.input.stride};
+                const Binding output{g.output.addr + out_slot * out_item, primitives * out_item, g.output.stride};
+                if (!geometry_batch(s, std::span(vertices).subspan(first, n), instance, first / per, per, input, tail,
+                                    output))
                     throw std::invalid_argument("incomplete geometry ring capture");
                 first += n;
-                in_slot = (in_slot+n)%in_slots;
-                out_slot = (out_slot+primitives)%out_slots;
+                in_slot = (in_slot + n) % in_slots;
+                out_slot = (out_slot + primitives) % out_slots;
             }
         }
     }
@@ -4733,7 +4956,9 @@ struct Raster::Impl {
         note_pending_write(TextureSpan{surface.image, surface.image_size});
         if (surface.mipmap_size.raw) note_pending_write(TextureSpan{surface.mipmaps, surface.mipmap_size});
     }
-    std::function<void()> flush_first() { return [this] { flush(); }; }
+    std::function<void()> flush_first() {
+        return [this] { flush(); };
+    }
     void clear_target(const ImagePtr &image, VkImageSubresourceRange range, const VkClearValue &value, float scale) {
         const auto mip = range.baseMipLevel;
         const VkExtent2D extent{image->extent.width >> mip, image->extent.height >> mip};
@@ -4771,16 +4996,20 @@ struct Raster::Impl {
     void clear_depth(const Surface &surface, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) {
         if (!Resources::has_depth_plane(surface, layer)) return;
         auto layout = surface;
-        if (!(resources.supported_samples(resources.depth_format(layout.format), VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
-              (1u << std::min(uint32_t(layout.aa), 3u)))) layout.aa = 0;
+        if (!(resources.supported_samples(resources.depth_format(layout.format),
+                                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
+              (1u << std::min(uint32_t(layout.aa), 3u))))
+            layout.aa = 0;
         const uint32_t base_fmt = layout.format & 63;
         const bool full_clear = (mode & 3) == 3 || ((mode & 1) && (base_fmt == 5 || base_fmt == 0x0E));
         auto view = resources.depth(layout, layer, flush_first(), full_clear);
-        view.range.aspectMask = (((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) &
+        view.range.aspectMask =
+            (((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) &
             view.image->info.aspects;
         if (!view.range.aspectMask) return;
         VkClearValue value{};
-        value.depthStencil = {depth_clear_value(view.image->format, std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f)), stencil};
+        value.depthStencil = {
+            depth_clear_value(view.image->format, std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f)), stencil};
         clear(view.image, view.range, value, surface);
         resources.written(surface, 0, layer, true);
     }
@@ -4790,14 +5019,15 @@ struct Raster::Impl {
         if (!pending.empty() && render_scale() == 1 && from.image != to.image) {
             auto source = resources.drawn_color(from);
             const auto fits = [&](const Image &image) {
-                return size.width && size.height && size.width <= image.extent.width && size.height <= image.extent.height;
+                return size.width && size.height && size.width <= image.extent.width &&
+                       size.height <= image.extent.height;
             };
             if (source && !pending.empty() && source->info.samples != VK_SAMPLE_COUNT_1_BIT && !source->scaled &&
                 fits(*source) && size.width <= to.width && size.height <= to.height) {
                 auto dest = resources.color(to, 0, 0, flush_first());
                 const auto &image = dest.image;
-                if (!pending.empty() && image != source && !image->scaled && image->info.samples == VK_SAMPLE_COUNT_1_BIT &&
-                    image->format == source->format && fits(*image)) {
+                if (!pending.empty() && image != source && !image->scaled &&
+                    image->info.samples == VK_SAMPLE_COUNT_1_BIT && image->format == source->format && fits(*image)) {
                     pending_crops.push_back({pending.size(), source, image, PlanCrop::Kind::Resolve, {}, {}, size});
                     note_pending_write(to);
                     resources.written(to);
@@ -4815,20 +5045,23 @@ struct Raster::Impl {
         att.color_count = prog.ps.reflection.attachment_count();
         auto aa = regs ? regs->sample_log2 : 0u;
         if (aa) {
-            const auto requested = 1u << std::min(aa,3u);
+            const auto requested = 1u << std::min(aa, 3u);
             for (const auto &output : prog.ps.reflection.outputs) {
                 const auto slot = output.guest_cb_slot;
                 if (output.index || !s.color_set[slot] || !color_write || !(s.channel_masks[slot] & 15)) continue;
                 const auto &surface = s.color_buffers[slot].surface;
-                if (!surface.aa || !(resources.supported_samples(guest_format(surface.format),VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) & requested))
+                if (!surface.aa ||
+                    !(resources.supported_samples(guest_format(surface.format), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &
+                      requested))
                     aa = 0;
             }
             if (s.depth_set && (s.depth_test || s.stencil_test) &&
                 !(resources.supported_samples(resources.depth_format(s.depth_buffer.surface.format),
-                                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) & requested))
+                                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
+                  requested))
                 aa = 0;
-            if (!aa && latte::count_feature("single-sample attachment fallback",requested) == 1)
-                log_line("Vulkan uses single-sample backing for unsupported %ux attachment combination",requested);
+            if (!aa && latte::count_feature("single-sample attachment fallback", requested) == 1)
+                log_line("Vulkan uses single-sample backing for unsupported %ux attachment combination", requested);
         }
         auto flush_cb = +[](void *ctx) { static_cast<Impl *>(ctx)->flush(); };
         for (const auto &output : prog.ps.reflection.outputs) {
@@ -4844,9 +5077,9 @@ struct Raster::Impl {
                 if (regs && cb.surface.aa != aa) {
                     auto layout = cb.surface;
                     layout.aa = aa;
-                    target = resources.color_fast(layout,cb.view_mip,cb.view_first_slice,flush_cb,this);
+                    target = resources.color_fast(layout, cb.view_mip, cb.view_first_slice, flush_cb, this);
                 } else {
-                    target = resources.color_fast(cb.surface,cb.view_mip,cb.view_first_slice,flush_cb,this);
+                    target = resources.color_fast(cb.surface, cb.view_mip, cb.view_first_slice, flush_cb, this);
                 }
                 ca = {resources.target_version(), aa, cb.view_mip.raw, cb.view_first_slice.raw, cb.surface, target};
             }
@@ -4864,7 +5097,7 @@ struct Raster::Impl {
             att.colors[i] = {timg, target.view, target.range, target.format, UINT32_MAX};
             resolved.color_owners[i] = target.owner;
             resolved.color_tokens[i] = target.target_token;
-            limit_extent(att.extent,att.colors[i]);
+            limit_extent(att.extent, att.colors[i]);
             resolved.samples = timg->info.samples;
         }
         if (s.depth_set && (s.depth_test || s.stencil_test)) {
@@ -4878,9 +5111,9 @@ struct Raster::Impl {
                 if (regs && dbuf.surface.aa != aa) {
                     auto layout = dbuf.surface;
                     layout.aa = aa;
-                    dv = resources.depth_fast(layout,dbuf.view_first_slice,flush_cb,this);
+                    dv = resources.depth_fast(layout, dbuf.view_first_slice, flush_cb, this);
                 } else {
-                    dv = resources.depth_fast(dbuf.surface,dbuf.view_first_slice,flush_cb,this);
+                    dv = resources.depth_fast(dbuf.surface, dbuf.view_first_slice, flush_cb, this);
                 }
                 last_depth_att = {resources.target_version(), aa, 0, dbuf.view_first_slice.raw, dbuf.surface, dv};
             }
@@ -4888,7 +5121,7 @@ struct Raster::Impl {
             resolved.depth_owner = dv.owner;
             resolved.depth_token = dv.target_token;
             resolved.samples = att.depth.image->info.samples;
-            limit_extent(att.extent,att.depth);
+            limit_extent(att.extent, att.depth);
         }
     }
 
@@ -4906,30 +5139,34 @@ struct Raster::Impl {
         const bool rectangle = regs && regs->rectangle, points = regs && regs->points;
         const bool guest_indices = address && !rectangle;
         const bool restart = (guest_indices || immediate) && s.primitive_restart_enable;
-        return {{guest_indices ? address : 0,guest_indices ? count * ((type & 1) ? 4u : 2u) : 0,
-                 count,mode,type,offset,uint32_t(rectangle) | (uint32_t(points)<<1) |
-                 (uint32_t(rotate_last)<<2) | (uint32_t(restart)<<3) |
-                 (uint32_t(provoking_last)<<4),
-                 restart ? s.primitive_restart : 0},provoking_last,rotate_last,restart};
+        return {{guest_indices ? address : 0, guest_indices ? count * ((type & 1) ? 4u : 2u) : 0, count, mode, type,
+                 offset,
+                 uint32_t(rectangle) | (uint32_t(points) << 1) | (uint32_t(rotate_last) << 2) |
+                     (uint32_t(restart) << 3) | (uint32_t(provoking_last) << 4),
+                 restart ? s.primitive_restart : 0},
+                provoking_last,
+                rotate_last,
+                restart};
     }
     DrawIndices bind_indices(const State &s, const IndexSource &source, uint32_t address,
                              std::span<const uint8_t> immediate) {
-        const auto &[key,provoking_last,rotate_last,restart] = source;
+        const auto &[key, provoking_last, rotate_last, restart] = source;
         auto assemble = [&](std::span<const uint8_t> snapshot = {}) -> const ConvertedIndices & {
-            return indices_for(converted,index_scratch,s.shader_regs,key.mode,key.count,key.type,address,immediate,
-                               key.offset,rotate_last,restart ? std::optional(key.restart) : std::nullopt,provoking_last,snapshot);
+            return indices_for(converted, index_scratch, s.shader_regs, key.mode, key.count, key.type, address,
+                               immediate, key.offset, rotate_last, restart ? std::optional(key.restart) : std::nullopt,
+                               provoking_last, snapshot);
         };
         if (immediate.empty()) {
             ++counts.index_lookups;
-            const auto &binding = resources.index_data(key,assemble);
+            const auto &binding = resources.index_data(key, assemble);
             retain_batch_owner(binding.owner);
-            return {binding.slice,binding.primitive,binding.count,binding.max_vertex};
+            return {binding.slice, binding.primitive, binding.count, binding.max_vertex};
         }
         // Packet contents have no guest address to key or invalidate a cached binding.
         const auto &indices = assemble();
         if (indices.data.empty()) return {};
-        return {r.upload_data(std::as_bytes(std::span(indices.data)),4),indices.primitive,
-                uint32_t(indices.data.size()),indices.max_vertex};
+        return {r.upload_data(std::as_bytes(std::span(indices.data)), 4), indices.primitive,
+                uint32_t(indices.data.size()), indices.max_vertex};
     }
     static constexpr uint32_t max_index_count = UINT32_MAX / 24;
     static constexpr size_t max_pending_draws = 1024;
@@ -4954,7 +5191,8 @@ struct Raster::Impl {
     // a long submission. Don't force a wait on a pipeline that's still compiling.
     void submit_recorded() {
         constexpr unsigned draws_per_submission = 128;
-        if (++recorded_draws < draws_per_submission || !std::ranges::all_of(batch_futures,&QueuedPipeline::ready)) return;
+        if (++recorded_draws < draws_per_submission || !std::ranges::all_of(batch_futures, &QueuedPipeline::ready))
+            return;
         flush();
         r.finish(false);
         recorded_draws = 0;
@@ -4963,8 +5201,8 @@ struct Raster::Impl {
     bool last_draw_stands() const {
         const auto &last = previous;
         return last.batch == resources.current_batch() && last.retain == batch_retain_epoch &&
-            last.graphics == r.graphics_state_epoch() && last.targets == resources.target_version() &&
-            last.samples == resources.sample_version() && last.stream == resources.stream_out_epoch();
+               last.graphics == r.graphics_state_epoch() && last.targets == resources.target_version() &&
+               last.samples == resources.sample_version() && last.stream == resources.stream_out_epoch();
     }
     // Puts the pixel textures that changed since the last draw into new_textures. False unless each can replace the
     // last one of its use with nothing but another image: the same view class, format and sampler, no render target,
@@ -4972,7 +5210,8 @@ struct Raster::Impl {
     bool find_new_textures(const State &s, const Program &prog, const PipelineSlot &slot) {
         new_textures.clear();
         const auto &last = previous.stages[1];
-        if (slot.texture_binding == abi::TextureBinding::Records || prog.ps_reads_records || !same_views(s,prog,1)) return false;
+        if (slot.texture_binding == abi::TextureBinding::Records || prog.ps_reads_records || !same_views(s, prog, 1))
+            return false;
         constexpr uint8_t plain = kUseReusable | kUseKeepsBinding | kUsePlainSampler;
         const auto &uses = prog.ps.reflection.textures;
         for (uint32_t i = 0; i < uses.size(); ++i) {
@@ -4981,9 +5220,10 @@ struct Raster::Impl {
             if (gen && gen <= last.textures) continue;
             const auto &source = s.pixel_textures[use.texture_unit];
             if (last.uses[i] != plain || !s.pixel_texture_set[use.texture_unit] || source.surface.dim.raw != kDim1Raw ||
-                samples_pending(source.surface)) return false;
+                samples_pending(source.surface))
+                return false;
             std::optional<Texture> levels;
-            const auto view = resources.sample_fast(visible_levels(source,use,s.pixel_samplers,levels),false,
+            const auto view = resources.sample_fast(visible_levels(source, use, s.pixel_samplers, levels), false,
                                                     !use.native_texels && previous.scale != 1);
             // The lookup can have uploaded the texture, which may submit the last draw.
             if (!last_draw_stands() || !view.reusable || view.target_token) return false;
@@ -4992,19 +5232,19 @@ struct Raster::Impl {
                 return false;
             uint32_t image_slot = old.image_slot;
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) {
-                image_slot = r.use_slot(abi::kBindlessImageBinding,view.slots->for_layout(old.layout));
+                image_slot = r.use_slot(abi::kBindlessImageBinding, view.slots->for_layout(old.layout));
                 if (image_slot == Bindings::kInvalidSlot) return false;
             }
-            new_textures.push_back({i,image_slot,retain_batch_image(*view.owner),view});
+            new_textures.push_back({i, image_slot, retain_batch_image(*view.owner), view});
         }
         return true;
     }
     // Gives the packet, a copy of the last one, its own texture range with the new textures in it.
     void bind_new_textures(Packet &pkt, const Program &prog, const PipelineSlot &slot) {
         if (new_textures.empty()) return;
-        const uint32_t from = std::exchange(pkt.tex_first,uint32_t(pending_textures.size()));
+        const uint32_t from = std::exchange(pkt.tex_first, uint32_t(pending_textures.size()));
         for (uint32_t i = 0; i < pkt.tex_count; ++i) pending_textures.push_back(pending_textures[from + i]);
-        for (const auto &[use,image_slot,batch_idx,view] : new_textures) {
+        for (const auto &[use, image_slot, batch_idx, view] : new_textures) {
             auto &binding = pending_textures[pkt.tex_first + vs_tex_records.size() + use];
             binding.view.image = view.image();
             binding.view.view = view.view;
@@ -5013,45 +5253,51 @@ struct Raster::Impl {
             binding.image_slot = image_slot;
             if (slot.texture_binding != abi::TextureBinding::PackedSlots) continue;
             // The shader reads nothing else of the record.
-            const uint32_t index = prog.ps.reflection.textures[use].record_index, shift = 16*(index%2);
+            const uint32_t index = prog.ps.reflection.textures[use].record_index, shift = 16 * (index % 2);
             ps_tex_records[index].image_slot = image_slot;
-            auto &word = previous.pushed_textures[index/2];
+            auto &word = previous.pushed_textures[index / 2];
             word = (word & ~(0xffffu << shift)) | image_slot << shift;
         }
-        if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(pkt.push.base,previous.pushed_textures);
+        if (slot.texture_binding == abi::TextureBinding::PackedSlots)
+            push_textures(pkt.push.base, previous.pushed_textures);
     }
     void bind_fetches(const State &s, const Program &prog, const FetchInputs::Layout *layout, uint32_t max_vertex,
                       abi::PushConstants &push, uint32_t instances) {
-        fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,max_vertex,push,instances,
-                      fetch_rec_cache,stage_dedup_epoch + resources.stream_out_epoch(),
+        fetch_records(r, resources, fetch_inputs, layout, s, prog.vs.reflection, max_vertex, push, instances,
+                      fetch_rec_cache, stage_dedup_epoch + resources.stream_out_epoch(),
                       [&](const GeometryKey &key, auto bytes) {
                           bool resident;
-                          auto slice = resources.geometry_data(key,bytes,&resident);
-                          const TextureSpan span{key.address,key.size};
+                          auto slice = resources.geometry_data(key, bytes, &resident);
+                          const TextureSpan span{key.address, key.size};
                           if (resident && std::ranges::none_of(pending_stream_reads, [&](auto read) {
-                              return read.addr == span.addr && read.size == span.size;
-                          })) pending_stream_reads.emplace_back(span);
+                                  return read.addr == span.addr && read.size == span.size;
+                              }))
+                              pending_stream_reads.emplace_back(span);
                           return slice;
                       });
     }
     // Queue the last packet again if its bindings can be brought up to date.
     // Otherwise draw() compares the state in detail.
-    bool repeat_draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
-                     uint32_t offset, uint32_t instances) {
+    bool repeat_draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset,
+                     uint32_t instances) {
         const auto &last = previous;
         const auto *regs = s.shader_regs;
-        if (last.source != &s || !last.repeatable || last.regs != regs || open_queries ||
-            pending.empty() || pending.size() >= max_pending_draws) return false;
+        if (last.source != &s || !last.repeatable || last.regs != regs || open_queries || pending.empty() ||
+            pending.size() >= max_pending_draws)
+            return false;
         if (last.program_gen != s.program_gen || last.targets_gen != s.targets_gen ||
-            last.draw_state_gen != s.draw_state_gen || !s.vbs_gen) return false;
+            last.draw_state_gen != s.draw_state_gen || !s.vbs_gen)
+            return false;
         if (last.stages[0].textures != s.textures_gen[0] || last.stages[0].samplers != s.samplers_gen[0] ||
-            !s.textures_gen[1] || last.stages[1].samplers != s.samplers_gen[1]) return false;
-        if (!last_draw_stands() || resources.has_stream_outputs() ||
-            last.shader_inval != shader_inval_epoch || last.dedup != stage_dedup_epoch ||
-            last.fetch_layout != fetch_inputs.fast_prog_epoch || last.index_upload != r.upload_epoch() ||
-            last.index_evict != resources.geometry_evict_version()) return false;
+            !s.textures_gen[1] || last.stages[1].samplers != s.samplers_gen[1])
+            return false;
+        if (!last_draw_stands() || resources.has_stream_outputs() || last.shader_inval != shader_inval_epoch ||
+            last.dedup != stage_dedup_epoch || last.fetch_layout != fetch_inputs.fast_prog_epoch ||
+            last.index_upload != r.upload_epoch() || last.index_evict != resources.geometry_evict_version())
+            return false;
         if (last.masked != mask_colors || last.wire != wireframe() || last.scale != render_scale() ||
-            last.aniso != anisotropy() || last.border_headroom != resources.has_custom_border_headroom()) return false;
+            last.aniso != anisotropy() || last.border_headroom != resources.has_custom_border_headroom())
+            return false;
         if (last.instances != instances) return false;
         auto key = last.index_key;
         const bool resized = count != key.count;
@@ -5060,32 +5306,34 @@ struct Raster::Impl {
             if (address || count > max_index_count || (regs && regs->rectangle)) return false;
             key.count = count;
         }
-        const auto source = index_source(s,mode,count,type,address,offset,false);
+        const auto source = index_source(s, mode, count, type, address, offset, false);
         if (source.key != key) return false;
-        if (regs && (regs->geometry || regs->stream_out ||
-                     last.start_instance != regs->start_instance || last.stages[0].bools != regs->vs_bools ||
-                     last.stages[1].bools != regs->ps_bools ||
-                     !std::ranges::equal(last.stages[0].step_rates,regs->step_rates))) return false;
+        if (regs && (regs->geometry || regs->stream_out || last.start_instance != regs->start_instance ||
+                     last.stages[0].bools != regs->vs_bools || last.stages[1].bools != regs->ps_bools ||
+                     !std::ranges::equal(last.stages[0].step_rates, regs->step_rates)))
+            return false;
         const bool rebound = last.vbs_gen != s.vbs_gen;
         if (rebound && regs && last.layout && !last.layout->matches(*regs)) return false;
         const auto &prog = *last.program;
         const auto &slot = *last.pipeline;
         const bool same_textures = last.stages[1].textures == s.textures_gen[1];
-        if (!same_textures && !find_new_textures(s,prog,slot)) return false;
-        if (!move_alu(s,slot,0,prog.vs.reflection.caps) || !move_alu(s,slot,1,prog.ps.reflection.caps)) return false;
+        if (!same_textures && !find_new_textures(s, prog, slot)) return false;
+        if (!move_alu(s, slot, 0, prog.vs.reflection.caps) || !move_alu(s, slot, 1, prog.ps.reflection.caps))
+            return false;
         const int32_t base = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         const bool refresh_fetches = rebound || resized || base != last.base_vertex;
         if (refresh_fetches) {
             auto index = last.index;
             if (resized) {
-                index = bind_indices(s,source,0,{});
-                if (!index.count || index.primitive != last.index.primitive ||
-                    !last_draw_stands() || last.index_upload != r.upload_epoch()) return false;
+                index = bind_indices(s, source, 0, {});
+                if (!index.count || index.primitive != last.index.primitive || !last_draw_stands() ||
+                    last.index_upload != r.upload_epoch())
+                    return false;
             }
             abi::PushConstants push{};
             push.base_vertex = base;
             push.start_instance = last.start_instance;
-            bind_fetches(s,prog,last.layout,index.max_vertex,push,instances);
+            bind_fetches(s, prog, last.layout, index.max_vertex, push, instances);
             if (!last_draw_stands() || last.index_upload != r.upload_epoch()) return false;
             // This batch holds the index buffer even if fetching vertices evicted
             // its page watch. Only a later draw needs to look up the indices again.
@@ -5112,7 +5360,7 @@ struct Raster::Impl {
             pkt.push.base.fetch_record_count = last.fetch_count;
         }
         if (!same_textures) {
-            bind_new_textures(pkt,prog,slot);
+            bind_new_textures(pkt, prog, slot);
             previous.stages[1].textures = s.textures_gen[1];
         }
         pkt.query = UINT16_MAX;
@@ -5120,71 +5368,71 @@ struct Raster::Impl {
             pkt.push.vs_alu_constants = last.stages[0].alu;
             pkt.push.ps_alu_constants = last.stages[1].alu;
         }
-        note_writes(s,prog,last.depth_writes,false);
+        note_writes(s, prog, last.depth_writes, false);
         ++counts.repeated;
         submit_recorded();
         return true;
     }
 
-    void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
-              uint32_t offset, uint32_t instances, const Recorder::ImmutableSlice &ring = {},
-              std::span<const uint8_t> immediate = {}) {
+    void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset,
+              uint32_t instances, const Recorder::ImmutableSlice &ring = {}, std::span<const uint8_t> immediate = {}) {
         if (!count || !instances || !s.vertex_shader) return;
         process_host_invalidations();
-        if (immediate.empty() && !ring.owner && repeat_draw(s,mode,count,type,address,offset,instances)) return;
+        if (immediate.empty() && !ring.owner && repeat_draw(s, mode, count, type, address, offset, instances)) return;
         if (open_queries) reserve_occlusion();
         auto regs = s.shader_regs;
         if (regs && (regs->geometry || regs->stream_out)) {
             previous.source = nullptr;
-            if (address && (count > UINT32_MAX / 4 || !mapped_memory(address,count*((type & 1) ? 4 : 2))))
+            if (address && (count > UINT32_MAX / 4 || !mapped_memory(address, count * ((type & 1) ? 4 : 2))))
                 throw std::invalid_argument("GX2 compute index range");
-            if (address) resources.materialize_stream_input({address,count*((type & 1) ? 4u : 2u)});
+            if (address) resources.materialize_stream_input({address, count * ((type & 1) ? 4u : 2u)});
             if (regs->geometry && regs->ring_stage == RingStage::None)
-                return draw_geometry(s,mode,count,type,address,offset,instances,immediate);
+                return draw_geometry(s, mode, count, type, address, offset, instances, immediate);
             if (regs->stream_out) {
                 const bool restart = (address || !immediate.empty()) && s.primitive_restart_enable;
                 const uint32_t arity = latte::stream_arity(mode);
                 if (arity) {
-                    const auto &raw = indices_for(converted,index_scratch,nullptr,1,count,type,address,immediate,0,false);
-                    latte::stream_vertices(raw.data,mode,restart,s.primitive_restart,offset,capture_indices);
+                    const auto &raw =
+                        indices_for(converted, index_scratch, nullptr, 1, count, type, address, immediate, 0, false);
+                    latte::stream_vertices(raw.data, mode, restart, s.primitive_restart, offset, capture_indices);
                 } else {
-                    indices_for(converted,index_scratch,regs,mode,count,type,address,immediate,offset,false,
+                    indices_for(converted, index_scratch, regs, mode, count, type, address, immediate, offset, false,
                                 restart ? std::optional(s.primitive_restart) : std::nullopt);
                 }
                 // The console writes rect list vertices without advancing the filled sizes.
                 auto &stream = *regs->stream_out;
                 const auto written = std::to_array(stream.written);
-                capture_vertices(s,arity ? capture_indices : converted.data,arity ? arity : 3,instances,0,ring);
-                if (mode == 0x11) std::ranges::copy(written,stream.written);
+                capture_vertices(s, arity ? capture_indices : converted.data, arity ? arity : 3, instances, 0, ring);
+                if (mode == 0x11) std::ranges::copy(written, stream.written);
                 if (!stream.rasterize) return;
             }
         }
         if (!s.pixel_shader) return;
         const auto batch = resources.current_batch();
         const bool tracked = batch && s.program_gen && (!regs || (!regs->geometry && !regs->stream_out));
-        const bool continuous = std::exchange(previous.source, nullptr) == &s && tracked &&
-            previous.batch == batch && previous.shader_inval == shader_inval_epoch &&
-            previous.retain == batch_retain_epoch && !pending.empty() &&
+        const bool continuous =
+            std::exchange(previous.source, nullptr) == &s && tracked && previous.batch == batch &&
+            previous.shader_inval == shader_inval_epoch && previous.retain == batch_retain_epoch && !pending.empty() &&
             previous.graphics == r.graphics_state_epoch() && previous.stream == resources.stream_out_epoch() &&
             previous.targets == resources.target_version() && previous.samples == resources.sample_version();
         const bool dual = (s.blend_enable_mask & 1u) && uses_second_source(s.blend[0]);
         const bool same_program = continuous && previous.program && previous.program_gen == s.program_gen &&
-            s.targets_gen && s.textures_gen[0] && s.textures_gen[1] &&
-            previous.targets_gen == s.targets_gen && previous.dual == dual &&
-            same_views(s,*previous.program,0) && same_views(s,*previous.program,1);
+                                  s.targets_gen && s.textures_gen[0] && s.textures_gen[1] &&
+                                  previous.targets_gen == s.targets_gen && previous.dual == dual &&
+                                  same_views(s, *previous.program, 0) && same_views(s, *previous.program, 1);
         auto &prog = same_program ? *previous.program : program(s);
         if (same_program) prog.last_used = ++program_epoch;
         const bool color_write = s.color_write && !mask_colors;
         if (!prog.vs.error.empty() || !prog.ps.error.empty())
             throw std::invalid_argument(prog.vs.error + prog.ps.error);
         if (count > max_index_count) throw std::invalid_argument("GX2 index count");
-        const auto indices = index_source(s,mode,count,type,address,offset,!immediate.empty());
+        const auto indices = index_source(s, mode, count, type, address, offset, !immediate.empty());
         const auto &index_key = indices.key;
         // A batch checks the guest's indices once, and the open one already holds the owner of the last binding.
         const bool same_index = continuous && immediate.empty() && previous.has_index &&
-            previous.index_key == index_key && previous.index_upload == r.upload_epoch() &&
-            previous.index_evict == resources.geometry_evict_version();
-        auto index = same_index ? previous.index : bind_indices(s,indices,address,immediate);
+                                previous.index_key == index_key && previous.index_upload == r.upload_epoch() &&
+                                previous.index_evict == resources.geometry_evict_version();
+        auto index = same_index ? previous.index : bind_indices(s, indices, address, immediate);
         const auto index_batch = batch_retain_epoch;
         auto index_epoch = r.upload_epoch();
         auto index_evict = resources.geometry_evict_version();
@@ -5194,15 +5442,16 @@ struct Raster::Impl {
         const uint32_t aniso = anisotropy();
         const uint64_t att_ver = resources.target_version();
         const bool reuse_targets = continuous && previous.program == &prog && s.targets_gen &&
-            previous.targets_gen == s.targets_gen && previous.masked == mask_colors && previous.wire == wire &&
-            previous.scale == scale && previous.targets == att_ver && previous.retain == batch_retain_epoch &&
-            previous.graphics == r.graphics_state_epoch() &&
-            bool(resolved.att.depth.image) == (s.depth_set && (s.depth_test || s.stencil_test));
+                                   previous.targets_gen == s.targets_gen && previous.masked == mask_colors &&
+                                   previous.wire == wire && previous.scale == scale && previous.targets == att_ver &&
+                                   previous.retain == batch_retain_epoch &&
+                                   previous.graphics == r.graphics_state_epoch() &&
+                                   bool(resolved.att.depth.image) == (s.depth_set && (s.depth_test || s.stencil_test));
         if (!reuse_targets) resolve_targets(s, prog, color_write);
         auto &att = resolved.att;
         if (att.extent.width == UINT32_MAX) return;
         const bool reuse_draw = reuse_targets && s.draw_state_gen && previous.draw_state_gen == s.draw_state_gen &&
-            previous.mode == mode && prepared.dynamic.primitive == index.primitive;
+                                previous.mode == mode && prepared.dynamic.primitive == index.primitive;
         auto &state = prepared.pipeline;
         auto &dyn = prepared.dynamic;
         abi::StageData vs{}, ps{};
@@ -5236,16 +5485,19 @@ struct Raster::Impl {
                 c.mask = color_write ? s.channel_masks[slot] : 0;
                 if (c.mask) any_color_write = true;
                 dyn.color_write_mask[i] = c.mask & 0xFu;
-                if (s.blend_enable_mask & (1u<<slot)) {
+                if (s.blend_enable_mask & (1u << slot)) {
                     c.blend_enable = device.optimal_features(c.format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
                     if (slot && c.blend_enable && uses_second_source(b))
                         throw std::invalid_argument("GX2 dual-source blending outside CB0");
                     if (c.blend_enable) {
-                        const std::array<uint32_t, 6> blend{
-                            b.color_src,b.color_dst,b.color_op,b.separate_alpha ? b.alpha_src : b.color_src,
-                            b.separate_alpha ? b.alpha_dst : b.color_dst,b.separate_alpha ? b.alpha_op : b.color_op};
+                        const std::array<uint32_t, 6> blend{b.color_src,
+                                                            b.color_dst,
+                                                            b.color_op,
+                                                            b.separate_alpha ? b.alpha_src : b.color_src,
+                                                            b.separate_alpha ? b.alpha_dst : b.color_dst,
+                                                            b.separate_alpha ? b.alpha_op : b.color_op};
                         const auto equation = make_blend_equation(blend);
-                        c.blend_enable = !blend_is_noop(equation,c.format,c.mask);
+                        c.blend_enable = !blend_is_noop(equation, c.format, c.mask);
                         if (c.blend_enable) {
                             c.blend = blend;
                             dyn.color_blend_enable[i] = VK_TRUE;
@@ -5278,12 +5530,13 @@ struct Raster::Impl {
                 if (state.samples == VK_SAMPLE_COUNT_1_BIT)
                     state.alpha_test |= abi::kAlphaToMaskDiscard | (s.alpha_to_mask & abi::kAlphaToMaskOffsets);
                 else
-                    state.alpha_to_coverage = std::ranges::any_of(prog.ps.reflection.outputs,
-                        [](const auto &o) { return o.location == 0 && o.index == 0 && o.numeric == abi::NumericClass::Float; });
+                    state.alpha_to_coverage = std::ranges::any_of(prog.ps.reflection.outputs, [](const auto &o) {
+                        return o.location == 0 && o.index == 0 && o.numeric == abi::NumericClass::Float;
+                    });
             }
             dyn.alpha_to_coverage = state.alpha_to_coverage;
             state = canonicalize_pipeline_state(device, state);
-            if (!draw_state(device,s,att.extent,state.depth,dyn,vs)) return;
+            if (!draw_state(device, s, att.extent, state.depth, dyn, vs)) return;
             if (!state.stencil) dyn.stencil_test = false;
             dyn.primitive = index.primitive;
             if (state.dynamic_sample_mask(device)) {
@@ -5300,10 +5553,12 @@ struct Raster::Impl {
         }
         const bool depth_writes = prepared.depth_writes;
         const bool hw_border_headroom = resources.has_custom_border_headroom();
-        const bool same_sampling = reuse_targets && previous.aniso == aniso && previous.border_headroom == hw_border_headroom;
+        const bool same_sampling =
+            reuse_targets && previous.aniso == aniso && previous.border_headroom == hw_border_headroom;
         const auto same_stage = [&](unsigned st) {
             return same_sampling && s.textures_gen[st] && s.samplers_gen[st] &&
-                previous.stages[st].textures == s.textures_gen[st] && previous.stages[st].samplers == s.samplers_gen[st];
+                   previous.stages[st].textures == s.textures_gen[st] &&
+                   previous.stages[st].samplers == s.samplers_gen[st];
         };
         // Another texture or sampler keeps the pipeline unless the shader has to read it in another way.
         const auto old_ps_textures = state.ps_textures;
@@ -5322,9 +5577,11 @@ struct Raster::Impl {
                     if (use.samplerless()) continue;
                     const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[use.texture_unit];
                     std::optional<Texture> view;
-                    const auto &tex = sampling_view((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit], use, view);
+                    const auto &tex =
+                        sampling_view((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit], use, view);
                     if (bound && software_compare(tex, use)) return true;
-                    const auto sampler = sampler_words(samplers[use.sampler_unit], bound && tex.surface.dim == 0, use.texel_axes);
+                    const auto sampler =
+                        sampler_words(samplers[use.sampler_unit], bound && tex.surface.dim == 0, use.texel_axes);
                     const auto *words = sampler.data();
                     const uint32_t w0 = words[0];
                     const uint32_t x = w0 & 7u, y = (w0 >> 3) & 7u;
@@ -5333,7 +5590,8 @@ struct Raster::Impl {
                     const bool is_int = use.view_class.numeric != abi::NumericClass::Float;
                     if (!bound) continue;
                     if (tex.surface.dim > 1) continue;
-                    if (hw_border_headroom && (Resources::shader_border_mode(x) || Resources::shader_border_mode(y))) return true;
+                    if (hw_border_headroom && (Resources::shader_border_mode(x) || Resources::shader_border_mode(y)))
+                        return true;
                     // Packed formats may have a native view; assume the RGBA8 one here.
                     const bool exact = border_exact(tex.surface.format, VK_FORMAT_R8G8B8A8_UNORM);
                     // A component map can leave no hardware border that matches.
@@ -5341,7 +5599,8 @@ struct Raster::Impl {
                     const uint32_t view_swizzle = component_swizzle(tex.surface.format, tex.component_map);
                     const uint32_t *border_words = borders ? (borders + use.sampler_unit * 4) : nullptr;
                     const auto border = lane_border(tex.surface.format, view_swizzle, w0 >> 22 & 3, border_words);
-                    if (resources.resolve_sampler(words, !is_int, false, is_int, true, view_swizzle, border, exact).soft_border)
+                    if (resources.resolve_sampler(words, !is_int, false, is_int, true, view_swizzle, border, exact)
+                            .soft_border)
                         return true;
                 }
                 return false;
@@ -5355,15 +5614,15 @@ struct Raster::Impl {
                            (s.pixel_samplers[use.sampler_unit][0] & (1u << 31));
                 }))
                 state.ps_textures = PsTextureMode::MinorAxis;
-            else if (stage_needs_soft_border(false, ps_uses))
-                state.ps_textures = PsTextureMode::SoftBorder;
+            else if (stage_needs_soft_border(false, ps_uses)) state.ps_textures = PsTextureMode::SoftBorder;
         }
-        const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
-            fetch_inputs.decode(s,shader_bytes,shader_bytes.key(resources.current_batch()));
+        const auto *layout = prog.vs.reflection.attribute_semantics.empty()
+                                 ? nullptr
+                                 : fetch_inputs.decode(s, shader_bytes, shader_bytes.key(resources.current_batch()));
         const auto request = [&](PipelineSet &set, const PipelineState &state, PipelineSlot &slot, PipelineUse use,
                                  const std::shared_ptr<HeldJobs> &held = {}) {
             if (!slot.future.valid()) {
-                slot.future = request_pipeline(prog,set,state,slot,use,held);
+                slot.future = request_pipeline(prog, set, state, slot, use, held);
                 if (!slot.future.valid()) return;
                 ++counts.pipelines;
                 counts.cached += slot.from_archive;
@@ -5375,7 +5634,7 @@ struct Raster::Impl {
                 try {
                     slot.future.get();
                 } catch (...) {
-                    slot.future = request_pipeline(prog,set,state,slot,use,held);
+                    slot.future = request_pipeline(prog, set, state, slot, use, held);
                 }
             }
         };
@@ -5387,11 +5646,11 @@ struct Raster::Impl {
             ++counts.pipeline_lookups;
             return set.lookup(state, device.eds3_blend);
         };
-        const bool same_layout = previous.program == &prog &&
-            previous.layout == layout && (!layout || layout->code) && previous.fetch_layout == fetch_inputs.fast_prog_epoch;
-        const bool same_pipeline = reuse_draw && same_layout &&
-            state.ps_textures == old_ps_textures && state.vs_soft_border == old_vs_soft_border &&
-            previous.pipeline && previous.pipeline->settled;
+        const bool same_layout = previous.program == &prog && previous.layout == layout && (!layout || layout->code) &&
+                                 previous.fetch_layout == fetch_inputs.fast_prog_epoch;
+        const bool same_pipeline = reuse_draw && same_layout && state.ps_textures == old_ps_textures &&
+                                   state.vs_soft_border == old_vs_soft_border && previous.pipeline &&
+                                   previous.pipeline->settled;
         auto *chosen = same_pipeline ? previous.pipeline : nullptr;
         Future exact;
         if (!chosen) {
@@ -5399,7 +5658,7 @@ struct Raster::Impl {
             auto &own = lookup(set, state);
             chosen = &own;
             if (generic_first && !ready(own) && prepared_shaders->size()) {
-                request(set,state,own,PipelineUse::Archived);
+                request(set, state, own, PipelineUse::Archived);
                 if (!ready(own)) {
                     if (stopgap_prepared(prog, state)) {
                         // The stopgap does not depend on the vertex layout or on whether the draw tests alpha.
@@ -5408,9 +5667,9 @@ struct Raster::Impl {
                         if (&set != &prog.generic || open.alpha_test != state.alpha_test) {
                             // It goes first, so the fragment stage the two share is not left to the background.
                             auto &stopgap = lookup(prog.stopgap, open);
-                            request(prog.stopgap,open,stopgap,PipelineUse::Stopgap);
-                            request(set,state,own,PipelineUse::Draw,stopgap.held);
-                            if (!QueuedPipeline{stopgap.future,own.future}.failed()) {
+                            request(prog.stopgap, open, stopgap, PipelineUse::Stopgap);
+                            request(set, state, own, PipelineUse::Draw, stopgap.held);
+                            if (!QueuedPipeline{stopgap.future, own.future}.failed()) {
                                 exact = own.future;
                                 chosen = &stopgap;
                                 ++counts.stopgaps;
@@ -5421,7 +5680,7 @@ struct Raster::Impl {
                     }
                 }
             }
-            if (chosen == &own) request(set,state,own,PipelineUse::Draw);
+            if (chosen == &own) request(set, state, own, PipelineUse::Draw);
         }
         auto &slot = *chosen;
         if (pending.size() >= max_pending_draws) flush();
@@ -5435,19 +5694,18 @@ struct Raster::Impl {
         // The last draw's texture uses still stand, apart from bindings that changed since.
         auto uses_valid = [&](unsigned st) {
             return same_sampling && previous.depth_writes == depth_writes &&
-                (!st || previous.push_descriptors == push_descriptors) && previous.retain == batch_retain_epoch &&
-                previous.graphics == r.graphics_state_epoch() && previous.samples == resources.sample_version() &&
-                previous.stream == resources.stream_out_epoch() && previous.targets == resources.target_version();
+                   (!st || previous.push_descriptors == push_descriptors) && previous.retain == batch_retain_epoch &&
+                   previous.graphics == r.graphics_state_epoch() && previous.samples == resources.sample_version() &&
+                   previous.stream == resources.stream_out_epoch() && previous.targets == resources.target_version();
         };
-        auto can_reuse = [&](unsigned st) {
-            return same_stage(st) && previous.stages[st].reusable && uses_valid(st);
-        };
+        auto can_reuse = [&](unsigned st) { return same_stage(st) && previous.stages[st].reusable && uses_valid(st); };
         // Keep the old contiguous packet range on a full hit. On a partial hit append the
         // reused stage so a pressure flush can carry the unfinished packet into the next batch.
         const bool share_range = can_reuse(0) && can_reuse(1) && !resources.has_stream_outputs();
-        Recorder::TextureScope texture_scope(r,share_range);
-        const uint32_t old_first = reuse_targets && previous.retain == batch_retain_epoch ? pending.back().tex_first : 0;
-        std::array<bool,2> kept_records{};
+        Recorder::TextureScope texture_scope(r, share_range);
+        const uint32_t old_first =
+            reuse_targets && previous.retain == batch_retain_epoch ? pending.back().tex_first : 0;
+        std::array<bool, 2> kept_records{};
         auto textures = [&](unsigned st, const auto &uses, auto &records) {
             auto &cached = previous.stages[st];
             if (share_range) {
@@ -5482,8 +5740,8 @@ struct Raster::Impl {
                 const auto unchanged = [&](size_t i) {
                     const auto &use = uses[i];
                     return valid && (flags[i] & kUseKeepsBinding) &&
-                        older(s.texture_slot_gen[st][use.texture_unit], cached.textures) &&
-                        (use.samplerless() || same_sampler(i));
+                           older(s.texture_slot_gen[st][use.texture_unit], cached.textures) &&
+                           (use.samplerless() || same_sampler(i));
                 };
                 for (size_t i = 0; i < uses.size();) {
                     if (unchanged(i)) {
@@ -5528,27 +5786,26 @@ struct Raster::Impl {
         push.start_instance = regs ? regs->start_instance : 0;
         // Sampling or a partial StreamOut fetch may submit the previous command slot.
         (void)r.commands();
-        sync_cb_caches(r.graphics_state_epoch(),resources.current_batch());
+        sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
         if (continuous && same_layout && s.vbs_gen && previous.vbs_gen == s.vbs_gen &&
-            previous.dedup == stage_dedup_epoch &&
-            previous.stream == resources.stream_out_epoch() && previous.retain == batch_retain_epoch &&
-            previous.max_vertex == index.max_vertex && previous.instances == instances &&
-            previous.base_vertex == push.base_vertex && previous.start_instance == push.start_instance) {
+            previous.dedup == stage_dedup_epoch && previous.stream == resources.stream_out_epoch() &&
+            previous.retain == batch_retain_epoch && previous.max_vertex == index.max_vertex &&
+            previous.instances == instances && previous.base_vertex == push.base_vertex &&
+            previous.start_instance == push.start_instance) {
             push.fetch_records = previous.fetch_records;
             push.fetch_record_count = previous.fetch_count;
         } else {
-            bind_fetches(s,prog,layout,index.max_vertex,push,instances);
+            bind_fetches(s, prog, layout, index.max_vertex, push, instances);
         }
         if (index_batch != batch_retain_epoch || index_epoch != r.upload_epoch()) {
-            index = bind_indices(s,indices,address,immediate);
+            index = bind_indices(s, indices, address, immediate);
             index_epoch = r.upload_epoch();
             index_evict = resources.geometry_evict_version();
         }
         const bool same_feedback = att.depth_feedback == depth_feedback;
         att.depth_feedback = depth_feedback;
         att.depth_writes = depth_writes;
-        if (!reuse_targets || !same_feedback)
-            att.scale = scale != 1 && scales_attachments(att, scale) ? scale : 1;
+        if (!reuse_targets || !same_feedback) att.scale = scale != 1 && scales_attachments(att, scale) ? scale : 1;
         if (att.scale != 1) ps.viewport[0] = ps.viewport[1] = 1 / att.scale;
         const uint32_t tex_count = uint32_t(vs_tex_records.size() + ps_tex_records.size());
         const uint32_t tex_first = share_range ? old_first : uint32_t(pending_textures.size()) - tex_count;
@@ -5578,17 +5835,17 @@ struct Raster::Impl {
             if (att.scale != 1) scale_draw_state(device, applied, att.scale, att.extent);
             if (!applied.cull && topology_class(applied.primitive) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
                 (s.polygon_offset_front != s.polygon_offset_back ||
-                 (s.polygon_offset_front && (s.polygon_offset[0] != s.polygon_offset[2] ||
-                                             s.polygon_offset[1] != s.polygon_offset[3])))) {
+                 (s.polygon_offset_front &&
+                  (s.polygon_offset[0] != s.polygon_offset[2] || s.polygon_offset[1] != s.polygon_offset[3])))) {
                 auto back = applied;
                 back.cull = VK_CULL_MODE_FRONT_BIT;
-                polygon_offset(device,s,state.depth,back,true);
+                polygon_offset(device, s, state.depth, back, true);
                 back.bias_slope *= att.scale;
                 back_dyn_idx = uint16_t(batch_draw_states.size());
                 batch_draw_states.push_back(back);
                 applied.cull = VK_CULL_MODE_BACK_BIT;
             }
-            if (batch_draw_states.empty() || !same_draw_state(batch_draw_states.back(),applied))
+            if (batch_draw_states.empty() || !same_draw_state(batch_draw_states.back(), applied))
                 batch_draw_states.push_back(applied);
             dyn_idx = uint16_t(batch_draw_states.size() - 1);
         }
@@ -5596,23 +5853,27 @@ struct Raster::Impl {
         AaConstants aa_constants;
         std::span<const uint32_t> adjusted;
         if (att.scale > 1 && regs && count == 3 && tex_count == 2)
-            adjusted = scale_aa_filter(att,prog.ps.reflection,std::span(pending_textures).subspan(tex_first,tex_count),
-                                       regs->ps_constants,aa_constants);
-        std::array<float,4*abi::kMaxClipDistances> planes;
-        const uint32_t clips = prog.clip_distances ? clip_planes(regs,&planes) : 0;
+            adjusted =
+                scale_aa_filter(att, prog.ps.reflection, std::span(pending_textures).subspan(tex_first, tex_count),
+                                regs->ps_constants, aa_constants);
+        std::array<float, 4 * abi::kMaxClipDistances> planes;
+        const uint32_t clips = prog.clip_distances ? clip_planes(regs, &planes) : 0;
         // Finds what the last draw staged, or stages again. The ALU constants may move alone if the shader finds
         // them through the push constants.
-        const auto last_stage = [&](unsigned st, const abi::StageCapabilities &caps, abi::StageData &data, bool records) {
+        const auto last_stage = [&](unsigned st, const abi::StageCapabilities &caps, abi::StageData &data,
+                                    bool records) {
             auto &last = previous.stages[st];
             // Blocks and loops have no generation: the guest can write a block between two draws of a batch.
             if (!reuse_draw || !last.staged || caps.block_mask || caps.uses_flow_constants ||
                 (records && !kept_records[st]) || previous.texture_binding != slot.texture_binding ||
                 previous.retain != batch_retain_epoch || previous.graphics != r.graphics_state_epoch() ||
                 previous.dedup != stage_dedup_epoch || batch != resources.current_batch() ||
-                (st && previous.attachment_scale != att.scale)) return false;
+                (st && previous.attachment_scale != att.scale))
+                return false;
             if (regs && (last.bools != (st ? regs->ps_bools : regs->vs_bools) ||
-                         (!st && !std::ranges::equal(last.step_rates,regs->step_rates)))) return false;
-            if (!move_alu(s,slot,st,caps)) return false;
+                         (!st && !std::ranges::equal(last.step_rates, regs->step_rates))))
+                return false;
+            if (!move_alu(s, slot, st, caps)) return false;
             data.alu_constants = last.alu;
             return true;
         };
@@ -5622,30 +5883,31 @@ struct Raster::Impl {
             auto &last = previous.stages[st];
             const auto constants = st ? adjusted : std::span<const uint32_t>{};
             const bool plain = constants.empty() && clip_values.empty();
-            if (plain && last_stage(st,caps,data,!records.empty())) return last.data;
+            if (plain && last_stage(st, caps, data, !records.empty())) return last.data;
             ++counts.stage_lookups;
-            last.data = stage(s,!st,caps,data,records,soft,st ? 0 : ring.slice.address,blocks,constants,clip_values);
+            last.data =
+                stage(s, !st, caps, data, records, soft, st ? 0 : ring.slice.address, blocks, constants, clip_values);
             last.staged = plain;
             last.alu = data.alu_constants;
-            last.alu_gen = alu_generation(s,st);
+            last.alu_gen = alu_generation(s, st);
             if (regs) {
                 last.bools = data.bool_mask;
-                std::ranges::copy(regs->step_rates,last.step_rates.begin());
+                std::ranges::copy(regs->step_rates, last.step_rates.begin());
             }
             return last.data;
         };
-        push.vertex_stage = stage_data(0,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,slot.vs_inline,
-                                       std::span(planes).first(4*clips));
+        push.vertex_stage = stage_data(0, prog.vs.reflection.caps, vs, vs_tex_records, vs_soft, slot.vs_inline,
+                                       std::span(planes).first(4 * clips));
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) {
                 if (!kept_records[1] || previous.texture_binding != abi::TextureBinding::PackedSlots)
                     previous.pushed_textures = pack_textures(ps_textures);
-                push_textures(push,previous.pushed_textures);
+                push_textures(push, previous.pushed_textures);
             }
             if (!prog.ps_reads_records) ps_textures = {};
         }
-        push.fragment_stage = stage_data(1,prog.ps.reflection.caps,ps,ps_textures,ps_soft,slot.ps_inline,{});
+        push.fragment_stage = stage_data(1, prog.ps.reflection.caps, ps, ps_textures, ps_soft, slot.ps_inline, {});
         if (slot.push_registers) {
             graphics_push.vs_alu_constants = vs.alu_constants;
             graphics_push.ps_alu_constants = ps.alu_constants;
@@ -5654,7 +5916,7 @@ struct Raster::Impl {
         uint32_t deferred_idx = UINT32_MAX;
         const auto defer = [&] {
             deferred_idx = uint32_t(batch_futures.size());
-            batch_futures.push_back({slot.future,exact});
+            batch_futures.push_back({slot.future, exact});
         };
         if (slot.settled && slot.ready) {
             ready_pipe = slot.ready->handle;
@@ -5670,14 +5932,14 @@ struct Raster::Impl {
                 ready_pipe = slot.ready->handle;
                 retain_batch_pipeline(slot.ready);
             };
-            const QueuedPipeline queued{slot.future,exact};
+            const QueuedPipeline queued{slot.future, exact};
             if (sync) {
                 if (!queued.ready()) {
                     const auto start = profile ? SDL_GetTicksNS() : 0;
                     SchedUnlockGuard unlock;
                     guest_clock::CompileHold hold;
                     queued.wait();
-                    if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
+                    if (start) counts.shader_wait_ns += SDL_GetTicksNS() - start;
                 }
                 // The slot must not keep the exact pipeline, which fits only one vertex layout.
                 if (queued.failed()) defer();
@@ -5686,12 +5948,15 @@ struct Raster::Impl {
                 ++counts.deferred;
                 defer();
             } else {
-                try { use_choice(); }
-                catch (...) { defer(); } // issue() reports the failure.
+                try {
+                    use_choice();
+                } catch (...) {
+                    defer();
+                } // issue() reports the failure.
             }
         }
         const bool skip_notes = same_att && (!depth_writes || previous.depth_writes);
-        note_writes(s,prog,depth_writes,!skip_notes);
+        note_writes(s, prog, depth_writes, !skip_notes);
         // Publish only a complete draw. Rejected draws and submissions during collection
         // must not leave reusable pointers or indices into the old packet arrays.
         if (tracked && draw_batch_epoch == batch_retain_epoch && graphics_epoch == r.graphics_state_epoch() &&
@@ -5743,13 +6008,14 @@ struct Raster::Impl {
             // Uniform blocks, loop constants and clip planes have no generation that tells whether they changed.
             const auto keeps_stage = [&](unsigned st, const abi::StageCapabilities &caps) {
                 const auto &last = previous.stages[st];
-                return last.staged && last.reusable && s.textures_gen[st] && s.samplers_gen[st] &&
-                    !caps.block_mask && !caps.uses_flow_constants && !caps.uses_ring_read;
+                return last.staged && last.reusable && s.textures_gen[st] && s.samplers_gen[st] && !caps.block_mask &&
+                       !caps.uses_flow_constants && !caps.uses_ring_read;
             };
             previous.repeatable = ready_pipe && previous.pipeline && previous.has_index && !ring.owner &&
-                s.targets_gen && s.draw_state_gen && s.vbs_gen && (!layout || layout->code) && att.scale == 1 &&
-                back_dyn_idx == UINT16_MAX && !prog.clip_distances && !(depth_writes && batch_attachments[att_idx].depth_feedback) &&
-                keeps_stage(0,prog.vs.reflection.caps) && keeps_stage(1,prog.ps.reflection.caps);
+                                  s.targets_gen && s.draw_state_gen && s.vbs_gen && (!layout || layout->code) &&
+                                  att.scale == 1 && back_dyn_idx == UINT16_MAX && !prog.clip_distances &&
+                                  !(depth_writes && batch_attachments[att_idx].depth_feedback) &&
+                                  keeps_stage(0, prog.vs.reflection.caps) && keeps_stage(1, prog.ps.reflection.caps);
         }
         auto &pkt = pending.emplace_back();
         pkt.ready = ready_pipe;
@@ -5758,14 +6024,16 @@ struct Raster::Impl {
         pkt.deferred_idx = deferred_idx;
         pkt.tex_first = tex_first;
         pkt.tex_count = tex_count;
-        if (slot.texture_binding == abi::TextureBinding::PushDescriptors) pkt.pushed_textures = uint8_t(ps_tex_records.size());
+        if (slot.texture_binding == abi::TextureBinding::PushDescriptors)
+            pkt.pushed_textures = uint8_t(ps_tex_records.size());
         pkt.count = index.count;
         pkt.instances = instances;
         pkt.attachment_idx = att_idx;
         pkt.dynamic_idx = dyn_idx;
         pkt.back_dynamic_idx = back_dyn_idx;
         if (open_queries) {
-            if (batch_queries.empty() || batch_queries.back() != occlusion_scopes) batch_queries.push_back(occlusion_scopes);
+            if (batch_queries.empty() || batch_queries.back() != occlusion_scopes)
+                batch_queries.push_back(occlusion_scopes);
             pkt.query = uint16_t(batch_queries.size() - 1);
             occlusion_drawn = true;
         }
@@ -5774,8 +6042,8 @@ struct Raster::Impl {
     }
 };
 
-Raster::Raster(Device &device, Recorder &r, Resources &resources,uint64_t title)
-    : impl(std::make_unique<Impl>(device,r,resources,title)) {}
+Raster::Raster(Device &device, Recorder &r, Resources &resources, uint64_t title)
+    : impl(std::make_unique<Impl>(device, r, resources, title)) {}
 Raster::~Raster() = default;
 void Raster::flush() {
     NoReadbackScope gpu_only(gpu_readbacks());
@@ -5798,19 +6066,19 @@ std::optional<uint64_t> Raster::sample_occlusion(bool begin) { return impl->samp
 std::optional<OcclusionSample> Raster::queue_occlusion(bool begin) { return impl->queue_occlusion(begin); }
 void Raster::reset_occlusion() { impl->reset_occlusion(); }
 bool Raster::has_open_queries() const { return impl->open_queries != 0; }
-Raster::Counts Raster::take_counts() { return std::exchange(impl->counts,{}); }
-void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset, uint32_t instances,
-                  bool mask_colors, std::span<const uint8_t> immediate) {
+Raster::Counts Raster::take_counts() { return std::exchange(impl->counts, {}); }
+void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset,
+                  uint32_t instances, bool mask_colors, std::span<const uint8_t> immediate) {
     NoReadbackScope gpu_only(gpu_readbacks());
     impl->mask_colors = mask_colors;
     // The console reads indices from the address rounded down to 2 bytes.
     try {
-        if (!immediate.empty() && (address || immediate.size() != ((uint64_t(count) * ((type & 1) ? 4 : 2) + 3) & ~3ull)))
+        if (!immediate.empty() &&
+            (address || immediate.size() != ((uint64_t(count) * ((type & 1) ? 4 : 2) + 3) & ~3ull)))
             throw std::invalid_argument("GX2 immediate index range");
-        impl->draw(s,mode,count,type,address & ~1u,offset,instances,{},immediate);
-    }
-    catch (const std::invalid_argument &e) {
-        if (latte::count_feature(e.what()) == 1) log_line("Vulkan unsupported draw: %s",e.what());
+        impl->draw(s, mode, count, type, address & ~1u, offset, instances, {}, immediate);
+    } catch (const std::invalid_argument &e) {
+        if (latte::count_feature(e.what()) == 1) log_line("Vulkan unsupported draw: %s", e.what());
     }
 }
 
@@ -5819,28 +6087,33 @@ namespace {
 struct StoredStage {
     StageInput input;
     ShaderUse use;
-    std::array<uint32_t,16> dims;
-    StoredStage(const Device &device, const StoredShader &shader, bool vertex) : use(predict_use(shader.code,device.enabled.imageCubeArray)) {
+    std::array<uint32_t, 16> dims;
+    StoredStage(const Device &device, const StoredShader &shader, bool vertex)
+        : use(predict_use(shader.code, device.enabled.imageCubeArray)) {
         input.code = std::make_shared<ShaderBlob>();
         input.code->bytes = shader.code;
         input.regs = shader.regs;
-        const auto masks = input.code->usage(vertex,true);
-        if (vertex) canonicalize_vs_regs(input.regs,RingStage::None,masks.param_mask);
+        const auto masks = input.code->usage(vertex, true);
+        if (vertex) canonicalize_vs_regs(input.regs, RingStage::None, masks.param_mask);
         else canonicalize_ps_regs(input.regs);
-        for (unsigned i = 0; i < 16; ++i) if (masks.tex_mask & (1u << i)) input.views[i] = use.views[i];
+        for (unsigned i = 0; i < 16; ++i)
+            if (masks.tex_mask & (1u << i)) input.views[i] = use.views[i];
         dims = sampler_dims(input);
     }
     const uint8_t *code() const { return reinterpret_cast<const uint8_t *>(input.code->bytes.data()); }
     uint32_t size() const { return uint32_t(input.code->bytes.size()); }
     VsTranslateInput vertex() const {
-        VsTranslateInput out{code(),size(),input.regs.data(),52,dims.data(),input.views.data()};
+        VsTranslateInput out{code(), size(), input.regs.data(), 52, dims.data(), input.views.data()};
         out.vertex_id = out.register_draw = true;
         return out;
     }
 };
 
 class Preparation {
-    struct Item { uint32_t vs, ps; bool integer_target; };
+    struct Item {
+        uint32_t vs, ps;
+        bool integer_target;
+    };
     static constexpr uint32_t no_pixel = UINT32_MAX;
     enum class Outcome { Done, Stopped };
     Device &device;
@@ -5860,17 +6133,18 @@ class Preparation {
     PrepareResult result;
 
     Outcome too_large(const StageDigest &digest) {
-        set->skip(digest,PreparedShaders::State::TooLarge);
+        set->skip(digest, PreparedShaders::State::TooLarge);
         std::lock_guard guard(lock);
         ++result.too_large;
         return Outcome::Done;
     }
-    template<class Build> Outcome make(const StageDigest &digest, const std::vector<uint32_t> &spirv, const Build &build) {
+    template<class Build>
+    Outcome make(const StageDigest &digest, const std::vector<uint32_t> &spirv, const Build &build) {
         if (spirv.size() > max_prepared_words) return too_large(digest);
         {
             // The budget is for what the driver compiles at a time.
             std::unique_lock guard(lock);
-            room.wait(guard,[&] { return stop || compiling_words + spirv.size() <= max_prepared_words; });
+            room.wait(guard, [&] { return stop || compiling_words + spirv.size() <= max_prepared_words; });
             if (stop) return Outcome::Stopped;
             compiling_words += spirv.size();
         }
@@ -5880,24 +6154,28 @@ class Preparation {
             const auto cache = std::make_shared<PipelineCache>(device);
             build(cache);
             driver = cache->data();
-        } catch (...) { error = std::current_exception(); }
+        } catch (...) {
+            error = std::current_exception();
+        }
         {
             std::lock_guard guard(lock);
             compiling_words -= spirv.size();
         }
         room.notify_all();
         if (error) std::rethrow_exception(error);
-        if (driver.size() <= sizeof(VkPipelineCacheHeaderVersionOne)) throw std::runtime_error("the driver put nothing into its pipeline cache");
+        if (driver.size() <= sizeof(VkPipelineCacheHeaderVersionOne))
+            throw std::runtime_error("the driver put nothing into its pipeline cache");
         if (driver.size() > max_prepared_driver) return too_large(digest);
-        const bool added = set->add(digest,spirv,driver);
+        const bool added = set->add(digest, spirv, driver);
         std::lock_guard guard(lock);
         if (added) ++result.compiled;
         else result.full = true;
         return Outcome::Done;
     }
-    // Compiles a stage with a cache of its own and adds it, unless that was done before. emit returns its SPIR-V. A full
-    // set gets no new stages, but looking up those it has keeps them from counting as unused.
-    template<class Emit, class Build> Outcome stage(const StageDigest &digest, const Emit &emit, const Build &build) {
+    // Compiles a stage with a cache of its own and adds it, unless that was done before. emit returns its SPIR-V. A
+    // full set gets no new stages, but looking up those it has keeps them from counting as unused.
+    template<class Emit, class Build>
+    Outcome stage(const StageDigest &digest, const Emit &emit, const Build &build) {
         bool full;
         {
             std::lock_guard guard(lock);
@@ -5908,22 +6186,24 @@ class Preparation {
         if (known == PreparedShaders::State::TooLarge) return too_large(digest);
         if (set->intact(digest)) return Outcome::Done;
         if (full) {
-            if (known == PreparedShaders::State::Failed) set->skip(digest,known);
+            if (known == PreparedShaders::State::Failed) set->skip(digest, known);
             return Outcome::Done;
         }
-        try { return make(digest,emit(),build); }
-        catch (...) {
-            set->skip(digest,PreparedShaders::State::Failed);
+        try {
+            return make(digest, emit(), build);
+        } catch (...) {
+            set->skip(digest, PreparedShaders::State::Failed);
             throw;
         }
     }
     Outcome capture(const Item &item) {
-        CaptureProgram program(device,vertex[item.vs].vertex());
+        CaptureProgram program(device, vertex[item.vs].vertex());
         if (!program.kernel.recipe.active_stream_mask) return Outcome::Done;
         auto &spirv = program.kernel.recipe.spirv;
         const auto digest = hash_spirv_words(spirv);
-        const auto outcome = stage(digest,[&]() -> auto & { return spirv; },
-                                   [&](const auto &cache) { CapturePipeline(device,spirv,cache->handle); });
+        const auto outcome = stage(
+            digest, [&]() -> auto & { return spirv; },
+            [&](const auto &cache) { CapturePipeline(device, spirv, cache->handle); });
         if (set->state(digest) != PreparedShaders::State::Ready) return outcome;
         std::lock_guard guard(lock);
         if (kernel_digests.size() < PipelineArchive::capture_limit && kernel_digests.insert(digest).second) {
@@ -5937,13 +6217,16 @@ class Preparation {
         const auto &ps = pixel[item.ps];
         const bool emit_glsl = !use_direct_emitter();
         Program program;
-        program.vs = translate_vs_glsl(vertex[item.vs].vertex(),emit_glsl);
-        std::array<abi::NumericClass,8> numeric{};
+        program.vs = translate_vs_glsl(vertex[item.vs].vertex(), emit_glsl);
+        std::array<abi::NumericClass, 8> numeric{};
         if (item.integer_target) numeric[0] = abi::NumericClass::UInt;
-        program.ps = translate_ps_glsl({ps.code(),ps.size(),ps.input.regs.data(),41,program.vs.reflection.varyings,ps.dims.data(),
-                                        ps.input.views.data(),numeric.data(),true,false,0},emit_glsl);
-        if (!program.vs.error.empty() || !program.ps.error.empty()) throw std::invalid_argument(program.vs.error+program.ps.error);
-        const auto compatibility = check_gpl_pair_compatibility(program.vs.reflection,program.ps.reflection,device.independent_interpolation);
+        program.ps = translate_ps_glsl({ps.code(), ps.size(), ps.input.regs.data(), 41, program.vs.reflection.varyings,
+                                        ps.dims.data(), ps.input.views.data(), numeric.data(), true, false, 0},
+                                       emit_glsl);
+        if (!program.vs.error.empty() || !program.ps.error.empty())
+            throw std::invalid_argument(program.vs.error + program.ps.error);
+        const auto compatibility = check_gpl_pair_compatibility(program.vs.reflection, program.ps.reflection,
+                                                                device.independent_interpolation);
         if (!compatibility.gpl_linkable) throw std::invalid_argument(compatibility.diagnostic);
         PipelineState state{};
         state.color_count = program.ps.reflection.attachment_count();
@@ -5951,70 +6234,80 @@ class Preparation {
             state.colors[i].format = i == 0 && item.integer_target ? VK_FORMAT_R32_UINT : VK_FORMAT_R8G8B8A8_UNORM;
         state.sample_shading = program.ps.reflection.caps.uses_sample_shading;
         if (program.ps.reflection.caps.uses_alpha_test) state.alpha_test = abi::kAlphaTestEnable;
-        const auto options = stage_options(device,program,program.stopgap,state);
+        const auto options = stage_options(device, program, program.stopgap, state);
         const auto prepare = [&](auto &translated, const abi::StageCompileOptions &opt) {
-            const auto digest = make_stage_module_digest(translated,opt);
+            const auto digest = make_stage_module_digest(translated, opt);
             const auto emit = [&]() -> auto & {
-                compile_stage(translated,opt);
+                compile_stage(translated, opt);
                 if (!translated.error.empty()) throw std::invalid_argument(translated.error);
                 return translated.spirv;
             };
-            return stage(digest,emit,[&](const auto &cache) {
+            return stage(digest, emit, [&](const auto &cache) {
                 translated.prepared = digest;
-                PipelineFactory(device,[&](const StageDigest &) { return cache; })
-                    .build(state,program.vs,program.ps,[&](auto build_vertex, auto build_fragment) {
-                        if constexpr (std::is_same_v<decltype(translated),TranslatedVs &>) build_vertex();
-                        else build_fragment();
-                    });
+                PipelineFactory(device, [&](const StageDigest &) {
+                    return cache;
+                }).build(state, program.vs, program.ps, [&](auto build_vertex, auto build_fragment) {
+                    if constexpr (std::is_same_v<decltype(translated), TranslatedVs &>) build_vertex();
+                    else build_fragment();
+                });
             });
         };
-        const auto outcome = prepare(program.vs,options.vs);
-        return outcome == Outcome::Done ? prepare(program.ps,options.ps) : outcome;
+        const auto outcome = prepare(program.vs, options.vs);
+        return outcome == Outcome::Done ? prepare(program.ps, options.ps) : outcome;
     }
     void work(const Item &item) {
         Outcome outcome = Outcome::Done;
         std::string error;
-        try { outcome = item.ps == no_pixel ? capture(item) : pair(item); }
-        catch (const std::exception &e) { error = e.what(); }
+        try {
+            outcome = item.ps == no_pixel ? capture(item) : pair(item);
+        } catch (const std::exception &e) {
+            error = e.what();
+        }
         std::lock_guard guard(lock);
         if (outcome == Outcome::Stopped) return;
-        if (!error.empty()) { ++result.failed; ++result.errors[error]; }
+        if (!error.empty()) {
+            ++result.failed;
+            ++result.errors[error];
+        }
         ++result.done;
     }
     bool save(bool complete) {
         try {
             {
                 std::lock_guard guard(lock);
-                std::ranges::move(kernels,std::back_inserter(unsaved_kernels));
+                std::ranges::move(kernels, std::back_inserter(unsaved_kernels));
                 kernels.clear();
             }
             if (!unsaved_kernels.empty()) {
                 // The title builds the kernels in its archive when it starts.
                 auto saved = archive.load();
                 for (const auto &spirv : unsaved_kernels)
-                    if (saved.captures.size() < PipelineArchive::capture_limit && std::ranges::find(saved.captures,spirv) == saved.captures.end())
+                    if (saved.captures.size() < PipelineArchive::capture_limit &&
+                        std::ranges::find(saved.captures, spirv) == saved.captures.end())
                         saved.captures.push_back(spirv);
-                if (!archive.store(saved.recipes,saved.captures)) return false;
+                if (!archive.store(saved.recipes, saved.captures)) return false;
                 unsaved_kernels.clear();
             }
             return set->save(complete);
         } catch (const std::exception &e) {
-            log_line("Saving the prepared shaders failed: %s",e.what());
+            log_line("Saving the prepared shaders failed: %s", e.what());
             return false;
         }
     }
+
 public:
     Preparation(Device &device, uint64_t title, const ShaderFiles &files, PreparedLimits limits)
-        : device(device), archive(device,title), set(archive.load_prepared(limits)) {
+        : device(device), archive(device, title), set(archive.load_prepared(limits)) {
         set->open_for_writing();
         for (const auto &spirv : archive.load().captures) kernel_digests.insert(hash_spirv_words(spirv));
-        for (const auto &shader : files.vertex) vertex.emplace_back(device,shader,true);
-        for (const auto &shader : files.pixel) pixel.emplace_back(device,shader,false);
+        for (const auto &shader : files.vertex) vertex.emplace_back(device, shader, true);
+        for (const auto &shader : files.pixel) pixel.emplace_back(device, shader, false);
         // Kernels that capture streams, then pairs. Pixel shaders with an integer OR may draw to integer targets.
-        for (uint32_t i = 0; i < vertex.size(); ++i) if (vertex[i].use.writes_stream) items.push_back({i,no_pixel,false});
-        for (const auto &[v,p] : files.pairs) {
-            items.push_back({v,p,false});
-            if (pixel[p].use.integer_or) items.push_back({v,p,true});
+        for (uint32_t i = 0; i < vertex.size(); ++i)
+            if (vertex[i].use.writes_stream) items.push_back({i, no_pixel, false});
+        for (const auto &[v, p] : files.pairs) {
+            items.push_back({v, p, false});
+            if (pixel[p].use.integer_or) items.push_back({v, p, true});
         }
         result.total = items.size();
     }
@@ -6048,9 +6341,9 @@ public:
             auto deadline = Clock::time_point::max();
             bool cancelled = false;
             while (running) {
-                changed.wait_for(guard,std::chrono::milliseconds(200));
+                changed.wait_for(guard, std::chrono::milliseconds(200));
                 const auto now = Clock::now();
-                if (cancel && !std::exchange(cancelled,true)) {
+                if (cancel && !std::exchange(cancelled, true)) {
                     stop = true;
                     deadline = now + grace;
                 }
@@ -6058,7 +6351,7 @@ public:
                 const bool late = running && now >= deadline;
                 const uint64_t done = result.done;
                 guard.unlock();
-                if (progress) progress(done,result.total);
+                if (progress) progress(done, result.total);
                 bool saved = false;
                 const bool saving = late || (!stop && now >= next_save);
                 if (saving) {
@@ -6074,21 +6367,24 @@ public:
             }
         } catch (...) {
             // The workers may wait for room.
-            { std::lock_guard guard(lock); stop = true; }
+            {
+                std::lock_guard guard(lock);
+                stop = true;
+            }
             room.notify_all();
             throw;
         }
         result.complete = result.done == result.total;
         result.saved = save(result.complete);
-        if (progress) progress(result.done,result.total);
+        if (progress) progress(result.done, result.total);
         return result;
     }
 };
 }
 
-PrepareResult prepare_shaders(Device &device, uint64_t title, const ShaderFiles &files, unsigned workers, const std::atomic<bool> &cancel,
-                              const ShaderProgress &progress, const std::function<void(const PrepareResult &)> &leave,
-                              PreparedLimits limits) {
-    return Preparation(device,title,files,limits).run(workers,cancel,progress,leave);
+PrepareResult prepare_shaders(Device &device, uint64_t title, const ShaderFiles &files, unsigned workers,
+                              const std::atomic<bool> &cancel, const ShaderProgress &progress,
+                              const std::function<void(const PrepareResult &)> &leave, PreparedLimits limits) {
+    return Preparation(device, title, files, limits).run(workers, cancel, progress, leave);
 }
 }

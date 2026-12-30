@@ -1,11 +1,11 @@
 #pragma once
+#include "performance.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
-#include <string_view>
-#include "performance.h"
 #include <mutex>
+#include <string_view>
 
 namespace gx2::vk {
 // The UI can create its Vulkan device before the title opens the trace directory.
@@ -22,11 +22,9 @@ struct FrameStats {
     uint32_t next{};
     bool primed{};
 
-    void record(uint64_t interval, uint32_t draws, uint64_t cpu, uint64_t draw,
-                uint64_t waits, uint64_t readback, uint64_t submits, uint64_t flushes,
-                uint64_t stages, uint64_t pipelines, uint64_t deferred,
-                uint64_t uploaded, uint64_t downloaded, uint64_t cached,
-                uint64_t gpu_time) {
+    void record(uint64_t interval, uint32_t draws, uint64_t cpu, uint64_t draw, uint64_t waits, uint64_t readback,
+                uint64_t submits, uint64_t flushes, uint64_t stages, uint64_t pipelines, uint64_t deferred,
+                uint64_t uploaded, uint64_t downloaded, uint64_t cached, uint64_t gpu_time) {
         std::lock_guard guard(lock);
         if (!enabled) return;
         // The first flip can include work from before profiling started.

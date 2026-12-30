@@ -43,9 +43,15 @@ def checked(path, suite):
 def check_control(profile, words):
     if profile == "raw":
         return
-    bounds = {"color8": (0, 255), "depth24": (0, 16777215), "screen": (0, 1920),
-              "positive": (0, 0xffffffff), "alpha": (0, 0xffffffff),
-              "lighting": (32, 223), "feedback": (16, 255)}
+    bounds = {
+        "color8": (0, 255),
+        "depth24": (0, 16777215),
+        "screen": (0, 1920),
+        "positive": (0, 0xFFFFFFFF),
+        "alpha": (0, 0xFFFFFFFF),
+        "lighting": (32, 223),
+        "feedback": (16, 255),
+    }
     if (min(words), max(words)) != bounds[profile]:
         raise ValueError(f"{profile}: identity control lacks expected range")
 
@@ -87,7 +93,8 @@ def inspect_suite(gate, root, path, scores):
                 continue
             control = controls[index]
             count, same, offset, expected, actual = measure(
-                console[i]["words"], words, console[control]["words"], replay[control]["words"])
+                console[i]["words"], words, console[control]["words"], replay[control]["words"]
+            )
             if meta["operation"] == "IDENTITY f32" and (count or notes[i]):
                 raise ValueError(f"{cfg} {source}: {profile} control failed")
             strict = False
@@ -101,10 +108,21 @@ def inspect_suite(gate, root, path, scores):
                 lane = {"PVPS masked": 3, "CONST 252 and modifiers": 2}.get(meta["operation"])
                 if lane is not None:
                     strict = console[i]["words"][lane::4] != words[lane::4]
-            yield dict(suite=source, index=index, name=meta["operation"], profile=profile,
-                       config=cfg, different_words=count, same_raw_differences=same,
-                       words=len(words), first_word=offset,
-                       gx2=expected, host=actual, notes=len(notes[i]), strict=strict)
+            yield dict(
+                suite=source,
+                index=index,
+                name=meta["operation"],
+                profile=profile,
+                config=cfg,
+                different_words=count,
+                same_raw_differences=same,
+                words=len(words),
+                first_word=offset,
+                gx2=expected,
+                host=actual,
+                notes=len(notes[i]),
+                strict=strict,
+            )
 
 
 def summarize(rows):
@@ -114,8 +132,7 @@ def summarize(rows):
     for (suite, index, name), group in groups.items():
         profiles = {r["profile"] for r in group}
         seen = Counter((r["config"], r["profile"]) for r in group)
-        if ("raw" not in profiles or len(profiles) < 2 or
-                seen != Counter((c, p) for c in CONFIGS for p in profiles)):
+        if "raw" not in profiles or len(profiles) < 2 or seen != Counter((c, p) for c in CONFIGS for p in profiles):
             raise ValueError(f"{suite} {index}: incomplete profile")
         differences = {r["profile"] for r in group if r["different_words"]}
         exact = "raw" not in differences
@@ -130,8 +147,9 @@ def summarize(rows):
             verdict = "Integer mismatch"
         else:
             verdict = "Matches tested consumers"
-        yield dict(suite=suite, index=index, name=name, raw_exact=exact, verdict=verdict,
-                   failed_profiles=" ".join(failed))
+        yield dict(
+            suite=suite, index=index, name=name, raw_exact=exact, verdict=verdict, failed_profiles=" ".join(failed)
+        )
 
 
 def main():
@@ -145,8 +163,9 @@ def main():
         inputs = Path(tmp) / "inputs"
         generate(args.selection or args.gate, inputs)
         scores = selection(args.gate)
-        rows = [row for path in sorted(inputs.glob("*.suite"))
-                for row in inspect_suite(args.gate, args.root, path, scores)]
+        rows = [
+            row for path in sorted(inputs.glob("*.suite")) for row in inspect_suite(args.gate, args.root, path, scores)
+        ]
     cases = list(summarize(rows))
     if not cases:
         parser.error("no probes")

@@ -24,7 +24,10 @@ static Bytes make_rpx(const std::string &text) {
     assert(compress(packed.data(), &packed_size, (const Bytef *)text.data(), text.size()) == Z_OK);
     const size_t plain = 0x34 + 3 * 40, deflated = plain + text.size();
     Bytes file(deflated + 4 + packed_size);
-    memcpy(file.data(), "\x7f" "ELF\x01\x02", 6);
+    memcpy(file.data(),
+           "\x7f"
+           "ELF\x01\x02",
+           6);
     file[0x13] = 20; // PowerPC
     put32(file, 0x20, 0x34);
     file[0x2F] = 40;

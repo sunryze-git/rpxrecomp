@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Show what the test bench is doing on a local page. It only reads, and never takes the queue lock."""
+
 import argparse
 import base64
 import functools
@@ -43,7 +44,7 @@ def mask(text):
     """Hide the values of settings, which can be private."""
     text, shown, at = str(text), [], 0
     for setting in SETTING.finditer(text):
-        before = text[at:setting.start()]
+        before = text[at : setting.start()]
         at = setting.end()
         shown += before, "=…"
         # The setting can be inside of these, or an apostrophe looks like a quote. Then no later end is certain.
@@ -54,8 +55,10 @@ def mask(text):
 
 def mask_command(argv):
     # Only the text after `sh -c` is a script. Elsewhere a value can have spaces and goes on to the end of its argument.
-    return [mask(a) if Path(shell).name in SHELLS and re.fullmatch(r"-\w*c", flag) else tidy(hide(a))
-            for shell, flag, a in zip(["", "", *argv], ["", *argv], argv)]
+    return [
+        mask(a) if Path(shell).name in SHELLS and re.fullmatch(r"-\w*c", flag) else tidy(hide(a))
+        for shell, flag, a in zip(["", "", *argv], ["", *argv], argv)
+    ]
 
 
 def without_settings(text):
@@ -96,7 +99,7 @@ def running_command(pid):
     except OSError:
         return None
     if "bench.py" in (Path(a).name for a in argv[:3]) and "--" in argv:
-        return argv[argv.index("--") + 1:]
+        return argv[argv.index("--") + 1 :]
     return None
 
 
@@ -126,7 +129,14 @@ class Reader:
             for line in (bench.STATE / "debug.log").read_text(errors="replace").splitlines():
                 try:
                     row = json.loads(line)
-                    rows.append((time.mktime(time.strptime(row["at"], "%Y-%m-%d %H:%M:%S")), row["owner"], row["command"], row["reason"]))
+                    rows.append(
+                        (
+                            time.mktime(time.strptime(row["at"], "%Y-%m-%d %H:%M:%S")),
+                            row["owner"],
+                            row["command"],
+                            row["reason"],
+                        )
+                    )
                 except UNREADABLE:
                     continue
         except OSError:
@@ -141,9 +151,17 @@ class Reader:
         spec_file = folder / "spec.json"
         spec = json.loads(spec_file.read_text()) if spec_file.exists() else None
         kind = str(spec["kind"]) if spec else "debug" if state["label"] == "debug" else "run"
-        job = dict(id=folder.name, kind=kind, name=mask(state["label"]), owner=str(state["owner"]), status=str(state["status"]),
-                   timed=bool(state["timed"]), reason=mask(state["reason"]), submitted=number(state["submitted"]),
-                   used=number(state.get("used_s", 0)))
+        job = dict(
+            id=folder.name,
+            kind=kind,
+            name=mask(state["label"]),
+            owner=str(state["owner"]),
+            status=str(state["status"]),
+            timed=bool(state["timed"]),
+            reason=mask(state["reason"]),
+            submitted=number(state["submitted"]),
+            used=number(state.get("used_s", 0)),
+        )
         for key, name in (("started", "started"), ("ended", "ended"), ("limit", "limit_s"), ("exit", "exit")):
             job[key] = None if state.get(name) is None else number(state[name])
         since = number(state.get("requeued", job["submitted"]))
@@ -161,7 +179,9 @@ class Reader:
                 job["expires"] = seen + config["unattended_s"]
         elif job["started"] and job["ended"]:
             # A job that ended while it was paused did not run since its last turn.
-            job["ran"] = job["used"] + (job["ended"] - job["started"] if "requeued" not in state or since <= job["started"] else 0)
+            job["ran"] = job["used"] + (
+                job["ended"] - job["started"] if "requeued" not in state or since <= job["started"] else 0
+            )
         if spec:
             title = str(state["label"]).partition(" ")[2] or state["label"]
             job["name"] = f"{'Time' if kind == 'time' else 'Capture'} {mask(title)}"
@@ -170,8 +190,11 @@ class Reader:
             job.update(command=" ".join(mask_command(command)), name=command_name(command) or job["name"])
         if kind == "debug":
             # The log line comes just before the job. The clock of the log counts whole seconds.
-            reasons = [why for at, owner, argv, why in debug()
-                       if owner == state["owner"] and -30 < at - job["submitted"] < 1 and command in (None, argv)]
+            reasons = [
+                why
+                for at, owner, argv, why in debug()
+                if owner == state["owner"] and -30 < at - job["submitted"] < 1 and command in (None, argv)
+            ]
             if reasons:
                 job["name"] = mask(reasons[-1])
         result = folder / "result.txt"
@@ -197,7 +220,10 @@ class Reader:
             config = bench.DEFAULTS
             unreadable.append("config.json")
         # In this order, a job that has a marker also has its files.
-        active, folders = ({p.name: p for p in path.iterdir()} if (path := bench.STATE / name).is_dir() else {} for name in ("active", "jobs"))
+        active, folders = (
+            {p.name: p for p in path.iterdir()} if (path := bench.STATE / name).is_dir() else {}
+            for name in ("active", "jobs")
+        )
         unreadable += active.keys() - folders.keys()
         self.finished = {name: job for name, job in self.finished.items() if name in folders}
         holders, debug, live = lock_holders(), functools.cache(self.debug_log), []
@@ -225,12 +251,18 @@ class Reader:
         for job in done[FINISHED:]:
             job.pop("result", None)  # Only its duration still counts.
         jobs = live + done[:FINISHED]
-        return dict(places=config["shared"], live=live, done=done[:FINISHED], unreadable=sorted(unreadable),
-                    trees={owner: dict(name=tree_name(owner), path=tidy(owner)) for owner in {j["owner"] for j in jobs}})
+        return dict(
+            places=config["shared"],
+            live=live,
+            done=done[:FINISHED],
+            unreadable=sorted(unreadable),
+            trees={owner: dict(name=tree_name(owner), path=tidy(owner)) for owner in {j["owner"] for j in jobs}},
+        )
 
     @staticmethod
     def add_durations(live, done):
         """How long finished jobs like a live one took, if there are enough to say."""
+
         def alike(job):
             return job["name"], job["kind"], job.get("pairs"), job.get("compare")
 
@@ -259,8 +291,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, kind, body):
         self.send_response(status)
-        for name, value in (("Content-Type", f"{kind}; charset=utf-8"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
-                            ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", self.server.policy)):
+        for name, value in (
+            ("Content-Type", f"{kind}; charset=utf-8"),
+            ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Content-Security-Policy", self.server.policy),
+        ):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)

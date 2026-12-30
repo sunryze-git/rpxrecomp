@@ -14,16 +14,7 @@ import shlex
 import subprocess
 import sys
 
-CODE_PATHS = [
-    "src",
-    "runtime",
-    "ui",
-    "tests",
-    "scripts",
-    "Cargo.toml",
-    "Cargo.lock",
-    "Makefile",
-]
+CODE_PATHS = ["src", "runtime", "ui", "tests", "scripts", "Cargo.toml", "Cargo.lock", "Makefile"]
 
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -73,11 +64,7 @@ def is_verify_command(cmd: str) -> bool:
 
 
 def git_root(cwd: str) -> str | None:
-    res = subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-    )
+    res = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if res.returncode != 0:
         return None
     return res.stdout.strip()
@@ -128,10 +115,7 @@ def code_fingerprint(repo_root: str) -> str:
 
 
 def diff_whitespace_error(repo_root: str) -> str | None:
-    for args in (
-        ["git", "-C", repo_root, "diff", "--check"],
-        ["git", "-C", repo_root, "diff", "--cached", "--check"],
-    ):
+    for args in (["git", "-C", repo_root, "diff", "--check"], ["git", "-C", repo_root, "diff", "--cached", "--check"]):
         res = subprocess.run(args, capture_output=True, text=True)
         if res.returncode != 0:
             detail = (res.stdout or res.stderr).strip()
@@ -153,9 +137,7 @@ def handle_post_tool(payload: dict, is_agy: bool, repo_root: str, session_id: st
         resp = payload.get("tool_response") or {}
         if isinstance(resp, dict):
             failed = (
-                bool(resp.get("is_error"))
-                or bool(resp.get("interrupted"))
-                or resp.get("exit_code", 0) not in (0, None)
+                bool(resp.get("is_error")) or bool(resp.get("interrupted")) or resp.get("exit_code", 0) not in (0, None)
             )
         else:
             failed = False
@@ -189,7 +171,9 @@ def handle_stop(payload: dict, is_agy: bool, repo_root: str, session_id: str) ->
 
     ws_err = diff_whitespace_error(repo_root)
     if ws_err:
-        reason = f"`git diff --check` reported whitespace or conflict-marker errors:\n{ws_err}\nFix them before finishing."
+        reason = (
+            f"`git diff --check` reported whitespace or conflict-marker errors:\n{ws_err}\nFix them before finishing."
+        )
         if is_agy:
             print(json.dumps({"decision": "continue", "reason": reason}))
         else:

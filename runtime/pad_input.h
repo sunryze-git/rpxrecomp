@@ -14,9 +14,9 @@ struct Vec3 {
     Vec3 operator+(Vec3 b) const { return {x + b.x, y + b.y, z + b.z}; }
     Vec3 operator-(Vec3 b) const { return {x - b.x, y - b.y, z - b.z}; }
     Vec3 operator*(float scale) const { return {x * scale, y * scale, z * scale}; }
-    float length() const { return std::sqrt(x*x + y*y + z*z); }
-    float dot(Vec3 b) const { return x*b.x + y*b.y + z*b.z; }
-    Vec3 cross(Vec3 b) const { return {y*b.z - z*b.y, z*b.x - x*b.z, x*b.y - y*b.x}; }
+    float length() const { return std::sqrt(x * x + y * y + z * z); }
+    float dot(Vec3 b) const { return x * b.x + y * b.y + z * b.z; }
+    Vec3 cross(Vec3 b) const { return {y * b.z - z * b.y, z * b.x - x * b.z, x * b.y - y * b.x}; }
 };
 
 struct Direction {
@@ -33,9 +33,7 @@ struct Direction {
         Vec3 axis = turns * (1 / length);
         float angle = length * 2 * std::numbers::pi_v<float>;
         float c = std::cos(angle), s = std::sin(angle);
-        auto rotated = [&](Vec3 v) {
-            return transform(v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1 - c)));
-        };
+        auto rotated = [&](Vec3 v) { return transform(v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1 - c))); };
         Vec3 right = rotated({1, 0, 0}), up = rotated({0, 1, 0});
         x = right * (1 / right.length());
         z = x.cross(up);
@@ -80,7 +78,8 @@ inline uint32_t stick_buttons(float x, float y, uint32_t left, uint32_t right, u
 
 inline uint32_t directions(const PadState &state) {
     return stick_buttons(state.left_x, state.left_y, kLeftStickLeft, kLeftStickRight, kLeftStickUp, kLeftStickDown) |
-           stick_buttons(state.right_x, state.right_y, kRightStickLeft, kRightStickRight, kRightStickUp, kRightStickDown);
+           stick_buttons(state.right_x, state.right_y, kRightStickLeft, kRightStickRight, kRightStickUp,
+                         kRightStickDown);
 }
 
 struct Sample {

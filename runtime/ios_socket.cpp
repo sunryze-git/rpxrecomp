@@ -173,7 +173,12 @@ enum SocketOption : int32_t {
     kSoNoSlowStart = 0x4000,
     kSoRusrBuf = 0x10000,
 };
-enum TcpOption : int32_t { kTcpAckDelayTime = 0x2001, kTcpNoAckDelay = 0x2002, kTcpMaxSeg = 0x2003, kTcpNoDelay = 0x2004 };
+enum TcpOption : int32_t {
+    kTcpAckDelayTime = 0x2001,
+    kTcpNoAckDelay = 0x2002,
+    kTcpMaxSeg = 0x2003,
+    kTcpNoDelay = 0x2004
+};
 enum IpOption : int32_t {
     kIpTos = 3,
     kIpTtl = 4,
@@ -206,8 +211,8 @@ constexpr int kMaxWaiting = 256;
 constexpr uint32_t kDnsRequestSize = 0x90, kDnsQueryType = 0x80, kDnsQueryAddress = 1;
 constexpr uint32_t kDnsAnswerSize = 0x2BC, kDnsCount = 0x20, kDnsAddresses = 0x24, kDnsMaxAddresses = 10,
                    kDnsName = 0x7C, kDnsNameSize = 0x100, kDnsAliases = 0x280, kDnsHostName = 0x290,
-                   kDnsHostAliases = 0x294, kDnsHostType = 0x298, kDnsHostLength = 0x29C,
-                   kDnsAnswerType = 0x2A4, kDnsBase = 0x2B8;
+                   kDnsHostAliases = 0x294, kDnsHostType = 0x298, kDnsHostLength = 0x29C, kDnsAnswerType = 0x2A4,
+                   kDnsBase = 0x2B8;
 
 // The requests of a session that wait on host threads, answered with "aborted" if the guest closes
 // the session first.
@@ -620,8 +625,7 @@ class Socket : public ios::Device {
         auto attempt = [socket, state, extra] {
             while (state->sent < state->data.size() || state->data.empty()) {
                 ssize_t sent = sendto(socket->fd, (const char *)state->data.data() + state->sent,
-                                      state->data.size() - state->sent,
-                                      extra | MSG_NOSIGNAL | MSG_DONTWAIT,
+                                      state->data.size() - state->sent, extra | MSG_NOSIGNAL | MSG_DONTWAIT,
                                       state->addressed ? (sockaddr *)&state->address : nullptr,
                                       state->addressed ? sizeof state->address : 0);
                 if (sent < 0) return -net::socket_errno();
@@ -749,9 +753,7 @@ class Socket : public ios::Device {
             case kSoNbio: socket->nonblocking = true; return 0;
             case kSoBio: socket->nonblocking = false; return 0;
             case kSoNonblock: socket->nonblocking = value != 0; return 0;
-            case kSoReuseAddr:
-                socket->shares_port |= value != 0;
-                return set_int(SOL_SOCKET, SO_REUSEADDR);
+            case kSoReuseAddr: socket->shares_port |= value != 0; return set_int(SOL_SOCKET, SO_REUSEADDR);
             case kSoKeepAlive: return set_int(SOL_SOCKET, SO_KEEPALIVE);
             case kSoDontRoute: return set_int(SOL_SOCKET, SO_DONTROUTE);
             case kSoBroadcast: return set_int(SOL_SOCKET, SO_BROADCAST);
@@ -793,8 +795,8 @@ class Socket : public ios::Device {
                 int host_name = name == kIpMulticastIf     ? IP_MULTICAST_IF
                                 : name == kIpAddMembership ? IP_ADD_MEMBERSHIP
                                                            : IP_DROP_MEMBERSHIP;
-                return guest_result(
-                    host_result(::setsockopt(socket->fd, IPPROTO_IP, host_name, (const char *)host(value_address), length)));
+                return guest_result(host_result(
+                    ::setsockopt(socket->fd, IPPROTO_IP, host_name, (const char *)host(value_address), length)));
             }
             }
         }
@@ -1017,8 +1019,7 @@ public:
             return guest_result(host_result(::shutdown(socket->fd, (int)ld32(in + 4))));
         }
         // select's answer is the three masks.
-        case kSelect:
-            return needs(kSelectSize) && answers(kSelectTimeout) ? select(session, in, out) : failure(kInval);
+        case kSelect: return needs(kSelectSize) && answers(kSelectTimeout) ? select(session, in, out) : failure(kInval);
         // No proxy: the configuration reads as zeros.
         case kGetProxyConfig:
             if (request.out.addr) memset(host(request.out.addr), 0, request.out.len);
@@ -1067,8 +1068,9 @@ IP_ADAPTER_ADDRESSES *list_adapters(std::vector<uint8_t> &buffer) {
     ULONG size = 16 << 10, status;
     do {
         buffer.resize(size);
-        status = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
-                                      nullptr, (IP_ADAPTER_ADDRESSES *)buffer.data(), &size);
+        status =
+            GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                                 nullptr, (IP_ADAPTER_ADDRESSES *)buffer.data(), &size);
     } while (status == ERROR_BUFFER_OVERFLOW);
     return status == NO_ERROR ? (IP_ADAPTER_ADDRESSES *)buffer.data() : nullptr;
 }

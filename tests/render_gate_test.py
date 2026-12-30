@@ -108,10 +108,7 @@ class RenderGateTest(unittest.TestCase):
 
     def test_rejects_empty_titles_argument(self) -> None:
         proc = subprocess.run(
-            [sys.executable, str(SCRIPT), "--titles", ","],
-            capture_output=True,
-            text=True,
-            check=False,
+            [sys.executable, str(SCRIPT), "--titles", ","], capture_output=True, text=True, check=False
         )
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("RENDER GATE: FAIL", proc.stdout)
@@ -145,12 +142,7 @@ class RenderGateTest(unittest.TestCase):
             self.assertIn("RENDER GATE: FAIL (strict: missing", proc.stdout)
 
     def test_strict_requires_baseline_or_record(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(SCRIPT), "--strict"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = subprocess.run([sys.executable, str(SCRIPT), "--strict"], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("RENDER GATE: FAIL (strict: --baseline or --record required)", proc.stdout)
 

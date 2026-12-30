@@ -15,10 +15,10 @@
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/coreinit.cpp"
-#include "../runtime/memory.cpp"
 #include "../runtime/hle_coreinit.cpp"
-#include "../runtime/ucdb.cpp"
+#include "../runtime/memory.cpp"
 #include "../runtime/platform_posix.cpp"
+#include "../runtime/ucdb.cpp"
 #include "process_stubs.h"
 
 using namespace std::chrono_literals;
@@ -87,7 +87,8 @@ RecompBundle g_bundle = {.modules = g_modules, .module_count = 5, .exports = g_e
 std::vector<int> g_entries;
 
 // Polls until `done` holds; a condition that never comes true fails the test after ten seconds.
-template <typename P> void wait_until(P done) {
+template<typename P>
+void wait_until(P done) {
     auto limit = std::chrono::steady_clock::now() + 10s;
     while (!done()) {
         assert(std::chrono::steady_clock::now() < limit);
@@ -121,7 +122,8 @@ uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t handle, uint32_t r
 
 // Runs `function` as a guest thread with its own context, holding the runtime lock as a host
 // implementation does.
-template <typename F> std::thread guest_thread(Process &process, F function) {
+template<typename F>
+std::thread guest_thread(Process &process, F function) {
     return std::thread([&process, function] {
         ProcessScope scope(&process);
         PPCContext c{};
@@ -227,8 +229,8 @@ void test_nested_acquire(Process &process) {
 }
 
 void test_dependencies() {
-    const RecompSection sections[] = {{".text", 0, 0x4000, 0x100, 4}, {".text", 1, kEntryX, 0x100, 4},
-                                      {".data", 1, 0x6000, 0x100, 3}};
+    const RecompSection sections[] = {
+        {".text", 0, 0x4000, 0x100, 4}, {".text", 1, kEntryX, 0x100, 4}, {".data", 1, 0x6000, 0x100, 3}};
     g_bundle.sections = sections;
     g_bundle.section_count = 3;
     const RecompImport imports[] = {{1, "Y"}, {1, "Y"}, {2, "X"}, {3, "Y"}, {0, "Y"}};

@@ -1,5 +1,5 @@
-#include "runtime.h"
 #include "ppc.h"
+#include "runtime.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -59,9 +59,7 @@ std::shared_ptr<Decoder> decoder(uint32_t memory) {
     return it == g_state->decoders.end() ? nullptr : it->second;
 }
 
-bool same_packet(const AVFrame &a, const AVFrame &b) {
-    return a.opaque_ref->data == b.opaque_ref->data;
-}
+bool same_packet(const AVFrame &a, const AVFrame &b) { return a.opaque_ref->data == b.opaque_ref->data; }
 
 // FFmpeg asks for a buffer for each new picture, and for each one missing before it, but not for the
 // second field of a picture.
@@ -89,8 +87,7 @@ int32_t output_frame(PPCContext *c, Decoder &d, const AVFrame &frame) {
         return kInvalidParameter;
     {
         uint8_t *dst = host<uint8_t>(frame_buffer);
-        for (int y = 0; y < height; ++y)
-            memcpy(dst + (size_t)y * stride, frame.data[0] + y * frame.linesize[0], width);
+        for (int y = 0; y < height; ++y) memcpy(dst + (size_t)y * stride, frame.data[0] + y * frame.linesize[0], width);
         uint8_t *uv = dst + (size_t)stride * height;
         for (int y = 0; y < (height + 1) / 2; ++y)
             for (int x = 0; x < (width + 1) / 2; ++x) {
@@ -295,13 +292,11 @@ bool sps_dimensions(const uint8_t *data, size_t size, int &width, int &height) {
                 if (bits.read(1))
                     for (unsigned n = 0; n < 8; ++n)
                         if (bits.read(1)) bits.scaling_list(n < 6 ? 16 : 64);
-            } else if (profile != 66 && profile != 77)
-                return false;
+            } else if (profile != 66 && profile != 77) return false;
             if (bits.ue() > 12) return false;
             uint32_t poc = bits.ue();
             if (poc > 2) return false;
-            if (poc == 0)
-                bits.ue();
+            if (poc == 0) bits.ue();
             else if (poc == 1) {
                 bits.read(1);
                 bits.se();
@@ -331,30 +326,21 @@ HLE(H264DECMemoryRequirement) {
         ARG(2) > 2800 || ARG(3) > 1408)
         RETURN(kInvalidParameter);
     uint32_t level = ARG(1), kbytes;
-    if (level < 0xb)
-        kbytes = 0x18c;
-    else if (level == 0xb)
-        kbytes = 0x384;
-    else if (level <= 0x14)
-        kbytes = 0x948;
-    else if (level == 0x15)
-        kbytes = 0x1290;
-    else if (level <= 0x1e)
-        kbytes = 0x1fa4;
-    else if (level == 0x1f)
-        kbytes = 0x4650;
+    if (level < 0xb) kbytes = 0x18c;
+    else if (level == 0xb) kbytes = 0x384;
+    else if (level <= 0x14) kbytes = 0x948;
+    else if (level == 0x15) kbytes = 0x1290;
+    else if (level <= 0x1e) kbytes = 0x1fa4;
+    else if (level == 0x1f) kbytes = 0x4650;
     else if (level == 0x20) {
         st32(ARG(4), 0x1400000 + 0x447);
         RETURN(kOk);
-    } else if (level <= 0x29)
-        kbytes = 0x8000;
+    } else if (level <= 0x29) kbytes = 0x8000;
     else if (level == 0x2a) {
         st32(ARG(4), 0x2200000 + 0x447);
         RETURN(kOk);
-    } else if (level <= 0x32)
-        kbytes = 0x1af40;
-    else
-        kbytes = 0x2d000;
+    } else if (level <= 0x32) kbytes = 0x1af40;
+    else kbytes = 0x2d000;
     st32(ARG(4), kbytes * 1024 + 0x447);
     RETURN(kOk);
 }
@@ -366,20 +352,11 @@ HLE(H264DECInitParam) {
 HLE(H264DECSetParam) {
     if (!ARG(0) || !ARG(2)) RETURN(kInvalidParameter);
     switch (ARG(1)) {
-    case kFrameCallback:
-        st32(ARG(0) + 0x10, ARG(2));
-        break;
-    case kOutputPerFrame:
-        host<uint8_t>(ARG(0) + 0x14)[0] = host<uint8_t>(ARG(2))[0];
-        break;
-    case kUserMemory:
-        st32(ARG(0) + 0x18, ARG(2));
-        break;
-    case kStartAnywhere:
-        st32(ARG(0) + 0x1c, ld32(ARG(2)));
-        break;
-    default:
-        RETURN(kInvalidParameter);
+    case kFrameCallback: st32(ARG(0) + 0x10, ARG(2)); break;
+    case kOutputPerFrame: host<uint8_t>(ARG(0) + 0x14)[0] = host<uint8_t>(ARG(2))[0]; break;
+    case kUserMemory: st32(ARG(0) + 0x18, ARG(2)); break;
+    case kStartAnywhere: st32(ARG(0) + 0x1c, ld32(ARG(2))); break;
+    default: RETURN(kInvalidParameter);
     }
     RETURN(kOk);
 }
@@ -450,8 +427,7 @@ HLE(H264DECExecute) {
     bool picture = find_picture(*d, host<uint8_t>(stream), length);
     if (!length) RETURN(kNoPicture);
     AVPacket *packet = av_packet_alloc();
-    if (!packet || av_new_packet(packet, length) < 0 ||
-        !(packet->opaque_ref = av_buffer_alloc(sizeof(FrameInfo)))) {
+    if (!packet || av_new_packet(packet, length) < 0 || !(packet->opaque_ref = av_buffer_alloc(sizeof(FrameInfo)))) {
         av_packet_free(&packet);
         RETURN(kOutOfMemory);
     }

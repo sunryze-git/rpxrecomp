@@ -37,7 +37,8 @@ struct KeepAwake {
     void polled(std::chrono::nanoseconds cpu) { counted = cpu; }
 
     // Returns whether done() came true before the deadline.
-    template <class Done> static bool poll(Clock::time_point deadline, Done done) {
+    template<class Done>
+    static bool poll(Clock::time_point deadline, Done done) {
         do {
             if (done()) return true;
             for (int i = 0; i < 64; ++i) relax();

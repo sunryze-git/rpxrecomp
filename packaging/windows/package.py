@@ -1,4 +1,5 @@
 """Assemble the portable Windows build and a per-user NSIS installer on Linux."""
+
 import hashlib
 import json
 import os
@@ -14,12 +15,14 @@ REPO = HERE.parents[1]
 OUT = REPO / "build/windows"
 
 # Only DLLs provided by Windows may be absent from the package.
-SYSTEM = set("""
+SYSTEM = set(
+    """
 advapi32 authz avicap32 avrt bcrypt bcryptprimitives cfgmgr32 comdlg32 crypt32 d2d1 d3d11 d3d12 d3d9
 dbghelp dnsapi dwmapi dwrite dxgi gdi32 gdiplus imm32 iphlpapi kernel32 mpr mscms msimg32 ncrypt
 netapi32 ntdll ole32 oleaut32 rpcrt4 secur32 setupapi shcore shell32 shlwapi user32 userenv usp10
 uxtheme version winhttp winmm ws2_32 wsock32 wtsapi32
-""".split())
+""".split()
+)
 
 
 def dependencies(programs, libraries):
@@ -67,19 +70,28 @@ def copy_qml(source, destination):
 def stage(root, prefix):
     bindir = root / "bin"
     bindir.mkdir(parents=True)
-    subprocess.run(["x86_64-w64-mingw32-strip", "--strip-debug", "-o", bindir / "cafe.exe",
-                    OUT / "host/cafe.exe"], check=True)
+    subprocess.run(
+        ["x86_64-w64-mingw32-strip", "--strip-debug", "-o", bindir / "cafe.exe", OUT / "host/cafe.exe"], check=True
+    )
     qt = Path("share/qt6")
-    for plugin in ("platforms/qwindows.dll", "imageformats/qjpeg.dll", "imageformats/qico.dll",
-                   "networkinformation/qnetworklistmanager.dll", "tls/qschannelbackend.dll"):
+    for plugin in (
+        "platforms/qwindows.dll",
+        "imageformats/qjpeg.dll",
+        "imageformats/qico.dll",
+        "networkinformation/qnetworklistmanager.dll",
+        "tls/qschannelbackend.dll",
+    ):
         relative = qt / "plugins" / plugin
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(prefix / relative, root / relative)
     copy_qml(prefix / qt / "qml", root / qt / "qml")
     (bindir / "qt.conf").write_text("[Paths]\nPrefix=..\nPlugins=share/qt6/plugins\nQmlImports=share/qt6/qml\n")
 
-    libraries = {p.name.lower(): p for directory in (prefix / "bin", Path(os.environ["MCF_BIN"]))
-                 for p in directory.glob("*.dll")}
+    libraries = {
+        p.name.lower(): p
+        for directory in (prefix / "bin", Path(os.environ["MCF_BIN"]))
+        for p in directory.glob("*.dll")
+    }
     programs = [bindir / "cafe.exe", OUT / "tests/platform_test.exe", *root.rglob("*.dll")]
     for library in dependencies(programs, libraries):
         shutil.copyfile(library, bindir / library.name)
@@ -113,8 +125,17 @@ def package():
                 command = "RMDir" if path.is_dir() else "Delete"
                 relative = str(PureWindowsPath(path.relative_to(root))).replace("$", "$$")
                 print(f'{command} "$INSTDIR\\{relative}"', file=output)
-        subprocess.run(["makensis", "-V2", f"-DOUTPUT={installer}", f"-DSTAGE={root}",
-                        f"-DMANIFEST={manifest}", HERE / "installer.nsi"], check=True)
+        subprocess.run(
+            [
+                "makensis",
+                "-V2",
+                f"-DOUTPUT={installer}",
+                f"-DSTAGE={root}",
+                f"-DMANIFEST={manifest}",
+                HERE / "installer.nsi",
+            ],
+            check=True,
+        )
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
             for path in sorted(root.rglob("*")):
                 if path.is_file():

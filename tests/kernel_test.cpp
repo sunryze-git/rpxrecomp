@@ -17,20 +17,17 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <sys/mman.h>
 #include <sys/wait.h>
-#include <string>
 #include <thread>
 #include <unistd.h>
 
 // The program's link table, as a program built with the recompiled coreinit has it.
 uint32_t bundle_link_or_zero(const char *name) {
     static const std::map<std::string, uint32_t> links = {
-        {"Upid", 0x10013C20},
-        {"TitleId", 0x10013C10},
-        {"ForegroundBucketInit", 0x02015C60},
-        {"DriverInit", 0x02009C70},
-        {"DriverRegister", 0x02009F9C},
+        {"Upid", 0x10013C20},       {"TitleId", 0x10013C10},        {"ForegroundBucketInit", 0x02015C60},
+        {"DriverInit", 0x02009C70}, {"DriverRegister", 0x02009F9C},
     };
     auto found = links.find(name);
     return found == links.end() ? 0 : found->second;
@@ -46,7 +43,9 @@ namespace latte {
 void release_bucket() {}
 void acquire_bucket() {}
 }
-namespace avm { void translate_display_address(uint32_t) {} }
+namespace avm {
+void translate_display_address(uint32_t) {}
+}
 namespace {
 std::recursive_mutex g_lock;
 std::condition_variable_any g_wake;
@@ -95,7 +94,9 @@ uint32_t guest_call(PPCContext *, uint32_t addr, uint32_t a0, uint32_t a1, uint3
     return 0;
 }
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
-uint32_t hle_address(const char *name) { return g_addresses.emplace(name, 0xC8000000 + 4 * g_addresses.size()).first->second; }
+uint32_t hle_address(const char *name) {
+    return g_addresses.emplace(name, 0xC8000000 + 4 * g_addresses.size()).first->second;
+}
 bool message_queue_empty(uint32_t queue) { return g_queue_messages[queue] == 0; }
 bool sched_wait_host_ticks(uint64_t ticks, const void *key) { return sched_wait_until(os_ticks() + ticks, key); }
 std::atomic<bool> g_paused;
@@ -555,7 +556,10 @@ uint64_t g_uncompiled;
 std::function<kernel::Compiled()> g_compile = [] { return kernel::Compiled::NotOffered; };
 std::vector<uint64_t> g_compiles;
 kernel::Compiled compile(uint64_t title) {
-    std::thread([] { CHECK(g_lock.try_lock()); g_lock.unlock(); }).join();
+    std::thread([] {
+        CHECK(g_lock.try_lock());
+        g_lock.unlock();
+    }).join();
     g_compiles.push_back(title);
     return g_compile();
 }
@@ -640,7 +644,8 @@ void check_menu_restart() {
 }
 
 // Canceled or failed, or built and still refused by the loader: the Menu starts in place of the game.
-template <kernel::Compiled Outcome> void test_compile_failed() {
+template<kernel::Compiled Outcome>
+void test_compile_failed() {
     g_compile = [] { return Outcome; };
     CHECK(launch_game() == 0);
     check_menu_restart();
@@ -663,7 +668,8 @@ void test_missing_system_app() {
 }
 
 // Without a Menu, or for a game that nobody can compile, the run ends once the master has exited.
-template <kernel::Compiled Outcome, bool Menu> void test_compile_ends() {
+template<kernel::Compiled Outcome, bool Menu>
+void test_compile_ends() {
     g_menu_available = Menu;
     g_compile = [] { return Outcome; };
     CHECK(launch_game() == 0);
@@ -706,8 +712,9 @@ void test_compile_crossed() {
 void test_launch() {
     CHECK(!kernel::has_home_menu());
     sched_enter();
-    kernel::boot_system({load, start, [] { return kSettingsTitle; }, [](Process *) { g_shown_title = kernel::master_title(); },
-                         has_title, [] { return kMenuTitle; }, [](uint64_t title) { g_missing.push_back(title); },
+    kernel::boot_system({load, start, [] { return kSettingsTitle; },
+                         [](Process *) { g_shown_title = kernel::master_title(); }, has_title,
+                         [] { return kMenuTitle; }, [](uint64_t title) { g_missing.push_back(title); },
                          [] { g_leaves++; }, compile, [](uint64_t id) { g_uncompiled = id; }});
     CHECK(kernel::has_home_menu());
     sched_leave();
@@ -938,8 +945,7 @@ void test_home_menu() {
     CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
     CHECK(message(g_root) == 0xAAFECAAA);
     std::vector<std::thread> cores;
-    for (uint32_t core : {0u, 2u})
-        cores.emplace_back([&, core] { CHECK(result(g_root, 0x73, {}, core) == 0); });
+    for (uint32_t core : {0u, 2u}) cores.emplace_back([&, core] { CHECK(result(g_root, 0x73, {}, core) == 0); });
     CHECK(result(g_root, 0x73, {}, 1) == 0);
     for (std::thread &core : cores) core.join();
     CHECK(g_returned_menu.upid == kernel::kUpidMenu);
@@ -1235,8 +1241,8 @@ int main() {
             return 2;
         }
     }
-    for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet, &g_browser, &g_dlmgr2,
-                             &g_returned_menu})
+    for (Process *process :
+         {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet, &g_browser, &g_dlmgr2, &g_returned_menu})
         process->mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
     g_master.mem = (uint8_t *)(PPC_DEFAULT_MEM_BASE * 2);
     g_root.system_arena.base = 0x10180000;

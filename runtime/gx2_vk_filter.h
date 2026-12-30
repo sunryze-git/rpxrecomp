@@ -22,6 +22,7 @@ class OutputFilter {
     uint64_t draws = 0;
     ImagePtr image(VkExtent2D, unsigned role);
     void dispatch(Recorder &, const ImagePtr &from, const ImagePtr &to, uint32_t mode, const display::Picture & = {});
+
 public:
     explicit OutputFilter(Device &device) : device(device) {}
     void draw(Recorder &, const ImagePtr &from, const ImagePtr &to, VkRect2D dest, display::Filter filter,

@@ -1,5 +1,6 @@
 """Assembles <root>/toolchain from the packages in packages.lock: the files listed here, the libraries they
 need, and the licenses and origin of every package used. Run by ../toolchain.sh."""
+
 import fnmatch
 import io
 import json
@@ -34,11 +35,43 @@ FILES = {
     "sed": ["bin/sed"],
     "gawk": ["bin/gawk", "bin/awk"],
     "python": [f"bin/{PYTHON}", f"lib/{PYTHON}/*"]
-    + [f"!lib/{PYTHON}/{name}" for name in ("*__pycache__/*", "test/*", "idlelib/*", "tkinter/*", "turtledemo/*", "ensurepip/*", "pydoc_data/*",
-                                           "site-packages/*", "config-*", "lib-dynload/_test*", "lib-dynload/_ctypes_test*", "lib-dynload/_xxtest*", "lib-dynload/xx*",
-                                           # Modules for libraries that the payload does without. hashlib and decimal work without them.
-                                           *(f"lib-dynload/{module}.*" for module in ("_bz2", "_ctypes", "_curses", "_curses_panel", "_decimal", "_hashlib", "_lzma", "_sqlite3", "_ssl",
-                                                                                      "_tkinter", "_uuid", "pyexpat", "readline")))],
+    + [
+        f"!lib/{PYTHON}/{name}"
+        for name in (
+            "*__pycache__/*",
+            "test/*",
+            "idlelib/*",
+            "tkinter/*",
+            "turtledemo/*",
+            "ensurepip/*",
+            "pydoc_data/*",
+            "site-packages/*",
+            "config-*",
+            "lib-dynload/_test*",
+            "lib-dynload/_ctypes_test*",
+            "lib-dynload/_xxtest*",
+            "lib-dynload/xx*",
+            # Modules for libraries that the payload does without. hashlib and decimal work without them.
+            *(
+                f"lib-dynload/{module}.*"
+                for module in (
+                    "_bz2",
+                    "_ctypes",
+                    "_curses",
+                    "_curses_panel",
+                    "_decimal",
+                    "_hashlib",
+                    "_lzma",
+                    "_sqlite3",
+                    "_ssl",
+                    "_tkinter",
+                    "_uuid",
+                    "pyexpat",
+                    "readline",
+                )
+            ),
+        )
+    ],
 }
 LINKS = {"bin/size": f"{TARGET}-size", "bin/ld": f"{TARGET}-ld", "bin/python": "python3"}
 # Part of glibc, which every supported system has.
@@ -55,7 +88,9 @@ def extract(package, to):
     with zipfile.ZipFile(package) as archive:
         for name in archive.namelist():
             if name.endswith(".tar.zst"):
-                data = subprocess.run(["zstd", "-dc"], input=archive.read(name), stdout=subprocess.PIPE, check=True).stdout
+                data = subprocess.run(
+                    ["zstd", "-dc"], input=archive.read(name), stdout=subprocess.PIPE, check=True
+                ).stdout
                 with tarfile.open(fileobj=io.BytesIO(data)) as tar:
                     tar.extractall(to, filter="tar")
 
@@ -124,13 +159,18 @@ def pinned(upstream, lock):
 
 def notices(out, sources, urls, used, lock):
     licenses = out / "share/licenses"
-    lines = ["The programs in this directory are unmodified conda-forge builds, apart from the install prefix in them.",
-             "For each package: its license, the build, the recipe with its patches and build scripts, and the",
-             "upstream source. The license texts are in the directory of the package's name.", ""]
+    lines = [
+        "The programs in this directory are unmodified conda-forge builds, apart from the install prefix in them.",
+        "For each package: its license, the build, the recipe with its patches and build scripts, and the",
+        "upstream source. The license texts are in the directory of the package's name.",
+        "",
+    ]
     for package in sorted(used):
         info = sources[package] / "info"
         about, index = (json.loads((info / f"{name}.json").read_text()) for name in ("about", "index"))
-        texts = [path for path in (info / "licenses").rglob("*") if path.is_file()] if (info / "licenses").is_dir() else []
+        texts = (
+            [path for path in (info / "licenses").rglob("*") if path.is_file()] if (info / "licenses").is_dir() else []
+        )
         texts += [path for path in (sources[package] / "share/licenses").rglob("*") if path.is_file()]
         if index["license"].startswith("GPL-3.0") and not any("COPYING" in path.name for path in texts):
             # GCC's libraries have only the exception to the GPL in them.
@@ -142,25 +182,44 @@ def notices(out, sources, urls, used, lock):
             if (licenses / package / text.name).exists():
                 fail(f"{package} has two license texts named {text.name}")
             shutil.copyfile(text, licenses / package / text.name)
-        recipe = next(path for name in ("meta.yaml", "rendered_recipe.yaml") if (path := info / "recipe" / name).exists())
-        upstream = sorted(set(re.findall(r"(?:https?|ftp)://[^\s'\"]+\.(?:tar\.\w+|tgz|t[bx]z2?|rpm|zip)\b", recipe.read_text())))
+        recipe = next(
+            path for name in ("meta.yaml", "rendered_recipe.yaml") if (path := info / "recipe" / name).exists()
+        )
+        upstream = sorted(
+            set(re.findall(r"(?:https?|ftp)://[^\s'\"]+\.(?:tar\.\w+|tgz|t[bx]z2?|rpm|zip)\b", recipe.read_text()))
+        )
         upstream = [url for url in upstream if "conda.anaconda.org" not in url]
         if not upstream:
             fail(f"{package} does not name its source")
         extra = about.get("extra", {})
         lines += [f"{package} {index['version']} ({index['license']})", f"  build:  {urls[package]}"]
-        lines += [f"  recipe: {extra['remote_url']}/tree/{extra['sha']}"] if "remote_url" in extra and "sha" in extra else []
+        lines += (
+            [f"  recipe: {extra['remote_url']}/tree/{extra['sha']}"] if "remote_url" in extra and "sha" in extra else []
+        )
         lines += [f"  source: {url}" for url in pinned(upstream, lock)]
         # GPLv3 counts the build scripts as source, so they go along.
-        shutil.copytree(info / "recipe", licenses / package / "recipe", ignore=shutil.ignore_patterns("conda_build_config.yaml", "variant_config.yaml"))
+        shutil.copytree(
+            info / "recipe",
+            licenses / package / "recipe",
+            ignore=shutil.ignore_patterns("conda_build_config.yaml", "variant_config.yaml"),
+        )
     (licenses / "SOURCES.txt").write_text("\n".join(lines) + "\n")
 
 
 def compile_python(out):
     """With hashes for times, as packing the payload may change the times, and names that hold no path."""
     library = out / "lib" / PYTHON
-    subprocess.run([out / "bin/python3", "-c", "import compileall, sys; sys.exit(not compileall.compile_dir(sys.argv[1], quiet=1, stripdir=sys.argv[2],"
-                    " invalidation_mode=__import__('py_compile').PycInvalidationMode.UNCHECKED_HASH))", library, out], check=True)
+    subprocess.run(
+        [
+            out / "bin/python3",
+            "-c",
+            "import compileall, sys; sys.exit(not compileall.compile_dir(sys.argv[1], quiet=1, stripdir=sys.argv[2],"
+            " invalidation_mode=__import__('py_compile').PycInvalidationMode.UNCHECKED_HASH))",
+            library,
+            out,
+        ],
+        check=True,
+    )
 
 
 def main():
@@ -170,7 +229,11 @@ def main():
         if line and not line.startswith("#"):
             url = line.split()[1]
             urls[url.rsplit("/", 1)[1].rsplit("-", 2)[0]] = url
-    lock = [line.split()[1] for line in (here.parent / "sources.lock").read_text().splitlines() if line and not line.startswith("#")]
+    lock = [
+        line.split()[1]
+        for line in (here.parent / "sources.lock").read_text().splitlines()
+        if line and not line.startswith("#")
+    ]
     with tempfile.TemporaryDirectory(dir=root, prefix=".toolchain-") as scratch:
         scratch = Path(scratch)
         out = scratch / "toolchain"
@@ -184,8 +247,15 @@ def main():
             copy(sources[package], path, out)
 
         for package, patterns in FILES.items():
-            found = [path for path in (str(path.relative_to(sources[package])) for path in sources[package].rglob("*") if path.is_symlink() or path.is_file())
-                     if wanted(path, patterns)]
+            found = [
+                path
+                for path in (
+                    str(path.relative_to(sources[package]))
+                    for path in sources[package].rglob("*")
+                    if path.is_symlink() or path.is_file()
+                )
+                if wanted(path, patterns)
+            ]
             for pattern in patterns:
                 if not pattern.startswith("!") and not fnmatch.filter(found, pattern):
                     fail(f"{package} has no {pattern}")

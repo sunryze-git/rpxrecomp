@@ -12,16 +12,15 @@
 #include <cstdio>
 
 namespace {
-constexpr char usage[] =
-    "usage: rpxrecomp console status\n"
-    "       rpxrecomp console settings [key value]\n"
-    "       rpxrecomp console backup [title-id [label]]\n"
-    "       rpxrecomp console cache [clear]\n"
-    "       rpxrecomp console mods list [title-id]\n"
-    "       rpxrecomp console mods import <folder> [title-id]\n"
-    "       rpxrecomp console mods enable <mod-id> [--agree-plugin <hash>]\n"
-    "       rpxrecomp console mods disable | remove <mod-id>\n"
-    "       rpxrecomp console mods choose <mod-id> [option preset]\n";
+constexpr char usage[] = "usage: rpxrecomp console status\n"
+                         "       rpxrecomp console settings [key value]\n"
+                         "       rpxrecomp console backup [title-id [label]]\n"
+                         "       rpxrecomp console cache [clear]\n"
+                         "       rpxrecomp console mods list [title-id]\n"
+                         "       rpxrecomp console mods import <folder> [title-id]\n"
+                         "       rpxrecomp console mods enable <mod-id> [--agree-plugin <hash>]\n"
+                         "       rpxrecomp console mods disable | remove <mod-id>\n"
+                         "       rpxrecomp console mods choose <mod-id> [option preset]\n";
 
 int reply(const QJsonObject &result) {
     puts(QJsonDocument(result).toJson(QJsonDocument::Compact).constData());
@@ -48,8 +47,12 @@ int titles(bool json) {
         }
         const auto info = catalog::metadata(game.directory + "/meta");
         const auto extra = catalog::extras(nand, game.id.toULongLong(nullptr, 16));
-        games.append(QJsonObject{{"id", game.id}, {"name", info.name}, {"code", info.code},
-                                 {"update", extra.update}, {"version", int(extra.version)}, {"dlc", extra.dlc}});
+        games.append(QJsonObject{{"id", game.id},
+                                 {"name", info.name},
+                                 {"code", info.code},
+                                 {"update", extra.update},
+                                 {"version", int(extra.version)},
+                                 {"dlc", extra.dlc}});
     }
     return json ? reply({{"games", games}}) : 0;
 }
@@ -108,17 +111,25 @@ int main(int argc, char **argv) {
     if (action == "cache" && (args.size() == 1 || (args.size() == 2 && args[1] == "clear"))) {
         ShaderCache cache;
         if (args.size() == 1) cache.refresh();
-        else if (!cache.clear()) return fail(cache.custom() ? "A custom cache is left alone" : "Could not clear the cache");
+        else if (!cache.clear())
+            return fail(cache.custom() ? "A custom cache is left alone" : "Could not clear the cache");
         return reply({{"custom", cache.custom()}, {"defaultBytes", cache.bytes()}});
     }
     if (args == QStringList{"status"}) {
         NandStore storage(nullptr, false);
         QJsonArray apps;
         for (const auto &title : NandStore::systemTitles(storage.dumpsPath()))
-            apps.append(QJsonObject{{"id", title.id}, {"name", title.name}, {"label", title.label},
-                                    {"installed", title.installed}, {"buildable", title.buildable}});
-        return reply({{"path", storage.path()}, {"initialized", storage.exists()}, {"complete", storage.complete()},
-                      {"problem", storage.nandProblem()}, {"firmware", storage.hasFirmware()}, {"systemTitles", apps}});
+            apps.append(QJsonObject{{"id", title.id},
+                                    {"name", title.name},
+                                    {"label", title.label},
+                                    {"installed", title.installed},
+                                    {"buildable", title.buildable}});
+        return reply({{"path", storage.path()},
+                      {"initialized", storage.exists()},
+                      {"complete", storage.complete()},
+                      {"problem", storage.nandProblem()},
+                      {"firmware", storage.hasFirmware()},
+                      {"systemTitles", apps}});
     }
     if (action == "backup" && (args.size() == 1 || (args.size() <= 3 && titleId(args[1])))) {
         NandStore storage(nullptr, false);

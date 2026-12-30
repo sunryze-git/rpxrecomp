@@ -45,12 +45,9 @@ class DiffStats:
         parts = [
             f"diff_px={self.diff_pixels}/{self.total_pixels} ({self.diff_percent:.4f}%/{tol.max_diff_percent:.4f}%)",
             f"max_ch={self.max_channel_diff} (tol={tol.channel_tol})",
-            f"mean_abs={self.mean_abs:.4f}" + (
-                f"/{tol.max_mean_abs:.4f}" if tol.max_mean_abs is not None else ""
-            ),
-            f"shift={self.max_mean_shift:.4f}" + (
-                f"/{tol.max_mean_shift:.4f}" if tol.max_mean_shift is not None else ""
-            ),
+            f"mean_abs={self.mean_abs:.4f}" + (f"/{tol.max_mean_abs:.4f}" if tol.max_mean_abs is not None else ""),
+            f"shift={self.max_mean_shift:.4f}"
+            + (f"/{tol.max_mean_shift:.4f}" if tol.max_mean_shift is not None else ""),
         ]
         return " ".join(parts)
 
@@ -147,7 +144,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("expected", type=Path)
     parser.add_argument("actual", type=Path)
     parser.add_argument("--channel-tol", type=int, default=0, help="per-channel pixel delta allowed (0..255)")
-    parser.add_argument("--max-diff-percent", type=float, default=0.0, help="max percent of pixels exceeding --channel-tol")
+    parser.add_argument(
+        "--max-diff-percent", type=float, default=0.0, help="max percent of pixels exceeding --channel-tol"
+    )
     parser.add_argument("--max-mean-abs", type=float, default=None, help="max mean absolute channel difference")
     parser.add_argument("--max-mean-shift", type=float, default=None, help="max shift of any channel mean")
     parser.add_argument("--include-alpha", action="store_true", help="compare alpha in addition to RGB")

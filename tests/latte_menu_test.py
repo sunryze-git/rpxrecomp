@@ -24,7 +24,10 @@ FRAME = 3400
 #   drc (854x480):  static grid with subtle background animation; mean_abs ~0.00-0.08, shift <0.01.
 #   drc app tiles:  40x40 interiors; static artwork with small subpixel/filter spread (channel_tol=4, <=1% px).
 SCREEN_TOLERANCES = {
-    "tv": ((1280, 720), shot_diff.Tolerance(channel_tol=8, max_diff_percent=70.0, max_mean_abs=30.0, max_mean_shift=8.0)),
+    "tv": (
+        (1280, 720),
+        shot_diff.Tolerance(channel_tol=8, max_diff_percent=70.0, max_mean_abs=30.0, max_mean_shift=8.0),
+    ),
     "drc": ((854, 480), shot_diff.Tolerance(channel_tol=4, max_diff_percent=5.0, max_mean_abs=3.0, max_mean_shift=8.0)),
 }
 TILE_TOLERANCE = shot_diff.Tolerance(channel_tol=4, max_diff_percent=1.0, max_mean_abs=1.5, max_mean_shift=2.0)
@@ -70,9 +73,19 @@ def compare_images(sync, candidate):
         if screen == "tv":
             # The ten rotating plaza icons have a white backing. An empty frame
             # or a black square can otherwise fit inside the full-screen tolerance.
-            for x, y in ((72, 223), (282, 110), (512, 74), (763, 79), (996, 125),
-                         (1203, 238), (212, 399), (481, 466), (799, 474), (1057, 428)):
-                r, g, b, _ = got.crop((x-48, y-48, x+48, y+48)).split()
+            for x, y in (
+                (72, 223),
+                (282, 110),
+                (512, 74),
+                (763, 79),
+                (996, 125),
+                (1203, 238),
+                (212, 399),
+                (481, 466),
+                (799, 474),
+                (1057, 428),
+            ):
+                r, g, b, _ = got.crop((x - 48, y - 48, x + 48, y + 48)).split()
                 minimum = ImageChops.darker(r, ImageChops.darker(g, b))
                 if sum(minimum.histogram()[224:]) < 0.10 * 96 * 96:
                     errors.append(f"TV icon at ({x}, {y}) has no bright backing")
@@ -117,16 +130,54 @@ def capture(out, host, real, driver, sync, nand, frame_clock=True):
         work = Path(scratch)
         (work / "latte").mkdir()
         subprocess.run(["cp", "-a", "--reflink=always", nand, work / "nand"], check=True)
-        cmd = ["bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
-               "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
-               "--dev-bind", "/dev/dri", "/dev/dri", "--bind", work, work, "--chdir", work, "--clearenv",
-               "/usr/bin/env", "PATH=/usr/bin:/bin", "LANG=C", "DEBUGINFOD_URLS=", f"HOME={work}",
-               f"XDG_RUNTIME_DIR={work}", f"XDG_CACHE_HOME={work}/mesa", f"RECOMP_LATTE_CACHE_DIR={work}/latte",
-               "SDL_VIDEO_DRIVER=offscreen", "SDL_AUDIODRIVER=dummy", "RECOMP_NETWORK=0",
-               "RECOMP_LATTE_FRAME_STATS=1", f"RECOMP_GX2_SHOT={FRAME}", "RECOMP_TAP=427,190,1500",
-               "RECOMP_COLDBOOT_TITLE=0005001010040100", "RECOMP_SYSCONFIG=cafe.eula_version=0,0,0,255",
-               f"RECOMP_ROOT={real}/root", f"RECOMP_BUNDLES={real}/bundles", f"RECOMP_IOSU={real}/iosu/iosu.so",
-               f"RECOMP_NAND={work}/nand", f"RECOMP_CRASH_DIR={work}", f"RECOMP_SHOT_DIR={work}"]
+        cmd = [
+            "bwrap",
+            "--unshare-net",
+            "--unshare-pid",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/run",
+            "--dev-bind",
+            "/dev/dri",
+            "/dev/dri",
+            "--bind",
+            work,
+            work,
+            "--chdir",
+            work,
+            "--clearenv",
+            "/usr/bin/env",
+            "PATH=/usr/bin:/bin",
+            "LANG=C",
+            "DEBUGINFOD_URLS=",
+            f"HOME={work}",
+            f"XDG_RUNTIME_DIR={work}",
+            f"XDG_CACHE_HOME={work}/mesa",
+            f"RECOMP_LATTE_CACHE_DIR={work}/latte",
+            "SDL_VIDEO_DRIVER=offscreen",
+            "SDL_AUDIODRIVER=dummy",
+            "RECOMP_NETWORK=0",
+            "RECOMP_LATTE_FRAME_STATS=1",
+            f"RECOMP_GX2_SHOT={FRAME}",
+            "RECOMP_TAP=427,190,1500",
+            "RECOMP_COLDBOOT_TITLE=0005001010040100",
+            "RECOMP_SYSCONFIG=cafe.eula_version=0,0,0,255",
+            f"RECOMP_ROOT={real}/root",
+            f"RECOMP_BUNDLES={real}/bundles",
+            f"RECOMP_IOSU={real}/iosu/iosu.so",
+            f"RECOMP_NAND={work}/nand",
+            f"RECOMP_CRASH_DIR={work}",
+            f"RECOMP_SHOT_DIR={work}",
+        ]
         if frame_clock:
             cmd.append("RECOMP_FRAME_CLOCK=1")
         if driver:
@@ -149,10 +200,18 @@ def main():
     run = sub.add_parser("run", help="capture both modes in a new output directory and compare")
     run.add_argument("out", type=Path)
     run.add_argument("--host", type=Path, default=REPO / "build/recomp/host/cafe")
-    run.add_argument("--runtime-tree", type=Path, default=REPO / "build/recomp",
-                     help="read-only tree containing root, bundles and iosu")
-    run.add_argument("--nand", type=Path, default=default_nand(),
-                     help="source virtual NAND directory (copied with reflink, never modified)")
+    run.add_argument(
+        "--runtime-tree",
+        type=Path,
+        default=REPO / "build/recomp",
+        help="read-only tree containing root, bundles and iosu",
+    )
+    run.add_argument(
+        "--nand",
+        type=Path,
+        default=default_nand(),
+        help="source virtual NAND directory (copied with reflink, never modified)",
+    )
     run.add_argument("--no-frame-clock", action="store_true", help="use wall clock instead of RECOMP_FRAME_CLOCK=1")
     run.add_argument("--driver", default=os.getenv("VK_DRIVER_FILES"), help="Vulkan ICD manifest")
     comp = sub.add_parser("compare", help="compare two existing capture directories")
@@ -170,14 +229,22 @@ def main():
         out.mkdir(parents=True)
         print(f"Captures: {out}", flush=True)
         for mode in ("async", "sync"):
-            capture(out / mode, args.host.resolve(), args.runtime_tree.resolve(), args.driver, mode == "sync",
-                    args.nand.resolve(), frame_clock=not args.no_frame_clock)
+            capture(
+                out / mode,
+                args.host.resolve(),
+                args.runtime_tree.resolve(),
+                args.driver,
+                mode == "sync",
+                args.nand.resolve(),
+                frame_clock=not args.no_frame_clock,
+            )
         compare(out / "sync", out / "async")
 
 
 if __name__ == "__main__":
     sys.path.insert(0, str(REPO / "scripts"))
     import bench
+
     bench.enter()
     try:
         main()

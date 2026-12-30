@@ -1,11 +1,11 @@
 // Shared declarations for the host runtime and its Cafe OS library implementations.
 #pragma once
 #include "clock.h"
-#include "mods.h"
-#include "recomp_abi.h"
 #include "latte_pipe.h"
+#include "mods.h"
 #include "pad_input.h"
 #include "platform.h"
+#include "recomp_abi.h"
 #include "rpx_source.h"
 #include <algorithm>
 #include <array>
@@ -21,7 +21,8 @@
 #include <vector>
 
 // A big-endian integer stored in guest memory.
-template <typename T> struct be {
+template<typename T>
+struct be {
     T raw;
     operator T() const { return swap(raw); }
     be &operator=(T value) {
@@ -41,7 +42,8 @@ using be16 = be<uint16_t>;
 using be32 = be<uint32_t>;
 using be64 = be<uint64_t>;
 
-template <typename T = uint8_t> T *host(uint32_t addr, const char *caller = __builtin_FUNCTION()) {
+template<typename T = uint8_t>
+T *host(uint32_t addr, const char *caller = __builtin_FUNCTION()) {
     return (T *)(ppc_guest_mem(caller) + addr);
 }
 // A copy of guest text: up to its first zero, or `limit` characters. Other cores can change the text at
@@ -110,7 +112,9 @@ void ppc_interpret(PPCContext *c, uint32_t pc, uint32_t area, uint32_t area_size
 uint8_t *mapped_memory(uint32_t addr, uint32_t size);
 // The largest contiguous committed range as [begin, end), or {0, 0} before any commit. Mappings only grow,
 // so a caller may keep an address range it found inside.
-struct MappedRange { uint64_t begin, end; };
+struct MappedRange {
+    uint64_t begin, end;
+};
 MappedRange mapped_largest_range();
 // Every committed range, in address order.
 std::vector<MappedRange> mapped_ranges();
@@ -154,7 +158,9 @@ struct ImportState {
     uint64_t calls = 0;
 };
 
-namespace swkbd { class Input; }
+namespace swkbd {
+class Input;
+}
 
 // A guest process: its address space, the code and imports of its program, and the state the
 // library implementations keep for it (ProcessLocal). Every host thread that runs guest code or
@@ -165,7 +171,7 @@ struct Process {
     // Guest slots and host addresses can both be reused while a reply or a scan frame is pending.
     inline static std::atomic<uint64_t> next_instance{1};
     const uint64_t instance = next_instance.fetch_add(1, std::memory_order_relaxed);
-    uint8_t *mem = nullptr; // host address of guest address 0
+    uint8_t *mem = nullptr;               // host address of guest address 0
     const RecompBundle *bundle = nullptr; // the recompiled program it runs
     std::vector<VerifiedRpx> sources;     // its modules' original files, by module
     uint32_t upid = 15;
@@ -224,7 +230,8 @@ inline uint32_t *ppc_reservation_table() { return current_bundle().reserve_versi
 
 // No guest calls or scheduler waits while a granule is claimed. A failed compare leaves
 // outstanding reservations valid.
-template <class Write> bool atomic_write(uint32_t ea, Write write) {
+template<class Write>
+bool atomic_write(uint32_t ea, Write write) {
     uint32_t *slot = reserve_slot_(ea);
     for (;;) {
         uint32_t version = __atomic_load_n(slot, __ATOMIC_RELAXED);
@@ -271,9 +278,10 @@ public:
 // State of type T that each process has its own of, created with the process. Declare one at
 // namespace scope where the state would otherwise be a global.
 size_t process_local_register(void *(*create)(), void (*destroy)(void *));
-template <typename T> class ProcessLocal {
-    const size_t index = process_local_register([]() -> void * { return new T(); },
-                                                 [](void *state) { delete (T *)state; });
+template<typename T>
+class ProcessLocal {
+    const size_t index =
+        process_local_register([]() -> void * { return new T(); }, [](void *state) { delete (T *)state; });
 
 public:
     T &of(Process &process) const { return *(T *)process.locals[index]; }
@@ -338,9 +346,7 @@ extern InputState g_input;
 // keep its core from coreinit's other threads.
 extern thread_local const char *tls_host_function;
 
-inline const char *&host_function(PPCContext *c) {
-    return c->fiber ? c->fiber->host_function : tls_host_function;
-}
+inline const char *&host_function(PPCContext *c) { return c->fiber ? c->fiber->host_function : tls_host_function; }
 
 // Guest threads run in parallel, except that threads pinned to the same core take turns: one
 // runs until it blocks, as on the console. A host implementation runs under the runtime lock,
@@ -396,9 +402,7 @@ inline void return_u64(PPCContext *c, uint64_t value) {
     c->r[3] = (uint32_t)(value >> 32);
     c->r[4] = (uint32_t)value;
 }
-inline uint64_t arg_u64(PPCContext *c, int high_reg) {
-    return ((uint64_t)c->r[high_reg] << 32) | c->r[high_reg + 1];
-}
+inline uint64_t arg_u64(PPCContext *c, int high_reg) { return ((uint64_t)c->r[high_reg] << 32) | c->r[high_reg + 1]; }
 
 // printf-style formatting with arguments taken from the guest's variadic call.
 std::string guest_format(PPCContext *c, uint32_t format, int first_reg);
@@ -517,5 +521,4 @@ void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message);
 // (coreinit_proc.cpp). Called by OSReceiveMessage on every queue with the message id (+4).
 void system_message_received(PPCContext *c, uint32_t queue, uint32_t id);
 // Runs a guest function on the current thread and returns its r3.
-uint32_t guest_call(PPCContext *c, uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0,
-                    uint32_t a3 = 0);
+uint32_t guest_call(PPCContext *c, uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0);

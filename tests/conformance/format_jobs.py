@@ -12,13 +12,15 @@ import latte
 def formats(registry):
     xml = ET.parse(registry)
     ids = {e.get("name"): int(e.get("value")) for e in xml.findall("./enums[@name='VkFormat']/enum[@value]")}
-    ids.update(VK_FORMAT_A1B5G5R5_UNORM_PACK16=1000470000, VK_FORMAT_A4B4G4R4_UNORM_PACK16=1000340001,
-               VK_FORMAT_A4R4G4B4_UNORM_PACK16=1000340000)
+    ids.update(
+        VK_FORMAT_A1B5G5R5_UNORM_PACK16=1000470000,
+        VK_FORMAT_A4B4G4R4_UNORM_PACK16=1000340001,
+        VK_FORMAT_A4R4G4B4_UNORM_PACK16=1000340000,
+    )
     for el in xml.findall("./formats/format"):
         name = el.get("name")
         value = ids.get(name, 0)
-        if not (1 <= value <= 109 or value in (122, 123, 1000470000, 1000340000, 1000340001)
-                or 131 <= value <= 142):
+        if not (1 <= value <= 109 or value in (122, 123, 1000470000, 1000340000, 1000340001) or 131 <= value <= 142):
             continue
         numeric = el.find("component").get("numericFormat")
         kind = numeric.lower() if numeric in ("UINT", "SINT") else "float"
@@ -30,6 +32,7 @@ def swizzles(binding, fmt):
     n = latte.format_channels(fmt)
     channels = [(binding.comp_map >> i) & 7 for i in (24, 16, 8, 0)]
     for swap in (False, True):
+
         def select(c):
             if c >= 4:
                 return c - 3
@@ -37,6 +40,7 @@ def swizzles(binding, fmt):
             if swap and c in (0, 2):
                 c = 2 - c
             return 3 + c
+
         yield "".join(str(select(c)) for c in channels)
 
 
@@ -67,7 +71,7 @@ def generate(base, out, registry):
     if manifest["crc"] != suite["crc"]:
         raise ValueError("tex_format manifest differs")
     for i, (case, meta) in enumerate(zip(suite["cases"], manifest["cases"], strict=True)):
-        binding, = [b for b in case["bindings"] if b.unit == 2]
+        (binding,) = [b for b in case["bindings"] if b.unit == 2]
         t = suite["textures"][binding.texture]
         blob = f"texture{binding.texture}"
         (out / blob).write_bytes(t.data)

@@ -1,5 +1,6 @@
 """Changing a header rebuilds the host objects that include it. The stand-in compiler shortens the object's path in
 the .d file, as ccache does with CCACHE_BASEDIR."""
+
 import os
 import pathlib
 import subprocess
@@ -7,7 +8,9 @@ import sys
 import tempfile
 
 RUNTIME = pathlib.Path(__file__).resolve().parent.parent / "runtime"
-COMPILER = f"#!{sys.executable}" + """
+COMPILER = (
+    f"#!{sys.executable}"
+    + """
 import os, pathlib, sys
 arguments = sys.argv[1:]
 if "-dumpmachine" in arguments:
@@ -19,6 +22,7 @@ elif "-c" in arguments:
     if "-MMD" in arguments:
         output.with_suffix(".d").write_text(f"{target}: runtime/probe.cpp runtime/probe.h\\n")
 """
+)
 
 with tempfile.TemporaryDirectory() as scratch:
     scratch = pathlib.Path(scratch)
@@ -35,9 +39,23 @@ with tempfile.TemporaryDirectory() as scratch:
     environment = {key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
 
     def make(*options):
-        run = subprocess.run(["make", *options, "-f", "runtime/host.mk", "RUNTIME=runtime", f"HOST={host}",
-                              f"CXX={compiler}", "RUNTIME_PACKAGES=", f"{host}/probe.o"],
-                             cwd=scratch, env=environment, text=True, capture_output=True)
+        run = subprocess.run(
+            [
+                "make",
+                *options,
+                "-f",
+                "runtime/host.mk",
+                "RUNTIME=runtime",
+                f"HOST={host}",
+                f"CXX={compiler}",
+                "RUNTIME_PACKAGES=",
+                f"{host}/probe.o",
+            ],
+            cwd=scratch,
+            env=environment,
+            text=True,
+            capture_output=True,
+        )
         assert run.returncode == 0, run.stdout + run.stderr
         return run.stdout
 

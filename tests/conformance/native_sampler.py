@@ -18,8 +18,7 @@ from matrix import DRIVERS, results
 
 # Resources::resolve_sampler uses shader borders for 4, 5 and 7. Mode 6 uses
 # hardware transparent black on these two views. Mode 3 requires mirror clamp.
-MODES = {0: "REPEAT", 1: "MIRRORED_REPEAT", 2: "CLAMP_TO_EDGE",
-         3: "MIRROR_CLAMP_TO_EDGE", 6: "CLAMP_TO_BORDER"}
+MODES = {0: "REPEAT", 1: "MIRRORED_REPEAT", 2: "CLAMP_TO_EDGE", 3: "MIRROR_CLAMP_TO_EDGE", 6: "CLAMP_TO_BORDER"}
 FILTERS = ("NEAREST", "LINEAR")
 GRIDS = ("wide", "edge")
 FORMATS = ("R32F", "RGBA8")
@@ -47,7 +46,7 @@ def generate(base, out):
     probe.textures = source.textures
     for fmt, grid, u, v, filt in product(FORMATS, GRIDS, MODES, MODES, range(2)):
         case = cases[target(0, grid, filt, fmt)]
-        sampler, = case.samplers
+        (sampler,) = case.samplers
         regs = latte.sampler_words(clamp=(u, v, 2), mag=filt, min=filt)
         name = f"{fmt} {grid} {u} {v} {filt}"
         probe.cases.append(replace(case, name=name, samplers=[replace(sampler, regs=regs)]))
@@ -65,7 +64,7 @@ def load(path, suite):
 def errors(a, b):
     if len(a) != len(b):
         raise ValueError("different grid sizes")
-    return sum(a[i:i + 4] != b[i:i + 4] for i in range(0, len(a), 4))
+    return sum(a[i : i + 4] != b[i : i + 4] for i in range(0, len(a), 4))
 
 
 def classify(scores):
@@ -107,20 +106,25 @@ def report(base, out):
                 scores = {}
                 for u, v, f in product(MODES, MODES, range(2)):
                     label = candidate(u, v, f)
-                    scores[label] = [errors(console[n], lookup[fmt, grid, label])
-                                     for n, grid in zip(names, GRIDS)]
-                if mode in MODES and any(baseline[n] != lookup[fmt, g, candidate(mode, mode, filt)]
-                                         for n, g in zip(names, GRIDS)):
+                    scores[label] = [errors(console[n], lookup[fmt, grid, label]) for n, grid in zip(names, GRIDS)]
+                if mode in MODES and any(
+                    baseline[n] != lookup[fmt, g, candidate(mode, mode, filt)] for n, g in zip(names, GRIDS)
+                ):
                     raise ValueError(f"{key}: native control differs on {config}")
                 records.setdefault(key, {})[config] = dict(baseline=original, candidates=scores)
-    lines = ["# Native sampler search", "", "U/V/filter, transparent black border, normalized coordinates.",
-             "Counts are mismatching pixels across wide and edge grids (8192 total), baseline to best.",
-             "Exact classifications require both emitters on both grids. Partial means at least one improvement.",
-             "Unresolved means no complete native solution and no improvement in this search.",
-             "The baseline may use shader borders. A worse native result is never a recommended replacement.",
-             "Each driver cell uses a single setting for both emitters. Counts are direct / shaderc when different.", "",
-             "| GX2 | Classification | Common settings | " + " | ".join(DRIVERS) + " |",
-             "|---|---|---|" + "---|" * len(DRIVERS)]
+    lines = [
+        "# Native sampler search",
+        "",
+        "U/V/filter, transparent black border, normalized coordinates.",
+        "Counts are mismatching pixels across wide and edge grids (8192 total), baseline to best.",
+        "Exact classifications require both emitters on both grids. Partial means at least one improvement.",
+        "Unresolved means no complete native solution and no improvement in this search.",
+        "The baseline may use shader borders. A worse native result is never a recommended replacement.",
+        "Each driver cell uses a single setting for both emitters. Counts are direct / shaderc when different.",
+        "",
+        "| GX2 | Classification | Common settings | " + " | ".join(DRIVERS) + " |",
+        "|---|---|---|" + "---|" * len(DRIVERS),
+    ]
     for name, scores in records.items():
         joint = {}
         cells = []

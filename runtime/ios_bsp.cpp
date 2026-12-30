@@ -36,8 +36,8 @@ struct Entity {
     const char *name;
     uint32_t instances;
 };
-constexpr Entity kEntities[] = {{"GPIO", 1}, {"PPC", 3}, {"RAM", 3}, {"RTC", 1}, {"SDIO", 5}, {"SMC", 1}, {"Sys", 1},
-                                {"EE", kEepromHalfwords}};
+constexpr Entity kEntities[] = {{"GPIO", 1}, {"PPC", 3}, {"RAM", 3}, {"RTC", 1},
+                                {"SDIO", 5}, {"SMC", 1}, {"Sys", 1}, {"EE", kEepromHalfwords}};
 
 // An attribute of one instance of its entity, or of every instance (kAnyInstance). `value` is the
 // default and holds the last write; `read`, when set, gives the value instead, and `write` is told of
@@ -52,7 +52,9 @@ struct Attribute {
     void (*write)(const std::vector<uint8_t> &value) = nullptr;
 };
 
-std::vector<uint8_t> word(uint32_t value) { return {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)}; }
+std::vector<uint8_t> word(uint32_t value) {
+    return {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)};
+}
 std::vector<uint8_t> doubleword(uint64_t value) {
     std::vector<uint8_t> bytes = word((uint32_t)(value >> 32)), low = word((uint32_t)value);
     bytes.insert(bytes.end(), low.begin(), low.end());
@@ -71,8 +73,13 @@ const std::vector<uint8_t> kPpcSummary = [] {
 // PPC CoreProperties of each core (BSP 0xe6047850); the fields are not named yet. Core 1 has the
 // larger L2 cache.
 std::vector<uint8_t> core_properties(uint32_t core) {
-    return {0x00, 0x00, uint8_t(core == 1 ? 0x08 : 0x02), 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
-            0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x04, 0x01};
+    return {0x00, 0x00, uint8_t(core == 1 ? 0x08 : 0x02),
+            0x00, 0x00, 0x00,
+            0x00, 0x40, 0x00,
+            0x00, 0x00, 0x20,
+            0x00, 0x00, 0x00,
+            0x20, 0x00, 0x00,
+            0x00, 0x04, 0x01};
 }
 
 std::vector<Attribute> &attributes() {
@@ -101,12 +108,13 @@ std::vector<Attribute> &attributes() {
             {"RAM", "PPCSize", 2, kHasDefault, doubleword(0x68000000)},
             {"RAM", "disable_2ndrank", 2, kWrites, {}},
             // Seconds since 2000-01-01 in UTC. The kernel's calendar (iosu.cpp) is local time since 1970.
-            {"RTC", "RTC_COUNTER", 0, kReads, zeros(4), [](uint32_t out) {
-                uint32_t secs = guest_clock::enabled()
-                    ? (uint32_t)(guest_clock::fixed_os_time() / guest_clock::kTicksPerSecond)
-                    : (uint32_t)(time(nullptr) - 946684800);
-                st32(out, secs);
-            }},
+            {"RTC", "RTC_COUNTER", 0, kReads, zeros(4),
+             [](uint32_t out) {
+                 uint32_t secs = guest_clock::enabled()
+                                     ? (uint32_t)(guest_clock::fixed_os_time() / guest_clock::kTicksPerSecond)
+                                     : (uint32_t)(time(nullptr) - 946684800);
+                 st32(out, secs);
+             }},
             // The RTC's alive marker in its SRAM, which ACP checks and sets. It starts cleared, as after a
             // loss of power.
             {"RTC", "CANARY", 0, kReads | kWrites | kInitializes, zeros(4)},

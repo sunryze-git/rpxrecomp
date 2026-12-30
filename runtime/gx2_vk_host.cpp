@@ -1,11 +1,11 @@
 #include "display.h"
-#include "gx2_frame_stats.h"
 #include "display_controls.h"
 #include "frontend.h"
-#include "gx2_vk_display.h"
+#include "gx2_frame_stats.h"
 #include "gx2_vk_debug.h"
-#include "gx2_vk_scale.h"
+#include "gx2_vk_display.h"
 #include "gx2_vk_pipeline.h"
+#include "gx2_vk_scale.h"
 #include "kernel.h"
 #include "mods.h"
 #include "platform.h"
@@ -137,11 +137,11 @@ void report_start_failure() {
         std::rethrow_exception(loop.failure);
     } catch (const std::exception &e) {
         reason = e.what();
-    } catch (...) {
-    }
+    } catch (...) {}
     fprintf(stderr, "fatal [host]: Cafe could not start Vulkan: %s\n", reason.c_str());
     const std::string message = "Cafe needs a graphics card with Vulkan 1.2 and a driver for it. Install or update "
-                                "your graphics driver, then open Cafe again.\n\nVulkan did not start: " + reason;
+                                "your graphics driver, then open Cafe again.\n\nVulkan did not start: " +
+                                reason;
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cafe", message.c_str(), nullptr))
         fprintf(stderr, "cafe: cannot show the message: %s\n", SDL_GetError());
 }
@@ -252,8 +252,8 @@ bool setup_controller(Session &session, CafeUiSetupAction action, uint32_t id, C
     if (action == CAFE_UI_SETUP_SKIP) setup->skip();
     if (action == CAFE_UI_SETUP_BACK) setup->back();
     session.setup_mapping = setup->done() ? pads.setup_mapping() : "";
-    out = {uint32_t(setup->step()), uint32_t(pad::Setup::kStepCount), setup->done() ? "" : pad::Setup::kSteps[setup->step()],
-           session.setup_mapping.c_str()};
+    out = {uint32_t(setup->step()), uint32_t(pad::Setup::kStepCount),
+           setup->done() ? "" : pad::Setup::kSteps[setup->step()], session.setup_mapping.c_str()};
     return true;
 }
 
@@ -275,49 +275,53 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
     host.performance = [](bool show, CafeUiPerformance *out) { frame_stats.poll(show, *out); };
     host.library.titles = titles.data();
     host.library.title_count = uint32_t(titles.size());
-    if (library.rescan) host.library.rescan = [](void *, const CafeUiTitle **list, uint32_t *count) {
-        std::function<std::vector<Title>()> rescan;
-        {
+    if (library.rescan)
+        host.library.rescan = [](void *, const CafeUiTitle **list, uint32_t *count) {
+            std::function<std::vector<Title>()> rescan;
+            {
+                std::lock_guard guard(loop.mutex);
+                rescan = loop.library.rescan;
+            }
+            // Loading a bundle takes long, so it runs without the lock the guest's threads use.
+            auto titles = rescan();
             std::lock_guard guard(loop.mutex);
-            rescan = loop.library.rescan;
-        }
-        // Loading a bundle takes long, so it runs without the lock the guest's threads use.
-        auto titles = rescan();
-        std::lock_guard guard(loop.mutex);
-        loop.rescanned = std::move(titles);
-        loop.rescanned_ui.clear();
-        for (const auto &title : loop.rescanned)
-            loop.rescanned_ui.push_back({title.id, title.meta.c_str(), title.name.c_str()});
-        *list = loop.rescanned_ui.data();
-        *count = uint32_t(loop.rescanned_ui.size());
-    };
-    if (library.bundles) host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
-        std::function<std::vector<Bundle>()> read;
-        {
+            loop.rescanned = std::move(titles);
+            loop.rescanned_ui.clear();
+            for (const auto &title : loop.rescanned)
+                loop.rescanned_ui.push_back({title.id, title.meta.c_str(), title.name.c_str()});
+            *list = loop.rescanned_ui.data();
+            *count = uint32_t(loop.rescanned_ui.size());
+        };
+    if (library.bundles)
+        host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+            std::function<std::vector<Bundle>()> read;
+            {
+                std::lock_guard guard(loop.mutex);
+                read = loop.library.bundles;
+            }
+            auto bundles = read();
             std::lock_guard guard(loop.mutex);
-            read = loop.library.bundles;
-        }
-        auto bundles = read();
-        std::lock_guard guard(loop.mutex);
-        loop.bundles = std::move(bundles);
-        loop.bundles_ui.clear();
-        for (const auto &bundle : loop.bundles)
-            loop.bundles_ui.push_back({CafeUiBundleKind(bundle.kind), bundle.id, bundle.path.c_str(), bundle.problem.c_str()});
-        *list = loop.bundles_ui.data();
-        *count = uint32_t(loop.bundles_ui.size());
-    };
+            loop.bundles = std::move(bundles);
+            loop.bundles_ui.clear();
+            for (const auto &bundle : loop.bundles)
+                loop.bundles_ui.push_back(
+                    {CafeUiBundleKind(bundle.kind), bundle.id, bundle.path.c_str(), bundle.problem.c_str()});
+            *list = loop.bundles_ui.data();
+            *count = uint32_t(loop.bundles_ui.size());
+        };
     host.version = loop.version;
     if (library.boot) host.boot = [](void *) { loop.library.boot(); };
     host.isolation_problem = library.isolation_problem.c_str();
     host.library.build_id = library.build_id;
     host.library.iosu_build_id = library.iosu_build_id;
-    if (library.launch) host.launch = [](void *, uint64_t id) {
-        {
-            std::lock_guard guard(loop.mutex);
-            loop.stopping = false;
-        }
-        loop.library.launch(id);
-    };
+    if (library.launch)
+        host.launch = [](void *, uint64_t id) {
+            {
+                std::lock_guard guard(loop.mutex);
+                loop.stopping = false;
+            }
+            loop.library.launch(id);
+        };
     host.setting = [](void *user, const char *key, double value) {
         apply_setting(*static_cast<Session *>(user), key, value);
         frame_ready();
@@ -328,7 +332,8 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         const std::string_view name = key;
         if (name == "audio.device") audio_prepare_output(value);
         else if (name.starts_with(profile)) pads.set_profile(name.substr(profile.size()), value);
-        else if (name == "pad.mapping" && !pads.add_mapping(value)) log_line("Cannot use a controller's saved layout: %s", SDL_GetError());
+        else if (name == "pad.mapping" && !pads.add_mapping(value))
+            log_line("Cannot use a controller's saved layout: %s", SDL_GetError());
     };
     host.controllers = [](void *user, const CafeUiController **list, uint32_t *count) {
         auto &session = *static_cast<Session *>(user);
@@ -399,7 +404,8 @@ int run_ui(Session &session, const CafeFrontend &ui, const Library &library) {
         case CAFE_UI_MOUSE_POSITION:
             input.type = RECOMP_MOD_MOUSE_POSITION;
             if (!tv_position(static_cast<Session *>(user)->display.layout_for(mouse->screens), input.x, input.y,
-                             mouse->width, mouse->height)) return;
+                             mouse->width, mouse->height))
+                return;
             break;
         case CAFE_UI_MOUSE_WHEEL: input.type = RECOMP_MOD_MOUSE_WHEEL; break;
         case CAFE_UI_MOUSE_CAPTURED: input.type = RECOMP_MOD_MOUSE_CAPTURED; break;
@@ -585,8 +591,7 @@ void stop() {
     loop.quit = true;
     loop.changed.notify_all();
     if (loop.ui) loop.ui->quit();
-    if (std::this_thread::get_id() != loop.main)
-        loop.changed.wait(guard, [] { return loop.returned; });
+    if (std::this_thread::get_id() != loop.main) loop.changed.wait(guard, [] { return loop.returned; });
 }
 
 const gx2::vk::Diagnostics &validation_results() { return loop.diagnostics; }

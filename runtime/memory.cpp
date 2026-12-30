@@ -17,9 +17,9 @@ constexpr uint32_t kUnitHeaderSize = 0x48, kUnitFreeList = 0x40, kUnitBlockSize 
 
 struct Heap {
     uint32_t handle = 0, start = 0, end = 0, flags = 0;
-    Arena blocks;                                         // expanded heap
-    uint32_t head = 0, tail = 0;                          // frame heap
-    std::vector<std::array<uint32_t, 3>> states;          // frame heap: tag, head, tail
+    Arena blocks;                                // expanded heap
+    uint32_t head = 0, tail = 0;                 // frame heap
+    std::vector<std::array<uint32_t, 3>> states; // frame heap: tag, head, tail
     uint32_t unit_size = 0;
     std::vector<bool> unit_allocated;
 };
@@ -40,7 +40,7 @@ uint32_t create_heap(bool frame, uint32_t base, uint32_t size, uint32_t flags) {
     heap->tail = heap->end;
     heap->blocks.init(heap->start, heap->end - heap->start);
     st32(base, frame ? 0x46524D48 : 0x45585048);
-    st32(base + 0x18, heap->start);                       // MEMHeapHeader dataStart, dataEnd
+    st32(base + 0x18, heap->start); // MEMHeapHeader dataStart, dataEnd
     st32(base + 0x1C, heap->end);
     g_heap_table->heaps[base] = std::move(heap);
     return base;
@@ -97,9 +97,13 @@ HLE(default_heap_free) {
 static HleInternal internal_default_alloc("default_heap_alloc");
 static HleInternal internal_default_alloc_aligned("default_heap_alloc_aligned");
 static HleInternal internal_default_free("default_heap_free");
-static HleData data_MEMAllocFromDefaultHeap("MEMAllocFromDefaultHeap", [](uint32_t addr) { st32(addr, hle_address("default_heap_alloc")); });
-static HleData data_MEMAllocFromDefaultHeapEx("MEMAllocFromDefaultHeapEx", [](uint32_t addr) { st32(addr, hle_address("default_heap_alloc_aligned")); });
-static HleData data_MEMFreeToDefaultHeap("MEMFreeToDefaultHeap", [](uint32_t addr) { st32(addr, hle_address("default_heap_free")); });
+static HleData data_MEMAllocFromDefaultHeap("MEMAllocFromDefaultHeap",
+                                            [](uint32_t addr) { st32(addr, hle_address("default_heap_alloc")); });
+static HleData data_MEMAllocFromDefaultHeapEx("MEMAllocFromDefaultHeapEx", [](uint32_t addr) {
+    st32(addr, hle_address("default_heap_alloc_aligned"));
+});
+static HleData data_MEMFreeToDefaultHeap("MEMFreeToDefaultHeap",
+                                         [](uint32_t addr) { st32(addr, hle_address("default_heap_free")); });
 
 HLE(MEMGetBaseHeapHandle) {
     switch (ARG(0)) {

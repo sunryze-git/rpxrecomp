@@ -6,7 +6,8 @@ namespace {
 // Arithmetic with the variables of a pack. Conditions are worked out in whole numbers, as in Cemu.
 class Expression {
 public:
-    Expression(const QString &text, const CemuRules::Values &values, bool whole) : text(text), values(values), whole(whole) {}
+    Expression(const QString &text, const CemuRules::Values &values, bool whole)
+        : text(text), values(values), whole(whole) {}
 
     bool evaluate(double &result) {
         result = parse(0, 0);
@@ -37,8 +38,11 @@ private:
         } else if (take(QLatin1StringView("-"))) left = -parse(4, depth + 1);
         else if (take(QLatin1StringView("+"))) left = parse(4, depth + 1);
         else left = atom();
-        static constexpr struct { const char *symbol; int precedence; } operators[] = {
-            {"==", 1}, {"!=", 1}, {"<=", 1}, {">=", 1}, {"<", 1}, {">", 1}, {"+", 2}, {"-", 2}, {"*", 3}, {"/", 3}};
+        static constexpr struct {
+            const char *symbol;
+            int precedence;
+        } operators[] = {{"==", 1}, {"!=", 1}, {"<=", 1}, {">=", 1}, {"<", 1},
+                         {">", 1},  {"+", 2},  {"-", 2},  {"*", 3},  {"/", 3}};
         while (good) {
             skip();
             int index = 0;
@@ -72,7 +76,8 @@ private:
         static const QRegularExpression name(R"(\$?[A-Za-z_]\w*|\$\w+)"), hex("0[xX]?([0-9A-Fa-f]+)(?![.\\w])"),
             decimal(R"(\d+(\.\d*)?([eE][+-]?\d+)?)");
         const auto match = [this](const QRegularExpression &pattern) {
-            const auto found = pattern.match(text, at, QRegularExpression::NormalMatch, QRegularExpression::AnchorAtOffsetMatchOption);
+            const auto found =
+                pattern.match(text, at, QRegularExpression::NormalMatch, QRegularExpression::AnchorAtOffsetMatchOption);
             if (found.hasMatch()) at = found.capturedEnd();
             return found;
         };
@@ -147,7 +152,9 @@ QString CemuRules::read(const QByteArray &source) {
         for (const auto &[name, value] : section.values) {
             double result;
             if (!Expression(value, values, false).evaluate(result))
-                return QString("Cannot work out %1 = %2, below line %3 of rules.txt").arg(name, value).arg(section.line);
+                return QString("Cannot work out %1 = %2, below line %3 of rules.txt")
+                    .arg(name, value)
+                    .arg(section.line);
             if (!values.contains(name)) values[name] = result;
         }
         return {};
@@ -165,8 +172,10 @@ QString CemuRules::read(const QByteArray &source) {
         } else if (section.name == "preset") {
             if (!section.options.contains("name")) continue; // Cemu skips it too.
             const QString category = section.options.value("category");
-            Preset preset{section.options["name"], section.options.contains("category") ? section.options.value("condition") : QString(),
-                          section.options.value("default").toInt() != 0, {}};
+            Preset preset{section.options["name"],
+                          section.options.contains("category") ? section.options.value("condition") : QString(),
+                          section.options.value("default").toInt() != 0,
+                          {}};
             problem = evaluate(section, preset.values);
             auto entry = std::ranges::find(categories, category, &Category::name);
             if (entry == categories.end()) entry = categories.insert(categories.end(), {category, {}});
@@ -181,7 +190,8 @@ QString CemuRules::read(const QByteArray &source) {
         for (const auto &preset : presets)
             for (const auto &variable : preset.values.keys())
                 if (!defaults.contains(variable))
-                    return QString("%1 of the preset %2 has no value under [Default] in rules.txt").arg(variable, preset.name);
+                    return QString("%1 of the preset %2 has no value under [Default] in rules.txt")
+                        .arg(variable, preset.name);
     } else {
         defaults.clear();
         for (auto &preset : presets) preset.condition.clear();
@@ -220,7 +230,8 @@ QString CemuRules::choose(const QList<int> &wanted, Choice &choice) const {
         for (const auto &preset : presets) {
             double result = 1;
             if (!preset.condition.isEmpty() && !Expression(preset.condition, choice.values, true).evaluate(result))
-                return QString("Cannot work out the condition \"%1\" of the preset %2 in rules.txt").arg(preset.condition, preset.name);
+                return QString("Cannot work out the condition \"%1\" of the preset %2 in rules.txt")
+                    .arg(preset.condition, preset.name);
             visible << (result != 0);
         }
         choice.visible = visible;

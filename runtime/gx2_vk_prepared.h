@@ -13,7 +13,9 @@ namespace gx2::vk {
 constexpr size_t max_prepared_words = (1u << 20) / sizeof(uint32_t);
 // The largest driver cache of one stage. RADV's took up to 145 KB in Mario Kart 8.
 constexpr size_t max_prepared_driver = 16u << 20;
-struct PreparedLimits { size_t bytes = size_t(1) << 30, stages = size_t(1) << 17; };
+struct PreparedLimits {
+    size_t bytes = size_t(1) << 30, stages = size_t(1) << 17;
+};
 
 // Two files next to a pipeline archive. One holds the stages, each with a driver cache of its own, and only grows.
 // The other says where they are and is replaced as a whole. Only that one is read when a title starts, and a stage
@@ -21,9 +23,15 @@ struct PreparedLimits { size_t bytes = size_t(1) << 30, stages = size_t(1) << 17
 class PreparedShaders {
 public:
     // Compressed and padded to words. The offset and sizes are in bytes.
-    struct Part { StageDigest check; uint32_t offset, packed, size; };
+    struct Part {
+        StageDigest check;
+        uint32_t offset, packed, size;
+    };
     enum class State : uint32_t { Missing, Ready, TooLarge, Failed };
-    struct Stage { State state; Part spirv, driver; };
+    struct Stage {
+        State state;
+        Part spirv, driver;
+    };
     // A damaged or missing index gives an empty set. Stages outside the data file or the size limits are missing.
     explicit PreparedShaders(const std::filesystem::path &archive, PreparedLimits limits = {});
     // Must come before add, skip and save. Throws when another process is writing the set. A set at a limit starts
@@ -48,17 +56,23 @@ public:
     void skip(const StageDigest &digest, State reason);
     // Makes what was added part of the set. When that fails, the set stays as it was after the last call.
     bool save(bool complete);
+
 private:
-    struct Close { void operator()(FILE *file) const { fclose(file); } };
+    struct Close {
+        void operator()(FILE *file) const { fclose(file); }
+    };
     // Used means unpacked or written since the set was opened.
-    struct Known { Stage stage; bool used{}; };
+    struct Known {
+        Stage stage;
+        bool used{};
+    };
     const PreparedLimits limits;
     // The drawing thread asks for states, so it must not wait for a file. Take file_lock first.
     std::mutex file_lock;
     mutable std::mutex lock;
     std::filesystem::path index_path, data_path;
-    std::unique_ptr<FILE,Close> data;
-    std::map<StageDigest,Known> stages;
+    std::unique_ptr<FILE, Close> data;
+    std::map<StageDigest, Known> stages;
     std::atomic<size_t> ready_stages{};
     uint32_t end{};
     // Whether something did not fit, and whether the next preparation starts over.
@@ -67,7 +81,8 @@ private:
     void load();
     std::optional<Stage> find(const StageDigest &digest) const;
     // Fills out with the unpacked part, unless it is damaged.
-    template<class T> bool read(const Part &part, std::vector<T> &out);
+    template<class T>
+    bool read(const Part &part, std::vector<T> &out);
     void forget(const StageDigest &digest);
 };
 
@@ -80,12 +95,12 @@ struct PrepareResult {
     // The set reached its size limit, so draws compile what was not in it. All items count as done all the same.
     bool full{};
     bool complete{}, saved{};
-    std::map<std::string,uint64_t> errors;
+    std::map<std::string, uint64_t> errors;
 };
 // Compiles what draws with these shaders are expected to need, and saves it for the title's later runs. Work that
 // an earlier call saved is not repeated. The driver cannot be interrupted: when a worker is still in it two seconds
 // after cancel, the finished work is saved and leave is called, which must end the process.
-PrepareResult prepare_shaders(Device &, uint64_t title, const ShaderFiles &, unsigned workers, const std::atomic<bool> &cancel,
-                              const ShaderProgress &progress, const std::function<void(const PrepareResult &)> &leave,
-                              PreparedLimits limits = {});
+PrepareResult prepare_shaders(Device &, uint64_t title, const ShaderFiles &, unsigned workers,
+                              const std::atomic<bool> &cancel, const ShaderProgress &progress,
+                              const std::function<void(const PrepareResult &)> &leave, PreparedLimits limits = {});
 }

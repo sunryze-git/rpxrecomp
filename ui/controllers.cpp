@@ -36,12 +36,10 @@ void Controllers::send(const QString &key, const QString &value) {
 
 void Controllers::resend() {
     saved.beginGroup("joysticks");
-    for (const QString &key : saved.childKeys())
-        send("pad.mapping", saved.value(key).toString());
+    for (const QString &key : saved.childKeys()) send("pad.mapping", saved.value(key).toString());
     saved.endGroup();
     saved.beginGroup("controllers");
-    for (const QString &key : saved.childKeys())
-        send("pad.profile." + key, saved.value(key).toString());
+    for (const QString &key : saved.childKeys()) send("pad.profile." + key, saved.value(key).toString());
     saved.endGroup();
 }
 
@@ -90,8 +88,13 @@ void Controllers::look() {
         QString name = QString::fromUtf8(pad.name);
         if (name.isEmpty()) name = "Controller";
         if (const int number = ++same[name]; number > 1) name += QString(" (%1)").arg(number);
-        next << QVariantMap{{"id", pad.id}, {"name", name}, {"ready", pad.ready}, {"battery", pad.battery},
-                            {"own", saved.contains(QString("joysticks/") + pad.guid)}, {"charging", pad.charging}, {"rumble", pad.rumble}};
+        next << QVariantMap{{"id", pad.id},
+                            {"name", name},
+                            {"ready", pad.ready},
+                            {"battery", pad.battery},
+                            {"own", saved.contains(QString("joysticks/") + pad.guid)},
+                            {"charging", pad.charging},
+                            {"rumble", pad.rumble}};
         if (pad.id == selected) shown = &pad;
         if (pad.ready && !ready) ready = &pad;
     }
@@ -130,8 +133,13 @@ void Controllers::look() {
     QVariantMap pressed;
     for (size_t i = 0; i < outputs.size(); ++i)
         if (shown->pressed >> i & 1) pressed[outputs[i]] = true;
-    const QVariantMap now{{"leftX", shown->left_x}, {"leftY", shown->left_y}, {"rightX", shown->right_x}, {"rightY", shown->right_y},
-                          {"leftTrigger", shown->left_trigger}, {"rightTrigger", shown->right_trigger}, {"pressed", pressed}};
+    const QVariantMap now{{"leftX", shown->left_x},
+                          {"leftY", shown->left_y},
+                          {"rightX", shown->right_x},
+                          {"rightY", shown->right_y},
+                          {"leftTrigger", shown->left_trigger},
+                          {"rightTrigger", shown->right_trigger},
+                          {"pressed", pressed}};
     if (now != state) {
         state = now;
         emit liveChanged();
@@ -218,7 +226,9 @@ void Controllers::reconcile() {
         for (const QString &bound : names) {
             const int taken = source(bound);
             if (!profile.contains(bound) || taken < 0) continue;
-            if (!std::ranges::any_of(names, [&](const QString &other) { return !profile.contains(other) && source(other) == taken; })) continue;
+            if (!std::ranges::any_of(
+                    names, [&](const QString &other) { return !profile.contains(other) && source(other) == taken; }))
+                continue;
             profile.remove(bound);
             again = true;
         }
@@ -245,7 +255,8 @@ void Controllers::load() {
 
 void Controllers::store() {
     QStringList entries;
-    for (auto it = profile.cbegin(); it != profile.cend(); ++it) entries << it.key() + "=" + QString::number(it->toDouble());
+    for (auto it = profile.cbegin(); it != profile.cend(); ++it)
+        entries << it.key() + "=" + QString::number(it->toDouble());
     const QString text = entries.join(';');
     saved.setValue("controllers/" + model, text);
     send("pad.profile." + model, text);
@@ -254,7 +265,8 @@ void Controllers::store() {
 
 void Controllers::refresh() {
     tuning = {{"rumble", profile.value("rumble", 1)}};
-    for (const QString &name : tunings()) tuning[name] = profile.contains(name) ? profile[name] : Preferences::saved(name);
+    for (const QString &name : tunings())
+        tuning[name] = profile.contains(name) ? profile[name] : Preferences::saved(name);
     names.clear();
     for (const QString &name : slotNames()) {
         const int value = source(name);

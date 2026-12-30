@@ -1,7 +1,7 @@
 #include "gx2_vk_filter.h"
 #include "gx2_shader_abi.h"
-#include <shaderc/shaderc.hpp>
 #include <algorithm>
+#include <shaderc/shaderc.hpp>
 
 namespace gx2::vk {
 namespace {
@@ -246,7 +246,8 @@ struct OutputFilter::Sets {
     VkDescriptorPool pool{};
     unsigned used{};
     explicit Sets(VkDevice dev) : device(dev) {
-        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacity}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, capacity}};
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacity},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, capacity}};
         VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         ci.poolSizeCount = 2;
         ci.pPoolSizes = sizes;
@@ -265,7 +266,8 @@ ImagePtr OutputFilter::image(VkExtent2D size, unsigned role) {
     }
     // Recorders hold the images they used until that work completes.
     std::erase_if(scratch, [&](const Scratch &s) { return draws - s.used > 16; });
-    auto image = std::make_shared<Image>(device, size, VK_FORMAT_R8G8B8A8_UNORM, VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT));
+    auto image =
+        std::make_shared<Image>(device, size, VK_FORMAT_R8G8B8A8_UNORM, VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT));
     scratch.push_back({image, role, draws});
     return image;
 }
@@ -277,7 +279,8 @@ void OutputFilter::dispatch(Recorder &recorder, const ImagePtr &from, const Imag
         VkExtent2D src, dst;
         uint32_t mode;
         float sharpening, brightness, contrast, saturation;
-    } push{from->extent, to->extent, mode, picture.sharpening, picture.brightness, picture.contrast, picture.saturation};
+    } push{from->extent,     to->extent,        mode, picture.sharpening, picture.brightness,
+           picture.contrast, picture.saturation};
     if (!sets || sets->used == Sets::capacity) sets = std::make_shared<Sets>(device.logical());
     auto &bindings = device.descriptors();
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -305,21 +308,22 @@ void OutputFilter::dispatch(Recorder &recorder, const ImagePtr &from, const Imag
     recorder.retain(sets);
     auto cmd = recorder.bind_compute({});
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bindings.compute, abi::kConversionSet, 1, &set, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bindings.compute, abi::kConversionSet, 1, &set, 0,
+                            nullptr);
     vkCmdPushConstants(cmd, bindings.compute, Bindings::stages, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (to->extent.width + 7) / 8, (to->extent.height + 7) / 8, 1);
 }
 
-void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, VkRect2D dest, display::Filter filter,
-                        const display::Picture &picture, bool supersampled) {
+void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, VkRect2D dest,
+                        display::Filter filter, const display::Picture &picture, bool supersampled) {
     using enum display::Filter;
     const auto [width, height] = dest.extent;
     const bool upscale = width >= from->extent.width && height >= from->extent.height &&
                          (width > from->extent.width || height > from->extent.height);
     // A linear blit already averages a 2x2 footprint exactly.
     const auto [w, h] = from->extent;
-    const bool area = supersampled && filter == Bilinear && width <= w && height <= h &&
-                      (width < w || height < h) && (w != 2 * width || h != 2 * height);
+    const bool area = supersampled && filter == Bilinear && width <= w && height <= h && (width < w || height < h) &&
+                      (w != 2 * width || h != 2 * height);
     const bool blits = filter == Nearest || (filter == Bilinear && !area) || (filter == Fsr && !upscale);
     const bool smooths = picture.antialias != display::Antialias::Off, finishes = picture.finishes();
     const VkFilter blit_filter = filter == Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
@@ -343,8 +347,8 @@ void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr
     } else if (area) {
         // Bound the work per invocation when the window is very small.
         while (source->extent.width > 4 * width || source->extent.height > 4 * height) {
-            auto half = image({std::max(width, source->extent.width / 2),
-                               std::max(height, source->extent.height / 2)}, 4);
+            auto half =
+                image({std::max(width, source->extent.width / 2), std::max(height, source->extent.height / 2)}, 4);
             dispatch(recorder, source, half, kArea);
             source = half;
         }

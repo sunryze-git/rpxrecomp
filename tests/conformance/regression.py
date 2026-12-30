@@ -80,8 +80,18 @@ def compare_suite(base, candidate, path, excluded, configs, policy=None):
                 continue
             state, fixed, lost, changed = compare_case(suite, case, info, gx2, first, second)
             added = Counter(new_notes[i]) - Counter(old_notes[i])
-            row = [cfg, name, i, info.get("category", info.get("kind")), case["name"], state,
-                   fixed, lost, changed, sum(added.values())]
+            row = [
+                cfg,
+                name,
+                i,
+                info.get("category", info.get("kind")),
+                case["name"],
+                state,
+                fixed,
+                lost,
+                changed,
+                sum(added.values()),
+            ]
             if policy is not None:
                 for result, notes in ((first, old_notes[i]), (second, new_notes[i])):
                     row.append(policy.score(name, i, suite, case, info, gx2, result, notes))
@@ -144,7 +154,9 @@ def main():
         parser.error("nothing scored")
     with (args.candidate / "regression.csv").open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow("config suite index category name state fixed_samples lost_samples changed_misses new_notes".split())
+        writer.writerow(
+            "config suite index category name state fixed_samples lost_samples changed_misses new_notes".split()
+        )
         writer.writerows(rows)
     if args.profiles:
         timings = list(compare_profiles(*args.profiles))

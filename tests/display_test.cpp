@@ -1,7 +1,7 @@
 // Synthetic Cafe callbacks and headless device creation, scan buffers and shutdown.
-#include "frontend.h"
 #include "display.h"
 #include "display_controls.h"
+#include "frontend.h"
 #include "gx2_vk_display.h"
 #include "runtime.h"
 #include "swkbd.h"
@@ -33,10 +33,10 @@ void audio_set_routing(int) {}
 void guest_set_paused(bool) {}
 void log_line(const char *format, ...) {
     va_list args;
-    va_start(args,format);
-    vfprintf(stderr,format,args);
+    va_start(args, format);
+    vfprintf(stderr, format, args);
     va_end(args);
-    fputc('\n',stderr);
+    fputc('\n', stderr);
 }
 void fatal(const char *format, ...) {
     va_list args;
@@ -50,12 +50,12 @@ void fatal(const char *format, ...) {
 namespace {
 
 int g_failures = 0;
-#define CHECK(condition)                                                    \
-    do {                                                                    \
-        if (!(condition)) {                                                 \
+#define CHECK(condition)                                                           \
+    do {                                                                           \
+        if (!(condition)) {                                                        \
             fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #condition); \
-            g_failures++;                                                   \
-        }                                                                   \
+            g_failures++;                                                          \
+        }                                                                          \
     } while (0)
 
 Process menu_process, app_process;
@@ -110,29 +110,29 @@ void test_reused_process(gx2::vk::Device &device) {
 void test_scan_buffers(display::Graphics graphics) {
     using namespace gx2::vk;
     Recorder recorder(graphics.device);
-    Display::Producer scans(graphics.display,recorder,*app);
+    Display::Producer scans(graphics.display, recorder, *app);
     display::Frame frame = display::flip(app);
     CHECK(!frame.images[display::kTv].texture && !frame.images[display::kDrc].texture);
-    auto first_source = std::make_shared<Image>(graphics.device,VkExtent2D{64,32});
-    recorder.clear(first_source,{1,0,0,1});
-    scans.copy_scan(display::kTv,first_source);
-    scans.copy_scan(display::kTv,first_source);
+    auto first_source = std::make_shared<Image>(graphics.device, VkExtent2D{64, 32});
+    recorder.clear(first_source, {1, 0, 0, 1});
+    scans.copy_scan(display::kTv, first_source);
+    scans.copy_scan(display::kTv, first_source);
     auto first = scans.flip().images[display::kTv];
     frame = display::flip(app);
     CHECK(frame.images[display::kTv].texture == first && frame.images[display::kTv].width == 64 &&
           frame.images[display::kTv].height == 32);
     CHECK(!frame.images[display::kDrc].texture);
-    recorder.clear(first_source,{0,1,0,1});
-    scans.copy_scan(display::kTv,first_source);
+    recorder.clear(first_source, {0, 1, 0, 1});
+    scans.copy_scan(display::kTv, first_source);
     auto second = scans.flip().images[display::kTv];
     CHECK(second && second != first);
     CHECK(display::flip(app).images[display::kTv].texture == second);
     CHECK(recorder.readback(first)[0] == 255 && recorder.readback(second)[1] == 255);
     // A frame without a copy keeps showing the last one.
     CHECK(scans.flip().images[display::kTv] == second);
-    auto smaller = std::make_shared<Image>(graphics.device,VkExtent2D{32,32});
-    recorder.clear(smaller,{0,0,1,1});
-    scans.copy_scan(display::kTv,smaller);
+    auto smaller = std::make_shared<Image>(graphics.device, VkExtent2D{32, 32});
+    recorder.clear(smaller, {0, 0, 1, 1});
+    scans.copy_scan(display::kTv, smaller);
     CHECK(display::flip(app).images[display::kTv].width == 64);
     CHECK(scans.flip().images[display::kTv]->extent.width == 32);
 }
@@ -216,7 +216,7 @@ void test_tv_position() {
 // The Qt keys of the application window: the defaults, a rebinding, and the stylus switched off.
 void test_bindings() {
     g_input.buttons = 0;
-    display::on_key(0x5a, true); // Z
+    display::on_key(0x5a, true);       // Z
     display::on_key(0x01000005, true); // the keypad's Enter is Return
     CHECK(g_input.buttons == (0x8000 | 0x0008));
     display::on_key(0x5a, false);
@@ -243,7 +243,8 @@ void test_bindings() {
     display::on_key(0x423, false, 0x45);
     CHECK(g_input.buttons == 0);
     CHECK(display::g_keys.set("nothing", 1) == display::KeyBindings::Result::Unknown);
-    CHECK(display::g_keys.set("zl", 0) == display::KeyBindings::Result::Changed); // unbinding leaves key 0 pressing nothing
+    CHECK(display::g_keys.set("zl", 0) ==
+          display::KeyBindings::Result::Changed); // unbinding leaves key 0 pressing nothing
     display::on_key(0, true);
     CHECK(g_input.buttons == 0);
     display::g_keys.reset();

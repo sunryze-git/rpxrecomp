@@ -29,7 +29,8 @@ class ConsumerTest(unittest.TestCase):
 
             def capture(checksum, *outputs):
                 return struct.pack("<4sIII", RESULT_MAGIC, 1, len(outputs), checksum) + b"".join(
-                    struct.pack("<7I", 0, 1, 1, value, 0, 0, 0) for value in outputs)
+                    struct.pack("<7I", 0, 1, 1, value, 0, 0, 0) for value in outputs
+                )
 
             (root / "inputs/alu.result").write_bytes(capture(source, 0))
             result = root / "console/use_alu.result"
@@ -62,8 +63,7 @@ class ConsumerTest(unittest.TestCase):
     def test_profiles(self):
         case = Case("ADD", [], FMT_RGBA32F, (0,))
         profiles = consumers(case)
-        self.assertEqual(set(profiles), {"color8", "depth24", "positive", "alpha",
-                                         "screen", "lighting", "feedback"})
+        self.assertEqual(set(profiles), {"color8", "depth24", "positive", "alpha", "screen", "lighting", "feedback"})
         for groups in profiles.values():
             self.assertTrue(all(g.words() for g in groups))
         case.out_format = FMT_RGBA32UI
@@ -74,17 +74,27 @@ class ConsumerTest(unittest.TestCase):
 
     def test_compare_every_lane(self):
         zero = [0] * 4
-        self.assertEqual(measure(zero, [0, 0, 1, 2], zero, [0, 0, 0, 1]),
-                         (2, 1, 2, "00000000", "00000001"))
+        self.assertEqual(measure(zero, [0, 0, 1, 2], zero, [0, 0, 0, 1]), (2, 1, 2, "00000000", "00000001"))
         with self.assertRaises(ValueError):
             measure(zero, [], zero, zero)
         with self.assertRaises(ValueError):
             measure([], [], [], [])
 
     def rows(self, name="ADD"):
-        return [dict(suite="alu", index=1, name=name, config=config,
-                     profile=profile, different_words=int(profile == "raw"), notes=0, strict=False)
-                for config in CONFIGS for profile in ("raw", "color8", "alpha")]
+        return [
+            dict(
+                suite="alu",
+                index=1,
+                name=name,
+                config=config,
+                profile=profile,
+                different_words=int(profile == "raw"),
+                notes=0,
+                strict=False,
+            )
+            for config in CONFIGS
+            for profile in ("raw", "color8", "alpha")
+        ]
 
     def test_one_consumer_on_one_emitter_is_enough(self):
         rows = self.rows()

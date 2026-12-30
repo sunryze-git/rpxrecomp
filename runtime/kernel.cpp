@@ -35,8 +35,8 @@ constexpr uint64_t kErrorDisplayTitle = 0x000500301001110Aull;
 constexpr struct {
     uint32_t upid;
     uint64_t title;
-} kApplets[] = {{3, 0x000500301001310Aull}, {4, 0x000500301001710Aull}, {7, 0x000500301001910Aull},
-                {8, 0x000500301001210Aull}, {9, 0x000500301001610Aull}, {10, 0x000500301001410Aull},
+} kApplets[] = {{3, 0x000500301001310Aull},  {4, 0x000500301001710Aull}, {7, 0x000500301001910Aull},
+                {8, 0x000500301001210Aull},  {9, 0x000500301001610Aull}, {10, 0x000500301001410Aull},
                 {11, 0x000500301001510Aull}, {12, 0x000500301001810Aull}};
 // __KernelGetInfo(2): the boot information root reads (0x40C bytes, root 0x02002F14) and coreinit
 // keeps as __OSPlatformInfo (0x100607B0). Bit 0x20000000 of the word at +8 marks a cold boot (root
@@ -143,7 +143,8 @@ KProcess &find(Process &process) {
     fatal("the kernel has no process for this program");
 }
 
-template <typename Match> KProcess *find_upid(Match match) {
+template<typename Match>
+KProcess *find_upid(Match match) {
     for (auto &p : g_state.processes)
         if (match(p->upid)) return p.get();
     return nullptr;
@@ -174,8 +175,12 @@ void post(KProcess &p, uint32_t code) {
     wake_cores(*p.process);
 }
 
-KProcess *find_by_upid(uint32_t wanted) { return find_upid([&](uint32_t upid) { return upid == wanted; }); }
-KProcess *find_master() { return find_upid([](uint32_t upid) { return upid == kUpidMenu || upid == kUpidGame; }); }
+KProcess *find_by_upid(uint32_t wanted) {
+    return find_upid([&](uint32_t upid) { return upid == wanted; });
+}
+KProcess *find_master() {
+    return find_upid([](uint32_t upid) { return upid == kUpidMenu || upid == kUpidGame; });
+}
 KProcess *find_root() { return find_by_upid(kUpidRoot); }
 KProcess *find_home_menu() { return find_by_upid(kUpidHomeMenu); }
 bool is_applet(uint32_t upid) {
@@ -324,9 +329,7 @@ void recycle_if_ready() {
     post(*root, kRecycle);
 }
 
-bool has_program(uint64_t title) {
-    return title && (!g_state.loader.has_title || g_state.loader.has_title(title));
-}
+bool has_program(uint64_t title) { return title && (!g_state.loader.has_title || g_state.loader.has_title(title)); }
 
 // Waits for a launched title's program. The other threads run meanwhile unless compile holds the guest.
 Compiled compile(uint64_t title) {
@@ -409,8 +412,7 @@ void return_foreground(Process *process) {
         const uint64_t pause = guest_pause_generation(), from = guest_clock::host_ticks();
         const bool paused = guest_is_paused();
         sched_wait_host_ticks(left, &key);
-        if (!paused && guest_pause_generation() == pause)
-            left -= std::min(left, guest_clock::host_ticks() - from);
+        if (!paused && guest_pause_generation() == pause) left -= std::min(left, guest_clock::host_ticks() - from);
     }
     Switch &request = g_state.pending;
     if (!process->exiting && g_state.switching && request.released_cores == kAllCores &&
@@ -477,10 +479,8 @@ constexpr uint32_t kSetTimestampLevel = 0x10, kGetTimestampLevel = 0x14;
 
 void set_timestamp_level(uint32_t value, uint32_t bit) {
     uint32_t &level = g_state.timestamp_level;
-    if (bit == 2)
-        level = value;
-    else
-        level = (level & ~(1u << bit)) | (uint32_t)(value != 0) << bit;
+    if (bit == 2) level = value;
+    else level = (level & ~(1u << bit)) | (uint32_t)(value != 0) << bit;
 }
 
 // 0x1B00 (type, buffer, size), __KernelSetInfo. Besides the settings above, type 0xC is synchronous
@@ -751,7 +751,8 @@ void sc_acquire_done(PPCContext *c, KProcess &p) {
 
 // (title high, title low, arguments, size) from OSLaunchTitlel (0x02119784): 0 prepared, positive
 // pending (then polled with 0x6300), negative failed.
-template <bool ByPath> void sc_prepare_title(PPCContext *c, KProcess &) {
+template<bool ByPath>
+void sc_prepare_title(PPCContext *c, KProcess &) {
     // coreinit (0x02019650) frees its NUL-separated string list as soon as this call returns.
     uint32_t size = ARG(3);
     std::string_view args;
@@ -826,16 +827,13 @@ void copy_save_area(PPCContext *c, bool to_area) {
     constexpr uint32_t kDataLow = 0x10000000, kDataHigh = 0xC0000000;
     constexpr size_t kMaxAreas = 256, kMaxName = 0x100;
     const std::string name = guest_string(ARG(0), kMaxName);
-    if (name.size() == kMaxName ||
-        (g_state.save_areas.size() >= kMaxAreas && !g_state.save_areas.contains(name)))
+    if (name.size() == kMaxName || (g_state.save_areas.size() >= kMaxAreas && !g_state.save_areas.contains(name)))
         RETURN(kError);
     auto &area = g_state.save_areas[name];
     uint32_t data = ARG(2), size = std::min<uint32_t>(ARG(3), area.size());
     if (size && (data < kDataLow || data >= kDataHigh)) RETURN(kError);
-    if (to_area)
-        memcpy(area.data(), MEM(data), size);
-    else
-        memcpy(MEM(data), area.data(), size);
+    if (to_area) memcpy(area.data(), MEM(data), size);
+    else memcpy(MEM(data), area.data(), size);
     RETURN(0);
 }
 
@@ -955,7 +953,8 @@ constexpr auto kSyscallTable = make_syscall_table();
 // A driver's Name function takes no context: OSDriver_Register calls every registered driver's
 // with the new driver's context to compare names (0x0200A2B8). So each host driver has its own.
 constexpr size_t kMaxHostDrivers = 4;
-template <size_t Index> void driver_name(PPCContext *c) {
+template<size_t Index>
+void driver_name(PPCContext *c) {
     sched_enter();
     c->r[3] = find(current_process()).driver_names.at(Index);
     sched_leave();
@@ -965,7 +964,8 @@ HleFunction register_driver_name(size_t index, ppc_func_t *fn) {
     HleInternal{name.c_str()};
     return HleFunction(name.c_str(), fn);
 }
-template <size_t... Index> auto make_driver_names(std::index_sequence<Index...>) {
+template<size_t... Index>
+auto make_driver_names(std::index_sequence<Index...>) {
     return std::array<HleFunction, sizeof...(Index)>{register_driver_name(Index, driver_name<Index>)...};
 }
 const auto g_driver_names = make_driver_names(std::make_index_sequence<kMaxHostDrivers>());
@@ -1048,7 +1048,8 @@ bool create_process(Process *process, uint32_t upid, uint64_t title_id, bool del
         ProcessScope scope(process);
         if (p->memory.codegen_size) {
             p->codegen_addr = map_codegen_area(p->memory.codegen_size);
-            if (!p->codegen_addr) log("cannot map %u bytes of codegen storage for process %u", p->memory.codegen_size, upid);
+            if (!p->codegen_addr)
+                log("cannot map %u bytes of codegen storage for process %u", p->memory.codegen_size, upid);
         }
         p->kernel_aware = bundle_link_or_zero("Upid") != 0 || runs_coreinit();
     }
@@ -1171,14 +1172,14 @@ bool get_call_args(uint32_t buffer, uint32_t size, uint32_t &caller) {
 
 bool in_foreground() { return g_state.foreground == &find(current_process()); }
 
-
 uint64_t master_title() {
     KProcess *master = find_master();
     return master ? master->title_id : 0;
 }
 
 void run_host_drivers(bool acquired) {
-    for (const HostDriver &driver : host_drivers()) (acquired ? driver.acquired_foreground : driver.released_foreground)();
+    for (const HostDriver &driver : host_drivers())
+        (acquired ? driver.acquired_foreground : driver.released_foreground)();
 }
 
 HLE(OSGetArgcArgv) {
@@ -1241,15 +1242,10 @@ void syscall(PPCContext *c, uint32_t addr) {
     uint32_t number = (c->r[0] >> 8) & 0xFF;
     if (!g_log) {
         switch (number) {
-        case 0x30:
-            return_u64(c, os_time());
-            return;
-        case 0x6B:
-            RETURN(current_bundle().sdk_version);
-        case 0x7F:
-            RETURN(0);
-        case 0x83:
-            return;
+        case 0x30: return_u64(c, os_time()); return;
+        case 0x6B: RETURN(current_bundle().sdk_version);
+        case 0x7F: RETURN(0);
+        case 0x83: return;
         }
     }
     const SystemCall *call = kSyscallTable[number];

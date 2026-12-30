@@ -45,18 +45,19 @@ constexpr uint32_t kStableFramesBeforeTracking = 32;
 namespace hash_impl {
 
 // Eight 64-bit lanes per 64-byte stripe, held in two AVX2 or four NEON registers.
-constexpr uint64_t kLaneKeys[8] = {0x27D4EB2F165667C5ull, 0x165667B19E3779F9ull, 0xC2B2AE3D27D4EB4Full, 0x9E3779B97F4A7C15ull,
-                                   0x94D049BB133111EBull, 0xC4CEB9FE1A85EC53ull, 0xFF51AFD7ED558CCDull, 0x85EBCA77C2B2AE63ull};
+constexpr uint64_t kLaneKeys[8] = {0x27D4EB2F165667C5ull, 0x165667B19E3779F9ull, 0xC2B2AE3D27D4EB4Full,
+                                   0x9E3779B97F4A7C15ull, 0x94D049BB133111EBull, 0xC4CEB9FE1A85EC53ull,
+                                   0xFF51AFD7ED558CCDull, 0x85EBCA77C2B2AE63ull};
 constexpr uint64_t kStripeStep = 0x9E3779B97F4A7C15ull;
 
 inline uint64_t fold_stripes(const uint64_t (&lanes)[8], const uint8_t *tail, uint32_t tail_size, uint32_t size) {
-    const uint64_t hash = hash_words(reinterpret_cast<const uint8_t *>(lanes),sizeof lanes,size);
-    return tail_size ? hash_words(tail,tail_size,hash) : hash;
+    const uint64_t hash = hash_words(reinterpret_cast<const uint8_t *>(lanes), sizeof lanes, size);
+    return tail_size ? hash_words(tail, tail_size, hash) : hash;
 }
 
 // The lanes and keys a seed starts from.
 inline void seed_lanes(uint64_t seed, uint64_t (&lanes)[8]) {
-    std::copy(std::begin(kLaneKeys),std::end(kLaneKeys),lanes);
+    std::copy(std::begin(kLaneKeys), std::end(kLaneKeys), lanes);
     lanes[0] ^= seed;
 }
 
@@ -70,7 +71,7 @@ inline void add_stripes_scalar(const uint8_t *data, size_t count, uint64_t first
     for (int i = 0; i < 8; ++i) keys[i] = start[i] + first * kStripeStep;
     for (size_t n = 0; n < count * 64; n += 64) {
         uint64_t words[8];
-        memcpy(words,data+n,64);
+        memcpy(words, data + n, 64);
         for (int i = 0; i < 8; ++i) {
             const uint64_t x = words[i] ^ keys[i];
             lanes[i] += uint64_t(uint32_t(x)) * (x >> 32) + words[i ^ 1];
@@ -81,11 +82,11 @@ inline void add_stripes_scalar(const uint8_t *data, size_t count, uint64_t first
 
 inline uint64_t hash_stripes_scalar(const uint8_t *data, uint32_t size, uint64_t seed) {
     uint64_t start[8], lanes[8];
-    seed_lanes(seed,start);
-    std::copy(std::begin(start),std::end(start),lanes);
-    add_stripes_scalar(data,size/64,0,start,lanes);
+    seed_lanes(seed, start);
+    std::copy(std::begin(start), std::end(start), lanes);
+    add_stripes_scalar(data, size / 64, 0, start, lanes);
     const uint32_t n = size & ~63u;
-    return fold_stripes(lanes,data+n,size-n,size);
+    return fold_stripes(lanes, data + n, size - n, size);
 }
 
 #if defined(__x86_64__) && defined(__GNUC__)
@@ -95,73 +96,74 @@ inline bool has_avx2() {
 }
 
 __attribute__((target("avx2"))) inline void add_stripes_avx2(const uint8_t *data, size_t count, uint64_t first,
-                                                              const uint64_t (&start)[8], uint64_t (&lanes)[8]) {
+                                                             const uint64_t (&start)[8], uint64_t (&lanes)[8]) {
     const __m256i offset = _mm256_set1_epi64x(int64_t(first * kStripeStep));
-    __m256i low_keys = _mm256_add_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(start)),offset);
-    __m256i high_keys = _mm256_add_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(start+4)),offset);
+    __m256i low_keys = _mm256_add_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(start)), offset);
+    __m256i high_keys = _mm256_add_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(start + 4)), offset);
     __m256i low = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(lanes));
-    __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(lanes+4));
+    __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(lanes + 4));
     const __m256i step = _mm256_set1_epi64x(int64_t(kStripeStep));
     for (size_t n = 0; n < count * 64; n += 64) {
-        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+n));
-        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+n+32));
-        const __m256i x = _mm256_xor_si256(a,low_keys), y = _mm256_xor_si256(b,high_keys);
-        low_keys = _mm256_add_epi64(low_keys,step);
-        high_keys = _mm256_add_epi64(high_keys,step);
-        const __m256i px = _mm256_mul_epu32(x,_mm256_srli_epi64(x,32)), py = _mm256_mul_epu32(y,_mm256_srli_epi64(y,32));
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + n));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + n + 32));
+        const __m256i x = _mm256_xor_si256(a, low_keys), y = _mm256_xor_si256(b, high_keys);
+        low_keys = _mm256_add_epi64(low_keys, step);
+        high_keys = _mm256_add_epi64(high_keys, step);
+        const __m256i px = _mm256_mul_epu32(x, _mm256_srli_epi64(x, 32)),
+                      py = _mm256_mul_epu32(y, _mm256_srli_epi64(y, 32));
         // Swaps the two 64-bit words of each 128-bit pair.
-        low = _mm256_add_epi64(low,_mm256_add_epi64(px,_mm256_shuffle_epi32(a,_MM_SHUFFLE(1,0,3,2))));
-        high = _mm256_add_epi64(high,_mm256_add_epi64(py,_mm256_shuffle_epi32(b,_MM_SHUFFLE(1,0,3,2))));
+        low = _mm256_add_epi64(low, _mm256_add_epi64(px, _mm256_shuffle_epi32(a, _MM_SHUFFLE(1, 0, 3, 2))));
+        high = _mm256_add_epi64(high, _mm256_add_epi64(py, _mm256_shuffle_epi32(b, _MM_SHUFFLE(1, 0, 3, 2))));
     }
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes),low);
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes+4),high);
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes), low);
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes + 4), high);
 }
 
 inline uint64_t hash_stripes_avx2(const uint8_t *data, uint32_t size, uint64_t seed) {
     uint64_t start[8], lanes[8];
-    seed_lanes(seed,start);
-    std::copy(std::begin(start),std::end(start),lanes);
-    add_stripes_avx2(data,size/64,0,start,lanes);
+    seed_lanes(seed, start);
+    std::copy(std::begin(start), std::end(start), lanes);
+    add_stripes_avx2(data, size / 64, 0, start, lanes);
     const uint32_t n = size & ~63u;
-    return fold_stripes(lanes,data+n,size-n,size);
+    return fold_stripes(lanes, data + n, size - n, size);
 }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
 inline void add_stripes_neon(const uint8_t *data, size_t count, uint64_t first, const uint64_t (&start)[8],
                              uint64_t (&lanes)[8]) {
     const uint64x2_t offset = vdupq_n_u64(first * kStripeStep), step = vdupq_n_u64(kStripeStep);
-    uint64x2_t k0 = vaddq_u64(vld1q_u64(start),offset), k1 = vaddq_u64(vld1q_u64(start+2),offset);
-    uint64x2_t k2 = vaddq_u64(vld1q_u64(start+4),offset), k3 = vaddq_u64(vld1q_u64(start+6),offset);
-    uint64x2_t s0 = vld1q_u64(lanes), s1 = vld1q_u64(lanes+2);
-    uint64x2_t s2 = vld1q_u64(lanes+4), s3 = vld1q_u64(lanes+6);
+    uint64x2_t k0 = vaddq_u64(vld1q_u64(start), offset), k1 = vaddq_u64(vld1q_u64(start + 2), offset);
+    uint64x2_t k2 = vaddq_u64(vld1q_u64(start + 4), offset), k3 = vaddq_u64(vld1q_u64(start + 6), offset);
+    uint64x2_t s0 = vld1q_u64(lanes), s1 = vld1q_u64(lanes + 2);
+    uint64x2_t s2 = vld1q_u64(lanes + 4), s3 = vld1q_u64(lanes + 6);
     auto step_pair = [&](const uint8_t *p, uint64x2_t &ka, uint64x2_t &kb, uint64x2_t &sa, uint64x2_t &sb) {
         const uint64x2_t a = vreinterpretq_u64_u8(vld1q_u8(p));
-        const uint64x2_t b = vreinterpretq_u64_u8(vld1q_u8(p+16));
-        const uint32x4_t x = vreinterpretq_u32_u64(veorq_u64(a,ka));
-        const uint32x4_t y = vreinterpretq_u32_u64(veorq_u64(b,kb));
-        ka = vaddq_u64(ka,step);
-        kb = vaddq_u64(kb,step);
+        const uint64x2_t b = vreinterpretq_u64_u8(vld1q_u8(p + 16));
+        const uint32x4_t x = vreinterpretq_u32_u64(veorq_u64(a, ka));
+        const uint32x4_t y = vreinterpretq_u32_u64(veorq_u64(b, kb));
+        ka = vaddq_u64(ka, step);
+        kb = vaddq_u64(kb, step);
         // Unzip four keyed words into matching low and high halves.
-        const uint32x4_t lo = vuzp1q_u32(x,y), hi = vuzp2q_u32(x,y);
-        sa = vaddq_u64(vmlal_u32(sa,vget_low_u32(lo),vget_low_u32(hi)),vextq_u64(a,a,1));
-        sb = vaddq_u64(vmlal_high_u32(sb,lo,hi),vextq_u64(b,b,1));
+        const uint32x4_t lo = vuzp1q_u32(x, y), hi = vuzp2q_u32(x, y);
+        sa = vaddq_u64(vmlal_u32(sa, vget_low_u32(lo), vget_low_u32(hi)), vextq_u64(a, a, 1));
+        sb = vaddq_u64(vmlal_high_u32(sb, lo, hi), vextq_u64(b, b, 1));
     };
     for (size_t n = 0; n < count * 64; n += 64) {
-        step_pair(data+n,k0,k1,s0,s1);
-        step_pair(data+n+32,k2,k3,s2,s3);
+        step_pair(data + n, k0, k1, s0, s1);
+        step_pair(data + n + 32, k2, k3, s2, s3);
     }
-    vst1q_u64(lanes,s0);
-    vst1q_u64(lanes+2,s1);
-    vst1q_u64(lanes+4,s2);
-    vst1q_u64(lanes+6,s3);
+    vst1q_u64(lanes, s0);
+    vst1q_u64(lanes + 2, s1);
+    vst1q_u64(lanes + 4, s2);
+    vst1q_u64(lanes + 6, s3);
 }
 
 inline uint64_t hash_stripes_neon(const uint8_t *data, uint32_t size, uint64_t seed) {
     uint64_t start[8], lanes[8];
-    seed_lanes(seed,start);
-    std::copy(std::begin(start),std::end(start),lanes);
-    add_stripes_neon(data,size/64,0,start,lanes);
+    seed_lanes(seed, start);
+    std::copy(std::begin(start), std::end(start), lanes);
+    add_stripes_neon(data, size / 64, 0, start, lanes);
     const uint32_t n = size & ~63u;
-    return fold_stripes(lanes,data+n,size-n,size);
+    return fold_stripes(lanes, data + n, size - n, size);
 }
 #endif
 
@@ -170,37 +172,37 @@ inline void add_stripes(const uint8_t *data, size_t count, uint64_t first, const
                         uint64_t (&lanes)[8]) {
 #if defined(__x86_64__) && defined(__GNUC__)
     static const bool avx2 = has_avx2();
-    if (avx2) return add_stripes_avx2(data,count,first,start,lanes);
+    if (avx2) return add_stripes_avx2(data, count, first, start, lanes);
 #elif defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-    return add_stripes_neon(data,count,first,start,lanes);
+    return add_stripes_neon(data, count, first, start, lanes);
 #endif
-    add_stripes_scalar(data,count,first,start,lanes);
+    add_stripes_scalar(data, count, first, start, lanes);
 }
 
 // Large ranges are summed in runs on host workers, which gives the same value as one pass.
 inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) {
     constexpr size_t kParallelBytes = 2u << 20, kRunStripes = (512u << 10) / 64;
     uint64_t start[8], lanes[8];
-    seed_lanes(seed,start);
-    std::copy(std::begin(start),std::end(start),lanes);
+    seed_lanes(seed, start);
+    std::copy(std::begin(start), std::end(start), lanes);
     const size_t stripes = size / 64;
     auto &workers = host_workers::shared();
     if (size < kParallelBytes || !workers.size()) {
-        add_stripes(data,stripes,0,start,lanes);
+        add_stripes(data, stripes, 0, start, lanes);
     } else {
-        static thread_local std::vector<std::array<uint64_t,8>> scratch;
+        static thread_local std::vector<std::array<uint64_t, 8>> scratch;
         auto &sums = scratch;
-        sums.resize((stripes+kRunStripes-1)/kRunStripes);
-        workers.parallel_for(stripes,kRunStripes,[&](size_t first, size_t end) {
+        sums.resize((stripes + kRunStripes - 1) / kRunStripes);
+        workers.parallel_for(stripes, kRunStripes, [&](size_t first, size_t end) {
             uint64_t run[8]{};
-            add_stripes(data+first*64,end-first,first,start,run);
-            std::copy(std::begin(run),std::end(run),sums[first / kRunStripes].begin());
+            add_stripes(data + first * 64, end - first, first, start, run);
+            std::copy(std::begin(run), std::end(run), sums[first / kRunStripes].begin());
         });
         for (const auto &run : sums)
             for (int i = 0; i < 8; ++i) lanes[i] += run[i];
     }
     const uint32_t n = size & ~63u;
-    return fold_stripes(lanes,data+n,size-n,size);
+    return fold_stripes(lanes, data + n, size - n, size);
 }
 
 }
@@ -208,21 +210,19 @@ inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) 
 // A quick hash of guest memory.
 // Hash values never leave the process.
 inline uint64_t hash_bytes(const uint8_t *data, uint32_t size, uint64_t seed = 0) {
-    return size < 64 ? hash_words(data,size,seed) : hash_impl::hash_stripes(data,size,seed);
+    return size < 64 ? hash_words(data, size, seed) : hash_impl::hash_stripes(data, size, seed);
 }
 
-inline uint64_t hash_image(uint32_t addr, uint32_t size) {
-    return hash_bytes(MEM(addr), size);
-}
+inline uint64_t hash_image(uint32_t addr, uint32_t size) { return hash_bytes(MEM(addr), size); }
 
 struct TextureSpan {
     uint32_t addr, size;
 
     TextureSpan page(size_t index) const {
-        const uint64_t aligned = (addr & ~(kBlockBytes-1u)) + uint64_t(index)*kBlockBytes;
-        const auto begin = std::max(aligned,uint64_t(addr));
-        const auto end = std::min(aligned+kBlockBytes,uint64_t(addr)+size);
-        return {uint32_t(begin),uint32_t(end-begin)};
+        const uint64_t aligned = (addr & ~(kBlockBytes - 1u)) + uint64_t(index) * kBlockBytes;
+        const auto begin = std::max(aligned, uint64_t(addr));
+        const auto end = std::min(aligned + kBlockBytes, uint64_t(addr) + size);
+        return {uint32_t(begin), uint32_t(end - begin)};
     }
 
     // Large allocations can share their first and last pages with a busy neighbor.
@@ -241,7 +241,9 @@ struct TextureSpan {
 #if defined(__linux__) || defined(_WIN32)
 class WriteTracker {
     static constexpr size_t pages_per_group = GuestPageTable::group_pages;
-    struct PageRun { size_t first, last; };
+    struct PageRun {
+        size_t first, last;
+    };
     uint8_t *base = nullptr;
     GuestPageTable *table;
 #ifdef __linux__
@@ -251,8 +253,8 @@ class WriteTracker {
     static constexpr size_t kHotAsyncWarnThreshold = 512;
     static constexpr size_t kMaxHotAsyncPages = 4096;
     static constexpr uint8_t kTierSync = 0, kTierAsync = 1;
-    static constexpr uint8_t kBrokenNone = 0, kBrokenSyncArmed = 1, kBrokenSyncReg = 2,
-                             kBrokenAsync = 3, kBrokenAsyncScan = 4;
+    static constexpr uint8_t kBrokenNone = 0, kBrokenSyncArmed = 1, kBrokenSyncReg = 2, kBrokenAsync = 3,
+                             kBrokenAsyncScan = 4;
 
     int uffd_async = -1, uffd_sync = -1, pagemap = -1, wake_fd = -1;
     bool sync_mode = false;
@@ -282,9 +284,11 @@ class WriteTracker {
     std::atomic<uint64_t> fault_around_extra{0};
 
     static constexpr uint32_t slab_bytes = 2u << 20, slab_pages = slab_bytes / kBlockBytes;
-    std::array<bool,GuestPageTable::page_count/slab_pages> registered_slabs{};
-    bool persistent(size_t page) const { return registered_slabs[page/slab_pages]; }
-    struct TextureGroup { uint64_t epoch{}, dirty{}; };
+    std::array<bool, GuestPageTable::page_count / slab_pages> registered_slabs{};
+    bool persistent(size_t page) const { return registered_slabs[page / slab_pages]; }
+    struct TextureGroup {
+        uint64_t epoch{}, dirty{};
+    };
     std::vector<TextureGroup> texture_groups;
     uint64_t texture_epoch = 1, texture_submission{}, texture_wait_epoch{};
     std::vector<uint8_t> page_tier;
@@ -303,8 +307,7 @@ class WriteTracker {
     std::vector<uint32_t> scratch_demote_pages;
 
     int do_ioctl(int fd, unsigned long req, void *arg) const {
-        if (auto fn = test_ioctl_fn.load(std::memory_order_acquire))
-            return fn(fd, req, arg);
+        if (auto fn = test_ioctl_fn.load(std::memory_order_acquire)) return fn(fd, req, arg);
         return ::ioctl(fd, req, arg);
     }
 
@@ -352,8 +355,7 @@ class WriteTracker {
         if (p >= page_wp_broken.size()) return;
         if (!page_wp_broken[p]) ++broken_page_count;
         if (kind == kBrokenSyncReg ||
-            (page_wp_broken[p] != kBrokenSyncReg &&
-             !(page_wp_broken[p] == kBrokenAsync && kind == kBrokenAsyncScan)))
+            (page_wp_broken[p] != kBrokenSyncReg && !(page_wp_broken[p] == kBrokenAsync && kind == kBrokenAsyncScan)))
             page_wp_broken[p] = kind;
     }
 
@@ -412,7 +414,9 @@ class WriteTracker {
     // Host addresses in the tracked process's guest address space.
     uint8_t *guest_base() const { return base ? base : MEM(0); }
     uint64_t page_start(uint32_t addr) const { return uint64_t(guest_base()) + (addr & ~0xFFFu); }
-    uint64_t page_end(uint32_t addr, uint32_t size) const { return uint64_t(guest_base()) + (((uint64_t)addr + size + 0xFFF) & ~0xFFFull); }
+    uint64_t page_end(uint32_t addr, uint32_t size) const {
+        return uint64_t(guest_base()) + (((uint64_t)addr + size + 0xFFF) & ~0xFFFull);
+    }
     size_t page_number(uint64_t host) const { return (host - uint64_t(guest_base())) / kBlockBytes; }
 
     bool is_physically_armed(size_t p) const {
@@ -420,8 +424,7 @@ class WriteTracker {
                (target_users[p] > 0 || dl_users[p] > 0 || !hot_disarmed[p]);
     }
     bool can_fault_around(size_t p) const {
-        return p < page_users.size() && page_users[p] > 0 &&
-               target_users[p] == 0 && dl_users[p] == 0 &&
+        return p < page_users.size() && page_users[p] > 0 && target_users[p] == 0 && dl_users[p] == 0 &&
                non_target_hash_users[p] == page_users[p] && !hot_disarmed[p];
     }
 
@@ -468,9 +471,8 @@ class WriteTracker {
     // Targets, textures and display lists on the page have checks of their own that rely on it staying hot.
     bool can_rearm_static(size_t p) const {
         return hot_disarmed[p] && stable_frames[p] >= cooldown_frames[p] &&
-               stable_last_frame[p] != current_frame.load(std::memory_order_relaxed) &&
-               static_users[p] && static_users[p] == page_users[p] &&
-               table->page_has_only(uint32_t(p), PageKind::StaticGeom);
+               stable_last_frame[p] != current_frame.load(std::memory_order_relaxed) && static_users[p] &&
+               static_users[p] == page_users[p] && table->page_has_only(uint32_t(p), PageKind::StaticGeom);
     }
 
     // Protects the pages in scratch_cooled_pages and fills scratch_cooled_runs with those that are armed.
@@ -486,11 +488,10 @@ class WriteTracker {
             std::lock_guard<std::mutex> lock(fault_mutex);
             drain_uffd_queue_locked(unregs);
             auto registered = [&](size_t p) {
-                return !sync_mode || (page_tier[p] == kTierSync &&
-                                      (!page_wp_broken[p] || page_wp_broken[p] == kBrokenSyncArmed) &&
-                                      !page_needs_sync_reg[p] &&
-                                      !bit_test(worker_unreg_bits.get(), p) &&
-                                      !bit_test(worker_unreg_pending_bits.get(), p));
+                return !sync_mode ||
+                       (page_tier[p] == kTierSync && (!page_wp_broken[p] || page_wp_broken[p] == kBrokenSyncArmed) &&
+                        !page_needs_sync_reg[p] && !bit_test(worker_unreg_bits.get(), p) &&
+                        !bit_test(worker_unreg_pending_bits.get(), p));
             };
             const int fd = sync_mode ? uffd_sync : uffd_async;
             const uint64_t base_addr = uint64_t(guest_base());
@@ -501,7 +502,8 @@ class WriteTracker {
                     continue;
                 }
                 size_t last = first + 1;
-                while (i < scratch_cooled_pages.size() && scratch_cooled_pages[i] == last && registered(last)) ++last, ++i;
+                while (i < scratch_cooled_pages.size() && scratch_cooled_pages[i] == last && registered(last))
+                    ++last, ++i;
                 uffdio_writeprotect protect{{base_addr + first * kBlockBytes, (last - first) * kBlockBytes},
                                             UFFDIO_WRITEPROTECT_MODE_WP};
                 if (do_ioctl_retry(fd, UFFDIO_WRITEPROTECT, &protect) == 0) {
@@ -578,17 +580,13 @@ class WriteTracker {
     }
 
     void update_fault_around_locked(size_t p) {
-        if (bit_test(armed_sync_bits.get(), p) && can_fault_around(p))
-            bit_set(fault_around_ok_bits.get(), p);
-        else
-            bit_clear(fault_around_ok_bits.get(), p);
+        if (bit_test(armed_sync_bits.get(), p) && can_fault_around(p)) bit_set(fault_around_ok_bits.get(), p);
+        else bit_clear(fault_around_ok_bits.get(), p);
     }
 
     bool any_pending_sync_fault() const {
-        return (fault_top[0].load(std::memory_order_acquire) |
-                fault_top[1].load(std::memory_order_acquire) |
-                fault_top[2].load(std::memory_order_acquire) |
-                fault_top[3].load(std::memory_order_acquire)) != 0;
+        return (fault_top[0].load(std::memory_order_acquire) | fault_top[1].load(std::memory_order_acquire) |
+                fault_top[2].load(std::memory_order_acquire) | fault_top[3].load(std::memory_order_acquire)) != 0;
     }
 
     bool has_pending_sync_fault(size_t first, size_t last) {
@@ -622,10 +620,8 @@ class WriteTracker {
         std::sort(hot_async_pages.begin(), hot_async_pages.end());
         hot_async_pages.erase(std::unique(hot_async_pages.begin(), hot_async_pages.end()), hot_async_pages.end());
         for (uint32_t p : hot_async_pages) {
-            if (!hot_async_runs.empty() && hot_async_runs.back().last == p)
-                hot_async_runs.back().last = size_t(p) + 1;
-            else
-                hot_async_runs.push_back({size_t(p), size_t(p) + 1});
+            if (!hot_async_runs.empty() && hot_async_runs.back().last == p) hot_async_runs.back().last = size_t(p) + 1;
+            else hot_async_runs.push_back({size_t(p), size_t(p) + 1});
         }
     }
 
@@ -650,9 +646,9 @@ class WriteTracker {
         }
     }
 
-    template <typename OnDirty>
-    bool scan_async_subrange(size_t run_begin, size_t run_end, bool count_faults, bool &bumped_gen,
-                             OnDirty &&on_dirty, bool coalesced = false) {
+    template<typename OnDirty>
+    bool scan_async_subrange(size_t run_begin, size_t run_end, bool count_faults, bool &bumped_gen, OnDirty &&on_dirty,
+                             bool coalesced = false) {
         page_region regions[256];
         pm_scan_arg scan{};
         scan.size = sizeof scan;
@@ -665,7 +661,8 @@ class WriteTracker {
         scan.category_mask = coalesced ? (PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN) : PAGE_IS_WRITTEN;
         scan.return_mask = PAGE_IS_WRITTEN;
         scan.end = uint64_t(guest_base()) + run_end * kBlockBytes;
-        for (uint64_t start = uint64_t(guest_base()) + run_begin * kBlockBytes; start < scan.end; start = scan.walk_end) {
+        for (uint64_t start = uint64_t(guest_base()) + run_begin * kBlockBytes; start < scan.end;
+             start = scan.walk_end) {
             scan.start = start;
             ++scans;
             const long found = do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan);
@@ -696,7 +693,7 @@ class WriteTracker {
         return true;
     }
 
-    template <typename OnDirty>
+    template<typename OnDirty>
     bool scan_async_range(size_t first, size_t last, bool count_faults, OnDirty &&on_dirty,
                           bool all_tracked_by_caller = true, bool holds_vma_lock = false) {
         ensure_hot_async_runs();
@@ -706,8 +703,7 @@ class WriteTracker {
         if (it == hot_async_runs.end() || it->first >= last) return true;
         const size_t scan_first = std::max(first, it->first);
         auto last_it = it;
-        for (auto next = std::next(it); next != hot_async_runs.end() && next->first < last; ++next)
-            last_it = next;
+        for (auto next = std::next(it); next != hot_async_runs.end() && next->first < last; ++next) last_it = next;
         const size_t scan_last = std::min(last, last_it->last);
         bool bumped = false;
         if (last_it != it) {
@@ -756,8 +752,7 @@ class WriteTracker {
                 if (bit_test(fault_around_ok_bits.get(), p)) {
                     if (worker_last_unprotected_page != UINT64_MAX && p == worker_last_unprotected_page + 1)
                         worker_seq_window = std::min<size_t>(worker_seq_window * 2, kMaxFaultAroundPages);
-                    else
-                        worker_seq_window = 1;
+                    else worker_seq_window = 1;
                     const size_t limit = std::min(kTotalPages, p + worker_seq_window);
                     while (run_end < limit && bit_test(fault_around_ok_bits.get(), run_end)) ++run_end;
                     worker_last_unprotected_page = run_end - 1;
@@ -771,8 +766,7 @@ class WriteTracker {
                     set_fault_bit_locked(q);
                 }
                 sync_faults.fetch_add(1, std::memory_order_release);
-                if (run_end - p > 1)
-                    fault_around_extra.fetch_add((run_end - p) - 1, std::memory_order_release);
+                if (run_end - p > 1) fault_around_extra.fetch_add((run_end - p) - 1, std::memory_order_release);
                 uffdio_writeprotect wp{{fault_addr, (run_end - p) * kBlockBytes}, 0};
                 if (do_ioctl_retry(uffd_sync, UFFDIO_WRITEPROTECT, &wp) != 0) {
                     worker_seq_window = 1;
@@ -791,8 +785,7 @@ class WriteTracker {
                         // outside fault_mutex so persistent WP-clear failures cannot livelock writers.
                         bit_set(worker_failed_bits.get(), p);
                         bit_set(worker_unreg_pending_bits.get(), p);
-                        if (unregs.count < std::size(unregs.addrs))
-                            unregs.addrs[unregs.count++] = fault_addr;
+                        if (unregs.count < std::size(unregs.addrs)) unregs.addrs[unregs.count++] = fault_addr;
                         had_clear_failure = true;
                     }
                     worker_has_failures.store(true, std::memory_order_release);
@@ -819,8 +812,7 @@ class WriteTracker {
                 if (n < 0 && errno == EINTR) continue;
                 return false;
             }
-            if (handle_worker_msgs_locked(msgs, size_t(n) / sizeof(uffd_msg), unregs))
-                had_clear_failure = true;
+            if (handle_worker_msgs_locked(msgs, size_t(n) / sizeof(uffd_msg), unregs)) had_clear_failure = true;
             return true;
         }
     }
@@ -932,7 +924,7 @@ class WriteTracker {
         return false;
     }
 
-    template <typename OnDirty>
+    template<typename OnDirty>
     bool try_recover_broken_range_vma_locked(size_t first, size_t last, OnDirty &&on_dirty) {
         if (!sync_mode || !has_any_broken_state()) return true;
         absorb_worker_failures_vma_locked();
@@ -951,8 +943,7 @@ class WriteTracker {
                     {
                         std::lock_guard<std::mutex> lock(fault_mutex);
                         drain_uffd_queue_locked(unregs);
-                        if (bit_test(armed_sync_bits.get(), p) &&
-                            !bit_test(worker_unreg_bits.get(), p) &&
+                        if (bit_test(armed_sync_bits.get(), p) && !bit_test(worker_unreg_bits.get(), p) &&
                             !bit_test(worker_unreg_pending_bits.get(), p)) {
                             uffdio_writeprotect clear{{base_addr + p * kBlockBytes, kBlockBytes}, 0};
                             if (do_ioctl_retry(uffd_sync, UFFDIO_WRITEPROTECT, &clear) == 0) {
@@ -1003,8 +994,8 @@ class WriteTracker {
                             if (do_ioctl_retry(uffd_sync, UFFDIO_WRITEPROTECT, &wp) == 0) {
                                 bit_set(armed_sync_bits.get(), p);
                                 update_fault_around_locked(p);
-                                had_observed_fault = bit_test(fault_bits.get(), p) ||
-                                                     bit_test(unprotected_sync_bits.get(), p);
+                                had_observed_fault =
+                                    bit_test(fault_bits.get(), p) || bit_test(unprotected_sync_bits.get(), p);
                                 clear_fault_bit_locked(p);
                                 bit_clear(unprotected_sync_bits.get(), p);
                                 armed_ok = true;
@@ -1078,8 +1069,8 @@ class WriteTracker {
                         if (do_ioctl_retry(uffd_sync, UFFDIO_WRITEPROTECT, &wp) == 0) {
                             bit_set(armed_sync_bits.get(), p);
                             update_fault_around_locked(p);
-                            had_observed_fault = bit_test(fault_bits.get(), p) ||
-                                                 bit_test(unprotected_sync_bits.get(), p);
+                            had_observed_fault =
+                                bit_test(fault_bits.get(), p) || bit_test(unprotected_sync_bits.get(), p);
                             clear_fault_bit_locked(p);
                             bit_clear(unprotected_sync_bits.get(), p);
                             armed_ok = true;
@@ -1110,7 +1101,7 @@ class WriteTracker {
         return all_ok;
     }
 
-    template <typename OnDirty>
+    template<typename OnDirty>
     bool try_recover_broken_range(size_t first, size_t last, OnDirty &&on_dirty) {
         if (!sync_mode || !has_any_broken_state()) return true;
         std::lock_guard<std::mutex> vma_lock(vma_mutex);
@@ -1159,9 +1150,9 @@ class WriteTracker {
     // staying-sync pages under fault_mutex before releasing it, then demotes newly-hot target
     // pages to uffd_async outside fault_mutex, and finally records writes into page_write/table.
     // Returns false if any rearm or demotion rollback fails (leaving affected pages marked broken).
-    template <typename Match, typename OnDirty>
-    bool sync_drain_matching_impl(Match &&match_page, size_t min_page, size_t max_page,
-                                  bool count_faults, OnDirty &&on_dirty, bool holds_vma_lock) {
+    template<typename Match, typename OnDirty>
+    bool sync_drain_matching_impl(Match &&match_page, size_t min_page, size_t max_page, bool count_faults,
+                                  OnDirty &&on_dirty, bool holds_vma_lock) {
         if (!sync_mode || min_page >= max_page) return true;
         max_page = std::min(max_page, kTotalPages);
         if (min_page >= max_page || !any_pending_sync_fault()) return true;
@@ -1238,17 +1229,17 @@ class WriteTracker {
                             }
                             const bool will_hot_disarm = hot_disarmed[p] || (do_count && next_ff >= 2);
                             const bool will_stay_armed = target_users[p] > 0 || dl_users[p] > 0 || !will_hot_disarm;
-                            const bool will_demote_async = do_count && target_users[p] > 0 && next_ff >= 3 &&
-                                                           !page_wp_broken[p] && !bit_test(armed_sync_bits.get(), p) &&
-                                                           hot_async_pages.size() + scratch_demote_pages.size() < kMaxHotAsyncPages;
+                            const bool will_demote_async =
+                                do_count && target_users[p] > 0 && next_ff >= 3 && !page_wp_broken[p] &&
+                                !bit_test(armed_sync_bits.get(), p) &&
+                                hot_async_pages.size() + scratch_demote_pages.size() < kMaxHotAsyncPages;
                             if (will_demote_async) {
                                 scratch_demote_pages.push_back(uint32_t(p));
                             } else if (will_stay_armed) {
                                 if (!bit_test(armed_sync_bits.get(), p)) {
                                     if (!scratch_rearm_runs.empty() && scratch_rearm_runs.back().last == p)
                                         scratch_rearm_runs.back().last = p + 1;
-                                    else
-                                        scratch_rearm_runs.push_back({p, p + 1});
+                                    else scratch_rearm_runs.push_back({p, p + 1});
                                     bit_set(armed_sync_bits.get(), p);
                                 }
                                 update_fault_around_locked(p);
@@ -1259,7 +1250,8 @@ class WriteTracker {
                             if (!fault_bits[w]) {
                                 fault_mid[m] &= ~(uint64_t{1} << wb);
                                 if (!fault_mid[m]) {
-                                    const uint64_t next_top = fault_top[t].load(std::memory_order_relaxed) & ~(uint64_t{1} << mb);
+                                    const uint64_t next_top =
+                                        fault_top[t].load(std::memory_order_relaxed) & ~(uint64_t{1} << mb);
                                     fault_top[t].store(next_top, std::memory_order_release);
                                 }
                             }
@@ -1352,8 +1344,7 @@ class WriteTracker {
                 }
                 if (rb_unregs.count) flush_emergency_unregs_vma_locked(rb_unregs);
             }
-            if (worker_has_failures.load(std::memory_order_acquire))
-                absorb_worker_failures_vma_locked();
+            if (worker_has_failures.load(std::memory_order_acquire)) absorb_worker_failures_vma_locked();
         }
         if (!warned_hot_async && hot_async_pages.size() >= kHotAsyncWarnThreshold) {
             warned_hot_async = true;
@@ -1367,8 +1358,7 @@ class WriteTracker {
                 const bool do_count = scratch_drained_count_fault[i] != 0;
                 size_t run_last = run_first + 1;
                 ++i;
-                while (i < scratch_drained_pages.size() &&
-                       scratch_drained_pages[i] == run_last &&
+                while (i < scratch_drained_pages.size() && scratch_drained_pages[i] == run_last &&
                        (scratch_drained_count_fault[i] != 0) == do_count) {
                     ++run_last;
                     ++i;
@@ -1380,13 +1370,13 @@ class WriteTracker {
         return drain_ok;
     }
 
-    template <typename OnDirty>
+    template<typename OnDirty>
     bool sync_drain_range(size_t first, size_t last, bool count_faults, OnDirty &&on_dirty) {
         return sync_drain_matching_impl([](size_t) { return true; }, first, last, count_faults,
                                         std::forward<OnDirty>(on_dirty), /*holds_vma_lock=*/false);
     }
 
-    template <typename OnDirty>
+    template<typename OnDirty>
     bool sync_drain_range_vma_locked(size_t first, size_t last, bool count_faults, OnDirty &&on_dirty) {
         return sync_drain_matching_impl([](size_t) { return true; }, first, last, count_faults,
                                         std::forward<OnDirty>(on_dirty), /*holds_vma_lock=*/true);
@@ -1394,19 +1384,20 @@ class WriteTracker {
 #endif
 
     void record_write(size_t first, size_t last, bool count_faults = true, bool observed = true) {
-        std::fill(baseline_valid.begin()+first,baseline_valid.begin()+last,0);
-        std::fill(page_write.begin()+first,page_write.begin()+last,generation);
-        if (observed) std::fill(page_observed_write.begin()+first,page_observed_write.begin()+last,generation);
-        std::fill(group_write.begin()+first/pages_per_group,group_write.begin()+(last-1)/pages_per_group+1,generation);
-        if (table) table->mark_dirty_pages(uint32_t(first),uint32_t(last),generation,false);
+        std::fill(baseline_valid.begin() + first, baseline_valid.begin() + last, 0);
+        std::fill(page_write.begin() + first, page_write.begin() + last, generation);
+        if (observed) std::fill(page_observed_write.begin() + first, page_observed_write.begin() + last, generation);
+        std::fill(group_write.begin() + first / pages_per_group, group_write.begin() + (last - 1) / pages_per_group + 1,
+                  generation);
+        if (table) table->mark_dirty_pages(uint32_t(first), uint32_t(last), generation, false);
         if (!count_faults) return;
         size_t disarm_begin = last;
         auto flush_disarm = [&](size_t end) {
             if (disarm_begin >= end) return;
 #ifdef __linux__
             if (!sync_mode) {
-                uffdio_writeprotect protect{{uint64_t(guest_base()) + disarm_begin * kBlockBytes,
-                                             (end - disarm_begin) * kBlockBytes}, 0};
+                uffdio_writeprotect protect{
+                    {uint64_t(guest_base()) + disarm_begin * kBlockBytes, (end - disarm_begin) * kBlockBytes}, 0};
                 do_ioctl_retry(uffd_async, UFFDIO_WRITEPROTECT, &protect);
             }
             ++texture_epoch;
@@ -1469,7 +1460,10 @@ public:
         if (uffd_async >= 0 && ioctl(uffd_async, UFFDIO_API, &async_api) == 0)
             pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
         if (pagemap < 0) {
-            if (uffd_async >= 0) { ::close(uffd_async); uffd_async = -1; }
+            if (uffd_async >= 0) {
+                ::close(uffd_async);
+                uffd_async = -1;
+            }
             return;
         }
         const char *mode_env = std::getenv("RECOMP_WRITE_TRACKER");
@@ -1495,7 +1489,10 @@ public:
                 hot_async_pages.reserve(512);
                 hot_async_runs.reserve(512);
             } else {
-                if (uffd_sync >= 0) { ::close(uffd_sync); uffd_sync = -1; }
+                if (uffd_sync >= 0) {
+                    ::close(uffd_sync);
+                    uffd_sync = -1;
+                }
             }
         }
 #endif
@@ -1560,15 +1557,16 @@ public:
         std::lock_guard<std::mutex> vma_lock(vma_mutex);
         const int reg_fd = sync_mode ? uffd_sync : uffd_async;
         auto mapped = [&](uint32_t addr) {
-            return uintptr_t(mapped_memory(addr,slab_bytes)) == uintptr_t(base)+addr;
+            return uintptr_t(mapped_memory(addr, slab_bytes)) == uintptr_t(base) + addr;
         };
         for (size_t i = 0; i < registered_slabs.size();) {
             const auto begin = i;
-            while (i < registered_slabs.size() && mapped(i*slab_bytes)) ++i;
+            while (i < registered_slabs.size() && mapped(i * slab_bytes)) ++i;
             if (i != begin) {
-                uffdio_register reg{{uint64_t(base)+begin*slab_bytes,(i-begin)*slab_bytes},UFFDIO_REGISTER_MODE_WP,0};
-                if (do_ioctl_retry(reg_fd,UFFDIO_REGISTER,&reg) == 0)
-                    std::fill(registered_slabs.begin()+begin,registered_slabs.begin()+i,true);
+                uffdio_register reg{
+                    {uint64_t(base) + begin * slab_bytes, (i - begin) * slab_bytes}, UFFDIO_REGISTER_MODE_WP, 0};
+                if (do_ioctl_retry(reg_fd, UFFDIO_REGISTER, &reg) == 0)
+                    std::fill(registered_slabs.begin() + begin, registered_slabs.begin() + i, true);
             }
             ++i;
         }
@@ -1593,13 +1591,13 @@ public:
     bool range_has_hot_disarmed(TextureSpan span) const {
         if (!span.size || hot_disarmed.empty()) return false;
         const size_t first = span.addr / kBlockBytes;
-        const size_t last = std::min<size_t>((uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes,
-                                             hot_disarmed.size());
+        const size_t last =
+            std::min<size_t>((uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes, hot_disarmed.size());
         for (size_t p = first; p < last;) {
             const size_t group = p / pages_per_group;
             const size_t end = std::min(last, (group + 1) * pages_per_group);
-            const uint64_t mask = (~uint64_t{} << (p % pages_per_group)) &
-                                  (~uint64_t{} >> (63 - (end - 1) % pages_per_group));
+            const uint64_t mask =
+                (~uint64_t{} << (p % pages_per_group)) & (~uint64_t{} >> (63 - (end - 1) % pages_per_group));
             if (group_hot_disarmed[group] & mask) return true;
             p = end;
         }
@@ -1616,8 +1614,8 @@ public:
     void reset_hot_pages(TextureSpan span) {
         if (!span.size || page_users.empty()) return;
         const size_t first = span.addr / kBlockBytes;
-        const size_t last = std::min<size_t>((uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes,
-                                             page_users.size());
+        const size_t last =
+            std::min<size_t>((uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes, page_users.size());
         for (size_t p = first; p < last; ++p) {
             if (page_users[p] || dl_users[p]) continue;
             fault_frames[p] = 0;
@@ -1651,8 +1649,8 @@ public:
             rearm_budget = kRearmsPerFrame;
         }
         const size_t first = span.addr / kBlockBytes;
-        const size_t last = std::min<size_t>((uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes,
-                                             page_users.size());
+        const size_t last =
+            std::min<size_t>((uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes, page_users.size());
         scratch_cooled_pages.clear();
         for (size_t p = std::max(first, rearm_floor); p < last && rearm_budget; ++p) {
             if (!can_rearm_static(p)) continue;
@@ -1680,7 +1678,7 @@ public:
     // Starts tracking a range. Returns false when it cannot be tracked.
     bool track(TextureSpan span, uint64_t *seen = nullptr, WatchKind kind = WatchKind::Other) {
         auto [addr, size] = span;
-        if (!is_available() || !size || uint64_t(addr)+size > (1ull << 32)) return false;
+        if (!is_available() || !size || uint64_t(addr) + size > (1ull << 32)) return false;
         uint64_t start = page_start(addr), end = page_end(addr, size);
         size_t first = page_number(start), last = page_number(end);
         ensure_page_capacity(last);
@@ -1688,8 +1686,7 @@ public:
             if ((!seen && page_users[p]) || page_users[p] == UINT16_MAX) return false;
             if (kind == WatchKind::Target && target_users[p] == UINT16_MAX) return false;
             if (kind == WatchKind::DisplayList && dl_users[p] == UINT16_MAX) return false;
-            if ((kind == WatchKind::StaticGeom || kind == WatchKind::Texture) &&
-                non_target_hash_users[p] == UINT16_MAX)
+            if ((kind == WatchKind::StaticGeom || kind == WatchKind::Texture) && non_target_hash_users[p] == UINT16_MAX)
                 return false;
         }
 #ifdef __linux__
@@ -1765,10 +1762,14 @@ public:
             }
         } else {
             for (size_t p = first; p < last;) {
-                if (!needs_reg(p)) { ++p; continue; }
+                if (!needs_reg(p)) {
+                    ++p;
+                    continue;
+                }
                 const size_t begin = p++;
                 while (p < last && needs_reg(p)) ++p;
-                uffdio_register reg{{start+(begin-first)*kBlockBytes,(p-begin)*kBlockBytes}, UFFDIO_REGISTER_MODE_WP, 0};
+                uffdio_register reg{
+                    {start + (begin - first) * kBlockBytes, (p - begin) * kBlockBytes}, UFFDIO_REGISTER_MODE_WP, 0};
                 if (do_ioctl_retry(uffd_async, UFFDIO_REGISTER, &reg) != 0) {
                     for (auto range : scratch_registered) do_ioctl_retry(uffd_async, UFFDIO_UNREGISTER, &range);
                     return false;
@@ -1796,7 +1797,8 @@ public:
                     std::lock_guard<std::mutex> lock(fault_mutex);
                     drain_uffd_queue_locked(unregs);
                     for (size_t p = first; p < last;) {
-                        if (page_tier[p] != kTierSync || !is_physically_armed(p) || bit_test(armed_sync_bits.get(), p)) {
+                        if (page_tier[p] != kTierSync || !is_physically_armed(p) ||
+                            bit_test(armed_sync_bits.get(), p)) {
                             update_fault_around_locked(p);
                             ++p;
                             continue;
@@ -1809,12 +1811,12 @@ public:
                         }
                         const size_t run_begin = p++;
                         while (p < last && page_tier[p] == kTierSync && is_physically_armed(p) &&
-                               !bit_test(armed_sync_bits.get(), p) &&
-                               !page_needs_sync_reg[p] && !bit_test(worker_unreg_bits.get(), p) &&
-                               !bit_test(worker_unreg_pending_bits.get(), p))
+                               !bit_test(armed_sync_bits.get(), p) && !page_needs_sync_reg[p] &&
+                               !bit_test(worker_unreg_bits.get(), p) && !bit_test(worker_unreg_pending_bits.get(), p))
                             ++p;
-                        uffdio_writeprotect protect{{base_addr + run_begin * kBlockBytes, (p - run_begin) * kBlockBytes},
-                                                    UFFDIO_WRITEPROTECT_MODE_WP};
+                        uffdio_writeprotect protect{
+                            {base_addr + run_begin * kBlockBytes, (p - run_begin) * kBlockBytes},
+                            UFFDIO_WRITEPROTECT_MODE_WP};
                         if (do_ioctl_retry(uffd_sync, UFFDIO_WRITEPROTECT, &protect) != 0) {
                             for (size_t q = run_begin; q < p; ++q) {
                                 bit_clear(armed_sync_bits.get(), q);
@@ -1849,9 +1851,9 @@ public:
         vma_lock.unlock();
 #endif
         bool ok;
-        written_impl(span,nullptr,&ok,false);
+        written_impl(span, nullptr, &ok, false);
         if (!ok) {
-            untrack(span,kind);
+            untrack(span, kind);
             return false;
         }
         if (seen) *seen = generation;
@@ -1867,7 +1869,7 @@ public:
         auto [addr, size] = span;
         if (!is_available() || !size) return;
         const uint64_t start = page_start(addr);
-        const auto first = page_number(start), last = page_number(page_end(addr,size));
+        const auto first = page_number(start), last = page_number(page_end(addr, size));
         if (last > page_users.size()) return;
 #ifdef __linux__
         std::lock_guard<std::mutex> vma_lock(vma_mutex);
@@ -1904,7 +1906,7 @@ public:
                 }
             } else
 #endif
-            if (!zero_users && was_armed && !is_physically_armed(p)) {
+                if (!zero_users && was_armed && !is_physically_armed(p)) {
                 scratch_drop_wp[p - first] = 1;
             }
         }
@@ -1921,15 +1923,11 @@ public:
                     if (action == 0) {
                         update_fault_around_locked(p);
                     } else {
-                        const bool can_clear_wp = (action == 1 || action == 2) &&
-                                                  bit_test(armed_sync_bits.get(), p) &&
-                                                  !page_needs_sync_reg[p] &&
-                                                  !bit_test(worker_unreg_bits.get(), p) &&
+                        const bool can_clear_wp = (action == 1 || action == 2) && bit_test(armed_sync_bits.get(), p) &&
+                                                  !page_needs_sync_reg[p] && !bit_test(worker_unreg_bits.get(), p) &&
                                                   !bit_test(worker_unreg_pending_bits.get(), p);
-                        if (can_clear_wp)
-                            scratch_drop_wp[p - first] |= 0x80;
-                        else
-                            bit_clear(armed_sync_bits.get(), p);
+                        if (can_clear_wp) scratch_drop_wp[p - first] |= 0x80;
+                        else bit_clear(armed_sync_bits.get(), p);
                         bit_clear(fault_around_ok_bits.get(), p);
                         if (page_users[p] == 0) {
                             bit_clear(unprotected_sync_bits.get(), p);
@@ -1942,7 +1940,10 @@ public:
                     }
                 }
                 for (size_t p = first; p < last;) {
-                    if (!(scratch_drop_wp[p - first] & 0x80)) { ++p; continue; }
+                    if (!(scratch_drop_wp[p - first] & 0x80)) {
+                        ++p;
+                        continue;
+                    }
                     const size_t begin = p++;
                     while (p < last && (scratch_drop_wp[p - first] & 0x80)) ++p;
                     uffdio_writeprotect protect{{start + (begin - first) * kBlockBytes, (p - begin) * kBlockBytes}, 0};
@@ -2081,16 +2082,21 @@ public:
             return;
         }
         for (size_t p = first; p < last;) {
-            if (page_users[p] && !scratch_drop_wp[p - first]) { ++p; continue; }
+            if (page_users[p] && !scratch_drop_wp[p - first]) {
+                ++p;
+                continue;
+            }
             const bool unreg = !page_users[p] && !persistent(p);
             const size_t begin = p++;
-            while (p < last && (!page_users[p] || scratch_drop_wp[p - first]) && (!page_users[p] && !persistent(p)) == unreg) ++p;
-            uffdio_range range{start+(begin-first)*kBlockBytes,(p-begin)*kBlockBytes};
+            while (p < last && (!page_users[p] || scratch_drop_wp[p - first]) &&
+                   (!page_users[p] && !persistent(p)) == unreg)
+                ++p;
+            uffdio_range range{start + (begin - first) * kBlockBytes, (p - begin) * kBlockBytes};
             if (unreg) {
                 do_ioctl_retry(uffd_async, UFFDIO_UNREGISTER, &range);
             } else {
-                uffdio_writeprotect protect{range,0};
-                do_ioctl_retry(uffd_async,UFFDIO_WRITEPROTECT,&protect);
+                uffdio_writeprotect protect{range, 0};
+                do_ioctl_retry(uffd_async, UFFDIO_WRITEPROTECT, &protect);
             }
         }
 #endif
@@ -2105,7 +2111,7 @@ public:
     // fault once per page. The next scan reports the pages as written, as after a faulting write.
     bool unprotect(TextureSpan span) {
         auto [addr, size] = span;
-        if (!is_available() || !size || uint64_t(addr)+size > (1ull << 32)) return false;
+        if (!is_available() || !size || uint64_t(addr) + size > (1ull << 32)) return false;
         const uint64_t start = page_start(addr), end = page_end(addr, size);
         const auto first = page_number(start), last = page_number(end);
         if (page_users.size() < last) return false;
@@ -2135,9 +2141,8 @@ public:
                     }
                     const size_t begin = p++;
                     while (p < last && page_tier[p] == kTierSync && is_physically_armed(p) &&
-                           bit_test(armed_sync_bits.get(), p) &&
-                           !page_needs_sync_reg[p] && !bit_test(worker_unreg_bits.get(), p) &&
-                           !bit_test(worker_unreg_pending_bits.get(), p))
+                           bit_test(armed_sync_bits.get(), p) && !page_needs_sync_reg[p] &&
+                           !bit_test(worker_unreg_bits.get(), p) && !bit_test(worker_unreg_pending_bits.get(), p))
                         ++p;
                     uffdio_writeprotect protect{{start + (begin - first) * kBlockBytes, (p - begin) * kBlockBytes}, 0};
                     if (do_ioctl_retry(uffd_sync, UFFDIO_WRITEPROTECT, &protect) == 0) {
@@ -2165,7 +2170,10 @@ public:
             }
             if (!ok) return false;
             for (size_t p = first; p < last;) {
-                if (page_tier[p] != kTierAsync || !is_physically_armed(p)) { ++p; continue; }
+                if (page_tier[p] != kTierAsync || !is_physically_armed(p)) {
+                    ++p;
+                    continue;
+                }
                 const size_t begin = p++;
                 while (p < last && page_tier[p] == kTierAsync && is_physically_armed(p)) ++p;
                 uffdio_writeprotect protect{{start + (begin - first) * kBlockBytes, (p - begin) * kBlockBytes}, 0};
@@ -2174,10 +2182,13 @@ public:
             return true;
         }
         for (size_t p = first; p < last;) {
-            if (!is_physically_armed(p)) { ++p; continue; }
+            if (!is_physically_armed(p)) {
+                ++p;
+                continue;
+            }
             const size_t begin = p++;
             while (p < last && is_physically_armed(p)) ++p;
-            uffdio_writeprotect protect{{start+(begin-first)*kBlockBytes,(p-begin)*kBlockBytes},0};
+            uffdio_writeprotect protect{{start + (begin - first) * kBlockBytes, (p - begin) * kBlockBytes}, 0};
             if (do_ioctl_retry(uffd_async, UFFDIO_WRITEPROTECT, &protect) != 0) return false;
         }
         return true;
@@ -2224,8 +2235,8 @@ public:
     std::span<uint8_t> baseline_pages() { return baseline_valid; }
     size_t next_written_page(size_t first, size_t last, uint64_t epoch) const {
         while (first < last) {
-            const auto group = first/pages_per_group;
-            const auto end = std::min(last,(group+1)*pages_per_group);
+            const auto group = first / pages_per_group;
+            const auto end = std::min(last, (group + 1) * pages_per_group);
             if (group_write[group] > epoch)
                 for (; first < end; ++first)
                     if (page_write[first] > epoch) return first;
@@ -2235,8 +2246,8 @@ public:
     }
     size_t next_written_or_hot_page(size_t first, size_t last, uint64_t epoch) const {
         while (first < last) {
-            const auto group = first/pages_per_group;
-            const auto end = std::min(last,(group+1)*pages_per_group);
+            const auto group = first / pages_per_group;
+            const auto end = std::min(last, (group + 1) * pages_per_group);
             if (group < group_write.size() && (group_write[group] > epoch || group_hot_disarmed[group]))
                 for (; first < end; ++first)
                     if (page_write[first] > epoch || hot_disarmed[first]) return first;
@@ -2253,7 +2264,7 @@ public:
     bool texture_pages_clean(TextureSpan span, uint64_t submission, uint64_t wait_epoch = 0) {
         if (!submission || pagemap < 0 || !span.size) return false;
         if (range_has_hot_disarmed(span)) return false;
-        const size_t first = span.addr/kBlockBytes, last = (uint64_t(span.addr)+span.size-1)/kBlockBytes;
+        const size_t first = span.addr / kBlockBytes, last = (uint64_t(span.addr) + span.size - 1) / kBlockBytes;
         if (sync_mode) {
             if (last + 1 > page_users.size()) return false;
             if (has_broken_in_range(first, last + 1)) return false;
@@ -2261,10 +2272,10 @@ public:
             if (has_hot_async_overlap(first, last + 1)) return false;
             return true;
         }
-        const size_t first_group = first/pages_per_group, last_group = last/pages_per_group;
+        const size_t first_group = first / pages_per_group, last_group = last / pages_per_group;
         if (last_group >= texture_groups.size()) return false;
         if (last_group - first_group > 4)
-            return pages_clean(uint32_t(first*kBlockBytes),uint64_t(last+1)*kBlockBytes,true);
+            return pages_clean(uint32_t(first * kBlockBytes), uint64_t(last + 1) * kBlockBytes, true);
         if (texture_submission != submission || texture_wait_epoch != wait_epoch) {
             texture_submission = submission;
             texture_wait_epoch = wait_epoch;
@@ -2274,27 +2285,27 @@ public:
             auto &entry = texture_groups[group];
             if (entry.epoch != texture_epoch) {
                 static_assert(pages_per_group == 64);
-                page_region regions[pages_per_group/2+1];
+                page_region regions[pages_per_group / 2 + 1];
                 pm_scan_arg scan{};
                 scan.size = sizeof scan;
-                scan.start = uint64_t(guest_base())+group*pages_per_group*kBlockBytes;
-                scan.end = scan.start+pages_per_group*kBlockBytes;
+                scan.start = uint64_t(guest_base()) + group * pages_per_group * kBlockBytes;
+                scan.end = scan.start + pages_per_group * kBlockBytes;
                 scan.vec = uintptr_t(regions);
                 scan.vec_len = std::size(regions);
                 scan.category_mask = scan.return_mask = PAGE_IS_WRITTEN;
                 ++scans;
-                const long count = do_ioctl_retry(pagemap,PAGEMAP_SCAN,&scan);
+                const long count = do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan);
                 if (count < 0 || scan.walk_end != scan.end) return false;
-                entry = {texture_epoch,0};
+                entry = {texture_epoch, 0};
                 for (long i = 0; i < count; ++i) {
-                    const auto begin = (regions[i].start-scan.start)/kBlockBytes;
-                    const auto end = (regions[i].end-scan.start)/kBlockBytes;
-                    entry.dirty |= (~uint64_t{} << begin) & (~uint64_t{} >> (64-end));
+                    const auto begin = (regions[i].start - scan.start) / kBlockBytes;
+                    const auto end = (regions[i].end - scan.start) / kBlockBytes;
+                    entry.dirty |= (~uint64_t{} << begin) & (~uint64_t{} >> (64 - end));
                 }
             }
-            const size_t g_first = std::max(first,group*pages_per_group) - group*pages_per_group;
-            const size_t g_last = std::min(last,(group+1)*pages_per_group-1) - group*pages_per_group;
-            const auto mask = (~uint64_t{} << g_first) & (~uint64_t{} >> (63-g_last));
+            const size_t g_first = std::max(first, group * pages_per_group) - group * pages_per_group;
+            const size_t g_last = std::min(last, (group + 1) * pages_per_group - 1) - group * pages_per_group;
+            const auto mask = (~uint64_t{} << g_first) & (~uint64_t{} >> (63 - g_last));
             if (entry.dirty & mask) return false;
         }
         return true;
@@ -2350,8 +2361,7 @@ public:
                     scan.category_mask = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN;
                     scan.return_mask = PAGE_IS_WRITTEN;
                     ++scans;
-                    if (do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan) != 0 || scan.walk_end != scan.end)
-                        return false;
+                    if (do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan) != 0 || scan.walk_end != scan.end) return false;
                 }
             }
             return true;
@@ -2360,49 +2370,49 @@ public:
         pm_scan_arg scan{};
         scan.size = sizeof scan;
         if (require_tracking) scan.flags = PM_SCAN_CHECK_WPASYNC;
-        scan.start = uint64_t(guest_base())+first;
-        scan.end = uint64_t(guest_base())+last;
+        scan.start = uint64_t(guest_base()) + first;
+        scan.end = uint64_t(guest_base()) + last;
         scan.vec = (uintptr_t)&region;
         scan.vec_len = 1;
         scan.category_mask = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN;
         scan.return_mask = PAGE_IS_WRITTEN;
         ++scans;
-        return do_ioctl_retry(pagemap,PAGEMAP_SCAN,&scan) == 0 && scan.walk_end == scan.end;
+        return do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan) == 0 && scan.walk_end == scan.end;
     }
 
-    bool texture_clean(TextureSpan image, TextureSpan mips, const std::array<uint64_t,2> &seen) {
+    bool texture_clean(TextureSpan image, TextureSpan mips, const std::array<uint64_t, 2> &seen) {
         if (pagemap < 0) return false;
         if (range_has_hot_disarmed(image) || (mips.size && range_has_hot_disarmed(mips))) return false;
         auto pages = [&](TextureSpan span) {
-            return std::pair{page_number(page_start(span.addr)),page_number(page_end(span.addr,span.size))};
+            return std::pair{page_number(page_start(span.addr)), page_number(page_end(span.addr, span.size))};
         };
         auto clean = [&](size_t first, size_t last) {
-            return pages_clean(uint32_t(first*kBlockBytes),uint64_t(last)*kBlockBytes,true);
+            return pages_clean(uint32_t(first * kBlockBytes), uint64_t(last) * kBlockBytes, true);
         };
         // A previous scan by another view may already have rearmed a page.
-        const auto [first,last] = pages(image);
-        if (next_written_page(first,last,seen[0]) != last) return false;
-        if (!mips.size) return clean(first,last);
-        const auto [begin,end] = pages(mips);
-        if (next_written_page(begin,end,seen[1]) != end) return false;
-        if (begin <= last && first <= end) return clean(std::min(first,begin),std::max(last,end));
-        return clean(first,last) && clean(begin,end);
+        const auto [first, last] = pages(image);
+        if (next_written_page(first, last, seen[0]) != last) return false;
+        if (!mips.size) return clean(first, last);
+        const auto [begin, end] = pages(mips);
+        if (next_written_page(begin, end, seen[1]) != end) return false;
+        if (begin <= last && first <= end) return clean(std::min(first, begin), std::max(last, end));
+        return clean(first, last) && clean(begin, end);
     }
 
     Dirty written(TextureSpan span, uint64_t *seen = nullptr, bool *scan_ok = nullptr) {
-        return written_impl(span,seen,scan_ok,true);
+        return written_impl(span, seen, scan_ok, true);
     }
 
 private:
     Dirty written_impl(TextureSpan span, uint64_t *seen, bool *scan_ok, bool count_faults) {
         auto [addr, size] = span;
         if (scan_ok) *scan_ok = false;
-        if (pagemap < 0 || !size || uint64_t(addr)+size > (1ull << 32)) return Dirty::Image;
+        if (pagemap < 0 || !size || uint64_t(addr) + size > (1ull << 32)) return Dirty::Image;
         // A bounded flush can extend past the last watch or cross unarmed pages.
         // Never let WP_MATCHING arm those gaps or index them as live watches.
-        const auto first = page_number(page_start(addr)), last = page_number(page_end(addr,size));
+        const auto first = page_number(page_start(addr)), last = page_number(page_end(addr, size));
         if (last > page_users.size() ||
-            std::find(page_users.begin()+first,page_users.begin()+last,0) != page_users.begin()+last)
+            std::find(page_users.begin() + first, page_users.begin() + last, 0) != page_users.begin() + last)
             return Dirty::Image;
         Dirty dirty = Dirty::Clean;
         const auto middle = span.interior();
@@ -2445,14 +2455,14 @@ private:
             if (!is_physically_armed(p)) {
                 const size_t begin = p++;
                 while (p < last && !is_physically_armed(p)) ++p;
-                mark_dirty(uint64_t(guest_base()) + begin * kBlockBytes,
-                           uint64_t(guest_base()) + p * kBlockBytes);
+                mark_dirty(uint64_t(guest_base()) + begin * kBlockBytes, uint64_t(guest_base()) + p * kBlockBytes);
                 continue;
             }
             const size_t run_begin = p++;
             while (p < last && is_physically_armed(p)) ++p;
             scan.end = uint64_t(guest_base()) + p * kBlockBytes;
-            for (uint64_t start = uint64_t(guest_base()) + run_begin * kBlockBytes; start < scan.end; start = scan.walk_end) {
+            for (uint64_t start = uint64_t(guest_base()) + run_begin * kBlockBytes; start < scan.end;
+                 start = scan.walk_end) {
                 scan.start = start;
                 ++scans;
                 long found = do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan);
@@ -2462,34 +2472,35 @@ private:
                 for (long i = 0; i < found; ++i) {
                     const auto &region = regions[i];
                     const auto r_first = page_number(region.start), r_last = page_number(region.end);
-                    record_write(r_first,r_last,count_faults);
-                    mark_dirty(region.start,region.end);
+                    record_write(r_first, r_last, count_faults);
+                    mark_dirty(region.start, region.end);
                 }
             }
         }
         if (seen && *seen < generation) {
             auto index = first;
-            while (dirty != Dirty::Image && (index = next_written_page(index,last,*seen)) < last) {
+            while (dirty != Dirty::Image && (index = next_written_page(index, last, *seen)) < last) {
                 const auto page = uint64_t(guest_base()) + index++ * kBlockBytes;
-                mark_dirty(page,page + kBlockBytes);
+                mark_dirty(page, page + kBlockBytes);
             }
             *seen = generation;
         }
         if (scan_ok) *scan_ok = true;
         return dirty;
     }
+
 public:
 #else
     void invalidate_texture_checks() {}
     Dirty written(TextureSpan span, uint64_t *seen = nullptr, bool *scan_ok = nullptr) {
-        return written_impl(span,seen,scan_ok,true);
+        return written_impl(span, seen, scan_ok, true);
     }
 
 private:
     Dirty written_impl(TextureSpan span, uint64_t *seen, bool *scan_ok, bool count_faults) {
         auto [addr, size] = span;
         if (scan_ok) *scan_ok = false;
-        if (!is_available() || !size || uint64_t(addr)+size > (1ull << 32)) return Dirty::Image;
+        if (!is_available() || !size || uint64_t(addr) + size > (1ull << 32)) return Dirty::Image;
         const uint64_t start = page_start(addr), end = page_end(addr, size);
         ++scans;
         if (!platform::take_written_pages((void *)start, end - start, found)) return Dirty::Image;
@@ -2498,14 +2509,15 @@ private:
         const uint64_t inner_start = uint64_t(guest_base()) + middle.addr, inner_end = inner_start + middle.size;
         if (!found.empty()) ++generation;
         for (uint64_t page : found) {
-            if (const auto index = page_number(page); index < page_write.size()) record_write(index,index+1,count_faults);
+            if (const auto index = page_number(page); index < page_write.size())
+                record_write(index, index + 1, count_faults);
             if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;
             else if (dirty == Dirty::Clean) dirty = Dirty::Edges;
         }
         if (seen && *seen < generation) {
             const auto last = page_number(end);
             auto index = page_number(start);
-            while (dirty != Dirty::Image && (index = next_written_page(index,last,*seen)) < last) {
+            while (dirty != Dirty::Image && (index = next_written_page(index, last, *seen)) < last) {
                 const auto page = uint64_t(guest_base()) + index++ * kBlockBytes;
                 if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;
                 else if (dirty == Dirty::Clean) dirty = Dirty::Edges;
@@ -2515,6 +2527,7 @@ private:
         if (scan_ok) *scan_ok = true;
         return dirty;
     }
+
 public:
 #endif
 };
@@ -2523,6 +2536,7 @@ class WriteTracker {
     GuestPageTable *table;
     uint64_t generation{};
     std::atomic<uint64_t> current_frame{1};
+
 public:
     enum class Dirty { Clean, Edges, Image };
     enum class WatchKind : uint8_t { Other, Target, DisplayList, StaticGeom, Texture };
@@ -2574,8 +2588,8 @@ inline void WriteTracker::publish(TextureSpan span) {
 #ifdef __linux__
     invalidate_texture_checks();
 #endif
-    const uint64_t end = uint64_t(span.addr)+span.size;
-    table->mark_dirty_pages(span.addr/kBlockBytes,(end+kBlockBytes-1)/kBlockBytes,++generation,true);
+    const uint64_t end = uint64_t(span.addr) + span.size;
+    table->mark_dirty_pages(span.addr / kBlockBytes, (end + kBlockBytes - 1) / kBlockBytes, ++generation, true);
 }
 
 // The renderer owns the binding. CP lookups share its lock with guest invalidations.
@@ -2589,16 +2603,16 @@ struct DisplayListTracker {
 };
 
 inline WriteTracker::Dirty texture_writes(WriteTracker &writes, TextureSpan base, TextureSpan mips,
-                                          std::array<uint64_t,2> &seen) {
+                                          std::array<uint64_t, 2> &seen) {
 #ifdef __linux__
-    if (writes.texture_clean(base,mips,seen)) {
+    if (writes.texture_clean(base, mips, seen)) {
         seen[0] = writes.current_epoch();
         if (mips.size) seen[1] = seen[0];
         return WriteTracker::Dirty::Clean;
     }
 #endif
-    auto dirty = writes.written(base,&seen[0]);
-    if (mips.size) dirty = std::max(dirty,writes.written(mips,&seen[1]));
+    auto dirty = writes.written(base, &seen[0]);
+    if (mips.size) dirty = std::max(dirty, writes.written(mips, &seen[1]));
     return dirty;
 }
 
@@ -2609,9 +2623,9 @@ inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::
     bool ok = true;
     auto refresh = [&](uint64_t first, uint64_t last) {
         while (first < last) {
-            const auto size = std::min<uint64_t>(last-first,UINT32_MAX & ~(kBlockBytes-1u));
+            const auto size = std::min<uint64_t>(last - first, UINT32_MAX & ~(kBlockBytes - 1u));
             bool scanned;
-            written({uint32_t(first),uint32_t(size)},nullptr,&scanned);
+            written({uint32_t(first), uint32_t(size)}, nullptr, &scanned);
             ok &= scanned;
             first += size;
         }
@@ -2629,7 +2643,8 @@ inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::
         auto ignore = [](uint64_t, uint64_t) {};
         if (has_any_broken_state()) {
             for (const auto &r : ranges)
-                ok &= try_recover_broken_range(r.first / kBlockBytes, (r.second + kBlockBytes - 1) / kBlockBytes, ignore);
+                ok &=
+                    try_recover_broken_range(r.first / kBlockBytes, (r.second + kBlockBytes - 1) / kBlockBytes, ignore);
         }
         ok &= sync_drain_matching_impl(match, min_page, max_page, /*count_faults=*/true, ignore,
                                        /*holds_vma_lock=*/false);
@@ -2690,32 +2705,32 @@ inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::
     // supply the membership check even when a gap reports every page as written.
     scan.category_mask = scan.return_mask = PAGE_IS_WRITTEN;
     for (size_t i = 0, j; i < ranges.size(); i = j) {
-        j = i+1;
-        while (j < ranges.size() && ranges[j].first-ranges[j-1].second <= max_gap) ++j;
-        if (j == i+1) {
-            refresh(ranges[i].first,ranges[i].second);
+        j = i + 1;
+        while (j < ranges.size() && ranges[j].first - ranges[j - 1].second <= max_gap) ++j;
+        if (j == i + 1) {
+            refresh(ranges[i].first, ranges[i].second);
             continue;
         }
-        scan.end = base+ranges[j-1].second;
+        scan.end = base + ranges[j - 1].second;
         size_t run = i;
-        for (uint64_t start = base+ranges[i].first; start < scan.end; start = scan.walk_end) {
+        for (uint64_t start = base + ranges[i].first; start < scan.end; start = scan.walk_end) {
             scan.start = start;
             ++scans;
-            const long count = do_ioctl_retry(pagemap,PAGEMAP_SCAN,&scan);
+            const long count = do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan);
             if (count < 0 || scan.walk_end <= start) {
-                for (auto [first,last] : ranges.subspan(i,j-i)) refresh(first,last);
+                for (auto [first, last] : ranges.subspan(i, j - i)) refresh(first, last);
                 break;
             }
             for (long n = 0; n < count; ++n) {
-                const uint64_t first = regions[n].start-base, end = regions[n].end-base;
+                const uint64_t first = regions[n].start - base, end = regions[n].end - base;
                 while (run < j && ranges[run].second <= first) ++run;
                 for (size_t k = run; k < j && ranges[k].first < end; ++k)
-                    refresh(std::max<uint64_t>(first,ranges[k].first),std::min(end,ranges[k].second));
+                    refresh(std::max<uint64_t>(first, ranges[k].first), std::min(end, ranges[k].second));
             }
         }
     }
 #else
-    for (auto [first,last] : ranges) refresh(first,last);
+    for (auto [first, last] : ranges) refresh(first, last);
 #endif
     return ok;
 }

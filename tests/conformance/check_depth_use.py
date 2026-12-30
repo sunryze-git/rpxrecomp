@@ -24,7 +24,7 @@ def winners(meta, target):
         raise ValueError("wrong depth target length")
     values = []
     for j in range(0, len(target), 4):
-        pixel = tuple(target[j:j + 4])
+        pixel = tuple(target[j : j + 4])
         if pixel not in (BLACK, WHITE):
             raise ValueError(f"{meta['name']}: invalid color at pixel {j // 4}")
         values.append(pixel == WHITE)
@@ -63,8 +63,16 @@ def decode(folder, path, notes=False):
             continue
         for (word, offset, depth), value in zip(meta["samples"], values, strict=True):
             _, gap = reference(depth, offset)
-            key = (meta["source"], meta["source_index"], meta["operation"], word, offset, gap,
-                   meta["depth_format"], meta["comparison"])
+            key = (
+                meta["source"],
+                meta["source_index"],
+                meta["operation"],
+                word,
+                offset,
+                gap,
+                meta["depth_format"],
+                meta["comparison"],
+            )
             if key in outputs:
                 raise ValueError(f"duplicate comparison {key}")
             outputs[key] = value
@@ -102,7 +110,9 @@ def report(rows, out):
     failed = set()
     with (out / "depth.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow("suite index operation offset gap format comparison config tested lost_white gained_white".split())
+        writer.writerow(
+            "suite index operation offset gap format comparison config tested lost_white gained_white".split()
+        )
         for key, count in sorted(counts.items()):
             writer.writerow([*key, count["tested"], count["lost"], count["gained"]])
             if count["lost"] or count["gained"]:

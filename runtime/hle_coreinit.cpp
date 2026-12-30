@@ -42,8 +42,8 @@ enum ImParameter : uint32_t {
     kImParameterCount = 11,
 };
 constexpr const char *kImItems[kImParameterCount] = {
-    "inactive_seconds", "dim_enable", "dim_seconds", "apd_enable", "apd_seconds", "reset_enable",
-    "reset_secnds", "power_off_enable", "apd_occurred", "dim_tv_enable", "dim_drc_enable",
+    "inactive_seconds", "dim_enable",       "dim_seconds",  "apd_enable",    "apd_seconds",    "reset_enable",
+    "reset_secnds",     "power_off_enable", "apd_occurred", "dim_tv_enable", "dim_drc_enable",
 };
 constexpr int32_t kIosInvalidArg = -4;
 constexpr uint32_t kImHandle = 0x31;
@@ -60,8 +60,7 @@ struct ImParameters {
             items.push_back({kImItems[i], UcType::UnsignedInt, {0, 0, uint8_t(v >> 8), uint8_t(v)}});
         }
         ucdb().seed("im_cfg", items);
-        for (uint32_t i = 0; i < kImParameterCount; ++i)
-            nv[i] = ucdb().get_u32(std::string("im_cfg.") + kImItems[i]);
+        for (uint32_t i = 0; i < kImParameterCount; ++i) nv[i] = ucdb().get_u32(std::string("im_cfg.") + kImItems[i]);
         ram = nv;
     }
 };

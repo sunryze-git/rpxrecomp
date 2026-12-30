@@ -7,8 +7,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <openssl/evp.h>
 #include <map>
+#include <openssl/evp.h>
 #include <sys/stat.h>
 #include <zlib.h>
 
@@ -33,8 +33,7 @@ std::string sha256_bytes_hex(const uint8_t *data, size_t size, std::string &erro
     }
     uint8_t digest[EVP_MAX_MD_SIZE];
     unsigned int digest_len = 0;
-    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
-              EVP_DigestUpdate(ctx, data, size) == 1 &&
+    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 && EVP_DigestUpdate(ctx, data, size) == 1 &&
               EVP_DigestFinal_ex(ctx, digest, &digest_len) == 1;
     EVP_MD_CTX_free(ctx);
     if (!ok) {
@@ -107,9 +106,11 @@ std::vector<fs::path> module_directories(const std::string &bundle_path, const s
         if (title_id) {
             // An installed update replaces files of the game's.
             if (!strcmp(high, "00050000")) dirs.push_back(root / "mlc/usr/title/0005000e" / low / "code");
-            for (const char *titles : {"mlc/usr/title", "mlc/sys/title"}) dirs.push_back(root / titles / high / low / "code");
+            for (const char *titles : {"mlc/usr/title", "mlc/sys/title"})
+                dirs.push_back(root / titles / high / low / "code");
         }
-        for (const char *titles : {"slc/title", "mlc/sys/title"}) dirs.push_back(root / titles / "00050010/1000400a/code");
+        for (const char *titles : {"slc/title", "mlc/sys/title"})
+            dirs.push_back(root / titles / "00050010/1000400a/code");
     }
     const fs::path dir = fs::path(bundle_path).parent_path();
     for (const fs::path &base : {dir, dir / ".."})
@@ -204,7 +205,8 @@ bool installed_program_changed(const std::string &bundle_path, const std::set<st
     std::map<std::string, fs::path> files;
     for (const char *group : {"0005000e", "00050000"}) {
         std::error_code error;
-        for (const auto &entry : fs::directory_iterator(fs::path(nand) / "mlc/usr/title" / group / low / "code", error)) {
+        for (const auto &entry :
+             fs::directory_iterator(fs::path(nand) / "mlc/usr/title" / group / low / "code", error)) {
             files.emplace(lowercase(entry.path().filename().string()), entry.path());
         }
         // The game can be compiled from a dump and not be installed.
@@ -214,7 +216,8 @@ bool installed_program_changed(const std::string &bundle_path, const std::set<st
         if (recorded_before(bundle_path, hashes, file)) return true;
         std::vector<uint8_t> bytes;
         std::string error;
-        return read_file_bytes(file.string(), bytes, error) && hashes.contains(sha256_bytes_hex(bytes.data(), bytes.size(), error));
+        return read_file_bytes(file.string(), bytes, error) &&
+               hashes.contains(sha256_bytes_hex(bytes.data(), bytes.size(), error));
     };
     const fs::path *const selected = program_of(files);
     if (selected && !same(*selected)) return true;
@@ -266,12 +269,18 @@ bool load_firmware_source(const std::string &bundle_path, const char *sha256, st
     add(fs::path(bundle_path).parent_path());
     std::string path;
     if (read_verified(files, sha256, path, out, error)) return true;
-    error = bundle_path + " needs the decrypted fw.img body: " + error + ". Choose it on Cafe's Storage page, or set RECOMP_FW_IMG to it";
+    error = bundle_path + " needs the decrypted fw.img body: " + error +
+            ". Choose it on Cafe's Storage page, or set RECOMP_FW_IMG to it";
     return false;
 }
 
 bool parse_rpx(const std::string &path, const std::vector<uint8_t> &file, VerifiedRpx &out, std::string &error) {
-    if (file.size() < 0x34 || memcmp(file.data(), "\x7f" "ELF\x01\x02", 6) != 0 || be16(file.data() + 0x12) != 20) {
+    if (file.size() < 0x34 ||
+        memcmp(file.data(),
+               "\x7f"
+               "ELF\x01\x02",
+               6) != 0 ||
+        be16(file.data() + 0x12) != 20) {
         error = path + " is not a valid PowerPC RPX/RPL ELF";
         return false;
     }

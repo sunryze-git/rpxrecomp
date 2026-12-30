@@ -1,7 +1,7 @@
 // Recompiled PowerPC loops (bench_kernels.rs), one per kind of work that games spend their time on. A model of each
 // loop in C++ gives the result it has to have, so work that the compilers drop or get wrong fails.
-#include "bench.h"
 #include "../ir_host.h"
+#include "bench.h"
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -109,9 +109,12 @@ void prepare_counter(PPCContext &c) {
 uint64_t counted(const PPCContext &c) { return uint64_t(ld32(kCounter)) << 32 | c.r[3]; }
 
 const Kernel kKernels[] = {
-    {"int_alu", "loop of 11 instructions", bench_int_alu, 400'000, [](PPCContext &c) { c.r[4] = kSeed; }, returned, int_alu},
-    {"paired_single", "loop of 11 instructions", bench_paired_single, 200'000, prepare_pairs, stored_pairs, paired_single},
-    {"branch_dispatch", "dispatched operation", bench_branch_dispatch, 200'000, prepare_operations, returned, branch_dispatch},
+    {"int_alu", "loop of 11 instructions", bench_int_alu, 400'000, [](PPCContext &c) { c.r[4] = kSeed; }, returned,
+     int_alu},
+    {"paired_single", "loop of 11 instructions", bench_paired_single, 200'000, prepare_pairs, stored_pairs,
+     paired_single},
+    {"branch_dispatch", "dispatched operation", bench_branch_dispatch, 200'000, prepare_operations, returned,
+     branch_dispatch},
     {"atomic_sync", "lwarx, stwcx. and sync", bench_atomic_sync, 100'000, prepare_counter, counted,
      [](uint32_t iterations) { return uint64_t(7 + iterations) << 32 | (7 + iterations); }},
 };

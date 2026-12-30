@@ -22,7 +22,10 @@ GOOD = {
     "wake_semaphore": "order=BDCA early=0",
     "wake_mutex": "order=BDCA early=0",
     "wake_queue": "order=BDCA early=0",
-    **{f"idle_core_{how}": SPREAD.format(5000).replace("count=100", "count=200") for how in ("resume", "semaphore", "message", "event")},
+    **{
+        f"idle_core_{how}": SPREAD.format(5000).replace("count=100", "count=200")
+        for how in ("resume", "semaphore", "message", "event")
+    },
     **{f"idle_core_{how}_waker": "call_ns=3000 before_return=0" for how in ("resume", "semaphore", "message", "event")},
     "mutex_inheritance": "order=HM",
     "sleep_100us": SPREAD.format(110000),
@@ -66,8 +69,11 @@ CONSOLES = log(GOOD), log(changed("read_1m", "max_ns=40000000", "max_ns=41000000
 class Compare(unittest.TestCase):
     def compare(self, host, *consoles):
         """(exit code, what it printed, with the reason if it refused)."""
-        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(out):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(out),
+        ):
             paths = []
             for n, text in enumerate((host, *(consoles or CONSOLES))):
                 paths.append(Path(folder, f"{n}.log"))

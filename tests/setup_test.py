@@ -1,5 +1,6 @@
 """scripts/setup.sh builds only what it is asked for, whatever else the dump lacks. The dump and the NAND are
 made up, and stand-ins for cargo and rpxrecomp log their arguments and leave small builds."""
+
 import hashlib
 import json
 import os
@@ -16,16 +17,32 @@ sys.path.append(str(REPO / "packaging/linux/tests"))
 from fixtures import populate, rpx
 
 # Which program a title has is the real tool's answer.
-cargo = subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "rpxrecomp", "--message-format=json", "--manifest-path", REPO / "Cargo.toml"],
-                       check=True, text=True, stdout=subprocess.PIPE)
+cargo = subprocess.run(
+    [
+        "cargo",
+        "build",
+        "--quiet",
+        "--locked",
+        "--bin",
+        "rpxrecomp",
+        "--message-format=json",
+        "--manifest-path",
+        REPO / "Cargo.toml",
+    ],
+    check=True,
+    text=True,
+    stdout=subprocess.PIPE,
+)
 RPXRECOMP = next(filter(None, (json.loads(line).get("executable") for line in cargo.stdout.splitlines())))
 
 with tempfile.TemporaryDirectory() as scratch:
     scratch = pathlib.Path(scratch)
     log = scratch / "log"
-    tools = {"bin/cargo": "exit 0",
-             "bin/make": 'mkdir -p "$HOST"; for name in $FAKE_HOST; do echo x >"$HOST/$name"; done',
-             "target/release/rpxrecomp": f'exec "{REPO}/tests/fake_rpxrecomp.sh" "$@"'}
+    tools = {
+        "bin/cargo": "exit 0",
+        "bin/make": 'mkdir -p "$HOST"; for name in $FAKE_HOST; do echo x >"$HOST/$name"; done',
+        "target/release/rpxrecomp": f'exec "{REPO}/tests/fake_rpxrecomp.sh" "$@"',
+    }
     for name, body in tools.items():
         path = scratch / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,16 +57,32 @@ with tempfile.TemporaryDirectory() as scratch:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("x")
     # The NAND starts a Menu that the dump does not have.
-    config.write_text('<system><default_title_id type="hexBinary" length="8">0005001010040100</default_title_id></system>')
-    environment = {key: value for key, value in os.environ.items() if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS", "RPX_TARGET")}
-    environment |= {"RECOMP_IN_SHELL": "1", "RPX_SKIP_HOST": "1", "CARGO_TARGET_DIR": str(scratch / "target"),
-                    "FAKE_LOG": str(log), "FAKE_RUNTIME": str(REPO / "runtime"), "FAKE_REAL": RPXRECOMP,
-                    "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}
+    config.write_text(
+        '<system><default_title_id type="hexBinary" length="8">0005001010040100</default_title_id></system>'
+    )
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS", "RPX_TARGET")
+    }
+    environment |= {
+        "RECOMP_IN_SHELL": "1",
+        "RPX_SKIP_HOST": "1",
+        "CARGO_TARGET_DIR": str(scratch / "target"),
+        "FAKE_LOG": str(log),
+        "FAKE_RUNTIME": str(REPO / "runtime"),
+        "FAKE_REAL": RPXRECOMP,
+        "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}",
+    }
 
     def setup(*arguments, nand=nand, out=out, log=log, **extra):
         log.write_text("")
-        run = subprocess.run([SETUP, "--dumps", dump, "--nand", nand, "--out", out, "--fw", firmware, "--jobs", "1", *arguments],
-                             env=environment | {"FAKE_LOG": str(log)} | extra, text=True, capture_output=True)
+        run = subprocess.run(
+            [SETUP, "--dumps", dump, "--nand", nand, "--out", out, "--fw", firmware, "--jobs", "1", *arguments],
+            env=environment | {"FAKE_LOG": str(log)} | extra,
+            text=True,
+            capture_output=True,
+        )
         return run.returncode, run.stdout + run.stderr, log.read_text()
 
     out.mkdir()
@@ -113,7 +146,9 @@ with tempfile.TemporaryDirectory() as scratch:
         file.parent.mkdir(parents=True)
         file.write_text("x")
     status, output, calls = setup("--title", "set", "--title", "hbm")
-    assert status == 0 and f"10047200 -o {out}/bundles/set" in calls and f"1001020a -o {out}/bundles/hbm" in calls, output
+    assert status == 0 and f"10047200 -o {out}/bundles/set" in calls and f"1001020a -o {out}/bundles/hbm" in calls, (
+        output
+    )
     # The dump wins per app. A folder with just metadata does not hide the installed program.
     home_dir = nand / "mlc/sys/title/00050030/1001020a"
     assert (home_dir / "code/hbm.rpx").is_file()
@@ -123,7 +158,9 @@ with tempfile.TemporaryDirectory() as scratch:
     assert status == 0 and f"{home_dir} -o {out}/bundles/hbm" in calls and "--slot hbm" in calls, output
     home_menu.with_suffix(".txt").rename(home_menu)
     shutil.rmtree(home_dir)
-    config.write_text('<system><default_title_id type="hexBinary" length="8">0005001010040200</default_title_id></system>')
+    config.write_text(
+        '<system><default_title_id type="hexBinary" length="8">0005001010040200</default_title_id></system>'
+    )
     other.rename(other.with_name("men.txt"))
     status, output, calls = setup("--only", "set")
     assert status == 0 and f"10047200 -o {out}/bundles/set" in calls, output
@@ -166,16 +203,23 @@ with tempfile.TemporaryDirectory() as scratch:
     # asked for. Neither does the setup go on to the next part.
     everything = ("--skip", "nothing")
     ways = ("nothing", "no-library", "empty", "truncated", "old", "no-sources", "other", "changed")
-    asked = ((everything, "iosu ", "iosu"), (everything, "root.rpx", "root"), (("--title", "set"), "10047200", "set"),
-             (("--only", "set"), "10047200", "set"), (("--title", "set"), "10040200", "menu"),
-             (("--skip", "menu", "--skip", "set"), "root.rpx", "root"))
+    asked = (
+        (everything, "iosu ", "iosu"),
+        (everything, "root.rpx", "root"),
+        (("--title", "set"), "10047200", "set"),
+        (("--only", "set"), "10047200", "set"),
+        (("--title", "set"), "10040200", "menu"),
+        (("--skip", "menu", "--skip", "set"), "root.rpx", "root"),
+    )
 
     def broken(case):
         (arguments, match, part), way = case
         with tempfile.TemporaryDirectory(dir=scratch) as own:
             own = pathlib.Path(own)
             shutil.copytree(nand, own / "nand")
-            status, output, calls = setup(*arguments, nand=own / "nand", out=own / "out", log=own / "log", FAKE_BREAK=way, FAKE_MATCH=match)
+            status, output, calls = setup(
+                *arguments, nand=own / "nand", out=own / "out", log=own / "log", FAKE_BREAK=way, FAKE_MATCH=match
+            )
         assert status and f"the build of {part} ended" in output and "Built in" not in output, (way, output)
         assert match in calls.splitlines()[-1], calls
 
@@ -219,7 +263,7 @@ with tempfile.TemporaryDirectory() as scratch:
     status, output, calls = setup("--title", "set", "--skip", "menu")
     assert status and "expected one .rpx or a cos.xml" in output, output
     # An earlier build of another program beside it does not count.
-    choice = "<app><argstr type=\"string\">{}</argstr></app>"
+    choice = '<app><argstr type="string">{}</argstr></app>'
     (code / "cos.xml").write_text(choice.format("next.rpx"))
     assert (out / "bundles/set/settings.so").exists()
     status, output, calls = setup(*only, FAKE_BREAK="nothing")
@@ -241,11 +285,16 @@ with tempfile.TemporaryDirectory() as scratch:
     assert status == 0 and (out / "bundles/set/app.so").exists(), output
 
     # The host is the one for the target, and the one to run.
-    for target, right, wrong in ({}, "cafe", "cafe.exe"), ({"RPX_TARGET": "x86_64-w64-windows-gnu", "FAKE_SUFFIX": "dll"}, "cafe.exe", "cafe"):
+    for target, right, wrong in (
+        ({}, "cafe", "cafe.exe"),
+        ({"RPX_TARGET": "x86_64-w64-windows-gnu", "FAKE_SUFFIX": "dll"}, "cafe.exe", "cafe"),
+    ):
         for left in ("", wrong):
             shutil.rmtree(out, ignore_errors=True)
             status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **target)
-            assert status and "the build of host ended" in output and "Built in" not in output and not calls.count("iosu"), output
+            assert (
+                status and "the build of host ended" in output and "Built in" not in output and not calls.count("iosu")
+            ), output
         for left in (right, "cafe cafe.exe"):
             shutil.rmtree(out, ignore_errors=True)
             status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **target)
@@ -273,11 +322,18 @@ with tempfile.TemporaryDirectory() as scratch:
     storage = scratch / "storage only"
     us_menu = storage / "mlc/sys/title/00050010/10040100"
     us_home = storage / "mlc/sys/title/00050030/1001010a"
-    for file in (storage / "nand.json", storage / kept.relative_to(nand), us_menu / "code/men.rpx", us_home / "code/HOME.RPX"):
+    for file in (
+        storage / "nand.json",
+        storage / kept.relative_to(nand),
+        us_menu / "code/men.rpx",
+        us_home / "code/HOME.RPX",
+    ):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("x")
     status, output, calls = setup(nand=storage, RPX_PROGRESS="1")
-    assert status == 0 and f"{us_menu} -o {out}/bundles/menu" in calls and f"{us_home} -o {out}/bundles/hbm" in calls, output
+    assert status == 0 and f"{us_menu} -o {out}/bundles/menu" in calls and f"{us_home} -o {out}/bundles/hbm" in calls, (
+        output
+    )
     assert "rpx-progress: stage 4 4 hbm" in output, output
     (us_home / "code/HOME.RPX").unlink()
     (us_home / "code/cos.xml").write_text(choice.format("HOME.RPX"))
@@ -312,9 +368,18 @@ with tempfile.TemporaryDirectory() as scratch:
     shutil.copytree(dump, home / "data/rpxrecomp/dumps/console")
     (home / "data/rpxrecomp/dumps/fw").mkdir()
     shutil.copy(firmware, home / "data/rpxrecomp/dumps/fw/fw-body.bin")
-    packaged = {key: value for key, value in environment.items() if key not in ("RECOMP_IN_SHELL", "RPX_SKIP_HOST", "CARGO_TARGET_DIR")}
-    packaged |= {"HOME": str(home), "XDG_DATA_HOME": str(home / "data"), "XDG_CACHE_HOME": str(home / "cache"),
-                 "FAKE_RUNTIME": str(package / "runtime"), "PATH": f"{forbidden}:{os.environ['PATH']}"}
+    packaged = {
+        key: value
+        for key, value in environment.items()
+        if key not in ("RECOMP_IN_SHELL", "RPX_SKIP_HOST", "CARGO_TARGET_DIR")
+    }
+    packaged |= {
+        "HOME": str(home),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "FAKE_RUNTIME": str(package / "runtime"),
+        "PATH": f"{forbidden}:{os.environ['PATH']}",
+    }
     before = sorted(package.rglob("*"))
     for path in [package, *before]:
         path.chmod(path.stat().st_mode & ~0o222)
@@ -322,8 +387,14 @@ with tempfile.TemporaryDirectory() as scratch:
 
     def run_packaged(root, *arguments, **extra):
         log.write_text("")
-        run = subprocess.run([root / "scripts/setup.sh", "--jobs", "1", "--skip", "menu", *arguments], cwd=scratch,
-                             env=packaged | extra, text=True, capture_output=True, timeout=60)
+        run = subprocess.run(
+            [root / "scripts/setup.sh", "--jobs", "1", "--skip", "menu", *arguments],
+            cwd=scratch,
+            env=packaged | extra,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
         return run.returncode, run.stdout + run.stderr, log.read_text()
 
     try:
@@ -331,8 +402,14 @@ with tempfile.TemporaryDirectory() as scratch:
         assert status and "the build of root ended" in output, output
         status, output, calls = run_packaged(package)
         assert status == 0 and "forbidden" not in calls and "cc" in calls.splitlines(), output + calls
-        assert (built / "iosu/iosu.so").exists() and (built / "root/app.so").exists() and list((built / "bundles/set").glob("*.so")), output
-        assert (home / "data/rpxrecomp/nand/nand.json").exists() and output.endswith(f"Run: {package}/bin/cafe\n"), output
+        assert (
+            (built / "iosu/iosu.so").exists()
+            and (built / "root/app.so").exists()
+            and list((built / "bundles/set").glob("*.so"))
+        ), output
+        assert (home / "data/rpxrecomp/nand/nand.json").exists() and output.endswith(f"Run: {package}/bin/cafe\n"), (
+            output
+        )
         assert sorted(package.rglob("*")) == before
         # From another place, the builds still fit.
         moved = scratch / "moved"
@@ -347,9 +424,12 @@ with tempfile.TemporaryDirectory() as scratch:
         assert status == 0 and output.endswith(f"Run: {link}/bin/cafe\n"), output
         # The launcher names the output, and a relative XDG path does not count.
         shutil.copytree(home / "data/rpxrecomp", home / ".local/share/rpxrecomp")
-        status, output, calls = run_packaged(moved, XDG_DATA_HOME="data", CAFE_BUILD_ROOT=str(scratch / "a build"),
-                                             FAKE_RUNTIME=str(moved / "runtime"))
-        assert status == 0 and (scratch / "a build/root/app.so").exists() and str(home / ".local/share") in calls, output
+        status, output, calls = run_packaged(
+            moved, XDG_DATA_HOME="data", CAFE_BUILD_ROOT=str(scratch / "a build"), FAKE_RUNTIME=str(moved / "runtime")
+        )
+        assert status == 0 and (scratch / "a build/root/app.so").exists() and str(home / ".local/share") in calls, (
+            output
+        )
         # With no explicit --dumps, a missing default dump is fine on an existing setup.
         (home / "data/rpxrecomp/dumps/console").rename(home / "old dump")
         status, output, calls = run_packaged(moved, "--only", "set", FAKE_RUNTIME=str(moved / "runtime"))
@@ -362,8 +442,11 @@ with tempfile.TemporaryDirectory() as scratch:
     base = pathlib.Path(scratch)
     populate(base)
     nand, build = base / "console storage", base / "build root"
-    env = {key: value for key, value in os.environ.items() if key not in
-           ("CAFE_PACKAGE_ROOT", "RECOMP_MODS_DIR", "RPX_SKIP_HOST", "MAKEFLAGS", "MFLAGS", "HOST")}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("CAFE_PACKAGE_ROOT", "RECOMP_MODS_DIR", "RPX_SKIP_HOST", "MAKEFLAGS", "MFLAGS", "HOST")
+    }
     env.update(RECOMP_IN_SHELL="1", RECOMP_NAND=str(nand), CAFE_BUILD_ROOT=str(build), JOBS="1")
 
     def cli(*args, fail=False, **values):
@@ -382,7 +465,7 @@ with tempfile.TemporaryDirectory() as scratch:
         digest = hashlib.sha1(title_id).digest()
         ticket = base / f"dump/system/rights/ticket/apps/{digest[2] & 15:04x}/{digest[3] & 31:08x}.tik"
         ticket.parent.mkdir(parents=True, exist_ok=True)
-        ticket.write_bytes(bytes(0x1dc) + title_id + bytes(0x2a4 - 0x1e4))
+        ticket.write_bytes(bytes(0x1DC) + title_id + bytes(0x2A4 - 0x1E4))
     assert "title import" in cli("title", "--help")
     for args in (("list", "--nand", ""), ("build", "--out", "--nand"), ("import", ""), ("list", "--out", "bad")):
         assert "usage:" in cli("title", *args, fail=True)
@@ -392,6 +475,7 @@ with tempfile.TemporaryDirectory() as scratch:
     cli("setup", "--dumps", base / "dump", "--no-build")
     assert (nand / "nand.json").is_file()
     (base / "dump").rename(base / "old dump")
+
     # Finding all three OS libraries gets as far as the synthetic TCL's missing exports.
     def check_home():
         error = cli("setup", "--dumps", base / "dump", "--part", "hbm", fail=True)

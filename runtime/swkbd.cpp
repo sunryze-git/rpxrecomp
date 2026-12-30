@@ -117,7 +117,8 @@ void enable(PPCContext *c) {
     keyboard->form.enabled = enabled;
 }
 
-template<char32_t key> void decide(PPCContext *c) {
+template<char32_t key>
+void decide(PPCContext *c) {
     const uint32_t out = c->r[3];
     (key == '\r' ? keyboard->ok : keyboard->cancel)(c);
     std::lock_guard guard(keyboard->lock);

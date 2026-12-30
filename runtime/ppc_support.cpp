@@ -111,8 +111,10 @@ void ppc_guest_longjmp(PPCContext *c) {
     }
     static int warned;
     if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
-        fprintf(stderr, "rpxrecomp: a return to %08X with r1 %08X matches no live guest setjmp; it returns to "
-                        "its host caller\n", c->lr, c->r[1]);
+        fprintf(stderr,
+                "rpxrecomp: a return to %08X with r1 %08X matches no live guest setjmp; it returns to "
+                "its host caller\n",
+                c->lr, c->r[1]);
 }
 
 // ---- Floating point ----

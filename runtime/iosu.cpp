@@ -37,8 +37,8 @@ std::mutex &g_kernel = *new std::mutex;
 
 namespace {
 
-const char *const kProcessNames[kProcessCount] = {"KERNEL", "MCP", "BSP", "CRYPTO", "USB",  "FS",       "PAD",
-                                                  "NET",    "ACP", "NSEC", "AUXIL", "NIM-BOSS", "FPD", "TEST"};
+const char *const kProcessNames[kProcessCount] = {"KERNEL", "MCP", "BSP",  "CRYPTO", "USB",      "FS",  "PAD",
+                                                  "NET",    "ACP", "NSEC", "AUXIL",  "NIM-BOSS", "FPD", "TEST"};
 
 const bool g_trace = getenv("RECOMP_IOSU_TRACE") != nullptr;
 std::unordered_map<uint32_t, arm_func_t *> &g_functions = *new std::unordered_map<uint32_t, arm_func_t *>;
@@ -712,12 +712,9 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         end_thread(target, a(1));
         return kOk;
     }
-    case 0x03:
-        return (int32_t)self->id;
-    case 0x04:
-        return (int32_t)kTlsSlot;
-    case 0x05:
-        return (int32_t)pid;
+    case 0x03: return (int32_t)self->id;
+    case 0x04: return (int32_t)kTlsSlot;
+    case 0x05: return (int32_t)pid;
     case 0x06: { // GetProcessName(pid, out): 32 bytes
         if (a(0) >= kProcessCount || !a(1)) return kInvalid;
         memset(IMEM(a(1)), 0, 32);
@@ -737,8 +734,8 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     }
     case 0x08: { // SuspendThread(id)
         Thread *target = find_thread(a(0), self);
-        if (!target || (target->state != State::Ready && target->state != State::Running &&
-                        target->state != State::Waiting))
+        if (!target ||
+            (target->state != State::Ready && target->state != State::Running && target->state != State::Waiting))
             return kInvalid;
         if (target == self) {
             self->state = State::Suspended;
@@ -751,9 +748,7 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         target->state = State::Suspended;
         return kOk;
     }
-    case 0x09:
-        reschedule(lock, self, true);
-        return kOk;
+    case 0x09: reschedule(lock, self, true); return kOk;
     case 0x0A: { // GetThreadPriority(id)
         Thread *target = find_thread(a(0), self);
         return target ? (int32_t)target->priority : kInvalid;
@@ -775,21 +770,14 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         }
         return kOk;
     }
-    case 0x0C:
-        return create_queue(pid, a(0), a(1));
-    case 0x0D:
-        return destroy_queue(pid, a(0));
-    case 0x0E:
-        return put_message(&lock, a(0), a(1), a(2), false);
-    case 0x0F:
-        return put_message(&lock, a(0), a(1), a(2), true);
-    case 0x10:
-        return receive_message(lock, pid, a(0), a(1), a(2));
+    case 0x0C: return create_queue(pid, a(0), a(1));
+    case 0x0D: return destroy_queue(pid, a(0));
+    case 0x0E: return put_message(&lock, a(0), a(1), a(2), false);
+    case 0x0F: return put_message(&lock, a(0), a(1), a(2), true);
+    case 0x10: return receive_message(lock, pid, a(0), a(1), a(2));
     case 0x11: // Registers a hardware event to a queue; no hardware event ever arrives.
-    case 0x12:
-        return kOk;
-    case 0x13:
-        return create_timer(pid, a(0), a(1), a(2), a(3));
+    case 0x12: return kOk;
+    case 0x13: return create_timer(pid, a(0), a(1), a(2), a(3));
     case 0x14: { // RestartTimer(handle, delay, period)
         Timer *timer = find_timer(a(0), pid, error);
         if (!timer) return error;
@@ -812,14 +800,12 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         *timer = Timer{};
         return kOk;
     }
-    case 0x17:
-        return (int32_t)(uint32_t)uptime_us();
+    case 0x17: return (int32_t)(uint32_t)uptime_us();
     case 0x18: // The hardware counter at 0x0d800010: the IOP bus clock, 248.625 MHz, over 128.
         return (int32_t)(uint32_t)(uptime_us() * 248625 / 128000);
     case 0x19: // (out): {microseconds, seconds} of uptime
         return write_seconds(a(0), uptime_us());
-    case 0x1A:
-        return write_time(a(0), uptime_us());
+    case 0x1A: return write_time(a(0), uptime_us());
     case 0x1B: // SetBspData(time), MCP's only: the calendar's base, which 0x1D and 0x1E add to the uptime
                // (0x0812a400). The calendar here follows guest_clock.
         return pid == 1 ? kOk : kAccess;
@@ -830,21 +816,19 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         tm date;
         gmtime_r(&seconds, &date);
         const uint32_t fields[] = {(uint32_t)date.tm_year + 1900, (uint32_t)date.tm_mon + 1, (uint32_t)date.tm_mday,
-                                   (uint32_t)date.tm_hour, (uint32_t)date.tm_min, (uint32_t)date.tm_sec,
+                                   (uint32_t)date.tm_hour,        (uint32_t)date.tm_min,     (uint32_t)date.tm_sec,
                                    (uint32_t)(now % 1000000)};
         for (uint32_t i = 0; i < 7; i++) ist32(a(0) + 4 * i, fields[i]);
         return kOk;
     }
-    case 0x1D:
-        return write_time(a(0), calendar_us());
+    case 0x1D: return write_time(a(0), calendar_us());
     case 0x1E: // (out): {microseconds, seconds} of the calendar
         return write_seconds(a(0), calendar_us());
     case 0x1F: // EnablePanicOnException
         return kOk;
     case 0x20: // Whether OTP word 0x20 marks a development key (0x08120360): not on a production console.
         return kInvalid;
-    case 0x23:
-        return create_heap(pid, a(0), a(1));
+    case 0x23: return create_heap(pid, a(0), a(1));
     case 0x24: { // Creates the process's local heap (0xCAFE) in memory it supplies.
         if (g_local_heaps[pid] > 0) return kInvalid;
         int32_t id = create_heap(pid, a(0), a(1));
@@ -880,15 +864,15 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
         return (a(0) == 10 || a(0) == 29) && pid != 0 ? kAccess : kOk;
     }
     case 0x51: // InvalidateDCache and FlushDCache: one coherent address space here.
-    case 0x52:
-        return kOk;
+    case 0x52: return kOk;
     case 0x5E: // Whether (address, size) lies in one of the PowerPC's memory windows.
         return check_ppc_range(a(0), a(1));
     case 0x57: { // CreateSemaphore(maximum, initial)
         for (uint32_t slot = 0; slot < kSemaphoreCount; slot++) {
             Semaphore &semaphore = g_semaphores[slot];
             if (semaphore.used) continue;
-            semaphore = Semaphore{make_handle(slot, g_semaphore_generation), pid, (int32_t)a(1), (int32_t)a(0), true, {}};
+            semaphore =
+                Semaphore{make_handle(slot, g_semaphore_generation), pid, (int32_t)a(1), (int32_t)a(0), true, {}};
             return (int32_t)semaphore.handle;
         }
         return kMax;
@@ -943,8 +927,7 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     case 0x79: // SetSecurityLevel(level): MCP's only; a no-op that succeeds for the others.
         if (pid == 1) g_security_level.store(a(0), std::memory_order_relaxed);
         return kOk;
-    case 0x7A:
-        return (int32_t)g_security_level.load(std::memory_order_relaxed);
+    case 0x7A: return (int32_t)g_security_level.load(std::memory_order_relaxed);
     case 0x7E: // Whether (address, size) is mapped for the process; one address space here.
         return a(0) + a(1) > a(0) ? kOk : kAccess;
     }
@@ -1045,14 +1028,16 @@ std::string problem(const std::string &path) {
 
 void start(const std::string &path, const std::function<void(uint32_t)> &before_processes) {
     if (access(path.c_str(), F_OK) != 0) {
-        log_line("iosu: no IOSU bundle at %s; its processes' devices (/dev/im, /dev/usr_cfg) are missing", path.c_str());
+        log_line("iosu: no IOSU bundle at %s; its processes' devices (/dev/im, /dev/usr_cfg) are missing",
+                 path.c_str());
         return;
     }
     void *library = nullptr;
     std::string error;
     auto *bundle = open_bundle(path, library, error);
     if (!bundle) fatal("%s", error.c_str());
-    if (!platform::map_fixed(IOS_MEM_BASE, 1ull << 32)) fatal("cannot reserve IOSU's address space at %#llx", IOS_MEM_BASE);
+    if (!platform::map_fixed(IOS_MEM_BASE, 1ull << 32))
+        fatal("cannot reserve IOSU's address space at %#llx", IOS_MEM_BASE);
     if (bundle->fw_sha256 && *bundle->fw_sha256) {
         std::vector<uint8_t> fw;
         if (!load_firmware_source(path, bundle->fw_sha256, fw, error)) fatal("%s", error.c_str());
@@ -1090,8 +1075,7 @@ void start(const std::string &path, const std::function<void(uint32_t)> &before_
     for (uint32_t i = 0; i < bundle->process_count; i++) {
         const IosuProcess &process = bundle->processes[i];
         int32_t id = create_thread(process.pid, 0x7F, process.entry, process.pid,
-                                   process.stack_bottom + process.stack_size, process.stack_size,
-                                   process.priority, 3);
+                                   process.stack_bottom + process.stack_size, process.stack_size, process.priority, 3);
         if (id < 0) fatal("cannot start IOSU process %s: %d", process.name, id);
         make_ready(&g_threads[id]);
         log_line("iosu: started %s, PID %u", process.name, process.pid);

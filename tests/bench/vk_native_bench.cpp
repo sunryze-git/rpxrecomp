@@ -7,12 +7,12 @@
 #include "bench.h"
 #include "gx2_vk_device.h"
 #include "ppc.h"
-#include <shaderc/shaderc.hpp>
-#include <zlib.h>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <shaderc/shaderc.hpp>
+#include <zlib.h>
 
 // The device's descriptor code can read guest memory. Nothing here has any.
 __thread uint8_t *ppc_mem;
@@ -22,12 +22,9 @@ using namespace gx2::vk;
 
 namespace {
 
-constexpr uint32_t
-    kShown = 4, kWarmup = 10, kFrames = 60, kInFlight = 3,
-    kWidth = 1280, kHeight = 720, kTargets = 20, kTargetSize = 256,
-    kTextures = 16, kTextureSize = 32, kUnits = 8,
-    kColumns = 40, kRows = 24, kDraws = 1000, kLists = 20, kListDraws = kDraws / kLists,
-    kMixedLists = 4;
+constexpr uint32_t kShown = 4, kWarmup = 10, kFrames = 60, kInFlight = 3, kWidth = 1280, kHeight = 720, kTargets = 20,
+                   kTargetSize = 256, kTextures = 16, kTextureSize = 32, kUnits = 8, kColumns = 40, kRows = 24,
+                   kDraws = 1000, kLists = 20, kListDraws = kDraws / kLists, kMixedLists = 4;
 constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
 constexpr char kVertexShader[] = R"(#version 450
@@ -112,7 +109,8 @@ struct Bench {
             for (auto &frame : frames) make_frame(frame, kDraws + kTargets);
             make_frame(setup, kLists + kMixedLists);
             const VkQueryPoolCreateInfo info{.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                                             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * kFrames};
+                                             .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                             .queryCount = 2 * kFrames};
             check(vkCreateQueryPool(vk, &info, nullptr, &queries), "vkCreateQueryPool");
             make_resources();
             record_lists();
@@ -154,7 +152,8 @@ struct Bench {
         if (code.GetCompilationStatus() != shaderc_compilation_status_success)
             throw std::runtime_error(code.GetErrorMessage());
         const VkShaderModuleCreateInfo info{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                            .codeSize = size_t(code.end() - code.begin()) * 4, .pCode = code.begin()};
+                                            .codeSize = size_t(code.end() - code.begin()) * 4,
+                                            .pCode = code.begin()};
         VkShaderModule shader;
         check(vkCreateShaderModule(vk, &info, nullptr, &shader), "vkCreateShaderModule");
         return shader;
@@ -163,19 +162,23 @@ struct Bench {
     void make_pipeline() {
         const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kUnits,
                                                    VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        const VkDescriptorSetLayoutCreateInfo set_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                                       .bindingCount = 1, .pBindings = &binding};
+        const VkDescriptorSetLayoutCreateInfo set_info{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
         check(vkCreateDescriptorSetLayout(vk, &set_info, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
         const VkPushConstantRange constants{VK_SHADER_STAGE_VERTEX_BIT, 0, 16};
-        const VkPipelineLayoutCreateInfo layout_info{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set_layout,
-            .pushConstantRangeCount = 1, .pPushConstantRanges = &constants};
+        const VkPipelineLayoutCreateInfo layout_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                                     .setLayoutCount = 1,
+                                                     .pSetLayouts = &set_layout,
+                                                     .pushConstantRangeCount = 1,
+                                                     .pPushConstantRanges = &constants};
         check(vkCreatePipelineLayout(vk, &layout_info, nullptr, &layout), "vkCreatePipelineLayout");
 
         struct ModuleGuard {
             VkDevice device;
             VkShaderModule handle{};
-            ~ModuleGuard() { if (handle) vkDestroyShaderModule(device, handle, nullptr); }
+            ~ModuleGuard() {
+                if (handle) vkDestroyShaderModule(device, handle, nullptr);
+            }
         };
         ModuleGuard vertex{vk, make_shader(kVertexShader, shaderc_vertex_shader)};
         ModuleGuard pixel{vk, make_shader(kPixelShader, shaderc_fragment_shader)};
@@ -189,12 +192,14 @@ struct Bench {
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = pixel.handle;
         const VkVertexInputBindingDescription stream{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-        const VkVertexInputAttributeDescription attributes[] = {
-            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)}};
-        const VkPipelineVertexInputStateCreateInfo input{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1,
-            .pVertexBindingDescriptions = &stream, .vertexAttributeDescriptionCount = 2,
-            .pVertexAttributeDescriptions = attributes};
+        const VkVertexInputAttributeDescription attributes[] = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+                                                                {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)}};
+        const VkPipelineVertexInputStateCreateInfo input{.sType =
+                                                             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                                                         .vertexBindingDescriptionCount = 1,
+                                                         .pVertexBindingDescriptions = &stream,
+                                                         .vertexAttributeDescriptionCount = 2,
+                                                         .pVertexAttributeDescriptions = attributes};
         const VkPipelineInputAssemblyStateCreateInfo assembly{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
             .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -202,28 +207,39 @@ struct Bench {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
         const VkPipelineRasterizationStateCreateInfo raster{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1};
-        const VkPipelineMultisampleStateCreateInfo samples{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+        const VkPipelineMultisampleStateCreateInfo samples{.sType =
+                                                               VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                           .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
         const VkPipelineColorBlendAttachmentState write{.colorWriteMask = 15};
-        const VkPipelineColorBlendStateCreateInfo blend{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
-            .pAttachments = &write};
+        const VkPipelineColorBlendStateCreateInfo blend{.sType =
+                                                            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                                        .attachmentCount = 1,
+                                                        .pAttachments = &write};
         const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         const VkPipelineDynamicStateCreateInfo dynamics{.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                                                        .dynamicStateCount = 2, .pDynamicStates = dynamic};
+                                                        .dynamicStateCount = 2,
+                                                        .pDynamicStates = dynamic};
         const VkPipelineRenderingCreateInfo rendering{.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-                                                      .colorAttachmentCount = 1, .pColorAttachmentFormats = &kFormat};
-        const VkGraphicsPipelineCreateInfo info{
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering, .stageCount = 2,
-            .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
-            .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &samples,
-            .pColorBlendState = &blend, .pDynamicState = &dynamics, .layout = layout};
+                                                      .colorAttachmentCount = 1,
+                                                      .pColorAttachmentFormats = &kFormat};
+        const VkGraphicsPipelineCreateInfo info{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                                .pNext = &rendering,
+                                                .stageCount = 2,
+                                                .pStages = stages,
+                                                .pVertexInputState = &input,
+                                                .pInputAssemblyState = &assembly,
+                                                .pViewportState = &viewport,
+                                                .pRasterizationState = &raster,
+                                                .pMultisampleState = &samples,
+                                                .pColorBlendState = &blend,
+                                                .pDynamicState = &dynamics,
+                                                .layout = layout};
         check(vkCreateGraphicsPipelines(vk, {}, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
 
-        const VkSamplerCreateInfo sampler_info{
-            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+        const VkSamplerCreateInfo sampler_info{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
         check(vkCreateSampler(vk, &sampler_info, nullptr, &sampler), "vkCreateSampler");
     }
 
@@ -234,12 +250,16 @@ struct Bench {
         allocate_commands(frame.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, &frame.commands, 1);
         const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * kUnits};
         const VkDescriptorPoolCreateInfo set_pool{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                                  .maxSets = count, .poolSizeCount = 1, .pPoolSizes = &size};
+                                                  .maxSets = count,
+                                                  .poolSizeCount = 1,
+                                                  .pPoolSizes = &size};
         check(vkCreateDescriptorPool(vk, &set_pool, nullptr, &frame.sets), "vkCreateDescriptorPool");
     }
     void allocate_commands(VkCommandPool pool, VkCommandBufferLevel level, VkCommandBuffer *out, uint32_t count) {
         const VkCommandBufferAllocateInfo info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                                               .commandPool = pool, .level = level, .commandBufferCount = count};
+                                               .commandPool = pool,
+                                               .level = level,
+                                               .commandBufferCount = count};
         check(vkAllocateCommandBuffers(vk, &info, out), "vkAllocateCommandBuffers");
     }
 
@@ -255,15 +275,21 @@ struct Bench {
         return out;
     }
     Image make_image(uint32_t width, uint32_t height, VkImageUsageFlags usage) {
-        const VkImageCreateInfo info{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = kFormat,
-            .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
-            .usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                     .imageType = VK_IMAGE_TYPE_2D,
+                                     .format = kFormat,
+                                     .extent = {width, height, 1},
+                                     .mipLevels = 1,
+                                     .arrayLayers = 1,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT,
+                                     .usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         const VmaAllocationCreateInfo memory{.usage = VMA_MEMORY_USAGE_AUTO};
         Image out;
         check(vmaCreateImage(device.vma(), &info, &memory, &out.image, &out.memory, nullptr), "vmaCreateImage");
-        const VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = out.image,
-                                         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = kFormat,
+        const VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                         .image = out.image,
+                                         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                         .format = kFormat,
                                          .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         check(vkCreateImageView(vk, &view, nullptr, &out.view), "vkCreateImageView");
         out.width = width;
@@ -273,20 +299,27 @@ struct Bench {
 
     void barrier(const Image &image, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 from_stage,
                  VkAccessFlags2 from_access, VkPipelineStageFlags2 to_stage, VkAccessFlags2 to_access) {
-        const VkImageMemoryBarrier2 info{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = from_stage, .srcAccessMask = from_access,
-            .dstStageMask = to_stage, .dstAccessMask = to_access, .oldLayout = from, .newLayout = to,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
-                                          .pImageMemoryBarriers = &info};
+        const VkImageMemoryBarrier2 info{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                         .srcStageMask = from_stage,
+                                         .srcAccessMask = from_access,
+                                         .dstStageMask = to_stage,
+                                         .dstAccessMask = to_access,
+                                         .oldLayout = from,
+                                         .newLayout = to,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .image = image.image,
+                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        const VkDependencyInfo dependency{
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &info};
         device.cmd_pipeline_barrier2(cmd, &dependency);
     }
     static constexpr VkAccessFlags2 kColorAccess =
         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     void sampled_to_target(const Image &image) {
         barrier(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, kColorAccess);
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                kColorAccess);
     }
     void target_to_sampled(const Image &image) {
         barrier(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -302,7 +335,8 @@ struct Bench {
 
     void make_resources() {
         // Vertices of one cell, then its indices.
-        geometry = make_buffer(4 * sizeof(Vertex) + 6 * 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        geometry = make_buffer(4 * sizeof(Vertex) + 6 * 2,
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
         Vertex vertices[4];
         for (int i = 0; i < 4; i++) {
@@ -334,13 +368,15 @@ struct Bench {
             const VkBufferImageCopy copy{.bufferOffset = t * image_bytes,
                                          .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                          .imageExtent = {kTextureSize, kTextureSize, 1}};
-            vkCmdCopyBufferToImage(cmd, upload.buffer, textures[t].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            vkCmdCopyBufferToImage(cmd, upload.buffer, textures[t].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &copy);
             barrier(textures[t], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
         const auto make_target = [&](uint32_t width, uint32_t height, VkImageLayout to) {
-            const Image image = make_image(width, height, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            const Image image =
+                make_image(width, height, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
             barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0,
                     VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
             const VkClearColorValue black{{0, 0, 0, 1}};
@@ -351,7 +387,8 @@ struct Bench {
             return image;
         };
         main_target = make_target(kWidth, kHeight, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        for (auto &target : targets) target = make_target(kTargetSize, kTargetSize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        for (auto &target : targets)
+            target = make_target(kTargetSize, kTargetSize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         end(setup);
         device.wait(setup.submitted);
         vmaDestroyBuffer(device.vma(), upload.buffer, upload.memory);
@@ -383,13 +420,15 @@ struct Bench {
         if (!units_changed) return;
         units_changed = false;
         const VkDescriptorSetAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                                   .descriptorPool = sets, .descriptorSetCount = 1,
+                                                   .descriptorPool = sets,
+                                                   .descriptorSetCount = 1,
                                                    .pSetLayouts = &set_layout};
         VkDescriptorSet set;
         check(vkAllocateDescriptorSets(vk, &allocate, &set), "vkAllocateDescriptorSets");
         VkDescriptorImageInfo images[kUnits];
         for (uint32_t i = 0; i < kUnits; i++) images[i] = {sampler, units[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                         .dstSet = set,
                                          .descriptorCount = kUnits,
                                          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                          .pImageInfo = images};
@@ -409,14 +448,18 @@ struct Bench {
         units_changed = true;
     }
     void begin_pass(const Image &target, const float *clear, VkRenderingFlags flags = 0) {
-        VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target.view,
+        VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                        .imageView = target.view,
                                         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                         .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                                         .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
         if (clear) std::memcpy(color.clearValue.color.float32, clear, 16);
-        const VkRenderingInfo info{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = flags,
-                                   .renderArea = {{}, {target.width, target.height}}, .layerCount = 1,
-                                   .colorAttachmentCount = 1, .pColorAttachments = &color};
+        const VkRenderingInfo info{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                   .flags = flags,
+                                   .renderArea = {{}, {target.width, target.height}},
+                                   .layerCount = 1,
+                                   .colorAttachmentCount = 1,
+                                   .pColorAttachments = &color};
         device.cmd_begin_rendering(cmd, &info);
         if (!flags) bind_state(target.width, target.height);
     }
@@ -451,11 +494,14 @@ struct Bench {
     // of the draws before them, are other ones.
     void record_list(VkCommandBuffer commands, uint32_t list) {
         const VkCommandBufferInheritanceRenderingInfo rendering{
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &kFormat, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &kFormat,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
         const VkCommandBufferInheritanceInfo inherit{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
                                                      .pNext = &rendering};
-        auto info = begin_info(VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+        auto info =
+            begin_info(VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
         info.pInheritanceInfo = &inherit;
         cmd = commands;
         sets = setup.sets;
@@ -566,9 +612,10 @@ struct Bench {
         const VkMemoryBarrier2 host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                     .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
                                     .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                    .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
-        const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
-                                          .pMemoryBarriers = &host};
+                                    .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                                    .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+        const VkDependencyInfo dependency{
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &host};
         device.cmd_pipeline_barrier2(cmd, &dependency);
     }
     uint32_t main_crc() {
@@ -604,12 +651,14 @@ struct Bench {
 
         uint64_t stamps[2 * kFrames];
         check(vkGetQueryPoolResults(vk, queries, 0, 2 * kFrames, sizeof stamps, stamps, 8,
-                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+              "vkGetQueryPoolResults");
         const uint64_t mask = device.timestamp_bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << device.timestamp_bits) - 1;
         double gpu = 0;
         for (uint32_t i = 0; i < kFrames; i++) gpu += double((stamps[2 * i + 1] - stamps[2 * i]) & mask);
         std::printf("VKBENCH %s frames=%u draws_per_frame=%u cpu_ms=%.4f gpu_ms=%.4f wall_ms=%.4f us_per_draw=%.4f "
-                    "crc=0x%08x sheet_crc=0x%08x\n", c.name, kFrames, c.draws, double(cpu) / 1e6 / kFrames,
+                    "crc=0x%08x sheet_crc=0x%08x\n",
+                    c.name, kFrames, c.draws, double(cpu) / 1e6 / kFrames,
                     gpu * device.properties.limits.timestampPeriod / 1e6 / kFrames, wall_ms, wall_ms * 1000 / c.draws,
                     c.crc, c.sheet_crc);
     }

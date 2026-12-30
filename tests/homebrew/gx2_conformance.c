@@ -69,9 +69,7 @@ static GX2ContextState *ctx;
 static GX2Sampler sampler;
 
 // Suite files are little endian, like the GPU's view of memory.
-static uint32_t le32(const uint8_t *p) {
-    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
-}
+static uint32_t le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = v;
@@ -99,9 +97,12 @@ static void *upload_host_words(const uint32_t *words, uint32_t count, uint32_t *
 static void make_vs(void) {
     // CALL_FS, then export the position in R1 as PARAM0 and POS0.
     const uint32_t words[] = {
-        0, 0x89800000,
-        (2u << 13) | (1u << 15) | (3u << 30), 0x688 | (0x28u << 23) | (1u << 31),
-        60 | (1u << 13) | (1u << 15) | (3u << 30), 0x688 | (1u << 21) | (0x28u << 23) | (1u << 31),
+        0,
+        0x89800000,
+        (2u << 13) | (1u << 15) | (3u << 30),
+        0x688 | (0x28u << 23) | (1u << 31),
+        60 | (1u << 13) | (1u << 15) | (3u << 30),
+        0x688 | (1u << 21) | (0x28u << 23) | (1u << 31),
     };
     memset(&vs, 0, sizeof vs);
     vs.regs.sq_pgm_resources_vs = 4 | (1 << 8);
@@ -121,8 +122,10 @@ static void make_vs(void) {
 
 static void make_fetch(void) {
     GX2AttribStream attribs[2] = {
-        {0, 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32, GX2_ATTRIB_INDEX_PER_VERTEX, 0, 0x00010203, GX2_ENDIAN_SWAP_DEFAULT},
-        {1, 0, 16, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32, GX2_ATTRIB_INDEX_PER_VERTEX, 0, 0x00010203, GX2_ENDIAN_SWAP_DEFAULT},
+        {0, 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32, GX2_ATTRIB_INDEX_PER_VERTEX, 0, 0x00010203,
+         GX2_ENDIAN_SWAP_DEFAULT},
+        {1, 0, 16, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32, GX2_ATTRIB_INDEX_PER_VERTEX, 0, 0x00010203,
+         GX2_ENDIAN_SWAP_DEFAULT},
     };
     uint32_t size = GX2CalcFetchShaderSizeEx(2, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
     void *mem = gpu_alloc(size, GX2_SHADER_PROGRAM_ALIGNMENT);
@@ -131,8 +134,7 @@ static void make_fetch(void) {
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, mem, size);
 }
 
-static void init_surface(GX2Surface *s, uint32_t w, uint32_t h, uint32_t format, GX2SurfaceUse use,
-                         GX2TileMode tile) {
+static void init_surface(GX2Surface *s, uint32_t w, uint32_t h, uint32_t format, GX2SurfaceUse use, GX2TileMode tile) {
     memset(s, 0, sizeof *s);
     s->dim = GX2_SURFACE_DIM_TEXTURE_2D;
     s->width = w;
@@ -147,9 +149,7 @@ static void init_surface(GX2Surface *s, uint32_t w, uint32_t h, uint32_t format,
     s->image = gpu_alloc(s->imageSize, s->alignment);
 }
 
-static uint32_t bytes_per_texel(uint32_t format) {
-    return (format & 0x3f) == 0x22 || (format & 0x3f) == 0x23 ? 16 : 0;
-}
+static uint32_t bytes_per_texel(uint32_t format) { return (format & 0x3f) == 0x22 || (format & 0x3f) == 0x23 ? 16 : 0; }
 
 // Copies tightly packed rows of the file into a surface with its pitch, or back.
 static void copy_rows(GX2Surface *s, uint8_t *packed, int to_surface) {
@@ -227,7 +227,8 @@ static void set_fixed_state(void) {
     GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, FALSE, FALSE);
     GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
     GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA,
-                             GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA);
+                             GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA,
+                             GX2_CHANNEL_MASK_RGBA);
 }
 
 // Returns 0 when the draw finished, 2 when GX2DrawDone timed out. Textures and samplers are bound.
@@ -661,9 +662,16 @@ static const uint32_t op_args[] = {0, 5, 5, 8, 6, 1, 7, 2, 1, 1, 4, 3, 3, 2, 9, 
 
 static uint32_t color_bytes(uint32_t format) {
     switch (format) {
-    case 0x1A: case 0x21A: case 0x41A: case 0x19: case 0x1B: case 0x816: return 4;
-    case 0x1F: case 0x820: return 8;
-    case 0x122: case 0x823: return 16;
+    case 0x1A:
+    case 0x21A:
+    case 0x41A:
+    case 0x19:
+    case 0x1B:
+    case 0x816: return 4;
+    case 0x1F:
+    case 0x820: return 8;
+    case 0x122:
+    case 0x823: return 16;
     default: return 0;
     }
 }
@@ -711,8 +719,7 @@ static int bind_geometry(VtxCase *c, const uint32_t *a) {
     const uint32_t input = GX2CalcGeometryShaderInputRingBufferSize(a[5]);
     const uint32_t output = GX2CalcGeometryShaderOutputRingBufferSize(a[6] * a[7]);
     if (!input || !output || input > c->size[a[3]] || output > c->size[a[4]]) return 0;
-    for (int i = 0; i < 3; ++i)
-        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, c->mem[a[i]], c->size[a[i]]);
+    for (int i = 0; i < 3; ++i) GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, c->mem[a[i]], c->size[a[i]]);
     GX2VertexShader es = *c->vs;
     es.mode = GX2_SHADER_MODE_GEOMETRY_SHADER;
     es.program = c->mem[a[0]];
@@ -784,8 +791,14 @@ static int run_op(VtxCase *c, const uint8_t *op, uint32_t *used, uint32_t left) 
         GX2SetStreamOutBuffer(a[0], s);
         return 1;
     }
-    case 7: if (a[0] >= 4) return 0; GX2SetStreamOutContext(a[0], &c->streams[a[0]], a[1]); return 1;
-    case 8: if (a[0] >= 4) return 0; GX2SaveStreamOutContext(a[0], &c->streams[a[0]]); return 1;
+    case 7:
+        if (a[0] >= 4) return 0;
+        GX2SetStreamOutContext(a[0], &c->streams[a[0]], a[1]);
+        return 1;
+    case 8:
+        if (a[0] >= 4) return 0;
+        GX2SaveStreamOutContext(a[0], &c->streams[a[0]]);
+        return 1;
     case 9: GX2SetStreamOutEnable(a[0]); return 1;
     case 10: {
         uint8_t *p = slot_ptr(c, a[1], 0), *ctx_mem = slot_ptr(c, a[2], 0);
@@ -821,7 +834,10 @@ static int run_op(VtxCase *c, const uint8_t *op, uint32_t *used, uint32_t left) 
     }
     case 16: GX2SetPointSize(bits_float(a[0]), bits_float(a[1])); return 1;
     case 17: GX2SetPointLimits(bits_float(a[0]), bits_float(a[1])); return 1;
-    case 18: if (a[1] >= c->count) return 0; GX2Invalidate(a[0], c->mem[a[1]], c->size[a[1]]); return 1;
+    case 18:
+        if (a[1] >= c->count) return 0;
+        GX2Invalidate(a[0], c->mem[a[1]], c->size[a[1]]);
+        return 1;
     case 20: {
         if (a[0] >= c->count || (a[1] != 0x11 && a[1] != 0x80E)) return 0;
         GX2DepthBuffer db = {0};
@@ -832,7 +848,8 @@ static int run_op(VtxCase *c, const uint8_t *op, uint32_t *used, uint32_t left) 
         GX2CalcSurfaceSizeAndAlignment(&db.surface);
         db.surface.image = c->mem[a[0]];
         if (!db.surface.alignment || db.surface.imageSize > c->size[a[0]] ||
-            (uintptr_t)db.surface.image % db.surface.alignment) return 0;
+            (uintptr_t)db.surface.image % db.surface.alignment)
+            return 0;
         db.viewNumSlices = 1;
         GX2InitDepthBufferRegs(&db);
         GX2InitDepthBufferHiZEnable(&db, FALSE);
@@ -854,9 +871,9 @@ static int run_op(VtxCase *c, const uint8_t *op, uint32_t *used, uint32_t left) 
         uint32_t alignment;
         GX2CalcColorBufferAuxInfo(ms, &ms->aaSize, &alignment);
         ms->aaBuffer = c->mem[a[1]];
-        if (ms->surface.imageSize > c->size[a[0]] || ms->aaSize > c->size[a[1]] ||
-            !ms->surface.alignment || !alignment || (uintptr_t)ms->surface.image % ms->surface.alignment ||
-            (uintptr_t)ms->aaBuffer % alignment) return 0;
+        if (ms->surface.imageSize > c->size[a[0]] || ms->aaSize > c->size[a[1]] || !ms->surface.alignment ||
+            !alignment || (uintptr_t)ms->surface.image % ms->surface.alignment || (uintptr_t)ms->aaBuffer % alignment)
+            return 0;
         GX2InitColorBufferRegs(ms);
         GX2SetColorBuffer(ms, GX2_RENDER_TARGET_0);
         return 1;
@@ -947,10 +964,12 @@ static int run_vtx_suite(const char *name, Reader *r, uint32_t crc) {
             if (blob != 0xFFFFFFFF) memcpy(c.mem[i], blob_data[blob], blob_size[blob]);
             DCFlushRange(c.mem[i], (size + 63) & ~63u);
             GX2Invalidate(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER |
-                          GX2_INVALIDATE_MODE_STREAM_OUT_BUFFER | GX2_INVALIDATE_MODE_TEXTURE, c.mem[i], size);
+                              GX2_INVALIDATE_MODE_STREAM_OUT_BUFFER | GX2_INVALIDATE_MODE_TEXTURE,
+                          c.mem[i], size);
         }
         for (uint32_t i = 0; i < nread && ok; i++) {
-            const uint32_t slot = le32(reads + 12 * i), off = le32(reads + 12 * i + 4), bytes = le32(reads + 12 * i + 8);
+            const uint32_t slot = le32(reads + 12 * i), off = le32(reads + 12 * i + 4),
+                           bytes = le32(reads + 12 * i + 8);
             ok = slot < nslots && off <= c.size[slot] && bytes <= c.size[slot] - off;
         }
 
@@ -970,8 +989,8 @@ static int run_vtx_suite(const char *name, Reader *r, uint32_t crc) {
                 attribs[i].mask = le32(a + 24);
                 attribs[i].endianSwap = le32(a + 28);
             }
-            const uint32_t size = GX2CalcFetchShaderSizeEx(nstreams, GX2_FETCH_SHADER_TESSELLATION_NONE,
-                                                           GX2_TESSELLATION_MODE_DISCRETE);
+            const uint32_t size =
+                GX2CalcFetchShaderSizeEx(nstreams, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
             void *mem = gpu_alloc(size, GX2_SHADER_PROGRAM_ALIGNMENT);
             if (mem) {
                 GX2InitFetchShaderEx(&fs, mem, nstreams, attribs, GX2_FETCH_SHADER_TESSELLATION_NONE,
@@ -1019,8 +1038,10 @@ static int run_vtx_suite(const char *name, Reader *r, uint32_t crc) {
             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, ps.program, ps.size);
         }
         // Without a target of its own a case draws into an 8x8 one that is not read back.
-        if ((custom && (!w || !h)) || !color_bytes(format) || (tile != GX2_TILE_MODE_LINEAR_ALIGNED &&
-            tile != GX2_TILE_MODE_TILED_1D_THIN1 && tile != GX2_TILE_MODE_TILED_2D_THIN1)) ok = 0;
+        if ((custom && (!w || !h)) || !color_bytes(format) ||
+            (tile != GX2_TILE_MODE_LINEAR_ALIGNED && tile != GX2_TILE_MODE_TILED_1D_THIN1 &&
+             tile != GX2_TILE_MODE_TILED_2D_THIN1))
+            ok = 0;
         if (ok && !ensure_target(&cb, &packed, w ? w : 8, h ? h : 8, format, tile)) ok = 0;
         c.target = &cb;
         c.vs = &vs;
@@ -1130,7 +1151,8 @@ static int run_vtx_suite(const char *name, Reader *r, uint32_t crc) {
         put_le32(head, total);
         fwrite(head, 1, 4, out);
         for (uint32_t i = 0; i < nread && ok; i++) {
-            const uint32_t slot = le32(reads + 12 * i), off = le32(reads + 12 * i + 4), bytes = le32(reads + 12 * i + 8);
+            const uint32_t slot = le32(reads + 12 * i), off = le32(reads + 12 * i + 4),
+                           bytes = le32(reads + 12 * i + 8);
             fwrite(c.mem[slot] + off, 1, bytes, out);
         }
         static const uint8_t zeros[4];

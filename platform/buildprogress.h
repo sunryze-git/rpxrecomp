@@ -45,7 +45,8 @@ public:
         const std::string_view rest = word.size() < line.size() ? line.substr(word.size() + 1) : std::string_view{};
         if (word == "stage") {
             const size_t first = rest.find(' '), second = first == rest.npos ? first : rest.find(' ', first + 1);
-            const int index = number(rest.substr(0, first)), count = first == rest.npos ? 0 : number(rest.substr(first + 1, second - first - 1));
+            const int index = number(rest.substr(0, first)),
+                      count = first == rest.npos ? 0 : number(rest.substr(first + 1, second - first - 1));
             if (index < 1 || count < index) return false;
             // The runtime build is not like a title's, so it says nothing of the others.
             if (stage > 0 && name != "host") {
@@ -133,7 +134,9 @@ public:
         const int64_t seconds = (milliseconds + 500) / 1000;
         if (seconds < 60) return "< 1 minute";
         const int64_t minutes = (seconds + 30) / 60;
-        const auto plural = [](int64_t n, const char *unit) { return std::to_string(n) + " " + unit + (n == 1 ? "" : "s"); };
+        const auto plural = [](int64_t n, const char *unit) {
+            return std::to_string(n) + " " + unit + (n == 1 ? "" : "s");
+        };
         if (minutes < 60) return plural(minutes, "minute");
         const int64_t hours = minutes / 60, spare = minutes % 60;
         return plural(hours, "hour") + (spare ? " " + plural(spare, "minute") : std::string());

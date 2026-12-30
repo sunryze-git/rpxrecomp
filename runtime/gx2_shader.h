@@ -17,9 +17,7 @@ namespace detail {
 constexpr bool alu_kill(uint32_t op) {
     return (op >= 0x2C && op <= 0x2F) || op == 0x40 || op == 0x41 || (op >= 0x46 && op <= 0x49);
 }
-constexpr bool predicate_stack(uint32_t op) {
-    return (op >= 0x24 && op <= 0x2B) || (op >= 0x4A && op <= 0x4F);
-}
+constexpr bool predicate_stack(uint32_t op) { return (op >= 0x24 && op <= 0x2B) || (op >= 0x4A && op <= 0x4F); }
 // Only consecutive MAX4 slots participate. A scalar instruction may follow the reduction.
 template<class Read>
 unsigned max4_width(unsigned remaining, Read word1) {
@@ -29,7 +27,7 @@ unsigned max4_width(unsigned remaining, Read word1) {
 }
 // Full groups compare from W back to X. Short groups favor the earlier operand on unordered pairs.
 template<class T, class Compare>
-T max4(const std::array<T,4> &v, unsigned width, Compare pick) {
+T max4(const std::array<T, 4> &v, unsigned width, Compare pick) {
     if (width == 4) return pick(v[0], pick(v[1], pick(v[2], v[3], false), false), false);
     if (width == 3) return pick(pick(v[0], v[1], true), v[2], true);
     if (width == 2) return pick(v[0], v[1], true);
@@ -41,11 +39,12 @@ constexpr abi::VertexFetch vertex_fetch(uint32_t w0, uint32_t w1, uint32_t w2) {
     const auto type = (w0 >> 5) & 3u;
     const auto fmt = (w1 >> 22) & 63u;
     const auto num = (w1 >> 28) & 3u;
-    if ((w0 & (31u | (1u << 23))) || (w1 & ((1u << 7) | (1u << 21))) || (w2 >> 20) ||
-        (type != 0 && type != 2) || num == 3 || !abi::kFetchFormatDescs[fmt] || fmt == 0x25 || fmt == 0x26) return {};
+    if ((w0 & (31u | (1u << 23))) || (w1 & ((1u << 7) | (1u << 21))) || (w2 >> 20) || (type != 0 && type != 2) ||
+        num == 3 || !abi::kFetchFormatDescs[fmt] || fmt == 0x25 || fmt == 0x26)
+        return {};
     const auto base = type == 0 ? abi::FetchIndexOffset::BaseVertex : abi::FetchIndexOffset::None;
-    const auto format = abi::pack_fetch_format(fmt, abi::FetchNumFormat(num), (w1 >> 30) & 1u,
-                                               (w2 >> 16) & 3u, true, abi::IndexMode::Vertex, w1 >> 31, base);
+    const auto format = abi::pack_fetch_format(fmt, abi::FetchNumFormat(num), (w1 >> 30) & 1u, (w2 >> 16) & 3u, true,
+                                               abi::IndexMode::Vertex, w1 >> 31, base);
     return {((w0 >> 8) & 255u) - 160, format, w2 & 65535u, bool(w2 & (1u << 18))};
 }
 // Both queries return mip dimensions. GET_NUMBER_OF_SAMPLES puts the sample count in W.
@@ -61,7 +60,7 @@ constexpr bool static_alu_multiplier(uint32_t w0) { return ((w0 >> 13) & 0x300u)
 constexpr bool tex_typed_one(uint32_t op, uint32_t w1) {
     if (op == 9) return false;
     for (unsigned k = 0; k < 4; ++k)
-        if (((w1 >> (9 + 3*k)) & 7u) == 5) return true;
+        if (((w1 >> (9 + 3 * k)) & 7u) == 5) return true;
     return false;
 }
 // TEX opcodes that sample with the SET_GRADIENTS_H/V values.
@@ -94,7 +93,17 @@ constexpr float tex_lod_bias(uint32_t op, uint32_t w1) {
 
 enum class RingStage { None, Export, Geometry, Copy };
 
-enum SamplerDim : uint32_t { kSampler2D, kSampler2DArray, kSamplerCube, kSampler3D, kSampler2DMSAA, kSampler2DMSAARead, kSampler2DArrayMSAA, kSamplerCubeArray, kSamplerCount };
+enum SamplerDim : uint32_t {
+    kSampler2D,
+    kSampler2DArray,
+    kSamplerCube,
+    kSampler3D,
+    kSampler2DMSAA,
+    kSampler2DMSAARead,
+    kSampler2DArrayMSAA,
+    kSamplerCubeArray,
+    kSamplerCount
+};
 
 // Vulkan 1.3 ABI v1 separate stage translation inputs and outputs.
 // POS1..3 pack the enabled miscellaneous and distance vectors in order.
@@ -105,9 +114,7 @@ struct ClipExports {
     uint32_t count() const { return std::popcount(mask); }
     uint32_t key() const { return mask | (uint32_t(vectors) << 8) | (uint32_t(cull) << 11); }
     uint32_t slot(uint32_t bank) const { return 61 + std::popcount(vectors & (bank ? 3u : 1u)); }
-    bool handles(uint32_t index) const {
-        return index > 60 && index <= 60u + std::popcount(vectors);
-    }
+    bool handles(uint32_t index) const { return index > 60 && index <= 60u + std::popcount(vectors); }
 };
 
 struct VsTranslateInput {
@@ -222,7 +229,7 @@ struct StreamCaptureKernel {
         uint64_t words = 0;
         uint64_t export_ends = 0;
     };
-    std::array<StaticExports,4> exports{};
+    std::array<StaticExports, 4> exports{};
     std::vector<std::string> unsupported;
     std::string glsl;
 };
@@ -294,7 +301,8 @@ struct FragmentShaderGplRecipe {
     uint32_t attachment_count = 0;
 };
 
-// Full Vulkan 1.3 / SPIR-V 1.5 translation and deferred stage compilation entry points (implemented in gx2_shader_vk.cpp).
+// Full Vulkan 1.3 / SPIR-V 1.5 translation and deferred stage compilation entry points (implemented in
+// gx2_shader_vk.cpp).
 void compile_stage(TranslatedVs &stage, const abi::StageCompileOptions &options = {});
 void compile_stage(TranslatedPs &stage, const abi::StageCompileOptions &options = {});
 void compile_stage(StreamCaptureKernel &kernel, const abi::StageCompileOptions &options = {});
@@ -303,8 +311,7 @@ TranslatedPs translate_ps(const PsTranslateInput &input, const abi::StageCompile
 StreamCaptureKernel translate_stream_capture_program(const VsTranslateInput &input, uint32_t vertex_count = 0,
                                                      uint32_t input_words_per_vertex = 0,
                                                      const StreamCaptureTarget *target = nullptr);
-StreamCapturePlan plan_stream_capture(uint32_t shader_stream_mask, uint64_t vertex_count,
-                                      uint32_t per_primitive,
+StreamCapturePlan plan_stream_capture(uint32_t shader_stream_mask, uint64_t vertex_count, uint32_t per_primitive,
                                       const std::array<uint32_t, 4> &buffer_size_bytes,
                                       const std::array<uint32_t, 4> &buffer_stride_words,
                                       const std::array<uint32_t, 4> &already_written_words,
@@ -323,42 +330,45 @@ enum class TexelKernel : uint32_t {
     // guest elements of dst_format, as the CPU depth copy packs them.
     PackDepth,
 };
-enum class TexelDepthOut : uint32_t { DepthStencilFloats = 0, Float = 1, Unorm24 = 2, DepthStencilUint = 3, StencilUint = 4 };
+enum class TexelDepthOut : uint32_t {
+    DepthStencilFloats = 0,
+    Float = 1,
+    Unorm24 = 2,
+    DepthStencilUint = 3,
+    StencilUint = 4
+};
 abi::KernelRecipe build_texel_kernel(TexelKernel kernel);
 FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric = abi::NumericClass::Float);
 
 // Versioned module key, hash, job record packers, and GPL stage key/recipe builders (implemented in gx2_shader_vk.cpp).
 std::vector<uint32_t> make_stage_module_key(std::string_view glsl, const abi::StageCompileOptions &options = {});
-std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage, const abi::StageCompileOptions &options = {});
-std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage, const abi::StageCompileOptions &options = {});
+std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage,
+                                                 const abi::StageCompileOptions &options = {});
+std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage,
+                                                 const abi::StageCompileOptions &options = {});
 std::array<uint32_t, 8> hash_spirv_words(std::span<const uint32_t> words);
 abi::StreamCaptureJobRecord pack_stream_capture_job(uint32_t vertex_count, uint32_t input_words_per_vertex,
-                                                    uint64_t inputs_bda, uint64_t capture_bda,
-                                                    uint32_t active_mask,
+                                                    uint64_t inputs_bda, uint64_t capture_bda, uint32_t active_mask,
                                                     const std::array<uint32_t, 4> &start,
                                                     const std::array<uint32_t, 4> &stride);
 void pack_stream_capture_dispatch(StreamCaptureDispatch &out, uint32_t shader_stream_mask, uint32_t vertex_count,
                                   uint32_t input_words_per_vertex, uint64_t inputs_bda, uint64_t capture_bda,
                                   const StreamCaptureTarget &target);
 StreamCaptureDispatch pack_stream_capture_dispatch(uint32_t shader_stream_mask, uint32_t vertex_count,
-                                                   uint32_t input_words_per_vertex,
-                                                   uint64_t inputs_bda, uint64_t capture_bda,
-                                                   const StreamCaptureTarget &target);
-abi::ConversionJobRecord pack_conversion_job(abi::KernelId id, uint32_t width, uint32_t height,
-                                             uint32_t depth_or_slice, uint32_t src_format, uint32_t dst_format,
-                                             uint32_t flags, uint32_t src_pitch, uint32_t dst_pitch,
-                                             uint32_t tile_mode, uint32_t swizzle,
-                                             uint32_t padded_height, uint32_t tiled_slice_stride,
-                                             uint32_t src_byte_size, uint32_t dst_byte_size,
-                                             uint64_t src_bda, uint64_t dst_bda);
-ConversionDispatch pack_conversion_dispatch(abi::KernelId id, uint32_t width, uint32_t height,
-                                            uint32_t depth_or_slice, uint32_t src_format, uint32_t dst_format,
-                                            uint32_t flags, uint32_t src_pitch, uint32_t dst_pitch,
-                                            uint32_t tile_mode, uint32_t swizzle,
-                                            uint32_t padded_height, uint32_t tiled_slice_stride,
-                                            uint32_t src_byte_size, uint32_t dst_byte_size,
-                                            uint64_t src_bda, uint64_t dst_bda,
-                                            const abi::ViewClass &src_class = {},
+                                                   uint32_t input_words_per_vertex, uint64_t inputs_bda,
+                                                   uint64_t capture_bda, const StreamCaptureTarget &target);
+abi::ConversionJobRecord pack_conversion_job(abi::KernelId id, uint32_t width, uint32_t height, uint32_t depth_or_slice,
+                                             uint32_t src_format, uint32_t dst_format, uint32_t flags,
+                                             uint32_t src_pitch, uint32_t dst_pitch, uint32_t tile_mode,
+                                             uint32_t swizzle, uint32_t padded_height, uint32_t tiled_slice_stride,
+                                             uint32_t src_byte_size, uint32_t dst_byte_size, uint64_t src_bda,
+                                             uint64_t dst_bda);
+ConversionDispatch pack_conversion_dispatch(abi::KernelId id, uint32_t width, uint32_t height, uint32_t depth_or_slice,
+                                            uint32_t src_format, uint32_t dst_format, uint32_t flags,
+                                            uint32_t src_pitch, uint32_t dst_pitch, uint32_t tile_mode,
+                                            uint32_t swizzle, uint32_t padded_height, uint32_t tiled_slice_stride,
+                                            uint32_t src_byte_size, uint32_t dst_byte_size, uint64_t src_bda,
+                                            uint64_t dst_bda, const abi::ViewClass &src_class = {},
                                             uint32_t dst_vk_format = 0);
 
 abi::VertexInputGplKey make_vertex_input_gpl_key(uint32_t primitive_topology_class = 0,
@@ -375,26 +385,23 @@ PreRasterGplRecipe make_pre_raster_gpl_recipe(const abi::VsReflection &vs, const
                                               const PreRasterStaticState &static_state = {},
                                               uint32_t spec_soft_border = 0);
 abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &ps,
-                                                       const std::array<uint32_t, 8> &ps_hash,
-                                                       uint32_t view_mask = 0, uint32_t dynamic_state_mask = 0,
-                                                       uint32_t depth_stencil_bits = 0,
-                                                       uint32_t multisample_samples = 0,
-                                                       uint32_t spec_alpha_test = 0,
-                                                       uint32_t spec_soft_border = 0,
-                                                       bool alpha_to_coverage = false);
+                                                       const std::array<uint32_t, 8> &ps_hash, uint32_t view_mask = 0,
+                                                       uint32_t dynamic_state_mask = 0, uint32_t depth_stencil_bits = 0,
+                                                       uint32_t multisample_samples = 0, uint32_t spec_alpha_test = 0,
+                                                       uint32_t spec_soft_border = 0, bool alpha_to_coverage = false);
 FragmentShaderGplRecipe make_fragment_shader_gpl_recipe(const abi::PsReflection &ps,
-                                                        const std::array<uint32_t, 8> &ps_hash,
-                                                        uint32_t view_mask = 0, uint32_t dynamic_state_mask = 0,
+                                                        const std::array<uint32_t, 8> &ps_hash, uint32_t view_mask = 0,
+                                                        uint32_t dynamic_state_mask = 0,
                                                         uint32_t depth_stencil_bits = 0,
-                                                        uint32_t multisample_samples = 0,
-                                                        uint32_t spec_alpha_test = 0,
+                                                        uint32_t multisample_samples = 0, uint32_t spec_alpha_test = 0,
                                                         uint32_t spec_soft_border = 0);
-abi::FragmentOutputGplKey make_fragment_output_gpl_key(
-    const abi::PsReflection &ps, uint32_t color_attachment_count,
-    std::span<const abi::FragmentOutputAttachmentKey> attachments, uint32_t depth_format = 0,
-    uint32_t stencil_format = 0, uint32_t sample_count = 1, bool sample_shading_enable = false,
-    float min_sample_shading = 0.0f, bool logic_op_enable = false, uint32_t logic_op = 0,
-    uint32_t dynamic_state_mask = 0, bool alpha_to_coverage = false);
+abi::FragmentOutputGplKey make_fragment_output_gpl_key(const abi::PsReflection &ps, uint32_t color_attachment_count,
+                                                       std::span<const abi::FragmentOutputAttachmentKey> attachments,
+                                                       uint32_t depth_format = 0, uint32_t stencil_format = 0,
+                                                       uint32_t sample_count = 1, bool sample_shading_enable = false,
+                                                       float min_sample_shading = 0.0f, bool logic_op_enable = false,
+                                                       uint32_t logic_op = 0, uint32_t dynamic_state_mask = 0,
+                                                       bool alpha_to_coverage = false);
 abi::GplPairCompatibility check_gpl_pair_compatibility(const abi::VsReflection &vs, const abi::PsReflection &ps,
                                                        bool independent_interpolation_decoration,
                                                        uint32_t max_vs_out_components = 0,

@@ -205,21 +205,68 @@ void completion_thread(PPCContext *c) {
 // The FSStatus calls in wut's coreinit/filesystem.h and nn/save/save.h, without their prefix. Each
 // Async form returns one as well.
 const std::unordered_set<std::string_view> kFsStatusCalls = {
-    "AddClient", "BindMount", "BindUnmount", "ChangeDir", "ChangeMode", "CloseDir", "CloseFile",
-    "DelClient", "FlushFile", "GetCwd", "GetFreeSpaceSize", "GetMountSource", "GetPosFile",
-    "GetStat", "GetStatFile", "GetVolumeInfo", "IsEof", "MakeDir", "Mount", "OpenDir", "OpenFile",
-    "OpenFileEx", "ReadDir", "ReadFile", "ReadFileWithPos", "Remove", "Rename", "RewindDir",
-    "SetCmdPriority", "SetPosFile", "TruncateFile", "Unmount", "WriteFile", "WriteFileWithPos",
+    "AddClient",
+    "BindMount",
+    "BindUnmount",
+    "ChangeDir",
+    "ChangeMode",
+    "CloseDir",
+    "CloseFile",
+    "DelClient",
+    "FlushFile",
+    "GetCwd",
+    "GetFreeSpaceSize",
+    "GetMountSource",
+    "GetPosFile",
+    "GetStat",
+    "GetStatFile",
+    "GetVolumeInfo",
+    "IsEof",
+    "MakeDir",
+    "Mount",
+    "OpenDir",
+    "OpenFile",
+    "OpenFileEx",
+    "ReadDir",
+    "ReadFile",
+    "ReadFileWithPos",
+    "Remove",
+    "Rename",
+    "RewindDir",
+    "SetCmdPriority",
+    "SetPosFile",
+    "TruncateFile",
+    "Unmount",
+    "WriteFile",
+    "WriteFileWithPos",
 };
 const std::unordered_set<std::string_view> kSaveStatusCalls = {
-    "ChangeDir", "ChangeGroupAndOthersMode", "ChangeGroupMode", "FlushQuota", "GetFreeSpaceSize",
-    "GetStat", "GetStatOtherApplication", "GetStatOtherDemoApplication",
-    "GetStatOtherDemoApplicationVariation", "GetStatOtherNormalApplication",
-    "GetStatOtherNormalApplicationVariation", "MakeDir", "OpenDir", "OpenDirOtherApplication",
-    "OpenDirOtherDemoApplication", "OpenDirOtherDemoApplicationVariation",
-    "OpenDirOtherNormalApplication", "OpenDirOtherNormalApplicationVariation", "OpenFile",
-    "OpenFileOtherApplication", "OpenFileOtherDemoApplication", "OpenFileOtherDemoApplicationVariation",
-    "OpenFileOtherNormalApplication", "OpenFileOtherNormalApplicationVariation", "Remove", "Rename",
+    "ChangeDir",
+    "ChangeGroupAndOthersMode",
+    "ChangeGroupMode",
+    "FlushQuota",
+    "GetFreeSpaceSize",
+    "GetStat",
+    "GetStatOtherApplication",
+    "GetStatOtherDemoApplication",
+    "GetStatOtherDemoApplicationVariation",
+    "GetStatOtherNormalApplication",
+    "GetStatOtherNormalApplicationVariation",
+    "MakeDir",
+    "OpenDir",
+    "OpenDirOtherApplication",
+    "OpenDirOtherDemoApplication",
+    "OpenDirOtherDemoApplicationVariation",
+    "OpenDirOtherNormalApplication",
+    "OpenDirOtherNormalApplicationVariation",
+    "OpenFile",
+    "OpenFileOtherApplication",
+    "OpenFileOtherDemoApplication",
+    "OpenFileOtherDemoApplicationVariation",
+    "OpenFileOtherNormalApplication",
+    "OpenFileOtherNormalApplicationVariation",
+    "Remove",
+    "Rename",
     "RollbackQuota",
 };
 
@@ -459,7 +506,7 @@ HLE(FSReadDir) {
         if (!entry) RETURN(kEnd);
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         DirectoryEntry *out = host<DirectoryEntry>(ARG(3));
-        struct stat info {};
+        struct stat info{};
         platform::stat_entry(found->second, dir_path, entry->d_name, info);
         fill_stat(&out->stat, info, !nand().read_only(dir_path + "/" + entry->d_name));
         snprintf(out->name, sizeof out->name, "%s", entry->d_name);
@@ -501,7 +548,8 @@ std::pair<uint32_t, uint32_t> shared_font(uint32_t type) {
         sizes[type] = (uint32_t)ftell(file);
         rewind(file);
         addresses[type] = system_arena().alloc(sizes[type], 0x40);
-        if (!addresses[type] || platform::fread_staged(MEM(addresses[type]), 1, sizes[type], file) != sizes[type]) fatal("cannot load %s", path.host.c_str());
+        if (!addresses[type] || platform::fread_staged(MEM(addresses[type]), 1, sizes[type], file) != sizes[type])
+            fatal("cannot load %s", path.host.c_str());
         fclose(file);
     }
     return {addresses[type], sizes[type]};
@@ -537,16 +585,16 @@ Target save_target(PPCContext *c, uint32_t slot, const std::string &rel, NandInt
     char prefix[128];
     slot &= 0xFF;
     if (slot == kCommonSlot) {
-        snprintf(prefix, sizeof prefix, "/vol/storage_mlc01/usr/save/%08x/%08x/user/common",
-                 (uint32_t)(tid >> 32), (uint32_t)tid);
+        snprintf(prefix, sizeof prefix, "/vol/storage_mlc01/usr/save/%08x/%08x/user/common", (uint32_t)(tid >> 32),
+                 (uint32_t)tid);
     } else {
         uint32_t id = persistent_id(c, slot);
         if (!id) {
             log_line("SAVE: no account in slot %u", slot);
             return {kNotFound, {}};
         }
-        snprintf(prefix, sizeof prefix, "/vol/storage_mlc01/usr/save/%08x/%08x/user/%08x",
-                 (uint32_t)(tid >> 32), (uint32_t)tid, id);
+        snprintf(prefix, sizeof prefix, "/vol/storage_mlc01/usr/save/%08x/%08x/user/%08x", (uint32_t)(tid >> 32),
+                 (uint32_t)tid, id);
     }
     std::string path = prefix;
     if (!rel.empty()) {

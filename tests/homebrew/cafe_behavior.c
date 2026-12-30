@@ -53,12 +53,13 @@ static void fail(const char *what, int value) {
     if (!failed) LOG("error %s=%d", what, value);
     failed = true;
 }
-// Checks a condition at an interval for up to 10 seconds. A thread or callback that never comes must not hang the console.
+// Checks a condition at an interval for up to 10 seconds. A thread or callback that never comes must not hang the
+// console.
 #define TIMEOUT ((uint32_t)OSSecondsToTicks(10))
-#define UNTIL_EVERY(interval, condition, what)                                                                         \
-    do {                                                                                                               \
-        for (uint32_t since = now(); !failed && !(condition); sleep_us(interval))                                      \
-            if (now() - since > TIMEOUT) fail("timeout_" what, 1);                                                     \
+#define UNTIL_EVERY(interval, condition, what)                                    \
+    do {                                                                          \
+        for (uint32_t since = now(); !failed && !(condition); sleep_us(interval)) \
+            if (now() - since > TIMEOUT) fail("timeout_" what, 1);                \
     } while (0)
 #define UNTIL(condition, what) UNTIL_EVERY(100, condition, what)
 
@@ -359,11 +360,14 @@ static void clocks(void) {
     sleep_us(100000);
     const uint32_t base = now() - start;
     LOG("clocks bus_hz=%u core_hz=%u time_ppm=%d system_ppm=%d", info->busClockSpeed, info->coreClockSpeed,
-        (int)((OSGetTime() - time - base) * 1000000 / base), (int)((OSGetSystemTime() - system - base) * 1000000 / base));
+        (int)((OSGetTime() - time - base) * 1000000 / base),
+        (int)((OSGetSystemTime() - system - base) * 1000000 / base));
 }
 static void sleeps(void) {
-    static const struct { const char *name; uint32_t us; } waits[] = {
-        {"sleep_100us", 100}, {"sleep_1ms", 1000}, {"sleep_5ms", 5000}, {"sleep_16667us", 16667}};
+    static const struct {
+        const char *name;
+        uint32_t us;
+    } waits[] = {{"sleep_100us", 100}, {"sleep_1ms", 1000}, {"sleep_5ms", 5000}, {"sleep_16667us", 16667}};
     for (unsigned w = 0; w < sizeof waits / sizeof *waits; w++) {
         for (int n = 0; n < 100; n++) {
             uint32_t start = now();
@@ -486,7 +490,8 @@ static int read_result;
 
 static int counting_thread(int argc, const char **argv) {
     (void)argc, (void)argv;
-    // It ends by itself too, in case the thread that sets stop has a lower priority. One writer needs no atomic increment.
+    // It ends by itself too, in case the thread that sets stop has a lower priority. One writer needs no atomic
+    // increment.
     for (const uint32_t start = now(), limit = TIMEOUT; !stop && now() - start < limit;) progress = progress + 1;
     return 0;
 }
@@ -574,8 +579,11 @@ static void read_order(const char *name, FSClient *const clients[2], const FSFil
         to_ns(shorts[ROUNDS / 2]));
 }
 static void file_reads(void) {
-    static const struct { const char *name; uint32_t size; int count; } reads[] = {
-        {"read_4k", 0x1000, 64}, {"read_64k", 0x10000, 64}, {"read_1m", LARGEST, 24}};
+    static const struct {
+        const char *name;
+        uint32_t size;
+        int count;
+    } reads[] = {{"read_4k", 0x1000, 64}, {"read_64k", 0x10000, 64}, {"read_1m", LARGEST, 24}};
     // wut mounts the SD card at startup.
     static const char *const paths[] = {"/vol/external01/cafe-behavior/data.bin", "/vol/content/data.bin"};
     uint8_t *data = memalign(0x40, LARGEST);
@@ -692,7 +700,8 @@ static void equal_priorities(void) {
     if (!failed) equal_priority("equal_quantum", 1000);
 }
 static void wake_orders(void) {
-    static const char *const names[] = {"wake_event_auto", "wake_event_manual", "wake_semaphore", "wake_mutex", "wake_queue"};
+    static const char *const names[] = {"wake_event_auto", "wake_event_manual", "wake_semaphore", "wake_mutex",
+                                        "wake_queue"};
     for (int kind = EVENT_AUTO; kind <= QUEUE && !failed; kind++) wake_order(names[kind], kind);
 }
 static void idle_core_wakes(void) {
@@ -701,8 +710,9 @@ static void idle_core_wakes(void) {
     if (!failed) wake_idle_core("idle_core_message", QUEUE);
     if (!failed) wake_idle_core("idle_core_event", EVENT_AUTO);
 }
-static void (*const tests[])(void) = {clocks, preemptions, equal_priorities, wake_orders, idle_core_wakes, inheritance, sleeps,
-                                      periodic_alarm, vsync, audio_frames, gamepad, file_reads};
+static void (*const tests[])(void) = {clocks,          preemptions,  equal_priorities, wake_orders,
+                                      idle_core_wakes, inheritance,  sleeps,           periodic_alarm,
+                                      vsync,           audio_frames, gamepad,          file_reads};
 
 int main(void) {
     WHBProcInit();

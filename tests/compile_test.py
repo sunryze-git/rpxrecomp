@@ -1,4 +1,5 @@
 """Check how recomp.mk compiles a program for each target, and what it says when it cannot."""
+
 import json
 import os
 import pathlib
@@ -12,8 +13,22 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.append(str(REPO / "packaging/linux/tests"))
 from fixtures import rpx
 
-cargo = subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "rpxrecomp", "--message-format=json", "--manifest-path", REPO / "Cargo.toml"],
-                       check=True, text=True, stdout=subprocess.PIPE)
+cargo = subprocess.run(
+    [
+        "cargo",
+        "build",
+        "--quiet",
+        "--locked",
+        "--bin",
+        "rpxrecomp",
+        "--message-format=json",
+        "--manifest-path",
+        REPO / "Cargo.toml",
+    ],
+    check=True,
+    text=True,
+    stdout=subprocess.PIPE,
+)
 RPXRECOMP = next(filter(None, (json.loads(line).get("executable") for line in cargo.stdout.splitlines())))
 
 with tempfile.TemporaryDirectory() as scratch:
@@ -32,12 +47,20 @@ with tempfile.TemporaryDirectory() as scratch:
     tools.mkdir()
     for tool in ("sh", "make", "cut", "sha256sum", "mktemp", "rm"):
         (tools / tool).symlink_to(shutil.which(tool))
-    environment = {key: value for key, value in os.environ.items()
-                   if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "HOST", "RUNTIME", "RPX_TARGET", "CLANG", "MARCH")}
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "HOST", "RUNTIME", "RPX_TARGET", "CLANG", "MARCH")
+    }
 
     def make(target="app.so", **extra):
-        run = subprocess.run([tools / "make", "-n", "RPX_INNER=1", "RPX_SKIP_HOST=1", f"HOST={scratch}", target],
-                             cwd=build, env=environment | {"PATH": str(tools)} | extra, text=True, capture_output=True)
+        run = subprocess.run(
+            [tools / "make", "-n", "RPX_INNER=1", "RPX_SKIP_HOST=1", f"HOST={scratch}", target],
+            cwd=build,
+            env=environment | {"PATH": str(tools)} | extra,
+            text=True,
+            capture_output=True,
+        )
         return run.returncode, run.stdout + run.stderr
 
     status, output = make()
@@ -55,7 +78,9 @@ with tempfile.TemporaryDirectory() as scratch:
             assert status == 0 and f"--target={target}" in output and ("@arm64" in output) == arm64, output
             assert "-nostdlib -shared" in output, output
     (scratch / "libcafe.dll.a").touch()
-    status, output = make("app.dll", RPX_TARGET="x86_64-w64-windows-gnu", CXX="mingw-c++", FAKE_TARGET="x86_64-linux-gnu")
+    status, output = make(
+        "app.dll", RPX_TARGET="x86_64-w64-windows-gnu", CXX="mingw-c++", FAKE_TARGET="x86_64-linux-gnu"
+    )
     assert status == 0 and "--target=x86_64-w64-windows-gnu" in output and "-fPIC" not in output, output
     assert "mingw-c++ -shared -o 'app.dll'" in output, output
 print("compile: ok")

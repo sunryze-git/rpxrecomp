@@ -3,6 +3,7 @@
 Collects the source of what a package holds beside Cafe itself into one archive, to publish next to it. The two
 SOURCES.txt files of the AppDir name it: files that sources.lock pins, and Debian's source packages. Fails when
 one is missing or another file than it was. build.sh --sources runs it in the build container."""
+
 from collections import Counter
 import hashlib
 import http.client
@@ -72,7 +73,11 @@ def debian_source(name, version, directory):
     """The files of a source package. apt checks them against Debian's signed index, also those it had before."""
     directory.mkdir(parents=True, exist_ok=True)
     print(f"== {name} {version}", flush=True)
-    subprocess.run(["apt-get", "source", "--quiet=2", "--download-only", "--only-source", f"{name}={version}"], cwd=directory, check=True)
+    subprocess.run(
+        ["apt-get", "source", "--quiet=2", "--download-only", "--only-source", f"{name}={version}"],
+        cwd=directory,
+        check=True,
+    )
     epochless = version.split(":", 1)[-1]
     description = directory / f"{name}_{epochless}.dsc"
     if not description.exists():
@@ -92,10 +97,16 @@ def debian_source(name, version, directory):
 def main():
     here = Path(__file__).resolve().parent
     app, cache, out = map(Path, sys.argv[1:])
-    listings = {"cafe-SOURCES.txt": app / "usr/share/licenses/cafe/SOURCES.txt",
-                "toolchain/SOURCES.txt": app / "usr/lib/cafe/toolchain/share/licenses/SOURCES.txt"}
+    listings = {
+        "cafe-SOURCES.txt": app / "usr/share/licenses/cafe/SOURCES.txt",
+        "toolchain/SOURCES.txt": app / "usr/lib/cafe/toolchain/share/licenses/SOURCES.txt",
+    }
     text = "\n".join(path.read_text() for path in listings.values())
-    lock = dict(reversed(line.split()) for line in (here / "sources.lock").read_text().splitlines() if line and not line.startswith("#"))
+    lock = dict(
+        reversed(line.split())
+        for line in (here / "sources.lock").read_text().splitlines()
+        if line and not line.startswith("#")
+    )
     debian = sorted(set(DEBIAN.findall(text)))
     # Recipes, builds and crates have links of their own, which are no source files.
     named = set(re.findall(r"https?://\S+\.(?:tar\.\w+|tgz|rpm)(?=\s|$)", text))
@@ -133,7 +144,9 @@ def main():
             with files[name].open("rb") as file:
                 tar.addfile(info, file)
     part.rename(out)
-    print(f"Wrote {out.name}: {len(lock)} upstream files, {len(debian)} Debian packages, {out.stat().st_size / 1e6:.0f} MB")
+    print(
+        f"Wrote {out.name}: {len(lock)} upstream files, {len(debian)} Debian packages, {out.stat().st_size / 1e6:.0f} MB"
+    )
 
 
 if __name__ == "__main__":

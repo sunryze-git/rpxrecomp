@@ -17,18 +17,18 @@ struct PlanAccess {
     const void *image;
     uint32_t aspects, mip, layer, levels, layers;
     constexpr PlanAccess(const void *image = nullptr) : PlanAccess(image, ~0u, 0, 0, ~0u, ~0u) {}
-    constexpr PlanAccess(const void *image, uint32_t aspects, uint32_t mip, uint32_t layer,
-                         uint32_t levels = 1, uint32_t layers = 1)
+    constexpr PlanAccess(const void *image, uint32_t aspects, uint32_t mip, uint32_t layer, uint32_t levels = 1,
+                         uint32_t layers = 1)
         : image(image), aspects(aspects), mip(mip), layer(layer), levels(levels), layers(layers) {}
     bool overlaps(const PlanAccess &b) const {
-        return image && image == b.image && (aspects & b.aspects) &&
-            mip < uint64_t(b.mip) + b.levels && b.mip < uint64_t(mip) + levels &&
-            layer < uint64_t(b.layer) + b.layers && b.layer < uint64_t(layer) + layers;
+        return image && image == b.image && (aspects & b.aspects) && mip < uint64_t(b.mip) + b.levels &&
+               b.mip < uint64_t(mip) + levels && layer < uint64_t(b.layer) + b.layers &&
+               b.layer < uint64_t(layer) + layers;
     }
     bool covers(const PlanAccess &b) const {
-        return image && image == b.image && !(b.aspects & ~aspects) &&
-            mip <= b.mip && uint64_t(mip) + levels >= uint64_t(b.mip) + b.levels &&
-            layer <= b.layer && uint64_t(layer) + layers >= uint64_t(b.layer) + b.layers;
+        return image && image == b.image && !(b.aspects & ~aspects) && mip <= b.mip &&
+               uint64_t(mip) + levels >= uint64_t(b.mip) + b.levels && layer <= b.layer &&
+               uint64_t(layer) + layers >= uint64_t(b.layer) + b.layers;
     }
 };
 
@@ -69,15 +69,13 @@ namespace plan_detail {
 inline bool holds(std::span<const PlanAccess> images, const PlanAccess &image) {
     return image.image && std::ranges::any_of(images, [&](const auto &a) { return a.overlaps(image); });
 }
-inline bool writes(const PlanCrop &op, const PlanAccess &a) {
-    return op.to.overlaps(a) || holds(op.writes, a);
-}
+inline bool writes(const PlanCrop &op, const PlanAccess &a) { return op.to.overlaps(a) || holds(op.writes, a); }
 inline bool touches(const PlanCrop &op, const PlanAccess &a) {
     return writes(op, a) || op.from.overlaps(a) || holds(op.reads, a);
 }
 inline bool replaces(const PlanCrop &op, const PlanAccess &a) {
-    return op.kind == PlanCrop::Kind::Clear && (op.to.covers(a) ||
-        std::ranges::any_of(op.writes, [&](const auto &out) { return out.covers(a); }));
+    return op.kind == PlanCrop::Kind::Clear &&
+           (op.to.covers(a) || std::ranges::any_of(op.writes, [&](const auto &out) { return out.covers(a); }));
 }
 inline bool after(const PlanDraw &earlier, const PlanCrop &op) {
     return std::ranges::any_of(earlier.writes, [&](const auto &a) { return touches(op, a); }) ||
@@ -97,6 +95,7 @@ class LastUses {
     static void note(std::array<uint32_t, 256> &uses, const PlanAccess &a, size_t position) {
         if (a.image) uses[entry(a)] = std::max(uses[entry(a)], uint32_t(position));
     }
+
 public:
     void note_writes(std::span<const PlanAccess> images, size_t position) {
         for (const auto &a : images) note(written, a, position);
@@ -113,8 +112,12 @@ public:
     // No use after this position can order op.
     size_t bound(const PlanCrop &op) const {
         uint32_t last = 0;
-        const auto reads = [&](const PlanAccess &a) { if (a.image) last = std::max(last, written[entry(a)]); };
-        const auto writes = [&](const PlanAccess &a) { if (a.image) last = std::max({last, written[entry(a)], read[entry(a)]}); };
+        const auto reads = [&](const PlanAccess &a) {
+            if (a.image) last = std::max(last, written[entry(a)]);
+        };
+        const auto writes = [&](const PlanAccess &a) {
+            if (a.image) last = std::max({last, written[entry(a)], read[entry(a)]});
+        };
         reads(op.from);
         writes(op.to);
         std::ranges::for_each(op.reads, reads);
@@ -141,7 +144,8 @@ inline void place_crops(std::span<const PlanDraw> draws, std::span<const PlanCro
             for (; noted < end; ++noted) {
                 const auto &draw = draws[noted];
                 const bool last = noted + 1 == end;
-                if (last || !same_span(draw.writes, draws[noted + 1].writes)) draw_uses.note_writes(draw.writes, noted + 1);
+                if (last || !same_span(draw.writes, draws[noted + 1].writes))
+                    draw_uses.note_writes(draw.writes, noted + 1);
                 if (last || !same_span(draw.reads, draws[noted + 1].reads)) draw_uses.note_reads(draw.reads, noted + 1);
             }
             at = std::min(at - 1, draw_uses.bound(crop));
@@ -162,7 +166,7 @@ inline void place_crops(std::span<const PlanDraw> draws, std::span<const PlanCro
 
 // Crops must come in recording order, with before_draw not decreasing. can_inline(attachment_idx, crop)
 // says whether the attachments of a Draws step can resolve that crop. Reuses plan's storage.
-template <class CanInline>
+template<class CanInline>
 void plan_submission(std::span<const PlanDraw> draws, std::span<const PlanCrop> crops, Plan &plan,
                      CanInline &&can_inline) {
     using namespace plan_detail;

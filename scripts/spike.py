@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Quick Linux experiment, one process per run. See docs/bench.md."""
+
 import argparse
 import json
 import os
@@ -25,9 +26,12 @@ def build(command, bundle):
             raise SystemExit(f"build exited {proc.returncode}: {command}")
     wall = time.monotonic() - start
     sections = subprocess.check_output(["size", "-A", bundle], text=True)
-    return dict(seconds=round(wall, 3), max_child_rss_kib=usage.ru_maxrss,
-                bytes=bundle.stat().st_size, text_bytes=int(
-                    re.search(r"^\.text\s+(\d+)", sections, re.M)[1]))
+    return dict(
+        seconds=round(wall, 3),
+        max_child_rss_kib=usage.ru_maxrss,
+        bytes=bundle.stat().st_size,
+        text_bytes=int(re.search(r"^\.text\s+(\d+)", sections, re.M)[1]),
+    )
 
 
 def phase(rows):
@@ -53,9 +57,10 @@ def run(args, cache):
     env = dict(os.environ, RECOMP_LATTE_FRAME_STATS="1")
     if args.cold:
         env["RECOMP_LATTE_CACHE_DIR"] = cache
-    with subprocess.Popen(command, env=env,
-                          stderr=subprocess.PIPE, stdout=sys.stderr, text=True,
-                          errors="replace", start_new_session=True) as proc:
+    with subprocess.Popen(
+        command, env=env, stderr=subprocess.PIPE, stdout=sys.stderr, text=True, errors="replace", start_new_session=True
+    ) as proc:
+
         def read():
             for line in proc.stderr:
                 if "Latte frame " in line:
@@ -85,10 +90,13 @@ def run(args, cache):
     if not rows:
         raise SystemExit("no timeline frames, check host build or retry with --verbose")
     # First flip has no preceding interval.
-    return dict(first_flip_s=round(rows[0][0], 3), loading_window_s=round(min(args.loading, rows[-1][0]), 3),
-                startup_stages=int(rows[0][1]["stages"]),
-                loading=phase([r for t, r in rows[1:] if t < args.loading]),
-                steady=phase([r for t, r in rows[1:] if t >= args.loading]))
+    return dict(
+        first_flip_s=round(rows[0][0], 3),
+        loading_window_s=round(min(args.loading, rows[-1][0]), 3),
+        startup_stages=int(rows[0][1]["stages"]),
+        loading=phase([r for t, r in rows[1:] if t < args.loading]),
+        steady=phase([r for t, r in rows[1:] if t >= args.loading]),
+    )
 
 
 def main():

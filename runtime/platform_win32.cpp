@@ -37,14 +37,16 @@ constexpr uint64_t kCommitChunk = 64 << 10;
 
 const LazyRange *lazy_range(uint64_t address) {
     for (const LazyRange &range : g_lazy)
-        if (address < range.end.load(std::memory_order_acquire) && address >= range.begin.load(std::memory_order_relaxed))
+        if (address < range.end.load(std::memory_order_acquire) &&
+            address >= range.begin.load(std::memory_order_relaxed))
             return &range;
     return nullptr;
 }
 
 LONG WINAPI on_lazy_fault(EXCEPTION_POINTERS *pointers) {
     const EXCEPTION_RECORD &record = *pointers->ExceptionRecord;
-    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2)
+        return EXCEPTION_CONTINUE_SEARCH;
     uint64_t address = record.ExceptionInformation[1];
     const LazyRange *range = lazy_range(address);
     if (!range) return EXCEPTION_CONTINUE_SEARCH;
@@ -172,7 +174,8 @@ static void locate_export(const void *address, Location &out) {
 bool bundle_code(const void *symbol, uintptr_t &begin, uintptr_t &end) {
     HMODULE module;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (const char *)symbol, &module) || module == GetModuleHandleW(nullptr))
+                            (const char *)symbol, &module) ||
+        module == GetModuleHandleW(nullptr))
         return false;
     const auto base = uintptr_t(module);
     auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
@@ -293,8 +296,9 @@ void exec(const std::string &path, char *const *arguments) {
     startup.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     std::vector<HANDLE> inherited{self};
     for (HANDLE handle : {startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput, startup.StartupInfo.hStdError})
-        if (handle && handle != INVALID_HANDLE_VALUE && std::find(inherited.begin(), inherited.end(), handle) == inherited.end()
-            && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+        if (handle && handle != INVALID_HANDLE_VALUE &&
+            std::find(inherited.begin(), inherited.end(), handle) == inherited.end() &&
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
             inherited.push_back(handle);
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
@@ -306,10 +310,10 @@ void exec(const std::string &path, char *const *arguments) {
     }
     setenv(kReplacedProcess, std::to_string((uintptr_t)self).c_str(), 1);
     PROCESS_INFORMATION started;
-    const bool ok = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
-                                              inherited.size() * sizeof(HANDLE), nullptr, nullptr)
-                    && CreateProcessA(path.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
-                                      nullptr, nullptr, &startup.StartupInfo, &started);
+    const bool ok = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                              inherited.data(), inherited.size() * sizeof(HANDLE), nullptr, nullptr) &&
+                    CreateProcessA(path.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                                   nullptr, nullptr, &startup.StartupInfo, &started);
     unsetenv(kReplacedProcess);
     DeleteProcThreadAttributeList(startup.lpAttributeList);
     CloseHandle(self);
@@ -392,13 +396,14 @@ int unwind(CONTEXT context, void **frames, int count) {
         }
         void *handler_data;
         DWORD64 establisher;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &handler_data, &establisher, nullptr);
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &handler_data, &establisher,
+                         nullptr);
     }
     return n;
 }
 
 void describe(Fault &fault, const EXCEPTION_RECORD &record, const CONTEXT &context) {
-    static const char *const names[] = {"r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    static const char *const names[] = {"r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
                                         "rdi", "rsi", "rbp", "rbx", "rdx", "rax", "rcx", "rsp"};
     const DWORD64 values[] = {context.R8,  context.R9,  context.R10, context.R11, context.R12, context.R13,
                               context.R14, context.R15, context.Rdi, context.Rsi, context.Rbp, context.Rbx,
@@ -434,8 +439,7 @@ void describe(Fault &fault, const EXCEPTION_RECORD &record, const CONTEXT &conte
     case EXCEPTION_FLT_INEXACT_RESULT:
         snprintf(text, size, "arithmetic exception at host address %p", record.ExceptionAddress);
         break;
-    default:
-        snprintf(text, size, "exception %08lX at host address %p", record.ExceptionCode, record.ExceptionAddress);
+    default: snprintf(text, size, "exception %08lX at host address %p", record.ExceptionCode, record.ExceptionAddress);
     }
 }
 
@@ -470,12 +474,15 @@ void install_crash_handlers(void (*on_fault)(const Fault &), void (*on_dump)()) 
     // The watchdog for exit_after starts now: a fault may come while another thread holds the loader
     // lock, which starting a thread waits for.
     g_report_started = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-    CreateThread(nullptr, 0, [](void *) -> DWORD {
-        WaitForSingleObject(g_report_started, INFINITE);
-        Sleep(g_report_seconds * 1000);
-        TerminateProcess(GetCurrentProcess(), 128 + 14); // as SIGALRM ends it on Linux
-        return 0;
-    }, nullptr, 0, nullptr);
+    CreateThread(
+        nullptr, 0,
+        [](void *) -> DWORD {
+            WaitForSingleObject(g_report_started, INFINITE);
+            Sleep(g_report_seconds * 1000);
+            TerminateProcess(GetCurrentProcess(), 128 + 14); // as SIGALRM ends it on Linux
+            return 0;
+        },
+        nullptr, 0, nullptr);
     SetUnhandledExceptionFilter(on_exception);
     signal(SIGABRT, on_abort);
     SetConsoleCtrlHandler(on_console, TRUE);

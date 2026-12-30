@@ -1,6 +1,7 @@
 """Run the commands in an environment variable, one per line, several at a time: run_cases.py JOBS VARIABLE.
 
 Each command's output is printed whole when it ends. Every command runs, also after a failure."""
+
 import concurrent.futures
 import os
 import subprocess

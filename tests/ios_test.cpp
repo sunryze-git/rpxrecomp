@@ -726,8 +726,8 @@ constexpr uint32_t kUnanswered = 0x7E7E7E7E;
 struct FsaMessage {
     uint32_t message, request, response, vectors, data;
     explicit FsaMessage(uint32_t n)
-        : message(0x10210000 + n * 0x4000), request(message + 0x100), response(message + 0x800), vectors(message + 0xC00),
-          data(message + 0x1000) {}
+        : message(0x10210000 + n * 0x4000), request(message + 0x100), response(message + 0x800),
+          vectors(message + 0xC00), data(message + 0x1000) {}
 
     // Submits the command under the runtime lock, as the system call does. Returns whether it was answered at once.
     bool submit(uint32_t command, int32_t handle, std::initializer_list<uint32_t> args, uint32_t buffer1 = 0,
@@ -789,7 +789,8 @@ struct FsaMessage {
 // Time for a thread to do what it should not.
 void linger() { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
 
-template <typename Condition> bool eventually(Condition condition) {
+template<typename Condition>
+bool eventually(Condition condition) {
     for (int i = 0; i < 2000 && !condition(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return condition();
 }
@@ -901,8 +902,7 @@ void test_fsa_answers_later() {
     CHECK(a.wait() == 4 && a.text(4) == "1111" && b.wait() == 4 && b.text(4) == "0123");
     CHECK(c.wait() == kFsaInvalidFile && d.wait() == 0 && e.wait() == kFsaInvalidFile);
     sched_enter();
-    CHECK((g_answered == std::vector{a.message, b.message, c.message, d.message, e.message, f.message,
-                                    g.message}));
+    CHECK((g_answered == std::vector{a.message, b.message, c.message, d.message, e.message, f.message, g.message}));
     sched_leave();
 }
 
@@ -930,7 +930,8 @@ void test_fsa_read_error() {
 }
 
 // Submits a request and returns once the worker is at the host's files for it.
-template <typename Submit> void submit_and_reach_host(Submit submit) {
+template<typename Submit>
+void submit_and_reach_host(Submit submit) {
     const int before = g_unlocks;
     CHECK(!submit());
     CHECK(eventually([&] { return g_unlocks > before; }));

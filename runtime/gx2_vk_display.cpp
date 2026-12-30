@@ -13,7 +13,9 @@ const std::optional<display::Filter> &forced_filter() {
         if (!text || !*text) return {};
         auto parsed = display::parse_filter(text);
         if (!parsed)
-            std::fprintf(stderr, "RECOMP_OUTPUT_FILTER=%s ignored: use nearest, bilinear, sharp-bilinear, bicubic or fsr\n", text);
+            std::fprintf(stderr,
+                         "RECOMP_OUTPUT_FILTER=%s ignored: use nearest, bilinear, sharp-bilinear, bicubic or fsr\n",
+                         text);
         return parsed;
     }();
     return filter;
@@ -45,7 +47,8 @@ const ForcedPicture &forced_picture() {
                 v[1] >= 0.5f && v[1] <= 1.5f && v[2] >= 0 && v[2] <= 2)
                 result.color = v;
             else
-                std::fprintf(stderr, "RECOMP_OUTPUT_COLOR=%s ignored: use brightness,contrast,saturation such as 1,1,1\n", text);
+                std::fprintf(
+                    stderr, "RECOMP_OUTPUT_COLOR=%s ignored: use brightness,contrast,saturation such as 1,1,1\n", text);
         }
         return result;
     }();
@@ -108,7 +111,7 @@ Display::Producer::~Producer() {
 
 void Display::prune_fronts() {
     uint64_t shown = selection.shown();
-    for (auto it = closed_producers.begin(); it != closed_producers.end(); ) {
+    for (auto it = closed_producers.begin(); it != closed_producers.end();) {
         if (*it != shown) {
             fronts.erase(*it);
             it = closed_producers.erase(it);
@@ -118,17 +121,19 @@ void Display::prune_fronts() {
     }
 }
 
-Display::Producer::Snapshot Display::Producer::capture(Scan &scan, const ImagePtr &from, VkExtent2D size, ImagePtr target) {
+Display::Producer::Snapshot Display::Producer::capture(Scan &scan, const ImagePtr &from, VkExtent2D size,
+                                                       ImagePtr target) {
     const auto format = size.width ? VK_FORMAT_R8G8B8A8_UNORM : from->format;
     if (!size.width) size = from->extent;
-    auto matches = [&](const ImagePtr &image) {
-        return image && same(image->extent, size) && image->format == format;
-    };
+    auto matches = [&](const ImagePtr &image) { return image && same(image->extent, size) && image->format == format; };
     if (!matches(target)) {
         target.reset();
         std::erase_if(scan.pool, [&](const ImagePtr &p) { return !matches(p) && p.use_count() == 1; });
         for (const auto &p : scan.pool) {
-            if (p.use_count() == 1 && matches(p)) { target = p; break; }
+            if (p.use_count() == 1 && matches(p)) {
+                target = p;
+                break;
+            }
         }
         if (!target) {
             target = std::make_shared<Image>(display.device, size, format);
@@ -140,14 +145,15 @@ Display::Producer::Snapshot Display::Producer::capture(Scan &scan, const ImagePt
         const auto [width, height] = size;
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        recorder.queue_image_access(from, range, src, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        recorder.queue_image_access(from, range, src, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                                    VK_ACCESS_2_TRANSFER_READ_BIT);
         recorder.image_access(target, range, dst, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         if (from->format == VK_FORMAT_R8G8B8A8_UNORM || from->format == VK_FORMAT_R8G8B8A8_SRGB) {
-            VkImageCopy copy{layer, {}, layer, {}, {width,height,1}};
+            VkImageCopy copy{layer, {}, layer, {}, {width, height, 1}};
             vkCmdCopyImage(recorder.commands(), from->handle, src, target->handle, dst, 1, &copy);
         } else {
-            VkImageBlit copy{layer, {{},{int(width),int(height),1}}, layer, {{},{int(width),int(height),1}}};
+            VkImageBlit copy{layer, {{}, {int(width), int(height), 1}}, layer, {{}, {int(width), int(height), 1}}};
             vkCmdBlitImage(recorder.commands(), from->handle, src, target->handle, dst, 1, &copy, VK_FILTER_NEAREST);
         }
     }
@@ -169,8 +175,8 @@ void Display::Producer::prepare_scans() {
 }
 
 void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native, VkExtent2D extent) {
-    if (!from || (output != display::kTv && output != display::kDrc) ||
-        extent.width > from->extent.width || extent.height > from->extent.height)
+    if (!from || (output != display::kTv && output != display::kDrc) || extent.width > from->extent.width ||
+        extent.height > from->extent.height)
         throw std::invalid_argument("invalid scan source or output");
     auto &scan = scans[output];
     if (!native.width) native = from->extent;
@@ -257,8 +263,13 @@ Display::Composition Display::composition(unsigned screens) const {
         const auto &image = frame.images[output];
         return image && image->extent.width > frame.native[output].width;
     };
-    return {tv, show_drc ? drc : ImagePtr{}, both ? arrangement.load() : display::Arrangement::Auto,
-            both && swap_screens, filter.load(), tv || drc, both ? gamepad_scale.load() : 1.0,
+    return {tv,
+            show_drc ? drc : ImagePtr{},
+            both ? arrangement.load() : display::Arrangement::Auto,
+            both && swap_screens,
+            filter.load(),
+            tv || drc,
+            both ? gamepad_scale.load() : 1.0,
             {antialias, sharpening, brightness, contrast, saturation},
             {supersampled(display::kTv), supersampled(display::kDrc)}};
 }
@@ -297,8 +308,9 @@ display::ScreenLayout Display::compose(const ImagePtr &to, const Composition &so
                                          source.arrangement, source.swapped, source.scale);
     recorder.clear(to, {0, 0, 0, 1});
     auto draw = [&](display::Output output, const ImagePtr &im, SDL_Rect r) {
-        if (im) output_filter.draw(recorder, im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}},
-                                   source.filter, source.picture, source.supersampled[output]);
+        if (im)
+            output_filter.draw(recorder, im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, source.filter,
+                               source.picture, source.supersampled[output]);
     };
     draw(display::kTv, source.tv, layout.tv);
     draw(display::kDrc, source.drc, layout.drc);

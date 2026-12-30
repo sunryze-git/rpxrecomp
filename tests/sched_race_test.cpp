@@ -15,9 +15,9 @@
 #include <thread>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
-#include "../runtime/threads.cpp"
 #include "../runtime/contexts.cpp"
 #include "../runtime/ppc_support.cpp"
+#include "../runtime/threads.cpp"
 #include "process_stubs.h"
 
 __thread Process *tls_process;
@@ -29,10 +29,11 @@ static_assert(std::atomic<const char *>::is_always_lock_free);
 std::atomic<int> g_failures;
 void failed(int line, const char *what) {
     if (g_failures++ < 20)
-        fprintf(stderr, "sched_race_test.cpp:%d: %s: failed: %s\n", line, g_phase.load(std::memory_order_relaxed), what);
+        fprintf(stderr, "sched_race_test.cpp:%d: %s: failed: %s\n", line, g_phase.load(std::memory_order_relaxed),
+                what);
 }
-#define CHECK(condition) \
-    do { \
+#define CHECK(condition)                                \
+    do {                                                \
         if (!(condition)) failed(__LINE__, #condition); \
     } while (0)
 
@@ -45,7 +46,7 @@ void watchdog(int) {
     _exit(1);
 }
 
-std::vector<Process *> g_live; // under the runtime lock
+std::vector<Process *> g_live;  // under the runtime lock
 constexpr uint64_t kNow = 1000; // guest time stands still, so a timer set for it is due
 } // namespace
 
@@ -204,11 +205,13 @@ struct Machine {
     for (;;) sched_wait(&key);
 }
 
-template <typename Predicate> void spin_until(Predicate done) {
+template<typename Predicate>
+void spin_until(Predicate done) {
     while (!done()) sched_yield();
 }
 
-template <typename Predicate> bool locked(Predicate test) {
+template<typename Predicate>
+bool locked(Predicate test) {
     sched_enter();
     const bool result = test();
     sched_leave();
@@ -357,12 +360,8 @@ void interrupt_core(PPCContext *c) {
         } else {
             while (!done()) {
                 switch (rng() % 4) {
-                case 0:
-                    back_edge(c);
-                    break;
-                case 1:
-                    enable_interrupts(c);
-                    break;
+                case 0: back_edge(c); break;
+                case 1: enable_interrupts(c); break;
                 case 2: {
                     st32(core_word(core, kWordEnabled), 0);
                     const size_t before = state.taken(core);
@@ -387,7 +386,8 @@ void interrupt_core(PPCContext *c) {
         // Nothing is left behind, also after an idle poll took an ICI and left the word set.
         enable_interrupts(c);
         CHECK(!pending_word(core) && interrupts_enabled(core));
-        CHECK(locked([&] { return !kernel_core.pending && kernel_core.ipc_done.empty() && kernel_core.signals.empty(); }));
+        CHECK(locked(
+            [&] { return !kernel_core.pending && kernel_core.ipc_done.empty() && kernel_core.signals.empty(); }));
         CHECK(c->r[1] == core_stack(core));
         st32(core_word(core, kWordEnabled), 0);
         state.barrier.arrive_and_wait();
@@ -863,9 +863,7 @@ void timeout_waiter(PPCContext *c) {
     if (core == 0) {
         kernel::wait_event(c, &g_timeouts->keys[0], 10 * kTicksPerSecond);
     } else {
-        const auto asleep = [] {
-            return g_waiter_map.contains(&g_timer_key) && g_event_next_deadline != UINT64_MAX;
-        };
+        const auto asleep = [] { return g_waiter_map.contains(&g_timer_key) && g_event_next_deadline != UINT64_MAX; };
         while (!asleep()) {
             sched_leave();
             sched_yield();

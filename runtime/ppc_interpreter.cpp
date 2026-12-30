@@ -61,19 +61,34 @@ bool memory_op(PPCContext *c, uint32_t op, uint32_t d, uint32_t a, uint32_t addr
     const uint32_t ea = ppc_ea(c, address);
     uint32_t &r = c->r[d];
     switch (op) {
-    case 32: case 33: r = ld32(ea); break;
-    case 34: case 35: r = ld8(ea); break;
-    case 36: case 37: st32(ea, r); break;
-    case 38: case 39: st8(ea, r); break;
-    case 40: case 41: r = ld16(ea); break;
-    case 42: case 43: r = uint32_t(int16_t(ld16(ea))); break;
-    case 44: case 45: st16(ea, r); break;
-    case 46: for (uint32_t n = d; n < 32; n++) c->r[n] = ld32(ea + 4 * (n - d)); return true;
-    case 47: for (uint32_t n = d; n < 32; n++) st32(ea + 4 * (n - d), c->r[n]); return true;
-    case 48: case 49: c->f[d] = c->p1[d] = ldf32(ea); break;
-    case 50: case 51: c->f[d] = ldf64(ea); break;
-    case 52: case 53: stf32(ea, c->f[d]); break;
-    case 54: case 55: stf64(ea, c->f[d]); break;
+    case 32:
+    case 33: r = ld32(ea); break;
+    case 34:
+    case 35: r = ld8(ea); break;
+    case 36:
+    case 37: st32(ea, r); break;
+    case 38:
+    case 39: st8(ea, r); break;
+    case 40:
+    case 41: r = ld16(ea); break;
+    case 42:
+    case 43: r = uint32_t(int16_t(ld16(ea))); break;
+    case 44:
+    case 45: st16(ea, r); break;
+    case 46:
+        for (uint32_t n = d; n < 32; n++) c->r[n] = ld32(ea + 4 * (n - d));
+        return true;
+    case 47:
+        for (uint32_t n = d; n < 32; n++) st32(ea + 4 * (n - d), c->r[n]);
+        return true;
+    case 48:
+    case 49: c->f[d] = c->p1[d] = ldf32(ea); break;
+    case 50:
+    case 51: c->f[d] = ldf64(ea); break;
+    case 52:
+    case 53: stf32(ea, c->f[d]); break;
+    case 54:
+    case 55: stf64(ea, c->f[d]); break;
     default: return false;
     }
     if (op & 1) c->r[a] = address;
@@ -87,20 +102,62 @@ bool arithmetic_op(PPCContext *c, Insn i) {
     uint32_t result;
     bool overflow;
     switch (i.xo() & 0x1FF) {
-    case 8: result = subfc_(&c->ca, a, b); overflow = add_overflow_(~a, b, 1); break;
-    case 10: result = addc_(&c->ca, a, b); overflow = add_overflow_(a, b, 0); break;
-    case 40: result = b - a; overflow = add_overflow_(~a, b, 1); break;
-    case 104: result = 0u - a; overflow = a == 0x80000000u; break;
-    case 136: result = adde_(&c->ca, ~a, b); overflow = add_overflow_(~a, b, carry); break;
-    case 138: result = adde_(&c->ca, a, b); overflow = add_overflow_(a, b, carry); break;
-    case 200: result = adde_(&c->ca, ~a, 0); overflow = add_overflow_(~a, 0, carry); break;
-    case 202: result = adde_(&c->ca, a, 0); overflow = add_overflow_(a, 0, carry); break;
-    case 232: result = adde_(&c->ca, ~a, UINT32_MAX); overflow = add_overflow_(~a, UINT32_MAX, carry); break;
-    case 234: result = adde_(&c->ca, a, UINT32_MAX); overflow = add_overflow_(a, UINT32_MAX, carry); break;
-    case 235: result = a * b; overflow = word_overflow_(int64_t(int32_t(a)) * int32_t(b)); break;
-    case 266: result = a + b; overflow = add_overflow_(a, b, 0); break;
-    case 459: result = divwu_(a, b); overflow = b == 0; break;
-    case 491: result = divw_(a, b); overflow = b == 0 || (a == 0x80000000u && b == UINT32_MAX); break;
+    case 8:
+        result = subfc_(&c->ca, a, b);
+        overflow = add_overflow_(~a, b, 1);
+        break;
+    case 10:
+        result = addc_(&c->ca, a, b);
+        overflow = add_overflow_(a, b, 0);
+        break;
+    case 40:
+        result = b - a;
+        overflow = add_overflow_(~a, b, 1);
+        break;
+    case 104:
+        result = 0u - a;
+        overflow = a == 0x80000000u;
+        break;
+    case 136:
+        result = adde_(&c->ca, ~a, b);
+        overflow = add_overflow_(~a, b, carry);
+        break;
+    case 138:
+        result = adde_(&c->ca, a, b);
+        overflow = add_overflow_(a, b, carry);
+        break;
+    case 200:
+        result = adde_(&c->ca, ~a, 0);
+        overflow = add_overflow_(~a, 0, carry);
+        break;
+    case 202:
+        result = adde_(&c->ca, a, 0);
+        overflow = add_overflow_(a, 0, carry);
+        break;
+    case 232:
+        result = adde_(&c->ca, ~a, UINT32_MAX);
+        overflow = add_overflow_(~a, UINT32_MAX, carry);
+        break;
+    case 234:
+        result = adde_(&c->ca, a, UINT32_MAX);
+        overflow = add_overflow_(a, UINT32_MAX, carry);
+        break;
+    case 235:
+        result = a * b;
+        overflow = word_overflow_(int64_t(int32_t(a)) * int32_t(b));
+        break;
+    case 266:
+        result = a + b;
+        overflow = add_overflow_(a, b, 0);
+        break;
+    case 459:
+        result = divwu_(a, b);
+        overflow = b == 0;
+        break;
+    case 491:
+        result = divw_(a, b);
+        overflow = b == 0 || (a == 0x80000000u && b == UINT32_MAX);
+        break;
     default: return false;
     }
     if (i.xo() & 0x200) {
@@ -140,7 +197,9 @@ bool extended_op(PPCContext *c, Insn i, uint32_t pc) {
     };
     switch (i.xo()) {
     case 0: c->cr[i.crf()] = cmps_(a, b) | c->so; return true;
-    case 4: if (tw_(i.d(), a, b)) ppc_trap(c, pc); return true;
+    case 4:
+        if (tw_(i.d(), a, b)) ppc_trap(c, pc);
+        return true;
     case 11: return store(d, uint32_t(uint64_t(a) * b >> 32));
     case 19: d = mfcr_(c->cr[0], c->cr[1], c->cr[2], c->cr[3], c->cr[4], c->cr[5], c->cr[6], c->cr[7]); return true;
     case 20: d = lwarx_(c, ppc_ea(c, address)); return true;
@@ -149,7 +208,12 @@ bool extended_op(PPCContext *c, Insn i, uint32_t pc) {
     case 26: return store(a, cntlzw_(s));
     case 28: return store(a, s & b);
     case 32: c->cr[i.crf()] = cmpl_(a, b) | c->so; return true;
-    case 54: case 86: case 246: case 278: case 470: case 982: return true; // cache hints and flushes
+    case 54:
+    case 86:
+    case 246:
+    case 278:
+    case 470:
+    case 982: return true; // cache hints and flushes
     case 55: return memory(33);
     case 60: return store(a, s & ~b);
     case 75: return store(d, uint32_t(int64_t(int32_t(a)) * int32_t(b) >> 32));
@@ -224,7 +288,10 @@ bool float_op(PPCContext *c, Insn i) {
     case 20: result = a - b; break;
     case 21: result = a + b; break;
     case 22: result = sqrt(b); break;
-    case 24: result = 1.0 / b; arithmetic = single; break;
+    case 24:
+        result = 1.0 / b;
+        arithmetic = single;
+        break;
     case 25: result = a * m; break;
     case 28: result = ppc_fma_(a, m, -b); break;
     case 29: result = ppc_fma_(a, m, b); break;
@@ -239,7 +306,8 @@ bool float_op(PPCContext *c, Insn i) {
         return false;
     } else {
         switch (i.xo()) {
-        case 0: case 32: c->cr[i.crf()] = scalar_fcmp_(c, a, b); break;
+        case 0:
+        case 32: c->cr[i.crf()] = scalar_fcmp_(c, a, b); break;
         case 12: d = c->p1[i.d()] = double(float(b)); break;
         case 14: d = fctiw_(b); break;
         case 15: d = fctiwz_(b); break;
@@ -289,7 +357,9 @@ bool execute(PPCContext *c, Insn i, uint32_t pc) {
         return true;
     };
     switch (i.op()) {
-    case 3: if (tw_(i.d(), a, i.simm())) ppc_trap(c, pc); return true;
+    case 3:
+        if (tw_(i.d(), a, i.simm())) ppc_trap(c, pc);
+        return true;
     case 7: d = a * i.simm(); return true;
     case 8: d = subfc_(&c->ca, a, i.simm()); return true;
     case 10: c->cr[i.crf()] = cmpl_(a, i.uimm()) | c->so; return true;
@@ -310,7 +380,8 @@ bool execute(PPCContext *c, Insn i, uint32_t pc) {
     case 28: record_cr0(c, a = d & i.uimm()); return true;
     case 29: record_cr0(c, a = d & high); return true;
     case 31: return extended_op(c, i, pc);
-    case 59: case 63: return float_op(c, i);
+    case 59:
+    case 63: return float_op(c, i);
     default: return memory_op(c, i.op(), i.d(), i.a(), base + i.simm());
     }
 }
@@ -381,8 +452,10 @@ void ppc_interpret(PPCContext *c, uint32_t pc, uint32_t area, uint32_t area_size
         // A frame within the area can leave through the same epilogue, and code called back from the area
         // has its caller there, so both are the caller's return only at its stack pointer.
         const bool outside = target - area >= area_size;
-        if (target == caller ? outside || c->r[1] == stack : outside && c->r[1] == stack && same_exit(target, caller)) return;
-        if (outside && c->r[1] > stack) fatal("generated code at %08X returns to %08X, past its caller at %08X", pc, target, caller);
+        if (target == caller ? outside || c->r[1] == stack : outside && c->r[1] == stack && same_exit(target, caller))
+            return;
+        if (outside && c->r[1] > stack)
+            fatal("generated code at %08X returns to %08X, past its caller at %08X", pc, target, caller);
         pc = target;
     }
 }

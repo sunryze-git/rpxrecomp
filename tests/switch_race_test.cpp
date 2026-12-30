@@ -21,9 +21,9 @@
 #include <thread>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
-#include "../runtime/threads.cpp"
 #include "../runtime/contexts.cpp"
 #include "../runtime/ppc_support.cpp"
+#include "../runtime/threads.cpp"
 // The kernel copies the 64 MiB bucket on each handover. A page of it is enough here. kError is also
 // an OSContext offset in contexts.cpp.
 constexpr uint32_t kTestBucketSize = 0x1000;
@@ -43,10 +43,11 @@ static_assert(std::atomic<const char *>::is_always_lock_free);
 std::atomic<int> g_failures;
 void failed(int line, const char *what) {
     if (g_failures++ < 20)
-        fprintf(stderr, "switch_race_test.cpp:%d: %s: failed: %s\n", line, g_phase.load(std::memory_order_relaxed), what);
+        fprintf(stderr, "switch_race_test.cpp:%d: %s: failed: %s\n", line, g_phase.load(std::memory_order_relaxed),
+                what);
 }
-#define CHECK(condition) \
-    do { \
+#define CHECK(condition)                                \
+    do {                                                \
         if (!(condition)) failed(__LINE__, #condition); \
     } while (0)
 
@@ -125,11 +126,13 @@ uint32_t stack_top(uint32_t n) { return kStacks + n * 0x1000 + 0xF00; }
 
 void set_enabled(uint32_t core, bool enabled) { st32(core_word(core, kWordEnabled), enabled); }
 
-template <typename Predicate> void spin_until(Predicate done) {
+template<typename Predicate>
+void spin_until(Predicate done) {
     while (!done()) sched_yield();
 }
 
-template <typename Predicate> bool locked(Predicate test) {
+template<typename Predicate>
+bool locked(Predicate test) {
     sched_enter();
     const bool result = test();
     sched_leave();
@@ -138,7 +141,8 @@ template <typename Predicate> bool locked(Predicate test) {
 
 std::atomic<uint64_t> g_calls; // system calls so far, by which power-off picks its moment
 
-uint32_t system_call(PPCContext *c, uint32_t number, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0) {
+uint32_t system_call(PPCContext *c, uint32_t number, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0,
+                     uint32_t a3 = 0) {
     g_calls++;
     c->r[0] = number;
     c->r[3] = a0;
@@ -298,7 +302,8 @@ void wake(PPCContext *c, uint32_t core) {
 }
 
 // Takes the next entry of a queue that the calling thread waits on.
-template <typename T> T take(PPCContext *c, std::deque<T> &queue) {
+template<typename T>
+T take(PPCContext *c, std::deque<T> &queue) {
     for (;;) {
         sched_enter();
         if (!queue.empty()) {
@@ -498,11 +503,8 @@ void open_home(PPCContext *c, HomeAction action) {
         open_home(c, kResumeGame);
         on_all_cores(c, Job::Release, game / kEndings % 2);
         break;
-    case kRelaunches:
-        launch_and_exit(c, kGameTitle);
-    default:
-        on_all_cores(c, Job::Loop, true);
-        break;
+    case kRelaunches: launch_and_exit(c, kGameTitle);
+    default: on_all_cores(c, Job::Loop, true); break;
     }
     exit_title(c);
 }

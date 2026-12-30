@@ -110,7 +110,7 @@ private:
         std::string path; // empty: memory only
         UcXml document;
         bool loaded = false;
-        bool present = false; // the document holds a root element
+        bool present = false;  // the document holds a root element
         bool defaulted = true; // items the file lacks read as their factory default
         // The file as last read or written here. IOSU's own UC writes the same files.
         Stamp stamp;

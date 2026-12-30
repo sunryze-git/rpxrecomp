@@ -591,14 +591,10 @@ void test_nssl(int32_t handle) {
         bool expired, success;
     };
     const Case cases[] = {
-        {External, 7, "localhost", false, true},
-        {Group, 7, "localhost", false, true},
-        {None, 2, "localhost", false, false},
-        {None, 0, "localhost", false, true},
-        {External, 1, "wrong.test", false, true},
-        {External, 3, "wrong.test", false, false},
-        {External, 3, "localhost", true, true},
-        {External, 7, "localhost", true, false},
+        {External, 7, "localhost", false, true},  {Group, 7, "localhost", false, true},
+        {None, 2, "localhost", false, false},     {None, 0, "localhost", false, true},
+        {External, 1, "wrong.test", false, true}, {External, 3, "wrong.test", false, false},
+        {External, 3, "localhost", true, true},   {External, 7, "localhost", true, false},
     };
     const char *setting = getenv("RECOMP_NSSL_VERIFY");
     bool override_verify = setting && !strcmp(setting, "0");
@@ -860,8 +856,8 @@ void test_window(int32_t handle) {
 
 // The profiles through /dev/net/ifmgr/ncl as netconf builds its requests, and in NETCfg<n>.xml.
 void test_ncl() {
-    constexpr uint32_t kGetStartup = 8, kSetStartup = 9, kNvRead = 7, kNvWrite = 0x1D, kProfileState = 0x1B, kDelete = 0x15,
-                       kIfState = 0x14, kAssignedAddress = 0x16;
+    constexpr uint32_t kGetStartup = 8, kSetStartup = 9, kNvRead = 7, kNvWrite = 0x1D, kProfileState = 0x1B,
+                       kDelete = 0x15, kIfState = 0x14, kAssignedAddress = 0x16;
     int32_t ncl = open_device("/dev/net/ifmgr/ncl");
     CHECK(ncl >= 0);
     bool connected = net::connected();

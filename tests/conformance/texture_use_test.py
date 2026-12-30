@@ -17,7 +17,7 @@ class TextureUseTest(unittest.TestCase):
 
     def test_unordered_and_large_deltas(self):
         raw, packed, lookup = control()
-        for word, small in ((f32(0.001), True), (f32(0.01), False), (0x7fc00001, False)):
+        for word, small in ((f32(0.001), True), (f32(0.01), False), (0x7FC00001, False)):
             row = measure(control(), ((word,) + raw[1:], packed, lookup))
             self.assertEqual(row["within_byte"], small)
             self.assertEqual(row["raw_differences"], 1)
@@ -29,8 +29,19 @@ class TextureUseTest(unittest.TestCase):
     def test_every_config_must_match(self):
         raw, packed, lookup = control()
         stats = measure(control(), ((f32(0.001),) + raw[1:], packed, lookup))
-        rows = [dict(suite="tex", index=4, name="sample", category="test", config=cfg,
-                     diagnostic=False, raw_changed=False, **stats) for cfg in CONFIGS]
+        rows = [
+            dict(
+                suite="tex",
+                index=4,
+                name="sample",
+                category="test",
+                config=cfg,
+                diagnostic=False,
+                raw_changed=False,
+                **stats,
+            )
+            for cfg in CONFIGS
+        ]
 
         def verdict():
             return next(summarize(rows))["verdict"]

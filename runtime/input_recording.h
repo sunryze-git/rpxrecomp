@@ -57,7 +57,9 @@ public:
                 ++replayed;
             } else {
                 log_line("the input replay ended after %u reads%s", replayed,
-                         ferror(in.get()) ? ": cannot read the file" : bytes ? ": the last sample is cut off" : "");
+                         ferror(in.get()) ? ": cannot read the file"
+                         : bytes          ? ": the last sample is cut off"
+                                          : "");
                 in.reset();
             }
         }

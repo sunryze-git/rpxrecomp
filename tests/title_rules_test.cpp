@@ -1,6 +1,6 @@
 // What the rules of title_rules.h let a locked title do in a made-up storage, and what they do not.
-#include "title_rules.h"
 #include "runtime.h"
+#include "title_rules.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -35,15 +35,18 @@ int main() {
         std::printf("title_rules_test: SKIP: %s\n", problem.c_str());
         return 0;
     }
-    for (const char *name : {"RECOMP_CRASH_DIR", "RECOMP_SHOT_DIR", "RECOMP_DUMP_DIR", "RECOMP_SYSTEM_LIBS", "RECOMP_FW_IMG", "XDG_STATE_HOME",
-                             "CAFE_PACKAGE_ROOT", "RECOMP_NETWORK"})
+    for (const char *name : {"RECOMP_CRASH_DIR", "RECOMP_SHOT_DIR", "RECOMP_DUMP_DIR", "RECOMP_SYSTEM_LIBS",
+                             "RECOMP_FW_IMG", "XDG_STATE_HOME", "CAFE_PACKAGE_ROOT", "RECOMP_NETWORK"})
         unsetenv(name);
     char name[] = "/tmp/cafe-rules-XXXXXX";
-    const fs::path base = mkdtemp(name), nand = base / "nand", build = base / "cache/rpxrecomp", programs = build / "programs";
+    const fs::path base = mkdtemp(name), nand = base / "nand", build = base / "cache/rpxrecomp",
+                   programs = build / "programs";
     fs::current_path(base); // in a checkout, logs go to its build folder
     setenv("HOME", base.c_str(), 1);
     setenv("RECOMP_PPC_LOG", (base / "ppc.log").c_str(), 1);
-    const std::string game("\x7f" "ELF\x01\x02\x01\0\0\0\0\0\0\0\0\0\0\x02\0\x14", 20);
+    const std::string game("\x7f"
+                           "ELF\x01\x02\x01\0\0\0\0\0\0\0\0\0\0\x02\0\x14",
+                           20);
     write_file(base / "private");
     write_file(base / "games/game.rpx", game);
     write_file(base / "drive/00001234/content/level");
@@ -52,8 +55,8 @@ int main() {
     write_file(base / "downloads/homebrew.so");
     // Opening the pipe would wait for a writer.
     mkfifo((base / "pipe").c_str(), 0600);
-    write_file(base / "downloads/homebrew.sources", std::string(64, '0') + "  " + (base / "private").string() + "\n" + std::string(64, '0') + "  " +
-                                                        (base / "pipe").string() + "\n");
+    write_file(base / "downloads/homebrew.sources", std::string(64, '0') + "  " + (base / "private").string() + "\n" +
+                                                        std::string(64, '0') + "  " + (base / "pipe").string() + "\n");
     // Beside the downloads, where a bundle's own code folder can be.
     write_file(base / "code/library.rpl", game);
     write_file(base / "code/project/key");
@@ -66,8 +69,8 @@ int main() {
     write_file(build / "iosu/iosu.so");
     write_file(build / "iosu/iosu.sources", std::string(64, '0') + "  " + (base / "firmware").string() + "\n");
     write_file(programs / "one/one.so");
-    write_file(programs / "one/one.sources", std::string(64, '0') + "  " + (base / "games/game.rpx").string() + "\n" + std::string(64, '0') + "  " +
-                                                 (base / "private").string() + "\n");
+    write_file(programs / "one/one.sources", std::string(64, '0') + "  " + (base / "games/game.rpx").string() + "\n" +
+                                                 std::string(64, '0') + "  " + (base / "private").string() + "\n");
     write_file(nand / "nand.json");
     write_file(nand / "mods/one/mod.so");
     write_file(nand / "mlc/usr/title/00050000/00005678/code/two.rpx");
@@ -88,26 +91,37 @@ int main() {
     std::fflush(nullptr);
     if (const pid_t child = fork(); !child) {
         configure_driver_cache(folders.shader_cache);
-        if (const std::string error = isolation::lock(title_rules(folders)); !error.empty()) expect(false, "no lock: " + error);
-        for (const fs::path &path : {nand / "nand.json", nand / "mods/one/mod.so", nand / "mlc/usr/title/00050000/00005678/code/two.rpx",
-                                     nand / "mlc/usr/title/00050000/00001234/content/level", nand / "slc/title/00050010/1000400a/code/coreinit.rpl",
-                                     programs / "one/one.so", base / "games/game.rpx", base / "firmware", base / "downloads/homebrew.so",
-                                     base / "downloads/homebrew.sources", base / "downloads/homebrew.rpx", base / "code/library.rpl"}) {
+        if (const std::string error = isolation::lock(title_rules(folders)); !error.empty())
+            expect(false, "no lock: " + error);
+        for (const fs::path &path :
+             {nand / "nand.json", nand / "mods/one/mod.so", nand / "mlc/usr/title/00050000/00005678/code/two.rpx",
+              nand / "mlc/usr/title/00050000/00001234/content/level",
+              nand / "slc/title/00050010/1000400a/code/coreinit.rpl", programs / "one/one.so", base / "games/game.rpx",
+              base / "firmware", base / "downloads/homebrew.so", base / "downloads/homebrew.sources",
+              base / "downloads/homebrew.rpx", base / "code/library.rpl"}) {
             expect(reads(path), "cannot read " + path.string());
             expect(!writes(path), "can write " + path.string());
         }
-        for (const fs::path &path : {nand / "mlc/usr/Save/00050000/new", nand / "mlc/usr/boss/new", nand / "mlc/sys/config/new", nand / "slc/proc/new",
-                                     nand / "slccmpt/new", nand / "ram/new", nand / "clock", nand / ".lock", build / "latte/new", build / "latte/vulkan/driver/new",
-                                     base / "ppc.log", base / "traces/new", base / ".local/state/rpxrecomp/logs/new"})
+        for (const fs::path &path :
+             {nand / "mlc/usr/Save/00050000/new", nand / "mlc/usr/boss/new", nand / "mlc/sys/config/new",
+              nand / "slc/proc/new", nand / "slccmpt/new", nand / "ram/new", nand / "clock", nand / ".lock",
+              build / "latte/new", build / "latte/vulkan/driver/new", base / "ppc.log", base / "traces/new",
+              base / ".local/state/rpxrecomp/logs/new"})
             expect(writes(path), "cannot write " + path.string());
-        for (const fs::path &path : {base / "private", base / "downloads/letter", base / "code/project/key", base / "vol/letter"}) expect(!reads(path), "can read " + path.string());
-        for (const fs::path &path : {base / "new", base / "downloads/new", nand / "new", nand / "mods/new", nand / "mlc/new", nand / "mlc/usr/new",
-                                     nand / "mlc/usr/title/new", nand / "slc/title/new", build / "new", programs / "new", programs / "one/new"})
+        for (const fs::path &path :
+             {base / "private", base / "downloads/letter", base / "code/project/key", base / "vol/letter"})
+            expect(!reads(path), "can read " + path.string());
+        for (const fs::path &path : {base / "new", base / "downloads/new", nand / "new", nand / "mods/new",
+                                     nand / "mlc/new", nand / "mlc/usr/new", nand / "mlc/usr/title/new",
+                                     nand / "slc/title/new", build / "new", programs / "new", programs / "one/new"})
             expect(!writes(path), "can create " + path.string());
-        expect(!symlink((base / "private").c_str(), (nand / "ram/way-out").c_str()) && !reads(nand / "ram/way-out"), "a link in ram leads out");
-        expect(rename((nand / "ram/way-out").c_str(), (nand / "mlc/usr/Save/way-out").c_str()) != 0, "can move a link among saves");
+        expect(!symlink((base / "private").c_str(), (nand / "ram/way-out").c_str()) && !reads(nand / "ram/way-out"),
+               "a link in ram leads out");
+        expect(rename((nand / "ram/way-out").c_str(), (nand / "mlc/usr/Save/way-out").c_str()) != 0,
+               "can move a link among saves");
         expect(!fs::exists(nand / "mlc/usr/save"), "made a second save folder");
-        expect(std::string(getenv("MESA_SHADER_CACHE_DIR")).starts_with(build.string()), "the driver keeps its own cache");
+        expect(std::string(getenv("MESA_SHADER_CACHE_DIR")).starts_with(build.string()),
+               "the driver keeps its own cache");
         _exit(failures != 0);
     } else {
         int status = 0;

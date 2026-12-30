@@ -100,11 +100,17 @@ const std::vector<Entry> &entries() {
             {"maskLast", "debug", 0, 0, 100000, "graphics.maskLast"},
         };
         // The keyboard's defaults are the host's (kKeyBindings in display_controls.h).
-        const struct { const char *name; int key; } keys[] = {
-            {"bind.a", Qt::Key_Z}, {"bind.b", Qt::Key_X}, {"bind.x", Qt::Key_A}, {"bind.y", Qt::Key_S},
-            {"bind.up", Qt::Key_Up}, {"bind.down", Qt::Key_Down}, {"bind.left", Qt::Key_Left},
-            {"bind.right", Qt::Key_Right}, {"bind.l", Qt::Key_Q}, {"bind.r", Qt::Key_W}, {"bind.zl", Qt::Key_E},
-            {"bind.zr", Qt::Key_R}, {"bind.plus", Qt::Key_Return}, {"bind.minus", Qt::Key_Backspace},
+        const struct {
+            const char *name;
+            int key;
+        } keys[] = {
+            {"bind.a", Qt::Key_Z},         {"bind.b", Qt::Key_X},
+            {"bind.x", Qt::Key_A},         {"bind.y", Qt::Key_S},
+            {"bind.up", Qt::Key_Up},       {"bind.down", Qt::Key_Down},
+            {"bind.left", Qt::Key_Left},   {"bind.right", Qt::Key_Right},
+            {"bind.l", Qt::Key_Q},         {"bind.r", Qt::Key_W},
+            {"bind.zl", Qt::Key_E},        {"bind.zr", Qt::Key_R},
+            {"bind.plus", Qt::Key_Return}, {"bind.minus", Qt::Key_Backspace},
             {"bind.home", Qt::Key_H},
         };
         for (const auto &key : keys) result.push_back({key.name, "keyboard", key.key, 0, Qt::Key_unknown, key.name});
@@ -121,7 +127,8 @@ const Entry *find(const QString &name) {
 
 // The settings that a game can have its own value for.
 bool perGame(const QString &name) {
-    static const QStringList names{"rendererMode", "resolutionScale", "exactMultiplyAdd", "fastShaderMath", "gamepad", "motion"};
+    static const QStringList names{"rendererMode",   "resolutionScale", "exactMultiplyAdd",
+                                   "fastShaderMath", "gamepad",         "motion"};
     return names.contains(name);
 }
 
@@ -139,9 +146,7 @@ QStringList &exported() {
 
 QString path(const Entry &entry) { return QString("%1/%2").arg(entry.group, entry.name); }
 
-bool reservedKey(int key) {
-    return key == Qt::Key_Escape || key == Qt::Key_F3 || key == Qt::Key_F11;
-}
+bool reservedKey(int key) { return key == Qt::Key_Escape || key == Qt::Key_F3 || key == Qt::Key_F11; }
 
 // A color as six hex digits after a #, or empty if the text is not one.
 QString color(const QString &text) {
@@ -183,7 +188,8 @@ void Preferences::setHost(const CafeUiHost *value) { host = value; }
 Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "cafe") {
     // Sharp scaling became the Nearest filter.
     if (settings.contains("display/sharp")) {
-        if (!settings.contains("display/scaling")) settings.setValue("display/scaling", settings.value("display/sharp").toBool() ? 0 : 1);
+        if (!settings.contains("display/scaling"))
+            settings.setValue("display/scaling", settings.value("display/sharp").toBool() ? 0 : 1);
         settings.remove("display/sharp");
     }
     // The Discord application ID became built in.
@@ -207,7 +213,8 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
                 settings.setValue(path(entry), 0);
     }
     for (const char *gone : {"theme", "transparentMenu", "blur"}) settings.remove(QString("appearance/") + gone);
-    for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
+    for (const Entry &entry : entries())
+        current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
     settings.beginGroup("games");
     for (const QString &id : settings.childGroups()) {
@@ -246,7 +253,7 @@ double Preferences::capHeight(const QFont &font) { return QFontMetricsF(font).ca
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     exported().clear();
     restrict_guest_threads = qEnvironmentVariableIsSet("RECOMP_ISOLATION") ? qgetenv("RECOMP_ISOLATION") != "0"
-                                                                         : saved("isolation").toBool();
+                                                                           : saved("isolation").toBool();
     for (const Entry &entry : entries()) {
         if (!entry.env) continue;
         const QVariant value = savedFor({}, entry);
@@ -282,7 +289,8 @@ std::optional<QProcessEnvironment> Preferences::shaderEnvironment(const QString 
     const QString game = gameGroup(id.toLower());
     for (const Entry &entry : entries()) {
         if (!entry.env || env.contains(entry.env)) continue;
-        if (const QVariant value = savedFor(game, entry); value != entry.fallback) env.insert(entry.env, QString::fromUtf8(variable(entry, value)));
+        if (const QVariant value = savedFor(game, entry); value != entry.fallback)
+            env.insert(entry.env, QString::fromUtf8(variable(entry, value)));
     }
     // Compatibility mode turns off what the prepared shaders need.
     if (env.value("RECOMP_VK_DISABLE_OPTIONAL") == "1") return {};
@@ -292,8 +300,7 @@ std::optional<QProcessEnvironment> Preferences::shaderEnvironment(const QString 
 }
 
 void Preferences::sendVolume() {
-    const bool muted = current["muteAll"].toBool() ||
-                       (current["muteWhileMenu"].toBool() && menu_open) ||
+    const bool muted = current["muteAll"].toBool() || (current["muteWhileMenu"].toBool() && menu_open) ||
                        (current["muteInBackground"].toBool() && !app_active);
     host->setting(host->user, "volume", muted ? 0.0 : current["volume"].toDouble());
 }
@@ -314,8 +321,7 @@ void Preferences::send(const QString &name) {
         constexpr double placement[] = {1, 0, 2};
         return host->setting(host->user, "gamepad", placement[std::clamp(effective(name).toInt(), 0, 2)]);
     }
-    if (entry && entry->host_key)
-        host->setting(host->user, entry->host_key, effective(name).toDouble());
+    if (entry && entry->host_key) host->setting(host->user, entry->host_key, effective(name).toDouble());
 }
 
 void Preferences::set(const QString &key, const QVariant &value) {
@@ -393,8 +399,8 @@ void Preferences::setEffective(const QString &key, const QVariant &value) {
 
 void Preferences::reset(const QString &group) {
     // Saved with the group, but not shown with it. The controllers' are in controllers.h.
-    static const QStringList apart{"network", "isolation", "asyncTrace", "deadzone", "trigger", "faces", "swapSticks", "invertLeftY",
-                                   "invertRightY"};
+    static const QStringList apart{"network", "isolation",  "asyncTrace",  "deadzone",    "trigger",
+                                   "faces",   "swapSticks", "invertLeftY", "invertRightY"};
     for (const Entry &entry : entries())
         if (group == entry.group && !apart.contains(entry.name)) set(entry.name, entry.fallback);
 }

@@ -1,5 +1,5 @@
-#include <stdbool.h>
 #include "screen.h"
+#include <stdbool.h>
 
 static OSThread thread;
 static unsigned char stack[32768] __attribute__((aligned(16)));
@@ -28,14 +28,17 @@ static int worker(int argc, const char **argv) {
     float pair[] = {argc * 1.25f, argc * -0.75f};
     __asm__ volatile("psq_l 0,0(%0),0,0\n"
                      "ps_add 0,0,0\n"
-                     "psq_st 0,0(%0),0,0" : : "b"(pair) : "fr0", "memory");
+                     "psq_st 0,0(%0),0,0"
+                     :
+                     : "b"(pair)
+                     : "fr0", "memory");
     return pair[0] == 25 && pair[1] == -15 ? 0 : 2;
 }
 
 int main(void) {
     int result = -1;
-    if (OSCreateThread(&thread, worker, 10, NULL, stack + sizeof(stack), sizeof(stack),
-                       16, OS_THREAD_ATTRIB_AFFINITY_ANY)) {
+    if (OSCreateThread(&thread, worker, 10, NULL, stack + sizeof(stack), sizeof(stack), 16,
+                       OS_THREAD_ATTRIB_AFFINITY_ANY)) {
         OSResumeThread(&thread);
         OSJoinThread(&thread, &result);
     }

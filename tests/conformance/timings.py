@@ -51,11 +51,19 @@ def summarize(base, folder, name, cfg, suite):
             continue
         start = i * 10
         # The first batch after initial use is an extra warm-up.
-        warm = [run[start + 2:start + 10] for run in runs]
+        warm = [run[start + 2 : start + 10] for run in runs]
         samples = [row for run in warm for row in run]
         gpu = [median(row[2] for row in run) for run in warm]
-        yield [name, i, case["name"], cfg, median(run[start][1] for run in runs),
-               *(median(col) for col in zip(*samples)), *gpu, 100 * (max(gpu) - min(gpu)) / median(gpu)]
+        yield [
+            name,
+            i,
+            case["name"],
+            cfg,
+            median(run[start][1] for run in runs),
+            *(median(col) for col in zip(*samples)),
+            *gpu,
+            100 * (max(gpu) - min(gpu)) / median(gpu),
+        ]
 
 
 def main():
@@ -71,15 +79,33 @@ def main():
             if not subset:
                 raise ValueError(f"{name}/{cfg}: no successful, unannotated cases")
             rows.extend(subset)
-            summary.append(dict(suite=name, config=cfg, cases=len(subset),
-                                excluded=len(suite["cases"]) - len(subset),
-                                gpu_us=median(r[7] for r in subset),
-                                record_us=median(r[5] for r in subset),
-                                median_run_spread_pct=median(r[-1] for r in subset)))
+            summary.append(
+                dict(
+                    suite=name,
+                    config=cfg,
+                    cases=len(subset),
+                    excluded=len(suite["cases"]) - len(subset),
+                    gpu_us=median(r[7] for r in subset),
+                    record_us=median(r[5] for r in subset),
+                    median_run_spread_pct=median(r[-1] for r in subset),
+                )
+            )
     with (args.folder / "timings.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["suite", "index", "case", "config", "first_wall_us",
-                         *(k + "_us" for k in METRICS), "gpu_1_us", "gpu_2_us", "gpu_3_us", "run_spread_pct"])
+        writer.writerow(
+            [
+                "suite",
+                "index",
+                "case",
+                "config",
+                "first_wall_us",
+                *(k + "_us" for k in METRICS),
+                "gpu_1_us",
+                "gpu_2_us",
+                "gpu_3_us",
+                "run_spread_pct",
+            ]
+        )
         writer.writerows(rows)
     (args.folder / "timings.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(len(rows), "case/configuration pairs")

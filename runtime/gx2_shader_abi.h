@@ -148,8 +148,8 @@ inline constexpr uint32_t kFetchDescOneW = 1u << 31;
 
 inline constexpr std::array<uint32_t, 64> kFetchFormatDescs = [] {
     std::array<uint32_t, 64> t{};
-    auto set = [&](uint32_t format, std::array<uint32_t, 4> widths, uint32_t lanes, FetchLaneKind kind,
-                   uint32_t bytes, uint32_t unit) {
+    auto set = [&](uint32_t format, std::array<uint32_t, 4> widths, uint32_t lanes, FetchLaneKind kind, uint32_t bytes,
+                   uint32_t unit) {
         uint32_t desc = 0;
         for (uint32_t k = 0; k < 4; ++k) desc |= ((k < lanes ? widths[k] : 1u) - 1u) << (5u * k);
         t[format] = desc | (lanes - 1u) << kFetchDescLanesShift | static_cast<uint32_t>(kind) << kFetchDescKindShift |
@@ -157,8 +157,8 @@ inline constexpr std::array<uint32_t, 64> kFetchFormatDescs = [] {
     };
     using enum FetchLaneKind;
     // Depth pairs and these reserved encodings return zero words regardless of number conversion.
-    for (uint32_t format : {0x00, 0x04, 0x11, 0x12, 0x13, 0x14, 0x21, 0x24,
-                            0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3F})
+    for (uint32_t format :
+         {0x00, 0x04, 0x11, 0x12, 0x13, 0x14, 0x21, 0x24, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3F})
         set(format, {32}, 1, Zero, 4, 4);
     set(0x01, {8}, 1, Int, 1, 1);
     set(0x02, {4, 4}, 2, Int, 1, 1);
@@ -277,13 +277,10 @@ inline constexpr uint32_t pack_fetch_format(uint32_t data_format, FetchNumFormat
                                             bool srf_no_zero = false,
                                             FetchIndexOffset index_offset = FetchIndexOffset::Natural) {
     return ((data_format & 0x3Fu) << kFetchDataFormatShift) |
-           ((static_cast<uint32_t>(num_format) & 0x3u) << kFetchNumFormatShift) |
-           (is_signed ? kFetchSignedBit : 0u) |
-           ((endian_mode & 0x3u) << kFetchEndianShift) |
-           (fetch_endian ? kFetchEndianEnableBit : 0u) |
+           ((static_cast<uint32_t>(num_format) & 0x3u) << kFetchNumFormatShift) | (is_signed ? kFetchSignedBit : 0u) |
+           ((endian_mode & 0x3u) << kFetchEndianShift) | (fetch_endian ? kFetchEndianEnableBit : 0u) |
            ((static_cast<uint32_t>(index_mode) & 0x3u) << kFetchIndexModeShift) |
-           (srf_no_zero ? kFetchSrfNoZeroBit : 0u) |
-           (static_cast<uint32_t>(index_offset) << kFetchIndexOffsetShift);
+           (srf_no_zero ? kFetchSrfNoZeroBit : 0u) | (static_cast<uint32_t>(index_offset) << kFetchIndexOffsetShift);
 }
 
 inline constexpr uint32_t normalize_fetch_selector(uint32_t raw) {
@@ -292,10 +289,8 @@ inline constexpr uint32_t normalize_fetch_selector(uint32_t raw) {
 }
 
 inline constexpr uint32_t pack_fetch_selectors(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
-    return (normalize_fetch_selector(s0) << 0) |
-           (normalize_fetch_selector(s1) << 3) |
-           (normalize_fetch_selector(s2) << 6) |
-           (normalize_fetch_selector(s3) << 9);
+    return (normalize_fetch_selector(s0) << 0) | (normalize_fetch_selector(s1) << 3) |
+           (normalize_fetch_selector(s2) << 6) | (normalize_fetch_selector(s3) << 9);
 }
 
 struct alignas(8) DeviceAddressWords {
@@ -306,8 +301,7 @@ struct alignas(8) DeviceAddressWords {
 };
 
 inline constexpr DeviceAddressWords make_bda(uint64_t address) {
-    return DeviceAddressWords{static_cast<uint32_t>(address & 0xFFFFFFFFull),
-                              static_cast<uint32_t>(address >> 32)};
+    return DeviceAddressWords{static_cast<uint32_t>(address & 0xFFFFFFFFull), static_cast<uint32_t>(address >> 32)};
 }
 
 struct alignas(8) PushConstants {
@@ -547,7 +541,8 @@ static_assert(offsetof(FetchRecord, divisor) == 20);
 static_assert(offsetof(FetchRecord, format) == 24);
 static_assert(offsetof(FetchRecord, selectors) == 28);
 
-static_assert(std::is_standard_layout_v<StreamCaptureJobRecord> && std::is_trivially_copyable_v<StreamCaptureJobRecord>);
+static_assert(std::is_standard_layout_v<StreamCaptureJobRecord> &&
+              std::is_trivially_copyable_v<StreamCaptureJobRecord>);
 static_assert(sizeof(StreamCaptureJobRecord) == kStreamCaptureJobStride && alignof(StreamCaptureJobRecord) == 16);
 static_assert(offsetof(StreamCaptureJobRecord, kernel_id) == 0);
 static_assert(offsetof(StreamCaptureJobRecord, version) == 4);
@@ -618,8 +613,8 @@ struct ViewClass {
     }
 
     constexpr uint32_t pack() const {
-        return uint32_t(dim) | (uint32_t(numeric) << 3) | (uint32_t(aspect) << 5) |
-               (uint32_t(msaa) << 7) | (uint32_t(cube_linear_gather) << 8) | (uint32_t(signed_rgb10) << 9) |
+        return uint32_t(dim) | (uint32_t(numeric) << 3) | (uint32_t(aspect) << 5) | (uint32_t(msaa) << 7) |
+               (uint32_t(cube_linear_gather) << 8) | (uint32_t(signed_rgb10) << 9) |
                (uint32_t(unorm_shadow_rrrr) << 10);
     }
 };
@@ -713,7 +708,7 @@ inline InlineBlocks inline_blocks(const StageCapabilities &caps) {
         if (!(caps.block_mask & (1u << i))) continue;
         const auto entries = caps.block_entries[i];
         if (entries == 4096) continue;
-        if (!entries || entries > limit-layout.vectors) return {};
+        if (!entries || entries > limit - layout.vectors) return {};
         layout.mask |= 1u << i;
         layout.vectors += entries;
     }
@@ -965,20 +960,13 @@ inline void append_caps(std::vector<uint32_t> &out, const StageCapabilities &c) 
     for (uint32_t e : c.block_entries) append_u32(out, e);
     append_u32(out, c.declared_varying_components);
     append_u32(out, c.built_in_components);
-    uint32_t flags = (c.uses_alu_constants ? 1u << 0 : 0u) |
-                     (c.uses_flow_constants ? 1u << 1 : 0u) |
-                     (c.uses_ring_read ? 1u << 2 : 0u) |
-                     (c.uses_vertex_id ? 1u << 3 : 0u) |
-                     (c.uses_instance_id ? 1u << 4 : 0u) |
-                     (c.uses_frag_coord ? 1u << 5 : 0u) |
-                     (c.uses_frag_depth ? 1u << 6 : 0u) |
-                     (c.uses_discard ? 1u << 7 : 0u) |
-                     (c.uses_sample_shading ? 1u << 8 : 0u) |
-                     (c.uses_dual_source_blend ? 1u << 9 : 0u) |
-                     (c.uses_non_uniform_indexing ? 1u << 10 : 0u) |
-                     (c.uses_clip_distance ? 1u << 11 : 0u) |
-                     (c.uses_alpha_test ? 1u << 12 : 0u) |
-                     (c.uses_front_face ? 1u << 13 : 0u);
+    uint32_t flags = (c.uses_alu_constants ? 1u << 0 : 0u) | (c.uses_flow_constants ? 1u << 1 : 0u) |
+                     (c.uses_ring_read ? 1u << 2 : 0u) | (c.uses_vertex_id ? 1u << 3 : 0u) |
+                     (c.uses_instance_id ? 1u << 4 : 0u) | (c.uses_frag_coord ? 1u << 5 : 0u) |
+                     (c.uses_frag_depth ? 1u << 6 : 0u) | (c.uses_discard ? 1u << 7 : 0u) |
+                     (c.uses_sample_shading ? 1u << 8 : 0u) | (c.uses_dual_source_blend ? 1u << 9 : 0u) |
+                     (c.uses_non_uniform_indexing ? 1u << 10 : 0u) | (c.uses_clip_distance ? 1u << 11 : 0u) |
+                     (c.uses_alpha_test ? 1u << 12 : 0u) | (c.uses_front_face ? 1u << 13 : 0u);
     append_u32(out, flags);
 }
 
@@ -989,10 +977,11 @@ inline void append_textures(std::vector<uint32_t> &out, const std::vector<Textur
         append_u32(out, t.texture_unit);
         append_u32(out, t.sampler_unit);
         append_u32(out, t.view_class.pack());
-        append_u32(out, (t.comparison ? 1u : 0u) | (t.non_uniform ? 2u : 0u) | (t.native_texels ? 4u : 0u) | (t.gather ? 8u : 0u) |
-                       (t.half_offset ? 16u : 0u) | (t.size_query ? 32u : 0u) |
-                       (t.implicit_lod_2d ? 64u : 0u) | (t.level_zero_only ? 128u : 0u) |
-                       (uint32_t(t.texel_axes) << 8) | (t.lod_query ? 1u << 16 : 0u) | (t.explicit_volume_lod ? 1u << 17 : 0u));
+        append_u32(out, (t.comparison ? 1u : 0u) | (t.non_uniform ? 2u : 0u) | (t.native_texels ? 4u : 0u) |
+                            (t.gather ? 8u : 0u) | (t.half_offset ? 16u : 0u) | (t.size_query ? 32u : 0u) |
+                            (t.implicit_lod_2d ? 64u : 0u) | (t.level_zero_only ? 128u : 0u) |
+                            (uint32_t(t.texel_axes) << 8) | (t.lod_query ? 1u << 16 : 0u) |
+                            (t.explicit_volume_lod ? 1u << 17 : 0u));
     }
 }
 
@@ -1080,11 +1069,11 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, static_cast<uint32_t>(emitter));
     const uint32_t flags = (use_demote ? 1u : 0u) | (omit_soft_border ? 2u : 0u) | (!fetch_formats.empty() ? 4u : 0u) |
                            (fast_math ? 8u : 0u) | (texture_binding == TextureBinding::PackedSlots ? 16u : 0u) |
-                           (inline_blocks ? 32u : 0u) | (texture_binding == TextureBinding::PushDescriptors ? 64u : 0u) |
-                           (uint32_t(register_binding) << 7) | (fragment_clip ? 1u << 9 : 0u) |
-                           (clip_distances << 10) | (exact_muladd ? 1u << 16 : 0u) |
-                           (quad_derivatives ? 1u << 18 : 0u) | (minor_axis ? 1u << 19 : 0u) |
-                           (float_controls2 ? 1u << 20 : 0u);
+                           (inline_blocks ? 32u : 0u) |
+                           (texture_binding == TextureBinding::PushDescriptors ? 64u : 0u) |
+                           (uint32_t(register_binding) << 7) | (fragment_clip ? 1u << 9 : 0u) | (clip_distances << 10) |
+                           (exact_muladd ? 1u << 16 : 0u) | (quad_derivatives ? 1u << 18 : 0u) |
+                           (minor_axis ? 1u << 19 : 0u) | (float_controls2 ? 1u << 20 : 0u);
     if (flags) append_u32(out, flags);
     if (!fetch_formats.empty()) {
         append_u32(out, uint32_t(fetch_formats.size()));

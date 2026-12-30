@@ -14,7 +14,9 @@ QImage decode_tga(const QByteArray &file) {
     const int id_length = bytes[0], type = bytes[2], width = bytes[12] | bytes[13] << 8,
               height = bytes[14] | bytes[15] << 8, depth = bytes[16];
     const bool top_down = bytes[17] & 0x20;
-    if (bytes[1] != 0 || (type != 2 && type != 10) || (depth != 24 && depth != 32) || !width || !height || width > 1024 || height > 1024) return {};
+    if (bytes[1] != 0 || (type != 2 && type != 10) || (depth != 24 && depth != 32) || !width || !height ||
+        width > 1024 || height > 1024)
+        return {};
     const int pixel = depth / 8;
     QImage image(width, height, QImage::Format_ARGB32);
     qsizetype position = 18 + id_length;
@@ -56,7 +58,8 @@ QString title_detail(uint64_t id, const QString &code, bool standalone) {
     if (!code.isEmpty()) parts << code;
     if (!standalone && (id >> 32) == 0x00050000) {
         const auto extra = catalog::extras(NandStore::location(), id);
-        if (extra.update) parts << (extra.version ? QStringLiteral("Update v%1").arg(extra.version) : QStringLiteral("Update"));
+        if (extra.update)
+            parts << (extra.version ? QStringLiteral("Update v%1").arg(extra.version) : QStringLiteral("Update"));
         if (extra.dlc) parts << QStringLiteral("DLC");
     }
     return parts.join(QStringLiteral(" · "));
@@ -163,11 +166,13 @@ void TitleLibrary::replace(std::vector<Entry> list) {
 }
 
 int TitleLibrary::outdatedGames() const {
-    return int(std::ranges::count_if(entries(), [](const Entry &entry) { return entry.state == State::Outdated && entry.id >> 32 == 0x00050000; }));
+    return int(std::ranges::count_if(
+        entries(), [](const Entry &entry) { return entry.state == State::Outdated && entry.id >> 32 == 0x00050000; }));
 }
 
 bool TitleLibrary::ready(uint64_t id) {
-    return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id && entry.state == State::Ready; });
+    return std::ranges::any_of(entries(),
+                               [id](const Entry &entry) { return entry.id == id && entry.state == State::Ready; });
 }
 
 bool TitleLibrary::contains(uint64_t id) {
@@ -221,16 +226,13 @@ void TitleLibrary::rebuildFiltered() {
         }
         const Entry &entry = list[i];
         const QString id = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
-        if (entry.name.contains(needle, Qt::CaseInsensitive)
-            || entry.code.contains(needle, Qt::CaseInsensitive)
-            || id.contains(needle, Qt::CaseInsensitive))
+        if (entry.name.contains(needle, Qt::CaseInsensitive) || entry.code.contains(needle, Qt::CaseInsensitive) ||
+            id.contains(needle, Qt::CaseInsensitive))
             visible.push_back(i);
     }
 }
 
-int TitleLibrary::rowCount(const QModelIndex &parent) const {
-    return parent.isValid() ? 0 : int(visible.size());
-}
+int TitleLibrary::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : int(visible.size()); }
 
 QVariant TitleLibrary::data(const QModelIndex &index, int role) const {
     if (index.row() < 0 || index.row() >= rowCount()) return {};
@@ -264,8 +266,13 @@ QVariant TitleLibrary::value(const Entry &entry, int role) {
 }
 
 QHash<int, QByteArray> TitleLibrary::roleNames() const {
-    return {{NameRole, "name"}, {CodeRole, "code"}, {IdRole, "titleId"}, {IconRole, "icon"},
-            {StandaloneRole, "standalone"}, {DetailRole, "detail"}, {StateRole, "state"}};
+    return {{NameRole, "name"},
+            {CodeRole, "code"},
+            {IdRole, "titleId"},
+            {IconRole, "icon"},
+            {StandaloneRole, "standalone"},
+            {DetailRole, "detail"},
+            {StateRole, "state"}};
 }
 
 QImage TitleIcons::requestImage(const QString &id, QSize *size, const QSize &) {

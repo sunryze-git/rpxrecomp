@@ -52,12 +52,7 @@ def backdate_worktree(wt_path: Path, mtime: float) -> None:
 
 
 def git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True)
     return proc.stdout.strip()
 
 
@@ -84,13 +79,7 @@ class CleanStaleTmpTest(unittest.TestCase):
             backdate_tree(stale, old_time)
 
             proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "--tmp-root",
-                    str(tmp_root),
-                    "--no-worktrees",
-                ],
+                [sys.executable, str(SCRIPT), "--tmp-root", str(tmp_root), "--no-worktrees"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -188,8 +177,10 @@ class CleanStaleTmpTest(unittest.TestCase):
             backdate_tree(tmp_root, time.time() - 6 * 3600)
 
             candidates = CLEAN.scan_tmp_dirs(tmp_root, ("rpx*",), 4 * 3600)
-            self.assertEqual({c.path.name: c.action for c in candidates},
-                             {"rpx-clone": "skip", "rpx-late": "remove", "rpx-nested": "skip", "rpx-worktree": "skip"})
+            self.assertEqual(
+                {c.path.name: c.action for c in candidates},
+                {"rpx-clone": "skip", "rpx-late": "remove", "rpx-nested": "skip", "rpx-worktree": "skip"},
+            )
             git(root, "clone", "-q", str(repo), str(late))
             removed, _, errors = CLEAN.apply_tmp_removals(candidates)
             self.assertEqual((removed, len(errors)), (0, 1))
@@ -210,16 +201,7 @@ class CleanStaleWorktreeTest(unittest.TestCase):
 
             # Dry run leaves worktree intact.
             dry = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "--repo",
-                    str(repo),
-                    "--no-tmp",
-                    "--skip-gh",
-                    "--min-age-hours",
-                    "4",
-                ],
+                [sys.executable, str(SCRIPT), "--repo", str(repo), "--no-tmp", "--skip-gh", "--min-age-hours", "4"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -288,12 +270,7 @@ class CleanStaleWorktreeTest(unittest.TestCase):
             git(repo, "worktree", "add", "--detach", str(wt_detached))
             backdate_worktree(wt_detached, old_time)
 
-            candidates = CLEAN.scan_worktrees(
-                repo=repo,
-                min_age_seconds=4 * 3600,
-                open_pr_branches=set(),
-                cwd=wt_cwd,
-            )
+            candidates = CLEAN.scan_worktrees(repo=repo, min_age_seconds=4 * 3600, open_pr_branches=set(), cwd=wt_cwd)
             by_path = {c.info.path.resolve(): c for c in candidates}
 
             self.assertEqual(by_path[repo.resolve()].action, "skip")
@@ -346,26 +323,14 @@ class CleanStaleWorktreeTest(unittest.TestCase):
             fake_bin = root / "bin"
             fake_bin.mkdir()
             fake_gh = fake_bin / "gh"
-            fake_gh.write_text(
-                '#!/bin/sh\nprintf \'[{"headRefName":"feat/open-pr"}]\\n\'\n',
-                encoding="utf-8",
-            )
+            fake_gh.write_text('#!/bin/sh\nprintf \'[{"headRefName":"feat/open-pr"}]\\n\'\n', encoding="utf-8")
             fake_gh.chmod(0o755)
 
             env = os.environ.copy()
             env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
 
             proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "--apply",
-                    "--repo",
-                    str(repo),
-                    "--no-tmp",
-                    "--min-age-hours",
-                    "4",
-                ],
+                [sys.executable, str(SCRIPT), "--apply", "--repo", str(repo), "--no-tmp", "--min-age-hours", "4"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -452,12 +417,7 @@ class CleanStaleCliValidationTest(unittest.TestCase):
             ["--tmp-pattern", "*"],
             ["--tmp-pattern", "../rpx*"],
         ):
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPT), *bad_args],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            proc = subprocess.run([sys.executable, str(SCRIPT), *bad_args], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 2, f"{bad_args}: {proc.stdout + proc.stderr}")
 
 

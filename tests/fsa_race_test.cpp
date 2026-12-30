@@ -41,11 +41,10 @@ std::atomic<const char *> g_phase{"start"};
 static_assert(std::atomic<const char *>::is_always_lock_free);
 std::atomic<int> g_failures;
 void failed(int line, const char *what) {
-    if (g_failures++ < 20)
-        fprintf(stderr, "fsa_race_test.cpp:%d: %s: failed: %s\n", line, g_phase.load(), what);
+    if (g_failures++ < 20) fprintf(stderr, "fsa_race_test.cpp:%d: %s: failed: %s\n", line, g_phase.load(), what);
 }
-#define CHECK(condition) \
-    do { \
+#define CHECK(condition)                                \
+    do {                                                \
         if (!(condition)) failed(__LINE__, #condition); \
     } while (0)
 
@@ -58,13 +57,15 @@ void watchdog(int) {
     _exit(1);
 }
 
-template <typename Condition> void spin_until(Condition condition) {
+template<typename Condition>
+void spin_until(Condition condition) {
     while (!condition()) std::this_thread::yield();
 }
 
 // For threads to get as far as they can while the disk is slow. Where they stop is up to the runtime: at its
 // lock they are counted at once, and anywhere else this gives up soon.
-template <typename Condition> void settle(Condition condition) {
+template<typename Condition>
+void settle(Condition condition) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     spin_until([&] { return condition() || std::chrono::steady_clock::now() > end; });
 }
@@ -226,9 +227,24 @@ namespace {
 
 // Commands and errors of /dev/fsa (ios_fsa.cpp).
 enum Command : uint32_t {
-    kChangeDir = 0x05, kGetCwd = 0x06, kMakeDir = 0x07, kRemove = 0x08, kOpenDir = 0x0A, kReadDir = 0x0B,
-    kCloseDir = 0x0D, kOpenFile = 0x0E, kReadFile = 0x0F, kWriteFile = 0x10, kGetPos = 0x11, kSetPos = 0x12,
-    kIsEof = 0x13, kStatFile = 0x14, kCloseFile = 0x15, kFlushFile = 0x17, kGetInfo = 0x18, kFlushQuota = 0x1E,
+    kChangeDir = 0x05,
+    kGetCwd = 0x06,
+    kMakeDir = 0x07,
+    kRemove = 0x08,
+    kOpenDir = 0x0A,
+    kReadDir = 0x0B,
+    kCloseDir = 0x0D,
+    kOpenFile = 0x0E,
+    kReadFile = 0x0F,
+    kWriteFile = 0x10,
+    kGetPos = 0x11,
+    kSetPos = 0x12,
+    kIsEof = 0x13,
+    kStatFile = 0x14,
+    kCloseFile = 0x15,
+    kFlushFile = 0x17,
+    kGetInfo = 0x18,
+    kFlushQuota = 0x1E,
 };
 constexpr int32_t kEndOfDir = -0x30004, kEndOfFile = -0x30005, kAlreadyExists = -0x30016, kFsaNotFound = -0x30017;
 constexpr uint32_t kPathSize = 0x280, kQueryStat = 5, kEntryName = 0x64, kWithPosition = 1;
@@ -282,8 +298,8 @@ struct Block {
     // ReadFile or WriteFile of whole records at data(). Position -1 is where the file is.
     void prepare(uint32_t command, uint32_t file, uint32_t count, int32_t position) const {
         if (command == kReadFile) memset(MEM(data()), 0, count * kRecord);
-        const uint32_t arguments[] = {data(), kRecord, count, (uint32_t)position, file,
-                                      position < 0 ? 0 : kWithPosition};
+        const uint32_t arguments[] = {
+            data(), kRecord, count, (uint32_t)position, file, position < 0 ? 0 : kWithPosition};
         for (uint32_t i = 0; i < 6; i++) st32(request() + 4 + 4 * i, arguments[i]);
         const std::pair<uint32_t, uint32_t> buffers[] = {
             {request(), 0x520}, {data(), count * kRecord}, {response(), 0x293}};

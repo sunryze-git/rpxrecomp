@@ -37,7 +37,9 @@ public:
     bool hasLibrary() const;
     bool starting() const { return waiting; }
     bool stopping() const { return ending; }
-    QString compilingId() const { return compiling_id ? QStringLiteral("%1").arg(compiling_id, 16, 16, QLatin1Char('0')) : QString(); }
+    QString compilingId() const {
+        return compiling_id ? QStringLiteral("%1").arg(compiling_id, 16, 16, QLatin1Char('0')) : QString();
+    }
     bool discordEnabled() const { return discord.enabled(); }
     void setDiscordEnabled(bool value) { discord.setEnabled(value); }
     QString failedTitle() const { return failed_title; }

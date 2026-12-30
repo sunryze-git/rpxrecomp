@@ -65,7 +65,8 @@ void ipc_forget_waiter(Thread *thread);
 void ipc_retry_closes();
 // Runs `body` without the kernel lock, under the runtime lock, as the current thread: for
 // calls into the host's devices and into the PowerPC side.
-template <typename Body> auto outside(Lock &lock, Body body);
+template<typename Body>
+auto outside(Lock &lock, Body body);
 
 // The arguments of a system call: r0 to r3, then the caller's stack.
 uint32_t arg(const ARMContext *c, uint32_t n);
@@ -94,7 +95,8 @@ void request_ppc_startup(std::function<void(int32_t)> done);
 void sched_enter();
 void sched_leave();
 
-template <typename Body> auto iosu::outside(Lock &lock, Body body) {
+template<typename Body>
+auto iosu::outside(Lock &lock, Body body) {
     lock.unlock();
     sched_enter();
     struct Relock {

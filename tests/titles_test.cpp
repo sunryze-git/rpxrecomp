@@ -11,8 +11,10 @@ int main() {
 
     const QString metaA = scratch.path() + "/meta-a";
     const QString metaB = scratch.path() + "/meta-b";
-    write(metaA + "/meta.xml", "<menu><longname_en>Starlight Drift</longname_en><product_code>WUP-P-STLD</product_code></menu>");
-    write(metaB + "/meta.xml", "<menu><longname_en>Cobalt Harbor</longname_en><product_code>WUP-P-CBHB</product_code></menu>");
+    write(metaA + "/meta.xml",
+          "<menu><longname_en>Starlight Drift</longname_en><product_code>WUP-P-STLD</product_code></menu>");
+    write(metaB + "/meta.xml",
+          "<menu><longname_en>Cobalt Harbor</longname_en><product_code>WUP-P-CBHB</product_code></menu>");
 
     const QByteArray metaABytes = metaA.toUtf8();
     const QByteArray metaBBytes = metaB.toUtf8();
@@ -40,11 +42,13 @@ int main() {
 
     // Filter by product code.
     model.setFilter("cbhb");
-    assert(model.rowCount() == 1 && model.data(model.index(0, 0), TitleLibrary::NameRole).toString() == "Cobalt Harbor");
+    assert(model.rowCount() == 1 &&
+           model.data(model.index(0, 0), TitleLibrary::NameRole).toString() == "Cobalt Harbor");
 
     // Filter by hex title ID.
     model.setFilter("10101D00");
-    assert(model.rowCount() == 1 && model.data(model.index(0, 0), TitleLibrary::NameRole).toString() == "Starlight Drift");
+    assert(model.rowCount() == 1 &&
+           model.data(model.index(0, 0), TitleLibrary::NameRole).toString() == "Starlight Drift");
 
     // Non-matching filter leaves totalCount intact.
     model.setFilter("zzzz");
@@ -80,8 +84,10 @@ int main() {
     write(system + "/meta/meta.xml", "<menu><shortname_en>System</shortname_en></menu>");
     assert(TitleLibrary::name(unlisted) == "System");
     // One is compiled but not in this NAND.
-    static const CafeUiTitle running[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""}, {0x0005000050505050ULL, "", ""}};
-    static const CafeUiBundle found[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/bundles/0005000030303030/game.so", "built for ABI 1"}};
+    static const CafeUiTitle running[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""},
+                                          {0x0005000050505050ULL, "", ""}};
+    static const CafeUiBundle found[] = {
+        {CAFE_UI_BUNDLE_TITLE, 0, "/bundles/0005000030303030/game.so", "built for ABI 1"}};
     CafeTitleSource host{};
     host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = running, *count = 2; };
     host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found, *count = 1; };

@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
-#include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #ifdef __linux__
 #include <mutex>
 #include <pthread.h>

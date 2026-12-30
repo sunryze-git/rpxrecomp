@@ -1,9 +1,8 @@
 #pragma once
 
-#include <vulkan/vulkan.h>
 #include "latte_render.h"
+#include <vulkan/vulkan.h>
 #define VMA_VULKAN_VERSION 1003000
-#include <vk_mem_alloc.h>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -14,6 +13,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+#include <vk_mem_alloc.h>
 
 namespace gx2::vk {
 
@@ -106,6 +106,7 @@ class Device {
     uint64_t last_saved_cache_hash = 0;
     std::unique_ptr<Bindings> bindings;
     void load_promoted_commands();
+
 public:
     struct HardwareProfile {
         bool is_uma = false;
@@ -238,10 +239,8 @@ public:
     PFN_vkCmdSetStencilOp cmd_set_stencil_op{};
     PFN_vkCmdSetDepthBiasEnable cmd_set_depth_bias_enable{};
     uint32_t eds3_mask() const {
-        return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) |
-               (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u) |
-               (eds3_depth_clip_neg1_to_1 ? 16u : 0u) |
-               (cmd_set_sample_mask ? 64u : 0u) |
+        return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) | (eds3_provoking_vertex ? 4u : 0u) |
+               (eds3_logic_op ? 8u : 0u) | (eds3_depth_clip_neg1_to_1 ? 16u : 0u) | (cmd_set_sample_mask ? 64u : 0u) |
                (eds3_alpha_to_coverage ? 128u : 0u);
     }
     uint32_t timestamp_bits = 0;

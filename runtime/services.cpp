@@ -1,7 +1,7 @@
 // System services (Wii mode, amiibo, launch arguments, settings). There is no console behind them, so
 // they report no amiibo settings applet and default settings.
-#include "runtime.h"
 #include "fs.h"
+#include "runtime.h"
 #include "ucdb.h"
 #include <cstdlib>
 #include <cstring>
@@ -149,7 +149,8 @@ HLE(UCReadSysConfig) {
             memcpy(out, bytes.data(), size);
         }
         item.error = 0;
-        if (g_log_sys_config) log_line("UCReadSysConfig %s (type %u, %u bytes)", name.c_str(), (uint32_t)item.type, size);
+        if (g_log_sys_config)
+            log_line("UCReadSysConfig %s (type %u, %u bytes)", name.c_str(), (uint32_t)item.type, size);
     }
     RETURN(0);
 }
@@ -166,7 +167,8 @@ HLE(UCWriteSysConfig) {
         bool stored = !data || !size || (in && ucdb().write(name, (UcType)(uint32_t)item.type, size, in));
         item.error = stored ? 0 : kUcFailed;
         if (g_log_sys_config)
-            log_line("UCWriteSysConfig %s (type %u, access %#x, %u bytes)%s", name.c_str(), (uint32_t)item.type, (uint32_t)item.access, size, stored ? "" : " refused");
+            log_line("UCWriteSysConfig %s (type %u, access %#x, %u bytes)%s", name.c_str(), (uint32_t)item.type,
+                     (uint32_t)item.access, size, stored ? "" : " refused");
         RETURN(0);
     }
     std::vector<UcDb::WriteOp> ops;

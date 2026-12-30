@@ -283,7 +283,9 @@ class Nssl : public ios::Device {
             long verify = SSL_get_verify_result(connection.ssl);
             unsigned long code = ERR_peek_error();
             log_line("nssl: %s: %s%s%s", connection.host.empty() ? "connection" : connection.host.c_str(),
-                     error == SSL_ERROR_SYSCALL ? "I/O error" : code ? ERR_reason_error_string(code) : "TLS error",
+                     error == SSL_ERROR_SYSCALL ? "I/O error"
+                     : code                     ? ERR_reason_error_string(code)
+                                                : "TLS error",
                      verify != X509_V_OK ? ", certificate: " : "",
                      verify != X509_V_OK ? X509_verify_cert_error_string(verify) : "");
         }
@@ -429,7 +431,7 @@ class Nssl : public ios::Device {
         if (!cert) return kInvalidCert;
         const uint8_t *cursor = key_data.data();
         EVP_PKEY *key = d2i_AutoPrivateKey(nullptr, &cursor, (long)key_data.size());
-        int32_t result = !key                                         ? kInvalidPrivateKey
+        int32_t result = !key                                        ? kInvalidPrivateKey
                          : SSL_CTX_use_certificate(found, cert) != 1 ? kInvalidCert
                          : SSL_CTX_use_PrivateKey(found, key) != 1   ? kInvalidPrivateKey
                                                                      : kOk;

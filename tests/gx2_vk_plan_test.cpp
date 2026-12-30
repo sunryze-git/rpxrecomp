@@ -8,17 +8,21 @@ using namespace gx2::vk;
 using Kind = PlanStep::Kind;
 
 static int failures;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
+#define CHECK(c)                                                    \
+    do {                                                            \
+        if (!(c)) {                                                 \
+            std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); \
+            failures++;                                             \
+        }                                                           \
+    } while (0)
 
 static int images[8];
 static const void *const target = &images[0], *const source = &images[1], *const copy = &images[2],
                          *const other = &images[3], *const texture = &images[4], *const depth = &images[5],
                          *const msaa = &images[6], *const resolved = &images[7];
-static const PlanAccess writes_target[] = {target}, writes_source[] = {source},
-                        writes_copy[] = {copy}, reads_copy[] = {copy},
-                        reads_texture[] = {texture}, writes_depth[] = {target, depth},
-                        reads_depth[] = {depth}, writes_msaa[] = {msaa, depth},
-                        reads_resolved[] = {resolved};
+static const PlanAccess writes_target[] = {target}, writes_source[] = {source}, writes_copy[] = {copy},
+                        reads_copy[] = {copy}, reads_texture[] = {texture}, writes_depth[] = {target, depth},
+                        reads_depth[] = {depth}, writes_msaa[] = {msaa, depth}, reads_resolved[] = {resolved};
 using Op = PlanCrop::Kind;
 static const auto inline_all = [](uint16_t, size_t) { return true; };
 
@@ -28,7 +32,8 @@ static bool step(const Plan &plan, size_t i, Kind kind, size_t first, size_t cou
 }
 
 // The rule for a boundary, checked against every earlier crop and draw.
-static size_t expected_boundary(std::span<const PlanDraw> draws, std::span<const PlanCrop> crops, const Plan &plan, size_t i) {
+static size_t expected_boundary(std::span<const PlanDraw> draws, std::span<const PlanCrop> crops, const Plan &plan,
+                                size_t i) {
     size_t lowest = 0;
     for (size_t p = 0; p < i; ++p)
         if (plan_detail::after(crops[p], crops[i])) lowest = std::max(lowest, plan.boundary[p]);
@@ -60,7 +65,8 @@ static void random_batches() {
         std::vector<PlanDraw> draws(below(40));
         for (size_t d = 0; d < draws.size(); ++d) {
             const bool same = d && below(2);
-            draws[d] = {uint16_t(below(3)), same ? draws[d-1].writes : some(3), same && below(2) ? draws[d-1].reads : some(5)};
+            draws[d] = {uint16_t(below(3)), same ? draws[d - 1].writes : some(3),
+                        same && below(2) ? draws[d - 1].reads : some(5)};
         }
         std::vector<PlanCrop> crops(below(20));
         for (auto &op : crops) {
@@ -105,8 +111,10 @@ int main() {
             plan_submission(draws, ops, plan);
             CHECK(plan.boundary[0] == 1);
         }
-        const PlanCrop chain[] = {{1, target, source}, {1, nullptr, nullptr, Op::Compute, writes_source, writes_copy},
-                                  {1, copy, other}, {1, nullptr, source, Op::Clear}};
+        const PlanCrop chain[] = {{1, target, source},
+                                  {1, nullptr, nullptr, Op::Compute, writes_source, writes_copy},
+                                  {1, copy, other},
+                                  {1, nullptr, source, Op::Clear}};
         plan_submission(draws, chain, plan);
         CHECK(std::ranges::all_of(plan.boundary, [](size_t b) { return b == 1; }));
         CHECK(step(plan, 1, Kind::Crops, 0, 4));
@@ -116,7 +124,8 @@ int main() {
         const PlanAccess z{depth, 2, 1, 0}, stencil{depth, 4, 1, 0};
         const PlanDraw draws[] = {{0, ds, {}}, {0, ds, {}}};
         const PlanCrop ops[] = {{1, nullptr, {depth, 6, 1, 1}, Op::Clear},
-                                {1, nullptr, {depth, 6, 0, 0}, Op::Clear}, {1, nullptr, z, Op::Clear}};
+                                {1, nullptr, {depth, 6, 0, 0}, Op::Clear},
+                                {1, nullptr, z, Op::Clear}};
         plan_submission(draws, ops, plan);
         CHECK(plan.boundary[0] == 0 && plan.boundary[1] == 0 && plan.boundary[2] == 1);
         CHECK(plan_discards(plan, draws, ops, 1, z));
@@ -207,7 +216,8 @@ int main() {
     }
     // Draws to different attachments stay apart, and a crop after the last draw still runs.
     {
-        const PlanDraw draws[] = {{0, writes_target, {}}, {1, writes_copy, {}}, {1, writes_copy, {}}, {0, writes_copy, {}}};
+        const PlanDraw draws[] = {
+            {0, writes_target, {}}, {1, writes_copy, {}}, {1, writes_copy, {}}, {0, writes_copy, {}}};
         plan_submission(draws, {}, plan);
         CHECK(plan.steps.size() == 3);
         CHECK(step(plan, 0, Kind::Draws, 0, 1) && plan.steps[0].attachment_idx == 0);
@@ -268,8 +278,8 @@ int main() {
     // A multisampled scope resolved, cleared and drawn again: the resolve runs inside the scope.
     {
         const PlanDraw draws[] = {{0, writes_msaa, {}}, {0, writes_msaa, {}}};
-        const PlanCrop ops[] = {{1, msaa, resolved, Op::Resolve}, {1, nullptr, msaa, Op::Clear},
-                                {1, nullptr, depth, Op::Clear}};
+        const PlanCrop ops[] = {
+            {1, msaa, resolved, Op::Resolve}, {1, nullptr, msaa, Op::Clear}, {1, nullptr, depth, Op::Clear}};
         plan_submission(draws, ops, plan, inline_all);
         CHECK(plan.steps.size() == 3);
         CHECK(plan.inlined[0] && !plan.inlined[1] && !plan.inlined[2]);

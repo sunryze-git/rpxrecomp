@@ -94,8 +94,7 @@ void kernel::deliver_message(uint32_t code) {
     if (code == kExit && state.foreground && !state.foreground_exit) {
         if (state.exit_held) return;
         state.exit_held = true;
-        if (send_switch_request(kTargetRoot, nullptr, 0) != 0)
-            fatal("Could not switch to root for deferred exit!");
+        if (send_switch_request(kTargetRoot, nullptr, 0) != 0) fatal("Could not switch to root for deferred exit!");
         return;
     }
     message_queue_post(system_queue(), make_message(code));
@@ -183,7 +182,8 @@ HLE(OSDriver_Register) {
 }
 // (module, context)
 HLE(OSDriver_Deregister) {
-    std::erase_if(g_proc->drivers, [&](const Driver &driver) { return driver.module == ARG(0) && driver.context == ARG(1); });
+    std::erase_if(g_proc->drivers,
+                  [&](const Driver &driver) { return driver.module == ARG(0) && driver.context == ARG(1); });
     RETURN(0);
 }
 

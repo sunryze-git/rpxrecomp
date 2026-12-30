@@ -26,6 +26,7 @@ struct ArchiveContents {
 
 class PipelineArchive {
     std::filesystem::path path;
+
 public:
     static constexpr size_t limit = 4096, capture_limit = 256;
     PipelineArchive(const Device &, uint64_t title);
@@ -33,7 +34,9 @@ public:
     std::optional<ArchiveContents> take_prefetched(Device &) const;
     bool enabled() const { return !path.empty(); }
     ArchiveContents load() const;
-    std::unique_ptr<PreparedShaders> load_prepared(PreparedLimits limits = {}) const { return std::make_unique<PreparedShaders>(path,limits); }
+    std::unique_ptr<PreparedShaders> load_prepared(PreparedLimits limits = {}) const {
+        return std::make_unique<PreparedShaders>(path, limits);
+    }
     // False when the contents could not be saved.
     bool store(std::span<const WarmPipelineRecipe>, std::span<const std::vector<uint32_t>> captures = {}) const;
 };

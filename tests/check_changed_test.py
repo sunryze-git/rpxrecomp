@@ -1,4 +1,5 @@
 """Check the local --changed selection without building a title or entering Nix."""
+
 import os
 from pathlib import Path
 import re
@@ -42,7 +43,9 @@ class Selection(unittest.TestCase):
                 self.assertEqual(select([path]), {"test-core", "check-ppc-interpreter"})
         for name in ["commands", "compiler", "emit", "main", "mods", "platform"]:
             with self.subTest(name=name):
-                self.assertEqual(select([f"src/{name}.rs"]), {"test-core", "check-ppc-interpreter", "check-console-cli"})
+                self.assertEqual(
+                    select([f"src/{name}.rs"]), {"test-core", "check-ppc-interpreter", "check-console-cli"}
+                )
         for path in ["ui/cafe_ui.h", "runtime/frontend.h", "runtime/title_source.h"]:
             self.assertEqual(select([path]), {"check-ui", "check-vulkan-hle"})
         self.assertEqual(select(["tests/bench/bench.h"]), {"check-microbench", "check-microbench-gpu"})
@@ -53,37 +56,64 @@ class Selection(unittest.TestCase):
         checks = {name for line in re.findall(r"^check\s*:(?!=)(.*)$", text, re.M) for name in line.split()}
         root = (REPO / "Makefile").read_text().replace("\\\n", " ")
         # The groups that test-core and test-host run.
-        groups = [set(names.split()) for names in re.findall(r"^(?:CORE|CORE_RUST|HOST)_CHECKS\s*[+:]?=(.*)$", root, re.M)]
+        groups = [
+            set(names.split()) for names in re.findall(r"^(?:CORE|CORE_RUST|HOST)_CHECKS\s*[+:]?=(.*)$", root, re.M)
+        ]
         self.assertGreater(len(checks), 30)
         self.assertEqual(checks - set().union(*groups), {"check-vulkan"})
 
     def test_graphics(self):
         for path in ["runtime/gx2_vk_device.cpp", "runtime/latte_cp.h", "runtime/shader_files.cpp"]:
             with self.subTest(path=path):
-                self.assertEqual(select([path]), {"check-vulkan", "check-surface", "check-hash",
-                                                  "check-latte", "check-shader-files"})
+                self.assertEqual(
+                    select([path]), {"check-vulkan", "check-surface", "check-hash", "check-latte", "check-shader-files"}
+                )
 
     def test_union_and_docs(self):
         docs = ["docs/usage.md", "README.md", "AGENTS.md", "CONTRIBUTING.md"]
         self.assertEqual(select(docs), set())
-        self.assertEqual(select(docs + ["ui/Main.qml", "src/lib.rs", "Cargo.lock", "scripts/bench.py"]),
-                         {"check-ui", "test-core", "check-ppc-interpreter", "check-bench"})
+        self.assertEqual(
+            select(docs + ["ui/Main.qml", "src/lib.rs", "Cargo.lock", "scripts/bench.py"]),
+            {"check-ui", "test-core", "check-ppc-interpreter", "check-bench"},
+        )
 
     def test_unknown_or_shared_wins(self):
-        for path in ["runtime/core.h", "runtime/ppc.h", "runtime/host.mk", "runtime/latte_pipe.h",
-                     "runtime/gx2.h", "runtime/gx2_shader_abi.h", "shell.nix", "Makefile",
-                     "tests/Makefile", "tests/future_test.cpp", "tests/future_test.py",
-                     "scripts/check.sh", "runtime/unknown.cpp", "docs-old/source.cpp"]:
+        for path in [
+            "runtime/core.h",
+            "runtime/ppc.h",
+            "runtime/host.mk",
+            "runtime/latte_pipe.h",
+            "runtime/gx2.h",
+            "runtime/gx2_shader_abi.h",
+            "shell.nix",
+            "Makefile",
+            "tests/Makefile",
+            "tests/future_test.cpp",
+            "tests/future_test.py",
+            "scripts/check.sh",
+            "runtime/unknown.cpp",
+            "docs-old/source.cpp",
+        ]:
             with self.subTest(path=path):
                 self.assertEqual(select(["ui/Main.qml", path]), {"check"})
 
     def test_all_targets_exist_in_tests_makefile(self):
         makefile = (REPO / "tests/Makefile").read_text()
         defined = set(re.findall(r"^([A-Za-z0-9_.-]+)\s*:", makefile, re.MULTILINE))
-        referenced = set(TESTS.values()) | GRAPHICS | {
-            "check", "check-ui", "check-vulkan-hle", "check-bench", "check-shell", "check-ppc-interpreter",
-            "check-microbench", "check-microbench-gpu",
-        }
+        referenced = (
+            set(TESTS.values())
+            | GRAPHICS
+            | {
+                "check",
+                "check-ui",
+                "check-vulkan-hle",
+                "check-bench",
+                "check-shell",
+                "check-ppc-interpreter",
+                "check-microbench",
+                "check-microbench-gpu",
+            }
+        )
         missing = sorted(referenced - defined)
         self.assertEqual(missing, [], f"missing targets in tests/Makefile: {missing}")
 
@@ -100,12 +130,16 @@ class GitSelection(unittest.TestCase):
         self.git("commit", "-qm", "base")
 
     def git(self, *args):
-        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
-                        "-c", "commit.gpgsign=false", *args], cwd=self.repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", *args],
+            cwd=self.repo,
+            check=True,
+        )
 
     def run_selector(self, *args, success=True):
-        result = subprocess.run([sys.executable, REPO / "scripts/select_checks.py", *args], cwd=self.repo,
-                                capture_output=True, text=True)
+        result = subprocess.run(
+            [sys.executable, REPO / "scripts/select_checks.py", *args], cwd=self.repo, capture_output=True, text=True
+        )
         self.assertEqual(result.returncode == 0, success, result.stderr)
         return result.stdout.split(), result.stderr
 
@@ -150,13 +184,10 @@ class GitSelection(unittest.TestCase):
         (self.repo / ".gitignore").write_text("build/\n*.out\n")
         (self.repo / "tests").mkdir()
         (self.repo / "Makefile").write_text(
-            "test-core:\n"
-            "\t@echo $(if $(FAIL_CORE),core-fail,core) > core.out\n"
-            "\t@$(if $(FAIL_CORE),exit 2,true)\n"
+            "test-core:\n\t@echo $(if $(FAIL_CORE),core-fail,core) > core.out\n\t@$(if $(FAIL_CORE),exit 2,true)\n"
         )
         (self.repo / "tests/Makefile").write_text(
-            "check-ppc-interpreter:\n\t@echo extra > ../extra.out\n"
-            "check-ui:\n\t@echo $(BUILD) > ../ui.out\n"
+            "check-ppc-interpreter:\n\t@echo extra > ../extra.out\ncheck-ui:\n\t@echo $(BUILD) > ../ui.out\n"
         )
         self.git("add", ".")
         self.git("commit", "-qm", "test harness")
@@ -165,16 +196,26 @@ class GitSelection(unittest.TestCase):
         (self.repo / "Cargo.toml").write_text("changed")
         env = {key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS")}
         env.update(RECOMP_IN_SHELL="1", RECOMP_BENCH_DIR=str(self.repo / "no-bench"))
-        run = subprocess.run([self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=custom"],
-                             cwd=self.repo / "tests", env=env, capture_output=True, text=True)
+        run = subprocess.run(
+            [self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=custom"],
+            cwd=self.repo / "tests",
+            env=env,
+            capture_output=True,
+            text=True,
+        )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((self.repo / "core.out").read_text(), "core\n")
         self.assertEqual((self.repo / "extra.out").read_text(), "extra\n")
         self.assertEqual((self.repo / "ui.out").read_text(), "custom\n")
 
         # A failing test-core must not hide failures or results from remaining selected targets.
-        run = subprocess.run([self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=after-fail", "FAIL_CORE=1"],
-                             cwd=self.repo / "tests", env=env, capture_output=True, text=True)
+        run = subprocess.run(
+            [self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=after-fail", "FAIL_CORE=1"],
+            cwd=self.repo / "tests",
+            env=env,
+            capture_output=True,
+            text=True,
+        )
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual((self.repo / "core.out").read_text(), "core-fail\n")
         self.assertEqual((self.repo / "extra.out").read_text(), "extra\n")
@@ -200,19 +241,28 @@ class GitSelection(unittest.TestCase):
         self.git("add", ".gitignore", "scripts", "tests")
         self.git("commit", "-qm", "harness")
         (self.repo / "README.md").write_text("doc")
-        env = {key: value for key, value in os.environ.items()
-               if key not in ("MAKEFLAGS", "MFLAGS", "CAFE_BENCH_LANE", "_CAFE_CHECK_TARGET")}
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("MAKEFLAGS", "MFLAGS", "CAFE_BENCH_LANE", "_CAFE_CHECK_TARGET")
+        }
         env.update(RECOMP_IN_SHELL="1", RECOMP_BENCH_DIR=str(bench_dir))
-        run = subprocess.run([self.repo / "scripts/check.sh", "--changed"],
-                             cwd=self.repo, env=env, capture_output=True, text=True)
+        run = subprocess.run(
+            [self.repo / "scripts/check.sh", "--changed"], cwd=self.repo, env=env, capture_output=True, text=True
+        )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("no code checks needed (docs only)", run.stderr)
         self.assertFalse((bench_dir / "ran").exists())
 
         (self.repo / "ui").mkdir()
         (self.repo / "ui/Main.qml").touch()
-        run = subprocess.run([self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=via-bench"],
-                             cwd=self.repo, env=env, capture_output=True, text=True)
+        run = subprocess.run(
+            [self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=via-bench"],
+            cwd=self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((bench_dir / "ran").read_text(), "check-ui")
         self.assertEqual((self.repo / "result").read_text(), "via-bench\n")

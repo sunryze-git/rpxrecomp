@@ -1,6 +1,6 @@
 #include "modcatalog.h"
-#include "nandstore.h"
 #include "../runtime/mods.h"
+#include "nandstore.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -34,7 +34,8 @@ bool safePath(const QString &path) {
     static const QRegularExpression bad(R"([\x00-\x1f\x7f<>:"|?*\\])");
     if (path.contains(bad)) return false;
     // Windows gives these names to devices.
-    static const QRegularExpression device("^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\.|$)", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression device("^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\.|$)",
+                                           QRegularExpression::CaseInsensitiveOption);
     return std::ranges::all_of(path.split('/'), [](const QString &part) {
         return !part.isEmpty() && !part.endsWith('.') && !part.endsWith(' ') && !part.contains(device);
     });
@@ -55,7 +56,8 @@ bool olderThan(const QString &needed) {
 
 QString failure(const QNetworkReply *reply) {
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    qWarning("mods: %s: %s", qPrintable(reply->url().toString()), qPrintable(status ? QString("status %1").arg(status) : reply->errorString()));
+    qWarning("mods: %s: %s", qPrintable(reply->url().toString()),
+             qPrintable(status ? QString("status %1").arg(status) : reply->errorString()));
     if (status == 429) return "The server is busy. Try again in a few minutes";
     if (status && status != 200) return "The mods are not available right now. Try again later";
     return "Check your internet connection";
@@ -102,7 +104,9 @@ void ModCatalog::load() {
         reply->deleteLater();
         const bool ok = reply->error() == QNetworkReply::NoError &&
                         reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
-        load_problem = ok ? readIndex(reply->readAll()) : reply->property("tooLarge").toBool() ? "The list is too large" : failure(reply);
+        load_problem = ok                                     ? readIndex(reply->readAll())
+                       : reply->property("tooLarge").toBool() ? "The list is too large"
+                                                              : failure(reply);
         emit changed();
     });
     emit changed();
@@ -110,7 +114,8 @@ void ModCatalog::load() {
 
 QString ModCatalog::readIndex(const QByteArray &data) {
     const QJsonObject index = QJsonDocument::fromJson(data).object();
-    if (index["format"].isDouble() && index["format"].toInt() != index_format) return "The list needs a newer version of Cafe";
+    if (index["format"].isDouble() && index["format"].toInt() != index_format)
+        return "The list needs a newer version of Cafe";
     const QString from = index["commit"].toString();
     if (index["format"].toInt() != index_format || !index["mods"].isArray() || !matches(from, "[0-9a-f]{40}"))
         return "The list is damaged. Try again later";
@@ -131,7 +136,8 @@ QString ModCatalog::readIndex(const QByteArray &data) {
 
 bool ModCatalog::parse(const QJsonObject &mod, Entry &entry) {
     const QString id = mod["id"].toString(), version = mod["version"].toString(), source = mod["source"].toString();
-    if (!matches(id, "[a-z0-9][a-z0-9-]{0,63}") || !matches(version, "(0|[1-9][0-9]{0,8})(\\.(0|[1-9][0-9]{0,8})){2}")) return false;
+    if (!matches(id, "[a-z0-9][a-z0-9-]{0,63}") || !matches(version, "(0|[1-9][0-9]{0,8})(\\.(0|[1-9][0-9]{0,8})){2}"))
+        return false;
     const QStringList titles = texts(mod["title_ids"]);
     if (!std::ranges::all_of(titles, [](const QString &title) { return matches(title, "[0-9a-f]{16}"); })) return false;
     QSet<QString> paths;
@@ -139,7 +145,8 @@ bool ModCatalog::parse(const QJsonObject &mod, Entry &entry) {
     for (const auto &value : mod["files"].toArray()) {
         const QJsonObject item = value.toObject();
         const File file{item["path"].toString(), item["sha256"].toString(), item["size"].toInteger(-1)};
-        if (!safePath(file.path) || !matches(file.sha256, "[0-9a-f]{64}") || file.size < 0 || file.size > max_bytes) return false;
+        if (!safePath(file.path) || !matches(file.sha256, "[0-9a-f]{64}") || file.size < 0 || file.size > max_bytes)
+            return false;
         paths << file.path.toCaseFolded();
         has_manifest |= file.path == "mod.toml";
         entry.size += file.size;
@@ -147,11 +154,19 @@ bool ModCatalog::parse(const QJsonObject &mod, Entry &entry) {
         if (entry.files.size() > max_files || entry.size > max_bytes) return false;
     }
     if (paths.size() != entry.files.size() || !has_manifest) return false;
-    entry.shown = {{"id", id}, {"version", version}, {"name", mod["name"].toString()}, {"author", mod["author"].toString()},
-                   {"license", mod["license"].toString()}, {"summary", mod["summary"].toString()},
-                   {"source", source.startsWith("https://") ? source : QString()}, {"changes", texts(mod["changes"])},
-                   {"titleIds", titles}, {"programs", texts(mod["programs"])},
-                   {"minCafe", mod["min_cafe"].toString()}, {"size", double(entry.size)}, {"files", int(entry.files.size())}};
+    entry.shown = {{"id", id},
+                   {"version", version},
+                   {"name", mod["name"].toString()},
+                   {"author", mod["author"].toString()},
+                   {"license", mod["license"].toString()},
+                   {"summary", mod["summary"].toString()},
+                   {"source", source.startsWith("https://") ? source : QString()},
+                   {"changes", texts(mod["changes"])},
+                   {"titleIds", titles},
+                   {"programs", texts(mod["programs"])},
+                   {"minCafe", mod["min_cafe"].toString()},
+                   {"size", double(entry.size)},
+                   {"files", int(entry.files.size())}};
     return true;
 }
 
@@ -204,7 +219,8 @@ void ModCatalog::next() {
             // The page of an error may never end.
             if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) return stop(failure(reply));
             const QByteArray data = reply->readAll();
-            if (data.size() > file.size - out->size()) return stop(file.path + " is not the file that the list describes. Try again later");
+            if (data.size() > file.size - out->size())
+                return stop(file.path + " is not the file that the list describes. Try again later");
             hash->addData(data);
             if (out->write(data) != data.size()) return stop("Could not save " + file.path + ". Is the disk full?");
             done += data.size();
@@ -223,7 +239,8 @@ void ModCatalog::next() {
 }
 
 void ModCatalog::finishFile(QNetworkReply *reply, const File &file, const QByteArray &hash, bool written) {
-    if (reply->error() != QNetworkReply::NoError || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200)
+    if (reply->error() != QNetworkReply::NoError ||
+        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200)
         return stop(failure(reply));
     if (!written) return stop("Could not save " + file.path + ". Is the disk full?");
     if (hash != file.sha256.toLatin1() || QFileInfo(staging->filePath("mod/" + file.path)).size() != file.size)
@@ -241,9 +258,11 @@ void ModCatalog::finishDownload() {
         for (const auto title : mod.title_ids) titles << QString::number(title, 16).rightJustified(16, '0');
     // The list says what the person agreed to install.
     if (titles.isEmpty() || titles != entry->shown["titleIds"].toStringList() ||
-        QString::fromStdString(mod.package) != current || QString::fromStdString(mod.version) != entry->shown["version"].toString())
+        QString::fromStdString(mod.package) != current ||
+        QString::fromStdString(mod.version) != entry->shown["version"].toString())
         return stop("The mod is not the one that the list describes. Try again later");
-    if (!mod.plugin_path.empty() || !mod.code_hooks.empty()) return stop("The mod contains native code, which the catalog does not allow");
+    if (!mod.plugin_path.empty() || !mod.code_hooks.empty())
+        return stop("The mod contains native code, which the catalog does not allow");
     const auto kept = std::move(staging);
     const QString id = current;
     emit downloaded(folder, id);

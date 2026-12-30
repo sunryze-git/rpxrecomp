@@ -14,8 +14,8 @@
 // Frames that a _longjmp skips belong to generated code or to the functions here, which hold no
 // objects with destructors across a call that can jump.
 #include "frame_timeline.h"
-#include "host_cores.h"
 #include "guest_fault.h"
+#include "host_cores.h"
 #include "ios.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -506,8 +506,7 @@ void give(Core &core, uint32_t number, Vehicle *v) {
 #ifdef PPC_FIBERS
     if (v->ctx.fiber) {
         Vehicle *source = current_vehicle();
-        if (!source || source->process != core.process || source->ctx.core != number)
-            sched_notify(&core);
+        if (!source || source->process != core.process || source->ctx.core != number) sched_notify(&core);
         return;
     }
 #endif
@@ -778,7 +777,7 @@ void *timer_main(void *) {
             uint64_t delay = g_event_next_deadline - host_now;
             if (next != UINT64_MAX)
                 delay = std::min(delay, guest_clock::enabled() ? guest_clock::timer_wait_ticks(next, now)
-                                                                 : guest_clock::host_wait_ticks(next - now));
+                                                               : guest_clock::host_wait_ticks(next - now));
             sched_wait_host_ticks(delay, &g_timer_key);
             if (guest_clock::enabled() && next != UINT64_MAX) guest_clock::maybe_advance_idle(next);
         } else {
@@ -1052,28 +1051,21 @@ void check_wakes(Core &sender, uint64_t now) {
 // The fast system calls (the low five bits of r0), which answer in registers. Needs the lock.
 void fast_call(PPCContext *c, Cores &cores, Core &core, uint32_t addr) {
     switch (c->r[0] & 0x1F) {
-    case 6:
-        load(c, c->r[3]);
+    case 6: load(c, c->r[3]);
     case 8:
         set_current(core, c->r[3]);
         if (c->r[4]) load(c, c->r[3]);
         return;
-    case 0xA:
-        set_fpu_owner(core, c->core, c->r[3]);
-        return;
+    case 0xA: set_fpu_owner(core, c->core, c->r[3]); return;
     case 0xB:
         if (core.fpu_owner == c->r[3]) set_fpu_owner(core, c->core, c->r[4]);
         return;
-    case 0xE:
-        locked_cache_dma(c);
-        return;
+    case 0xE: locked_cache_dma(c); return;
     case 0x11:
         // (bank, index), from the kernel's register table (0xFFE85928).
         c->r[3] = read_register(c->r[3], c->r[4]);
         return;
-    case 0x12:
-        write_register(c->r[3], c->r[4], c->r[5]);
-        return;
+    case 0x12: write_register(c->r[3], c->r[4], c->r[5]); return;
     case 0x19: // OSGetSecurityLevel on a retail process
         c->r[3] = 0;
         return;
@@ -1081,8 +1073,7 @@ void fast_call(PPCContext *c, Cores &cores, Core &core, uint32_t addr) {
         flush_fpu(cores, core, c->core);
         c->r[3] = c->r[4] = 0;
         return;
-    default:
-        fatal("fast system call %X at %08X is not implemented", c->r[0], addr);
+    default: fatal("fast system call %X at %08X is not implemented", c->r[0], addr);
     }
 }
 
@@ -1342,46 +1333,29 @@ bool context_syscall(PPCContext *c, uint32_t addr) {
     sched_enter();
     Cores &cores = *g_cores;
     Core &core = cores.core[c->core];
-    if (log_enabled())
-        log("c%u sc %X(%08X, %08X, %08X) at %08X", c->core, r0, c->r[3], c->r[4], c->r[5], addr);
+    if (log_enabled()) log("c%u sc %X(%08X, %08X, %08X) at %08X", c->core, r0, c->r[3], c->r[4], c->r[5], addr);
     if (fast) {
         fast_call(c, cores, core, addr);
         sched_leave();
         return true;
     }
     switch (number) {
-    case 0x06:
-        account_time(c);
-        break;
-    case 0x08:
-        set_exception_handler(c);
-        break;
+    case 0x06: account_time(c); break;
+    case 0x08: set_exception_handler(c); break;
     case 0x0B:
     case 0x0C:
     case 0x0D:
-    case 0x0E:
-        timer_call(c, number);
-        break;
+    case 0x0E: timer_call(c, number); break;
     case 0x19:
         if (log_enabled()) log("process exits with %d", (int)c->r[3]);
         if (!exit_process()) fatal("the process exited with %d", (int)c->r[3]);
         stop_thread_if_exiting();
         break;
-    case 0x1C:
-        start_core(c);
-        break;
-    case 0x1D:
-        send_ici(c);
-        break;
-    case 0x1E:
-        register_ipc(c);
-        break;
-    case 0x1F:
-        unregister_ipc(c);
-        break;
-    case 0x20:
-        submit_ipc(c);
-        break;
+    case 0x1C: start_core(c); break;
+    case 0x1D: send_ici(c); break;
+    case 0x1E: register_ipc(c); break;
+    case 0x1F: unregister_ipc(c); break;
+    case 0x20: submit_ipc(c); break;
     case 0x4A:
         // Coreinit enabled interrupts with one pending (0x02016F5C).
         if (core.pending) deliver(v, addr + 4, &point, (uintptr_t)__builtin_frame_address(0));
@@ -1554,8 +1528,8 @@ uint64_t clock_ns(clockid_t clock) {
 
 // Holds a core back after a rendezvous until the others in the mask that go first got ahead. A detached
 // thread goes first, since no other can wait for its end, and among equals the last to arrive.
-void follow_rendezvous(Cores &cores, uint32_t number, uint32_t address, uint32_t mask, uint64_t own_arrival, bool detached,
-                       uint64_t limit) {
+void follow_rendezvous(Cores &cores, uint32_t number, uint32_t address, uint32_t mask, uint64_t own_arrival,
+                       bool detached, uint64_t limit) {
     const uint64_t start = clock_ns(CLOCK_MONOTONIC);
     for (uint32_t core = 0; core < kCores; core++) {
         if (core == number || !(mask >> core & 1)) continue;

@@ -58,9 +58,7 @@ inline void disarm() { active.store(nullptr, std::memory_order_release); }
 
 // The scheduler lock keeps thread and process tables stable during reporting.
 inline Report report() { return write_report(); }
-inline Report report_error(const char *reason) {
-    return write_error ? write_error(reason) : Report{reason, {}};
-}
+inline Report report_error(const char *reason) { return write_error ? write_error(reason) : Report{reason, {}}; }
 inline void raise(const char *reason) {
     if (trap && active.load(std::memory_order_acquire) && (!eligible || eligible())) trap(reason);
 }

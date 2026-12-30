@@ -18,17 +18,21 @@ PASS = {"Exact match", "Equivalent"}
 # not Vulkan guarantees for an entire translated shader.
 BASIC_ULP = 2
 SPECIAL_ULP = 8
-SPECIAL_ABS = 2 ** -20
-BASIC = set("""
+SPECIAL_ABS = 2**-20
+BASIC = set(
+    """
     ADD MUL MUL_IEEE MULADD MULADD_M2 MULADD_M4 MULADD_D2 MULADD_IEEE
     MULADD_IEEE_M2 MULADD_IEEE_M4 MULADD_IEEE_D2 DOT4 DOT4_IEEE INT_TO_FLT UINT_TO_FLT
     MAX MIN MAX_DX10 MIN_DX10 MAX4 FRACT TRUNC CEIL RNDNE FLOOR PVPS
-""".split())
-SPECIAL = set("""
+""".split()
+)
+SPECIAL = set(
+    """
     SIN COS EXP_IEEE LOG_CLAMPED LOG_IEEE RECIP_CLAMPED RECIP_FF RECIP_IEEE
     RECIPSQRT_CLAMPED RECIPSQRT_FF RECIPSQRT_IEEE SQRT_IEEE CUBE
     MUL_LIT MUL_LIT_M2 MUL_LIT_M4 MUL_LIT_D2
-""".split())
+""".split()
+)
 
 
 def float_equal(x, y, ulp=0, absolute=0, signed_zero=False):
@@ -70,8 +74,10 @@ def alu_equal(case, meta, ref, got):
     preserve = op in ("MOV", "IDENTITY")
     ulp = SPECIAL_ULP if op in SPECIAL else 0 if preserve else BASIC_ULP
     absolute = SPECIAL_ABS if op in SPECIAL else 0
-    return all(x == y or (i % 4 < lanes and float_equal(x, y, ulp, absolute, preserve))
-               for i, (x, y) in enumerate(zip(ref, got, strict=True)))
+    return all(
+        x == y or (i % 4 < lanes and float_equal(x, y, ulp, absolute, preserve))
+        for i, (x, y) in enumerate(zip(ref, got, strict=True))
+    )
 
 
 def texture_equal(suite, case, meta, ref, got):
@@ -105,14 +111,12 @@ def texture_equal(suite, case, meta, ref, got):
             absolute = 0 if fmt & 0x800 else 1 / 512
     else:
         return False
-    return all(float_equal(x, y, 0 if absolute else BASIC_ULP, absolute)
-               for x, y in zip(ref, got, strict=True))
+    return all(float_equal(x, y, 0 if absolute else BASIC_ULP, absolute) for x, y in zip(ref, got, strict=True))
 
 
 # Per-word UNORM field widths, least significant first. The fixture pads each
 # pixel to four words. Padding and any additional readbacks must stay exact.
-UNORM = {0x1A: (8, 8, 8, 8), 0x41A: (8, 8, 8, 8), 0x19: (10, 10, 10, 2),
-         0x1B: (2, 10, 10, 10), 0x1F: (16, 16)}
+UNORM = {0x1A: (8, 8, 8, 8), 0x41A: (8, 8, 8, 8), 0x19: (10, 10, 10, 2), 0x1B: (2, 10, 10, 10), 0x1F: (16, 16)}
 
 
 def color_equal(meta, ref, got):
@@ -184,7 +188,7 @@ class Policy:
             positions = self.variable[key]
             if ref[0] or any(not isinstance(part, bytes) for part in ref[1:]):
                 raise ValueError(f"{key}: expected stream readback")
-            a, b = ([word for word, in iter_unpack("<I", b"".join(parts[1:]))] for parts in (ref, got))
+            a, b = ([word for (word,) in iter_unpack("<I", b"".join(parts[1:]))] for parts in (ref, got))
             if max(positions) >= len(a):
                 raise ValueError(f"{key}: variable word outside readback")
             if any(x != y and p not in positions for p, (x, y) in enumerate(zip(a, b, strict=True))):
@@ -199,8 +203,9 @@ class Policy:
         family = suite_name.removeprefix("holdout_")
         if family in ("alu", "alu_gaps") and alu_equal(case, meta, ref, got):
             return "Equivalent"
-        if (family in ("tex_format", "tex_filter", "tex_address", "tex_inst", "tex_risky")
-                and texture_equal(suite, case, meta, ref, got)):
+        if family in ("tex_format", "tex_filter", "tex_address", "tex_inst", "tex_risky") and texture_equal(
+            suite, case, meta, ref, got
+        ):
             return "Equivalent"
         if suite_name in ("blend", "packed_export", "float_export") and color_equal(meta, ref, got):
             return "Equivalent"

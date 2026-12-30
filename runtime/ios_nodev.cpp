@@ -78,8 +78,8 @@ HLE_UNLOCKED(CAMCheckMemSegmentation) {
 HLE_UNLOCKED(CAMGetMemReq) { RETURN(ARG(0) ? camera_work_size(ARG(0)) : -1); }
 HLE_UNLOCKED(CAMInit) {
     uint32_t config = ARG(1);
-    bool valid = !ARG(0) && config && !ld32(config) && ld32(config + 16) &&
-                 ld32(config + 24) <= 1 && ld32(config + 28) <= 1;
+    bool valid =
+        !ARG(0) && config && !ld32(config) && ld32(config + 16) && ld32(config + 24) <= 1 && ld32(config + 28) <= 1;
     // No /dev/ccr_uvc. Return an invalid handle and the initialization error separately.
     int error = -1;
     if (valid) error = int32_t(ld32(config + 12)) < camera_work_size(config) ? -5 : -10;

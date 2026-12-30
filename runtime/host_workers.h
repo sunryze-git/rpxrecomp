@@ -2,6 +2,7 @@
 // A small pool of host threads that helps one caller split a loop. The caller runs chunks too, so a
 // loop finishes even when every worker is busy with another caller's loop. Chunks run in the caller's
 // floating-point environment, since guest threads set their own rounding and flush-to-zero modes.
+#include "host_cores.h"
 #include <algorithm>
 #include <atomic>
 #include <cfenv>
@@ -14,7 +15,6 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include "host_cores.h"
 
 namespace host_workers {
 
@@ -91,7 +91,7 @@ public:
 
     // Calls body(begin, end) over [0, count) in chunks of grain items, then returns once all ran.
     // The first exception a chunk throws is rethrown after the others finish.
-    template <class Body>
+    template<class Body>
     void parallel_for(size_t count, size_t grain, Body &&body) {
         grain = std::max<size_t>(grain, 1);
         if (threads.empty() || count <= grain) {
@@ -99,8 +99,8 @@ public:
             return;
         }
         // The caller owns the callable and job until the last worker releases it under the pool lock.
-        const std::function<void(size_t,size_t)> invoke = std::ref(body);
-        Job job(invoke,count,grain);
+        const std::function<void(size_t, size_t)> invoke = std::ref(body);
+        Job job(invoke, count, grain);
         {
             std::lock_guard guard(lock);
             jobs.push_back(&job);
@@ -110,8 +110,8 @@ public:
         while (job.run_one()) {}
         {
             std::unique_lock guard(lock);
-            std::erase(jobs,&job);
-            job.finished.wait(guard,[&] { return !job.workers; });
+            std::erase(jobs, &job);
+            job.finished.wait(guard, [&] { return !job.workers; });
         }
         if (job.error) std::rethrow_exception(job.error);
     }
