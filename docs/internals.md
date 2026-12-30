@@ -64,6 +64,7 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 | `src/emit.rs`, `src/emit_tables.rs` | Write the LLVM IR files, and the import, function and section tables |
 | `src/title.rs` | Finds a title's program, libraries and ID, and copies its `vol` directory |
 | `src/nand.rs` | Creates, checks and fills the virtual NAND (`rpxrecomp nand`) |
+| `src/nus.rs`, `src/nus/` | Download titles from Nintendo's update server, check and decrypt them (`rpxrecomp nus`) |
 | `src/arm.rs` | Decodes ARMv5TE and Thumb instructions and translates them to LLVM IR |
 | `src/iosu.rs` | Loads the IOSU image, finds the functions and writes the bundle (`rpxrecomp iosu`) |
 

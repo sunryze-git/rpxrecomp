@@ -14,6 +14,7 @@ pub mod iosu;
 pub mod ir;
 pub mod mods;
 pub mod nand;
+pub mod nus;
 pub mod output;
 pub mod overrides;
 pub mod package;
@@ -42,6 +43,10 @@ pub fn handle_interrupts() {
         // SAFETY: the handler only stores to an atomic.
         unsafe { libc::signal(signal, handler as libc::sighandler_t) };
     }
+}
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
 }
 
 // Peak compile RSS measured at ~624 MiB for host C++, more than for generated code; budget 1 GiB/job.
@@ -126,7 +131,7 @@ fn make_bundle(
         .spawn()
         .map_err(|e| format!("make: {e}"))?;
     let status = loop {
-        if INTERRUPTED.load(Ordering::Relaxed) {
+        if interrupted() {
             // SAFETY: make has not been waited for, so its ID is still its own.
             unsafe { libc::kill(-(make.id() as libc::pid_t), libc::SIGTERM) };
             let _ = make.wait();

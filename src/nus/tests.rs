@@ -1,0 +1,495 @@
+use super::*;
+use crate::nand::signature::tests::{certificate, sign};
+use crate::sha256;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+const ID: u64 = 0x0005_000E_1234_5600;
+const COMMON: [u8; 16] = [0xC0; 16];
+const TITLE_KEY: [u8; 16] = [0x7E; 16];
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+/// Serves files from memory until the test ends.
+fn serve(files: Files) -> (String, Arc<Mutex<Files>>, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ccs", listener.local_addr().unwrap());
+    let files = Arc::new(Mutex::new(files));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (served, seen) = (files.clone(), requests.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            let path = request.split(' ').nth(1).unwrap();
+            let name = path.strip_prefix("/ccs/").unwrap().to_owned();
+            let answer = match served.lock().unwrap().get(&name) {
+                Some(data) => {
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", data.len());
+                    [head.as_bytes(), data].concat()
+                }
+                None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno".to_vec(),
+            };
+            seen.lock().unwrap().push(name);
+            // A client that has seen enough can hang up.
+            let _ = stream.write_all(&answer);
+        }
+    });
+    (url, files, requests)
+}
+
+fn source(url: &str) -> Source {
+    let certificate = certificate("CP");
+    Source {
+        server: Server::new(url).unwrap(),
+        signer: sha256::digest(&certificate[0x1C8..0x2CC]),
+        common: COMMON,
+    }
+}
+
+/// Encrypts a content without hashes and gives its hash.
+fn simple(index: u16, plain: &[u8]) -> (Vec<u8>, [u8; 20]) {
+    let mut data = plain.to_vec();
+    data.resize(plain.len().next_multiple_of(16), 0);
+    let mut iv = [0; 16];
+    iv[..2].copy_from_slice(&index.to_be_bytes());
+    aes::tests::encrypt(&TITLE_KEY, &mut data, iv);
+    (data, sha1::digest(plain))
+}
+
+/// Encrypts a content with hashes in each block, and gives the top hashes.
+fn hashed(plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut padded = plain.to_vec();
+    padded.resize(plain.len().next_multiple_of(0xFC00), 0);
+    let above = |hashes: &[[u8; 20]]| -> Vec<Vec<u8>> {
+        let table = |part: &[[u8; 20]]| {
+            let mut table = part.concat();
+            table.resize(320, 0);
+            table
+        };
+        hashes.chunks(16).map(table).collect()
+    };
+    let digests = |tables: &[Vec<u8>]| tables.iter().map(|t| sha1::digest(t)).collect::<Vec<_>>();
+    let blocks: Vec<[u8; 20]> = padded.chunks(0xFC00).map(sha1::digest).collect();
+    let first = above(&blocks);
+    let second = above(&digests(&first));
+    let third = above(&digests(&second));
+    let mut data = Vec::new();
+    for (n, block) in padded.chunks(0xFC00).enumerate() {
+        let mut hashes = [&first[n / 16][..], &second[n / 256], &third[n / 4096]].concat();
+        hashes.resize(0x400, 0);
+        aes::tests::encrypt(&TITLE_KEY, &mut hashes, [0; 16]);
+        let mut block = block.to_vec();
+        aes::tests::encrypt(&TITLE_KEY, &mut block, blocks[n][..16].try_into().unwrap());
+        data.extend(hashes);
+        data.extend(block);
+    }
+    (data, digests(&third).concat())
+}
+
+/// Kind, name, offset or parent, size or end, flags, content.
+type Row<'a> = (u8, &'a str, u32, u32, u16, u16);
+
+fn fst(rows: &[Row]) -> Vec<u8> {
+    let mut data = b"FST\0".to_vec();
+    data.extend(0x20u32.to_be_bytes());
+    data.extend(1u32.to_be_bytes());
+    data.resize(0x40, 0);
+    let mut names = vec![0];
+    let root = (1, "", 0, rows.len() as u32 + 1, 0, 0);
+    for (kind, name, offset, size, flags, content) in [&[root], rows].concat() {
+        let at = if name.is_empty() {
+            0
+        } else {
+            names.len() as u32
+        };
+        data.extend(((u32::from(kind) << 24) | at).to_be_bytes());
+        data.extend(offset.to_be_bytes());
+        data.extend(size.to_be_bytes());
+        data.extend(flags.to_be_bytes());
+        data.extend(content.to_be_bytes());
+        if !name.is_empty() {
+            names.extend(name.as_bytes());
+            names.push(0);
+        }
+    }
+    data.extend(names);
+    data
+}
+
+/// Metadata for contents given by kind, size and hash.
+fn metadata(version: u16, contents: &[(u16, u64, [u8; 20])]) -> Vec<u8> {
+    let mut records = Vec::new();
+    for (index, (kind, size, hash)) in contents.iter().enumerate() {
+        records.extend((0x100 + index as u32).to_be_bytes());
+        records.extend((index as u16).to_be_bytes());
+        records.extend(kind.to_be_bytes());
+        records.extend(size.to_be_bytes());
+        records.extend(hash);
+        records.extend([0; 12]);
+    }
+    let count = (contents.len() as u16).to_be_bytes();
+    let mut groups = vec![0; 0x900];
+    groups[2..4].copy_from_slice(&count);
+    groups[4..0x24].copy_from_slice(&sha256::digest(&records));
+    let mut head = vec![0; 0x204];
+    head[0x18C..0x194].copy_from_slice(&ID.to_be_bytes());
+    head[0x1DC..0x1DE].copy_from_slice(&version.to_be_bytes());
+    head[0x1DE..0x1E0].copy_from_slice(&count);
+    head[0x1E4..].copy_from_slice(&sha256::digest(&groups));
+    sign(&mut head, "CP");
+    [head, groups, records, certificate("CP")].concat()
+}
+
+fn ticket() -> Vec<u8> {
+    let mut ticket = vec![0; 0x350];
+    let mut key = TITLE_KEY;
+    let mut iv = [0; 16];
+    iv[..8].copy_from_slice(&ID.to_be_bytes());
+    aes::tests::encrypt(&COMMON, &mut key, iv);
+    ticket[0x1BF..0x1CF].copy_from_slice(&key);
+    ticket[0x1DC..0x1E4].copy_from_slice(&ID.to_be_bytes());
+    ticket
+}
+
+struct Package {
+    files: Files,
+    app: Vec<u8>,
+    sound: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+/// A title with a plain content and a hashed one, which is longer than one table of hashes covers.
+fn package(version: u16) -> Package {
+    let app = format!("<app><title_version type=\"hexBinary\">{version:04X}</title_version></app>")
+        .into_bytes();
+    let sound: Vec<u8> = (0..17 * 0xFC00u32).map(|i| (i ^ (i >> 8)) as u8).collect();
+    let tail = b"at the end".to_vec();
+    let mut data = sound.clone();
+    let tail_at = data.len().next_multiple_of(0x20);
+    data.resize(tail_at, 0);
+    data.extend(&tail);
+    let list = fst(&[
+        (1, "code", 0, 3, 0, 0),
+        (0, "app.xml", 0, app.len() as u32, 0, 1),
+        (1, "content", 0, 10, 0, 0),
+        (1, "sound", 3, 7, 0, 0),
+        (0, "big.bin", 0, sound.len() as u32, 0, 2),
+        (0, "tail.bin", tail_at as u32, tail.len() as u32, 4, 2),
+        (0x80, "in-the-game.bin", 0, 99, 0, 2),
+        (1, "mount", 3, 9, 0, 0),
+        (0x81, "in-the-game", 3, 10, 0, 0),
+    ]);
+    let (list_data, list_hash) = simple(0, &list);
+    let (app_data, app_hash) = simple(1, &app);
+    let (big_data, tree) = hashed(&data);
+    let tmd = metadata(
+        version,
+        &[
+            (0x2001, list.len() as u64, list_hash),
+            (0x2001, app.len() as u64, app_hash),
+            (0x2003, big_data.len() as u64, sha1::digest(&tree)),
+        ],
+    );
+    let files = [
+        ("tmd", tmd),
+        ("cetk", ticket()),
+        ("00000100", list_data),
+        ("00000101", app_data),
+        ("00000102", big_data),
+        ("00000102.h3", tree),
+    ];
+    Package {
+        files: files
+            .into_iter()
+            .map(|(name, data)| (format!("{ID:016x}/{name}"), data))
+            .collect(),
+        app,
+        sound,
+        tail,
+    }
+}
+
+fn scratch(name: &str) -> title::Staging {
+    title::Staging::new(&std::env::temp_dir().join(name)).unwrap()
+}
+
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    title::list(dir).unwrap()
+}
+
+#[test]
+fn a_title_is_downloaded_decrypted_and_later_updated() {
+    let scratch = scratch("nus");
+    let directory = scratch.path.join("titles/0005000e/12345600");
+    let work = scratch.path.join("titles");
+    fs::create_dir(&work).unwrap();
+    let first = package(16);
+    let (url, files, requests) = serve(first.files);
+    let source = source(&url);
+    assert_eq!(
+        source.title(ID, &directory, &work),
+        Ok(Outcome::Downloaded(16))
+    );
+    let read = |name: &str| fs::read(directory.join(name)).unwrap();
+    assert_eq!(read("code/app.xml"), first.app);
+    assert_eq!(read("content/sound/big.bin"), first.sound);
+    assert_eq!(read("content/sound/tail.bin"), first.tail);
+    assert!(!directory.join("content/in-the-game.bin").exists());
+    assert!(directory.join("content/mount").is_dir());
+    assert!(directory.join("content/in-the-game").is_dir());
+    assert!(directory.join("code/title.tmd").is_file());
+    assert_eq!(entries(&work), [work.join("0005000e")]);
+    assert_eq!(entries(&directory).len(), 3);
+
+    // Nothing but the list of files is needed to see that it is current.
+    requests.lock().unwrap().clear();
+    assert_eq!(
+        source.title(ID, &directory, &work),
+        Ok(Outcome::Current(16))
+    );
+    let list = ["tmd", "cetk", "00000100"].map(|name| format!("{ID:016x}/{name}"));
+    assert_eq!(*requests.lock().unwrap(), list);
+
+    // A lost file and a new version both replace the title.
+    fs::remove_file(directory.join("content/sound/tail.bin")).unwrap();
+    assert_eq!(
+        source.title(ID, &directory, &work),
+        Ok(Outcome::Downloaded(16))
+    );
+    assert_eq!(read("content/sound/tail.bin"), first.tail);
+    fs::write(directory.join("content/old.bin"), "old").unwrap();
+    *files.lock().unwrap() = package(32).files;
+    assert_eq!(
+        source.title(ID, &directory, &work),
+        Ok(Outcome::Downloaded(32))
+    );
+    assert!(!directory.join("content/old.bin").exists());
+    // An older version is signed too, but does not come back.
+    *files.lock().unwrap() = package(16).files;
+    let error = source.title(ID, &directory, &work).unwrap_err();
+    assert!(error.contains("older than version 32"), "{error}");
+    assert_eq!(title::version_of(&directory), Some(32));
+    assert_eq!(entries(&work), [work.join("0005000e")]);
+}
+
+#[test]
+fn a_changed_download_leaves_the_title_as_it_was() {
+    let scratch = scratch("nus-changed");
+    let directory = scratch.path.join("title");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("file"), "old").unwrap();
+    let good = package(16).files;
+    let (url, files, _) = serve(good.clone());
+    let source = source(&url);
+    let name = |file: &str| format!("{ID:016x}/{file}");
+    let changes: [(&str, usize, &str); 8] = [
+        ("tmd", 0x1DD, "signature"),
+        ("tmd", 0x210, "signature"),
+        ("tmd", 0xB20, "damaged"),
+        ("00000100", 0x44, "damaged"),
+        ("00000101", 3, "damaged"),
+        ("00000102", 0x1_0010, "damaged"),
+        ("00000102", 0x10_FFFF, "damaged"),
+        ("00000102.h3", 0, "damaged"),
+    ];
+    for (file, at, reason) in changes {
+        let mut changed = good.clone();
+        changed.get_mut(&name(file)).unwrap()[at] ^= 1;
+        *files.lock().unwrap() = changed;
+        let error = source.title(ID, &directory, &scratch.path).unwrap_err();
+        assert!(error.contains(reason), "{file} {at:#x}: {error}");
+    }
+    for (file, reason) in [
+        ("tmd", "not on Nintendo's server"),
+        ("cetk", "Dump your own copy"),
+        ("00000101", "not on the server"),
+        ("00000102.h3", "not on the server"),
+    ] {
+        let mut changed = good.clone();
+        changed.remove(&name(file));
+        *files.lock().unwrap() = changed;
+        let error = source.title(ID, &directory, &scratch.path).unwrap_err();
+        assert!(error.contains(reason), "{file}: {error}");
+    }
+    *files.lock().unwrap() = good;
+    let other = Source {
+        common: [1; 16],
+        server: Server::new(&url).unwrap(),
+        ..source
+    };
+    let error = other.title(ID, &directory, &scratch.path).unwrap_err();
+    assert!(error.contains("the keys are not"), "{error}");
+    let stranger = Source {
+        signer: SIGNER,
+        common: COMMON,
+        ..other
+    };
+    let error = stranger.title(ID, &directory, &scratch.path).unwrap_err();
+    assert!(error.contains("signature"), "{error}");
+    assert_eq!(fs::read_to_string(directory.join("file")).unwrap(), "old");
+    assert_eq!(entries(&scratch.path), [directory]);
+}
+
+#[test]
+fn a_list_of_files_cannot_name_a_place_outside_the_title() {
+    let file = |name: &str| package::listing(&fst(&[(0, name, 0, 1, 0, 0)]));
+    assert_eq!(file("a.bin").unwrap().files[0].path, Path::new("a.bin"));
+    for name in ["..", ".", "/etc", "a/b", "a/", "../a", ""] {
+        assert!(file(name).is_err(), "{name:?}");
+    }
+    // A directory ends after itself and within its parent.
+    for (outer, inner) in [(3, 4), (3, 2), (1, 3), (9, 3)] {
+        let rows = [
+            (1, "a", 0, outer, 0, 0),
+            (1, "b", 1, inner, 0, 0),
+            (0, "c", 0, 1, 0, 0),
+        ];
+        assert!(package::listing(&fst(&rows)).is_err(), "{outer} {inner}");
+    }
+    let list = fst(&[(0, "a.bin", 0, 1, 0, 0)]);
+    for length in 0..list.len() - 6 {
+        assert!(package::listing(&list[..length]).is_err(), "{length}");
+    }
+}
+
+/// A firmware image with an ELF file of one segment, and its body.
+fn firmware(key: &[u8; 16]) -> (Vec<u8>, Vec<u8>) {
+    let mut elf = vec![0; 0x54];
+    elf[..6].copy_from_slice(b"\x7fELF\x01\x02");
+    elf[0x1C..0x20].copy_from_slice(&0x34u32.to_be_bytes());
+    elf[0x2A..0x2C].copy_from_slice(&0x20u16.to_be_bytes());
+    elf[0x2C..0x2E].copy_from_slice(&1u16.to_be_bytes());
+    elf[0x38..0x3C].copy_from_slice(&0x54u32.to_be_bytes());
+    elf[0x44..0x48].copy_from_slice(&0x30u32.to_be_bytes());
+    elf.extend([0xAB; 0x30]);
+    let mut body: Vec<u8> = [0x100, 0x504, elf.len() as u32, 0]
+        .iter()
+        .flat_map(|word: &u32| word.to_be_bytes())
+        .collect();
+    body.resize(0x604, 0x11);
+    body.extend(elf);
+    body.resize(body.len().next_multiple_of(0x200), 0);
+    let mut encrypted = body.clone();
+    aes::tests::encrypt(key, &mut encrypted, [0x5A; 16]);
+    (image(&encrypted, 0), body)
+}
+
+fn image(body: &[u8], flags: u8) -> Vec<u8> {
+    let mut image = vec![0; 0x200];
+    image[..4].copy_from_slice(b"\xEF\xA2\x82\xD9");
+    image[0x1A1] = flags;
+    image[0x1AC..0x1B0].copy_from_slice(&(body.len() as u32).to_be_bytes());
+    image[0x1B0..0x1C4].copy_from_slice(&sha1::digest(body));
+    image.extend(body);
+    image
+}
+
+#[test]
+fn the_firmware_body_is_decrypted_without_its_initialization_vector() {
+    let key = [0x42; 16];
+    let (encrypted, body) = firmware(&key);
+    assert_eq!(firmware_body(&encrypted, &key).as_ref(), Ok(&body));
+    assert_eq!(firmware_body(&image(&body, 1), &key).as_ref(), Ok(&body));
+    assert!(
+        firmware_body(&encrypted, &[1; 16])
+            .unwrap_err()
+            .contains("key")
+    );
+    let mut damaged = encrypted.clone();
+    damaged[0x900] ^= 1;
+    assert!(
+        firmware_body(&damaged, &key)
+            .unwrap_err()
+            .contains("damaged")
+    );
+    let cut = &encrypted[..encrypted.len() - 1];
+    assert!(firmware_body(cut, &key).unwrap_err().contains("cut off"));
+    assert!(
+        firmware_body(&body, &key)
+            .unwrap_err()
+            .contains("no fw.img")
+    );
+}
+
+#[test]
+fn another_firmware_body_is_not_replaced() {
+    let scratch = scratch("nus-firmware");
+    let keys = Keys {
+        common: COMMON,
+        firmware: [0x42; 16],
+    };
+    let (image, body) = firmware(&keys.firmware);
+    let code = scratch.path.join("system/title/00050010/1000400a/code");
+    fs::create_dir_all(&code).unwrap();
+    fs::write(code.join("fw.img"), image).unwrap();
+    let to = scratch.path.join("fw/fw-body.bin");
+    write_firmware(&scratch.path, &keys, &to).unwrap();
+    assert_eq!(fs::read(&to).unwrap(), body);
+    write_firmware(&scratch.path, &keys, &to).unwrap();
+    fs::write(&to, "mine").unwrap();
+    let error = write_firmware(&scratch.path, &keys, &to).unwrap_err();
+    assert!(error.contains("--fw"), "{error}");
+    assert_eq!(fs::read_to_string(&to).unwrap(), "mine");
+}
+
+#[test]
+fn a_file_that_appears_meanwhile_is_not_renamed_over() {
+    let scratch = scratch("nus-rename");
+    let (from, to) = (scratch.path.join("from"), scratch.path.join("to"));
+    fs::write(&from, "new").unwrap();
+    fs::write(&to, "old").unwrap();
+    let error = title::rename_new(&from, &to).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+    fs::remove_file(&to).unwrap();
+    title::rename_new(&from, &to).unwrap();
+    assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+}
+
+#[test]
+fn the_keys_come_from_a_whole_otp_dump() {
+    let scratch = scratch("nus-otp");
+    let path = scratch.path.join("otp.bin");
+    let mut otp: Vec<u8> = (0..0x400u32).map(|i| ((i * 31) >> 3) as u8).collect();
+    fs::write(&path, &otp).unwrap();
+    let keys = Keys::read(&path).unwrap();
+    assert_eq!(
+        (&keys.firmware[..], &keys.common[..]),
+        (&otp[0x90..0xA0], &otp[0xE0..0xF0])
+    );
+    let problem = |otp: &[u8]| {
+        fs::write(&path, otp).unwrap();
+        Keys::read(&path).err().unwrap()
+    };
+    assert!(problem(&otp[1..]).contains("1024 bytes"));
+    assert!(problem(&[&otp[..], &[0]].concat()).contains("1024 bytes"));
+    otp[0xE0..0xF0].fill(0);
+    assert!(problem(&otp).contains("empty"));
+}
+
+#[test]
+fn system_titles_follow_the_region() {
+    let titles = |name| system_titles(region_digit(name).unwrap());
+    let usa = titles("usa");
+    assert_eq!((usa.len(), usa[0]), (53, OS_TITLE));
+    assert!(usa.contains(&0x0005_0010_1004_0100) && usa.contains(&0x0005_0030_1001_A10A));
+    let eur = titles("EUR");
+    assert_eq!(eur.len(), 52);
+    assert!(eur.contains(&0x0005_0010_1004_0200) && !eur.contains(&0x0005_0010_1004_0100));
+    assert_eq!(region_digit("chn"), None);
+
+    let scratch = scratch("nus-region");
+    assert_eq!(region_of(&scratch.path), None);
+    let menu = |low: &str| {
+        let menus = scratch.path.join("storage_mlc01/sys/title/00050010");
+        fs::create_dir_all(menus.join(low).join("code")).unwrap();
+    };
+    menu("10040200");
+    assert_eq!(region_of(&scratch.path), Some('2'));
+    menu("10040100");
+    assert_eq!(region_of(&scratch.path), None);
+}

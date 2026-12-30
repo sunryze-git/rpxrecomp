@@ -3,7 +3,7 @@ mod commands;
 
 use rpxrecomp::{
     compiler::{self, PatchFiles, PowerPc, read_patch},
-    emit, mods, nand,
+    emit, mods, nand, nus,
     overrides::Coreinit,
     package, rpx, title,
 };
@@ -20,6 +20,7 @@ options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-p
        rpxrecomp console status | settings | backup | mods | cache (see console --help)
        rpxrecomp run [bundle | --prepare-shaders <bundle> [workers]]
        rpxrecomp nand init | install | migrate | verify | upgrade | backups | restore-save
+       rpxrecomp nus system | title (see nus --help)
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build | --keep-build]
                       [--listing <file>]
        rpxrecomp checksum <module.rpx|.rpl> ...
@@ -417,6 +418,10 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     if args.next_if(|arg| arg == "nand").is_some() {
         return nand::run(args.collect());
+    }
+    if args.next_if(|arg| arg == "nus").is_some() {
+        rpxrecomp::handle_interrupts();
+        return nus::run(args);
     }
     if args.next_if(|arg| arg == "iosu").is_some() {
         rpxrecomp::handle_interrupts();

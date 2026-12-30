@@ -1,0 +1,599 @@
+//! `rpxrecomp nus`: downloads the newest system titles, and updates of games, from Nintendo's update server
+//! (NUS) and decrypts them with the keys of the user's console.
+//!
+//! The server sends everything without TLS. The metadata's signature and the hashes in it cover all that is
+//! written, so neither the server nor the network has to be trusted.
+
+mod aes;
+mod http;
+mod package;
+
+use crate::{sha1, title};
+use http::{Failure, Server};
+use package::{Content, Damage, Entry, Listing, Metadata};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "usage: rpxrecomp nus system --otp <otp.bin> --to <dump> [--region jpn|usa|eur] [--fw <fw-body.bin>] [--server <url>]
+       rpxrecomp nus title <title-id> --otp <otp.bin> --to <dir> [--server <url>]
+system downloads the newest system titles into a console dump and decrypts the firmware body.
+title downloads one title, such as a game's update, to <dir>/<high>/<low>.
+otp.bin is the dump of your own console's OTP memory. It is only read.
+--region defaults to that of the Wii U Menu in the dump. --fw defaults to fw-body.bin in the dump.";
+
+const SERVER: &str = "http://ccs.cdn.c.shop.nintendowifi.net/ccs/download";
+/// The SHA-256 of the public key (modulus and exponent) that signs title metadata, `CP0000000b`.
+const SIGNER: [u8; 32] = [
+    0x7a, 0x13, 0x59, 0x05, 0xdc, 0x36, 0xf7, 0x3a, 0x7c, 0xea, 0x2f, 0x6c, 0x87, 0x52, 0x11, 0x00,
+    0xf7, 0x9c, 0x05, 0xa5, 0xe1, 0xdc, 0x1f, 0x59, 0xb5, 0xff, 0x58, 0x92, 0x78, 0xee, 0x99, 0xd0,
+];
+const ATTEMPTS: u32 = 3;
+/// The most that metadata, a ticket or a list of hashes can take.
+const SMALL: u64 = 16 << 20;
+
+const OS_TITLE: u64 = 0x0005_0010_1000_400A;
+/// The system titles of system version 5.5.6. ? stands for the region, as in `scripts/system-titles.txt`.
+const SYSTEM_TITLES: [&str; 53] = [
+    "000500101000400a",
+    "0005001010040?00",
+    "0005001010041?00",
+    "0005001010043?00",
+    "0005001010044?00",
+    "0005001010045?00",
+    "0005001010047?00",
+    "0005001010048?00",
+    "0005001010049?00",
+    "000500101004a?00",
+    "000500101004b?00",
+    "000500101004c?00",
+    "000500101004d?00",
+    "000500101004e?00",
+    "000500101005a?00",
+    "0005001010062?00",
+    "0005001010066000",
+    "0005001b10042300",
+    "0005001b10042400",
+    "0005001b1004f000",
+    "0005001b10050000",
+    "0005001b10051000",
+    "0005001b10052000",
+    "0005001b10053000",
+    "0005001b10054000",
+    "0005001b10056000",
+    "0005001b10057000",
+    "0005001b10058000",
+    "0005001b10059?00",
+    "0005001b1005c000",
+    "0005001b1005f000",
+    "0005001b10063000",
+    "0005001b10065000",
+    "0005001b10067?00",
+    "0005001b10068000",
+    "0005001b10069?00",
+    "0005001b1006c000",
+    "0005003010010?09",
+    "0005003010010?0a",
+    "0005003010011?09",
+    "0005003010011?0a",
+    "0005003010011?ff",
+    "0005003010012?0a",
+    "0005003010013?0a",
+    "0005003010014?0a",
+    "0005003010015?0a",
+    "0005003010016?0a",
+    "0005003010017?09",
+    "0005003010017?0a",
+    "0005003010018?0a",
+    "0005003010019?0a",
+    AMERICA_ONLY,
+    "000500301006d?0a",
+];
+const AMERICA_ONLY: &str = "000500301001a10a";
+
+/// The digit that stands for a region in title IDs.
+fn region_digit(name: &str) -> Option<char> {
+    match name.to_ascii_lowercase().as_str() {
+        "jpn" => Some('0'),
+        "usa" => Some('1'),
+        "eur" => Some('2'),
+        _ => None,
+    }
+}
+
+/// The region of the only Wii U Menu in the dump.
+fn region_of(dump: &Path) -> Option<char> {
+    let menu = |digit: &char| {
+        dump.join(format!(
+            "storage_mlc01/sys/title/00050010/10040{digit}00/code"
+        ))
+        .is_dir()
+    };
+    let mut found = ['0', '1', '2'].into_iter().filter(menu);
+    found.next().filter(|_| found.next().is_none())
+}
+
+fn system_titles(region: char) -> Vec<u64> {
+    SYSTEM_TITLES
+        .iter()
+        .filter(|&&id| id != AMERICA_ONLY || region == '1')
+        .map(|id| u64::from_str_radix(&id.replace('?', &region.to_string()), 16).unwrap())
+        .collect()
+}
+
+/// What is used of the console's OTP memory. Never print these.
+struct Keys {
+    common: [u8; 16],
+    /// Decrypts the firmware.
+    firmware: [u8; 16],
+}
+
+impl Keys {
+    const SIZE: u64 = 0x400;
+
+    fn read(path: &Path) -> Result<Keys, String> {
+        let name = path.display();
+        let mut file = File::open(path).map_err(|e| format!("{name}: {e}"))?;
+        let mut otp = Vec::new();
+        (&mut file)
+            .take(Self::SIZE + 1)
+            .read_to_end(&mut otp)
+            .map_err(|e| format!("{name}: {e}"))?;
+        let key = |at: usize| <[u8; 16]>::try_from(&otp[at..at + 16]).unwrap();
+        if otp.len() as u64 != Self::SIZE {
+            return Err(format!(
+                "{name}: this is no dump of a console's OTP memory, which has 1024 bytes"
+            ));
+        }
+        let keys = Keys {
+            firmware: key(0x90),
+            common: key(0xE0),
+        };
+        if [keys.common, keys.firmware]
+            .iter()
+            .any(|key| key.iter().all(|b| b == &key[0]))
+        {
+            return Err(format!("{name}: the Wii U keys in this OTP dump are empty"));
+        }
+        Ok(keys)
+    }
+}
+
+/// Ends a long download when the user stops the command.
+struct Stoppable<R>(R);
+
+impl<R: Read> Read for Stoppable<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if crate::interrupted() {
+            return Err(io::Error::other("canceled"));
+        }
+        self.0.read(buffer)
+    }
+}
+
+struct Source {
+    server: Server,
+    signer: [u8; 32],
+    common: [u8; 16],
+}
+
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Downloaded(u16),
+    Current(u16),
+}
+
+impl Source {
+    /// Tries a download again when it broke, until `ATTEMPTS`.
+    fn attempt<T>(
+        &self,
+        file: &str,
+        mut run: impl FnMut(u64, &mut dyn Read) -> Result<T, Damage>,
+    ) -> Result<Option<T>, String> {
+        let mut problem = String::new();
+        for _ in 0..ATTEMPTS {
+            if crate::interrupted() {
+                return Err("canceled".into());
+            }
+            problem = match self.server.get(file) {
+                Ok((size, body)) => match run(size, &mut Stoppable(body)) {
+                    Ok(value) => return Ok(Some(value)),
+                    Err(Damage::Format(why)) => return Err(why),
+                    Err(Damage::Hash) => format!("{file}: the download is damaged"),
+                    Err(Damage::Io(e)) => format!("{file}: {e}"),
+                },
+                Err(Failure::Missing) => return Ok(None),
+                Err(Failure::Broken(why)) => why,
+            };
+        }
+        Err(problem)
+    }
+
+    fn small(&self, file: &str) -> Result<Option<Vec<u8>>, String> {
+        self.attempt(file, |size, body| {
+            if size > SMALL {
+                return Err(Damage::Format(format!("{file}: too large")));
+            }
+            let mut data = vec![0; size as usize];
+            body.read_exact(&mut data)?;
+            Ok(data)
+        })
+    }
+
+    fn needed(&self, file: &str) -> Result<Vec<u8>, String> {
+        self.small(file)?
+            .ok_or_else(|| format!("{file}: not on the server"))
+    }
+
+    /// Downloads a content and writes it decrypted to `to`, from its start.
+    fn content(
+        &self,
+        id: u64,
+        key: &aes::Key,
+        content: &Content,
+        to: &mut (impl Write + Seek),
+    ) -> Result<(), String> {
+        let file = format!("{id:016x}/{:08x}", content.id);
+        let tree = if content.is_hashed() {
+            self.needed(&format!("{file}.h3"))?
+        } else {
+            Vec::new()
+        };
+        self.attempt(&file, |size, mut body| {
+            if size != content.encrypted_size() {
+                return Err(Damage::Format(format!(
+                    "{file}: the server has another size"
+                )));
+            }
+            to.seek(SeekFrom::Start(0))?;
+            content.decrypt(key, &tree, &mut body, to)
+        })?
+        .ok_or_else(|| format!("{file}: not on the server"))
+    }
+
+    /// Brings the title in `directory` to the newest version. Its files are complete at any time. The new
+    /// ones are collected in `work`, which has to be on the same file system.
+    fn title(&self, id: u64, directory: &Path, work: &Path) -> Result<Outcome, String> {
+        let tmd = self
+            .small(&format!("{id:016x}/tmd"))?
+            .ok_or("not on Nintendo's server")?;
+        let metadata = Metadata::parse(&tmd, id, &self.signer)?;
+        // An old version has a valid signature too.
+        if let Some(present) = title::version_of(directory)
+            && present > metadata.version
+        {
+            return Err(format!(
+                "the server has version {}, older than version {present} in {}, which stays",
+                metadata.version,
+                directory.display()
+            ));
+        }
+        let ticket = self.small(&format!("{id:016x}/cetk"))?.ok_or(
+            "Nintendo's server gives out no ticket for it, as for games and DLC that were sold. Dump your own copy",
+        )?;
+        let key = package::title_key(&ticket, id, &self.common)?;
+        let list = metadata.content(0)?;
+        if list.size > SMALL {
+            return Err("the title's list of files is too large".into());
+        }
+        let mut fst = io::Cursor::new(Vec::new());
+        self.content(id, &key, list, &mut fst).map_err(|e| {
+            format!(
+                "{e}. If this happens for every title, the keys are not those of a retail Wii U"
+            )
+        })?;
+        let fst = fst.into_inner();
+        let listing = package::listing(&fst)?;
+        let files = &listing.files;
+        if is_current(directory, &metadata, &listing) {
+            return Ok(Outcome::Current(metadata.version));
+        }
+
+        let mut contents: BTreeMap<u16, Vec<&Entry>> = BTreeMap::new();
+        for file in files {
+            contents.entry(file.content).or_default().push(file);
+        }
+        let mut largest = 0;
+        for &index in contents.keys() {
+            largest = largest.max(metadata.content(index)?.size);
+        }
+        let size = files.iter().map(|file| file.size).sum::<u64>();
+        title::require_space(work, size + largest)?;
+
+        let staging = title::Staging::new(&work.join("title")).map_err(error(work))?;
+        for part in ["code", "content", "meta"] {
+            let part = staging.path.join(part);
+            fs::create_dir(&part).map_err(error(&part))?;
+        }
+        for path in &listing.directories {
+            let path = staging.path.join(path);
+            fs::create_dir_all(&path).map_err(error(&path))?;
+        }
+        for (index, files) in contents {
+            let plain = staging.path.join("content.partial");
+            let mut data = File::create_new(&plain).map_err(error(&plain))?;
+            let content = metadata.content(index)?;
+            self.content(id, &key, content, &mut data)?;
+            let length = data.metadata().map_err(error(&plain))?.len();
+            for file in files {
+                let path = staging.path.join(&file.path);
+                if file
+                    .offset
+                    .checked_add(file.size)
+                    .is_none_or(|end| end > length)
+                {
+                    return Err(format!("{}: is outside its content", file.path.display()));
+                }
+                copy_part(&mut data, file, &path).map_err(error(&path))?;
+            }
+            fs::remove_file(&plain).map_err(error(&plain))?;
+        }
+        // The console keeps these two with the title.
+        for (name, data) in [("title.tmd", &tmd), ("title.fst", &fst)] {
+            let path = staging.path.join("code").join(name);
+            fs::write(&path, data).map_err(error(&path))?;
+        }
+
+        if directory.exists() {
+            staging.exchange(directory).map_err(error(directory))?;
+        } else {
+            let parent = directory.parent().unwrap_or(directory);
+            fs::create_dir_all(parent).map_err(error(parent))?;
+            staging.publish(directory).map_err(error(directory))?;
+        }
+        Ok(Outcome::Downloaded(metadata.version))
+    }
+}
+
+fn error(path: &Path) -> impl Fn(io::Error) -> String + use<> {
+    let path = path.to_path_buf();
+    move |e| format!("{}: {e}", path.display())
+}
+
+fn copy_part(content: &mut File, file: &Entry, to: &Path) -> io::Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    content.seek(SeekFrom::Start(file.offset))?;
+    let mut out = BufWriter::new(File::create_new(to)?);
+    io::copy(&mut content.take(file.size), &mut out)?;
+    out.flush()
+}
+
+/// Whether the directory has this version with all folders, and all files in their full size.
+fn is_current(directory: &Path, metadata: &Metadata, listing: &Listing) -> bool {
+    title::version_of(directory) == Some(metadata.version)
+        && listing
+            .directories
+            .iter()
+            .all(|path| directory.join(path).is_dir())
+        && listing.files.iter().all(|file| {
+            fs::metadata(directory.join(&file.path))
+                .is_ok_and(|found| found.is_file() && found.len() == file.size)
+        })
+}
+
+/// Where a system title is in a dump: the OS title on the system volume, the others on the MLC.
+fn place(id: u64) -> String {
+    let volume = if id == OS_TITLE {
+        "system"
+    } else {
+        "storage_mlc01/sys"
+    };
+    format!("{volume}/title/{:08x}/{:08x}", id >> 32, id as u32)
+}
+
+/// The body of the console's `fw.img`, decrypted, as `rpxrecomp iosu` reads it.
+fn firmware_body(image: &[u8], key: &[u8; 16]) -> Result<Vec<u8>, &'static str> {
+    const HEADER: usize = 0x200;
+    const PLAIN: u8 = 1;
+    /// The sizes of the body's own header and of the loader after it. The ELF file follows.
+    const START: [u32; 2] = [0x100, 0x504];
+
+    let word = |data: &[u8], at: usize| {
+        let bytes = data.get(at..at + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    };
+    if !image.starts_with(b"\xEF\xA2\x82\xD9") {
+        return Err("this is no fw.img");
+    }
+    let size = word(image, 0x1AC).ok_or("the fw.img is cut off")? as usize;
+    let body = image
+        .get(HEADER..)
+        .and_then(|rest| rest.get(..size))
+        .ok_or("the fw.img is cut off")?;
+    if !size.is_multiple_of(16) || image[0x1B0..0x1C4] != sha1::digest(body) {
+        return Err("the fw.img is damaged");
+    }
+    let mut body = body.to_vec();
+    if image[0x1A1] & PLAIN == 0 {
+        aes::Key::new(key).decrypt(&mut body, &mut [0; 16]);
+    }
+    let wrong = "the firmware key in the OTP dump does not decrypt this fw.img";
+    let start = (START[0] + START[1]) as usize;
+    let elf = body
+        .get(start..)
+        .filter(|elf| elf.starts_with(b"\x7fELF\x01\x02"))
+        .ok_or(wrong)?;
+    if image[0x1A1] & PLAIN == 0 {
+        // Only the first block needs the initialization vector, which the OTP does not have. The block has the
+        // two sizes, the ELF file's size and a zero.
+        let size = elf_size(elf).ok_or(wrong)?;
+        for (at, value) in [START[0], START[1], size, 0].into_iter().enumerate() {
+            body[4 * at..4 * at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+    }
+    Ok(body)
+}
+
+/// The size of a big-endian ELF file, from the parts it names.
+fn elf_size(elf: &[u8]) -> Option<u32> {
+    let word = |at: usize| Some(u32::from_be_bytes(elf.get(at..at + 4)?.try_into().ok()?));
+    let half = |at: usize| {
+        Some(u32::from(u16::from_be_bytes(
+            elf.get(at..at + 2)?.try_into().ok()?,
+        )))
+    };
+    let (programs, sections) = (word(0x1C)?, word(0x20)?);
+    let (program_size, count) = (half(0x2A)?, half(0x2C)?);
+    let mut end = sections.checked_add(half(0x2E)? * half(0x30)?)?;
+    end = end.max(programs.checked_add(program_size * count)?);
+    for n in 0..count {
+        let at = programs.checked_add(n * program_size)? as usize;
+        end = end.max(word(at + 4)?.checked_add(word(at + 16)?)?);
+    }
+    (end as usize <= elf.len()).then_some(end)
+}
+
+/// Writes the firmware body to `to`, but never over another one.
+fn write_firmware(dump: &Path, keys: &Keys, to: &Path) -> Result<(), String> {
+    let path = dump.join(place(OS_TITLE)).join("code/fw.img");
+    let image = fs::read(&path).map_err(error(&path))?;
+    let body = firmware_body(&image, &keys.firmware)
+        .map_err(|reason| format!("{}: {reason}", path.display()))?;
+    match fs::read(to) {
+        Ok(old) if old == body => {
+            println!("firmware: {} is up to date", to.display());
+            return Ok(());
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{}: this is another file. Move it away or name another with --fw",
+                to.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(to)(e)),
+    }
+    let staging = title::Staging::new(to).map_err(error(to))?;
+    let staged = staging.path.join("fw");
+    fs::write(&staged, body).map_err(error(&staged))?;
+    title::rename_new(&staged, to).map_err(error(to))?;
+    println!("firmware: decrypted to {}", to.display());
+    Ok(())
+}
+
+fn system(
+    source: &Source,
+    keys: &Keys,
+    dump: &Path,
+    region: char,
+    fw: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(dump).map_err(error(dump))?;
+    let titles = system_titles(region);
+    let mut failed = Vec::new();
+    for (n, &id) in titles.iter().enumerate() {
+        let step = format!("[{}/{}] {id:016x}", n + 1, titles.len());
+        match source.title(id, &dump.join(place(id)), dump) {
+            Ok(Outcome::Downloaded(version)) => println!("{step}: version {version} downloaded"),
+            Ok(Outcome::Current(version)) => println!("{step}: version {version} is up to date"),
+            Err(why) if n == 0 || crate::interrupted() => return Err(format!("{id:016x}: {why}")),
+            Err(why) => {
+                eprintln!("{step}: {why}");
+                failed.push(format!("{id:016x}"));
+            }
+        }
+    }
+    for (part, what) in [
+        ("config", "the console's settings"),
+        ("rights", "the tickets of your games"),
+    ] {
+        if !dump.join("system").join(part).is_dir() {
+            println!(
+                "note: {}/system/{part} is missing. It holds {what}, which only your console has",
+                dump.display()
+            );
+        }
+    }
+    let mut problems = Vec::new();
+    if let Err(why) = write_firmware(dump, keys, fw) {
+        problems.push(why);
+    }
+    if !failed.is_empty() {
+        problems.push(format!(
+            "{} of {} titles failed: {}. Run this again to get them",
+            failed.len(),
+            titles.len(),
+            failed.join(", ")
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+fn parse_title_id(text: &str) -> Option<u64> {
+    let whole = text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    whole.then(|| u64::from_str_radix(text, 16).ok())?
+}
+
+pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut args = args.peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg == "-h" || arg == "--help")
+    {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let command = args.next().ok_or(USAGE)?;
+    let mut options = BTreeMap::new();
+    let mut ids = Vec::new();
+    while let Some(arg) = args.next() {
+        match (arg.as_str(), command.as_str()) {
+            ("--otp" | "--to" | "--server", _) | ("--region" | "--fw", "system") => {
+                let value = args.next().filter(|v| !v.is_empty()).ok_or(USAGE)?;
+                if options.insert(arg, value).is_some() {
+                    return Err(USAGE.into());
+                }
+            }
+            (id, "title") if ids.is_empty() => ids.push(parse_title_id(id).ok_or(USAGE)?),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let to = PathBuf::from(options.get("--to").ok_or(USAGE)?);
+    let keys = Keys::read(Path::new(options.get("--otp").ok_or(USAGE)?))?;
+    let source = Source {
+        server: Server::new(options.get("--server").map_or(SERVER, String::as_str))?,
+        signer: SIGNER,
+        common: keys.common,
+    };
+    match (command.as_str(), &ids[..]) {
+        ("system", []) => {
+            let region = match options.get("--region") {
+                Some(name) => region_digit(name).ok_or(USAGE)?,
+                None => region_of(&to).ok_or(
+                    "the dump has no Wii U Menu that tells the console's region. Name it with --region jpn, usa or eur",
+                )?,
+            };
+            let fw = options
+                .get("--fw")
+                .map_or_else(|| to.join("fw-body.bin"), PathBuf::from);
+            system(&source, &keys, &to, region, &fw)
+        }
+        ("title", &[id]) => {
+            let directory = to.join(format!("{:08x}/{:08x}", id >> 32, id as u32));
+            fs::create_dir_all(&to).map_err(error(&to))?;
+            let outcome = source
+                .title(id, &directory, &to)
+                .map_err(|why| format!("{id:016x}: {why}"))?;
+            match outcome {
+                Outcome::Downloaded(version) => {
+                    println!("{}: version {version} downloaded", directory.display())
+                }
+                Outcome::Current(version) => {
+                    println!("{}: version {version} is up to date", directory.display())
+                }
+            }
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

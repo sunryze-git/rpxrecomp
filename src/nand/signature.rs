@@ -29,6 +29,16 @@ pub(super) fn verify(ticket: &[u8], certificates: &[u8]) -> Option<bool> {
     Some(power(signature, exponent, modulus) == padded(&hash))
 }
 
+/// Whether the issuer with this key signed the data. `key` is the SHA-256 of its modulus and exponent, so the
+/// certificates can come from anywhere.
+pub(crate) fn signed_by(data: &[u8], certificates: &[u8], key: &[u8; 32]) -> bool {
+    let issuer = data.get(TICKET_BODY..).and_then(|body| name(body, 0));
+    let found = issuer.and_then(|issuer| key_of(certificates, issuer));
+    found.is_some_and(|(modulus, exponent)| {
+        sha256::digest(&[modulus, &exponent.to_be_bytes()].concat()) == *key
+    }) && verify(data, certificates) == Some(true)
+}
+
 /// The RSA-2048 key of the certificate with this name, `<its issuer>-<its own name>`.
 fn key_of<'a>(mut certificates: &'a [u8], wanted: &[u8]) -> Option<(&'a [u8], u32)> {
     loop {
@@ -157,7 +167,7 @@ fn multiply(a: &Number, b: &Number, modulus: &Number) -> Number {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Made for this test with `openssl genrsa` and `openssl dgst -sign`.

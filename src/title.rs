@@ -50,23 +50,32 @@ impl Staging {
     /// Puts the directory in the place of `to` in one step, so that a complete one is there at any
     /// time. Dropping this removes the replaced one.
     pub fn exchange(&self, to: &Path) -> io::Result<()> {
-        let new = CString::new(self.path.as_os_str().as_bytes())?;
-        let old = CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: both paths are strings that end in a null byte and outlive the call.
-        let result = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                new.as_ptr(),
-                libc::AT_FDCWD,
-                old.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        rename(&self.path, to, libc::RENAME_EXCHANGE)
+    }
+}
+
+/// Renames a file, but never over another one.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename(from, to, libc::RENAME_NOREPLACE)
+}
+
+fn rename(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are strings that end in a null byte and outlive the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            flags,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -201,6 +210,12 @@ pub fn id_of(dir: &Path) -> Result<u64, String> {
         .and_then(|text| u64::from_str_radix(text, 16).ok())
         .or_else(|| id_from_path(dir))
         .ok_or_else(|| format!("{}: no app.xml and no title ID in the path", dir.display()))
+}
+
+/// The title's version from `code/app.xml`.
+pub(crate) fn version_of(dir: &Path) -> Option<u16> {
+    let app = fs::read_to_string(dir.join("code/app.xml")).ok()?;
+    u16::from_str_radix(xml_text(&app, "title_version")?, 16).ok()
 }
 
 /// Why `dir` is no title directory, with what to choose instead, or none when it can be one.

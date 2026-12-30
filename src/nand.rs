@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 mod install;
 pub use install::{InstallAction, Installation, install_title};
 mod saves;
-mod signature;
+pub(crate) mod signature;
 
 pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
        rpxrecomp nand install <title-dir> [<nand>] [--json]
