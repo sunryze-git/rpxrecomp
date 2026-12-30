@@ -295,14 +295,19 @@ extern "C" shaderc_compilation_result_t __wrap_shaderc_compile_into_spv(shaderc_
                                                                         shaderc_compile_options_t options) {
     if (kind == shaderc_vertex_shader || kind == shaderc_fragment_shader) ++fixture_stage_compiles;
     if (kind == shaderc_compute_shader) ++fixture_compute_compiles;
-    if (kind == shaderc_fragment_shader && reject_fragment.exchange(false)) {
-        source = "#version 460\n#error raster_fixture_rejected_ps\n";
-        size = std::strlen(source);
-    }
     const auto start = profile_start();
     auto result = __real_shaderc_compile_into_spv(compiler, source, size, kind, file, entry, options);
     if (profile_conformance) printf("GX2BUILD shaderc %lld\n", profile_ns(start));
     return result;
+}
+// gx2::compile_stage for a pixel shader, by the name the linker wraps.
+extern "C" void
+__real__ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE(gx2::TranslatedPs &,
+                                                                                 const gx2::abi::StageCompileOptions &);
+extern "C" void __wrap__ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE(
+    gx2::TranslatedPs &stage, const gx2::abi::StageCompileOptions &options) {
+    if (reject_fragment.exchange(false)) stage.error = "raster_fixture_rejected_ps";
+    else __real__ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE(stage, options);
 }
 extern "C" decltype(vmaCreateBufferWithAlignment) __real_vmaCreateBufferWithAlignment;
 extern "C" VkResult __wrap_vmaCreateBufferWithAlignment(VmaAllocator allocator, const VkBufferCreateInfo *info,

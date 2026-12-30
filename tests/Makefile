@@ -458,11 +458,11 @@ ifeq ($(shell uname -s),Linux)
 define RASTER_CASES_LINUX
 
 	$< small-target-tiling
-	RECOMP_SHADER_EMITTER=shaderc $< shader-failure
+	$< shader-failure
 	$< pipeline-libraries | RECOMP_VK_DISABLE_OPTIONAL=1
 	RECOMP_VK_TEST_SMALL_CACHE=1 $< program-retention
 	RECOMP_VK_VALIDATION=0 python3 gx2_vk_prewarm_test.py $<
-	RECOMP_SHADER_EMITTER=shaderc $< async-shader-failure
+	$< async-shader-failure
 	$< discarded-recording
 	$< discarded-ownership
 	$< discarded-face-redraw | RECOMP_WRITE_TRACKER=async
@@ -514,7 +514,8 @@ PIPELINE_WRAPS := $(call wraps,vkCreateGraphicsPipelines vkCreateComputePipeline
     vkGetQueryPoolResults vkCmdBindPipeline fsync fwrite vkCmdSetBlendConstants vkCmdSetDepthBias \
     vkCmdSetStencilReference vkCmdSetStencilCompareMask vkCmdSetStencilWriteMask vkUpdateDescriptorSets \
     vkCmdPushConstants vkCmdDispatch vkCmdClearDepthStencilImage vkCmdClearColorImage vkCmdResolveImage \
-    vkCmdPipelineBarrier2 vkGetDeviceProcAddr vkCmdCopyImage)
+    vkCmdPipelineBarrier2 vkGetDeviceProcAddr vkCmdCopyImage \
+    _ZN3gx213compile_stageERNS_12TranslatedPsERKNS_3abi19StageCompileOptionsE)
 $(call vk,latte_gpu_test): private FLAGS = $(PIPELINE_FLAGS)
 SUBMIT_FLAGS := -DGX2_TEST_WRAP_SUBMIT
 $(BUILD)/gx2_vk_display_test: private LIBS += $(call wraps,vkBeginCommandBuffer vkQueueSubmit2 vkGetDeviceProcAddr)
