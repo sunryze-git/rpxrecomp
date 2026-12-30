@@ -13,7 +13,6 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
-#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -70,22 +69,16 @@ bool mod_path(const std::string &dir, std::string s, std::string &out) {
     out = (fs::path(dir) / p).lexically_normal().string();
     return true;
 }
-bool parse_bytes(std::string v, std::vector<uint8_t> &b) {
-    v = unquote(trim(v));
-    std::string digits;
-    for (char c : v)
-        if (!std::isspace((unsigned char)c)) digits += c;
+// Pairs of hex digits, with any spacing.
+bool parse_bytes(const std::string &v, std::vector<uint8_t> &b) {
+    std::string digits = unquote(v);
+    std::erase_if(digits, [](unsigned char c) { return std::isspace(c); });
     if (digits.empty() || digits.size() % 2) return false;
     for (size_t i = 0; i < digits.size(); i += 2) {
-        auto hex = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            return -1;
-        };
-        int a = hex(digits[i]), z = hex(digits[i + 1]);
-        if (a < 0 || z < 0) return false;
-        b.push_back((a << 4) | z);
+        const char *pair = digits.data() + i;
+        uint8_t byte = 0;
+        if (std::from_chars(pair, pair + 2, byte, 16).ptr != pair + 2) return false;
+        b.push_back(byte);
     }
     return true;
 }
@@ -134,13 +127,84 @@ bool valid_preset(const std::string &name, const std::string &value) {
            value.find_first_not_of("0123456789+-.eE") == std::string::npos &&
            parse(value, v, std::chars_format::general);
 }
+// Cuts a comment off; a # between quotes starts none.
+void strip_comment(std::string &line) {
+    char quote = 0;
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (quote) {
+            if (line[i] == quote) quote = 0;
+        } else if (line[i] == '"' || line[i] == '\'') {
+            quote = line[i];
+        } else if (line[i] == '#') {
+            line.erase(i);
+            return;
+        }
+    }
+}
+// Reads a key of the [mod] section; returns what is wrong with it, or nothing.
+std::string read_mod_key(Mod &m, const std::string &key, std::string val) {
+    const std::string s = unquote(val);
+    if (key == "name") {
+        m.name = s;
+    } else if (key == "id") {
+        if (!valid_package(s)) return "invalid id";
+        m.package = s;
+    } else if (key == "version") {
+        if (!valid_version(s)) return "invalid version";
+        m.version = s;
+    } else if (key == "enabled") {
+        if (val != "true" && val != "false") return "invalid enabled value";
+        m.enabled = val == "true";
+    } else if (key == "priority") {
+        if (!parse(val, m.priority, 10)) return "invalid priority";
+    } else if (key == "refresh_hz") {
+        uint64_t hz;
+        if (!number(val, hz) || hz > UINT32_MAX) return "invalid refresh_hz";
+        m.refresh_hz = (uint32_t)hz;
+    } else if (key == "plugin") {
+        if (!mod_path(m.dir, s, m.plugin_path)) return "invalid plugin path";
+    } else if (key == "title_ids") {
+        if (val.size() >= 2 && val.front() == '[' && val.back() == ']') val = val.substr(1, val.size() - 2);
+        std::stringstream items(val);
+        for (std::string item; std::getline(items, item, ',');) {
+            item = unquote(item);
+            if (item.starts_with("0x") || item.starts_with("0X")) item.erase(0, 2);
+            uint64_t id;
+            if (item.size() != 16 || !hex_digits(item) || !number(item, id, 16)) return "invalid title_ids";
+            m.title_ids.push_back(id);
+        }
+    } else if (key == "programs" || key == "patches" || key == "code_hooks") {
+        if (val.starts_with('[') && val.ends_with(']')) val = trim(val.substr(1, val.size() - 2));
+        else if (val.starts_with('[') || val.ends_with(']')) return "invalid " + key + " list";
+        if (val.empty() || val.back() == ',') return "empty item in " + key;
+        std::stringstream items(val);
+        for (std::string item; std::getline(items, item, ',');) {
+            item = unquote(item);
+            if (key == "programs") {
+                if (item.size() != 64 || !hex_digits(item)) return "invalid programs hash";
+                std::ranges::transform(item, item.begin(), [](unsigned char c) { return std::tolower(c); });
+                m.programs.push_back(std::move(item));
+            } else if (key == "patches") {
+                std::string path;
+                if (!mod_path(m.dir, item, path)) return "invalid patch path";
+                m.patches.push_back(std::move(path));
+            } else {
+                uint32_t addr;
+                if (!address(item, addr)) return "invalid code_hooks address";
+                m.code_hooks.push_back(addr);
+            }
+        }
+    }
+    return {};
+}
 } // namespace
 bool parse_manifest(const std::string &path, const std::string &dir, Mod &out, std::string &error) {
-    std::ifstream f(path);
-    if (!f) {
-        error = "cannot open manifest";
+    const auto fail = [&error](std::string why) {
+        error = std::move(why);
         return false;
-    }
+    };
+    std::ifstream f(path);
+    if (!f) return fail("cannot open manifest");
     Mod m;
     m.dir = dir;
     m.id = fs::path(dir).filename().string();
@@ -148,19 +212,10 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out, s
     enum { Other, ModSection, Patches, Hooks, Presets } section = Other;
     std::string line;
     size_t lineno = 0;
+    const auto fail_line = [&](const char *why) { return fail(why + (" at line " + std::to_string(lineno))); };
     while (std::getline(f, line)) {
         ++lineno;
-        char quote = 0;
-        for (size_t i = 0; i < line.size(); ++i) {
-            if (quote) {
-                if (line[i] == quote) quote = 0;
-            } else if (line[i] == '"' || line[i] == '\'') {
-                quote = line[i];
-            } else if (line[i] == '#') {
-                line.erase(i);
-                break;
-            }
-        }
+        strip_comment(line);
         line = trim(line);
         if (line.empty()) continue;
         if (line.front() == '[' && line.back() == ']') {
@@ -173,132 +228,23 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out, s
             continue;
         }
         auto eq = line.find('=');
-        if (eq == std::string::npos) {
-            error = "invalid line " + std::to_string(lineno);
-            return false;
-        }
+        if (eq == std::string::npos) return fail("invalid line " + std::to_string(lineno));
         auto key = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
         if (section == Patches || section == Hooks) {
             uint32_t addr;
-            if (!address(key, addr)) {
-                error = "invalid address at line " + std::to_string(lineno);
-                return false;
-            }
+            if (!address(key, addr)) return fail_line("invalid address");
             if (section == Hooks) {
-                if (trim(unquote(val)).empty()) {
-                    error = "missing hook label at line " + std::to_string(lineno);
-                    return false;
-                }
+                if (trim(unquote(val)).empty()) return fail_line("missing hook label");
                 m.code_hooks.push_back(addr);
-                continue;
+            } else {
+                DataPatch patch{addr, {}};
+                if (!patch_value(val, patch.bytes)) return fail_line("invalid patch value");
+                m.data_patches.push_back(std::move(patch));
             }
-            DataPatch p{addr, {}};
-            if (!patch_value(val, p.bytes)) {
-                error = "invalid patch value at line " + std::to_string(lineno);
-                return false;
-            }
-            m.data_patches.push_back(std::move(p));
-            continue;
-        }
-        if (section == Presets) {
-            if (!valid_preset(key, val) || !m.presets.emplace(key, val).second) {
-                error = "invalid preset at line " + std::to_string(lineno);
-                return false;
-            }
-            continue;
-        }
-        if (section != ModSection) continue;
-        auto s = unquote(val);
-        uint64_t n = 0;
-        if (key == "name") m.name = s;
-        else if (key == "id" || key == "version") {
-            if (!(key == "id" ? valid_package(s) : valid_version(s))) {
-                error = "invalid " + key;
-                return false;
-            }
-            (key == "id" ? m.package : m.version) = s;
-        } else if (key == "enabled") {
-            if (val != "true" && val != "false") {
-                error = "invalid enabled value";
-                return false;
-            }
-            m.enabled = val == "true";
-        } else if (key == "priority") {
-            try {
-                size_t z = 0;
-                long long v = std::stoll(val, &z, 10);
-                if (z != val.size() || v < INT32_MIN || v > INT32_MAX) {
-                    error = "invalid priority";
-                    return false;
-                }
-                m.priority = (int32_t)v;
-            } catch (const std::exception &) {
-                error = "invalid priority";
-                return false;
-            }
-        } else if (key == "refresh_hz") {
-            if (!number(val, n) || n > UINT32_MAX) {
-                error = "invalid refresh_hz";
-                return false;
-            }
-            m.refresh_hz = (uint32_t)n;
-        } else if (key == "title_ids") {
-            val = trim(val);
-            if (val.size() >= 2 && val.front() == '[' && val.back() == ']') val = val.substr(1, val.size() - 2);
-            std::stringstream ss(val);
-            std::string item;
-            while (std::getline(ss, item, ',')) {
-                item = unquote(item);
-                if (item.rfind("0x", 0) == 0 || item.rfind("0X", 0) == 0) item.erase(0, 2);
-                if (item.size() != 16 || !hex_digits(item) || !number(item, n, 16)) {
-                    error = "invalid title_ids";
-                    return false;
-                }
-                m.title_ids.push_back(n);
-            }
-        } else if (key == "plugin") {
-            if (!mod_path(dir, s, m.plugin_path)) {
-                error = "invalid plugin path";
-                return false;
-            }
-        } else if (key == "programs" || key == "patches" || key == "code_hooks") {
-            if (val.starts_with('[') && val.ends_with(']')) val = trim(val.substr(1, val.size() - 2));
-            else if (val.starts_with('[') || val.ends_with(']')) {
-                error = "invalid " + key + " list";
-                return false;
-            }
-            if (val.empty() || val.back() == ',') {
-                error = "empty item in " + key;
-                return false;
-            }
-            std::stringstream items(val);
-            std::string item;
-            while (std::getline(items, item, ',')) {
-                item = unquote(item);
-                if (key == "programs") {
-                    if (item.size() != 64 ||
-                        !std::ranges::all_of(item, [](unsigned char c) { return std::isxdigit(c); })) {
-                        error = "invalid programs hash";
-                        return false;
-                    }
-                    std::ranges::transform(item, item.begin(), [](unsigned char c) { return std::tolower(c); });
-                    m.programs.push_back(std::move(item));
-                } else if (key == "patches") {
-                    std::string path;
-                    if (!mod_path(dir, item, path)) {
-                        error = "invalid patch path";
-                        return false;
-                    }
-                    m.patches.push_back(std::move(path));
-                } else {
-                    uint32_t addr;
-                    if (!address(item, addr)) {
-                        error = "invalid code_hooks address";
-                        return false;
-                    }
-                    m.code_hooks.push_back(addr);
-                }
-            }
+        } else if (section == Presets) {
+            if (!valid_preset(key, val) || !m.presets.emplace(key, val).second) return fail_line("invalid preset");
+        } else if (section == ModSection) {
+            if (auto why = read_mod_key(m, key, val); !why.empty()) return fail(std::move(why));
         }
     }
     std::sort(m.code_hooks.begin(), m.code_hooks.end());
