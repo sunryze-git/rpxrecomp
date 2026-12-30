@@ -3575,7 +3575,7 @@ mod tests {
         let asm = std::fs::read_to_string(scratch.path.join("edges.o")).unwrap();
         let body = |name: &str| function(&asm, name);
         // preserve_allcc: the vector registers that a C function may overwrite are saved whole.
-        for helper in ["cold_nan", "cold_cut", "gather_slow", "cold_psq_store"] {
+        for helper in ["cold_nan", "cold_cut", "gather_slow"] {
             assert!(
                 body(helper).contains("stp\tq"),
                 "{helper}:\n{}",

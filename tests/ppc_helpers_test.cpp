@@ -1,11 +1,13 @@
-// Equivalence test of the load and store helpers in ppc.h against a frozen copy of the helpers as they
-// were before they were made branch-light and force-inlined (the ref_ functions), and tests of the guest
-// jumps in ppc_support.cpp. Built with the flags that host.mk gives that file. Run: make -C tests check-ppc-helpers
+// Equivalence test of the load and store helpers in ppc.h, and of the generated code's quantized ones, against
+// a frozen copy of the helpers as they were before they were made branch-light and force-inlined (the ref_
+// functions), and tests of the guest jumps in ppc_support.cpp. Built with the flags that host.mk gives that
+// file. Run: make -C tests check-ppc-helpers
 #include "ir_host.h"
 #include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/mman.h>
 
 // ppc_gather_store records its calls, so the sequence of gathered writes can be compared.
 struct GatherCall {
@@ -306,14 +308,42 @@ static void put_be(uint32_t ea, uint64_t value, int bytes) {
     for (int i = 0; i < bytes; i++) *MEM(ea + i) = (uint8_t)(value >> (8 * (bytes - 1 - i)));
 }
 
-static void check_psq_l(uint32_t ea, uint32_t one, uint32_t gqr) {
-    double a0 = 7.5, a1 = 7.5, b0 = 7.5, b1 = 7.5;
-    ref_psq_l_(&a0, &a1, ea, one, gqr);
-    psq_l_(&b0, &b1, ea, one, gqr);
-    if (f64_bits(a0) != f64_bits(b0) || f64_bits(a1) != f64_bits(b1))
-        FAIL("psq_l_ gqr %08x one %u: ref %016llx %016llx, got %016llx %016llx", gqr, one,
-             (unsigned long long)f64_bits(a0), (unsigned long long)f64_bits(a1), (unsigned long long)f64_bits(b0),
-             (unsigned long long)f64_bits(b1));
+// The quantized loads and stores of generated code (psq_ir.ll).
+extern "C" {
+void generated_psq_load(PPCContext *c, uint8_t *mem, uint32_t ea, uint32_t word, uint32_t *singles);
+void generated_psq_store(PPCContext *c, uint32_t ea, double ps0, double ps1, uint32_t word);
+}
+// Puts the half of `gqr` that `half` names in one of the eight registers, with the rest of them random, and
+// returns an instruction word that names it and W.
+static uint32_t psq_word(PPCContext *c, uint32_t one, uint32_t gqr, uint32_t half) {
+    uint32_t n = (uint32_t)rng() & 7;
+    for (uint32_t i = 0; i < 8; i++) c->gqr[i] = (uint32_t)rng();
+    c->gqr[n] = (gqr & half) | ((uint32_t)rng() & ~half);
+    return one << 15 | n << 12;
+}
+static void psq_st(double ps0, double ps1, uint32_t ea, uint32_t one, uint32_t gqr) {
+    PPCContext c = {};
+    uint32_t word = psq_word(&c, one, gqr, 0x0000FFFFu);
+    generated_psq_store(&c, ea, ps0, ps1, word);
+}
+
+// A float type passes its bits on. An integer type gives the single of the reference's value.
+static void check_psq_l(uint32_t ea, uint32_t one, uint32_t gqr, int mode) {
+    PPCContext c = {};
+    uint32_t got[2], word = psq_word(&c, one, gqr, 0xFFFF0000u), want[2];
+    if ((gqr >> 16 & 7) < 4) {
+        want[0] = ref_ld32(ea);
+        want[1] = one ? 0 : ref_ld32(ea + 4);
+    } else {
+        double a0, a1;
+        ref_psq_l_(&a0, &a1, ea, one, gqr);
+        float singles[2] = {(float)a0, (float)a1};
+        memcpy(want, singles, sizeof want);
+    }
+    generated_psq_load(&c, MEM(0), ea, word, got);
+    if (got[0] != want[0] || (!one && got[1] != want[1]))
+        FAIL("psq_l gqr %08x one %u at %08x, FPSCR %d: ref %08x %08x, got %08x %08x", gqr, one, ea, mode, want[0],
+             want[1], got[0], got[1]);
 }
 
 static void test_psq_load(void) {
@@ -321,31 +351,46 @@ static void test_psq_load(void) {
     static const uint32_t float_words[] = {0,           0x80000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u,
                                            0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7F800001u, 0x7FC00000u,
                                            0xFFFFFFFFu, 0x3F800000u, 0xBF800000u};
-    for (uint32_t type = 0; type < 8; type++)
-        for (uint32_t scale = 0; scale < 64; scale++) {
-            uint32_t gqr = make_gqr(type, scale);
-            for (uint32_t one = 0; one < 2; one++) {
-                if (type >= 4) {
-                    int bytes = type == 4 || type == 6 ? 1 : 2;
-                    for (uint32_t v = 0; v < 1u << (8 * bytes); v++) {
-                        put_be(ea, v, bytes);
-                        put_be(ea + bytes, rng(), bytes);
-                        check_psq_l(ea, one, gqr);
-                    }
-                } else {
-                    for (size_t i = 0; i < 13; i++)
-                        for (size_t j = 0; j < 13; j++) {
-                            put_be(ea, float_words[i], 4);
-                            put_be(ea + 4, float_words[j], 4);
-                            check_psq_l(ea, one, gqr);
+    for (int mode = 0; mode < 8; mode++) {
+        ppc_apply_rounding(mode);
+        for (uint32_t type = 0; type < 8; type++)
+            for (uint32_t scale = 0; scale < 64; scale++) {
+                uint32_t gqr = make_gqr(type, scale);
+                for (uint32_t one = 0; one < 2; one++) {
+                    if (type >= 4) {
+                        int bytes = type == 4 || type == 6 ? 1 : 2;
+                        for (uint32_t v = 0; v < 1u << (8 * bytes); v++) {
+                            put_be(ea, v, bytes);
+                            put_be(ea + bytes, rng(), bytes);
+                            check_psq_l(ea, one, gqr, mode);
                         }
-                    for (int n = 0; n < 4096; n++) {
-                        put_be(ea, rng(), 8);
-                        check_psq_l(ea, one, gqr);
+                    } else {
+                        for (size_t i = 0; i < 13; i++)
+                            for (size_t j = 0; j < 13; j++) {
+                                put_be(ea, float_words[i], 4);
+                                put_be(ea + 4, float_words[j], 4);
+                                check_psq_l(ea, one, gqr, mode);
+                            }
+                        for (int n = 0; n < 4096; n++) {
+                            put_be(ea, rng(), 8);
+                            check_psq_l(ea, one, gqr, mode);
+                        }
                     }
                 }
             }
-        }
+    }
+    // The second element's address wraps.
+    for (uint32_t type = 4; type < 8; type++) {
+        put_be(0xFFFFFFFEu, rng(), 2);
+        put_be(0, rng(), 2);
+        check_psq_l(type & 1 ? 0xFFFFFFFEu : 0xFFFFFFFFu, 0, make_gqr(type, 0), 0);
+    }
+    // With W set, nothing past the first element is read.
+    const uint32_t hole = 0x33000000u;
+    if (mprotect(MEM(hole), 0x10000, PROT_NONE)) FAIL("mprotect");
+    for (uint32_t type = 0; type < 8; type++)
+        check_psq_l(hole - (type < 4 ? 4 : type & 1 ? 2 : 1), 1, make_gqr(type, 0), 0);
+    ppc_apply_rounding(0);
 }
 
 static void check_psq_st(double ps0, double ps1, uint32_t one, uint32_t gqr, int mode) {
@@ -353,11 +398,11 @@ static void check_psq_st(double ps0, double ps1, uint32_t one, uint32_t gqr, int
     memset(MEM(ref_ea - 8), 0xA5, 24);
     memset(MEM(new_ea - 8), 0xA5, 24);
     ref_psq_st_(ps0, ps1, ref_ea, one, gqr);
-    psq_st_(ps0, ps1, new_ea, one, gqr);
+    psq_st(ps0, ps1, new_ea, one, gqr);
     if (memcmp(MEM(ref_ea - 8), MEM(new_ea - 8), 24))
-        FAIL("psq_st_ gqr %08x one %u in %s of %016llx %016llx: ref %016llx, got %016llx", gqr, one,
-             rounding_names[mode], (unsigned long long)f64_bits(ps0), (unsigned long long)f64_bits(ps1),
-             (unsigned long long)ld64(ref_ea), (unsigned long long)ld64(new_ea));
+        FAIL("psq_st gqr %08x one %u, FPSCR %d, of %016llx %016llx: ref %016llx, got %016llx", gqr, one, mode,
+             (unsigned long long)f64_bits(ps0), (unsigned long long)f64_bits(ps1), (unsigned long long)ld64(ref_ea),
+             (unsigned long long)ld64(new_ea));
 }
 
 static double random_store_value(uint32_t gqr) {
@@ -387,8 +432,8 @@ static void test_psq_store(void) {
             values[count++] = nextafter(v, 1e300);
             values[count++] = nextafter(v, -1e300);
         }
-    for (int mode = 0; mode < 4; mode++) {
-        fesetround(rounding_modes[mode]);
+    for (int mode = 0; mode < 8; mode++) {
+        ppc_apply_rounding(mode);
         for (uint32_t type = 0; type < 8; type++)
             for (uint32_t scale = 0; scale < 64; scale++) {
                 uint32_t gqr = make_gqr(type, scale);
@@ -404,7 +449,7 @@ static void test_psq_store(void) {
             check_psq_st(random_store_value(gqr), random_store_value(gqr), rng() & 1, gqr, mode);
         }
     }
-    fesetround(FE_TONEAREST);
+    ppc_apply_rounding(0);
 }
 
 // A store into the gather pipe, or across its start, makes the same ppc_gather_store calls: one per
@@ -422,19 +467,19 @@ static void test_psq_gather(void) {
                 memcpy(want, gather_log, sizeof want);
                 unsigned want_count = gather_count;
                 gather_count = 0;
-                psq_st_(ps0, ps1, eas[e], one, gqrs[g]);
+                psq_st(ps0, ps1, eas[e], one, gqrs[g]);
                 if (want_count != gather_count || memcmp(want, gather_log, want_count * sizeof *want))
-                    FAIL("psq_st_ gqr %08x one %u at %08x: ref %u gather calls, got %u", gqrs[g], one, eas[e],
+                    FAIL("psq_st gqr %08x one %u at %08x: ref %u gather calls, got %u", gqrs[g], one, eas[e],
                          want_count, gather_count);
             }
     // Both elements of a store at the start of the pipe are gathered, at the element size.
     static const unsigned sizes[8] = {4, 4, 4, 4, 1, 2, 1, 2};
     for (uint32_t type = 0; type < 8; type++) {
         gather_count = 0;
-        psq_st_(1.0, 2.0, 0xFC2C0000u, 0, type | type << 8);
+        psq_st(1.0, 2.0, 0xFC2C0000u, 0, type | type << 8);
         if (gather_count != 2 || gather_log[0].size != sizes[type] || gather_log[1].size != sizes[type] ||
             gather_log[1].ea != 0xFC2C0000u + sizes[type])
-            FAIL("psq_st_ type %u in the gather pipe: %u calls, sizes %u %u", type, gather_count, gather_log[0].size,
+            FAIL("psq_st type %u in the gather pipe: %u calls, sizes %u %u", type, gather_count, gather_log[0].size,
                  gather_log[1].size);
     }
 }

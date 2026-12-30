@@ -665,11 +665,17 @@ $(BUILD)/ppc_interpreter_test: $(call guest,ppc_interpreter_test ppc-diff/cases 
 # The helpers of ppc.h, which the host shares with recompiled code's rare paths.
 .PHONY: $(addprefix check-ppc-helpers-,$(GUEST_LEVELS))
 check-ppc-helpers: $(addprefix check-ppc-helpers-,$(GUEST_LEVELS))
-$(addprefix check-ppc-helpers-,$(GUEST_LEVELS)): check-ppc-helpers-%: $(BUILD)/ppc-helpers/%
+$(addprefix check-ppc-helpers-,$(GUEST_LEVELS)): check-ppc-helpers-%: $(BUILD)/ppc-helpers-%/test
 	$<
-$(BUILD)/ppc-helpers/%: ppc_helpers_test.cpp ir_host.cpp ir_host.h ../runtime/ppc_support.cpp ../runtime/ppc.h
+# The generated code's quantized loads and stores, to compare with the test's own.
+$(BUILD)/ppc-helpers-%/code.o: ../src/llvm_helpers.ll ../src/llvm_gather.ll psq_ir.ll ../runtime/recomp.mk
 	mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(guest.flags) $(or $(call GUEST_MARCH,$*),$(addprefix -march=,$(firstword $(CPU_LEVELS)))) -o $@ $< ir_host.cpp
+	cat $(filter %.ll,$^) > $(@D)/code.ll
+	$(MAKE) -C $(@D) -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) RPX_INNER=1 $(addprefix MARCH=,$(call GUEST_MARCH,$*)) code.o
+$(BUILD)/ppc-helpers-%/test: ppc_helpers_test.cpp ir_host.cpp $(BUILD)/ppc-helpers-%/code.o ir_host.h \
+    $(addprefix ../runtime/,ppc_support.cpp latte_pipe.h ppc.h recomp_abi.h)
+	$(CXX) $(CXXFLAGS) $(guest.flags) $(or $(call GUEST_MARCH,$*),$(addprefix -march=,$(firstword $(CPU_LEVELS)))) -o $@ $(wordlist 1,3,$^)
+.SECONDARY: $(foreach level,$(GUEST_LEVELS),$(BUILD)/ppc-helpers-$(level)/code.o $(BUILD)/ppc-helpers-$(level)/test)
 
 # Tools and scripts.
 
