@@ -611,8 +611,8 @@ a full rebuild. Set `RECOMP_NO_CACHE=1` to skip reuse. The cache is disposable a
 game code. Keep it private. Windows and `--keep-build` builds use their existing build directories
 without this cache.
 
-Cafe skips a bundle that was built for another version of the runtime, and one it cannot load. The log
-says why, and the Storage page offers a rebuild.
+Cafe skips a bundle that was built for another version of the runtime or without the console's
+`coreinit.rpl`, and one it cannot load. The log says why, and the Storage page offers a rebuild.
 
 ### Original files
 

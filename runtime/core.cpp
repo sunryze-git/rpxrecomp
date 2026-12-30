@@ -1020,14 +1020,15 @@ const RecompBundle *check_program(void *handle, const std::string &path, std::st
         return error = text, nullptr;
     }
 #endif
-    // Older bundles could leave gx2 to the runtime.
+    // Older bundles could leave coreinit or gx2 to the runtime.
     const auto is_gx2 = [](const char *name) { return !strcasecmp(library_name(name).c_str(), "gx2"); };
-    bool uses = false, has = false;
-    for (uint32_t i = 0; i < bundle->import_count; i++) uses |= is_gx2(bundle->imports[i].lib);
-    for (uint32_t i = 1; i < bundle->module_count; i++) has |= is_gx2(bundle->modules[i].name);
-    if (uses && !has) {
-        snprintf(text, sizeof text, "%s was compiled without the console's gx2.rpl. Rebuild this bundle.",
-                 path.c_str());
+    bool coreinit = false, uses_gx2 = false, has_gx2 = false;
+    for (uint32_t i = 0; i < bundle->link_count; i++) coreinit |= !strcmp(bundle->links[i].name, "CoreinitEntry");
+    for (uint32_t i = 0; i < bundle->import_count; i++) uses_gx2 |= is_gx2(bundle->imports[i].lib);
+    for (uint32_t i = 1; i < bundle->module_count; i++) has_gx2 |= is_gx2(bundle->modules[i].name);
+    if (const char *missing = !coreinit ? "coreinit" : uses_gx2 && !has_gx2 ? "gx2" : nullptr) {
+        snprintf(text, sizeof text, "%s was compiled without the console's %s.rpl. Rebuild this bundle.", path.c_str(),
+                 missing);
         return error = text, nullptr;
     }
     return bundle;

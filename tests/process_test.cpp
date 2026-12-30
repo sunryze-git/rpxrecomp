@@ -329,8 +329,9 @@ static void check_bundle_scan() {
             << "static const RecompModule module = [] { RecompModule m{}; m.sha256 = \"" << hash
             << "\"; return m; }();\n"
             << "static const RecompImport import{0, \"GX2.RPL\", \"GX2Init\"};\n"
+            << "static const RecompLink link{\"CoreinitEntry\", 0x02000000};\n"
             << "extern \"C\" { extern const RecompBundle recomp_bundle; const RecompBundle recomp_bundle = [] {"
-            << "RecompBundle b{}; b.modules = &module; b.module_count = 1; "
+            << "RecompBundle b{}; b.modules = &module; b.module_count = 1; b.links = &link; b.link_count = 1; "
             << "b.abi_version = " << abi << "; b.title_id = " << title << "ull; " << extra << "return b; }(); }\n";
         assert(system(("c++ -std=c++20 -shared -fPIC -I../runtime -o " + built.string() + " " + source.string())
                           .c_str()) == 0);
@@ -363,6 +364,10 @@ static void check_bundle_scan() {
     compile(RECOMP_ABI_VERSION, 3);
     scan_titles();
     assert(g_titles.size() == 1 && g_titles.contains(3) && g_titles.at(3)->title_id == 3);
+    compile(RECOMP_ABI_VERSION, 4, "", "b.link_count = 0; ");
+    scan_titles();
+    assert(g_titles.empty() &&
+           g_scanned.at(game.string()).problem.find("without the console's coreinit.rpl") != std::string::npos);
     // A program that imports gx2 needs the module.
     compile(RECOMP_ABI_VERSION, 4, "", "b.imports = &import; b.import_count = 1; ");
     scan_titles();
