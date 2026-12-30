@@ -667,31 +667,23 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
     };
     if (!host.empty()) host = descend(std::move(host));
     if (content_mount) {
-        if (std::string update = update_content_directory(view.title_id); !update.empty() && update != host) {
-            std::string over = descend(std::move(update));
-            if (over != host) {
-                struct stat over_info, base_info;
-                if (stat(over.c_str(), &over_info) == 0) {
-                    const bool both =
-                        S_ISDIR(over_info.st_mode) && stat(host.c_str(), &base_info) == 0 && S_ISDIR(base_info.st_mode);
-                    host = both ? merged_directory(host, over) : std::move(over);
-                }
-            }
-        }
+        // What a directory has at the path replaces the host path so far, and two directories are listed as one.
+        auto layer = [&](std::string directory) {
+            std::string over = descend(std::move(directory));
+            struct stat over_info, base_info;
+            if (over == host || stat(over.c_str(), &over_info) != 0) return;
+            const bool both =
+                S_ISDIR(over_info.st_mode) && stat(host.c_str(), &base_info) == 0 && S_ISDIR(base_info.st_mode);
+            host = both ? merged_directory(host, over) : std::move(over);
+        };
+        if (std::string update = update_content_directory(view.title_id); !update.empty()) layer(std::move(update));
         std::vector<std::string> overlays;
         {
             std::lock_guard lock(content_lock_);
             if (auto found = content_overlays_.find(view.title_id); found != content_overlays_.end())
                 overlays = found->second;
         }
-        for (const std::string &directory : overlays) {
-            std::string over = descend(directory);
-            struct stat over_info, base_info;
-            if (stat(over.c_str(), &over_info) != 0) continue;
-            const bool both = !host.empty() && S_ISDIR(over_info.st_mode) && stat(host.c_str(), &base_info) == 0 &&
-                              S_ISDIR(base_info.st_mode);
-            host = both ? merged_directory(host, over) : std::move(over);
-        }
+        for (std::string &directory : overlays) layer(std::move(directory));
     }
     if (host.empty()) return {NandStatus::NotFound, {}};
     if (intent == NandIntent::Write && !(view.iosu && aoc_link) && read_only(host))
