@@ -30,6 +30,15 @@ int main() {
     assert(!p.feed("rpx-progress: object", now) && !p.feed("rpx-progress: nonsense", now));
     assert(p.indeterminate() && p.percent() == 0 && p.currentPhase() == Phase::Preparing && p.remaining(now) == -1);
 
+    // An update: its MB, then the build of its game starts over.
+    BuildProgress update;
+    update.reset(now);
+    assert(!update.feed("rpx-progress: download 1", now) && !update.feed("rpx-progress: download 3 2", now));
+    for (int i = 0; i <= 5; ++i)
+        assert(update.feed("rpx-progress: download " + std::to_string(20 * i) + " 200", now + 1000 * i));
+    assert(update.currentPhase() == Phase::Downloading && !update.indeterminate() && update.percent() == 50 &&
+           update.remaining(now + 5000) == 5000);
+
     // A single title: code generation has no measure, then compiling, then the link.
     assert(p.feed("rpx-progress: build 40", now));
     assert(!p.indeterminate() && p.currentPhase() == Phase::Compiling && p.objectsTotal() == 40 && p.percent() == 0);

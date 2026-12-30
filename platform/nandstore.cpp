@@ -60,6 +60,7 @@ QByteArray file_identity(const QString &path) {
 }
 
 const CafeTitleSource *host;
+const QRegularExpression game_id(R"(^00050000[0-9a-fA-F]{8}\z)");
 
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
 
@@ -462,10 +463,11 @@ NandStore::NandStore(QObject *parent, bool keepFirmwareCopy)
 }
 
 NandStore::~NandStore() {
-    if (lister) {
-        lister->disconnect(this);
-        lister->kill();
-        lister->waitForFinished(1000);
+    for (QProcess *each : {lister, checker}) {
+        if (!each) continue;
+        each->disconnect(this);
+        each->kill();
+        each->waitForFinished(1000);
     }
     if (!process) return;
     // The commands' own children, such as make and cargo, go with them.
@@ -485,6 +487,7 @@ QString NandStore::progressTitle() const {
     if (!compiling()) return {};
     if (running == "build") return "Building the system apps";
     if (running == "rebuild") return "Compiling " + building_name;
+    if (!updating.isEmpty() && building_name.isEmpty()) return "Updating " + updating_name;
     return building_name.isEmpty() ? "Adding your game" : "Getting " + building_name + " ready";
 }
 
@@ -493,6 +496,9 @@ QString NandStore::progressDetail() const {
     switch (progress.currentPhase()) {
     case Phase::Compiling:
         return QString("Compiling code, %1 of %2").arg(progress.objectsDone()).arg(progress.objectsTotal());
+    case Phase::Downloading:
+        if (progress.objectsDone() == progress.objectsTotal()) return "Installing the update";
+        return QString("Downloading the update, %1 of %2 MB").arg(progress.objectsDone()).arg(progress.objectsTotal());
     case Phase::Linking: return "Linking";
     case Phase::ReadingShaders:
         return QString("Reading shaders, %1 of %2").arg(progress.objectsDone()).arg(progress.objectsTotal());
@@ -1085,7 +1091,8 @@ QString NandStore::canceledMessage() const {
                    ? QString("Canceled. %1 of %2 system apps are built and kept.").arg(system_built).arg(system_total)
                    : QString("Canceled. No system apps are built yet. Games run without them.");
     if (ended == "import")
-        return building.isEmpty() ? QString("Canceled. Nothing was added.")
+        return building.isEmpty() ? QString(updating.isEmpty() ? "Canceled. Nothing was added."
+                                                               : "Canceled. The installed version stays.")
                : isReady && isReady(building)
                    ? "Canceled. The previous build of " + building_name + " is kept."
                    : "Canceled. " + building_name + " is in your library. Press Play to compile it from the beginning.";
@@ -1103,6 +1110,8 @@ QString NandStore::canceledMessage() const {
 void NandStore::forgetTarget() {
     building.clear();
     building_name.clear();
+    updating.clear();
+    updating_name.clear();
 }
 
 void NandStore::run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
@@ -1259,6 +1268,7 @@ void NandStore::removeUnfinished() {
     }
     if (running == "restore") return clear(QFileInfo(saveDirectory(backup_id)).absolutePath());
     if (running != "import" || !building.isEmpty()) return;
+    if (!updating.isEmpty()) clear(root); // the download
     const QString titles = root + "/mlc/usr/title";
     // Links below the NAND lead to places that are not Cafe's to clean.
     if (QFileInfo(titles).canonicalFilePath() != QFileInfo(root).canonicalFilePath() + "/mlc/usr/title") return;
@@ -1767,6 +1777,7 @@ void NandStore::dispatch() {
         forgetTarget();
         if (next.kind == "build") startBuild();
         else if (next.kind == "import") startImport(next.source);
+        else if (next.kind == "update") startUpdate(next.id, next.name);
         else if (next.kind == "rebuild") startRebuild(next.id, next.name);
         else startPlay(next);
     }
@@ -1897,6 +1908,67 @@ void NandStore::startImport(const QString &source) {
         "Copying the game to the console storage");
 }
 
+int NandStore::titleVersion(const QString &id) const {
+    unsigned version = 0;
+    for (const QString kind : {"00050000", "0005000e"})
+        version = std::max(version, catalog::read_app_version(root + "/mlc/usr/title/" + kind + "/" +
+                                                              id.mid(8).toLower() + "/code/app.xml"));
+    return int(version);
+}
+
+void NandStore::checkUpdate(const QString &id) {
+    if (checker || tool.isEmpty() || !game_id.match(id).hasMatch()) return;
+    const auto show = [this, id](const QVariantMap &found) {
+        newest[id.toLower()] = found;
+        emit changed();
+    };
+    checker = new QProcess(this);
+    const auto ended = [this, show](bool ran) {
+        QProcess *const done = std::exchange(checker, nullptr);
+        done->deleteLater();
+        const QString error =
+            ran ? QString::fromUtf8(done->readAllStandardError()).trimmed().section('\n', -1) : done->errorString();
+        if (!error.isEmpty()) report(error);
+        static const QRegularExpression answer(R"(^(\d+) (\d+)\s*\z)");
+        const QString text = QString::fromUtf8(done->readAllStandardOutput());
+        const auto found = answer.match(text);
+        if (ran && done->exitCode() == 0 && text.trimmed() == "none") return show({{"state", "none"}});
+        if (!ran || done->exitCode() != 0 || !found.hasMatch())
+            return show({{"state", "failed"},
+                         {"error", "Could not check for an update" +
+                                       (error.isEmpty() ? QString() : ": " + error.section(": ", -1))}});
+        show({{"state", "known"},
+              {"version", found.captured(1).toInt()},
+              {"size", QLocale().formattedDataSize(found.captured(2).toLongLong(), 0, QLocale::DataSizeSIFormat)}});
+    };
+    connect(checker, &QProcess::finished, this,
+            [ended](int, QProcess::ExitStatus exit) { ended(exit == QProcess::NormalExit); });
+    connect(checker, &QProcess::errorOccurred, this, [ended](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) ended(false);
+    });
+    show({{"state", "checking"}});
+    checker->start(tool, {"nus", "newest", "0005000e" + id.mid(8)});
+}
+
+void NandStore::updateTitle(const QString &id, const QString &name) {
+    if (!importBlocked().isEmpty() || !keys_ready || !game_id.match(id).hasMatch()) return;
+    jobs.submit({0, "update", id.toLower(), name.isEmpty() ? id : name});
+    dispatch();
+}
+
+void NandStore::startUpdate(const QString &id, const QString &name) {
+    running = "import";
+    updating = id;
+    updating_name = name;
+    const QString failed = "Could not update " + name;
+    if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked + ".", false);
+    readKeys();
+    if (!keys_ready)
+        return finish(failed + ". " + (keys_status.isEmpty() ? QString("Choose otp.bin first") : keys_status), false);
+    run("import", tool, {"nus", "update", id, "--otp", keys, "--nand", root, "--json"}, {}, failed, {}, {},
+        "Starting the download");
+}
+
 void NandStore::buildInstalled(const QByteArray &report) {
     const auto installed = QJsonDocument::fromJson(report).object();
     const QString installedId = installed["id"].toString(), id = installed["game"].toString();
@@ -1926,7 +1998,7 @@ void NandStore::buildInstalled(const QByteArray &report) {
     // An import only learns its title ID once the installer has published it.
     // Join a Play request made during that copy instead of building twice.
     for (const auto &queued : std::as_const(jobs.waiting)) {
-        if (queued.id != id) continue;
+        if (queued.id != id || queued.kind == "update") continue;
         if (queued.key == jobs.launch) jobs.launch = jobs.active.key;
         if (queued.key == jobs.guest) jobs.guest = jobs.active.key;
         jobs.remove(queued.key);
@@ -1944,8 +2016,7 @@ void NandStore::rebuildTitle(const QString &id, const QString &name) {
 
 void NandStore::startRebuild(const QString &id, const QString &name) {
     if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked + ".", false);
-    if (!QRegularExpression(R"(^00050000[0-9a-fA-F]{8}\z)").match(id).hasMatch())
-        return finish("Invalid game ID", false);
+    if (!game_id.match(id).hasMatch()) return finish("Invalid game ID", false);
     if (titleDirectory(id).isEmpty()) return finish("Could not find " + id + " in the console storage", false);
     readBundles();
     if (for_running && !missingCore().isEmpty())
@@ -1960,8 +2031,9 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     building = id;
     building_name = name;
     subject = true;
-    const QString failed =
-        job == "import" ? "Added " + name + ", but could not compile it" : "Could not compile " + name;
+    const QString failed = job == "import"
+                               ? (updating.isEmpty() ? "Added " : "Updated ") + name + ", but could not compile it"
+                               : "Could not compile " + name;
     if (tool.isEmpty()) return finish(failed + ". " + no_recompiler() + ".", false);
     QStringList arguments{"title", "build", id, "--nand", root, "--out", output_directory()};
     // After the system files this is already the second part.

@@ -130,7 +130,7 @@ Item {
                 id: row
                 required property var modelData
                 title: modelData.name || modelData.titleId
-                detail: ({ import: "Import", rebuild: "Rebuild", play: "Prepare game", build: "Build system apps" })[modelData.kind]
+                detail: ({ import: "Import", update: "Update", rebuild: "Rebuild", play: "Prepare game", build: "Build system apps" })[modelData.kind]
                 Row {
                     spacing: Theme.s2
                     CafeButton {

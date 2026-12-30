@@ -117,6 +117,11 @@ class NandStore : public QObject {
     // Why Cafe's system files, which every title needs, cannot be compiled, or empty.
     Q_PROPERTY(QString playBlocked READ playBlocked NOTIFY changed)
     Q_PROPERTY(QString importBlocked READ importBlocked NOTIFY changed)
+    // What Nintendo's server has for the games that were checked, by ID in hex: state (checking, known, none or
+    // failed), version, size and error.
+    Q_PROPERTY(QVariantMap updates READ updates NOTIFY changed)
+    // The game that the running or last import updates or updated from the server, or empty.
+    Q_PROPERTY(QString updateId READ updateId NOTIFY changed)
     Q_PROPERTY(QString rebuildingId READ rebuildingId NOTIFY changed)
     // The name of that title, kept like its ID after the build ends.
     Q_PROPERTY(QString rebuildingName READ rebuildingName NOTIFY changed)
@@ -236,6 +241,8 @@ public:
     QString buildBlocked() const;
     QString playBlocked() const;
     QString importBlocked() const;
+    QVariantMap updates() const { return newest; }
+    QString updateId() const { return updating; }
     QString rebuildingId() const { return building; }
     QString rebuildingName() const { return building_name; }
     bool compiling() const;
@@ -314,6 +321,12 @@ public:
     Q_INVOKABLE void play(const QString &id, const QString &name, bool outdated = false, bool held = false);
     // Installs a decrypted game dump (a folder path or file URL) into the NAND, then builds it.
     Q_INVOKABLE void importTitle(const QString &location);
+    // The version of a game (id in hex) with its installed update.
+    Q_INVOKABLE int titleVersion(const QString &id) const;
+    // Asks Nintendo's server for the newest update of a game. The answer is in updates.
+    Q_INVOKABLE void checkUpdate(const QString &id);
+    // Downloads and installs that update, then builds the game.
+    Q_INVOKABLE void updateTitle(const QString &id, const QString &name);
     Q_INVOKABLE void rebuildTitle(const QString &id, const QString &name = {});
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void showProgress();
@@ -341,6 +354,7 @@ private:
     void tryLaunchReady();
     void startPlay(const JobManager::Job &job);
     void startImport(const QString &source);
+    void startUpdate(const QString &id, const QString &name);
     void startRebuild(const QString &id, const QString &name);
     void startBuild();
     void refresh();
@@ -414,7 +428,8 @@ private:
         running, status, ended, outcome;
     // The title a command builds.
     QDateTime backed_up; // when the last backup was made
-    QString building, building_name, backup_id, listed_id;
+    QString building, building_name, updating, updating_name, backup_id, listed_id;
+    QVariantMap newest;
     QVariantList backup_list;
     bool backups_listed = false;
     // The first error a command printed, and the last line that says anything.
@@ -446,7 +461,7 @@ private:
     mutable qint64 system_size = 0;
     mutable QByteArray sized_nand;
     int installed = 0, game_count = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;
-    QProcess *process = nullptr, *lister = nullptr;
+    QProcess *process = nullptr, *lister = nullptr, *checker = nullptr;
     qint64 process_id = 0; // of the last command
     QString unfinished;    // a file or folder that is complete only when the running command ends well
     BuildProgress progress;

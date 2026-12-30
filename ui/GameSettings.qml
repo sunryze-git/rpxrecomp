@@ -39,8 +39,9 @@ Item {
         event.accepted = finding && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)
         if (event.accepted) closeFind()
     }
-    // Whether Save data says how the last command ended.
-    readonly property bool showsSaveResult: section === 2 && NandStore.backupId === titleId && ["backup", "restore"].includes(NandStore.lastJob)
+    // Whether Save data or the Update row says how the last command ended.
+    readonly property bool showsResult: section === 2 && NandStore.backupId === titleId && ["backup", "restore"].includes(NandStore.lastJob)
+        || section === 3 && NandStore.updateId === titleId && NandStore.lastJob === "import" && !NandStore.succeeded
 
     function dateText(date) {
         const now = new Date()
@@ -163,7 +164,7 @@ Item {
             id: tabs
             visible: !page.finding
             label: "Game settings section"
-            model: ["Options", "Mods", "Save data", "Files"]
+            model: ["Options", "Mods", "Save data", "Update and files"]
             currentIndex: page.section
             onActivated: index => page.section = index
         }
@@ -351,6 +352,11 @@ Item {
         Column {
             // The product code first, then what is installed on top of the game.
             readonly property var extras: (page.entry.detail ?? "").split(" · ").filter(part => part.length > 0 && part !== page.entry.code)
+            GameUpdate {
+                titleId: page.titleId
+                name: page.name
+                locked: page.running || page.starting || NandStore.importBlocked.length > 0
+            }
             SettingRow {
                 title: "Installed"
                 detail: ["Game"].concat(extras).join(", ")

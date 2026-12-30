@@ -149,7 +149,7 @@ Item {
     // Whether the page already says how the last command ended.
     function showsResult() {
         return visible && (nav.current === libraryPage && pages.item?.dockStatusMessage === NandStore.result
-                           || nav.current === gamePage && !!pages.item?.showsSaveResult
+                           || nav.current === gamePage && !!pages.item?.showsResult
                            || nav.current === storagePage && (NandStore.lastJob === "backup" && !NandStore.backupId
                                                                    || NandStore.lastJob === "tickets" && !!pages.item?.view))
     }

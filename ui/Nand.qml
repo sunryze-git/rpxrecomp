@@ -48,6 +48,14 @@ Item {
         return idle
     }
 
+    // Which games a check in their settings found an update for.
+    readonly property string updates: {
+        const known = NandStore.updates
+        const ids = Object.keys(known).filter(id => known[id].state === "known" && known[id].version > NandStore.titleVersion(id))
+        return ids.length === 0 ? "" : ids.length > 1 ? ". " + ids.length + " have updates."
+             : ". " + (page.host.lookUp(ids[0]).name || "One") + " has an update."
+    }
+
     // The Shell.
     required property var host
     property alias pageHeader: header
@@ -129,7 +137,7 @@ Item {
                 title: "Games"
                 detail: page.detail("import", NandStore.importBlocked
                         || (NandStore.games === 0 ? "Choose a decrypted game folder from your Wii U, or drop it on the window"
-                            : NandStore.games + (NandStore.games === 1 ? " game" : " games")))
+                            : NandStore.games + (NandStore.games === 1 ? " game" : " games") + page.updates))
                 Row {
                     spacing: Theme.s2
                     CafeButton {

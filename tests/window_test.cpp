@@ -649,7 +649,7 @@ int main(int argc, char **argv) {
         CHECK(inSidebar());
     }
 
-    // Opens a game's settings on its Options, Mods, Save data or Files.
+    // Opens a game's settings on its Options, Mods, Save data or Update and files.
     const auto settings = [&](const char *id, int part = 1, int wait = 50) {
         QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
         for (QQuickItem *item = with("label", "Game settings section"); item; item = item->parentItem())
@@ -1192,6 +1192,61 @@ int main(int argc, char **argv) {
     // The outcome is this title's only.
     saves(kSecond);
     CHECK(!find(nand->result()));
+
+    // A game's update: a check, the keys, the download and its outcome, with one button that keeps the focus.
+    const QString answer = base + "/newest";
+    write(answer, "none");
+    write(base + "/repo/target/release/rpxrecomp",
+          ("#!/bin/sh\n[ $2 = newest ] && exec cat '" + answer +
+           "'\n[ $2 = update ] || exit 1\n"
+           "echo 'rpx-progress: download 100 400' >&2\nwhile [ -e '" +
+           base + "/hold' ]; do sleep 0.05; done\necho 'no space left' >&2\nexit 1\n")
+              .toUtf8(),
+          true);
+    write(base + "/nand/mlc/usr/title/0005000e/10000001/code/app.xml",
+          "<app><title_version>0030</title_version></app>");
+    settings(kFirst, 3);
+    const auto checked = [&](const char *button, const QString &text) {
+        find("Check for update")->forceActiveFocus(Qt::TabFocusReason);
+        press(Qt::Key_Return, true);
+        CHECK(QTest::qWaitFor([&] { return detail("Update") == text; }, 5000) && focused() == button);
+    };
+    CHECK(detail("Update") == "Version 48 installed");
+    checked("Check for update", "Version 48 installed. Nintendo's server has no update for this game.");
+    write(answer, "48 400000000");
+    checked("Check for update", "Version 48 installed, which is the newest.");
+    write(answer, "64 400000000");
+    checked(
+        "Choose otp.bin…",
+        "Version 48 installed, 64 available. The download needs the file otp.bin from your Wii U. Cafe only reads it.");
+    const QString keys = nand->keysPath();
+    write(base + "/keys.bin", QByteArray(1024, 'k'));
+    nand->setKeysPath(base + "/keys.bin");
+    const QString newer = "Version 48 installed, 64 available. Downloads " +
+                          QLocale().formattedDataSize(400000000, 0, QLocale::DataSizeSIFormat) +
+                          ", then compiles the game again.";
+    CHECK(detail("Update") == newer && focused() == "Update");
+    open(2);
+    CHECK(detail("Games").endsWith(". First has an update."));
+    settings(kSecond, 3);
+    CHECK(detail("Update") == "Version 0 installed" && find("Check for update"));
+    settings(kFirst, 3);
+    write(base + "/hold", "");
+    with("primary", "true", find("Update")->parentItem()->parentItem())->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return, true);
+    CHECK(QTest::qWaitFor([&] { return detail("Update") == "Downloading the update, 100 of 400 MB, 25%"; }, 5000) &&
+          focused() == "Show progress");
+    press(Qt::Key_Return, true);
+    CHECK(QTest::qWaitFor([&] { return focused() == "Hide"; }, 2000) && find("Updating First"));
+    press(Qt::Key_Escape);
+    CHECK(QTest::qWaitFor([&] { return focused() == "Play"; }, 2000));
+    find("Show progress")->forceActiveFocus(Qt::TabFocusReason);
+    QFile::remove(base + "/hold");
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 5000) &&
+          detail("Update") == "Could not update First: no space left\n" + newer);
+    CHECK(focused() == "Update" && !find(nand->result()));
+    nand->setKeysPath(keys);
+    CHECK(QDir(base + "/nand/mlc/usr/title/0005000e").removeRecursively());
     write(base + "/repo/target/release/rpxrecomp", builder, true);
     // One game's options, with a controller alone. The page opens on them.
     open(0);

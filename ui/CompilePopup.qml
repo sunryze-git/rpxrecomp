@@ -91,7 +91,7 @@ CafeDialog {
                 : popup.playable ? popup.builtName + " is ready to play"
                 : popup.outcomeOk ? "Finished"
                 : popup.builtName ? "Could not get " + popup.builtName + " ready"
-                : NandStore.lastJob === "import" ? "Nothing was added" : "Build failed"
+                : NandStore.lastJob === "import" ? (NandStore.updateId ? "Nothing was updated" : "Nothing was added") : "Build failed"
             maximumLineCount: 3
             elide: Text.ElideRight
             textFormat: Text.PlainText

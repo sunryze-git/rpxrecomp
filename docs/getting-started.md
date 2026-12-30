@@ -89,9 +89,8 @@ rpxrecomp nus system --otp otp.bin --to my-dump --region usa
   including any that homebrew changed, so keep a copy if you need those. The region is then that of its Wii U Menu.
 - **Region:** `jpn`, `usa` or `eur`. Choose that of your console.
 
-`rpxrecomp nus title <title-id> --otp otp.bin --to updates` downloads one title, such as the newest update of a game
-(`0005000e` and the last eight digits of the game's ID). Add the folder like a dumped one. It needs
-[its ticket](#games) in the console storage too. Games and DLC that were sold cannot be downloaded. Dump those.
+The keys also open the updates of your games. Cafe [installs them](usage.md#update-a-game) from the game's settings.
+Games and DLC that were sold cannot be downloaded. Dump those.
 
 > [!WARNING]
 > `otp.bin` holds the secrets of your console. Do not share it. `rpxrecomp` only reads it, prints none of it and
@@ -114,7 +113,7 @@ folder of one game, not `Games` itself. Images (`.wud`, `.wux`) and encrypted `.
   `system/rights` again and choose it under **Storage**, **Console files…**, **Game tickets**. Games, saves and
   settings stay.
 - A `title.tik` in the game's folder is not used.
-- Updates and DLC need tickets of their own.
+- Updates and DLC need tickets of their own. An update that Cafe downloads brings its ticket.
 - For a game you only have on disc, the console may not keep a ticket there. This has not been checked. If
   Cafe says that the storage has no ticket for the game, it cannot be added.
 

@@ -130,8 +130,8 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 
 - **Library** shows the games as covers or a list. The strip at the bottom has the selected game's **Play**
   and **Game settings**.
-- **Game settings** holds that game's [options](#options-for-one-game), mods, save data and folder. Add a mod there with
-  **Add mod**, or drop its folder on the window.
+- **Game settings** holds that game's [options](#options-for-one-game), mods, save data, [update](#update-a-game) and
+  folder. Add a mod there with **Add mod**, or drop its folder on the window.
   A Cemu graphic pack can be added too. Its presets become options under it, with the pack's default chosen, and
   more than four start folded. Changing one needs compiling again if the pack's code patches use it. Cafe uses the
   pack's files, code patches and refresh rate, but not its shaders or texture rules. A patch that calls a system
@@ -262,6 +262,24 @@ own console.
 | A mod with code patches or hooks that was added, removed, turned on or off, or given other options | The game needs compiling again. **Compile** on its Mods page or the next Play compiles it. Undoing the change ends the need |
 | A folder that is no decrypted game | Cafe says what to choose instead |
 | A rebuilt game | The next Play uses the new build. A running game keeps the old one until it stops |
+
+### Update a game
+
+**Update and files** in a game's settings shows its installed version. **Check for update** asks Nintendo's server for the
+newest one. Cafe never asks by itself. The request names the game and has none of your data in it.
+
+**Update** then downloads the update, installs it with its ticket and compiles the game again. It needs the
+[`otp.bin`](getting-started.md#download-with-your-consoles-keys) of your Wii U. While the download runs, the
+storage needs free space for about two copies of the update.
+
+| Case | Result |
+|---|---|
+| Canceled or failed before it is installed | The installed version stays. The next try downloads the update from the start |
+| Compiling is canceled or fails | The new version is installed. Play compiles it |
+| A game runs | The update waits until it stops |
+| DLC | Not downloaded. Dump your own |
+
+In a terminal, `rpxrecomp nus update <game-id> --otp otp.bin` does the same without compiling.
 
 ### Build progress
 
@@ -510,6 +528,8 @@ field names the game to compile. IDs are lowercase hexadecimal strings with 16 d
 |---|---|
 | `system --otp <file> --to <dump>` | Bring the system titles in a dump to the newest version and write the firmware body |
 | `title <title-id> --otp <file> --to <dir>` | Download one title to `<dir>/<high>/<low>` |
+| `newest <title-id>` | Print the newest version of a title and its size in bytes, or `none`. Needs no keys |
+| `update <game-id> --otp <file> [--nand <dir>]` | Install the newest update of a game that is in the console storage, with the ticket that the server gives everyone for it. The game then needs compiling again. `--json` prints the result like `nand install --json` |
 
 | Option | Meaning |
 |---|---|

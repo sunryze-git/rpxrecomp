@@ -307,7 +307,6 @@ QByteArray ticket(uint64_t id, int extra = 0) {
     return data;
 }
 
-// Setup from otp.bin and a folder with the settings and tickets. A script stands in for rpxrecomp.
 // New tickets go to a storage that is in use, from a folder or straight from the console.
 void tickets() {
     QTemporaryDir scratch;
@@ -415,6 +414,7 @@ void tickets() {
     qunsetenv("CAFE_DEBUG");
 }
 
+// Setup from otp.bin and a folder with the settings and tickets. A script stands in for rpxrecomp.
 void downloading() {
     QTemporaryDir scratch;
     const QString base = scratch.path(), nand = base + "/nand", tool = base + "/repo/target/release/rpxrecomp";
@@ -569,6 +569,118 @@ exit 0
     const QStringList backups = QDir(base).entryList({"nand.backup *"}, QDir::Dirs);
     assert(backups.size() == 1 && contents(base + "/" + backups[0] + "/mlc/usr/save/kept") == "save");
     qunsetenv("CAFE_BUILD_ROOT");
+}
+
+// A game's newest version on the server, and installing it. nus.sh stands in for rpxrecomp nus.
+void updating(NandStore &store, const QString &base, const QString &nand) {
+    const QString id = "00050000abcdef00", keys = base + "/otp.bin", titles = nand + "/mlc/usr/title/",
+                  log = base + "/nus.log";
+    const auto app = [](const char *version) {
+        return QByteArray("<app><title_version type=\"hexBinary\">") + version + "</title_version></app>";
+    };
+    const auto server = [&](const QByteArray &text) {
+        write(base + "/nus.sh", "echo \"$*\" > '" + log.toUtf8() + "'\n" + text);
+    };
+    const auto wait = [&](auto ended) {
+        for (QDeadlineTimer limit(10000); !ended() && !limit.hasExpired();)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        assert(ended());
+    };
+    const auto check = [&] {
+        store.checkUpdate(id);
+        assert(store.updates()[id].toMap()["state"] == "checking" && !store.busy());
+        wait([&] { return store.updates()[id].toMap()["state"] != "checking"; });
+        return store.updates()[id].toMap();
+    };
+    write(titles + "00050000/abcdef00/code/app.xml", app("0010"));
+    assert(store.titleVersion(id) == 16 && store.updates().isEmpty());
+    server("echo 64 349000001\nexit 0\n");
+    QVariantMap found = check();
+    assert(contents(log) == "nus newest 0005000eabcdef00\n");
+    assert(found["state"] == "known" && found["version"] == 64 &&
+           found["size"] == QLocale().formattedDataSize(349000001, 0, QLocale::DataSizeSIFormat));
+    server("echo none\nexit 0\n");
+    assert(check()["state"] == "none");
+    server("echo '0005000eabcdef00: ccs.example: timed out' >&2\nexit 1\n");
+    found = check();
+    assert(found["state"] == "failed" && found["error"] == "Could not check for an update: timed out");
+    server("echo nonsense\nexit 0\n");
+    assert(check()["state"] == "failed");
+
+    // Without the keys nothing starts.
+    store.updateTitle(id, "Harbor");
+    assert(!store.busy());
+    write(keys, QByteArray(1024, 'k'));
+    store.setKeysPath(keys);
+    const QByteArray done =
+        "mkdir -p '" + titles.toUtf8() + "0005000e/abcdef00/code'\necho '" + app("0040") + "' > '" + titles.toUtf8() +
+        "0005000e/abcdef00/code/app.xml'\necho '{\"version\":1,\"id\":\"0005000eabcdef00\",\"name\":\"Harbor\",\"action\":\"replaced\",\"game\":\"" +
+        id.toUtf8() + "\"}'\nexit 0\n";
+    server(
+        "echo 'rpx-progress: download 120 349' >&2\nsleep 0.3\necho 'rpx-progress: download 349 349' >&2\nsleep 0.3\n" +
+        done);
+    store.updateTitle(id, "Harbor");
+    assert(store.job() == "import" && store.updateId() == id && store.progressTitle() == "Updating Harbor" &&
+           store.progressIndeterminate());
+    assert(store.tasks().size() == 1 && store.tasks()[0].toMap()["titleId"] == id);
+    wait([&] { return store.progressDetail() == "Downloading the update, 120 of 349 MB"; });
+    assert(store.progressPercent() == 34);
+    wait([&] { return store.progressDetail() == "Installing the update"; });
+    wait([&] { return !store.busy(); });
+    assert(contents(log) == QString("nus update %1 --otp %2 --nand %3 --json\n").arg(id, keys, nand).toUtf8());
+    assert(store.succeeded() &&
+           store.result() == "Replaced the update for Harbor with this version. Harbor is ready to play.");
+    assert(store.updateId() == id && store.rebuildingId() == id && store.titleVersion(id) == 64);
+
+    server("echo '" + id.toUtf8() + ": no space left' >&2\nexit 1\n");
+    store.updateTitle(id, "Harbor");
+    wait([&] { return !store.busy(); });
+    assert(!store.succeeded() && store.result() == "Could not update Harbor: no space left" && store.updateId() == id);
+
+    // A stopped download leaves nothing. A build that waits for the same game does not take the update's place.
+    server("mkdir \"" + nand.toUtf8() + "/.rpxrecomp-$$-0.partial\"\nexec sleep 30\n");
+    const auto partial = [&] { return QDir(nand).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden).size(); };
+    store.updateTitle(id, "Harbor");
+    wait([&] { return partial() == 1; });
+    store.rebuildTitle("0005000012345600", "Gambit");
+    store.updateTitle("0005000012345600", "Gambit");
+    assert(store.tasks().size() == 3 && store.tasks()[2].toMap()["kind"] == "update");
+    store.cancelTask(store.tasks()[2].toMap()["key"].toInt());
+    store.cancelTask(store.tasks()[1].toMap()["key"].toInt());
+    store.cancel();
+    wait([&] { return !store.busy(); });
+    assert(partial() == 0 && store.result() == "Canceled. The installed version stays." &&
+           store.titleVersion(id) == 64);
+
+    // An import of the same game leaves a waiting update in the queue.
+    const QByteArray imported = qgetenv("FAKE_ID");
+    qputenv("FAKE_ID", id.toUtf8());
+    server(done);
+    assert(QFile::remove(log));
+    store.importTitle(base + "/dump");
+    store.updateTitle(id, "Harbor");
+    assert(store.tasks().size() == 2);
+    wait([&] { return !store.busy(); });
+    assert(store.succeeded() && store.updateId() == id && contents(log).startsWith("nus update "));
+    qputenv("FAKE_ID", imported);
+
+    // A running title that starts this game does not have to wait for the update, which cannot run now.
+    store.setSessionActive(true);
+    store.updateTitle(id, "Harbor");
+    store.play(id, "Harbor", false, true);
+    wait([&] { return !store.tasks().isEmpty() && store.job().isEmpty(); });
+    assert(store.succeeded() && store.lastJob() == "play" && store.tasks().size() == 1 &&
+           store.tasks()[0].toMap()["kind"] == "update");
+    store.cancelTask(store.tasks()[0].toMap()["key"].toInt());
+    store.setSessionActive(false);
+
+    // The file can be gone when the update's turn comes.
+    assert(QFile::remove(keys));
+    store.updateTitle(id, "Harbor");
+    wait([&] { return !store.busy(); });
+    assert(store.result() == "Could not update Harbor. This file is gone. Choose it again.");
+    store.setKeysPath({});
+    assert(QFile::remove(base + "/nus.sh"));
 }
 
 // The list of a game's backups, and restoring one. tests/nand_saves.rs checks what rpxrecomp does for both.
@@ -1339,6 +1451,9 @@ int main(int argc, char **argv) {
         "echo \"$@\" >> " +
             log.toUtf8() +
             "\n"
+            "if [ \"$1\" = nus ]; then . '" +
+            scratch.path().toUtf8() +
+            "/nus.sh'; fi\n"
             "if [ \"$1 $2\" = \"nand install\" ]; then\n"
             "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\" >&2; exit 1; }\n"
             "  [ -z \"$FAKE_STALL\" ] || { . \"$FAKE_STALL\"; sleep 30; }\n"
@@ -1444,6 +1559,9 @@ int main(int argc, char **argv) {
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && message == "Replaced Gambit with this version. It has no program to compile.");
+    listed = 4;
+
+    updating(importer, scratch.path(), nand);
     listed = 4;
 
     logged.readAll();

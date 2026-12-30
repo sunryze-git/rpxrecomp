@@ -4,6 +4,7 @@
 //   rpx-progress: build <objects>                make starts compiling <objects> object files
 //   rpx-progress: object                         one object file is compiled
 //   rpx-progress: link                           make links the program
+//   rpx-progress: download <done> <total>        rpxrecomp nus update has <done> of <total> MB
 // and of preparing a title's shaders, from the lines that cafe --prepare-shaders prints:
 //   read <done>/<total>                          game files searched for shaders
 //   compile <done>/<total>                       shaders compiled, or found done from an earlier run
@@ -19,7 +20,7 @@
 
 class BuildProgress {
 public:
-    enum class Phase { Preparing, Compiling, Linking, ReadingShaders, CompilingShaders };
+    enum class Phase { Preparing, Downloading, Compiling, Linking, ReadingShaders, CompilingShaders };
 
     static constexpr std::string_view prefix = "rpx-progress: ";
     // A smoothed finish time moves this far toward each new estimate.
@@ -73,6 +74,19 @@ public:
             done = std::min(done + 1, objects);
             lastDone = now;
             update(now);
+        } else if (word == "download") {
+            const size_t space = rest.find(' ');
+            const int count = number(rest.substr(0, space)),
+                      total = space == rest.npos ? 0 : number(rest.substr(space + 1));
+            if (count < 0 || total < 1 || count > total) return false;
+            if (std::exchange(phase, Phase::Downloading) != Phase::Downloading) {
+                compileStarted = now;
+                before = count;
+            }
+            objects = total;
+            done = count;
+            lastDone = now;
+            update(now);
         } else if (word == "link") {
             phase = Phase::Linking;
             update(now);
@@ -118,6 +132,7 @@ public:
         double part = 0;
         if (phase == Phase::Compiling && objects > 0) part = compileShare * done / objects;
         else if (phase == Phase::Linking) part = linkShare;
+        else if (phase == Phase::Downloading) part = linkShare * done / objects;
         else if (phase == Phase::ReadingShaders) part = readShare * done / objects;
         else if (phase == Phase::CompilingShaders) part = readShare + (linkShare - readShare) * done / objects;
         if (stages == 0) return part;
@@ -166,7 +181,8 @@ private:
     // When the current stage ends, or -1 if it is not known.
     double stageFinish(int64_t now) const {
         if (phase == Phase::Linking) return double(now);
-        const bool counting = phase == Phase::Compiling || phase == Phase::CompilingShaders;
+        const bool counting =
+            phase == Phase::Downloading || phase == Phase::Compiling || phase == Phase::CompilingShaders;
         if (counting && done - before >= minimumSamples && lastDone > compileStarted) {
             const double rate = double(done - before) / double(lastDone - compileStarted);
             return double(lastDone) + (objects - done) / rate;
@@ -186,7 +202,7 @@ private:
 
     Phase phase = Phase::Preparing;
     int stage = 0, stages = 0, objects = 0, done = 0, finishedStages = 0;
-    int before = 0; // the shaders that were done at the first count
+    int before = 0; // the shaders or MB that were done at the first count
     std::string name;
     int64_t stageStarted = 0, compileStarted = 0, lastDone = 0, finishedTime = 0;
     double finish = 0;

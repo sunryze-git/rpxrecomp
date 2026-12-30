@@ -8,6 +8,7 @@
 namespace catalog {
 namespace {
 QString text_of(QXmlStreamReader &xml) { return xml.readElementText().simplified(); }
+} // namespace
 
 unsigned read_app_version(const QString &appXml) {
     QFile file(appXml);
@@ -23,7 +24,6 @@ unsigned read_app_version(const QString &appXml) {
     }
     return 0;
 }
-} // namespace
 
 std::vector<Game> games(const QString &nand) {
     static const QRegularExpression lowId(R"(^[0-9a-f]{8}\z)");

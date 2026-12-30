@@ -22,6 +22,10 @@ public:
         const auto matches = [&](const Job &other) {
             if (job.kind == "import") return other.kind == job.kind && other.source == job.source;
             if (job.kind == "build") return other.kind == job.kind;
+            // It also builds the game, but a build does not get the update.
+            if (job.kind == "update" && other.kind != job.kind) return false;
+            // A running title cannot wait for an update, which starts when it stops.
+            if (job.guest_only && other.kind == "update" && other.key != active.key) return false;
             return !job.id.isEmpty() && other.id == job.id;
         };
         if (!active.stopping && matches(active)) {
