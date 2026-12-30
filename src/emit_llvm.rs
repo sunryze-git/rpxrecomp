@@ -2,7 +2,8 @@
 use crate::analysis::{Function, Program};
 use crate::ir::{Address, Binary, Instruction, Leaf, Op, Operand};
 use crate::ppc::{self, Flow, Insn};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
 pub fn header(gather: bool) -> String {
@@ -2559,7 +2560,16 @@ fn split_fp_record(i: Insn) -> (Insn, bool) {
 /// Whether an instruction that does not branch has a translation. The program ends at any other.
 pub fn supports(word: u32) -> bool {
     let (i, _) = split_fp_record(Insn(word));
-    Instruction::decode(i.0, 0).op != Op::Unknown || Builder::default().extra(0, i).is_some()
+    Instruction::decode(i.0, 0).op != Op::Unknown || extra_lowers(i)
+}
+
+fn extra_lowers(i: Insn) -> bool {
+    // The answer takes lowering the instruction, and programs repeat their words.
+    thread_local!(static ANSWERS: RefCell<HashMap<u32, bool>> = Default::default());
+    ANSWERS.with_borrow_mut(|answers| {
+        let lowers = || Builder::default().extra(0, i).is_some();
+        *answers.entry(i.0).or_insert_with(lowers)
+    })
 }
 
 /// Lowers a function. A function that calls a setjmp or a save point keeps the jump buffers in its
