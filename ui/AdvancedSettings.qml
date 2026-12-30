@@ -31,41 +31,25 @@ Column {
     }
 
     SettingGroup { text: "Rendering"; topPadding: Theme.s3 }
-    SettingRow {
+    SwitchRow {
+        key: "safeMode"
         title: "Compatibility mode"
         detail: "Turn on if games crash or show broken graphics. Applies to all games."
-        CafeSwitch {
-            label: "Compatibility mode"
-            checked: values.safeMode
-            onToggled: Preferences.set("safeMode", checked)
-        }
     }
-    SettingRow {
+    SwitchRow {
+        key: "syncShaders"
         title: "Wait for shaders"
         detail: "Pause drawing while shaders compile. This can cause stuttering."
-        CafeSwitch {
-            label: "Wait for shaders"
-            checked: values.syncShaders
-            onToggled: Preferences.set("syncShaders", checked)
-        }
     }
-    SettingRow {
+    SwitchRow {
+        key: "prepareShaders"
         title: "Prepare shaders"
         detail: "Compile a game's shaders together with its code. Compiling takes longer, and the first run stutters less."
-        CafeSwitch {
-            label: "Prepare shaders"
-            checked: values.prepareShaders
-            onToggled: Preferences.set("prepareShaders", checked)
-        }
     }
-    SettingRow {
+    SwitchRow {
+        key: "gpuDetile"
         title: "GPU texture conversion"
         detail: "Convert large textures on the GPU when possible. Turn off to use the CPU."
-        CafeSwitch {
-            label: "GPU texture conversion"
-            checked: values.gpuDetile
-            onToggled: Preferences.set("gpuDetile", checked)
-        }
     }
     ResetRow { group: "engine" }
 
@@ -96,35 +80,23 @@ Column {
     }
 
     SettingGroup { text: "Diagnostics" }
-    SettingRow {
+    SwitchRow {
+        key: "asyncTrace"
         title: "Record traces"
         detail: "For bug reports. Every run saves its frame timings, GPU activity and about 256 MiB of calls in a trace folder beside the crash reports."
-        CafeSwitch {
-            label: "Record traces"
-            checked: values.asyncTrace
-            onToggled: Preferences.set("asyncTrace", checked)
-        }
     }
     RestartRow { running: page.running }
 
     SettingGroup { text: "Debug" }
-    SettingRow {
+    SwitchRow {
+        key: "wireframe"
         title: "Wireframe"
         detail: "Draw triangles as lines. Takes effect at once."
-        CafeSwitch {
-            label: "Wireframe"
-            checked: values.wireframe
-            onToggled: Preferences.set("wireframe", checked)
-        }
     }
-    SettingRow {
+    SwitchRow {
+        key: "maskDraws"
         title: "Draw without color"
         detail: "Leave out the color of the draws numbered below, in every frame. They still run, so depth and later passes keep working."
-        CafeSwitch {
-            label: "Draw without color"
-            checked: values.maskDraws
-            onToggled: Preferences.set("maskDraws", checked)
-        }
     }
     SettingRow {
         title: "First draw"
@@ -147,14 +119,10 @@ Column {
     ResetRow { group: "debug" }
 
     SettingGroup { text: "Discord Rich Presence" }
-    SettingRow {
+    SwitchRow {
+        key: "discordEnabled"
         title: "Share activity"
         detail: "Show library browsing, the game you play and elapsed play time on Discord."
-        CafeSwitch {
-            label: "Share activity"
-            checked: values.discordEnabled
-            onToggled: Preferences.set("discordEnabled", checked)
-        }
     }
 
     SettingGroup { text: "Shader cache" }

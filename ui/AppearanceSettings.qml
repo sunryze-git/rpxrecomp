@@ -2,48 +2,31 @@ import QtQuick
 import Cafe.Ui
 
 Column {
-    readonly property var values: Preferences.values
     width: parent ? parent.width : 0
 
-    SettingRow {
+    ChoiceRow {
+        key: "mode"
         title: "Mode"
-        Segmented {
-            label: "Mode"
-            model: ["Light", "Dark"]
-            currentIndex: values.mode
-            onActivated: index => Preferences.set("mode", index)
-        }
+        model: ["Light", "Dark"]
     }
     SettingRow {
         title: "Accent color"
         AccentPicker {}
     }
-    SettingRow {
+    ChoiceRow {
+        key: "corners"
         title: "Corners"
-        Segmented {
-            label: "Corners"
-            model: ["Square", "Soft", "Round"]
-            currentIndex: values.corners
-            onActivated: index => Preferences.set("corners", index)
-        }
+        model: ["Square", "Soft", "Round"]
     }
 
     SettingGroup { text: "In game" }
-    SettingRow {
+    SwitchRow {
+        key: "pauseWhileMenu"
         title: "Pause while the menu is open"
-        CafeSwitch {
-            label: "Pause while the menu is open"
-            checked: values.pauseWhileMenu
-            onToggled: Preferences.set("pauseWhileMenu", checked)
-        }
     }
-    SettingRow {
+    SwitchRow {
+        key: "showMenuHint"
         title: "Show the menu hint at launch"
-        CafeSwitch {
-            label: "Show the menu hint at launch"
-            checked: values.showMenuHint
-            onToggled: Preferences.set("showMenuHint", checked)
-        }
     }
 
     ResetRow { group: "appearance" }

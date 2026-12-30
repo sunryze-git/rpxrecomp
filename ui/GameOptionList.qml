@@ -7,6 +7,8 @@ QtObject {
     // How to name the running game in a sentence, and the one that Cafe started. It can have started the other.
     property string runningName
     property string startedName
+    // Converted once for all the rows of Settings, not once in each.
+    readonly property var values: Preferences.values
 
     readonly property var graphics: [
         { key: "rendererMode", title: "Renderer mode", values: [0, 1], choices: ["Accurate", "Performance"], hint: "Try Accurate if its graphics look wrong." },

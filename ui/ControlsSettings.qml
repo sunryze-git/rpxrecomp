@@ -3,7 +3,6 @@ import Cafe.Ui
 
 Column {
     id: page
-    readonly property var values: Preferences.values
     readonly property var buttons: [
         ["a", "A"], ["b", "B"], ["x", "X"], ["y", "Y"],
         ["up", "Up"], ["down", "Down"], ["left", "Left"], ["right", "Right"],
@@ -166,27 +165,19 @@ Column {
     }
 
     SettingGroup { text: "Motion and mouse" }
-    SettingRow {
+    ChoiceRow {
+        key: "motion"
         title: "Motion input"
         detail: ["Use the sensors of the controller you used last, otherwise hold the right mouse button and drag",
                  "Hold the right mouse button and drag to tilt the GamePad",
                  "Use the right stick to tilt the GamePad instead of moving the stick in games",
-                 "Keep the GamePad upright and still"][values.motion] + "." + GameOptionList.note("motion")
-        Segmented {
-            label: "Motion input"
-            model: ["Auto", "Mouse", "Stick", "Off"]
-            currentIndex: values.motion
-            onActivated: index => Preferences.set("motion", index)
-        }
+                 "Keep the GamePad upright and still"][Preferences.values.motion] + "." + GameOptionList.note("motion")
+        model: ["Auto", "Mouse", "Stick", "Off"]
     }
-    SettingRow {
+    SwitchRow {
+        key: "stylus"
         title: "Mouse as stylus"
         detail: "Click or drag on the GamePad screen for touch input"
-        CafeSwitch {
-            label: "Mouse as stylus"
-            checked: values.stylus
-            onToggled: Preferences.set("stylus", checked)
-        }
     }
     ResetRow { group: "controls" }
 
