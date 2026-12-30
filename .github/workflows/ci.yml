@@ -84,8 +84,6 @@ jobs:
     env:
       # Mesa's CPU driver. It cannot show faults of a real GPU or its driver.
       VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
-      # The shader fixtures come from another shaderc version than Ubuntu's.
-      RECOMP_TEST_ANY_SHADERC: 1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

@@ -1006,11 +1006,16 @@ FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric) {
                   "    gl_Position = vec4(uv * 2.0 - 1.0, z, 1.0 + float(push.copy_image_slot & 0u));\n"
                   "}\n",
                   abi::kSpecIdZRemap, abi::kSpecIdZClamp);
-    out.vs.glsl = abi_glsl_prefix(false) + vs_buf;
+    const auto compile = [](auto &stage, const std::string &glsl, shaderc_shader_kind kind) {
+        stage.spirv = compile_glsl_to_spv(glsl, kind, "GX2_COPY", stage.error);
+        if (stage.spirv.empty()) return;
+        stage.spirv_hash = hash_spirv_words(stage.spirv);
+        stage.has_spirv_hash = true;
+    };
     out.vs.reflection.abi_version = abi::kShaderAbiVersion;
     out.vs.reflection.caps.built_in_components = 4u;
     out.vs.reflection.caps.uses_vertex_id = true;
-    compile_stage(out.vs);
+    compile(out.vs, abi_glsl_prefix(false) + vs_buf, shaderc_vertex_shader);
 
     char ps_buf[1024];
     std::snprintf(ps_buf, sizeof(ps_buf),
@@ -1020,12 +1025,11 @@ FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric) {
                   "    out_color0 = texelFetch(%s[push.copy_image_slot], ivec2(gl_FragCoord.xy), 0);\n"
                   "}\n",
                   abi::kBindlessSet, abi::kBindlessImageBinding, arr_type, arr_name, out_type, arr_name);
-    out.ps.glsl = abi_glsl_prefix(true) + ps_buf;
     out.ps.reflection.abi_version = abi::kShaderAbiVersion;
     out.ps.reflection.outputs = {{0u, 0u, 0u, numeric}};
     out.ps.reflection.caps.uses_frag_coord = true;
     out.ps.reflection.caps.built_in_components = 4u;
-    compile_stage(out.ps);
+    compile(out.ps, abi_glsl_prefix(true) + ps_buf, shaderc_fragment_shader);
     return out;
 }
 

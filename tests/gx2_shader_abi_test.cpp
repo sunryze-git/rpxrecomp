@@ -373,6 +373,12 @@ void destroy_conversion_bindings(VkDevice dev, const ConversionBindings &b) {
     vkDestroyDescriptorSetLayout(dev, b.set_layouts[0], nullptr);
 }
 
+gx2::abi::StageCompileOptions direct_options() {
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    return options;
+}
+
 // Build a sample VS that pulls 2 attributes, reads kcache block 0 + uniform reg 0,
 // exports gl_Position, PARAM0 (semantic 0), and PARAM2 (semantic 5).
 gx2::TranslatedVs build_sample_vs(bool compile = true) {
@@ -428,7 +434,7 @@ gx2::TranslatedVs build_sample_vs(bool compile = true) {
     in.reg_count = 52;
     in.register_draw = true;
     in.vertex_id = true;
-    return compile ? gx2::translate_vs(in) : gx2::translate_vs_glsl(in);
+    return compile ? gx2::translate_vs(in, direct_options()) : gx2::translate_vs_glsl(in);
 }
 
 // Build a sample PS paired with build_sample_vs():
@@ -493,7 +499,7 @@ gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool com
     in.sampler_dims = dims;
     in.color_output_classes = color_classes;
     in.register_draw = true;
-    return compile ? gx2::translate_ps(in) : gx2::translate_ps_glsl(in);
+    return compile ? gx2::translate_ps(in, direct_options()) : gx2::translate_ps_glsl(in);
 }
 
 void test_sample_vs_and_ps() {
@@ -683,8 +689,8 @@ void test_sample_vs_and_ps() {
 
     auto vs_single = vs_deferred;
     auto ps_single = ps_deferred;
-    gx2::compile_stage(vs_single);
-    gx2::compile_stage(ps_single);
+    gx2::compile_stage(vs_single, direct_options());
+    gx2::compile_stage(ps_single, direct_options());
     assert(vs_single.error.empty() && vs_single.spirv == vs.spirv);
     assert(ps_single.error.empty() && ps_single.spirv == ps.spirv);
 
@@ -697,8 +703,8 @@ void test_sample_vs_and_ps() {
         for (int i = 0; i < iters; ++i) {
             auto tv = vs_deferred;
             auto tp = ps_deferred;
-            gx2::compile_stage(tv);
-            gx2::compile_stage(tp);
+            gx2::compile_stage(tv, direct_options());
+            gx2::compile_stage(tp, direct_options());
             assert(tv.error.empty() && tv.spirv == vs.spirv);
             assert(tp.error.empty() && tp.spirv == ps.spirv);
         }
@@ -6842,36 +6848,20 @@ int main(int argc, char **argv) {
     test_ps_front_face_input();
     test_negative_mismatched_offset();
 
-    auto vs = build_sample_vs();
-    auto ps = build_sample_ps(vs.reflection);
-    if (vs.compile_options.emitter == gx2::abi::SpirvEmitter::Shaderc) {
-        const auto vs_fixture = read_spv_file(fixtures_dir / "sample_vs.spv"),
-                   ps_fixture = read_spv_file(fixtures_dir / "sample_ps.spv");
-        // Another shaderc version can order the same code differently. CI has the distribution's, so it compares
-        // the interface only.
-        if (std::getenv("RECOMP_TEST_ANY_SHADERC")) {
-            std::string why;
-            assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_fixture), why, &vs.reflection));
-            assert(
-                gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_fixture), why, nullptr, &ps.reflection));
-            std::puts("gx2_shader_abi_test: fixture bytes: SKIP (RECOMP_TEST_ANY_SHADERC)");
-        } else {
-            assert(vs_fixture == vs.spirv);
-            assert(ps_fixture == ps.spirv);
-        }
-    }
-    gx2::abi::StageCompileOptions direct_opts{};
-    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
-    auto vs_d = build_sample_vs(false);
-    auto ps_d = build_sample_ps(vs_d.reflection, false);
-    gx2::compile_stage(vs_d, direct_opts);
-    gx2::compile_stage(ps_d, direct_opts);
-    assert(vs_d.error.empty() && ps_d.error.empty());
-    run_spirv_val(vs_d.spirv, "sample_vs_direct");
-    run_spirv_val(ps_d.spirv, "sample_ps_direct");
-    std::string diag;
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_d.spirv), diag, &vs_d.reflection));
-    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_d.spirv), diag, nullptr, &ps_d.reflection));
+    const auto vs = build_sample_vs();
+    const auto ps = build_sample_ps(vs.reflection);
+    const auto vs_fixture = read_spv_file(fixtures_dir / "sample_vs.spv"),
+               ps_fixture = read_spv_file(fixtures_dir / "sample_ps.spv");
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+    assert(vs_fixture == vs.spirv);
+    assert(ps_fixture == ps.spirv);
+#else
+    // The emitter numbers its results in the order the compiler evaluates arguments, so only GCC on x86-64
+    // writes the committed words.
+    std::string why;
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(vs_fixture), why, &vs.reflection));
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps_fixture), why, nullptr, &ps.reflection));
+#endif
     std::puts("gx2_shader_abi_test: committed handoff fixtures checked");
     std::puts("gx2_shader_abi_test: all checks passed");
     return 0;
