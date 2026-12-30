@@ -169,14 +169,10 @@ CafeDialog {
                 color: Theme.ink
                 font.pixelSize: Theme.tBody
             }
-            Text {
-                width: parent.width
+            BodyText {
                 topPadding: Theme.s2
                 visible: NandStore.preparingShaders
                 text: "If you cancel, the game stays compiled."
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.WordWrap
             }
         }
 

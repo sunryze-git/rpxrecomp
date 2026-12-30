@@ -309,25 +309,16 @@ Item {
                         font.weight: Font.DemiBold
                         wrapMode: Text.Wrap
                     }
-                    Text {
-                        width: parent.width
+                    BodyText {
                         text: "Backup: " + restoreQuestion.date
                             + (restoreQuestion.changed ? "\nCurrent saves: " + restoreQuestion.changed
                                                          + "\n\nCafe backs up the current saves first, so you can go back." : "")
-                        color: Theme.muted
-                        font.pixelSize: Theme.tBody
-                        wrapMode: Text.Wrap
                     }
-                    Row {
-                        width: parent.width
-                        spacing: Theme.s2
-                        layoutDirection: Qt.RightToLeft
+                    DialogButtons {
                         CafeButton {
-                            id: restoreButton
                             text: restoreQuestion.changed ? "Back up and restore" : "Restore"
                             danger: true
                             enabled: savePage.canRestore
-                            KeyNavigation.left: keepSaves
                             onClicked: {
                                 // The list is made again, and its buttons wait meanwhile.
                                 restoreQuestion.returnFocus = tabs
@@ -339,7 +330,6 @@ Item {
                             id: keepSaves
                             text: "Cancel"
                             primary: true
-                            KeyNavigation.right: restoreButton
                             onClicked: restoreQuestion.close()
                         }
                     }

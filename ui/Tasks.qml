@@ -84,15 +84,10 @@ Item {
                     color: Theme.accent
                 }
             }
-            Text {
-                width: parent.width
+            BodyText {
                 text: NandStore.canceling ? "Canceling…" : [NandStore.progressDetail,
                     NandStore.progressEta === "Estimating..." ? "Estimating time remaining…" : NandStore.progressEta + " remaining"
                 ].filter(Boolean).join(" · ")
-                textFormat: Text.PlainText
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-                wrapMode: Text.Wrap
             }
             Flow {
                 width: parent.width
