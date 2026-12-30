@@ -189,6 +189,38 @@ enum IpOption : int32_t {
     kIpDropMembership = 13,
 };
 
+// The options that are one int on both sides.
+struct IntOption {
+    int32_t level, name;
+    int host_level, host_name;
+    bool settable = true;
+};
+constexpr IntOption kIntOptions[] = {
+    {kSolSocket, kSoReuseAddr, SOL_SOCKET, SO_REUSEADDR},
+    {kSolSocket, kSoKeepAlive, SOL_SOCKET, SO_KEEPALIVE},
+    {kSolSocket, kSoDontRoute, SOL_SOCKET, SO_DONTROUTE},
+    {kSolSocket, kSoBroadcast, SOL_SOCKET, SO_BROADCAST},
+    {kSolSocket, kSoOobInline, SOL_SOCKET, SO_OOBINLINE},
+    {kSolSocket, kSoSndBuf, SOL_SOCKET, SO_SNDBUF},
+    {kSolSocket, kSoRcvBuf, SOL_SOCKET, SO_RCVBUF},
+    {kSolSocket, kSoSndLowat, SOL_SOCKET, SO_SNDLOWAT, false},
+    {kSolSocket, kSoRcvLowat, SOL_SOCKET, SO_RCVLOWAT},
+    {kSolSocket, kSoHopCount, IPPROTO_IP, IP_TTL, false},
+    {kSolSocket, kSoMaxMsg, IPPROTO_TCP, TCP_MAXSEG, false},
+    {kProtoTcp, kTcpNoDelay, IPPROTO_TCP, TCP_NODELAY},
+    {kProtoTcp, kTcpMaxSeg, IPPROTO_TCP, TCP_MAXSEG},
+    {kProtoIp, kIpTos, IPPROTO_IP, IP_TOS},
+    {kProtoIp, kIpTtl, IPPROTO_IP, IP_TTL},
+    {kProtoIp, kIpMulticastTtl, IPPROTO_IP, IP_MULTICAST_TTL},
+    {kProtoIp, kIpMulticastLoop, IPPROTO_IP, IP_MULTICAST_LOOP},
+};
+
+const IntOption *int_option(int32_t level, int32_t name) {
+    for (const IntOption &option : kIntOptions)
+        if (option.level == level && option.name == name) return &option;
+    return nullptr;
+}
+
 // Request blocks: {fd, sockaddr, address length} for accept, bind, connect and the name queries,
 // whose answers go to the same places of the output block.
 constexpr uint32_t kAddressRequestSize = 0x18, kRequestAddress = 4, kRequestAddressLength = 0x14;
@@ -744,23 +776,12 @@ class Socket : public ios::Device {
         if (!socket) return failure(kBadFd);
         int32_t level = (int32_t)ld32(block + kSetOptFd + 4), name = (int32_t)ld32(block + kSetOptFd + 8);
         int value = option_value(value_address, length);
-        auto set_int = [&](int host_level, int host_name) {
-            return guest_result(
-                host_result(::setsockopt(socket->fd, host_level, host_name, (const char *)&value, sizeof value)));
-        };
         if (level == kSolSocket) {
             switch (name) {
             case kSoNbio: socket->nonblocking = true; return 0;
             case kSoBio: socket->nonblocking = false; return 0;
             case kSoNonblock: socket->nonblocking = value != 0; return 0;
-            case kSoReuseAddr: socket->shares_port |= value != 0; return set_int(SOL_SOCKET, SO_REUSEADDR);
-            case kSoKeepAlive: return set_int(SOL_SOCKET, SO_KEEPALIVE);
-            case kSoDontRoute: return set_int(SOL_SOCKET, SO_DONTROUTE);
-            case kSoBroadcast: return set_int(SOL_SOCKET, SO_BROADCAST);
-            case kSoOobInline: return set_int(SOL_SOCKET, SO_OOBINLINE);
-            case kSoSndBuf: return set_int(SOL_SOCKET, SO_SNDBUF);
-            case kSoRcvBuf: return set_int(SOL_SOCKET, SO_RCVBUF);
-            case kSoRcvLowat: return set_int(SOL_SOCKET, SO_RCVLOWAT);
+            case kSoReuseAddr: socket->shares_port |= value != 0; break;
             case kSoLinger: {
                 if (length < 8) return failure(kInval);
                 const linger option = net::linger_option(ld32(value_address), ld32(value_address + 4));
@@ -775,18 +796,9 @@ class Socket : public ios::Device {
             case kSoRusrBuf: return 0;
             }
         } else if (level == kProtoTcp) {
-            switch (name) {
-            case kTcpNoDelay: return set_int(IPPROTO_TCP, TCP_NODELAY);
-            case kTcpMaxSeg: return set_int(IPPROTO_TCP, TCP_MAXSEG);
-            case kTcpAckDelayTime:
-            case kTcpNoAckDelay: return 0;
-            }
+            if (name == kTcpAckDelayTime || name == kTcpNoAckDelay) return 0;
         } else if (level == kProtoIp) {
             switch (name) {
-            case kIpTos: return set_int(IPPROTO_IP, IP_TOS);
-            case kIpTtl: return set_int(IPPROTO_IP, IP_TTL);
-            case kIpMulticastTtl: return set_int(IPPROTO_IP, IP_MULTICAST_TTL);
-            case kIpMulticastLoop: return set_int(IPPROTO_IP, IP_MULTICAST_LOOP);
             case kIpMulticastIf:
             case kIpAddMembership:
             case kIpDropMembership: {
@@ -800,6 +812,9 @@ class Socket : public ios::Device {
             }
             }
         }
+        if (const IntOption *option = int_option(level, name); option && option->settable)
+            return guest_result(host_result(
+                ::setsockopt(socket->fd, option->host_level, option->host_name, (const char *)&value, sizeof value)));
         report("setsockopt option", (uint32_t)level << 24 ^ name);
         return 0;
     }
@@ -818,13 +833,6 @@ class Socket : public ios::Device {
             st32(value_buffer.addr, value);
             st32(request.out[1].addr, 4);
             return 0;
-        };
-        auto get_int = [&](int host_level, int host_name) {
-            int value = 0;
-            socklen_t size = sizeof value;
-            if (::getsockopt(socket->fd, host_level, host_name, (char *)&value, &size) < 0)
-                return failure(error_for(net::socket_errno()));
-            return answer(value);
         };
         if (level == kSolSocket) {
             switch (name) {
@@ -854,30 +862,14 @@ class Socket : public ios::Device {
                 st32(request.out[1].addr, 8);
                 return 0;
             }
-            case kSoReuseAddr: return get_int(SOL_SOCKET, SO_REUSEADDR);
-            case kSoKeepAlive: return get_int(SOL_SOCKET, SO_KEEPALIVE);
-            case kSoDontRoute: return get_int(SOL_SOCKET, SO_DONTROUTE);
-            case kSoBroadcast: return get_int(SOL_SOCKET, SO_BROADCAST);
-            case kSoOobInline: return get_int(SOL_SOCKET, SO_OOBINLINE);
-            case kSoSndBuf: return get_int(SOL_SOCKET, SO_SNDBUF);
-            case kSoRcvBuf: return get_int(SOL_SOCKET, SO_RCVBUF);
-            case kSoSndLowat: return get_int(SOL_SOCKET, SO_SNDLOWAT);
-            case kSoRcvLowat: return get_int(SOL_SOCKET, SO_RCVLOWAT);
-            case kSoHopCount: return get_int(IPPROTO_IP, IP_TTL);
-            case kSoMaxMsg: return get_int(IPPROTO_TCP, TCP_MAXSEG);
             }
-        } else if (level == kProtoTcp) {
-            switch (name) {
-            case kTcpNoDelay: return get_int(IPPROTO_TCP, TCP_NODELAY);
-            case kTcpMaxSeg: return get_int(IPPROTO_TCP, TCP_MAXSEG);
-            }
-        } else if (level == kProtoIp) {
-            switch (name) {
-            case kIpTos: return get_int(IPPROTO_IP, IP_TOS);
-            case kIpTtl: return get_int(IPPROTO_IP, IP_TTL);
-            case kIpMulticastTtl: return get_int(IPPROTO_IP, IP_MULTICAST_TTL);
-            case kIpMulticastLoop: return get_int(IPPROTO_IP, IP_MULTICAST_LOOP);
-            }
+        }
+        if (const IntOption *option = int_option(level, name)) {
+            int value = 0;
+            socklen_t size = sizeof value;
+            if (::getsockopt(socket->fd, option->host_level, option->host_name, (char *)&value, &size) < 0)
+                return failure(error_for(net::socket_errno()));
+            return answer(value);
         }
         report("getsockopt option", (uint32_t)level << 24 ^ name);
         return failure(kNoProtoOpt);
