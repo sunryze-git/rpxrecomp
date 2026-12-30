@@ -9066,12 +9066,14 @@ void renderer_mode_defaults() {
         assert(previous == gx2::vk::RendererMode::Performance && gx2::vk::performance_mode());
         if (!std::getenv("RECOMP_LATTE_TIGHT_SNAPSHOTS")) assert(gx2::vk::tight_feedback_snapshots());
         if (!std::getenv("RECOMP_LATTE_FRAME_AHEAD")) assert(gx2::vk::speculative_retirement());
+        if (!std::getenv("RECOMP_LATTE_KEEP_AWAKE")) assert(gx2::vk::keep_awake());
     }
     gx2::vk::set_renderer_mode(gx2::vk::RendererMode::Accurate);
     if (!std::getenv("RECOMP_LATTE_RENDERER_MODE")) {
         assert(!gx2::vk::performance_mode());
         if (!std::getenv("RECOMP_LATTE_TIGHT_SNAPSHOTS")) assert(!gx2::vk::tight_feedback_snapshots());
         if (!std::getenv("RECOMP_LATTE_FRAME_AHEAD")) assert(!gx2::vk::speculative_retirement());
+        if (!std::getenv("RECOMP_LATTE_KEEP_AWAKE")) assert(!gx2::vk::keep_awake());
     }
     gx2::vk::set_renderer_mode(previous);
 }

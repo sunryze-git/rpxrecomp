@@ -51,6 +51,8 @@ StreamCallbacks stream_callbacks();
 void wait_work();
 // Lets the CP retire pure GPU submissions a bounded distance ahead of the GPU.
 bool speculative_retirement();
+// Whether a busy CP polls through the waits inside a frame so that its core keeps a high clock.
+bool keep_awake();
 std::optional<uint64_t> sample_occlusion(bool begin);
 std::optional<OcclusionSample> queue_occlusion(bool begin);
 void reset_occlusion();

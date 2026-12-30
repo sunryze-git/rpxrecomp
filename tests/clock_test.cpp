@@ -1,4 +1,5 @@
 #include "clock.h"
+#include "keep_awake.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -109,7 +110,55 @@ void compile_hold() {
 
 } // namespace
 
+// Runs a 60 Hz thread that works for the given part of each frame and polls through the rest.
+struct Frames {
+    KeepAwake awake;
+    KeepAwake::Clock::time_point now = KeepAwake::Clock::now();
+    std::chrono::nanoseconds cpu{};
+    void run(unsigned frames, double busy_ms) {
+        using namespace std::chrono;
+        const auto frame = microseconds(16667);
+        const auto work = duration_cast<nanoseconds>(duration<double, std::milli>(busy_ms));
+        for (unsigned i = 0; i < frames; ++i) {
+            awake.worked(now + work, cpu += work);
+            awake.polled(cpu += frame - work);
+            now += frame;
+        }
+    }
+};
+
+void keep_awake() {
+    using namespace std::chrono_literals;
+    Frames thread;
+    auto &awake = thread.awake;
+    thread.run(30, 9);
+    assert(!awake.active);
+    thread.run(30, 11);
+    assert(awake.active);
+    // The same work at the higher clock keeps it on.
+    thread.run(30, 11 * 2.4 / 3.5);
+    assert(awake.active);
+    thread.run(30, 6);
+    assert(!awake.active);
+    // A pause ends it at the next work.
+    thread.run(30, 14);
+    assert(awake.active);
+    thread.now += 2s;
+    thread.run(1, 14);
+    assert(!awake.active);
+
+    // Blocking is not work.
+    const auto before = KeepAwake::cpu_time();
+    std::this_thread::sleep_for(50ms);
+    assert(KeepAwake::cpu_time() - before < 25ms);
+
+    unsigned checks = 0;
+    assert(KeepAwake::poll(KeepAwake::Clock::now() + 10s, [&] { return ++checks == 3; }) && checks == 3);
+    assert(!KeepAwake::poll(KeepAwake::Clock::now() + 1ms, [] { return false; }));
+}
+
 int main() {
+    keep_awake();
     overlapping_holds();
     recording_limits();
     held_clock_never_goes_back();

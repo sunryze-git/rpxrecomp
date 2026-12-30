@@ -1309,6 +1309,7 @@ StreamCallbacks stream_callbacks() {
 }
 void wait_work() { submit_work(true); }
 bool speculative_retirement() { return gx2::vk::speculative_retirement(); }
+bool keep_awake() { return gx2::vk::keep_awake(); }
 std::optional<uint64_t> sample_occlusion(bool begin) {
     surfaces->rendered = true;
     return gx2::renderer().sample_occlusion(begin);

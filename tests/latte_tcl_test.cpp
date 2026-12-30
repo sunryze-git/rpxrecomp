@@ -95,6 +95,7 @@ static bool service_in_wait{};
 static unsigned occlusion_resets{};
 static std::atomic<bool> frame_ahead{};
 bool latte::speculative_retirement() { return frame_ahead; }
+bool latte::keep_awake() { return true; }
 uint64_t latte::submit_work(bool) { return ++::submitted_work; }
 uint64_t latte::submitted_work() { return ::submitted_work.load(); }
 uint64_t latte::completed_work() {

@@ -1,6 +1,7 @@
 // Host side of the recompiled TCL hardware exports. AddrLib runs in the bundle.
 #include "avm.h"
 #include "host_cores.h"
+#include "keep_awake.h"
 #include "kernel.h"
 #include "latte_capture.h"
 #include "latte_cp.h"
@@ -29,6 +30,10 @@ constexpr uint64_t kMaxSpeculativeSubmissions = 2;
 #define LATTE_TCL_MAX_DEFERRAL_US 500
 #endif
 constexpr auto kMaxDeferral = std::chrono::microseconds(LATTE_TCL_MAX_DEFERRAL_US);
+// A test build polls at every wait, busy or not.
+#ifndef LATTE_TCL_ALWAYS_POLL
+#define LATTE_TCL_ALWAYS_POLL false
+#endif
 bool const trace = getenv("RECOMP_LATTE_LOG") != nullptr;
 uint64_t gpu_clock();
 
@@ -65,6 +70,8 @@ struct Driver {
     std::condition_variable work_cv;
     latte::WorkWait *armed = nullptr;
     uint64_t interrupt = 0;
+    // Counts notify_locked calls, for a worker that polls without inbox_lock.
+    std::atomic<uint32_t> notices{0};
     std::vector<PendingSubmit> inbox, batch;
     std::vector<std::vector<uint8_t>> buffers;
     size_t inbox_words = 0;
@@ -130,6 +137,7 @@ struct Driver {
     // Protected by inbox_lock. A signal arriving before the Vulkan wait is latched
     // on the host timeline and does not advance the GPU's completion counter.
     void notify_locked() {
+        notices.fetch_add(1, std::memory_order_release);
         if (armed) std::exchange(armed, nullptr)->signal(++interrupt);
         else work_cv.notify_one();
     }
@@ -365,6 +373,7 @@ template <bool Capturing> void cp_worker(Process *process) {
     if (render) host_cores::prefer_fastest();
     auto gpu = render ? latte::make_work_wait() : nullptr;
     std::vector<uint32_t> interrupts;
+    KeepAwake awake;
     bool presented = false;
     if constexpr (Capturing) {
         std::lock_guard guard(d.cp_lock);
@@ -561,6 +570,23 @@ template <bool Capturing> void cp_worker(Process *process) {
         // other hand, go through TCLWriteRegister and can wake us directly.
         if (poll_memory || (!gpu && progress != latte::kNextSubmission))
             deadline = std::min(deadline, Clock::now() + std::chrono::microseconds(100));
+        const auto wait_start = Clock::now();
+        awake.worked(wait_start, KeepAwake::cpu_time());
+        if (render && (LATTE_TCL_ALWAYS_POLL || awake.active) && latte::keep_awake()) {
+            auto progressed = [&, seen = d.notices.load(std::memory_order_relaxed)] {
+                return d.notices.load(std::memory_order_acquire) != seen ||
+                       (gpu && progress != latte::kNextSubmission && latte::completed_work() >= progress);
+            };
+            lk.unlock();
+            KeepAwake::poll(std::min(deadline, wait_start + KeepAwake::kLongestPoll), progressed);
+            lk.lock();
+            awake.polled(KeepAwake::cpu_time());
+            // gpu->wait would miss a notice that came before it is armed.
+            if (progressed()) {
+                d.flip_pending = false;
+                continue;
+            }
+        }
         if (gpu && progress != latte::kNextSubmission) {
             uint64_t timeout = UINT64_MAX;
             if (deadline != Clock::time_point::max()) {

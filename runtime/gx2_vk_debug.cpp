@@ -34,6 +34,11 @@ const std::optional<bool> &forced_frame_ahead() {
     return forced;
 }
 
+const std::optional<bool> &forced_keep_awake() {
+    static const auto forced = forced_flag("RECOMP_LATTE_KEEP_AWAKE");
+    return forced;
+}
+
 const std::optional<RendererMode> &forced_renderer_mode() {
     static const auto forced = [] {
         const char *text = std::getenv("RECOMP_LATTE_RENDERER_MODE");
@@ -133,6 +138,8 @@ bool performance_mode() { return renderer_mode() == RendererMode::Performance; }
 bool tight_feedback_snapshots() { return forced_tight_snapshots().value_or(performance_mode()); }
 
 bool speculative_retirement() { return forced_frame_ahead().value_or(performance_mode()); }
+
+bool keep_awake() { return forced_keep_awake().value_or(performance_mode()); }
 
 bool draw_masked(uint32_t index) {
     if (const auto &range = forced_range()) return index >= range->first && index <= range->second;

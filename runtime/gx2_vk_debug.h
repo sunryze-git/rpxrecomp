@@ -39,5 +39,7 @@ std::optional<RendererMode> parse_renderer_mode(const char *text);
 bool tight_feedback_snapshots();
 // Frames retire ahead of the GPU's confirmation: RECOMP_LATTE_FRAME_AHEAD=1 or 0, else performance_mode.
 bool speculative_retirement();
+// A busy command processor polls through the waits inside a frame: RECOMP_LATTE_KEEP_AWAKE=1 or 0, else performance_mode.
+bool keep_awake();
 
 } // namespace gx2::vk
