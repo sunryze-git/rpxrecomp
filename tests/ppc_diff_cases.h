@@ -17,7 +17,6 @@ enum {
 
 struct DiffCase {
     const char *name;
-    const char *family;
     ppc_func_t *fn;
     uint32_t entry;
     uint32_t base;
