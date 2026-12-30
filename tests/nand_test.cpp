@@ -666,6 +666,161 @@ static void test_protected_ancestors(const fs::path &base) {
     CHECK(fallback->remove((vol / "storage_mlc01/usr/save").string()));
 }
 
+// What a host path, the tree's directory with the text appended, is to guests.
+struct Protection {
+    const char *path;
+    bool read_only; // may not be written
+    bool held;      // may not be renamed or removed
+    int isfs;
+};
+
+static void check_protection(Nand &nand, const std::string &tree, std::initializer_list<Protection> table) {
+    for (const Protection &row : table) {
+        const std::string host = tree + row.path;
+        const bool read_only = nand.read_only(host);
+        const int isfs = nand.isfs_volume(host);
+        // None of these changes anything that a row leaves free to change: renaming a path to itself does
+        // nothing, and nothing has the other name to move here.
+        errno = 0;
+        const bool stays = !nand.rename(host, host) && errno == EPERM;
+        errno = 0;
+        const bool unreplaced = !nand.rename(tree + "-missing", host) && errno == EPERM;
+        errno = 0;
+        const bool kept = !nand.remove(host) && errno == EPERM;
+        if (read_only != row.read_only || stays != row.held || unreplaced != row.held || kept != row.held ||
+            isfs != row.isfs) {
+            fprintf(stderr, "%s: read_only %d, held %d%d%d, isfs %d\n", host.c_str(), read_only, stays, unreplaced,
+                    kept, isfs);
+            g_failures++;
+        }
+    }
+}
+
+static void test_protected_paths(const fs::path &base) {
+    const fs::path root = make_tree(base / "protected");
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand);
+    if (!nand) return;
+    check_protection(*nand, root.string(),
+                     {{"", false, true, 0},
+                      {"/", false, true, 0},
+                      {"/.", false, true, 0},
+                      {"/mlc", false, true, 0},
+                      {"//./MLC/", false, true, 0},
+                      {"/mlc/sys", false, true, 0},
+                      {"/mlc/./USR", false, true, 0},
+                      {"/mlc/sys/title", true, false, 0},
+                      {"/mlc/usr/Title/00050000", true, false, 0},
+                      {"//mlc/./sys//title/", true, false, 0},
+                      {"/mlc/config", false, false, 0},
+                      {"/mlc/title", false, false, 0},
+                      {"/mlc/sys/config", false, false, 0},
+                      {"/mlc/sys/titl", false, false, 0},
+                      {"/mlc/sys/titles", false, false, 0},
+                      {"/mlc/system/title", false, false, 0},
+                      {"/mlc/usr/save/title", false, false, 0},
+                      {"/mlcx", false, false, 0},
+                      {"/mlcx/sys/title", false, false, 0},
+                      {"/slc", false, true, 1},
+                      {"/Slc/", false, true, 1},
+                      {"/slc/title", true, false, 1},
+                      {"/slc/.//TITLE/00050010", true, false, 1},
+                      {"/slc/config", false, false, 1},
+                      {"/slc/titles", false, false, 1},
+                      {"/slc/sys/title", false, false, 1},
+                      {"/slc2/title", false, false, 0},
+                      {"/slccmpt", false, false, 2},
+                      {"/SLCCMPT/title", false, false, 2},
+                      {"/ram", false, true, 0},
+                      {"/RAM", false, true, 0},
+                      {"/ram/title", false, false, 0},
+                      {"/ram/content-merge", true, false, 0},
+                      {"/ram/Content-Merge/1", true, false, 0},
+                      {"/ram/content-merge2", false, false, 0},
+                      {"/ram/aoc-link/10145000", true, false, 0},
+                      {"/ram/aoc-linked", false, false, 0},
+                      // Names that only the fallback layout has.
+                      {"/content", false, false, 0},
+                      {"/storage_mlc01/sys/title", false, false, 0},
+                      {"/storage_slc01/title", false, false, 0},
+                      {"/system/title", false, false, 0},
+                      // Beside the tree.
+                      {"2/mlc/sys/title", false, false, 0},
+                      {"mlc/sys/title", false, false, 0}});
+    // A name in another letter case is another directory.
+    check_protection(*nand, (base / "PROTECTED").string(),
+                     {{"/mlc", false, false, 0}, {"/slc/title", false, false, 0}});
+
+    // A mod's directory, in the tree or beside it, is matched by its exact name.
+    nand->set_content_overlays(1, {root.string() + "/mod/m/content", root.string() + "-mods/m"});
+    check_protection(*nand, root.string(),
+                     {{"/mod", false, true, 0},
+                      {"/mod/m", false, true, 0},
+                      {"/mod/m/content", true, false, 0},
+                      {"/mod/m/content/a", true, false, 0},
+                      {"/mod/m/content2", false, false, 0},
+                      {"/mod/m/cont", false, false, 0},
+                      {"/mod/m/CONTENT", false, false, 0},
+                      {"/mo", false, false, 0},
+                      {"-mods", false, true, 0},
+                      {"-mods/m/a", true, false, 0},
+                      {"-mods/m2", false, false, 0}});
+    nand->clear_content_overlays(1);
+
+    // The same names as a guest spells them.
+    const NandView game{0x0005000010145000ull};
+    for (const char *path : {"/vol/STORAGE_MLC01//./sys/./Title", "/vol//storage_mlc01/usr/title/",
+                             "/vol/storage_slc01/./TITLE//x", "/VOL/Content/./data.bin"})
+        CHECK(nand->resolve(game, path, NandIntent::Write).status == NandStatus::PermissionDenied);
+    for (const char *path : {"/vol/storage_mlc01/usr/save/../title", "/vol/storage_mlc01/../storage_mlc01/sys/title"})
+        CHECK(nand->resolve(game, path, NandIntent::Write).status == NandStatus::InvalidPath);
+    // More names than a path holds without allocating, in order.
+    std::string deep;
+    for (int i = 0; i < 40; i++) deep += "/" + std::to_string(i);
+    const NandPath found = nand->resolve(game, "/vol/storage_mlc01" + deep, NandIntent::Write);
+    CHECK(found.status == NandStatus::Ok && found.host == root.string() + "/mlc" + deep);
+
+    const std::string vol = (base / "protected-vol").string();
+    auto fallback = Nand::vol(vol);
+    check_protection(*fallback, vol,
+                     {{"", false, true, 0},
+                      {"/content", true, false, 0},
+                      {"//./Content/a", true, false, 0},
+                      {"/contents", false, false, 0},
+                      {"/storage_mlc01", false, true, 0},
+                      {"/STORAGE_MLC01/sys", false, true, 0},
+                      {"/storage_mlc01/usr/", false, true, 0},
+                      {"/storage_mlc01/sys/title", true, false, 0},
+                      {"/storage_mlc01//usr/./TITLE/x", true, false, 0},
+                      {"/storage_mlc01/sys/titles", false, false, 0},
+                      {"/storage_mlc01/save/title", false, false, 0},
+                      {"/storage_mlc012/sys/title", false, false, 0},
+                      {"/storage_slc01", false, true, 1},
+                      {"/storage_slc01/title", true, false, 1},
+                      {"/system", false, true, 1},
+                      {"/system/title/00050010", true, false, 1},
+                      {"/system_slc", false, true, 1},
+                      {"/SYSTEM_SLC/Title", true, false, 1},
+                      {"/system_slc/config", false, false, 1},
+                      {"/systemx/title", false, false, 0},
+                      {"/system_ram", false, false, 0},
+                      {"/compat_slc", false, false, 2},
+                      {"/compat_slc/title", false, false, 2},
+                      // Names that only the tree has.
+                      {"/mlc/sys/title", false, false, 0},
+                      {"/slc/title", false, false, 0},
+                      {"/slccmpt", false, false, 0},
+                      {"/ram", false, false, 0},
+                      // Beside the directory.
+                      {"2/content", false, false, 0},
+                      {"content", false, false, 0}});
+    // A directory given with a slash is the same one.
+    check_protection(*Nand::vol(vol + "/"), vol + "/",
+                     {{"/content", true, false, 0}, {"/storage_slc01/title", true, false, 1}});
+    CHECK(Nand::vol("")->isfs_volume("/storage_slc01/title") == 0);
+}
+
 // Names that Windows would read as a way out of their directory are refused there. Elsewhere they
 // are ordinary names.
 static void test_windows_names(const fs::path &base) {
@@ -924,6 +1079,7 @@ int main() {
     test_windows_names(base);
     test_read_only(base);
     test_protected_ancestors(base);
+    test_protected_paths(base);
     test_case_cache(base);
     test_vol_fallback(base);
     test_rename(base);
