@@ -3132,13 +3132,13 @@ mod tests {
         let ir = header(true) + &Image::new(0x1000, &words).code();
         run_ir(
             &ir,
-            "extern \"C\" uint32_t ppc_read_pipe_status(uint32_t core) { return 40 + core; }
-            int main() {
+            "int main() {
                 PPCContext c = {};
                 c.core = 2;
                 c.r[4] = c.r[5] = c.r[6] = 9;
+                ppc_gather_pipes[2].overflow = true;
                 fn_00001000(&c);
-                return c.r[4] || c.r[5] != 42 || c.r[6];
+                return c.r[4] || c.r[5] != 2 || c.r[6];
             }",
         );
     }
@@ -3575,9 +3575,16 @@ mod tests {
         let asm = std::fs::read_to_string(scratch.path.join("edges.o")).unwrap();
         let body = |name: &str| function(&asm, name);
         // preserve_allcc: the vector registers that a C function may overwrite are saved whole.
-        for helper in ["cold_nan", "cold_cut", "cold_store32", "cold_psq_store"] {
+        for helper in ["cold_nan", "cold_cut", "gather_slow", "cold_psq_store"] {
             assert!(
                 body(helper).contains("stp\tq"),
+                "{helper}:\n{}",
+                body(helper)
+            );
+        }
+        for helper in ["cold_store32", "gather_append"] {
+            assert!(
+                !body(helper).contains("stp\tq"),
                 "{helper}:\n{}",
                 body(helper)
             );
@@ -3704,21 +3711,28 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
                 ][..if entry == 0x40000 { 6 } else { 7 }],
             );
         }
-        for helper in [
-            "cold_nan:",
-            "cold_cut:",
-            "cold_store32:",
-            "stack_store32:",
-            "cold_psq_store:",
-            "cold_psq_load:",
-        ] {
-            let body = asm_text
+        let helper_body = |helper: &str| {
+            asm_text
                 .split_once(helper)
                 .unwrap_or_else(|| panic!("missing {helper} in x86-64-v3 assembly"))
                 .1
                 .split_once(".size")
                 .unwrap()
-                .0;
+                .0
+        };
+        for helper in ["cold_store32:", "gather_append:"] {
+            let body = helper_body(helper);
+            let vectors = body.contains("xmm") || body.contains("ymm");
+            assert!(!vectors, "{helper} saves vectors:\n{body}");
+        }
+        for helper in [
+            "cold_nan:",
+            "cold_cut:",
+            "gather_slow:",
+            "cold_psq_store:",
+            "cold_psq_load:",
+        ] {
+            let body = helper_body(helper);
             assert!(
                 !body.contains("vzeroupper"),
                 "{helper} emitted vzeroupper under preserve_allcc:\n{body}"

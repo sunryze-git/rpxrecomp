@@ -437,6 +437,7 @@ static void check_keyboard() {
     const RecompImport calc{0, "swkbd", exports[3].name, 0xc0000000, 1, nullptr};
     ppc_func_t **table = nullptr;
     uint32_t base = 0, size = 0;
+    GatherPipe *pipes = nullptr;
     RecompBundle bundle{};
     bundle.modules = modules;
     bundle.module_count = std::size(modules);
@@ -450,7 +451,9 @@ static void check_keyboard() {
     bundle.code_table = &table;
     bundle.code_base = &base;
     bundle.code_size = &size;
+    bundle.gather_pipes = &pipes;
     std::unique_ptr<Process> process(create_program(&bundle));
+    assert(pipes == process->gather);
     ProcessScope scope(process.get());
     mem_commit(arg, 4096);
     assert(process->keyboard);
@@ -562,6 +565,7 @@ int main() {
                                     {0, "coreinit", "OSWaitRendezvous", 0xC0000014, 1, nullptr}};
     ppc_func_t **tables[2]{};
     uint32_t bases[2]{}, sizes[2]{};
+    GatherPipe *pipes[2]{};
     RecompBundle bundles[2]{};
     for (int i = 0; i < 2; ++i) {
         auto &bundle = bundles[i];
@@ -577,6 +581,7 @@ int main() {
         bundle.code_table = &tables[i];
         bundle.code_base = &bases[i];
         bundle.code_size = &sizes[i];
+        bundle.gather_pipes = &pipes[i];
     }
     char root[] = "/tmp/recomp-process-XXXXXX";
     assert(mkdtemp(root));

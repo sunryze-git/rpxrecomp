@@ -4,6 +4,7 @@
 
 // The bundle has already mapped the address, and the pipe's range is device memory in every process.
 #define PPC_GATHER_PIPE 1
+#include "latte_pipe.h"
 #include "ppc.h"
 #include "recomp_abi.h"
 
@@ -129,6 +130,10 @@ void ir_zero_divide(PPCContext *c) { mtfsb1_(c, 0x04000000u); }
 
 // ---- Loads and stores ----
 
+// src/llvm_gather.ll appends to the pipes itself.
+static_assert(sizeof(GatherPipe) == 64 && offsetof(GatherPipe, end) == 4 && offsetof(GatherPipe, next) == 8 &&
+              offsetof(GatherPipe, memory) == 16 && offsetof(GatherPipe, enabled) == 24 &&
+              offsetof(GatherPipe, overflow) == 25);
 static_assert(PPC_RESERVE_SLOTS == 4096, "LLVM reservation hash");
 static_assert(offsetof(PPCContext, reserve_addr) == 692 && offsetof(PPCContext, reserve_value) == 696);
 void ir_spin(void) { ppc_spin_wait(); }

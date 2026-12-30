@@ -772,7 +772,7 @@ int main(int, char **argv) {{
     assert(last.section == 1 && last.offset == 7 && last.size == 1 && b->fixup_bytes[last.data_offset] == 5);
     assert(!b->links && !b->link_count && !b->exports && !b->export_count);
     assert(b->entry == 0x1000 && b->stack_size == 0x1234 && b->title_id == 0x0005000010101234);
-    assert(b->code_table && b->code_base && b->code_size && b->reserve_versions);
+    assert(b->code_table && b->code_base && b->code_size && b->reserve_versions && b->gather_pipes);
 #if defined(__x86_64__)
     auto level = (const unsigned *)dlsym(so, "recomp_x86_level");
 #else

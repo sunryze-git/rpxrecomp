@@ -17,6 +17,9 @@ extern uint8_t *const ir_mem_base = BASE;
 ppc_func_t **ppc_code_table;
 uint32_t ppc_code_base, ppc_code_size;
 uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+// Disabled, so every gathered store reaches ppc_gather_store.
+static GatherPipe closed_pipes[3];
+GatherPipe *ppc_gather_pipes = closed_pipes;
 
 uint8_t *map_memory(void *at) {
     const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED_NOREPLACE : 0);

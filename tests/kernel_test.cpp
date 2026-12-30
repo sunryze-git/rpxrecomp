@@ -10,6 +10,7 @@
 #include "kernel.h"
 #include "runtime.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -61,6 +63,13 @@ iosu::TitleMemory g_prepared_memory;
 int32_t g_launch_result;
 constexpr uint32_t kTestCodegenBase = 0x101D0000;
 } // namespace
+
+// The generated code's gather pipe (gather_ir.ll).
+extern "C" {
+GatherPipe *ppc_gather_pipes;
+void generated_gather_store(PPCContext *c, uint32_t ea, uint64_t value, uint32_t width);
+uint32_t generated_gather_status(PPCContext *c);
+}
 
 __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
@@ -1228,6 +1237,67 @@ void test_driver_auto_init() {
     CHECK(g_guest_calls.empty());
 }
 
+// Every append and every rejected store leaves the pipe and memory as ppc_gather_store does.
+void test_generated_gather() {
+    constexpr uint32_t base = 0x10000200, end = base + 32;
+    ProcessScope scope(&g_root);
+    ppc_gather_pipes = g_root.gather;
+    PPCContext c{};
+    struct Result {
+        std::array<uint8_t, 64> memory;
+        uint32_t next;
+        bool overflow;
+        bool operator==(const Result &) const = default;
+    };
+    for (uint32_t index = 0; index < 3; index++) {
+        GatherPipe &pipe = g_root.gather[index];
+        const uint32_t ea = 0xFC2A0000u + 0x20000 * index + 0x40;
+        for (uint32_t width : {8, 16, 32, 64})
+            for (bool enabled : {true, false}) {
+                const uint32_t size = width / 8;
+                for (uint32_t next : {base - 1, base, base + 1, end - size, end - size + 1, end, end + 1}) {
+                    auto run = [&](auto &&store) {
+                        memset(MEM(base - 16), 0x55, 64);
+                        pipe.base = base, pipe.end = end, pipe.next = next;
+                        pipe.memory = MEM(0), pipe.enabled = enabled, pipe.overflow = false;
+                        store();
+                        Result result{{}, pipe.next, pipe.overflow};
+                        memcpy(result.memory.data(), MEM(base - 16), 64);
+                        return result;
+                    };
+                    const uint64_t value = 0x0123456789ABCDEFull;
+                    const Result host = run([&] { ppc_gather_store(ea, value, size); });
+                    CHECK(run([&] { generated_gather_store(&c, ea, value, width); }) == host);
+                    CHECK(host.overflow == (!enabled || next < base || next > end - size));
+                }
+            }
+        for (bool overflow : {false, true}) {
+            pipe.overflow = overflow;
+            c.core = index;
+            CHECK(generated_gather_status(&c) == ppc_read_pipe_status(index));
+        }
+        pipe.overflow = false;
+    }
+    // The rest is fatal: the host's fatal() cannot unwind through generated code, so the child aborts.
+    auto aborts = [](auto &&body) {
+        const pid_t child = fork();
+        if (!child) {
+            const rlimit no_core{};
+            setrlimit(RLIMIT_CORE, &no_core);
+            if (freopen("/dev/null", "w", stderr)) body();
+            _exit(0);
+        }
+        int status = 0;
+        return waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+    };
+    GatherPipe &pipe = g_root.gather[0];
+    pipe.base = base, pipe.end = end, pipe.next = base, pipe.memory = nullptr, pipe.enabled = true;
+    CHECK(aborts([&] { generated_gather_store(&c, 0xFC2A0000u, 1, 32); }));
+    c.core = 3;
+    CHECK(aborts([&] { generated_gather_status(&c); }));
+    pipe.enabled = false;
+}
+
 } // namespace
 
 int main() {
@@ -1290,6 +1360,7 @@ int main() {
         ProcessScope other(&g_master);
         CHECK(fast(0x17) == 0);
     }
+    test_generated_gather();
     test_session_reset();
     test_boot();
     test_master_switch();

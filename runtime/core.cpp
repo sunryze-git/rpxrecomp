@@ -1100,6 +1100,7 @@ Process *create_program(const RecompBundle *bundle) {
     ProcessScope scope(process);
     map_sections(*bundle);
     build_code_table(*process);
+    *bundle->gather_pipes = process->gather;
     constexpr uint32_t system_base = kernel::kOverlayBase + kernel::kOverlaySize;
     mem_commit(system_base, 0x04000000);
     mem_commit(PPC_CORE_AREA, 0x400);

@@ -2,6 +2,7 @@
 // defines all of it. A test replaces any function here by defining it.
 #pragma once
 #define PPC_GATHER_PIPE 1
+#include "../runtime/latte_pipe.h"
 #include "../runtime/ppc.h"
 #include "../runtime/recomp_abi.h"
 #include <initializer_list>
@@ -16,6 +17,7 @@ extern uint8_t *const ir_mem_base;
 extern ppc_func_t **ppc_code_table;
 extern uint32_t ppc_code_base, ppc_code_size;
 extern uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+extern GatherPipe *ppc_gather_pipes;
 // The guest setjmps whose frames are live on this thread.
 size_t live_guest_jumps(void);
 }

@@ -161,17 +161,9 @@ normal:
   ret i32 %ea
 }
 
-; The caller passes constant widths. The two PSQ lanes each get their own check.
-define internal void @ir_store(ptr noalias %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped) alwaysinline {
-  %size = lshr i32 %width, 3
-  %gather = call i1 @try_gather(i32 %ea, i64 %v, i32 %size)
-  br i1 %gather, label %done, label %ordinary, !prof !0
-ordinary:
-  %core = call i32 @ir_core(ptr %c, i32 %ea)
-  %addr = select i1 %mapped, i32 %ea, i32 %core
-  %ix = zext i32 %addr to i64
-  %p = getelementptr i8, ptr %mem, i64 %ix
-  switch i32 %width, label %word [i32 8, label %byte i32 16, label %half i32 64, label %double]
+; The low %size bytes of %v, big-endian.
+define internal void @store_be(ptr %p, i64 %v, i32 %size) alwaysinline {
+  switch i32 %size, label %word [i32 1, label %byte i32 2, label %half i32 8, label %double]
 byte:
   %b = trunc i64 %v to i8
   store i8 %b, ptr %p, align 1
@@ -189,6 +181,19 @@ word:
 double:
   %dbe = call i64 @llvm.bswap.i64(i64 %v)
   store i64 %dbe, ptr %p, align 1
+  ret void
+}
+; The caller passes constant widths. The two PSQ lanes each get their own check.
+define internal void @ir_store(ptr noalias %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped) alwaysinline {
+  %size = lshr i32 %width, 3
+  %gather = call i1 @try_gather(i32 %ea, i64 %v, i32 %size)
+  br i1 %gather, label %done, label %ordinary, !prof !0
+ordinary:
+  %core = call i32 @ir_core(ptr %c, i32 %ea)
+  %addr = select i1 %mapped, i32 %ea, i32 %core
+  %ix = zext i32 %addr to i64
+  %p = getelementptr i8, ptr %mem, i64 %ix
+  call void @store_be(ptr %p, i64 %v, i32 %size)
   ret void
 done:
   ret void

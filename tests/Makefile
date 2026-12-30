@@ -124,7 +124,11 @@ $(BUILD)/net_test: $(call obj,$(NET) runtime/ios runtime/nand runtime/ucdb $(PLA
 $(call obj,$(NET)): private FLAGS = $(call pkg-cflags,libssl libcrypto)
 $(BUILD)/net_test: private LIBS += $(call pkg-libs,libssl libcrypto)
 
-$(BUILD)/kernel_test: $(call obj,kernel_test runtime/kernel)
+$(BUILD)/kernel_test: $(call obj,kernel_test runtime/kernel) $(BUILD)/gather_ir.o
+# The generated code's gather pipe, to compare with kernel.cpp's.
+$(BUILD)/gather_ir.o: ../src/llvm_helpers.ll ../src/llvm_gather.ll gather_ir.ll
+	@mkdir -p $(@D)
+	cat $^ | clang -O2 -fPIE -Wno-override-module -x ir -c -o $@ -
 
 $(BUILD)/audio_test: $(call obj,audio_test)
 $(call obj,audio_test): private FLAGS = $(call pkg-cflags,sdl3)

@@ -227,6 +227,7 @@ pub fn write(modules: &[Module], hooks: &BTreeSet<u32>, title_id: u64) -> String
         "ppc_code_base",
         "ppc_code_size",
         "ppc_reserve_versions",
+        "ppc_gather_pipes",
     ] {
         fields.push(format!("ptr @{state}"));
     }
@@ -235,13 +236,14 @@ pub fn write(modules: &[Module], hooks: &BTreeSet<u32>, title_id: u64) -> String
         .map(|field| field.split_once(' ').unwrap().0)
         .collect();
 
-    // The code table, which the runtime fills in, and the reservations are state of this bundle.
+    // The runtime fills in the code table and the gather pipes. The reservations are state of this bundle.
     writeln!(
         t.ir,
         "@ppc_code_table = hidden global ptr null\n\
          @ppc_code_base = hidden global i32 0\n\
          @ppc_code_size = hidden global i32 0\n\
          @ppc_reserve_versions = hidden global [4096 x i32] zeroinitializer\n\
+         @ppc_gather_pipes = hidden global ptr null\n\
          @recomp_bundle = dllexport constant {{ {} }} {{\n  {}\n}}\n\
          @recomp_@ARCH@_level = dllexport constant i32 @LEVEL@\n\
          @recomp_build_id = dllexport constant [65 x i8] c\"@BUILD_ID@\\00\"",
