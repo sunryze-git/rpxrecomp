@@ -19,7 +19,7 @@ A scan buffer holds the image to display on the TV or GamePad (DRC).
 | [GX2](#gx2) | How GX2 calls reach the renderer |
 | [Renderer](#renderer) | Pipeline flow, compile stalls and the pipeline cache |
 | [Diagnostics](#diagnostics) | Frame statistics and the unsupported feature report |
-| [Tests](#tests) | Vulkan tests, the renderer regression gate and the PowerPC differential harness |
+| [Tests](#tests) | Vulkan tests, the screenshot comparison and the PowerPC differential harness |
 
 ## Host setup
 
@@ -590,38 +590,24 @@ Checks shader ABI reflection, raster readbacks, descriptor lifetimes and both sc
 - CI runs this suite on lavapipe. In a container, allow `userfaultfd`: a default seccomp profile blocks it,
   and the cases that need write tracking then fail.
 
-### Renderer regression gate
+### Screenshot comparison
 
-`scripts/render-gate.py` does this:
-
-1. Boots the Wii U Menu and Mario Kart 8 sequentially for fixed frame counts with the frame-locked
-   clock (`RECOMP_FRAME_CLOCK=1`) and `RECOMP_LATTE_FRAME_STATS=1`, on reflinked copies of the virtual
-   NAND.
-2. Captures TV and GamePad PNGs at fixed frames.
-3. Compares them against a baseline directory with `tests/shot_diff.py`.
-4. Prints per-frame CPU/GPU timings plus a one-line verdict.
-
-The verdict is `RENDER GATE: PASS`, `FAIL`, or `SKIP`. When the host binary, bundles, IOSU, root or
-virtual NAND are absent, it prints `RENDER GATE: SKIP (...)` and exits 0.
+Compare the screenshots of two builds with the [test bench](bench.md):
 
 ```sh
-# 1. Record a baseline on a known-good build
-scripts/shell.sh python3 scripts/render-gate.py --record build/scratch/render-gate-base
-
-# 2. Check a new build against that baseline
-scripts/shell.sh python3 scripts/render-gate.py --baseline build/scratch/render-gate-base
+scripts/shell.sh scripts/bench.py submit shots menu --host <new cafe> --base <old cafe> --wait
 ```
 
-| Option | Effect |
-|---|---|
-| `--titles menu` or `--titles mk8` | Check a single title |
-| `--out <dir>` | Pick the scratch directory |
-| `--nand <dir>` | Override the source virtual NAND (copied with `cp -a --reflink=always`, never modified) |
+It runs with the frame-locked clock on a copy of the virtual NAND and compares the TV and GamePad images
+with `tests/shot_diff.py`. Each job takes one title, and a missing bundle is an error. For average CPU and GPU
+times per frame, use `submit time`.
 
 #### Recorded tolerances
 
-Tolerances in `scripts/render-gate.py` and `tests/latte_menu_test.py` are based on repeated
-`RECOMP_FRAME_CLOCK=1` runs on RADV under varying host load.
+The Menu tolerances in `scripts/bench.py` and those in `tests/latte_menu_test.py` come from repeated
+`RECOMP_FRAME_CLOCK=1` runs on RADV under varying host load. The MK8 limits are not built in: they were
+measured only at frame 360, and a title's `tolerance` in the bench's `titles.json` covers every frame it
+captures.
 
 - Byte-exact comparison (`channel_tol=0`, `max_diff_percent=0`) is kept only for deterministic cases
   (such as `gx2_vk_raster_test` and the frame-locked HOME Menu clock bar, which matched `0/409920` px

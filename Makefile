@@ -58,7 +58,7 @@ package:
 
 # Checks that run the recompiler wait for its build, so that they do not hold a job while Cargo has its lock.
 # That chain takes the longest, so the other checks give way to it.
-CORE_CHECKS := check-ppc-helpers check-hash check-asan check-shot-diff check-render-gate check-clean-stale check-spike check-skip-host \
+CORE_CHECKS := check-ppc-helpers check-hash check-asan check-shot-diff check-conformance-tools check-clean-stale check-spike check-skip-host \
 	check-host-header check-windows check-platform check-bench check-guard-tool check-behavior check-changed-select check-sched-races check-contexts check-threads \
 	check-fsa-races check-switch-races
 CORE_RUST_CHECKS := check-ppc-diff check-setup check-compile check-microbench

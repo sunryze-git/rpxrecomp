@@ -12,7 +12,7 @@ TESTS = {
     for extension, names in {
         "cpp": "contexts fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
         "package platform ppc_interpreter rpx_source shader_files surface threads",
-        "py": "bench clean_stale compile console_cli compare_vtx guard_tool host_header render_gate setup shell "
+        "py": "bench clean_stale compile console_cli compare_vtx guard_tool host_header setup shell "
         "shot_diff skip_host spike",
     }.items()
     for name in names.split()

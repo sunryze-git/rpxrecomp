@@ -75,7 +75,7 @@ job fails if an `--at` command does.
 - A job that nobody waits for within an hour expires. `--limit` sets how long it may run.
 - Submitted jobs go on when the shell or the agent session that submitted them ends.
 - Nothing that a job starts outlives it, background processes included. Only `sccache` may stay.
-- `scripts/check.sh`, `render-gate.py` and `spike.py` take a place by themselves once the bench has been used
+- `scripts/check.sh` and `spike.py` take a place by themselves once the bench has been used
   on the machine.
 
 ## What to trust

@@ -26,7 +26,7 @@ endif
 
 CHECKS := vulkan ui latte units fsa-races threads contexts sched-races switch-races shader-files rpx-source \
     import-trace input fs h264 ndm offline platform package ppc-diff ppc-interpreter ppc-helpers hash surface \
-    host-workers shot-diff render-gate compare-vtx clean-stale spike bench guard-tool behavior skip-host \
+    host-workers shot-diff conformance-tools compare-vtx clean-stale spike bench guard-tool behavior skip-host \
     host-header setup compile shell changed-select windows asan microbench
 check: $(CHECKS:%=check-%)
 .PHONY: check $(CHECKS:%=check-%) check-vulkan-plan check-vulkan-raster check-vulkan-replay \
@@ -670,8 +670,7 @@ $(BUILD)/ppc-helpers/%: ppc_helpers_test.cpp ir_host.cpp ir_host.h ../runtime/pp
 # Tools and scripts.
 
 check-shot-diff: ; python3 shot_diff_test.py
-check-render-gate:
-	python3 render_gate_test.py
+check-conformance-tools:
 	python3 conformance/regression_test.py
 	python3 conformance/functional_test.py
 	python3 conformance/downstream_test.py

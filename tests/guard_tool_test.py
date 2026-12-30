@@ -87,7 +87,6 @@ export SDL_VIDEO_DRIVER=offscreen; ls
 scripts/check.sh
 python3 scripts/bench.py submit time menu --host a/host/cafe --base b/host/cafe --env RECOMP_VOL=0 --wait
 scripts/bench.py debug --reason look -- build/recomp/host/cafe x.so
-python3 scripts/render-gate.py --baseline base --host build/recomp/host/cafe
 python3 scripts/spike.py x.so --host build/recomp/host/cafe
 python3 tests/spike_test.py
 python3 analyse.py runs/1

@@ -50,7 +50,7 @@ TITLES = {
         bundle="menu/men.so",
         frames=[2000, 2590],
         shots=[250],
-        # Ranges measured for scripts/render-gate.py. The plaza on the TV picks a different zoom per boot.
+        # Ranges measured over five runs. The plaza on the TV picks a different zoom per boot.
         tolerance=dict(
             tv=dict(channel_tol=8, max_diff_percent=90, max_mean_abs=25, max_mean_shift=15),
             drc=dict(channel_tol=4, max_diff_percent=8, max_mean_abs=1.5, max_mean_shift=1),
