@@ -70,15 +70,6 @@ static uint64_t ref_r64(const uint8_t *mem, uint32_t ea) {
     return ((uint64_t)ref_r32(mem, ea) << 32) | ref_r32(mem, ea + 4u);
 }
 
-static uint16_t ref_r16_le(const uint8_t *mem, uint32_t ea) {
-    return (uint16_t)(ref_r8(mem, ea) | ((uint16_t)ref_r8(mem, ea + 1u) << 8));
-}
-
-static uint32_t ref_r32_le(const uint8_t *mem, uint32_t ea) {
-    return (uint32_t)ref_r8(mem, ea) | ((uint32_t)ref_r8(mem, ea + 1u) << 8) | ((uint32_t)ref_r8(mem, ea + 2u) << 16) |
-           ((uint32_t)ref_r8(mem, ea + 3u) << 24);
-}
-
 static void ref_w8(uint8_t *mem, uint32_t ea, uint8_t v) { mem[ea & (REF_MEM_MASK)] = v; }
 
 static void ref_w16(uint8_t *mem, uint32_t ea, uint16_t v) {
@@ -225,14 +216,9 @@ static void ref_set_fpscr(PPCContext *c, uint32_t v) {
     c->fpscr = v;
 }
 
-static uint8_t ref_cmp_signed(int32_t a, int32_t b, uint8_t so) {
-    uint8_t r = (a < b) ? 8u : (a > b) ? 4u : 2u;
-    return (uint8_t)(r | (so & 1u));
-}
-
-static uint8_t ref_cmp_unsigned(uint32_t a, uint32_t b, uint8_t so) {
-    uint8_t r = (a < b) ? 8u : (a > b) ? 4u : 2u;
-    return (uint8_t)(r | (so & 1u));
+// The signed and the unsigned compares widen their operands, so that one comparison serves both.
+static uint8_t ref_cmp(int64_t a, int64_t b, uint8_t so) {
+    return (uint8_t)((a < b ? 8u : a > b ? 4u : 2u) | (so & 1u));
 }
 
 static uint8_t ref_fcmp(double a, double b) {
@@ -302,7 +288,11 @@ static double ref_fcti(double v, uint32_t fpscr, int trunc) {
     return ref_bits_f64(0xFFF8000000000000ull | (uint32_t)out);
 }
 
-static void ref_record_cr0(PPCContext *c, uint32_t val) { c->cr[0] = ref_cmp_signed((int32_t)val, 0, c->so); }
+// Writes a GPR, and CR0 for a record form.
+static void ref_result(PPCContext *c, uint32_t reg, uint32_t value, uint32_t rc) {
+    c->r[reg] = value;
+    if (rc) c->cr[0] = ref_cmp((int32_t)value, 0, c->so);
+}
 
 static int ref_cr_bit(const PPCContext *c, unsigned bit) { return (c->cr[bit >> 2] >> (3u - (bit & 3u))) & 1; }
 
@@ -312,16 +302,465 @@ static void ref_set_cr_bit(PPCContext *c, unsigned bit, int val) {
     else c->cr[bit >> 2] &= (uint8_t)~mask;
 }
 
-static void ref_add_ov(PPCContext *c, int64_t exact, int oe) {
-    if (!oe) return;
-    c->ov = (exact < INT32_MIN || exact > INT32_MAX) ? 1u : 0u;
+static void ref_set_ov(PPCContext *c, int ov) {
+    c->ov = (uint8_t)ov;
     c->so = (uint8_t)(c->so | c->ov);
+}
+
+// a + b + carry, which subtracts when a is complemented and the carry is 1. Bit 32 of the sum is the carry out.
+static uint64_t ref_add(PPCContext *c, uint32_t a, uint32_t b, uint32_t carry, int oe) {
+    int64_t exact = (int64_t)(int32_t)a + (int32_t)b + carry;
+    if (oe) ref_set_ov(c, exact != (int32_t)exact);
+    return (uint64_t)a + b + carry;
+}
+
+// The result of an instruction that keeps the carry out in XER[CA].
+static uint32_t ref_carry(PPCContext *c, uint64_t sum) {
+    c->ca = (uint8_t)(sum >> 32);
+    return (uint32_t)sum;
 }
 
 static int ref_trap(uint32_t to, uint32_t a, uint32_t b) {
     int32_t x = (int32_t)a, y = (int32_t)b;
     return ((to & 16u) && x < y) || ((to & 8u) && x > y) || ((to & 4u) && a == b) || ((to & 2u) && a < b) ||
            ((to & 1u) && a > b);
+}
+
+// Whether BO and BI take the branch. Counts CTR down first if BO asks.
+static int ref_branch_taken(PPCContext *c, uint32_t bo, uint32_t bi) {
+    if (!(bo & 4u)) c->ctr--;
+    int ctr_ok = (bo & 4u) || (c->ctr == 0u) == ((bo & 2u) != 0u);
+    int cond_ok = (bo & 16u) || ref_cr_bit(c, bi) == (int)((bo >> 3) & 1u);
+    return ctr_ok && cond_ok;
+}
+
+__attribute__((noreturn)) static void ref_unhandled(uint32_t word, uint32_t pc) {
+    fprintf(stderr, "ref: unhandled PPC word 0x%08X (op=%u xo=%u) at pc=0x%08X\n", word, word >> 26,
+            (word >> 1) & 0x3FFu, pc);
+    abort();
+}
+
+static void ref_dcbz(uint8_t *mem, uint32_t ea) {
+    for (uint32_t i = 0; i < 32u; i++) ref_w8(mem, (ea & ~31u) + i, 0);
+}
+
+// The loads and stores that have a displacement form and an indexed one, by extended opcode of 31. The D-form
+// opcode 32 is extended opcode 23, and each next opcode is 32 more, so 0x20 marks the forms that update rA.
+static int ref_access(PPCContext *c, uint8_t *mem, uint32_t xo, uint32_t d, uint32_t at) {
+    switch (xo & ~0x20u) {
+    case 23: c->r[d] = ref_r32(mem, at); return 1;                                   // lwz
+    case 87: c->r[d] = ref_r8(mem, at); return 1;                                    // lbz
+    case 151: ref_store(mem, at, c->r[d], 4); return 1;                              // stw
+    case 215: ref_store(mem, at, (uint8_t)c->r[d], 1); return 1;                     // stb
+    case 279: c->r[d] = ref_r16(mem, at); return 1;                                  // lhz
+    case 343: c->r[d] = (uint32_t)(int32_t)(int16_t)ref_r16(mem, at); return 1;      // lha
+    case 407: ref_store(mem, at, (uint16_t)c->r[d], 2); return 1;                    // sth
+    case 535: c->f[d] = c->p1[d] = ref_single_to_double(ref_r32(mem, at)); return 1; // lfs
+    case 599: c->f[d] = ref_bits_f64(ref_r64(mem, at)); return 1;                    // lfd
+    case 663: ref_store(mem, at, ref_double_to_single_stfs(c->f[d]), 4); return 1;   // stfs
+    case 727: ref_store(mem, at, ref_f64_bits(c->f[d]), 8); return 1;                // stfd
+    default: return 0;
+    }
+}
+
+// psq_l and psq_st in all their forms: one value or two, of the type and scale that GQR i gives.
+static void ref_psq(PPCContext *c, uint8_t *mem, uint32_t d, uint32_t at, uint32_t w, uint32_t i, int store) {
+    uint32_t gqr = c->gqr[i] >> (store ? 0 : 16);
+    uint32_t type = gqr & 7u;
+    int32_t scale = (int32_t)ref_sext((gqr >> 8) & 63u, 6);
+    if (store) {
+        ref_psq_store_elem(mem, &at, type, scale, c->f[d]);
+        if (!w) ref_psq_store_elem(mem, &at, type, scale, c->p1[d]);
+    } else {
+        c->f[d] = ref_psq_load_elem(mem, &at, type, scale);
+        c->p1[d] = w ? 1.0 : ref_psq_load_elem(mem, &at, type, scale);
+    }
+}
+
+// Opcode 4: paired singles, their indexed quantized loads and stores, and dcbz_l.
+static void ref_paired(PPCContext *c, uint8_t *mem, uint32_t word, uint32_t pc) {
+    uint32_t d = (word >> 21) & 31u;
+    uint32_t a = (word >> 16) & 31u;
+    uint32_t b = (word >> 11) & 31u;
+    uint32_t cc = (word >> 6) & 31u;
+    uint32_t xo = (word >> 1) & 0x3FFu;
+    uint32_t crf = (word >> 23) & 7u;
+    uint32_t xo6 = xo & 63u;
+
+    if (xo6 == 6 || xo6 == 7 || xo6 == 38 || xo6 == 39) { // psq_lx, psq_stx, psq_lux, psq_stux
+        uint32_t ea = (a ? c->r[a] : 0u) + c->r[b];
+        ref_psq(c, mem, d, ref_map(c, ea), (word >> 10) & 1u, (word >> 7) & 7u, xo6 & 1u);
+        if (xo6 & 32u) c->r[a] = ea;
+        return;
+    }
+
+    double a0 = c->f[a], a1 = c->p1[a];
+    double b0 = c->f[b], b1 = c->p1[b];
+    double c0 = c->f[cc], c1 = c->p1[cc];
+    double s0, s1;
+    switch (xo & 31u) {
+    case 10: // ps_sum0
+        s0 = ref_fp_binop(21, a0, b1, 0.0, c->fpscr, 1);
+        s1 = ref_round_single(c1, c->fpscr);
+        break;
+    case 11: // ps_sum1
+        s0 = ref_round_single(c0, c->fpscr);
+        s1 = ref_fp_binop(21, a0, b1, 0.0, c->fpscr, 1);
+        break;
+    case 12: // ps_muls0
+        s0 = ref_fp_binop(25, a0, 0.0, c0, c->fpscr, 1);
+        s1 = ref_fp_binop(25, a1, 0.0, c0, c->fpscr, 1);
+        break;
+    case 13: // ps_muls1
+        s0 = ref_fp_binop(25, a0, 0.0, c1, c->fpscr, 1);
+        s1 = ref_fp_binop(25, a1, 0.0, c1, c->fpscr, 1);
+        break;
+    case 14: // ps_madds0
+        s0 = ref_fp_binop(29, a0, b0, c0, c->fpscr, 1);
+        s1 = ref_fp_binop(29, a1, b1, c0, c->fpscr, 1);
+        break;
+    case 15: // ps_madds1
+        s0 = ref_fp_binop(29, a0, b0, c1, c->fpscr, 1);
+        s1 = ref_fp_binop(29, a1, b1, c1, c->fpscr, 1);
+        break;
+    case 23: // ps_sel
+        s0 = (a0 >= 0.0) ? c0 : b0;
+        s1 = (a1 >= 0.0) ? c1 : b1;
+        break;
+    case 18:
+    case 20:
+    case 21:
+    case 24:
+    case 25:
+    case 26:
+    case 28:
+    case 29:
+    case 30:
+    // The arithmetic that ref_fp_binop numbers as the manual does.
+    case 31:
+        s0 = ref_fp_binop((int)(xo & 31u), a0, b0, c0, c->fpscr, 1);
+        s1 = ref_fp_binop((int)(xo & 31u), a1, b1, c1, c->fpscr, 1);
+        break;
+    default:
+        switch (xo) {
+        case 0:
+        case 32: c->cr[crf] = ref_fcmp(a0, b0); return; // ps_cmpu0, ps_cmpo0
+        case 64:
+        case 96: c->cr[crf] = ref_fcmp(a1, b1); return;                             // ps_cmpu1, ps_cmpo1
+        case 1014: ref_dcbz(mem, ref_map(c, (a ? c->r[a] : 0u) + c->r[b])); return; // dcbz_l
+        case 40: s0 = -b0, s1 = -b1; break;                                         // ps_neg
+        case 72: s0 = b0, s1 = b1; break;                                           // ps_mr
+        case 136: s0 = -fabs(b0), s1 = -fabs(b1); break;                            // ps_nabs
+        case 264: s0 = fabs(b0), s1 = fabs(b1); break;                              // ps_abs
+        case 528: s0 = a0, s1 = b0; break;                                          // ps_merge00
+        case 560: s0 = a0, s1 = b1; break;                                          // ps_merge01
+        case 592: s0 = a1, s1 = b0; break;                                          // ps_merge10
+        case 624: s0 = a1, s1 = b1; break;                                          // ps_merge11
+        default: ref_unhandled(word, pc);
+        }
+    }
+    c->f[d] = s0;
+    c->p1[d] = s1;
+    if (word & 1u) c->cr[1] = (uint8_t)(c->fpscr >> 28);
+}
+
+// Opcodes 59 and 63: floating point and the FPSCR.
+static void ref_float(PPCContext *c, uint32_t word, uint32_t pc) {
+    int single = (word >> 26) == 59u;
+    uint32_t d = (word >> 21) & 31u;
+    uint32_t a = (word >> 16) & 31u;
+    uint32_t b = (word >> 11) & 31u;
+    uint32_t cc = (word >> 6) & 31u;
+    uint32_t xo = (word >> 1) & 0x3FFu;
+    uint32_t crf = (word >> 23) & 7u;
+    uint32_t xo5 = xo & 31u;
+
+    if (xo5 == 18 || xo5 == 20 || xo5 == 21 || xo5 == 22 || xo5 == 25 || (single && xo5 == 24) ||
+        (!single && xo5 == 26) || (xo5 >= 28 && xo5 <= 31)) {
+        if (xo5 == 18 && c->f[b] == 0.0 && isfinite(c->f[a]) && c->f[a] != 0.0 && !(c->fpscr & 0x04000000u))
+            ref_set_fpscr(c, c->fpscr | 0x84000000u);
+        c->f[d] = ref_fp_binop((int)xo5, c->f[a], c->f[b], c->f[cc], c->fpscr, single);
+        if (single) c->p1[d] = c->f[d];
+    } else if (single) {
+        ref_unhandled(word, pc);
+    } else if (xo5 == 23) { // fsel
+        c->f[d] = (c->f[a] >= 0.0) ? c->f[cc] : c->f[b];
+    } else {
+        switch (xo) {
+        case 0:
+        case 32:
+            // fcmpu, fcmpo
+            c->cr[crf] = ref_fcmp(c->f[a], c->f[b]);
+            c->fpscr = (c->fpscr & ~0xF000u) | (c->cr[crf] << 12);
+            return;
+        case 12: c->f[d] = c->p1[d] = ref_round_single(c->f[b], c->fpscr); break; // frsp
+        case 14: c->f[d] = ref_fcti(c->f[b], c->fpscr, 0); break;                 // fctiw
+        case 15: c->f[d] = ref_fcti(c->f[b], c->fpscr, 1); break;                 // fctiwz
+        case 38: {
+            // mtfsb1
+            uint32_t bit = 0x80000000u >> d;
+            uint32_t v = c->fpscr;
+            if ((bit & 0x9FF80700u) && !(v & bit)) v |= 0x80000000u;
+            ref_set_fpscr(c, v | bit);
+            break;
+        }
+        case 40: c->f[d] = -c->f[b]; break; // fneg
+        case 64: {
+            // mcrfs
+            uint32_t shift = 28u - 4u * ((word >> 18) & 7u);
+            c->cr[crf] = (uint8_t)((c->fpscr >> shift) & 15u);
+            ref_set_fpscr(c, c->fpscr & ~(0x9FF80700u & (0xFu << shift)));
+            return;
+        }
+        case 70: ref_set_fpscr(c, c->fpscr & ~(0x80000000u >> d)); break; // mtfsb0
+        case 72: c->f[d] = c->f[b]; break;                                // fmr
+        case 134: {
+            // mtfsfi
+            uint32_t shift = 28u - 4u * crf;
+            uint32_t imm = (word >> 12) & 15u;
+            ref_set_fpscr(c, (c->fpscr & ~(0xFu << shift)) | (imm << shift));
+            break;
+        }
+        case 136: c->f[d] = -fabs(c->f[b]); break;                                 // fnabs
+        case 264: c->f[d] = fabs(c->f[b]); break;                                  // fabs
+        case 583: c->f[d] = ref_bits_f64(0xFFF8000000000000ull | c->fpscr); break; // mffs
+        case 711: {
+            // mtfsf
+            uint32_t fm = (word >> 17) & 0xFFu;
+            uint32_t mask = 0u;
+            for (unsigned f = 0; f < 8u; f++) {
+                if (fm & (1u << f)) mask |= 0xFu << (4u * f);
+            }
+            uint32_t src = (uint32_t)ref_f64_bits(c->f[b]);
+            ref_set_fpscr(c, (c->fpscr & ~mask) | (src & mask));
+            break;
+        }
+        default: ref_unhandled(word, pc);
+        }
+    }
+    if (word & 1u) c->cr[1] = (uint8_t)(c->fpscr >> 28);
+}
+
+// Opcode 31: integer, CR, SPR, indexed memory and reservations.
+static void ref_extended(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8_t *mem, uint32_t word, uint32_t pc) {
+    PPCContext *c = &cpu->ctx;
+    uint32_t d = (word >> 21) & 31u;
+    uint32_t a = (word >> 16) & 31u;
+    uint32_t b = (word >> 11) & 31u;
+    uint32_t xo = (word >> 1) & 0x3FFu;
+    uint32_t rc = word & 1u;
+    uint32_t crf = (word >> 23) & 7u;
+    int oe = (int)((xo >> 9) & 1u);
+    uint32_t ra = c->r[a], rb = c->r[b], rs = c->r[d];
+
+    // XO-form arithmetic, into rD
+    switch (xo & 0x1FFu) {
+    case 8: ref_result(c, d, ref_carry(c, ref_add(c, ~ra, rb, 1, oe)), rc); return;        // subfc
+    case 10: ref_result(c, d, ref_carry(c, ref_add(c, ra, rb, 0, oe)), rc); return;        // addc
+    case 40: ref_result(c, d, (uint32_t)ref_add(c, ~ra, rb, 1, oe), rc); return;           // subf
+    case 104: ref_result(c, d, (uint32_t)ref_add(c, ~ra, 0, 1, oe), rc); return;           // neg
+    case 136: ref_result(c, d, ref_carry(c, ref_add(c, ~ra, rb, c->ca, oe)), rc); return;  // subfe
+    case 138: ref_result(c, d, ref_carry(c, ref_add(c, ra, rb, c->ca, oe)), rc); return;   // adde
+    case 200: ref_result(c, d, ref_carry(c, ref_add(c, ~ra, 0, c->ca, oe)), rc); return;   // subfze
+    case 202: ref_result(c, d, ref_carry(c, ref_add(c, ra, 0, c->ca, oe)), rc); return;    // addze
+    case 232: ref_result(c, d, ref_carry(c, ref_add(c, ~ra, ~0u, c->ca, oe)), rc); return; // subfme
+    case 234: ref_result(c, d, ref_carry(c, ref_add(c, ra, ~0u, c->ca, oe)), rc); return;  // addme
+    case 235: {
+        // mullw
+        int64_t exact = (int64_t)(int32_t)ra * (int32_t)rb;
+        if (oe) ref_set_ov(c, exact != (int32_t)exact);
+        ref_result(c, d, ra * rb, rc);
+        return;
+    }
+    case 266: ref_result(c, d, (uint32_t)ref_add(c, ra, rb, 0, oe), rc); return; // add
+    case 459:                                                                    // divwu
+        if (oe) ref_set_ov(c, rb == 0u);
+        ref_result(c, d, rb ? (ra / rb) : 0u, rc);
+        return;
+    case 491: {
+        // divw
+        int bad = (rb == 0u) || (ra == 0x80000000u && rb == 0xFFFFFFFFu);
+        if (oe) ref_set_ov(c, bad);
+        ref_result(c, d, bad ? 0u : (uint32_t)((int32_t)ra / (int32_t)rb), rc);
+        return;
+    }
+    default: break;
+    }
+
+    uint32_t ea = (a ? ra : 0u) + rb, at = ref_map(c, ea);
+    if ((xo & 31u) == 23u && ref_access(c, mem, xo, d, at)) {
+        if (xo & 0x20u) c->r[a] = ea;
+        return;
+    }
+    switch (xo) {
+    case 0: c->cr[crf] = ref_cmp((int32_t)ra, (int32_t)rb, c->so); return; // cmpw
+    case 4:                                                                // tw
+        if (ref_trap(d, ra, rb)) cpu->trap = pc;
+        return;
+    case 11: ref_result(c, d, (uint32_t)(((uint64_t)ra * (uint64_t)rb) >> 32), rc); return; // mulhwu
+    case 19: {
+        // mfcr
+        uint32_t v = 0;
+        for (int i = 0; i < 8; i++) v |= ((uint32_t)(c->cr[i] & 15u)) << (28 - 4 * i);
+        c->r[d] = v;
+        return;
+    }
+    case 20: // lwarx
+        cpu->res_valid = 1;
+        cpu->res_addr = at;
+        cpu->res_value = ref_r32(mem, at);
+        c->r[d] = cpu->res_value;
+        return;
+    case 24: ref_result(c, a, (rb & 32u) ? 0u : (rs << (rb & 31u)), rc); return; // slw
+    case 26: {
+        // cntlzw
+        uint32_t n = 0;
+        for (uint32_t mask = 0x80000000u; mask && !(rs & mask); mask >>= 1) n++;
+        ref_result(c, a, n, rc);
+        return;
+    }
+    case 28: ref_result(c, a, rs & rb, rc); return;       // and
+    case 32: c->cr[crf] = ref_cmp(ra, rb, c->so); return; // cmplw
+    case 60:
+        ref_result(c, a, rs & ~rb, rc);
+        return; // andc
+    // mulhw
+    case 75: ref_result(c, d, (uint32_t)(((int64_t)(int32_t)ra * (int64_t)(int32_t)rb) >> 32), rc); return;
+    case 124: ref_result(c, a, ~(rs | rb), rc); return; // nor
+    case 144: {
+        // mtcrf
+        uint32_t crm = (word >> 12) & 0xFFu;
+        for (int i = 0; i < 8; i++) {
+            if (crm & (0x80u >> i)) c->cr[i] = (uint8_t)((rs >> (28 - 4 * i)) & 15u);
+        }
+        return;
+    }
+    case 150: {
+        // stwcx.
+        int stored = 0;
+        if (cpu->res_valid && cpu->res_addr == at) {
+            uint32_t gran = at & ~31u;
+            for (unsigned i = 0; i < peer_count; i++) {
+                if (peers[i] != cpu && peers[i]->res_valid && (peers[i]->res_addr & ~31u) == gran) {
+                    peers[i]->res_valid = 0;
+                }
+            }
+            if (ref_r32(mem, at) == cpu->res_value) {
+                ref_w32(mem, at, rs);
+                stored = 1;
+            }
+        }
+        cpu->res_valid = 0;
+        c->cr[0] = (uint8_t)((stored ? 2u : 0u) | c->so);
+        return;
+    }
+    case 284: ref_result(c, a, ~(rs ^ rb), rc); return; // eqv
+    case 316: ref_result(c, a, rs ^ rb, rc); return;    // xor
+    case 339: {
+        // mfspr
+        uint32_t spr = a | (b << 5);
+        if (spr == 1) {
+            c->r[d] = ((uint32_t)c->so << 31) | ((uint32_t)c->ov << 30) | ((uint32_t)c->ca << 29) | c->xer_count;
+        } else if (spr == 8) c->r[d] = c->lr;
+        else if (spr == 9) c->r[d] = c->ctr;
+        else if (spr >= 896 && spr <= 903) c->r[d] = c->gqr[spr - 896];
+        else if (spr >= 912 && spr <= 919) c->r[d] = c->gqr[spr - 912];
+        else if (spr == 1007) c->r[d] = c->core;
+        // The locked cache's DMA queue, the pipe's status and the performance monitor, which all rest.
+        else if (spr == 904 || spr == 905 || (spr >= 936 && spr <= 942)) c->r[d] = 0;
+        else ref_unhandled(word, pc);
+        return;
+    }
+    // mftb, mftbu
+    case 371: {
+        uint64_t time = ppc_timebase();
+        c->r[d] = (a | (b << 5)) == 269u ? (uint32_t)(time >> 32) : (uint32_t)time;
+        return;
+    }
+    case 412: ref_result(c, a, rs | ~rb, rc); return; // orc
+    case 444: ref_result(c, a, rs | rb, rc); return;  // or
+    case 467: {
+        // mtspr
+        uint32_t spr = a | (b << 5);
+        if (spr == 1) {
+            c->so = (uint8_t)((rs >> 31) & 1u);
+            c->ov = (uint8_t)((rs >> 30) & 1u);
+            c->ca = (uint8_t)((rs >> 29) & 1u);
+            c->xer_count = (uint8_t)(rs & 0x7Fu);
+        } else if (spr == 8) c->lr = rs;
+        else if (spr == 9) c->ctr = rs;
+        else if (spr >= 896 && spr <= 903) c->gqr[spr - 896] = rs;
+        else if (spr >= 912 && spr <= 919) c->gqr[spr - 912] = rs;
+        else ref_unhandled(word, pc);
+        return;
+    }
+    case 476: ref_result(c, a, ~(rs & rb), rc); return; // nand
+    case 512:                                           // mcrxr
+        c->cr[crf] = (uint8_t)((c->so << 3) | (c->ov << 2) | (c->ca << 1));
+        c->so = c->ov = c->ca = 0;
+        return;
+    case 534: c->r[d] = __builtin_bswap32(ref_r32(mem, at)); return;              // lwbrx
+    case 536: ref_result(c, a, (rb & 32u) ? 0u : (rs >> (rb & 31u)), rc); return; // srw
+    case 597: {
+        // lswi
+        uint32_t base = a ? ref_map(c, ra) : 0u;
+        uint32_t count = b ? b : 32u;
+        uint32_t reg = d;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t shift = 24u - 8u * (i & 3u);
+            if ((i & 3u) == 0u) c->r[reg] = 0u;
+            c->r[reg] |= (uint32_t)ref_r8(mem, base + i) << shift;
+            if ((i & 3u) == 3u) reg = (reg + 1u) & 31u;
+        }
+        return;
+    }
+    case 662: ref_store(mem, at, __builtin_bswap32(rs), 4); return; // stwbrx
+    case 725: {
+        // stswi
+        uint32_t base = a ? ref_map(c, ra) : 0u;
+        uint32_t count = b ? b : 32u;
+        uint32_t reg = d;
+        for (uint32_t i = 0; i < count; i++) {
+            ref_store(mem, base + i, (uint8_t)(c->r[reg] >> (24u - 8u * (i & 3u))), 1);
+            if ((i & 3u) == 3u) reg = (reg + 1u) & 31u;
+        }
+        return;
+    }
+    case 790: c->r[d] = __builtin_bswap16(ref_r16(mem, at)); return; // lhbrx
+    case 792:
+    // sraw, srawi
+    case 824: {
+        uint32_t n = (xo == 792) ? (rb & 63u) : b;
+        int32_t s = (int32_t)rs;
+        uint32_t value = rs;
+        if (n == 0u) {
+            c->ca = 0;
+        } else if (n > 31u) {
+            c->ca = (s < 0) ? 1u : 0u;
+            value = (s < 0) ? 0xFFFFFFFFu : 0u;
+        } else {
+            uint32_t dropped = rs & ((1u << n) - 1u);
+            c->ca = (s < 0 && dropped != 0u) ? 1u : 0u;
+            value = (uint32_t)(s >> n);
+        }
+        ref_result(c, a, value, rc);
+        return;
+    }
+    case 918: ref_store(mem, at, __builtin_bswap16((uint16_t)rs), 2); return; // sthbrx
+    case 922: ref_result(c, a, (uint32_t)(int32_t)(int16_t)rs, rc); return;   // extsh
+    case 954: ref_result(c, a, (uint32_t)(int32_t)(int8_t)rs, rc); return;    // extsb
+    case 983: ref_store(mem, at, (uint32_t)ref_f64_bits(c->f[d]), 4); return; // stfiwx
+    case 1014: ref_dcbz(mem, at); return;                                     // dcbz
+    case 54:
+    case 86:
+    case 246:
+    case 278:
+    case 470:
+    case 982: return; // cache hints
+    case 598:
+    case 854: return; // sync, eieio
+    default: ref_unhandled(word, pc);
+    }
 }
 
 // Executes one PPC instruction at `pc` on `cpu` (with optional peer CPUs for granule reservation
@@ -332,845 +771,108 @@ static uint32_t ref_step(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8
     uint32_t d = (word >> 21) & 31u;
     uint32_t a = (word >> 16) & 31u;
     uint32_t b = (word >> 11) & 31u;
-    uint32_t cc = (word >> 6) & 31u;
     uint32_t xo = (word >> 1) & 0x3FFu;
     uint32_t rc = word & 1u;
     uint32_t uimm = word & 0xFFFFu;
     uint32_t simm = ref_sext(uimm, 16);
     uint32_t crf = (word >> 23) & 7u;
+    uint32_t mask = ref_mask((word >> 6) & 31u, xo & 31u); // of the rotates
     uint32_t next_pc = pc + 4u;
 
     switch (op) {
     case 3: // twi
         if (ref_trap(d, c->r[a], simm)) cpu->trap = pc;
-        return next_pc;
-    case 4: { // Paired singles & indexed quantized load/store
-        uint32_t xo5 = xo & 31u;
-        uint32_t xo6 = xo & 63u;
-        if (xo5 == 10 || xo5 == 11 || xo5 == 12 || xo5 == 13 || xo5 == 14 || xo5 == 15 || xo5 == 18 || xo5 == 20 ||
-            xo5 == 21 || xo5 == 23 || xo5 == 24 || xo5 == 25 || xo5 == 26 || (xo5 >= 28 && xo5 <= 31)) {
-            double s0 = 0.0, s1 = 0.0;
-            double a0 = c->f[a], a1 = c->p1[a];
-            double b0 = c->f[b], b1 = c->p1[b];
-            double c0 = c->f[cc], c1 = c->p1[cc];
-            switch (xo5) {
-            case 10:
-                s0 = ref_fp_binop(21, a0, b1, 0.0, c->fpscr, 1);
-                s1 = ref_round_single(c1, c->fpscr);
-                break;
-            case 11:
-                s0 = ref_round_single(c0, c->fpscr);
-                s1 = ref_fp_binop(21, a0, b1, 0.0, c->fpscr, 1);
-                break;
-            case 12:
-                s0 = ref_fp_binop(25, a0, 0.0, c0, c->fpscr, 1);
-                s1 = ref_fp_binop(25, a1, 0.0, c0, c->fpscr, 1);
-                break;
-            case 13:
-                s0 = ref_fp_binop(25, a0, 0.0, c1, c->fpscr, 1);
-                s1 = ref_fp_binop(25, a1, 0.0, c1, c->fpscr, 1);
-                break;
-            case 14:
-                s0 = ref_fp_binop(29, a0, b0, c0, c->fpscr, 1);
-                s1 = ref_fp_binop(29, a1, b1, c0, c->fpscr, 1);
-                break;
-            case 15:
-                s0 = ref_fp_binop(29, a0, b0, c1, c->fpscr, 1);
-                s1 = ref_fp_binop(29, a1, b1, c1, c->fpscr, 1);
-                break;
-            case 23:
-                s0 = (a0 >= 0.0) ? c0 : b0;
-                s1 = (a1 >= 0.0) ? c1 : b1;
-                break;
-            default:
-                s0 = ref_fp_binop((int)xo5, a0, b0, c0, c->fpscr, 1);
-                s1 = ref_fp_binop((int)xo5, a1, b1, c1, c->fpscr, 1);
-                break;
-            }
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        if (xo6 == 6 || xo6 == 7 || xo6 == 38 || xo6 == 39) {
-            uint32_t w = (word >> 10) & 1u;
-            uint32_t i = (word >> 7) & 7u;
-            uint32_t ea = (a ? c->r[a] : 0u) + c->r[b];
-            uint32_t cur = ref_map(c, ea);
-            uint32_t gqr = c->gqr[i];
-            if (xo6 == 6 || xo6 == 38) {
-                uint32_t type = (gqr >> 16) & 7u;
-                int32_t scale = (int32_t)ref_sext((gqr >> 24) & 63u, 6);
-                c->f[d] = ref_psq_load_elem(mem, &cur, type, scale);
-                c->p1[d] = w ? 1.0 : ref_psq_load_elem(mem, &cur, type, scale);
-            } else {
-                uint32_t type = gqr & 7u;
-                int32_t scale = (int32_t)ref_sext((gqr >> 8) & 63u, 6);
-                ref_psq_store_elem(mem, &cur, type, scale, c->f[d]);
-                if (!w) ref_psq_store_elem(mem, &cur, type, scale, c->p1[d]);
-            }
-            if (xo6 == 38 || xo6 == 39) c->r[a] = ea;
-            return next_pc;
-        }
-        switch (xo) {
-        case 0:
-        case 32: c->cr[crf] = ref_fcmp(c->f[a], c->f[b]); return next_pc;
-        case 64:
-        case 96: c->cr[crf] = ref_fcmp(c->p1[a], c->p1[b]); return next_pc;
-        case 40: {
-            double s0 = -c->f[b], s1 = -c->p1[b];
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 72: {
-            double s0 = c->f[b], s1 = c->p1[b];
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 136: {
-            double s0 = -fabs(c->f[b]), s1 = -fabs(c->p1[b]);
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 264: {
-            double s0 = fabs(c->f[b]), s1 = fabs(c->p1[b]);
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 528: {
-            double s0 = c->f[a], s1 = c->f[b];
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 560: {
-            double s0 = c->f[a], s1 = c->p1[b];
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 592: {
-            double s0 = c->p1[a], s1 = c->f[b];
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 624: {
-            double s0 = c->p1[a], s1 = c->p1[b];
-            c->f[d] = s0;
-            c->p1[d] = s1;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        case 1014: {
-            uint32_t ea = ref_map(c, (a ? c->r[a] : 0u) + c->r[b]) & ~31u;
-            for (uint32_t i = 0; i < 32u; i++) ref_w8(mem, ea + i, 0);
-            return next_pc;
-        }
-        default: break;
-        }
         break;
-    }
-    case 7: // mulli
-        c->r[d] = c->r[a] * simm;
-        return next_pc;
-    case 8: { // subfic
-        uint64_t sum = (uint64_t)(~c->r[a]) + simm + 1ull;
-        c->ca = (uint8_t)(sum >> 32);
-        c->r[d] = (uint32_t)sum;
-        return next_pc;
-    }
-    case 10: // cmplwi
-        c->cr[crf] = ref_cmp_unsigned(c->r[a], uimm, c->so);
-        return next_pc;
-    case 11: // cmpwi
-        c->cr[crf] = ref_cmp_signed((int32_t)c->r[a], (int32_t)simm, c->so);
-        return next_pc;
-    case 12:
-    case 13: { // addic, addic.
-        uint64_t sum = (uint64_t)c->r[a] + simm;
-        c->ca = (uint8_t)(sum >> 32);
-        c->r[d] = (uint32_t)sum;
-        if (op == 13) ref_record_cr0(c, c->r[d]);
-        return next_pc;
-    }
-    case 14: // addi / li
-        c->r[d] = (a ? c->r[a] : 0u) + simm;
-        return next_pc;
-    case 15: // addis / lis
-        c->r[d] = (a ? c->r[a] : 0u) + (uimm << 16);
-        return next_pc;
-    case 16: { // bc / bcl
-        uint32_t bo = d, bi = a;
+    case 4: ref_paired(c, mem, word, pc); break;
+    case 7: c->r[d] = c->r[a] * simm; break;                                            // mulli
+    case 8: c->r[d] = ref_carry(c, ref_add(c, ~c->r[a], simm, 1, 0)); break;            // subfic
+    case 10: c->cr[crf] = ref_cmp(c->r[a], uimm, c->so); break;                         // cmplwi
+    case 11: c->cr[crf] = ref_cmp((int32_t)c->r[a], (int32_t)simm, c->so); break;       // cmpwi
+    case 12: c->r[d] = ref_carry(c, ref_add(c, c->r[a], simm, 0, 0)); break;            // addic
+    case 13: ref_result(c, d, ref_carry(c, ref_add(c, c->r[a], simm, 0, 0)), 1); break; // addic.
+    case 14: c->r[d] = (a ? c->r[a] : 0u) + simm; break;                                // addi
+    case 15: c->r[d] = (a ? c->r[a] : 0u) + (uimm << 16); break;                        // addis
+    case 16: {
+        // bc
         uint32_t target = ((word & 2u) ? 0u : pc) + ref_sext(word & 0xFFFCu, 16);
         if (rc) c->lr = next_pc;
-        int ctr_ok = 1;
-        if ((bo & 4u) == 0u) {
-            c->ctr--;
-            ctr_ok = (bo & 2u) ? (c->ctr == 0u) : (c->ctr != 0u);
-        }
-        int cond_ok = 1;
-        if ((bo & 16u) == 0u) {
-            int bit = ref_cr_bit(c, bi);
-            cond_ok = (bo & 8u) ? (bit != 0) : (bit == 0);
-        }
-        return (ctr_ok && cond_ok) ? target : next_pc;
+        return ref_branch_taken(c, d, a) ? target : next_pc;
     }
-    case 18: { // b / bl
+    case 18: {
+        // b
         uint32_t target = ((word & 2u) ? 0u : pc) + ref_sext(word & 0x03FFFFFCu, 26);
         if (rc) c->lr = next_pc;
         return target;
     }
-    case 19: { // CR logical ops & bclr/bcctr
+    // bclr, bcctr and the CR instructions
+    case 19: {
         if (xo == 16 || xo == 528) {
-            uint32_t bo = d, bi = a;
             uint32_t target = (xo == 16) ? c->lr : c->ctr;
             if (rc) c->lr = next_pc;
-            int ctr_ok = 1;
-            if ((bo & 4u) == 0u) {
-                c->ctr--;
-                ctr_ok = (bo & 2u) ? (c->ctr == 0u) : (c->ctr != 0u);
-            }
-            int cond_ok = 1;
-            if ((bo & 16u) == 0u) {
-                int bit = ref_cr_bit(c, bi);
-                cond_ok = (bo & 8u) ? (bit != 0) : (bit == 0);
-            }
-            return (ctr_ok && cond_ok) ? (target & ~3u) : next_pc;
+            return ref_branch_taken(c, d, a) ? (target & ~3u) : next_pc;
         }
-        if (xo == 0) {
+        if (xo == 0) { // mcrf
             c->cr[d >> 2] = c->cr[a >> 2];
-            return next_pc;
+            break;
         }
-        if (xo == 150) return next_pc; // isync
+        if (xo == 150) break; // isync
         int x = ref_cr_bit(c, a), y = ref_cr_bit(c, b), res;
         switch (xo) {
-        case 33: res = !(x | y); break;
-        case 129: res = x & !y; break;
-        case 193: res = x ^ y; break;
-        case 225: res = !(x & y); break;
-        case 257: res = x & y; break;
-        case 289: res = !(x ^ y); break;
-        case 417: res = x | !y; break;
-        case 449: res = x | y; break;
-        default: fprintf(stderr, "ref: unhandled op19 xo=%u\n", xo); abort();
+        case 33: res = !(x | y); break;  // crnor
+        case 129: res = x & !y; break;   // crandc
+        case 193: res = x ^ y; break;    // crxor
+        case 225: res = !(x & y); break; // crnand
+        case 257: res = x & y; break;    // crand
+        case 289: res = !(x ^ y); break; // creqv
+        case 417: res = x | !y; break;   // crorc
+        case 449: res = x | y; break;    // cror
+        default: ref_unhandled(word, pc);
         }
         ref_set_cr_bit(c, d, res);
-        return next_pc;
-    }
-    case 20: { // rlwimi
-        uint32_t m = ref_mask(cc, xo & 31u);
-        uint32_t rot = ref_rotl32(c->r[d], b);
-        c->r[a] = (rot & m) | (c->r[a] & ~m);
-        if (rc) ref_record_cr0(c, c->r[a]);
-        return next_pc;
-    }
-    case 21: { // rlwinm
-        uint32_t m = ref_mask(cc, xo & 31u);
-        c->r[a] = ref_rotl32(c->r[d], b) & m;
-        if (rc) ref_record_cr0(c, c->r[a]);
-        return next_pc;
-    }
-    case 23: { // rlwnm
-        uint32_t m = ref_mask(cc, xo & 31u);
-        c->r[a] = ref_rotl32(c->r[d], c->r[b] & 31u) & m;
-        if (rc) ref_record_cr0(c, c->r[a]);
-        return next_pc;
-    }
-    case 24: c->r[a] = c->r[d] | uimm; return next_pc;
-    case 25: c->r[a] = c->r[d] | (uimm << 16); return next_pc;
-    case 26: c->r[a] = c->r[d] ^ uimm; return next_pc;
-    case 27: c->r[a] = c->r[d] ^ (uimm << 16); return next_pc;
-    case 28:
-        c->r[a] = c->r[d] & uimm;
-        ref_record_cr0(c, c->r[a]);
-        return next_pc;
-    case 29:
-        c->r[a] = c->r[d] & (uimm << 16);
-        ref_record_cr0(c, c->r[a]);
-        return next_pc;
-    case 31: { // Extended integer, CR, SPR, memory, reservation
-        int oe = (int)((xo >> 9) & 1u);
-        uint32_t xo9 = xo & 0x1FFu;
-        uint32_t ra = c->r[a], rb = c->r[b], rs = c->r[d];
-        switch (xo9) {
-        case 8: { // subfc
-            uint64_t sum = (uint64_t)(~ra) + rb + 1ull;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)(~ra) + (int64_t)(int32_t)rb + 1, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 10: { // addc
-            uint64_t sum = (uint64_t)ra + rb;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)ra + (int64_t)(int32_t)rb, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 40: // subf
-            ref_add_ov(c, (int64_t)(int32_t)(~ra) + (int64_t)(int32_t)rb + 1, oe);
-            c->r[d] = rb - ra;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        case 104: // neg
-            ref_add_ov(c, -(int64_t)(int32_t)ra, oe);
-            c->r[d] = 0u - ra;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        case 136: { // subfe
-            uint8_t cin = c->ca;
-            uint64_t sum = (uint64_t)(~ra) + rb + cin;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)(~ra) + (int64_t)(int32_t)rb + cin, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 138: { // adde
-            uint8_t cin = c->ca;
-            uint64_t sum = (uint64_t)ra + rb + cin;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)ra + (int64_t)(int32_t)rb + cin, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 200: { // subfze
-            uint8_t cin = c->ca;
-            uint64_t sum = (uint64_t)(~ra) + cin;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)(~ra) + cin, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 202: { // addze
-            uint8_t cin = c->ca;
-            uint64_t sum = (uint64_t)ra + cin;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)ra + cin, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 232: { // subfme
-            uint8_t cin = c->ca;
-            uint64_t sum = (uint64_t)(~ra) + 0xFFFFFFFFull + cin;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)(~ra) - 1 + cin, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 234: { // addme
-            uint8_t cin = c->ca;
-            uint64_t sum = (uint64_t)ra + 0xFFFFFFFFull + cin;
-            c->ca = (uint8_t)(sum >> 32);
-            ref_add_ov(c, (int64_t)(int32_t)ra - 1 + cin, oe);
-            c->r[d] = (uint32_t)sum;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        case 235: // mullw
-            ref_add_ov(c, (int64_t)(int32_t)ra * (int64_t)(int32_t)rb, oe);
-            c->r[d] = ra * rb;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        case 266: // add
-            ref_add_ov(c, (int64_t)(int32_t)ra + (int64_t)(int32_t)rb, oe);
-            c->r[d] = ra + rb;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        case 459: // divwu
-            if (oe) {
-                c->ov = (rb == 0u);
-                c->so = (uint8_t)(c->so | c->ov);
-            }
-            c->r[d] = rb ? (ra / rb) : 0u;
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        case 491: { // divw
-            int bad = (rb == 0u) || (ra == 0x80000000u && rb == 0xFFFFFFFFu);
-            if (oe) {
-                c->ov = (uint8_t)bad;
-                c->so = (uint8_t)(c->so | c->ov);
-            }
-            c->r[d] = bad ? 0u : (uint32_t)((int32_t)ra / (int32_t)rb);
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        }
-        default: break;
-        }
-
-        uint32_t ea = (a ? ra : 0u) + rb, at = ref_map(c, ea);
-        switch (xo) {
-        case 0: c->cr[crf] = ref_cmp_signed((int32_t)ra, (int32_t)rb, c->so); return next_pc;
-        case 4: // tw
-            if (ref_trap(d, ra, rb)) cpu->trap = pc;
-            return next_pc;
-        case 11:
-            c->r[d] = (uint32_t)(((uint64_t)ra * (uint64_t)rb) >> 32);
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        case 19: { // mfcr
-            uint32_t v = 0;
-            for (int i = 0; i < 8; i++) v |= ((uint32_t)(c->cr[i] & 15u)) << (28 - 4 * i);
-            c->r[d] = v;
-            return next_pc;
-        }
-        case 20: // lwarx
-            cpu->res_valid = 1;
-            cpu->res_addr = at;
-            cpu->res_value = ref_r32(mem, at);
-            c->r[d] = cpu->res_value;
-            return next_pc;
-        case 23: c->r[d] = ref_r32(mem, at); return next_pc;
-        case 55:
-            c->r[d] = ref_r32(mem, at);
-            c->r[a] = ea;
-            return next_pc;
-        case 24: // slw
-            c->r[a] = (rb & 32u) ? 0u : (rs << (rb & 31u));
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 26: { // cntlzw
-            uint32_t n = 0;
-            for (uint32_t mask = 0x80000000u; mask && !(rs & mask); mask >>= 1) n++;
-            c->r[a] = n;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        }
-        case 28:
-            c->r[a] = rs & rb;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 32: c->cr[crf] = ref_cmp_unsigned(ra, rb, c->so); return next_pc;
-        case 60:
-            c->r[a] = rs & ~rb;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 75:
-            c->r[d] = (uint32_t)(((int64_t)(int32_t)ra * (int64_t)(int32_t)rb) >> 32);
-            if (rc) ref_record_cr0(c, c->r[d]);
-            return next_pc;
-        case 87: c->r[d] = ref_r8(mem, at); return next_pc;
-        case 119:
-            c->r[d] = ref_r8(mem, at);
-            c->r[a] = ea;
-            return next_pc;
-        case 124:
-            c->r[a] = ~(rs | rb);
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 144: { // mtcrf
-            uint32_t crm = (word >> 12) & 0xFFu;
-            for (int i = 0; i < 8; i++) {
-                if (crm & (0x80u >> i)) c->cr[i] = (uint8_t)((rs >> (28 - 4 * i)) & 15u);
-            }
-            return next_pc;
-        }
-        case 150: { // stwcx.
-            int stored = 0;
-            if (cpu->res_valid && cpu->res_addr == at) {
-                uint32_t gran = at & ~31u;
-                for (unsigned i = 0; i < peer_count; i++) {
-                    if (peers[i] != cpu && peers[i]->res_valid && (peers[i]->res_addr & ~31u) == gran) {
-                        peers[i]->res_valid = 0;
-                    }
-                }
-                if (ref_r32(mem, at) == cpu->res_value) {
-                    ref_w32(mem, at, rs);
-                    stored = 1;
-                }
-            }
-            cpu->res_valid = 0;
-            c->cr[0] = (uint8_t)((stored ? 2u : 0u) | c->so);
-            return next_pc;
-        }
-        case 151: ref_store(mem, at, rs, 4); return next_pc;
-        case 183:
-            ref_store(mem, at, rs, 4);
-            c->r[a] = ea;
-            return next_pc;
-        case 215: ref_store(mem, at, (uint8_t)rs, 1); return next_pc;
-        case 247:
-            ref_store(mem, at, (uint8_t)rs, 1);
-            c->r[a] = ea;
-            return next_pc;
-        case 279: c->r[d] = ref_r16(mem, at); return next_pc;
-        case 311:
-            c->r[d] = ref_r16(mem, at);
-            c->r[a] = ea;
-            return next_pc;
-        case 284:
-            c->r[a] = ~(rs ^ rb);
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 316:
-            c->r[a] = rs ^ rb;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 339: { // mfspr
-            uint32_t spr = a | (b << 5);
-            if (spr == 1) {
-                c->r[d] = ((uint32_t)c->so << 31) | ((uint32_t)c->ov << 30) | ((uint32_t)c->ca << 29) | c->xer_count;
-            } else if (spr == 8) c->r[d] = c->lr;
-            else if (spr == 9) c->r[d] = c->ctr;
-            else if (spr >= 896 && spr <= 903) c->r[d] = c->gqr[spr - 896];
-            else if (spr >= 912 && spr <= 919) c->r[d] = c->gqr[spr - 912];
-            else if (spr == 1007) c->r[d] = c->core;
-            // The locked cache's DMA queue, the pipe's status and the performance monitor, which all rest.
-            else if (spr == 904 || spr == 905 || (spr >= 936 && spr <= 942)) c->r[d] = 0;
-            else {
-                fprintf(stderr, "ref: unhandled mfspr %u\n", spr);
-                abort();
-            }
-            return next_pc;
-        }
-        case 343: c->r[d] = (uint32_t)(int32_t)(int16_t)ref_r16(mem, at); return next_pc;
-        case 375:
-            c->r[d] = (uint32_t)(int32_t)(int16_t)ref_r16(mem, at);
-            c->r[a] = ea;
-            return next_pc;
-        case 407: ref_store(mem, at, (uint16_t)rs, 2); return next_pc;
-        case 439:
-            ref_store(mem, at, (uint16_t)rs, 2);
-            c->r[a] = ea;
-            return next_pc;
-        case 412:
-            c->r[a] = rs | ~rb;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 444:
-            c->r[a] = rs | rb;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 467: { // mtspr
-            uint32_t spr = a | (b << 5);
-            if (spr == 1) {
-                c->so = (uint8_t)((rs >> 31) & 1u);
-                c->ov = (uint8_t)((rs >> 30) & 1u);
-                c->ca = (uint8_t)((rs >> 29) & 1u);
-                c->xer_count = (uint8_t)(rs & 0x7Fu);
-            } else if (spr == 8) c->lr = rs;
-            else if (spr == 9) c->ctr = rs;
-            else if (spr >= 896 && spr <= 903) c->gqr[spr - 896] = rs;
-            else if (spr >= 912 && spr <= 919) c->gqr[spr - 912] = rs;
-            else {
-                fprintf(stderr, "ref: unhandled mtspr %u\n", spr);
-                abort();
-            }
-            return next_pc;
-        }
-        case 476:
-            c->r[a] = ~(rs & rb);
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 512: // mcrxr
-            c->cr[crf] = (uint8_t)((c->so << 3) | (c->ov << 2) | (c->ca << 1));
-            c->so = c->ov = c->ca = 0;
-            return next_pc;
-        case 534: c->r[d] = ref_r32_le(mem, at); return next_pc;
-        case 535: c->f[d] = c->p1[d] = ref_single_to_double(ref_r32(mem, at)); return next_pc;
-        case 567:
-            c->f[d] = c->p1[d] = ref_single_to_double(ref_r32(mem, at));
-            c->r[a] = ea;
-            return next_pc;
-        case 536: // srw
-            c->r[a] = (rb & 32u) ? 0u : (rs >> (rb & 31u));
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 597: { // lswi
-            uint32_t base = a ? ref_map(c, ra) : 0u;
-            uint32_t count = b ? b : 32u;
-            uint32_t reg = d;
-            for (uint32_t i = 0; i < count; i++) {
-                uint32_t shift = 24u - 8u * (i & 3u);
-                if ((i & 3u) == 0u) c->r[reg] = 0u;
-                c->r[reg] |= (uint32_t)ref_r8(mem, base + i) << shift;
-                if ((i & 3u) == 3u) reg = (reg + 1u) & 31u;
-            }
-            return next_pc;
-        }
-        case 371: { // mftb, mftbu
-            uint64_t time = ppc_timebase();
-            c->r[d] = (a | (b << 5)) == 269u ? (uint32_t)(time >> 32) : (uint32_t)time;
-            return next_pc;
-        }
-        case 54:
-        case 86:
-        case 246:
-        case 278:
-        case 470:
-        case 982: return next_pc; // cache hints
-        case 598:
-        case 854: return next_pc; // sync, eieio
-        case 599: c->f[d] = ref_bits_f64(ref_r64(mem, at)); return next_pc;
-        case 631:
-            c->f[d] = ref_bits_f64(ref_r64(mem, at));
-            c->r[a] = ea;
-            return next_pc;
-        case 662: ref_store(mem, at, __builtin_bswap32(rs), 4); return next_pc;
-        case 663: ref_store(mem, at, ref_double_to_single_stfs(c->f[d]), 4); return next_pc;
-        case 695:
-            ref_store(mem, at, ref_double_to_single_stfs(c->f[d]), 4);
-            c->r[a] = ea;
-            return next_pc;
-        case 725: { // stswi
-            uint32_t base = a ? ref_map(c, ra) : 0u;
-            uint32_t count = b ? b : 32u;
-            uint32_t reg = d;
-            for (uint32_t i = 0; i < count; i++) {
-                ref_store(mem, base + i, (uint8_t)(c->r[reg] >> (24u - 8u * (i & 3u))), 1);
-                if ((i & 3u) == 3u) reg = (reg + 1u) & 31u;
-            }
-            return next_pc;
-        }
-        case 727: ref_store(mem, at, ref_f64_bits(c->f[d]), 8); return next_pc;
-        case 759:
-            ref_store(mem, at, ref_f64_bits(c->f[d]), 8);
-            c->r[a] = ea;
-            return next_pc;
-        case 790: c->r[d] = ref_r16_le(mem, at); return next_pc;
-        case 792:
-        case 824: { // sraw, srawi
-            uint32_t n = (xo == 792) ? (rb & 63u) : b;
-            int32_t s = (int32_t)rs;
-            if (n == 0u) {
-                c->ca = 0;
-                c->r[a] = rs;
-            } else if (n > 31u) {
-                c->ca = (s < 0) ? 1u : 0u;
-                c->r[a] = (s < 0) ? 0xFFFFFFFFu : 0u;
-            } else {
-                uint32_t dropped = rs & ((1u << n) - 1u);
-                c->ca = (s < 0 && dropped != 0u) ? 1u : 0u;
-                c->r[a] = (uint32_t)(s >> n);
-            }
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        }
-        case 918: ref_store(mem, at, __builtin_bswap16((uint16_t)rs), 2); return next_pc;
-        case 922:
-            c->r[a] = (uint32_t)(int32_t)(int16_t)rs;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 954:
-            c->r[a] = (uint32_t)(int32_t)(int8_t)rs;
-            if (rc) ref_record_cr0(c, c->r[a]);
-            return next_pc;
-        case 983: ref_store(mem, at, (uint32_t)ref_f64_bits(c->f[d]), 4); return next_pc;
-        case 1014: { // dcbz
-            uint32_t line = at & ~31u;
-            for (uint32_t i = 0; i < 32u; i++) ref_w8(mem, line + i, 0);
-            return next_pc;
-        }
-        default: break;
-        }
         break;
     }
-    case 32:
-    case 33:
-    case 34:
-    case 35:
-    case 36:
-    case 37:
-    case 38:
-    case 39:
-    case 40:
-    case 41:
-    case 42:
-    case 43:
-    case 44:
-    case 45:
+    case 20: ref_result(c, a, (ref_rotl32(c->r[d], b) & mask) | (c->r[a] & ~mask), rc); break; // rlwimi
+    case 21: ref_result(c, a, ref_rotl32(c->r[d], b) & mask, rc); break;                       // rlwinm
+    case 23: ref_result(c, a, ref_rotl32(c->r[d], c->r[b] & 31u) & mask, rc); break;           // rlwnm
+    case 24: c->r[a] = c->r[d] | uimm; break;                                                  // ori
+    case 25: c->r[a] = c->r[d] | (uimm << 16); break;                                          // oris
+    case 26: c->r[a] = c->r[d] ^ uimm; break;                                                  // xori
+    case 27: c->r[a] = c->r[d] ^ (uimm << 16); break;                                          // xoris
+    case 28: ref_result(c, a, c->r[d] & uimm, 1); break;                                       // andi.
+    case 29: ref_result(c, a, c->r[d] & (uimm << 16), 1); break;                               // andis.
+    case 31: ref_extended(cpu, peers, peer_count, mem, word, pc); break;
     case 46:
+    // lmw, stmw
     case 47: {
         uint32_t ea = (a ? c->r[a] : 0u) + simm, at = a == 1u ? ea : ref_map(c, ea);
-        if (op == 46) {
-            for (uint32_t reg = d; reg < 32u; reg++) c->r[reg] = ref_r32(mem, at + 4u * (reg - d));
-            return next_pc;
+        for (uint32_t reg = d; reg < 32u; reg++) {
+            if (op == 46) c->r[reg] = ref_r32(mem, at + 4u * (reg - d));
+            else ref_store(mem, at + 4u * (reg - d), c->r[reg], 4);
         }
-        if (op == 47) {
-            for (uint32_t reg = d; reg < 32u; reg++) ref_store(mem, at + 4u * (reg - d), c->r[reg], 4);
-            return next_pc;
-        }
-        switch (op & ~1u) {
-        case 32: c->r[d] = ref_r32(mem, at); break;
-        case 34: c->r[d] = ref_r8(mem, at); break;
-        case 36: ref_store(mem, at, c->r[d], 4); break;
-        case 38: ref_store(mem, at, (uint8_t)c->r[d], 1); break;
-        case 40: c->r[d] = ref_r16(mem, at); break;
-        case 42: c->r[d] = (uint32_t)(int32_t)(int16_t)ref_r16(mem, at); break;
-        case 44: ref_store(mem, at, (uint16_t)c->r[d], 2); break;
-        default: abort();
-        }
-        if (op & 1u) c->r[a] = ea;
-        return next_pc;
-    }
-    case 48:
-    case 49:
-    case 50:
-    case 51:
-    case 52:
-    case 53:
-    case 54:
-    case 55: {
-        uint32_t ea = (a ? c->r[a] : 0u) + simm, at = a == 1u ? ea : ref_map(c, ea);
-        switch (op & ~1u) {
-        case 48: c->f[d] = c->p1[d] = ref_single_to_double(ref_r32(mem, at)); break;
-        case 50: c->f[d] = ref_bits_f64(ref_r64(mem, at)); break;
-        case 52: ref_store(mem, at, ref_double_to_single_stfs(c->f[d]), 4); break;
-        case 54: ref_store(mem, at, ref_f64_bits(c->f[d]), 8); break;
-        default: abort();
-        }
-        if (op & 1u) c->r[a] = ea;
-        return next_pc;
+        break;
     }
     case 56:
     case 57:
     case 60:
-    case 61: { // psq_l, psq_lu, psq_st, psq_stu
-        uint32_t w = (word >> 15) & 1u;
-        uint32_t i = (word >> 12) & 7u;
-        uint32_t disp = ref_sext(word & 0xFFFu, 12);
-        uint32_t ea = (a ? c->r[a] : 0u) + disp;
-        uint32_t cur = a == 1u ? ea : ref_map(c, ea);
-        uint32_t gqr = c->gqr[i];
-        if (op < 60u) {
-            uint32_t type = (gqr >> 16) & 7u;
-            int32_t scale = (int32_t)ref_sext((gqr >> 24) & 63u, 6);
-            c->f[d] = ref_psq_load_elem(mem, &cur, type, scale);
-            c->p1[d] = w ? 1.0 : ref_psq_load_elem(mem, &cur, type, scale);
-        } else {
-            uint32_t type = gqr & 7u;
-            int32_t scale = (int32_t)ref_sext((gqr >> 8) & 63u, 6);
-            ref_psq_store_elem(mem, &cur, type, scale, c->f[d]);
-            if (!w) ref_psq_store_elem(mem, &cur, type, scale, c->p1[d]);
-        }
+    // psq_l, psq_lu, psq_st, psq_stu
+    case 61: {
+        uint32_t ea = (a ? c->r[a] : 0u) + ref_sext(word & 0xFFFu, 12);
+        ref_psq(c, mem, d, a == 1u ? ea : ref_map(c, ea), (word >> 15) & 1u, (word >> 12) & 7u, op >= 60u);
         if (op & 1u) c->r[a] = ea;
-        return next_pc;
-    }
-    case 59:
-    case 63: { // Floating-point & FPSCR
-        int single = (op == 59u);
-        uint32_t xo5 = xo & 31u;
-        if (xo5 == 18 || xo5 == 20 || xo5 == 21 || xo5 == 22 || xo5 == 25 || (single && xo5 == 24) ||
-            (!single && xo5 == 26) || (xo5 >= 28 && xo5 <= 31)) {
-            if (xo5 == 18 && c->f[b] == 0.0 && isfinite(c->f[a]) && c->f[a] != 0.0 && !(c->fpscr & 0x04000000u))
-                ref_set_fpscr(c, c->fpscr | 0x84000000u);
-            double res = ref_fp_binop((int)xo5, c->f[a], c->f[b], c->f[cc], c->fpscr, single);
-            c->f[d] = res;
-            if (single) c->p1[d] = res;
-            if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-            return next_pc;
-        }
-        if (!single) {
-            if (xo5 == 23) {
-                c->f[d] = (c->f[a] >= 0.0) ? c->f[cc] : c->f[b];
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            }
-            switch (xo) {
-            case 0:
-            case 32:
-                c->cr[crf] = ref_fcmp(c->f[a], c->f[b]);
-                c->fpscr = (c->fpscr & ~0xF000u) | (c->cr[crf] << 12);
-                return next_pc;
-            case 12: // frsp
-                c->f[d] = c->p1[d] = ref_round_single(c->f[b], c->fpscr);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 14: // fctiw
-                c->f[d] = ref_fcti(c->f[b], c->fpscr, 0);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 15: // fctiwz
-                c->f[d] = ref_fcti(c->f[b], c->fpscr, 1);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 38: { // mtfsb1
-                uint32_t bit = 0x80000000u >> d;
-                uint32_t v = c->fpscr;
-                if ((bit & 0x9FF80700u) && !(v & bit)) v |= 0x80000000u;
-                ref_set_fpscr(c, v | bit);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            }
-            case 40:
-                c->f[d] = -c->f[b];
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 64: { // mcrfs
-                uint32_t src = (word >> 18) & 7u;
-                uint32_t shift = 28u - 4u * src;
-                c->cr[crf] = (uint8_t)((c->fpscr >> shift) & 15u);
-                uint32_t clear = 0x9FF80700u & (0xFu << shift);
-                ref_set_fpscr(c, c->fpscr & ~clear);
-                return next_pc;
-            }
-            case 70: { // mtfsb0
-                uint32_t bit = 0x80000000u >> d;
-                ref_set_fpscr(c, c->fpscr & ~bit);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            }
-            case 72:
-                c->f[d] = c->f[b];
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 134: { // mtfsfi
-                uint32_t shift = 28u - 4u * crf;
-                uint32_t imm = (word >> 12) & 15u;
-                ref_set_fpscr(c, (c->fpscr & ~(0xFu << shift)) | (imm << shift));
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            }
-            case 136:
-                c->f[d] = -fabs(c->f[b]);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 264:
-                c->f[d] = fabs(c->f[b]);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 583: // mffs
-                c->f[d] = ref_bits_f64(0xFFF8000000000000ull | c->fpscr);
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            case 711: { // mtfsf
-                uint32_t fm = (word >> 17) & 0xFFu;
-                uint32_t mask = 0u;
-                for (unsigned f = 0; f < 8u; f++) {
-                    if (fm & (1u << f)) mask |= 0xFu << (4u * f);
-                }
-                uint32_t src = (uint32_t)ref_f64_bits(c->f[b]);
-                ref_set_fpscr(c, (c->fpscr & ~mask) | (src & mask));
-                if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);
-                return next_pc;
-            }
-            default: break;
-            }
-        }
         break;
     }
-    default: break;
+    case 59:
+    case 63: ref_float(c, word, pc); break;
+    // The D-form loads and stores, opcodes 32 to 55.
+    default: {
+        if (op < 32u || op > 55u) ref_unhandled(word, pc);
+        uint32_t ea = (a ? c->r[a] : 0u) + simm;
+        ref_access(c, mem, (op - 32u) * 32u + 23u, d, a == 1u ? ea : ref_map(c, ea));
+        if (op & 1u) c->r[a] = ea;
+        break;
     }
-    fprintf(stderr, "ref: unhandled PPC word 0x%08X (op=%u xo=%u) at pc=0x%08X\n", word, op, xo, pc);
-    abort();
+    }
+    return next_pc;
 }
 
 static void ref_run_program(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8_t *mem, uint32_t base,
