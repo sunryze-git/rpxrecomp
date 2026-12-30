@@ -81,7 +81,8 @@ rpxrecomp nus system --otp otp.bin --to my-dump --region usa
 
 - **Result:** `my-dump` gets the first four folders of the [table above](#system-files), and `my-dump/fw-body.bin`.
   Choose both in Cafe.
-- **Still needed from your console:** `system/config`, `system/rights` and `system/proc/prefs`.
+- **Still needed from your console:** `system/config`, `system/rights` and `system/proc/prefs`. `--settings <folder>`
+  copies them from a folder that has them.
 - **An existing dump:** name it with `--to`. Titles that are complete and current stay. Others are replaced whole,
   including any that homebrew changed, so keep a copy if you need those. The region is then that of its Wii U Menu.
 - **Region:** `jpn`, `usa` or `eur`. Choose that of your console.

@@ -3,6 +3,7 @@ use crate::nand::signature::tests::{certificate, sign};
 use crate::sha256;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::os::unix::fs::symlink;
 use std::sync::{Arc, Mutex};
 
 const ID: u64 = 0x0005_000E_1234_5600;
@@ -323,6 +324,16 @@ fn a_changed_download_leaves_the_title_as_it_was() {
     };
     let error = other.title(ID, &directory, &scratch.path).unwrap_err();
     assert!(error.contains("the keys are not"), "{error}");
+    let key = package::title_key(&ticket(), ID, &other.common).unwrap();
+    let tmd = files.lock().unwrap()[&name("tmd")].clone();
+    let metadata = Metadata::parse(&tmd, ID, &other.signer).unwrap();
+    let list = |source: &Source, id| {
+        let to = &mut io::Cursor::new(Vec::new());
+        source.content(id, &key, metadata.content(0).unwrap(), to)
+    };
+    // Wrong keys are told from a server that does not answer well.
+    assert!(list(&other, ID).unwrap_err().damaged);
+    assert!(!list(&other, ID + 1).unwrap_err().damaged);
     let stranger = Source {
         signer: SIGNER,
         common: COMMON,
@@ -437,6 +448,123 @@ fn another_firmware_body_is_not_replaced() {
 }
 
 #[test]
+fn settings_are_copied_from_another_dump() {
+    let scratch = scratch("nus-settings");
+    let (from, to) = (scratch.path.join("from"), scratch.path.join("to"));
+    let write = |dump: &Path, name: &str, text: &str| {
+        let path = dump.join("system").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let otp = scratch.path.join("otp.bin");
+    fs::write(&otp, [7; 1024]).unwrap();
+    let copy_settings = |from: &Path, to: &Path| super::copy_settings(from, to, &otp, '1');
+    write(&from, "config/system.xml", "new");
+    // Nothing is taken from a dump that lacks a needed part.
+    let error = copy_settings(&from, &to).unwrap_err();
+    assert!(error.contains("rights"), "{error}");
+    assert!(!to.join("system").exists());
+    write(&from, "rights/ticket/apps/1.tik", "ticket");
+    write(&to, "config/old.xml", "old");
+    write(&to, "proc/prefs/cafe.xml", "old");
+    write(&to, "title/file", "kept");
+    copy_settings(&from, &to).unwrap();
+    let read = |name: &str| fs::read_to_string(to.join("system").join(name)).ok();
+    assert_eq!(read("config/system.xml").as_deref(), Some("new"));
+    assert_eq!(read("rights/ticket/apps/1.tik").as_deref(), Some("ticket"));
+    assert_eq!(read("title/file").as_deref(), Some("kept"));
+    assert_eq!(
+        (read("config/old.xml"), read("proc/prefs/cafe.xml")),
+        (None, None)
+    );
+    // The same dump is left as it is.
+    copy_settings(&from, &from).unwrap();
+    assert_eq!(entries(&from.join("system")).len(), 2);
+    assert_eq!(entries(&to.join("system")).len(), 4);
+
+    // The keys are not copied, whatever their name or a link to them.
+    for link in [false, true] {
+        let hidden = from.join("system/config/backup");
+        if link {
+            symlink(&otp, &hidden).unwrap();
+        } else {
+            fs::copy(&otp, &hidden).unwrap();
+        }
+        let error = copy_settings(&from, &to).unwrap_err();
+        assert!(error.contains("console's keys"), "{error}");
+        // Nor are they left where the storage is created from.
+        let error = copy_settings(&from, &from).unwrap_err();
+        assert!(error.contains("console's keys"), "{error}");
+        fs::remove_file(&hidden).unwrap();
+    }
+    // Keys in a folder that is replaced would be deleted.
+    let prefs = to.join("system/proc/prefs/otp.bin");
+    write(&to, "proc/prefs/x", "");
+    fs::copy(&otp, &prefs).unwrap();
+    let error = super::copy_settings(&from, &to, &prefs, '1').unwrap_err();
+    assert!(error.contains("console's keys"), "{error}");
+    assert!(prefs.exists());
+    fs::remove_file(&prefs).unwrap();
+    // The console storage is created from all of the dump.
+    let backup = to.join("storage_mlc01/usr/backup");
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    fs::copy(&otp, &backup).unwrap();
+    for source in [&from, &to] {
+        let error = copy_settings(source, &to).unwrap_err();
+        assert!(error.contains("console's keys"), "{error}");
+    }
+    fs::remove_file(&backup).unwrap();
+    // Replacing a folder that holds the source would delete it, also through links.
+    let inner = to.join("system/config/mine");
+    write(&inner, "config/system.xml", "inner");
+    write(&inner, "rights/ticket/apps/1.tik", "inner");
+    let outer = scratch.path.join("outer");
+    write(&outer, "rights/ticket/apps/1.tik", "outer");
+    symlink(inner.join("system/config"), outer.join("system/config")).unwrap();
+    for source in [&inner, &outer] {
+        let error = copy_settings(source, &to).unwrap_err();
+        assert!(error.contains("inside"), "{error}");
+    }
+    assert!(copy_settings(&to, &to.join("deeper/one")).is_err());
+    assert!(!to.join("deeper").exists());
+    let around = scratch.path.join("new/../from/deeper");
+    let error = copy_settings(&from, &around).unwrap_err();
+    assert!(error.contains("without .."), "{error}");
+    assert!(!scratch.path.join("new").exists() && !from.join("deeper").exists());
+    // Nor is anything written to where a link in the dump leads.
+    let linked = scratch.path.join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    symlink(from.join("system"), linked.join("system")).unwrap();
+    write(&outer, "proc/x", "");
+    fs::remove_file(outer.join("system/config")).unwrap();
+    write(&outer, "config/system.xml", "outer");
+    assert!(copy_settings(&outer, &linked).is_err());
+    fs::remove_file(linked.join("system")).unwrap();
+    symlink(&from, linked.join("storage_mlc01")).unwrap();
+    let error = copy_settings(&outer, &linked).unwrap_err();
+    assert!(error.contains("link"), "{error}");
+    assert!(!linked.join("system").exists());
+    assert!(inner.join("system/config/system.xml").exists());
+    let kept = fs::read_to_string(from.join("system/config/system.xml")).unwrap();
+    assert_eq!(kept, "new");
+}
+
+#[test]
+fn only_downloads_that_never_match_are_blamed_on_the_keys() {
+    let (url, ..) = serve(Files::from([("file".into(), b"x".to_vec())]));
+    let source = source(&url);
+    let run = |results: [Damage; 3]| {
+        let mut results = results.into_iter();
+        let ended = source.attempt("file", |_, _| Err::<(), _>(results.next().unwrap()));
+        ended.unwrap_err().damaged
+    };
+    let lost = || Damage::Io(io::Error::other("lost"));
+    assert!(run([Damage::Hash, Damage::Hash, Damage::Hash]));
+    assert!(!run([lost(), lost(), Damage::Hash]));
+    assert!(!run([Damage::Hash, Damage::Hash, lost()]));
+}
+
+#[test]
 fn a_file_that_appears_meanwhile_is_not_renamed_over() {
     let scratch = scratch("nus-rename");
     let (from, to) = (scratch.path.join("from"), scratch.path.join("to"));
@@ -489,7 +617,10 @@ fn system_titles_follow_the_region() {
         fs::create_dir_all(menus.join(low).join("code")).unwrap();
     };
     menu("10040200");
+    assert!(check_region(&scratch.path, '2').is_ok());
+    assert!(check_region(&scratch.path, '1').is_err());
     assert_eq!(region_of(&scratch.path), Some('2'));
     menu("10040100");
+    assert!(check_region(&scratch.path, '1').is_ok());
     assert_eq!(region_of(&scratch.path), None);
 }

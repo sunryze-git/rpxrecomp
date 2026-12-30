@@ -500,7 +500,8 @@ field names the game to compile. IDs are lowercase hexadecimal strings with 16 d
 
 | Option | Meaning |
 |---|---|
-| `--region jpn\|usa\|eur` | Region of the system titles. Defaults to that of the only Wii U Menu in the dump |
+| `--region jpn\|usa\|eur` | Region of the system titles. Defaults to that of the only Wii U Menu in the dump, and has to match it |
+| `--settings <dump>` | Copy `system/config`, `system/rights` and `system/proc/prefs` from another dump first, in place of those in `--to`. Neither folder can be inside the other, `--to` must not have links in the places that are written, and `otp.bin` must not be in the folders that are copied or replaced |
 | `--fw <file>` | Where the firmware body goes. Defaults to `fw-body.bin` in the dump. Another file there is never replaced |
 | `--server <url>` | Another server with the same files, such as a local mirror. Only `http://` |
 

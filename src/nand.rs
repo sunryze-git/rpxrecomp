@@ -317,7 +317,7 @@ fn relative(root: &Path, path: &Path) -> Result<String, String> {
 }
 
 /// Every regular file under `dir`, in path order.
-fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in title::list(dir)? {
         if path.is_dir() {

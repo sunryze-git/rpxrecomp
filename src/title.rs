@@ -630,7 +630,7 @@ pub(crate) fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+pub(crate) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
     let (a, b) = (fs::File::open(a)?, fs::File::open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
         return Ok(false);

@@ -14,13 +14,14 @@ use package::{Content, Damage, Entry, Listing, Metadata};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-const USAGE: &str = "usage: rpxrecomp nus system --otp <otp.bin> --to <dump> [--region jpn|usa|eur] [--fw <fw-body.bin>] [--server <url>]
+const USAGE: &str = "usage: rpxrecomp nus system --otp <otp.bin> --to <dump> [--region jpn|usa|eur] [--settings <dump>] [--fw <fw-body.bin>] [--server <url>]
        rpxrecomp nus title <title-id> --otp <otp.bin> --to <dir> [--server <url>]
 system downloads the newest system titles into a console dump and decrypts the firmware body.
 title downloads one title, such as a game's update, to <dir>/<high>/<low>.
 otp.bin is the dump of your own console's OTP memory. It is only read.
+--settings copies the console's settings, tickets and preferences from another dump first.
 --region defaults to that of the Wii U Menu in the dump. --fw defaults to fw-body.bin in the dump.";
 
 const SERVER: &str = "http://ccs.cdn.c.shop.nintendowifi.net/ccs/download";
@@ -114,6 +115,17 @@ fn region_of(dump: &Path) -> Option<char> {
     found.next().filter(|_| found.next().is_none())
 }
 
+/// Refuses to add the titles of one region to a dump of another.
+fn check_region(dump: &Path, region: char) -> Result<(), String> {
+    match region_of(dump) {
+        Some(found) if found != region => Err(format!(
+            "{}: this dump has the Wii U Menu of another region. Use another folder",
+            dump.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn system_titles(region: char) -> Vec<u64> {
     SYSTEM_TITLES
         .iter()
@@ -160,6 +172,27 @@ impl Keys {
     }
 }
 
+/// Tells Cafe how far the command is.
+fn progress(step: std::fmt::Arguments) {
+    if std::env::var_os("RPX_PROGRESS").is_some() {
+        println!("rpx-progress: nus {step}");
+    }
+}
+
+/// Why a download failed for good.
+struct Problem {
+    text: String,
+    /// It arrived at every attempt, and never matched its hash.
+    damaged: bool,
+}
+
+impl From<String> for Problem {
+    fn from(text: String) -> Self {
+        let damaged = false;
+        Problem { text, damaged }
+    }
+}
+
 /// Ends a long download when the user stops the command.
 struct Stoppable<R>(R);
 
@@ -190,22 +223,31 @@ impl Source {
         &self,
         file: &str,
         mut run: impl FnMut(u64, &mut dyn Read) -> Result<T, Damage>,
-    ) -> Result<Option<T>, String> {
-        let mut problem = String::new();
+    ) -> Result<Option<T>, Problem> {
+        let mut problem = Problem {
+            text: String::new(),
+            damaged: true,
+        };
         for _ in 0..ATTEMPTS {
             if crate::interrupted() {
-                return Err("canceled".into());
+                return Err(String::from("canceled").into());
             }
-            problem = match self.server.get(file) {
+            let mut hash = false;
+            let text = match self.server.get(file) {
                 Ok((size, body)) => match run(size, &mut Stoppable(body)) {
                     Ok(value) => return Ok(Some(value)),
-                    Err(Damage::Format(why)) => return Err(why),
-                    Err(Damage::Hash) => format!("{file}: the download is damaged"),
+                    Err(Damage::Format(why)) => return Err(why.into()),
+                    Err(Damage::Hash) => {
+                        hash = true;
+                        format!("{file}: the download is damaged")
+                    }
                     Err(Damage::Io(e)) => format!("{file}: {e}"),
                 },
                 Err(Failure::Missing) => return Ok(None),
                 Err(Failure::Broken(why)) => why,
             };
+            let damaged = problem.damaged && hash;
+            problem = Problem { text, damaged };
         }
         Err(problem)
     }
@@ -219,6 +261,7 @@ impl Source {
             body.read_exact(&mut data)?;
             Ok(data)
         })
+        .map_err(|problem| problem.text)
     }
 
     fn needed(&self, file: &str) -> Result<Vec<u8>, String> {
@@ -233,7 +276,7 @@ impl Source {
         key: &aes::Key,
         content: &Content,
         to: &mut (impl Write + Seek),
-    ) -> Result<(), String> {
+    ) -> Result<(), Problem> {
         let file = format!("{id:016x}/{:08x}", content.id);
         let tree = if content.is_hashed() {
             self.needed(&format!("{file}.h3"))?
@@ -249,7 +292,7 @@ impl Source {
             to.seek(SeekFrom::Start(0))?;
             content.decrypt(key, &tree, &mut body, to)
         })?
-        .ok_or_else(|| format!("{file}: not on the server"))
+        .ok_or_else(|| format!("{file}: not on the server").into())
     }
 
     /// Brings the title in `directory` to the newest version. Its files are complete at any time. The new
@@ -278,9 +321,13 @@ impl Source {
             return Err("the title's list of files is too large".into());
         }
         let mut fst = io::Cursor::new(Vec::new());
-        self.content(id, &key, list, &mut fst).map_err(|e| {
+        self.content(id, &key, list, &mut fst).map_err(|problem| {
+            if problem.damaged {
+                progress(format_args!("keys-rejected"));
+            }
             format!(
-                "{e}. If this happens for every title, the keys are not those of a retail Wii U"
+                "{}. If this happens for every title, the keys are not those of a retail Wii U",
+                problem.text
             )
         })?;
         let fst = fst.into_inner();
@@ -314,7 +361,8 @@ impl Source {
             let plain = staging.path.join("content.partial");
             let mut data = File::create_new(&plain).map_err(error(&plain))?;
             let content = metadata.content(index)?;
-            self.content(id, &key, content, &mut data)?;
+            self.content(id, &key, content, &mut data)
+                .map_err(|problem| problem.text)?;
             let length = data.metadata().map_err(error(&plain))?.len();
             for file in files {
                 let path = staging.path.join(&file.path);
@@ -382,6 +430,113 @@ fn place(id: u64) -> String {
         "storage_mlc01/sys"
     };
     format!("{volume}/title/{:08x}/{:08x}", id >> 32, id as u32)
+}
+
+/// The real path of a folder that need not exist yet.
+fn real_path(path: &Path) -> Result<PathBuf, String> {
+    let path = std::path::absolute(path).map_err(error(path))?;
+    let there = path.ancestors().find(|path| path.exists());
+    let there = there.unwrap_or(&path);
+    let rest = path.strip_prefix(there).unwrap_or(Path::new(""));
+    // Where that leads is only known once the folders are there.
+    if rest.components().any(|part| part == Component::ParentDir) {
+        return Err(format!("{}: write this path without ..", path.display()));
+    }
+    Ok(fs::canonicalize(there).map_err(error(there))?.join(rest))
+}
+
+/// Copies what only the console has from one dump to another, in place of what is there. The keys in `otp` are
+/// never copied. Everything is checked before the first change, also for the download of `region` that follows.
+fn copy_settings(from: &Path, to: &Path, otp: &Path, region: char) -> Result<(), String> {
+    const PARTS: [(&str, bool); 3] = [("config", true), ("rights", true), ("proc/prefs", false)];
+    let (root, dump) = (real_path(from)?, real_path(to)?);
+    let without_keys = |folder: &Path| {
+        if !folder.is_dir() {
+            return Ok(());
+        }
+        for file in crate::nand::files_under(folder).map_err(error(folder))? {
+            if title::same_file(&file, otp).map_err(error(&file))? {
+                return Err(format!(
+                    "{}: this file has the console's keys. Move it out of the folder",
+                    file.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+    // What is replaced is deleted, and the console storage gets a copy of the rest. So neither the keys nor any of
+    // the source may be there.
+    for volume in ["system", "storage_mlc01"] {
+        without_keys(&dump.join(volume))?;
+    }
+    let apart = |a: &Path| {
+        if a.starts_with(&dump) || dump.starts_with(a) {
+            return Err(format!(
+                "{} and {}: one is inside the other. Use another folder",
+                a.display(),
+                dump.display()
+            ));
+        }
+        Ok(())
+    };
+    if root != dump {
+        apart(&root)?;
+    }
+    for (part, needed) in PARTS {
+        let source = from.join("system").join(part);
+        if !source.is_dir() {
+            if needed {
+                return Err(format!("{}: missing from this dump", source.display()));
+            }
+            continue;
+        }
+        if root != dump {
+            apart(&real_path(&source)?)?;
+        }
+        without_keys(&source)?;
+    }
+    // A link would lead the changes elsewhere, such as into the source.
+    let parts = PARTS.map(|(part, _)| format!("system/{part}"));
+    for place in parts
+        .into_iter()
+        .chain(system_titles(region).into_iter().map(place))
+    {
+        let place = to.join(place);
+        let link = place
+            .ancestors()
+            .take_while(|path| *path != to)
+            .find(|path| path.is_symlink());
+        if let Some(link) = link {
+            return Err(format!("{}: this is a link", link.display()));
+        }
+    }
+    if root == dump {
+        return Ok(());
+    }
+    for (part, _) in PARTS {
+        let source = from.join("system").join(part);
+        let target = to.join("system").join(part);
+        if !source.is_dir() {
+            if target.exists() {
+                fs::remove_dir_all(&target).map_err(error(&target))?;
+            }
+            continue;
+        }
+        let parent = target.parent().unwrap_or(to);
+        fs::create_dir_all(parent).map_err(error(parent))?;
+        title::require_space(
+            parent,
+            title::tree_size(&source, true).map_err(error(&source))?,
+        )?;
+        let staging = title::Staging::new(&target).map_err(error(&target))?;
+        title::copy_tree(&source, &staging.path).map_err(error(&source))?;
+        if target.exists() {
+            staging.exchange(&target).map_err(error(&target))?;
+        } else {
+            staging.publish(&target).map_err(error(&target))?;
+        }
+    }
+    Ok(())
 }
 
 /// The body of the console's `fw.img`, decrypted, as `rpxrecomp iosu` reads it.
@@ -484,14 +639,23 @@ fn system(
     fs::create_dir_all(dump).map_err(error(dump))?;
     let titles = system_titles(region);
     let mut failed = Vec::new();
+    progress(format_args!("titles {}", titles.len()));
     for (n, &id) in titles.iter().enumerate() {
         let step = format!("[{}/{}] {id:016x}", n + 1, titles.len());
+        progress(format_args!("title {id:016x}"));
         match source.title(id, &dump.join(place(id)), dump) {
-            Ok(Outcome::Downloaded(version)) => println!("{step}: version {version} downloaded"),
-            Ok(Outcome::Current(version)) => println!("{step}: version {version} is up to date"),
+            Ok(outcome) => {
+                let (version, what) = match outcome {
+                    Outcome::Downloaded(version) => (version, "downloaded"),
+                    Outcome::Current(version) => (version, "is up to date"),
+                };
+                println!("{step}: version {version} {what}");
+                progress(format_args!("saved {id:016x}"));
+            }
             Err(why) if n == 0 || crate::interrupted() => return Err(format!("{id:016x}: {why}")),
             Err(why) => {
                 eprintln!("{step}: {why}");
+                progress(format_args!("failed {id:016x}"));
                 failed.push(format!("{id:016x}"));
             }
         }
@@ -508,6 +672,7 @@ fn system(
         }
     }
     let mut problems = Vec::new();
+    progress(format_args!("firmware"));
     if let Err(why) = write_firmware(dump, keys, fw) {
         problems.push(why);
     }
@@ -545,7 +710,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut ids = Vec::new();
     while let Some(arg) = args.next() {
         match (arg.as_str(), command.as_str()) {
-            ("--otp" | "--to" | "--server", _) | ("--region" | "--fw", "system") => {
+            ("--otp" | "--to" | "--server", _) | ("--region" | "--settings" | "--fw", "system") => {
                 let value = args.next().filter(|v| !v.is_empty()).ok_or(USAGE)?;
                 if options.insert(arg, value).is_some() {
                     return Err(USAGE.into());
@@ -556,7 +721,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
     let to = PathBuf::from(options.get("--to").ok_or(USAGE)?);
-    let keys = Keys::read(Path::new(options.get("--otp").ok_or(USAGE)?))?;
+    let otp = Path::new(options.get("--otp").ok_or(USAGE)?);
+    let keys = Keys::read(otp).inspect_err(|_| {
+        progress(format_args!("keys-rejected"));
+    })?;
     let source = Source {
         server: Server::new(options.get("--server").map_or(SERVER, String::as_str))?,
         signer: SIGNER,
@@ -570,9 +738,13 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     "the dump has no Wii U Menu that tells the console's region. Name it with --region jpn, usa or eur",
                 )?,
             };
+            check_region(&to, region)?;
             let fw = options
                 .get("--fw")
                 .map_or_else(|| to.join("fw-body.bin"), PathBuf::from);
+            if let Some(settings) = options.get("--settings") {
+                copy_settings(Path::new(settings), &to, otp, region)?;
+            }
             system(&source, &keys, &to, region, &fw)
         }
         ("title", &[id]) => {
