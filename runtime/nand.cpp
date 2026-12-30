@@ -108,6 +108,11 @@ bool in_tree(const std::string &host, const std::string &directory) {
            (host.size() == directory.size() || host[directory.size()] == '/');
 }
 
+// The same by exact bytes.
+bool in_tree_exact(const std::string &host, const std::string &directory) {
+    return host.starts_with(directory) && (host.size() == directory.size() || host[directory.size()] == '/');
+}
+
 bool is_directory(const std::string &path) {
     struct stat info;
     return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
@@ -715,48 +720,50 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
 }
 
 namespace {
-// The first three names of a path below the tree's directory, which tell the protected places apart.
-struct TreeNames {
-    std::string_view p[3];
-    size_t count = 0;
-
-    void scan(std::string_view text) {
-        for (size_t pos = 0; pos < text.size() && count < 3;) {
-            while (pos < text.size() && text[pos] == '/') pos++;
-            if (pos >= text.size()) break;
-            size_t end = text.find('/', pos);
-            if (end == std::string_view::npos) end = text.size();
-            std::string_view part = text.substr(pos, end - pos);
-            if (part != ".") p[count++] = part;
-            pos = end;
-        }
-    }
-    bool is(size_t index, std::string_view name) const { return index < count && same_name(p[index], name); }
+// Where a host path lies in either layout: its volume and the first two names below that.
+struct Place {
+    enum Volume { None, Tree, Mlc, Slc, SlcCompat, Ram, Content } volume = None;
+    std::string_view names[2];
 };
 
-bool read_only_relative(bool vol, std::string_view rel) {
-    TreeNames names;
-    names.scan(rel);
-    auto is = [&](size_t index, std::string_view name) { return names.is(index, name); };
-    // The fallback layout has every mount under its own name.
-    if (vol && is(0, "content")) return true;
-    bool mlc = is(0, vol ? "storage_mlc01" : "mlc");
-    bool slc = vol ? is(0, "storage_slc01") || is(0, "system") || is(0, "system_slc") : is(0, "slc");
-    return (mlc && (is(1, "sys") || is(1, "usr")) && is(2, "title")) || (slc && is(1, "title"));
+// The volumes by their names in the tree, and in the fallback layout, where every mount has its own.
+constexpr struct {
+    bool fallback;
+    std::string_view name;
+    Place::Volume volume;
+} kVolumes[] = {
+    {false, "mlc", Place::Mlc},           {false, "slc", Place::Slc},
+    {false, "slccmpt", Place::SlcCompat}, {false, "ram", Place::Ram},
+    {true, "content", Place::Content},    {true, "storage_mlc01", Place::Mlc},
+    {true, "storage_slc01", Place::Slc},  {true, "system", Place::Slc},
+    {true, "system_slc", Place::Slc},     {true, "compat_slc", Place::SlcCompat},
+};
+
+// Takes the next name off a path, passing over empty and "." parts; empty at the end.
+std::string_view next_name(std::string_view &path) {
+    while (!path.empty()) {
+        const std::string_view name = path.substr(0, path.find('/'));
+        path.remove_prefix(std::min(name.size() + 1, path.size()));
+        if (!name.empty() && name != ".") return name;
+    }
+    return {};
 }
 
-// Whether a directory has one that read_only_relative protects below it. The RAM volume holds the
-// merged content and the add-on links.
-bool above_read_only_relative(bool vol, std::string_view rel) {
-    TreeNames names;
-    names.scan(rel);
-    if (names.count == 0) return true;
-    bool mlc = names.is(0, vol ? "storage_mlc01" : "mlc");
-    bool slc =
-        vol ? names.is(0, "storage_slc01") || names.is(0, "system") || names.is(0, "system_slc") : names.is(0, "slc");
-    if (names.count == 1) return mlc || slc || (!vol && names.is(0, "ram"));
-    return names.count == 2 && mlc && (names.is(1, "sys") || names.is(1, "usr"));
+Place place(const std::string &root, const std::string &vol, const std::string &host) {
+    const bool fallback = root.empty();
+    const std::string &tree = fallback ? vol : root;
+    if (!in_tree_exact(host, tree)) return {};
+    std::string_view below = std::string_view(host).substr(tree.size());
+    const std::string_view top = next_name(below);
+    if (top.empty()) return {Place::Tree, {}};
+    for (const auto &entry : kVolumes)
+        if (entry.fallback == fallback && same_name(top, entry.name))
+            return {entry.volume, {next_name(below), next_name(below)}};
+    return {};
 }
+
+// The MLC's directories that hold installed titles.
+bool sys_or_usr(std::string_view name) { return same_name(name, "sys") || same_name(name, "usr"); }
 } // namespace
 
 // Checked on the host path, since several mounts reach the SLC.
@@ -766,30 +773,26 @@ bool Nand::read_only(const std::string &host) const {
         std::lock_guard lock(content_lock_);
         for (const auto &[title, dirs] : content_overlays_)
             for (const auto &dir : dirs)
-                if (host.compare(0, dir.size(), dir) == 0 && (host.size() == dir.size() || host[dir.size()] == '/'))
-                    return true;
+                if (in_tree_exact(host, dir)) return true;
     }
-    const bool vol = root_.empty();
-    const std::string &base = vol ? vol_ : root_;
-    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/'))
-        return false;
-    return read_only_relative(vol, std::string_view(host.data() + base.size(), host.size() - base.size()));
+    const auto [volume, names] = place(root_, vol_, host);
+    return volume == Place::Content || (volume == Place::Mlc && sys_or_usr(names[0]) && same_name(names[1], "title")) ||
+           (volume == Place::Slc && same_name(names[0], "title"));
 }
 
-// Renaming or removing such a directory would take the protection from what is below it.
+// Renaming or removing such a directory would take the protection from what is below it. The RAM volume
+// holds the merged content and the add-on links.
 bool Nand::above_read_only(const std::string &host) const {
     {
         std::lock_guard lock(content_lock_);
         for (const auto &[title, dirs] : content_overlays_)
             for (const auto &dir : dirs)
-                if (dir.size() > host.size() && dir[host.size()] == '/' && dir.compare(0, host.size(), host) == 0)
-                    return true;
+                if (dir.size() > host.size() && in_tree_exact(dir, host)) return true;
     }
-    const bool vol = root_.empty();
-    const std::string &base = vol ? vol_ : root_;
-    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/'))
-        return false;
-    return above_read_only_relative(vol, std::string_view(host.data() + base.size(), host.size() - base.size()));
+    const auto [volume, names] = place(root_, vol_, host);
+    return volume == Place::Tree ||
+           (names[0].empty() && (volume == Place::Mlc || volume == Place::Slc || volume == Place::Ram)) ||
+           (volume == Place::Mlc && sys_or_usr(names[0]) && names[1].empty());
 }
 
 bool Nand::is_ephemeral(const std::string &host) const {
@@ -800,21 +803,9 @@ bool Nand::is_ephemeral(const std::string &host) const {
 }
 
 int Nand::isfs_volume(const std::string &host) const {
-    const bool vol = root_.empty();
-    const std::string &base = vol ? vol_ : root_;
-    if (base.empty() || host.compare(0, base.size(), base) != 0 ||
-        (host.size() > base.size() && host[base.size()] != '/'))
-        return 0;
-    TreeNames names;
-    names.scan(std::string_view(host.data() + base.size(), host.size() - base.size()));
-    if (!vol) {
-        if (names.is(0, "slc")) return 1;
-        if (names.is(0, "slccmpt")) return 2;
-        return 0;
-    }
-    if (names.is(0, "storage_slc01") || names.is(0, "system") || names.is(0, "system_slc")) return 1;
-    if (names.is(0, "compat_slc")) return 2;
-    return 0;
+    if (root_.empty() && vol_.empty()) return 0;
+    const Place::Volume volume = place(root_, vol_, host).volume;
+    return volume == Place::Slc ? 1 : volume == Place::SlcCompat ? 2 : 0;
 }
 
 // The name in the directory that matches ignoring case, or the name as given. The listing is kept
