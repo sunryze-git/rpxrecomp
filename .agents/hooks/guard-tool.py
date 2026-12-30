@@ -310,14 +310,17 @@ def known_script(path: str) -> bool:
             subprocess.run(["git", "-C", folder, "ls-files", "--error-unmatch", name], capture_output=True).returncode
             == 0
         )
-    # A separate clone's index cannot vouch for its runner. Compare with this hook's committed bench.
+    # A separate clone's index cannot vouch for its runner. Accept any version of the bench that this repository holds.
     if name != "bench.py" or os.path.realpath(path) != os.path.join(git_root(folder), "scripts/bench.py"):
         return False
-    tracked = subprocess.run(
-        ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "show", "HEAD:scripts/bench.py"], capture_output=True
+    here = ["git", "-C", os.path.dirname(os.path.abspath(__file__))]
+    blob = subprocess.run(
+        [*here, "hash-object", "--no-filters", os.path.realpath(path)], capture_output=True, text=True
     )
-    with open(path, "rb") as file:
-        return tracked.returncode == 0 and file.read() == tracked.stdout
+    return (
+        blob.returncode == 0
+        and subprocess.run([*here, "cat-file", "-e", blob.stdout.strip()], capture_output=True).returncode == 0
+    )
 
 
 def starts_runtime(name: str, args: list[str]) -> bool:

@@ -145,6 +145,20 @@ class GuardToolTest(unittest.TestCase):
         subprocess.run(["git", "-C", clone, "add", "scripts/bench.py"], check=True)
         command = "scripts/bench.py run -- make -C tests check-modcatalog"
         self.assertIsNone(guard.title_launch(command, str(clone)))
+        # An exported older revision brings its own bench.
+        blobs = subprocess.run(
+            ["git", "-C", REPO, "log", "--format=", "--raw", "--no-abbrev", "--", "scripts/bench.py"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        if len(blobs) > 1:  # CI has only the newest commit.
+            old = subprocess.run(
+                ["git", "-C", REPO, "cat-file", "blob", blobs[1].split()[3]], capture_output=True, check=True
+            )
+            self.assertNotEqual(old.stdout, bench.read_bytes())
+            bench.write_bytes(old.stdout)
+            self.assertIsNone(guard.title_launch(command, str(clone)))
         bench.write_text(RUNNER)
         self.assertEqual(guard.title_launch(command, str(clone)), "scripts/bench.py")
 
