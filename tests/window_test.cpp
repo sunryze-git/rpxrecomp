@@ -1699,7 +1699,7 @@ int main(int argc, char **argv) {
         preferences->setAppActive(true);
     };
     const QString lacks = "Incomplete. Missing: system libraries, console settings, game tickets.", sys = base + "/nand/mlc/sys/title/00050010/";
-    CHECK(nand->exists() && !nand->complete() && status() == lacks && find("First-time setup") && find("Reset storage…"));
+    CHECK(nand->exists() && !nand->complete() && status() == lacks && find("Set up your console") && find("Reset storage…"));
     CHECK(find("0 system apps copied from your dump"));
     // Verifying looks at the files that are there, so its outcome does not hide what is missing.
     nand->verify();
@@ -1707,23 +1707,24 @@ int main(int argc, char **argv) {
     // No storage, also after creating it failed.
     CHECK(QDir().rename(base + "/nand", base + "/aside"));
     comeBack();
-    CHECK(status() == "Not created yet" && find("First-time setup") && find("Create storage"));
+    CHECK(status() == "Not created yet" && find("Set up your console") && find("Create storage"));
     nand->initialize();
-    CHECK(!nand->busy() && nand->lastJob() == "init" && !nand->succeeded() && status() == nand->result() && find("First-time setup"));
+    CHECK(!nand->busy() && nand->lastJob() == "init" && !nand->succeeded() && status() == nand->result() && find("Set up your console"));
     CHECK(QDir().rename(base + "/aside", base + "/nand"));
     comeBack();
-    CHECK(status() == lacks && find("First-time setup"));
+    CHECK(status() == lacks && find("Set up your console"));
     // The step that asks for the console's files links to the page that explains them.
     FakeBrowser browser;
     QDesktopServices::setUrlHandler("https", &browser, "open");
-    click(find("Change"));
-    CHECK(find("How to get these files"));
+    click(find("Download instead"));
+    CHECK(find("How to get them from your Wii U") && focused() == "Choose otp.bin…");
     QTest::qWait(50);
-    click(find("How to get these files"));
+    click(find("How to get them from your Wii U"));
     CHECK(browser.opened.path().endsWith("/docs/getting-started.md"));
     QDesktopServices::unsetUrlHandler("https");
-    click(find("Done"));
-    CHECK(find("Reset storage…"));
+    find("Choose otp.bin…")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Escape);
+    CHECK(find("Reset storage…") && focused() == "Reset storage…");
     // Repaired, it is ready, while a system app of the dump is still not built. The old failure is gone.
     write(base + "/repo/scripts/system-titles.txt", "menu:00050010/10040?00::Wii U Menu\n");
     const char *const needed[] = {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"};
@@ -1733,7 +1734,7 @@ int main(int argc, char **argv) {
         comeBack();
     }
     CHECK(nand->complete() && nand->systemTotal() == 1 && nand->systemBuilt() == 0);
-    CHECK(status() == "Ready" && !find("First-time setup") && !find("Reset storage…"));
+    CHECK(status() == "Ready" && !find("Set up your console") && !find("Reset storage…"));
     // A failed verify stays while nothing changed, and goes once the files did, without another command.
     const QString failed = "Problems found: simulated storage failure", unsure = "Changed since the last check. Verify it again.";
     write(sys + "10040000/code/app.xml", "broken");
@@ -1790,7 +1791,7 @@ int main(int argc, char **argv) {
     CHECK(find("2 system apps copied from your dump"));
     for (const char *file : needed) QFile::remove(base + "/nand/slc/" + file);
     nand->recheck();
-    CHECK(status() == lacks && find("First-time setup") && find("Reset storage…"));
+    CHECK(status() == lacks && find("Set up your console") && find("Reset storage…"));
 
     int expected = resets();
     for (const QString ask : {"Reset storage…", "Reset…"}) {
@@ -1887,7 +1888,7 @@ int main(int argc, char **argv) {
     CHECK(QDir(base + "/nand/mlc/usr/title").removeRecursively());
     TitleLibrary::setTitles(titles, 0);
     open(0);
-    CHECK(find("Set up Cafe") && focused() == "Reset storage…");
+    CHECK(find("Set up your console") && focused() == "Reset storage…");
     QMetaObject::invokeMethod(shell, "focusTab");
     QMetaObject::invokeMethod(shell, "focusResult");
     CHECK(focused() == "Reset storage…");
@@ -1901,6 +1902,66 @@ int main(int argc, char **argv) {
     CHECK(!nand->busy() && !nand->exists() && moves == 3 && nand->result().contains("Rename "));
     NandStore::move = move;
     CHECK(find(nand->result()) && find("Create storage"));
+
+    // Setup from the keys and a folder with the settings. Each choice moves the focus on to what is next.
+    {
+        const QString mine = base + "/mine", otp = base + "/otp.bin", first = nand->dumpsPath(), body = nand->firmwarePath();
+        write(mine + "/system/config/system.xml", "x");
+        write(mine + "/system/rights/ticket/apps/1.tik", "x");
+        const auto nus = [&](const char *lines) {
+            write(base + "/repo/target/release/rpxrecomp", QByteArray("#!/bin/sh\np() { echo \"rpx-progress: nus $*\"; }\np titles 3\np title 000500101000400a\n") + lines, true);
+        };
+        open(0);
+        nand->setDumpPath(base + "/nothing");
+        CHECK(find("This folder is gone. Choose it again.") && find("Use a full dump, without downloading"));
+        click(find("Use a full dump, without downloading"));
+        CHECK(find("Use a full dump") && focused() == "Choose folder…" && find("Create storage") && !find("Create storage")->isEnabled());
+        press(Qt::Key_Escape);
+        CHECK(find("Set up your console") && focused() == "Choose otp.bin…");
+        write(otp, "short");
+        nand->setKeysPath(otp);
+        CHECK(find("This is not otp.bin. It has 5 bytes, and otp.bin has 1024.") && focused() == "Choose otp.bin…");
+        write(otp, QByteArray(1024, 'k'));
+        nand->setKeysPath(otp);
+        CHECK(focused() == "Choose folder…");
+        nand->setDumpPath(mine);
+        // Nothing says the region, so the download waits for it.
+        CHECK(find("Tickets for 0 games") && focused() == "Choose region…" && !find("Download and create storage")->isEnabled());
+        nand->setRegion("usa");
+        CHECK(focused() == "Download and create storage");
+        nus("p keys-rejected\nexit 1\n");
+        press(Qt::Key_Return);
+        CHECK(find("Rejected") && focused() == "Choose otp.bin…" && find("Try again"));
+        nus("p saved 000500101000400a\np failed 0005001010047100\np failed 0005001010047200\nexit 1\n");
+        click(find("Try again"));
+        CHECK(find("Change…"));
+        CHECK(find("2 titles are missing") && find("1 of 3 titles are saved. Logs says what went wrong with the others.") && focused() == "Retry 2 titles");
+        nus("p saved 000500101000400a\np title 0005001010047100\nsleep 30\n");
+        press(Qt::Key_Return);
+        CHECK(find("1 of 3 titles") && focused() == "Cancel" && find("Tasks (1)"));
+        // It goes on elsewhere, and stops from there.
+        open(5);
+        CHECK(find("System software") && find("1 of 3 titles"));
+        click(find("Cancel"));
+        CHECK(!nand->busy() && find("No games or system apps are being prepared.") && find("Tasks"));
+        open(0);
+        CHECK(find("Download canceled") && find("1 of 3 titles are saved") && focused() == "Resume download");
+        nus("echo 'error: the disk is full'\nexit 1\n");
+        press(Qt::Key_Return);
+        CHECK(find("The download stopped") && find("Could not download the system software: the disk is full") && find("Open Logs"));
+        nus("sleep 30\n");
+        nand->download();
+        CHECK(nand->busy());
+        window.close();
+        CHECK(window.isVisible() && find("The system software is still downloading. If you quit, the titles that are saved stay."));
+        press(Qt::Key_Escape);
+        nand->cancel();
+        CHECK(!nand->busy());
+        nand->setKeysPath({});
+        nand->setDumpPath(first);
+        nand->setFirmwarePath(body);
+        CHECK(find("Create storage"));
+    }
 
     // Without the storage, a dropped game says what comes first, and a dropped dump is chosen.
     open(0);

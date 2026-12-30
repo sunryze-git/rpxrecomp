@@ -180,13 +180,23 @@ The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storag
 
 ### First-time setup
 
-An empty library shows three steps:
+An empty library, and the Storage page while the storage is missing or incomplete, ask for `otp.bin` and for the folder
+with the console's settings and tickets. **Download and create storage** then runs
+[`rpxrecomp nus system`](#downloads-from-nintendos-server) and creates the console storage from the result.
 
-1. **Console files:** the dump and the decrypted firmware body. Cafe checks both, and says what is
-   missing or wrong.
-2. **Console storage:** creates the folder that holds your games, saves and settings from the dump.
-3. **Your first game:** copies a game into the console storage and compiles it, with the system files that every
-   game needs (IOSU and root).
+| Item | Behavior |
+|---|---|
+| Downloaded files | A dump of Cafe's own in `download-<region>`, next to the [default dump](#inputs), with the firmware body and a copy of your settings and tickets. Cafe uses it as its dump from then on. Your own folder is not changed |
+| `otp.bin` | Cafe remembers its path and makes no copy. Only `rpxrecomp` reads it, during the download |
+| Region | Read from `product_area` in `system/config/sys_prod.xml`, or from the only Wii U Menu in the folder. You can change it |
+| Cancel, a lost connection or failed titles | Complete titles stay. The next run gets the rest |
+| Incomplete console storage | Kept next to the new one as a dated backup |
+
+**Use a full dump** takes a complete dump and a decrypted firmware body instead, and downloads nothing. Cafe checks both,
+and says what is missing or wrong.
+
+After that, **Add game…** copies the first game into the console storage and compiles it, with the system files that every
+game needs (IOSU and root).
 
 The HOME Menu and the other system apps are optional. Without the HOME Menu, HOME opens Cafe's menu.
 Build them on the Storage page or use **Rebuild apps** in the library after an update. Cafe looks for
@@ -212,7 +222,7 @@ The Storage page does these:
 | Backing up one game's saves | Game settings, under Save data |
 | Restoring a game's saves | Game settings, under Save data, lists the backups that hold saves of that game, also those of every game. **Restore…** replaces all saves of the game, for every user. Cafe first makes a backup of the current ones, which is then in the list too. Stop the running game first. If a restore is interrupted, the game has either its old saves or the restored ones, complete |
 | Tool and dump | The release build of `rpxrecomp`, and the dump folder chosen here ([default](#inputs)) |
-| `CAFE_DUMPS` | Use a different dump directory |
+| `CAFE_DUMPS` | Use a different dump directory when Cafe starts |
 | `CAFE_REPO` | Set to the repository root if you built outside the default output tree, so Cafe can find the tool and dump |
 
 #### Pull from console

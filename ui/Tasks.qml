@@ -6,6 +6,7 @@ Item {
     required property var host
     property alias pageHeader: header
     readonly property var activeTask: NandStore.tasks.find(task => task.active) ?? null
+    readonly property bool downloading: page.activeTask?.kind === "download"
     readonly property var waiting: NandStore.tasks.filter(task => !task.active)
     readonly property string pendingName: page.host.taskFor(NandStore.pendingPlay)?.name
         || page.host.lookUp(NandStore.pendingPlay).name || NandStore.pendingPlay
@@ -31,7 +32,24 @@ Item {
             }
         }
         Column {
-            visible: !!page.activeTask
+            visible: page.downloading
+            width: parent.width
+            spacing: Theme.s4
+            SettingGroup {
+                width: parent.width
+                topPadding: 0
+                text: "System software"
+            }
+            DownloadProgress { width: parent.width }
+            CafeButton {
+                text: "Cancel"
+                enabled: !NandStore.canceling
+                Accessible.description: "System software"
+                onClicked: NandStore.cancel()
+            }
+        }
+        Column {
+            visible: !!page.activeTask && !page.downloading
             width: parent.width
             spacing: Theme.s2
             SettingGroup {

@@ -184,6 +184,7 @@ Item {
                                                    + " is still compiling. If you quit, it starts over next time. Finished builds are kept."
             : NandStore.preparingShaders ? "The shaders of " + NandStore.rebuildingName + " are still being prepared. If you quit, the game stays compiled, and finished shaders are kept."
             : copying ? "Your game is still being copied. If you quit, it is not added."
+            : NandStore.job === "download" ? "The system software is still downloading. If you quit, the titles that are saved stay."
             : NandStore.job === "init" ? "The console storage is still being created. If you quit, you have to create it again."
             : NandStore.job === "reset" ? "The new storage is still being created. If you quit, you keep the storage you have."
             : NandStore.job === "restore" ? "A backup is still being restored. If you quit, the game has either its current saves or the restored ones."

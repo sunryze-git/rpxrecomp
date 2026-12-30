@@ -54,11 +54,13 @@ Item {
         }
         SettingGroup {
             visible: page.setupIncomplete && !page.running
-            text: "First-time setup"
+            text: guide.title
             topPadding: 0
         }
         SetupGuide {
+            id: guide
             visible: page.setupIncomplete && !page.running
+            onOpenLogs: page.host.openLogs()
         }
 
         SettingGroup { text: "Console storage"; topPadding: page.setupIncomplete && !page.running ? Theme.s5 : 0 }

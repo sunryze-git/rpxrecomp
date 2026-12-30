@@ -33,7 +33,8 @@ Make a folder on your PC and copy these folders from the console into it, with e
 | `system/rights` | `/vol/system_slc/rights` | `storage_slc/rights` | The tickets of your games. No game can be added without them |
 | `system/proc/prefs` | `/vol/system/proc/prefs` | `storage_slc/proc/prefs` | Language, country and other preferences. Without it they start at their defaults |
 
-The first four can also be [downloaded](#download-with-your-consoles-keys). The last three come only from your console.
+**With `otp.bin` you need only the last three.** They come only from your console, and Cafe
+[downloads](#download-with-your-consoles-keys) the rest and the firmware.
 
 The folder you choose in Cafe is the one that holds `storage_mlc01` and `system`. If something is missing,
 Cafe names it.
@@ -59,8 +60,8 @@ The dump holds data that belongs to your console and your accounts. Do not share
 use it like that. Cafe needs its **decrypted body**: the decrypted contents without the 0x200-byte header at
 the start.
 
-[`rpxrecomp nus system`](#download-with-your-consoles-keys) makes that file with the keys of your console. Cafe
-itself does not decrypt it, and the project provides no key.
+The [download](#download-with-your-consoles-keys) makes that file with the keys of your console. The project provides
+no key.
 
 Cafe checks the file you choose and says if it is still encrypted, still has its header or is something else.
 It was tested only with the firmware of system version 5.5.6. With another one it warns you, and games may not
@@ -69,11 +70,12 @@ start.
 ## Download with your console's keys
 
 Nintendo's update server still has the newest system titles, encrypted. With the keys of your console,
-`rpxrecomp nus` downloads and decrypts them, and the firmware body with them. It is a terminal command. Cafe has
-no button for it yet.
+Cafe downloads and decrypts them, and the firmware body with them, when you [set it up](#set-up-cafe).
 
 You need `otp.bin`, a 1024-byte copy of the console's OTP memory. The `nanddumper` step of the
 [Wii U Hacks Guide](https://wiiu.hacks.guide/aroma/nand-backup.html) writes one to the SD card.
+
+`rpxrecomp nus` does the same in a terminal:
 
 ```sh
 rpxrecomp nus system --otp otp.bin --to my-dump --region usa
@@ -123,13 +125,18 @@ for DLC, Cafe then compiles the game again.
 
 ## Set up Cafe
 
-[Get Cafe](../README.md#quick-start) and open it. The empty library shows three steps:
+[Get Cafe](../README.md#quick-start) and open it. The empty library asks for what it needs:
 
-1. **Console files:** choose the dump folder and the firmware file.
-2. **Console storage:** create the folder for your games, saves and settings.
-3. **Your first game:** choose the game's folder. Cafe copies it and compiles it, which takes a while the
+1. **Console keys:** choose `otp.bin`.
+2. **Settings and tickets:** choose the folder that contains `system/config` and `system/rights`.
+3. **Download and create storage:** check the region and start. Cafe downloads about 700 MB, and creates the folder for
+   your games, saves and settings. If you cancel or the connection breaks, the next try goes on from there.
+4. **Add game…:** choose the game's folder. Cafe copies it and compiles it, which takes a while the
    first time. If you cancel the compile, the game stays in the library, and Play compiles it from the
    beginning.
+
+If you have a full dump and a decrypted firmware file, choose **Use a full dump, without downloading** in place of
+the first three.
 
 The file dialogs open in your home folder. The AppImage uses your desktop's own where there is one.
 

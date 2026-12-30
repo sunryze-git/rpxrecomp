@@ -35,10 +35,11 @@ manage saves and mods, and launch a bundle in Cafe.
 
 Before building, note what you must supply from your own Wii U console:
 
-- a dump of your console's system files (`storage_mlc01` and `system`, tested only on USA 5.5.6)
-- the **decrypted `fw.img` body** from that console. The [`rpxrecomp nus`](docs/getting-started.md#download-with-your-consoles-keys)
-  command makes it with the keys of your console. This project provides no keys
-- a decrypted dump of a game you own, whose ticket is in the system dump's `system/rights`
+- its keys (`otp.bin`), with which Cafe [downloads](docs/getting-started.md#download-with-your-consoles-keys) the system
+  software and firmware from Nintendo's server. This project provides no keys. A full system dump and a decrypted
+  `fw.img` body work too (tested only on USA 5.5.6)
+- its settings and game tickets (`system/config` and `system/rights`)
+- a decrypted dump of a game you own, whose ticket is in `system/rights`
 
 System requirements:
 
@@ -58,7 +59,7 @@ make package
 
 Or build the host directly from source (`make host`) using Nix (`shell.nix`) or the host packages listed in
 [Building and running](docs/usage.md#inputs). Once `Cafe-x86_64.AppImage` (or `build/recomp/host/cafe`) opens, follow
-[Getting started](docs/getting-started.md) to point Cafe at your console dump, firmware body and game folder.
+[Getting started](docs/getting-started.md) to set up your console and add a game.
 
 ## Recompiler and runtime pipeline
 

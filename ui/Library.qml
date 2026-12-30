@@ -158,7 +158,7 @@ Item {
 
     PageHeader {
         id: header
-        text: setupScroll.visible ? "Set up Cafe" : "Library"
+        text: setupScroll.visible ? guide.title : "Library"
         shell: page.host
 
         CafeTextField {
@@ -260,6 +260,7 @@ Item {
         SetupGuide {
             id: guide
             running: page.running
+            onOpenLogs: page.host.openLogs()
         }
     }
 
